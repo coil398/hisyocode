@@ -551,16 +551,8 @@ pub(super) fn start_claude(
 ) -> Result<Box<dyn Live>, AgentError> {
     let home = crate::sys::home_dir();
     let profile = crate::account_profiles::selected(&home, &params.location, "claude", params.account_profile.as_deref())?;
-    if let (Some(profile), Some(id)) = (&profile, params.resume_native_id.as_deref().or(params.fork_from_native_id.as_deref())) {
-        if profile.uses_token() {
-            if let Ok(paths) = crate::provider_paths::ProviderPaths::resolve(&home, &params.location) {
-                let cwd = super::location::location_cwd(&params.cwd.to_string_lossy(), &params.location, HostOs::current()).ok();
-                crate::account_profiles::sync_transcript(profile, &paths.claude().join("projects"), cwd.as_deref(), id);
-            }
-        }
-    }
     let mut mcp = crate::mcp_selection::claude_launch(
-        &home, &params.location, &params.cwd, profile.as_ref().and_then(|profile| profile.config_host()),
+        &home, &params.location, &params.cwd, profile.as_ref().map(|profile| profile.host.as_path()),
     )?;
     let auto_compact = crate::ui_prefs::load(&home).claude_auto_compact;
     add_auto_compact_arg(&mut mcp.args, auto_compact);
@@ -608,8 +600,8 @@ fn native_transcript(
         return Err("Claude の会話 ID を確認できない".into());
     }
     let projects = match crate::account_profiles::selected(home, location, "claude", profile).map_err(|err| err.to_string())? {
-        Some(profile) if !profile.uses_token() => profile.host.join("projects"),
-        _ => crate::provider_paths::ProviderPaths::resolve(home, location)
+        Some(profile) => profile.host.join("projects"),
+        None => crate::provider_paths::ProviderPaths::resolve(home, location)
             .map_err(|err| err.to_string())?.claude().join("projects"),
     };
     let normalized = super::location::location_cwd(&cwd.to_string_lossy(), location, HostOs::current())
@@ -924,10 +916,6 @@ fn launch_spec(
     };
     let mut spec = CommandSpec { program, args, cwd: Some(cwd), env };
     if let Some(profile) = profile {
-        // A token account keeps the normal ~/.claude, project settings included.
-        if !profile.uses_token() {
-            spec.args.extend(["--setting-sources".into(), "user".into()]);
-        }
         profile.configure("claude", &params.location, &mut spec);
     }
     build_launch(&params.location, &spec, host)

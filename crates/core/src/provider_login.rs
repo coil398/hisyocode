@@ -131,31 +131,6 @@ pub fn account_launch(
     Ok(AccountCommand { launch, remove_env: account_profiles::native_env_remove(provider) })
 }
 
-/// `claude setup-token` in a terminal: the user signs in with the other
-/// account and copies the printed token into a token account.
-pub fn claude_setup_token(place: &Location) -> Result<AccountCommand, String> {
-    let cli = login_cmd(ProviderLogin::Claude);
-    let (program, env) = match place {
-        Location::Native => (cli.program, Vec::new()),
-        Location::Wsl { distro } => (
-            cli.official_name.into(),
-            location::wsl_login_path(distro).map(|path| vec![("PATH".into(), path)]).unwrap_or_default(),
-        ),
-    };
-    #[cfg_attr(not(windows), allow(unused_mut))]
-    let mut spec = CommandSpec { program, args: vec!["setup-token".into()], cwd: None, env };
-    #[cfg(windows)]
-    if *place == Location::Native {
-        let (program, mut args) = native_cli(&spec.program)
-            .ok_or_else(|| format!("{} がない", cli.official_name))?;
-        args.append(&mut spec.args);
-        spec.program = program.to_string_lossy().into_owned();
-        spec.args = args;
-    }
-    let launch = location::build_launch(place, &spec, HostOs::current()).map_err(|err| err.to_string())?;
-    Ok(AccountCommand { launch, remove_env: account_profiles::native_env_remove("claude") })
-}
-
 pub fn available(cmd: &LoginCmd) -> bool {
     program_path(&cmd.program).is_some()
 }

@@ -8,9 +8,13 @@ use std::path::{Path, PathBuf};
 
 pub const PROVIDERS: [&str; 2] = ["codex", "claude"];
 pub(crate) const CODEX_FILE_AUTH: &str = r#"cli_auth_credentials_store="file""#;
-/// A Claude account folder holding this file signs in with the token
-/// (`claude setup-token`) and otherwise uses the user's normal ~/.claude.
-const CLAUDE_TOKEN_FILE: &str = "oauth-token";
+/// What a Claude account folder links from the normal Claude folder, so every
+/// account runs with the same settings, instructions, hooks, skills and
+/// history. Sign-in is not shared: the CLI keeps it per account folder.
+const CLAUDE_SHARED: [&str; 10] = [
+    "settings.json", "CLAUDE.md", "keybindings.json", "hooks", "skills",
+    "agents", "commands", "output-styles", "plugins", "projects",
+];
 
 pub fn supported(provider: &str) -> bool {
     PROVIDERS.contains(&provider)
@@ -26,12 +30,14 @@ fn valid(name: &str) -> bool {
 pub struct AccountHome {
     host: PathBuf,
     linux: Option<String>,
+    /// The normal Claude folder, when account folders can link to it.
+    claude: Option<PathBuf>,
 }
 
 pub struct ProfilePaths {
     pub host: PathBuf,
     cli: String,
-    token: Option<String>,
+    shared: Option<PathBuf>,
 }
 
 impl AccountHome {
@@ -49,6 +55,12 @@ impl AccountHome {
         Self {
             host: home.join(".hisyocode"),
             linux: None,
+            // hisyocode itself may run with CLAUDE_CONFIG_DIR pointing at an account folder.
+            claude: Some(crate::provider_paths::ProviderPaths::resolve(home, &Location::Native)
+                .ok()
+                .map(|paths| paths.claude().to_path_buf())
+                .filter(|path| !path.starts_with(home.join(".hisyocode")))
+                .unwrap_or_else(|| home.join(".claude"))),
         }
     }
 
@@ -59,6 +71,7 @@ impl AccountHome {
         Ok(Self {
             host: base.as_seen_by_host,
             linux: Some(base.as_seen_by_location),
+            claude: None,
         })
     }
 
@@ -84,11 +97,12 @@ impl AccountHome {
                 .to_owned();
             (host, cli)
         };
-        Ok(ProfilePaths { host, cli, token: None })
+        let shared = self.claude.clone().filter(|_| provider == "claude");
+        Ok(ProfilePaths { host, cli, shared })
     }
 
     pub fn resolve(&self, provider: &str, name: &str) -> Result<ProfilePaths, String> {
-        let mut profile = self.profile(provider, name)?;
+        let profile = self.profile(provider, name)?;
         if !profile
             .host
             .symlink_metadata()
@@ -96,32 +110,7 @@ impl AccountHome {
         {
             return Err(format!("{provider} のアカウント「{name}」が見つからない"));
         }
-        if provider == "claude" {
-            profile.token = std::fs::read_to_string(profile.host.join(CLAUDE_TOKEN_FILE))
-                .ok()
-                .map(|token| token.trim().to_owned())
-                .filter(|token| !token.is_empty());
-        }
         Ok(profile)
-    }
-
-    /// Stores the `claude setup-token` token: from now on the account runs with
-    /// the user's normal ~/.claude and signs in with this token.
-    pub fn save_token(&self, provider: &str, name: &str, token: &str) -> Result<ProfilePaths, String> {
-        if provider != "claude" {
-            return Err("トークンで使えるのは Claude だけです".into());
-        }
-        let token = token.trim();
-        if token.is_empty() || token.chars().any(char::is_whitespace) {
-            return Err("トークンを読み取れませんでした".into());
-        }
-        let profile = self.resolve(provider, name)?;
-        let path = profile.host.join(CLAUDE_TOKEN_FILE);
-        let fresh = path.with_extension("new");
-        let _ = std::fs::remove_file(&fresh);
-        write_private(&fresh, token)?;
-        std::fs::rename(&fresh, &path).map_err(|err| err.to_string())?;
-        self.resolve(provider, name)
     }
 
     pub fn names(&self, provider: &str) -> Result<Vec<String>, String> {
@@ -237,52 +226,28 @@ pub fn display_name(labels: &BTreeMap<String, String>, name: Option<&str>) -> St
         .unwrap_or_else(|| "既定のアカウント".into())
 }
 
-fn write_private(path: &Path, text: &str) -> Result<(), String> {
-    use std::io::Write;
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut file = options.open(path).map_err(|err| err.to_string())?;
-    file.write_all(text.as_bytes()).map_err(|err| err.to_string())
-}
-
 impl ProfilePaths {
     pub(crate) fn cli_path(&self) -> &str {
         &self.cli
-    }
-
-    /// True when the account signs in with a token and keeps the normal ~/.claude.
-    pub fn uses_token(&self) -> bool {
-        self.token.is_some()
-    }
-
-    /// The CLI config folder the account runs with; `None` means the default one.
-    pub(crate) fn config_host(&self) -> Option<&Path> {
-        (!self.uses_token()).then_some(self.host.as_path())
     }
 
     pub(crate) fn configure(&self, provider: &str, location: &Location, spec: &mut CommandSpec) {
         match provider {
             "codex" => spec.env.push(("CODEX_HOME".into(), self.cli.clone())),
             "claude" => {
-                if let Some(token) = &self.token {
-                    spec.env.push(("CLAUDE_CODE_OAUTH_TOKEN".into(), token.clone()));
-                } else {
-                    spec.env
-                        .push(("CLAUDE_CONFIG_DIR".into(), self.cli.clone()));
-                    spec.env.push((
-                        "ANTHROPIC_CONFIG_DIR".into(),
-                        format!("{}/anthropic", self.cli),
-                    ));
+                if let Some(shared) = &self.shared {
+                    link_shared_claude(&self.host, shared);
                 }
+                spec.env
+                    .push(("CLAUDE_CONFIG_DIR".into(), self.cli.clone()));
+                spec.env.push((
+                    "ANTHROPIC_CONFIG_DIR".into(),
+                    format!("{}/anthropic", self.cli),
+                ));
                 if matches!(location, Location::Wsl { .. }) {
                     // Remove credentials inherited from the distro shell as well as from Windows.
                     let mut args = Vec::new();
                     for key in crate::agent::claude::PROFILE_ENV_REMOVE {
-                        if self.token.is_some() && *key == "CLAUDE_CODE_OAUTH_TOKEN" {
-                            continue;
-                        }
                         args.extend(["-u".into(), (*key).into()]);
                     }
                     args.push(std::mem::replace(&mut spec.program, "env".into()));
@@ -295,25 +260,52 @@ impl ProfilePaths {
     }
 }
 
-/// Copies the account's own Claude history into the shared Claude folder so
-/// its threads resume after switching to the token. Files already there and
-/// at least as new are kept; memory indexes are merged line by line.
-pub fn share_claude_history(profile_host: &Path, shared: &Path) -> Result<usize, String> {
-    let source = profile_host.join("projects");
-    if !source.is_dir() {
-        return Ok(0);
+/// Points the account folder at the normal Claude folder's settings and
+/// history. What the account had of its own is moved to `<name>.own`; its
+/// history is first copied over so its threads keep resuming.
+fn link_shared_claude(account: &Path, shared: &Path) {
+    for name in CLAUDE_SHARED {
+        let source = shared.join(name);
+        let link = account.join(name);
+        if !source.exists() {
+            continue;
+        }
+        match link.symlink_metadata() {
+            Ok(meta) if meta.file_type().is_symlink() => continue,
+            Ok(meta) => {
+                if name == "projects" && meta.is_dir() && copy_newer(&link, &source).is_err() {
+                    continue;
+                }
+                let aside = account.join(format!("{name}.own"));
+                if aside.symlink_metadata().is_ok() || std::fs::rename(&link, &aside).is_err() {
+                    continue;
+                }
+            }
+            Err(_) => {}
+        }
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&source, &link);
+        #[cfg(windows)]
+        let linked = if source.is_dir() {
+            std::os::windows::fs::symlink_dir(&source, &link)
+        } else {
+            std::os::windows::fs::symlink_file(&source, &link)
+        };
+        if let Err(error) = linked {
+            crate::dlog::err("account.share_claude", &format!("{}: {error}", link.display()));
+        }
     }
-    copy_newer(&source, &shared.join("projects"))
 }
 
-fn copy_newer(from: &Path, to: &Path) -> Result<usize, String> {
-    let mut copied = 0;
+/// Copies files that are missing or older in `to`. Memory indexes are merged
+/// line by line instead of replaced.
+fn copy_newer(from: &Path, to: &Path) -> Result<(), String> {
     for entry in std::fs::read_dir(from).map_err(|err| err.to_string())? {
         let entry = entry.map_err(|err| err.to_string())?;
         let kind = entry.file_type().map_err(|err| err.to_string())?;
         let target = to.join(entry.file_name());
         if kind.is_dir() {
-            copied += copy_newer(&entry.path(), &target)?;
+            copy_newer(&entry.path(), &target)?;
             continue;
         }
         if !kind.is_file() {
@@ -334,42 +326,17 @@ fn copy_newer(from: &Path, to: &Path) -> Result<usize, String> {
                     mine.push('\n');
                 }
                 std::fs::write(&target, mine).map_err(|err| err.to_string())?;
-                copied += 1;
             }
             continue;
         }
-        let newer = |path: &Path| std::fs::metadata(path).and_then(|meta| meta.modified()).ok();
-        if target.exists() && newer(&target) >= newer(&entry.path()) {
+        let modified = |path: &Path| std::fs::metadata(path).and_then(|meta| meta.modified()).ok();
+        if target.exists() && modified(&target) >= modified(&entry.path()) {
             continue;
         }
         std::fs::create_dir_all(to).map_err(|err| err.to_string())?;
         std::fs::copy(entry.path(), &target).map_err(|err| err.to_string())?;
-        copied += 1;
     }
-    Ok(copied)
-}
-
-/// Before resuming a thread of a token account, bring over a transcript the
-/// account wrote in its own folder before (or while) it switched.
-pub(crate) fn sync_transcript(profile: &ProfilePaths, shared_projects: &Path, cwd: Option<&str>, id: &str) {
-    if !profile.uses_token() {
-        return;
-    }
-    let Some(own) = crate::agent::claude::transcript_path(&profile.host.join("projects"), cwd, id) else { return };
-    let Some(project) = own.parent().and_then(Path::file_name) else { return };
-    let target_dir = shared_projects.join(project);
-    let _ = copy_newer_file(&own, &target_dir);
-}
-
-fn copy_newer_file(file: &Path, to: &Path) -> Result<(), String> {
-    let name = file.file_name().ok_or("file name")?;
-    let target = to.join(name);
-    let newer = |path: &Path| std::fs::metadata(path).and_then(|meta| meta.modified()).ok();
-    if target.exists() && newer(&target) >= newer(file) {
-        return Ok(());
-    }
-    std::fs::create_dir_all(to).map_err(|err| err.to_string())?;
-    std::fs::copy(file, target).map(|_| ()).map_err(|err| err.to_string())
+    Ok(())
 }
 
 pub(crate) fn native_env_remove(provider: &str) -> &'static [&'static str] {
@@ -449,63 +416,39 @@ mod tests {
         assert_eq!(home.names("claude").unwrap(), ["work-2"]);
     }
 
+    #[cfg(unix)]
     #[test]
-    fn token_account_keeps_the_default_claude_folder_and_passes_its_token() {
+    fn claude_accounts_share_the_normal_folder_but_not_the_sign_in() {
         let dir = tempfile::tempdir().unwrap();
-        let home = AccountHome::native(dir.path());
-        home.create("claude", "t").unwrap();
-        home.create("codex", "c").unwrap();
-        assert!(home.save_token("codex", "c", "tok").is_err());
-        assert!(home.save_token("claude", "t", "two words").is_err());
-        assert!(!home.resolve("claude", "t").unwrap().uses_token());
-        let profile = home.save_token("claude", "t", " sk-ant-oat01-abc\n").unwrap();
-        assert!(profile.uses_token());
-        assert_eq!(profile.config_host(), None);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(profile.host.join(CLAUDE_TOKEN_FILE)).unwrap().permissions().mode();
-            assert_eq!(mode & 0o777, 0o600);
-        }
-        home.save_token("claude", "t", "sk-ant-oat01-new").unwrap();
-        let mut spec = CommandSpec { program: "claude".into(), args: vec![], cwd: None, env: vec![] };
-        home.resolve("claude", "t").unwrap().configure("claude", &Location::Native, &mut spec);
-        assert_eq!(spec.env, [("CLAUDE_CODE_OAUTH_TOKEN".to_owned(), "sk-ant-oat01-new".to_owned())]);
-        let plain = home.create("claude", "plain").unwrap();
-        assert_eq!(home.resolve("claude", "plain").unwrap().config_host(), Some(plain.host.as_path()));
-    }
-
-    #[test]
-    fn switching_to_the_token_shares_history_and_merges_memory() {
-        let dir = tempfile::tempdir().unwrap();
-        let own = dir.path().join("own");
-        let shared = dir.path().join("shared");
+        let shared = dir.path().join(".claude");
         let project = "-work-app";
-        let id = "664d2f46-d0c5-4440-a544-0740c67bba56";
-        std::fs::create_dir_all(own.join("projects").join(project).join("memory")).unwrap();
         std::fs::create_dir_all(shared.join("projects").join(project).join("memory")).unwrap();
-        std::fs::write(own.join("projects").join(project).join(format!("{id}.jsonl")), "a\n").unwrap();
-        std::fs::write(own.join("projects").join(project).join("memory/MEMORY.md"), "- [A](a.md)\n- [B](b.md)\n").unwrap();
-        std::fs::write(own.join("projects").join(project).join("memory/b.md"), "b").unwrap();
-        std::fs::write(shared.join("projects").join(project).join("memory/MEMORY.md"), "- [A](a.md)\n- [C](c.md)").unwrap();
-        assert_eq!(share_claude_history(&own, &shared).unwrap(), 3);
-        let memory = std::fs::read_to_string(shared.join("projects").join(project).join("memory/MEMORY.md")).unwrap();
-        assert_eq!(memory, "- [A](a.md)\n- [C](c.md)\n- [B](b.md)\n");
-        assert_eq!(share_claude_history(&own, &shared).unwrap(), 0);
+        std::fs::write(shared.join("settings.json"), "{}").unwrap();
+        std::fs::write(shared.join("projects").join(project).join("memory/MEMORY.md"), "- [A](a.md)\n").unwrap();
+        let home = AccountHome { host: dir.path().join(".hisyocode"), linux: None, claude: Some(shared.clone()) };
+        let profile = home.create("claude", "work").unwrap();
+        std::fs::write(profile.host.join("settings.json"), "{\"own\":1}").unwrap();
+        std::fs::write(profile.host.join(".credentials.json"), "secret").unwrap();
+        std::fs::create_dir_all(profile.host.join("projects").join(project).join("memory")).unwrap();
+        std::fs::write(profile.host.join("projects").join(project).join("a.jsonl"), "turn").unwrap();
+        std::fs::write(profile.host.join("projects").join(project).join("memory/MEMORY.md"), "- [B](b.md)\n").unwrap();
 
-        // Later turns written in the account's own folder follow on resume.
-        let id = "11111111-2222-4333-8444-555555555555";
-        let home = AccountHome::native(dir.path());
-        let profile = home.create("claude", "t").unwrap();
-        std::fs::create_dir_all(profile.host.join("projects").join(project)).unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        std::fs::write(profile.host.join("projects").join(project).join(format!("{id}.jsonl")), "a\nb\n").unwrap();
-        let plain = home.resolve("claude", "t").unwrap();
-        sync_transcript(&plain, &shared.join("projects"), Some("/work/app"), id);
-        assert!(!shared.join("projects").join(project).join(format!("{id}.jsonl")).exists());
-        let token = home.save_token("claude", "t", "sk-ant-oat01-x").unwrap();
-        sync_transcript(&token, &shared.join("projects"), Some("/work/app"), id);
-        assert_eq!(std::fs::read_to_string(shared.join("projects").join(project).join(format!("{id}.jsonl"))).unwrap(), "a\nb\n");
+        let mut spec = CommandSpec { program: "claude".into(), args: vec![], cwd: None, env: vec![] };
+        home.resolve("claude", "work").unwrap().configure("claude", &Location::Native, &mut spec);
+        assert_eq!(spec.env[0], ("CLAUDE_CONFIG_DIR".to_owned(), profile.cli_path().to_owned()));
+        assert_eq!(std::fs::read_link(profile.host.join("settings.json")).unwrap(), shared.join("settings.json"));
+        assert_eq!(std::fs::read_to_string(profile.host.join("settings.json.own")).unwrap(), "{\"own\":1}");
+        assert_eq!(std::fs::read_link(profile.host.join("projects")).unwrap(), shared.join("projects"));
+        assert_eq!(std::fs::read_to_string(shared.join("projects").join(project).join("a.jsonl")).unwrap(), "turn");
+        assert_eq!(
+            std::fs::read_to_string(shared.join("projects").join(project).join("memory/MEMORY.md")).unwrap(),
+            "- [A](a.md)\n- [B](b.md)\n",
+        );
+        assert!(!profile.host.join("CLAUDE.md").exists(), "nothing to link");
+        assert_eq!(std::fs::read_to_string(profile.host.join(".credentials.json")).unwrap(), "secret");
+        // Linking again changes nothing.
+        home.resolve("claude", "work").unwrap().configure("claude", &Location::Native, &mut spec);
+        assert!(std::fs::symlink_metadata(profile.host.join("projects")).unwrap().file_type().is_symlink());
     }
 
     #[test]

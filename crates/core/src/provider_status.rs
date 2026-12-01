@@ -204,11 +204,10 @@ fn parse_agy_models(output: &str, success: bool) -> (AuthState, &'static str) {
     (AuthState::Unknown, "ログイン状態は不明")
 }
 
-fn claude_account_auth(success: bool, stdout: &str, uses_token: bool) -> AuthState {
+fn claude_account_auth(success: bool, stdout: &str) -> AuthState {
     match serde_json::from_str::<serde_json::Value>(stdout) {
         Ok(value) if success && value["loggedIn"] == true => {
-            let expected = if uses_token { "oauth_token" } else { "claude.ai" };
-            if value["authMethod"] == expected && value["apiProvider"] == "firstParty" {
+            if value["authMethod"] == "claude.ai" && value["apiProvider"] == "firstParty" {
                 AuthState::Authenticated
             } else {
                 AuthState::Unauthenticated
@@ -224,7 +223,7 @@ pub fn account_status(provider: &str, place: &Location, profile: &ProfilePaths) 
     let auth = provider_login::account_launch(provider, place, profile, AccountAction::Status)
         .ok().and_then(run_account)
         .map_or(AuthState::Unknown, |result| match provider {
-            "claude" => claude_account_auth(result.success, &result.stdout, profile.uses_token()),
+            "claude" => claude_account_auth(result.success, &result.stdout),
             "codex" => {
                 let raw = format!("{}{}", result.stdout, result.stderr);
                 match parse_auth(ProviderLogin::Codex, &raw, result.success) {
@@ -434,15 +433,12 @@ mod tests {
         let status = |method, provider, logged_in| {
             serde_json::json!({"authMethod": method, "apiProvider": provider, "loggedIn": logged_in}).to_string()
         };
-        let token = status("oauth_token", "firstParty", true);
         let browser = status("claude.ai", "firstParty", true);
-        assert_eq!(claude_account_auth(true, &token, true), AuthState::Authenticated);
-        assert_eq!(claude_account_auth(true, &browser, false), AuthState::Authenticated);
-        assert_eq!(claude_account_auth(true, &token, false), AuthState::Unauthenticated);
-        assert_eq!(claude_account_auth(true, &browser, true), AuthState::Unauthenticated);
-        assert_eq!(claude_account_auth(true, &status("oauth_token", "gateway", true), true), AuthState::Unauthenticated);
-        assert_eq!(claude_account_auth(true, &status("oauth_token", "firstParty", false), true), AuthState::Unauthenticated);
-        assert_eq!(claude_account_auth(false, &token, true), AuthState::Unknown);
+        assert_eq!(claude_account_auth(true, &browser), AuthState::Authenticated);
+        assert_eq!(claude_account_auth(true, &status("oauth_token", "firstParty", true)), AuthState::Unauthenticated);
+        assert_eq!(claude_account_auth(true, &status("claude.ai", "gateway", true)), AuthState::Unauthenticated);
+        assert_eq!(claude_account_auth(true, &status("claude.ai", "firstParty", false)), AuthState::Unauthenticated);
+        assert_eq!(claude_account_auth(false, &browser), AuthState::Unknown);
     }
 
     use super::*;

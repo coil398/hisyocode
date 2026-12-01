@@ -269,18 +269,6 @@ impl Terminal {
 
 
 /// 実 PTY / ConPTY を開く。試験では呼ばず、メモリ実装を attach する。
-/// Runs a command on a PTY without a visible terminal.
-pub fn spawn_command_io(
-    launch: &crate::agent::location::LaunchSpec,
-    remove_env: &[&str],
-) -> Result<Box<dyn ShellIo + Send>, String> {
-    #[cfg(unix)]
-    let io = unix::UnixPty::spawn_launch(launch, remove_env)?;
-    #[cfg(windows)]
-    let io = windows::WinPty::spawn_launch(launch, remove_env)?;
-    Ok(Box::new(io))
-}
-
 pub fn spawn_shell(
     choice: &ShellChoice,
     cwd: Option<&Path>,

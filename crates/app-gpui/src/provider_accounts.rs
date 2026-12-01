@@ -3,8 +3,6 @@ use gpui::{div, ClickEvent, Context, SharedString};
 use hisyocode_core::account_profiles::{self, AccountHome};
 use hisyocode_core::provider_login::{self, AccountAction};
 use hisyocode_core::provider_status::{self, AuthState};
-use hisyocode_core::claude_token_login::TokenLogin;
-use std::sync::Arc;
 use hisyocode_core::{dlog, sys};
 
 use super::{Focus, InputField, Location, PendingConfirm, RootView};
@@ -43,18 +41,9 @@ pub(crate) struct AccountForm {
     rename: Option<Option<String>>,
 }
 
-/// A Claude sign-in running `claude setup-token` behind the settings page.
-pub(crate) struct TokenLoginUi {
-    account: AccountId,
-    login: Arc<TokenLogin>,
-    pub(crate) code: String,
-    pub(crate) code_focused: bool,
-}
-
 pub(crate) struct AccountList {
     target: Target,
-    /// Name, sign-in state, and whether it signs in with a token.
-    entries: Vec<(String, AuthState, bool)>,
+    entries: Vec<(String, AuthState)>,
     /// Display names, keyed by folder name; the empty key is the default account.
     labels: std::collections::BTreeMap<String, String>,
     loading: bool,
@@ -125,16 +114,17 @@ impl RootView {
                         .names(&worker.provider)?
                         .into_iter()
                         .map(|name| {
-                            let profile = home.resolve(&worker.provider, &name).ok();
-                            let auth = profile.as_ref().map_or(AuthState::Unknown, |profile| {
-                                provider_status::account_status(
-                                    &worker.provider,
-                                    &worker.location,
-                                    profile,
-                                )
-                            });
-                            let token = profile.as_ref().is_some_and(|profile| profile.uses_token());
-                            (name, auth, token)
+                            let auth = home.resolve(&worker.provider, &name).map_or(
+                                AuthState::Unknown,
+                                |profile| {
+                                    provider_status::account_status(
+                                        &worker.provider,
+                                        &worker.location,
+                                        &profile,
+                                    )
+                                },
+                            );
+                            (name, auth)
                         })
                         .collect::<Vec<_>>();
                     Ok::<_, String>((entries, home.labels(&worker.provider)))
@@ -255,9 +245,6 @@ impl RootView {
     }
 
     fn start_account_login(&mut self, account: AccountId) -> Result<(), String> {
-        if account.target.provider == "claude" {
-            return self.start_token_login(account);
-        }
         let label = format!("{} のログイン", account.name);
         let task = account.clone();
         self.start_login_worker(move || {
@@ -285,83 +272,6 @@ impl RootView {
         }
         self.settings.focus_nav = true;
         Ok(())
-    }
-
-    /// Opens the browser sign-in for a Claude account. When it finishes the
-    /// token is saved and the account runs with the normal ~/.claude.
-    fn start_token_login(&mut self, account: AccountId) -> Result<(), String> {
-        if let Some(previous) = self.settings.token_login.take() {
-            previous.login.cancel();
-        }
-        let login = TokenLogin::start(&account.target.location)?;
-        self.settings.accounts_mut(&account.target).error = None;
-        self.settings.token_login = Some(TokenLoginUi {
-            account,
-            login: Arc::new(login),
-            code: String::new(),
-            code_focused: false,
-        });
-        Ok(())
-    }
-
-    fn cancel_token_login(&mut self) {
-        if let Some(login) = self.settings.token_login.take() {
-            login.login.cancel();
-        }
-    }
-
-    pub(super) fn send_token_login_code(&mut self) -> Result<(), String> {
-        let login = self.settings.token_login.as_mut().ok_or("ログイン中のアカウントがない")?;
-        let text = login.code.trim().to_owned();
-        login.code.clear();
-        if text.starts_with("sk-ant-") {
-            // A token made elsewhere (claude setup-token) is used as is.
-            login.login.cancel();
-            let account = self.settings.token_login.take().expect("token login").account;
-            return self.save_account_token(account, text);
-        }
-        login.login.send_code(&text)
-    }
-
-    pub(super) fn poll_token_login(&mut self) {
-        let Some(result) = self.settings.token_login.as_ref().and_then(|login| login.login.result()) else {
-            return;
-        };
-        let login = self.settings.token_login.take().expect("token login");
-        let account = login.account;
-        let token = match result {
-            Ok(token) => token,
-            Err(error) => {
-                if let Some(row) = self.settings.accounts.iter_mut().find(|row| row.target == account.target) {
-                    row.error = Some(error);
-                    row.refresh = true;
-                }
-                return;
-            }
-        };
-        if let Err(error) = self.save_account_token(account, token) {
-            self.last_error = Some(error);
-        }
-    }
-
-    fn save_account_token(&mut self, account: AccountId, token: String) -> Result<(), String> {
-        let place = account.target.location.clone();
-        self.change_accounts(
-            account,
-            "provider.account.token",
-            move |home, account| {
-                let had_own_folder = !home.resolve(&account.target.provider, &account.name)?.uses_token();
-                let profile = home.save_token(&account.target.provider, &account.name, &token)?;
-                if had_own_folder {
-                    // Threads made with the account's own folder keep resuming.
-                    let shared = hisyocode_core::provider_paths::ProviderPaths::resolve(&sys::home_dir(), &place)
-                        .map_err(|err| err.to_string())?;
-                    account_profiles::share_claude_history(&profile.host, shared.claude())?;
-                }
-                Ok(())
-            },
-            |_| Ok(()),
-        )
     }
 
     fn logout_provider_account(&mut self, account: AccountId) -> Result<(), String> {
@@ -411,9 +321,8 @@ impl RootView {
                 // On macOS the Claude CLI owns a Keychain entry for this directory.
                 if cfg!(target_os = "macos") && provider == "claude" && *place == Location::Native {
                     let profile = home.resolve(provider, &account.name)?;
-                    if !profile.uses_token()
-                        && provider_status::account_status(provider, place, &profile)
-                            == AuthState::Authenticated
+                    if provider_status::account_status(provider, place, &profile)
+                        == AuthState::Authenticated
                     {
                         provider_status::account_logout(provider, place, &profile)?;
                     }
@@ -572,7 +481,7 @@ impl RootView {
                     theme,
                 ))
             })
-            .children(row.entries.iter().map(|(name, auth, token)| {
+            .children(row.entries.iter().map(|(name, auth)| {
                 let shown = account_profiles::display_name(&row.labels, Some(name));
                 let folder = if shown == *name { String::new() } else { format!("フォルダー: {name}") };
                 let rename_target = row.target.clone();
@@ -590,16 +499,8 @@ impl RootView {
                     .any(|item| *item == account);
                 let login = account.clone();
                 let logout = account.clone();
-                let switch = account.clone();
-                let token = *token;
-                let claude = account.target.provider == "claude";
-                let browser = self.settings.token_login.as_ref().filter(|login| login.account == account);
-                let browser_url = browser.and_then(|login| login.login.url());
                 let label = match auth {
-                    _ if browser.is_some() => "ブラウザでログインしてください…",
                     _ if logging_in => "ログイン手続き中…",
-                    AuthState::Authenticated if token => "ログイン中（共通設定）",
-                    AuthState::Authenticated if claude => "ログイン中（専用フォルダー）",
                     AuthState::Authenticated => "ログイン中",
                     AuthState::Unauthenticated => "未ログイン",
                     AuthState::Unknown => "",
@@ -631,40 +532,8 @@ impl RootView {
                                 )
                             },
                         )
-                        .when_some(browser_url, |actions, url| {
-                            actions.child(
-                                control_button("account-open-page", "ページを開く", false, theme)
-                                    .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
-                                        root.last_error = sys::open_url(&url).err();
-                                        cx.notify();
-                                    })),
-                            )
-                        })
-                        .when(browser.is_some(), |actions| {
-                            actions.child(
-                                control_button("account-cancel-login", "やめる", false, theme)
-                                    .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
-                                        root.cancel_token_login();
-                                        cx.notify();
-                                    })),
-                            )
-                        })
                         .when(
-                            browser.is_none() && claude && !token && !logging_in && *auth == AuthState::Authenticated,
-                            |actions| {
-                                actions.child(
-                                    control_button("account-switch-token", "共通設定に切り替え", false, theme)
-                                        .when(available, |button| {
-                                            button.on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
-                                                root.last_error = root.start_token_login(switch.clone()).err();
-                                                cx.notify();
-                                            }))
-                                        }),
-                                )
-                            },
-                        )
-                        .when(
-                            browser.is_none() && !logging_in && *auth != AuthState::Authenticated,
+                            !logging_in && *auth != AuthState::Authenticated,
                             |actions| {
                                 actions.child(
                                     control_button("account-login", "ログイン", false, theme).when(
@@ -684,7 +553,7 @@ impl RootView {
                             },
                         )
                         .when(
-                            browser.is_none() && !token && !logging_in && *auth == AuthState::Authenticated,
+                            !logging_in && *auth == AuthState::Authenticated,
                             |actions| {
                                 actions.child(
                                     control_button("account-logout", "ログアウト", false, theme)
@@ -702,7 +571,7 @@ impl RootView {
                             },
                         )
                         .child(control_button("account-rename", "名前を変える", false, theme).when(
-                            available && browser.is_none(),
+                            available,
                             |button| {
                                 button.on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
                                     root.start_account_form(rename_target.clone(), Some(Some(rename_name.clone())));
@@ -711,7 +580,7 @@ impl RootView {
                             },
                         ))
                         .child(control_button("account-delete", "削除", false, theme).when(
-                            available && !logging_in && browser.is_none(),
+                            available && !logging_in,
                             |button| {
                                 button.on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
                                     root.request_account_delete(account.clone());
@@ -723,47 +592,6 @@ impl RootView {
                 )
                 .id(SharedString::from(account_key))
             }))
-            .when_some(
-                self.settings.token_login.as_ref().filter(|login| login.account.target == row.target),
-                |accounts, login| {
-                    accounts.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                crate::ui::input_shell(
-                                    "provider-account-code-shell",
-                                    self.input_target() == Some(InputField::ProviderAccountCode),
-                                    true,
-                                    theme,
-                                )
-                                .flex_1()
-                                .h(crate::theme::CONTROL_H)
-                                .flex()
-                                .items_center()
-                                .px(crate::theme::SP_2)
-                                .child(super::input_field(
-                                    &self.text_input,
-                                    InputField::ProviderAccountCode,
-                                    &login.code,
-                                    "ブラウザに出たコード、またはトークンを貼る",
-                                    cx,
-                                )),
-                            )
-                            .child(
-                                control_button("provider-account-code-send", "送る", false, theme)
-                                    .h(crate::theme::CONTROL_H)
-                                    .when(!login.code.trim().is_empty(), |button| {
-                                        button.on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
-                                            root.last_error = root.send_token_login_code().err();
-                                            cx.notify();
-                                        }))
-                                    }),
-                            ),
-                    )
-                },
-            )
             .when_some(form, |accounts, form| {
                 accounts.child(
                     div()
