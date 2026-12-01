@@ -317,10 +317,11 @@ pub fn context_block() -> String {
         }
         let take: String = body.chars().take(1200).collect();
         let chunk = format!("\n# SKILL {}\n{}", s.id, take);
-        if used + chunk.len() > 4000 {
+        let chunk_chars = chunk.chars().count();
+        if used + chunk_chars > 4000 {
             break;
         }
-        used += chunk.len();
+        used += chunk_chars;
         lines.push(chunk);
     }
     lines.join("\n")
