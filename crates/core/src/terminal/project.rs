@@ -274,6 +274,14 @@ impl ProjectTerminal {
     pub fn close(&mut self) -> Result<(), String> {
         self.io.take().map_or(Ok(()), |mut io| io.close())
     }
+
+    pub fn running(&self) -> bool {
+        self.io.is_some()
+    }
+
+    pub fn exit_code(&mut self) -> Result<Option<i32>, String> {
+        self.io.as_mut().map_or(Ok(None), |io| io.exit_code())
+    }
 }
 
 #[cfg(test)]

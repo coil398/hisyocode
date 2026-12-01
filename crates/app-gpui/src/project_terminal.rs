@@ -479,7 +479,9 @@ impl RootView {
         let changed = self.drain_terminal_updates(|text| {
             cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
         });
-        self.request_terminal_frames();
+        if !self.desktop_services || self.unread.focused {
+            self.request_terminal_frames();
+        }
         changed
     }
 
@@ -492,8 +494,10 @@ impl RootView {
     }
 
     fn request_terminal_frames(&mut self) {
-        if let Some(tab) = self.visible_project_tab_mut() {
-            tab.worker.draw();
+        if !self.settings.open && !self.usage_page.open {
+            if let Some(tab) = self.visible_project_tab_mut() {
+                tab.worker.draw();
+            }
         }
         if let Some(terminal) = self.active_login_terminal_mut() {
             terminal.worker.draw();
