@@ -331,9 +331,9 @@ impl RootView {
             .id("text-context-menu")
             .debug_selector(|| "text-context-menu".into())
             .min_w(crate::theme::MENU_W_MIN).max_w(crate::theme::MENU_W_MAX)
-            .p_1()
-            .rounded(crate::theme::R_SM)
+            .p(crate::theme::SP_1)
             .text_size(crate::theme::TEXT_SM)
+            .capture_any_mouse_down(|_, window, _| window.prevent_default())
             .on_mouse_down_out(cx.listener(|root, _, _, cx| {
                 root.context_menu = None;
                 cx.notify();
@@ -344,7 +344,7 @@ impl RootView {
                 anchored()
                     .anchor(Corner::TopLeft)
                     .position(menu.position)
-                    .snap_to_window_with_margin(px(4.))
+                    .snap_to_window_with_margin(crate::theme::SP_1)
                     .child(crate::ui::surface_motion("link-menu-motion", surface, crate::theme::MOTION_POP, -crate::theme::MOTION_SHIFT)),
             )
             .with_priority(crate::theme::Z_MENU),
@@ -405,18 +405,18 @@ fn menu_action_row(
     theme: Theme,
     cx: &mut Context<RootView>,
 ) -> Stateful<gpui::Div> {
-    div()
-        .id(id)
+    use crate::ui::Icon;
+    let glyph = match &action {
+        MenuAction::CopySelection | MenuAction::CopyText(_) | MenuAction::CopyCode(_)
+        | MenuAction::CopyLink(..) | MenuAction::Edit(_, EditMenuAction::Copy) => Some(Icon::Copy),
+        MenuAction::CiteSelection | MenuAction::InsertLink(_) => Some(Icon::MessageSquare),
+        MenuAction::OpenLink(link) => Some(if link.is_web() { Icon::ExternalLink } else { Icon::File }),
+        _ => None,
+    };
+    crate::ui::menu_row(id, glyph, label, false, enabled, theme)
         .debug_selector(move || id.into())
-        .px_2()
-        .py_1()
-        .rounded(crate::theme::R_SM)
-        .text_color(rgb(if enabled { theme.fg[0] } else { theme.fg[2] }))
-        .child(label)
         .when(enabled, |row| {
-            row.cursor_pointer()
-                .hover(|style| style.bg(rgb(theme.bg[2])))
-                .on_click(cx.listener(move |root, _: &ClickEvent, window, cx| {
+            row.on_click(cx.listener(move |root, _: &ClickEvent, window, cx| {
                     root.context_menu = None;
                     action.run(root, window, cx);
                     cx.stop_propagation();

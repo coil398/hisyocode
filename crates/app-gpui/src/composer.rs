@@ -82,6 +82,8 @@ pub struct Composer {
     stash: Option<String>,
     prompt_stash: Option<PromptStash>,
     pub(crate) attachment_epoch: u64,
+    pub(super) top: std::rc::Rc<std::cell::Cell<Option<gpui::Pixels>>>,
+    pub(super) notice_top: std::rc::Rc<std::cell::Cell<Option<gpui::Pixels>>>,
 }
 
 impl Default for Composer {
@@ -98,6 +100,8 @@ impl Default for Composer {
             stash: None,
             prompt_stash: None,
             attachment_epoch: 0,
+            top: Default::default(),
+            notice_top: Default::default(),
         }
     }
 }
@@ -395,30 +399,29 @@ impl Composer {
         toolbar: impl IntoElement,
         focused: bool,
         images_supported: bool,
+        window: &gpui::Window,
         cx: &mut gpui::Context<crate::root::RootView>,
     ) -> impl IntoElement {
         let theme = Theme::current();
+        let top = self.top.clone();
+        let input_height = window.viewport_size().height * 0.4;
         div()
             .id("composer")
             .debug_selector(|| "composer".into())
             .flex()
             .flex_col()
             .flex_shrink_0()
-            .gap_2()
+            .gap(crate::theme::SP_2)
             .w_full()
             .min_w(px(0.))
-            .px(crate::theme::SP_3)
-            .py(crate::theme::SP_3)
+            .pb(crate::theme::SP_2)
             .rounded(crate::theme::R_LG)
             .bg(rgb(theme.card))
             .border_1()
-            .border_color(rgb(if focused { theme.ring } else { theme.line }))
-            .when(!focused, |composer| {
-                composer.hover(|style| style.border_color(rgb(theme.line_strong)))
-            })
+            .border_color(rgb(if focused { theme.line_strong } else { theme.line }))
             .text_color(rgb(theme.fg[0]))
             .drag_over::<crate::root::DragLink>(move |style, _, _, _| {
-                style.border_color(rgb(theme.accent))
+                style.border_color(rgb(theme.ring))
             })
             .can_drop(move |value, _, _| {
                 value.downcast_ref::<crate::root::DragLink>().is_some()
@@ -438,8 +441,11 @@ impl Composer {
                 root.focus_composer();
                 cx.notify();
             }))
+            .child(gpui::canvas(move |bounds, _, _| top.set(Some(bounds.top())),
+                |_, (), _, _| {}).absolute().inset_0())
             .when(!self.attachments.is_empty(), |composer| composer.child(
                 div().id("composer-attachments").flex().flex_wrap().gap_1()
+                    .mx(crate::theme::SP_3).mt(crate::theme::SP_3)
                     .max_h(px(82.)).overflow_y_scroll()
                     .children(self.attachments.iter().enumerate().map(|(index, item)| {
                         let path = item.path.clone();
@@ -466,8 +472,11 @@ impl Composer {
                     .cursor_text()
                     .w_full()
                     .min_w(px(0.))
+                    .px(crate::theme::SP_3)
+                    .when(self.attachments.is_empty(), |field| field.pt(crate::theme::SP_3))
                     .whitespace_normal()
-                    .child(crate::root::input_field(input, crate::root::InputField::Composer, &self.draft, "入力…", cx)),
+                    .child(crate::root::input_field(input, crate::root::InputField::Composer, &self.draft, "指示を入力", cx)
+                        .max_h(input_height)),
             )
             .child(toolbar)
     }

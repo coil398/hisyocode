@@ -199,6 +199,7 @@ impl RootView {
                     && window.is_window_active()
                     && self.composer_menu.is_none(),
                 self.composer_supports_images(),
+                window,
                 cx,
             )
             .into_any_element()

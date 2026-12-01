@@ -3173,6 +3173,7 @@ mod tests {
     #[gpui::test]
     fn multiline_composer_keeps_the_caret_inside_the_viewport(cx: &mut TestAppContext) {
         let (view, cx) = cx.add_window_view(|_, _| RootView::with_sessions(Vec::new()));
+        cx.simulate_resize(gpui::size(px(960.), px(480.)));
         cx.update(|window, _| window.activate_window());
         cx.run_until_parked();
         let check_caret = |cx: &mut gpui::VisualTestContext| {

@@ -388,6 +388,12 @@ struct AttachmentResult {
     fallback: Option<(String, String)>,
 }
 
+impl AttachmentResult {
+    fn picker_error(error: impl std::fmt::Display) -> Self {
+        Self { error: Some(format!("ファイルを選べなかった\n{error}")), ..Self::default() }
+    }
+}
+
 impl AttachmentJobs {
     fn reset(&mut self) {
         self.target = None;
@@ -685,9 +691,7 @@ impl RootView {
                 ProviderTab { id, disabled, missing }
             })
             .collect();
-        if lock.is_some() {
-            tabs.sort_by_key(|tab| tab.disabled.is_some());
-        }
+        tabs.sort_by_key(|tab| (tab.missing, tab.disabled.is_some()));
         tabs
     }
 
@@ -2436,13 +2440,16 @@ mod tests {
         for (light, width) in [(false, 1024.), (true, 520.)] {
             cx.simulate_resize(gpui::size(px(width), px(720.)));
             view.update(cx, |root, _| root.settings.light = light);
-            cx.update(|window, cx| window.draw(cx).clear());
+            let control_height = cx.update(|window, cx| {
+                window.draw(cx).clear();
+                crate::theme::CONTROL_H.to_pixels(window.rem_size())
+            });
             let place = cx.debug_bounds("model-picker-place").unwrap();
             let mut rows = ["picker-provider-agy", "picker-provider-claude", "picker-provider-codex"]
                 .map(|id| cx.debug_bounds(id).unwrap());
             rows.sort_by(|a, b| a.top().partial_cmp(&b.top()).unwrap());
             for row in rows {
-                assert_eq!(row.size.height, px(42.));
+                assert_eq!(row.size.height, control_height);
                 assert!(row.top() >= place.bottom());
             }
             assert!(rows.windows(2).all(|pair| pair[0].bottom() <= pair[1].top()));

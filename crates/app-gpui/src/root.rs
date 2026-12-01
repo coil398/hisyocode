@@ -7634,8 +7634,11 @@ impl RootView {
                             cx.notify();
                         })));
                 let detail = detail.to_owned();
+                let notice_top = self.composer.notice_top.clone();
                 parent.child(crate::ui::surface_motion("conversation-error-motion",
-                    div().px(crate::theme::SP_4).mt_1().min_w_0().child(summary)
+                    div().py(crate::theme::SP_2).min_w_0()
+                        .on_children_prepainted(move |bounds, _, _| notice_top.set(bounds.first().map(|b| b.top())))
+                        .child(summary)
                         .when(has_detail && expanded, |banner| banner.child(crate::ui::error_banner_details(detail, theme))),
                     crate::theme::MOTION_BASE, crate::theme::MOTION_SHIFT))
             })
@@ -10181,16 +10184,17 @@ mod tests {
         });
         cx.update(|window, cx| window.draw(cx).clear());
         let chip = cx.debug_bounds("composer-model").unwrap();
+        let composer = cx.debug_bounds("composer").unwrap();
         let popup = cx.debug_bounds("model-picker-popup").unwrap();
         // モデル名の長さで左端が動いても、パネルは動かない右端にそろう。
         assert!((popup.right() - chip.right()).abs() < px(1.), "{popup:?} {chip:?}");
-        assert!((chip.top() - popup.bottom() - px(6.)).abs() <= px(1.), "{popup:?} {chip:?}");
+        assert!((composer.top() - popup.bottom() - crate::theme::SP_1_5).abs() <= px(1.), "{popup:?} {composer:?}");
 
         let place = cx.debug_bounds("model-picker-place").unwrap();
         cx.simulate_click(place.center(), gpui::Modifiers::default());
         cx.update(crate::ui_diagnostics::draw_for_bounds);
         let location = cx.debug_bounds("location-picker-popup").unwrap();
-        assert!((chip.top() - location.bottom() - px(6.)).abs() <= px(1.));
+        assert!((composer.top() - location.bottom() - crate::theme::SP_1_5).abs() <= px(1.));
         assert!((location.right() - chip.right()).abs() <= px(1.));
         assert!(location.size.height < popup.size.height);
 
@@ -14239,10 +14243,11 @@ mod tests {
         cx.update(|window, cx| window.draw(cx).clear());
 
         let popup_bounds = cx.debug_bounds("composer-permissions-popup").unwrap();
-        assert!((approval_trigger.top() - popup_bounds.bottom() - px(6.)).abs() <= px(1.),
-            "popup={popup_bounds:?} trigger={approval_trigger:?}");
+        let composer = cx.debug_bounds("composer").unwrap();
+        assert!((composer.top() - popup_bounds.bottom() - crate::theme::SP_1_5).abs() <= px(1.),
+            "popup={popup_bounds:?} composer={composer:?}");
         let last = cx.debug_bounds("permission-option-3").unwrap();
-        let bottom_padding = cx.update(|window, _| window.rem_size() * 0.5 + px(1.));
+        let bottom_padding = crate::theme::SP_1 + px(1.);
         assert!((popup_bounds.bottom() - last.bottom() - bottom_padding).abs() <= px(1.),
             "popup={popup_bounds:?} last={last:?}");
         let opt0_before = cx.debug_bounds("permission-option-0").unwrap();
@@ -14258,9 +14263,9 @@ mod tests {
 
         cx.simulate_resize(gpui::size(px(1380.), px(1480.)));
         cx.update(crate::ui_diagnostics::draw_for_bounds);
-        let tall_trigger = cx.debug_bounds("composer-approval").unwrap();
+        let tall_composer = cx.debug_bounds("composer").unwrap();
         let tall_popup = cx.debug_bounds("composer-permissions-popup").unwrap();
-        assert!((tall_trigger.top() - tall_popup.bottom() - px(6.)).abs() <= px(1.));
+        assert!((tall_composer.top() - tall_popup.bottom() - crate::theme::SP_1_5).abs() <= px(1.));
         assert_eq!(tall_popup.size.height, popup_bounds.size.height);
 
         view.update(cx, |root, cx| {
@@ -14268,13 +14273,13 @@ mod tests {
             cx.notify();
         });
         cx.update(|window, cx| window.draw(cx).clear());
-        let actions_trigger = cx.debug_bounds("composer-actions").unwrap();
+        let composer = cx.debug_bounds("composer").unwrap();
         let actions_menu = cx.debug_bounds("composer-actions-menu").unwrap();
         assert!(
-            actions_menu.bottom() <= actions_trigger.top(),
-            "actions menu bottom {:?} overlaps trigger top {:?}",
+            actions_menu.bottom() <= composer.top(),
+            "actions menu bottom {:?} overlaps composer top {:?}",
             actions_menu.bottom(),
-            actions_trigger.top()
+            composer.top()
         );
 
         let (_, shorter) = cx.add_window_view(|_, _| {
@@ -14291,7 +14296,8 @@ mod tests {
         shorter.update(crate::ui_diagnostics::draw_for_bounds);
         let panel = shorter.debug_bounds("composer-permissions-popup").unwrap();
         let last = shorter.debug_bounds("permission-option-2").unwrap();
-        assert!((trigger.top() - panel.bottom() - px(6.)).abs() <= px(1.));
+        let composer = shorter.debug_bounds("composer").unwrap();
+        assert!((composer.top() - panel.bottom() - crate::theme::SP_1_5).abs() <= px(1.));
         assert!((panel.bottom() - last.bottom() - bottom_padding).abs() <= px(1.));
         assert!(panel.size.height < popup_bounds.size.height);
     }
