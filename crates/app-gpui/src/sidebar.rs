@@ -10,13 +10,15 @@ use hisyocode_core::threads::{
 };
 
 const DAY_MS: u64 = 86_400_000;
-const TOAST_MS: u64 = 5_000;
+pub(super) const TOAST_MS: u64 = 4_000;
 pub(crate) const ARCHIVE_SECTION: &str = "archive";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Toast {
     pub message: String,
     pub expires_at: u64,
+    pub revision: u64,
+    paused_at: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,6 +75,7 @@ pub struct Sidebar {
     pub store: MetaStore,
     pub last_undos: Vec<Undo>,
     pub toast: Option<Toast>,
+    toast_revision: u64,
     pub now_ms: u64,
     persist: bool,
     store_unreadable: bool,
@@ -89,6 +92,7 @@ impl Default for Sidebar {
             store: MetaStore::default(),
             last_undos: Vec::new(),
             toast: None,
+            toast_revision: 0,
             now_ms: 0,
             persist: false,
             store_unreadable: false,
@@ -133,7 +137,10 @@ impl Sidebar {
             toast: store_unreadable.then(|| Toast {
                 message: "スレッド情報を読めない".into(),
                 expires_at: now_ms.saturating_add(TOAST_MS),
+                revision: 0,
+                paused_at: None,
             }),
+            toast_revision: 0,
             now_ms,
             store_unreadable,
             persist: true,
@@ -433,7 +440,19 @@ impl Sidebar {
     pub fn visible_toast(&self) -> Option<&Toast> {
         self.toast
             .as_ref()
-            .filter(|toast| self.now_ms < toast.expires_at)
+            .filter(|toast| toast.paused_at.is_some() || self.now_ms < toast.expires_at)
+    }
+
+    pub fn set_toast_hovered(&mut self, revision: u64, hovered: bool) {
+        self.sync_clock();
+        let Some(toast) = self.toast.as_mut().filter(|toast| toast.revision == revision) else { return };
+        if hovered {
+            if toast.paused_at.is_none() && self.now_ms < toast.expires_at {
+                toast.paused_at = Some(self.now_ms);
+            }
+        } else if let Some(paused_at) = toast.paused_at.take() {
+            toast.expires_at = toast.expires_at.saturating_add(self.now_ms.saturating_sub(paused_at));
+        }
     }
 
     pub fn dismiss_toast(&mut self) {
@@ -490,9 +509,12 @@ impl Sidebar {
         }
         self.persist_or_enqueue(Some(&undos), ops);
         self.last_undos = undos;
+        self.toast_revision = self.toast_revision.wrapping_add(1);
         self.toast = Some(Toast {
             message: message.to_owned(),
             expires_at: self.now_ms.saturating_add(TOAST_MS),
+            revision: self.toast_revision,
+            paused_at: None,
         });
     }
 
@@ -655,10 +677,10 @@ mod tests {
         sidebar.pin(&sessions, &key).unwrap();
         let toast = sidebar.visible_toast().expect("toast");
         assert_eq!(toast.message, "ピン留め");
-        assert_eq!(toast.expires_at, 6_000);
-        sidebar.now_ms = 5_999;
+        assert_eq!(toast.expires_at, 1_000 + TOAST_MS);
+        sidebar.now_ms = 1_000 + TOAST_MS - 1;
         assert!(sidebar.visible_toast().is_some());
-        sidebar.now_ms = 6_000;
+        sidebar.now_ms = 1_000 + TOAST_MS;
         assert!(sidebar.visible_toast().is_none());
     }
 

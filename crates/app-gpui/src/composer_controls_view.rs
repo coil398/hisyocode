@@ -61,20 +61,7 @@ fn popup_surface(id: &'static str, theme: Theme) -> gpui::Stateful<gpui::Div> {
 }
 
 fn menu_row(id: impl Into<gpui::ElementId>, theme: Theme) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id)
-        .h(crate::theme::CONTROL_H)
-        .flex_shrink_0()
-        .min_w_0()
-        .w_full()
-        .px_2()
-        .gap_2()
-        .flex()
-        .items_center()
-        .rounded(crate::theme::R_SM)
-        .border_1()
-        .border_color(gpui::rgba(0x0000_0000))
-        .hover(|style| style.bg(rgb(theme.bg[2])))
+    crate::ui::menu_row_shell(id, true, theme).flex_shrink_0().min_w_0()
 }
 
 fn subdued(text: impl Into<SharedString>, theme: Theme) -> impl IntoElement {
@@ -520,7 +507,7 @@ impl RootView {
                                 .child(crate::ui::icon(
                                     glyph,
                                     px(14.),
-                                    if selected { theme.accent } else { theme.fg[1] },
+                                    if selected { theme.fg[0] } else { theme.fg[1] },
                                 )),
                         )
                         .child(
@@ -555,11 +542,12 @@ impl RootView {
                                 .justify_end()
                                 .text_size(crate::theme::TEXT_XS)
                                 .text_color(rgb(theme.accent))
-                                .children(selected.then_some("✓")),
+                                .children(selected.then(|| crate::ui::icon(Icon::Check, px(14.), theme.fg[0]))),
                         )
                 }))
                 .into_any_element();
         }
+        let segments = crate::ui::segment_control("permission-segments", theme);
         div()
             .flex()
             .flex_col()
@@ -580,58 +568,23 @@ impl RootView {
                     ),
             )
             .child(
-                div().flex().flex_wrap().w_full().min_w_0().gap_1().children(
+                segments.row(
                     modes.into_iter().enumerate().map(|(index, mode)| {
                         let selected = mode == current;
                         let focused = self.picker.focus == PickerFocus::Permissions
                             && self.picker.permission_highlight == index;
                         let label = permission_label(provider, &mode);
-                        div()
-                            .id(("permission", index))
+                        segments.item(("permission", index), label, selected, can_change)
                             .debug_selector(move || format!("permission-option-{index}"))
-                            .h(px(28.))
                             .flex_grow()
-                            .min_w_0()
-                            .px_2()
-                            .rounded(crate::theme::R_SM)
-                            .border_1()
-                            .border_color(if focused {
-                                rgb(theme.ring)
-                            } else if selected {
-                                rgb(theme.line_strong)
-                            } else {
-                                gpui::rgba(0x0000_0000)
-                            })
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .gap_1()
-                            .when(selected, |row| {
-                                row.bg(rgb(theme.bg[2]))
-                                    .text_color(rgb(theme.fg[0]))
-                                    .child(crate::theme::dot(theme.accent))
-                            })
-                            .when(!selected, |row| {
-                                row.bg(gpui::rgba(0x0000_0000))
-                                    .text_color(rgb(theme.fg[1]))
-                            })
-                            .child(crate::theme::single_line(label.to_owned())
-                                .text_size(crate::theme::TEXT_XS)
-                                .when(selected, |label| label.font_weight(gpui::FontWeight::SEMIBOLD)))
+                            .when(focused, |row| row.border_color(rgb(theme.ring)))
                             .tooltip(crate::theme::tooltip(permission_description(provider, &mode)))
-                            .when(can_change, |row| {
-                                row.cursor_pointer()
-                                    .hover(|style| {
-                                        style.bg(rgb(theme.bg[2])).text_color(rgb(theme.fg[0]))
-                                    })
-                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                        this.set_composer_permission(mode.clone());
-                                        cx.notify();
-                                    }))
-                            })
-                            .when(!can_change, |row| row.cursor_default())
+                            .when(can_change, |row| row.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.set_composer_permission(mode.clone());
+                                cx.notify();
+                            })))
                     }),
-                ),
+                ).flex_wrap().w_full().min_w_0(),
             )
             .into_any_element()
     }
@@ -725,9 +678,10 @@ impl RootView {
                                 .p_1()
                                 .gap_1()
                                 .child({
-                                    let label = format!("{} ▾", self.composer_location_label());
+                                    let label = self.composer_location_label();
                                     let hint = if self.new_composer() { "場所を選ぶ" } else { "新規スレッドの場所を選ぶ" };
                                     toolbar_button("model-picker-place", &label, hint, theme)
+                                        .child(crate::ui::icon(Icon::ChevronDown, px(14.), theme.fg[1]))
                                         .debug_selector(|| "model-picker-place".into())
                                         .w_full().min_w_0().flex_shrink_0()
                                         .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
@@ -745,12 +699,12 @@ impl RootView {
                                     if names.is_empty() && self.new_thread.account_profile.is_none() { return pane; }
                                     let selected = self.new_thread.account_profile.as_deref().filter(|_| self.new_thread.provider.as_ref() == Some(provider));
                                     pane.children(std::iter::once(None).chain(names.iter().cloned().map(Some)).enumerate().map(|(index, name)| {
-                                        let label = format!("{} {}", if name.as_deref() == selected { "✓" } else { "" }, name.as_deref().unwrap_or("既定のアカウント"));
+                                        let is_selected = name.as_deref() == selected;
+                                        let label = name.as_deref().unwrap_or("既定のアカウント").to_owned();
                                         let provider = provider.clone();
                                         let selector = format!("{}-profile-{index}", provider.as_str());
-                                        menu_row(("account-profile", index), theme)
+                                        crate::ui::menu_row(("account-profile", index), None, label, is_selected, true, theme)
                                             .debug_selector(move || selector)
-                                            .child(label)
                                             .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
                                                 if root.composer_provider().as_ref() != Some(&provider) {
                                                     root.new_thread.provider = Some(provider.clone());
@@ -765,13 +719,7 @@ impl RootView {
                                     }))
                                 })
                                 .child(
-                                    menu_row("picker-favorites", theme)
-                                        .text_size(crate::theme::TEXT_XS)
-                                        .cursor_pointer()
-                                        .child("★ お気に入り")
-                                        .when(self.picker.favorites, |row| {
-                                            row.bg(rgb(theme.bg[2])).text_color(rgb(theme.accent))
-                                        })
+                                    crate::ui::menu_row("picker-favorites", Some(Icon::Star), "お気に入り", self.picker.favorites, true, theme)
                                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                             this.browse_provider(None);
                                             this.picker.focus = PickerFocus::Search;
@@ -888,7 +836,7 @@ impl RootView {
             PickerRow::Group(name, expanded, len) => button
                 .cursor_pointer()
                 .text_color(rgb(theme.fg[1]))
-                .child(if *expanded { "▾" } else { "▸" })
+                .child(crate::ui::animated_disclosure_icon(*expanded, px(14.), theme.fg[1]))
                 .child(crate::theme::single_line(name.clone()).flex_1())
                 .child(subdued(len.to_string(), theme))
                 .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
@@ -938,7 +886,7 @@ impl RootView {
                                 row.child(subdued("既定", theme))
                             })
                             .when(current, |row| {
-                                row.child(div().text_color(rgb(theme.accent)).child("✓"))
+                                row.child(div().text_color(rgb(theme.accent)).child(crate::ui::icon(Icon::Check, px(14.), theme.fg[0])))
                             })
                             .when(enabled, |row| {
                                 row.child(
@@ -956,7 +904,7 @@ impl RootView {
                                         } else {
                                             "お気に入りに入れる"
                                         }))
-                                        .child(if favorite { "★" } else { "☆" })
+                                        .child(crate::ui::favorite_icon(favorite, px(14.), if favorite { theme.warn } else { theme.fg[2] }))
                                         .on_click(cx.listener(
                                             move |root, _: &ClickEvent, _, cx| {
                                                 cx.stop_propagation();
@@ -1034,7 +982,7 @@ impl RootView {
                     .child(effort_glyph(level, levels, theme))
                     .child(div().flex_1().child(row.model.effort_label(level).to_owned()))
                     .when(default, |row| row.child(subdued("既定", theme)))
-                    .when(current, |row| row.text_color(rgb(theme.accent)).child("✓"))
+                    .when(current, |row| row.text_color(rgb(theme.accent)).child(crate::ui::icon(Icon::Check, px(14.), theme.fg[0])))
                     .when(
                         self.picker.focus == PickerFocus::Effort
                             && self.picker.effort_highlight == index,
@@ -1076,13 +1024,7 @@ impl RootView {
             .px_2()
             .gap_2()
             .child(
-                div()
-                    .text_color(rgb(theme.fg[2]))
-                    .child(if id == "model-picker-search" {
-                        "⌕"
-                    } else {
-                        "›"
-                    }),
+                crate::ui::icon(Icon::Search, px(14.), theme.fg[2]),
             )
             .child(
                 input_field(&self.text_input, if id == "model-picker-search" {
@@ -1092,7 +1034,7 @@ impl RootView {
                 }, query, placeholder, cx),
             )
             .when(!query.is_empty(), |field| field.child(
-                crate::ui::icon_close_button("picker-search-clear", theme)
+                crate::ui::icon_close_button("picker-search-clear", "検索をクリア", theme)
                     .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
                         root.set_picker_query(String::new());
                         root.picker.focus = PickerFocus::Search;
@@ -1172,7 +1114,9 @@ impl RootView {
                 pane.overflow_y_scroll()
                     .child(self.render_folder_browser("fresh-folder-browser", Some(max_height), theme, cx))
             });
-        deferred(pane).with_priority(2)
+        deferred(crate::ui::surface_motion("folder-picker-motion", pane, crate::theme::MOTION_POP,
+            if opens_below { -crate::theme::MOTION_SHIFT } else { crate::theme::MOTION_SHIFT }))
+            .with_priority(crate::theme::Z_POPOVER)
     }
 
     fn render_workspace_folder_picker(
@@ -1191,7 +1135,7 @@ impl RootView {
                     .when(self.picker.highlight == Some(index), |row| row.border_color(rgb(theme.ring)))
                     .child(workspace_folder_details(path, index == 0, None, theme))
                     .when(selected, |row| row.child(div().flex_shrink_0()
-                        .text_size(crate::theme::TEXT_XS).text_color(rgb(theme.accent)).child("✓")))
+                        .text_size(crate::theme::TEXT_XS).text_color(rgb(theme.accent)).child(crate::ui::icon(Icon::Check, px(14.), theme.fg[0]))))
                     .tooltip(crate::theme::tooltip(choice.clone()))
                     .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
                         root.select_browser_folder(choice.clone());
@@ -1349,7 +1293,7 @@ impl RootView {
                     );
                     menu_row(("fresh-location", row), theme)
                         .child(crate::theme::single_line(label).flex_1())
-                        .when(selected, |row| row.text_color(rgb(theme.accent)).child("✓"))
+                        .when(selected, |row| row.text_color(rgb(theme.accent)).child(crate::ui::icon(Icon::Check, px(14.), theme.fg[0])))
                         .when(!connected, |row| {
                             row.opacity(0.48).child(subdued("切断中", theme))
                         })
@@ -1484,9 +1428,9 @@ impl RootView {
                     .id("fresh-folder-anchor")
                     .debug_selector(move || folder_label.clone())
                     .child(
-                        toolbar_button(
+                        toolbar_button_shell(
                             "fresh-folder",
-                            &format!("▱  {folder_display}  ▾"),
+                            &folder_display,
                             if folder.is_empty() {
                                 "フォルダを選ぶ"
                             } else {
@@ -1494,6 +1438,9 @@ impl RootView {
                             },
                             theme,
                         )
+                        .child(crate::ui::icon(Icon::Folder, px(14.), theme.fg[1]))
+                        .child(crate::theme::single_line(folder_display))
+                        .child(crate::ui::icon(Icon::ChevronDown, px(14.), theme.fg[1]))
                         .debug_selector(|| "fresh-folder".into())
                         .min_w_0().w(px(320.)).max_w_full()
                         .on_click(
@@ -1515,12 +1462,13 @@ impl RootView {
                     .child(
                         toolbar_button(
                             "fresh-place",
-                            &format!("{location}  ▾"),
+                            &location,
                             "場所を選ぶ",
                             theme,
                         )
                         .min_w_0()
                         .max_w(px(144.))
+                        .child(crate::ui::icon(Icon::ChevronDown, px(14.), theme.fg[1]))
                         .on_click(
                             cx.listener(|root, _: &ClickEvent, _, cx| {
                                 root.toggle_composer_menu(ComposerMenu::Location);

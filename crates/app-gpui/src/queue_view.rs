@@ -71,7 +71,7 @@ impl RootView {
                             .px_1()
                             .text_color(rgb(theme.fg[1]))
                             .hover(|row| row.text_color(rgb(theme.fg[0])))
-                            .child(if collapsed { "▸" } else { "▾" })
+                            .child(crate::ui::animated_disclosure_icon(!collapsed, px(14.), theme.fg[1]))
                             .child(format!("キュー {count} 件"))
                             .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
                                 root.toggle_queue(&toggle_key);
@@ -222,17 +222,17 @@ impl RootView {
                     .when(!sending, |actions| {
                         actions.children(
                             [
-                                ("queue-send", "➤", "今すぐ送る", "queue.sendNow", true),
-                                ("queue-edit", "✎", "編集", "queue.edit", true),
-                                ("queue-up", "↑", "上へ", "queue.moveUp", index > 0),
+                                ("queue-send", crate::ui::Icon::Send, "今すぐ送る", "queue.sendNow", true),
+                                ("queue-edit", crate::ui::Icon::Pencil, "編集", "queue.edit", true),
+                                ("queue-up", crate::ui::Icon::ArrowUp, "上へ", "queue.moveUp", index > 0),
                                 (
                                     "queue-down",
-                                    "↓",
+                                    crate::ui::Icon::ArrowDown,
                                     "下へ",
                                     "queue.moveDown",
                                     index + 1 < count,
                                 ),
-                                ("queue-remove", "×", "削除", "queue.remove", true),
+                                ("queue-remove", crate::ui::Icon::X, "削除", "queue.remove", true),
                             ]
                             .into_iter()
                             .map(
@@ -240,7 +240,7 @@ impl RootView {
                                     let id = id.clone();
                                     let key = row_key.clone();
                                     let elem_id: SharedString = format!("{button}-{id}").into();
-                                    queue_button(elem_id, icon, description, enabled, theme)
+                                    crate::ui::icon_button(elem_id, icon, description, crate::ui::ButtonVariant::Ghost, false, enabled, theme)
                                         .debug_selector({
                                             let id = id.clone();
                                             move || format!("{command}-{id}").into()

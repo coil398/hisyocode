@@ -17,7 +17,7 @@ use hisyocode_core::watch::ProjectWatcher;
 use super::{input_field, right_panel::PanelTab, Focus, InputField, RootView, Theme};
 
 const REMOTE: &str = "つないだ PC のファイルは未対応";
-pub(super) const MIN_WIDTH: f32 = 248.;
+pub(super) const MIN_WIDTH: f32 = crate::theme::RIGHT_PANEL_W_MIN_PX;
 
 #[derive(Default)]
 pub(super) struct ProjectFiles {
@@ -697,7 +697,7 @@ impl RootView {
                             .w_full(),
                         )
                         .when(!tree.query.is_empty(), |field| field.child(
-                            crate::ui::icon_close_button("project-files-filter-clear", theme)
+                            crate::ui::icon_close_button("project-files-filter-clear", "検索をクリア", theme)
                                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                     this.set_project_file_query(String::new());
                                     this.focus_file_filter();
@@ -780,15 +780,9 @@ impl RootView {
         } else {
             path.components().count().saturating_sub(1)
         };
-        let arrow = if entry.directory {
-            if tree.expanded.contains(&path) {
-                "▾"
-            } else {
-                "▸"
-            }
-        } else {
-            ""
-        };
+        let arrow = entry.directory.then(|| {
+            crate::ui::animated_disclosure_icon(tree.expanded.contains(&path), px(14.), theme.fg[1])
+        });
         let status = match tree.git.statuses.get(&path) {
             Some(GitStatus::Modified) => Some(("M", theme.warn)),
             Some(GitStatus::Added) => Some(("A", theme.success)),
@@ -817,7 +811,7 @@ impl RootView {
                     .w(px(12.))
                     .flex_shrink_0()
                     .text_color(rgb(theme.fg[2]))
-                    .child(arrow),
+                    .children(arrow),
             )
             .child(
                 crate::theme::single_line(label)
@@ -969,7 +963,7 @@ impl RootView {
                         ),
                 ),
         )
-        .with_priority(2)
+        .with_priority(crate::theme::Z_POPOVER)
     }
 }
 

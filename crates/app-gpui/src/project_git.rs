@@ -12,6 +12,12 @@ use hisyocode_core::watch::ProjectWatcher;
 
 use super::{RootView, Theme, file_preview::Syntax, right_panel::PanelTab, toolbar_button};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DiffTab {
+    Turn,
+    Branch,
+}
+
 #[derive(Default)]
 pub(super) struct ProjectGit {
     project: Option<ProjectDirectory>,
@@ -30,6 +36,7 @@ pub(super) struct ProjectGit {
     loading: HashSet<PathBuf>,
     list: DiffList,
     comment: Option<(ProjectDirectory, PathBuf, u32)>,
+    summary: Option<(DiffTab, String)>,
 }
 
 const PATCH_PAGE_LINES: usize = 160;
@@ -57,6 +64,7 @@ impl ProjectGit {
     }
 
     fn clear_diff(&mut self) {
+        self.summary = None;
         self.revision += 1;
         self.files_revision += 1;
         self.files = None;
@@ -350,7 +358,7 @@ impl RootView {
                                     .snap_to_window_with_margin(px(8.))
                                     .child(self.render_branch_picker(branches, branch, cx)),
                             )
-                            .with_priority(2),
+                            .with_priority(crate::theme::Z_POPOVER),
                         ),
                     )
                 }))
@@ -423,20 +431,48 @@ impl RootView {
                 } else {
                     None
                 };
-                div().when_some(label, |body, label| body.p_3().child(label)).into_any_element()
+                crate::ui::empty_message(label.map(Into::into), theme).into_any_element()
             }
             Some(Err(error)) => div().p_3().text_color(rgb(theme.danger)).child(error.clone()).into_any_element(),
+            Some(Ok(files)) if files.is_empty() => crate::ui::empty_message(Some("変更なし".into()), theme).into_any_element(),
             Some(Ok(_)) => list(self.project_git.list.0.clone(), cx.processor(|root, index, _, cx| {
                 let file = root.project_git.files.as_ref().and_then(|files| files.as_ref().ok())
                     .and_then(|files| files.get(index).map(|file| (file, files.len())));
                 file.map_or_else(|| div().into_any_element(), |(file, count)| root.render_file_diff(index, file, count, cx))
             })).flex_1().min_h_0().into_any_element(),
         };
+        let tabs = crate::ui::tabs("diff-tabs", theme);
+        let summary = self.project_git.summary.as_ref();
         div().id("diff-panel").flex().flex_col().flex_1().min_h_0().min_w_0()
-            .child(div().flex().flex_wrap().gap_1().px_2().py_1().flex_shrink_0()
-                .child(super::command_button(cx, "diff.turn", "ターンの差分", theme))
-                .child(super::command_button(cx, "git.compare", "ブランチを比較", theme))
+            .child(div().flex().flex_wrap().items_center().gap_1().px_2().py_1().flex_shrink_0()
+                .child(tabs.row([
+                    (DiffTab::Turn, "ターンの差分"),
+                    (DiffTab::Branch, "ブランチを比較"),
+                ].map(|(tab, label)| {
+                    tabs.item(label, label, summary.is_some_and(|(selected, _)| *selected == tab), true)
+                        .debug_selector(move || format!("diff-tab-{label}"))
+                        .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                            let result = match tab {
+                                DiffTab::Turn => root.turn_diff_summary(),
+                                DiffTab::Branch => root.branch_compare_summary(),
+                            };
+                            match result {
+                                Ok(text) => {
+                                    root.project_git.summary = Some((tab, text));
+                                    root.last_error = None;
+                                }
+                                Err(error) => root.last_error = Some(error),
+                            }
+                            cx.notify();
+                        }))
+                })))
                 .child(super::command_button(cx, "review.guide", "レビュー案内", theme)))
+            .when_some(summary, |panel, (_, text)| panel.child(
+                div().id("diff-summary").max_h(px(144.)).overflow_y_scroll()
+                    .px_3().py_2().border_b_1().border_color(rgb(theme.line))
+                    .text_size(crate::theme::TEXT_SM).text_color(rgb(theme.fg[1]))
+                    .child(text.clone()),
+            ))
             .child(body)
             .into_any_element()
     }
@@ -453,7 +489,9 @@ impl RootView {
         let page = state.display.get(&(path.clone(), untracked)).map_or(0, |display| display.page);
         div().id(("diff-file", index)).border_b_1().border_color(rgb(theme.line))
             .child(div().flex().items_center().gap_1().p_1().bg(rgb(theme.bg[1]))
-                .child(toolbar_button(("diff-collapse", index), &format!("{} {name}", if open { "▾" } else { "▸" }), &name, theme)
+                .child(super::toolbar_button_shell(("diff-collapse", index), &name, &name, theme)
+                    .child(crate::ui::animated_disclosure_icon(open, px(14.), theme.fg[1]))
+                    .child(crate::theme::single_line(name.clone()))
                     .justify_start().flex_1().flex_shrink().min_w_0()
                     .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
                         let state = &mut root.project_git;

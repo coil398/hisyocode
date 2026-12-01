@@ -548,7 +548,7 @@ pub(crate) fn render_rows(
             TranscriptRow::WorkMore { key, hidden, .. } => {
                 let key = *key;
                 div().pl_3().child(disclosure(
-                    format!("work-log-more-{}", key.element_id()), false, "",
+                    format!("work-log-more-{}", key.element_id()), false, None,
                     format!("さらに {hidden} 件"), String::new(), theme.fg[1], theme, cx,
                     move |root| root.show_all_work_log_entries(key),
                 ))
@@ -615,7 +615,7 @@ fn append_turn_item<E: ParentElement>(
             if let Some((summary, decoded)) = message.and_then(|model| model.system_note.as_ref()) {
                 let expanded = hit || expanded.contains(&key);
                 return body.child(div().w_full().min_w_0()
-                    .child(disclosure(format!("system-note-{turn}-{item_index}"), expanded, "", summary.clone(),
+                    .child(disclosure(format!("system-note-{turn}-{item_index}"), expanded, None, summary.clone(),
                         String::new(), theme.fg[2], theme, cx, move |root| root.toggle_tool(turn, item_index)))
                     .when(expanded, |note| note.child(div().pl_4().text_color(rgb(theme.fg[1]))
                         .child(stacked_text(decoded, theme, find_query)))));
@@ -1126,7 +1126,7 @@ fn work_log_header(
         format!("{} {}", presentation.title, presentation.elapsed)
     };
     disclosure(
-        format!("work-log-{}", key.element_id()), open, "", header, String::new(),
+        format!("work-log-{}", key.element_id()), open, None, header, String::new(),
         theme.fg[1], theme, cx,
         move |root| root.toggle_work_log(key, open),
     )
@@ -1157,7 +1157,7 @@ fn reasoning_block(
     let title = if open { reasoning_block_heading(active) } else { closed_title }.to_owned();
     div().w_full().min_w_0()
         .child(disclosure(
-            format!("reasoning-{}-{index}", turn.index), open, "", title, String::new(),
+            format!("reasoning-{}-{index}", turn.index), open, None, title, String::new(),
             theme.fg[1], theme, cx, move |root| root.toggle_reasoning(key),
         ))
         .when(open, |block| block.child(
@@ -1183,12 +1183,13 @@ pub(crate) fn active_turn_start(session: &Session) -> Option<u64> {
     session.turns.last().filter(|turn| turn.status.is_active())?.started_at
 }
 
-fn tool_icon(item: &TurnItem) -> Option<&'static str> {
+fn tool_icon(item: &TurnItem) -> Option<crate::ui::Icon> {
+    use crate::ui::Icon;
     match item {
-        TurnItem::Command { .. } => Some(">_"),
-        TurnItem::FileChange { .. } => Some("±"),
-        TurnItem::McpCall { .. } => Some("◇"),
-        TurnItem::OtherTool { .. } => Some("·"),
+        TurnItem::Command { .. } => Some(Icon::Terminal),
+        TurnItem::FileChange { .. } => Some(Icon::FileDiff),
+        TurnItem::McpCall { .. } => Some(Icon::Settings),
+        TurnItem::OtherTool { .. } => Some(Icon::Activity),
         _ => None,
     }
 }
@@ -1229,7 +1230,7 @@ impl WorkPresentation {
 }
 
 struct ToolPresentation {
-    icon: &'static str,
+    icon: crate::ui::Icon,
     activity: tool_view::Activity,
     summary: String,
     tone: crate::theme::StatusTone,
@@ -1286,7 +1287,7 @@ fn tool_row(
     let mut row = div().flex().flex_col().gap_1().w_full().min_w_0().rounded(crate::theme::R_SM)
         .bg(rgb(theme.log))
         .child(disclosure(
-            format!("tool-toggle-{turn_index}-{index}"), open, tool.icon, tool.activity.text.clone(),
+            format!("tool-toggle-{turn_index}-{index}"), open, Some(tool.icon), tool.activity.text.clone(),
             tool.summary.clone(), color, theme, cx, move |root| root.toggle_tool(turn_index, index),
         ).when(tool.activity.monospace, |label| label.font_family(crate::theme::font_mono())));
     if open {
@@ -1303,7 +1304,7 @@ fn tool_row(
 fn disclosure(
     id: String,
     open: bool,
-    icon: &'static str,
+    icon: Option<crate::ui::Icon>,
     title: String,
     summary: String,
     color: u32,
@@ -1314,14 +1315,14 @@ fn disclosure(
     let selector = if id.starts_with("work-log-more-") { "work-log-more" }
         else if id.starts_with("work-log-") { "work-log" }
         else if id.starts_with("reasoning-") { "reasoning-block" }
-        else if icon.is_empty() { "system-note" } else { "tool-row" };
+        else if icon.is_none() { "system-note" } else { "tool-row" };
     div().id(SharedString::from(id))
         .debug_selector(move || selector.into())
         .key_context("tool-disclosure")
         .tab_index(0)
         .cursor_pointer()
         .flex().items_center().gap_2().w_full().min_w_0()
-        .px(crate::theme::SP_2_5).py(crate::theme::SP_1)
+        .px(crate::theme::SP_2_5).py(crate::theme::SP_1).h(crate::theme::CONTROL_SM_H)
         .rounded(crate::theme::R_SM)
         .text_size(crate::theme::TEXT_XS)
         .text_color(rgb(theme.fg[1]))
@@ -1329,8 +1330,8 @@ fn disclosure(
         .focus(move |style| {
             style.bg(rgb(theme.bg[2])).text_color(rgb(theme.accent)).text_size(crate::theme::TEXT_XS)
         })
-        .child(div().flex_shrink_0().child(if open { "▾" } else { "▸" }))
-        .when(!icon.is_empty(), |row| row.child(div().flex_shrink_0().child(icon)))
+        .child(crate::ui::animated_disclosure_icon(open, px(14.), theme.fg[1]))
+        .children(icon.map(|icon| crate::ui::icon(icon, px(14.), theme.fg[1])))
         .child(crate::theme::single_line(title).when(selector != "work-log", |label| label.flex_1()))
         .when(!summary.is_empty(), |row| row.child(div().flex_shrink_0().whitespace_nowrap()
             .text_color(rgb(color)).child(SharedString::from(summary))))

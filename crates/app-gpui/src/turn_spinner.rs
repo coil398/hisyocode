@@ -141,7 +141,8 @@ fn paint_shimmers(slots: &ShimmerSlots, window: &mut Window, cx: &mut App, allow
         return;
     }
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
-    let phase = (now.as_millis() % 1800) as f32 / 1800.;
+    let period = crate::theme::MOTION_SHIMMER;
+    let phase = (now.as_millis() % period.as_millis()) as f32 / period.as_millis() as f32;
     let visible = window.content_mask().bounds;
     let mut animated = false;
     for placement in slots.values().filter_map(|slot| slot.borrow().as_ref().map(|row| {
@@ -232,7 +233,8 @@ impl Render for TurnSpinnerWindow {
         let shimmers = self.spinner.shimmers.clone();
         let durations = self.durations.clone();
         let handle = cx.weak_entity();
-        let animate = !self.root.read(cx).desktop_services || window.is_window_active();
+        let animate = (!self.root.read(cx).desktop_services || window.is_window_active())
+            && (cx.try_global::<crate::theme::MotionPreference>().is_none() || !crate::theme::reduce_motion(cx));
         let shimmer_allowed = self.root.read(cx).can_paint_over_main_view();
         let layer = canvas(
             move |_, window, cx| {
@@ -260,7 +262,7 @@ impl Render for TurnSpinnerWindow {
                 durations.paint(window, cx, animate, move |cx| {
                     let _ = handle.update(cx, |_, cx| cx.notify());
                 });
-                paint_shimmers(&shimmers, window, cx, shimmer_allowed);
+                paint_shimmers(&shimmers, window, cx, shimmer_allowed && animate);
             },
         )
         .absolute();

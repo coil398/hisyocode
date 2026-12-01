@@ -111,6 +111,25 @@ pub enum TextSize {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum ReducedMotion {
+    #[default]
+    System,
+    On,
+    Off,
+}
+
+impl ReducedMotion {
+    pub fn enabled(self, system: bool) -> bool {
+        match self {
+            Self::System => system,
+            Self::On => true,
+            Self::Off => false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum UsageTab {
     #[default]
     Trend,
@@ -172,6 +191,8 @@ impl Default for ThreadInfoCard {
 pub struct UiPrefs {
     #[serde(default)]
     pub text_size: TextSize,
+    #[serde(default)]
+    pub reduced_motion: ReducedMotion,
     /// 実行中の見出しを出す。
     #[serde(default = "show_working_by_default")]
     pub show_working: bool,
@@ -210,6 +231,7 @@ impl Default for UiPrefs {
     fn default() -> Self {
         Self {
             text_size: TextSize::default(),
+            reduced_motion: ReducedMotion::default(),
             show_working: show_working_by_default(),
             show_resources: show_resources_by_default(),
             prefer_steer: false,

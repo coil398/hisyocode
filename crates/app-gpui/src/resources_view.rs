@@ -299,7 +299,7 @@ impl RootView {
                                     .child(self.resource_detail(sample, false, theme)),
                             ),
                     )
-                    .with_priority(1),
+                    .with_priority(crate::theme::Z_FLOAT),
                 )
             });
         div().relative().min_w_0().child(button).children(card)

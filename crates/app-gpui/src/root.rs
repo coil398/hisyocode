@@ -2,7 +2,7 @@ use crate::ui_diagnostics;
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::Rc;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
@@ -365,45 +365,6 @@ const THREAD_INFO_ITEMS: [(&str, &str, ThreadInfoItem); 8] = [
 const THREAD_INFO_WIDTH: f32 = 320.;
 const THREAD_INFO_WIDE: f32 = 840.;
 const THREAD_INFO_PILL_WIDTH: f32 = 272.;
-const THREAD_INFO_ANIMATION: Duration = Duration::from_millis(220);
-static REDUCED_MOTION: OnceLock<bool> = OnceLock::new();
-
-fn system_reduced_motion() -> bool {
-    *REDUCED_MOTION.get_or_init(|| {
-        if std::env::var("HISYOCODE_REDUCE_MOTION").is_ok_and(|value| value == "1" || value == "true") {
-            return true;
-        }
-        #[cfg(target_os = "linux")]
-        {
-            return hisyocode_core::sys::cmd("gsettings")
-                .args(["get", "org.gnome.desktop.interface", "enable-animations"])
-                .output().ok().is_some_and(|output| {
-                    output.status.success() && output.stdout.trim_ascii() == b"false"
-                });
-        }
-        #[cfg(target_os = "macos")]
-        {
-            return hisyocode_core::sys::cmd("defaults")
-                .args(["read", "-g", "NSWorkspaceReduceMotion"])
-                .output().ok().is_some_and(|output| {
-                    output.status.success() && output.stdout.trim_ascii() == b"1"
-                });
-        }
-        #[cfg(target_os = "windows")]
-        {
-            #[link(name = "user32")]
-            unsafe extern "system" {
-                fn SystemParametersInfoW(action: u32, parameter: u32, value: *mut u32, flags: u32) -> i32;
-            }
-            let mut enabled = 1u32;
-            let ok = unsafe { SystemParametersInfoW(0x1042, 0, &mut enabled, 0) } != 0;
-            return ok && enabled == 0;
-        }
-        #[allow(unreachable_code)]
-        false
-    })
-}
-
 impl DetailFollow {
     /// 描画前の位置が下端なら、次のレイアウトでも下端へ送る。
     fn step(&self, key: Option<String>, offset: f32, max: f32) -> bool {
@@ -530,6 +491,7 @@ pub struct RootView {
     pub focus: Focus,
     pub marked: Vec<ThreadKey>,
     pub last_error: Option<String>,
+    expanded_error: Option<String>,
     login_terminals: BTreeMap<String, LoginTerminal>,
     pending_login: Option<PendingLogin>,
     terminal_workers: TerminalWorkers,
@@ -823,6 +785,7 @@ impl RootView {
             focus: Focus::Composer,
             marked: Vec::new(),
             last_error: None,
+            expanded_error: None,
             login_terminals: BTreeMap::new(),
             pending_login: None,
             terminal_workers: TerminalWorkers::default(),
@@ -934,6 +897,27 @@ impl RootView {
             }
         }
         Ok(())
+    }
+
+    fn refresh_system_motion(&self, cx: &mut Context<Self>) {
+        let preference = cx.background_executor().spawn(async { crate::motion_preference::system_reduced_motion() });
+        cx.spawn(async move |root, cx| {
+            let system = preference.await;
+            let _ = root.update(cx, |root, cx| {
+                cx.set_global(crate::theme::MotionPreference { system, setting: root.fill.prefs.reduced_motion });
+                cx.notify();
+            });
+        }).detach();
+    }
+
+    pub(crate) fn set_reduced_motion(&mut self, setting: hisyocode_core::ui_prefs::ReducedMotion, cx: &mut Context<Self>) {
+        self.fill.prefs.reduced_motion = setting;
+        let system = cx.try_global::<crate::theme::MotionPreference>().is_some_and(|preference| preference.system);
+        cx.set_global(crate::theme::MotionPreference { system, setting });
+        if self.desktop_services {
+            self.last_error = self.save_ui_preferences().err();
+        }
+        cx.notify();
     }
 
     pub fn is_fresh_thread(&self) -> bool {
@@ -6692,7 +6676,9 @@ impl RootView {
                                 cx.notify();
                             })))
                         .when(self.thread_actions_open, |actions| {
-                            actions.child(gpui::deferred(self.render_thread_actions(theme, cx)).with_priority(1))
+                            actions.child(gpui::deferred(crate::ui::surface_motion("thread-actions-motion",
+                                self.render_thread_actions(theme, cx), crate::theme::MOTION_POP, -crate::theme::MOTION_SHIFT))
+                                .with_priority(crate::theme::Z_FLOAT))
                         }))
                     .child(div().relative().flex_shrink_0()
                         .child(icon_button("thread-info", Icon::Info, "スレッド情報", ButtonVariant::Ghost,
@@ -6708,8 +6694,9 @@ impl RootView {
                                 div().absolute().right(px(0.)).top(crate::theme::CONTROL_H)
                                     .child(gpui::anchored().anchor(gpui::Corner::TopRight)
                                         .snap_to_window_with_margin(crate::theme::SP_2)
-                                        .child(self.render_thread_info_popover(data, window, theme, cx))),
-                            ).with_priority(1))
+                                        .child(crate::ui::surface_motion("thread-info-motion", self.render_thread_info_popover(data, window, theme, cx),
+                                            crate::theme::MOTION_POP, -crate::theme::MOTION_SHIFT))),
+                            ).with_priority(crate::theme::Z_FLOAT))
                         })),
             )
             .into_any_element()
@@ -6848,13 +6835,13 @@ impl RootView {
                     .into_any_element()
             });
         let animate = self.thread_info_animation_started.is_some_and(|started| {
-            started.elapsed() < THREAD_INFO_ANIMATION
+            started.elapsed() < crate::theme::MOTION_BASE
                 && (!self.desktop_services || window.is_window_active())
-                && !REDUCED_MOTION.get().copied().unwrap_or(self.desktop_services)
+                && (!self.desktop_services || !crate::theme::reduce_motion(cx))
         });
         if animate {
-            shell.with_animation(("thread-info-animation", self.thread_info_animation_revision), Animation::new(THREAD_INFO_ANIMATION)
-                .with_easing(gpui::ease_in_out), move |shell, progress| {
+            shell.with_animation(("thread-info-animation", self.thread_info_animation_revision), Animation::new(crate::theme::MOTION_BASE)
+                .with_easing(crate::theme::ease_out), move |shell, progress| {
                 let from_width = if collapsed { THREAD_INFO_WIDTH } else { THREAD_INFO_PILL_WIDTH };
                 let to_width = if collapsed { THREAD_INFO_PILL_WIDTH } else { THREAD_INFO_WIDTH };
                 let from_height = if collapsed { view_height * 0.35 } else { px(36.) };
@@ -7298,7 +7285,7 @@ impl RootView {
                             })),
                     )
                     .when(!self.find.query.is_empty(), |bar| bar.child(
-                        crate::ui::icon_close_button("find-query-clear", theme)
+                        crate::ui::icon_close_button("find-query-clear", "検索をクリア", theme)
                             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                 this.set_find_query(String::new());
                                 this.focus = Focus::Find;
@@ -7336,9 +7323,8 @@ impl RootView {
                             })),
                     )
                     .child(
-                        crate::ui::icon_close_button("find-close", theme)
+                        crate::ui::icon_close_button("find-close", "検索を閉じる", theme)
                             .debug_selector(|| "find-close".into())
-                            .tooltip(crate::theme::tooltip("検索を閉じる"))
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.find.close();
                                 if this.focus == Focus::Find {
@@ -7608,49 +7594,50 @@ impl RootView {
     fn render_composer_notices(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::current();
         div().flex().flex_col().min_w_0()
-            .when_some(self.sidebar.visible_toast().map(|toast| toast.message.clone()), |parent, message| {
-                parent.child(
-                    div()
-                        .id("undo-toast")
-                        .px_4()
-                        .py_2()
-                        .bg(rgb(theme.bg[2]))
-                        .flex().items_center().justify_between()
-                        .child(SharedString::from(message))
-                        .child(command_button(cx, "thread.undo", "取り消す", theme)),
-                )
+            .when_some(self.sidebar.visible_toast(), |parent, toast| {
+                let revision = toast.revision;
+                let body = crate::ui::toast("undo-toast", theme)
+                    .on_hover(cx.listener(move |root, hovered: &bool, _, _| {
+                        root.sidebar.set_toast_hovered(revision, *hovered);
+                    }))
+                    .debug_selector(|| "undo-toast".into())
+                    .child(SharedString::from(toast.message.clone()))
+                    .when(!self.sidebar.last_undos.is_empty(), |body| {
+                        body.child(command_button(cx, "thread.undo", "取り消す", theme))
+                    });
+                parent.child(div().w_full().flex().justify_center().py_1().child(
+                    gpui::deferred(crate::ui::surface_motion(("undo-toast-motion", revision), body,
+                        crate::theme::MOTION_POP, crate::theme::MOTION_SHIFT)).with_priority(crate::theme::Z_TOAST),
+                ))
             })
             .when_some(self.last_error.as_ref(), |parent, error| {
                 let (message, detail) = error.split_once('\n').unwrap_or((error, error));
-                parent.child(
-                    div()
-                        .px(crate::theme::SP_4)
-                        .mt_1()
-                        .w_full()
-                        .min_w(px(0.))
-                        .child(
-                            crate::ui::error_banner_shell(theme)
-                                .id("conversation-error")
-                                .child(
-                                    div()
-                                        .id("conversation-error-text")
-                                        .flex_1()
-                                        .min_w(px(0.))
-                                        .text_color(rgb(theme.danger))
-                                        .tooltip(crate::theme::tooltip(detail.to_owned()))
-                                        .child(SharedString::from(message.to_owned())),
-                                )
-                                .child(
-                                    crate::ui::icon_close_button("conversation-error-close", theme)
-                                        .debug_selector(|| "conversation-error-close".into())
-                                        .tooltip(crate::theme::tooltip("エラーを閉じる"))
-                                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                            this.last_error = None;
-                                            cx.notify();
-                                        })),
-                                ),
-                        ),
-                )
+                let has_detail = message != detail;
+                let expanded = self.expanded_error.as_ref() == Some(error);
+                let error_key = error.clone();
+                let summary = crate::ui::error_banner_shell(theme)
+                    .id("conversation-error")
+                    .child(div().id("conversation-error-text").flex_1().min_w_0().child(message.to_owned()))
+                    .when(has_detail, |banner| banner.child(
+                        crate::ui::compact_button("conversation-error-details", "詳細", crate::ui::ButtonVariant::Ghost, expanded, true, theme)
+                            .debug_selector(|| "conversation-error-details".into())
+                            .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                                root.expanded_error = (!expanded).then(|| error_key.clone());
+                                cx.notify();
+                            })),
+                    ))
+                    .child(crate::ui::icon_close_button("conversation-error-close", "エラーを閉じる", theme)
+                        .debug_selector(|| "conversation-error-close".into())
+                        .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
+                            root.last_error = None;
+                            root.expanded_error = None;
+                            cx.notify();
+                        })));
+                let detail = detail.to_owned();
+                parent.child(crate::ui::surface_motion("conversation-error-motion",
+                    div().px(crate::theme::SP_4).mt_1().min_w_0().child(summary)
+                        .when(has_detail && expanded, |banner| banner.child(crate::ui::error_banner_details(detail, theme))),
+                    crate::theme::MOTION_BASE, crate::theme::MOTION_SHIFT))
             })
     }
 
@@ -7926,7 +7913,7 @@ impl RootView {
                                 .overflow_y_scroll().child(suggestions))
                         }),
                 ))
-                .with_priority(1),
+                .with_priority(crate::theme::Z_FLOAT),
         ).into_any())
     }
 
@@ -7956,14 +7943,11 @@ fn toolbar_button_shell(
     tooltip: &str,
     theme: Theme,
 ) -> gpui::Stateful<gpui::Div> {
-    div().id(id).when_some(toolbar_button_tooltip(label, tooltip), |button, tip| {
-        button.tooltip(crate::theme::tooltip(tip.to_owned()))
-    })
-        .flex().items_center().justify_center().flex_shrink_0()
-        .min_w(crate::theme::text_units(28.)).h(crate::theme::text_units(28.)).px_2().rounded(crate::theme::R_SM)
-        .bg(gpui::transparent_black()).text_color(rgb(theme.fg[1]))
-        .cursor_pointer()
-        .hover(|style| style.bg(rgb(theme.bg[2])).text_color(rgb(theme.fg[0])))
+    crate::ui::button_shell(id, crate::ui::ButtonVariant::Ghost, false, true, theme)
+        .when_some(toolbar_button_tooltip(label, tooltip), |button, tip| {
+            button.tooltip(crate::theme::tooltip(tip.to_owned()))
+        })
+        .flex_shrink_0().min_w(crate::theme::CONTROL_SM_H).h(crate::theme::CONTROL_SM_H).px_2()
 }
 
 fn context_gauge_hover(lines: Vec<String>) -> impl IntoElement {
@@ -7986,7 +7970,7 @@ fn context_gauge_hover(lines: Vec<String>) -> impl IntoElement {
         );
         let x = anchor.left().min(viewport.right() - panel_size.width - margin).max(viewport.left() + margin);
         let y = anchor.bottom().min(viewport.bottom() - panel_size.height - margin).max(viewport.top() + margin);
-        window.defer_draw(panel, gpui::point(x, y), 1);
+        window.defer_draw(panel, gpui::point(x, y), crate::theme::Z_FLOAT);
     }, |_, (), _, _| {}).absolute().inset_0()
 }
 
@@ -8057,7 +8041,12 @@ pub(crate) fn command_button(
 fn command_button_with_tooltip(
     cx: &mut Context<RootView>, command: &'static str, label: &str, tooltip: &str, theme: Theme,
 ) -> gpui::Stateful<gpui::Div> {
-    toolbar_button(command, label, tooltip, theme)
+    crate::ui::compact_button(command, label.to_owned(), crate::ui::ButtonVariant::Secondary, false, true, theme)
+        .when_some(toolbar_button_tooltip(label, tooltip), |button, tip| {
+            button.tooltip(crate::theme::tooltip(tip.to_owned()))
+        })
+        .flex_shrink_0()
+        .text_color(rgb(theme.fg[1]))
         .debug_selector(move || command.to_owned())
         .on_click(cx.listener(move |root, _: &ClickEvent, window, cx| {
             root.activate_from_button(command, window, cx);
@@ -8293,6 +8282,8 @@ fn project_label_path(path: &str) -> String {
 impl Render for RootView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let _span = ui_diagnostics::span("render.root");
+        window.set_paint_motion_enabled(!crate::theme::reduce_motion(cx));
+        window.set_tooltip_show_delay(crate::theme::MOTION_DELAY_TOOLTIP);
         if let Some(spinner) = &self.turn_spinner {
             spinner.clear();
         }
@@ -8627,6 +8618,15 @@ impl Render for RootView {
                                         .when(!web_full, |chat| chat.overflow_y_scroll())
                                         .when(file_open, |chat| chat.child(self.render_file_view(cx)))
                                         .when(web_full, |chat| chat.child(self.render_web_plugin_body(cx)))
+                                        .when(!file_open && !web_full && detail.is_none()
+                                            && self.list.sessions.is_empty() && self.remotes.is_empty(), |chat| {
+                                            chat.child(crate::ui::empty_page(Icon::MessageSquare, "スレッドがない", theme)
+                                                .child(crate::ui::compact_button("empty-new-thread", "新規スレッド",
+                                                    crate::ui::ButtonVariant::Primary, false, true, theme)
+                                                    .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
+                                                        root.activate_from_button("thread.new", window, cx);
+                                                    }))))
+                                        })
                                         .when_some(detail, |chat, detail| {
                                             chat.child(div().flex().flex_col().flex_1().min_h_0().min_w_0().overflow_hidden()
                                                 .when(show_info && !wide_info, |area| area.child(
@@ -8724,16 +8724,16 @@ impl Render for RootView {
                         .items_start()
                         .justify_center()
                         .pt(crate::theme::PALETTE_TOP)
-                        .child(div().id("palette-backdrop").absolute().inset_0().occlude()
-                            .bg(gpui::rgba((theme.bg[1] << 8) | 0xB3))
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                let _ = this.dispatch("palette.close");
-                                cx.notify();
-                            })))
-                        .child(div().id("palette-hit").occlude().max_w_full()
+                        .child(crate::ui::scrim("palette-backdrop-motion", theme).absolute().inset_0()
+                            .child(div().id("palette-backdrop").absolute().inset_0().occlude()
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    let _ = this.dispatch("palette.close");
+                                    cx.notify();
+                                }))))
+                        .child(crate::ui::surface_motion("palette-motion", div().id("palette-hit").occlude().max_w_full()
                             .child(self.palette.element(&self.text_input, &self.palette_scroll, &self.palette_shortcuts,
                                 (viewport_height - crate::theme::PALETTE_TOP - px(64.)).clamp(px(120.), px(680.)),
-                                self.last_error.as_deref(), cx))),
+                                self.last_error.as_deref(), cx)), crate::theme::MOTION_BASE, crate::theme::MOTION_SHIFT)),
                 )
             })
             .child(crate::mcp_settings::approval(self, theme, cx))
@@ -8756,13 +8756,13 @@ impl RootView {
                 .flex()
                 .items_center()
                 .justify_center()
-                .bg(gpui::rgba((theme.bg[1] << 8) | 0xB3))
+                .child(crate::ui::scrim("confirm-scrim-motion", theme).absolute().inset_0())
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                     let _ = this.dispatch("palette.close");
                     cx.notify();
                 }))
                 .child(
-                    crate::ui::modal_surface(theme)
+                    crate::ui::surface_motion("confirm-dialog-motion", crate::ui::modal_surface(theme)
                         .id("confirm-dialog-body")
                         .w(crate::theme::SHEET_W)
                         .gap_2()
@@ -8826,7 +8826,7 @@ impl RootView {
                                         cx.notify();
                                     })),
                                 )
-                        }),
+                        }), crate::theme::MOTION_BASE, crate::theme::MOTION_SHIFT),
                 )
         } else {
             div().id("confirm-dialog-empty")
@@ -8837,7 +8837,6 @@ impl RootView {
 }
 
 pub fn open(cx: &mut App) {
-    cx.background_executor().spawn(async { system_reduced_motion(); }).detach();
     hisyocode_core::dlog::start_background_writer();
     let monitor = ui_diagnostics::Monitor::start();
     let started = std::time::Instant::now();
@@ -8905,6 +8904,10 @@ fn open_window(cx: &mut App, startup: StartupData, monitor: Arc<ui_diagnostics::
         },
         move |window, cx| {
             cx.set_global(Theme::current());
+            cx.set_global(crate::theme::MotionPreference {
+                system: false,
+                setting: startup.fill.prefs.reduced_motion,
+            });
             let root = cx.new(|cx| {
                 let settings = Settings::from_startup(startup.pairing_file, startup.theme, startup.lan_ips, startup.connection);
                 let mut root = RootView::with_startup(Vec::new(), startup.fill, settings);
@@ -8926,10 +8929,12 @@ fn open_window(cx: &mut App, startup: StartupData, monitor: Arc<ui_diagnostics::
                 cx.observe_window_activation(window, |root: &mut RootView, window, cx| {
                     root.sync_unread_visibility(window);
                     if window.is_window_active() {
+                        root.refresh_system_motion(cx);
                         root.refresh_frame(cx);
                     }
                     cx.notify();
                 }).detach();
+                root.refresh_system_motion(cx);
                 root.apply_workspaces(startup.workspaces, startup.recent_folders);
                 root.start_hermes(startup.hermes, cx);
                 root.apply_plugins(&home, startup.plugins, startup.plugin_config);
@@ -9012,7 +9017,11 @@ fn start_refresh_tick(window: &mut Window, cx: &mut Context<RootView>) {
                 }
                 root.drive_app_update(cx);
                 let previous_minute = root.sidebar.now_ms / 60_000;
+                let toast_was_visible = root.sidebar.visible_toast().is_some();
                 root.sidebar.sync_clock();
+                if toast_was_visible && root.sidebar.visible_toast().is_none() {
+                    cx.notify();
+                }
                 if root.unread.focused && root.sidebar.now_ms / 60_000 != previous_minute
                     && (root.usage_page.showing_limits()
                         || root.thread_limits_can_appear() && root.thread_header_data().limits.is_some())
@@ -13372,7 +13381,7 @@ mod tests {
         assert_eq!(root.sidebar.sections(&root.list.sessions).settled.len(), 2);
         let toast = root.sidebar.visible_toast().expect("toast");
         assert!(toast.message.contains("完了"));
-        root.sidebar.now_ms = 6_000;
+        root.sidebar.now_ms = 1_000 + crate::sidebar::TOAST_MS;
         assert!(root.sidebar.visible_toast().is_none());
         root.dispatch("thread.undo").unwrap();
         assert!(root.sidebar.sections(&root.list.sessions).settled.is_empty());

@@ -452,7 +452,7 @@ impl RootView {
                                 }))
                                 .child(ui::icon(Icon::File, px(14.), theme.fg[1]))
                                 .child(theme::single_line(file_name(path)))
-                                .child(ui::icon_close_button(("file-tab-close", index), theme)
+                                .child(ui::icon_close_button(("file-tab-close", index), "閉じる", theme)
                                     .size(px(20.))
                                     .invisible().group_hover(group, |style| style.visible())
                                     .debug_selector(move || format!("file-tab-close-{index}"))

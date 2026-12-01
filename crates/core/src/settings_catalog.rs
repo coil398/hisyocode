@@ -80,6 +80,7 @@ impl Page {
                         Row("theme", "テーマ", ""),
                         Row("color-theme", "カラーセット", ""),
                         Row("text-size", "文字の大きさ", ""),
+                        Row("reduced-motion", "動きを減らす", ""),
                         Row("language", "言語", ""),
                         Row(
                             "plugins-visibility",

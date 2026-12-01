@@ -1003,11 +1003,8 @@ impl RootView {
                             })
                             .flex().items_center().gap_1()
                             .children(crate::ui::unread_badge(if expanded { 0 } else { more_unread }, theme))
-                            .child(format!(
-                                "{} ほか {} 件",
-                                if expanded { "▾" } else { "›" },
-                                collapsed.len()
-                            ))
+                            .child(crate::ui::animated_disclosure_icon(expanded, px(14.), theme.fg[1]))
+                            .child(format!("ほか {} 件", collapsed.len()))
                             .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
                                 let state = root.plugins.native_state.get_mut::<HermesSidebar>();
                                 state.expanded = !state.expanded;

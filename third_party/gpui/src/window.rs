@@ -1,3 +1,9 @@
+mod paint_motion;
+
+use paint_motion::{ControlMotion, PaintMotion, SurfaceMotion};
+pub use paint_motion::{PaintTiming, PaintTransition};
+pub(crate) use paint_motion::interpolate_color;
+
 #[cfg(any(feature = "inspector", debug_assertions))]
 use crate::Inspector;
 use crate::{
@@ -672,6 +678,8 @@ pub(crate) struct Frame {
     pub(crate) mouse_listeners: Vec<Option<AnyMouseListener>>,
     pub(crate) dispatch_tree: DispatchTree,
     pub(crate) scene: Scene,
+    surface_motions: Vec<SurfaceMotion>,
+    control_motions: Vec<ControlMotion>,
     pub(crate) hitboxes: Vec<Hitbox>,
     pub(crate) window_control_hitboxes: Vec<(WindowControlArea, Hitbox)>,
     pub(crate) deferred_draws: Vec<DeferredDraw>,
@@ -718,6 +726,8 @@ impl Frame {
             mouse_listeners: Vec::new(),
             dispatch_tree,
             scene: Scene::default(),
+            surface_motions: Vec::new(),
+            control_motions: Vec::new(),
             hitboxes: Vec::new(),
             window_control_hitboxes: Vec::new(),
             deferred_draws: Vec::new(),
@@ -743,6 +753,8 @@ impl Frame {
         self.mouse_listeners.clear();
         self.dispatch_tree.clear();
         self.scene.clear();
+        self.surface_motions.clear();
+        self.control_motions.clear();
         self.input_handlers.clear();
         self.tooltip_requests.clear();
         self.cursor_styles.clear();
@@ -852,6 +864,8 @@ pub struct Window {
     pub(crate) focus_lost_listeners: SubscriberSet<(), AnyObserver>,
     default_prevented: bool,
     mouse_position: Point<Pixels>,
+    keyboard_input: bool,
+    tooltip_show_delay: Duration,
     mouse_hit_test: HitTest,
     modifiers: Modifiers,
     capslock: Capslock,
@@ -862,6 +876,8 @@ pub struct Window {
     active: Rc<Cell<bool>>,
     hovered: Rc<Cell<bool>>,
     pub(crate) needs_present: Rc<Cell<bool>>,
+    paint_motion: PaintMotion,
+    paint_motion_enabled: bool,
     pub(crate) last_input_timestamp: Rc<Cell<Instant>>,
     pub(crate) refreshing: bool,
     pub(crate) activation_observers: SubscriberSet<(), AnyObserver>,
@@ -1051,7 +1067,7 @@ impl Window {
                         handle
                             .update(&mut cx, |_, window, cx| {
                                 let arena_clear_needed = window.draw(cx);
-                                window.present();
+                                window.present(cx.background_executor().now());
                                 // drop the arena elements after present to reduce latency
                                 arena_clear_needed.clear();
                             })
@@ -1059,7 +1075,7 @@ impl Window {
                     })
                 } else if needs_present {
                     handle
-                        .update(&mut cx, |_, window, _| window.present())
+                        .update(&mut cx, |_, window, cx| window.present(cx.background_executor().now()))
                         .log_err();
                 }
 
@@ -1240,6 +1256,8 @@ impl Window {
             focus_lost_listeners: SubscriberSet::new(),
             default_prevented: true,
             mouse_position,
+            keyboard_input: false,
+            tooltip_show_delay: Duration::from_millis(500),
             mouse_hit_test: HitTest::default(),
             modifiers,
             capslock,
@@ -1250,6 +1268,8 @@ impl Window {
             active,
             hovered,
             needs_present,
+            paint_motion: PaintMotion::default(),
+            paint_motion_enabled: false,
             last_input_timestamp,
             refreshing: false,
             activation_observers: SubscriberSet::new(),
@@ -1924,6 +1944,12 @@ impl Window {
             self.rendered_frame.input_handlers.push(Some(input_handler));
         }
         self.draw_roots(cx);
+        if self.paint_motion_enabled {
+            self.paint_motion.finish_frame(
+                &self.rendered_frame.surface_motions, &self.next_frame.surface_motions,
+                &self.rendered_frame.scene, cx.background_executor().now(),
+            );
+        }
         self.dirty_views.clear();
         self.next_frame.window_active = self.active.get();
 
@@ -2005,10 +2031,80 @@ impl Window {
     }
 
     #[profiling::function]
-    fn present(&self) {
-        self.platform_window.draw(&self.rendered_frame.scene);
-        self.needs_present.set(false);
+    fn present(&mut self, now: Instant) {
+        let (scene, moving) = if self.paint_motion_enabled && self.active.get() {
+            self.paint_motion.present(
+                &self.rendered_frame.scene, &self.rendered_frame.surface_motions,
+                &self.rendered_frame.control_motions, now, self.scale_factor,
+            )
+        } else {
+            (&self.rendered_frame.scene, false)
+        };
+        self.platform_window.draw(scene);
+        self.needs_present.set(moving);
         profiling::finish_frame!();
+    }
+
+    /// Samples paint-only animation with the test executor's clock without drawing the view tree.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn sample_paint_motion(&mut self, cx: &App) -> bool {
+        self.paint_motion_enabled && self.paint_motion.present(
+            &self.rendered_frame.scene, &self.rendered_frame.surface_motions,
+            &self.rendered_frame.control_motions, cx.background_executor().now(), self.scale_factor,
+        ).1
+    }
+
+    /// Sets the show delay for newly hovered tooltips in this window.
+    pub fn set_tooltip_show_delay(&mut self, delay: Duration) {
+        self.tooltip_show_delay = delay;
+    }
+
+    pub(crate) fn tooltip_show_delay(&self) -> Duration {
+        self.tooltip_show_delay
+    }
+
+    pub(crate) fn keyboard_input(&self) -> bool {
+        self.keyboard_input
+    }
+
+    /// Controls paint-only transitions for this window.
+    pub fn set_paint_motion_enabled(&mut self, enabled: bool) {
+        self.paint_motion_enabled = enabled;
+        if !enabled {
+            self.paint_motion.clear();
+            self.rendered_frame.surface_motions.clear();
+            self.rendered_frame.control_motions.clear();
+        }
+    }
+
+    /// Paint a transient surface. Its list of paint operations can animate independently of its
+    /// view, and on removal only those operations are retained. Hit testing follows the layout.
+    pub fn paint_fading_surface(
+        &mut self, id: &GlobalElementId, now: Instant, enter: Duration, exit: Duration,
+        ease_in: fn(f32) -> f32, ease_out: fn(f32) -> f32, shift: Pixels, f: impl FnOnce(&mut Self),
+    ) {
+        let start = self.next_frame.scene.len();
+        f(self);
+        let end = self.next_frame.scene.len();
+        if self.paint_motion_enabled && start < end {
+            let existing = self.rendered_frame.surface_motions.iter().find(|surface| &surface.id == id);
+            self.next_frame.surface_motions.push(SurfaceMotion {
+                id: id.clone(), range: start..end, started: existing.map_or(now, |surface| surface.started),
+                enter, exit, ease_in, ease_out, shift,
+            });
+        }
+    }
+
+    /// Paint the final pose of a control, then interpolate the painted primitives on presentation.
+    pub fn paint_with_transition(
+        &mut self, timing: PaintTiming, transition: PaintTransition, f: impl FnOnce(&mut Self),
+    ) {
+        let start = self.next_frame.scene.len();
+        f(self);
+        let end = self.next_frame.scene.len();
+        if self.paint_motion_enabled && start < end {
+            self.next_frame.control_motions.push(ControlMotion { range: start..end, timing, transition });
+        }
     }
 
     fn draw_roots(&mut self, cx: &mut App) {
@@ -2323,6 +2419,23 @@ impl Window {
 
         self.text_system
             .reuse_layouts(range.start.line_layout_index..range.end.line_layout_index);
+        let start = self.next_frame.scene.len();
+        for surface in &self.rendered_frame.surface_motions {
+            if surface.range.start >= range.start.scene_index && surface.range.end <= range.end.scene_index {
+                let mut surface = surface.clone();
+                surface.range = start + surface.range.start - range.start.scene_index
+                    ..start + surface.range.end - range.start.scene_index;
+                self.next_frame.surface_motions.push(surface);
+            }
+        }
+        for motion in &self.rendered_frame.control_motions {
+            if motion.range.start >= range.start.scene_index && motion.range.end <= range.end.scene_index {
+                let mut motion = motion.clone();
+                motion.range = start + motion.range.start - range.start.scene_index
+                    ..start + motion.range.end - range.start.scene_index;
+                self.next_frame.control_motions.push(motion);
+            }
+        }
         self.next_frame.scene.replay(
             range.start.scene_index..range.end.scene_index,
             &self.rendered_frame.scene,
@@ -2639,7 +2752,7 @@ impl Window {
         let key = (GlobalElementId(global_id.0.clone()), TypeId::of::<S>());
         self.next_frame
             .accessed_element_states
-            .push((GlobalElementId(key.0.clone()), TypeId::of::<S>()));
+            .push((key.0.clone(), TypeId::of::<S>()));
 
         if let Some(any) = self
             .next_frame
@@ -3585,6 +3698,16 @@ impl Window {
         cx.propagate_event = true;
         // Handlers may set this to true by calling `prevent_default`.
         self.default_prevented = false;
+
+        let keyboard_input = match &event {
+            PlatformInput::KeyDown(_) => true,
+            PlatformInput::MouseDown(_) => false,
+            _ => self.keyboard_input,
+        };
+        if self.keyboard_input != keyboard_input {
+            self.keyboard_input = keyboard_input;
+            self.refresh();
+        }
 
         let event = match event {
             // Track the mouse position with our own state, since accessing the platform

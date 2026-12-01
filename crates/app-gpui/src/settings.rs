@@ -1232,7 +1232,7 @@ pub(crate) fn element(root: &mut RootView, viewport_width: f32, cx: &mut Context
             }));
     }
 
-    let content_width = gpui::px((viewport_width - 212. - 48.).clamp(0., 960.));
+    let content_width = gpui::px((viewport_width - (crate::theme::SETTINGS_NAV_W / px(1.)) - 48.).clamp(0., 960.));
     let mut content = div().id("settings-scroll").debug_selector(|| "settings-scroll".into())
         .flex().flex_col().items_center().flex_1().min_h_0().overflow_y_scroll()
         .track_scroll(settings.scroll()).px_6().pb_6();
@@ -1267,14 +1267,13 @@ pub(crate) fn element(root: &mut RootView, viewport_width: f32, cx: &mut Context
 
     div().id("settings-panel").debug_selector(|| "settings-panel".into())
         .size_full().flex().overflow_hidden()
-        .child(div().w(px(212.)).flex_shrink_0().min_h_0().flex().flex_col()
+        .child(div().w(crate::theme::SETTINGS_NAV_W).flex_shrink_0().min_h_0().flex().flex_col()
             .bg(rgb(theme.bg[0])).border_r_1().border_color(rgb(theme.line)).px_3().gap_3()
             .child(div().pt_5().px_2().flex().items_center().justify_between()
                 .child(div().text_size(crate::theme::TEXT_LG)
                     .font_weight(gpui::FontWeight::SEMIBOLD).child("設定"))
-                .child(crate::ui::icon_close_button("settings-close", theme)
+                .child(crate::ui::icon_close_button("settings-close", "閉じる · Esc", theme)
                     .debug_selector(|| "settings-close".into())
-                    .tooltip(crate::theme::tooltip("閉じる · Esc"))
                     .on_click(cx.listener(|root, _: &gpui::ClickEvent, _, cx| {
                         let _ = root.dispatch("settings.close");
                         cx.notify();
@@ -1296,7 +1295,7 @@ pub(crate) fn element(root: &mut RootView, viewport_width: f32, cx: &mut Context
                     &root.text_input, InputField::SettingsSearch, &settings.query, "設定を検索", cx,
                 )))
                 .when(!settings.query.is_empty(), |search| search.child(
-                    crate::ui::icon_close_button("settings-search-clear", theme)
+                    crate::ui::icon_close_button("settings-search-clear", "検索をクリア", theme)
                         .debug_selector(|| "settings-search-clear".into())
                         .on_click(cx.listener(|root, _: &gpui::ClickEvent, window, cx| {
                             let had_query = !root.settings.query.is_empty();
@@ -1428,11 +1427,13 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
     if id == "phone-pair" { return phone_pairing_row(root, theme, cx).into_any_element(); }
     if id == "phone-devices" { return phone_device_rows(root, theme, cx).into_any_element(); }
     if id == "connection-details" {
-        let label = if root.settings.connection_details { "▾ 詳細" } else { "▸ 詳細" };
+        let expanded = root.settings.connection_details;
         return div().id(id).debug_selector(|| "settings-row-connection-details".into())
             .flex().py_1()
-            .child(crate::ui::compact_button("settings-connection-details", label,
-                crate::ui::ButtonVariant::Ghost, false, true, theme)
+            .child(crate::ui::button_shell("settings-connection-details", crate::ui::ButtonVariant::Ghost, false, true, theme)
+                .h(crate::theme::CONTROL_SM_H)
+                .child(crate::ui::animated_disclosure_icon(expanded, px(14.), theme.fg[1]))
+                .child("詳細")
                 .debug_selector(|| "settings-connection-details".into())
                 .tab_index(1)
                 .on_click(cx.listener(|root, _: &gpui::ClickEvent, _, cx| {
@@ -1514,6 +1515,19 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                     }))
             }))
             .into_any_element(),
+        "reduced-motion" => {
+            use hisyocode_core::ui_prefs::ReducedMotion;
+            let choices = crate::ui::segment_control("settings-reduced-motion", theme);
+            choices.row([
+                (ReducedMotion::System, "OS に合わせる"),
+                (ReducedMotion::On, "オン"),
+                (ReducedMotion::Off, "オフ"),
+            ].map(|(setting, label)| {
+                choices.item(("reduced-motion", setting as u32), label, root.fill.prefs.reduced_motion == setting, true)
+                    .debug_selector(move || format!("reduced-motion-{setting:?}"))
+                    .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| root.set_reduced_motion(setting, cx)))
+            })).into_any_element()
+        }
         "language" => setting_value("日本語", theme).into_any_element(),
         "settings.toggleResources" => toggle(cx, id, label, root.fill.prefs.show_resources, theme, id).into_any_element(),
         "workspace.toggleGrouping" => toggle(cx, id, label, root.workspace_grouped(), theme, id).into_any_element(),
@@ -1966,7 +1980,9 @@ fn collapsible_group(
     let id = id.to_owned();
     let selector = id.clone();
     div().flex().flex_col().min_w_0().child(
-        control_button(id.clone(), format!("{}  {title}", if expanded { "▾" } else { "▸" }), false, theme)
+        crate::ui::button_shell(gpui::SharedString::from(id.clone()), crate::ui::ButtonVariant::Secondary, false, true, theme)
+            .child(crate::ui::animated_disclosure_icon(expanded, px(14.), theme.fg[1]))
+            .child(title.to_owned())
             .debug_selector(move || selector.clone())
             .w_full().my_1()
             .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
@@ -1991,7 +2007,7 @@ fn group_filter(id: &str, root: &RootView, theme: Theme, cx: &mut Context<RootVi
         .border_color(rgb(if active { theme.ring } else { theme.line }))
         .child(settings_filter_field(&root.text_input, &id, query, cx))
         .when(!query.is_empty(), |filter| filter.child(
-            crate::ui::icon_close_button(SharedString::from(format!("{id}-filter-clear")), theme)
+            crate::ui::icon_close_button(SharedString::from(format!("{id}-filter-clear")), "検索をクリア", theme)
                 .on_click(cx.listener(move |root, _: &gpui::ClickEvent, window, cx| {
                     let had_query = root.settings.group_filters.get(&id).is_some_and(|query| !query.is_empty());
                     root.settings.group_filters.insert(id.clone(), String::new());
@@ -2713,7 +2729,7 @@ mod tests {
     fn settings_ids_belong_to_exactly_one_page() {
         let expected: &[(Page, &[&str])] = &[
             (Page::General, &[
-                "theme", "color-theme", "text-size", "language", "plugins-visibility", "plugins-position", "settings.toggleResources", "workspace.toggleGrouping", "features.toggleAutoWorktree", "features.toggleAutoTitle",
+                "theme", "color-theme", "text-size", "reduced-motion", "language", "plugins-visibility", "plugins-position", "settings.toggleResources", "workspace.toggleGrouping", "features.toggleAutoWorktree", "features.toggleAutoTitle",
                 "titles.setInstructions", "features.toggleWorking", "features.toggleSendKey",
                 "features.toggleAutoPrLink", "features.toggleSuggest", "features.toggleAutoSettle",
                 "features.toggleAutoCompact", "compact-threshold",

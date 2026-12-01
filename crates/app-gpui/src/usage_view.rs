@@ -770,7 +770,8 @@ impl RootView {
             .data
             .as_ref()
             .and_then(|data| data.reports[usize::from(page.long_range)].as_ref());
-        let tabs = div().flex().gap_1().children(
+        let strip = crate::ui::tabs("usage-tabs", theme);
+        let tabs = strip.row(
             [
                 (Tab::Trend, "推移"),
                 (Tab::Breakdown, "内訳"),
@@ -778,18 +779,19 @@ impl RootView {
             ]
             .into_iter()
             .map(|(tab, label)| {
-                choice(cx, "usage-tab", label, page.tab == tab, theme, move |root| {
+                choice(cx, Some(&strip), "usage-tab", label, page.tab == tab, theme, move |root| {
                     root.usage_page.tab = tab;
                     root.usage_page.scroll.set_offset(gpui::point(px(0.), px(0.)));
                 })
             })
             .collect::<Vec<_>>(),
         );
-        let range = div().flex().gap_1().children(
+        let segments = crate::ui::segment_control("usage-range", theme);
+        let range = segments.row(
             [(false, "7日"), (true, "30日")]
                 .into_iter()
                 .map(|(long, label)| {
-                    choice(cx, "usage-range", label, page.long_range == long, theme, move |root| {
+                    choice(cx, Some(&segments), "usage-range", label, page.long_range == long, theme, move |root| {
                         root.usage_page.long_range = long
                     })
                 })
@@ -837,9 +839,8 @@ impl RootView {
                     .border_color(rgb(theme.line))
                     .child(div().font_weight(FontWeight::SEMIBOLD).child("使用量"))
                     .child(
-                        crate::ui::icon_close_button("usage-close", theme)
+                        crate::ui::icon_close_button("usage-close", "閉じる · Esc", theme)
                             .debug_selector(|| "usage-close".into())
-                            .tooltip(crate::theme::tooltip("閉じる · Esc"))
                             .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
                                 let _ = root.dispatch("usage.close");
                                 cx.notify();
@@ -941,6 +942,7 @@ impl UsagePage {
 
 fn choice(
     cx: &mut Context<RootView>,
+    strip: Option<&crate::ui::TabStrip>,
     group: &'static str,
     label: &'static str,
     selected: bool,
@@ -948,23 +950,12 @@ fn choice(
     change: impl Fn(&mut RootView) + 'static,
 ) -> gpui::Stateful<Div> {
     let id = SharedString::from(format!("{group}:{label}"));
-    div()
-        .id(id.clone())
+    strip.map_or_else(
+        || crate::ui::compact_button(id.clone(), label, crate::ui::ButtonVariant::Ghost, selected, true, theme),
+        |strip| strip.item(id.clone(), label, selected, true),
+    )
         .debug_selector(move || id.to_string())
         .flex_shrink_0()
-        .px_3()
-        .py_1()
-        .rounded(theme::R_SM)
-        .cursor_pointer()
-        .text_size(theme::TEXT_XS)
-        .text_color(rgb(if selected { theme.accent } else { theme.fg[1] }))
-        .bg(if selected {
-            Theme::tint(theme.accent)
-        } else {
-            rgb(theme.bg[2]).into()
-        })
-        .hover(|button| button.text_color(rgb(theme.fg[0])).text_size(theme::TEXT_XS))
-        .child(label)
         .on_click(cx.listener(move |root, _: &ClickEvent, window, cx| {
             root.usage_page.hovered = None;
             let previous_tab = root.usage_page.tab;
@@ -1173,7 +1164,7 @@ fn defer_hover_tip<T: IntoElement>(
         area.size.width = max_width;
     }
     let origin = hover_tip_origin(anchor, area, measured, plot.is_some(), mouse);
-    window.defer_draw(panel, origin, 0);
+    window.defer_draw(panel, origin, crate::theme::Z_INLINE);
 }
 
 fn trend(
@@ -1259,7 +1250,7 @@ fn trend(
     ]
     .into_iter()
     .map(|(item, label)| {
-        choice(cx, "usage-metric", label, metric == item, theme, move |root| {
+        choice(cx, None, "usage-metric", label, metric == item, theme, move |root| {
             root.usage_page.metric = item
         })
     })
@@ -1652,7 +1643,7 @@ fn breakdown(
     ]
     .into_iter()
     .map(|(item, label)| {
-        choice(cx, "usage-breakdown", label, group == item, theme, move |root| {
+        choice(cx, None, "usage-breakdown", label, group == item, theme, move |root| {
             root.usage_page.breakdown = item
         })
     })
@@ -1931,7 +1922,9 @@ impl RootView {
             }
         }
         div().id("usage-limits").debug_selector(|| "usage-limits".into())
-            .flex().flex_wrap().gap_2().items_start().children(cards)
+            .flex().flex_wrap().gap_2().items_start()
+            .when(cards.is_empty(), |list| list.child(crate::ui::empty_message(None, theme)))
+            .children(cards)
     }
 }
 

@@ -529,8 +529,7 @@ impl RootView {
             );
         }
         controls = controls.child(
-            ui::icon_close_button("image-close", theme)
-                .tooltip(theme::tooltip("閉じる"))
+            ui::icon_close_button("image-close", "閉じる", theme)
                 .on_click(cx.listener(|root, _, window, cx| root.close_image(window, cx))),
         );
         Some(

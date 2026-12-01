@@ -497,6 +497,12 @@ impl RootView {
 
     /// 番号があればその送信、無ければ直近の送信のレシートを出す。
     fn show_turn_diff(&mut self) -> Result<(), String> {
+        let summary = self.turn_diff_summary()?;
+        self.fill.note(summary);
+        Ok(())
+    }
+
+    pub(crate) fn turn_diff_summary(&mut self) -> Result<String, String> {
         let _ = self.require_cwd()?;
         let session = self.list.selected_session().ok_or("未選択")?;
         // 直近のターンが記録した変更ファイル（追加・削除の数）を先に出す。
@@ -534,11 +540,16 @@ impl RootView {
         if lines.is_empty() {
             return Err("差分がない".into());
         }
-        self.fill.note(lines.join("\n"));
-        Ok(())
+        Ok(lines.join("\n"))
     }
 
     fn show_branch_compare(&mut self) -> Result<(), String> {
+        let summary = self.branch_compare_summary()?;
+        self.fill.note(summary);
+        Ok(())
+    }
+
+    pub(crate) fn branch_compare_summary(&mut self) -> Result<String, String> {
         self.refresh_git_status_pub();
         let git = self.git_status.as_ref().ok_or("リポジトリがない")?;
         let mut lines = vec![hisyocode_core::turn_diff::format_ahead_behind(git.ahead_behind)];
@@ -554,8 +565,7 @@ impl RootView {
                 }
             }
         }
-        self.fill.note(lines.join("\n"));
-        Ok(())
+        Ok(lines.join("\n"))
     }
 
     fn mark_seen(&mut self) -> Result<(), String> {

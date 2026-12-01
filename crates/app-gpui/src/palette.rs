@@ -124,7 +124,9 @@ impl Palette {
         let theme = Theme::current();
         let mut rows = div().id("palette-items").flex().flex_col()
             .min_h_0().max_h(max_height).overflow_y_scroll().track_scroll(scroll)
-            .px_2().py_2().text_size(crate::theme::TEXT_XS);
+            .when(!self.items.is_empty(), |rows| rows.px_2().py_2())
+            .when(self.items.is_empty(), |rows| rows.child(crate::ui::empty_message(None, theme)))
+            .text_size(crate::theme::TEXT_XS);
         let generation = self.generation;
         for (index, item) in self.items.iter().enumerate() {
             let group = item.group;
@@ -158,10 +160,8 @@ impl Palette {
                         }
                     }))));
         }
-        div().id("palette-panel")
+        crate::ui::popover_surface(theme).id("palette-panel")
             .w(crate::theme::PALETTE_W).max_w_full().flex().flex_col().overflow_hidden()
-            .rounded(crate::theme::R_LG).bg(rgb(theme.card))
-            .border_1().border_color(rgb(theme.line_strong)).text_color(rgb(theme.fg[0]))
             .child(div().id("palette-query").flex().items_center().min_w_0()
                 .h(crate::theme::PALETTE_INPUT_H).px(crate::theme::SP_3)
                 .when(self.argument.is_none(), |input| input.border_b_1().border_color(rgb(theme.line)))
@@ -171,7 +171,7 @@ impl Palette {
                         |(_, hint)| hint,
                     ), cx))
                 .when(!self.query.is_empty(), |query| query.child(
-                    crate::ui::icon_close_button("palette-query-clear", theme)
+                    crate::ui::icon_close_button("palette-query-clear", "検索をクリア", theme)
                         .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
                             root.palette.edit_query(String::new());
                             root.ensure_focus(cx).focus(window);

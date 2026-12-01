@@ -24,7 +24,7 @@ use hisyocode_core::{
 
 use super::link_menu::{with_link_actions, LinkItem};
 use super::{
-    input_field, toolbar_button, toolbar_button_label, toolbar_button_shell, Focus, InputField,
+    input_field, toolbar_button, Focus, InputField,
     RootView, Theme,
 };
 use crate::{session_list, theme::single_line};
@@ -229,74 +229,37 @@ impl RootView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = Theme::current();
-        let mut tabs = TABS
-            .into_iter()
-            .enumerate()
-            .map(|(index, (item, label))| {
-                toolbar_button_shell(("right-panel-tab", index), label, label, theme)
-                    .debug_selector(move || format!("right-panel-tab-{index}"))
-                    .min_w_0()
-                    .px_1()
-                    .when(item == tab, |button| {
-                        button.bg(rgb(theme.bg[2]))
-                            .text_color(rgb(theme.fg[0]))
-                    })
-                    .child(toolbar_button_label(label).when(item == tab, |label| {
-                        label.font_weight(gpui::FontWeight::SEMIBOLD)
-                    }))
-                    .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
-                        if root.panel_tab() != Some(item) {
-                            root.show_panel_tab(item);
-                        }
-                        cx.notify();
-                    }))
-            })
-            .collect::<Vec<_>>();
-        if self.is_agy_panel_session() {
-            tabs.push(
-                toolbar_button_shell(
-                    "right-panel-tab-worker",
-                    "ワーカー",
-                    "Antigravity ワーカーの様子",
-                    theme,
-                )
-                .debug_selector(|| "right-panel-tab-worker".into())
-                .min_w_0()
+        let strip = crate::ui::tabs("right-panel-tabs", theme);
+        let mut tabs = TABS.into_iter().enumerate().map(|(index, (item, label))| {
+            strip.item(("right-panel-tab", index), label, item == tab, true)
+                .debug_selector(move || format!("right-panel-tab-{index}"))
                 .px_1()
-                .when(tab == PanelTab::Worker, |button| {
-                    button.bg(rgb(theme.bg[2])).text_color(rgb(theme.fg[0]))
-                })
-                .child(toolbar_button_label("ワーカー").when(
-                    tab == PanelTab::Worker,
-                    |label| label.font_weight(gpui::FontWeight::SEMIBOLD),
-                ))
+                .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                    if root.panel_tab() != Some(item) {
+                        root.show_panel_tab(item);
+                    }
+                    cx.notify();
+                }))
+        }).collect::<Vec<_>>();
+        if self.is_agy_panel_session() {
+            tabs.push(strip.item("right-panel-tab-worker", "ワーカー", tab == PanelTab::Worker, true)
+                .debug_selector(|| "right-panel-tab-worker".into())
+                .tooltip(crate::theme::tooltip("Antigravity ワーカーの様子")).px_1()
                 .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
                     if root.panel_tab() != Some(PanelTab::Worker) {
                         root.show_panel_tab(PanelTab::Worker);
                     }
                     cx.notify();
-                })),
-            );
+                })));
         }
         if self.hermes.enabled() || self.displaying_hermes() || tab == PanelTab::Hermes {
-            tabs.push(
-                toolbar_button_shell("right-panel-tab-hermes", "Hermes", "Hermes メニュー", theme)
-                    .debug_selector(|| "right-panel-tab-hermes".into())
-                    .min_w_0()
-                    .px_1()
-                    .when(tab == PanelTab::Hermes, |button| {
-                        button
-                            .bg(rgb(theme.bg[2]))
-                            .text_color(rgb(theme.fg[0]))
-                    })
-                    .child(toolbar_button_label("Hermes").when(tab == PanelTab::Hermes, |label| {
-                        label.font_weight(gpui::FontWeight::SEMIBOLD)
-                    }))
-                    .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
-                        root.open_hermes_panel();
-                        cx.notify();
-                    })),
-            );
+            tabs.push(strip.item("right-panel-tab-hermes", "Hermes", tab == PanelTab::Hermes, true)
+                .debug_selector(|| "right-panel-tab-hermes".into())
+                .tooltip(crate::theme::tooltip("Hermes メニュー")).px_1()
+                .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
+                    root.open_hermes_panel();
+                    cx.notify();
+                })));
         }
         let body = match tab {
             PanelTab::Files => self.render_project_files(cx),
@@ -337,19 +300,11 @@ impl RootView {
                     .border_b_1()
                     .border_color(rgb(theme.line))
                     .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .flex_1()
-                            .min_w_0()
-                            .items_center()
-                            .gap_1()
-                            .children(tabs),
+                        strip.row(tabs).flex_wrap().flex_1().min_w_0().gap_1(),
                     )
                     .child(
-                        crate::ui::icon_close_button("right-panel-close", theme)
+                        crate::ui::icon_close_button("right-panel-close", "パネルを閉じる", theme)
                             .debug_selector(|| "right-panel-close".into())
-                            .tooltip(crate::theme::tooltip("パネルを閉じる"))
                             .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
                                 if let Some(tab) = root.panel_tab() {
                                     let _ = root.toggle_panel_tab(tab);
@@ -560,7 +515,9 @@ impl RootView {
 
     fn render_prompts_tab(&self, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
         let mut body = panel_scroll("session-prompts").gap_1();
-        let Some(thread) = self.panel_key() else { return body.into_any_element() };
+        let Some(thread) = self.panel_key() else {
+            return body.child(crate::ui::empty_message(None, theme)).into_any_element();
+        };
         let data = &self.right_panel.prompts.data;
         if !data.instructions.is_empty() {
             body = body.child(prompt_heading("prompt-instructions", "指示ファイル", theme));
@@ -592,6 +549,9 @@ impl RootView {
                     }
                 }
             }
+        }
+        if turns.is_empty() && data.instructions.is_empty() {
+            return body.child(crate::ui::empty_message(None, theme)).into_any_element();
         }
         if !turns.is_empty() {
             body = body.child(prompt_heading("prompt-turns", "ターンごとの追加プロンプト", theme));
@@ -1490,11 +1450,11 @@ fn worker_steps_card(steps: &[agy::WorkStep], theme: Theme) -> gpui::Stateful<gp
         )
         .children(steps.iter().enumerate().map(|(index, step)| {
             let (mark, mark_color, text_color) = match step.status {
-                agy::StepStatus::Done => ("✓", theme.success, theme.fg[1]),
-                agy::StepStatus::InProgress => ("●", theme.accent, theme.fg[0]),
-                agy::StepStatus::Failed => ("×", theme.danger, theme.danger),
-                agy::StepStatus::Skipped => ("−", theme.fg[2], theme.fg[2]),
-                agy::StepStatus::Pending => ("○", theme.fg[2], theme.fg[1]),
+                agy::StepStatus::Done => (Some(Icon::Check), theme.success, theme.fg[1]),
+                agy::StepStatus::InProgress => (Some(Icon::LoaderCircle), theme.info, theme.fg[0]),
+                agy::StepStatus::Failed => (Some(Icon::X), theme.danger, theme.danger),
+                agy::StepStatus::Skipped => (Some(Icon::Minus), theme.fg[2], theme.fg[2]),
+                agy::StepStatus::Pending => (None, theme.fg[2], theme.fg[1]),
             };
             div()
                 .id(("agy-worker-step", index))
@@ -1502,7 +1462,9 @@ fn worker_steps_card(steps: &[agy::WorkStep], theme: Theme) -> gpui::Stateful<gp
                 .items_start()
                 .gap_2()
                 .text_size(crate::theme::TEXT_XS)
-                .child(div().flex_shrink_0().text_color(rgb(mark_color)).child(mark))
+                .child(div().size(px(14.)).flex_shrink_0().flex().items_center().justify_center()
+                    .when_some(mark, |slot, mark| slot.child(crate::ui::icon(mark, px(14.), mark_color)))
+                    .when(mark.is_none(), |slot| slot.child(crate::theme::dot(mark_color))))
                 .child(
                     div()
                         .flex_1()

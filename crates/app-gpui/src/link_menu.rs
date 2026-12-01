@@ -330,7 +330,7 @@ impl RootView {
         let surface = crate::ui::popover_surface(theme)
             .id("text-context-menu")
             .debug_selector(|| "text-context-menu".into())
-            .min_w(px(172.))
+            .min_w(crate::theme::MENU_W_MIN).max_w(crate::theme::MENU_W_MAX)
             .p_1()
             .rounded(crate::theme::R_SM)
             .text_size(crate::theme::TEXT_SM)
@@ -345,9 +345,9 @@ impl RootView {
                     .anchor(Corner::TopLeft)
                     .position(menu.position)
                     .snap_to_window_with_margin(px(4.))
-                    .child(surface),
+                    .child(crate::ui::surface_motion("link-menu-motion", surface, crate::theme::MOTION_POP, -crate::theme::MOTION_SHIFT)),
             )
-            .with_priority(10),
+            .with_priority(crate::theme::Z_MENU),
         )
     }
 }

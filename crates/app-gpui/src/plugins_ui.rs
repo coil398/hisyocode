@@ -1761,8 +1761,7 @@ impl RootView {
                             cx.notify();
                         }))
                         .child(
-                            icon_close_button(("plugin-bm-del", index), theme)
-                                .tooltip(crate::theme::tooltip("削除"))
+                            icon_close_button(("plugin-bm-del", index), "削除", theme)
                                 .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
                                     cx.stop_propagation();
                                     root.last_error =
@@ -1817,7 +1816,7 @@ impl RootView {
                                     .child("ブックマーク"),
                             )
                             .child(
-                                icon_close_button("plugin-bookmarks-close", theme).on_click(
+                                icon_close_button("plugin-bookmarks-close", "閉じる", theme).on_click(
                                     cx.listener(|root, _: &ClickEvent, _, cx| {
                                         root.plugins.bookmarks_open = false;
                                         root.plugins.page_editing = None;

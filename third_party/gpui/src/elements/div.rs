@@ -45,7 +45,6 @@ use util::ResultExt;
 use super::ImageCacheProvider;
 
 const DRAG_THRESHOLD: f64 = 2.;
-const TOOLTIP_SHOW_DELAY: Duration = Duration::from_millis(500);
 const HOVERABLE_TOOLTIP_HIDE_DELAY: Duration = Duration::from_millis(500);
 
 /// The styling information for a given group.
@@ -1025,6 +1024,15 @@ pub trait InteractiveElement: Sized {
         self
     }
 
+    /// Apply the given style while this element has keyboard focus after a keyboard action.
+    fn focus_visible(mut self, f: impl FnOnce(StyleRefinement) -> StyleRefinement) -> Self
+    where
+        Self: Sized,
+    {
+        self.interactivity().focus_visible_style = Some(Box::new(f(StyleRefinement::default())));
+        self
+    }
+
     /// Set the given styles to be applied when this element is inside another element that is focused.
     /// Requires that the element is focusable. Elements can be made focusable using [`InteractiveElement::track_focus`].
     fn in_focus(mut self, f: impl FnOnce(StyleRefinement) -> StyleRefinement) -> Self
@@ -1153,6 +1161,21 @@ pub trait StatefulInteractiveElement: InteractiveElement {
         Self: Sized,
     {
         self.interactivity().on_hover(listener);
+        self
+    }
+
+    /// Interpolate the background and border colors of this element after style changes.
+    /// Layout and hit testing continue to use the current style.
+    fn transition_colors(
+        mut self,
+        duration: Duration,
+        easing: fn(f32) -> f32,
+        enabled: fn(&App) -> bool,
+    ) -> Self
+    where
+        Self: Sized,
+    {
+        self.interactivity().color_transition = Some(ColorTransition { duration, easing, enabled });
         self
     }
 
@@ -1495,7 +1518,9 @@ pub struct Interactivity {
     /// The base style of the element, before any modifications are applied
     /// by focus, active, etc.
     pub base_style: Box<StyleRefinement>,
+    pub(crate) color_transition: Option<ColorTransition>,
     pub(crate) focus_style: Option<Box<StyleRefinement>>,
+    pub(crate) focus_visible_style: Option<Box<StyleRefinement>>,
     pub(crate) in_focus_style: Option<Box<StyleRefinement>>,
     pub(crate) hover_style: Option<Box<StyleRefinement>>,
     pub(crate) group_hover_style: Option<GroupStyle>,
@@ -1810,6 +1835,16 @@ impl Interactivity {
                     return ((), element_state);
                 }
 
+                let motion = self.color_transition.as_ref().zip(element_state.as_mut())
+                    .and_then(|(transition, state)| {
+                        if bounds.intersects(&window.content_mask().bounds) && (transition.enabled)(cx) {
+                            transition.sample(&style, &mut state.colors, cx)
+                        } else {
+                            state.colors = None;
+                            None
+                        }
+                    });
+
                 let mut tab_group = None;
                 if self.tab_group {
                     tab_group = self.tab_index;
@@ -1819,7 +1854,7 @@ impl Interactivity {
                 }
 
                 window.with_element_opacity(style.opacity, |window| {
-                    style.paint(bounds, window, cx, |window: &mut Window, cx: &mut App| {
+                    style.paint_with_colors(bounds, window, cx, motion, |window: &mut Window, cx: &mut App| {
                         window.with_text_style(style.text_style().cloned(), |window| {
                             window.with_content_mask(
                                 style.overflow_mask(bounds, window.rem_size()),
@@ -2558,6 +2593,13 @@ impl Interactivity {
             }
         }
 
+        if let Some(focus_style) = self.focus_visible_style.as_ref()
+            && window.keyboard_input()
+            && self.tracked_focus_handle.as_ref().is_some_and(|handle| handle.is_focused(window))
+        {
+            style.refine(focus_style);
+        }
+
         style
     }
 }
@@ -2572,6 +2614,48 @@ pub struct InteractiveElementState {
     pub(crate) pending_mouse_down: Option<Rc<RefCell<Option<MouseDownEvent>>>>,
     pub(crate) scroll_offset: Option<Rc<RefCell<Point<Pixels>>>>,
     pub(crate) active_tooltip: Option<Rc<RefCell<Option<ActiveTooltip>>>>,
+    colors: Option<ColorTween>,
+}
+
+pub(crate) struct ColorTransition {
+    duration: Duration,
+    easing: fn(f32) -> f32,
+    enabled: fn(&App) -> bool,
+}
+
+struct ColorTween {
+    from: [crate::Rgba; 2],
+    to: [crate::Rgba; 2],
+    started: std::time::Instant,
+}
+
+impl ColorTransition {
+    fn sample(
+        &self, style: &Style, state: &mut Option<ColorTween>, cx: &App,
+    ) -> Option<(crate::PaintTiming, [crate::Rgba; 2])> {
+        let background = style.background.as_ref().and_then(|fill| fill.color()).unwrap_or_default();
+        if background.tag != crate::color::BackgroundTag::Solid {
+            *state = None;
+            return None;
+        }
+        let target = [background.solid.into(), style.border_color.unwrap_or_default().into()];
+        let now = cx.background_executor().now();
+        let Some(tween) = state.as_mut() else {
+            *state = Some(ColorTween { from: target, to: target, started: now });
+            return None;
+        };
+        if tween.to != target {
+            let elapsed = now.saturating_duration_since(tween.started);
+            let progress = (self.easing)((elapsed.as_secs_f32() / self.duration.as_secs_f32()).min(1.));
+            *tween = ColorTween {
+                from: std::array::from_fn(|i| crate::window::interpolate_color(tween.from[i], tween.to[i], progress)),
+                to: target,
+                started: now,
+            };
+        }
+        (tween.from != tween.to && now.saturating_duration_since(tween.started) < self.duration)
+            .then_some((crate::PaintTiming { started: tween.started, duration: self.duration, easing: self.easing }, tween.from))
+    }
 }
 
 /// Whether or not the element or a group that contains it is clicked by the mouse.
@@ -2749,12 +2833,13 @@ fn handle_tooltip_mouse_move(
             active_tooltip.borrow_mut().take();
         }
         Action::ScheduleShow => {
+            let show_delay = window.tooltip_show_delay();
             let delayed_show_task = window.spawn(cx, {
                 let active_tooltip = active_tooltip.clone();
                 let build_tooltip = build_tooltip.clone();
                 let check_is_hovered_during_prepaint = check_is_hovered_during_prepaint.clone();
                 async move |cx| {
-                    cx.background_executor().timer(TOOLTIP_SHOW_DELAY).await;
+                    cx.background_executor().timer(show_delay).await;
                     cx.update(|window, cx| {
                         let new_tooltip =
                             build_tooltip(window, cx).map(|(view, tooltip_is_hoverable)| {

@@ -675,17 +675,17 @@ impl RootView {
         let viewport = window.viewport_size();
         let dialog_height = (viewport.height * 0.92).max(px(400.)).min(viewport.height * 0.96);
         div().id("workspace-editor").absolute().inset_0().occlude()
-            .flex().justify_center().items_center().bg(gpui::rgba((theme.bg[1] << 8) | 0xB3))
+            .flex().justify_center().items_center()
+            .child(crate::ui::scrim("workspace-scrim-motion", theme).absolute().inset_0())
             .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
                 if root.composer_menu.is_some() { root.focus_composer(); }
                 else { root.workspace_editor = None; }
                 cx.notify();
             }))
-            .child(div().id("workspace-editor-panel").debug_selector(|| "workspace-editor-panel".into()).occlude()
-                .flex().flex_col().gap_3().w(px(480.)).max_w(viewport.width * 0.94)
+            .child(crate::ui::surface_motion("workspace-editor-motion", crate::ui::modal_surface(theme).id("workspace-editor-panel").debug_selector(|| "workspace-editor-panel".into()).occlude()
+                .flex().flex_col().gap_3().w(crate::theme::SHEET_W).max_w(viewport.width * 0.94)
                 .max_h(dialog_height).overflow_y_scroll().p_4()
                 .when(browsing, |panel| panel.h(dialog_height).gap_1().py_2())
-                .rounded(crate::theme::R_MD).border_1().border_color(rgb(theme.line_strong)).bg(rgb(theme.card))
                 .on_click(|_, _, cx| cx.stop_propagation())
                 .child(div().flex_shrink_0().font_weight(gpui::FontWeight::SEMIBOLD)
                     .child(if id == 0 { "ワークスペースを追加" } else { "ワークスペースを編集" }))
@@ -706,7 +706,7 @@ impl RootView {
                         .child(input_field(&self.text_input, InputField::WorkspaceName, &draft.name, "名前", cx)),
                 )
                 .child(div().relative().flex_shrink_0()
-                    .child(toolbar_button("workspace-location", &format!("{location} ▾"), "場所を選ぶ", theme)
+                    .child(toolbar_button("workspace-location", &location, "場所を選ぶ", theme).child(crate::ui::icon(Icon::ChevronDown, px(14.), theme.fg[1]))
                         .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
                             root.toggle_composer_menu(ComposerMenu::Location);
                             cx.notify();
@@ -730,7 +730,7 @@ impl RootView {
                     .children(draft.additional_folders.iter().enumerate().map(|(index, path)| {
                         div().flex().items_center().gap_2()
                             .child(crate::theme::single_line(path.clone()).flex_1())
-                            .child(toolbar_button(("workspace-extra-remove", index), "×", "追加フォルダを外す", theme)
+                            .child(crate::ui::icon_close_button(("workspace-extra-remove", index), "追加フォルダを外す", theme)
                                 .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
                                     if let Some(editor) = &mut root.workspace_editor {
                                         editor.draft.additional_folders.remove(index);
@@ -769,7 +769,7 @@ impl RootView {
                                 if let Some(editor) = &mut root.workspace_editor { editor.error = Some(error); }
                             }
                             cx.notify();
-                        })))))
+                        })))), crate::theme::MOTION_BASE, crate::theme::MOTION_SHIFT))
             .into_any_element()
     }
 }

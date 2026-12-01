@@ -13,7 +13,7 @@ use hisyocode_core::terminal::ProjectDirectory;
 use super::link_menu::{with_link_actions, LinkItem};
 use super::right_panel::{panel_scroll, PanelTab};
 use super::{input_field, toolbar_button, Focus, InputField, PendingConfirm, RootView, Theme};
-use crate::{session_list, theme::single_line};
+use crate::{session_list, theme::single_line, ui::Icon};
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 const HEADER_REFRESH_INTERVAL: Duration = Duration::from_secs(120);
@@ -475,12 +475,13 @@ impl RootView {
         let (symbol, color, _) = check_style(pr.checks_state(), theme);
         let chip = toolbar_button(
             "github-thread-pr",
-            &format!("PR #{number} {symbol}"),
+            &format!("PR #{number}"),
             &pr.checks_summary(),
             theme,
         )
         .debug_selector(|| "github-thread-pr".into())
         .text_color(rgb(color))
+        .child(check_glyph(symbol, color))
         .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
             root.close_thread_info();
             root.show_panel_tab(PanelTab::Pull);
@@ -560,7 +561,7 @@ impl RootView {
                 _ => None,
             };
             return panel
-                .when_some(status, |panel, status| panel.child(message(status, theme)))
+                .child(crate::ui::empty_message(status.map(|text| text.to_owned().into()), theme))
                 .into_any_element();
         };
         if detail.is_none() {
@@ -648,7 +649,7 @@ impl RootView {
                                 cx,
                             ))
                             .when(!self.github.search.is_empty(), |field| field.child(
-                                crate::ui::icon_close_button("github-issue-search-clear", theme)
+                                crate::ui::icon_close_button("github-issue-search-clear", "検索をクリア", theme)
                                     .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
                                         root.github.search.clear();
                                         root.github.submitted_search.clear();
@@ -707,6 +708,7 @@ impl RootView {
     ) -> Div {
         match data {
             Data::Issues(issues) => div()
+                .when(issues.is_empty(), |list| list.child(crate::ui::empty_message(None, theme)))
                 .children(issues.iter().map(|issue| {
                     let labels = issue
                         .labels
@@ -760,6 +762,7 @@ impl RootView {
                     )
             }
             Data::Runs(runs) => div()
+                .when(runs.is_empty(), |list| list.child(crate::ui::empty_message(None, theme)))
                 .children(runs.iter().map(|run| {
                     let meta = format!(
                         "{} · {} · {}",
@@ -920,9 +923,10 @@ impl RootView {
                     .child(heading("チェック".into()))
                     .children(pr.checks.iter().map(|check| {
                         let (symbol, color, label) = check_style(check.state, theme);
-                        div()
+                        div().flex().items_center().gap_1()
                             .text_color(rgb(color))
-                            .child(format!("{symbol} {} · {label}", check.name))
+                            .child(check_glyph(symbol, color))
+                            .child(format!("{} · {label}", check.name))
                     }))
                     .child(comments("コメント", &detail.comments, theme))
                     .child(comments("レビュー", &detail.reviews, theme))
@@ -1148,13 +1152,20 @@ fn pull_row(
     )
 }
 
-fn check_style(state: CheckState, theme: Theme) -> (&'static str, u32, &'static str) {
+fn check_style(state: CheckState, theme: Theme) -> (Option<Icon>, u32, &'static str) {
     match state {
-        CheckState::Passed => ("✓", theme.success, "成功"),
-        CheckState::Failed => ("✗", theme.danger, "失敗"),
-        CheckState::Pending => ("•", theme.warn, "待機中"),
-        CheckState::Skipped => ("•", theme.fg[2], "スキップ"),
+        CheckState::Passed => (Some(Icon::Check), theme.success, "成功"),
+        CheckState::Failed => (Some(Icon::X), theme.danger, "失敗"),
+        CheckState::Pending => (None, theme.warn, "待機中"),
+        CheckState::Skipped => (None, theme.fg[2], "スキップ"),
     }
+}
+
+fn check_glyph(glyph: Option<Icon>, color: u32) -> Div {
+    div().size(px(14.)).flex_shrink_0().flex().items_center().justify_center()
+        .child(glyph.map_or_else(|| crate::theme::dot(color), |glyph| {
+            div().child(crate::ui::icon(glyph, px(14.), color))
+        }))
 }
 
 fn review_state(pr: &Pull) -> Option<&str> {
@@ -1190,15 +1201,17 @@ fn run_summary(run: &Run, root: &RootView, theme: Theme) -> Div {
     let (symbol, color, _) = check_style(state, theme);
     if let Some(start) = run.started_at_ms().filter(|_| run.status == "in_progress") {
         return div().flex().items_center().gap_1().text_color(rgb(color))
-            .child(format!("{symbol} {label} ·"))
+            .child(check_glyph(symbol, color))
+            .child(format!("{label} ·"))
             .child(root.elapsed_label(start, super::live_duration::Format::Minutes));
     }
     let elapsed = run
         .elapsed_seconds(root.sidebar.now_ms)
         .map_or("—".into(), |s| format!("{}分{:02}秒", s / 60, s % 60));
-    div()
+    div().flex().items_center().gap_1()
         .text_color(rgb(color))
-        .child(format!("{symbol} {label} · {elapsed}"))
+        .child(check_glyph(symbol, color))
+        .child(format!("{label} · {elapsed}"))
 }
 
 fn user(author: Option<&github::User>) -> &str {

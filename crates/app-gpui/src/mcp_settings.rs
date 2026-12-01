@@ -555,12 +555,8 @@ pub(crate) fn approval(
             .items_center()
             .justify_center()
             .child(
-                div()
-                    .id("mcp-approval-backdrop")
-                    .absolute()
-                    .inset_0()
-                    .occlude()
-                    .bg(gpui::rgba((theme.bg[1] << 8) | 0xB3)),
+                crate::ui::scrim("mcp-approval-scrim", theme)
+                    .id("mcp-approval-backdrop").absolute().inset_0().occlude(),
             )
             .child(
                 div()
@@ -569,8 +565,7 @@ pub(crate) fn approval(
                     .w(px(480.))
                     .max_w_full()
                     .child(
-                        card(theme)
-                            .p_5()
+                        crate::ui::surface_motion("mcp-approval-motion", crate::ui::modal_surface(theme)
                             .child(title("MCP の接続を承認"))
                             .child(div().child(pending.client_name.clone()))
                             .child(line(
@@ -619,7 +614,7 @@ pub(crate) fn approval(
                                         )
                                     },
                                 ),
-                            )),
+                            )), crate::theme::MOTION_BASE, crate::theme::MOTION_SHIFT),
                     ),
             );
     }

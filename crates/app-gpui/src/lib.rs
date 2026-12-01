@@ -28,6 +28,7 @@ pub mod settings;
 mod agent_mcp_settings;
 mod mcp_settings;
 pub mod sidebar;
+mod motion_preference;
 pub mod theme;
 pub mod ui;
 mod webview;

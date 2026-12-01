@@ -453,7 +453,7 @@ impl Composer {
                                 gpui::img(path.clone()).size(px(28.)).flex_shrink_0()
                                     .object_fit(gpui::ObjectFit::Contain)))
                             .child(crate::theme::single_line(name))
-                            .child(crate::root::toolbar_button(("remove-attachment", index), "×", "添付を外す", theme)
+                            .child(crate::ui::icon_close_button(("remove-attachment", index), "添付を外す", theme)
                                 .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
                                     root.composer.detach(&path);
                                     cx.notify();

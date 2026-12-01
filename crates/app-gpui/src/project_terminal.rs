@@ -855,12 +855,7 @@ impl RootView {
                                             )),
                                     )
                                     .child(
-                                        super::toolbar_button(
-                                            ("terminal-close", tab.id),
-                                            "×",
-                                            "タブを閉じる",
-                                            theme,
-                                        )
+                                        crate::ui::icon_close_button(("terminal-close", tab.id), "タブを閉じる", theme)
                                         .on_click(
                                             cx.listener(move |this, _: &ClickEvent, _, cx| {
                                                 if let Some(panel) = this
