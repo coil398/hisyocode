@@ -9374,6 +9374,10 @@ fn start_refresh_tick(window: &mut Window, cx: &mut Context<RootView>) {
                     cx.notify();
                 }
                 root.poll_owned_list(cx);
+                if root.sidebar.absorb_disk() {
+                    root.palette.invalidate_search();
+                    cx.notify();
+                }
                 root.drive_thread_titles(cx);
                 root.reconnect_selected_acp(cx);
                 root.refresh_detail(cx);

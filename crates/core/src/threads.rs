@@ -402,6 +402,43 @@ impl MetaStore {
         save_atomic(dir, &path, &body)
     }
 
+    /// Another running app may have written the file since we read it.
+    /// `other` wins where it is newer; on a tie `other_wins_tie` decides.
+    pub fn absorb(&mut self, other: MetaStore, other_wins_tie: bool) -> bool {
+        let mut changed = false;
+        for (key, meta) in other.threads {
+            let take = self.threads.get(&key).is_none_or(|mine| {
+                meta.changed_at > mine.changed_at
+                    || (other_wins_tie && meta.changed_at == mine.changed_at)
+            });
+            if take && self.threads.get(&key) != Some(&meta) {
+                self.threads.insert(key, meta);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Writes only these keys over what is on disk now, so edits by another
+    /// running app to other threads survive.
+    pub fn save_changes(base: &Path, changes: &[(ThreadKey, Option<ThreadMeta>)]) -> Result<(), &'static str> {
+        let mut disk = Self::load(base)?;
+        for (key, meta) in changes {
+            match meta {
+                Some(meta) => disk.threads.insert(key.clone(), meta.clone()),
+                None => disk.threads.remove(key),
+            };
+        }
+        disk.save(base)
+    }
+
+    /// Like `save`, but keeps entries on disk that are newer than ours.
+    pub fn save_merged(&self, base: &Path) -> Result<(), &'static str> {
+        let mut disk = Self::load(base)?;
+        disk.absorb(self.clone(), true);
+        disk.save(base)
+    }
+
     fn persisted(&self) -> Self {
         let mut threads = self.threads.clone();
         threads.retain(|_, meta| !blank(meta));
@@ -1658,5 +1695,33 @@ mod tests {
         assert_eq!(groups[2].1, vec![key_of(AgentKind::Claude, "loose")]);
         assert_eq!(project_label(&sessions[0]), "docs");
         assert_eq!(project_label(&sessions[3]), "その他");
+    }
+
+    #[test]
+    fn two_running_apps_do_not_roll_each_other_back() {
+        let home = tempfile::tempdir().unwrap();
+        let (a_key, b_key) = (ThreadKey("claude/a".into()), ThreadKey("claude/b".into()));
+        let mut seed = MetaStore::default();
+        seed.begin_title(a_key.clone(), crate::titles::Stage::Initial, 1);
+        seed.begin_title(b_key.clone(), crate::titles::Stage::Initial, 1);
+        seed.save(home.path()).unwrap();
+        let mut first = MetaStore::load(home.path()).unwrap();
+        let mut second = MetaStore::load(home.path()).unwrap();
+
+        first.finish_title(a_key.clone(), "Aの題".into(), false, 5);
+        MetaStore::save_changes(home.path(), &[(a_key.clone(), first.threads.get(&a_key).cloned())]).unwrap();
+        // The second app still holds the old A and writes B.
+        second.finish_title(b_key.clone(), "Bの題".into(), false, 6);
+        MetaStore::save_changes(home.path(), &[(b_key.clone(), second.threads.get(&b_key).cloned())]).unwrap();
+        // A whole-store write from the stale app keeps the newer A on disk.
+        second.save_merged(home.path()).unwrap();
+
+        let disk = MetaStore::load(home.path()).unwrap();
+        assert_eq!(disk.threads[&a_key].generated_title.title.as_deref(), Some("Aの題"));
+        assert_eq!(disk.threads[&b_key].generated_title.title.as_deref(), Some("Bの題"));
+        assert!(second.absorb(disk.clone(), false));
+        assert_eq!(second.threads[&a_key].generated_title.title.as_deref(), Some("Aの題"));
+        assert!(first.absorb(disk, false));
+        assert_eq!(first.threads[&b_key].generated_title.title.as_deref(), Some("Bの題"));
     }
 }

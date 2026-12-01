@@ -957,9 +957,11 @@ impl RootView {
     }
 
     fn save_thread_permission(&mut self, key: ThreadKey, mode: PermissionMode) {
-        let saved = &mut self.sidebar.store.threads.entry(key).or_default().permission_mode;
-        if saved.as_ref() != Some(&mode) {
-            *saved = Some(mode);
+        let now = self.sidebar.now_ms;
+        let meta = self.sidebar.store.threads.entry(key).or_default();
+        if meta.permission_mode.as_ref() != Some(&mode) {
+            meta.permission_mode = Some(mode);
+            meta.changed_at = now;
             self.sidebar.persist_now();
         }
     }

@@ -1,6 +1,7 @@
 //! サイドバーの区分とピン・settle・snooze・archive。操作は core の MetaStore。
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 
 use hisyocode_core::pending::{PendingOp, PendingQueue};
@@ -52,6 +53,8 @@ enum MetadataUpdate {
 #[derive(Debug)]
 pub(crate) struct SidebarWriter {
     sender: Option<mpsc::Sender<(MetadataUpdate, Vec<PendingOp>, u64)>>,
+    /// Updates the worker has finished; compared with `Sidebar::sent`.
+    done: Arc<AtomicU64>,
     worker: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -82,6 +85,8 @@ pub struct Sidebar {
     base: Option<PathBuf>,
     pub pending: PendingQueue,
     writer: Option<Arc<SidebarWriter>>,
+    sent: u64,
+    disk_stamp: Option<std::time::SystemTime>,
     pub auto_settle_enabled: bool,
     pub collapsed: bool,
 }
@@ -99,6 +104,8 @@ impl Default for Sidebar {
             base: None,
             pending: PendingQueue::default(),
             writer: None,
+            sent: 0,
+            disk_stamp: None,
             auto_settle_enabled: true,
             collapsed: false,
         }
@@ -147,6 +154,8 @@ impl Sidebar {
             base: Some(base),
             pending,
             writer: None,
+            sent: 0,
+            disk_stamp: None,
             auto_settle_enabled: true,
             collapsed: false,
         }
@@ -158,26 +167,34 @@ impl Sidebar {
         let mut pending = std::mem::take(&mut self.pending);
         let mut store = self.store.clone();
         let writable = !self.store_unreadable;
+        let done = Arc::new(AtomicU64::new(self.sent));
+        let finished = done.clone();
         let worker = std::thread::spawn(move || {
             while let Ok((update, ops, now)) = snapshots.recv() {
                 let _span = hisyocode_core::dlog::slow("sidebar.metadata.save");
-                match update {
-                    MetadataUpdate::Snapshot(snapshot) => store = snapshot,
+                let changes = match update {
+                    MetadataUpdate::Snapshot(snapshot) => {
+                        store = snapshot;
+                        None
+                    }
                     MetadataUpdate::Changes(changes) => {
-                        for (key, meta) in changes {
+                        for (key, meta) in &changes {
                             if let Some(meta) = meta {
-                                store.threads.insert(key, meta);
+                                store.threads.insert(key.clone(), meta.clone());
                             } else {
-                                store.threads.remove(&key);
+                                store.threads.remove(key);
                             }
                         }
+                        Some(changes)
                     }
-                }
-                Self::save_snapshot(&base, writable.then_some(&store), &mut pending, ops, now);
+                };
+                Self::save_snapshot(&base, writable.then_some(&store), changes.as_deref(), &mut pending, ops, now);
+                finished.fetch_add(1, Ordering::Release);
             }
         });
         self.writer = Some(Arc::new(SidebarWriter {
             sender: Some(sender),
+            done,
             worker: Some(worker),
         }));
     }
@@ -553,14 +570,47 @@ impl Sidebar {
             );
             if sender.send((update, ops, self.now_ms)).is_err() {
                 hisyocode_core::dlog::err("sidebar.metadata.save", "writer disconnected");
+            } else {
+                self.sent += 1;
             }
         } else {
-            Self::save_snapshot(&self.base(), (!self.store_unreadable).then_some(&self.store), &mut self.pending, ops, self.now_ms);
+            let changes: Option<Vec<_>> = changed.map(|undos| undos.iter().map(|undo| {
+                (undo.key.clone(), self.store.threads.get(&undo.key).cloned())
+            }).collect());
+            Self::save_snapshot(&self.base(), (!self.store_unreadable).then_some(&self.store), changes.as_deref(), &mut self.pending, ops, self.now_ms);
         }
     }
 
-    fn save_snapshot(base: &Path, store: Option<&MetaStore>, pending: &mut PendingQueue, ops: Vec<PendingOp>, now: u64) {
-        if store.is_some_and(|store| store.save(base).is_ok()) {
+    /// Picks up what another running hisyocode wrote, so neither app rolls the
+    /// other back. Waits until our own queued writes are on disk.
+    pub(crate) fn absorb_disk(&mut self) -> bool {
+        if !self.persist || self.store_unreadable {
+            return false;
+        }
+        if self.writer.as_ref().is_some_and(|writer| writer.done.load(Ordering::Acquire) != self.sent) {
+            return false;
+        }
+        let base = self.base();
+        let stamp = std::fs::metadata(threads::threads_path(&base)).and_then(|meta| meta.modified()).ok();
+        if stamp.is_none() || stamp == self.disk_stamp {
+            return false;
+        }
+        self.disk_stamp = stamp;
+        match MetaStore::load(&base) {
+            Ok(disk) => self.store.absorb(disk, false),
+            Err(_) => false,
+        }
+    }
+
+    fn save_snapshot(
+        base: &Path, store: Option<&MetaStore>, changes: Option<&[(ThreadKey, Option<ThreadMeta>)]>,
+        pending: &mut PendingQueue, ops: Vec<PendingOp>, now: u64,
+    ) {
+        let saved = store.is_some_and(|store| match changes {
+            Some(changes) => MetaStore::save_changes(base, changes).is_ok(),
+            None => store.save_merged(base).is_ok(),
+        });
+        if saved {
             if !pending.items.is_empty() {
                 pending.items.clear();
                 let _ = pending.save(base);
