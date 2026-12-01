@@ -201,15 +201,24 @@ async function run() {
   const origin = "http://127.0.0.1:" + server.address().port;
   try {
     for (const colorScheme of ["dark", "light"]) {
-      const page = await browser.newPage({
+      const options = {
         ...devices["iPhone 13"], viewport: { width: 390, height: 844 }, colorScheme,
         serviceWorkers: "block", reducedMotion: "reduce",
-      });
+      };
+      const screenshot = (page, name) => page.screenshot({ path: path.join(output, `dsG-${phase}-${name}-${colorScheme}.png`), scale: "css" });
+      // Capture the static page without making screenshot wait on a blocked script.
+      const firstPaint = await browser.newPage({ ...options, javaScriptEnabled: false });
+      await firstPaint.goto(origin);
+      if (after) await firstPaint.locator("#startup-progress").waitFor();
+      await screenshot(firstPaint, "first-paint");
+      await firstPaint.close();
+
+      const page = await browser.newPage(options);
       page.setDefaultTimeout(6000);
       const errors = [];
       page.on("pageerror", error => errors.push(error.message));
       await page.routeWebSocket("**/phone", socket => socket.close());
-      const shot = name => page.screenshot({ path: path.join(output, `dsG-${phase}-${name}-${colorScheme}.png`), scale: "css" });
+      const shot = name => screenshot(page, name);
       let release, connecting = true, unauthorized = false, empty = false, detailStatus;
       const connected = page.getByText(after ? "接続した" : "接続しました", { exact: true });
       const firstList = new Promise(resolve => { release = resolve; });
@@ -229,15 +238,7 @@ async function run() {
         if (connecting) await firstList;
         return route.continue();
       });
-      let releaseStartup;
-      const startup = new Promise(resolve => { releaseStartup = resolve; });
-      await page.route("**/startup.js", async route => { await startup; await route.continue(); });
-      const startupRequested = page.waitForRequest("**/startup.js");
       await page.goto(origin + "/#k=fixture-invite-for-webkit", { waitUntil: "commit" });
-      await startupRequested;
-      if (after) await page.locator("#startup-progress").waitFor();
-      try { await shot("first-paint"); }
-      finally { releaseStartup(); }
       const connection = after ? page.locator("#startup-label") : page.getByText("接続中…", { exact: true });
       await connection.waitFor();
       if (after) {
