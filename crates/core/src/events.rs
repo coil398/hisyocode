@@ -19,7 +19,27 @@ use crate::agent::{
 };
 use crate::session::Timestamp;
 
-const IO: &str = "events file";
+const FULL: &str = "会話の履歴を保存できない: ディスクの空きが足りない";
+const DENIED: &str = "会話の履歴を読み書きできない: ~/.hisyocode/events の権限がない";
+const READ_ONLY: &str = "会話の履歴を保存できない: ディスクが読み取り専用になっている";
+const CORRUPT: &str = "会話の履歴を読めない: ファイルに壊れた行がある";
+const NOT_DIR: &str = "会話の履歴を保存できない: ~/.hisyocode/events がフォルダではない";
+const ENCODE: &str = "会話の履歴を保存できない: イベントを書き出せない";
+const OTHER: &str = "会話の履歴（~/.hisyocode/events）を読み書きできない";
+
+/// OS のエラーを利用者が対処できる言葉にする。元のエラーはデバッグログに残す。
+fn io(err: std::io::Error) -> &'static str {
+    use std::io::ErrorKind;
+    crate::dlog::err("events.io", &err.to_string());
+    match err.kind() {
+        ErrorKind::StorageFull | ErrorKind::QuotaExceeded => FULL,
+        ErrorKind::PermissionDenied => DENIED,
+        ErrorKind::ReadOnlyFilesystem => READ_ONLY,
+        ErrorKind::InvalidData => CORRUPT,
+        ErrorKind::NotADirectory => NOT_DIR,
+        _ => OTHER,
+    }
+}
 const INVALID: &str = "invalid thread id";
 const DAY_MS: u64 = 86_400_000;
 
@@ -48,11 +68,11 @@ pub fn append(base: &Path, event: &ThreadEvent) -> Result<(), &'static str> {
     if let Some(dir) = path.parent() {
         ensure_dir(dir)?;
     }
-    let mut line = serde_json::to_vec(&capped).map_err(|_| IO)?;
+    let mut line = serde_json::to_vec(&capped).map_err(|_| ENCODE)?;
     line.push(b'\n');
     let mut file = open_append(&path)?;
-    file.write_all(&line).map_err(|_| IO)?;
-    file.sync_all().map_err(|_| IO)?;
+    file.write_all(&line).map_err(io)?;
+    file.sync_all().map_err(io)?;
     let _ = crate::event_replay::cap_file(base, &capped.thread_id.0);
     Ok(())
 }
@@ -77,7 +97,7 @@ fn store_output_images(base: &Path, event: &mut AgentEvent) -> Result<(), &'stat
         let name = format!("{:x}.{}", Sha256::digest(&bytes), format.extension());
         let path = dir.join(name);
         if let Ok(file) = OpenOptions::new().write(true).open(&path) {
-            file.set_modified(std::time::SystemTime::now()).map_err(|_| IO)?;
+            file.set_modified(std::time::SystemTime::now()).map_err(io)?;
         } else {
             save_atomic(&dir, &path, &bytes)?;
         }
@@ -270,11 +290,11 @@ fn read_log(path: &Path) -> Result<Vec<ThreadEvent>, &'static str> {
     let file = match File::open(path) {
         Ok(file) => file,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(_) => return Err(IO),
+        Err(err) => return Err(io(err)),
     };
     let mut out = Vec::new();
     for line in BufReader::new(file).lines() {
-        let line = line.map_err(|_| IO)?;
+        let line = line.map_err(io)?;
         if line.trim().is_empty() {
             continue;
         }
@@ -302,16 +322,16 @@ fn prune_file(path: &Path, cutoff: Timestamp) -> Result<u32, &'static str> {
         return Ok(0);
     }
     if keep.is_empty() {
-        fs::remove_file(path).map_err(|_| IO)?;
+        fs::remove_file(path).map_err(io)?;
         return Ok(dropped);
     }
     let mut bytes = Vec::new();
     for event in &keep {
-        let line = serde_json::to_string(event).map_err(|_| IO)?;
+        let line = serde_json::to_string(event).map_err(|_| ENCODE)?;
         bytes.extend_from_slice(line.as_bytes());
         bytes.push(b'\n');
     }
-    let dir = path.parent().ok_or(IO)?;
+    let dir = path.parent().ok_or(OTHER)?;
     save_atomic(dir, path, &bytes)?;
     Ok(dropped)
 }
@@ -323,10 +343,10 @@ fn list_logs(root: &Path) -> Result<Vec<PathBuf>, &'static str> {
         let entries = match fs::read_dir(&dir) {
             Ok(entries) => entries,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(_) => return Err(IO),
+            Err(err) => return Err(io(err)),
         };
         for entry in entries {
-            let entry = entry.map_err(|_| IO)?;
+            let entry = entry.map_err(io)?;
             let path = entry.path();
             if path.is_dir() {
                 stack.push(path);
@@ -340,13 +360,13 @@ fn list_logs(root: &Path) -> Result<Vec<PathBuf>, &'static str> {
 
 pub fn ensure_dir(dir: &Path) -> Result<(), &'static str> {
     if dir.exists() && !dir.is_dir() {
-        return Err(IO);
+        return Err(NOT_DIR);
     }
-    fs::create_dir_all(dir).map_err(|_| IO)?;
+    fs::create_dir_all(dir).map_err(io)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(|_| IO)?;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(io)?;
     }
     Ok(())
 }
@@ -359,11 +379,11 @@ fn open_append(path: &Path) -> Result<File, &'static str> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    let file = opts.open(path).map_err(|_| IO)?;
+    let file = opts.open(path).map_err(io)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|_| IO)?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(io)?;
     }
     Ok(file)
 }
@@ -376,31 +396,31 @@ fn open_private(path: &Path) -> Result<File, &'static str> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    let file = opts.open(path).map_err(|_| IO)?;
+    let file = opts.open(path).map_err(io)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|_| IO)?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(io)?;
     }
     Ok(file)
 }
 
 #[cfg(unix)]
 fn publish(tmp: &Path, dest: &Path) -> Result<(), &'static str> {
-    fs::rename(tmp, dest).map_err(|_| IO)
+    fs::rename(tmp, dest).map_err(io)
 }
 
 #[cfg(not(unix))]
 fn publish(tmp: &Path, dest: &Path) -> Result<(), &'static str> {
-    fs::rename(tmp, dest).map_err(|_| IO)
+    fs::rename(tmp, dest).map_err(io)
 }
 
 pub fn save_atomic(dir: &Path, dest: &Path, bytes: &[u8]) -> Result<(), &'static str> {
     let tmp = dir.join(tmp_name());
     let result = (|| {
         let mut file = open_private(&tmp)?;
-        file.write_all(bytes).map_err(|_| IO)?;
-        file.sync_all().map_err(|_| IO)?;
+        file.write_all(bytes).map_err(io)?;
+        file.sync_all().map_err(io)?;
         drop(file);
         publish(&tmp, dest)
     })();
@@ -445,6 +465,32 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn io_errors_name_the_cause() {
+        use std::io::{Error, ErrorKind};
+        assert_eq!(io(Error::from_raw_os_error(28)), FULL); // ENOSPC
+        assert_eq!(io(Error::from(ErrorKind::PermissionDenied)), DENIED);
+        assert_eq!(io(Error::from(ErrorKind::ReadOnlyFilesystem)), READ_ONLY);
+        assert_eq!(io(Error::from(ErrorKind::Other)), OTHER);
+    }
+
+    #[test]
+    fn invalid_utf8_reports_a_corrupt_file() {
+        let tmp = Tmp::new("utf8");
+        let path = log_path(&tmp.0, "bad").unwrap();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, b"\xff\xfe\n").unwrap();
+        assert_eq!(load(&tmp.0, "bad").unwrap_err(), CORRUPT);
+    }
+
+    #[test]
+    fn a_file_where_the_events_dir_should_be_is_named() {
+        let tmp = Tmp::new("notdir");
+        fs::create_dir_all(tmp.0.join(".hisyocode")).unwrap();
+        fs::write(events_dir(&tmp.0), b"").unwrap();
+        assert_eq!(append(&tmp.0, &ev("x", 1, 1, "a")).unwrap_err(), NOT_DIR);
     }
 
     fn ev(thread: &str, seq: u64, at: Timestamp, text: &str) -> ThreadEvent {
