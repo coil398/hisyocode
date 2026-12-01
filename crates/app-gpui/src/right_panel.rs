@@ -33,13 +33,16 @@ use crate::{session_list, theme::{self, single_line}, ui::{self, icon_button, Bu
 mod hooks;
 use hooks::{Disclosure, HookRow};
 
+#[path = "mcp_panel.rs"]
+mod mcp;
+
 #[path = "shell_subagents.rs"]
 mod shell_subagents;
 use shell_subagents::ShellSubagents;
 
 pub(super) use hisyocode_core::ui_prefs::PanelTab;
 
-const TABS: [(PanelTab, &str); 10] = [
+const TABS: [(PanelTab, &str); 11] = [
     (PanelTab::Files, "ファイル"),
     (PanelTab::Diff, "差分"),
     (PanelTab::Browser, "ブラウザ"),
@@ -50,6 +53,7 @@ const TABS: [(PanelTab, &str); 10] = [
     (PanelTab::Actions, "Actions"),
     (PanelTab::Hooks, "フック"),
     (PanelTab::Prompts, "プロンプト"),
+    (PanelTab::Mcp, "MCP"),
 ];
 
 #[derive(Default)]
@@ -69,6 +73,7 @@ pub(super) struct RightPanel {
     shell: ShellSubagents,
     filesystems: session_hooks::Filesystems,
     hooks: HookPanel,
+    mcp: mcp::McpPanel,
     prompts: PromptPanel,
     artifacts: Artifacts,
 }
@@ -306,6 +311,7 @@ impl RootView {
         self.sync_artifacts(cx);
         self.sync_session_hooks(cx);
         self.sync_session_prompts(cx);
+        self.sync_session_mcp(cx);
         if !self.desktop_services || window.is_window_active() {
             if !self.settings.open && !self.usage_page.open {
                 self.sync_browser_ports(cx);
@@ -428,6 +434,7 @@ impl RootView {
             PanelTab::Subagents => self.render_subagents_tab(theme, cx),
             PanelTab::Hooks => self.render_hooks_tab(theme, cx),
             PanelTab::Prompts => self.render_prompts_tab(theme, cx),
+            PanelTab::Mcp => self.render_mcp_tab(theme, cx),
             PanelTab::Worker => self.render_agy_worker_tab(theme, cx),
             PanelTab::Issue | PanelTab::Pull | PanelTab::Actions => self.render_github_tab(tab, theme, cx),
             PanelTab::Hermes => self.render_hermes_right_panel(theme, cx),
@@ -2088,6 +2095,35 @@ mod tests {
             path: format!(r"\\wsl.localhost\Ubuntu\home\fixture\.claude\projects\fixture\{id}.jsonl"),
             ..Default::default()
         })
+    }
+
+    #[gpui::test]
+    fn mcp_tab_lists_servers_the_selected_session_loads(cx: &mut gpui::TestAppContext) {
+        let project = tempfile::tempdir().unwrap();
+        fs::write(
+            project.path().join(".mcp.json"),
+            r#"{"mcpServers":{"fixture-server":{"command":"fixture-mcp","args":["--stdio"],"env":{"SECRET":"hidden"}}}}"#,
+        ).unwrap();
+        let cwd = project.path().to_owned();
+        let (view, cx) = cx.add_window_view(move |_, _| {
+            let mut claude = session("claude", "Claude", TurnStatus::Completed);
+            claude.agent = AgentKind::Claude;
+            claude.cwd = Some(cwd);
+            let mut root = RootView::with_sessions(vec![claude]);
+            root.list.select(0);
+            root.show_panel_tab(PanelTab::Mcp);
+            root
+        });
+        cx.simulate_resize(gpui::size(px(1200.), px(720.)));
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        cx.run_until_parked();
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        view.read_with(cx, |root, _| {
+            let rows = root.right_panel.mcp.rows();
+            let row = rows.iter().find(|row| row.server.name == "fixture-server").unwrap();
+            assert_eq!(row.target.as_deref(), Some("fixture-mcp --stdio"));
+        });
+        assert!(cx.debug_bounds("mcp-server").is_some());
     }
 
     #[gpui::test]

@@ -443,9 +443,12 @@ fn start_live(
     if profile.is_some() {
         overrides.extend(["-c", crate::account_profiles::CODEX_FILE_AUTH, "-c", r#"model_provider="openai""#].map(String::from));
     }
-    let launch = app_server_launch(
+    let mut launch = app_server_launch(
         &params.location, Some(cwd.clone()), HostOs::current(), overrides, profile.as_ref(),
     )?;
+    if let Some(endpoint) = crate::mcp_selection::hisyocode_endpoint(&params.location) {
+        launch.env.push((crate::mcp_selection::HISYOCODE_TOKEN_ENV.into(), endpoint.token));
+    }
     let rpc = Arc::new(RpcClient::spawn_for(&launch, WireStyle::Lite, "codex", &params)?);
     let incoming = match rpc.take_incoming() {
         Some(rx) => rx,

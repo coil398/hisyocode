@@ -511,6 +511,9 @@ impl Settings {
     }
 
     fn apply_started(&mut self, started: StartedServer) {
+        if started.loopback {
+            self.offer_own_mcp(started.port);
+        }
         self.error = None;
         self.port = Some(started.port);
         self.lan_ips = started.ips;
@@ -677,7 +680,26 @@ impl Settings {
         Ok(())
     }
 
+    /// Lets agents started from hisyocode manage hisyocode's threads through its MCP server.
+    fn offer_own_mcp(&mut self, port: u16) {
+        const NAME: &str = "hisyocode 内のエージェント";
+        let now = std::time::SystemTime::now();
+        let auth = &self.mcp.auth;
+        for grant in auth.grants(now).unwrap_or_default() {
+            if grant.client_name == NAME && !grant.oauth {
+                let _ = auth.revoke(&grant.id);
+            }
+        }
+        match auth.issue_bearer(NAME, hisyocode_server::mcp_auth::Scope::Supervised, now) {
+            Ok(token) => hisyocode_core::mcp_selection::set_hisyocode_endpoint(Some(
+                hisyocode_core::mcp_selection::Endpoint { url: format!("http://127.0.0.1:{port}/mcp"), token },
+            )),
+            Err(error) => hisyocode_core::dlog::err("mcp.own_endpoint", &format!("{error:?}")),
+        }
+    }
+
     fn clear_share(&mut self) {
+        hisyocode_core::mcp_selection::set_hisyocode_endpoint(None);
         self.mcp.pending = None;
         self.mcp.issued = None;
         self.phone_invite = None;
