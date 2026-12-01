@@ -770,8 +770,6 @@ fn message_bubble(
         .rounded(crate::theme::R_LG)
         .text_size(crate::theme::TEXT_BASE)
         .line_height(gpui::relative(1.6))
-        .relative()
-        .group(group)
         .child(content);
     // 相手の発言は囲まずに本文として置く（カードを重ねない）。自分の発言だけ控えめな面に載せる。
     let bubble = if mine {
@@ -785,12 +783,20 @@ fn message_bubble(
     } else {
         bubble.px(px(0.)).py_0().debug_selector(|| "assistant-message".into())
     };
+    // 操作は吹き出しの下に確保した行へ出す（吹き出しの中に重ねると最後の行を隠す）。
     div()
         .flex()
+        .flex_col()
         .w_full()
         .min_w(px(0.))
-        .when(mine, |row| row.justify_end())
-        .child(bubble.child(footer))
+        .group(group)
+        .child(div()
+            .flex()
+            .w_full()
+            .min_w(px(0.))
+            .when(mine, |row| row.justify_end())
+            .child(bubble))
+        .child(footer)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1439,12 +1445,13 @@ fn message_footer(
                         cx.notify();
                     })))
         });
-    div().relative().flex().w_full().min_w(px(0.)).items_center().justify_end().gap_2()
+    div().flex().w_full().min_w(px(0.)).items_center().justify_end().gap_2()
+        .when(has_actions, |row| row.h(crate::theme::CONTROL_SM_H))
         .when(interrupted, |row| row.child(div().text_size(crate::theme::TEXT_MICRO)
             .text_color(rgb(theme.fg[2])).child("中断")
             .debug_selector(|| "transcript-message-interrupted".into())))
         .when(has_actions, |row| row.child(
-            div().absolute().bottom_0().right_0().invisible()
+            div().invisible()
                 .group_hover(group.clone(), |style| style.visible())
                 .child(crate::ui::surface_motion(
                     SharedString::from(group), actions,

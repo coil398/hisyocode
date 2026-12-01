@@ -9734,7 +9734,10 @@ mod tests {
         let user = cx.debug_bounds("user-message-bubble").unwrap();
         cx.simulate_mouse_move(user.center(), None, gpui::Modifiers::default());
         draw(cx);
-        assert!(cx.debug_bounds("transcript-edit-from").is_some());
+        let edit = cx.debug_bounds("transcript-edit-from").unwrap();
+        assert!(edit.top() >= user.bottom(), "actions {edit:?} overlap the bubble {user:?}");
+        let cite = cx.debug_bounds("transcript-cite").unwrap();
+        assert!(cite.top() >= user.bottom(), "actions {cite:?} overlap the bubble {user:?}");
     }
 
     #[gpui::test]
