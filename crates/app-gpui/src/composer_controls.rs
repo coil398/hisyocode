@@ -846,6 +846,11 @@ impl RootView {
         model.effort_or_default(self.chosen_effort().as_deref()).map(str::to_owned)
     }
 
+    /// 送信欄に出す思考量。選んでおらず既定も分からないモデルは空文字（目盛りを全部空で出す）。
+    pub(super) fn displayed_effort(&self) -> Option<String> {
+        self.current_effort().or_else(|| (!self.effort_levels().is_empty()).then(String::new))
+    }
+
     pub fn current_permission(&self) -> PermissionMode {
         if self.new_composer() || self.displayed_key().is_none() {
             return self.composer.permission.clone();
@@ -2371,6 +2376,24 @@ mod tests {
                 assert_eq!(restored.account_profile, params.account_profile);
             });
         }
+    }
+
+    #[test]
+    fn effort_shows_as_default_when_the_model_reports_no_default() {
+        let mut root = RootView::with_sessions(vec![]);
+        root.open_new_thread().unwrap();
+        root.new_thread.provider = Some(ProviderId("claude".into()));
+        // Claude はモデルの既定の思考量を返さない。
+        catalog(&mut root, "claude", Location::Native, vec![model("opus", "Opus 5.5", true)]);
+        assert_eq!(root.current_effort(), None);
+        assert_eq!(root.displayed_effort().as_deref(), Some(""));
+        root.composer.effort = Some(parse_reasoning_effort("high".into()));
+        assert_eq!(root.displayed_effort().as_deref(), Some("high"));
+        let mut root = RootView::with_sessions(vec![]);
+        root.open_new_thread().unwrap();
+        root.new_thread.provider = Some(ProviderId("claude".into()));
+        catalog(&mut root, "claude", Location::Native, vec![Model { efforts: Vec::new(), ..model("haiku", "Haiku", true) }]);
+        assert_eq!(root.displayed_effort(), None);
     }
 
     #[test]

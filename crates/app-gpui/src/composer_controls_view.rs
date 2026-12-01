@@ -206,7 +206,7 @@ impl RootView {
         } else {
             156.
         };
-        let effort = self.current_effort();
+        let effort = self.displayed_effort();
         let model_width =
             (text_width(&model_trigger, window) + 16. + if effort.is_some() { 34. } else { 0. })
                 .min(if compact { 174. } else { 252. });
@@ -305,8 +305,14 @@ impl RootView {
                     .child(
                         crate::ui::button_shell("composer-model", ButtonVariant::Ghost, false, true, theme)
                         .h(CONTROL_SM_H).px(SP_2)
-                        .tooltip(crate::theme::tooltip(provider_label
-                            .map_or_else(|| model_trigger.clone(), |provider| format!("{provider} · {model_label}"))))
+                        .tooltip(crate::theme::tooltip({
+                            let label = provider_label
+                                .map_or_else(|| model_trigger.clone(), |provider| format!("{provider} · {model_label}"));
+                            match effort.as_deref() {
+                                Some("") => format!("{label} · 思考量は既定"),
+                                _ => label,
+                            }
+                        }))
                         .debug_selector(|| "composer-model".into())
                         .min_w_0()
                         .max_w(px(if compact { 174. } else { 252. }))
