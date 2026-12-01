@@ -1778,14 +1778,14 @@ impl RootView {
                     cx.notify();
                 }
                 Err(error) => {
+                    // Failed threads stay eligible, so every failure needs a pause.
                     let retry = match error.as_str() {
-                        "spawn" | "location" => Some(Duration::from_secs(5 * 60)),
-                        "timeout" => Some(Duration::from_secs(60)),
-                        _ => None,
+                        "timeout" => Duration::from_secs(60),
+                        "spawn" | "location" => Duration::from_secs(5 * 60),
+                        "cli_exit" | "account" => Duration::from_secs(10 * 60),
+                        _ => Duration::from_secs(2 * 60),
                     };
-                    if let Some(retry) = retry {
-                        self.refresh.title_retry.insert(job.provider_location, now + retry);
-                    }
+                    self.refresh.title_retry.insert(job.provider_location, now + retry);
                     if job.explicit {
                         self.last_error = Some("タイトルを生成できなかった".into());
                         cx.notify();
@@ -1822,10 +1822,14 @@ impl RootView {
             self.sidebar.persist_title_change(undo);
         }
         let id = key.0.clone();
+        let native_id = session.id.0.clone();
         match ThreadJob::spawn("thread.title", move || {
             let started = std::time::Instant::now();
             let instructions = titles::load_instructions(&home);
-            let result = titles::TitleCli.generate(&agent, &location, &input, &instructions);
+            // Use the account the thread runs on, not whatever login the CLI defaults to.
+            let account = hisyocode_core::event_replay::load_meta(&home, &native_id)
+                .and_then(|meta| meta.account_profile);
+            let result = titles::TitleCli.generate(&home, &agent, &location, account.as_deref(), &input, &instructions);
             hisyocode_core::dlog::kv("thread.title.generate", &[
                 ("thread", &id),
                 ("provider", session_list::runtime_name(&agent)),
