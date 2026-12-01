@@ -49,6 +49,15 @@ fn wrap(text: &str, clusters: &[(usize, Pixels)], limit: Pixels) -> Vec<Range<us
         }
         word_start = word_end;
     }
+    // 禁則で折れる所がない（「？？？…」など）とき、はみ出さないよう cluster の前で折る。
+    // 開き括弧の直後では折らない。句読点が1つだけなら行末にぶら下げる。
+    let forced = |start: usize, i: usize| {
+        let opener = text[clusters[start].0..clusters[i].0].chars().rev()
+            .find(|ch| !ch.is_whitespace()).is_some_and(|ch| NO_END.contains(ch));
+        let hanging = NO_START.contains(starts[i])
+            && starts.get(i + 1).is_none_or(|next| !NO_START.contains(*next));
+        (i > start && !opener && !hanging).then_some(i)
+    };
     let mut ranges = Vec::new();
     let mut start = 0;
     while start < clusters.len() {
@@ -61,7 +70,7 @@ fn wrap(text: &str, clusters: &[(usize, Pixels)], limit: Pixels) -> Vec<Range<us
             width += clusters[i].1;
             let Some(&next) = starts.get(i + 1) else {
                 if width > limit && !starts[i].is_whitespace() {
-                    end = soft.or(hard).unwrap_or(end);
+                    end = soft.or(hard).or_else(|| forced(start, i)).unwrap_or(end);
                 }
                 break;
             };
@@ -81,6 +90,10 @@ fn wrap(text: &str, clusters: &[(usize, Pixels)], limit: Pixels) -> Vec<Range<us
                 }
                 if legal {
                     end = i + 1;
+                    break;
+                }
+                if let Some(fit) = forced(start, i) {
+                    end = fit;
                     break;
                 }
             }
@@ -500,7 +513,15 @@ mod tests {
             let text = format!("あ{ch}い");
             assert_eq!(lines(&text, 2.), ["あ", &format!("{ch}い")]);
         }
-        assert_eq!(lines("「あ」、", 1.), ["「あ」、"]);
+        assert_eq!(lines("「あ」、", 2.), ["「あ", "」、"]);
+    }
+
+    #[test]
+    fn breaks_a_run_that_kinsoku_cannot_break_instead_of_overflowing() {
+        let text = format!("なんで続けちゃダメなことあるの{}", "？".repeat(12));
+        let wrapped = lines(&text, 10.);
+        assert_eq!(wrapped.concat(), text);
+        assert!(wrapped.iter().all(|line| line.chars().count() <= 10), "{wrapped:?}");
     }
 
     #[test]
