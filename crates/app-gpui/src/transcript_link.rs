@@ -154,8 +154,10 @@ fn looks_like_path(path: &str, line: Option<usize>) -> bool {
     let has_extension = filename.rsplit_once('.').is_some_and(|(stem, ext)| {
         !stem.is_empty() && !ext.is_empty() && ext.chars().all(|ch| ch.is_ascii_alphanumeric())
     });
+    // `/compact` is a slash command, not a root-level file.
+    let slash_command = path.starts_with('/') && !path[1..].contains('/') && !has_extension;
     drive_path(path)
-        || ["/", "~/", "./", "../", "\\\\"]
+        || !slash_command && ["/", "~/", "./", "../", "\\\\"]
             .iter()
             .any(|prefix| path.starts_with(prefix))
         || has_extension && (line.is_some() || path.contains(['/', '\\']))
@@ -285,6 +287,8 @@ mod tests {
             );
             assert_eq!(target.tooltip(), with_line(path, Some(line)));
         }
+        assert!(Target::parse("/compact", false).is_none());
+        assert!(Target::parse("/tmp/a", false).is_some());
         assert!(Target::parse("javascript:alert(1)", true).is_none());
         assert!(Target::parse("file://another-host/a.rs", true).is_none());
         assert!(Target::parse("file:///tmp/%00", true).is_none());
