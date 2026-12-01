@@ -7,7 +7,6 @@ pub enum Page {
     Providers,
     Plugins,
     Mcp,
-    Permissions,
     Keys,
     Connection,
     Sharing,
@@ -18,11 +17,10 @@ pub enum Page {
 }
 
 impl Page {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 11] = [
         Self::General,
         Self::Providers,
         Self::Plugins,
-        Self::Permissions,
         Self::Keys,
         Self::Connection,
         Self::Sharing,
@@ -40,7 +38,6 @@ impl Page {
             Self::Providers => "providers",
             Self::Plugins => "plugins",
             Self::Mcp => "agent-mcp",
-            Self::Permissions => "permissions",
             Self::Keys => "keys",
             Self::Connection => "connection",
             Self::Sharing => "sharing",
@@ -57,7 +54,6 @@ impl Page {
             Self::Providers => "プロバイダー",
             Self::Plugins => "プラグイン",
             Self::Mcp => "MCP",
-            Self::Permissions => "権限",
             Self::Keys => "キー",
             Self::Connection => "接続",
             Self::Sharing => "共有とアクセス",
@@ -82,16 +78,6 @@ impl Page {
                         Row("text-size", "文字の大きさ", ""),
                         Row("reduced-motion", "動きを減らす", ""),
                         Row("language", "言語", ""),
-                        Row(
-                            "plugins-visibility",
-                            "サイドバーにプラグインを出す",
-                            "接続中のプラグインを一覧に出す",
-                        ),
-                        Row(
-                            "plugins-position",
-                            "プラグインの位置",
-                            "ワークスペースの上か下に出す",
-                        ),
                         Row("settings.toggleResources", "リソース使用量を表示", ""),
                         Row("workspace.toggleGrouping", "ワークスペースでまとめる", ""),
                     ],
@@ -104,20 +90,21 @@ impl Page {
                             "worktree を自動で作る",
                             "新規スレッドを別の worktree で開始",
                         ),
+                        Row("default-permission", "既定の承認方法", ""),
                         Row("features.toggleAutoTitle", "タイトルを自動で付ける", ""),
-                        Row("titles.setInstructions", "タイトルの指示文", ""),
-                        Row("features.toggleWorking", "実行中の見出し", ""),
+                        Row("titles.setInstructions", "タイトルの付け方", ""),
+                        Row("features.toggleWorking", "実行中の内容を見出しに出す", ""),
                         Row(
                             "features.toggleSendKey",
                             "Shift+Enter で送信",
                             "オフなら Enter で送信、Shift+Enter で改行",
                         ),
                         Row("features.toggleAutoPrLink", "PR を自動でひも付ける", ""),
-                        Row("features.toggleSuggest", "次の入力を提案", ""),
+                        Row("features.toggleSuggest", "次に送る文を提案", ""),
                         Row(
                             "features.toggleAutoSettle",
-                            "自動完了",
-                            "応答後に自動で完了",
+                            "応答が終わったら完了にする",
+                            "",
                         ),
                         Row("features.toggleAutoCompact", "会話を自動で圧縮", ""),
                         Row("compact-threshold", "圧縮を始める使用率", ""),
@@ -150,9 +137,9 @@ impl Page {
             ],
             Self::Providers => &[
                 Group::Settings(
-                    "この PC と WSL",
+                    "インストールとログイン",
                     &[
-                        Row("provider-status", "導入・ログイン状態", ""),
+                        Row("provider-status", "再確認", ""),
                         Row("provider-versions", "プロバイダーのバージョン", ""),
                     ],
                 ),
@@ -170,37 +157,32 @@ impl Page {
                 ),
             ],
             Self::Plugins => &[
+                Group::Settings(
+                    "サイドバー",
+                    &[
+                        Row("plugins-visibility", "サイドバーに出す", ""),
+                        Row("plugins-position", "サイドバーでの位置", ""),
+                    ],
+                ),
                 Group::BuiltinPlugins,
                 Group::Settings(
                     "Web プラグイン",
                     &[Row("plugins-custom", "カスタムプラグイン", "")],
                 ),
             ],
-            Self::Permissions => &[Group::Settings(
-                "新規スレッド",
-                &[Row("default-permission", "既定の承認方法", "")],
-            )],
             Self::Keys => &[Group::Settings(
-                "ショートカット",
+                "",
                 &[
-                    Row("keys.reset", "キー割り当ての初期化", ""),
                     Row("keys.list", "キー割り当て", ""),
+                    Row("keys.reset", "すべて初期値に戻す", ""),
                 ],
             )],
             Self::Connection => &[
                 Group::Settings(
                     "この PC",
                     &[
-                        Row(
-                            "listen-scope",
-                            "他の端末からつなぐ",
-                            "スマホや他の PC からこの PC を使えるようにする",
-                        ),
-                        Row(
-                            "connection-autostart",
-                            "起動時につなぐ",
-                            "hisyocode を開いたら自動でつなげる状態にする",
-                        ),
+                        Row("listen-scope", "ほかの端末から使う", ""),
+                        Row("connection-autostart", "起動したら待ち受ける", ""),
                         Row("connection-details", "詳細", ""),
                         Row(
                             "server",
@@ -217,16 +199,11 @@ impl Page {
                     ],
                 ),
                 Group::Settings(
-                    "スマホ",
+                    "ほかの端末",
                     &[
-                        Row("phone-pair", "スマホをつなぐ", ""),
+                        Row("phone-pair", "スマホ", ""),
                         Row("phone-devices", "つないだ端末", ""),
-                    ],
-                ),
-                Group::Settings(
-                    "他の PC",
-                    &[
-                        Row("link-url", "他の PC とつなぐ", ""),
+                        Row("link-url", "ほかの PC", ""),
                         Row("linked-pcs", "つないだ PC", ""),
                     ],
                 ),
@@ -245,7 +222,7 @@ impl Page {
                         ),
                     ],
                 ),
-                Group::Settings("", &[Row("usage", "使用量", "")]),
+                Group::Settings("使用量", &[Row("usage", "合計", "")]),
                 Group::Settings("保存領域", &[Row("storage.organize", "ストレージ", "使用量の確認と不要データの整理")]),
             ],
             Self::About => &[Group::Settings(
@@ -264,11 +241,7 @@ impl Page {
                 "",
                 &[
                     Row("project.identity", "プロジェクト", ""),
-                    Row(
-                        "project-providers",
-                        "このプロジェクトで使うプロバイダー",
-                        "使う AI を切り替える",
-                    ),
+                    Row("project-providers", "使うプロバイダー", ""),
                     Row("repository", "リポジトリ", ""),
                     Row("diff-comments", "差分コメント", ""),
                     Row("project-actions", "アクション", ""),
@@ -353,15 +326,10 @@ impl Row {
 }
 
 pub fn layer_description(description: &str, flag: &settings_layers::ResolvedFlag) -> String {
-    let layer = match (flag.mixed, flag.source) {
-        (true, source) => format!("設定が競合 · {}", source.label()),
-        (false, Layer::Default) => return description.into(),
-        (false, source) => source.label().into(),
-    };
-    if description.is_empty() {
-        layer
-    } else {
-        format!("{description} · {layer}")
+    match (flag.source, description) {
+        (Layer::Project, "") => "このプロジェクトだけ".into(),
+        (Layer::Project, text) => format!("{text} · このプロジェクトだけ"),
+        _ => description.into(),
     }
 }
 
@@ -463,7 +431,7 @@ pub fn permission_text(mode: &crate::session::PermissionMode) -> (&'static str, 
 }
 
 pub fn plugin_name(desc: &sidebar_plugins::PluginDescriptor) -> String {
-    format!("{} をつなぐ", desc.name)
+    desc.name.clone()
 }
 
 pub const PROJECT_NAME: &str = "名前を編集";
@@ -599,7 +567,7 @@ impl Snapshot<'_> {
         for page in Page::ALL {
             if !matches!(
                 page,
-                Page::General | Page::Providers | Page::Plugins | Page::Permissions | Page::Project
+                Page::General | Page::Providers | Page::Plugins | Page::Project
             ) {
                 continue;
             }

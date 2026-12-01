@@ -957,6 +957,9 @@ impl RootView {
             }
             return Ok(());
         }
+        if normalized == "escape" && self.settings.open && self.settings.menu.take().is_some() {
+            return Ok(());
+        }
         if normalized == "escape" && self.settings.open && !self.palette.open && self.pending_confirm.is_none() {
             if self.settings.account_form.take().is_some() {
                 return Ok(());
@@ -1595,6 +1598,7 @@ impl RootView {
             "project.archive" => self.set_project_archived(true),
             "project.unarchive" => self.set_project_archived(false),
             "keys.bind" => self.bind_key(),
+            "keys.replace" => self.replace_settings_key(),
             "keys.unassign" => self.unassign_key(),
             "keys.reset" => self.reset_keys(),
             "keys.list" => self.list_keys(),
@@ -1770,6 +1774,7 @@ impl RootView {
 
     pub(crate) fn edit_settings_key(&mut self, command: &'static str) {
         let _ = self.dispatch("palette.open");
+        self.settings.key_edit = None;
         self.palette.argument = crate::palette::argument_prompt(command);
         self.palette.edit_query(String::new());
     }
@@ -4825,6 +4830,17 @@ impl RootView {
         Ok(())
     }
 
+    pub(crate) fn revoke_project_actions(&mut self) -> Result<(), String> {
+        let project = self.action_project()?;
+        let home = self
+            .term_base
+            .clone()
+            .unwrap_or_else(hisyocode_core::sys::home_dir);
+        self.save_state_file("preferences.action.permission", move || {
+            project_actions::set_permission(&home, &project, false)
+        })
+    }
+
     fn add_project_action(&mut self) -> Result<(), String> {
         let cwd = project_actions::config_root(&self.action_project()?)?;
         let query = self.palette_query();
@@ -5912,6 +5928,24 @@ impl RootView {
         self.settings.data_generation += 1;
         self.fill.note(format!("キーを割り当てた: {keys} → {command}"));
         self.palette.close();
+        Ok(())
+    }
+
+    fn replace_settings_key(&mut self) -> Result<(), String> {
+        let (previous, command) = self
+            .settings
+            .key_edit
+            .as_ref()
+            .ok_or("変更するキーを選ぶ")?;
+        crate::keys::bind_replacing(
+            &hisyocode_core::sys::home_dir(),
+            &self.palette_query(),
+            command,
+            Some(previous),
+        )?;
+        self.settings.key_edit = None;
+        self.settings.data_generation += 1;
+        self.fill.note("キーを変更した");
         Ok(())
     }
 
@@ -8057,7 +8091,12 @@ fn command_button_with_tooltip(
 }
 
 impl RootView {
-    fn activate_from_button(&mut self, command: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn activate_from_button(
+        &mut self,
+        command: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.composer_menu = None;
         self.last_error = self.activate_command(command).err();
         if self.settings.open && !self.palette.open {
@@ -8889,7 +8928,7 @@ struct StartupData {
     home: std::path::PathBuf,
     fill: crate::fill::FillState,
     pairing_file: std::path::PathBuf,
-    theme: (bool, ThemePreset),
+    theme: (crate::settings::ThemeMode, ThemePreset),
     lan_ips: Vec<String>,
     connection: crate::settings::ConnectionPreferences,
     remotes: Result<Vec<Remote>, String>,
@@ -8928,7 +8967,13 @@ fn open_window(cx: &mut App, startup: StartupData, monitor: Arc<ui_diagnostics::
                 setting: startup.fill.prefs.reduced_motion,
             });
             let root = cx.new(|cx| {
-                let settings = Settings::from_startup(startup.pairing_file, startup.theme, startup.lan_ips, startup.connection);
+                let mut settings = Settings::from_startup(
+                    startup.pairing_file,
+                    startup.theme,
+                    startup.lan_ips,
+                    startup.connection,
+                );
+                settings.apply_system_theme(window, cx);
                 let mut root = RootView::with_startup(Vec::new(), startup.fill, settings);
                 root.focus_handle = Some(cx.focus_handle());
                 if let Some(handle) = root.focus_handle.as_ref() {
@@ -8945,6 +8990,11 @@ fn open_window(cx: &mut App, startup: StartupData, monitor: Arc<ui_diagnostics::
                 root.term_base = Some(home.clone());
                 root.unread = startup.unread;
                 root.unread.focused = window.is_window_active();
+                cx.observe_window_appearance(window, |root: &mut RootView, window, cx| {
+                    root.settings.apply_system_theme(window, cx);
+                    cx.notify();
+                })
+                .detach();
                 cx.observe_window_activation(window, |root: &mut RootView, window, cx| {
                     root.sync_unread_visibility(window);
                     if window.is_window_active() {
@@ -12922,6 +12972,9 @@ mod tests {
         cx.update(|window, cx| window.draw(cx).clear());
         cx.run_until_parked();
         cx.update(|window, cx| window.draw(cx).clear());
+        let trigger = cx.debug_bounds("settings-peer-menu").unwrap();
+        cx.simulate_click(trigger.center(), gpui::Modifiers::default());
+        cx.update(|window, cx| window.draw(cx).clear());
         let link = cx.debug_bounds("remote.link").unwrap();
         cx.simulate_click(link.center(), gpui::Modifiers::default());
         view.update(cx, |root, _| {
@@ -13349,11 +13402,11 @@ mod tests {
             root.handle_key("down").unwrap();
             assert_eq!(root.settings.page(), Page::Plugins);
             root.handle_key("down").unwrap();
-            assert_eq!(root.settings.page(), Page::Permissions);
+            assert_eq!(root.settings.page(), Page::Keys);
             cx.notify();
         });
         cx.update(|window, cx| window.draw(cx).clear());
-        assert!(cx.debug_bounds("settings-permission-確認なし").is_some());
+        assert!(cx.debug_bounds("settings-row-keys.list").is_some());
         let nav_focus = view.read_with(cx, |root, _| root.focus_handle.clone().unwrap());
         cx.simulate_keystrokes("tab");
         cx.update(|window, _| assert!(!nav_focus.is_focused(window)));
@@ -13914,7 +13967,7 @@ mod tests {
         let folder = sidebar_folder_group(&root, "その他");
         assert_eq!(sections[index - 2].0, format!("{folder}/working"));
         assert_eq!(sections[index - 1].0, format!("{folder}/settled"));
-        assert_eq!(sections[index].1, "DESKTOP-DEMO · 切断 · 再接続中");
+        assert_eq!(sections[index].1, "DESKTOP-DEMO · 再接続中");
         assert!(sections[index].2.is_empty());
         assert!(root.section_open("@demo"));
         assert_eq!(root.remotes[0].location_label(&Location::Native), "DESKTOP-DEMO");

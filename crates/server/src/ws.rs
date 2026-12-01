@@ -2102,7 +2102,8 @@ mod tests {
                 .find(|group| group["name"] == name).unwrap()["rows"].as_array().unwrap()
                 .iter().map(|row| row["id"].as_str().unwrap()).collect::<Vec<_>>()
         };
-        assert_eq!(group("general", "表示"), ["plugins-visibility", "plugins-position"]);
+        assert_eq!(group("plugins", "サイドバー"), ["plugins-visibility", "plugins-position"]);
+        assert!(group("general", "動き").contains(&"default-permission"));
         assert_eq!(group("plugins", "組み込み"), [
             "plugin.chatgpt", "plugin.claude", "plugin.gemini", "plugin.grok-bot",
             "plugin.dot", "plugin.muse", "plugin.hermes",
@@ -2136,7 +2137,7 @@ mod tests {
         assert_eq!(title["value"], false);
         assert_eq!(title["layer"], "プロジェクト");
         assert_eq!(title["conflict"], true);
-        assert!(title["description"].as_str().unwrap().contains("設定が競合"));
+        assert_eq!(title["description"], "このプロジェクトだけ");
 
         set("features.toggleWorking", json!(false));
         assert!(!ui_prefs::load(home.path()).show_working);

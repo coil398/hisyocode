@@ -9,12 +9,11 @@ use hisyocode_core::sidebar_plugins::{
     self, PluginBookmark, PluginDescriptor, PluginKind, SidebarBlock, SidebarPluginsConfig, SidebarPosition,
 };
 
-use super::{
-    button, disclosure_icon, input_field, plugin_url_field, workspaces, Focus, InputField,
-    RootView, Theme,
-};
 use super::plugin_host::{self, native_plugin, NativeState, NATIVE_PLUGINS};
 use super::sidebar_reorder::{drag_handle, reorder_handle, reorder_target, SidebarItem};
+use super::{
+    button, disclosure_icon, input_field, plugin_url_field, workspaces, InputField, RootView, Theme,
+};
 use crate::settings::{control_button, hint, setting_row, toggle_switch, Page};
 use crate::theme::single_line;
 use crate::ui::{icon, icon_button, icon_close_button, provider_logo, ButtonVariant, Icon};
@@ -1942,8 +1941,6 @@ impl RootView {
             .flex_col()
             .w_full()
             .min_w_0()
-            .border_b_1()
-            .border_color(rgb(theme.line))
             .child(setting_row(
                 label,
                 description,
@@ -1964,33 +1961,30 @@ impl RootView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let pos = self.plugins.config.position;
-        let control = div()
-            .flex()
-            .gap_1()
-            .child(
-                control_button(
+        let choices = crate::ui::segment_control("plugin-position", theme);
+        let control = choices.row(
+            [
+                (
+                    SidebarPosition::Top,
                     "plugins-pos-top",
-                    SidebarPosition::Top.label(),
-                    pos == SidebarPosition::Top,
-                    theme,
-                )
-                .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
-                    root.last_error = root.dispatch("plugins.position.top").err();
-                    cx.notify();
-                })),
-            )
-            .child(
-                control_button(
+                    "plugins.position.top",
+                ),
+                (
+                    SidebarPosition::Bottom,
                     "plugins-pos-bottom",
-                    SidebarPosition::Bottom.label(),
-                    pos == SidebarPosition::Bottom,
-                    theme,
-                )
-                .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
-                    root.last_error = root.dispatch("plugins.position.bottom").err();
-                    cx.notify();
-                })),
-            );
+                    "plugins.position.bottom",
+                ),
+            ]
+            .map(|(position, id, command)| {
+                choices
+                    .item(id, position.label(), pos == position, true)
+                    .debug_selector(move || id.into())
+                    .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                        root.last_error = root.dispatch(command).err();
+                        cx.notify();
+                    }))
+            }),
+        );
         div()
             .id(id)
             .debug_selector(|| "settings-row-plugins-position".into())
@@ -1998,8 +1992,6 @@ impl RootView {
             .flex_col()
             .w_full()
             .min_w_0()
-            .border_b_1()
-            .border_color(rgb(theme.line))
             .child(setting_row(
                 label,
                 description,
@@ -2054,117 +2046,104 @@ impl RootView {
                     .child(icon(Icon::Globe, px(14.), theme.fg[1]))
             });
 
-        let status = if enabled {
-            format!("接続中 · {}", sidebar_plugins::host_label(&saved_url))
-        } else {
-            "オフ".into()
-        };
-
+        let status = if enabled { "接続中" } else { "" };
+        let title = div()
+            .flex()
+            .items_center()
+            .gap(crate::theme::SP_1_5)
+            .child(logo)
+            .child(desc.name.clone());
+        let controls = div()
+            .flex()
+            .items_center()
+            .gap(crate::theme::SP_2)
+            .when(desc.mcp_client.is_some(), |row| {
+                row.child(
+                    control_button(
+                        format!("plugin-mcp-{}", desc.id),
+                        "MCP 共有を開く",
+                        false,
+                        theme,
+                    )
+                    .on_click(cx.listener(
+                        move |root, _: &ClickEvent, _, cx| {
+                            root.last_error = root.open_plugin_mcp(&mcp_id).err();
+                            cx.notify();
+                        },
+                    )),
+                )
+            })
+            .when(!desc.builtin, |row| {
+                row.child(
+                    control_button(format!("plugin-remove-{}", desc.id), "削除", false, theme)
+                        .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                            root.last_error = root.remove_custom_plugin(&del_id).err();
+                            cx.notify();
+                        })),
+                )
+            })
+            .child(
+                toggle_switch(switch_id, &desc.name, enabled, theme).on_click(cx.listener(
+                    move |root, _: &ClickEvent, _, cx| {
+                        root.last_error = root.toggle_plugin_enabled(&toggle_id).err();
+                        cx.notify();
+                    },
+                )),
+            );
         div()
             .id(SharedString::from(row_id))
             .debug_selector(move || row_selector.clone())
             .flex()
             .flex_col()
-            .gap_2()
-            .p_3()
-            .my_1()
-            .bg(rgb(theme.card))
-            .rounded(crate::theme::R_MD)
-            .border_1()
-            .border_color(rgb(theme.line))
-            .child(
-                div()
+            .child(setting_row(title, status, controls, theme))
+            .when(enabled, |plugin| {
+                let url = div()
                     .flex()
+                    .w_full()
                     .items_center()
-                    .justify_between()
-                    .gap_2()
+                    .gap(crate::theme::SP_2)
                     .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .child(logo)
-                                    .child(hisyocode_core::settings_catalog::plugin_name(desc)),
-                            )
-                            .child(hint(status, theme)),
-                    )
-                    .child(
-                        toggle_switch(
-                            switch_id,
-                            &hisyocode_core::settings_catalog::plugin_name(desc),
-                            enabled,
+                        crate::ui::input_shell(
+                            SharedString::from(url_box_id),
+                            editing,
+                            true,
                             theme,
                         )
-                        .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
-                            root.last_error = root.toggle_plugin_enabled(&toggle_id).err();
-                            cx.notify();
-                        })),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .id(SharedString::from(url_box_id))
-                            .debug_selector(move || url_box_selector.clone())
-                            .flex_1()
-                            .min_w_0()
-                            .h(crate::theme::CONTROL_H)
-                            .flex()
-                            .items_center()
-                            .px_2()
-                            .bg(rgb(theme.bg[1]))
-                            .rounded(crate::theme::R_SM)
-                            .border_1()
-                            .cursor_text()
-                            .border_color(rgb(if editing {
-                                theme.ring
-                            } else {
-                                theme.line_strong
-                            }))
-                            .child(div().flex_1().min_w_0().child(plugin_url_field(
-                                &self.text_input,
-                                &desc.id,
-                                draft_url,
-                                "https://...",
-                                cx,
-                            )))
-                            .on_mouse_down(
-                                gpui::MouseButton::Left,
-                                cx.listener(move |root, _, window, cx| {
-                                    root.hermes.editing = None;
-                                    root.settings.search_focused = false;
-                                    root.settings.focused_filter = None;
-                                    root.plugins.settings_editing =
-                                        Some((InputField::PluginSettingsUrl, Some(edit_id.clone())));
-                                    root.focus = Focus::Settings;
-                                    root.ensure_focus(cx).focus(window);
-                                    cx.notify();
-                                }),
-                            ),
+                        .debug_selector(move || url_box_selector.clone())
+                        .flex_1()
+                        .min_w_0()
+                        .h(crate::theme::CONTROL_H)
+                        .flex()
+                        .items_center()
+                        .px(crate::theme::SP_2)
+                        .child(div().flex_1().min_w_0().child(plugin_url_field(
+                            &self.text_input,
+                            &desc.id,
+                            draft_url,
+                            "URL",
+                            cx,
+                        )))
+                        .on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(move |root, _, window, cx| {
+                                root.focus_plugin_settings_input(
+                                    InputField::PluginSettingsUrl,
+                                    Some(&edit_id),
+                                );
+                                root.ensure_focus(cx).focus(window);
+                                cx.notify();
+                            }),
+                        ),
                     )
                     .when(dirty, |row| {
                         row.child(
-                            control_button(
-                                format!("plugin-save-{}", desc.id),
-                                "保存",
-                                true,
-                                theme,
-                            )
-                            .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
-                                let draft = root.plugins.url_draft(&save_id).to_owned();
-                                root.last_error = root.save_plugin_url(&save_id, &draft).err();
-                                cx.notify();
-                            })),
+                            control_button(format!("plugin-save-{}", desc.id), "保存", true, theme)
+                                .h(crate::theme::CONTROL_H)
+                                .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                                    let draft = root.plugins.url_draft(&save_id).to_owned();
+                                    root.last_error = root.save_plugin_url(&save_id, &draft).err();
+                                    cx.notify();
+                                })),
                         )
                     })
                     .when(custom_saved, |row| {
@@ -2175,10 +2154,13 @@ impl RootView {
                                 false,
                                 theme,
                             )
-                            .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
-                                root.last_error = root.reset_plugin_url(&reset_id).err();
-                                cx.notify();
-                            })),
+                            .h(crate::theme::CONTROL_H)
+                            .on_click(cx.listener(
+                                move |root, _: &ClickEvent, _, cx| {
+                                    root.last_error = root.reset_plugin_url(&reset_id).err();
+                                    cx.notify();
+                                },
+                            )),
                         )
                     })
                     .child(
@@ -2188,70 +2170,37 @@ impl RootView {
                             false,
                             theme,
                         )
-                        .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
-                            root.last_error = root.open_plugin_default_url(&open_id).err();
+                        .h(crate::theme::CONTROL_H)
+                        .on_click(cx.listener(
+                            move |root, _: &ClickEvent, _, cx| {
+                                root.last_error = root.open_plugin_default_url(&open_id).err();
+                                cx.notify();
+                            },
+                        )),
+                    );
+                let details = div().flex().flex_col().child(url).child(setting_row(
+                    "サイドバーに出す",
+                    "",
+                    toggle_switch(
+                        format!("plugin-hide-{}", desc.id),
+                        "サイドバーに出す",
+                        !hidden,
+                        theme,
+                    )
+                    .on_click(cx.listener(
+                        move |root, _: &ClickEvent, _, cx| {
+                            root.last_error = root.toggle_plugin_hidden(&hide_id).err();
                             cx.notify();
-                        })),
-                    ),
-            )
-            .when(enabled || desc.mcp_client.is_some() || !desc.builtin, |card| {
-                card.child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .gap_2()
-                                .when(enabled, |row| {
-                                    row.child(
-                                        control_button(
-                                            format!("plugin-hide-{}", desc.id),
-                                            if hidden { "サイドバーに出す" } else { "サイドバーから隠す" },
-                                            false,
-                                            theme,
-                                        )
-                                        .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
-                                            root.last_error =
-                                                root.toggle_plugin_hidden(&hide_id).err();
-                                            cx.notify();
-                                        })),
-                                    )
-                                })
-                                .when(desc.mcp_client.is_some(), |row| {
-                                    row.child(
-                                        control_button(
-                                            format!("plugin-mcp-{}", desc.id),
-                                            "MCP 共有",
-                                            false,
-                                            theme,
-                                        )
-                                        .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
-                                            root.last_error = root.open_plugin_mcp(&mcp_id).err();
-                                            cx.notify();
-                                        })),
-                                    )
-                                }),
-                        )
-                        .when(!desc.builtin, |row| {
-                            row.child(
-                                control_button(
-                                    format!("plugin-remove-{}", desc.id),
-                                    "削除",
-                                    false,
-                                    theme,
-                                )
-                                .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
-                                    root.last_error = root.remove_custom_plugin(&del_id).err();
-                                    cx.notify();
-                                })),
-                            )
-                        }),
-                )
+                        },
+                    )),
+                    theme,
+                ));
+                plugin.child(crate::ui::surface_motion(
+                    SharedString::from(format!("plugin-details-{}", desc.id)),
+                    details,
+                    crate::theme::MOTION_BASE,
+                    gpui::Pixels::ZERO,
+                ))
             })
             .into_any_element()
     }
@@ -2280,115 +2229,64 @@ impl RootView {
             .id("settings-row-plugins-custom-add")
             .debug_selector(|| "settings-row-plugins-custom-add".into())
             .flex()
-            .flex_col()
-            .gap_2()
-            .p_3()
-            .my_1()
-            .bg(rgb(theme.card))
-            .rounded(crate::theme::R_MD)
-            .border_1()
-            .border_color(rgb(theme.line))
-            .child(
-                div()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child("Web プラグインを追加"),
+            .items_center()
+            .gap(crate::theme::SP_2)
+            .children(
+                [
+                    (
+                        "custom-plugin-name",
+                        InputField::CustomPluginName,
+                        self.plugins.custom_name.as_str(),
+                        "名前",
+                        editing_name,
+                    ),
+                    (
+                        "custom-plugin-url",
+                        InputField::CustomPluginUrl,
+                        self.plugins.custom_url.as_str(),
+                        "URL",
+                        editing_url,
+                    ),
+                ]
+                .map(|(id, field, value, label, editing)| {
+                    crate::ui::input_shell(id, editing, true, theme)
+                        .debug_selector(move || id.into())
+                        .flex_1()
+                        .min_w_0()
+                        .h(crate::theme::CONTROL_H)
+                        .flex()
+                        .items_center()
+                        .px(crate::theme::SP_2)
+                        .child(div().flex_1().min_w_0().child(input_field(
+                            &self.text_input,
+                            field,
+                            value,
+                            label,
+                            cx,
+                        )))
+                        .on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(move |root, _, window, cx| {
+                                root.focus_plugin_settings_input(field, None);
+                                root.ensure_focus(cx).focus(window);
+                                cx.notify();
+                            }),
+                        )
+                }),
             )
-            .child(hint(
-                "任意の Web ページを ~/.hisyocode/sidebar-plugins に追加して左サイドバーへ出す",
-                theme,
-            ))
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .id("custom-plugin-name")
-                            .debug_selector(|| "custom-plugin-name".into())
-                            .w(px(160.))
-                            .h(crate::theme::CONTROL_H)
-                            .px_2()
-                            .flex()
-                            .items_center()
-                            .rounded(crate::theme::R_SM)
-                            .border_1()
-                            .bg(rgb(theme.bg[1]))
-                            .cursor_text()
-                            .border_color(rgb(if editing_name {
-                                theme.ring
-                            } else {
-                                theme.line_strong
-                            }))
-                            .child(div().flex_1().min_w_0().child(input_field(
-                                &self.text_input,
-                                InputField::CustomPluginName,
-                                &self.plugins.custom_name,
-                                "名前",
-                                cx,
-                            )))
-                            .on_mouse_down(
-                                gpui::MouseButton::Left,
-                                cx.listener(|root, _, window, cx| {
-                                    root.hermes.editing = None;
-                                    root.settings.search_focused = false;
-                                    root.settings.focused_filter = None;
-                                    root.plugins.settings_editing =
-                                        Some((InputField::CustomPluginName, None));
-                                    root.focus = Focus::Settings;
-                                    root.ensure_focus(cx).focus(window);
-                                    cx.notify();
-                                }),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("custom-plugin-url")
-                            .debug_selector(|| "custom-plugin-url".into())
-                            .flex_1()
-                            .min_w_0()
-                            .h(crate::theme::CONTROL_H)
-                            .px_2()
-                            .flex()
-                            .items_center()
-                            .rounded(crate::theme::R_SM)
-                            .border_1()
-                            .bg(rgb(theme.bg[1]))
-                            .cursor_text()
-                            .border_color(rgb(if editing_url {
-                                theme.ring
-                            } else {
-                                theme.line_strong
-                            }))
-                            .child(div().flex_1().min_w_0().child(input_field(
-                                &self.text_input,
-                                InputField::CustomPluginUrl,
-                                &self.plugins.custom_url,
-                                "https://...",
-                                cx,
-                            )))
-                            .on_mouse_down(
-                                gpui::MouseButton::Left,
-                                cx.listener(|root, _, window, cx| {
-                                    root.hermes.editing = None;
-                                    root.settings.search_focused = false;
-                                    root.settings.focused_filter = None;
-                                    root.plugins.settings_editing =
-                                        Some((InputField::CustomPluginUrl, None));
-                                    root.focus = Focus::Settings;
-                                    root.ensure_focus(cx).focus(window);
-                                    cx.notify();
-                                }),
-                            ),
-                    )
-                    .child(button(
-                        cx,
-                        "custom-plugin-add",
-                        "追加",
-                        theme.accent,
-                        theme.on_accent,
-                        "plugin.addCustom",
-                    )),
+                crate::ui::button_shell(
+                    "custom-plugin-add",
+                    crate::ui::ButtonVariant::Primary,
+                    false,
+                    true,
+                    theme,
+                )
+                .debug_selector(|| "custom-plugin-add".into())
+                .child("追加")
+                .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
+                    root.activate_from_button("plugin.addCustom", window, cx);
+                })),
             );
 
         div()

@@ -161,28 +161,6 @@ impl RootView {
         ))
     }
 
-    pub(crate) fn app_update_label(&self) -> String {
-        let state = &self.app_update;
-        if let Some(error) = &state.error {
-            return error.clone();
-        }
-        if let Some(progress) = state.progress {
-            return progress.into();
-        }
-        if let Some(available) = &state.available {
-            return format!("更新 {}", available.version());
-        }
-        if state.installed_source {
-            return "ソースを更新した".into();
-        }
-        if state.checked.is_some() {
-            "最新"
-        } else {
-            "確認中…"
-        }
-        .into()
-    }
-
     pub(crate) fn app_update_buttons(
         &self,
         theme: Theme,
@@ -193,20 +171,49 @@ impl RootView {
             Some(Available::Release(release)) => Some(release.html_url.clone()),
             _ => None,
         };
+        let status = state.progress.or(if state.error.is_some() {
+            Some("確認できない")
+        } else if state.available.is_some() {
+            None
+        } else if state.checked.is_some() {
+            Some("最新")
+        } else {
+            Some("確認中")
+        });
         div()
             .flex()
             .items_center()
-            .gap_2()
+            .gap(crate::theme::SP_2)
+            .when_some(status, |row, status| {
+                row.child(
+                    crate::settings::hint(status, theme)
+                        .id("app-update-status")
+                        .when_some(state.error.clone(), |label, error| {
+                            label.tooltip(crate::theme::tooltip(error))
+                        }),
+                )
+            })
             .when_some(url, |row, url| {
                 row.child(
                     control_button("update-notes", "リリースノート", false, theme)
                         .on_click(move |_, _, cx| cx.open_url(&url)),
                 )
             })
-            .when(state.available.is_some(), |row| {
-                row.child(control_button("update-install", "更新", false, theme).when(
-                    !state.busy,
-                    |button| {
+            .when_some(state.available.as_ref(), |row, available| {
+                row.child(
+                    crate::ui::compact_button(
+                        "update-install",
+                        "更新",
+                        crate::ui::ButtonVariant::Primary,
+                        false,
+                        !state.busy,
+                        theme,
+                    )
+                    .tooltip(crate::theme::tooltip(format!(
+                        "更新 {}",
+                        available.version()
+                    )))
+                    .when(!state.busy, |button| {
                         button.on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
                             let _ = root.dispatch("update.install");
                             cx.notify();
@@ -214,14 +221,23 @@ impl RootView {
                     },
                 ))
             })
-            .child(control_button("update-check", "確認", false, theme).when(
-                !state.busy,
-                |button| {
-                    button.on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
-                        let _ = root.dispatch("update.check");
-                        cx.notify();
-                    }))
-                },
-            ))
+            .when(state.available.is_none(), |row| {
+                row.child(
+                    crate::ui::compact_button(
+                        "update-check",
+                        "確認",
+                        crate::ui::ButtonVariant::Secondary,
+                        false,
+                        !state.busy,
+                        theme,
+                    )
+                    .when(!state.busy, |button| {
+                        button.on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
+                            let _ = root.dispatch("update.check");
+                            cx.notify();
+                        }))
+                    }),
+                )
+            })
     }
 }

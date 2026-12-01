@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use gpui::prelude::*;
-use gpui::{div, rgb, ClickEvent, Context};
+use gpui::{div, ClickEvent, Context};
 use hisyocode_core::{
     agent::location::Location,
     mcp_selection::{self, Inventory, Preferences, Provider, Source},
@@ -68,24 +68,18 @@ pub(crate) fn sync(root: &mut RootView, cx: &mut Context<RootView>) {
 pub(crate) fn element(root: &RootView, theme: Theme, cx: &mut Context<RootView>) -> gpui::Div {
     let state = &root.settings.agent_mcp.inventory;
     let prefs = &root.fill.prefs.mcp;
-    div().flex().flex_col().gap_4().children(
+    div().flex().flex_col().children(
         [
             ("Claude Code", Provider::Claude, &state.claude),
             ("Codex", Provider::Codex, &state.codex),
         ]
         .into_iter()
+        .filter(|(_, provider, servers)| *provider == Provider::Claude || !servers.is_empty())
         .map(|(label, provider, servers)| {
             div()
                 .flex()
                 .flex_col()
-                .gap_2()
-                .pt_3()
-                .child(
-                    div()
-                        .text_size(crate::theme::TEXT_SM)
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .child(label),
-                )
+                .child(settings::section_label(label, theme))
                 .children(
                     [
                         (Source::User, "ユーザー"),
@@ -103,19 +97,16 @@ pub(crate) fn element(root: &RootView, theme: Theme, cx: &mut Context<RootView>)
                         let group = div()
                             .flex()
                             .flex_col()
-                            .child(
-                                div()
-                                    .pt_1()
-                                    .text_color(rgb(theme.fg[1]))
-                                    .text_size(crate::theme::TEXT_XS)
-                                    .child(title),
-                            )
+                            .when(!account, |group| {
+                                group.child(settings::section_label(title, theme))
+                            })
                             .when(account, |group| {
-                                group.child(row(
-                                    "すべてのコネクタ".into(),
+                                group.child(settings::setting_row(
+                                    "claude.ai のコネクタ",
+                                    "",
                                     settings::toggle_switch(
                                         "mcp-connectors",
-                                        "すべてのコネクタ",
+                                        "claude.ai のコネクタ",
                                         prefs.claude_ai,
                                         theme,
                                     )
@@ -125,6 +116,7 @@ pub(crate) fn element(root: &RootView, theme: Theme, cx: &mut Context<RootView>)
                                             cx.notify();
                                         },
                                     )),
+                                    theme,
                                 ))
                             });
                         Some(group.children(rows.cloned().map(|server| {
@@ -145,24 +137,13 @@ pub(crate) fn element(root: &RootView, theme: Theme, cx: &mut Context<RootView>)
                                     cx.notify();
                                 }))
                             });
-                            row(label, toggle).when(!available, |row| row.opacity(0.5))
+                            settings::setting_row(label, "", toggle, theme)
+                                .when(!available, |row| row.opacity(0.65))
                         })))
                     }),
                 )
         }),
     )
-}
-
-fn row(label: String, toggle: gpui::Stateful<gpui::Div>) -> gpui::Div {
-    div()
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap_3()
-        .py_1()
-        .text_size(crate::theme::TEXT_SM)
-        .child(div().min_w_0().child(label))
-        .child(toggle)
 }
 
 fn save(root: &mut RootView, edit: impl FnOnce(&mut Preferences)) {

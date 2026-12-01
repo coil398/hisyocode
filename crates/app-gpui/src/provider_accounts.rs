@@ -1,5 +1,5 @@
 use gpui::prelude::*;
-use gpui::{div, px, ClickEvent, Context, SharedString};
+use gpui::{div, ClickEvent, Context, SharedString};
 use hisyocode_core::account_profiles::{self, AccountHome};
 use hisyocode_core::provider_login::{self, AccountAction};
 use hisyocode_core::provider_status::{self, AuthState};
@@ -391,36 +391,27 @@ impl RootView {
                 "{}-accounts",
                 super::provider_updates::terminal_key(name, location)
             )))
-            .pl(crate::theme::SP_4)
-            .pr(crate::theme::SP_2)
-            .py(crate::theme::SP_2)
             .flex()
             .flex_col()
-            .gap_1()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(div().text_size(crate::theme::TEXT_SM).child("アカウント"))
-                    .when(form.is_none(), |header| {
-                        header.child(
-                            control_button(
-                                format!("{name}-account-add"),
-                                "アカウントを追加",
-                                false,
-                                theme,
-                            )
-                            .on_click(cx.listener(
-                                move |root, _: &ClickEvent, _, cx| {
-                                    root.start_account_form(target.clone());
-                                    cx.notify();
-                                },
-                            )),
-                        )
-                    }),
-            )
+            .when(form.is_none(), |accounts| {
+                accounts.child(crate::settings::setting_row(
+                    "アカウント",
+                    "",
+                    control_button(
+                        format!("{name}-account-add"),
+                        "アカウントを追加",
+                        false,
+                        theme,
+                    )
+                    .on_click(cx.listener(
+                        move |root, _: &ClickEvent, _, cx| {
+                            root.start_account_form(target.clone());
+                            cx.notify();
+                        },
+                    )),
+                    theme,
+                ))
+            })
             .when(row.loading && row.entries.is_empty(), |accounts| {
                 accounts.child(
                     div()
@@ -435,6 +426,7 @@ impl RootView {
                     name: name.clone(),
                 };
                 let key = account.terminal_key();
+                let account_key = key.clone();
                 let logging_in = self
                     .settings
                     .account_logins
@@ -446,99 +438,85 @@ impl RootView {
                     _ if logging_in => "ログイン手続き中…",
                     AuthState::Authenticated => "ログイン中",
                     AuthState::Unauthenticated => "未ログイン",
-                    AuthState::Unknown => "状態不明",
+                    AuthState::Unknown => "",
                 };
-                div()
-                    .id(SharedString::from(key.clone()))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(div().min_w_0().truncate().child(name.clone()))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .justify_end()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_size(crate::theme::TEXT_XS)
-                                    .text_color(gpui::rgb(theme.fg[1]))
-                                    .child(label),
-                            )
-                            .when(
-                                logging_in && self.login_terminals.contains_key(&key),
-                                |actions| {
-                                    actions.child(
-                                        control_button("account-terminal", "端末", false, theme)
-                                            .on_click(cx.listener(
+                crate::settings::setting_row(
+                    name.clone(),
+                    "",
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .justify_end()
+                        .items_center()
+                        .gap_2()
+                        .when(!label.is_empty(), |row| {
+                            row.child(crate::settings::hint(label, theme))
+                        })
+                        .when(
+                            logging_in && self.login_terminals.contains_key(&key),
+                            |actions| {
+                                actions.child(
+                                    control_button("account-terminal", "端末", false, theme)
+                                        .on_click(cx.listener(
+                                            move |root, _: &ClickEvent, _, cx| {
+                                                root.active_login_terminal = Some(key.clone());
+                                                root.focus = Focus::LoginTerminal;
+                                                cx.notify();
+                                            },
+                                        )),
+                                )
+                            },
+                        )
+                        .when(
+                            !logging_in && *auth != AuthState::Authenticated,
+                            |actions| {
+                                actions.child(
+                                    control_button("account-login", "ログイン", false, theme).when(
+                                        available,
+                                        |button| {
+                                            button.on_click(cx.listener(
                                                 move |root, _: &ClickEvent, _, cx| {
-                                                    root.active_login_terminal = Some(key.clone());
-                                                    root.focus = Focus::LoginTerminal;
+                                                    root.last_error = root
+                                                        .start_account_login(login.clone())
+                                                        .err();
                                                     cx.notify();
                                                 },
-                                            )),
-                                    )
-                                },
-                            )
-                            .when(
-                                !logging_in && *auth != AuthState::Authenticated,
-                                |actions| {
-                                    actions.child(
-                                        control_button("account-login", "ログイン", false, theme)
-                                            .when(available, |button| {
-                                                button.on_click(cx.listener(
-                                                    move |root, _: &ClickEvent, _, cx| {
-                                                        root.last_error = root
-                                                            .start_account_login(login.clone())
-                                                            .err();
-                                                        cx.notify();
-                                                    },
-                                                ))
-                                            }),
-                                    )
-                                },
-                            )
-                            .when(
-                                !logging_in && *auth == AuthState::Authenticated,
-                                |actions| {
-                                    actions.child(
-                                        control_button(
-                                            "account-logout",
-                                            "ログアウト",
-                                            false,
-                                            theme,
-                                        )
-                                        .when(
-                                            available,
-                                            |button| {
-                                                button.on_click(cx.listener(
-                                                    move |root, _: &ClickEvent, _, cx| {
-                                                        root.last_error = root
-                                                            .logout_provider_account(logout.clone())
-                                                            .err();
-                                                        cx.notify();
-                                                    },
-                                                ))
-                                            },
-                                        ),
-                                    )
-                                },
-                            )
-                            .child(control_button("account-delete", "削除", false, theme).when(
-                                available && !logging_in,
-                                |button| {
-                                    button.on_click(cx.listener(
-                                        move |root, _: &ClickEvent, _, cx| {
-                                            root.request_account_delete(account.clone());
-                                            cx.notify();
+                                            ))
                                         },
-                                    ))
-                                },
-                            )),
-                    )
+                                    ),
+                                )
+                            },
+                        )
+                        .when(
+                            !logging_in && *auth == AuthState::Authenticated,
+                            |actions| {
+                                actions.child(
+                                    control_button("account-logout", "ログアウト", false, theme)
+                                        .when(available, |button| {
+                                            button.on_click(cx.listener(
+                                                move |root, _: &ClickEvent, _, cx| {
+                                                    root.last_error = root
+                                                        .logout_provider_account(logout.clone())
+                                                        .err();
+                                                    cx.notify();
+                                                },
+                                            ))
+                                        }),
+                                )
+                            },
+                        )
+                        .child(control_button("account-delete", "削除", false, theme).when(
+                            available && !logging_in,
+                            |button| {
+                                button.on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                                    root.request_account_delete(account.clone());
+                                    cx.notify();
+                                }))
+                            },
+                        )),
+                    theme,
+                )
+                .id(SharedString::from(account_key))
             }))
             .when_some(form, |accounts, form| {
                 accounts.child(
@@ -554,7 +532,9 @@ impl RootView {
                                 theme,
                             )
                             .flex_1()
-                            .h(px(30.))
+                            .h(crate::theme::CONTROL_H)
+                            .flex()
+                            .items_center()
                             .px(crate::theme::SP_2)
                             .child(super::input_field(
                                 &self.text_input,
@@ -575,6 +555,7 @@ impl RootView {
                                 false,
                                 theme,
                             )
+                            .h(crate::theme::CONTROL_H)
                             .when(
                                 available && !form.name.trim().is_empty(),
                                 |button| {
@@ -587,6 +568,7 @@ impl RootView {
                         )
                         .child(
                             control_button("provider-account-cancel", "キャンセル", false, theme)
+                                .h(crate::theme::CONTROL_H)
                                 .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
                                     root.settings.account_form = None;
                                     cx.notify();

@@ -22,11 +22,15 @@ use hisyocode_server::phone_auth::{self, Device, DeviceKind};
 use hisyocode_server::ws::PhoneInvite;
 
 use gpui::prelude::*;
-use gpui::{div, px, rgb, Context, SharedString};
+use gpui::{div, px, rgb, Context, Pixels, SharedString};
 
 use crate::qr;
 use crate::root::{input_field, plugin_host, settings_filter_field, Focus, InputField, RootView};
-use crate::theme::{Theme, ThemePreset};
+use crate::theme::{
+    self, Theme, ThemePreset, CONTROL_H, CONTROL_SM_H, ROW_MIN_H, SP_1, SP_12, SP_2, SP_3, SP_4,
+    SP_6, SP_8, SP_HALF, TEXT_SM, TEXT_XL, TOPBAR_H, WIDE_W,
+};
+use crate::ui::{self, ButtonVariant, Icon};
 pub(crate) use crate::ui::toggle_switch;
 
 const DEFAULT_PORT: u16 = 17_475;
@@ -113,6 +117,8 @@ pub struct Settings {
     group_filters: BTreeMap<String, String>,
     pub(crate) focused_filter: Option<String>,
     jump_to: Option<&'static str>,
+    pub(crate) menu: Option<String>,
+    pub(crate) key_edit: Option<(String, String)>,
     pub lan: bool,
     pub lan_ips: Vec<String>,
     pub selected_lan: usize,
@@ -128,6 +134,7 @@ pub struct Settings {
     port: Option<u16>,
     pub error: Option<String>,
     pub light: bool,
+    theme_mode: ThemeMode,
     pub theme_preset: ThemePreset,
     pub provider_status: Vec<(
         &'static str,
@@ -183,7 +190,9 @@ impl Settings {
         Self::from_startup(pairing_file, theme, lan_ips, connection)
     }
 
-    pub(crate) fn startup_preferences(pairing_file: &Path) -> ((bool, ThemePreset), Vec<String>, ConnectionPreferences) {
+    pub(crate) fn startup_preferences(
+        pairing_file: &Path,
+    ) -> ((ThemeMode, ThemePreset), Vec<String>, ConnectionPreferences) {
         let connection = fs::read(pairing_file.with_file_name("connection.json"))
             .map_err(|error| error.kind())
             .and_then(|bytes| serde_json::from_slice(&bytes).map_err(|_| std::io::ErrorKind::InvalidData));
@@ -197,7 +206,9 @@ impl Settings {
     }
 
     pub(crate) fn from_startup(
-        pairing_file: PathBuf, (light, theme_preset): (bool, ThemePreset), lan_ips: Vec<String>,
+        pairing_file: PathBuf,
+        (theme_mode, theme_preset): (ThemeMode, ThemePreset),
+        lan_ips: Vec<String>,
         connection: ConnectionPreferences,
     ) -> Self {
         let selected_lan = select_address(&lan_ips, connection.address.as_deref());
@@ -218,6 +229,8 @@ impl Settings {
             group_filters: BTreeMap::new(),
             focused_filter: None,
             jump_to: None,
+            menu: None,
+            key_edit: None,
             lan: connection.lan,
             lan_ips,
             selected_lan,
@@ -232,7 +245,8 @@ impl Settings {
             link_url: None,
             port: None,
             error: None,
-            light,
+            light: theme_mode == ThemeMode::Light,
+            theme_mode,
             theme_preset,
             provider_status: Vec::new(),
             accounts: Vec::new(),
@@ -269,8 +283,31 @@ impl Settings {
     }
 
     pub fn toggle_light(&mut self) {
-        self.light = !self.light;
-        Theme::set_light(self.light);
+        let mode = if self.light {
+            ThemeMode::Dark
+        } else {
+            ThemeMode::Light
+        };
+        self.set_theme_mode(mode);
+    }
+
+    fn set_theme_mode(&mut self, mode: ThemeMode) {
+        self.theme_mode = mode;
+        if mode != ThemeMode::System {
+            self.light = mode == ThemeMode::Light;
+            Theme::set_light(self.light);
+        }
+    }
+
+    pub(crate) fn apply_system_theme(&mut self, window: &gpui::Window, cx: &mut gpui::App) {
+        if self.theme_mode == ThemeMode::System {
+            self.light = matches!(
+                window.appearance(),
+                gpui::WindowAppearance::Light | gpui::WindowAppearance::VibrantLight
+            );
+            Theme::set_light(self.light);
+            cx.set_global(Theme::current());
+        }
     }
 
     pub fn set_theme_preset(&mut self, preset: ThemePreset) {
@@ -279,8 +316,12 @@ impl Settings {
     }
 
     pub(crate) fn theme_save(&self) -> impl FnOnce() -> Result<(), String> + Send + 'static {
-        let (path, light, preset) = (theme_file_for(&self.pairing_file), self.light, self.theme_preset);
-        move || save_theme_pref(&path, light, preset)
+        let (path, mode, preset) = (
+            theme_file_for(&self.pairing_file),
+            self.theme_mode,
+            self.theme_preset,
+        );
+        move || save_theme_pref(&path, mode, preset)
     }
 
     pub fn is_running(&self) -> bool {
@@ -389,7 +430,7 @@ impl Settings {
 
     pub(crate) fn connect_phone(&mut self, supervisor: Supervisor) -> Result<(), String> {
         if !self.lan {
-            return Err("「他の端末からつなぐ」をオンにしてください".into());
+            return Err("「ほかの端末から使う」をオンにする".into());
         }
         self.start(supervisor)?;
         self.phone_requested = true;
@@ -849,55 +890,72 @@ fn theme_file_for(pairing_file: &Path) -> PathBuf {
         .unwrap_or_else(|| hisyocode_core::sys::home_dir().join(".hisyocode").join("ui-theme"))
 }
 
-fn parse_theme_pref(text: &str) -> (bool, ThemePreset) {
-    let raw = text.trim();
-    if raw.is_empty() {
-        return (false, ThemePreset::Default);
-    }
-    if let Some((mode, preset)) = raw.split_once(':') {
-        return (mode.trim().eq_ignore_ascii_case("light"), ThemePreset::from_id(preset));
-    }
-    if raw.eq_ignore_ascii_case("light") {
-        return (true, ThemePreset::Default);
-    }
-    if raw.eq_ignore_ascii_case("dark") {
-        return (false, ThemePreset::Default);
-    }
-    (false, ThemePreset::from_id(raw))
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ThemeMode {
+    Light,
+    Dark,
+    System,
 }
 
-fn format_theme_pref(light: bool, preset: ThemePreset) -> String {
-    let mode = if light { "light" } else { "dark" };
-    if preset == ThemePreset::Default {
-        mode.to_owned()
+impl ThemeMode {
+    fn id(self) -> &'static str {
+        match self {
+            Self::Light => "light",
+            Self::Dark => "dark",
+            Self::System => "system",
+        }
+    }
+}
+
+fn parse_theme_pref(text: &str) -> (ThemeMode, ThemePreset) {
+    let (mode, preset) = text
+        .trim()
+        .split_once(':')
+        .unwrap_or_else(|| (text.trim(), ""));
+    let theme_mode = match mode.trim().to_ascii_lowercase().as_str() {
+        "light" => ThemeMode::Light,
+        "system" => ThemeMode::System,
+        _ => ThemeMode::Dark,
+    };
+    let preset = if preset.is_empty() && theme_mode == ThemeMode::Dark {
+        ThemePreset::from_id(mode)
     } else {
-        format!("{mode}:{}", preset.id())
+        ThemePreset::from_id(preset)
+    };
+    (theme_mode, preset)
+}
+
+fn format_theme_pref(mode: ThemeMode, preset: ThemePreset) -> String {
+    if preset == ThemePreset::Default {
+        mode.id().to_owned()
+    } else {
+        format!("{}:{}", mode.id(), preset.id())
     }
 }
 
-fn load_theme_pref(path: &Path) -> (bool, ThemePreset) {
+fn load_theme_pref(path: &Path) -> (ThemeMode, ThemePreset) {
     fs::read_to_string(path)
         .map(|text| parse_theme_pref(&text))
-        .unwrap_or((false, ThemePreset::Default))
+        .unwrap_or((ThemeMode::Dark, ThemePreset::Default))
 }
 
 fn provider_status_view(status: &hisyocode_core::provider_status::ProviderStatus) -> (String, bool) {
     let label = match status.installed {
-        Some(false) => "未導入",
+        Some(false) => "",
         _ => match status.auth {
             hisyocode_core::provider_status::AuthState::Authenticated => "ログイン中",
             hisyocode_core::provider_status::AuthState::Unauthenticated => "未ログイン",
-            hisyocode_core::provider_status::AuthState::Unknown => "不明",
+            hisyocode_core::provider_status::AuthState::Unknown => "",
         },
     };
     (label.into(), status.installed != Some(false) && status.auth != hisyocode_core::provider_status::AuthState::Authenticated)
 }
 
-fn save_theme_pref(path: &Path, light: bool, preset: ThemePreset) -> Result<(), String> {
+fn save_theme_pref(path: &Path, mode: ThemeMode, preset: ThemePreset) -> Result<(), String> {
     if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
         fs::create_dir_all(dir).map_err(|error| error.to_string())?;
     }
-    fs::write(path, format_theme_pref(light, preset)).map_err(|error| error.to_string())
+    fs::write(path, format_theme_pref(mode, preset)).map_err(|error| error.to_string())
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -917,14 +975,20 @@ pub(crate) enum UsageInput {
 }
 
 impl UsageInput {
-    pub(crate) fn load(self, models: &hisyocode_core::model_catalog::ModelCatalog) -> String {
+    pub(crate) fn load(self, _models: &hisyocode_core::model_catalog::ModelCatalog) -> String {
         use hisyocode_core::usage_dash;
         let summary = match self {
             Self::Pending => return "集計中…".to_owned(),
             Self::Saved(summary) => summary,
             Self::Sessions(sessions) => usage_dash::by_model(&sessions),
         };
-        usage_dash::format(&summary, |id| models.display_name_for_id(id).to_owned())
+        let total = summary.total;
+        let count = total.token_count();
+        if count == 0 {
+            String::new()
+        } else {
+            format!("{} トークン", hisyocode_core::usage::format_tokens(count))
+        }
     }
 }
 
@@ -932,7 +996,7 @@ impl UsageInput {
 pub(crate) struct PanelData {
     pub request: Option<PanelRequest>,
     preferences: Arc<ModelPrefs>,
-    key_groups: BTreeMap<&'static str, Vec<String>>,
+    key_groups: BTreeMap<&'static str, Vec<crate::keys::SettingsBinding>>,
     history_files: Option<u32>,
     storage: Vec<(hisyocode_core::storage::Inventory, Arc<hisyocode_core::storage::CleanupPlan>)>,
     usage_summary: String,
@@ -940,9 +1004,9 @@ pub(crate) struct PanelData {
     phone_devices: Result<Vec<Device>, String>,
     service_supported: bool,
     project_cwd: Option<PathBuf>,
-    repo_lines: Vec<String>,
+    repositories: Vec<hisyocode_core::project_repos::RepoEntry>,
     comment_lines: Vec<String>,
-    action_lines: Vec<String>,
+    project_actions: Vec<hisyocode_core::project_actions::ProjectAction>,
     actions_allowed: bool,
     schedule_lines: String,
     service: hisyocode_core::resident::Status,
@@ -955,9 +1019,15 @@ impl Default for PanelData {
             request: None, preferences: Arc::default(),
             key_groups: BTreeMap::new(), history_files: None, storage: Vec::new(), usage_summary: String::new(), qr: None,
             phone_devices: Ok(Vec::new()),
-            service_supported: false, project_cwd: None, repo_lines: Vec::new(), comment_lines: Vec::new(),
-            action_lines: Vec::new(), actions_allowed: false, schedule_lines: String::new(),
-            service: hisyocode_core::resident::Status::unregistered(), links: Vec::new(),
+            service_supported: false,
+            project_cwd: None,
+            repositories: Vec::new(),
+            comment_lines: Vec::new(),
+            project_actions: Vec::new(),
+            actions_allowed: false,
+            schedule_lines: String::new(),
+            service: hisyocode_core::resident::Status::unregistered(),
+            links: Vec::new(),
         }
     }
 }
@@ -1004,14 +1074,13 @@ impl PanelData {
             if hisyocode_core::checkpoint::git_context(cwd).is_some()
                 || !hisyocode_core::project_repos::load(cwd).roots.is_empty()
             {
-                data.repo_lines = crate::root::repo_lines(cwd);
+                data.repositories = hisyocode_core::project_repos::list(cwd);
             }
             data.comment_lines = diff_comments::list(home, cwd).iter()
                 .map(|item| format!("{} {}:{} {}", item.id, item.file, item.line, item.body)).collect();
             data.actions_allowed = request.action_project.as_ref()
                 .is_some_and(|project| project_actions::permission(home, project) == Ok(Some(true)));
-            data.action_lines = project_actions::load(cwd).actions.iter()
-                .map(|item| format!("{} {}", item.id, item.label)).collect();
+            data.project_actions = project_actions::load(cwd).actions;
             data.schedule_lines = schedule::load(cwd).jobs.iter()
                 .map(|job| format!("{} {} {}分", job.id, job.action_id, job.every_mins))
                 .collect::<Vec<_>>().join(" / ");
@@ -1077,11 +1146,11 @@ impl SettingsRow {
 fn search_rows(query: &str) -> impl Iterator<Item = (Page, SettingsRow)> {
     let query = query.trim().to_lowercase();
     Page::ALL.into_iter().flat_map(|page| {
-        page.groups().iter().flat_map(move |group| group_rows(group).map(move |row| (page, row)))
-    }).filter(move |(_, row)| {
-        row.label().to_lowercase().contains(&query)
+        page.groups().iter().flat_map(move |group| group_rows(group).map(move |row| (page, group.title(), row)))
+    }).filter(move |(_, title, row)| {
+        title.to_lowercase().contains(&query) || row.label().to_lowercase().contains(&query)
             || matches!(row, SettingsRow::Setting(Row(_, _, description)) if description.to_lowercase().contains(&query))
-    })
+    }).map(|(page, _, row)| (page, row))
 }
 
 impl Settings {
@@ -1098,11 +1167,16 @@ impl Settings {
         self.search_focused = false;
         self.focused_filter = None;
         self.jump_to = None;
+        self.menu = None;
+        self.key_edit = None;
         self.error = None;
     }
 
     pub(crate) fn move_page(&mut self, delta: isize) {
-        let index = self.page as usize;
+        let index = Page::ALL
+            .iter()
+            .position(|page| *page == self.page)
+            .unwrap();
         self.select_page(Page::ALL[index.saturating_add_signed(delta).min(Page::ALL.len() - 1)]);
     }
 
@@ -1175,6 +1249,7 @@ fn row_available(root: &RootView, row: SettingsRow) -> bool {
     let project_loaded = data.project_cwd.is_some()
         && root.settings_project_path() == data.project_cwd;
     match row.0 {
+        "linked-pcs" => !root.remotes.is_empty() || !data.links.is_empty(),
         "provider-versions" => root.last_probes.as_deref().is_some_and(meaningfully_present),
         "project-providers" => root.settings_cwd().is_some(),
         "listen-address" => !settings.lan_ips.is_empty(),
@@ -1194,15 +1269,20 @@ pub(crate) fn element(root: &mut RootView, viewport_width: f32, cx: &mut Context
     let page = settings.page;
     let theme = Theme::current();
     let cwd = root.settings_cwd();
-    let title = if page == Page::Project {
-        cwd.map(|path| path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned())
-            .unwrap_or_else(|| page.title().into())
-    } else {
-        page.title().into()
-    };
+    let subtitle = cwd
+        .filter(|_| page == Page::Project)
+        .and_then(Path::file_name)
+        .map(|name| name.to_string_lossy().into_owned());
 
-    let mut nav = div().id("settings-nav-items").flex().flex_col().min_h_0()
-        .overflow_y_scroll().track_scroll(&settings.search_scroll).gap_1().pb_3();
+    let mut nav = div()
+        .id("settings-nav-items")
+        .flex()
+        .flex_col()
+        .min_h_0()
+        .overflow_y_scroll()
+        .track_scroll(&settings.search_scroll)
+        .gap(SP_HALF)
+        .pb(SP_3);
     if settings.query.trim().is_empty() {
         nav = nav.children(Page::ALL.into_iter().map(|entry| {
             nav_item(format!("settings-nav-{}", entry.id()), entry.title(), entry == page, theme)
@@ -1232,100 +1312,255 @@ pub(crate) fn element(root: &mut RootView, viewport_width: f32, cx: &mut Context
             }));
     }
 
-    let content_width = gpui::px((viewport_width - (crate::theme::SETTINGS_NAV_W / px(1.)) - 48.).clamp(0., 960.));
-    let mut content = div().id("settings-scroll").debug_selector(|| "settings-scroll".into())
-        .flex().flex_col().items_center().flex_1().min_h_0().overflow_y_scroll()
-        .track_scroll(settings.scroll()).px_6().pb_6();
+    let available = px(viewport_width) - theme::SETTINGS_NAV_W - SP_8 - SP_6;
+    let content_width = available.max(Pixels::ZERO).min(WIDE_W);
+    let mut content = div()
+        .id("settings-scroll")
+        .debug_selector(|| "settings-scroll".into())
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
+        .track_scroll(settings.scroll())
+        .pl(SP_8)
+        .pr(SP_6)
+        .pb(SP_6);
     let mut row_index = 0;
-    let mut shown_groups = 0usize;
     for group in page.groups() {
         let title = group.title();
-        let rows = group_rows(group).filter(|row| row_available(root, *row));
-        let mut group_has_row = false;
-        for (index, row) in rows.enumerate() {
-            group_has_row = true;
+        let mut rows = group_rows(group)
+            .filter(|row| row_available(root, *row))
+            .peekable();
+        let mut first = true;
+        while let Some(row) = rows.next() {
             if jump_to == Some(row.id()) {
                 settings.scroll().scroll_to_top_of_item(row_index);
             }
             row_index += 1;
-            let show_divider = index == 0 && !title.is_empty() && shown_groups > 0;
-            content = content.child(div().w(content_width).min_w_0().flex_shrink_0()
-                .when(show_divider, |section| section.mt_3().pt_1().border_t_1().border_color(rgb(theme.line)))
-                .when(index == 0 && !title.is_empty(), |section| section.child(section_label(title, theme)))
-                .child(match row {
-                    SettingsRow::Setting(row) => render_row(root, row, theme, cx),
-                    SettingsRow::Plugin(desc) => match plugin_host::native_plugin(&desc.id) {
-                        Some(plugin) => plugin.render_settings(root, theme, cx),
-                        None => root.render_web_plugin_settings(&desc.id, theme, cx),
-                    },
-                }));
-        }
-        if group_has_row {
-            shown_groups += 1;
+            let divider = rows.peek().is_some();
+            content = content.child(
+                div()
+                    .w(content_width)
+                    .min_w_0()
+                    .flex_shrink_0()
+                    .when(first && !title.is_empty(), |section| {
+                        section.child(section_label(title, theme))
+                    })
+                    .child(
+                        div()
+                            .when(divider, |row| {
+                                row.border_b_1().border_color(rgb(theme.line))
+                            })
+                            .child(match row {
+                                SettingsRow::Setting(row) => render_row(root, row, theme, cx),
+                                SettingsRow::Plugin(desc) => {
+                                    match plugin_host::native_plugin(&desc.id) {
+                                        Some(plugin) => plugin.render_settings(root, theme, cx),
+                                        None => {
+                                            root.render_web_plugin_settings(&desc.id, theme, cx)
+                                        }
+                                    }
+                                }
+                            }),
+                    ),
+            );
+            first = false;
         }
     }
 
-    div().id("settings-panel").debug_selector(|| "settings-panel".into())
-        .size_full().flex().overflow_hidden()
-        .child(div().w(crate::theme::SETTINGS_NAV_W).flex_shrink_0().min_h_0().flex().flex_col()
-            .bg(rgb(theme.bg[0])).border_r_1().border_color(rgb(theme.line)).px_3().gap_3()
-            .child(div().pt_5().px_2().flex().items_center().justify_between()
-                .child(div().text_size(crate::theme::TEXT_LG)
-                    .font_weight(gpui::FontWeight::SEMIBOLD).child("設定"))
-                .child(crate::ui::icon_close_button("settings-close", "閉じる · Esc", theme)
-                    .debug_selector(|| "settings-close".into())
-                    .on_click(cx.listener(|root, _: &gpui::ClickEvent, _, cx| {
-                        let _ = root.dispatch("settings.close");
-                        cx.notify();
-                    }))))
-            .child(div().id("settings-search").debug_selector(|| "settings-search".into())
-                .min_w_0().h(px(34.)).flex().items_center().gap_2().px_2()
-                .rounded(crate::theme::R_SM).border_1().bg(rgb(theme.bg[1])).cursor_text()
-                .border_color(rgb(if settings.search_focused { theme.ring } else { theme.line_strong }))
-                .on_mouse_down(gpui::MouseButton::Left, cx.listener(|root, _, window, cx| {
-                    root.hermes.editing = None;
-                    root.plugins.settings_editing = None;
-                    root.settings.focused_filter = None;
-                    root.settings.search_focused = true;
-                    root.focus = Focus::Settings;
-                    root.ensure_focus(cx).focus(window);
-                    cx.notify();
-                }))
-                .child(div().flex_1().min_w_0().child(input_field(
-                    &root.text_input, InputField::SettingsSearch, &settings.query, "設定を検索", cx,
-                )))
-                .when(!settings.query.is_empty(), |search| search.child(
-                    crate::ui::icon_close_button("settings-search-clear", "検索をクリア", theme)
-                        .debug_selector(|| "settings-search-clear".into())
-                        .on_click(cx.listener(|root, _: &gpui::ClickEvent, window, cx| {
-                            let had_query = !root.settings.query.is_empty();
-                            root.settings.set_query(String::new());
-                            root.settings.search_focused = had_query;
-                            root.ensure_focus(cx).focus(window);
-                            cx.notify();
-                        })),
-                )))
-            .child(nav))
-        .child(div().flex().flex_col().flex_1().min_w_0().min_h_0()
-            .child(div().flex().items_start().justify_between().gap_3().px_6().pt_5().pb_3()
-                .flex_shrink_0().border_b_1().border_color(rgb(theme.line))
-                .child(div().min_w_0().text_size(crate::theme::TEXT_XL)
-                    .font_weight(gpui::FontWeight::SEMIBOLD).child(title)))
-            .when_some(
-                root.last_error.as_ref(),
-                |panel, error| {
-                    panel.child(div().px_6().py_1().text_color(rgb(theme.danger)).child(error.clone()))
-                },
-            )
-            .when_some(root.fill.status.as_deref(), |panel, status| {
-                panel.child(div().id("settings-command-result").px_6().py_1().max_h(px(100.)).overflow_y_scroll()
-                    .child(crate::session_list::stacked_text(status, theme, None)))
-            })
-            .child(content)
-            .when(page == Page::Providers && root.active_login_terminal_ref().is_some(), |page| {
-                page.child(div().id("settings-login-terminal").px_6().pb_3().max_h(px(190.)).overflow_y_scroll()
-                    .child(root.render_login_terminal(cx)))
-            }))
+    let panel = div()
+        .id("settings-panel")
+        .debug_selector(|| "settings-panel".into())
+        .size_full()
+        .flex()
+        .overflow_hidden()
+        .child(
+            div()
+                .w(crate::theme::SETTINGS_NAV_W)
+                .flex_shrink_0()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .bg(rgb(theme.bg[0]))
+                .border_r_1()
+                .border_color(rgb(theme.line))
+                .px(SP_3)
+                .gap(SP_2)
+                .child(
+                    div()
+                        .h(TOPBAR_H)
+                        .flex_shrink_0()
+                        .px(SP_2)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(crate::theme::TEXT_LG)
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .child("設定"),
+                        )
+                        .child(
+                            crate::ui::icon_close_button("settings-close", "閉じる · Esc", theme)
+                                .debug_selector(|| "settings-close".into())
+                                .on_click(cx.listener(|root, _: &gpui::ClickEvent, _, cx| {
+                                    let _ = root.dispatch("settings.close");
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .child(
+                    ui::input_shell("settings-search", settings.search_focused, true, theme)
+                        .debug_selector(|| "settings-search".into())
+                        .min_w_0()
+                        .h(CONTROL_H)
+                        .flex()
+                        .items_center()
+                        .gap(SP_2)
+                        .px(SP_2)
+                        .child(ui::icon(Icon::Search, SP_3 + SP_HALF, theme.fg[1]))
+                        .on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(|root, _, window, cx| {
+                                root.hermes.editing = None;
+                                root.plugins.settings_editing = None;
+                                root.settings.focused_filter = None;
+                                root.settings.search_focused = true;
+                                root.focus = Focus::Settings;
+                                root.ensure_focus(cx).focus(window);
+                                cx.notify();
+                            }),
+                        )
+                        .child(div().flex_1().min_w_0().child(input_field(
+                            &root.text_input,
+                            InputField::SettingsSearch,
+                            &settings.query,
+                            "設定を検索",
+                            cx,
+                        )))
+                        .when(!settings.query.is_empty(), |search| {
+                            search.child(
+                                ui::button_shell(
+                                    "settings-search-clear",
+                                    ButtonVariant::Ghost,
+                                    false,
+                                    true,
+                                    theme,
+                                )
+                                .size(CONTROL_SM_H)
+                                .px(Pixels::ZERO)
+                                .child(ui::icon(Icon::X, SP_3 + SP_HALF, theme.fg[1]))
+                                .tooltip(theme::tooltip("検索をクリア"))
+                                .debug_selector(|| "settings-search-clear".into())
+                                .on_click(cx.listener(
+                                    |root, _: &gpui::ClickEvent, window, cx| {
+                                        let had_query = !root.settings.query.is_empty();
+                                        root.settings.set_query(String::new());
+                                        root.settings.search_focused = had_query;
+                                        root.ensure_focus(cx).focus(window);
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                        }),
+                )
+                .child(nav),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(SP_3)
+                        .pl(SP_8)
+                        .pr(SP_6)
+                        .h(TOPBAR_H)
+                        .flex_shrink_0()
+                        .border_b_1()
+                        .border_color(rgb(theme.line))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .text_size(TEXT_XL)
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .child(page.title()),
+                        )
+                        .when_some(subtitle, |header, subtitle| {
+                            header.child(hint(subtitle, theme).truncate())
+                        }),
+                )
+                .when_some(root.last_error.as_ref(), |panel, error| {
+                    panel.child(
+                        ui::error_banner_shell(theme)
+                            .mx(SP_8)
+                            .child("設定を変更できない")
+                            .child(settings_menu(
+                                "settings-error-details",
+                                "エラーの詳細",
+                                div().child("詳細"),
+                                vec![ui::error_banner_details(error.clone(), theme)
+                                    .into_any_element()],
+                                settings,
+                                theme,
+                                cx,
+                            ))
+                            .child(
+                                ui::icon_close_button("settings-error-close", "閉じる", theme)
+                                    .on_click(cx.listener(|root, _: &gpui::ClickEvent, _, cx| {
+                                        root.last_error = None;
+                                        root.settings.menu = None;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                })
+                .when_some(root.fill.status.as_deref(), |panel, status| {
+                    panel.child(
+                        div()
+                            .id("settings-command-result")
+                            .pl(SP_8)
+                            .pr(SP_6)
+                            .py(SP_1)
+                            .max_h(SP_12 + SP_12)
+                            .overflow_y_scroll()
+                            .child(crate::session_list::stacked_text(status, theme, None)),
+                    )
+                })
+                .child(ui::surface_motion(
+                    page.id(),
+                    content,
+                    theme::MOTION_FAST,
+                    Pixels::ZERO,
+                ))
+                .when(
+                    page == Page::Providers && root.active_login_terminal_ref().is_some(),
+                    |page| {
+                        page.child(
+                            div()
+                                .id("settings-login-terminal")
+                                .pl(SP_8)
+                                .pr(SP_6)
+                                .pb(SP_3)
+                                .max_h(SP_12 * 4.)
+                                .overflow_y_scroll()
+                                .child(root.render_login_terminal(cx)),
+                        )
+                    },
+                ),
+        );
+    ui::surface_motion(
+        "settings-surface",
+        panel,
+        theme::MOTION_BASE,
+        theme::MOTION_SHIFT,
+    )
 }
 
 fn nav_item(id: String, label: impl Into<SharedString>, active: bool, theme: Theme) -> gpui::Stateful<gpui::Div> {
@@ -1334,17 +1569,24 @@ fn nav_item(id: String, label: impl Into<SharedString>, active: bool, theme: The
     let caption = div().flex().items_center().gap_2().child(label.clone());
     #[cfg(test)]
     let caption = crate::theme::hover_test::measure_label(caption, label);
-    div().id(SharedString::from(id)).debug_selector(move || selector.clone())
-        .flex().flex_col().justify_center().min_h(px(36.)).flex_shrink_0().px_2().py_1()
-        .rounded(crate::theme::R_SM).cursor_pointer()
-        .bg(rgb(if active { theme.bg[2] } else { theme.bg[0] }))
-        .text_color(rgb(if active { theme.fg[0] } else { theme.fg[1] }))
-        .when(active, |item| item.font_weight(gpui::FontWeight::SEMIBOLD))
-        .hover(move |style| {
-            let style = style.bg(rgb(theme.bg[2])).text_color(rgb(theme.fg[0]));
-            if active { style.font_weight(gpui::FontWeight::SEMIBOLD) } else { style }
-        })
-        .child(caption)
+    ui::button_shell(
+        SharedString::from(id),
+        ButtonVariant::Ghost,
+        active,
+        true,
+        theme,
+    )
+    .debug_selector(move || selector.clone())
+    .flex_col()
+    .items_start()
+    .justify_center()
+    .min_h(CONTROL_H)
+    .h_auto()
+    .flex_shrink_0()
+    .px(SP_2)
+    .gap(Pixels::ZERO)
+    .when(active, |item| item.font_weight(gpui::FontWeight::MEDIUM))
+    .child(caption)
 }
 
 fn storage_size(bytes: u64) -> String {
@@ -1446,75 +1688,86 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
     let frame = root.frame_data();
     let features = &frame.features;
     let data = &frame.settings;
-    let mut details = div().flex().flex_col().min_w_0().pl_3();
+    let mut details = div().flex().flex_col().min_w_0();
     let mut subtitle = description.to_owned();
     let control = match id {
-        "theme" => div().flex().items_center().gap_2()
-            .child(hint(if settings.light { "ライト" } else { "ダーク" }, theme))
-            .child(toggle(cx, "settings-theme", "ライト", settings.light, theme, "settings.toggleTheme"))
-            .into_any_element(),
-        "color-theme" => div()
-            .flex()
-            .flex_wrap()
-            .justify_end()
-            .gap_1()
-            .children(ThemePreset::ALL.into_iter().map(|preset| {
-                let active = settings.theme_preset == preset;
-                let preview = preset.theme(settings.light);
-                let id = format!("settings-color-theme-{}", preset.id());
-                let selector = id.clone();
-                div()
-                    .id(SharedString::from(id))
-                    .debug_selector(move || selector.clone())
-                    .flex()
-                    .items_center()
-                    .flex_shrink_0()
-                    .gap_1()
-                    .h(px(26.))
-                    .px_2()
-                    .rounded(crate::theme::R_SM)
-                    .cursor_pointer()
-                    .tab_index(1)
-                    .border_1()
-                    .border_color(rgb(if active { theme.line_strong } else { theme.line }))
-                    .focus(move |style| style.border_color(rgb(theme.ring)))
-                    .bg(theme.chip_bg(active))
-                    .text_color(rgb(theme.chip_fg(active)))
-                    .hover(|style| {
-                        style
-                            .bg(rgb(theme.bg[2]))
-                            .border_color(rgb(theme.line_strong))
-                            .text_color(rgb(theme.fg[0]))
-                    })
-                    .child(
-                        div()
-                            .size(px(10.))
-                            .flex_shrink_0()
-                            .rounded_full()
-                            .bg(rgb(preview.accent))
-                            .border_1()
-                            .border_color(rgb(preview.line_strong)),
-                    )
-                    .child(preset.label())
-                    .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
-                        root.settings.set_theme_preset(preset);
-                        root.last_error = root.save_state_file("preferences.theme.save", root.settings.theme_save()).err();
-                        cx.set_global(Theme::current());
-                        cx.notify();
-                    }))
-            }))
-            .into_any_element(),
-        "text-size" => div().flex().flex_wrap().justify_end().gap_1()
-            .children(hisyocode_core::ui_prefs::TextSize::ALL.into_iter().zip([
-                "settings-text-size-small", "settings-text-size-standard", "settings-text-size-large",
-            ]).map(|(size, id)| {
-                control_button(id, size.label(), root.fill.prefs.text_size == size, theme)
-                    .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
-                        root.last_error = root.set_text_size(size).err();
-                        cx.notify();
-                    }))
-            }))
-            .into_any_element(),
+        "theme" => {
+            let choices = ui::segment_control("settings-theme", theme);
+            choices
+                .row(
+                    [
+                        (ThemeMode::Light, "ライト"),
+                        (ThemeMode::Dark, "ダーク"),
+                        (ThemeMode::System, "OS に合わせる"),
+                    ]
+                    .map(|(mode, label)| {
+                        choices
+                            .item(mode.id(), label, settings.theme_mode == mode, true)
+                            .on_click(cx.listener(move |root, _: &gpui::ClickEvent, window, cx| {
+                                root.settings.set_theme_mode(mode);
+                                root.settings.apply_system_theme(window, cx);
+                                root.last_error = root
+                                    .save_state_file(
+                                        "preferences.theme.save",
+                                        root.settings.theme_save(),
+                                    )
+                                    .err();
+                                cx.set_global(Theme::current());
+                                cx.notify();
+                            }))
+                    }),
+                )
+                .into_any_element()
+        }
+        "color-theme" => {
+            let choices = ui::segment_control("settings-color-theme", theme);
+            choices
+                .row(ThemePreset::ALL.map(|preset| {
+                    choices
+                        .item(
+                            preset.id(),
+                            preset.label(),
+                            settings.theme_preset == preset,
+                            true,
+                        )
+                        .debug_selector(move || format!("settings-color-theme-{}", preset.id()))
+                        .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
+                            root.settings.set_theme_preset(preset);
+                            root.last_error = root
+                                .save_state_file(
+                                    "preferences.theme.save",
+                                    root.settings.theme_save(),
+                                )
+                                .err();
+                            cx.set_global(Theme::current());
+                            cx.notify();
+                        }))
+                }))
+                .into_any_element()
+        }
+        "text-size" => {
+            let choices = ui::segment_control("settings-text-size", theme);
+            choices
+                .row(
+                    hisyocode_core::ui_prefs::TextSize::ALL
+                        .into_iter()
+                        .zip([
+                            "settings-text-size-small",
+                            "settings-text-size-standard",
+                            "settings-text-size-large",
+                        ])
+                        .map(|(size, id)| {
+                            choices
+                                .item(id, size.label(), root.fill.prefs.text_size == size, true)
+                                .debug_selector(move || id.into())
+                                .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
+                                    root.last_error = root.set_text_size(size).err();
+                                    cx.notify();
+                                }))
+                        }),
+                )
+                .into_any_element()
+        }
         "reduced-motion" => {
             use hisyocode_core::ui_prefs::ReducedMotion;
             let choices = crate::ui::segment_control("settings-reduced-motion", theme);
@@ -1563,8 +1816,23 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
             let mut any_outdated = false;
             let updating = settings.provider_updates.values().any(UpdateRow::pending);
             let checking = settings.provider_status_loading > 0;
-            details = details.children(settings.provider_status.iter().map(|(name, location, status)| {
-                let accounts = root.render_provider_accounts(name, location, theme, cx);
+            let locations = settings.provider_status.iter().fold(
+                Vec::new(),
+                |mut locations, (_, location, _)| {
+                    if !locations.contains(&location) {
+                        locations.push(location);
+                    }
+                    locations
+                },
+            );
+            details = details.children(locations.iter().map(|location| {
+                div().flex().flex_col()
+                    .when(locations.len() > 1, |group| group.child(section_label(crate::live::location_label(location), theme)))
+                    .children(settings.provider_status.iter().filter(|(_, place, _)| place == *location)
+                    .map(|(name, location, status)| {
+                let not_installed = status.as_ref().is_some_and(|status| status.installed == Some(false));
+                let accounts = status.as_ref().filter(|status| status.installed == Some(true))
+                    .and_then(|_| root.render_provider_accounts(name, location, theme, cx));
                 let location = location.clone();
                 let location_text = crate::live::location_label(&location);
                 let provider = name.to_ascii_lowercase();
@@ -1584,18 +1852,37 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                 };
                 let update_key = key.clone();
                 let terminal_id = key.clone();
-                let version = version.map(|version| format!(" · {}", version.strip_prefix("codex-cli ").unwrap_or(version)))
-                    .unwrap_or_default();
+                let install_url = match provider.as_str() {
+                    "antigravity" => "https://antigravity.google/docs/getting-started?tab=cli",
+                    "claude" => "https://code.claude.com/docs/en/setup",
+                    "codex" => "https://developers.openai.com/codex/cli/",
+                    "cursor" => "https://cursor.com/docs/cli/installation",
+                    "devin" => "https://devin.ai/cli",
+                    "grok" => "https://docs.x.ai/build/cli/getting-started",
+                    "opencode" => "https://opencode.ai/docs/",
+                    _ => "",
+                };
+                let version = version.map(str::to_owned);
                 div().flex().flex_col().flex_shrink_0()
                     .child(setting_row(
                         div().flex().items_center().gap_1().min_w_0()
                             .children(crate::ui::provider_logo(&provider, px(14.)))
                             .child(*name),
-                        &location_text,
+                        "",
                         div().flex().flex_wrap().justify_end().items_center().gap_2()
-                            .child(setting_value(format!("{status_text}{version}"), theme))
+                            .when(!status_text.is_empty(), |row| row.child(
+                                setting_value(status_text, theme).id(SharedString::from(format!("provider-status-{key}")))
+                                    .when_some(version, |status, version| status.tooltip(theme::tooltip(version)))
+                            ))
+                            .when(not_installed && !install_url.is_empty(), |row| row.child(
+                                ui::compact_button(SharedString::from(format!("provider-install-{key}")), "インストール",
+                                    ButtonVariant::Secondary, false, true, theme)
+                                    .tooltip(theme::tooltip("公式のインストール手順を開く"))
+                                    .on_click(move |_, _, cx| cx.open_url(install_url))
+                            ))
                             .when_some(latest, |row, latest| row.child(
-                                div().text_color(rgb(theme.warn)).child(format!("更新あり {latest}")),
+                                div().id(SharedString::from(format!("provider-latest-{key}"))).text_color(rgb(theme.warn))
+                                    .tooltip(theme::tooltip(latest.to_owned())).child("更新あり"),
                             ))
                             .when(latest.is_some() || update.is_some_and(UpdateRow::pending), |row| row.child(
                                 control_button(update_key.clone(), verb, false, theme)
@@ -1623,38 +1910,105 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                     .when_some(update.and_then(|row| row.error.as_deref()), |row, error| {
                         row.child(div().pb_2().text_color(rgb(theme.danger)).child(error.to_owned()))
                     })
-            }));
-            div().flex().gap_2()
-                .child(control_button("provider-update-all", "まとめて更新", any_outdated && !updating && !checking, theme)
-                    .when(any_outdated && !updating && !checking, |button| button.on_click(cx.listener(|root, _: &gpui::ClickEvent, _, cx| {
-                        root.update_providers(None, cx);
-                    }))))
-                .child(control_button("provider-status-refresh", if checking { "確認中…" } else { "再確認" }, false, theme)
-                    .when(!updating, |button| button.on_click(cx.listener(|root, _: &gpui::ClickEvent, _, cx| root.refresh_provider_status(cx)))))
-                .when_some(settings.provider_update_batch.as_ref(), |row, batch| row.child(
-                    div().id("provider-update-summary").text_color(rgb(theme.fg[1])).child(batch.label())
-                ))
+            }))}));
+            div()
+                .flex()
+                .gap_2()
+                .when(any_outdated || updating, |row| {
+                    row.child(
+                        control_button(
+                            "provider-update-all",
+                            "まとめて更新",
+                            any_outdated && !updating && !checking,
+                            theme,
+                        )
+                        .when(
+                            any_outdated && !updating && !checking,
+                            |button| {
+                                button.on_click(cx.listener(|root, _: &gpui::ClickEvent, _, cx| {
+                                    root.update_providers(None, cx);
+                                }))
+                            },
+                        ),
+                    )
+                })
+                .child(
+                    control_button(
+                        "provider-status-refresh",
+                        if checking {
+                            "確認中…"
+                        } else {
+                            "再確認"
+                        },
+                        false,
+                        theme,
+                    )
+                    .when(!updating, |button| {
+                        button.on_click(cx.listener(|root, _: &gpui::ClickEvent, _, cx| {
+                            root.refresh_provider_status(cx)
+                        }))
+                    }),
+                )
+                .when_some(settings.provider_update_batch.as_ref(), |row, batch| {
+                    row.child(
+                        div()
+                            .id("provider-update-summary")
+                            .text_color(rgb(theme.fg[1]))
+                            .child(batch.label()),
+                    )
+                })
                 .into_any_element()
         }
-        "provider-versions" => long_value(root.last_probes.clone().unwrap_or_default(), theme).into_any_element(),
+        "provider-versions" => div()
+            .id("provider-versions-detail")
+            .tooltip(theme::tooltip(root.last_probes.clone().unwrap_or_default()))
+            .child(ui::icon(Icon::Info, SP_4, theme.fg[1]))
+            .into_any_element(),
         "project-providers" => {
             let project = root.current_project();
-            let title = hisyocode_core::project_meta::label(
-                root.settings_cwd().and_then(|cwd| hisyocode_core::project_meta::get(&frame.projects, cwd)),
-                &project,
-            );
-            details = details.children(root.provider_ids().into_iter().map(|id| {
-                let on = root.providers.is_enabled(&project, &id);
-                let label = crate::live::provider_label(&id).to_owned();
-                setting_row(div().flex().items_center().gap_1().min_w_0()
-                    .children(crate::ui::provider_logo(&id, px(14.))).child(label), "",
-                    toggle_switch(format!("provider-toggle-{id}"), crate::live::provider_label(&id), on, theme)
-                    .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
-                        root.toggle_provider(&id);
-                        cx.notify();
-                    })), theme)
-            }));
-            setting_value(title, theme).into_any_element()
+            details = details.children(divided_rows(
+                root.provider_ids().into_iter().map(|id| {
+                    let on = root.providers.is_enabled(&project, &id);
+                    let label = crate::live::provider_label(&id).to_owned();
+                    let count = root
+                        .list
+                        .sessions
+                        .iter()
+                        .filter(|session| {
+                            session.agent.runtime_name() == id
+                                && session.cwd.as_deref() == root.settings_cwd()
+                        })
+                        .count();
+                    setting_row(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(SP_1)
+                            .children(ui::provider_logo(&id, SP_3 + SP_HALF))
+                            .child(label.clone()),
+                        "",
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(SP_2)
+                            .when(count > 0, |row| {
+                                row.child(hint(format!("{count} 件"), theme))
+                            })
+                            .child(
+                                toggle_switch(format!("provider-toggle-{id}"), &label, on, theme)
+                                    .on_click(cx.listener(
+                                        move |root, _: &gpui::ClickEvent, _, cx| {
+                                            root.toggle_provider(&id);
+                                            cx.notify();
+                                        },
+                                    )),
+                            ),
+                        theme,
+                    )
+                }),
+                theme,
+            ));
+            div().into_any_element()
         }
         "provider-defaults" => {
             details = details.children(settings_catalog::PROVIDERS.into_iter().map(|provider| {
@@ -1700,11 +2054,16 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
         }
         "default-permission" => {
             let selected = frame.default_permission.as_ref().unwrap_or(&PermissionMode::Supervised);
-            div().flex().flex_wrap().justify_end().gap_1()
-                .children(hisyocode_core::mode_filter::ALL.into_iter().map(|mode| {
+            let choices = ui::segment_control("settings-permission", theme);
+            choices
+                .row(hisyocode_core::mode_filter::ALL.into_iter().map(|mode| {
                     let label = crate::composer::permission_label(None, &mode);
-                    control_button(format!("settings-permission-{label}"), label, *selected == mode, theme)
-                        .tooltip(crate::theme::tooltip(crate::composer::permission_description(None, &mode)))
+                    choices
+                        .item(label, label, *selected == mode, true)
+                        .debug_selector(move || format!("settings-permission-{label}"))
+                        .tooltip(theme::tooltip(crate::composer::permission_description(
+                            None, &mode,
+                        )))
                         .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
                             root.last_error = root.set_default_permission(mode.clone()).err();
                             cx.notify();
@@ -1713,46 +2072,145 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                 .into_any_element()
         }
         "keys.list" => {
-            details = details.children(data.key_groups.iter().map(|(category, lines)| {
-                let id = format!("keys-group-{category}");
-                let title = format!("{category} · {} 件", lines.len());
-                let group = collapsible_group(&id, title, settings, theme, cx);
-                group.when(settings.expanded_groups.contains(&id), |group| {
-                    group.children(lines.iter().map(|line| match line.split_once(" → ") {
-                        Some((key, action)) => setting_row(action.to_owned(), "", setting_value(key.to_owned(), theme), theme),
-                        None => setting_row(line.clone(), "", div(), theme),
-                    }))
-                })
-            }));
-            div().flex().gap_1()
-                .children([
-                    ("keys.bind", "変更"),
-                    ("keys.unassign", "割り当てを外す"),
-                ].into_iter().map(|(command, label)| {
-                    control_button(command, label, false, theme)
-                        .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
-                            root.edit_settings_key(command);
-                            cx.notify();
+            return div()
+                .id(id)
+                .debug_selector(|| "settings-row-keys.list".into())
+                .flex()
+                .flex_col()
+                .children(data.key_groups.iter().map(|(category, bindings)| {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .child(section_label(*category, theme))
+                        .children(bindings.iter().enumerate().map(|(index, binding)| {
+                            let id = format!("settings-key-{category}-{index}");
+                            let keys = binding.keys.clone();
+                            let command = binding.command.clone();
+                            let can_unassign = command.is_some();
+                            let actions =
+                                [("keys.bind", "変更"), ("keys.unassign", "割り当てを外す")]
+                                    .into_iter()
+                                    .filter(move |(action, _)| {
+                                        *action == "keys.bind" || can_unassign
+                                    })
+                                    .map(|(action, label)| {
+                                        let keys = keys.clone();
+                                        let command = command.clone();
+                                        ui::menu_row(action, None, label, false, true, theme)
+                                            .debug_selector(move || action.into())
+                                            .on_click(cx.listener(
+                                                move |root, _: &gpui::ClickEvent, _, cx| {
+                                                    root.settings.menu = None;
+                                                    if action == "keys.unassign" {
+                                                        root.last_error = root
+                                                            .command_with_value(action, &keys)
+                                                            .err();
+                                                        root.refresh_frame(cx);
+                                                    } else {
+                                                        root.edit_settings_key(action);
+                                                        if let Some(command) = &command {
+                                                            root.settings.key_edit = Some((
+                                                                keys.clone(),
+                                                                command.clone(),
+                                                            ));
+                                                            root.palette.argument = Some((
+                                                                "keys.replace",
+                                                                "新しいキーを入力",
+                                                            ));
+                                                        } else {
+                                                            root.palette
+                                                                .edit_query(format!("{keys} "));
+                                                        }
+                                                    }
+                                                    cx.notify();
+                                                },
+                                            ))
+                                            .into_any_element()
+                                    })
+                                    .collect();
+                            setting_row(
+                                binding.label.clone(),
+                                "",
+                                settings_menu(
+                                    &id,
+                                    &binding.shortcut,
+                                    ui::kbd_badge(binding.shortcut.clone(), theme),
+                                    actions,
+                                    settings,
+                                    theme,
+                                    cx,
+                                ),
+                                theme,
+                            )
+                            .when(index + 1 < bindings.len(), |row| {
+                                row.border_b_1().border_color(rgb(theme.line))
+                            })
                         }))
                 }))
                 .into_any_element()
         }
-        "keys.reset" => chip(cx, "settings-key-reset", "初期化", theme, "keys.reset").into_any_element(),
-        "connection-autostart" => toggle(cx, "settings-connection-autostart", label,
-            settings.connection_enabled(), theme, "settings.toggleAutostart").into_any_element(),
-        "server" => div().flex().items_center().gap_2()
-            .child(setting_value(settings.status.clone(), theme))
-            .child(toggle(cx, "settings-server-toggle", label, settings.server_toggle_on(), theme,
-                if settings.server_toggle_on() { "settings.stop" } else { "settings.start" }))
-            .when_some(connection_error(settings, id), |row, error| row.child(hint(error, theme)))
+        "keys.reset" => {
+            return div()
+                .id(id)
+                .mt(SP_8)
+                .flex()
+                .justify_end()
+                .child(chip(
+                    cx,
+                    "settings-key-reset",
+                    "すべて初期値に戻す",
+                    theme,
+                    "keys.reset",
+                ))
+                .into_any_element()
+        }
+        "connection-autostart" => toggle(
+            cx,
+            "settings-connection-autostart",
+            label,
+            settings.connection_enabled(),
+            theme,
+            "settings.toggleAutostart",
+        )
+        .into_any_element(),
+        "server" => div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                setting_value(
+                    if settings.server_transition.is_some() {
+                        "切り替え中"
+                    } else if settings.is_running() {
+                        "待ち受け中"
+                    } else {
+                        "停止"
+                    },
+                    theme,
+                )
+                .id("settings-server-status")
+                .when_some(settings.addr.clone(), |status, addr| {
+                    status.tooltip(theme::tooltip(addr))
+                }),
+            )
+            .child(toggle(
+                cx,
+                "settings-server-toggle",
+                label,
+                settings.server_toggle_on(),
+                theme,
+                if settings.server_toggle_on() {
+                    "settings.stop"
+                } else {
+                    "settings.start"
+                },
+            ))
             .into_any_element(),
         "listen-scope" => div().flex().items_center().gap_2()
             .child(toggle(cx, "settings-lan", label, settings.lan, theme, "settings.toggleLan"))
-            .when_some(connection_error(settings, id), |row, error| row.child(hint(error, theme)))
             .into_any_element(),
         "listen-address" => div().flex().flex_col().items_end().gap_1()
             .child(lan_ip_row(settings, theme, cx))
-            .when_some(connection_error(settings, id), |row, error| row.child(hint(error, theme)))
             .into_any_element(),
         "phone-apns" => {
             let configured = hisyocode_server::phone_push::configured(&hisyocode_core::sys::home_dir());
@@ -1784,49 +2242,124 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
         "link-url" => {
             let can_issue = settings.is_running() && settings.lan;
             let url = settings.link_url.clone();
-            div().flex().w_full().min_w_0().items_center().justify_end().gap_1()
-                .when_some(url.clone(), |row, url| row.child(
-                    div().id("settings-link-url-value").min_w_0().flex_1().truncate()
-                        .text_color(rgb(theme.fg[1])).child(url)
-                ))
-                .child(crate::ui::compact_button("settings-link-url-copy", "コピー",
-                    crate::ui::ButtonVariant::Secondary, false, url.is_some(), theme)
-                    .when_some(url.clone(), |button, url| button.tab_index(1)
-                        .on_click(move |_, _, cx| {
-                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(url.clone()));
+            let mut actions =
+                vec![
+                    ui::menu_row("remote.link", None, "URL を入力", false, true, theme)
+                        .debug_selector(|| "remote.link".into())
+                        .on_click(cx.listener(|root, _: &gpui::ClickEvent, window, cx| {
+                            root.settings.menu = None;
+                            root.activate_from_button("remote.link", window, cx);
                         }))
-                    .when(url.is_none(), |button| button.invisible()))
-                .child(crate::ui::compact_button("settings-link-url",
-                    if url.is_some() { "新しい URL" } else { "URL を出す" },
-                    crate::ui::ButtonVariant::Secondary, false, can_issue, theme)
-                    .w(px(92.)).justify_center()
-                    .when(can_issue, |button| button.tab_index(1)
-                        .on_click(cx.listener(|root, _: &gpui::ClickEvent, _, cx| {
-                            let _ = root.dispatch("settings.link");
-                            cx.notify();
-                        }))))
+                        .into_any_element(),
+                ];
+            if settings.lan {
+                actions.push(
+                    ui::menu_row(
+                        "settings-link-url",
+                        None,
+                        if can_issue {
+                            "接続用 URL を出す"
+                        } else {
+                            "接続サーバーを起動"
+                        },
+                        false,
+                        true,
+                        theme,
+                    )
+                    .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
+                        root.settings.menu = None;
+                        let result = if can_issue {
+                            root.dispatch("settings.link")
+                        } else {
+                            root.dispatch("settings.start")
+                        };
+                        root.settings.error = result.err();
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+                );
+            } else {
+                actions.push(
+                    ui::menu_row(
+                        "settings-lan-start",
+                        None,
+                        "同じネットワークで起動",
+                        false,
+                        true,
+                        theme,
+                    )
+                    .on_click(cx.listener(|root, _: &gpui::ClickEvent, _, cx| {
+                        root.settings.menu = None;
+                        let result = root
+                            .dispatch("settings.toggleLan")
+                            .and_then(|_| root.dispatch("settings.start"));
+                        root.settings.error = result.err();
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+                );
+            }
+            div()
+                .flex()
+                .min_w_0()
+                .items_center()
+                .justify_end()
+                .gap(SP_2)
+                .when_some(url, |row, url| {
+                    row.child(
+                        control_button("settings-link-url-copy", "URL をコピー", false, theme)
+                            .tooltip(theme::tooltip(url.clone()))
+                            .on_click(move |_, _, cx| {
+                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(url.clone()));
+                            }),
+                    )
+                })
+                .child(settings_menu(
+                    "settings-peer-menu",
+                    "ほかの PC をつなぐ",
+                    div().child("つなぐ"),
+                    actions,
+                    settings,
+                    theme,
+                    cx,
+                ))
                 .into_any_element()
         }
         "linked-pcs" => {
-            details = details.children(root.remotes.iter().map(|remote| {
-                let id = remote.remote.id.clone();
-                setting_row(remote.remote.name.clone(), if remote.connected() { "つながっている" } else { "切断" },
-                    control_button(format!("remote-unlink-{id}"), "外す", false, theme)
-                        .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
-                            root.last_error = root.unlink_remote(id.clone()).err();
-                            cx.notify();
-                        })), theme)
-            })).children(data.links.iter().map(|link| {
-                let id = link.id.clone();
-                setting_row(link.name.clone(), "この PC への接続",
-                    control_button(format!("linked-pc-revoke-{id}"), "外す", false, theme)
-                        .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
-                            root.last_error = root.settings.revoke_link(&id).err();
-                            root.refresh_frame(cx);
-                            cx.notify();
-                        })), theme)
-            }));
-            commands(cx, &[("remote.link", "他の PC をつなぐ")], theme).into_any_element()
+            return div()
+                .id(id)
+                .debug_selector(|| "settings-row-linked-pcs".into())
+                .flex()
+                .flex_col()
+                .child(section_label(label, theme))
+                .children(root.remotes.iter().map(|remote| {
+                    let id = remote.remote.id.clone();
+                    setting_row(
+                        remote.remote.name.clone(),
+                        remote.connection_label(),
+                        control_button(format!("remote-unlink-{id}"), "外す", false, theme)
+                            .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
+                                root.last_error = root.unlink_remote(id.clone()).err();
+                                cx.notify();
+                            })),
+                        theme,
+                    )
+                }))
+                .children(data.links.iter().map(|link| {
+                    let id = link.id.clone();
+                    setting_row(
+                        link.name.clone(),
+                        "この PC への接続",
+                        control_button(format!("linked-pc-revoke-{id}"), "外す", false, theme)
+                            .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
+                                root.last_error = root.settings.revoke_link(&id).err();
+                                root.refresh_frame(cx);
+                                cx.notify();
+                            })),
+                        theme,
+                    )
+                }))
+                .into_any_element()
         }
         "login-startup" => {
             let service = root.last_service.as_ref().unwrap_or(&data.service);
@@ -1848,36 +2381,84 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
             if let Some(path) = &root.last_thread_export {
                 let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
                 details = details.child(
-                    crate::theme::single_line(format!("~/.hisyocode/exports/{name}"))
+                    crate::theme::single_line(name.into_owned())
                         .id("settings-thread-export-location").text_size(crate::theme::TEXT_XS)
                         .text_color(rgb(theme.fg[1]))
                         .tooltip(crate::theme::tooltip(path.display().to_string())),
                 );
             }
-            if root.can_export_thread() {
-                chip(cx, "settings-export-thread", "書き出す", theme, "thread.export").into_any_element()
-            } else {
-                div().into_any_element()
-            }
+            let enabled = root.can_export_thread();
+            ui::compact_button(
+                "settings-export-thread",
+                "書き出す",
+                ButtonVariant::Secondary,
+                false,
+                enabled,
+                theme,
+            )
+            .debug_selector(|| "settings-export-thread".into())
+            .when(enabled, |button| {
+                button.on_click(cx.listener(|root, _: &gpui::ClickEvent, _, cx| {
+                    root.last_error = root.dispatch("thread.export").err();
+                    cx.notify();
+                }))
+            })
+            .into_any_element()
         }
-        "usage" => {
-            if !data.usage_summary.is_empty() {
-                details = details.child(hint(data.usage_summary.clone(), theme)
-                    .debug_selector(|| "settings-usage-summary".into()));
-            }
-            crate::root::command_button(cx, "usage.open", "使用量を開く", theme).into_any_element()
-        }
-        "version" => {
-            details = details.child(hint(format!("{} · {}", env!("CARGO_PKG_VERSION"), root.app_update_label()), theme));
-            root.app_update_buttons(theme, cx).into_any_element()
-        }
+        "usage" => div()
+            .flex()
+            .items_center()
+            .gap(SP_2)
+            .when(!data.usage_summary.is_empty(), |row| {
+                row.child(
+                    setting_value(data.usage_summary.clone(), theme)
+                        .debug_selector(|| "settings-usage-summary".into()),
+                )
+            })
+            .child(chip(cx, "usage.open", "開く", theme, "usage.open"))
+            .into_any_element(),
+        "version" => div()
+            .flex()
+            .items_center()
+            .gap(SP_2)
+            .child(setting_value(env!("CARGO_PKG_VERSION"), theme))
+            .child(root.app_update_buttons(theme, cx))
+            .into_any_element(),
         "log-path" => {
-            let path = hisyocode_core::dlog::dir().display().to_string();
-            long_value(path, theme).into_any_element()
+            let path = hisyocode_core::dlog::dir();
+            let name = path
+                .file_name()
+                .unwrap_or(path.as_os_str())
+                .to_string_lossy()
+                .into_owned();
+            div()
+                .flex()
+                .items_center()
+                .gap(SP_2)
+                .child(
+                    setting_value(name, theme)
+                        .id("settings-log-path-tooltip")
+                        .tooltip(theme::tooltip(path.display().to_string())),
+                )
+                .child(
+                    control_button("settings-open-logs", "開く", false, theme).on_click(
+                        cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
+                            root.last_error = hisyocode_core::sys::open_path(&path).err();
+                            cx.notify();
+                        }),
+                    ),
+                )
+                .into_any_element()
         }
         "diagnostics.export" => {
             if let Some(path) = &root.last_export {
-                details = details.child(hint(path.display().to_string(), theme));
+                details = details.child(hint(
+                    path.file_name()
+                        .unwrap_or(path.as_os_str())
+                        .to_string_lossy()
+                        .into_owned(),
+                    theme,
+                ));
             }
             chip(cx, "settings-export", "書き出す", theme, "diagnostics.export").into_any_element()
         }
@@ -1889,13 +2470,88 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
         }
         "repository" => {
             if root.settings_project_path() == data.project_cwd {
-                details = details.child(hint(data.repo_lines.join(" · "), theme));
+                details = details.children(data.repositories.iter().enumerate().map(
+                    |(index, repository)| {
+                        let path = repository.path.display().to_string();
+                        let name = repository
+                            .path
+                            .file_name()
+                            .unwrap_or(repository.path.as_os_str())
+                            .to_string_lossy()
+                            .into_owned();
+                        let actions = [
+                            ("project.removeRepo", "外す"),
+                            ("project.addExclude", "除外"),
+                        ]
+                        .map(|(command, label)| {
+                            let path = path.clone();
+                            ui::menu_row(command, None, label, false, true, theme)
+                                .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
+                                    root.settings.menu = None;
+                                    root.last_error = root.command_with_value(command, &path).err();
+                                    root.refresh_frame(cx);
+                                    cx.notify();
+                                }))
+                                .into_any_element()
+                        })
+                        .into_iter()
+                        .collect();
+                        setting_row(
+                            div()
+                                .id(SharedString::from(format!("repository-{index}")))
+                                .tooltip(theme::tooltip(path))
+                                .child(name),
+                            if repository.excluded { "除外" } else { "" },
+                            settings_menu(
+                                &format!("repository-menu-{index}"),
+                                "リポジトリの操作",
+                                ui::icon(Icon::Ellipsis, SP_4, theme.fg[1]),
+                                actions,
+                                settings,
+                                theme,
+                                cx,
+                            ),
+                            theme,
+                        )
+                    },
+                ));
             }
-            commands(cx, &[
-                ("repo.clone", "複製"), ("repo.init", "新規作成"), ("repo.publish", "リモートに送る"),
-                ("project.addRepo", "追加"), ("project.removeRepo", "外す"), ("project.addExclude", "除外"),
+            let actions = [
+                ("repo.clone", "複製"),
+                ("repo.init", "新規作成"),
+                ("repo.publish", "リモートに送る"),
                 ("git.login", "Git ホストへログイン"),
-            ], theme).into_any_element()
+            ]
+            .map(|(command, label)| {
+                ui::menu_row(command, None, label, false, true, theme)
+                    .on_click(cx.listener(move |root, _: &gpui::ClickEvent, window, cx| {
+                        root.settings.menu = None;
+                        root.activate_from_button(command, window, cx);
+                    }))
+                    .into_any_element()
+            })
+            .into_iter()
+            .collect();
+            div()
+                .flex()
+                .items_center()
+                .gap(SP_2)
+                .child(crate::root::command_button(
+                    cx,
+                    "project.addRepo",
+                    "追加",
+                    theme,
+                ))
+                .child(settings_menu(
+                    "repository-menu",
+                    "リポジトリのその他の操作",
+                    ui::icon(Icon::Ellipsis, SP_4, theme.fg[1]),
+                    actions,
+                    settings,
+                    theme,
+                    cx,
+                ))
+                .into_any_element()
         }
         "diff-comments" => {
             details = details.children(frame.comments.iter().map(|comment| {
@@ -1906,19 +2562,71 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
         }
         "project-actions" => {
             if data.project_cwd.is_some() && root.settings_project_path() == data.project_cwd {
-                details = details.child(hint(data.action_lines.join(" · "), theme));
-                details = if data.actions_allowed {
-                    details.child(hint("このフォルダのアクションと予定は動きます", theme))
-                } else {
-                    details.child(div().flex().child(control_button("settings-action-permission", "このフォルダのアクションと予定を許可", false, theme)
-                        .on_click(cx.listener(|root, _: &gpui::ClickEvent, _, cx| {
-                            root.last_error = root.allow_project_actions().err();
-                            cx.notify();
-                        }))))
-                };
+                details =
+                    details
+                        .child(setting_row(
+                            "このフォルダで実行を許可",
+                            "",
+                            toggle_switch(
+                                "settings-action-permission",
+                                "このフォルダで実行を許可",
+                                data.actions_allowed,
+                                theme,
+                            )
+                            .on_click(cx.listener(
+                                |root, _: &gpui::ClickEvent, _, cx| {
+                                    root.last_error = if root.frame_data().settings.actions_allowed
+                                    {
+                                        root.revoke_project_actions()
+                                    } else {
+                                        root.allow_project_actions()
+                                    }
+                                    .err();
+                                    cx.notify();
+                                },
+                            )),
+                            theme,
+                        ))
+                        .children(data.project_actions.iter().enumerate().map(
+                            |(index, action)| {
+                                let actions = [
+                                    ("action.run", "実行"),
+                                    ("action.start", "起動"),
+                                    ("action.setWhen", "タイミング"),
+                                    ("action.remove", "削除"),
+                                ]
+                                .map(|(command, label)| {
+                                    let id = action.id.clone();
+                                    ui::menu_row(command, None, label, false, true, theme)
+                                        .on_click(cx.listener(
+                                            move |root, _: &gpui::ClickEvent, window, cx| {
+                                                root.settings.menu = None;
+                                                root.activate_from_button(command, window, cx);
+                                                root.palette.edit_query(id.clone());
+                                            },
+                                        ))
+                                        .into_any_element()
+                                })
+                                .into_iter()
+                                .collect();
+                                setting_row(
+                                    action.label.clone(),
+                                    "",
+                                    settings_menu(
+                                        &format!("project-action-{index}"),
+                                        "アクションの操作",
+                                        ui::icon(Icon::Ellipsis, SP_4, theme.fg[1]),
+                                        actions,
+                                        settings,
+                                        theme,
+                                        cx,
+                                    ),
+                                    theme,
+                                )
+                            },
+                        ));
             }
-            commands(cx, &[("action.add", "追加"), ("action.run", "実行"), ("action.start", "起動"),
-                ("action.setWhen", "タイミング"), ("action.remove", "削除")], theme).into_any_element()
+            commands(cx, &[("action.add", "追加")], theme).into_any_element()
         }
         "running-servers" => {
             details = details.children(root.running_server_ids().into_iter().map(|id| {
@@ -1950,9 +2658,30 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
             toggle(cx, command, label, on, theme, command).into_any_element()
         }
     };
-    div().id(id).debug_selector(move || format!("settings-row-{id}"))
-        .flex().flex_col().w_full().min_w_0().border_b_1().border_color(rgb(theme.line))
-        .child(setting_row(label, &subtitle, control, theme)).child(details).into_any_element()
+    let label = div().when(id != "provider-status", |title| title.child(label)).when_some(
+        (id == "listen-scope")
+            .then(|| connection_error(settings, id))
+            .flatten(),
+        |label, error| {
+            label.child(ui::surface_motion(
+                "connection-error",
+                hint(error, theme).text_color(rgb(theme.danger)),
+                theme::MOTION_FAST,
+                Pixels::ZERO,
+            ))
+        },
+    );
+    let row = setting_row(label, &subtitle, control, theme);
+    div()
+        .id(id)
+        .debug_selector(move || format!("settings-row-{id}"))
+        .flex()
+        .flex_col()
+        .w_full()
+        .min_w_0()
+        .child(row)
+        .child(details)
+        .into_any_element()
 }
 
 fn commands(cx: &mut Context<RootView>, entries: &[(&'static str, &'static str)], theme: Theme) -> gpui::Div {
@@ -1969,6 +2698,63 @@ fn value_button(cx: &mut Context<RootView>, command: &'static str, label: &'stat
         }))
 }
 
+pub(crate) fn settings_menu(
+    id: &str,
+    tooltip: &str,
+    label: impl IntoElement,
+    rows: Vec<gpui::AnyElement>,
+    settings: &Settings,
+    theme: Theme,
+    cx: &mut Context<RootView>,
+) -> impl IntoElement {
+    let id = id.to_owned();
+    let open = settings.menu.as_deref() == Some(id.as_str());
+    let selector = id.clone();
+    let labelled = matches!(id.as_str(), "settings-peer-menu" | "mcp-app-menu");
+    ui::button_shell(
+        SharedString::from(id.clone()),
+        if labelled { ButtonVariant::Secondary } else { ButtonVariant::Ghost },
+        open,
+        true,
+        theme,
+    )
+    .when(!labelled, |button| button.h(CONTROL_SM_H).px(SP_1))
+    .debug_selector(move || selector.clone())
+    .relative()
+    .child(label)
+    .tooltip(theme::tooltip(tooltip.to_owned()))
+    .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
+        root.settings.menu = if root.settings.menu.as_ref() == Some(&id) {
+            None
+        } else {
+            Some(id.clone())
+        };
+        cx.notify();
+    }))
+    .when(open, |trigger| {
+        trigger.child(ui::trigger_popover(
+            gpui::Corner::TopRight,
+            ui::popover_surface(theme)
+                .id("settings-menu")
+                .w(if tooltip == "エラーの詳細" {
+                    theme::MENU_W_MAX
+                } else {
+                    theme::MENU_W_MIN
+                })
+                .p(SP_1)
+                .flex()
+                .flex_col()
+                .overflow_y_scroll()
+                .on_mouse_down_out(cx.listener(|root, _: &gpui::MouseDownEvent, _, cx| {
+                    root.settings.menu = None;
+                    cx.notify();
+                }))
+                .children(rows),
+            None,
+        ))
+    })
+}
+
 fn collapsible_group(
     id: &str,
     title: String,
@@ -1980,20 +2766,32 @@ fn collapsible_group(
     let id = id.to_owned();
     let selector = id.clone();
     div().flex().flex_col().min_w_0().child(
-        crate::ui::button_shell(gpui::SharedString::from(id.clone()), crate::ui::ButtonVariant::Secondary, false, true, theme)
-            .child(crate::ui::animated_disclosure_icon(expanded, px(14.), theme.fg[1]))
-            .child(title.to_owned())
-            .debug_selector(move || selector.clone())
-            .w_full().my_1()
-            .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
-                root.hermes.editing = None;
-                root.plugins.settings_editing = None;
-                if !root.settings.expanded_groups.remove(&id) {
-                    root.settings.expanded_groups.insert(id.clone());
-                }
-                root.settings.focused_filter = None;
-                cx.notify();
-            })),
+        crate::ui::button_shell(
+            gpui::SharedString::from(id.clone()),
+            crate::ui::ButtonVariant::Ghost,
+            false,
+            true,
+            theme,
+        )
+        .child(crate::ui::animated_disclosure_icon(
+            expanded,
+            px(14.),
+            theme.fg[1],
+        ))
+        .child(title.to_owned())
+        .debug_selector(move || selector.clone())
+        .w_full()
+        .justify_start()
+        .my_1()
+        .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
+            root.hermes.editing = None;
+            root.plugins.settings_editing = None;
+            if !root.settings.expanded_groups.remove(&id) {
+                root.settings.expanded_groups.insert(id.clone());
+            }
+            root.settings.focused_filter = None;
+            cx.notify();
+        })),
     )
 }
 
@@ -2002,9 +2800,12 @@ fn group_filter(id: &str, root: &RootView, theme: Theme, cx: &mut Context<RootVi
     let active = root.settings.focused_filter.as_deref() == Some(id);
     let id = id.to_owned();
     let selector = format!("{id}-filter");
-    div().id(SharedString::from(selector.clone())).debug_selector(move || selector.clone()).h(px(34.)).px_2()
-        .flex().items_center().cursor_text().border_1().rounded(crate::theme::R_SM)
-        .border_color(rgb(if active { theme.ring } else { theme.line }))
+    ui::input_shell(SharedString::from(selector.clone()), active, true, theme)
+        .debug_selector(move || selector.clone())
+        .h(CONTROL_H)
+        .px(SP_2)
+        .flex()
+        .items_center()
         .child(settings_filter_field(&root.text_input, &id, query, cx))
         .when(!query.is_empty(), |filter| filter.child(
             crate::ui::icon_close_button(SharedString::from(format!("{id}-filter-clear")), "検索をクリア", theme)
@@ -2098,33 +2899,81 @@ fn model_visibility_groups(
     groups
 }
 
-fn section_label(text: &'static str, theme: Theme) -> gpui::Div {
-    div().pt_4().pb_1().text_size(crate::theme::TEXT_XS)
-        .font_weight(gpui::FontWeight::SEMIBOLD)
-        .text_color(rgb(theme.fg[1])).child(text)
+pub(crate) fn divided_rows(
+    rows: impl IntoIterator<Item = gpui::Div>,
+    theme: Theme,
+) -> impl Iterator<Item = gpui::Div> {
+    let mut rows = rows.into_iter().peekable();
+    std::iter::from_fn(move || {
+        let row = rows.next()?;
+        Some(row.when(rows.peek().is_some(), |row| {
+            row.border_b_1().border_color(rgb(theme.line))
+        }))
+    })
 }
 
-pub(crate) fn setting_row(label: impl IntoElement, description: &str, control: impl IntoElement, theme: Theme) -> gpui::Div {
-    div().flex().flex_shrink_0().w_full().min_w_0().items_center().justify_between().gap_4()
-        .min_h(px(if description.is_empty() { 34. } else { 48. })).py_1()
-        .child(div().min_w_0().flex_1().flex().flex_col().whitespace_normal().child(label)
-            .when(!description.is_empty(), |label| label.child(hint(description.to_owned(), theme))))
-        .child(div().w(gpui::relative(0.56)).flex_shrink_0().flex().items_center().justify_end().child(control))
+pub(crate) fn section_label(text: impl Into<SharedString>, theme: Theme) -> gpui::Div {
+    ui::section_heading(text, theme).pt(SP_8).pb(SP_2)
 }
 
-fn setting_value(label: impl Into<SharedString>, theme: Theme) -> impl IntoElement {
+pub(crate) fn setting_row(
+    label: impl IntoElement,
+    description: &str,
+    control: impl IntoElement,
+    theme: Theme,
+) -> gpui::Div {
+    div()
+        .flex()
+        .flex_shrink_0()
+        .w_full()
+        .min_w_0()
+        .items_center()
+        .justify_between()
+        .gap(SP_4)
+        .min_h(ROW_MIN_H)
+        .py(SP_3)
+        .text_size(TEXT_SM)
+        .font_weight(gpui::FontWeight::NORMAL)
+        .text_color(rgb(theme.fg[0]))
+        .child(
+            div()
+                .min_w_0()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .whitespace_normal()
+                .child(label)
+                .when(!description.is_empty(), |label| {
+                    label.child(hint(description.to_owned(), theme))
+                }),
+        )
+        .child(
+            div()
+                .min_w_0()
+                .max_w(gpui::relative(0.72))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_end()
+                .child(control),
+        )
+}
+
+fn setting_value(label: impl Into<SharedString>, theme: Theme) -> gpui::Div {
     div().max_w_full().text_right().truncate().text_color(rgb(theme.fg[1])).child(label.into())
 }
 
 fn connection_error(settings: &Settings, row: &str) -> Option<String> {
     let error = settings.error.as_ref()?;
-    let row_for_error = if error.contains("ネットワーク") || error.contains("アドレス") || error.contains("接続先") { "listen-scope" }
-        else { "phone-pair" };
+    let row_for_error = if error.contains("切り替え")
+        || error.contains("ネットワーク")
+        || error.contains("アドレス")
+    {
+        "listen-scope"
+    } else {
+        "phone-pair"
+    };
     (row == row_for_error).then(|| error.clone())
-}
-
-fn long_value(label: impl Into<SharedString>, theme: Theme) -> impl IntoElement {
-    div().w_full().text_right().whitespace_normal().text_color(rgb(theme.fg[1])).child(label.into())
 }
 
 pub(crate) fn hint(label: impl Into<SharedString>, theme: Theme) -> gpui::Div {
@@ -2155,14 +3004,16 @@ pub(crate) fn control_button(
     theme: Theme,
 ) -> gpui::Stateful<gpui::Div> {
     let id = id.into();
-    div().id(id.clone()).debug_selector(move || id.to_string()).flex().items_center().flex_shrink_0()
-        .h(crate::theme::CONTROL_SM_H).px_2()
-        .rounded(crate::theme::R_SM).cursor_pointer().tab_index(1)
-        .border_1().border_color(rgb(if active { theme.line_strong } else { theme.line }))
-        .focus(move |style| style.border_color(rgb(theme.ring)))
-        .bg(theme.chip_bg(active)).text_color(rgb(theme.chip_fg(active)))
-        .hover(|style| style.bg(rgb(theme.bg[2])).border_color(rgb(theme.line_strong)).text_color(rgb(theme.fg[0])))
-        .child(label.into())
+    ui::compact_button(
+        id.clone(),
+        label,
+        ButtonVariant::Secondary,
+        active,
+        true,
+        theme,
+    )
+    .debug_selector(move || id.to_string())
+    .tab_index(1)
 }
 
 pub(crate) fn toggle(
@@ -2239,48 +3090,105 @@ fn phone_pairing_row(root: &RootView, theme: Theme, cx: &mut Context<RootView>) 
     let qr = data.request.as_ref().filter(|request| request.share_url == url).and(data.qr.as_deref());
     let ready = url.zip(qr);
     let can_pair = settings.lan;
-    let label = if settings.phone_requested { "閉じる" } else { "スマホをつなぐ" };
-    div().id("phone-pair").debug_selector(|| "settings-row-phone-pair".into())
+    let label = if settings.phone_requested {
+        "閉じる"
+    } else {
+        "つなぐ"
+    };
+    div()
+        .id("phone-pair")
+        .debug_selector(|| "settings-row-phone-pair".into())
         .flex()
         .flex_col()
-        .items_start()
-        .gap_3()
-        .py_2()
-        .child(crate::ui::button_shell("settings-phone-connect", crate::ui::ButtonVariant::Primary,
-            false, can_pair, theme)
+        .child(setting_row(
+            "スマホ",
+            "",
+            ui::button_shell(
+                "settings-phone-connect",
+                ButtonVariant::Secondary,
+                false,
+                can_pair,
+                theme,
+            )
             .debug_selector(|| "settings-phone-connect".into())
             .child(label)
-            .when(!settings.lan, |button| button.tooltip(crate::theme::tooltip("「他の端末からつなぐ」をオンにする")))
-            .when(can_pair, |button| button
-                .tab_index(1)
-                .focus(move |style| style.border_color(rgb(theme.ring)))
-                .on_click(cx.listener(|root, _: &gpui::ClickEvent, _, cx| {
-                    if root.settings.phone_requested {
-                        root.settings.phone_requested = false;
-                        root.settings.phone_invite = None;
+            .when(!settings.lan, |button| {
+                button.tooltip(crate::theme::tooltip("「ほかの端末から使う」をオンにする"))
+            })
+            .when(can_pair, |button| {
+                button
+                    .tab_index(1)
+                    .focus(move |style| style.border_color(rgb(theme.ring)))
+                    .on_click(cx.listener(|root, _: &gpui::ClickEvent, _, cx| {
+                        if root.settings.phone_requested {
+                            root.settings.phone_requested = false;
+                            root.settings.phone_invite = None;
+                            cx.notify();
+                            return;
+                        }
+                        let _ = root.dispatch("settings.phone");
                         cx.notify();
-                        return;
-                    }
-                    let _ = root.dispatch("settings.phone");
-                    cx.notify();
-                }))))
-        .when(settings.phone_requested, |row| row.child(
-            div().id("settings-phone-invite").w_full().h(px(crate::ui::PAIRING_QR_SIDE + 34.))
-                .flex().flex_col().items_start().gap_2()
-                .when(ready.is_none(), |panel| panel.child(hint("準備中…", theme)))
-                .when_some(ready, |panel, (url, qr)| panel.child(crate::ui::pairing_qr(qr))
-                    .child(div().w_full().flex().items_center().gap_2()
-                        .child(div().min_w_0().flex_1().truncate().text_size(crate::theme::TEXT_XS)
-                            .text_color(rgb(theme.fg[1])).child(url.clone()))
-                        .child(crate::ui::compact_button("settings-share-copy", "コピー",
-                            crate::ui::ButtonVariant::Secondary, false, true, theme)
-                            .debug_selector(|| "settings-share-copy".into())
-                            .tab_index(1)
-                            .on_click(move |_, _, cx| {
-                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(url.clone()));
-                            }))))))
-        .when_some(connection_error(settings, "phone-pair"), |row, error| row.child(
-            hint(error, theme).id("settings-phone-error").debug_selector(|| "settings-phone-error".into())))
+                    }))
+            }),
+            theme,
+        ))
+        .when(settings.phone_requested, |row| {
+            row.child(
+                div()
+                    .id("settings-phone-invite")
+                    .w_full()
+                    .h(px(crate::ui::PAIRING_QR_SIDE + 34.))
+                    .flex()
+                    .flex_col()
+                    .items_start()
+                    .gap_2()
+                    .when(ready.is_none(), |panel| panel.child(hint("準備中…", theme)))
+                    .when_some(ready, |panel, (url, qr)| {
+                        panel.child(crate::ui::pairing_qr(qr)).child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .truncate()
+                                        .text_size(crate::theme::TEXT_XS)
+                                        .text_color(rgb(theme.fg[1]))
+                                        .child(url.clone()),
+                                )
+                                .child(
+                                    crate::ui::compact_button(
+                                        "settings-share-copy",
+                                        "コピー",
+                                        crate::ui::ButtonVariant::Secondary,
+                                        false,
+                                        true,
+                                        theme,
+                                    )
+                                    .debug_selector(|| "settings-share-copy".into())
+                                    .tab_index(1)
+                                    .on_click(
+                                        move |_, _, cx| {
+                                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                                url.clone(),
+                                            ));
+                                        },
+                                    ),
+                                ),
+                        )
+                    }),
+            )
+        })
+        .when_some(connection_error(settings, "phone-pair"), |row, error| {
+            row.child(
+                hint(error, theme)
+                    .id("settings-phone-error")
+                    .debug_selector(|| "settings-phone-error".into()),
+            )
+        })
 }
 
 fn phone_device_rows(root: &RootView, theme: Theme, cx: &mut Context<RootView>) -> impl IntoElement {
@@ -2426,23 +3334,22 @@ mod tests {
     }
 
     #[gpui::test]
-    fn keys_groups_start_collapsed_and_expand_by_category(cx: &mut gpui::TestAppContext) {
-        let (view, cx) = cx.add_window_view(|_, _| {
+    fn keys_are_visible_and_actions_belong_to_the_selected_shortcut(cx: &mut gpui::TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, _| {
             let mut root = RootView::with_sessions(Vec::new());
             root.settings.open = true;
             root.settings.select_page(Page::Keys);
             root
         });
+        cx.simulate_resize(gpui::size(px(1100.), px(800.)));
         cx.update(|window, cx| window.draw(cx).clear());
         cx.run_until_parked();
         cx.update(|window, cx| window.draw(cx).clear());
-        let category = "keys-group-スレッド";
-        let before = cx.debug_bounds("settings-row-keys.list").unwrap().size.height;
-        let click = cx.debug_bounds(category).unwrap().center();
-        cx.simulate_click(click, gpui::Modifiers::default());
+        let key = cx.debug_bounds("settings-key-スレッド-0").unwrap().center();
+        assert!(cx.debug_bounds("keys.bind").is_none());
+        cx.simulate_click(key, gpui::Modifiers::default());
         cx.update(|window, cx| window.draw(cx).clear());
-        assert!(cx.debug_bounds("settings-row-keys.list").unwrap().size.height > before);
-        assert_eq!(view.read_with(cx, |root, _| root.settings.expanded_groups.len()), 1);
+        assert!(cx.debug_bounds("keys.bind").is_some());
     }
 
     #[gpui::test]
@@ -2728,21 +3635,51 @@ mod tests {
     #[test]
     fn settings_ids_belong_to_exactly_one_page() {
         let expected: &[(Page, &[&str])] = &[
-            (Page::General, &[
-                "theme", "color-theme", "text-size", "reduced-motion", "language", "plugins-visibility", "plugins-position", "settings.toggleResources", "workspace.toggleGrouping", "features.toggleAutoWorktree", "features.toggleAutoTitle",
-                "titles.setInstructions", "features.toggleWorking", "features.toggleSendKey",
-                "features.toggleAutoPrLink", "features.toggleSuggest", "features.toggleAutoSettle",
-                "features.toggleAutoCompact", "compact-threshold",
-                "features.toggleCacheCompact", "cache-compact-tokens", "cache-compact-claude-ttl",
-                "features.toggleCodexCacheCompact", "cache-compact-codex-ttl",
-                "features.toggleOpenCodeCacheCompact", "cache-compact-opencode-ttl",
-            ]),
-            (Page::Providers, &[
-                "provider-status", "provider-versions", "provider-defaults", "model-visibility", "model-prices",
-            ]),
-            (Page::Plugins, &["plugins-custom"]),
-            (Page::Permissions, &["default-permission"]),
-            (Page::Keys, &["keys.reset", "keys.list"]),
+            (
+                Page::General,
+                &[
+                    "theme",
+                    "color-theme",
+                    "text-size",
+                    "reduced-motion",
+                    "language",
+                    "settings.toggleResources",
+                    "workspace.toggleGrouping",
+                    "features.toggleAutoWorktree",
+                    "default-permission",
+                    "features.toggleAutoTitle",
+                    "titles.setInstructions",
+                    "features.toggleWorking",
+                    "features.toggleSendKey",
+                    "features.toggleAutoPrLink",
+                    "features.toggleSuggest",
+                    "features.toggleAutoSettle",
+                    "features.toggleAutoCompact",
+                    "compact-threshold",
+                    "features.toggleCacheCompact",
+                    "cache-compact-tokens",
+                    "cache-compact-claude-ttl",
+                    "features.toggleCodexCacheCompact",
+                    "cache-compact-codex-ttl",
+                    "features.toggleOpenCodeCacheCompact",
+                    "cache-compact-opencode-ttl",
+                ],
+            ),
+            (
+                Page::Providers,
+                &[
+                    "provider-status",
+                    "provider-versions",
+                    "provider-defaults",
+                    "model-visibility",
+                    "model-prices",
+                ],
+            ),
+            (
+                Page::Plugins,
+                &["plugins-visibility", "plugins-position", "plugins-custom"],
+            ),
+            (Page::Keys, &["keys.list", "keys.reset"]),
             (Page::Connection, &[
                 "listen-scope", "connection-autostart", "connection-details", "server", "listen-address",
                 "login-startup", "phone-apns", "phone-pair", "phone-devices", "link-url", "linked-pcs",
@@ -2758,7 +3695,10 @@ mod tests {
         for (page, expected_ids) in expected {
             let mut expected_ids = expected_ids.to_vec();
             if *page == Page::Plugins {
-                expected_ids.splice(0..0, plugin_host::builtins().iter().map(|desc| desc.id.as_str()));
+                expected_ids.splice(
+                    2..2,
+                    plugin_host::builtins().iter().map(|desc| desc.id.as_str()),
+                );
             }
             let ids: Vec<_> = page.groups().iter().flat_map(|group| group_rows(group).map(SettingsRow::id)).collect();
             assert_eq!(ids, expected_ids, "{}", page.title());
@@ -2771,31 +3711,33 @@ mod tests {
             .map(|group| (group.title(), group_rows(group).map(SettingsRow::id).collect::<Vec<_>>()))
             .collect();
         assert_eq!(general_groups[0].0, "表示");
-        assert!(general_groups[0].1.contains(&"plugins-visibility"));
-        assert!(general_groups[0].1.contains(&"plugins-position"));
+        assert!(general_groups[1].1.contains(&"default-permission"));
         let groups: Vec<_> = Page::Connection.groups().iter()
             .map(|group| (group.title(), group_rows(group).map(SettingsRow::id).collect::<Vec<_>>()))
             .collect();
         assert_eq!(groups[0].0, "この PC");
         assert_eq!(groups[0].1, ["listen-scope", "connection-autostart", "connection-details", "server", "listen-address", "login-startup", "phone-apns"]);
-        assert_eq!(groups[1].0, "スマホ");
-        assert_eq!(groups[1].1, ["phone-pair", "phone-devices"]);
-        assert_eq!(groups[2].0, "他の PC");
-        assert_eq!(groups[2].1, ["link-url", "linked-pcs"]);
+        assert_eq!(groups[1].0, "ほかの端末");
+        assert_eq!(
+            groups[1].1,
+            ["phone-pair", "phone-devices", "link-url", "linked-pcs"]
+        );
     }
 
     #[test]
     fn search_finds_a_setting_by_its_label_across_pages() {
-        let matches: Vec<_> = search_rows(" PC とつなぐ ").map(|(page, row)| (page, row.id())).collect();
+        let matches: Vec<_> = search_rows(" ほかの PC ")
+            .map(|(page, row)| (page, row.id()))
+            .collect();
         assert_eq!(matches, [(Page::Connection, "link-url")]);
-        let matches: Vec<_> = search_rows("このプロジェクトで使うプロバイダー")
+        let matches: Vec<_> = search_rows("使うプロバイダー")
             .map(|(page, row)| (page, row.id())).collect();
         assert_eq!(matches, [(Page::Project, "project-providers")]);
         assert_eq!(search_rows("該当しない語").count(), 0);
         for desc in plugin_host::builtins() {
             let (page, row) = search_rows(&desc.name).find(|(_, row)| row.id() == desc.id).unwrap();
             assert_eq!(page, Page::Plugins);
-            assert_eq!(row.label().as_ref(), format!("{} をつなぐ", desc.name));
+            assert_eq!(row.label().as_ref(), desc.name);
         }
     }
 
@@ -2822,11 +3764,11 @@ mod tests {
             message: "ログイン状態を確認する公式コマンドがない".into(),
         };
         let (label, show_login) = provider_status_view(&status);
-        assert_eq!(label, "不明");
+        assert!(label.is_empty());
         assert!(show_login);
         let installed = hisyocode_core::provider_status::ProviderStatus { installed: Some(false), ..status };
         let (label, show_login) = provider_status_view(&installed);
-        assert_eq!(label, "未導入");
+        assert!(label.is_empty());
         assert!(!show_login);
     }
 
@@ -3032,17 +3974,55 @@ mod tests {
 
     #[test]
     fn theme_pref_round_trips_legacy_and_presets() {
-        assert_eq!(parse_theme_pref("dark"), (false, ThemePreset::Default));
-        assert_eq!(parse_theme_pref("light"), (true, ThemePreset::Default));
-        assert_eq!(parse_theme_pref("dark:claude"), (false, ThemePreset::Claude));
-        assert_eq!(parse_theme_pref("light:codex"), (true, ThemePreset::Codex));
-        assert_eq!(parse_theme_pref("dark:agy"), (false, ThemePreset::Antigravity));
-        assert_eq!(parse_theme_pref("grok"), (false, ThemePreset::Grok));
+        assert_eq!(
+            parse_theme_pref("dark"),
+            (ThemeMode::Dark, ThemePreset::Default)
+        );
+        assert_eq!(
+            parse_theme_pref("light"),
+            (ThemeMode::Light, ThemePreset::Default)
+        );
+        assert_eq!(
+            parse_theme_pref("dark:claude"),
+            (ThemeMode::Dark, ThemePreset::Claude)
+        );
+        assert_eq!(
+            parse_theme_pref("light:codex"),
+            (ThemeMode::Light, ThemePreset::Codex)
+        );
+        assert_eq!(
+            parse_theme_pref("dark:agy"),
+            (ThemeMode::Dark, ThemePreset::Antigravity)
+        );
+        assert_eq!(
+            parse_theme_pref("grok"),
+            (ThemeMode::Dark, ThemePreset::Grok)
+        );
+        assert_eq!(
+            parse_theme_pref("system:codex"),
+            (ThemeMode::System, ThemePreset::Codex)
+        );
+        assert_eq!(
+            format_theme_pref(ThemeMode::System, ThemePreset::Codex),
+            "system:codex"
+        );
 
-        assert_eq!(format_theme_pref(false, ThemePreset::Default), "dark");
-        assert_eq!(format_theme_pref(true, ThemePreset::Default), "light");
-        assert_eq!(format_theme_pref(false, ThemePreset::Claude), "dark:claude");
-        assert_eq!(format_theme_pref(true, ThemePreset::Antigravity), "light:antigravity");
+        assert_eq!(
+            format_theme_pref(ThemeMode::Dark, ThemePreset::Default),
+            "dark"
+        );
+        assert_eq!(
+            format_theme_pref(ThemeMode::Light, ThemePreset::Default),
+            "light"
+        );
+        assert_eq!(
+            format_theme_pref(ThemeMode::Dark, ThemePreset::Claude),
+            "dark:claude"
+        );
+        assert_eq!(
+            format_theme_pref(ThemeMode::Light, ThemePreset::Antigravity),
+            "light:antigravity"
+        );
 
         let dir = std::env::temp_dir().join(format!(
             "hisyocode-theme-pref-{}-{}",
@@ -3054,8 +4034,11 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("ui-theme");
-        save_theme_pref(&path, true, ThemePreset::Codex).unwrap();
-        assert_eq!(load_theme_pref(&path), (true, ThemePreset::Codex));
+        save_theme_pref(&path, ThemeMode::Light, ThemePreset::Codex).unwrap();
+        assert_eq!(
+            load_theme_pref(&path),
+            (ThemeMode::Light, ThemePreset::Codex)
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

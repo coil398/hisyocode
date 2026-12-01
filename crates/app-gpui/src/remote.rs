@@ -886,7 +886,11 @@ impl RemotePanel {
     }
 
     pub fn connection_label(&self) -> &'static str {
-        if self.connected() { "つながっている" } else { "切断 · 再接続中" }
+        if self.connected() {
+            "接続中"
+        } else {
+            "再接続中"
+        }
     }
 
     pub fn location_label(&self, location: &hisyocode_core::agent::location::Location) -> String {

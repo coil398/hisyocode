@@ -1,6 +1,9 @@
 use super::plugin_host::NativePlugin;
 use super::sidebar_reorder::{drag_handle, reorder_target, SidebarItem};
-use super::{button, disclosure_icon, dispatch_icon_button, input_field, Focus, InputField, RootView, Theme, TurnProgress};
+use super::{
+    disclosure_icon, dispatch_icon_button, input_field, Focus, InputField, RootView, Theme,
+    TurnProgress,
+};
 use crate::session_list::TranscriptPlan;
 use crate::ui::{icon_button, provider_logo, ButtonVariant, Icon, ProviderAsset};
 use gpui::prelude::*;
@@ -699,147 +702,167 @@ impl RootView {
             )
     }
 
-    fn render_hermes_settings(
-        &self,
-        theme: Theme,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let input = |field,
+    fn render_hermes_settings(&self, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
+        let input = |key: &'static str,
                      id: &'static str,
                      label: &'static str,
                      value: &str,
                      placeholder: &'static str,
                      cx: &mut Context<Self>| {
-            self.render_hermes_input_box(
-                HermesInputSpec {
+            let field = InputField::NativePlugin(ID, key);
+            crate::ui::input_shell(id, self.input_target() == Some(field), true, theme)
+                .debug_selector(move || id.into())
+                .w(crate::theme::MENU_W_MAX)
+                .max_w_full()
+                .min_w_0()
+                .h(crate::theme::CONTROL_H)
+                .flex()
+                .items_center()
+                .px(crate::theme::SP_2)
+                .tooltip(crate::theme::tooltip(label))
+                .child(div().flex_1().min_w_0().child(input_field(
+                    &self.text_input,
                     field,
-                    id,
-                    label,
                     value,
                     placeholder,
-                    box_bg: theme.card,
-                    focus_target: Focus::Settings,
-                },
-                theme,
-                cx,
-            )
+                    cx,
+                )))
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(move |root, _, window, cx| {
+                        root.focus_plugin_settings_input(field, None);
+                        root.ensure_focus(cx).focus(window);
+                        cx.notify();
+                    }),
+                )
         };
         let enabled = self.hermes.enabled();
         let dirty = self.hermes.host != self.hermes.config.host
             || self.hermes.profile != self.hermes.config.profile;
+        let status = self.hermes.status.as_ref();
+        let caption = match status {
+            Some(Status::Connecting | Status::Connected(_)) => "接続中",
+            Some(Status::Failed(_)) => "接続できない",
+            None => "",
+        };
+        let title = div()
+            .flex()
+            .items_center()
+            .gap(crate::theme::SP_1_5)
+            .children(logo(self))
+            .child("Hermes");
+        let details = match status {
+            Some(Status::Connected(version) | Status::Failed(version)) => Some(version.clone()),
+            _ => None,
+        };
         div()
             .id("settings-row-hermes")
             .debug_selector(|| "settings-row-hermes".into())
             .flex()
             .flex_col()
-            .gap_2()
-            .p_3()
-            .my_1()
-            .bg(rgb(theme.card))
-            .rounded(crate::theme::R_MD)
-            .border_1()
-            .border_color(rgb(theme.line))
-            .child(
+            .child(crate::settings::setting_row(
+                title,
+                "",
                 div()
                     .flex()
                     .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .children(logo(self))
-                                    .child("Hermes をつなぐ"),
-                            )
-                            .child(
-                                div()
-                                    .id("hermes-status")
-                                    .debug_selector(|| "hermes-status".into())
-                                    .text_size(crate::theme::TEXT_XS)
-                                    .child(self.hermes.label()),
-                            ),
-                    )
-                    .child(crate::settings::toggle(
-                        cx,
-                        "hermes-toggle",
-                        "Hermes をつなぐ",
-                        enabled,
-                        theme,
-                        "hermes.toggle",
-                    )),
-            )
-            .child(
-                div()
-                    .flex()
-                    .gap_3()
-                    .w_full()
-                    .child(div().flex_1().min_w_0().child(input(
-                        InputField::NativePlugin(ID, "host"),
-                        "hermes-host",
-                        "SSH ホスト",
-                        &self.hermes.host,
-                        "hermes",
-                        cx,
-                    )))
-                    .child(div().flex_1().min_w_0().child(input(
-                        InputField::NativePlugin(ID, "profile"),
-                        "hermes-profile",
-                        "プロファイル（任意）",
-                        &self.hermes.profile,
-                        "SSH 先の既定",
-                        cx,
-                    ))),
-            )
-            .when(dirty, |panel| {
-                panel.child(div().flex().justify_end().child(button(
-                    cx,
-                    "hermes-save",
-                    "保存",
-                    theme.accent,
-                    theme.on_accent,
-                    "hermes.save",
-                )))
-            })
-            .child({
-                let hidden = self.is_plugin_hidden(ID);
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .when(enabled, |row| {
+                    .gap(crate::theme::SP_2)
+                    .when(!caption.is_empty(), |row| {
                         row.child(
-                            crate::settings::control_button(
-                                "plugin-hide-hermes",
-                                if hidden { "サイドバーに出す" } else { "サイドバーから隠す" },
-                                false,
-                                theme,
-                            )
-                            .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
-                                root.last_error = root.toggle_plugin_hidden(ID).err();
-                                cx.notify();
-                            })),
+                            crate::settings::hint(caption, theme)
+                                .id("hermes-status")
+                                .debug_selector(|| "hermes-status".into())
+                                .when_some(details, |status, details| {
+                                    status.tooltip(crate::theme::tooltip(details))
+                                }),
                         )
                     })
                     .child(
                         crate::settings::control_button(
                             "plugin-mcp-hermes",
-                            "MCP 共有",
+                            "MCP 共有を開く",
                             false,
                             theme,
                         )
-                        .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
-                            root.last_error = root.open_plugin_mcp(ID).err();
-                            cx.notify();
-                        })),
+                        .on_click(cx.listener(
+                            |root, _: &ClickEvent, _, cx| {
+                                root.last_error = root.open_plugin_mcp(ID).err();
+                                cx.notify();
+                            },
+                        )),
                     )
+                    .child(crate::settings::toggle(
+                        cx,
+                        "hermes-toggle",
+                        "Hermes",
+                        enabled,
+                        theme,
+                        "hermes.toggle",
+                    )),
+                theme,
+            ))
+            .child(crate::settings::setting_row(
+                "SSH ホスト",
+                "",
+                input(
+                    "host",
+                    "hermes-host",
+                    "SSH ホスト",
+                    &self.hermes.host,
+                    "SSH ホスト",
+                    cx,
+                ),
+                theme,
+            ))
+            .child(crate::settings::setting_row(
+                "プロファイル",
+                "",
+                input(
+                    "profile",
+                    "hermes-profile",
+                    "プロファイル",
+                    &self.hermes.profile,
+                    "接続先の既定",
+                    cx,
+                ),
+                theme,
+            ))
+            .when(dirty, |panel| {
+                panel.child(
+                    div().flex().justify_end().child(
+                        crate::ui::compact_button(
+                            "hermes-save",
+                            "保存",
+                            crate::ui::ButtonVariant::Primary,
+                            false,
+                            true,
+                            theme,
+                        )
+                        .debug_selector(|| "hermes-save".into())
+                        .on_click(cx.listener(
+                            |root, _: &ClickEvent, window, cx| {
+                                root.activate_from_button("hermes.save", window, cx);
+                            },
+                        )),
+                    ),
+                )
+            })
+            .when(enabled, |panel| {
+                panel.child(crate::settings::setting_row(
+                    "サイドバーに出す",
+                    "",
+                    crate::settings::toggle_switch(
+                        "plugin-hide-hermes",
+                        "サイドバーに出す",
+                        !self.is_plugin_hidden(ID),
+                        theme,
+                    )
+                    .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
+                        root.last_error = root.toggle_plugin_hidden(ID).err();
+                        cx.notify();
+                    })),
+                    theme,
+                ))
             })
             .into_any_element()
     }

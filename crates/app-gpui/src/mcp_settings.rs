@@ -3,13 +3,14 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui::prelude::*;
-use gpui::{div, px, rgb, ClickEvent, ClipboardItem, Context, IntoElement, ParentElement, Styled};
+use gpui::{div, rgb, ClickEvent, ClipboardItem, Context, IntoElement, ParentElement, Styled};
 use hisyocode_server::mcp_auth::{Authorization, Grant, PendingApproval, Scope};
 
 use crate::{
     root::RootView,
-    settings::{control_button, Page, Settings},
-    theme::Theme,
+    settings::{control_button, section_label, setting_row, Page, Settings},
+    theme::{self, Theme},
+    ui,
 };
 
 const DEFAULT_MCP_PORT: u16 = 17475;
@@ -225,18 +226,6 @@ fn title(text: &'static str) -> gpui::Div {
         .child(text)
 }
 
-fn card(theme: Theme) -> gpui::Div {
-    div()
-        .flex()
-        .flex_col()
-        .gap_2()
-        .p_3()
-        .rounded(crate::theme::R_MD)
-        .border_1()
-        .border_color(rgb(theme.line))
-        .bg(rgb(theme.card))
-}
-
 fn copy_row(
     id: String,
     label: &'static str,
@@ -244,25 +233,9 @@ fn copy_row(
     theme: Theme,
     cx: &mut Context<RootView>,
 ) -> impl IntoElement {
-    div()
-        .flex()
-        .items_start()
-        .gap_3()
-        .rounded(crate::theme::R_SM)
-        .bg(rgb(theme.bg[1]))
-        .px_3()
-        .py_2()
-        .child(
-            div()
-                .flex()
-                .flex_1()
-                .min_w_0()
-                .flex_col()
-                .gap_1()
-                .child(line(label, theme))
-                .child(div().text_size(crate::theme::TEXT_XS).child(value.clone())),
-        )
-        .child(copy(id, value, theme, cx))
+    let detail = (id != "mcp-token-once").then(|| value.clone());
+    setting_row(label, "", copy(id, value, theme, cx)
+        .when_some(detail, |button, detail| button.tooltip(theme::tooltip(detail))), theme)
 }
 
 pub(crate) fn relative_age(time: u64) -> String {
@@ -276,36 +249,30 @@ pub(crate) fn relative_age(time: u64) -> String {
     }
 }
 
-fn token_row(grant: Grant, theme: Theme, cx: &mut Context<RootView>) -> impl IntoElement {
-    let last_used = grant.last_used.map(relative_age).unwrap_or_else(|| "使用履歴なし".into());
+fn token_row(grant: Grant, theme: Theme, cx: &mut Context<RootView>) -> gpui::Div {
+    let mut info = grant.scope.label().to_owned();
+    if let Some(last) = grant.last_used {
+        info.push_str(&format!(" · {}", relative_age(last)));
+    }
     let id = grant.id;
-    div()
-        .flex()
-        .items_center()
-        .gap_2()
-        .border_t_1()
-        .border_color(rgb(theme.line))
-        .pt_2()
-        .child(div().flex_1().min_w_0().child(grant.client_name))
-        .child(line(
-            format!("{} · {}", grant.scope.label(), last_used),
-            theme,
-        ))
-        .child(
-            control_button(format!("mcp-revoke-{id}"), "取り消し", false, theme).on_click(
-                cx.listener(move |root, _: &ClickEvent, _, cx| {
-                    root.last_error = root
-                        .settings
-                        .mcp
-                        .auth
-                        .revoke(&id)
-                        .err()
-                        .map(|_| "接続を取り消せない".into());
-                    root.settings.mcp.issued = None;
-                    cx.notify();
-                }),
-            ),
-        )
+    setting_row(
+        grant.client_name,
+        &info,
+        control_button(format!("mcp-revoke-{id}"), "取り消す", false, theme).on_click(cx.listener(
+            move |root, _: &ClickEvent, _, cx| {
+                root.last_error = root
+                    .settings
+                    .mcp
+                    .auth
+                    .revoke(&id)
+                    .err()
+                    .map(|_| "接続を取り消せない".into());
+                root.settings.mcp.issued = None;
+                cx.notify();
+            },
+        )),
+        theme,
+    )
 }
 
 fn url_for(settings: &Settings) -> (String, bool) {
@@ -340,69 +307,73 @@ pub(crate) fn element(
         "tailscale serve --bg {}",
         settings.listen_port().unwrap_or(DEFAULT_MCP_PORT)
     );
-    let mut reach = card(theme)
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(title("接続サーバー"))
-                .child(
-                    control_button(
-                        "mcp-server",
-                        if running { "停止" } else { "起動" },
-                        running,
-                        theme,
-                    )
-                    .on_click(cx.listener(
-                        move |root, _: &ClickEvent, _, cx| {
-                            let _ = root.dispatch(if running {
-                                "settings.stop"
-                            } else {
-                                "settings.start"
-                            });
-                            cx.notify();
-                        },
-                    )),
-                ),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_wrap()
-                .gap_2()
-                .children(
-                    [("この PC だけ", false), ("同じネットワーク", true)]
-                        .into_iter()
-                        .map(|(label, lan)| {
-                            control_button(
-                                format!("mcp-network-{lan}"),
-                                label,
-                                settings.lan == lan,
-                                theme,
-                            )
-                            .on_click(cx.listener(
-                                move |root, _: &ClickEvent, _, cx| {
-                                    if root.settings.lan != lan {
-                                        let _ = root.dispatch("settings.toggleLan");
-                                    }
-                                    cx.notify();
-                                },
-                            ))
-                        }),
+    let network = ui::segment_control("mcp-network", theme);
+    let choices = network.row([("この PC だけ", false), ("同じネットワーク", true)].map(
+        |(label, lan)| {
+            network
+                .item(
+                    ("mcp-network", lan as usize),
+                    label,
+                    settings.lan == lan,
+                    true,
                 )
-                .when_some(mcp.tailnet.as_ref().filter(|_| !settings.lan), |row, _| {
-                    row.child(
-                        control_button("mcp-https", "Tailscale HTTPS", mcp.use_https, theme)
-                            .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
-                                root.settings.mcp.use_https = !root.settings.mcp.use_https;
-                                cx.notify();
-                            })),
-                    )
-                }),
-        );
-    if settings.lan {
-        reach = reach.child(div().flex().flex_wrap().gap_2().children(
+                .debug_selector(move || format!("mcp-network-{lan}"))
+                .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                    if root.settings.lan != lan {
+                        let _ = root.dispatch("settings.toggleLan");
+                    }
+                    cx.notify();
+                }))
+        },
+    ));
+    let mut reach = div()
+        .flex()
+        .flex_col()
+        .child(section_label("接続サーバー", theme))
+        .child(
+            setting_row("待ち受ける範囲", "", choices, theme)
+                .border_b_1()
+                .border_color(rgb(theme.line)),
+        )
+        .child(setting_row(
+            "接続サーバー",
+            "",
+            control_button(
+                "mcp-server",
+                if running { "停止" } else { "起動" },
+                false,
+                theme,
+            )
+            .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                let _ = root.dispatch(if running {
+                    "settings.stop"
+                } else {
+                    "settings.start"
+                });
+                cx.notify();
+            })),
+            theme,
+        ))
+        .when(mcp.tailnet.is_some() && !settings.lan, |row| {
+            row.child(setting_row(
+                "Tailscale HTTPS",
+                "",
+                crate::settings::toggle_switch(
+                    "mcp-https",
+                    "Tailscale HTTPS",
+                    mcp.use_https,
+                    theme,
+                )
+                .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
+                    root.settings.mcp.use_https = !root.settings.mcp.use_https;
+                    cx.notify();
+                })),
+                theme,
+            ))
+        });
+    if settings.lan && !settings.lan_ips.is_empty() {
+        reach = reach.child(setting_row("待ち受け先", "",
+            div().flex().flex_wrap().justify_end().gap(theme::SP_2).children(
             settings.lan_ips.iter().enumerate().map(|(index, ip)| {
                 let label = if mcp.tailnet.as_ref().and_then(|tail| tail.ip.as_ref()) == Some(ip) {
                     format!("tailnet · {ip}")
@@ -422,82 +393,101 @@ pub(crate) fn element(
                     cx.notify();
                 }))
             }),
-        ));
+        ), theme));
     }
     reach = reach.when_some(settings.error.as_ref(), |parent, error| parent.child(line(error.clone(), theme)))
         .when(!settings.lan || settings.share_host().is_some(), |parent| parent.child(copy_row("mcp-url".into(), "MCP URL", url.clone(), theme, cx)))
         .when(mcp.use_https && !settings.lan && mcp.tailnet.is_some(), |parent| parent
             .child(copy_row("mcp-serve".into(), "この PC のターミナルで実行", serve_command, theme, cx)));
 
-    let apps = card(theme).child(div().flex().items_center().justify_between().gap_2()
-        .child(title("つなぐアプリ"))
-        .when(oauth_available, |row| row.child(div().flex().gap_2()
-            .children([("OAuth", false), ("Bearer トークン", true)].into_iter().map(|(label, bearer)| {
-                control_button(format!("mcp-auth-{bearer}"), label, mcp.use_bearer == bearer, theme)
-                    .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
-                        root.settings.mcp.use_bearer = bearer;
-                        cx.notify();
-                    }))
-            })))))
-        .child(div().flex().flex_wrap().gap_2().children(Client::ALL.into_iter().enumerate().map(|(index, app)| {
-            control_button(format!("mcp-app-{index}"), app.label(), mcp.app == app, theme)
-                .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
-                    root.settings.mcp.app = app;
-                    root.settings.mcp.issued = None;
-                    cx.notify();
-                }))
-        })))
-        .when(!settings.lan || settings.share_host().is_some(), |parent| parent
-            .children(mcp.app.steps(&url, oauth).into_iter().enumerate().map(|(index, (label, value))| {
-                copy_row(format!("mcp-step-{index}"), label, value, theme, cx)
-            })))
-        .when(oauth, |parent| parent.child(line("ブラウザで権限を選び、この画面で承認（30 日有効）", theme)));
-
-    let mut tokens = card(theme)
-        .child(title("トークン"))
+    let app_choices = Client::ALL.into_iter().enumerate().map(|(index, app)| {
+        ui::menu_row(("mcp-app", index), None, app.label(), mcp.app == app, true, theme)
+            .debug_selector(move || format!("mcp-app-{index}"))
+            .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                root.settings.menu = None;
+                root.settings.mcp.app = app;
+                root.settings.mcp.issued = None;
+                cx.notify();
+            })).into_any_element()
+    }).collect();
+    let apps = div().flex().flex_col()
+        .child(section_label("つなぐアプリ", theme))
+        .child(setting_row("アプリ", "",
+            crate::settings::settings_menu("mcp-app-menu", "アプリを選ぶ",
+                div().flex().items_center().gap(theme::SP_2).child(mcp.app.label())
+                    .child(ui::icon(ui::Icon::ChevronDown, theme::SP_3 + theme::SP_HALF, theme.fg[1])),
+                app_choices, settings, theme, cx), theme))
+        .when(oauth_available, |group| {
+            let auth_choices = ui::segment_control("mcp-authentication", theme);
+            group.child(setting_row(
+                "認証方法",
+                "",
+                auth_choices.row([("OAuth", false), ("Bearer トークン", true)].map(
+                    |(label, bearer)| {
+                        auth_choices
+                            .item(
+                                ("mcp-auth", bearer as usize),
+                                label,
+                                mcp.use_bearer == bearer,
+                                true,
+                            )
+                            .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                                root.settings.mcp.use_bearer = bearer;
+                                cx.notify();
+                            }))
+                    },
+                )),
+                theme,
+            ))
+        })
+        .when(!settings.lan || settings.share_host().is_some(), |parent| {
+            parent.children(mcp.app.steps(&url, oauth).into_iter().enumerate().map(
+                |(index, (label, value))| {
+                    copy_row(format!("mcp-step-{index}"), label, value, theme, cx)
+                },
+            ))
+        });
+    let scope_choices = ui::segment_control("mcp-scope", theme);
+    let scopes = scope_choices.row(Scope::ALL.into_iter().map(|scope| {
+        scope_choices
+            .item(scope.as_str(), scope.label(), scope == mcp.scope, true)
+            .debug_selector(move || format!("mcp-scope-{}", scope.as_str()))
+            .tooltip(theme::tooltip(scope.description()))
+            .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                root.settings.mcp.select_scope(scope);
+                cx.notify();
+            }))
+    }));
+    let mut tokens = div()
+        .flex()
+        .flex_col()
+        .child(section_label("トークン", theme))
         .child(
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap_2()
-                .children(Scope::ALL.into_iter().map(|scope| {
-                    control_button(
-                        format!("mcp-scope-{}", scope.as_str()),
-                        scope.label(),
-                        scope == mcp.scope,
-                        theme,
-                    )
-                    .on_click(cx.listener(
-                        move |root, _: &ClickEvent, _, cx| {
-                            root.settings.mcp.select_scope(scope);
-                            cx.notify();
-                        },
-                    ))
-                }))
-                .child(
-                    control_button("mcp-issue", "トークンを発行", true, theme).on_click(
-                        cx.listener(|root, _: &ClickEvent, _, cx| {
-                            let mcp = &mut root.settings.mcp;
-                            match mcp.auth.issue_bearer(
-                                mcp.app.label(),
-                                mcp.scope,
-                                SystemTime::now(),
-                            ) {
-                                Ok(token) => {
-                                    mcp.issued = Some(token);
-                                    root.last_error = None;
-                                }
-                                Err(_) => {
-                                    root.last_error = Some("トークンを発行できない".into());
-                                }
-                            }
-                            cx.notify();
-                        }),
-                    ),
-                ),
+            setting_row("権限", "", scopes, theme)
+                .border_b_1()
+                .border_color(rgb(theme.line)),
         )
-        .child(line(mcp.scope.description(), theme));
+        .child(setting_row(
+            "アクセストークン",
+            "",
+            control_button("mcp-issue", "トークンを発行", false, theme).on_click(cx.listener(
+                |root, _: &ClickEvent, _, cx| {
+                    let mcp = &mut root.settings.mcp;
+                    match mcp
+                        .auth
+                        .issue_bearer(mcp.app.label(), mcp.scope, SystemTime::now())
+                    {
+                        Ok(token) => {
+                            mcp.issued = Some(token);
+                            root.last_error = None;
+                        }
+                        Err(_) => root.last_error = Some("トークンを発行できない".into()),
+                    }
+                    cx.notify();
+                },
+            )),
+            theme,
+        ));
     if let Some(token) = &mcp.issued {
         tokens = tokens
             .child(copy_row(
@@ -516,28 +506,34 @@ pub(crate) fn element(
                 )),
             );
     }
-    let mut connections = card(theme).child(title("接続中のアプリ"));
-    match grants {
+    let connections = match grants {
         Ok(grants) => {
             let (oauth, bearer): (Vec<_>, Vec<_>) =
                 grants.into_iter().partition(|grant| grant.oauth);
-            connections =
-                connections.children(oauth.into_iter().map(|grant| token_row(grant, theme, cx)));
-            tokens = tokens.children(bearer.into_iter().map(|grant| token_row(grant, theme, cx)));
+            tokens = tokens.children(crate::settings::divided_rows(
+                bearer.into_iter().map(|grant| token_row(grant, theme, cx)),
+                theme,
+            ));
+            (!oauth.is_empty()).then(|| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(section_label("接続中のアプリ", theme))
+                    .children(crate::settings::divided_rows(
+                        oauth.into_iter().map(|grant| token_row(grant, theme, cx)),
+                        theme,
+                    ))
+            })
         }
-        Err(_) => {
-            connections = connections.child(line("接続一覧を読めない", theme));
-        }
-    }
+        Err(_) => Some(ui::error_banner_shell(theme).child("接続一覧を読めない")),
+    };
     div()
         .id("sharing-access")
         .flex()
         .flex_col()
-        .gap_3()
-        .pt_4()
         .child(reach)
         .child(apps)
-        .child(connections)
+        .children(connections)
         .child(tokens)
 }
 
@@ -562,7 +558,7 @@ pub(crate) fn approval(
                 div()
                     .id("mcp-approval")
                     .occlude()
-                    .w(px(480.))
+                    .w(theme::SHEET_W)
                     .max_w_full()
                     .child(
                         crate::ui::surface_motion("mcp-approval-motion", crate::ui::modal_surface(theme)
