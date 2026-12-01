@@ -513,7 +513,7 @@ pub(crate) fn render_rows(
                     true,
                     attachments.len() <= 1,
                     format!("transcript-message-{}-{}", turn_obj.index, range.start),
-                    message_footer(None, turn_obj.index, range.start, false, false, theme, cx),
+                    message_footer(None, None, turn_obj.index, range.start, false, false, theme, cx),
                     render_attachments(turn_obj.index, range.start, attachments, theme, cx),
                     theme,
                     false,
@@ -637,7 +637,7 @@ fn append_turn_item<E: ParentElement>(
                 mine,
                 short,
                 format!("transcript-message-{turn}-{item_index}"),
-                message_footer(message.map(|m| m.source.clone()), turn, item_index, editable, interrupted, theme, cx),
+                message_footer(Some(Arc::<str>::from(text.as_str())), message.map(|m| m.source.clone()), turn, item_index, editable, interrupted, theme, cx),
                 mark_hit(content, hit, theme),
                 theme,
                 pending,
@@ -1329,6 +1329,7 @@ fn disclosure(
 }
 
 fn message_footer(
+    message_text: Option<std::sync::Arc<str>>,
     cited: Option<std::sync::Arc<str>>,
     turn: u32,
     item_index: usize,
@@ -1338,7 +1339,8 @@ fn message_footer(
     cx: &mut Context<crate::root::RootView>,
 ) -> gpui::Div {
     let group = format!("transcript-message-{turn}-{item_index}");
-    let has_actions = editable || cited.is_some();
+    let has_actions = editable || cited.is_some() || message_text.is_some();
+    let spawn_id = SharedString::from(format!("new-thread-from-{turn}-{item_index}"));
     let actions = div()
         .flex()
         .items_center()
@@ -1374,6 +1376,23 @@ fn message_footer(
                     cx.notify();
                 })),
         ));
+    let actions = actions.when_some(message_text, |row, text| row.child(
+        crate::ui::icon_button(
+            spawn_id,
+            crate::ui::Icon::MessageSquare,
+            "新しいスレッド",
+            crate::ui::ButtonVariant::Ghost,
+            false,
+            true,
+            theme,
+        )
+        .debug_selector(|| "transcript-new-thread".into())
+        .size(gpui::px(22.))
+        .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+            root.last_error = root.open_new_thread_from_message(&text).err();
+            cx.notify();
+        })),
+    ));
     div().relative().flex().w_full().min_w(px(0.)).items_center().justify_end().gap_2()
         .when(interrupted, |row| row.child(div().text_size(crate::theme::TEXT_MICRO)
             .text_color(rgb(theme.fg[2])).child("中断")

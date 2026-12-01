@@ -14,11 +14,13 @@
       "canSend": true,
       "canSendNow": false,
       "canSteer": false,
+      "effort": null,
       "model": "gpt-test",
       "observed": [
         704,
         9
       ],
+      "permissionMode": "Supervised",
       "queue": [],
       "supportsImages": false,
       "thread": {

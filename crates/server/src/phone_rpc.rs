@@ -138,6 +138,8 @@ struct Detail {
     can_interrupt: bool,
     can_send: bool,
     model: Option<String>,
+    effort: Option<String>,
+    permission_mode: hisyocode_core::session::PermissionMode,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     archived: bool,
 }
@@ -818,6 +820,17 @@ impl Phone {
                             "codex" | "claude" | "opencode" | "grok" | "cursor" | "devin"
                         )),
                     model: session.model.model,
+                    effort: session.model.effort.as_ref().map(|effort| match effort {
+                        hisyocode_core::session::ReasoningEffort::Minimal => "minimal".into(),
+                        hisyocode_core::session::ReasoningEffort::Low => "low".into(),
+                        hisyocode_core::session::ReasoningEffort::Medium => "medium".into(),
+                        hisyocode_core::session::ReasoningEffort::High => "high".into(),
+                        hisyocode_core::session::ReasoningEffort::XHigh => "xhigh".into(),
+                        hisyocode_core::session::ReasoningEffort::Other(value) => value.clone(),
+                    }),
+                    permission_mode: meta.threads.get(&key)
+                        .and_then(|thread| thread.permission_mode.clone())
+                        .unwrap_or(hisyocode_core::session::PermissionMode::Supervised),
                     archived,
                 };
                 Ok(json!(detail))

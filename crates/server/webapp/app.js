@@ -775,7 +775,17 @@ function messageActions(text) {
     prompt.focus();
     actions.open = false;
   }, "quiet");
-  actions.append(menu, quote);
+  const spawn = button("新しいスレッド", async () => {
+    const source = state.detail && {
+      thread: state.detail.thread,
+      model: state.detail.model,
+      effort: state.detail.effort,
+      permissionMode: state.detail.permissionMode,
+    };
+    actions.open = false;
+    await openModel(true, source, text.split("\n").map(line => `> ${line}`).join("\n"));
+  }, "quiet");
+  actions.append(menu, quote, spawn);
   return actions;
 }
 
@@ -1124,6 +1134,9 @@ function fillModels(model, effort) {
   picker.models = picker.catalog?.entries.find(row =>
     row.provider.toLowerCase() === provider.toLowerCase() && row.location.type === location.type &&
     row.location.distro === location.distro)?.models || [];
+  if (model && !picker.models.some(row => row.id === model)) {
+    picker.models = [...picker.models, { id: model, name: model, efforts: effort ? [effort] : [] }];
+  }
   const defaults = picker.project && picker.agents.find(row => row.id === provider)?.defaults;
   model ??= defaults?.model;
   effort ??= defaults?.effort;
@@ -1133,23 +1146,26 @@ function fillModels(model, effort) {
   fillEfforts(effort);
 }
 
-async function openModel(fresh) {
+async function openModel(fresh, source = null, spawnQuote = null) {
   if (!state.online || $("model").open) return;
   const projects = fresh ? state.sidebar.projects : [];
-  const project = projects[0];
+  const project = source ? projects.find(row => row.cwd === source.thread.cwd &&
+    JSON.stringify(row.location) === JSON.stringify(source.thread.location)) : projects[0];
   if (fresh && !project) return;
   const next = {
     project, thread: state.detail?.thread, current: project ? "" : state.detail?.model,
     catalog: null, models: [], route: state.route, projects, agents: [], starting: false,
+    source, spawnQuote, modelEdited: Boolean(source),
   };
   picker = next;
   $("model").classList.toggle("new-thread", Boolean(project));
   $("model-title").textContent = project ? "新規スレッド" : "モデル";
-  const action = project ? "送信" : "選ぶ";
+  const action = source ? "開く" : project ? "送信" : "選ぶ";
   $("model-submit").setAttribute("aria-label", action);
   $("model-submit").title = action;
+  $("model-submit").querySelector("span").textContent = action;
   $("model-submit").disabled = true;
-  $("initial-prompt").value = "";
+  $("initial-prompt").value = spawnQuote || "";
   $("initial-photos").value = "";
   photosChanged("initial-photos", "initial-photo-button");
   show("initial-photo-button", false);
@@ -1179,13 +1195,20 @@ async function openModel(fresh) {
       $("provider").replaceChildren(...installed.map(row => new Option(providerName(row.id), row.id)));
       if (!installed.length) throw new Error("使えるエージェントがありません");
       fillLaunchOptions();
+      if (source && installed.some(row => row.id === source.thread.provider)) {
+        $("provider").value = source.thread.provider;
+        fillLaunchOptions();
+        if (source.permissionMode && installed.find(row => row.id === source.thread.provider)?.permissions.includes(source.permissionMode)) {
+          $("permission").value = source.permissionMode;
+        }
+      }
     }
     // Discovery may answer while provider model lists are still loading.
     for (let attempt = 0; attempt < 12 && isOpen(); attempt++) {
       const catalog = await rpc("agent.models", next.catalog ? { after: next.catalog.revision } : {});
       if (!isOpen()) return;
       if (!next.starting && (catalog || !next.catalog)) {
-        const options = next.project && !next.modelEdited ? undefined :
+        const options = next.source ? next.source : next.project && !next.modelEdited ? undefined :
           attempt === 0 && !next.project ? turnOptions.get(next.route) : {
             model: $("model-name").value, effort: $("effort").value,
           };
@@ -1218,16 +1241,23 @@ $("model-form").addEventListener("submit", async event => {
   }
   const text = $("initial-prompt").value;
   const photos = $("initial-photos").files;
-  if (!text.trim() && !photos.length) return;
+  if (!current.spawnQuote && !text.trim() && !photos.length) return;
   const fields = { ...options, provider: $("provider").value, cwd: project.cwd, location: project.location,
     permissionMode: $("permission").value || "Supervised", accountProfile: $("account").value || null };
   current.starting = true;
   $("model-submit").disabled = true;
   try {
-    const parts = await promptParts(text, Array.from(photos));
+    const parts = current.spawnQuote ? [] : await promptParts(text, Array.from(photos));
     const started = await rpc("phone.start", { ...fields, parts });
     if (state.route !== route) return;
     openThread(threadHash({ key: "", threadId: started.threadId }));
+    if (current.spawnQuote) {
+      state.drafts.set(location.hash, text + "\n\n");
+      $("prompt").value = text + "\n\n";
+      resizePrompt();
+      updateComposer();
+      $("prompt").focus();
+    }
     if (started.sendError) {
       $("prompt").value = text;
       $("photos").files = photos;

@@ -739,6 +739,7 @@ mod phone_tests {
     struct TestBackend {
         home: PathBuf,
         sidebar: PhoneSidebar,
+        supervisor: hisyocode_core::agent::Supervisor,
     }
 
     impl Backend for TestBackend {
@@ -760,6 +761,10 @@ mod phone_tests {
 
         fn phone_sidebar(&self) -> Option<PhoneSidebar> {
             Some(self.sidebar.clone())
+        }
+
+        fn supervisor(&self) -> Option<&hisyocode_core::agent::Supervisor> {
+            Some(&self.supervisor)
         }
 
         fn load_threads(&self) -> Result<threads::MetaStore, &'static str> {
@@ -860,8 +865,13 @@ mod phone_tests {
 
     fn server(root: &RootView, home: &Path) -> Server<OsIssuer, TestBackend> {
         root.publish_phone_sidebar(&root.compute_sidebar_index());
+        let mut script = hisyocode_core::agent::FakeScript::new("webkit-spawn");
+        script.provider_id = Some("codex".into());
         Server::bind("127.0.0.1:0".parse().unwrap(), OsIssuer, TestBackend {
             home: home.to_owned(), sidebar: root.settings.phone_sidebar.clone(),
+            supervisor: hisyocode_core::agent::Supervisor::new(vec![Arc::new(
+                hisyocode_core::agent::FakeAdapter::new(script),
+            )]),
         }, Arc::new(|| SystemTime::UNIX_EPOCH + Duration::from_millis(NOW))).unwrap()
     }
 

@@ -2969,6 +2969,36 @@ impl RootView {
         Ok(())
     }
 
+    pub(crate) fn open_new_thread_from_message(&mut self, text: &str) -> Result<(), String> {
+        let (provider, location) = self.thread_provider_location().ok_or("スレッドがない")?;
+        let remote = self.selected_remote().map(|(remote, _)| remote.remote.id.clone());
+        let cwd = self.selected_remote().and_then(|(remote, id)| remote.session(id))
+            .and_then(|session| session.cwd.as_ref())
+            .or_else(|| self.list.selected_session().and_then(|session| session.cwd.as_ref()))
+            .map(|cwd| cwd.display().to_string()).ok_or("フォルダがない")?;
+        let workspace = self.current_workspace().cloned();
+        let model = self.current_model_id();
+        let effort = self.chosen_effort();
+        let permission = self.current_permission();
+
+        self.open_new_thread()?;
+        self.set_fresh_location(remote.clone(), location.clone());
+        self.set_fresh_folder(cwd.clone());
+        self.new_thread.provider = Some(provider);
+        self.new_thread.waiting_default_permission = false;
+        self.composer.set_model(model);
+        self.composer.effort = effort.map(composer_controls::parse_reasoning_effort);
+        self.composer.permission = permission;
+        if let Some(workspace) = workspace.filter(|workspace| {
+            workspace.location == location && workspace.remote == remote
+        }) {
+            self.new_thread.workspace = Some(workspace.id);
+        }
+        self.composer.cite(&hisyocode_core::scan::decode_message_entities(text));
+        self.focus = Focus::Composer;
+        Ok(())
+    }
+
     fn copy_thread_ref(&mut self) -> Result<(), String> {
         let session = self.list.selected_session().ok_or_else(|| "未選択".to_string())?;
         let key = ThreadKey::of(session);
@@ -9248,6 +9278,53 @@ mod tests {
         cx.simulate_mouse_move(user.center(), None, gpui::Modifiers::default());
         draw(cx);
         assert!(cx.debug_bounds("transcript-edit-from").is_some());
+    }
+
+    #[gpui::test]
+    fn message_action_opens_matching_new_thread_with_quote(cx: &mut gpui::TestAppContext) {
+        let (_view, cx) = cx.add_window_view(|_, _| {
+            let mut row = session("spawn-source", "元の会話", TurnStatus::Completed);
+            row.agent = AgentKind::Claude;
+            row.cwd = Some(std::path::PathBuf::from("/tmp/source-workspace"));
+            row.model.model = Some("claude-test-model".into());
+            row.model.effort = Some(hisyocode_core::session::ReasoningEffort::High);
+            row.turns[0].items.push(TurnItem::AssistantMessage { text: "引用する本文\n続き".into() });
+            let mut root = RootView::with_sessions(vec![row]);
+            root.list.select(0);
+            let key = ThreadKey::of(&root.list.sessions[0]);
+            root.sidebar.store.threads.entry(key.clone()).or_default().permission_mode =
+                Some(hisyocode_core::session::PermissionMode::AutoEdits);
+            root.workspaces.workspaces.push(hisyocode_core::workspaces::Workspace {
+                id: 1,
+                name: "元のワークスペース".into(),
+                folder: "/tmp".into(),
+                location: Location::Native,
+                remote: None,
+                additional_folders: Vec::new(),
+            });
+            root.workspaces.threads.insert(key, 1);
+            root
+        });
+        let draw = |cx: &mut gpui::VisualTestContext| cx.update(crate::ui_diagnostics::draw_for_bounds);
+        cx.simulate_resize(size(px(1000.), px(640.)));
+        draw(cx);
+        let message = cx.debug_bounds("assistant-message").unwrap();
+        cx.simulate_mouse_move(message.center(), None, gpui::Modifiers::default());
+        draw(cx);
+        let action = cx.debug_bounds("transcript-new-thread").unwrap();
+        cx.simulate_click(action.center(), gpui::Modifiers::default());
+        draw(cx);
+        _view.read_with(cx, |root, _| {
+            assert!(root.new_thread.open);
+            assert_eq!(root.new_thread.cwd, "/tmp/source-workspace");
+            assert_eq!(root.new_thread.location, Location::Native);
+            assert_eq!(root.new_thread.workspace, Some(1));
+            assert_eq!(root.new_thread.provider.as_ref().map(|id| id.as_str()), Some("claude"));
+            assert_eq!(root.composer.model.as_deref(), Some("claude-test-model"));
+            assert_eq!(root.composer.effort, Some(hisyocode_core::session::ReasoningEffort::High));
+            assert_eq!(root.composer.permission, hisyocode_core::session::PermissionMode::AutoEdits);
+            assert_eq!(root.composer.draft, "> 引用する本文\n> 続き\n\n");
+        });
     }
 
     #[gpui::test]

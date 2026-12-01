@@ -43,7 +43,7 @@ pub(super) struct FreshThread {
     pub(super) remote: Option<String>,
     previous_composer: Option<Composer>,
     empty_initialized: bool,
-    waiting_default_permission: bool,
+    pub(super) waiting_default_permission: bool,
     pub(super) worktree: Option<bool>,
     pub(super) worktree_base: Option<String>,
     pub(super) worktree_branch: Option<String>,
@@ -586,7 +586,7 @@ impl RootView {
             .map(|remote| remote.remote.id.as_str())
     }
 
-    fn thread_provider_location(&self) -> Option<(ProviderId, Location)> {
+    pub(crate) fn thread_provider_location(&self) -> Option<(ProviderId, Location)> {
         if let Some((remote, id)) = self.selected_remote() {
             return remote
                 .panel
@@ -809,7 +809,7 @@ impl RootView {
         self.current_model().map_or(&[], |model| model.efforts.as_slice())
     }
 
-    fn chosen_effort(&self) -> Option<String> {
+    pub(crate) fn chosen_effort(&self) -> Option<String> {
         if self.new_composer() {
             return self.composer.effort.as_ref().map(reasoning_effort_id);
         }
@@ -2119,7 +2119,7 @@ fn reasoning_effort_id(effort: &hisyocode_core::session::ReasoningEffort) -> Str
     .to_string()
 }
 
-fn parse_reasoning_effort(effort: String) -> hisyocode_core::session::ReasoningEffort {
+pub(crate) fn parse_reasoning_effort(effort: String) -> hisyocode_core::session::ReasoningEffort {
     use hisyocode_core::session::ReasoningEffort::*;
     match effort.as_str() {
         "minimal" => Minimal,

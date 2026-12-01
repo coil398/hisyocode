@@ -15,6 +15,10 @@ function screenshot(page, name) {
   if (screenshots) return page.screenshot({ path: path.join(screenshots, `nolabel-${name}.png`), caret: "initial" });
 }
 
+function spawnScreenshot(page, name) {
+  if (screenshots) return page.screenshot({ path: path.join(screenshots, `spawn-${name}.png`), caret: "initial" });
+}
+
 function rows(page) {
   return page.locator("#list [data-section]").evaluateAll(sections => sections.map(section => [
     section.dataset.section,
@@ -87,17 +91,46 @@ async function main() {
       assert.match(await page.locator("#prompt").inputValue(), /^> /);
       assert.equal(await messageMenu.evaluate(node => node.open), false);
       await page.locator("#prompt").fill("");
+      await messageMenu.locator("summary").click();
+      const spawn = messageMenu.getByRole("button", { name: "新しいスレッド" });
+      await spawn.waitFor();
+      await spawnScreenshot(page, `mobile-menu-${theme}`);
+      await spawn.click();
+      await page.locator("#model[open]").waitFor();
+      assert.match(await page.locator("#initial-prompt").inputValue(), /^> /);
+      assert.equal(await page.locator("#model-submit").getAttribute("aria-label"), "開く");
+      assert.equal(await page.locator("#provider").inputValue(), "codex");
+      assert.equal(await page.locator("#model-name").inputValue(), "model");
+      assert.equal(await page.locator("#permission").inputValue(), "Supervised");
+      assert.equal(await page.locator("#project").evaluate(node => node.selectedOptions[0].textContent), "app");
+      if (theme === "light") {
+        const quote = await page.locator("#initial-prompt").inputValue();
+        await page.locator("#initial-prompt").fill(`${quote}\n続きを確認してください`);
+        await spawnScreenshot(page, `new-thread-setup-${theme}`);
+        await page.locator("#model-submit").click();
+        await page.locator("#compose").waitFor({ state: "visible" });
+        await page.locator("#prompt").waitFor({ state: "visible" });
+        assert.match(await page.locator("#prompt").inputValue(), /^> /);
+        assert.match(await page.locator("#prompt").inputValue(), /続きを確認してください/);
+        await spawnScreenshot(page, `new-thread-${theme}`);
+      } else {
+        await spawnScreenshot(page, `new-thread-setup-${theme}`);
+        await page.locator("#model [data-close]").click();
+      }
       await page.mouse.move(2, 2);
       await screenshot(page, `${theme}-thread`);
       page.off("response", record);
       await page.locator("#back").click();
+      if (theme === "light") await page.locator("#back").click();
       await page.locator(chat).waitFor();
       if (theme === "dark") assert.ok(navigationWithinBudget, "QR to list exceeds 1 second");
     }
 
     console.log("ungroup");
     await page.locator('[data-section="workspace:1"]').waitFor({ state: "detached" });
-    assert.deepEqual(await rows(page), ungrouped);
+    const actual = await rows(page);
+    const expectedKeys = new Set(ungrouped.flatMap(row => row[3]));
+    assert.deepEqual(actual.map(row => [row[0], row[1], row[2], row[3].filter(key => expectedKeys.has(key))]), ungrouped);
     assert.deepEqual(errors, []);
   } finally {
     await browser.close();
