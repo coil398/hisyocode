@@ -438,6 +438,7 @@ pub struct RootView {
     reveal_pending_prompt: Option<(ThreadKey, usize)>,
     failed_send_drafts: BTreeMap<ThreadKey, (PromptStash, String)>,
     approval_answers: BTreeMap<(ThreadKey, String), bool>,
+    input_answers: BTreeMap<(ThreadKey, String), BTreeMap<String, Vec<String>>>,
     remote_busy: bool,
     pub composer: Composer,
     composer_menu: Option<ComposerMenu>,
@@ -719,6 +720,7 @@ impl RootView {
             reveal_pending_prompt: None,
             failed_send_drafts: BTreeMap::new(),
             approval_answers: BTreeMap::new(),
+            input_answers: BTreeMap::new(),
             remote_busy: false,
             composer,
             composer_menu: None,
@@ -2045,16 +2047,12 @@ impl RootView {
             .unwrap_or_else(Capabilities::none);
         let selected = self.list.selected_session().ok_or("未選択")?;
         // The edit can fall back to an earlier user turn and operates on the full transcript.
-        let mut full = self.owned_history_for(selected);
-        let session = full.as_mut().or_else(|| self.list.selected_session_mut()).ok_or("未選択")?;
-        let got = hisyocode_core::edit::from_turn(session, turn, caps, &provider)?;
+        let session = self.owned_history_for(selected).unwrap_or_else(|| selected.clone());
+        let got = hisyocode_core::edit::from_turn(&session, turn, caps, &provider)?;
         self.composer.set_draft(got.text);
         self.focus = Focus::Composer;
-        match (got.conversation, got.files) {
-            (Ok(()), Ok(_)) => Ok(()),
-            (Err(err), Ok(_)) | (Ok(()), Err(err)) => Err(err),
-            (Err(left), Err(right)) => Err(format!("{left}; {right}")),
-        }
+        got.conversation?;
+        self.rollback_local_session(session, provider, Some(got.turn))
     }
 
     fn commit_message_draft(&mut self) -> Result<(), String> {
@@ -2246,55 +2244,32 @@ impl RootView {
             }
             return self.respond_hermes(text);
         }
-        if let Some((remote, thread)) = self.selected_remote() {
-            let thread = thread.clone();
-            let request = self.remote_approvals().find(|request| matches!(request.kind, ApprovalKind::UserInput { .. })).cloned().ok_or("入力待ちがない")?;
-            let question_id = match request.kind {
-                ApprovalKind::UserInput { ref questions, .. } => questions.first().map(|question| question.id.clone()).unwrap_or_default(),
-                _ => String::new(),
-            };
-            if question_id.is_empty() { return Err("質問がない".into()); }
-            let mut answers = std::collections::BTreeMap::new();
-            answers.insert(question_id, vec![text.clone()]);
-            let agent = remote.agent();
-            let key = remote.key(&thread);
-            return self.submit_approval(key, request.id, Some(text), move |id| {
-                agent.answer_input(&thread, id, &answers)
-            });
-        }
-        if !self.desktop_services {
-            self.live.refresh();
-        }
-        let target = self.local_approvals().find_map(|(owner, request)| {
-            if let hisyocode_core::agent::ApprovalKind::UserInput { questions, .. } = &request.kind {
-                let id = questions
-                    .first()
-                    .map(|question| question.id.clone())
-                    .unwrap_or_default();
-                Some((owner.clone(), request.id.clone(), id))
-            } else {
-                None
-            }
-        });
-        let Some((owner, approval_id, question_id)) = target else {
-            return Err("入力待ちがない".into());
+        if !self.desktop_services && self.remote_selected.is_none() { self.live.refresh(); }
+        let (key, owner, request, remote) = if let Some((remote, thread)) = self.selected_remote() {
+            let request = self.remote_approvals().next().ok_or("入力待ちがない")?;
+            (remote.key(thread), thread.clone(), request.clone(), Some(remote.agent()))
+        } else {
+            let (owner, request) = self.local_approvals().next().ok_or("入力待ちがない")?;
+            (ThreadKey(owner.0.clone()), owner.clone(), request.clone(), None)
         };
-        if question_id.is_empty() {
-            return Err("質問がない".into());
+        let ApprovalKind::UserInput { questions, .. } = &request.kind else { return Err("入力待ちがない".into()); };
+        let target = (key.clone(), request.id.clone());
+        let saved = self.input_answers.entry(target.clone()).or_default();
+        let Some(answers) = collect_input_answer(saved, questions, &text)? else {
+            self.composer.set_draft("");
+            return Ok(());
+        };
+        if let Some(agent) = remote {
+            return self.submit_approval(key, request.id, Some(text), move |id| agent.answer_input(&owner, id, &answers));
         }
-        let mut answers = std::collections::BTreeMap::new();
-        answers.insert(question_id, vec![text.clone()]);
         if self.desktop_services {
             let client = self.live.client();
-            return self.submit_approval(ThreadKey(owner.0.clone()), approval_id, Some(text), move |id| {
-                client.answer_input(&owner, id, &answers)
-            });
+            return self.submit_approval(key, request.id, Some(text), move |id| client.answer_input(&owner, id, &answers));
         }
-        let result = self.live.answer_input(&owner, &approval_id, &answers);
-        if result.is_ok() {
-            self.composer.set_draft("");
-        }
-        result
+        self.live.answer_input(&owner, &request.id, &answers)?;
+        self.input_answers.remove(&target);
+        self.composer.set_draft("");
+        Ok(())
     }
 
     fn export_diagnostics(&mut self) -> Result<(), String> {
@@ -2393,6 +2368,8 @@ impl RootView {
             if !self.enqueue_draft(&text, images)? {
                 return Ok(());
             }
+        } else if self.composer.send_mode == "steer" && self.is_selected_busy() {
+            return self.steer_composer(text, images, open_new);
         } else if self.desktop_services {
             return self.schedule_local_send(text, images, open_new);
         } else {
@@ -2403,6 +2380,51 @@ impl RootView {
             self.open_new_thread()?;
         }
         Ok(())
+    }
+
+    fn steer_composer(&mut self, text: String, images: Vec<std::path::PathBuf>, open_new: bool) -> Result<(), String> {
+        let key = self.queue_key().ok_or("未選択")?;
+        let thread = self.selected_owned_thread().ok_or("このスレッドはアプリから操作できない")?;
+        let supervisor = self.live.supervisor_handle().ok_or("このスレッドはアプリから操作できない")?;
+        let parts = LivePanel::prompt_parts(&text, &images);
+        let draft = PromptStash { draft: self.composer.draft.clone(), attachments: self.composer.attachments.clone() };
+        self.composer.take_sent()?;
+        self.serial_command("composer.steer", move || {
+            match supervisor.steer_prompt(&thread, &parts) {
+                Ok(()) => Ok(true),
+                Err(hisyocode_core::agent::AgentError::Unsupported { op }) if op == "steer" => Ok(false),
+                Err(error) => Err(error.to_string()),
+            }
+        }, move |root, result| {
+            let selected = root.displayed_key().as_ref() == Some(&key);
+            match result {
+                Ok(true) => {
+                    root.show_pending_prompt(&key, &text, &images, false);
+                    root.recent_sent_prompts.insert(key, AcceptedPrompt { text, at: Instant::now() });
+                }
+                Ok(false) => {
+                    let item = match root.queue.enqueue_prompt(key.clone(), &text, images, root.sidebar.now_ms) {
+                        Ok(item) => item,
+                        Err(error) => {
+                            root.failed_send_drafts.insert(key, (draft, error.into()));
+                            root.restore_failed_send_draft();
+                            return Err(error.into());
+                        }
+                    };
+                    if selected { root.queue_selected = Some(item.id.clone()); }
+                    root.persist_queue();
+                }
+                Err(error) => {
+                    root.failed_send_drafts.insert(key, (draft, error.clone()));
+                    root.restore_failed_send_draft();
+                    return Err(error);
+                }
+            }
+            if selected && open_new && root.composer.draft.is_empty() && root.composer.attachments.is_empty() {
+                root.open_new_thread()?;
+            }
+            Ok(())
+        })
     }
 
     fn schedule_local_send(
@@ -3119,25 +3141,35 @@ impl RootView {
         let compact = matches!(&slash, Some(SlashOp::Compact));
         let options = self.composer_turn_options();
         let input = if slash.is_some() { &draft } else { &text };
+        let selected = self.displayed_key();
         let cutoff = self.cache_compact_cutoff(remote.session(&thread), input);
         self.queue_remote(move || {
             let input = if slash.is_some() { &draft } else { &text };
             let compact_error = LivePanel::send_existing_input(&agent, &thread, input, &images, &options, cutoff)?;
             Ok(Box::new(move |root| {
-                if root.composer.draft == draft && root.composer.attachments == attachments {
-                    root.composer.take_sent()?;
-                }
+                root.finish_remote_composer(selected, &draft, &attachments, open_new)?;
                 if compact { root.last_compact = Some("圧縮した".into()); }
                 if let Some(error) = compact_error {
                     root.fill.note(error);
                 }
                 root.fill.announce(hisyocode_core::announce::sent());
-                if open_new {
-                    root.open_new_thread()?;
-                }
                 Ok(())
             }))
         })
+    }
+
+    fn finish_remote_composer(
+        &mut self, selected: Option<ThreadKey>, draft: &str, attachments: &[Attachment], open_new: bool,
+    ) -> Result<(), String> {
+        if self.displayed_key() == selected {
+            if self.composer.draft == draft && self.composer.attachments == attachments {
+                self.composer.take_sent()?;
+            }
+            if open_new && self.composer.draft.is_empty() && self.composer.attachments.is_empty() {
+                self.open_new_thread()?;
+            }
+        }
+        Ok(())
     }
 
     fn control_thread(&mut self, stop: bool) -> Result<(), String> {
@@ -3210,6 +3242,7 @@ impl RootView {
             let result = answer(&approval.1);
             Ok(Box::new(move |root| {
                 if result.is_ok() {
+                    root.input_answers.remove(&approval);
                     root.approval_answers.insert(approval, true);
                     if let Some(draft) = draft {
                         if root.displayed_key() == selected && root.composer.draft == draft {
@@ -3226,6 +3259,11 @@ impl RootView {
     }
 
     fn prune_approval_answers(&mut self) {
+        self.input_answers.retain(|(key, id), _| {
+            self.live.pending.iter().any(|(thread, request)| thread.0 == key.0 && request.id == *id)
+                || self.remotes.iter().any(|remote| remote.panel.pending.iter()
+                    .any(|(thread, request)| remote.key(thread) == *key && request.id == *id))
+        });
         self.approval_answers.retain(|(key, id), completed| {
             !*completed || self.live.pending.iter().any(|(thread, request)| thread.0 == key.0 && request.id == *id)
                 || self.remotes.iter().any(|remote| remote.panel.pending.iter()
@@ -3615,6 +3653,20 @@ impl Render for DragThreads {
     }
 }
 
+
+fn collect_input_answer(
+    saved: &mut BTreeMap<String, Vec<String>>, questions: &[hisyocode_core::agent::InputQuestion], text: &str,
+) -> Result<Option<BTreeMap<String, Vec<String>>>, String> {
+    let question = questions.get(saved.len()).ok_or("質問がない")?;
+    if saved.len() + 1 < questions.len() {
+        saved.insert(question.id.clone(), vec![text.to_owned()]);
+        return Ok(None);
+    }
+    // The final reply can be retried without losing the earlier replies.
+    let mut complete = saved.clone();
+    complete.insert(question.id.clone(), vec![text.to_owned()]);
+    Ok(Some(complete))
+}
 
 fn action_summary(out: &hisyocode_core::project_actions::ActionOutput) -> String {
     let first = out
@@ -5139,15 +5191,23 @@ impl RootView {
             .map(|row| row.capabilities)
             .unwrap_or_else(Capabilities::none);
         hisyocode_core::rollback::conversation(caps, &provider)?;
+        self.rollback_local_session(self.list.sessions[index].clone(), provider, None)
+    }
+
+    fn rollback_local_session(&mut self, mut session: Session, provider: String, edit_turn: Option<u32>) -> Result<(), String> {
         let home = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
-        let session = self.list.sessions[index].clone();
         let session_id = Self::event_thread_id(&session);
         let permission = self.session_permission(&session);
         let key = ThreadKey::of(&session);
         let client = self.live.client();
         self.manual_command("events.rollback", move || {
-            let before = hisyocode_core::event_replay::turn_ids(&home, &session_id)
-                .pop().ok_or("巻き戻すターンがない")?;
+            let events = hisyocode_core::events::load(&home, &session_id)?;
+            let ids = hisyocode_core::event_replay::visible_turn_ids(&events, provider == "claude");
+            let before = match edit_turn {
+                Some(index) => hisyocode_core::edit::provider_turn(&session, index, &events),
+                None => ids.last().cloned(),
+            }.ok_or("巻き戻すターンがない")?;
+            let pos = ids.iter().rposition(|id| id == &before).ok_or("巻き戻すターンがない")?;
             // Resolve the live instance when this operation reaches the head of the queue.
             let threads = client.list()?;
             let thread_id = match threads.iter().rev().find(|info| info.thread_id.0 == session_id
@@ -5156,16 +5216,28 @@ impl RootView {
                 Some(info) if provider == "claude" || !info.status.is_exited() => info.thread_id.clone(),
                 _ => LivePanel::resume_session_in(client.as_ref(), &home, &session, &Default::default(), permission)?,
             };
-            client.revert(&thread_id, &before)?;
-            session_list::load_thread(&home, &session_id, client.supervisor_handle().as_ref())
-                .ok_or("巻き戻し後の履歴を読めない".into())
-        }, move |root, detail| {
+            if provider == "claude" {
+                // Claude's native resume operation removes one turn per call.
+                for (done, id) in ids[pos..].iter().rev().enumerate() {
+                    client.revert(&thread_id, id).map_err(|error| if done == 0 { error } else {
+                        format!("{done} ターン巻き戻したところで止まった: {error}")
+                    })?;
+                }
+            } else { client.revert(&thread_id, &before)?; }
+            let restored = edit_turn.filter(|index| session.turns.iter().any(|t| t.index == *index && t.checkpoint.is_some()))
+                .map(|index| hisyocode_core::checkpoint::restore_files(&mut session, index));
+            let detail = session_list::load_thread(&home, &session_id, client.supervisor_handle().as_ref())
+                .ok_or("会話を巻き戻した。履歴を読み直せない")?;
+            Ok((detail, restored.transpose()))
+        }, move |root, (detail, restored)| {
             if let Some(index) = root.list.index_of(&key) {
                 root.list.sessions[index] = detail.clone();
                 root.list.set_detail(detail);
             }
-            root.last_rollback = Some("最後のターンを巻き戻した".into());
-            root.fill.note("最後のターンを巻き戻した");
+            restored.map_err(|error| format!("会話は巻き戻した。ファイルを戻せない: {error}"))?;
+            let message = if edit_turn.is_some() { "この発言から巻き戻した" } else { "最後のターンを巻き戻した" };
+            root.last_rollback = Some(message.into());
+            root.fill.note(message);
             root.palette.close();
             if !root.desktop_services {
                 root.live.refresh();
@@ -7137,7 +7209,16 @@ impl RootView {
                 },
                 hisyocode_core::agent::ApprovalKind::FileChange { summary, .. } => format!("ファイル  {summary}"),
                 hisyocode_core::agent::ApprovalKind::Permissions { summary } => format!("権限  {summary}"),
-                hisyocode_core::agent::ApprovalKind::UserInput { prompt, .. } => format!("入力  {prompt}"),
+                ApprovalKind::UserInput { prompt, .. } if self.displaying_hermes() => format!("入力  {prompt}"),
+                ApprovalKind::UserInput { questions, prompt } => {
+                    let key = self.selected_remote().map(|(remote, thread)| remote.key(thread))
+                        .or_else(|| self.local_approvals().next().map(|(owner, _)| ThreadKey(owner.0.clone())));
+                    let index = key.and_then(|key| self.input_answers.get(&(key, request.id.clone()))).map_or(0, BTreeMap::len);
+                    if let Some(question) = questions.get(index) {
+                        let progress = if questions.len() > 1 { format!("{}/{}  ", index + 1, questions.len()) } else { String::new() };
+                        format!("{progress}{}  {}", question.header, question.question)
+                    } else { prompt.clone() }
+                }
                 hisyocode_core::agent::ApprovalKind::Other { summary } => summary.clone(),
             };
             (kind, matches!(request.kind, ApprovalKind::UserInput { .. }), count)
@@ -12795,6 +12876,22 @@ mod tests {
             root.list = SessionList::new(vec![session(&thread.0, "queue", TurnStatus::Running)]);
             root.list.select(0);
             let key = root.selected_key().unwrap();
+            root.composer.send_mode = "steer".into();
+            root.composer.set_draft("adjust the plan");
+            root.dispatch("composer.send").unwrap();
+            if can_steer {
+                loop {
+                    let event = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+                    if matches!(event, AgentEvent::Title { .. }) { continue; }
+                    assert_eq!(event, AgentEvent::Warning { message: "adjust the plan".into() });
+                    break;
+                }
+            } else {
+                let queued = root.queue.list(&key);
+                assert_eq!(queued[0].text, "adjust the plan");
+                root.queue.remove(&queued[0].id).unwrap();
+            }
+            assert_eq!(supervisor.status(&thread), Some(SessionStatus::Running));
             let first = root.queue.enqueue(key.clone(), "wait in queue", 1).unwrap();
             let selected = root.queue.enqueue(key.clone(), "change direction", 2).unwrap();
             root.queue_selected = Some(selected.id);
