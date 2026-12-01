@@ -6,6 +6,7 @@ mod test_home;
 #[path = "../../../third_party/gpui/src/platform/windows/ime_composition.rs"]
 mod windows_ime_composition;
 
+pub mod app_menu;
 pub mod composer;
 #[cfg(any(windows, test))]
 mod windows_clipboard;

@@ -21,7 +21,10 @@ fn main() {
         .with_assets(hisyocode::ui::IconAssets)
         .run(|cx| {
             #[cfg(target_os = "macos")]
-            set_application_icon();
+            {
+                set_application_icon();
+                hisyocode::app_menu::install(cx);
+            }
             hisyocode::root::open(cx);
             cx.activate(true);
         });
