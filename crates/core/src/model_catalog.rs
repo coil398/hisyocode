@@ -20,6 +20,7 @@ use crate::{dlog, provider_status, sys};
 const TIMEOUT: Duration = Duration::from_secs(20);
 const CACHE: &str = "model-catalog.json";
 const CLI_CACHE: &str = "models-cache.json";
+const CACHE_MAX_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -327,6 +328,12 @@ fn save_cache(home: &Path, entries: &[ModelList]) -> io::Result<()> {
     fs::create_dir_all(&dir)?;
     let tmp = dir.join(format!("{CACHE}.{}-{}.tmp", std::process::id(), epoch_ms()));
     let bytes = serde_json::to_vec(&cached).map_err(io::Error::other)?;
+    if bytes.len() > CACHE_MAX_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "model catalog cache exceeds size limit",
+        ));
+    }
     let result = fs::write(&tmp, bytes).and_then(|()| fs::rename(&tmp, dir.join(CACHE)));
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
@@ -741,6 +748,29 @@ mod tests {
         let loaded = load_cache(home.path()).unwrap();
         assert_eq!(loaded[0].models[0].name, "Opus 5.5");
         assert_eq!(loaded[0].models[0].id, "opus");
+    }
+
+    #[test]
+    fn oversized_catalog_does_not_replace_the_existing_cache() {
+        let home = tempfile::tempdir().unwrap();
+        save_cache(home.path(), &[]).unwrap();
+        let cache = home.path().join(".hisyocode").join(CACHE);
+        let previous = fs::read(&cache).unwrap();
+        let oversized = vec![ModelList {
+            provider: "Claude".into(),
+            location: Location::Native,
+            state: ModelState::Ready,
+            failure: None,
+            fetched_at_ms: Some(1),
+            models: vec![Model {
+                id: "x".repeat(CACHE_MAX_BYTES + 1),
+                ..Model::default()
+            }],
+        }];
+
+        let error = save_cache(home.path(), &oversized).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(fs::read(cache).unwrap(), previous);
     }
 
     #[test]

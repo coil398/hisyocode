@@ -109,6 +109,15 @@ pub enum TextSize {
     Large,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageTab {
+    #[default]
+    Trend,
+    Breakdown,
+    Limits,
+}
+
 impl TextSize {
     pub const ALL: [Self; 3] = [Self::Small, Self::Standard, Self::Large];
 
@@ -177,6 +186,12 @@ pub struct UiPrefs {
     /// 最後に開いた設定のカテゴリ。
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub settings_page: String,
+    #[serde(default)]
+    pub usage_tab: UsageTab,
+    #[serde(default = "storage_cleanup_enabled")]
+    pub storage_auto_cleanup: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_cleanup_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_folder: Option<FolderChoice>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -198,6 +213,9 @@ impl Default for UiPrefs {
             cache_compact: CacheCompactPrefs::default(),
             mcp: crate::mcp_selection::Preferences::default(),
             settings_page: String::new(),
+            usage_tab: UsageTab::default(),
+            storage_auto_cleanup: true,
+            storage_cleanup_at: None,
             last_folder: None,
             new_thread: None,
             right_panel: RightPanel::default(),
@@ -209,6 +227,8 @@ impl Default for UiPrefs {
 fn show_working_by_default() -> bool { true }
 
 fn show_resources_by_default() -> bool { true }
+
+fn storage_cleanup_enabled() -> bool { true }
 
 fn path(home: &Path) -> PathBuf {
     home.join(".hisyocode").join("ui-prefs.json")
@@ -388,6 +408,23 @@ mod tests {
         save(&home, &prefs).unwrap();
         assert!(!load(&home).show_working);
         let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn usage_tab_and_storage_cleanup_preferences_round_trip() {
+        let home = tmp();
+        let mut prefs = load(&home);
+        assert_eq!(prefs.usage_tab, UsageTab::Trend);
+        assert!(prefs.storage_auto_cleanup);
+        prefs.usage_tab = UsageTab::Limits;
+        prefs.storage_auto_cleanup = false;
+        prefs.storage_cleanup_at = Some(1234);
+        save(&home, &prefs).unwrap();
+        let loaded = load(&home);
+        assert_eq!(loaded.usage_tab, UsageTab::Limits);
+        assert!(!loaded.storage_auto_cleanup);
+        assert_eq!(loaded.storage_cleanup_at, Some(1234));
+        let _ = fs::remove_dir_all(home);
     }
 
     #[test]

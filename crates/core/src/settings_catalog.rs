@@ -245,6 +245,7 @@ impl Page {
                     ],
                 ),
                 Group::Settings("", &[Row("usage", "使用量", "")]),
+                Group::Settings("保存領域", &[Row("storage.organize", "ストレージ", "使用量の確認と不要データの整理")]),
             ],
             Self::About => &[Group::Settings(
                 "hisyocode",

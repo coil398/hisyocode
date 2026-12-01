@@ -286,6 +286,14 @@ pub struct PendingConfirm {
     thread_keys: Vec<ThreadKey>,
 }
 
+fn format_storage_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "KiB", "MiB", "GiB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024. && unit < UNITS.len() - 1 { value /= 1024.; unit += 1; }
+    if unit == 0 { format!("{bytes} B") } else { format!("{value:.1} {}", UNITS[unit]) }
+}
+
 struct SidebarThreadRow {
     key: ThreadKey,
     depth: usize,
@@ -545,6 +553,8 @@ pub struct RootView {
     expanded_reasoning: BTreeSet<(u32, usize, bool)>,
     tool_expansion_thread: Option<ThreadKey>,
     pub pending_confirm: Option<PendingConfirm>,
+    pending_storage_plan: Option<hisyocode_core::storage::CleanupPlan>,
+    pub(crate) storage_freed: Option<u64>,
     pub auto_compacted: BTreeSet<String>,
     pub last_rollback: Option<String>,
     pub last_compact: Option<String>,
@@ -697,6 +707,11 @@ impl RootView {
 
     fn with_startup(sessions: Vec<Session>, fill: crate::fill::FillState, settings: Settings) -> Self {
         let mut composer = Composer::new();
+        let usage_tab = match fill.prefs.usage_tab {
+            hisyocode_core::ui_prefs::UsageTab::Trend => usage_view::Tab::Trend,
+            hisyocode_core::ui_prefs::UsageTab::Breakdown => usage_view::Tab::Breakdown,
+            hisyocode_core::ui_prefs::UsageTab::Limits => usage_view::Tab::Limits,
+        };
         if fill.prefs.prefer_steer {
             composer.send_mode = "steer".into();
         }
@@ -774,7 +789,7 @@ impl RootView {
             term_base: None,
             new_thread: FreshThread::default(),
             settings,
-            usage_page: Default::default(),
+            usage_page: usage_view::UsagePage::with_tab(usage_tab),
             resources: Default::default(),
             fanout_models: String::new(),
             export_dest: None,
@@ -847,6 +862,8 @@ impl RootView {
             expanded_reasoning: BTreeSet::new(),
             tool_expansion_thread: None,
             pending_confirm: None,
+            pending_storage_plan: None,
+            storage_freed: None,
             auto_compacted: BTreeSet::new(),
             last_rollback: None,
             last_compact: None,
@@ -5063,6 +5080,18 @@ impl RootView {
             self.settings.focus_nav = true;
             return self.confirm_account_delete();
         }
+        if pending.command == "storage.cleanup" {
+            let plan = self.pending_storage_plan.take().ok_or("整理対象がない")?;
+            let home = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
+            return self.manual_command("storage.cleanup", move || {
+                Ok(hisyocode_core::storage::execute_cleanup(&home, &plan))
+            }, |root, result| {
+                root.storage_freed = Some(result.bytes);
+                root.settings.data_generation = root.settings.data_generation.wrapping_add(1);
+                root.fill.announce(format!("{} を整理しました", format_storage_bytes(result.bytes)));
+                Ok(())
+            });
+        }
         if pending.command == "folder.remove" {
             self.sidebar.delete_many(&pending.thread_keys);
             return Ok(());
@@ -5078,6 +5107,22 @@ impl RootView {
             }, Self::report_pr);
         }
         Err("確認するものがない".into())
+    }
+
+    pub(crate) fn request_storage_cleanup(&mut self, plan: hisyocode_core::storage::CleanupPlan) {
+        if plan.items.is_empty() {
+            self.fill.announce("整理するデータはありません");
+            return;
+        }
+        let mut detail = plan.items.iter().map(|item| format!("{} · {}", item.label, format_storage_bytes(item.bytes))).collect::<Vec<_>>().join("\n");
+        detail.push_str(&format!("\n\n合計 {} · {} 件", format_storage_bytes(plan.bytes), plan.items.len()));
+        self.pending_storage_plan = Some(plan);
+        self.pending_confirm = Some(PendingConfirm {
+            command: "storage.cleanup".into(),
+            title: "ストレージを整理".into(),
+            detail,
+            thread_keys: Vec::new(),
+        });
     }
 
     fn reset_tool_expansion_for_thread(&mut self) {
@@ -8505,7 +8550,8 @@ impl RootView {
                         )
                         .child(SharedString::from(pending.detail.clone()))
                         .child({
-                            let destructive = pending.command.contains("delete")
+                            let destructive = pending.command.contains("storage.cleanup")
+                                || pending.command.contains("delete")
                                 || pending.command.contains("remove")
                                 || pending.command.contains("drop")
                                 || pending.command.contains("stop")
@@ -9707,6 +9753,32 @@ mod tests {
         root.handle_key("shift-enter").unwrap();
         assert_eq!(root.composer.draft, "");
         assert_eq!(root.queue.list(&key).len(), 1);
+    }
+
+    #[test]
+    fn storage_cleanup_shows_a_confirmation_and_preserves_user_files() {
+        let home = tempfile::tempdir().unwrap();
+        let data = home.path().join(".hisyocode");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("list-cache.json"), "cache").unwrap();
+        std::fs::write(data.join("config.json"), "user setting").unwrap();
+        let plan = hisyocode_core::storage::cleanup_plan(home.path(), hisyocode_core::storage::now_ms());
+        assert!(plan.items.iter().any(|item| item.label.ends_with("list-cache.json")));
+        assert!(!plan.items.iter().any(|item| item.label.ends_with("config.json")));
+
+        let mut root = RootView::with_sessions(Vec::new());
+        root.term_base = Some(home.path().to_owned());
+        root.request_storage_cleanup(plan);
+        let pending = root.pending_confirm.as_ref().unwrap();
+        assert_eq!(pending.command, "storage.cleanup");
+        assert!(pending.detail.contains("list-cache.json"));
+        assert!(pending.detail.contains("合計"));
+        assert!(data.join("list-cache.json").exists());
+
+        root.confirm_pending().unwrap();
+        assert!(!data.join("list-cache.json").exists());
+        assert_eq!(std::fs::read_to_string(data.join("config.json")).unwrap(), "user setting");
+        assert_eq!(root.storage_freed, Some(5));
     }
 
     #[test]

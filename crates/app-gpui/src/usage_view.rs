@@ -31,7 +31,7 @@ pub(super) struct UsagePage {
     pub open: bool,
     return_focus: Option<Focus>,
     long_range: bool,
-    tab: Tab,
+    pub(super) tab: Tab,
     metric: Metric,
     breakdown: Breakdown,
     hovered: Option<UsageHover>,
@@ -49,6 +49,10 @@ pub(super) struct UsagePage {
     limit_events: Option<LimitEvents>,
     limit_providers: Vec<ProviderId>,
     limit_probes: Vec<LimitProbe>,
+}
+
+impl UsagePage {
+    pub(super) fn with_tab(tab: Tab) -> Self { Self { tab, ..Default::default() } }
 }
 
 const LIMIT_VISIBLE_INTERVAL: Duration = Duration::from_secs(60);
@@ -118,8 +122,8 @@ impl LimitProbe {
     }
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum Tab {
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum Tab {
     #[default]
     Trend,
     Breakdown,
@@ -774,9 +778,9 @@ impl RootView {
             ]
             .into_iter()
             .map(|(tab, label)| {
-                choice(cx, "usage-tab", label, page.tab == tab, theme, move |page| {
-                    page.tab = tab;
-                    page.scroll.set_offset(gpui::point(px(0.), px(0.)));
+                choice(cx, "usage-tab", label, page.tab == tab, theme, move |root| {
+                    root.usage_page.tab = tab;
+                    root.usage_page.scroll.set_offset(gpui::point(px(0.), px(0.)));
                 })
             })
             .collect::<Vec<_>>(),
@@ -785,8 +789,8 @@ impl RootView {
             [(false, "7日"), (true, "30日")]
                 .into_iter()
                 .map(|(long, label)| {
-                    choice(cx, "usage-range", label, page.long_range == long, theme, move |page| {
-                        page.long_range = long
+                    choice(cx, "usage-range", label, page.long_range == long, theme, move |root| {
+                        root.usage_page.long_range = long
                     })
                 })
                 .collect::<Vec<_>>(),
@@ -941,10 +945,12 @@ fn choice(
     label: &'static str,
     selected: bool,
     theme: Theme,
-    change: impl Fn(&mut UsagePage) + 'static,
+    change: impl Fn(&mut RootView) + 'static,
 ) -> gpui::Stateful<Div> {
+    let id = SharedString::from(format!("{group}:{label}"));
     div()
-        .id(SharedString::from(format!("{group}:{label}")))
+        .id(id.clone())
+        .debug_selector(move || id.to_string())
         .flex_shrink_0()
         .px_3()
         .py_1()
@@ -961,7 +967,16 @@ fn choice(
         .child(label)
         .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
             root.usage_page.hovered = None;
-            change(&mut root.usage_page);
+            let previous_tab = root.usage_page.tab;
+            change(root);
+            if previous_tab != root.usage_page.tab {
+                root.fill.prefs.usage_tab = match root.usage_page.tab {
+                    Tab::Trend => hisyocode_core::ui_prefs::UsageTab::Trend,
+                    Tab::Breakdown => hisyocode_core::ui_prefs::UsageTab::Breakdown,
+                    Tab::Limits => hisyocode_core::ui_prefs::UsageTab::Limits,
+                };
+                root.last_error = root.save_ui_preferences().err();
+            }
             if root.usage_page.tab == Tab::Limits {
                 root.refresh_limits(true, cx);
             }
@@ -1244,8 +1259,8 @@ fn trend(
     ]
     .into_iter()
     .map(|(item, label)| {
-        choice(cx, "usage-metric", label, metric == item, theme, move |page| {
-            page.metric = item
+        choice(cx, "usage-metric", label, metric == item, theme, move |root| {
+            root.usage_page.metric = item
         })
     })
     .collect();
@@ -1637,8 +1652,8 @@ fn breakdown(
     ]
     .into_iter()
     .map(|(item, label)| {
-        choice(cx, "usage-breakdown", label, group == item, theme, move |page| {
-            page.breakdown = item
+        choice(cx, "usage-breakdown", label, group == item, theme, move |root| {
+            root.usage_page.breakdown = item
         })
     })
     .collect();
@@ -2473,6 +2488,43 @@ mod limit_tests {
         let mut changed = inputs(20_000, 19);
         changed.rates = Some(Arc::new(serde_json::json!({"model": 1})));
         assert!(!previous.matches(&changed));
+    }
+
+    #[gpui::test]
+    fn usage_tab_selection_is_saved_and_restored(cx: &mut gpui::TestAppContext) {
+        let home = super::super::tests::temp_home("usage-tab-prefs");
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::new();
+            root.term_base = Some(home.clone());
+            root.fill.prefs = hisyocode_core::ui_prefs::load(&home);
+            root.start_state_writer(home.clone());
+            root.usage_page.open = true;
+            root.usage_page.busy = true;
+            root
+        });
+        cx.simulate_resize(size(px(900.), px(640.)));
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        let button = cx.debug_bounds("usage-tab:内訳").unwrap().center();
+        cx.simulate_click(button, gpui::Modifiers::default());
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        cx.run_until_parked();
+        assert_eq!(view.read_with(cx, |root, _| root.usage_page.tab), Tab::Breakdown);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while hisyocode_core::ui_prefs::load(&home).usage_tab != hisyocode_core::ui_prefs::UsageTab::Breakdown {
+            assert!(Instant::now() < deadline, "使用量タブの設定が保存されない");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(hisyocode_core::ui_prefs::load(&home).usage_tab, hisyocode_core::ui_prefs::UsageTab::Breakdown);
+
+        view.update(cx, |root, _| root.usage_page.open = false);
+        let mut reopened = RootView::new();
+        reopened.fill.prefs = hisyocode_core::ui_prefs::load(&home);
+        reopened.usage_page = UsagePage::with_tab(match reopened.fill.prefs.usage_tab {
+            hisyocode_core::ui_prefs::UsageTab::Trend => Tab::Trend,
+            hisyocode_core::ui_prefs::UsageTab::Breakdown => Tab::Breakdown,
+            hisyocode_core::ui_prefs::UsageTab::Limits => Tab::Limits,
+        });
+        assert_eq!(reopened.usage_page.tab, Tab::Breakdown);
     }
 
     #[gpui::test]

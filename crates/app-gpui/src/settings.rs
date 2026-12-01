@@ -934,6 +934,8 @@ pub(crate) struct PanelData {
     preferences: Arc<ModelPrefs>,
     key_groups: BTreeMap<&'static str, Vec<String>>,
     history_files: Option<u32>,
+    storage: Option<hisyocode_core::storage::Inventory>,
+    storage_plan: Option<hisyocode_core::storage::CleanupPlan>,
     usage_summary: String,
     qr: Option<Arc<qr::Qr>>,
     phone_devices: Result<Vec<Device>, String>,
@@ -952,7 +954,7 @@ impl Default for PanelData {
     fn default() -> Self {
         Self {
             request: None, preferences: Arc::default(),
-            key_groups: BTreeMap::new(), history_files: None, usage_summary: String::new(), qr: None,
+            key_groups: BTreeMap::new(), history_files: None, storage: None, storage_plan: None, usage_summary: String::new(), qr: None,
             phone_devices: Ok(Vec::new()),
             service_supported: false, project_cwd: None, repo_lines: Vec::new(), comment_lines: Vec::new(),
             action_lines: Vec::new(), actions_allowed: false, schedule_lines: String::new(),
@@ -991,6 +993,10 @@ impl PanelData {
         };
         if request.page == Page::Connection {
             data.phone_devices = phone_auth::list(home);
+        }
+        if request.page == Page::Data {
+            data.storage = Some(hisyocode_core::storage::inventory(home));
+            data.storage_plan = Some(hisyocode_core::storage::cleanup_plan(home, hisyocode_core::storage::now_ms()));
         }
         if let Some(cwd) = cwd {
             data.project_cwd = Some(cwd.to_path_buf());
@@ -1341,6 +1347,66 @@ fn nav_item(id: String, label: impl Into<SharedString>, active: bool, theme: The
         .child(caption)
 }
 
+fn storage_size(bytes: u64) -> String {
+    let mut value = bytes as f64;
+    let mut unit = 0usize;
+    let units = ["B", "KiB", "MiB", "GiB"];
+    while value >= 1024. && unit < units.len() - 1 { value /= 1024.; unit += 1; }
+    if unit == 0 { format!("{bytes} B") } else { format!("{value:.1} {}", units[unit]) }
+}
+
+fn storage_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView>) -> gpui::AnyElement {
+    let data = root.frame_data();
+    let inventory = data.settings.storage.as_ref();
+    let plan = data.settings.storage_plan.clone().unwrap_or_default();
+    let mut lines = div().flex().flex_col().gap_1().mt_2();
+    if let Some(inventory) = inventory {
+        for category in [
+            hisyocode_core::storage::Category::Events,
+            hisyocode_core::storage::Category::Attachments,
+            hisyocode_core::storage::Category::Caches,
+            hisyocode_core::storage::Category::Logs,
+            hisyocode_core::storage::Category::Terminals,
+            hisyocode_core::storage::Category::Archived,
+            hisyocode_core::storage::Category::Other,
+        ] {
+            let usage = inventory.categories.get(&category).cloned().unwrap_or_default();
+            lines = lines.child(div().flex().justify_between().text_size(crate::theme::TEXT_XS)
+                .text_color(rgb(theme.fg[1])).child(category.label())
+                .child(format!("{} · {} 件", storage_size(usage.bytes), usage.files)));
+        }
+        lines = lines.child(div().flex().justify_between().mt_1().font_weight(gpui::FontWeight::MEDIUM)
+            .child("合計").child(storage_size(inventory.total.bytes)));
+    } else {
+        lines = lines.child(hint("使用量を読み込み中…", theme));
+    }
+    if let Some(bytes) = root.storage_freed {
+        lines = lines.child(div().text_color(rgb(theme.accent)).child(format!("前回の整理で {} 解放", storage_size(bytes))));
+    }
+    let auto = root.fill.prefs.storage_auto_cleanup;
+    let auto_switch = crate::ui::toggle_switch("storage-auto-cleanup", "自動で整理", auto, theme)
+        .on_click(cx.listener(|root, _: &gpui::ClickEvent, _, cx| {
+            root.fill.prefs.storage_auto_cleanup = !root.fill.prefs.storage_auto_cleanup;
+            root.last_error = root.save_ui_preferences().err();
+            cx.notify();
+        }));
+    div().id("settings-row-storage-organize").debug_selector(|| "settings-row-storage-organize".into())
+        .flex().flex_col().py_2().gap_2()
+        .child(div().flex().items_center().justify_between()
+            .child(div().flex().flex_col().child(row.1).child(hint(row.2, theme)))
+            .child(auto_switch))
+        .child(lines)
+        .child(div().flex().items_center().justify_between().mt_2()
+            .child(hint("キャッシュ・古いログ・削除済みスレッド・一時ファイル・孤立した添付を整理", theme))
+            .child(crate::ui::compact_button("storage-organize", "整理", crate::ui::ButtonVariant::Secondary, false, true, theme)
+                .debug_selector(|| "storage-organize".into())
+                .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
+                    root.request_storage_cleanup(plan.clone());
+                    cx.notify();
+                }))))
+        .into_any_element()
+}
+
 fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView>) -> gpui::AnyElement {
     use hisyocode_core::settings_catalog;
     let Row(id, label, description) = row;
@@ -1350,6 +1416,7 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
     if id == "plugins-visibility" { return root.render_plugins_visibility_settings(row, theme, cx); }
     if id == "plugins-position" { return root.render_plugins_position_settings(row, theme, cx); }
     if id == "plugins-custom" { return root.render_custom_plugins_settings(theme, cx); }
+    if id == "storage.organize" { return storage_row(root, row, theme, cx); }
     if id == "phone-pair" { return phone_pairing_row(root, theme, cx).into_any_element(); }
     if id == "phone-devices" { return phone_device_rows(root, theme, cx).into_any_element(); }
     if id == "connection-details" {
@@ -2658,7 +2725,7 @@ mod tests {
             ]),
             (Page::Sharing, &["mcp"]),
             (Page::Mcp, &["agent-mcp"]),
-            (Page::Data, &["history", "thread.export", "usage"]),
+            (Page::Data, &["history", "thread.export", "usage", "storage.organize"]),
             (Page::Resources, &["resources"]),
             (Page::Project, &["project.identity", "project-providers", "repository", "diff-comments", "project-actions", "running-servers", "schedule", "issues", "settings.resetProject"]),
             (Page::About, &["version", "log-path", "diagnostics.export"]),

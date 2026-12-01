@@ -401,14 +401,16 @@ pub fn audit(kind: &str, text: &str) {
     }
     let path = home().join(".hisyocode/audit.jsonl");
     let _ = fs::create_dir_all(home().join(".hisyocode"));
-    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(path) {
-        let _ = writeln!(
-            f,
-            r#"{{"at":{},"kind":{},"text":{}}}"#,
-            now(),
-            json_str(kind),
-            json_str(text)
-        );
+    const AUDIT_MAX_BYTES: u64 = 4 * 1024 * 1024;
+    let mut line = format!(r#"{{"at":{},"kind":{},"text":{}}}"#, now(), json_str(kind), json_str(&text.chars().take(2_000).collect::<String>()));
+    line.push('\n');
+    if fs::metadata(&path).is_ok_and(|meta| meta.len().saturating_add(line.len() as u64) > AUDIT_MAX_BYTES) {
+        let rotated = path.with_file_name("audit.previous.jsonl");
+        let _ = fs::remove_file(&rotated);
+        let _ = fs::rename(&path, rotated);
+    }
+    if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = file.write_all(line.as_bytes());
     }
 }
 

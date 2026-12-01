@@ -1600,6 +1600,7 @@ impl RootView {
     pub(super) fn start_desktop_services(&mut self, live: LivePanel, cx: &mut Context<Self>) {
         self.live = live;
         self.start_limit_refresh();
+        self.start_storage_maintenance(cx);
         let client = self.live.client();
         let supervisor = client.supervisor_handle();
         cx.spawn(async move |this, cx| {
@@ -1635,6 +1636,29 @@ impl RootView {
             });
         })
         .detach();
+    }
+
+    fn start_storage_maintenance(&self, cx: &mut Context<Self>) {
+        let home = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
+        cx.spawn(async move |this, cx| loop {
+            let state = this.update(cx, |root, _| {
+                (root.fill.prefs.storage_auto_cleanup, root.fill.prefs.storage_cleanup_at)
+            });
+            let Ok((enabled, last)) = state else { break };
+            let now = hisyocode_core::storage::now_ms();
+            if enabled && hisyocode_core::storage::cleanup_due(last, now) {
+                let target_home = home.clone();
+                let _ = cx.background_executor().spawn(async move {
+                    let plan = hisyocode_core::storage::cleanup_plan(&target_home, now);
+                    hisyocode_core::storage::execute_cleanup(&target_home, &plan)
+                }).await;
+                if this.update(cx, |root, _| {
+                    root.fill.prefs.storage_cleanup_at = Some(now);
+                    root.save_ui_preferences()
+                }).is_err() { break; }
+            }
+            cx.background_executor().timer(Duration::from_secs(60 * 60)).await;
+        }).detach();
     }
 
     pub(super) fn request_thread_title(&mut self, key: &ThreadKey) -> Result<(), String> {

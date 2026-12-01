@@ -111,6 +111,7 @@ pub mod turn_diff;
 pub mod receipt;
 pub mod links;
 pub mod usage;
+pub mod storage;
 
 pub fn app_name() -> &'static str {
     "hisyocode"
