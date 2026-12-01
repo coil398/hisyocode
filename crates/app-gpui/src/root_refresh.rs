@@ -909,6 +909,7 @@ impl RootView {
             generation: self.settings.data_generation,
             page,
             cwd: self.settings_project_path(),
+            action_project: (page == crate::settings::Page::Project).then(|| self.action_project().ok()).flatten(),
             share_url: (page == crate::settings::Page::Connection)
                 .then(|| self.settings.phone_url()).flatten(),
             data_revision: if page == crate::settings::Page::Data {
@@ -1115,24 +1116,23 @@ impl RootView {
     }
 
     pub(super) fn refresh_schedule_background(&mut self, cx: &mut Context<Self>) {
-        if self.refresh.schedule_busy {
+        if self.refresh.schedule_busy || self.pending_confirm.as_ref().is_some_and(|dialog| dialog.command == "action.trust") {
             return;
         }
-        let Some(cwd) = self.active_cwd() else {
+        let Ok(project) = self.action_project() else {
             return;
         };
         self.refresh.schedule_busy = true;
         let now = self.sidebar.now_ms;
+        let home = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
         cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move { run_schedule(&cwd, now) })
-                .await;
+            let (project, result) = cx.background_executor().spawn(async move {
+                let result = run_schedule(&home, &project, now);
+                (project, result)
+            }).await;
             let _ = this.update(cx, |root, cx| {
                 root.refresh.schedule_busy = false;
-                if let Some((action, label)) = result {
-                    root.last_action = Some(action);
-                    root.last_schedule = Some(label);
+                if root.action_project().as_ref() == Ok(&project) && root.apply_schedule(project, result) {
                     cx.notify();
                 }
             });
@@ -1270,24 +1270,37 @@ pub(super) fn git_status(cwd: &Path) -> GitStatusView {
     }
 }
 
-pub(super) fn run_schedule(
-    cwd: &Path,
-    now: u64,
-) -> Option<(hisyocode_core::project_actions::ActionOutput, String)> {
-    use hisyocode_core::{project_actions, schedule};
+pub(super) enum SchedulePoll {
+    Idle,
+    Ask,
+    Ran(project_actions::ActionOutput, String),
+}
+
+pub(super) fn run_schedule(home: &Path, project: &ProjectDirectory, now: u64) -> Result<SchedulePoll, String> {
+    use hisyocode_core::schedule;
+    let root = project_actions::config_root(project)?;
+    let cwd = root.as_path();
+    match project_actions::permission(home, project)? {
+        Some(true) => {}
+        Some(false) => return Ok(SchedulePoll::Idle),
+        None => {
+            let configured = project_actions::path(cwd).is_file() || schedule::path(cwd).is_file();
+            return Ok(if configured { SchedulePoll::Ask } else { SchedulePoll::Idle });
+        }
+    }
     let jobs = schedule::load(cwd);
-    let mut result = None;
+    let mut result = SchedulePoll::Idle;
     for due in schedule::due(&jobs, now) {
         let current = schedule::load(cwd);
         let Some(job) = current.jobs.iter().find(|job| job.id == due.id) else {
             continue;
         };
-        if let Ok(out) = project_actions::run(cwd, &job.action_id) {
-            result = Some((out, format!("実行 {}", job.id)));
+        if let Ok(out) = project_actions::run(project, &job.action_id) {
+            result = SchedulePoll::Ran(out, format!("実行 {}", job.id));
         }
         let _ = schedule::advance(cwd, &job.id, now);
     }
-    result
+    Ok(result)
 }
 
 impl RefreshState {

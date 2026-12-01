@@ -905,6 +905,7 @@ pub(crate) struct PanelRequest {
     pub generation: u64,
     pub page: Page,
     pub cwd: Option<PathBuf>,
+    pub action_project: Option<hisyocode_core::terminal::ProjectDirectory>,
     pub share_url: Option<String>,
     pub data_revision: (u64, u64, u64),
 }
@@ -940,6 +941,7 @@ pub(crate) struct PanelData {
     repo_lines: Vec<String>,
     comment_lines: Vec<String>,
     action_lines: Vec<String>,
+    actions_allowed: bool,
     schedule_lines: String,
     service: hisyocode_core::resident::Status,
     links: Vec<hisyocode_core::links::Link>,
@@ -952,7 +954,7 @@ impl Default for PanelData {
             key_groups: BTreeMap::new(), history_files: None, usage_summary: String::new(), qr: None,
             phone_devices: Ok(Vec::new()),
             service_supported: false, project_cwd: None, repo_lines: Vec::new(), comment_lines: Vec::new(),
-            action_lines: Vec::new(), schedule_lines: String::new(),
+            action_lines: Vec::new(), actions_allowed: false, schedule_lines: String::new(),
             service: hisyocode_core::resident::Status::unregistered(), links: Vec::new(),
         }
     }
@@ -998,6 +1000,8 @@ impl PanelData {
             }
             data.comment_lines = diff_comments::list(home, cwd).iter()
                 .map(|item| format!("{} {}:{} {}", item.id, item.file, item.line, item.body)).collect();
+            data.actions_allowed = request.action_project.as_ref()
+                .is_some_and(|project| project_actions::permission(home, project) == Ok(Some(true)));
             data.action_lines = project_actions::load(cwd).actions.iter()
                 .map(|item| format!("{} {}", item.id, item.label)).collect();
             data.schedule_lines = schedule::load(cwd).jobs.iter()
@@ -1811,8 +1815,17 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
             div().into_any_element()
         }
         "project-actions" => {
-            if root.settings_project_path() == data.project_cwd {
+            if data.project_cwd.is_some() && root.settings_project_path() == data.project_cwd {
                 details = details.child(hint(data.action_lines.join(" · "), theme));
+                details = if data.actions_allowed {
+                    details.child(hint("このフォルダのアクションと予定は動きます", theme))
+                } else {
+                    details.child(div().flex().child(control_button("settings-action-permission", "このフォルダのアクションと予定を許可", false, theme)
+                        .on_click(cx.listener(|root, _: &gpui::ClickEvent, _, cx| {
+                            root.last_error = root.allow_project_actions().err();
+                            cx.notify();
+                        }))))
+                };
             }
             commands(cx, &[("action.add", "追加"), ("action.run", "実行"), ("action.start", "起動"),
                 ("action.setWhen", "タイミング"), ("action.remove", "削除")], theme).into_any_element()

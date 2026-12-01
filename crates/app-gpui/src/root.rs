@@ -17,7 +17,8 @@ use hisyocode_core::agent::location::Location;
 use hisyocode_core::links::{self, Remote};
 use hisyocode_core::model_catalog::{self, ModelCatalog};
 use hisyocode_core::model_prefs::{self, ModelPrefs};
-use hisyocode_core::terminal::Terminal;
+use hisyocode_core::terminal::{ProjectDirectory, Terminal};
+use hisyocode_core::project_actions;
 use hisyocode_core::threads::{self, ThreadKey};
 use hisyocode_core::usage_history::{ThreadBreakdown, Totals};
 use hisyocode_core::ui_prefs::ThreadInfoItem;
@@ -430,6 +431,7 @@ pub struct RootView {
     manual_jobs: VecDeque<(&'static str, RemoteJob)>,
     manual_job_busy: bool,
     selection_revision: u64,
+    pending_action_project: Option<(ProjectDirectory, Option<String>)>,
     pending_merge_cwd: Option<std::path::PathBuf>,
     sending_threads: BTreeMap<ThreadKey, ComposerSend>,
     recent_sent_prompts: BTreeMap<ThreadKey, AcceptedPrompt>,
@@ -712,6 +714,7 @@ impl RootView {
             manual_jobs: VecDeque::new(),
             manual_job_busy: false,
             selection_revision: 0,
+            pending_action_project: None,
             pending_merge_cwd: None,
             sending_threads: BTreeMap::new(),
             recent_sent_prompts: BTreeMap::new(),
@@ -1213,7 +1216,8 @@ impl RootView {
                 if std::mem::take(&mut self.project_git.picker) {
                     return Ok(());
                 }
-                if self.pending_confirm.take().is_some() {
+                if let Some(pending) = self.pending_confirm.take() {
+                    if pending.command == "action.trust" { self.record_action_permission(false)?; }
                     self.settings.account_delete = None;
                     self.focus = if self.settings.open { Focus::Settings } else { Focus::Composer };
                     self.settings.focus_nav = self.settings.open;
@@ -4764,8 +4768,39 @@ impl RootView {
             .iter().map(format).collect()
     }
 
+    fn action_project(&self) -> Result<ProjectDirectory, String> {
+        if self.composer_remote().is_some() { return Err("この PC のフォルダを選ぶ".into()); }
+        ProjectDirectory::new(&self.active_cwd().ok_or("フォルダがない")?, self.composer_location())
+    }
+
+    fn ask_action_permission(&mut self, project: ProjectDirectory, start: Option<String>) {
+        self.palette.close();
+        self.pending_confirm = Some(PendingConfirm {
+            command: "action.trust".into(),
+            title: "このフォルダのアクションと予定を動かす？".into(),
+            detail: project_actions::config_root(&project).unwrap_or_else(|_| project.cwd.clone()).display().to_string(),
+            thread_keys: Vec::new(),
+        });
+        self.pending_action_project = Some((project, start));
+    }
+
+    fn record_action_permission(&mut self, allow: bool) -> Result<(), String> {
+        let (project, start) = self.pending_action_project.take().ok_or("フォルダを選ぶ")?;
+        let home = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
+        project_actions::set_permission(&home, &project, allow)?;
+        self.settings.data_generation += 1;
+        if let Some(id) = start.filter(|_| allow) { self.launch_resident_action(&project, &id)?; }
+        Ok(())
+    }
+
+    pub(crate) fn allow_project_actions(&mut self) -> Result<(), String> {
+        let project = self.action_project()?;
+        self.ask_action_permission(project, None);
+        Ok(())
+    }
+
     fn add_project_action(&mut self) -> Result<(), String> {
-        let cwd = self.require_cwd()?;
+        let cwd = project_actions::config_root(&self.action_project()?)?;
         let query = self.palette_query();
         self.save_state_file("preferences.action.add", move || {
             let mut parts = query.split_whitespace();
@@ -4779,9 +4814,9 @@ impl RootView {
     }
 
     fn run_project_action(&mut self) -> Result<(), String> {
-        let cwd = self.require_cwd()?;
+        let project = self.action_project()?;
         let id = self.palette_query();
-        self.manual_command("project.action.run", move || hisyocode_core::project_actions::run(&cwd, &id), |root, out| {
+        self.manual_command("project.action.run", move || project_actions::run(&project, &id), |root, out| {
             root.fill.note(action_summary(&out));
             root.last_action = Some(out);
             root.palette.close();
@@ -4802,7 +4837,7 @@ impl RootView {
     }
 
     fn remove_project_action(&mut self) -> Result<(), String> {
-        let cwd = self.require_cwd()?;
+        let cwd = project_actions::config_root(&self.action_project()?)?;
         let id = self.palette_query();
         self.save_state_file("preferences.action.remove", move || hisyocode_core::project_actions::remove(&cwd, &id).map(|_| ()))?;
         self.palette.close();
@@ -5065,6 +5100,7 @@ impl RootView {
         let Some(pending) = self.pending_confirm.take() else {
             return Err("確認するものがない".into());
         };
+        if pending.command == "action.trust" { return self.record_action_permission(true); }
         if pending.command == "github.rerun" {
             return self.confirm_github_rerun();
         }
@@ -5363,19 +5399,34 @@ impl RootView {
         } else {
             self.sidebar.settle_range(&self.list.sessions, keys)?;
         }
-        let projects: std::collections::BTreeSet<_> = keys.iter().filter_map(|key| {
-            self.sidebar_session(key)?.cwd.clone()
+        let projects: BTreeMap<_, _> = keys.iter().filter_map(|key| {
+            let session = self.sidebar_session(key)?;
+            let project = ProjectDirectory::new(session.cwd.as_deref()?, self.live.session_location(session)).ok()?;
+            Some((project.key(), project))
         }).collect();
-        for cwd in projects {
-            let list = hisyocode_core::project_actions::load(&cwd);
-            for action in hisyocode_core::project_actions::for_when(&list, "settle") {
-                if let Ok(out) = hisyocode_core::project_actions::run(&cwd, &action.id) {
-                    self.fill.note(format!("完了時の{}", action_summary(&out)));
-                    self.last_action = Some(out);
+        let home = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
+        self.serial_command("project.action.settle", move || {
+            let mut results = Vec::new();
+            for project in projects.into_values() {
+                if project_actions::permission(&home, &project)? != Some(true) { continue; }
+                let list = project_actions::load(&project_actions::config_root(&project)?);
+                for action in hisyocode_core::project_actions::for_when(&list, "settle") {
+                    results.push(hisyocode_core::project_actions::run(&project, &action.id));
                 }
             }
-        }
-        Ok(())
+            Ok(results)
+        }, |root, results| {
+            for result in results? {
+                match result {
+                    Ok(out) => {
+                        root.fill.note(format!("完了時の{}", action_summary(&out)));
+                        root.last_action = Some(out);
+                    }
+                    Err(error) => root.fill.note(error),
+                }
+            }
+            Ok(())
+        })
     }
 
     fn mention_selected(&mut self) -> Result<(), String> {
@@ -5516,9 +5567,28 @@ impl RootView {
     }
 
     fn start_project_action(&mut self) -> Result<(), String> {
-        let cwd = self.require_cwd()?;
-        let (id, child) = hisyocode_core::project_actions::spawn(&cwd, &self.palette_query())?;
-        self.running_actions.insert((Some(cwd), id), child);
+        let project = self.action_project()?;
+        let home = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
+        let id = self.palette_query();
+        match project_actions::permission(&home, &project)? {
+            Some(true) => self.launch_resident_action(&project, &id),
+            None => { self.ask_action_permission(project, Some(id)); Ok(()) }
+            Some(false) => Err("設定の「プロジェクト」でこのフォルダを許可して".into()),
+        }
+    }
+
+    fn launch_resident_action(&mut self, project: &ProjectDirectory, id: &str) -> Result<(), String> {
+        let cwd = project_actions::config_root(project)?;
+        let list = project_actions::load(&cwd);
+        let action = project_actions::find(&list, id).ok_or("アクションがない")?;
+        let key = (Some(cwd), action.id.clone());
+        if let Some(child) = self.running_actions.get_mut(&key) {
+            if child.try_wait().map_err(|err| err.to_string())?.is_none() {
+                return Err("もう動いている".into());
+            }
+        }
+        let child = project_actions::spawn(project, action)?;
+        self.running_actions.insert(key, child);
         self.palette.close();
         Ok(())
     }
@@ -5531,7 +5601,7 @@ impl RootView {
     }
 
     fn set_action_when(&mut self) -> Result<(), String> {
-        let cwd = self.require_cwd()?;
+        let cwd = project_actions::config_root(&self.action_project()?)?;
         let query = self.palette_query();
         self.save_state_file("preferences.action.when", move || {
             let mut parts = query.split_whitespace();
@@ -5544,7 +5614,7 @@ impl RootView {
     }
 
     fn add_schedule(&mut self) -> Result<(), String> {
-        let cwd = self.require_cwd()?;
+        let cwd = project_actions::config_root(&self.action_project()?)?;
         let query = self.palette_query();
         let mut parts = query.split_whitespace();
         let action_id = parts.next().unwrap_or("");
@@ -5565,19 +5635,30 @@ impl RootView {
     }
 
     fn remove_schedule(&mut self) -> Result<(), String> {
-        let cwd = self.require_cwd()?;
+        let cwd = project_actions::config_root(&self.action_project()?)?;
         let id = self.palette_query();
         self.manual_command("preferences.schedule.remove", move || hisyocode_core::schedule::remove(&cwd, &id),
             |root, _| { root.palette.close(); Ok(()) })
     }
 
     pub fn poll_schedule(&mut self) {
-        if let Some((out, label)) = self.active_cwd().as_deref()
-            .and_then(|cwd| refresh::run_schedule(cwd, self.sidebar.now_ms))
-        {
-            self.last_action = Some(out);
-            self.last_schedule = Some(label);
+        let Ok(project) = self.action_project() else { return };
+        let home = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
+        let result = refresh::run_schedule(&home, &project, self.sidebar.now_ms);
+        self.apply_schedule(project, result);
+    }
+
+    fn apply_schedule(&mut self, project: ProjectDirectory, result: Result<refresh::SchedulePoll, String>) -> bool {
+        match result {
+            Ok(refresh::SchedulePoll::Ask) if self.pending_confirm.is_none() && !self.palette.open => self.ask_action_permission(project, None),
+            Ok(refresh::SchedulePoll::Ran(out, label)) => {
+                self.last_action = Some(out);
+                self.last_schedule = Some(label);
+            }
+            Err(error) if self.last_error.as_ref() != Some(&error) => self.last_error = Some(error),
+            _ => return false,
         }
+        true
     }
 
     fn set_project_name(&mut self) -> Result<(), String> {
@@ -8456,7 +8537,7 @@ impl RootView {
                                         theme,
                                     )
                                     .debug_selector(|| "confirm-no".into())
-                                    .child(SharedString::from("キャンセル"))
+                                    .child(SharedString::from(if pending.command == "action.trust" { "動かさない" } else { "キャンセル" }))
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                         let _ = this.dispatch("palette.close");
                                         cx.notify();
@@ -8471,7 +8552,7 @@ impl RootView {
                                         theme,
                                     )
                                     .debug_selector(|| "confirm-yes".into())
-                                    .child(SharedString::from("実行"))
+                                    .child(SharedString::from(if pending.command == "action.trust" { "許可する" } else { "実行" }))
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                         let _ = this.dispatch("confirm");
                                         cx.notify();
@@ -12073,12 +12154,82 @@ mod tests {
     }
 
     #[test]
+    fn automatic_actions_wait_for_folder_permission_across_reopens() {
+        let home = temp_home("folder-permission");
+        let project = home.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let action = project_actions::add(&project, "確認", "echo", vec!["ok".into()]).unwrap();
+        project_actions::set_when(&project, &action.id, Some("settle")).unwrap();
+        let job = hisyocode_core::schedule::add(&project, &action.id, 1, 0).unwrap();
+        let open = || {
+            let mut row = session("folder-action", "確認", TurnStatus::Completed);
+            row.cwd = Some(project.clone());
+            let mut root = RootView::with_sessions(vec![row]);
+            root.term_base = Some(home.clone());
+            root.list.select(0);
+            root.sidebar.now_ms = job.next_ms;
+            root
+        };
+        let mut root = open();
+        root.poll_schedule();
+        assert_eq!(root.pending_confirm.as_ref().unwrap().command, "action.trust");
+        assert!(root.last_action.is_none());
+        root.handle_key("escape").unwrap();
+        let mut root = open();
+        root.poll_schedule();
+        assert!(root.pending_confirm.is_none());
+        root.settle_selected().unwrap();
+        root.palette.query = action.id.clone();
+        assert!(root.start_project_action().is_err());
+        assert!(root.running_actions.is_empty() && root.last_action.is_none());
+        assert_eq!(hisyocode_core::schedule::load(&project).jobs[0].next_ms, job.next_ms);
+        root.allow_project_actions().unwrap();
+        root.confirm_pending().unwrap();
+        let mut root = open();
+        root.poll_schedule();
+        assert!(root.pending_confirm.is_none());
+        assert_eq!(root.last_action.take().unwrap().stdout.trim(), "ok");
+        root.desktop_services = true;
+        root.settle_selected().unwrap();
+        assert!(root.last_action.is_none());
+        let (_, run) = root.manual_jobs.pop_front().unwrap();
+        run().unwrap()(&mut root).unwrap();
+        assert_eq!(root.last_action.unwrap().stdout.trim(), "ok");
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
     fn probing_providers_returns_to_the_ui_before_the_commands_run() {
         let mut root = RootView::new();
         root.desktop_services = true;
         root.probe_providers().unwrap();
         assert!(root.last_probes.is_none());
         assert_eq!(root.manual_jobs.front().unwrap().0, "providers.probe");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn starting_a_running_action_by_label_keeps_the_original_child() {
+        let home = temp_home("resident");
+        let project = home.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let mut row = session("resident", "確認", TurnStatus::Completed);
+        row.cwd = Some(project.clone());
+        let mut root = RootView::with_sessions(vec![row]);
+        root.list.select(0);
+        root.term_base = Some(home.clone());
+        let action = project_actions::add(&project, "常駐", "sleep", vec!["10".into()]).unwrap();
+        root.palette.query = action.id.clone();
+        root.start_project_action().unwrap();
+        assert!(root.running_actions.is_empty());
+        root.confirm_pending().unwrap();
+        let first = root.running_actions.values().next().unwrap().id();
+        root.palette.query = action.label;
+        assert_eq!(root.start_project_action().unwrap_err(), "もう動いている");
+        assert_eq!(root.running_actions.values().next().unwrap().id(), first);
+        root.palette.query = action.id;
+        root.stop_project_action().unwrap();
+        std::fs::remove_dir_all(home).unwrap();
     }
 
     #[test]
