@@ -317,7 +317,7 @@ impl RootView {
                                     "project_files.list",
                                     &format!("{}: {err}", root.join(&directory).display()),
                                 );
-                                "フォルダが読めない".to_string()
+                                "フォルダが読めません".to_string()
                             });
                             (directory, rows)
                         })

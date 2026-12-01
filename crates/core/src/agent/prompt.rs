@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use super::AgentError;
 
-pub const IMAGE_UNSUPPORTED: &str = "このプロバイダーは画像を受け取れない";
+pub const IMAGE_UNSUPPORTED: &str = "このプロバイダーは画像を受け取れません";
 
 pub(crate) fn encode_image(path: &Path) -> Result<(&'static str, String), AgentError> {
     let mime = mime_of(path).ok_or_else(|| AgentError::Rejected {

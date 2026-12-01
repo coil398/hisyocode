@@ -19,13 +19,13 @@ use crate::agent::{
 };
 use crate::session::Timestamp;
 
-const FULL: &str = "会話の履歴を保存できない: ディスクの空きが足りない";
-const DENIED: &str = "会話の履歴を読み書きできない: ~/.hisyocode/events の権限がない";
-const READ_ONLY: &str = "会話の履歴を保存できない: ディスクが読み取り専用になっている";
-const CORRUPT: &str = "会話の履歴を読めない: ファイルに壊れた行がある";
-const NOT_DIR: &str = "会話の履歴を保存できない: ~/.hisyocode/events がフォルダではない";
-const ENCODE: &str = "会話の履歴を保存できない: イベントを書き出せない";
-const OTHER: &str = "会話の履歴（~/.hisyocode/events）を読み書きできない";
+const FULL: &str = "会話の履歴を保存できません: ディスクの空きが足りません";
+const DENIED: &str = "会話の履歴を読み書きできません: ~/.hisyocode/events の権限がありません";
+const READ_ONLY: &str = "会話の履歴を保存できません: ディスクが読み取り専用になっています";
+const CORRUPT: &str = "会話の履歴を読めません: ファイルに壊れた行があります";
+const NOT_DIR: &str = "会話の履歴を保存できません: ~/.hisyocode/events がフォルダではありません";
+const ENCODE: &str = "会話の履歴を保存できません: イベントを書き出せません";
+const OTHER: &str = "会話の履歴（~/.hisyocode/events）を読み書きできません";
 
 /// OS のエラーを利用者が対処できる言葉にする。元のエラーはデバッグログに残す。
 fn io(err: std::io::Error) -> &'static str {

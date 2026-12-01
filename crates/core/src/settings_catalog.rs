@@ -844,7 +844,7 @@ impl Snapshot<'_> {
                 .flat_map(|category| category.groups)
                 .flat_map(|group| group.rows)
                 .find(|field| field.id == id)
-                .ok_or("設定がない")?;
+                .ok_or("設定がありません")?;
             let invalid = "設定値を確認";
             let flag = || value.as_bool().ok_or(invalid.to_owned());
             let text = || value.as_str().ok_or(invalid.to_owned());
@@ -906,19 +906,19 @@ impl Snapshot<'_> {
                     set_permission(self.home, mode)
                 }
                 "project.identity.name" => {
-                    project_meta::set_name(self.home, cwd.ok_or("フォルダがない")?, text()?)
+                    project_meta::set_name(self.home, cwd.ok_or("フォルダがありません")?, text()?)
                         .map(|_| ())
                 }
                 "project.identity.icon" => {
-                    project_meta::set_icon(self.home, cwd.ok_or("フォルダがない")?, text()?)
+                    project_meta::set_icon(self.home, cwd.ok_or("フォルダがありません")?, text()?)
                         .map(|_| ())
                 }
                 "project.identity.pin" => {
-                    project_meta::set_pin(self.home, cwd.ok_or("フォルダがない")?, flag()?)
+                    project_meta::set_pin(self.home, cwd.ok_or("フォルダがありません")?, flag()?)
                         .map(|_| ())
                 }
                 "project.identity.archive" => {
-                    project_meta::set_archived(self.home, cwd.ok_or("フォルダがない")?, flag()?)
+                    project_meta::set_archived(self.home, cwd.ok_or("フォルダがありません")?, flag()?)
                         .map(|_| ())
                 }
                 "settings.resetProject" if value.is_null() => {
@@ -937,7 +937,7 @@ impl Snapshot<'_> {
                     } else if let Some(id) = id.strip_prefix("project-providers.") {
                         set_project_provider(
                             self.home,
-                            self.project.as_ref().ok_or("フォルダがない")?.key,
+                            self.project.as_ref().ok_or("フォルダがありません")?.key,
                             id,
                             flag()?,
                         )
@@ -990,7 +990,7 @@ pub fn set_provider_default(
         }
         "effort" => choice.effort = Some(value.into()),
         "account" => choice.account = Some(value.into()),
-        _ => return Err("設定がない".into()),
+        _ => return Err("設定がありません".into()),
     }
     defaults.providers.insert(provider.into(), choice);
     defaults::save(home, &defaults)

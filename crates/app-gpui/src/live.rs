@@ -36,7 +36,7 @@ fn wait_for_cache_compaction(
                         TurnOutcome::Completed => Ok("completed"),
                         // The provider's failure already appears in the transcript.
                         TurnOutcome::Failed { .. } => Ok("failed"),
-                        TurnOutcome::Interrupted => Err("圧縮が中断された".into()),
+                        TurnOutcome::Interrupted => Err("圧縮が中断されました".into()),
                     };
                 }
                 AgentEvent::Error { .. } => error_reported = true,
@@ -291,8 +291,8 @@ pub fn thread_usage_rows(
     cost_usd: Option<f64>,
 ) -> [String; 3] {
     let limits = match limits {
-        UsageState::Unknown => "取得できない".to_string(),
-        UsageState::Known { snapshot, .. } if snapshot.windows.is_empty() => "取得できない".to_string(),
+        UsageState::Unknown => "取得できません".to_string(),
+        UsageState::Known { snapshot, .. } if snapshot.windows.is_empty() => "取得できません".to_string(),
         UsageState::Known { snapshot, .. } => snapshot.windows.iter().map(|window| {
             let mut line = format!("{} {}%", window.label, hisyocode_core::usage::remaining_percent(window));
             if let Some(reset) = window.resets_at_ms {
@@ -313,7 +313,7 @@ pub fn thread_usage_rows(
             value.push_str(&format!("（{percent:.0}%）"));
         }
         value
-    }).unwrap_or_else(|| "取得できない".to_string());
+    }).unwrap_or_else(|| "取得できません".to_string());
     let tokens = if usage.input + usage.output + usage.cached_input + usage.cache_write > 0 {
         format!("{tokens} · 累計 入力 {} / 出力 {} / キャッシュ {}",
             hisyocode_core::usage::format_tokens(usage.input),
@@ -544,7 +544,7 @@ impl LivePanel {
     ) -> Result<ThreadId, String> {
         let id = ThreadId(session.id.0.clone());
         if self.thread_info(&id.0).is_some_and(|thread| !thread.status.is_exited()) {
-            return self.fail("すでに起動している");
+            return self.fail("すでに起動しています");
         }
         let id = Self::resume_session_in(self.client.as_ref(), home, session, options, permission)?;
         self.refresh();
@@ -556,7 +556,7 @@ impl LivePanel {
         options: &hisyocode_core::agent::TurnOptions, permission: PermissionMode,
     ) -> Result<ThreadId, String> {
         let id = ThreadId(session.id.0.clone());
-        let supervisor = client.supervisor_handle().ok_or("スレッドを再開できない")?;
+        let supervisor = client.supervisor_handle().ok_or("スレッドを再開できません")?;
         supervisor.resume_saved(home, id, session, permission, options)
     }
 
@@ -579,12 +579,12 @@ impl LivePanel {
         permission: PermissionMode,
         id: ThreadId,
     ) -> Result<(), String> {
-        let supervisor = client.supervisor_handle().ok_or("このスレッドはアプリから操作できない")?;
+        let supervisor = client.supervisor_handle().ok_or("このスレッドはアプリから操作できません")?;
         if supervisor.start_meta(&id).is_some() {
             supervisor.clear(&id).map_err(|error| error.to_string())?;
         } else {
             if hisyocode_core::event_replay::thread_id_for(home, &id.0).is_none() {
-                return Err("このスレッドはアプリから操作できない".into());
+                return Err("このスレッドはアプリから操作できません".into());
             }
             let provider = ProviderId(crate::session_list::runtime_name(&session.agent).into());
             let (params, seq, previous) = hisyocode_core::event_replay::owned_restart_params(
@@ -636,7 +636,7 @@ impl LivePanel {
     ) -> Result<(), String> {
         if let Some(op) = parse_slash(text) {
             if !images.is_empty() {
-                return Err("スラッシュ操作に画像は付けられない".into());
+                return Err("スラッシュ操作に画像は付けられません".into());
             }
             match op {
                 SlashOp::Compact => client.compact(thread_id),
@@ -664,7 +664,7 @@ impl LivePanel {
                 ("elapsed_ms", &started.elapsed().as_millis().to_string()),
                 ("result", result.as_ref().map_or("failed", |result| result)),
             ]);
-            result.err().map(|error| format!("圧縮できなかった（{error}）"))
+            result.err().map(|error| format!("圧縮できませんでした（{error}）"))
         } else {
             None
         };
@@ -1313,7 +1313,7 @@ pub(crate) mod tests {
         let image = std::path::PathBuf::from("/tmp/example/shot.png");
         assert_eq!(
             panel.send_parts("/compact", &[image.clone()]),
-            Err("スラッシュ操作に画像は付けられない".into())
+            Err("スラッシュ操作に画像は付けられません".into())
         );
         panel.send_parts("see this", &[image]).expect("image");
         assert!(panel.draft.is_empty());

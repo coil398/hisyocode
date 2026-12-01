@@ -47,7 +47,7 @@ fn cli_home(home: &Path, location: &Location, provider: &str, name: Option<&str>
     match provider {
         "claude" => Ok(paths.claude().to_owned()),
         "codex" => Ok(paths.codex().to_owned()),
-        _ => Err("このプロバイダーではアカウントを替えられない".into()),
+        _ => Err("このプロバイダーではアカウントを替えられません".into()),
     }
 }
 
@@ -62,9 +62,9 @@ pub(crate) fn copy_between(
     match provider {
         "claude" => {
             let file = crate::agent::claude::transcript_path(&source.join("projects"), cwd, native_id)
-                .ok_or("Claude の会話ファイルが見つからない")?;
+                .ok_or("Claude の会話ファイルが見つかりません")?;
             let project = file.parent().and_then(Path::file_name)
-                .ok_or("Claude の会話ファイルが見つからない")?;
+                .ok_or("Claude の会話ファイルが見つかりません")?;
             let folder = target.join("projects").join(project);
             plan_copy(&file, &folder.join(format!("{native_id}.jsonl")), &mut plan)?;
             // Subagent transcripts and large tool results live beside the transcript.
@@ -79,21 +79,21 @@ pub(crate) fn copy_between(
         }
         "codex" => {
             let rollouts = codex_rollouts(source);
-            let id = uuid::Uuid::parse_str(native_id).map_err(|_| "Codex の会話 ID を確認できない")?.to_string();
+            let id = uuid::Uuid::parse_str(native_id).map_err(|_| "Codex の会話 ID を確認できません")?.to_string();
             let (file, stamp) = rollouts.iter().find(|rollout| rollout.id == id)
                 .map(|rollout| (rollout.path.clone(), rollout.stamp.clone()))
-                .ok_or("Codex の会話ファイルが見つからない")?;
+                .ok_or("Codex の会話ファイルが見つかりません")?;
             let mut files = vec![file];
             files.extend(codex_children(&rollouts, &id, &stamp));
             for file in files {
-                let relative = file.strip_prefix(source).map_err(|_| "Codex の会話ファイルが見つからない")?;
+                let relative = file.strip_prefix(source).map_err(|_| "Codex の会話ファイルが見つかりません")?;
                 plan_copy(&file, &target.join(relative), &mut plan)?;
             }
         }
-        _ => return Err("このプロバイダーではアカウントを替えられない".into()),
+        _ => return Err("このプロバイダーではアカウントを替えられません".into()),
     }
     for (from, to) in plan {
-        copy_file(&from, &to).map_err(|err| format!("会話の記録を写せない ({err})"))?;
+        copy_file(&from, &to).map_err(|err| format!("会話の記録を写せません ({err})"))?;
     }
     Ok(())
 }
@@ -153,7 +153,7 @@ fn head(path: &Path) -> io::Result<String> {
 
 /// Check every file before writing anything.
 fn plan_copy(source: &Path, target: &Path, plan: &mut Vec<(PathBuf, PathBuf)>) -> Result<(), String> {
-    let unreadable = |err: io::Error| format!("会話の記録を読めない ({err})");
+    let unreadable = |err: io::Error| format!("会話の記録を読めません ({err})");
     let metadata = fs::symlink_metadata(source).map_err(unreadable)?;
     if metadata.is_dir() {
         for entry in fs::read_dir(source).map_err(unreadable)? {
@@ -174,7 +174,7 @@ fn plan_copy(source: &Path, target: &Path, plan: &mut Vec<(PathBuf, PathBuf)>) -
                 plan.push((source.to_owned(), target.to_owned()));
             }
         }
-        Ok(_) => return Err("写し先のアカウントに別の会話の記録がある".into()),
+        Ok(_) => return Err("写し先のアカウントに別の会話の記録があります".into()),
     }
     Ok(())
 }
@@ -256,11 +256,11 @@ mod tests {
         // A diverged record is left alone and the switch fails.
         write(&project.join(format!("{ID}.jsonl")), "one\nthree\n");
         let error = copy_conversation(home, &conversation, None, Some("work")).unwrap_err();
-        assert_eq!(error, "写し先のアカウントに別の会話の記録がある");
+        assert_eq!(error, "写し先のアカウントに別の会話の記録があります");
         assert_eq!(fs::read_to_string(copied.join(format!("{ID}.jsonl"))).unwrap(), "one\ntwo\n");
 
         let missing = Conversation { native_id: "00000000-0000-0000-0000-000000000000", ..conversation };
-        assert_eq!(copy_conversation(home, &missing, None, Some("work")).unwrap_err(), "Claude の会話ファイルが見つからない");
+        assert_eq!(copy_conversation(home, &missing, None, Some("work")).unwrap_err(), "Claude の会話ファイルが見つかりません");
         assert!(copy_conversation(home, &conversation, None, Some("missing")).is_err());
     }
 
@@ -290,7 +290,7 @@ mod tests {
         copy_between("codex", &source, &target, None, ID).unwrap();
         assert_eq!(
             copy_between("codex", &source, &target, None, "01a22cac-994d-7213-8115-eb29f20a6d87").unwrap_err(),
-            "Codex の会話ファイルが見つからない",
+            "Codex の会話ファイルが見つかりません",
         );
     }
 }

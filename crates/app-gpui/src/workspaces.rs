@@ -265,7 +265,8 @@ impl RootView {
                 if matches!(status, "pinned" | "snoozed") {
                     keys.sort_by_key(|key| statuses.get(key).priority());
                 }
-                result.push((format!("{group}/{status}"), crate::sidebar::Sidebar::section_label(status).into(), keys));
+                let label = if status == "settled" { "応答済み" } else { crate::sidebar::Sidebar::section_label(status) };
+                result.push((format!("{group}/{status}"), label.into(), keys));
             }
         }
         result.extend(empty_remotes);
@@ -511,9 +512,9 @@ impl RootView {
             sections.iter().find(|(_, _, keys)| keys.contains(&key))
                 .and_then(|(section, _, _)| sidebar_group(section))
         }).filter(|group| group.starts_with("folder:"))
-            .ok_or("フォルダのスレッドを選ぶ")?;
+            .ok_or("フォルダのスレッドを選んでください")?;
         let (_, name, _) = sections.iter().find(|(section, _, _)| section == group)
-            .ok_or("フォルダが見つからない")?;
+            .ok_or("フォルダが見つかりません")?;
         let thread_keys: Vec<_> = sections.iter()
             .filter(|(section, _, _)| sidebar_group(section) == Some(group))
             .flat_map(|(_, _, keys)| keys.iter().cloned())
@@ -547,7 +548,7 @@ impl RootView {
         };
         let mut draft = editor.draft.clone();
         if draft.folder.is_empty() {
-            return Err("フォルダを選ぶ".into());
+            return Err("フォルダを選んでください".into());
         }
         draft.name = draft.name.trim().to_owned();
         if draft.name.is_empty() {
@@ -730,7 +731,7 @@ impl RootView {
                     }))
                 .child(div().min_w_0()
                     .when(!picking_main, |field| field.flex_shrink_0())
-                    .child(toolbar_button("workspace-folder", if draft.folder.is_empty() { "フォルダを選ぶ" } else { &draft.folder },
+                    .child(toolbar_button("workspace-folder", if draft.folder.is_empty() { "フォルダを選んでください" } else { &draft.folder },
                         "メインフォルダを選ぶ", theme).max_w_full()
                         .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
                             root.pick_workspace_folder(false);

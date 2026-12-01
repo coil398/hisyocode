@@ -164,15 +164,15 @@ impl ChildProc {
         let stdin = child
             .stdin
             .take()
-            .ok_or_else(|| AgentError::Io { message: "標準入力を開けない".into() })?;
+            .ok_or_else(|| AgentError::Io { message: "標準入力を開けません".into() })?;
         let stdout = child
             .stdout
             .take()
-            .ok_or_else(|| AgentError::Io { message: "標準出力を開けない".into() })?;
+            .ok_or_else(|| AgentError::Io { message: "標準出力を開けません".into() })?;
         let stderr = child
             .stderr
             .take()
-            .ok_or_else(|| AgentError::Io { message: "標準エラー出力を開けない".into() })?;
+            .ok_or_else(|| AgentError::Io { message: "標準エラー出力を開けません".into() })?;
         let monitored = cfg!(unix) || wsl;
         let shared = Arc::new(ProcShared {
             pid,
@@ -279,14 +279,14 @@ impl ChildProc {
     /// 1 行を書いて flush する。`\n` を含む文字列は書かず `Protocol` を返す。
     pub fn write_line(&self, line: &str) -> Result<(), AgentError> {
         if line.contains('\n') {
-            return Err(AgentError::Protocol { message: "入力行に改行がある".into() });
+            return Err(AgentError::Protocol { message: "入力行に改行があります".into() });
         }
         let mut payload = Vec::with_capacity(line.len() + 1);
         payload.extend_from_slice(line.as_bytes());
         payload.push(b'\n');
         let mut stdin = lock(&self.shared.stdin);
         let Some(pipe) = stdin.as_mut() else {
-            return Err(AgentError::Io { message: "標準入力が閉じた".into() });
+            return Err(AgentError::Io { message: "標準入力が閉じました".into() });
         };
         pipe.write_all(&payload).map_err(io_agent)?;
         pipe.flush().map_err(io_agent)?;
@@ -304,7 +304,7 @@ impl ChildProc {
                     while matches!(*life, Life::Stopping) {
                         let now = Instant::now();
                         if now >= deadline {
-                            return Err(io_agent(io::Error::new(io::ErrorKind::TimedOut, "エージェントを停止できない")));
+                            return Err(io_agent(io::Error::new(io::ErrorKind::TimedOut, "エージェントを停止できません")));
                         }
                         let (next, _) = self
                             .shared
@@ -338,7 +338,7 @@ impl ChildProc {
             *life = if stopped { Life::Stopped } else { Life::Running };
         }
         self.shared.life_cv.notify_all();
-        if stopped { Ok(()) } else { Err(io_agent(io::Error::new(io::ErrorKind::TimedOut, "エージェントを停止できない"))) }
+        if stopped { Ok(()) } else { Err(io_agent(io::Error::new(io::ErrorKind::TimedOut, "エージェントを停止できません"))) }
     }
 }
 
@@ -466,7 +466,7 @@ fn monitor_ready(rx: &std::sync::mpsc::Receiver<ProcLine>, proc: &ChildProc) -> 
     }
     let detail = proc.stderr_tail();
     Err(AgentError::Io {
-        message: if detail.is_empty() { "エージェントの監視を開始できない".into() } else { detail },
+        message: if detail.is_empty() { "エージェントの監視を開始できません".into() } else { detail },
     })
 }
 

@@ -9,7 +9,7 @@ fn git(cwd: Option<&Path>, args: &[&str]) -> Result<String, String> {
         cmd.current_dir(cwd);
     }
     cmd.args(args);
-    let out = cmd.output().map_err(|_| "git がない".to_string())?;
+    let out = cmd.output().map_err(|_| "git がありません".to_string())?;
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
     } else {
@@ -28,11 +28,11 @@ fn reject_empty(value: &str, what: &str) -> Result<(), String> {
 
 pub fn init(path: &Path) -> Result<PathBuf, String> {
     if path.exists() && !path.is_dir() {
-        return Err("フォルダではない".into());
+        return Err("フォルダではありません".into());
     }
     fs::create_dir_all(path).map_err(|e| e.to_string())?;
     if path.join(".git").exists() {
-        return Err("既にリポジトリがある".into());
+        return Err("すでにリポジトリがあります".into());
     }
     git(Some(path), &["init"])?;
     Ok(path.to_path_buf())
@@ -41,7 +41,7 @@ pub fn init(path: &Path) -> Result<PathBuf, String> {
 pub fn clone(url: &str, dest: &Path) -> Result<PathBuf, String> {
     reject_empty(url, "URL")?;
     if dest.exists() {
-        return Err("複製先がすでにある".into());
+        return Err("複製先がすでにあります".into());
     }
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -72,7 +72,7 @@ pub fn publish(path: &Path, url: &str) -> Result<String, String> {
     }
     let remotes = git(Some(path), &["remote"])?;
     if remotes.lines().all(|line| line.trim() != "origin") {
-        return Err("remote がない".into());
+        return Err("remote がありません".into());
     }
     git(Some(path), &["push", "-u", "origin", "HEAD"])
 }
@@ -95,7 +95,7 @@ mod tests {
         let dest = root.join("copy");
         clone(&src.to_string_lossy(), &dest).unwrap();
         assert!(dest.join("README.md").exists());
-        assert_eq!(init(&src).unwrap_err(), "既にリポジトリがある");
+        assert_eq!(init(&src).unwrap_err(), "すでにリポジトリがあります");
     }
 
     #[test]
@@ -103,6 +103,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         init(root).unwrap();
-        assert_eq!(publish(root, "").unwrap_err(), "remote がない");
+        assert_eq!(publish(root, "").unwrap_err(), "remote がありません");
     }
 }

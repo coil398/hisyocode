@@ -178,7 +178,7 @@ pub fn load_patch(path: &Path) -> LayerPatch {
 }
 
 pub fn save_patch(path: &Path, patch: &LayerPatch) -> Result<(), String> {
-    let dir = path.parent().ok_or_else(|| "設定の保存先がない".to_string())?;
+    let dir = path.parent().ok_or_else(|| "設定の保存先がありません".to_string())?;
     crate::events::ensure_dir(dir).map_err(|e| e.to_string())?;
     if patch.is_empty() {
         let _ = fs::remove_file(path);
@@ -345,7 +345,7 @@ pub fn write_layer(
     value: Option<bool>,
 ) -> Result<(), String> {
     match layer {
-        Layer::Default => Err("既定は書き換えない".into()),
+        Layer::Default => Err("既定は書き換えません".into()),
         Layer::User => {
             let mut features = plugins::load_config(home).features;
             match key {
@@ -370,9 +370,9 @@ pub fn write_layer(
             save_patch(&path, &patch)
         }
         Layer::Project => {
-            let cwd = cwd.ok_or_else(|| "フォルダがない".to_string())?;
+            let cwd = cwd.ok_or_else(|| "フォルダがありません".to_string())?;
             if !cwd.is_dir() {
-                return Err("フォルダがない".into());
+                return Err("フォルダがありません".into());
             }
             let path = project_path(cwd);
             let mut patch = load_patch(&path);
@@ -398,13 +398,13 @@ pub fn toggle(home: &Path, cwd: Option<&Path>, key: &str) -> Result<Resolved, St
 
 pub fn reset_layer(home: &Path, cwd: Option<&Path>, layer: Layer) -> Result<(), String> {
     match layer {
-        Layer::Default | Layer::User => Err("この層の一括消去はしない".into()),
+        Layer::Default | Layer::User => Err("この層の一括消去はしません".into()),
         Layer::Environment => {
             let _ = fs::remove_file(env_path(home));
             Ok(())
         }
         Layer::Project => {
-            let cwd = cwd.ok_or_else(|| "フォルダがない".to_string())?;
+            let cwd = cwd.ok_or_else(|| "フォルダがありません".to_string())?;
             let _ = fs::remove_file(project_path(cwd));
             Ok(())
         }

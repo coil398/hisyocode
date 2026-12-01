@@ -226,7 +226,7 @@ impl RootView {
                 .selected_session()
                 .and_then(|session| session.cwd.as_deref())
         }
-        .ok_or("フォルダを選ぶ")?;
+        .ok_or("フォルダを選んでください")?;
         Self::local_project(cwd, self.composer_location())
     }
 

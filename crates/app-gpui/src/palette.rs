@@ -145,7 +145,7 @@ impl Palette {
             })
             .when(self.items.is_empty() && self.search_complete, |rows| {
                 rows.child(ui::empty_message(
-                    (!self.query.trim().is_empty()).then(|| "見つからない".into()), theme,
+                    (!self.query.trim().is_empty()).then(|| "見つかりません".into()), theme,
                 ).pb(SP_3))
             });
         let generation = self.generation;
@@ -375,7 +375,7 @@ pub fn commands() -> &'static [(&'static str, &'static str)] {
         ("preset.apply", "プリセットを適用"),
         ("preset.list", "プリセット一覧"),
         ("folder.recent", "最近のフォルダ"),
-        ("thread.pickFolder", "フォルダを選ぶ"),
+        ("thread.pickFolder", "フォルダを選んでください"),
         ("thread.pickFanout", "送信先のモデルを選ぶ"),
         ("defaults.show", "既定を見る"),
         ("defaults.set", "既定を設定"),

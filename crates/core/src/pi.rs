@@ -136,7 +136,7 @@ pub fn capable(id: &str) -> bool {
 
 pub fn run(append: &str, user: &str, model: &str, provider: &str) -> Result<String, String> {
     if !available() {
-        return Err("pi がない。npm i -g @mariozechner/pi-coding-agent".into());
+        return Err("pi がありません。npm i -g @mariozechner/pi-coding-agent で入れてください".into());
     }
     let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     ensure()?;
@@ -212,7 +212,7 @@ fn run_pi(cmd: &mut std::process::Command, timeout: Duration) -> Result<String, 
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Ok(status),
-            Ok(None) if start.elapsed() >= timeout => break Err("pi が長い".into()),
+            Ok(None) if start.elapsed() >= timeout => break Err("pi の応答が時間内に終わりません".into()),
             Ok(None) => std::thread::sleep(Duration::from_millis(50)),
             Err(error) => break Err(error.to_string()),
         }

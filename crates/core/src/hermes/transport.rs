@@ -25,17 +25,17 @@ impl Error {
     pub(super) fn label(&self) -> &'static str {
         match self {
             Self::Connection(label) => label,
-            Self::Rpc(-32601) => "この Hermes では使えない",
-            Self::Rpc(_) => "Hermes が操作を受け付けなかった",
+            Self::Rpc(-32601) => "この Hermes では使えません",
+            Self::Rpc(_) => "Hermes が操作を受け付けませんでした",
         }
     }
 }
 
-const SSH_ERROR: Error = Error::Connection("SSH でつながらない");
-const OLD_HERMES: Error = Error::Connection("Hermes が古いか、SSH 先で見つからない");
+const SSH_ERROR: Error = Error::Connection("SSH でつながりません");
+const OLD_HERMES: Error = Error::Connection("Hermes が古いか、SSH 先で見つかりません");
 const GATEWAY_ERROR: Error =
-    Error::Connection("Hermes のゲートウェイが止まっているか応答しない");
-const DISCONNECTED: Error = Error::Connection("Hermes との接続が切れた");
+    Error::Connection("Hermes のゲートウェイが止まっているか応答しません");
+const DISCONNECTED: Error = Error::Connection("Hermes との接続が切れました");
 
 struct Process(Child);
 
@@ -165,7 +165,7 @@ fn parse_endpoint(hello: &Value) -> Result<u16, Error> {
                 Error::Connection("Hermes のゲートウェイが切り替え中")
             }
             Some("inaccessible" | "conflict") => {
-                Error::Connection("Hermes のゲートウェイに接続できない")
+                Error::Connection("Hermes のゲートウェイに接続できません")
             }
             _ => GATEWAY_ERROR,
         });

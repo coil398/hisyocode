@@ -171,7 +171,7 @@ async function main() {
     await page.locator("#photo-button").waitFor({ state: "hidden" });
     await paste(prompt, { images: 1 });
     assert.equal(await page.locator("#photos").evaluate(node => node.files.length), 0);
-    await page.locator("#error").getByText("写真は送れない", { exact: true }).waitFor();
+    await page.locator("#error").getByText("写真は送れません", { exact: true }).waitFor();
 
     await page.evaluate(async () => fetch("/fixture", { method: "POST", body: JSON.stringify({ supportsImages: true }) }));
     await page.locator("#back").click();

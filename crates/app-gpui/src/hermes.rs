@@ -566,9 +566,9 @@ impl RootView {
             .hermes
             .selected
             .clone()
-            .ok_or("Hermes のセッションを選ぶ")?;
+            .ok_or("Hermes のセッションを選んでください")?;
         if self.hermes.sending || !self.hermes.caps.submit {
-            return Err("Hermes に送れない".into());
+            return Err("Hermes に送れません".into());
         }
         if !self.composer.attachments.is_empty() {
             return Err("Hermes はテキストのみ".into());
@@ -588,7 +588,7 @@ impl RootView {
             .selected
             .clone()
             .filter(|_| self.hermes.caps.interrupt)
-            .ok_or("この Hermes では中断できない")?;
+            .ok_or("この Hermes では中断できません")?;
         self.hermes.action(Action::Interrupt(id))
     }
 
@@ -600,8 +600,8 @@ impl RootView {
             .hermes
             .selected
             .clone()
-            .ok_or("Hermes のセッションを選ぶ")?;
-        let request = self.hermes.approval().ok_or("回答待ちがない")?;
+            .ok_or("Hermes のセッションを選んでください")?;
+        let request = self.hermes.approval().ok_or("回答待ちがありません")?;
         let id = request.id.clone();
         let clarify = matches!(request.kind, ApprovalKind::UserInput { .. });
         let mut answers = self.hermes.answers.clone();
@@ -744,7 +744,7 @@ impl RootView {
         let status = self.hermes.status.as_ref();
         let caption = match status {
             Some(Status::Connecting | Status::Connected(_)) => "接続中",
-            Some(Status::Failed(_)) => "接続できない",
+            Some(Status::Failed(_)) => "接続できません",
             None => "",
         };
         let title = div()
@@ -1681,7 +1681,7 @@ impl RootView {
         };
         let Some(session) = self.hermes.transcript() else {
             let label = match &self.hermes.status {
-                Some(Status::Connected(_)) if !self.hermes.caps.transcript => "この Hermes では履歴を表示できない".into(),
+                Some(Status::Connected(_)) if !self.hermes.caps.transcript => "この Hermes では履歴を表示できません".into(),
                 Some(Status::Connected(_)) if self.hermes.loading_transcript => "読み込み中…".into(),
                 Some(Status::Connected(_)) => return div().into_any_element(),
                 _ => self.hermes.label(),
@@ -1722,7 +1722,7 @@ impl RootView {
             )
             .when(session.turns.is_empty() && !self.hermes.caps.transcript, |body| {
                 body.child(div().text_color(rgb(theme.fg[1])).child(
-                    "この Hermes では履歴を表示できない",
+                    "この Hermes では履歴を表示できません",
                 ))
             })
             .child(crate::session_list::session_detail(

@@ -139,7 +139,7 @@ fn normalize_windows_prefix(path: String, host: HostOs) -> Result<(String, bool)
         if drive_path(path) {
             Ok((path.to_owned(), true))
         } else {
-            Err("ファイルの場所を特定できない".into())
+            Err("ファイルの場所を特定できません".into())
         }
     } else {
         Ok((path, false))
@@ -186,7 +186,7 @@ pub(crate) fn resolve_file(
     home: Option<&Path>,
     unix_wsl: Option<&str>,
 ) -> Result<PathBuf, String> {
-    let error = || "ファイルの場所を特定できない".to_owned();
+    let error = || "ファイルの場所を特定できません".to_owned();
     if host == HostOs::Unix
         && !drive_path(path)
         && !path.starts_with(r"\\")

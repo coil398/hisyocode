@@ -806,7 +806,7 @@ impl RootView {
             (Tab::Limits, _) => self.render_limits(theme, cx.background_executor().now()).into_any_element(),
             (_, None) => {
                 let status = if page.data.is_some() {
-                    Some("日付を変換できない")
+                    Some("日付を変換できません")
                 } else if page.busy {
                     Some("読み込み中…")
                 } else {
@@ -887,7 +887,7 @@ impl RootView {
                                     content.child(
                                         div()
                                             .text_color(rgb(theme.warn))
-                                            .child("一部の履歴を読めない"),
+                                            .child("一部の履歴を読めません"),
                                     )
                                 },
                             )
@@ -1930,7 +1930,7 @@ impl RootView {
         }
         div().id("usage-limits").debug_selector(|| "usage-limits".into())
             .flex().flex_wrap().gap_2().items_start()
-            .when(cards.is_empty(), |list| list.child(crate::ui::empty_message(Some("リミットの情報はまだない".into()), theme)))
+            .when(cards.is_empty(), |list| list.child(crate::ui::empty_message(Some("リミットの情報はまだありません".into()), theme)))
             .children(cards)
     }
 }

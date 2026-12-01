@@ -13,7 +13,7 @@ const providers = {
 };
 const providerName = id => providers[id] || id;
 const revoked = new Error("接続が解除されました");
-const pairingFailed = "PC につながらない。共有 URL と PC の接続サーバーを確かめる";
+const pairingFailed = "PC につながりません。共有 URL と PC の接続サーバーを確認してください";
 const unreachable = new Error(pairingFailed);
 const invalidReply = new Error("PC の応答を読めません");
 const listLoading = new Error("スレッド一覧を読み込み中");
@@ -1688,7 +1688,7 @@ for (const [input, photos, buttonId, errorId, launch] of [
     }
     if (!images.length) return;
     if ($(buttonId).hidden) {
-      errorMessage(new Error("写真は送れない"), errorId);
+      errorMessage(new Error("写真は送れません"), errorId);
       return;
     }
     const inputNode = $(photos);
@@ -1911,5 +1911,5 @@ export async function start() {
 window.addEventListener("DOMContentLoaded", () => {
   if (typeof appearance !== "undefined") return;
   showPair();
-  errorMessage(new Error("ウェブアプリを開けない。ページを開き直す"));
+  errorMessage(new Error("ウェブアプリを開けません。ページを開き直してください"));
 }, { once: true });

@@ -87,15 +87,15 @@ impl ModelList {
                 Location::Native => "この PC には未導入".into(),
                 Location::Wsl { distro } => format!("{distro} には未導入"),
             },
-            "spawn" => "CLI を起動できない",
-            "location" => "実行場所に接続できない",
+            "spawn" => "CLI を起動できません",
+            "location" => "実行場所に接続できません",
             "timeout" => "応答がタイムアウト",
             "initialize" => "CLI の初期化に失敗",
             "model_list_response" => "モデル一覧の形式が不明",
             "empty_catalog" => "モデル一覧が空",
             "auth_required" => "CLI にログインが必要",
             "cli_exit" => "CLI が異常終了",
-            "stdout" => "CLI の出力を読めない",
+            "stdout" => "CLI の出力を読めません",
             _ => "モデル一覧の取得に失敗",
         }.into())
     }

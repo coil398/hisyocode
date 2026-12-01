@@ -230,7 +230,7 @@ impl RootView {
         match &item.kind {
             LinkKind::Web { url } => {
                 let url = hisyocode_core::thread_details::browser_url(url)
-                    .ok_or_else(|| "URL がない".to_string())?;
+                    .ok_or_else(|| "URL がありません".to_string())?;
                 hisyocode_core::sys::open_url(&url)
             }
             LinkKind::File {

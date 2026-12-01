@@ -274,7 +274,7 @@ impl RootView {
             return Ok(());
         }
         let project = self.terminal_project()?;
-        let repo = self.project_git.branches.as_ref().ok_or("Git リポジトリがない")?;
+        let repo = self.project_git.branches.as_ref().ok_or("Git リポジトリがありません")?;
         let root = repo.root.clone();
         let target = project.clone();
         self.queue_branch_switch(&project, &root, move || project_git::switch(&target, &name, create))
@@ -425,7 +425,7 @@ impl RootView {
                 } else if self.terminal_project().is_err() {
                     None
                 } else if self.project_git.last_read.is_some() && self.project_git.branches.is_none() {
-                    Some("Git リポジトリがない")
+                    Some("Git リポジトリがありません")
                 } else if self.project_git.reading {
                     Some("読み込み中…")
                 } else {
@@ -435,7 +435,7 @@ impl RootView {
             }
             Some(Err(error)) => div().p(theme::SP_3).child(ui::error_banner_shell(theme)
                 .id("diff-error").tooltip(theme::tooltip(error.clone()))
-                .child("差分を読み込めない。作業フォルダを確かめる")).into_any_element(),
+                .child("差分を読み込めません。作業フォルダを確認してください")).into_any_element(),
             Some(Ok(files)) if files.is_empty() => crate::ui::empty_message(Some("変更なし".into()), theme).into_any_element(),
             Some(Ok(_)) => list(self.project_git.list.0.clone(), cx.processor(|root, index, _, cx| {
                 let file = root.project_git.files.as_ref().and_then(|files| files.as_ref().ok())
@@ -613,7 +613,7 @@ impl RootView {
 
     pub(super) fn open_diff_file(&mut self, path: &Path) -> Result<(), String> {
         let project = self.terminal_project()?;
-        let repo = &self.project_git.branches.as_ref().ok_or("Git リポジトリがない")?.root;
+        let repo = &self.project_git.branches.as_ref().ok_or("Git リポジトリがありません")?.root;
         let repo = ProjectDirectory::new(repo, project.location.clone())?;
         let root = hisyocode_core::project_files::filesystem_root(&repo)?;
         self.load_file_view(&root.join(path))
@@ -635,7 +635,7 @@ impl RootView {
         let (project, path, line) = self.project_git.comment.as_ref()?;
         Some((|| {
             if self.terminal_project().as_ref() != Ok(project) {
-                return Err("作業場所が変わった".into());
+                return Err("作業場所が変わりました".into());
             }
             let path = hisyocode_core::project_files::relative_label(path);
             let (project, line, body) = (project.clone(), *line, body.to_owned());

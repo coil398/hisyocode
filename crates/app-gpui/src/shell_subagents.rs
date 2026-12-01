@@ -189,7 +189,7 @@ impl RootView {
                 if let Some(key) = key {
                     root.select_key(&key);
                 } else {
-                    root.last_error = Some("会話を読めない".into());
+                    root.last_error = Some("会話を読めません".into());
                 }
                 cx.notify();
             });

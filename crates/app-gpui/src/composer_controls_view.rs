@@ -583,7 +583,7 @@ impl RootView {
         let status = match entry.map(|entry| entry.state) {
             Some(ModelState::Loading) => Some("読み込み中…".to_owned()),
             Some(ModelState::Unavailable) if entry.is_some_and(|entry| entry.failure.as_deref() == Some("not_installed")) => None,
-            Some(ModelState::Unavailable) => Some("モデル一覧を取得できない".into()),
+            Some(ModelState::Unavailable) => Some("モデル一覧を取得できません".into()),
             None if catalog.refreshing => Some("読み込み中…".into()),
             _ => None,
         };
@@ -789,7 +789,7 @@ impl RootView {
                             ))
                             .when(!empty, |pane| pane.child(list))
                             .when(empty, |pane| pane.child(crate::ui::empty_message(
-                                Some(status.unwrap_or_else(|| if searching { "見つからない" } else { "選べるモデルがない" }.into()).into()),
+                                Some(status.unwrap_or_else(|| if searching { "見つかりません" } else { "選べるモデルがありません" }.into()).into()),
                                 theme,
                             ))),
                     )
@@ -1313,7 +1313,7 @@ impl RootView {
                     );
                     crate::ui::menu_row(("fresh-location", row), None, label, selected, connected, theme)
                         .flex_shrink_0()
-                        .when(!connected, |row| row.tooltip(crate::theme::tooltip("接続していない")))
+                        .when(!connected, |row| row.tooltip(crate::theme::tooltip("接続していません")))
                         .when(connected, |row| {
                             row.cursor_pointer().on_click(cx.listener(
                                 move |root, _: &ClickEvent, _, cx| {
@@ -1417,7 +1417,7 @@ impl RootView {
     pub(in crate::root) fn render_fresh_context(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::current();
         let folder = self.new_thread.cwd.trim();
-        let folder_display = if folder.is_empty() { "フォルダを選ぶ".into() } else { workspaces::folder_name(folder) };
+        let folder_display = if folder.is_empty() { "フォルダを選んでください".into() } else { workspaces::folder_name(folder) };
         let folder_label = format!("fresh-folder-label-{folder_display}");
         let location = self.composer_location_label();
         let folder_anchor = self.folder_anchor.clone();
@@ -1448,7 +1448,7 @@ impl RootView {
                         .h(CONTROL_SM_H).px(SP_2).min_w_0()
                         .max_w(crate::theme::MENU_W_MIN)
                         .debug_selector(|| "fresh-folder".into())
-                        .tooltip(crate::theme::tooltip(if folder.is_empty() { "フォルダを選ぶ" } else { folder }.to_owned()))
+                        .tooltip(crate::theme::tooltip(if folder.is_empty() { "フォルダを選んでください" } else { folder }.to_owned()))
                         .child(icon(Icon::Folder, SP_4, theme.fg[1]))
                         .child(chip_label(folder_display))
                         .child(icon(Icon::ChevronDown, SP_3, theme.fg[1]))

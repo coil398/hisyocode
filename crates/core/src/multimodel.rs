@@ -36,7 +36,7 @@ pub fn plan(req: FanoutReq<'_>) -> Result<Vec<FanoutPlan>, String> {
         models.push(trimmed.to_string());
     }
     if models.is_empty() {
-        return Err("モデルがない".into());
+        return Err("モデルがありません".into());
     }
     let mut out = Vec::new();
     let mut taken = std::collections::BTreeSet::new();

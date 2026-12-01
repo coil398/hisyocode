@@ -529,7 +529,7 @@ fn read_line<'a>(data: &mut &'a [u8]) -> Result<&'a [u8], String> {
 }
 
 fn invalid_batch() -> String {
-    "git: WSL の応答を読み取れない".into()
+    "git: WSL の応答を読み取れません".into()
 }
 
 fn read_frame<'a>(data: &mut &'a [u8]) -> Result<(i32, &'a [u8]), String> {

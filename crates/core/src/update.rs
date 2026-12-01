@@ -12,7 +12,7 @@ pub struct UpdateResult {
 }
 
 pub fn check() -> Result<UpdateResult, String> {
-    let root = find_repo().ok_or("リポジトリが見つからない")?;
+    let root = find_repo().ok_or("リポジトリが見つかりません")?;
     remember(&root);
     let local_sha = git(&root, &["rev-parse", "HEAD"])?;
     let remote_sha = remote_sha(&root)?;
@@ -37,7 +37,7 @@ pub fn check() -> Result<UpdateResult, String> {
 
 pub fn install() -> Result<UpdateResult, String> {
     let Some(root) = find_repo() else {
-        return Err("リポジトリが見つからない".into());
+        return Err("リポジトリが見つかりません".into());
     };
     remember(&root);
     let dirty = git(&root, &["status", "--porcelain", "-uno"]).unwrap_or_default();
@@ -79,7 +79,7 @@ fn remote_sha(root: &Path) -> Result<String, String> {
             }
         }
     }
-    Err("ソースの更新を確認できない".into())
+    Err("ソースの更新を確認できません".into())
 }
 
 fn same_sha(a: &str, b: &str) -> bool {

@@ -184,7 +184,7 @@ async function main() {
       });
       await failedList.goto(new URL("/", normalQr).href);
       await failedList.getByRole("heading", { name: "PC をつなぐ" }).waitFor();
-      await failedList.getByText("PC につながらない。共有 URL と PC の接続サーバーを確かめる", { exact: true }).waitFor();
+      await failedList.getByText("PC につながりません。共有 URL と PC の接続サーバーを確認してください", { exact: true }).waitFor();
       await failedList.locator("#startup-progress").waitFor({ state: "hidden" });
       assert.equal(reads, 2);
     });
@@ -196,7 +196,7 @@ async function main() {
       await brokenModule.route("**/webapp/markdown.js", route => route.abort());
       await brokenModule.goto(new URL("/", normalQr).href);
       await brokenModule.getByRole("heading", { name: "PC をつなぐ" }).waitFor();
-      await brokenModule.getByText("ウェブアプリを開けない。ページを開き直す", { exact: true }).waitFor();
+      await brokenModule.getByText("ウェブアプリを開けません。ページを開き直してください", { exact: true }).waitFor();
       await brokenModule.locator("#startup-progress").waitFor({ state: "hidden" });
     });
     await brokenModule.close();
@@ -207,7 +207,7 @@ async function main() {
       await brokenStartup.route("**/webapp/startup.js", route => route.abort());
       await brokenStartup.goto(new URL("/", normalQr).href);
       await brokenStartup.getByRole("heading", { name: "PC をつなぐ" }).waitFor();
-      await brokenStartup.getByText("ウェブアプリを開けない。ページを開き直す", { exact: true }).waitFor();
+      await brokenStartup.getByText("ウェブアプリを開けません。ページを開き直してください", { exact: true }).waitFor();
     });
   } finally {
     await browser.close();

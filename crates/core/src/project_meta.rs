@@ -85,7 +85,7 @@ pub fn set_icon(home: &Path, project: &Path, icon: &str) -> Result<ProjectMeta, 
         return Err("アイコンが空".into());
     }
     if icon.chars().count() > 8 {
-        return Err("アイコンが長い".into());
+        return Err("アイコンが長すぎます".into());
     }
     let mut store = load(home);
     upsert(&mut store, project).icon = Some(icon.to_string());

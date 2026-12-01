@@ -1713,7 +1713,7 @@ pub fn truncate_before(base: &Path, thread_id: &str, before_turn_id: &str) -> Re
         matches!(&event.event, AgentEvent::TurnStarted { turn_id } if turn_id == before_turn_id)
     });
     let Some(cut) = cut else {
-        return Err("指定のターンがない".into());
+        return Err("指定のターンがありません".into());
     };
     let path = log_path(base, thread_id).map_err(|e| e.to_string())?;
     let keep = &records[..cut];
@@ -1893,7 +1893,7 @@ pub fn owned_start_params(
 ) -> Result<(crate::agent::StartParams, u64), String> {
     let (mut params, seq, previous) = owned_params(base, thread, session, permission, options)?;
     if resume {
-        params.resume_native_id = Some(previous.ok_or("会話 ID がない")?);
+        params.resume_native_id = Some(previous.ok_or("会話 ID がありません")?);
     }
     Ok((params, seq))
 }
@@ -1909,13 +1909,13 @@ fn owned_params(
     base: &Path, thread: &crate::agent::ThreadId, session: &Session,
     permission: crate::session::PermissionMode, options: &crate::agent::TurnOptions,
 ) -> Result<(crate::agent::StartParams, u64, Option<String>), String> {
-    let history = events::load(base, &thread.0).map_err(|_| "会話の履歴を読めない")?;
+    let history = events::load(base, &thread.0).map_err(|_| "会話の履歴を読めません")?;
     let meta = load_meta(base, &thread.0);
     if history.is_empty() && meta.is_none() {
-        return Err("会話の履歴を読めない".into());
+        return Err("会話の履歴を読めません".into());
     }
     let saved = session_from_events(&thread.0, meta.as_ref(), &history);
-    let cwd = saved.cwd.or_else(|| session.cwd.clone()).ok_or("フォルダがない")?;
+    let cwd = saved.cwd.or_else(|| session.cwd.clone()).ok_or("フォルダがありません")?;
     let location = saved.location.or_else(|| session.location.clone()).unwrap_or_default();
     let previous = (saved.id.0 != thread.0).then_some(saved.id.0);
     let params = crate::agent::StartParams {

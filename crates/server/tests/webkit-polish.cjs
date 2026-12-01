@@ -445,7 +445,7 @@ async function run() {
       assert.equal(await page.locator("#list").innerText(), "");
       assert.equal(await page.locator("#settings").isVisible(), false);
       if (after) {
-        await page.getByText("スレッドはまだない", { exact: true }).waitFor();
+        await page.getByText("スレッドはまだありません", { exact: true }).waitFor();
         await page.locator("#empty-new-thread").waitFor();
         assert.equal(await page.locator("#search").isVisible(), false);
       }
@@ -462,7 +462,7 @@ async function run() {
       await shot("pair");
       await page.locator("#pair-link").fill("https://example.invalid/");
       await page.getByRole("button", { name: "つなぐ", exact: true }).click();
-      await page.getByText(after ? "PC につながらない。共有 URL と PC の接続サーバーを確かめる" : "共有 URL を確認", { exact: true }).waitFor();
+      await page.getByText(after ? "PC につながりません。共有 URL と PC の接続サーバーを確認してください" : "共有 URL を確認", { exact: true }).waitFor();
       await shot("pair-error");
       assert.deepEqual(errors, []);
       await page.close();

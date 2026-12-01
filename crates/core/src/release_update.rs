@@ -96,13 +96,13 @@ impl Release {
             .iter()
             .find(|asset| asset.name == name)
             .map(|asset| asset.browser_download_url.as_str())
-            .ok_or_else(|| format!("配布ファイルが見つからない（{name}）"))
+            .ok_or_else(|| format!("配布ファイルが見つかりません（{name}）"))
     }
 
     fn sums_url(&self) -> Result<&str, String> {
         SUMS.iter()
             .find_map(|name| self.asset_url(name).ok())
-            .ok_or_else(|| format!("配布ファイルが見つからない（{}）", SUMS[0]))
+            .ok_or_else(|| format!("配布ファイルが見つかりません（{}）", SUMS[0]))
     }
 }
 
@@ -120,7 +120,7 @@ fn pick(releases: Vec<Release>, asset: &str) -> Option<Release> {
 fn newer(current: &str, tag: &str) -> Result<bool, String> {
     let version = tag
         .strip_prefix('v')
-        .ok_or("バージョンを読めない")?;
+        .ok_or("バージョンを読めません")?;
     let parse = |value: &str| Version::parse(value).map_err(|e| e.to_string());
     Ok(parse(version)?.cmp_precedence(&parse(current)?).is_gt())
 }
@@ -196,12 +196,12 @@ fn verify(bytes: &[u8], sums: &str, asset: &str) -> Result<(), String> {
             let (hash, name) = line.trim().split_once(char::is_whitespace)?;
             (name.trim_start().trim_start_matches('*') == asset).then_some(hash)
         })
-        .ok_or("SHA-256 が見つからない")?;
+        .ok_or("SHA-256 が見つかりません")?;
     let actual = format!("{:x}", Sha256::digest(bytes));
     if actual.eq_ignore_ascii_case(expected) {
         Ok(())
     } else {
-        Err("SHA-256 が一致しない".into())
+        Err("SHA-256 が一致しません".into())
     }
 }
 
@@ -249,20 +249,20 @@ fn apply(
     if platform == Platform::MacOs {
         return apply_bundle(exe, bytes, progress, restart);
     }
-    let install_dir = exe.parent().ok_or("インストール先が見つからない")?;
+    let install_dir = exe.parent().ok_or("インストール先が見つかりません")?;
     // 同じファイルシステム上で rename できるよう、入れ替え先の隣に展開する。
     let staged = tempfile::Builder::new()
         .prefix(".hisyocode-update-")
         .tempdir_in(install_dir)
         .map_err(|e| e.to_string())?;
     progress(Progress::Extracting);
-    extract(platform, bytes, staged.path()).map_err(|e| format!("展開できない（{e}）"))?;
+    extract(platform, bytes, staged.path()).map_err(|e| format!("展開できません（{e}）"))?;
     progress(Progress::Installing);
     let staged_path = staged.path().to_owned();
     replace(platform, exe, &staged_path, || {
         staged
             .close()
-            .map_err(|e| io::Error::other(format!("展開先を削除できない（{e}）")))?;
+            .map_err(|e| io::Error::other(format!("展開先を削除できません（{e}）")))?;
         restart(exe)
     })
 }
@@ -275,30 +275,30 @@ fn apply_bundle(
     mut progress: impl FnMut(Progress),
     restart: impl FnOnce(&Path) -> io::Result<()>,
 ) -> Result<(), String> {
-    let bundle = mac_bundle(exe).ok_or("アプリ（.app）から起動していない")?;
-    let parent = bundle.parent().ok_or("インストール先が見つからない")?;
+    let bundle = mac_bundle(exe).ok_or("アプリ（.app）から起動していません")?;
+    let parent = bundle.parent().ok_or("インストール先が見つかりません")?;
     let staged = tempfile::Builder::new()
         .prefix(".hisyocode-update-")
         .tempdir_in(parent)
-        .map_err(|e| format!("インストール先に書き込めない（{e}）"))?;
+        .map_err(|e| format!("インストール先に書き込めません（{e}）"))?;
     progress(Progress::Extracting);
     let archive = staged.path().join("update.zip");
     let unpacked = staged.path().join("app");
-    fs::write(&archive, bytes).map_err(|e| format!("展開できない（{e}）"))?;
+    fs::write(&archive, bytes).map_err(|e| format!("展開できません（{e}）"))?;
     let status = crate::sys::cmd("/usr/bin/ditto")
         .args(["-x", "-k"])
         .arg(&archive)
         .arg(&unpacked)
         .status()
-        .map_err(|e| format!("展開できない（{e}）"))?;
+        .map_err(|e| format!("展開できません（{e}）"))?;
     if !status.success() {
-        return Err(format!("展開できない（ditto {status}）"));
+        return Err(format!("展開できません（ditto {status}）"));
     }
     let app = unpacked.join("hisyocode.app");
     for name in Platform::MacOs.binaries() {
         let path = app.join("Contents/MacOS").join(name);
         if path.metadata().is_ok_and(|meta| meta.len() == 0) || !path.is_file() {
-            return Err(format!("配布ファイルが見つからない（{name}）"));
+            return Err(format!("配布ファイルが見つかりません（{name}）"));
         }
     }
     progress(Progress::Installing);
@@ -308,14 +308,14 @@ fn apply_bundle(
     }
     fs::rename(&bundle, &backup).map_err(|e| format!("更新に失敗（{e}）"))?;
     let result = fs::rename(&app, &bundle)
-        .and_then(|()| staged.close().map_err(|e| io::Error::other(format!("展開先を削除できない（{e}）"))))
+        .and_then(|()| staged.close().map_err(|e| io::Error::other(format!("展開先を削除できません（{e}）"))))
         .and_then(|()| restart(exe));
     if let Err(error) = result {
         let restored = (!bundle.exists() || fs::remove_dir_all(&bundle).is_ok()) && fs::rename(&backup, &bundle).is_ok();
         return Err(if restored {
             format!("更新に失敗（{error}）")
         } else {
-            format!("更新に失敗（{error}）。復元できないファイル {}", backup.display())
+            format!("更新に失敗しました（{error}）。復元できないファイル {}", backup.display())
         });
     }
     Ok(())
@@ -411,7 +411,7 @@ fn replace(
     restart: impl FnOnce() -> io::Result<()>,
 ) -> Result<(), String> {
     let [server, app] = platform.binaries();
-    let dir = exe.parent().ok_or("インストール先が見つからない")?;
+    let dir = exe.parent().ok_or("インストール先が見つかりません")?;
     let files = [
         (staged.join(server), dir.join(server)),
         (staged.join(app), exe.to_path_buf()),
@@ -420,7 +420,7 @@ fn replace(
     for (source, dest) in &files {
         if !source.is_file() || source.metadata().is_ok_and(|meta| meta.len() == 0) {
             return Err(format!(
-                "配布ファイルが見つからない（{}）",
+                "配布ファイルが見つかりません（{}）",
                 source.display()
             ));
         }
@@ -472,7 +472,7 @@ fn replace(
         }
         if !failures.is_empty() {
             return Err(format!(
-                "更新に失敗（{error}）。復元できないファイル {}",
+                "更新に失敗しました（{error}）。復元できないファイル {}",
                 failures.join(", ")
             ));
         }

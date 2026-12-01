@@ -286,7 +286,7 @@ impl RootView {
             .plugins
             .descriptor(id)
             .cloned()
-            .ok_or("プラグインがない")?;
+            .ok_or("プラグインがありません")?;
         if !self.is_plugin_enabled(id) {
             return Err(format!("{} は未接続", desc.name));
         }
@@ -384,7 +384,7 @@ impl RootView {
         self.save_plugins_config()?;
         if self.plugins.config.hidden {
             self.fill
-                .note("プラグインを隠した（設定 → 一般 → 表示で再表示）");
+                .note("プラグインを隠しました（設定 → 一般 → 表示で再表示）");
         }
         Ok(())
     }
@@ -408,7 +408,7 @@ impl RootView {
             return plugin.toggle(self);
         }
         if self.plugins.descriptor(id).is_none() {
-            return Err("プラグインがない".into());
+            return Err("プラグインがありません".into());
         }
         let next = !self.is_plugin_enabled(id);
         hisyocode_core::settings_catalog::set_plugin_enabled(&mut self.plugins.config, id, next);
@@ -424,7 +424,7 @@ impl RootView {
 
     pub(super) fn toggle_plugin_hidden(&mut self, id: &str) -> Result<(), String> {
         if self.plugins.descriptor(id).is_none() {
-            return Err("プラグインがない".into());
+            return Err("プラグインがありません".into());
         }
         let next = !self.is_plugin_hidden(id);
         self.plugins.config.state_mut(id).hidden = next;
@@ -436,7 +436,7 @@ impl RootView {
 
     fn toggle_plugin_row_collapsed(&mut self, id: &str) -> Result<(), String> {
         if self.plugins.descriptor(id).is_none() {
-            return Err("プラグインがない".into());
+            return Err("プラグインがありません".into());
         }
         let state = self.plugins.config.state_mut(id);
         state.collapsed = !state.collapsed;
@@ -448,7 +448,7 @@ impl RootView {
             .plugins
             .descriptor(id)
             .cloned()
-            .ok_or("プラグインがない")?;
+            .ok_or("プラグインがありません")?;
         let url = sidebar_plugins::validate_web_url(raw)?;
         let stored = if desc.default_url.as_deref() == Some(url.as_str()) {
             None
@@ -475,7 +475,7 @@ impl RootView {
             .plugins
             .descriptor(id)
             .cloned()
-            .ok_or("プラグインがない")?;
+            .ok_or("プラグインがありません")?;
         self.plugins.config.state_mut(id).url = None;
         self.save_plugins_config()?;
         let default_url = desc.default_url.unwrap_or_default();
@@ -500,7 +500,7 @@ impl RootView {
     }
 
     pub(super) fn open_plugin_default_url(&self, id: &str) -> Result<(), String> {
-        let url = self.plugin_url(id).ok_or("URL がない")?;
+        let url = self.plugin_url(id).ok_or("URL がありません")?;
         self.open_plugin_url(&url)
     }
 
@@ -517,7 +517,7 @@ impl RootView {
                 .map(str::to_owned)
                 .or_else(|| self.plugin_url(id))
         }
-        .ok_or("URL がない")?;
+        .ok_or("URL がありません")?;
         self.open_plugin_url(&url)
     }
 
@@ -529,7 +529,7 @@ impl RootView {
         } else {
             self.plugin_url(id)
         }
-        .ok_or("URL がない")?;
+        .ok_or("URL がありません")?;
         let profile = self
             .plugins_home()
             .join(".hisyocode")
@@ -561,7 +561,7 @@ impl RootView {
         }
         if !crate::webview::WebViewHost::supports_embedded() && !cfg!(test) {
             cx.write_to_clipboard(ClipboardItem::new_string(trimmed.to_owned()));
-            self.fill.note("コピーした（専用ウィンドウへ貼り付け）");
+            self.fill.note("コピーしました（専用ウィンドウへ貼り付け）");
             return;
         }
 
@@ -649,7 +649,7 @@ impl RootView {
     }
 
     pub(super) fn navigate_plugin_url_draft(&mut self) -> Result<(), String> {
-        let id = self.plugins.selected.clone().ok_or("プラグインを選ぶ")?;
+        let id = self.plugins.selected.clone().ok_or("プラグインを選んでください")?;
         let url = sidebar_plugins::validate_web_url(&self.plugins.page_url_draft)?;
         self.plugins.webview.borrow_mut().navigate(&id, &url);
         self.plugins.page_url_draft = url;
@@ -660,26 +660,26 @@ impl RootView {
     }
 
     fn plugin_go_back(&mut self) -> Result<(), String> {
-        let id = self.plugins.selected.clone().ok_or("プラグインを選ぶ")?;
+        let id = self.plugins.selected.clone().ok_or("プラグインを選んでください")?;
         self.plugins.webview.borrow_mut().go_back(&id);
         Ok(())
     }
 
     fn plugin_go_forward(&mut self) -> Result<(), String> {
-        let id = self.plugins.selected.clone().ok_or("プラグインを選ぶ")?;
+        let id = self.plugins.selected.clone().ok_or("プラグインを選んでください")?;
         self.plugins.webview.borrow_mut().go_forward(&id);
         Ok(())
     }
 
     fn plugin_reload(&mut self) -> Result<(), String> {
-        let id = self.plugins.selected.clone().ok_or("プラグインを選ぶ")?;
+        let id = self.plugins.selected.clone().ok_or("プラグインを選んでください")?;
         self.plugins.webview.borrow_mut().reload(&id);
         Ok(())
     }
 
     fn plugin_go_home(&mut self) -> Result<(), String> {
-        let id = self.plugins.selected.clone().ok_or("プラグインを選ぶ")?;
-        let url = self.plugin_url(&id).ok_or("URL がない")?;
+        let id = self.plugins.selected.clone().ok_or("プラグインを選んでください")?;
+        let url = self.plugin_url(&id).ok_or("URL がありません")?;
         self.plugins.webview.borrow_mut().navigate(&id, &url);
         self.plugins.page_url_draft = url;
         self.plugins.page_editing = None;
@@ -705,7 +705,7 @@ impl RootView {
 
     pub(super) fn add_plugin_bookmark(&mut self) -> Result<(), String> {
         let Some(id) = self.plugins.selected.clone() else {
-            return Err("プラグインを選ぶ".into());
+            return Err("プラグインを選んでください".into());
         };
         let url = sidebar_plugins::validate_web_url(&self.plugins.bookmark_url)?;
         let title = self.plugins.bookmark_title.trim();
@@ -1711,7 +1711,7 @@ impl RootView {
             .map_or(&[][..], |state| state.bookmarks.as_slice());
         let plugin_id = id.to_owned();
         let list = if bookmarks.is_empty() {
-            hint("ブックマークはまだない", theme).into_any_element()
+            hint("ブックマークはまだありません", theme).into_any_element()
         } else {
             div()
                 .id("plugin-popover-list")
@@ -2557,7 +2557,7 @@ mod tests {
         draw_webview_frame(cx);
         view.read_with(cx, |root, _| {
             let webview = root.plugins.webview.borrow();
-            assert_eq!(webview.error("muse"), Some("URL が正しくない"));
+            assert_eq!(webview.error("muse"), Some("URL が正しくありません"));
             assert!(!webview.has_view("muse"));
         });
 

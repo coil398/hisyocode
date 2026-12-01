@@ -40,7 +40,7 @@ final class ContractTests: XCTestCase {
         XCTAssertNil(try value.noModelUpdate.result(for: RPCRequest("agent.models", id: "agent.models")))
         XCTAssertFalse(try value.status.result(for: RPCRequest("phone.status", id: "phone.status")).push)
         XCTAssertThrowsError(try value.error.result(for: RPCRequest("phone.detail", id: "phone.detail"))) { error in
-            XCTAssertEqual(error as? RemoteError, .rpc("スレッドが見つからない"))
+            XCTAssertEqual(error as? RemoteError, .rpc("スレッドが見つかりません"))
         }
         XCTAssertThrowsError(try value.detail.result(for: RPCRequest("phone.detail", id: "wrong")))
     }

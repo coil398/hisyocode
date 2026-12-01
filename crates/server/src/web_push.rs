@@ -17,7 +17,7 @@ use web_push_native::{
 
 use crate::{phone_auth, phone_push::Notice};
 
-const KEY_ERROR: &str = "通知の鍵を開けない";
+const KEY_ERROR: &str = "通知の鍵を開けません";
 const SUBSCRIPTION_ERROR: &str = "通知の登録に失敗";
 const TTL: Duration = Duration::from_secs(3600);
 static VAPID_KEY: Mutex<()> = Mutex::new(());

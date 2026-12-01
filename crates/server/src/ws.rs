@@ -942,7 +942,7 @@ fn handle_http_rpc<I, B: Backend + 'static>(
         let output = match shared.supervisor.as_ref() {
             Some(supervisor) => crate::mcp::call_linked(supervisor, &hisyocode_core::sys::home_dir(), request.body,
                 || !stop.load(Ordering::Relaxed) && hisyocode_core::links::verify(token).ok().flatten().is_some()),
-            None => Err("スレッドに接続できない".into()),
+            None => Err("スレッドに接続できません".into()),
         };
         match output {
             Ok(body) => crate::json_ok(request.id, body),

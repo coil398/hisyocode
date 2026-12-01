@@ -237,7 +237,7 @@ pub(crate) fn rpc(
                 return Some((200, rpc_error(id, -32602, "Unknown tool")));
             };
             if modern && scope < tool.scope {
-                let mut error = rpc_error(id, -32000, "権限がない");
+                let mut error = rpc_error(id, -32000, "権限がありません");
                 error["error"]["data"] = json!({"requiredScope":tool.scope.as_str()});
                 return Some((403, error));
             }
@@ -247,13 +247,13 @@ pub(crate) fn rpc(
                 .unwrap_or_else(|| json!({}));
             let started = Instant::now();
             let output = if scope < tool.scope || !active() {
-                Err("権限がない".into())
+                Err("権限がありません".into())
             } else if !args.is_object() {
                 Err("引数を確認".into())
             } else if let Some(supervisor) = supervisor {
                 call_external(supervisor, home, scope, tool.name, args, remotes, active)
             } else {
-                Err("スレッドに接続できない".into())
+                Err("スレッドに接続できません".into())
             };
             hisyocode_core::dlog::kv(
                 "mcp.tool",
@@ -391,9 +391,9 @@ pub(crate) fn call_linked(
     let tool = TOOLS
         .iter()
         .find(|tool| tool.name == request.tool)
-        .ok_or("ツールが見つからない")?;
+        .ok_or("ツールが見つかりません")?;
     if request.scope < tool.scope || !active() {
-        return Err("権限がない".into());
+        return Err("権限がありません".into());
     }
     call(
         supervisor,
@@ -446,7 +446,7 @@ fn call_external(
         .or_else(|| remote_workspace.as_ref().and_then(|w| w.remote.as_deref()))
         .or(explicit_remote.as_deref());
     if let Some(remote_id) = remote {
-        let forward = remotes.ok_or("つないだ PC が見つからない")?;
+        let forward = remotes.ok_or("つないだ PC が見つかりません")?;
         if let Some((_, id)) = &remote_thread {
             args["thread_id"] = json!(id);
         }
@@ -531,7 +531,7 @@ fn call(
                 let provider = event_replay::load_meta(home, &thread_id.0)
                     .map(|meta| ProviderId(meta.agent))
                     .or_else(|| meta.as_ref().map(|(provider, _, _)| provider.clone()))
-                    .ok_or("プロバイダーが見つからない")?;
+                    .ok_or("プロバイダーが見つかりません")?;
                 require_approvals(supervisor, &provider)?;
                 ensure_visible(home, &saved)?;
                 let (params, seq) = event_replay::owned_start_params(
@@ -549,7 +549,7 @@ fn call(
                 if scope == Scope::Supervised {
                     require_approvals(supervisor, &provider)?;
                     if params.permission_mode != PermissionMode::Supervised {
-                        return Err("監督権限では承認ありのスレッドにしか送れない".into());
+                        return Err("監督権限では承認ありのスレッドにしか送れません".into());
                     }
                 }
             }
@@ -600,7 +600,7 @@ fn call(
                 "locations":list_location_choices(HostOs::current()), "models":catalog.entries,
                 "refreshing":catalog.refreshing}))
         }
-        _ => Err("ツールが見つからない".into()),
+        _ => Err("ツールが見つかりません".into()),
     }
 }
 
@@ -632,7 +632,7 @@ fn session(
 ) -> Result<ThreadHistory, String> {
     let live = info.and_then(|info| live_meta(supervisor, info));
     if live.is_none() && !event_replay::list_thread_ids(home).contains(&id.0) {
-        return Err("スレッドが見つからない".into());
+        return Err("スレッドが見つかりません".into());
     }
     let saved_meta = event_replay::load_meta(home, &id.0);
     let mut events = hisyocode_core::events::load(home, &id.0).map_err(str::to_owned)?;
@@ -782,7 +782,7 @@ fn launch(
     let (cwd, location, additional_folders) = match (args.workspace, args.folder) {
         (Some(id), None) => {
             let workspaces = Workspaces::load(home)?;
-            let ws = workspaces.get(id).ok_or("ワークスペースが見つからない")?;
+            let ws = workspaces.get(id).ok_or("ワークスペースが見つかりません")?;
             if ws.remote.is_some() {
                 return Err("そのワークスペースがある PC の MCP に接続が必要".into());
             }
@@ -880,7 +880,7 @@ fn require_approvals(supervisor: &Supervisor, provider: &ProviderId) -> Result<(
 fn ensure_visible(home: &Path, session: &Session) -> Result<(), String> {
     let store = hisyocode_core::threads::MetaStore::load(home).map_err(str::to_owned)?;
     if hisyocode_core::threads::is_deleted(store.threads.get(&ThreadKey::of(session))) {
-        return Err("スレッドが見つからない".into());
+        return Err("スレッドが見つかりません".into());
     }
     Ok(())
 }

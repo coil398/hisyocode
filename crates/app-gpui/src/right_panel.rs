@@ -691,7 +691,7 @@ impl RootView {
     }
 
     fn render_prompts_tab(&self, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
-        let empty = || ui::empty_message(Some("プロンプトはまだない".into()), theme).into_any_element();
+        let empty = || ui::empty_message(Some("プロンプトはまだありません".into()), theme).into_any_element();
         let mut body = panel_scroll("session-prompts").gap(theme::SP_1);
         let Some(thread) = self.panel_key() else {
             return empty();
@@ -1004,7 +1004,7 @@ impl RootView {
                     rows = rows.child(panel_message("開発サーバーを確認中", theme));
                 }
                 None => {}
-                Some(Err(_)) => rows = rows.child(panel_message("ポートを確認できない", theme)),
+                Some(Err(_)) => rows = rows.child(panel_message("ポートを確認できません", theme)),
                 Some(Ok(ports)) if !ports.is_empty() => {
                     rows = rows.child(panel_heading("開発サーバー", theme)).children(
                         ports
@@ -1244,7 +1244,7 @@ impl RootView {
             let message = if agy.reading && agy.checked_at.is_none() {
                 Some("読み込み中…")
             } else if agy.error.is_some() {
-                Some("サブエージェントを読み込めない")
+                Some("サブエージェントを読み込めません")
             } else {
                 None
             };
@@ -1392,9 +1392,9 @@ impl RootView {
             let message = if agy.reading && agy.checked_at.is_none() {
                 "読み込み中…"
             } else if agy.error.is_some() {
-                "ワーカーの記録を読めない"
+                "ワーカーの記録を読めません"
             } else {
-                "まだ記録がない"
+                "まだ記録がありません"
             };
             return rows.child(panel_message(message, theme)).into_any_element();
         };
@@ -1416,7 +1416,7 @@ impl RootView {
         let parent_key = self.panel_key().unwrap_or_else(|| ThreadKey::of(parent));
 
         if agy.error.is_some() {
-            rows = rows.child(panel_message("ワーカーの記録を更新できない", theme));
+            rows = rows.child(panel_message("ワーカーの記録を更新できません", theme));
         }
         rows = rows.child(worker_summary_card(
             worker,

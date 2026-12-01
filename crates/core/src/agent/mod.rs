@@ -518,7 +518,7 @@ impl std::fmt::Display for AgentError {
         match self {
             Self::Unsupported { op } if op == "image" => f.write_str(IMAGE_UNSUPPORTED),
             Self::Unsupported { .. } => f.write_str("この操作に未対応"),
-            Self::NotFound { what } => write!(f, "見つからない（{what}）"),
+            Self::NotFound { what } => write!(f, "見つかりません（{what}）"),
             Self::NotRunning => f.write_str("エージェントが停止中"),
             Self::Io { message } => f.write_str(message),
             Self::Launch { message, detail } => write!(f, "{message}\n{detail}"),
@@ -548,17 +548,17 @@ impl AgentError {
             || raw.contains("wsl_e_") || raw.contains("hcs_e_") || raw.contains("wsl.exe timed out")
             || raw.contains("wsl location needs a windows host") || raw.contains("os error 2)"))
         {
-            format!("WSL が起動していない（{place}）")
+            format!("WSL が起動していません（{place}）")
         } else if raw.contains("os error 267)") || raw.contains("not a directory")
             || (missing && (raw.contains("chdir") || (!wsl && !params.cwd.is_dir())))
         {
-            format!("フォルダが見つからない: {cwd}（{place}）")
+            format!("フォルダが見つかりません: {cwd}（{place}）")
         } else if matches!(self, Self::NotFound { .. }) || missing || raw.contains("command not found")
             || raw.contains("not installed") || (wsl && raw.lines().any(|line| line.trim_end().ends_with(": not found")))
         {
-            format!("プロバイダーが入っていない: {}（{place}）", provider.0)
+            format!("プロバイダーが入っていません: {}（{place}）", provider.0)
         } else if matches!(self, Self::Io { .. } | Self::NotRunning | Self::Protocol { .. }) {
-            format!("{} を起動できない: {cwd}（{place}）", provider.0)
+            format!("{} を起動できません: {cwd}（{place}）", provider.0)
         } else {
             return self;
         };

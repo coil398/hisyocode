@@ -149,8 +149,8 @@ impl LoadedPreview {
     fn load(path: &Path) -> Result<Self, String> {
         let _span = hisyocode_core::dlog::slow("file_preview.load");
         let path = path.canonicalize().map_err(|err| match err.kind() {
-            std::io::ErrorKind::NotFound => "ファイルがない",
-            _ => "ファイルを開けない",
+            std::io::ErrorKind::NotFound => "ファイルがありません",
+            _ => "ファイルを開けません",
         })?;
         let file = file_view::load(&path)?;
         Ok(Self::prepare(file))
@@ -206,7 +206,7 @@ impl RootView {
         location: &super::Location,
     ) -> Result<(), String> {
         if self.remote_selected.is_some() {
-            return Err("つないだ PC のファイルは開けない".into());
+            return Err("つないだ PC のファイルは開けません".into());
         }
         let path = crate::transcript_link::resolve_file(
             path, cwd, location, hisyocode_core::agent::location::HostOs::current(),
@@ -879,7 +879,7 @@ mod tests {
         });
         cx.run_until_parked();
         view.update(cx, |root, _| {
-            assert_eq!(root.last_error.as_deref(), Some("ファイルがない"));
+            assert_eq!(root.last_error.as_deref(), Some("ファイルがありません"));
             assert_eq!(root.file_tabs[&root.file_tab_scope()].files.len(), 2);
         });
     }

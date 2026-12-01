@@ -119,7 +119,7 @@ pub fn launch(
         command.official_name
     };
     let (path, resolved) =
-        locate(place, cli).ok_or_else(|| format!("{} が見つからない", command.official_name))?;
+        locate(place, cli).ok_or_else(|| format!("{} が見つかりません", command.official_name))?;
     let normalized = resolved.replace('\\', "/");
     let native_windows = cfg!(windows) && matches!(place, Location::Native);
     let package = registry_package(kind, installed);
@@ -164,7 +164,7 @@ pub fn launch(
                 .extension()
                 .is_none_or(|ext| !ext.eq_ignore_ascii_case("exe"))
         {
-            return Err("この導入方法の更新コマンドを確認できない".into());
+            return Err("この導入方法の更新コマンドを確認できません".into());
         }
         (path, args.iter().map(|arg| (*arg).into()).collect(), None)
     };
@@ -196,7 +196,7 @@ fn npm_command(
     prefix: &str,
     package: &str,
 ) -> Result<(String, Vec<String>), String> {
-    let (npm, _) = locate(place, "npm").ok_or("npm が見つからない")?;
+    let (npm, _) = locate(place, "npm").ok_or("npm が見つかりません")?;
     let update = [
         "install".into(),
         "-g".into(),
@@ -206,13 +206,13 @@ fn npm_command(
     ];
     #[cfg(windows)]
     if matches!(place, Location::Native) {
-        let node = provider_login::program_path("node.exe").ok_or("Node.js が見つからない")?;
+        let node = provider_login::program_path("node.exe").ok_or("Node.js が見つかりません")?;
         let cli = Path::new(&npm)
             .parent()
-            .ok_or("npm の場所が分からない")?
+            .ok_or("npm の場所が分かりません")?
             .join("node_modules/npm/bin/npm-cli.js");
         if !cli.is_file() {
-            return Err("npm-cli.js が見つからない".into());
+            return Err("npm-cli.js が見つかりません".into());
         }
         let args = std::iter::once(cli.to_string_lossy().into_owned())
             .chain(update)

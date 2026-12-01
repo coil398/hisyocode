@@ -82,7 +82,7 @@
   },
   "error": {
     "body": null,
-    "error": "スレッドが見つからない",
+    "error": "スレッドが見つかりません",
     "id": "phone.detail"
   },
   "list": {

@@ -20,7 +20,7 @@ fn filesystem_root_on(project: &ProjectDirectory, host: HostOs) -> Result<PathBu
             return wsl_path(&project.cwd.to_string_lossy(), distro);
         }
         if !std::env::var("WSL_DISTRO_NAME").is_ok_and(|local| local.eq_ignore_ascii_case(distro)) {
-            return Err(format!("この PC から WSL の {distro} を開けない"));
+            return Err(format!("この PC から WSL の {distro} を開けません"));
         }
     }
     Ok(project.cwd.clone())

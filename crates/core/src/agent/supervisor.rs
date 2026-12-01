@@ -288,7 +288,7 @@ impl Supervisor {
                 let mut guard = self.lock();
                 if let Some(index) = guard.sessions.iter().position(|session| &session.thread_id == thread) {
                     if !guard.sessions[index].status.is_exited() {
-                        return Err(AgentError::Rejected { message: "すでに起動している".into() });
+                        return Err(AgentError::Rejected { message: "すでに起動しています".into() });
                     }
                     Some(guard.sessions.remove(index))
                 } else {
@@ -326,7 +326,7 @@ impl Supervisor {
             let rejection = if guard.closed {
                 Some("shutdown")
             } else if find(&guard.sessions, &id).is_some() {
-                Some("すでに起動している")
+                Some("すでに起動しています")
             } else {
                 None
             };
@@ -476,7 +476,7 @@ impl Supervisor {
         deliver(&self.inner, thread_id, &provider, AgentEvent::CacheCompactionStarted);
         if let Err(error) = live.compact() {
             deliver(&self.inner, thread_id, &provider, AgentEvent::Error {
-                message: format!("圧縮できなかった（{error}）"),
+                message: format!("圧縮できませんでした（{error}）"),
                 fatal: false,
             });
             deliver(&self.inner, thread_id, &provider, AgentEvent::Status {
@@ -497,14 +497,14 @@ impl Supervisor {
                 what: thread_id.0.clone(),
             })?;
             if !matches!(session.status, SessionStatus::Idle | SessionStatus::Exited { .. }) {
-                return Err(AgentError::Rejected { message: "応答が終わってから巻き戻す".into() });
+                return Err(AgentError::Rejected { message: "応答が終わってから巻き戻してください".into() });
             }
             (session.provider.clone(), session.params.clone(), session.native_session_id.clone(),
                 session.prompt_title.clone(), Arc::clone(&session.live))
         };
         let started = std::time::Instant::now();
         if provider.0 == "claude" {
-            let native_id = native_id.ok_or_else(|| AgentError::Rejected { message: "会話 ID がない".into() })?;
+            let native_id = native_id.ok_or_else(|| AgentError::Rejected { message: "会話 ID がありません".into() })?;
             let (tx, rx) = mpsc::channel();
             let title = title.or_else(|| crate::event_replay::replay(&crate::sys::home_dir(), &thread_id.0).ok()?.title);
             let live = super::claude::rewind_claude(params, &native_id, title.as_deref().unwrap_or("無題"), tx)?;
@@ -593,7 +593,7 @@ impl Supervisor {
                     if let Some(session) = self.lock().sessions.iter_mut().find(|session| &session.thread_id == thread_id) {
                         session.pump = Some(pump);
                     }
-                    return Err("前のプロセスを止められない".into());
+                    return Err("前のプロセスを止められません".into());
                 }
                 let _ = pump.join();
             }
@@ -1395,7 +1395,7 @@ mod tests {
     fn account_switch_stops_the_idle_process_and_keeps_the_new_account() {
         let (_, sup) = boot(FakeScript::new("native-account"));
         let id = sup.start(&provider(), params()).unwrap();
-        assert!(sup.switch_account(&id, Some("work".into()), || Err("写せない".into())).is_err());
+        assert!(sup.switch_account(&id, Some("work".into()), || Err("写せません".into())).is_err());
         assert!(sup.status(&id).unwrap().is_exited());
         assert!(sup.start_meta(&id).unwrap().1.account_profile.is_none());
         let mut ran = false;
@@ -1957,9 +1957,9 @@ mod tests {
         let mut params = params();
         params.cwd = "/tmp/hs-flow".into();
         let cases = [
-            (Location::Native, "ディレクトリ名が無効です。(os error 267)", "フォルダが見つからない: /tmp/hs-flow（この PC）"),
-            (Location::Wsl { distro: "Ubuntu".into() }, "Wsl/Service/StartInstance/HCS_E_SERVICE_NOT_AVAILABLE", "WSL が起動していない（WSL2 Ubuntu）"),
-            (Location::Wsl { distro: "Ubuntu".into() }, "bash: line 1: exec: codex: not found", "プロバイダーが入っていない: codex（WSL2 Ubuntu）"),
+            (Location::Native, "ディレクトリ名が無効です。(os error 267)", "フォルダが見つかりません: /tmp/hs-flow（この PC）"),
+            (Location::Wsl { distro: "Ubuntu".into() }, "Wsl/Service/StartInstance/HCS_E_SERVICE_NOT_AVAILABLE", "WSL が起動していません（WSL2 Ubuntu）"),
+            (Location::Wsl { distro: "Ubuntu".into() }, "bash: line 1: exec: codex: not found", "プロバイダーが入っていません: codex（WSL2 Ubuntu）"),
         ];
         for (location, raw, expected) in cases {
             params.location = location;

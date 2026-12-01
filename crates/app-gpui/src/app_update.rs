@@ -177,7 +177,7 @@ impl RootView {
         let status = state.progress.or(if !updatable() {
             Some(release_update::UNSUPPORTED)
         } else if state.error.is_some() {
-            Some("確認できない")
+            Some("確認できません")
         } else if state.available.is_some() {
             None
         } else if state.installed_source {

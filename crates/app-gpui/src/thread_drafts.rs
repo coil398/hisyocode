@@ -54,7 +54,7 @@ fn load_drafts(home: &Path) -> DraftFile {
 
 fn save_drafts(home: &Path, drafts: &DraftFile) -> Result<(), String> {
     let dest = drafts_path(home);
-    let dir = dest.parent().ok_or_else(|| "保存先がない".to_string())?;
+    let dir = dest.parent().ok_or_else(|| "保存先がありません".to_string())?;
     hisyocode_core::events::ensure_dir(dir).map_err(str::to_owned)?;
     let bytes = serde_json::to_vec_pretty(drafts).map_err(|e| e.to_string())?;
     hisyocode_core::events::save_atomic(dir, &dest, &bytes).map_err(str::to_owned)

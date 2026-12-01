@@ -488,7 +488,7 @@ impl CleanupPlan {
                 self.location.label(),
                 item.reason,
             )
-            .map_err(|err| format!("整理の記録を書けない: {err}"))?
+            .map_err(|err| format!("整理の記録を書けません: {err}"))?
             {
                 result.bytes = result.bytes.saturating_add(meta.len());
                 result.files += 1;

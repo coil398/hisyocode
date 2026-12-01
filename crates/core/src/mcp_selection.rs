@@ -157,7 +157,7 @@ impl Paths {
                 let home = paths
                     .next()
                     .and_then(as_unc)
-                    .ok_or_else(|| launch_error("WSL のホームが見つからない"))?;
+                    .ok_or_else(|| launch_error("WSL のホームが見つかりません"))?;
                 (home, claude, codex)
             }
         };
@@ -871,7 +871,7 @@ pub(crate) fn codex_args(
 
 fn launch_error(error: impl std::fmt::Display) -> AgentError {
     AgentError::Io {
-        message: format!("MCP の起動設定を読み込めない（{error}）"),
+        message: format!("MCP の起動設定を読み込めません（{error}）"),
     }
 }
 

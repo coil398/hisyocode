@@ -260,7 +260,7 @@ fn token_row(grant: Grant, theme: Theme, cx: &mut Context<RootView>) -> gpui::Di
                     .auth
                     .revoke(&id)
                     .err()
-                    .map(|_| "接続を取り消せない".into());
+                    .map(|_| "接続を取り消せません".into());
                 root.settings.mcp.issued = None;
                 cx.notify();
             },
@@ -475,7 +475,7 @@ pub(crate) fn element(
                             mcp.issued = Some(token);
                             root.last_error = None;
                         }
-                        Err(_) => root.last_error = Some("トークンを発行できない".into()),
+                        Err(_) => root.last_error = Some("トークンを発行できません".into()),
                     }
                     cx.notify();
                 },
@@ -519,7 +519,7 @@ pub(crate) fn element(
                     ))
             })
         }
-        Err(_) => Some(ui::error_banner_shell(theme).child("接続一覧を読めない")),
+        Err(_) => Some(ui::error_banner_shell(theme).child("接続一覧を読めません")),
     };
     div()
         .id("sharing-access")

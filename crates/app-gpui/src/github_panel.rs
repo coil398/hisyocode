@@ -394,7 +394,7 @@ impl RootView {
         if self.new_thread.open
             && (!self.composer.draft.is_empty() || !self.composer.attachments.is_empty())
         {
-            return Err("新規スレッドに下書きがある".into());
+            return Err("新規スレッドに下書きがあります".into());
         }
         let location = self
             .live
@@ -411,7 +411,7 @@ impl RootView {
                     })
                     .flatten()
             })
-            .ok_or("この作業場所が見つからない")?;
+            .ok_or("この作業場所が見つかりません")?;
         let workspace = self
             .current_workspace()
             .filter(|workspace| {
@@ -443,7 +443,7 @@ impl RootView {
             .github
             .rerun
             .take()
-            .ok_or("再実行する Actions がない")?;
+            .ok_or("再実行する Actions がありません")?;
         self.queue_remote(move || {
             github::rerun(&repo, id)?;
             Ok(Box::new(move |root| {
@@ -500,7 +500,7 @@ impl RootView {
         let Some(repo) = state.repo() else {
             let status = match &state.repository {
                 Some(Err(error)) if error == github::NOT_GITHUB => Some(github::NOT_GITHUB),
-                Some(Err(_)) => Some("リポジトリを確認できない"),
+                Some(Err(_)) => Some("リポジトリを確認できません"),
                 _ if state.discovery.busy => Some("リポジトリを確認中"),
                 _ => None,
             };
@@ -579,7 +579,7 @@ impl RootView {
         let mut scroll = panel_scroll(scroll_id);
         if let Some(error) = cached.and_then(|cached| cached.error.as_deref()) {
             scroll = scroll.child(ui::error_banner_shell(theme).id("github-error")
-                .tooltip(theme::tooltip(error.to_owned())).child("GitHub を読み込めない。接続を確かめる"));
+                .tooltip(theme::tooltip(error.to_owned())).child("GitHub を読み込めません。接続を確認してください"));
         }
         if let Some(data) = cached.and_then(|cached| cached.data.as_ref()) {
             scroll = scroll.child(
@@ -1225,7 +1225,7 @@ fn browser(item: LinkItem, theme: Theme, cx: &mut Context<RootView>) -> gpui::St
             root.last_error = if let Some(url) = hisyocode_core::thread_details::browser_url(&url) {
                 hisyocode_core::sys::open_url(&url).err()
             } else {
-                Some("GitHub の URL がない".into())
+                Some("GitHub の URL がありません".into())
             };
             cx.notify();
         }),

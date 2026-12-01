@@ -696,10 +696,10 @@ fn append_turn_item<E: ParentElement>(
             let key = (turn, item_index);
             let open = hit || expanded.contains(&key);
             let title = match class {
-                ErrorClass::UsageLimit => "利用上限に達した。リセット後に再試行",
-                ErrorClass::Transport => "接続が切れた。接続先を確かめる",
-                ErrorClass::Permission => "操作を許可できない。権限を確かめる",
-                _ => "応答が止まった。詳細を確認して再試行",
+                ErrorClass::UsageLimit => "利用上限に達しました。リセット後に再試行してください",
+                ErrorClass::Transport => "接続が切れました。接続先を確認してください",
+                ErrorClass::Permission => "操作を許可できません。権限を確認してください",
+                _ => "応答が止まりました。詳細を確認して再試行してください",
             };
             let banner = crate::ui::error_banner_shell(theme)
                 .id(("transcript-error", item_index))

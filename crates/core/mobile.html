@@ -351,8 +351,8 @@ async function tick() {
     const msg = String((e && e.message) || e);
     document.getElementById("hint").hidden = false;
     document.getElementById("hint").textContent = msg.indexOf("token") >= 0
-      ? "PC の設定にある QR を読み取る。"
-      : "PC に届かない。同じネットワークか確認して、QR を読み直す。";
+      ? "PC の設定にある QR を読み取ってください。"
+      : "PC に届きません。同じネットワークか確認して、QR を読み直してください。";
   }
 }
 

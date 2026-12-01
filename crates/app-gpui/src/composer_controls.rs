@@ -272,7 +272,7 @@ fn provider_disabled(
     } else if !enabled {
         Some("このフォルダでは無効")
     } else if !available {
-        Some("利用できない")
+        Some("利用できません")
     } else {
         None
     }
@@ -1211,7 +1211,7 @@ impl RootView {
 
     /// Carry the conversation into another account. The next send resumes it there.
     pub(super) fn switch_thread_account(&mut self, name: Option<String>) -> Result<(), String> {
-        let account = self.picker.thread_account.clone().ok_or("このスレッドはアカウントを替えられない")?;
+        let account = self.picker.thread_account.clone().ok_or("このスレッドはアカウントを替えられません")?;
         if account.current == name {
             return Ok(());
         }
@@ -1220,7 +1220,7 @@ impl RootView {
         let target = name.clone();
         let label = self.account_label(account.provider.as_str(), name.as_deref());
         self.serial_command("thread.account", move || {
-            let supervisor = client.supervisor_handle().ok_or("このスレッドはアプリから操作できない")?;
+            let supervisor = client.supervisor_handle().ok_or("このスレッドはアプリから操作できません")?;
             supervisor.switch_account(&account.thread, target.clone(), || {
                 let conversation = hisyocode_core::account_transfer::Conversation {
                     provider: account.provider.as_str(), location: &account.location,
@@ -1230,7 +1230,7 @@ impl RootView {
                     &hisyocode_core::sys::home_dir(), &conversation, account.current.as_deref(), target.as_deref(),
                 )?;
                 let mut meta = hisyocode_core::event_replay::load_meta(&base, &account.thread.0)
-                    .ok_or("会話の履歴を読めない")?;
+                    .ok_or("会話の履歴を読めません")?;
                 meta.account_profile = target.clone();
                 hisyocode_core::event_replay::save_meta(&base, &meta)
             })?;
@@ -1824,9 +1824,9 @@ impl RootView {
     }
 
     pub(super) fn open_workspace_thread(&mut self, id: u64) -> Result<(), String> {
-        let workspace = self.workspaces.get(id).cloned().ok_or("ワークスペースが見つからない")?;
+        let workspace = self.workspaces.get(id).cloned().ok_or("ワークスペースが見つかりません")?;
         if workspace.remote.as_ref().is_some_and(|id| !self.remotes.iter().any(|remote| &remote.remote.id == id)) {
-            return Err("つないだ PC が見つからない".into());
+            return Err("つないだ PC が見つかりません".into());
         }
         self.open_new_thread()?;
         let saved = self.fill.prefs.new_thread.clone();
@@ -2003,16 +2003,16 @@ impl RootView {
     fn fresh_start_params(&self) -> Result<(ProviderId, StartParams), String> {
         let cwd = self.new_thread.cwd.trim();
         if cwd.is_empty() {
-            return Err("フォルダを選ぶ".into());
+            return Err("フォルダを選んでください".into());
         }
         if self.new_thread.remote.is_some()
             && !self.fresh_remote().is_some_and(RemotePanel::connected)
         {
-            return Err("つながらない".into());
+            return Err("つながりません".into());
         }
         let provider = self
             .composer_provider()
-            .ok_or("選べるプロバイダーがない")?;
+            .ok_or("選べるプロバイダーがありません")?;
         let permission = self
             .composer_permissions()
             .into_iter()
@@ -2056,7 +2056,7 @@ impl RootView {
         let attachments = self.composer.attachments.clone();
         let images = self.composer_images()?;
         if parse_slash(&draft).is_some() {
-            return Err("起動中のスレッドで使える".into());
+            return Err("起動中のスレッドで使えます".into());
         }
         let ultracode = self.fresh_ultracode();
         if let Some(remote) = self.fresh_remote() {
@@ -2110,7 +2110,7 @@ impl RootView {
         } else {
             None
         };
-        let supervisor = self.live.supervisor_handle().ok_or("スレッドを開始できない")?;
+        let supervisor = self.live.supervisor_handle().ok_or("スレッドを開始できません")?;
         let id = supervisor.reserve_thread_id();
         let meta = Self::fresh_thread_meta(&id, &provider, &params);
         let mut preview = hisyocode_core::event_replay::session_from_events(&id.0, Some(&meta), &[]);
@@ -2132,11 +2132,11 @@ impl RootView {
             return Err("ブランチを切り替え中".into());
         }
         if parse_slash(&self.composer.draft).is_some() {
-            return Err("起動中のスレッドで使える".into());
+            return Err("起動中のスレッドで使えます".into());
         }
         let FreshLaunchState::Failed { request, .. } = &self.fresh_launches[&key].state else { return Ok(()) };
         let request = *request.clone();
-        let supervisor = self.live.supervisor_handle().ok_or("スレッドを開始できない")?;
+        let supervisor = self.live.supervisor_handle().ok_or("スレッドを開始できません")?;
         let text = self.composer.prompt_text();
         let images = self.composer_images()?;
         self.submit_local_fresh(key, supervisor, request, text, images, open_new)
@@ -2745,7 +2745,7 @@ mod tests {
         let work = cx.debug_bounds("claude-profile-2").unwrap();
         cx.simulate_click(work.center(), gpui::Modifiers::default());
         view.read_with(cx, |root, _| {
-            assert_eq!(root.last_error.as_deref(), Some("Claude の会話ファイルが見つからない"));
+            assert_eq!(root.last_error.as_deref(), Some("Claude の会話ファイルが見つかりません"));
         });
         assert!(hisyocode_core::event_replay::load_meta(&home, &thread.0).unwrap().account_profile.is_none());
     }
@@ -2895,7 +2895,7 @@ mod tests {
             },
             ProviderTab {
                 id: devin,
-                disabled: Some("利用できない".into()),
+                disabled: Some("利用できません".into()),
                 missing: false,
             },
             ProviderTab {

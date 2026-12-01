@@ -50,9 +50,9 @@ fn path(home: &Path) -> PathBuf {
 
 fn load(home: &Path) -> Result<Vec<Device>, String> {
     match std::fs::read(path(home)) {
-        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| "端末一覧を読めない".into()),
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| "端末一覧を読めません".into()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(_) => Err("端末一覧を読めない".into()),
+        Err(_) => Err("端末一覧を読めません".into()),
     }
 }
 
@@ -66,10 +66,10 @@ fn update<T>(home: &Path, edit: impl FnOnce(&mut Vec<Device>) -> T) -> Result<T,
 
 fn save(home: &Path, devices: &[Device]) -> Result<(), String> {
     let dir = home.join(".hisyocode");
-    let bytes = serde_json::to_vec(devices).map_err(|_| "端末一覧を保存できない")?;
-    hisyocode_core::events::ensure_dir(&dir).map_err(|_| "端末一覧を保存できない")?;
+    let bytes = serde_json::to_vec(devices).map_err(|_| "端末一覧を保存できません")?;
+    hisyocode_core::events::ensure_dir(&dir).map_err(|_| "端末一覧を保存できません")?;
     hisyocode_core::events::save_atomic(&dir, &path(home), &bytes)
-        .map_err(|_| "端末一覧を保存できない")?;
+        .map_err(|_| "端末一覧を保存できません")?;
     REVISION.fetch_add(1, std::sync::atomic::Ordering::Release);
     Ok(())
 }

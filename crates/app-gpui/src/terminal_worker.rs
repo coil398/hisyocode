@@ -336,7 +336,7 @@ pub(super) fn excerpt(text: &str, fallback: &str) -> Result<String, String> {
         text
     };
     if text.trim().is_empty() {
-        return Err("端末の出力がない".into());
+        return Err("端末の出力がありません".into());
     }
     Ok(hisyocode_core::context_chips::terminal_excerpt(text, 240))
 }

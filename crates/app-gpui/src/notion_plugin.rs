@@ -55,11 +55,11 @@ impl NotionState {
 
     fn page_status(&self) -> Option<&'static str> {
         if self.fetch_failed {
-            Some("ページを取得できない")
+            Some("ページを取得できません")
         } else if self.pending_fetch.is_some() {
             Some("読み込み中…")
         } else if self.pages.is_empty() {
-            Some("ページがない")
+            Some("ページがありません")
         } else {
             None
         }
@@ -440,7 +440,7 @@ fn connect(root: &mut RootView) {
             let result = notion::login();
             let status = match result.as_ref().map_err(String::as_str) {
                 Ok(_) => "connected",
-                Err("やめた") => "canceled",
+                Err("やめました") => "canceled",
                 Err("NEED_NOTION_OAUTH") => "needs_client",
                 Err(_) => "failed",
             };
@@ -455,7 +455,7 @@ fn connect(root: &mut RootView) {
                         connected(root);
                         Ok(())
                     }
-                    Err(error) if error == "やめた" => Ok(()),
+                    Err(error) if error == "やめました" => Ok(()),
                     Err(error) if error == "NEED_NOTION_OAUTH" => {
                         root.settings.menu = Some("notion-settings".into());
                         Ok(())
@@ -764,7 +764,7 @@ mod tests {
         view.update(cx, |root, cx| {
             let state = root.plugins.native_state.get_mut::<NotionState>();
             state.finish_fetch(2, Err("fixture request failed".into()));
-            assert_eq!(state.page_status(), Some("ページを取得できない"));
+            assert_eq!(state.page_status(), Some("ページを取得できません"));
             cx.notify();
         });
         cx.update(draw_for_bounds);
@@ -774,7 +774,7 @@ mod tests {
             let state = root.plugins.native_state.get_mut::<NotionState>();
             state.pending_fetch = Some(3);
             state.finish_fetch(3, Ok(Vec::new()));
-            assert_eq!(state.page_status(), Some("ページがない"));
+            assert_eq!(state.page_status(), Some("ページがありません"));
             state.pending_fetch = Some(4);
             state.finish_fetch(
                 4,

@@ -45,7 +45,7 @@ window.addEventListener("DOMContentLoaded", () => {
     submit.disabled = false;
   }).catch(error => {
     console.error(error);
-    notice.textContent = "ウェブアプリを開けない。ページを開き直す";
+    notice.textContent = "ウェブアプリを開けません。ページを開き直してください";
     notice.hidden = false;
     progress.hidden = true;
     document.getElementById("connection").hidden = true;

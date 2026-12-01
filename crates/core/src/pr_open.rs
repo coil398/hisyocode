@@ -107,12 +107,12 @@ pub fn create_in(project: &crate::terminal::ProjectDirectory, title: &str, body:
     if title.is_empty() {
         return Err("タイトルが空".into());
     }
-    finish(run_project(project, &["pr", "create", "--title", title, "--body", body]), "PR を作った", "PR を作れない")
+    finish(run_project(project, &["pr", "create", "--title", title, "--body", body]), "PR を作りました", "PR を作れません")
 }
 
 pub fn view(cwd: &Path) -> Result<PrView, String> {
     if !cwd.is_dir() {
-        return Err("フォルダがない".into());
+        return Err("フォルダがありません".into());
     }
     let out = run(
         cwd,
@@ -125,18 +125,18 @@ pub fn view(cwd: &Path) -> Result<PrView, String> {
     )?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(if err.is_empty() { "PR がない".into() } else { err });
+        return Err(if err.is_empty() { "PR がありません".into() } else { err });
     }
     parse_view(&String::from_utf8_lossy(&out.stdout))
 }
 
 pub fn parse_view(raw: &str) -> Result<PrView, String> {
     let value: serde_json::Value =
-        serde_json::from_str(raw.trim()).map_err(|_| "PR の情報が読めない".to_string())?;
+        serde_json::from_str(raw.trim()).map_err(|_| "PR の情報が読めません".to_string())?;
     let number = value
         .get("number")
         .and_then(|item| item.as_u64())
-        .ok_or_else(|| "PR の情報が読めない".to_string())?;
+        .ok_or_else(|| "PR の情報が読めません".to_string())?;
     Ok(PrView {
         number,
         title: value
@@ -164,7 +164,7 @@ pub fn parse_view(raw: &str) -> Result<PrView, String> {
 
 pub fn review(cwd: &Path, action: ReviewAction, body: &str) -> Result<String, String> {
     if !cwd.is_dir() {
-        return Err("フォルダがない".into());
+        return Err("フォルダがありません".into());
     }
     let mut args = vec!["pr", "review"];
     match action {
@@ -179,18 +179,18 @@ pub fn review(cwd: &Path, action: ReviewAction, body: &str) -> Result<String, St
     } else if matches!(action, ReviewAction::Comment | ReviewAction::RequestChanges) {
         return Err("コメントが空".into());
     }
-    finish(run(cwd, &args), "レビューしました", "レビューできない")
+    finish(run(cwd, &args), "レビューしました", "レビューできません")
 }
 
 /// 確認済みのときだけ呼ぶ。`--auto` は付けない。
 pub fn merge(cwd: &Path, method: MergeMethod, expected_head: &str) -> Result<String, String> {
     if !cwd.is_dir() {
-        return Err("フォルダがない".into());
+        return Err("フォルダがありません".into());
     }
     finish(
         run(cwd, &["pr", "merge", method.flag(), "--match-head-commit", expected_head]),
         "マージしました",
-        "マージできない",
+        "マージできません",
     )
 }
 
@@ -205,13 +205,13 @@ pub fn status_in(project: &crate::terminal::ProjectDirectory, number: Option<u64
     if let Some(n) = n.as_deref() { args.push(n); }
     args.extend(["--json", "number,title,url,state,headRefOid,headRefName,baseRefName,reviewDecision,statusCheckRollup"]);
     let out = run_project(project, &args)?;
-    if !out.status.success() { let err = String::from_utf8_lossy(&out.stderr).trim().to_string(); return Err(if err.is_empty() { "PR がない".into() } else { err }); }
+    if !out.status.success() { let err = String::from_utf8_lossy(&out.stderr).trim().to_string(); return Err(if err.is_empty() { "PR がありません".into() } else { err }); }
     parse_status(&String::from_utf8_lossy(&out.stdout))
 }
 
 pub fn parse_status(raw: &str) -> Result<PrStatus, String> {
-    let value: serde_json::Value = serde_json::from_str(raw.trim()).map_err(|_| "PR の情報が読めない".to_string())?;
-    let number = value.get("number").and_then(|v| v.as_u64()).ok_or_else(|| "PR の情報が読めない".to_string())?;
+    let value: serde_json::Value = serde_json::from_str(raw.trim()).map_err(|_| "PR の情報が読めません".to_string())?;
+    let number = value.get("number").and_then(|v| v.as_u64()).ok_or_else(|| "PR の情報が読めません".to_string())?;
     let text = |key: &str| value.get(key).and_then(|v| v.as_str()).unwrap_or("").to_string();
     let checks = parse_checks(&value["statusCheckRollup"]);
     Ok(PrStatus { number, title: text("title"), url: text("url"), state: text("state"), head_sha: text("headRefOid"), head_ref: text("headRefName"), base_ref: text("baseRefName"), review_decision: value.get("reviewDecision").and_then(|v| v.as_str()).map(str::to_string), checks })
@@ -249,12 +249,12 @@ fn parse_run_id(url: &str) -> Option<u64> {
 pub fn failed_logs(cwd: &Path, number: Option<u64>, tail_lines: usize) -> Result<String, String> {
     let status = status(cwd, number)?;
     let ids: Vec<_> = status.checks.iter().filter(|c| c.state == CheckState::Failed).filter_map(|c| c.run_id).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
-    if ids.is_empty() { return Ok(if status.checks.iter().any(|c| c.state == CheckState::Failed) { "ログを取れるチェックがない".into() } else { "落ちたチェックはない".into() }); }
+    if ids.is_empty() { return Ok(if status.checks.iter().any(|c| c.state == CheckState::Failed) { "ログを取れるチェックがありません".into() } else { "落ちたチェックはありません".into() }); }
     let mut sections = Vec::new();
     for id in ids {
         let id = id.to_string();
         let out = run(cwd, &["run", "view", &id, "--log-failed"])?;
-        let body = finish(Ok(out), "ログが空", "ログを取れない")?;
+        let body = finish(Ok(out), "ログが空", "ログを取れません")?;
         let lines: Vec<_> = body.lines().collect();
         sections.push(format!("--- run {} ---\n{}", id, lines[lines.len().saturating_sub(tail_lines)..].join("\n")));
     }
@@ -264,18 +264,18 @@ pub fn failed_logs(cwd: &Path, number: Option<u64>, tail_lines: usize) -> Result
 pub fn rerun_failed(cwd: &Path, number: Option<u64>) -> Result<String, String> {
     let status = status(cwd, number)?;
     let ids: Vec<_> = status.checks.iter().filter(|c| c.state == CheckState::Failed).filter_map(|c| c.run_id).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
-    if ids.is_empty() { return Ok("やり直すチェックはない".into()); }
+    if ids.is_empty() { return Ok("やり直すチェックはありません".into()); }
     let mut done = Vec::new();
-    for id in ids { let id = id.to_string(); finish(run(cwd, &["run", "rerun", &id, "--failed"]), "", "チェックをやり直せない")?; done.push(id); }
+    for id in ids { let id = id.to_string(); finish(run(cwd, &["run", "rerun", &id, "--failed"]), "", "チェックをやり直せません")?; done.push(id); }
     Ok(format!("run {} をやり直しました", done.join(", ")))
 }
 
 pub fn review_threads(cwd: &Path, number: u64) -> Result<Vec<ReviewThread>, String> {
     let repo = run(cwd, &["repo", "view", "--json", "owner,name"])?;
     if !repo.status.success() { return Err(String::from_utf8_lossy(&repo.stderr).trim().to_string()); }
-    let repo: serde_json::Value = serde_json::from_slice(&repo.stdout).map_err(|_| "リポジトリ情報が読めない".to_string())?;
-    let owner = repo.pointer("/owner/login").or_else(|| repo.get("owner")).and_then(|v| v.as_str()).ok_or_else(|| "リポジトリ情報が読めない".to_string())?;
-    let name = repo.get("name").and_then(|v| v.as_str()).ok_or_else(|| "リポジトリ情報が読めない".to_string())?;
+    let repo: serde_json::Value = serde_json::from_slice(&repo.stdout).map_err(|_| "リポジトリ情報が読めません".to_string())?;
+    let owner = repo.pointer("/owner/login").or_else(|| repo.get("owner")).and_then(|v| v.as_str()).ok_or_else(|| "リポジトリ情報が読めません".to_string())?;
+    let name = repo.get("name").and_then(|v| v.as_str()).ok_or_else(|| "リポジトリ情報が読めません".to_string())?;
     let query = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){reviewThreads(first:50){nodes{id isResolved path line comments(first:20){nodes{author{login} body}}}}}}}";
     let args = vec!["api".to_string(), "graphql".into(), "-f".into(), format!("query={query}"), "-f".into(), format!("owner={owner}"), "-f".into(), format!("name={name}"), "-F".into(), format!("number={number}")];
     let out = run_owned(cwd, &args)?;
@@ -284,8 +284,8 @@ pub fn review_threads(cwd: &Path, number: u64) -> Result<Vec<ReviewThread>, Stri
 }
 
 pub fn parse_review_threads(raw: &str) -> Result<Vec<ReviewThread>, String> {
-    let value: serde_json::Value = serde_json::from_str(raw.trim()).map_err(|_| "レビューの指摘が読めない".to_string())?;
-    let nodes = value.pointer("/data/repository/pullRequest/reviewThreads/nodes").and_then(|v| v.as_array()).ok_or_else(|| "レビューの指摘が読めない".to_string())?;
+    let value: serde_json::Value = serde_json::from_str(raw.trim()).map_err(|_| "レビューの指摘が読めません".to_string())?;
+    let nodes = value.pointer("/data/repository/pullRequest/reviewThreads/nodes").and_then(|v| v.as_array()).ok_or_else(|| "レビューの指摘が読めません".to_string())?;
     Ok(nodes.iter().filter(|n| n.get("isResolved").and_then(|v| v.as_bool()) == Some(false)).filter_map(|n| {
         let id = n.get("id")?.as_str()?.to_string();
         let comments = n.pointer("/comments/nodes")?.as_array()?.iter().map(|c| (c.pointer("/author/login").and_then(|v| v.as_str()).unwrap_or("").to_string(), c.get("body").and_then(|v| v.as_str()).unwrap_or("").to_string())).collect();
@@ -304,7 +304,7 @@ pub fn resolve_thread(cwd: &Path, thread_id: &str) -> Result<String, String> {
 fn graphql_mutation(cwd: &Path, query: &str, id: &str, body: &str) -> Result<String, String> {
     let mut args = vec!["api".into(), "graphql".into(), "-f".into(), format!("query={query}"), "-f".into(), format!("id={id}")];
     if !body.is_empty() { args.extend(["-f".into(), format!("body={body}")]); }
-    finish(run_owned(cwd, &args), "完了", "操作できない")
+    finish(run_owned(cwd, &args), "完了", "操作できません")
 }
 
 
@@ -320,7 +320,7 @@ pub struct StackPr {
 
 pub fn list_stack(cwd: &Path) -> Result<Vec<Vec<StackPr>>, String> {
     if !cwd.is_dir() {
-        return Err("フォルダがない".into());
+        return Err("フォルダがありません".into());
     }
     let out = run(
         cwd,
@@ -335,15 +335,15 @@ pub fn list_stack(cwd: &Path) -> Result<Vec<Vec<StackPr>>, String> {
     )?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(if err.is_empty() { "PR を列挙できない".into() } else { err });
+        return Err(if err.is_empty() { "PR を列挙できません".into() } else { err });
     }
     parse_stack(&String::from_utf8_lossy(&out.stdout))
 }
 
 pub fn parse_stack(raw: &str) -> Result<Vec<Vec<StackPr>>, String> {
     let value: serde_json::Value =
-        serde_json::from_str(raw.trim()).map_err(|_| "PR の情報が読めない".to_string())?;
-    let items = value.as_array().ok_or_else(|| "PR の情報が読めない".to_string())?;
+        serde_json::from_str(raw.trim()).map_err(|_| "PR の情報が読めません".to_string())?;
+    let items = value.as_array().ok_or_else(|| "PR の情報が読めません".to_string())?;
     let mut prs = Vec::new();
     for item in items {
         prs.push(StackPr {
@@ -406,7 +406,7 @@ pub fn stack_chains(prs: Vec<StackPr>) -> Vec<Vec<StackPr>> {
 
 pub fn format_stack(stacks: &[Vec<StackPr>]) -> String {
     if stacks.is_empty() {
-        return "開いている PR はない".into();
+        return "開いている PR はありません".into();
     }
     let mut lines = Vec::new();
     for (i, chain) in stacks.iter().enumerate() {
@@ -440,7 +440,7 @@ pub(crate) fn gh_bin() -> String {
 
 fn run_project(project: &crate::terminal::ProjectDirectory, args: &[&str]) -> Result<Output, String> {
     if !crate::project_files::filesystem_root(project)?.is_dir() {
-        return Err("フォルダがない".into());
+        return Err("フォルダがありません".into());
     }
     crate::project_git::project_output(project, &gh_bin(), args)
 }
@@ -449,7 +449,7 @@ fn run(cwd: &Path, args: &[&str]) -> Result<Output, String> {
     let mut cmd = crate::sys::cmd(gh_bin());
     cmd.current_dir(cwd).args(args);
     match cmd.output() {
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Err("gh がない".into()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Err("gh がありません".into()),
         Err(err) => Err(err.to_string()),
         Ok(out) => Ok(out),
     }
@@ -459,7 +459,7 @@ fn run_owned(cwd: &Path, args: &[String]) -> Result<Output, String> {
     let mut cmd = crate::sys::cmd(gh_bin());
     cmd.current_dir(cwd).args(args);
     match cmd.output() {
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Err("gh がない".into()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Err("gh がありません".into()),
         Err(err) => Err(err.to_string()),
         Ok(out) => Ok(out),
     }
@@ -507,7 +507,7 @@ mod tests {
         assert_eq!(create(&dir, "", "body").unwrap_err(), "タイトルが空");
         assert_eq!(
             create(Path::new("/tmp/example-missing-hisyocode-pr"), "t", "").unwrap_err(),
-            "フォルダがない"
+            "フォルダがありません"
         );
         let _ = fs::remove_dir_all(&dir);
     }
@@ -517,11 +517,11 @@ mod tests {
         let missing = Path::new("/tmp/example-missing-hisyocode-pr-review");
         assert_eq!(
             review(missing, ReviewAction::Approve, "").unwrap_err(),
-            "フォルダがない"
+            "フォルダがありません"
         );
         assert_eq!(
             merge(missing, MergeMethod::Merge, "sha").unwrap_err(),
-            "フォルダがない"
+            "フォルダがありません"
         );
         assert_eq!(ReviewAction::parse("不明").unwrap_err(), "レビュー操作が不明");
     }
@@ -563,7 +563,7 @@ mod tests {
         assert!(text.contains("#12 base change → main"));
         assert!(text.contains("#15 mid → feat/a"));
         assert!(text.contains("#3 other → main"));
-        assert_eq!(list_stack(Path::new("/tmp/example-missing-hisyocode-pr-stack")).unwrap_err(), "フォルダがない");
+        assert_eq!(list_stack(Path::new("/tmp/example-missing-hisyocode-pr-stack")).unwrap_err(), "フォルダがありません");
     }
 
     #[test]

@@ -62,7 +62,7 @@ pub fn chat(
 ) -> Result<String, String> {
     let id = resolve(pref);
     if id.is_empty() {
-        return Err("契約がない。設定で選ぶ".into());
+        return Err("契約がありません。設定で選んでください".into());
     }
     match id.as_str() {
         "xai" => crate::xai::chat_ex(system, history, user, model, images),
@@ -95,7 +95,7 @@ fn cli(bin: &str, model: &str, prompt: &str) -> Result<String, String> {
         other => other,
     };
     if !has(exe) {
-        return Err(format!("{exe} がない"));
+        return Err(format!("{exe} がありません"));
     }
     let mut args: Vec<String> = match bin {
         "claude" => vec!["-p".into(), "--output-format".into(), "text".into()],

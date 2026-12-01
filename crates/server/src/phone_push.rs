@@ -30,8 +30,8 @@ fn load(home: &Path) -> Option<Config> {
 }
 
 pub fn import(home: &Path, source: &Path) -> Result<(), String> {
-    let bytes = std::fs::read(source).map_err(|_| "APNs 設定を読めない")?;
-    let config: Config = serde_json::from_slice(&bytes).map_err(|_| "APNs 設定の形式が違う")?;
+    let bytes = std::fs::read(source).map_err(|_| "APNs 設定を読めません")?;
+    let config: Config = serde_json::from_slice(&bytes).map_err(|_| "APNs 設定の形式が違います")?;
     if !config.key_path.is_absolute()
         || config.bundle_id.is_empty()
         || !config
@@ -46,22 +46,22 @@ pub fn import(home: &Path, source: &Path) -> Result<(), String> {
     }
     signing_key(&config)?;
     let dir = home.join(".hisyocode");
-    hisyocode_core::events::ensure_dir(&dir).map_err(|_| "APNs 設定を保存できない")?;
-    let data = serde_json::to_vec(&config).map_err(|_| "APNs 設定を保存できない")?;
+    hisyocode_core::events::ensure_dir(&dir).map_err(|_| "APNs 設定を保存できません")?;
+    let data = serde_json::to_vec(&config).map_err(|_| "APNs 設定を保存できません")?;
     hisyocode_core::events::save_atomic(&dir, &path(home), &data)
-        .map_err(|_| "APNs 設定を保存できない".into())
+        .map_err(|_| "APNs 設定を保存できません".into())
 }
 
 pub fn disable(home: &Path) -> Result<(), String> {
     match std::fs::remove_file(path(home)) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(_) => Err("APNs 設定を解除できない".into()),
+        Err(_) => Err("APNs 設定を解除できません".into()),
     }
 }
 
 fn signing_key(config: &Config) -> Result<signature::EcdsaKeyPair, &'static str> {
-    let pem = std::fs::read_to_string(&config.key_path).map_err(|_| "APNs キーを読めない")?;
+    let pem = std::fs::read_to_string(&config.key_path).map_err(|_| "APNs キーを読めません")?;
     let body: String = pem
         .lines()
         .filter(|line| !line.starts_with("-----"))
@@ -69,13 +69,13 @@ fn signing_key(config: &Config) -> Result<signature::EcdsaKeyPair, &'static str>
         .collect();
     let der = base64::engine::general_purpose::STANDARD
         .decode(body)
-        .map_err(|_| "APNs キーの形式が違う")?;
+        .map_err(|_| "APNs キーの形式が違います")?;
     signature::EcdsaKeyPair::from_pkcs8(
         &signature::ECDSA_P256_SHA256_FIXED_SIGNING,
         &der,
         &SystemRandom::new(),
     )
-    .map_err(|_| "APNs キーの形式が違う")
+    .map_err(|_| "APNs キーの形式が違います")
 }
 
 fn sign(config: &Config, now: u64) -> Result<String, &'static str> {

@@ -71,7 +71,7 @@ fn thread_delegate_starts_child_and_returns_its_first_result(cx: &mut TestAppCon
             std::thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(model.list.selected_session().unwrap().id.0, "native");
-        assert!(model.fill.status.as_deref().unwrap_or_default().contains("子スレッドを始めた"));
+        assert!(model.fill.status.as_deref().unwrap_or_default().contains("子スレッドを始めました"));
         assert!(model.live.threads.iter().any(|thread| thread.thread_id == child));
     });
 }
@@ -331,7 +331,7 @@ fn opens_text_file_outside_folder(cx: &mut TestAppContext) {
     });
     settle(cx);
     view.read_with(cx, |model, _| {
-        assert_eq!(model.last_error.as_deref(), Some("外部ビューアがない"));
+        assert_eq!(model.last_error.as_deref(), Some("外部ビューアがありません"));
         assert!(model.file_view().is_none());
     });
 }
@@ -574,11 +574,11 @@ fn service_install_and_remove_without_applying(cx: &mut TestAppContext) {
                 assert!(!path.exists());
                 assert!(!hisyocode_core::resident::status(&home.dir).registered);
             }
-            Err(err) if err == "この環境ではサーバーを常駐できない"
+            Err(err) if err == "この環境ではサーバーを常駐できません"
                 && hisyocode_core::resident::detect().is_none() => {
                 assert_eq!(model.service_label(), "常駐: 未登録");
             }
-            Err(err) if err == "hisyocode-server が見つからない" => {
+            Err(err) if err == "hisyocode-server が見つかりません" => {
                 // 実行ファイルが無い環境では登録できないことだけ確認する。
                 assert_eq!(model.service_label(), "常駐: 未登録");
             }
@@ -786,7 +786,7 @@ fn restores_owned_history_tools_rollback_compact_and_pr_confirm(cx: &mut TestApp
 
         let err = model.dispatch("thread.rollback").unwrap_err();
         assert!(
-            err.contains("会話 ID がない"),
+            err.contains("会話 ID がありません"),
             "{err}"
         );
 
@@ -800,10 +800,10 @@ fn restores_owned_history_tools_rollback_compact_and_pr_confirm(cx: &mut TestApp
         assert_eq!(model.resolved_features().auto_compact_threshold, 70);
 
         model.open_folder_path(&folder).unwrap();
-        assert_eq!(model.dispatch("pr.merge").unwrap_err(), "gh がない");
+        assert_eq!(model.dispatch("pr.merge").unwrap_err(), "gh がありません");
         assert!(model.pending_confirm.is_none());
         model.composer.draft = "lgtm".into();
-        assert_eq!(model.dispatch("pr.review").unwrap_err(), "gh がない");
+        assert_eq!(model.dispatch("pr.review").unwrap_err(), "gh がありません");
     });
 }
 
@@ -822,7 +822,7 @@ fn refuses_rollback_without_official_method_and_auto_compacts_when_enabled(
     view.update(cx, |model, _cx| {
         model.list.select(0);
         let err = model.dispatch("thread.rollback").unwrap_err();
-        assert!(err.contains("対応していない") || err.contains("手順がない"), "{err}");
+        assert!(err.contains("対応していません") || err.contains("手順がありません"), "{err}");
 
         model.live = hisyocode::live::LivePanel::fake(hisyocode_core::agent::FakeScript::new("native-1"));
         model.live.cwd = folder.display().to_string();
@@ -892,17 +892,17 @@ fn retitle_stack_login_and_instructions(cx: &mut TestAppContext) {
         model.palette.query = "新しい題".into();
         model.dispatch("thread.rename").unwrap();
         assert_eq!(model.list.sessions[0].title.as_deref(), Some("新しい題"));
-        assert_eq!(model.dispatch("thread.retitle").unwrap_err(), "手動で付けたタイトルがある");
+        assert_eq!(model.dispatch("thread.retitle").unwrap_err(), "手動で付けたタイトルがあります");
 
         model.open_folder_path(&folder).unwrap();
-        assert_eq!(model.dispatch("pr.stack").unwrap_err(), "gh がない");
+        assert_eq!(model.dispatch("pr.stack").unwrap_err(), "gh がありません");
         model.palette.query = "github".into();
         model.dispatch("git.login").unwrap();
-        assert_eq!(wait_for_login_outcome(model, cx).unwrap_err(), "gh がない");
+        assert_eq!(wait_for_login_outcome(model, cx).unwrap_err(), "gh がありません");
         model.palette.query = "bitbucket".into();
         model.dispatch("git.login").unwrap();
         let err = wait_for_login_outcome(model, cx).unwrap_err();
-        assert!(err.contains("公式のログイン手順がない"), "{err}");
+        assert!(err.contains("公式のログイン手順がありません"), "{err}");
     });
 }
 
@@ -976,23 +976,23 @@ fn fill_commands_on_the_box(cx: &mut TestAppContext) {
         model.dispatch("job.list").unwrap();
         model.palette.query = "調査 本文".into();
         model.dispatch("job.add").unwrap();
-        assert!(model.fill.status.as_deref().unwrap().contains("ジョブを作った"));
+        assert!(model.fill.status.as_deref().unwrap().contains("ジョブを作りました"));
 
         model.dispatch("sidebar.widen").unwrap();
         assert!(model.fill.sidebar.width > 260);
         assert_eq!(
             model.dispatch("voice.start").unwrap_err(),
-            "音声入力の実行ファイルがない"
+            "音声入力の実行ファイルがありません"
         );
         model.palette.query = "claude".into();
         model.dispatch("provider.login").unwrap();
-        assert_eq!(wait_for_login_outcome(model, cx).unwrap_err(), "claude がない");
+        assert_eq!(wait_for_login_outcome(model, cx).unwrap_err(), "claude がありません");
         model.palette.query = "codex".into();
         model.dispatch("provider.login").unwrap();
-        assert_eq!(wait_for_login_outcome(model, cx).unwrap_err(), "codex がない");
+        assert_eq!(wait_for_login_outcome(model, cx).unwrap_err(), "codex がありません");
 
         assert_eq!(model.dispatch("composer.toggleSteer").unwrap_err(), "このプロバイダーは割り込み送信に未対応");
-        assert_eq!(model.dispatch("thread.snoozeUntilReset").unwrap_err(), "リセット時刻がない");
+        assert_eq!(model.dispatch("thread.snoozeUntilReset").unwrap_err(), "リセット時刻がありません");
         model.dispatch("thread.newClose").unwrap();
         // 選択中の Claude では 4 種を循環する。
         for expected in [
@@ -1146,7 +1146,7 @@ fn real_machine_review_fixes(cx: &mut TestAppContext) {
 
         // 観察中のスレッドのやり直しは理由を出す。
         let err = model.dispatch("thread.restart").unwrap_err();
-        assert_eq!(err, "このスレッドはアプリから操作できない");
+        assert_eq!(err, "このスレッドはアプリから操作できません");
 
         // プリセットは選択中のフォルダとモデルを拾う。
         model.palette.query = "docs".into();
@@ -1390,7 +1390,7 @@ fn gaps_key_list_and_repo_result_are_shown(cx: &mut TestAppContext) {
         assert!(model.is_fresh_thread());
         assert_eq!(model.active_cwd().as_deref(), Some(project.as_path()));
         let message = model.repo_message.clone().expect("新規画面に出す結果");
-        assert!(message.starts_with("リポジトリを作った: "), "{message}");
+        assert!(message.starts_with("リポジトリを作りました: "), "{message}");
         assert_eq!(model.fill.status.as_deref(), Some(message.as_str()));
         // 新規を開くと前の結果は消える。
         model.dispatch("thread.new").unwrap();
@@ -1513,7 +1513,7 @@ esac"#,
         // 53 エディタで開く
         model.palette.query = file.display().to_string();
         model.dispatch("file.openEditor").unwrap();
-        assert!(model.fill.status.clone().unwrap().starts_with("エディタで開いた: "));
+        assert!(model.fill.status.clone().unwrap().starts_with("エディタで開きました: "));
 
         // 24 音声入力
         model.dispatch("voice.start").unwrap();
@@ -1546,7 +1546,7 @@ esac"#,
         "stt",
         "gh auth login",
     ] {
-        assert!(calls.contains(expected), "{expected} が呼ばれていない:\n{calls}");
+        assert!(calls.contains(expected), "{expected} が呼ばれていません:\n{calls}");
     }
     // トークンや認証ファイルの引数は渡さない。
     assert!(!calls.contains("--with-token") && !calls.contains("--with-api-key"), "{calls}");
@@ -1660,7 +1660,7 @@ fn gaps_live_rollback_resume_at_reset_and_restart_succeed(cx: &mut TestAppContex
         assert!(resumed.events.iter().any(|event| event.seq > seq));
         assert!(resumed.events.iter().all(|event| event.thread_id.0 == "h-owned-1"));
         model.live.usage = usage(999_000);
-        assert_eq!(model.dispatch("thread.resumeAtReset").unwrap_err(), "すでに起動している");
+        assert_eq!(model.dispatch("thread.resumeAtReset").unwrap_err(), "すでに起動しています");
         assert_eq!(model.live.threads.len(), 1);
 
         // 10 同じスレッドでやり直す: 同じ ThreadId のまま、スレッドは増えない。

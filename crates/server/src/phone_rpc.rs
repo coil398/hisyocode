@@ -238,7 +238,7 @@ impl Phone {
 
     fn save_queue(&self, home: &Path) -> Result<(), String> {
         use hisyocode_core::events::{ensure_dir, save_atomic};
-        let error = "キューを保存できない";
+        let error = "キューを保存できません";
         if self.queue_load_failed {
             return Err(error.into());
         }
@@ -472,7 +472,7 @@ impl Phone {
         let selected = query.project.as_deref();
         let project = selected.and_then(|id| projects.get(id));
         if selected.is_some() && project.is_none() && change.is_some() {
-            return Err("プロジェクトが見つからない".into());
+            return Err("プロジェクトが見つかりません".into());
         }
         model_catalog::request_refresh(false);
         let models = model_catalog::snapshot(None).unwrap_or_default();
@@ -597,7 +597,7 @@ impl Phone {
             .transpose()?
             .unwrap_or_default();
         let incoming: AgentStartBody = decode(body)?;
-        let supervisor = backend.supervisor().ok_or("起動できない")?;
+        let supervisor = backend.supervisor().ok_or("起動できません")?;
         if sidebar.is_none() {
             self.refresh(backend);
         }
@@ -610,17 +610,17 @@ impl Phone {
             sidebar.projects.iter().any(|project| project.cwd == incoming.cwd && project.location == incoming.location)
         });
         if !known || project_meta::get(&projects, &incoming.cwd).is_some_and(|meta| meta.archived) {
-            return Err("プロジェクトが見つからない".into());
+            return Err("プロジェクトが見つかりません".into());
         }
         if sidebar.is_some() && incoming.cwd.file_name().and_then(|name| name.to_str()).is_some_and(|key| {
             !hisyocode_core::project_providers::ProjectProviders::load(home).is_enabled(key, &incoming.provider)
         }) {
-            return Err("このプロジェクトでは使えないプロバイダー".into());
+            return Err("このプロジェクトでは使えないプロバイダーです".into());
         }
         if !mode_filter::allowed(mode_filter::declared_for(&incoming.provider).as_deref())
             .contains(&incoming.permission_mode)
         {
-            return Err("このエージェントでは選べない許可方法".into());
+            return Err("このエージェントでは選べない許可方法です".into());
         }
         let caps = supervisor.provider_capabilities(&hisyocode_core::agent::ProviderId(
             incoming.provider.clone(),
@@ -630,7 +630,7 @@ impl Phone {
             .any(|part| matches!(part, AgentPromptPart::Image { .. }))
             && !caps.is_some_and(|caps| caps.images)
         {
-            return Err("このエージェントに写真を送れない".into());
+            return Err("このエージェントに写真を送れません".into());
         }
         let response = crate::agent_rpc::dispatch(
             Some(supervisor),
@@ -646,7 +646,7 @@ impl Phone {
         self.scanned = None;
         let mut started = response
             .body
-            .ok_or_else(|| response.error.unwrap_or_else(|| "起動できない".into()))?;
+            .ok_or_else(|| response.error.unwrap_or_else(|| "起動できません".into()))?;
         if sidebar.is_some() {
             let id: String = decode(started["threadId"].clone())?;
             self.web_started.insert(id);
@@ -693,7 +693,7 @@ impl Phone {
         let row = sidebar.filter(|_| mirrored).and_then(|sidebar| sidebar.thread(&target.key, target.thread_id.as_deref()));
         let starting = target.thread_id.as_ref().filter(|id| self.web_started.contains(*id));
         if mirrored && row.is_none() && starting.is_none() {
-            return Err("スレッドが見つからない".into());
+            return Err("スレッドが見つかりません".into());
         }
         let mut session = if mirrored {
             sidebar.and_then(|sidebar| sidebar.sessions.iter().find(|session| {
@@ -764,13 +764,13 @@ impl Phone {
                 }
             }
         }
-        let session = session.ok_or("スレッドが見つからない")?;
+        let session = session.ok_or("スレッドが見つかりません")?;
         let key = ThreadKey::of(&session);
         if hidden(&meta, &key)
             && !(row.is_some() && !hisyocode_core::threads::is_deleted(meta.threads.get(&key))
                 && matches!(method, "phone.detail" | "phone.read" | "phone.diff" | "phone.turnDiff"))
         {
-            return Err("スレッドが見つからない".into());
+            return Err("スレッドが見つかりません".into());
         }
         let live = owned(&session, &live);
         let thread_id = live.map(|row| row.thread_id.clone());
@@ -886,10 +886,10 @@ impl Phone {
             "phone.send" => self.send(backend, home, &session, live, body),
             "phone.approve" => approve(backend, &session, live, &body),
             "phone.interrupt" => {
-                let id = thread_id.ok_or("停止できない")?;
+                let id = thread_id.ok_or("停止できません")?;
                 backend
                     .supervisor()
-                    .ok_or("停止できない")?
+                    .ok_or("停止できません")?
                     .interrupt(&id)
                     .map_err(|error| error.to_string())?;
                 Ok(ok())
@@ -933,7 +933,7 @@ impl Phone {
             .any(|part| matches!(part, AgentPromptPart::Image { .. }))
             && !supports_images(backend, session, live)
         {
-            return Err("このスレッドに写真を送れない".into());
+            return Err("このスレッドに写真を送れません".into());
         }
         let key = ThreadKey::of(session).0;
         let item = Queued {
@@ -946,7 +946,7 @@ impl Phone {
         };
         let running = current_status(session, live);
         if steer && running != "running" {
-            return Err("実行中のターンがない".into());
+            return Err("実行中のターンがありません".into());
         }
         let waiting = matches!(running, "running" | "waitingApproval");
         let earlier = self
@@ -994,7 +994,7 @@ impl Phone {
             .queue
             .iter()
             .position(|item| item.id == id)
-            .ok_or("キュー項目が見つからない")?;
+            .ok_or("キュー項目が見つかりません")?;
         if method == "phone.queueRemove" {
             let item = self.queue.remove(pos).expect("queue position");
             if let Err(error) = self.save_queue(home) {
@@ -1010,11 +1010,11 @@ impl Phone {
             key: item.key.clone(),
             thread_id: item.thread_id.clone(),
         };
-        let session = find(&self.sessions, &target, &live).ok_or("スレッドが見つからない")?;
+        let session = find(&self.sessions, &target, &live).ok_or("スレッドが見つかりません")?;
         let info = owned(session, &live);
         let meta = backend.load_threads().map_err(str::to_owned)?;
         if hidden(&meta, &ThreadKey::of(session)) {
-            return Err("スレッドが見つからない".into());
+            return Err("スレッドが見つかりません".into());
         }
         let status = current_status(session, info);
         if status == "waitingApproval" {
@@ -1218,7 +1218,7 @@ fn snapshot_repo(cwd: &Path, location: &Location) -> Option<PathBuf> {
 }
 
 fn phone_options(backend: &impl Backend, home: &Path, body: &Value) -> Result<Value, String> {
-    let supervisor = backend.supervisor().ok_or("起動できない")?;
+    let supervisor = backend.supervisor().ok_or("起動できません")?;
     let launch = body.get("cwd").and_then(Value::as_str).map(|cwd| {
         (
             Path::new(cwd).file_name().and_then(|name| name.to_str()),
@@ -1626,7 +1626,7 @@ fn approve(
     let request = approvals(session, supervisor, live)
         .into_iter()
         .find(|request| request.id == id)
-        .ok_or("承認が見つからない")?;
+        .ok_or("承認が見つかりません")?;
     if let (Some(info), Some(supervisor)) = (live.filter(|row| !row.status.is_exited()), supervisor)
     {
         if request.kind == "input" {
@@ -1638,7 +1638,7 @@ fn approve(
         }
     }
     if !request.buttons {
-        return Err("承認できない".into());
+        return Err("承認できません".into());
     }
     let allow = body
         .get("allow")
@@ -1736,19 +1736,19 @@ fn deliver_parts(
         );
     }
     if steer {
-        return Err("今すぐ送れない".into());
+        return Err("今すぐ送れません".into());
     }
     let text = queue_row(item).text;
-    let cwd = session.cwd.as_ref().ok_or("作業フォルダが見つからない")?;
+    let cwd = session.cwd.as_ref().ok_or("作業フォルダが見つかりません")?;
     let provider = provider(session);
     if let (Some(supervisor), Some(home)) = (backend.supervisor(), backend.phone_home()) {
         if let Some(meta) = hisyocode_core::event_replay::load_meta(&home, &session.id.0) {
             let native_id = hisyocode_core::event_replay::native_session_id(&home, &session.id.0)
-                .ok_or("会話を再開できない")?;
+                .ok_or("会話を再開できません")?;
             let provider = hisyocode_core::agent::ProviderId(meta.agent);
             let thread = ThreadId(session.id.0.clone());
             let seq = hisyocode_core::events::load(&home, &thread.0)
-                .map_err(|_| "会話を読めない")?
+                .map_err(|_| "会話を読めません")?
                 .last()
                 .map_or(0, |event| event.seq);
             let mode = backend
@@ -1793,7 +1793,7 @@ fn deliver_parts(
         .iter()
         .any(|part| matches!(part, AgentPromptPart::Image { .. }))
     {
-        return Err("このスレッドに写真を送れない".into());
+        return Err("このスレッドに写真を送れません".into());
     }
     backend
         .send(hisyocode_core::send::SendReq {
@@ -1815,7 +1815,7 @@ fn diff(session: &Session, selected: Option<&str>) -> Result<Value, String> {
     let Some(refresh) = project_git::refresh(&project, true, &[])? else {
         return Ok(json!([]));
     };
-    let diff = refresh.diff.transpose()?.ok_or("差分を読めない")?;
+    let diff = refresh.diff.transpose()?.ok_or("差分を読めません")?;
     let repo = ProjectDirectory::new(&refresh.branches.root, project.location)?;
     let mut rows = Vec::new();
     for file in diff.files {
@@ -1842,7 +1842,7 @@ fn turn_diff(session: &Session, body: &Value) -> Result<Value, String> {
         .turns
         .iter()
         .find(|turn| turn.index == index)
-        .ok_or("ターンが見つからない")?;
+        .ok_or("ターンが見つかりません")?;
     let selected = body.get("path").and_then(Value::as_str).map(Path::new);
     if let Some((started_at, repo)) = turn.started_at.zip(
         session
@@ -1924,16 +1924,16 @@ fn diff_file(file: project_git::FileDiff, contents: bool) -> DiffFile {
 
 // Providers without steer can interrupt before draining the front of the queue.
 fn prepare_send_now(backend: &impl Backend, info: Option<&ThreadInfo>) -> Result<bool, String> {
-    let info = info.ok_or("今すぐ送れない")?;
-    let supervisor = backend.supervisor().ok_or("今すぐ送れない")?;
+    let info = info.ok_or("今すぐ送れません")?;
+    let supervisor = backend.supervisor().ok_or("今すぐ送れません")?;
     let caps = supervisor
         .provider_capabilities(&info.provider)
-        .ok_or("今すぐ送れない")?;
+        .ok_or("今すぐ送れません")?;
     if caps.steer {
         return Ok(true);
     }
     if !caps.interrupt {
-        return Err("今すぐ送れない".into());
+        return Err("今すぐ送れません".into());
     }
     supervisor
         .interrupt(&info.thread_id)
@@ -2455,7 +2455,7 @@ mod tests {
         let row = session();
         let body = json!({"parts": [{"type": "text", "text": "次のタスク"}]});
         let mut phone = Phone::default();
-        assert_eq!(phone.send(&mut backend, home.path(), &row, None, body.clone()).unwrap_err(), "キューを保存できない");
+        assert_eq!(phone.send(&mut backend, home.path(), &row, None, body.clone()).unwrap_err(), "キューを保存できません");
         assert!(phone.queue.is_empty());
 
         std::fs::remove_file(&dir).unwrap();

@@ -256,7 +256,7 @@ pub fn load_config(home: &Path) -> SidebarPluginsConfig {
 
 pub fn save_config(home: &Path, cfg: &SidebarPluginsConfig) -> Result<(), String> {
     let dest = config_path(home);
-    let dir = dest.parent().ok_or_else(|| "保存先がない".to_string())?;
+    let dir = dest.parent().ok_or_else(|| "保存先がありません".to_string())?;
     ensure_dir(dir).map_err(|e| e.to_string())?;
     let bytes = serde_json::to_vec_pretty(cfg).map_err(|e| e.to_string())?;
     save_atomic(dir, &dest, &bytes).map_err(|e| e.to_string())
@@ -420,7 +420,7 @@ pub fn remove_custom_manifest(
 ) -> Result<(), String> {
     validate_plugin_id(id)?;
     if builtins.iter().any(|d| d.id == id) {
-        return Err("組み込みプラグインは削除できない".into());
+        return Err("組み込みプラグインは削除できません".into());
     }
     let dir = custom_dir(home);
     let direct = dir.join(format!("{id}.json"));
@@ -482,13 +482,13 @@ pub fn probe_url(url: &str) -> Result<u16, String> {
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(5))
         .build()
-        .map_err(|_| "接続を確認できない".to_string())?;
+        .map_err(|_| "接続を確認できません".to_string())?;
     let resp = match client.head(&valid).send() {
         Ok(resp) if matches!(resp.status().as_u16(), 405 | 501) => {
-            client.get(&valid).send().map_err(|e| format!("接続できない: {e}"))?
+            client.get(&valid).send().map_err(|e| format!("接続できません: {e}"))?
         }
         Ok(resp) => resp,
-        Err(_) => client.get(&valid).send().map_err(|e| format!("接続できない: {e}"))?,
+        Err(_) => client.get(&valid).send().map_err(|e| format!("接続できません: {e}"))?,
     };
     Ok(resp.status().as_u16())
 }

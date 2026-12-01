@@ -10,9 +10,9 @@ use crate::pr_open::{self, Check, CheckState};
 use crate::terminal::ProjectDirectory;
 use crate::{githost, project_git};
 
-pub const NOT_GITHUB: &str = "GitHub のリポジトリではない";
+pub const NOT_GITHUB: &str = "GitHub のリポジトリではありません";
 const NOT_LOGGED_IN: &str =
-    "gh にログインしていない（設定→プロバイダーではなく gh auth login が必要）";
+    "gh にログインしていません（設定→プロバイダーではなく gh auth login が必要）";
 
 const ISSUE_FIELDS: &str = "number,title,labels,author,updatedAt,url,state";
 const PR_FIELDS: &str =
@@ -351,7 +351,7 @@ pub enum Data {
 }
 
 fn json<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, String> {
-    serde_json::from_slice(bytes).map_err(|err| format!("gh の応答を読めない（{err}）"))
+    serde_json::from_slice(bytes).map_err(|err| format!("gh の応答を読めません（{err}）"))
 }
 
 fn parse(query: &Query, bytes: &[u8]) -> Result<Data, String> {
@@ -395,7 +395,7 @@ fn gh_error(status: ExitStatus, stderr: &[u8]) -> String {
     {
         NOT_LOGGED_IN.into()
     } else if status.code() == Some(127) {
-        "gh が見つからない".into()
+        "gh が見つかりません".into()
     } else if error.trim().is_empty() {
         format!("gh が失敗（{status}）")
     } else {
@@ -408,7 +408,7 @@ fn gh(repo: &Repository, args: Vec<String>) -> Result<Vec<u8>, String> {
     let started = Instant::now();
     let result = gh_command(repo, args)?.output().map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
-            "gh が見つからない".into()
+            "gh が見つかりません".into()
         } else {
             error.to_string()
         }
@@ -460,7 +460,7 @@ pub fn read(repo: &Repository, query: &Query) -> Result<Data, String> {
                 for page in serde_json::Deserializer::from_slice(&bytes).into_iter::<Vec<Comment>>()
                 {
                     comments.extend(
-                        page.map_err(|err| format!("レビューコメントを読めない（{err}）"))?,
+                        page.map_err(|err| format!("レビューコメントを読めません（{err}）"))?,
                     );
                 }
                 Ok(comments)

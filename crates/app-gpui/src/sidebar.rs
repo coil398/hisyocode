@@ -13,6 +13,7 @@ use hisyocode_core::threads::{
 const DAY_MS: u64 = 86_400_000;
 pub(super) const TOAST_MS: u64 = 4_000;
 pub(crate) const ARCHIVE_SECTION: &str = "archive";
+pub(crate) const DONE_SECTION: &str = "done";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Toast {
@@ -149,7 +150,7 @@ impl Sidebar {
             store,
             last_undos: Vec::new(),
             toast: store_unreadable.then(|| Toast {
-                message: "スレッド情報を読めない".into(),
+                message: "スレッド情報を読めません".into(),
                 expires_at: now_ms.saturating_add(TOAST_MS),
                 revision: 0,
                 undoable: false,
@@ -276,7 +277,7 @@ impl Sidebar {
         self.require(sessions, key)?;
         let mut list = self.sections(sessions).pinned;
         let Some(index) = list.iter().position(|item| item == key) else {
-            return Err("ピン留めされていない".into());
+            return Err("ピン留めされていません".into());
         };
         let next = index as i32 + delta;
         if next < 0 || (next as usize) >= list.len() {
@@ -321,7 +322,7 @@ impl Sidebar {
     pub fn snooze_until(&mut self, sessions: &[Session], key: &ThreadKey, until: u64) -> Result<(), String> {
         self.require(sessions, key)?;
         if until <= self.now_ms {
-            return Err("リセット時刻がない".into());
+            return Err("リセット時刻がありません".into());
         }
         let undo = self.store.snooze(key.clone(), until, self.now_ms);
         self.commit(undo, PendingOp::Snooze { key: key.clone(), until }, "リセットまでスヌーズ");
@@ -431,7 +432,7 @@ impl Sidebar {
                 let ops = vec![PendingOp::SetOrders { keys: list.clone() }];
                 (self.store.set_orders(&list, self.now_ms), ops)
             }
-            "settled" => (
+            "settled" | DONE_SECTION => (
                 self.store.settle_many(keys, self.now_ms),
                 keys.iter()
                     .map(|key| PendingOp::Settle { key: key.clone() })
@@ -461,11 +462,11 @@ impl Sidebar {
                     .map(|key| PendingOp::Archive { key: key.clone() })
                     .collect(),
             ),
-            _ => return Err("移動先が見つからない".into()),
+            _ => return Err("移動先が見つかりません".into()),
         };
         let message = match section {
             "pinned" => "ピン留め",
-            "settled" => "完了",
+            "settled" | DONE_SECTION => "完了",
             "snoozed" => "スヌーズ",
             ARCHIVE_SECTION | "archived" => Self::section_label(ARCHIVE_SECTION),
             _ => "並べ替え",
@@ -515,7 +516,7 @@ impl Sidebar {
 
     pub fn undo(&mut self) -> Result<(), String> {
         if self.last_undos.is_empty() {
-            return Err("取り消す操作がない".into());
+            return Err("取り消す操作がありません".into());
         }
         let undos = std::mem::take(&mut self.last_undos);
         self.store.restore_all(&undos);
@@ -530,7 +531,8 @@ impl Sidebar {
             "working" => "実行中",
             "active" => "要対応",
             "snoozed" => "スヌーズ",
-            "settled" => "完了",
+            "settled" => "応答済み",
+            DONE_SECTION => "完了",
             ARCHIVE_SECTION => "アーカイブ",
             _ => "",
         }
@@ -540,7 +542,7 @@ impl Sidebar {
         if sessions.iter().any(|session| ThreadKey::of(session) == *key) {
             Ok(())
         } else {
-            Err("スレッドが見つからない".into())
+            Err("スレッドが見つかりません".into())
         }
     }
 
@@ -740,7 +742,7 @@ mod tests {
     fn unknown_thread_is_rejected() {
         let mut sidebar = Sidebar::empty();
         let err = sidebar.pin(&[], &ThreadKey("codex/missing".into())).unwrap_err();
-        assert_eq!(err, "スレッドが見つからない");
+        assert_eq!(err, "スレッドが見つかりません");
     }
 
     #[test]
@@ -812,12 +814,12 @@ mod tests {
                 DropTarget::Section("pinned".into()),
             )
             .unwrap_err();
-        assert_eq!(err, "スレッドが見つからない");
+        assert_eq!(err, "スレッドが見つかりません");
         let key = ThreadKey::of(&sessions[0]);
         let err = sidebar
             .drop_keys(&sessions, &[key], DropTarget::Section("nope".into()))
             .unwrap_err();
-        assert_eq!(err, "移動先が見つからない");
+        assert_eq!(err, "移動先が見つかりません");
     }
 
     #[test]
@@ -856,7 +858,7 @@ mod tests {
             std::fs::write(&path, b"broken").unwrap();
 
             let mut sidebar = Sidebar::load_from(base.to_owned());
-            assert_eq!(sidebar.visible_toast().unwrap().message, "スレッド情報を読めない");
+            assert_eq!(sidebar.visible_toast().unwrap().message, "スレッド情報を読めません");
             if background {
                 sidebar.start_background_saves();
             }

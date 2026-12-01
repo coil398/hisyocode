@@ -89,7 +89,7 @@ impl InstanceStore {
                 || key.contains("apikey")
                 || key.contains("auth")
             {
-                return Err("機密情報の変数名は保存できない");
+                return Err("機密情報の変数名は保存できません");
             }
         }
         if let Some(existing) = self.items.iter_mut().find(|row| row.id == item.id) {

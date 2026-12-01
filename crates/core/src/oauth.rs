@@ -72,7 +72,7 @@ pub fn load_file() -> OAuthFile {
 
 fn save_file(f: &OAuthFile) -> Result<(), String> {
     let path = oauth_path();
-    let dir = path.parent().ok_or_else(|| "設定の保存先がない".to_string())?;
+    let dir = path.parent().ok_or_else(|| "設定の保存先がありません".to_string())?;
     crate::events::ensure_dir(dir).map_err(|e| e.to_string())?;
     let bytes = serde_json::to_vec_pretty(f).map_err(|e| e.to_string())?;
     crate::events::save_atomic(dir, &path, &bytes).map_err(|e| e.to_string())
@@ -369,7 +369,7 @@ pub fn listen_code_with_state(
 ) -> Result<String, String> {
     let listener = TcpListener::bind(("127.0.0.1", port)).map_err(|e| {
         if e.kind() == std::io::ErrorKind::AddrInUse {
-            "前のログインが残っている。やめてからやり直す".into()
+            "前のログインが残っています。やめてからやり直してください".into()
         } else {
             e.to_string()
         }
@@ -386,10 +386,10 @@ fn listen_code_on_listener(
     let start = Instant::now();
     let (mut stream, _) = loop {
         if LISTEN_CANCEL.load(Ordering::SeqCst) {
-            return Err("やめた".into());
+            return Err("やめました".into());
         }
         if start.elapsed() > timeout {
-            return Err("時間切れ。もう一度やり直す".into());
+            return Err("時間切れです。もう一度やり直してください".into());
         }
         match listener.accept() {
             Ok(x) => break x,
@@ -404,7 +404,7 @@ fn listen_code_on_listener(
         .map_err(|error| error.to_string())?;
     let remaining = timeout.saturating_sub(start.elapsed());
     if remaining.is_zero() {
-        return Err("時間切れ。もう一度やり直す".into());
+        return Err("時間切れです。もう一度やり直してください".into());
     }
     stream
         .set_read_timeout(Some(remaining))
@@ -429,13 +429,13 @@ fn listen_code_on_listener(
         if !matched {
             let html = "HTTP/1.1 400 Bad Request\r\nContent-Type: text/html; charset=utf-8\r\n\r\n状態が一致しません。もう一度やり直してください。";
             let _ = stream.write_all(html.as_bytes());
-            return Err("状態が一致しない。やり直す".into());
+            return Err("状態が一致しません。やり直してください".into());
         }
     }
     let html = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n\r\nつながりました。このタブを閉じて、hisyocode に戻ってください。";
     let _ = stream.write_all(html.as_bytes());
     if code.is_empty() {
-        return Err("許可されなかった".into());
+        return Err("許可されませんでした".into());
     }
     Ok(urldec(&code))
 }
@@ -588,7 +588,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(120));
         cancel_listen();
         let r = h.join().expect("join");
-        assert_eq!(r.unwrap_err(), "やめた");
+        assert_eq!(r.unwrap_err(), "やめました");
     }
 
     #[test]

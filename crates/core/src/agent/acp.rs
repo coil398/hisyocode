@@ -538,7 +538,7 @@ impl AcpConnection {
             None => {
                 let _ = rpc.stop(Duration::ZERO);
                 return Err(AgentError::Io {
-                    message: "ACP の受信を開始できない".into(),
+                    message: "ACP の受信を開始できません".into(),
                 });
             }
         };

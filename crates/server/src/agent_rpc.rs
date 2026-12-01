@@ -264,7 +264,7 @@ fn decode_image(name: &str, data: &str) -> Result<(String, Vec<u8>), &'static st
     if data.len() > MAX_REMOTE_IMAGE.div_ceil(3) * 4 {
         return Err("画像は 10MB まで");
     }
-    let bytes = STANDARD.decode(data).map_err(|_| "画像データを読めない")?;
+    let bytes = STANDARD.decode(data).map_err(|_| "画像データを読めません")?;
     if bytes.len() > MAX_REMOTE_IMAGE {
         return Err("画像は 10MB まで");
     }
@@ -307,7 +307,7 @@ pub(crate) fn deliver_prompt(supervisor: &Supervisor, incoming: AgentPromptBody,
             return Err(agent_error(&AgentError::NotFound { what: thread_id.0 }));
         }
         if std::fs::create_dir_all(&dir).is_err() {
-            return Err("画像を保存できない".into());
+            return Err("画像を保存できません".into());
         }
         let saved = images.iter().try_for_each(|(path, bytes)| {
             let mut file = std::fs::File::create_new(path)?;
@@ -318,7 +318,7 @@ pub(crate) fn deliver_prompt(supervisor: &Supervisor, incoming: AgentPromptBody,
             for path in created {
                 let _ = std::fs::remove_file(path);
             }
-            return Err("画像を保存できない".into());
+            return Err("画像を保存できません".into());
         }
     }
     let result = if steer {
@@ -406,7 +406,7 @@ struct AgentDelegateBody {
 fn delegate(supervisor: &Supervisor, id: String, body: serde_json::Value) -> RpcResponse {
     let Ok(req) = serde_json::from_value::<AgentDelegateBody>(body) else { return fail(id, "invalid request"); };
     let parent = ThreadId(req.parent_thread_id);
-    let Some((_, parent_params, _)) = supervisor.start_meta(&parent) else { return fail(id, "親スレッドが見つからない"); };
+    let Some((_, parent_params, _)) = supervisor.start_meta(&parent) else { return fail(id, "親スレッドが見つかりません"); };
     let cwd = req.cwd.unwrap_or(parent_params.cwd);
     match hisyocode_core::agent::delegate::delegate(supervisor, hisyocode_core::agent::delegate::DelegateRequest {
         parent, provider: ProviderId(req.provider), task: req.task, model: req.model,
@@ -764,7 +764,7 @@ mod tests {
         let response = super::dispatch(Some(&supervisor), "d".into(), "agent.delegate", json!({
             "parentThreadId": "h-missing", "provider": "fake", "task": "確認"
         }));
-        assert_eq!(response.error.as_deref(), Some("親スレッドが見つからない"));
+        assert_eq!(response.error.as_deref(), Some("親スレッドが見つかりません"));
     }
 
     #[test]
@@ -879,7 +879,7 @@ mod tests {
             assert_eq!(row["location"], json!({ "type": "wsl", "distro": "Ubuntu" }));
         } else {
             let error = response.error.as_deref().unwrap_or("");
-            assert!(error.starts_with("WSL が起動していない（WSL2 Ubuntu）"), "{response:?}");
+            assert!(error.starts_with("WSL が起動していません（WSL2 Ubuntu）"), "{response:?}");
         }
     }
 

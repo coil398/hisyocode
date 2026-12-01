@@ -87,7 +87,7 @@ pub fn home_shell() -> Result<(ShellChoice, Option<std::path::PathBuf>), String>
         return Ok((wsl, None));
     }
     let choice = choices.into_iter().find(|shell| host == HostOs::Unix || shell.id == "pwsh")
-        .ok_or("シェルがない")?;
+        .ok_or("シェルがありません")?;
     Ok((choice, Some(crate::sys::home_dir())))
 }
 

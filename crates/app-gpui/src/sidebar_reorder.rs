@@ -205,7 +205,7 @@ impl RootView {
             let message = order
                 .save(&home)
                 .map(|()| order)
-                .map_err(|error| format!("並び順を保存できない: {error}"));
+                .map_err(|error| format!("並び順を保存できません: {error}"));
             let _ = saved.send(message);
             Ok(())
         })?;
@@ -216,7 +216,7 @@ impl RootView {
                 .spawn(async move {
                     result
                         .recv()
-                        .unwrap_or_else(|_| Err("並び順を保存できない".into()))
+                        .unwrap_or_else(|_| Err("並び順を保存できません".into()))
                 })
                 .await;
             let _ = root.update(cx, |root, cx| {
@@ -543,7 +543,7 @@ mod tests {
             assert!(root
                 .last_error
                 .as_deref()
-                .is_some_and(|error| error.contains("並び順を保存できない")));
+                .is_some_and(|error| error.contains("並び順を保存できません")));
             assert!(root.plugins.config.plugin_order.is_empty());
         });
     }

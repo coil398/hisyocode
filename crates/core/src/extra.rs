@@ -200,7 +200,7 @@ mod tests {
         let target = "missing-assignment-target";
         assert_eq!(
             crate::work::assign(&job.title, target).err().as_deref(),
-            Some("エージェントがない")
+            Some("エージェントがありません")
         );
         let saved = crate::work::find(&job.id).unwrap();
         assert_eq!(saved.status, "open");
@@ -228,7 +228,7 @@ mod tests {
     #[test]
     fn halt_reports_that_an_external_turn_cannot_be_interrupted() {
         let result = halt("claude".into(), "external".into(), String::new(), "stop".into());
-        assert_eq!(result.unwrap_err(), "外の端末には割り込みを送れない");
+        assert_eq!(result.unwrap_err(), "外の端末には割り込みを送れません");
     }
 
     #[test]
@@ -342,18 +342,18 @@ pub fn set_closed_many(ids: Vec<String>, on: bool) -> Result<Vec<String>, String
 
 pub fn halt(runtime: String, session_id: String, cwd: String, action: String) -> Result<String, String> {
     if action != "kill" {
-        return Err("外の端末には割り込みを送れない".into());
+        return Err("外の端末には割り込みを送れません".into());
     }
-    let hit = crate::permit::find_proc(&runtime, &session_id, &cwd).ok_or("プロセスがない")?;
+    let hit = crate::permit::find_proc(&runtime, &session_id, &cwd).ok_or("プロセスがありません")?;
     let st = crate::sys::cmd("kill")
         .args(["-TERM", &hit.pid])
         .status()
         .map_err(|e| e.to_string())?;
     if !st.success() {
-        return Err("kill できない".into());
+        return Err("kill できません".into());
     }
     audit("kill", &format!("{} {}", runtime, session_id));
-    Ok("止めた".into())
+    Ok("止めました".into())
 }
 
 #[derive(Serialize)]
@@ -432,7 +432,7 @@ pub fn briefing() -> Result<String, String> {
 pub fn import_github(url: String) -> Result<Vec<crate::skills::Skill>, String> {
     let url = url.trim();
     if url.is_empty() {
-        return Err("URLがない".into());
+        return Err("URLがありません".into());
     }
     let dest = crate::skills::root();
     fs::create_dir_all(&dest).map_err(|e| e.to_string())?;
@@ -444,14 +444,14 @@ pub fn import_github(url: String) -> Result<Vec<crate::skills::Skill>, String> {
         .trim_end_matches(".git");
     let dir = dest.join(name);
     if dir.exists() {
-        return Err("もうある".into());
+        return Err("すでにあります".into());
     }
     let st = crate::sys::cmd("git")
         .args(["clone", "--depth", "1", url, &dir.to_string_lossy()])
         .status()
         .map_err(|e| e.to_string())?;
     if !st.success() {
-        return Err("clone できない".into());
+        return Err("clone できません".into());
     }
     audit("skill-github", url);
     crate::skills::list()
@@ -777,7 +777,7 @@ fn drain_secretary_ops(
             ("send" | "permit" | "whip" | "assign", _, Some(agent)) => {
                 run_terminal_op(agent, op, id, text, action)
             }
-            ("send" | "permit" | "whip" | "assign", _, _) => Err("エージェントがない".into()),
+            ("send" | "permit" | "whip" | "assign", _, _) => Err("エージェントがありません".into()),
             ("note", _, _) => crate::secretary::note(id.into(), text.into()).map(|()| "ok".into()),
             ("job-add", _, _) => {
                 crate::work::add(if id.is_empty() { text } else { id }, text);
@@ -886,7 +886,7 @@ fn run_owned_op(
         "permit" => {
             let pending = supervisor.pending_requests(thread_id);
             let [request] = pending.as_slice() else {
-                return Err("承認の対象が一つに決まらない".into());
+                return Err("承認の対象が一つに決まりません".into());
             };
             if matches!(request.kind, ApprovalKind::UserInput { .. }) {
                 return Err("入力待ち".into());
@@ -929,7 +929,7 @@ fn resume_secretary_thread(
     let store = MetaStore::load(base)?;
     let meta = store.threads.get(&ThreadKey::of(&session));
     if crate::threads::is_deleted(meta) {
-        return Err("このスレッドは削除されている".into());
+        return Err("このスレッドは削除されています".into());
     }
     let provider = session.agent.runtime_name();
     let declared = crate::mode_filter::declared_for(provider);
@@ -1044,7 +1044,7 @@ pub(crate) fn b64_decode(s: &str) -> Result<Vec<u8>, String> {
         .iter()
         .all(|&c| c.is_ascii_alphanumeric() || c == b'+' || c == b'/' || c == b'=')
     {
-        return Err("base64 でない".into());
+        return Err("base64 ではありません".into());
     }
     let mut i = 0;
     while i + 3 < bytes.len() + 1 && i < bytes.len() {

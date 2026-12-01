@@ -237,6 +237,8 @@ impl SidebarIndex {
     ) -> Self {
         let _span = hisyocode_core::dlog::slow("sidebar.classify");
         let local = threads::sections(sessions, &request.meta, now);
+        let settled = local.settled;
+        let settled_keys: BTreeSet<_> = settled.iter().cloned().collect();
         let mut sections = if request.mode == ListMode::Project {
             project_sections(sessions, &request.meta, &request.projects)
         } else {
@@ -244,13 +246,15 @@ impl SidebarIndex {
                 ("pinned", local.pinned),
                 ("active", local.active),
                 ("working", local.working),
-                ("settled", local.settled),
                 ("snoozed", local.snoozed),
             ]
             .into_iter()
             .map(|(id, keys)| (id.to_owned(), Sidebar::section_label(id).to_owned(), keys))
             .collect()
         };
+        for (_, _, keys) in &mut sections {
+            keys.retain(|key| !settled_keys.contains(key));
+        }
         let visible: BTreeSet<_> = sections
             .iter()
             .flat_map(|(_, _, keys)| keys.iter().cloned())
@@ -303,7 +307,7 @@ impl SidebarIndex {
         }
         let insert_at = sections
             .iter()
-            .position(|(name, _, _)| name == "settled")
+            .position(|(name, _, _)| name == "snoozed")
             .unwrap_or(sections.len());
         sections.splice(
             insert_at..insert_at,
@@ -393,6 +397,11 @@ impl SidebarIndex {
         for keys in children.values_mut() {
             keys.sort_by_key(|key| statuses.get(key).priority());
         }
+        sections.push((
+            DONE_SECTION.into(),
+            Sidebar::section_label(DONE_SECTION).into(),
+            settled,
+        ));
         sections.push((
             ARCHIVE_SECTION.into(),
             Sidebar::section_label(ARCHIVE_SECTION).into(),
@@ -513,7 +522,7 @@ impl RootView {
         use hisyocode_server::phone_sidebar::Edit;
         self.settings.phone_sidebar.apply_edits(|key, edit| {
             if self.list.index_of(&key).is_none() || threads::is_deleted(self.sidebar.store.threads.get(&key)) {
-                return Err("スレッドが見つからない".into());
+                return Err("スレッドが見つかりません".into());
             }
             match edit {
                 Edit::Rename(title) => {
@@ -554,7 +563,8 @@ impl RootView {
                 });
                 continue;
             }
-            if name != ARCHIVE_SECTION && !keys.iter().any(|key| local(key) && !parents.contains_key(key)) {
+            if name != ARCHIVE_SECTION && name != DONE_SECTION
+                && !keys.iter().any(|key| local(key) && !parents.contains_key(key)) {
                 continue;
             }
             let threads = self.section_rows(name, keys, parents, children, &index.statuses)
@@ -723,6 +733,30 @@ mod tests {
                 RowStatus::Running
             );
         });
+    }
+
+    #[test]
+    fn settled_threads_are_only_in_the_done_section_before_archive() {
+        let mut root = RootView::with_sessions(vec![crate::root::tests::session(
+            "completed",
+            "Completed",
+            TurnStatus::Completed,
+        )]);
+        let key = ThreadKey::of(&root.list.sessions[0]);
+        root.sidebar.store.settle(key.clone(), 11);
+
+        for mode in [ListMode::Status, ListMode::Project] {
+            root.list_mode = mode;
+            let sections = root.sidebar_sections();
+            let done_index = sections.iter().position(|(id, _, _)| id == DONE_SECTION).unwrap();
+            let archive_index = sections.iter().position(|(id, _, _)| id == ARCHIVE_SECTION).unwrap();
+            assert_eq!(archive_index, done_index + 1);
+            assert_eq!(sections[done_index].1, "完了");
+            assert_eq!(sections[done_index].2, [key.clone()]);
+            assert!(sections.iter().enumerate().all(|(index, (_, _, keys))| {
+                index == done_index || !keys.contains(&key)
+            }));
+        }
     }
 }
 
@@ -939,7 +973,7 @@ mod phone_tests {
         root.publish_phone_sidebar(&root.compute_sidebar_index());
         assert_eq!(groups(&rpc("phone.list", json!({}))), order);
         for hidden in ["codex/h-archive", "codex/h-deleted", "codex/h-hidden-project", "claude/external"] {
-            assert_eq!(rpc("phone.detail", json!({"key": hidden}))["error"], "スレッドが見つからない");
+            assert_eq!(rpc("phone.detail", json!({"key": hidden}))["error"], "スレッドが見つかりません");
         }
         let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let mut snapshot = root.phone_sidebar_snapshot(&root.compute_sidebar_index());

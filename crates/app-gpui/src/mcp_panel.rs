@@ -139,12 +139,12 @@ impl RootView {
         let empty = |message: &str| ui::empty_message(Some(message.to_owned().into()), theme).into_any_element();
         let state = &self.right_panel.mcp;
         if state.source.is_none() {
-            return empty("このセッションの MCP は読めない");
+            return empty("このセッションの MCP は読めません");
         }
         let rows = match &state.rows {
             None => return empty("読み込み中…"),
             Some(Err(error)) => return empty(error),
-            Some(Ok(rows)) if rows.is_empty() => return empty("MCP サーバーはない"),
+            Some(Ok(rows)) if rows.is_empty() => return empty("MCP サーバーはありません"),
             Some(Ok(rows)) => rows,
         };
         let mut body = panel_scroll("session-mcp").gap(theme::SP_1);

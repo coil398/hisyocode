@@ -197,7 +197,7 @@ impl RootView {
         let now = self.sidebar.now_ms;
         let until = self.selected_limit_snapshots()
             .filter_map(|snapshot| hisyocode_core::limit_actions::snooze_until_reset(&snapshot.windows, now).ok())
-            .min().ok_or("リセット時刻がない")?;
+            .min().ok_or("リセット時刻がありません")?;
         let key = self.selected_key().ok_or("未選択")?;
         self.sidebar.snooze_until(&self.list.sessions, &key, until)?;
         self.fill.note(format!("リセットまでスヌーズ（{}）", until_label(until, now)));
@@ -286,7 +286,7 @@ impl RootView {
             let name = preset.name.clone();
             hisyocode_core::presets::upsert(&home(), preset)?;
             Ok(name)
-        }, |root, name| { root.fill.note(format!("プリセットを保存した: {name}")); Ok(()) })
+        }, |root, name| { root.fill.note(format!("プリセットを保存しました: {name}")); Ok(()) })
     }
 
     fn apply_preset(&mut self) -> Result<(), String> {
@@ -294,7 +294,7 @@ impl RootView {
         let preset = hisyocode_core::presets::list(&home())
             .into_iter()
             .find(|row| row.name == name.trim())
-            .ok_or("プリセットがない")?;
+            .ok_or("プリセットがありません")?;
         self.open_new_thread()?;
         if !preset.cwd.is_empty() {
             let _ = hisyocode_core::presets::touch_folder(&home(), &preset.cwd);
@@ -304,7 +304,7 @@ impl RootView {
             self.composer.set_model(Some(preset.model));
             self.composer.effort = None;
         }
-        self.fill.note(format!("プリセットを適用した: {}", preset.name));
+        self.fill.note(format!("プリセットを適用しました: {}", preset.name));
         Ok(())
     }
 
@@ -339,23 +339,23 @@ impl RootView {
             hisyocode_core::presets::recent_folders(&home())
                 .into_iter()
                 .next()
-                .ok_or("フォルダがない")?
+                .ok_or("フォルダがありません")?
         } else {
             raw.trim().to_string()
         };
         if !Path::new(&path).is_dir() {
-            return Err("フォルダがない".into());
+            return Err("フォルダがありません".into());
         }
         self.open_folder_path(Path::new(&path))?;
         hisyocode_core::presets::touch_folder(&home(), &path)?;
-        self.fill.note(format!("フォルダを選んだ: {path}"));
+        self.fill.note(format!("フォルダを選びました: {path}"));
         Ok(())
     }
 
     fn pick_fanout(&mut self) -> Result<(), String> {
         let raw = query(self);
         if raw.trim().is_empty() {
-            return Err("モデルがない".into());
+            return Err("モデルがありません".into());
         }
         self.fanout_models = raw
             .split(|ch: char| ch == ',' || ch.is_whitespace())
@@ -415,7 +415,7 @@ impl RootView {
         }
         self.composer.draft.push_str(&chip);
         self.focus_composer();
-        self.fill.note("端末抜粋を入れた");
+        self.fill.note("端末抜粋を入れました");
     }
 
     fn cite_preview(&mut self) -> Result<(), String> {
@@ -430,14 +430,14 @@ impl RootView {
         };
         let chip = hisyocode_core::context_chips::preview_note(&path, note);
         if chip.is_empty() {
-            return Err("プレビューがない".into());
+            return Err("プレビューがありません".into());
         }
         if !self.composer.draft.is_empty() {
             self.composer.draft.push('\n');
         }
         self.composer.draft.push_str(&chip);
         self.focus_composer();
-        self.fill.note("プレビュー注釈を入れた");
+        self.fill.note("プレビュー注釈を入れました");
         Ok(())
     }
 
@@ -449,7 +449,7 @@ impl RootView {
         self.save_ui_preferences()?;
         if self.fill.prefs.prefer_steer {
             self.composer.send_mode = "steer".into();
-            self.fill.note("割り込み送信に切り替えた");
+            self.fill.note("割り込み送信に切り替えました");
         } else {
             self.composer.send_mode = "queue".into();
             self.fill.note("キューに戻しました");
@@ -461,9 +461,9 @@ impl RootView {
         self.fill.prefs.claude_auto_compact = !self.fill.prefs.claude_auto_compact;
         self.save_ui_preferences()?;
         self.fill.note(if self.fill.prefs.claude_auto_compact {
-            "Claude の自動圧縮をオン。次の送信から"
+            "Claude の自動圧縮をオンにしました。次の送信から反映されます"
         } else {
-            "Claude の自動圧縮をオフ。次の送信から"
+            "Claude の自動圧縮をオフにしました。次の送信から反映されます"
         });
         Ok(())
     }
@@ -516,7 +516,7 @@ impl RootView {
             }
         }
         if missing {
-            return Err("リセット時刻がない".into());
+            return Err("リセット時刻がありません".into());
         }
         if !ready {
             return Err(match next {
@@ -573,7 +573,7 @@ impl RootView {
             lines.push(hisyocode_core::turn_diff::format_working(&git.changes));
         }
         if lines.is_empty() {
-            return Err("差分がない".into());
+            return Err("差分がありません".into());
         }
         Ok(lines.join("\n"))
     }
@@ -586,7 +586,7 @@ impl RootView {
 
     pub(crate) fn branch_compare_summary(&mut self) -> Result<String, String> {
         self.refresh_git_status_pub();
-        let git = self.git_status.as_ref().ok_or("リポジトリがない")?;
+        let git = self.git_status.as_ref().ok_or("リポジトリがありません")?;
         let mut lines = vec![hisyocode_core::turn_diff::format_ahead_behind(git.ahead_behind)];
         lines.push(hisyocode_core::turn_diff::format_working(&git.changes));
         if let Some(cwd) = self.active_cwd().filter(|_| {
@@ -608,10 +608,10 @@ impl RootView {
         let rel = query(self);
         let rel = rel.trim();
         if rel.is_empty() {
-            return Err("パスがない".into());
+            return Err("パスがありません".into());
         }
         hisyocode_core::file_seen::mark(&home(), &cwd.display().to_string(), rel)?;
-        self.fill.note(format!("既読にした: {rel}"));
+        self.fill.note(format!("既読にしました: {rel}"));
         Ok(())
     }
 
@@ -619,7 +619,7 @@ impl RootView {
         let cwd = self.require_cwd()?;
         let rel = query(self);
         hisyocode_core::file_seen::unmark(&home(), &cwd.display().to_string(), rel.trim())?;
-        self.fill.note(format!("既読を外した: {}", rel.trim()));
+        self.fill.note(format!("既読を外しました: {}", rel.trim()));
         Ok(())
     }
 
@@ -648,7 +648,7 @@ impl RootView {
                         _ => None,
                     })
             })
-            .ok_or("対象のプロバイダーがない")?;
+            .ok_or("対象のプロバイダーがありません")?;
         let location = match parts.next() {
             Some(value) if value.starts_with("wsl:") => hisyocode_core::agent::location::Location::Wsl { distro: value[4..].to_string() },
             _ => hisyocode_core::agent::location::Location::Native,
@@ -745,7 +745,7 @@ impl RootView {
         self.manual_command("preferences.instance.remove", move || {
             let mut store = hisyocode_core::instances::InstanceStore::load(&home()).unwrap_or_default();
             if !store.remove(id.trim()) {
-                return Err("インスタンスがない".into());
+                return Err("インスタンスがありません".into());
             }
             store.save(&home()).map_err(|e| e.to_string())
         }, |root, ()| { root.fill.note("インスタンスを消しました"); Ok(()) })
@@ -756,7 +756,7 @@ impl RootView {
         let path = if raw.trim().is_empty() {
             self.file_view()
                 .map(|file| file.path.clone())
-                .ok_or("ファイルがない")?
+                .ok_or("ファイルがありません")?
         } else {
             PathBuf::from(raw.trim())
         };
@@ -768,12 +768,12 @@ impl RootView {
     fn add_job(&mut self) -> Result<(), String> {
         let raw = query(self);
         if raw.trim().is_empty() {
-            return Err("タイトルがない".into());
+            return Err("タイトルがありません".into());
         }
         self.manual_command("work.add", move || {
             let (title, body) = raw.split_once(' ').unwrap_or((raw.as_str(), ""));
             Ok(hisyocode_core::work::add(title.trim(), body).id)
-        }, |root, id| { root.fill.note(format!("ジョブを作った: {id}")); Ok(()) })
+        }, |root, id| { root.fill.note(format!("ジョブを作りました: {id}")); Ok(()) })
     }
 
     fn assign_job(&mut self) -> Result<(), String> {
@@ -781,7 +781,7 @@ impl RootView {
         self.manual_command("work.assign", move || {
             let (job_id, agent_id) = raw.split_once(' ').ok_or("形式は job agent")?;
             hisyocode_core::work::assign(job_id.trim(), agent_id.trim()).map(|_| ())
-        }, |root, ()| { root.fill.note("ジョブを割り当てた"); Ok(()) })
+        }, |root, ()| { root.fill.note("ジョブを割り当てました"); Ok(()) })
     }
 
     fn done_job(&mut self) -> Result<(), String> {
@@ -859,7 +859,7 @@ impl RootView {
     }
 
     fn drop_pin(&mut self) -> Result<(), String> {
-        let source = self.fill.pin_drag.clone().ok_or("ドラッグしていない")?;
+        let source = self.fill.pin_drag.clone().ok_or("ドラッグしていません")?;
         let target = self.selected_key().ok_or("未選択")?;
         let sessions = self.list.sessions.clone();
         self.sidebar.drop_keys(
@@ -885,7 +885,7 @@ impl RootView {
         }
         let child = hisyocode_core::sys::cmd(&cmd.program)
             .spawn()
-            .map_err(|e| format!("起動できない: {e}"))?;
+            .map_err(|e| format!("起動できません: {e}"))?;
         self.running_actions.insert((None, "voice-input".into()), child);
         self.fill.note("音声入力を起動しました");
         Ok(())
@@ -991,7 +991,7 @@ mod tests {
         root.sidebar.now_ms = 120;
         assert!(root.resume_at_reset().unwrap_err().starts_with("まだリセット前"));
         root.live.usage.pop();
-        assert_eq!(root.snooze_until_reset().unwrap_err(), "リセット時刻がない");
-        assert_eq!(root.resume_at_reset().unwrap_err(), "リセット時刻がない");
+        assert_eq!(root.snooze_until_reset().unwrap_err(), "リセット時刻がありません");
+        assert_eq!(root.resume_at_reset().unwrap_err(), "リセット時刻がありません");
     }
 }

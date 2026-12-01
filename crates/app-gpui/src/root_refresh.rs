@@ -137,7 +137,7 @@ impl<T: Send + 'static> ThreadJob<T> {
         match self.0.try_recv() {
             Ok(result) => Some(result),
             Err(mpsc::TryRecvError::Empty) => None,
-            Err(mpsc::TryRecvError::Disconnected) => Some(Err("処理結果を受け取れない".into())),
+            Err(mpsc::TryRecvError::Disconnected) => Some(Err("処理結果を受け取れません".into())),
         }
     }
 }
@@ -448,7 +448,7 @@ impl RootView {
                 Ok(Err(list)) => {
                     self.list = list;
                     self.refresh.revision += 1;
-                    self.last_error = Some("一覧の変更を見張れない".into());
+                    self.last_error = Some("一覧の変更を見張れません".into());
                     cx.notify();
                     return;
                 }
@@ -467,7 +467,7 @@ impl RootView {
             Err(mpsc::TryRecvError::Empty) => return,
             Err(mpsc::TryRecvError::Disconnected) => {
                 self.refresh.owned_watcher = None;
-                self.last_error = Some("一覧を読み直せない".into());
+                self.last_error = Some("一覧を読み直せません".into());
                 cx.notify();
                 return;
             }
@@ -1559,7 +1559,7 @@ impl RootView {
             }
             Err(error) => {
                 hisyocode_core::dlog::err("queue.load", error);
-                self.last_error = Some("キューを読めない".into());
+                self.last_error = Some("キューを読めません".into());
                 false
             }
         };
@@ -1614,8 +1614,8 @@ impl RootView {
 
     pub(crate) fn save_state_file(&self, name: &'static str, save: impl FnOnce() -> Result<(), String> + Send + 'static) -> Result<(), String> {
         if let Some(writer) = self.state_writer.as_ref() {
-            let sender = writer.sender.as_ref().ok_or("設定を保存できない")?;
-            sender.send(StateSave::File(name, Box::new(save))).map_err(|_| "設定を保存できない")?;
+            let sender = writer.sender.as_ref().ok_or("設定を保存できません")?;
+            sender.send(StateSave::File(name, Box::new(save))).map_err(|_| "設定を保存できません")?;
             writer.file_revision.set(writer.file_revision() + 1);
             Ok(())
         } else {
@@ -1628,7 +1628,7 @@ impl RootView {
     ) -> Result<(), String> {
         if let Some(writer) = self.state_writer.as_ref().and_then(|writer| writer.sender.as_ref()) {
             writer.send(StateSave::File("unread.save", Box::new(save)))
-                .map_err(|_| "未読を保存できない".into())
+                .map_err(|_| "未読を保存できません".into())
         } else {
             save()
         }
@@ -1638,7 +1638,7 @@ impl RootView {
         let layout = &self.fill.sidebar;
         if let Some(sender) = self.state_writer.as_ref().and_then(|writer| writer.sender.as_ref()) {
             sender.send(StateSave::SidebarDimensions(layout.width, layout.collapsed))
-                .map_err(|_| "サイドバーを保存できない".into())
+                .map_err(|_| "サイドバーを保存できません".into())
         } else {
             let base = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
             hisyocode_core::sidebar_layout::save_dimensions(&base, layout.width, layout.collapsed)
@@ -1660,9 +1660,9 @@ impl RootView {
             sender.send(StateSave::Preferences {
                 prefs: Box::new(self.fill.prefs.clone()),
                 saved: wait.then_some(saved),
-            }).map_err(|_| "設定を保存できない".to_string())?;
+            }).map_err(|_| "設定を保存できません".to_string())?;
             if wait {
-                return result.recv().map_err(|_| "設定を保存できない".to_string())?;
+                return result.recv().map_err(|_| "設定を保存できません".to_string())?;
             }
             Ok(())
         } else {
@@ -1744,18 +1744,18 @@ impl RootView {
 
     pub(super) fn request_thread_title(&mut self, key: &ThreadKey) -> Result<(), String> {
         let session = self.list.index_of(key).and_then(|index| self.list.sessions.get(index))
-            .ok_or_else(|| "スレッドが見つからない".to_owned())?;
+            .ok_or_else(|| "スレッドが見つかりません".to_owned())?;
         if !titles::supported(&session.agent) {
-            return Err("このプロバイダーではタイトルを生成できない".into());
+            return Err("このプロバイダーではタイトルを生成できません".into());
         }
         if self.sidebar.store.threads.get(key).is_some_and(|meta| meta.title.is_some()) {
-            return Err("手動で付けたタイトルがある".into());
+            return Err("手動で付けたタイトルがあります".into());
         }
         if session.title_from_provider {
-            return Err("プロバイダーでタイトルが付いている".into());
+            return Err("プロバイダーでタイトルが付いています".into());
         }
         if self.list.title_inputs.get(key).is_none_or(|input| !input.available()) {
-            return Err("会話がまだない".into());
+            return Err("会話がまだありません".into());
         }
         if self.refresh.title_job.as_ref().is_some_and(|job| &job.key == key && job.explicit) {
             return Ok(());
@@ -1796,7 +1796,7 @@ impl RootView {
                     };
                     self.refresh.title_retry.insert(job.provider_location, now + retry);
                     if job.explicit {
-                        self.last_error = Some("タイトルを生成できなかった".into());
+                        self.last_error = Some("タイトルを生成できませんでした".into());
                         cx.notify();
                     }
                 }
@@ -2643,7 +2643,7 @@ mod queue_tests {
         wait_agent_jobs(&mut root);
         assert!(!root.thread_send_pending(&key));
         assert!(!root.refresh.reconnecting.contains_key(&key));
-        assert_eq!(root.shown_error().map(String::as_str), Some("処理結果を受け取れない"));
+        assert_eq!(root.shown_error().map(String::as_str), Some("処理結果を受け取れません"));
         root.composer.set_draft(MESSAGE);
         root.dispatch("composer.send").unwrap();
         wait_agent_jobs(&mut root);

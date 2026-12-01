@@ -1546,7 +1546,7 @@ fn wal_note(db: &Path) {
     const WAL_WARN: u64 = 512 * 1024 * 1024;
     if m.len() > WAL_WARN {
         warn_push(format!(
-            "{}: WAL が {:.1}GB。DB 側のチェックポイントが滞っている可能性",
+            "{}: WAL が {:.1}GB あります。DB 側のチェックポイントが滞っている可能性があります",
             db.display(),
             m.len() as f64 / 1_073_741_824.0
         ));
@@ -2947,7 +2947,7 @@ pub(crate) fn open_scan_db(path: &Path) -> rusqlite::Result<ScanDb> {
         Some(copy_scan_db(path).map_err(|error| {
             rusqlite::Error::SqliteFailure(
                 rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CANTOPEN),
-                Some(format!("SQLite の一時コピーを作れない: {error}")),
+                Some(format!("SQLite の一時コピーを作れません: {error}")),
             )
         })?)
     } else {
@@ -3028,7 +3028,7 @@ fn copy_scan_db(path: &Path) -> std::io::Result<ScanDbSnapshot> {
             return Ok(snapshot);
         }
     }
-    Err(Error::new(ErrorKind::WouldBlock, "コピー中に SQLite が更新された"))
+    Err(Error::new(ErrorKind::WouldBlock, "コピー中に SQLite が更新されました"))
 }
 
 fn scan_opencode_db(path: &Path, now: u128) -> Result<Vec<Agent>, rusqlite::Error> {

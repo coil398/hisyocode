@@ -59,8 +59,8 @@ pub(crate) fn serve(
                 content_type: "text/html; charset=utf-8",
                 body: concat!(
                     r#"<!doctype html><html lang="ja"><meta charset="utf-8">"#,
-                    "<title>接続を許可できない</title>",
-                    "<p>このページからは許可できない。hisyocode から開き直す</p></html>"
+                    "<title>接続を許可できません</title>",
+                    "<p>このページからは許可できません。hisyocode から開き直してください</p></html>"
                 )
                 .as_bytes()
                 .to_vec(),
@@ -274,7 +274,7 @@ fn oauth(
                     page(
                         "hisyocode で承認",
                         "<meta http-equiv=\"refresh\" content=\"3\">",
-                        &format!("<h1>hisyocode で承認</h1><p>hisyocode の画面で {name} の接続を承認する。</p><p>確認コード <strong>{code}</strong>（hisyocode に出るコードと照合）</p>"),
+                        &format!("<h1>hisyocode で承認</h1><p>hisyocode の画面で {name} の接続を承認してください。</p><p>確認コード <strong>{code}</strong>（hisyocode に出るコードと照合）</p>"),
                     )
                 }
                 Handoff::Redirect(location) => Reply::empty(302).header("Location", location),
@@ -793,7 +793,7 @@ mod tests {
                     assert_eq!(response.headers["content-type"], "text/html; charset=utf-8");
                     assert!(response
                         .body
-                        .contains("このページからは許可できない。hisyocode から開き直す"));
+                        .contains("このページからは許可できません。hisyocode から開き直してください"));
                 }
                 // A form navigation under no-referrer sends an opaque Origin.
                 let policy = page.headers["referrer-policy"].as_str();

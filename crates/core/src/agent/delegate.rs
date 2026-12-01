@@ -48,7 +48,7 @@ fn delegate_with_wait(
     mut wait_for_parent_event: impl FnMut(&mpsc::Receiver<ThreadEvent>) -> bool + Send + 'static,
 ) -> Result<Delegated, String> {
     let parent_info = sup.list().into_iter().find(|t| t.thread_id == req.parent)
-        .ok_or_else(|| "親スレッドが見つからない".to_string())?;
+        .ok_or_else(|| "親スレッドが見つかりません".to_string())?;
     let (cwd, branch) = if let Some(choice) = req.worktree {
         let (cwd, branch) = prepare_worktree(&req.location, &req.cwd, &req.task, choice.branch, None)?;
         (cwd, Some(branch))
@@ -84,12 +84,12 @@ fn delegate_with_wait(
                 Ok(ev) if ev.thread_id == child_id => match ev.event {
                     AgentEvent::Item { kind: ItemKind::AgentMessage, phase: ItemPhase::Completed, text: body, .. } => text = body,
                     AgentEvent::Delta { stream: DeltaStream::Message, text: chunk, .. } => deltas.push_str(&chunk),
-                    AgentEvent::TurnCompleted { outcome, .. } => { if text.is_empty() { text = std::mem::take(&mut deltas); } result = Some(match outcome { TurnOutcome::Completed => format!("子スレッド（{provider} / {branch_name}）の結果:\n\n{text}"), TurnOutcome::Interrupted => "子スレッドが中断された".into(), TurnOutcome::Failed { message } => format!("子スレッドが失敗: {message}") }); },
+                    AgentEvent::TurnCompleted { outcome, .. } => { if text.is_empty() { text = std::mem::take(&mut deltas); } result = Some(match outcome { TurnOutcome::Completed => format!("子スレッド（{provider} / {branch_name}）の結果:\n\n{text}"), TurnOutcome::Interrupted => "子スレッドが中断されました".into(), TurnOutcome::Failed { message } => format!("子スレッドが失敗: {message}") }); },
                     AgentEvent::Exited { code } if result.is_none() => {
                         if text.is_empty() { text = std::mem::take(&mut deltas); }
                         result = Some(match code {
                             Some(0) if !text.is_empty() => format!("子スレッド（{provider} / {branch_name}）の結果:\n\n{text}"),
-                            Some(code) => format!("子スレッドが終了した（終了コード {code}）"),
+                            Some(code) => format!("子スレッドが終了しました（終了コード {code}）"),
                             None => "子スレッドが終了しました".into(),
                         });
                     }
@@ -131,7 +131,7 @@ pub fn prepare_worktree(
             return create_wsl_worktree(distro, cwd, task, branch, base);
         }
         if !std::env::var("WSL_DISTRO_NAME").is_ok_and(|local| local.eq_ignore_ascii_case(distro)) {
-            return Err(format!("この PC から WSL の {distro} を開けない"));
+            return Err(format!("この PC から WSL の {distro} を開けません"));
         }
     }
     let home = crate::sys::home_dir().join(".hisyocode");
@@ -144,7 +144,7 @@ pub fn prepare_worktree(
 
 fn git_root(path: &Path) -> Result<PathBuf, String> {
     let out = crate::sys::cmd("git").args(["-C", &path.to_string_lossy(), "rev-parse", "--show-toplevel"]).output().map_err(|e| e.to_string())?;
-    if !out.status.success() { return Err("git リポジトリが見つからない".into()); }
+    if !out.status.success() { return Err("git リポジトリが見つかりません".into()); }
     Ok(PathBuf::from(String::from_utf8_lossy(&out.stdout).trim()))
 }
 
@@ -206,7 +206,7 @@ fn create_wsl_worktree(distro: &str, cwd: &Path, task: &str, branch: Option<Stri
     let home_bytes = location::capture_wsl(&wsl_home_argv(distro)).map_err(|e| e.to_string())?;
     let home = location::decode_wsl_text(&home_bytes).trim().to_string();
     if !home.starts_with('/') || home.contains('\n') || home.contains('\0') {
-        return Err("WSL の HOME が Linux パスではない".into());
+        return Err("WSL の HOME が Linux パスではありません".into());
     }
     let dest = wsl_worktree_path(&home, Path::new(&root), &branch)?;
     let dest_s = dest.to_string_lossy().to_string();
@@ -237,7 +237,7 @@ fn check_wsl_worktree(
         || !git(&["-C", dest, "rev-parse", "--show-prefix"])?.is_empty()
         || git(&["-C", dest, "rev-parse", "--abbrev-ref", "HEAD"])? != branch
     {
-        return Err("同名の worktree が別のリポジトリにある".into());
+        return Err("同名の worktree が別のリポジトリにあります".into());
     }
     Ok(())
 }

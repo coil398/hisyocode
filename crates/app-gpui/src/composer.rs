@@ -22,13 +22,13 @@ impl Attachment {
         if !images_supported && is_image(path) {
             return Err(hisyocode_core::agent::IMAGE_UNSUPPORTED.into());
         }
-        let meta = std::fs::metadata(path).map_err(|_| "添付ファイルがない".to_string())?;
+        let meta = std::fs::metadata(path).map_err(|_| "添付ファイルがありません".to_string())?;
         if !meta.is_file() {
             return Err("添付はファイルのみ".into());
         }
         let bytes = meta.len();
         if bytes > ATTACH_MAX_BYTES {
-            return Err("添付が大きすぎる".into());
+            return Err("添付が大きすぎます".into());
         }
         Ok(Self { path: path.to_path_buf(), bytes })
     }
@@ -48,7 +48,7 @@ impl Attachment {
             return Err("画像が空".into());
         }
         if bytes.len() as u64 > ATTACH_MAX_BYTES {
-            return Err("画像が大きすぎる".into());
+            return Err("画像が大きすぎます".into());
         }
         let dir = home.join(".hisyocode").join("attachments");
         let clock = std::time::SystemTime::now()
@@ -371,7 +371,7 @@ impl Composer {
 
     pub fn restore_stash(&mut self) -> Result<(), String> {
         let Some(stashed) = self.prompt_stash.take() else {
-            return Err("退避した入力がない".into());
+            return Err("退避した入力がありません".into());
         };
         if !self.draft.trim().is_empty() || !self.attachments.is_empty() {
             self.prompt_stash = Some(PromptStash {
@@ -590,7 +590,7 @@ mod tests {
         let mut composer = Composer::new();
         assert_eq!(
             composer.attach("/tmp/example-missing-hisyocode-attach"),
-            Err("添付ファイルがない".into())
+            Err("添付ファイルがありません".into())
         );
         assert_eq!(composer.attach(std::env::temp_dir()), Err("添付はファイルのみ".into()));
     }
@@ -726,7 +726,7 @@ mod tests {
     #[test]
     fn stash_prompt_saves_and_restores() {
         let mut composer = Composer::new();
-        assert_eq!(composer.stash_prompt(), Err("退避した入力がない".into()));
+        assert_eq!(composer.stash_prompt(), Err("退避した入力がありません".into()));
         composer.set_draft("下書き");
         composer.stash_prompt().unwrap();
         assert_eq!(composer.draft, "");

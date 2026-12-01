@@ -113,7 +113,7 @@ fn start_folder(current: String, location: &Location) -> Result<String, String> 
             home.to_str()
                 .filter(|_| home.is_absolute())
                 .map(str::to_owned)
-                .ok_or_else(|| "ホームフォルダが見つからない".into())
+                .ok_or_else(|| "ホームフォルダが見つかりません".into())
         }
         Location::Wsl { distro } => wsl_home(distro).map_err(|err| err.to_string()),
     }

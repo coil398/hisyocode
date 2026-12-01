@@ -75,7 +75,7 @@ pub fn summary(probes: &[Probe]) -> String {
             let place = match (&item.wsl_distro, &item.path) {
                 (Some(distro), Some(path)) => format!("wsl:{distro} {}", path.display()),
                 (_, Some(path)) => path.display().to_string(),
-                _ => "見つからない".into(),
+                _ => "見つかりません".into(),
             };
             format!(
                 "{}: {}（{}、手動導入）",
