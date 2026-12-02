@@ -341,6 +341,7 @@ pub fn commands() -> &'static [(&'static str, &'static str)] {
         ("features.setCompactThreshold", "圧縮を始める使用率を設定"),
         ("settings.resetProject", "このフォルダの上書き設定を戻す"),
         ("thread.mention", "スレッドの参照を入力"),
+        ("thread.openTerminal", "端末で会話を続ける"),
         ("thread.addToChat", "入力欄に参照を追加"),
         ("thread.pinUp", "ピンを上へ"),
         ("thread.pinDown", "ピンを下へ"),

@@ -24,6 +24,29 @@ pub fn browser_url(input: &str) -> Option<String> {
     .then(|| address)
 }
 
+/// 公式 CLI でその会話を再開するコマンド。作業フォルダーに移ってから呼ぶ形にする。
+pub fn resume_command(runtime: &str, session_id: &str, cwd: Option<&Path>) -> Option<String> {
+    let quote = |text: &str| {
+        if !text.is_empty() && text.chars().all(|ch| ch.is_ascii_alphanumeric() || "._-/:".contains(ch)) {
+            text.to_owned()
+        } else {
+            crate::provider_login::shell_quote(text)
+        }
+    };
+    let id = quote(session_id);
+    let command = match runtime {
+        "claude" => format!("claude --resume {id}"),
+        "codex" => format!("codex resume {id}"),
+        "opencode" => format!("opencode --session {id}"),
+        "cursor" => format!("cursor-agent --resume {id}"),
+        _ => return None,
+    };
+    Some(match cwd {
+        Some(cwd) => format!("cd {} && {command}", quote(&cwd.to_string_lossy())),
+        None => command,
+    })
+}
+
 pub fn thread_urls(session: &Session) -> Vec<String> {
     let mut seen = BTreeSet::new();
     let mut urls = Vec::new();

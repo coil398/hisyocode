@@ -493,6 +493,22 @@ impl RootView {
         Ok(())
     }
 
+    /// 新しい端末タブを開き、コマンドを実行する。
+    pub(super) fn open_terminal_command(&mut self, command: String) -> Result<(), String> {
+        let project = self.terminal_tab_project()?;
+        let key = project.as_ref().map(ProjectTarget::key);
+        self.spawn_shell_tab(project)?;
+        self.focus = Focus::Terminal;
+        let panel = match &key {
+            Some(key) => self.project_terminals.projects.get(key),
+            None => Some(&self.project_terminals.independent),
+        };
+        if let Some(tab) = panel.and_then(|panel| panel.tabs.last()) {
+            tab.worker.send(Command::Write(format!("{command}\r").into_bytes()));
+        }
+        Ok(())
+    }
+
     fn spawn_shell_tab(&mut self, project: Option<ProjectTarget>) -> Result<(), String> {
         let key = project.as_ref().map(ProjectTarget::key);
         let id = self.terminal_workers.id();

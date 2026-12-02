@@ -1724,6 +1724,10 @@ impl RootView {
             "pr.create" => self.create_pull_request(),
             "settings.resetProject" => self.reset_project_settings(),
             "thread.mention" => self.mention_selected(),
+            "thread.openTerminal" => {
+                let key = self.list.selected_session().map(ThreadKey::of).ok_or("未選択")?;
+                self.continue_in_terminal(&key)
+            }
             "thread.addToChat" => self.add_to_chat(),
             "thread.pinUp" => self.move_selected_pin(-1),
             "thread.pinDown" => self.move_selected_pin(1),

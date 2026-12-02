@@ -98,6 +98,9 @@ impl RootView {
                 menu.primary.insert(2, ("thread.retitle", "タイトルを生成し直す"));
             }
             menu.other.push(("thread.mention", "スレッドの参照を入力"));
+            if self.resume_command(key, false).is_some() {
+                menu.other.push(("thread.openTerminal", "端末で会話を続ける"));
+            }
             if let Some(cwd) = self.sidebar_session(key).and_then(|session| session.cwd.as_deref()) {
                 menu.pr.extend([
                     ("pr.create", "PR を作る"),
@@ -134,6 +137,26 @@ impl RootView {
         menu
     }
 
+    /// 公式 CLI で会話を再開するコマンド。他の PC の会話にはない。
+    pub(super) fn resume_command(&self, key: &ThreadKey, with_cwd: bool) -> Option<String> {
+        if key.0.starts_with('@') {
+            return None;
+        }
+        let session = self.sidebar_session(key)?;
+        let cwd = session.cwd.as_deref().filter(|_| with_cwd);
+        hisyocode_core::thread_details::resume_command(session.agent.runtime_name(), &session.id.0, cwd)
+    }
+
+    /// 会話の作業フォルダーで新しい端末を開き、再開コマンドを実行する。
+    pub(super) fn continue_in_terminal(&mut self, key: &ThreadKey) -> Result<(), String> {
+        // 端末は作業フォルダーで開くので、移動は付けない。
+        let command = self.resume_command(key, false).ok_or("この AI は CLI で再開できません")?;
+        if self.displayed_key().as_ref() != Some(key) {
+            self.select_key(key);
+        }
+        self.open_terminal_command(command)
+    }
+
     fn thread_copy_items(&self, key: &ThreadKey) -> Vec<MenuAction> {
         let Some(session) = self.sidebar_session(key) else {
             return Vec::new();
@@ -145,6 +168,9 @@ impl RootView {
         items.push(("copy.id", "セッション ID"));
         if session.cwd.is_some() {
             items.push(("copy.cwd", "作業フォルダーのパス"));
+        }
+        if self.resume_command(key, true).is_some() {
+            items.push(("copy.resume", "CLI の再開コマンド"));
         }
         let links = hisyocode_core::thread_details::thread_urls(session).len();
         if links > 0 {
@@ -164,6 +190,9 @@ impl RootView {
             "copy.title" => Ok((self.presented_title(session).to_string(), "タイトルをコピーしました")),
             "copy.ref" => Ok((hisyocode_core::thread_ref::format_mention(&key.0), "スレッド参照をコピーしました")),
             "copy.id" => Ok((session.id.0.clone(), "セッション ID をコピーしました")),
+            "copy.resume" => self.resume_command(key, true)
+                .map(|command| (command, "再開コマンドをコピーしました"))
+                .ok_or_else(|| "この AI は CLI で再開できません".into()),
             "copy.cwd" => session.cwd.as_ref()
                 .map(|cwd| (cwd.display().to_string(), "作業フォルダーのパスをコピーしました"))
                 .ok_or_else(|| "作業フォルダーがありません".into()),
@@ -216,6 +245,7 @@ impl RootView {
             "thread.delete" => return self.sidebar.delete(&self.list.sessions, key),
             "thread.settle" => return self.settle_keys(std::slice::from_ref(key)),
             "thread.unsettle" => return self.sidebar.unsettle(&self.list.sessions, key),
+            "thread.openTerminal" => return self.continue_in_terminal(key),
             "thread.snooze" => return self.sidebar.snooze(&self.list.sessions, key),
             "thread.wake" => return self.sidebar.wake(&self.list.sessions, key),
             "thread.neverSettle" | "thread.followSettle" => return self.sidebar.set_never_settle(
@@ -883,7 +913,8 @@ mod tests {
         let mut root = RootView::with_sessions(vec![row]);
         let key = ThreadKey::of(&root.list.sessions[0]);
         let ids: Vec<_> = root.thread_menu_items(&key).copy.iter().map(|item| item.0).collect();
-        assert_eq!(ids, ["copy.title", "copy.ref", "copy.id", "copy.cwd", "copy.lastLink", "copy.links"]);
+        assert_eq!(ids, ["copy.title", "copy.ref", "copy.id", "copy.cwd", "copy.resume", "copy.lastLink", "copy.links"]);
+        assert!(root.thread_copy_text(&key, "copy.resume").unwrap().0.contains(" copy"));
         assert_eq!(root.thread_copy_text(&key, "copy.title").unwrap().0, "コピー対象");
         assert_eq!(root.thread_copy_text(&key, "copy.id").unwrap().0, "copy");
         assert_eq!(root.thread_copy_text(&key, "copy.ref").unwrap().0,
@@ -894,7 +925,7 @@ mod tests {
         root.list.sessions[0].turns.clear();
         root.list.sessions[0].cwd = None;
         let ids: Vec<_> = root.thread_menu_items(&key).copy.iter().map(|item| item.0).collect();
-        assert_eq!(ids, ["copy.title", "copy.ref", "copy.id"]);
+        assert_eq!(ids, ["copy.title", "copy.ref", "copy.id", "copy.resume"]);
     }
 
     #[test]
