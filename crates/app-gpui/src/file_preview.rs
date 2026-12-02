@@ -657,7 +657,9 @@ impl RootView {
                     .border_color(rgb(theme.line))
                     .child(preview_name)
                     .child(super::command_button(cx, "composer.citePreview", "プレビュー注釈を入れる", theme))
-                    .when(!remote, |header| header.child(super::command_button(cx, "file.openEditor", "エディタで開く", theme)))
+                    .when(!remote, |header| header
+                        .child(super::command_button(cx, "file.openEditor", "エディタで開く", theme))
+                        .child(super::command_button(cx, "file.reveal", "場所を表示", theme)))
             )
             .child(content)
             .into_any_element()

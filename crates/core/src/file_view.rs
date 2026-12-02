@@ -227,14 +227,14 @@ pub fn open_external(path: &Path) -> Result<String, String> {
 }
 
 
-/// `HISYOCODE_EDITOR` で指定したエディタで開く。
-pub fn open_in_editor(path: &Path) -> Result<String, String> {
+/// 選んだエディタで開く。選んでいなければ `HISYOCODE_EDITOR` を使う。
+pub fn open_in_editor(path: &Path, chosen: &str) -> Result<String, String> {
     if !path.exists() {
         return Err("ファイルがありません".into());
     }
-    let bin = std::env::var("HISYOCODE_EDITOR")
-        .ok()
-        .map(|value| value.trim().to_string())
+    let bin = Some(chosen.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .or_else(|| std::env::var("HISYOCODE_EDITOR").ok().map(|value| value.trim().to_string()))
         .filter(|value| !value.is_empty())
         .ok_or("エディタが設定されていません")?;
     match crate::sys::cmd(&bin)

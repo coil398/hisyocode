@@ -262,6 +262,9 @@ pub struct UiPrefs {
     /// ファイル一覧に `.git` と除外フォルダも出す。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub show_hidden_files: bool,
+    /// 「エディタで開く」で使うコマンド。空なら `HISYOCODE_EDITOR`。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub editor: String,
     /// 差分を左右並べで表示する。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub diff_split: bool,
@@ -295,6 +298,7 @@ impl Default for UiPrefs {
             last_permissions: BTreeMap::new(),
             right_panel: RightPanel::default(),
             show_hidden_files: false,
+            editor: String::new(),
             diff_split: false,
             diff_ignore_whitespace: false,
             thread_info: ThreadInfoCard::default(),

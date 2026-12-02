@@ -103,6 +103,7 @@ impl Page {
                         Row("text-size", "文字の大きさ", ""),
                         Row("reduced-motion", "アニメーションを減らす", ""),
                         Row("language", "言語", ""),
+                        Row("editor", "エディタ", ""),
                         Row(
                             "settings.toggleResources",
                             "左下に CPU 使用量を表示",

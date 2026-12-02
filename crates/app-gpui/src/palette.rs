@@ -406,6 +406,7 @@ pub fn commands() -> &'static [(&'static str, &'static str)] {
         ("instance.upsert", "インスタンスを保存"),
         ("instance.remove", "インスタンスを消す"),
         ("file.openEditor", "エディタで開く"),
+        ("file.reveal", "ファイルマネージャで表示"),
         ("job.add", "ジョブを作る"),
         ("job.assign", "ジョブを割り当てる"),
         ("job.done", "ジョブを完了にする"),

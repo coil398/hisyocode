@@ -1013,6 +1013,13 @@ impl RootView {
         Ok(())
     }
 
+    pub(crate) fn set_editor(&mut self, editor: &str) {
+        self.fill.prefs.editor = editor.to_owned();
+        if self.desktop_services {
+            self.last_error = self.save_ui_preferences().err();
+        }
+    }
+
     fn refresh_system_motion(&self, cx: &mut Context<Self>) {
         let preference = cx.background_executor().spawn(async { crate::motion_preference::system_reduced_motion() });
         cx.spawn(async move |root, cx| {
