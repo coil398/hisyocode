@@ -1856,7 +1856,13 @@ mod tests {
             let launch = app_server_launch(&location, Some("/".into()), HostOs::Windows, Vec::new(), None).unwrap();
             assert_eq!(launch.program, "wsl.exe");
             assert_eq!(&launch.args[..4], ["-d", distro, "--cd", "/"]);
-            assert!(launch.args.ends_with(&["codex".into(), "app-server".into()]));
+            assert!(launch.args.ends_with(
+                &["codex", "app-server"]
+                    .into_iter()
+                    .chain(SPEED_FEATURE_ARGS.iter().copied())
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>(),
+            ));
             assert_eq!(launch.cwd, None);
         }
     }
