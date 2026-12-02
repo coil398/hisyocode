@@ -41,6 +41,25 @@ pub fn set_hisyocode_endpoint(endpoint: Option<Endpoint>) {
     HISYOCODE.with(|cell| *cell.borrow_mut() = endpoint);
 }
 
+/// 端末の `hisyocode` コマンドが読む接続先。サーバーが動いている間だけ置く。
+pub fn write_cli_endpoint(home: &Path, endpoint: Option<&Endpoint>) -> io::Result<()> {
+    let path = home.join(".hisyocode").join("mcp-endpoint.json");
+    let Some(endpoint) = endpoint else {
+        return match fs::remove_file(&path) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
+        };
+    };
+    fs::create_dir_all(path.parent().unwrap_or(home))?;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options
+        .open(&path)?
+        .write_all(json!({"url": endpoint.url, "token": endpoint.token}).to_string().as_bytes())
+}
+
 /// The loopback endpoint only reaches agents running on this host.
 pub(crate) fn hisyocode_endpoint(location: &Location) -> Option<Endpoint> {
     if *location != Location::Native {

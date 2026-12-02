@@ -691,15 +691,22 @@ impl Settings {
             }
         }
         match auth.issue_bearer(NAME, hisyocode_server::mcp_auth::Scope::Supervised, now) {
-            Ok(token) => hisyocode_core::mcp_selection::set_hisyocode_endpoint(Some(
-                hisyocode_core::mcp_selection::Endpoint { url: format!("http://127.0.0.1:{port}/mcp"), token },
-            )),
+            Ok(token) => {
+                let endpoint = hisyocode_core::mcp_selection::Endpoint { url: format!("http://127.0.0.1:{port}/mcp"), token };
+                if let Err(error) = hisyocode_core::mcp_selection::write_cli_endpoint(&hisyocode_core::sys::home_dir(), Some(&endpoint)) {
+                    hisyocode_core::dlog::err("mcp.cli_endpoint", &error.to_string());
+                }
+                hisyocode_core::mcp_selection::set_hisyocode_endpoint(Some(endpoint));
+            }
             Err(error) => hisyocode_core::dlog::err("mcp.own_endpoint", &format!("{error:?}")),
         }
     }
 
     fn clear_share(&mut self) {
         hisyocode_core::mcp_selection::set_hisyocode_endpoint(None);
+        if let Err(error) = hisyocode_core::mcp_selection::write_cli_endpoint(&hisyocode_core::sys::home_dir(), None) {
+            hisyocode_core::dlog::err("mcp.cli_endpoint", &error.to_string());
+        }
         self.mcp.pending = None;
         self.mcp.issued = None;
         self.phone_invite = None;
