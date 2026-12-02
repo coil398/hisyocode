@@ -1,6 +1,7 @@
 const $ = id => document.getElementById(id);
 import { closeImage, gallery, installMarkdownImages, observeGalleries } from "./images.js";
 import { markdownMessage } from "./markdown.js";
+import { installShare } from "./share.js";
 import { installWorkspace } from "./workspace.js";
 
 const show = (id, visible) => {
@@ -37,6 +38,7 @@ let nextId = 0;
 let socket;
 let socketRetryAt = 0;
 let workspace;
+let share;
 
 function element(tag, text, className) {
   const node = document.createElement(tag);
@@ -676,6 +678,7 @@ function routeToLocation() {
     (threadId && row.thread.threadId === threadId) || (key && row.thread.key === key));
   if (saved) applyDetail(saved, false);
   restartRefresh();
+  if (location.hash === "#share") share.open().catch(handleError);
 }
 
 let refreshingRevision;
@@ -1791,6 +1794,7 @@ $("model-name").addEventListener("change", () => {
 $("effort").addEventListener("change", () => { picker.modelEdited = true; updateLaunchModel(); });
 $("older").addEventListener("click", olderTurns);
 $("show-diff").addEventListener("click", () => showDiff());
+share = installShare({ rpc, element, button, icon, state, handleError, imagePart });
 workspace = installWorkspace({
   rpc, element, button, icon, state, handleError,
   startFromPull: (place, pull) => {

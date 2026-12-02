@@ -66,6 +66,23 @@ async function main() {
     await dialog.getByText("notes.txt", { exact: true }).waitFor({ state: "detached" });
     assert.deepEqual(errors, []);
 
+    // Files shared from the OS arrive through the cache the service worker fills.
+    await page.evaluate(async () => {
+      const cache = await caches.open("hisyocode-share");
+      await cache.put("/webapp/share/0", new Response("memo body"));
+      await cache.put("/webapp/share/meta", Response.json({
+        items: [{ path: "/webapp/share/0", name: "memo.md", type: "text/markdown" }], text: "共有のテキスト",
+      }));
+      location.hash = "#share";
+    });
+    const sharing = page.locator("#share");
+    await sharing.getByText("テキスト、memo.md", { exact: true }).waitFor();
+    await sharing.getByRole("button", { name: "Workspace thread" }).click();
+    await sharing.waitFor({ state: "hidden" });
+    await page.waitForFunction(() => location.hash.includes("thread="));
+    assert.equal(await page.evaluate(async () => (await caches.keys()).includes("hisyocode-share")), false);
+    assert.deepEqual(errors, []);
+
     // A wide browser window shows the list and the conversation side by side.
     const desktopContext = await browser.newContext({
       viewport: { width: 1280, height: 800 }, serviceWorkers: "block", storageState: await page.context().storageState(),
