@@ -25,7 +25,9 @@ pub use render::{display_lines, TerminalStyle};
 pub use alacritty_terminal::term::TermMode as TerminalMode;
 pub use alacritty_terminal::term::cell::Flags as TerminalFlags;
 pub use alacritty_terminal::vte::ansi::{Color as TerminalColor, CursorShape as TerminalCursorShape, NamedColor as TerminalNamedColor};
-pub use shells::{home_shell, ShellChoice, list_shells, list_shells_on};
+pub use shells::{
+    default_shell, home_shell, home_shells, set_default_shell, ShellChoice, list_shells, list_shells_on,
+};
 
 /// 5000 行 / 8MiB で切る。
 pub const MAX_LINES: usize = 5_000;
@@ -284,6 +286,19 @@ pub(crate) fn spawn_failure(error: &std::io::Error, program: &str, cwd: Option<&
     };
     let target = cwd.map_or_else(|| program.to_owned(), |cwd| format!("{program} {}", cwd.display()));
     format!("{summary}\n{error}: {target}")
+}
+
+/// シェルを通さず `launch` のコマンドを直接 PTY で動かす。
+pub fn spawn_command(launch: &crate::agent::location::LaunchSpec) -> Result<Box<dyn ShellIo + Send>, String> {
+    #[cfg(unix)]
+    return Ok(Box::new(unix::UnixPty::spawn_launch(launch, &[])?));
+    #[cfg(windows)]
+    return Ok(Box::new(windows::WinPty::spawn_launch(launch, &[])?));
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = launch;
+        Err("このホストでは端末を起動できません".into())
+    }
 }
 
 /// 実 PTY / ConPTY を開く。試験では呼ばず、メモリ実装を attach する。

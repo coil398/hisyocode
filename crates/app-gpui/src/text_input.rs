@@ -380,6 +380,7 @@ pub(crate) enum InputField {
     IssueSearch,
     Side,
     Terminal,
+    TerminalSearch,
 }
 
 struct Composition {
@@ -1414,6 +1415,8 @@ impl RootView {
             Some(InputField::Side)
         } else if self.find.open && self.focus == Focus::Find && !self.new_thread.open {
             Some(InputField::Find)
+        } else if self.focus == Focus::TerminalSearch && self.project_terminals.search.is_some() && self.project_terminal_open() {
+            Some(InputField::TerminalSearch)
         } else if self.focus == Focus::IssueSearch && self.panel_tab() == Some(super::PanelTab::Issue) {
             Some(InputField::IssueSearch)
         } else if self.focus == Focus::BrowserAddress {
@@ -1679,6 +1682,7 @@ impl RootView {
             InputField::Find => &self.find.query,
             InputField::FileFilter => self.project_file_query(),
             InputField::IssueSearch => &self.github.search,
+            InputField::TerminalSearch => self.project_terminals.search.as_ref().map_or("", |search| search.query.as_str()),
             InputField::Side => &self.side.draft,
             InputField::BrowserAddress => &self.right_panel.address,
             InputField::Folder | InputField::Model => &self.picker.query,
@@ -1919,6 +1923,7 @@ impl RootView {
             InputField::FileFilter => self.set_project_file_query(text),
             InputField::BrowserAddress => self.right_panel.address = text,
             InputField::IssueSearch => self.github.search = text,
+            InputField::TerminalSearch => self.set_terminal_search_query(text),
             InputField::Side => self.side.draft = text,
             InputField::Folder | InputField::Model => self.set_picker_query(text),
             InputField::WorkspaceName => {
@@ -1968,6 +1973,7 @@ impl RootView {
             InputField::Find => self.focus = Focus::Find,
             InputField::FileFilter => self.focus_file_filter(),
             InputField::IssueSearch => self.focus = Focus::IssueSearch,
+            InputField::TerminalSearch => self.focus = Focus::TerminalSearch,
             InputField::Side => self.focus = Focus::Side,
             InputField::BrowserAddress => self.focus = Focus::BrowserAddress,
             InputField::Model => self.focus_model_search(),
