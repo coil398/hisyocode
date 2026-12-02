@@ -99,6 +99,8 @@ pub(super) struct RefreshState {
     title_job: Option<TitleJob>,
     title_requests: BTreeSet<ThreadKey>,
     title_retry: BTreeMap<(String, Option<String>), Instant>,
+    branch_checked: BTreeSet<ThreadKey>,
+    branch_renaming: bool,
     pub(super) live_select: Option<ThreadId>,
     schedule_busy: bool,
     git_busy: bool,
@@ -1782,12 +1784,30 @@ impl RootView {
         Ok(())
     }
 
+    /// 最初の返答が済んだスレッドを一度ずつ、仮のブランチ名の付け直しに回す。タイトルの設定には依存しない。
+    fn drive_branch_renames(&mut self, cx: &mut Context<Self>) {
+        if self.refresh.branch_renaming {
+            return;
+        }
+        let key = self.list.sessions.iter().map(ThreadKey::of).find(|key| {
+            !self.refresh.branch_checked.contains(key)
+                && self.list.title_inputs.get(key).is_some_and(|input| input.available() && input.stage() == titles::Stage::Refined)
+                && self.list.index_of(key).and_then(|index| self.list.sessions.get(index))
+                    .and_then(|session| session.cwd.as_deref())
+                    .is_some_and(hisyocode_core::agent::delegate::is_child_worktree_path)
+        });
+        let Some(key) = key else { return };
+        self.refresh.branch_checked.insert(key.clone());
+        self.start_branch_rename(&key, cx);
+    }
+
     /// 最初の依頼から付けた仮のブランチ名を、作業内容に合わせた名前へ付け直す。
     fn start_branch_rename(&mut self, key: &ThreadKey, cx: &mut Context<Self>) {
         let Some(home) = self.term_base.clone() else { return };
         let Some(session) = self.list.index_of(key).and_then(|index| self.list.sessions.get(index)) else { return };
         let Some(input) = self.list.title_inputs.get(key).cloned() else { return };
         let Some(cwd) = session.cwd.clone().filter(|cwd| hisyocode_core::agent::delegate::is_child_worktree_path(cwd)) else { return };
+        self.refresh.branch_renaming = true;
         let location = session.location.clone().unwrap_or_default();
         let agent = session.agent.clone();
         let native_id = session.id.0.clone();
@@ -1812,6 +1832,7 @@ impl RootView {
                 hisyocode_core::project_git::rename_branch(&project, &branch, &name).map(Some)
             }).await;
             let _ = this.update(cx, |root, cx| {
+                root.refresh.branch_renaming = false;
                 match result {
                     Ok(Some(_)) => {
                         root.project_git.dirty = true;
@@ -1836,12 +1857,12 @@ impl RootView {
     pub(super) fn drive_thread_titles(&mut self, cx: &mut Context<Self>) {
         let now = cx.background_executor().now();
         self.refresh.title_retry.retain(|_, until| now < *until);
+        self.drive_branch_renames(cx);
         if let Some(job) = &self.refresh.title_job {
             let Some(result) = job.job.poll() else { return };
             let job = self.refresh.title_job.take().expect("polled title job");
             match result {
                 Ok(title) => {
-                    self.start_branch_rename(&job.key, cx);
                     let undo = self.sidebar.store.finish_title(job.key, title, job.explicit, self.sidebar.now_ms);
                     self.sidebar.persist_title_change(undo);
                     self.palette.invalidate_search();

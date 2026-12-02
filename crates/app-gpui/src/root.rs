@@ -2391,9 +2391,11 @@ impl RootView {
             }
             let cwd = cwd.ok_or("フォルダがありません")?;
             let features = hisyocode_core::extra::get();
-            let base = hisyocode_core::sys::home_dir().join(".hisyocode");
+            let home = hisyocode_core::sys::home_dir();
+            let base = home.join(".hisyocode");
+            let branch_prefix = hisyocode_core::generate::branch_prefix(&home);
             let plans = hisyocode_core::multimodel::plan(hisyocode_core::multimodel::FanoutReq {
-                models: &models, prompt: &prompt, cwd: &cwd, hisyocode_base: &base,
+                models: &models, prompt: &prompt, cwd: &cwd, hisyocode_base: &base, branch_prefix: &branch_prefix,
                 use_worktree: features.auto_worktree,
             })?;
             let mut last_plan = None;

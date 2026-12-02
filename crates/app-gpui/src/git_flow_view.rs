@@ -28,13 +28,20 @@ pub(super) struct GitFlow {
     opened_files: Option<(String, Result<Vec<FileDiff>, String>)>,
     opened_loading: bool,
     fresh_at: Option<Instant>,
+    /// 作業フォルダごとの AI 行の記録。差分パネルの開閉やブランチの変更では消えない。
     ai: HashMap<PathBuf, AiLines>,
+    root: Option<PathBuf>,
+    baselined: HashSet<PathBuf>,
+    /// 前回の差分読み込みの開始時にエージェントが動いていたか。
+    pub(super) agent_prev: bool,
     pub(super) blame_on: bool,
     blame: Option<BlameView>,
 }
 
 struct BlameView {
     path: PathBuf,
+    stamp: usize,
+    revision: usize,
     lines: Option<Result<Arc<Vec<BlameLine>>, String>>,
 }
 
@@ -55,9 +62,33 @@ fn line_key(text: &str) -> Option<u64> {
 
 impl GitFlow {
     pub(super) fn clear(&mut self) {
-        let fresh_at = self.fresh_at;
-        let blame_on = self.blame_on;
-        *self = Self { fresh_at, blame_on, ..Self::default() };
+        let kept = Self {
+            fresh_at: self.fresh_at,
+            blame_on: self.blame_on,
+            ai: std::mem::take(&mut self.ai),
+            baselined: std::mem::take(&mut self.baselined),
+            agent_prev: self.agent_prev,
+            root: self.root.take(),
+            ..Self::default()
+        };
+        *self = kept;
+    }
+
+    pub(super) fn set_root(&mut self, root: Option<PathBuf>) {
+        self.root = root;
+    }
+
+    /// 作業フォルダの差分を一度でも読んだか。読む前の行は自分の行になる。
+    pub(super) fn is_baselined(&self, root: &Path) -> bool {
+        self.baselined.contains(root)
+    }
+
+    pub(super) fn mark_baselined(&mut self, root: &Path) {
+        self.baselined.insert(root.to_path_buf());
+    }
+
+    fn key_path(&self, path: &Path) -> Option<PathBuf> {
+        self.root.as_ref().map(|root| root.join(path))
     }
 
     pub(super) fn reload_history(&mut self) {
@@ -67,7 +98,8 @@ impl GitFlow {
 
     /// 作業フォルダの差分に現れた追加行を、エージェントの実行中なら AI、そうでなければ自分の行として覚える。
     pub(super) fn record(&mut self, path: &Path, file: &FileDiff, by_agent: bool) {
-        let lines = self.ai.entry(path.to_path_buf()).or_default();
+        let Some(key) = self.key_path(path) else { return };
+        let lines = self.ai.entry(key).or_default();
         let mut added = Vec::new();
         for line in file.hunks.iter().flat_map(|hunk| &hunk.lines).filter(|line| line.mark == '+') {
             let Some(key) = line_key(&line.text) else { continue };
@@ -81,16 +113,16 @@ impl GitFlow {
     }
 
     pub(super) fn tracks(&self, path: &Path) -> bool {
-        self.ai.get(path).is_some_and(|lines| !lines.ai.is_empty())
+        self.key_path(path).and_then(|key| self.ai.get(&key)).is_some_and(|lines| !lines.ai.is_empty())
     }
 
     pub(super) fn is_ai(&self, path: &Path, text: &str) -> Option<bool> {
         let key = line_key(text)?;
-        Some(self.ai.get(path).is_some_and(|lines| lines.ai.contains(&key)))
+        Some(self.key_path(path).and_then(|path| self.ai.get(&path)).is_some_and(|lines| lines.ai.contains(&key)))
     }
 
     fn ai_marks(&self, path: &Path) -> Option<Arc<HashSet<u64>>> {
-        self.ai.get(path).map(|lines| lines.ai.clone()).filter(|marks| !marks.is_empty())
+        self.key_path(path).and_then(|key| self.ai.get(&key)).map(|lines| lines.ai.clone()).filter(|marks| !marks.is_empty())
     }
 }
 
@@ -167,6 +199,7 @@ impl RootView {
         let revision = self.project_git.revision;
         let keep_fresh = self.fill.prefs.keep_default_fresh;
         let preview = self.active_preview_path();
+        let blame_revision = self.project_git.content_revision;
         let flow = &mut self.project_git.flow;
         if flow.history_open && flow.history.is_none() && !flow.history_loading {
             flow.history_loading = true;
@@ -203,10 +236,13 @@ impl RootView {
             }
         }
         let flow = &mut self.project_git.flow;
+        if !flow.blame_on {
+            flow.blame = None;
+        }
         let wanted = preview.filter(|_| flow.blame_on);
-        if let Some(path) = wanted {
-            if flow.blame.as_ref().is_none_or(|view| view.path != path) {
-                flow.blame = Some(BlameView { path: path.clone(), lines: None });
+        if let Some((path, stamp)) = wanted {
+            if flow.blame.as_ref().is_none_or(|view| view.path != path || view.stamp != stamp || view.revision != blame_revision) {
+                flow.blame = Some(BlameView { path: path.clone(), stamp, revision: blame_revision, lines: None });
                 let location = project.location.clone();
                 cx.spawn(async move |view, cx| {
                     let target = path.clone();
@@ -216,7 +252,7 @@ impl RootView {
                         git_flow::blame(&dir, Path::new(name)).map(Arc::new)
                     }).await;
                     let _ = view.update(cx, |root, cx| {
-                        if let Some(blame) = root.project_git.flow.blame.as_mut().filter(|blame| blame.path == path) {
+                        if let Some(blame) = root.project_git.flow.blame.as_mut().filter(|blame| blame.path == path && blame.stamp == stamp && blame.revision == blame_revision) {
                             if let Err(error) = &result {
                                 root.last_error = Some(error.clone());
                             }
@@ -376,7 +412,7 @@ impl RootView {
                                 .text_size(theme::TEXT_MICRO).font_family(theme::font_mono()).child(format!("+{}", file.added))))
                             .when(file.removed > 0, |header| header.child(div().text_color(rgb(theme.danger))
                                 .text_size(theme::TEXT_MICRO).font_family(theme::font_mono()).child(format!("−{}", file.removed)))))
-                        .child(self.render_patch(index, file, 0, cx))
+                        .child(self.render_patch(index, file, 0, false, cx))
                 })).into_any_element(),
             })
             .into_any_element()
@@ -417,6 +453,7 @@ mod tests {
     fn added_lines_are_owned_by_whoever_was_working_when_they_appeared() {
         let mut flow = GitFlow::default();
         let path = Path::new("a.rs");
+        flow.set_root(Some("/repo".into()));
         flow.record(path, &diff("a.rs", &["let agent = 1;"]), true);
         flow.record(path, &diff("a.rs", &["let agent = 1;", "let mine = 2;"]), false);
         flow.record(path, &diff("a.rs", &["let agent = 1;", "let mine = 2;", "let later = 3;"]), true);
@@ -426,5 +463,10 @@ mod tests {
         assert_eq!(flow.is_ai(path, "}"), None);
         assert!(flow.tracks(path));
         assert!(!flow.tracks(Path::new("b.rs")));
+        flow.clear();
+        flow.set_root(Some("/other".into()));
+        assert!(!flow.tracks(path));
+        flow.set_root(Some("/repo".into()));
+        assert_eq!(flow.is_ai(path, "let agent = 1;"), Some(true));
     }
 }

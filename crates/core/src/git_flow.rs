@@ -187,6 +187,19 @@ fn default_branch(project: &ProjectDirectory) -> Option<String> {
     head.strip_prefix("origin/").map(str::to_owned)
 }
 
+/// ブランチを取り出している作業フォルダ。
+fn checkout_of(project: &ProjectDirectory, branch: &str) -> Result<Option<PathBuf>, String> {
+    let raw = text(git(project, &["worktree", "list", "--porcelain"])?);
+    Ok(worktree_of(&raw, branch))
+}
+
+fn worktree_of(raw: &str, branch: &str) -> Option<PathBuf> {
+    let wanted = format!("branch refs/heads/{branch}");
+    raw.split("\n\n").find(|block| block.lines().any(|line| line == wanted)).and_then(|block| {
+        block.lines().find_map(|line| line.strip_prefix("worktree ")).map(PathBuf::from)
+    })
+}
+
 fn keep_default_fresh(project: &ProjectDirectory) -> Result<String, String> {
     let default = default_branch(project).ok_or("既定ブランチがありません")?;
     git(project, &["fetch", "--prune", "origin"]).map_err(short_error)?;
@@ -196,6 +209,16 @@ fn keep_default_fresh(project: &ProjectDirectory) -> Result<String, String> {
         let clean = text(git(project, &["status", "--porcelain", "-uno"])?).is_empty();
         if state.operation.is_none() && clean && state.behind > 0 && state.ahead == 0 {
             git(project, &["merge", "--ff-only", "@{u}"]).map_err(short_error)?;
+            return Ok("最新にしました".into());
+        }
+        return Ok(String::new());
+    }
+    // 別の作業フォルダに取り出されているときは、そこが clean で早送りできるときだけ進む。
+    if let Some(dir) = checkout_of(project, &default)? {
+        let dir = dir.to_string_lossy().into_owned();
+        let clean = text(git(project, &["-C", &dir, "status", "--porcelain", "-uno"])?).is_empty();
+        let merging = git(project, &["-C", &dir, "rev-parse", "-q", "--verify", "MERGE_HEAD"]).is_ok();
+        if clean && !merging && git(project, &["-C", &dir, "merge", "--ff-only", "@{u}"]).is_ok() {
             return Ok("最新にしました".into());
         }
         return Ok(String::new());
@@ -229,7 +252,7 @@ fn operation_args(operation: Operation, verb: &'static str) -> Vec<&'static str>
 fn has_markers(path: &Path) -> bool {
     std::fs::read(path).is_ok_and(|bytes| {
         String::from_utf8_lossy(&bytes).lines().any(|line| {
-            line.starts_with("<<<<<<< ") || line == "=======" || line.starts_with(">>>>>>> ")
+            line.starts_with("<<<<<<< ") || line.starts_with(">>>>>>> ")
         })
     })
 }
@@ -432,6 +455,13 @@ pub fn blame(project: &ProjectDirectory, path: &Path) -> Result<Vec<BlameLine>, 
 mod tests {
     use super::*;
     use std::process::Command;
+
+    #[test]
+    fn finds_the_worktree_holding_a_branch() {
+        let raw = "worktree /repo\nHEAD aaa\nbranch refs/heads/main\n\nworktree /repo/wt\nHEAD bbb\nbranch refs/heads/hisyocode/x";
+        assert_eq!(worktree_of(raw, "main"), Some(PathBuf::from("/repo")));
+        assert_eq!(worktree_of(raw, "dev"), None);
+    }
 
     fn run_git(dir: &Path, args: &[&str]) {
         let status = Command::new("git").current_dir(dir)

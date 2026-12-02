@@ -201,8 +201,10 @@ impl RootView {
     }
 
     /// いま開いている手元のファイル。
-    pub(super) fn active_preview_path(&self) -> Option<std::path::PathBuf> {
-        self.active_file_preview().filter(|preview| !preview.remote).map(|preview| preview.file.path.clone())
+    /// 表示中のローカルファイルと、読み込んだ本文の識別子。読み直すと変わる。
+    pub(super) fn active_preview_path(&self) -> Option<(std::path::PathBuf, usize)> {
+        self.active_file_preview().filter(|preview| !preview.remote)
+            .map(|preview| (preview.file.path.clone(), Arc::as_ptr(&preview.text).cast::<u8>() as usize))
     }
 
     fn active_file_preview(&self) -> Option<&Rc<FilePreview>> {
