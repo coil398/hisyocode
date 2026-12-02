@@ -577,11 +577,11 @@ mod tests {
         assert_eq!(prefs.last_permission("claude"), None);
         assert!(prefs.remember_permission("claude", PermissionMode::Auto));
         assert!(!prefs.remember_permission("claude", PermissionMode::Auto));
-        assert!(prefs.remember_permission("codex", PermissionMode::FullAccess));
+        assert!(prefs.remember_permission("codex", PermissionMode::AutoReview));
         save(&home, &prefs).unwrap();
         let loaded = load(&home);
         assert_eq!(loaded.last_permission("claude"), Some(PermissionMode::Auto));
-        assert_eq!(loaded.last_permission("codex"), Some(PermissionMode::FullAccess));
+        assert_eq!(loaded.last_permission("codex"), Some(PermissionMode::AutoReview));
         // そのプロバイダーで選べないものは使わない。
         let mut prefs = loaded;
         prefs.remember_permission("opencode", PermissionMode::Auto);

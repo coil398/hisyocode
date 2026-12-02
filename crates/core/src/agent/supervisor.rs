@@ -257,6 +257,13 @@ impl Supervisor {
         self.start_inner(provider, params, HostOs::current(), LaunchId::New, Some(parent), Some((title, history)))
     }
 
+    fn check_permission_provider(provider: &ProviderId, mode: &PermissionMode) -> Result<(), AgentError> {
+        if *mode == PermissionMode::AutoReview && provider.as_str() != "codex" {
+            return Err(AgentError::Rejected { message: "Auto Review は Codex 専用です".into() });
+        }
+        Ok(())
+    }
+
     fn start_inner(
         &self,
         provider: &ProviderId,
@@ -266,6 +273,7 @@ impl Supervisor {
         parent: Option<ThreadId>,
         fork: Option<(String, Vec<ThreadEvent>)>,
     ) -> Result<ThreadId, AgentError> {
+        Self::check_permission_provider(provider, &params.permission_mode)?;
         let reg = self.registered.iter().find(|reg| &reg.id == provider).ok_or_else(|| {
             AgentError::NotFound { what: provider.0.clone() }.for_launch(provider, &params)
         })?;
@@ -418,20 +426,20 @@ impl Supervisor {
         parts: &[super::PromptPart],
         options: &super::TurnOptions,
     ) -> Result<(), AgentError> {
-        self.running(thread_id)?.send_prompt_with_options(parts, options)?;
+        let (provider, live) = self.running_with_provider(thread_id)?;
+        if let Some(mode) = &options.permission_mode {
+            Self::check_permission_provider(&provider, mode)?;
+        }
+        live.send_prompt_with_options(parts, options)?;
         if let Some(text) = parts.iter().find_map(|part| match part {
             super::prompt::PromptPart::Text(text) if !text.trim().is_empty() => Some(text.as_str()),
             _ => None,
         }) {
             self.record_prompt_title(thread_id, text);
         }
-        let provider = self.lock().sessions.iter().find(|session| &session.thread_id == thread_id)
-            .map(|session| session.provider.clone());
-        if let Some(provider) = provider {
-            for part in parts {
-                if let super::PromptPart::LocalImage { path } = part {
-                    deliver(&self.inner, thread_id, &provider, AgentEvent::Attachment { path: path.clone() });
-                }
+        for part in parts {
+            if let super::PromptPart::LocalImage { path } = part {
+                deliver(&self.inner, thread_id, &provider, AgentEvent::Attachment { path: path.clone() });
             }
         }
         Ok(())
@@ -568,7 +576,9 @@ impl Supervisor {
     }
 
     pub fn set_permission_mode(&self, thread_id: &ThreadId, mode: &PermissionMode) -> Result<(), AgentError> {
-        self.running(thread_id)?.set_permission_mode(mode)?;
+        let (provider, live) = self.running_with_provider(thread_id)?;
+        Self::check_permission_provider(&provider, mode)?;
+        live.set_permission_mode(mode)?;
         if let Some(session) = self.lock().sessions.iter_mut().find(|session| &session.thread_id == thread_id) {
             session.params.permission_mode = mode.clone();
         }
@@ -878,7 +888,7 @@ impl Supervisor {
         let inner = Arc::downgrade(&self.inner);
         self.subscribe(Arc::new(move |event| {
             let id = &event.thread_id;
-            let (hint, hide_empty) = inner.upgrade().and_then(|inner| {
+            let (hint, hide_empty, auto_review) = inner.upgrade().and_then(|inner| {
                 let guard = lock_of(&inner);
                 let session = find(&guard.sessions, id)?;
                 let hide_empty = session.params.resume_native_id.is_none()
@@ -893,8 +903,13 @@ impl Supervisor {
                     location: Some(session.params.location.clone()),
                     parent: session.parent.as_ref().map(|parent| parent.0.clone()),
                     title: session.prompt_title.clone(),
-                }, hide_empty))
-            }).map(|(hint, hide_empty)| (Some(hint), hide_empty)).unwrap_or((None, false));
+                }, hide_empty, session.params.permission_mode == PermissionMode::AutoReview))
+            }).map(|(hint, hide_empty, auto_review)| (Some(hint), hide_empty, auto_review)).unwrap_or((None, false, false));
+            if auto_review && matches!(event.event, AgentEvent::Started { .. }) {
+                if let Err(error) = crate::threads::remember_auto_review(&base, id, event.at_ms) {
+                    crate::dlog::err("thread.permission", error);
+                }
+            }
             if let Err(error) = crate::event_replay::persist(&base, event, hint.as_ref()) {
                 crate::dlog::err("events.persist", &format!("thread={} {error}", id.0));
             }

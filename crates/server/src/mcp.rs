@@ -113,7 +113,7 @@ fn schema(name: &str) -> Value {
                 "provider":{"type":"string"}, "model":{"type":"string"}, "effort":{"type":"string"},
                 "account":{"type":"string","description":"アカウント名。空文字で既定アカウント。省略時は親スレッド、なければ同じプロバイダーで前回使ったアカウント、なければ設定の既定"},
                 "parent_thread_id":{"type":"string","description":"このスレッドと同じアカウントで起動する。account を指定したときはそちらを使う"},
-                "permission_mode":{"enum":["supervised","auto_edits","auto","full_access"]},
+                "permission_mode":{"enum":["supervised","auto_edits","auto_review","auto","full_access"],"description":"auto_review は Codex 専用"},
                 "prompt":{"type":"string","minLength":1}
             }),
             &["provider", "prompt"][..],
@@ -343,6 +343,7 @@ struct Launch {
 enum LaunchPermission {
     Supervised,
     AutoEdits,
+    AutoReview,
     Auto,
     FullAccess,
 }
@@ -821,6 +822,7 @@ fn launch(
     let permission = match args.permission_mode.unwrap_or(LaunchPermission::Supervised) {
         LaunchPermission::Supervised => PermissionMode::Supervised,
         LaunchPermission::AutoEdits => PermissionMode::AutoEdits,
+        LaunchPermission::AutoReview => PermissionMode::AutoReview,
         LaunchPermission::Auto => PermissionMode::Auto,
         LaunchPermission::FullAccess => PermissionMode::FullAccess,
     };
@@ -988,7 +990,7 @@ fn ensure_visible(home: &Path, session: &Session) -> Result<(), String> {
 
 fn resumed_permission(scope: Scope, saved: Option<PermissionMode>) -> PermissionMode {
     match (scope, saved) {
-        (Scope::Full, Some(PermissionMode::Auto)) => PermissionMode::Auto,
+        (Scope::Full, Some(mode @ (PermissionMode::Auto | PermissionMode::AutoReview))) => mode,
         _ => PermissionMode::Supervised,
     }
 }
@@ -998,9 +1000,27 @@ mod resume_permissions_tests {
     use super::*;
 
     #[test]
+    fn auto_review_launch_requires_full_scope_and_persists_the_codex_selection() {
+        use hisyocode_core::agent::{FakeAdapter, FakeScript};
+        let home = tempfile::tempdir().unwrap();
+        let mut script = FakeScript::new("native");
+        script.provider_id = Some("codex".into());
+        let supervisor = Supervisor::new(vec![Arc::new(FakeAdapter::new(script))]);
+        event_replay::persist_supervised(home.path().to_owned(), &supervisor);
+        let args = json!({"folder": home.path(), "provider": "codex", "permission_mode": "auto_review", "prompt": "hello"});
+        assert!(launch(&supervisor, home.path(), Scope::Supervised, parse(args.clone()).unwrap()).is_err());
+        let started = launch(&supervisor, home.path(), Scope::Full, parse(args).unwrap()).unwrap();
+        let id = started["thread_id"].as_str().unwrap();
+        let store = hisyocode_core::threads::MetaStore::load(home.path()).unwrap();
+        assert_eq!(store.threads[&ThreadKey(format!("codex/{id}"))].permission_mode, Some(PermissionMode::AutoReview));
+    }
+
+    #[test]
     fn full_connector_resumes_saved_auto_without_promoting_other_modes() {
         assert_eq!(resumed_permission(Scope::Full, Some(PermissionMode::Auto)), PermissionMode::Auto);
+        assert_eq!(resumed_permission(Scope::Full, Some(PermissionMode::AutoReview)), PermissionMode::AutoReview);
         for scope in [Scope::Read, Scope::Supervised] {
+            assert_eq!(resumed_permission(scope, Some(PermissionMode::AutoReview)), PermissionMode::Supervised);
             assert_eq!(resumed_permission(scope, Some(PermissionMode::Auto)), PermissionMode::Supervised);
         }
         for saved in [None, Some(PermissionMode::Supervised), Some(PermissionMode::FullAccess)] {

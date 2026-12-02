@@ -16,6 +16,7 @@
 //! |------------------|----------------|----------------------|-------------------|
 //! | Supervised       | untrusted      | read-only            | user              |
 //! | AutoEdits        | on-request     | workspace-write      | user              |
+//! | AutoReview       | on-request     | workspace-write      | auto_review       |
 //! | Auto             | never          | workspace-write      | user              |
 //! | FullAccess       | never          | danger-full-access   | user              |
 //!
@@ -385,14 +386,7 @@ impl CodexLive {
         self.tier_catalog.apply(&self.rpc, &mut params, Some(&model), options.service_tier);
         let mode = options.permission_mode.clone().or_else(|| lock(&self.state).permission_mode.clone());
         if let Some(mode) = mode {
-            let (approval, sandbox) = permission_policy(&mode);
-            let sandbox = match sandbox {
-                "read-only" => "readOnly",
-                "workspace-write" => "workspaceWrite",
-                _ => "dangerFullAccess",
-            };
-            params["approvalPolicy"] = json!(approval);
-            params["sandboxPolicy"] = json!({"type": sandbox});
+            apply_turn_permission(&mut params, &mode);
         }
         self.rpc.request_until_closed("turn/start", params).map_err(map_rpc)?;
         *lock(&self.current_model) = model;
@@ -530,6 +524,8 @@ fn start_live(
         decisions: HashMap::new(),
         unknown: AtomicU64::new(0),
         stopped: false,
+        // Overrides are only needed after a change. The first turn inherits the
+        // thread configuration, including its additional writable roots.
         permission_mode: None,
     }));
 
@@ -629,11 +625,11 @@ fn thread_revert_params(thread_id: &str, before_turn_id: &str) -> Result<(&'stat
 }
 
 fn thread_open_params(params: &StartParams, cwd: &str) -> (&'static str, Value) {
-    let (policy, sandbox) = permission_policy(&params.permission_mode);
+    let (policy, sandbox, reviewer) = permission_policy(&params.permission_mode);
     let mut body = json!({
         "cwd": cwd,
         "approvalPolicy": policy,
-        "approvalsReviewer": "user",
+        "approvalsReviewer": reviewer,
         "sandbox": sandbox,
     });
     if !params.additional_folders.is_empty() {
@@ -667,13 +663,26 @@ fn thread_open_params(params: &StartParams, cwd: &str) -> (&'static str, Value) 
     ("thread/start", body)
 }
 
+fn apply_turn_permission(params: &mut Value, mode: &PermissionMode) {
+    let (approval, _, reviewer) = permission_policy(mode);
+    let sandbox = match mode {
+        PermissionMode::Supervised => "readOnly",
+        PermissionMode::AutoEdits | PermissionMode::AutoReview | PermissionMode::Auto => "workspaceWrite",
+        PermissionMode::FullAccess => "dangerFullAccess",
+    };
+    params["approvalsReviewer"] = json!(reviewer);
+    params["approvalPolicy"] = json!(approval);
+    params["sandboxPolicy"] = json!({"type": sandbox});
+}
+
 /// Supervised は承認を必ず hisyocode へ届ける。
-pub fn permission_policy(mode: &PermissionMode) -> (&'static str, &'static str) {
+fn permission_policy(mode: &PermissionMode) -> (&'static str, &'static str, &'static str) {
     match mode {
-        PermissionMode::Supervised => ("untrusted", "read-only"),
-        PermissionMode::AutoEdits => ("on-request", "workspace-write"),
-        PermissionMode::Auto => ("never", "workspace-write"),
-        PermissionMode::FullAccess => ("never", "danger-full-access"),
+        PermissionMode::Supervised => ("untrusted", "read-only", "user"),
+        PermissionMode::AutoEdits => ("on-request", "workspace-write", "user"),
+        PermissionMode::AutoReview => ("on-request", "workspace-write", "auto_review"),
+        PermissionMode::Auto => ("never", "workspace-write", "user"),
+        PermissionMode::FullAccess => ("never", "danger-full-access", "user"),
     }
 }
 
@@ -1836,22 +1845,48 @@ mod tests {
     }
 
     #[test]
+    fn auto_review_open_and_turn_overrides() {
+        let mut start = sample_start("/project");
+        start.permission_mode = PermissionMode::AutoReview;
+        for method in ["thread/start", "thread/resume", "thread/fork"] {
+            start.resume_native_id = (method == "thread/resume").then(|| "thread".into());
+            start.fork_from_native_id = (method == "thread/fork").then(|| "thread".into());
+            let (sent, params) = thread_open_params(&start, "/project");
+            assert_eq!(sent, method);
+            assert_eq!(params["approvalPolicy"], "on-request");
+            assert_eq!(params["sandbox"], "workspace-write");
+            assert_eq!(params["approvalsReviewer"], "auto_review");
+        }
+        let mut turn = turn_start_params("thread", "hello", None);
+        for (mode, policy, reviewer) in [
+            (PermissionMode::AutoReview, "on-request", "auto_review"),
+            (PermissionMode::AutoEdits, "on-request", "user"),
+            (PermissionMode::Auto, "never", "user"),
+        ] {
+            apply_turn_permission(&mut turn, &mode);
+            assert_eq!(turn["sandboxPolicy"], json!({"type":"workspaceWrite"}));
+            assert_eq!(turn["approvalPolicy"], policy);
+            assert_eq!(turn["approvalsReviewer"], reviewer);
+        }
+    }
+
+    #[test]
     fn permission_mode_maps_to_schema_enums() {
         assert_eq!(
             permission_policy(&PermissionMode::Supervised),
-            ("untrusted", "read-only")
+            ("untrusted", "read-only", "user")
         );
         assert_eq!(
             permission_policy(&PermissionMode::AutoEdits),
-            ("on-request", "workspace-write")
+            ("on-request", "workspace-write", "user")
         );
         assert_eq!(
             permission_policy(&PermissionMode::Auto),
-            ("never", "workspace-write")
+            ("never", "workspace-write", "user")
         );
         assert_eq!(
             permission_policy(&PermissionMode::FullAccess),
-            ("never", "danger-full-access")
+            ("never", "danger-full-access", "user")
         );
     }
 

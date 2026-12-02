@@ -521,6 +521,19 @@ fn next_pin(threads: &BTreeMap<ThreadKey, ThreadMeta>, key: &ThreadKey) -> u32 {
     }
 }
 
+/// Seed the same per-thread choice that desktop, web and MCP read on resume.
+pub(crate) fn remember_auto_review(base: &Path, id: &crate::agent::ThreadId, now: Timestamp) -> Result<(), &'static str> {
+    let key = ThreadKey(format!("codex/{}", id.0));
+    let mut store = MetaStore::load(base)?;
+    let mut meta = store.threads.remove(&key).unwrap_or_default();
+    if meta.permission_mode.is_none() {
+        meta.permission_mode = Some(crate::session::PermissionMode::AutoReview);
+        meta.changed_at = now;
+        MetaStore::save_changes(base, &[(key, Some(meta))])?;
+    }
+    Ok(())
+}
+
 pub fn threads_path(base: &Path) -> PathBuf {
     base.join(".hisyocode").join("threads.json")
 }

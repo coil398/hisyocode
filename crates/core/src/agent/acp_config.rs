@@ -36,6 +36,7 @@ impl SessionConfig {
 
     pub(super) fn permission_request(&self, session_id: &str, mode: &PermissionMode) -> Option<OptionRequest> {
         let (primary, fallback): (&[&str], &[&str]) = match mode {
+            PermissionMode::AutoReview => return None,
             PermissionMode::Supervised => (&["ask", "default", "supervised", "manual"], &[]),
             PermissionMode::AutoEdits => (&["accept-edits", "auto-edits"], &["ask", "default", "supervised", "manual"]),
             PermissionMode::Auto => (&["auto"], &["ask", "default", "supervised", "manual"]),

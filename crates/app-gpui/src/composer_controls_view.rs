@@ -115,7 +115,7 @@ enum PermissionDisplay {
 fn permission_icon(mode: &PermissionMode) -> Icon {
     match mode {
         PermissionMode::Supervised => Icon::Shield,
-        PermissionMode::AutoEdits | PermissionMode::Auto => Icon::ShieldCheck,
+        PermissionMode::AutoEdits | PermissionMode::AutoReview | PermissionMode::Auto => Icon::ShieldCheck,
         PermissionMode::FullAccess => Icon::ShieldAlert,
     }
 }

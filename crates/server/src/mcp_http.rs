@@ -1280,6 +1280,10 @@ mod tests {
             client.call(&supervised, "thread_launch", bypass)["isError"],
             true
         );
+        let review = json!({"folder":home,"provider":"codex","prompt":"begin","permission_mode":"auto_review"});
+        assert_eq!(client.call(&supervised, "thread_launch", review)["isError"], true);
+        let wrong_provider = json!({"folder":home,"provider":"fake","prompt":"begin","permission_mode":"auto_review"});
+        assert_eq!(client.call(&full, "thread_launch", wrong_provider)["isError"], true);
         let launched = ok(&supervised, "thread_launch", args);
         let id = launched["thread_id"].as_str().unwrap();
         let waiting = ok(

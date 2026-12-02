@@ -153,7 +153,7 @@ impl Composer {
     pub fn cycle_permission(&mut self) {
         self.permission = match self.permission {
             PermissionMode::Supervised => PermissionMode::AutoEdits,
-            PermissionMode::AutoEdits => PermissionMode::Auto,
+            PermissionMode::AutoEdits | PermissionMode::AutoReview => PermissionMode::Auto,
             PermissionMode::Auto => PermissionMode::FullAccess,
             PermissionMode::FullAccess => PermissionMode::Supervised,
         };

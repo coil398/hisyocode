@@ -3477,15 +3477,16 @@ mod tests {
         let mut root = RootView::with_sessions(vec![thread.clone()]);
         root.list.select(0);
         assert_eq!(root.current_permission(), PermissionMode::Supervised);
+        assert!(root.composer_permissions().contains(&PermissionMode::AutoReview));
         // 既存スレッドで選んでも、新規スレッドの初期値として覚える。
-        root.set_composer_permission(PermissionMode::Auto);
-        assert_eq!(root.fill.prefs.last_permission("codex"), Some(PermissionMode::Auto));
+        root.set_composer_permission(PermissionMode::AutoReview);
+        assert_eq!(root.fill.prefs.last_permission("codex"), Some(PermissionMode::AutoReview));
         root.open_new_thread().unwrap();
-        assert_eq!(root.current_permission(), PermissionMode::Auto);
+        assert_eq!(root.current_permission(), PermissionMode::AutoReview);
         root.set_composer_permission(PermissionMode::FullAccess);
         root.close_new_thread();
         // 既存スレッドは自分の権限のまま。
-        assert_eq!(root.current_permission(), PermissionMode::Auto);
+        assert_eq!(root.current_permission(), PermissionMode::AutoReview);
         hisyocode_core::ui_prefs::save(&home, &root.fill.prefs).unwrap();
 
         let mut reopened = RootView::with_sessions(vec![thread]);

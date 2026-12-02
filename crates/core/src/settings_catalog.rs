@@ -625,6 +625,7 @@ pub fn permission_text(mode: &crate::session::PermissionMode) -> (&'static str, 
     match mode {
         Supervised => ("毎回確認", "編集もコマンドも毎回確認"),
         AutoEdits => ("編集のみ自動", "ファイルの編集は自動、コマンドは確認"),
+        AutoReview => ("Auto Review", "承認が必要な操作は Codex が審査して許可または拒否"),
         Auto => ("自動判定", "危険な操作だけ確認"),
         FullAccess => ("確認なし", "すべての操作を確認なしで実行"),
     }
@@ -1131,6 +1132,9 @@ impl Row {
 }
 
 pub fn set_permission(home: &Path, mode: crate::session::PermissionMode) -> Result<(), String> {
+    if !crate::mode_filter::ALL.contains(&mode) {
+        return Err("この承認方法は共通の既定に設定できません".into());
+    }
     let mut defaults = defaults::load(home);
     defaults.set_permission_mode(mode);
     defaults::save(home, &defaults)

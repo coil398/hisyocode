@@ -1082,7 +1082,7 @@ fn restore_permission(value: &Value, proc: &ChildProc, state: &Arc<Mutex<LiveSta
 
 pub fn permission_flag(mode: &PermissionMode) -> Option<&'static str> {
     match mode {
-        PermissionMode::Supervised => None,
+        PermissionMode::Supervised | PermissionMode::AutoReview => None,
         PermissionMode::AutoEdits => Some("acceptEdits"),
         PermissionMode::Auto => Some("auto"),
         PermissionMode::FullAccess => Some("bypassPermissions"),

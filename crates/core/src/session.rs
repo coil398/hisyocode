@@ -323,6 +323,7 @@ pub enum ApprovalKind {
 pub enum PermissionMode {
     Supervised,
     AutoEdits,
+    AutoReview,
     Auto,
     FullAccess,
 }
