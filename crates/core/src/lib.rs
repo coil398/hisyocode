@@ -88,6 +88,8 @@ pub mod thread_details;
 pub mod session_hooks;
 pub mod session_prompts;
 pub mod project_ports;
+pub mod devices;
+pub mod screen_record;
 pub mod presets;
 pub mod file_seen;
 pub mod announce;

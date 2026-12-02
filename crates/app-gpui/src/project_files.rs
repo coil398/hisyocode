@@ -227,6 +227,7 @@ impl RootView {
                 Focus::Files
                     | Focus::FileFilter
                     | Focus::BrowserAddress
+                    | Focus::DeviceText
                     | Focus::IssueSearch
                     | Focus::HermesPanel
             ) {

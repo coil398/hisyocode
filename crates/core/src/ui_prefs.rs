@@ -65,6 +65,7 @@ pub enum PanelTab {
     Actions,
     Hermes,
     Mcp,
+    Devices,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
