@@ -168,6 +168,10 @@ impl Page {
                     ],
                 ),
                 Group::Settings(
+                    "作業の継続",
+                    &[Row("settings.toggleKeepAwake", "作業中は PC をスリープさせない", "")],
+                ),
+                Group::Settings(
                     "自動アーカイブ",
                     &[
                         Row(

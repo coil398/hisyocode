@@ -224,6 +224,9 @@ pub struct UiPrefs {
     pub show_working: bool,
     #[serde(default = "show_resources_by_default")]
     pub show_resources: bool,
+    /// AI が作業している間は PC をスリープさせない。
+    #[serde(default = "keep_awake_by_default")]
+    pub keep_awake: bool,
     /// Steer を既定にする。cap が無いときは使わない。
     #[serde(default)]
     pub prefer_steer: bool,
@@ -270,6 +273,7 @@ impl Default for UiPrefs {
             reduced_motion: ReducedMotion::default(),
             show_working: show_working_by_default(),
             show_resources: show_resources_by_default(),
+            keep_awake: keep_awake_by_default(),
             prefer_steer: false,
             shift_enter_sends: false,
             cache_compact: CacheCompactPrefs::default(),
@@ -312,6 +316,8 @@ impl UiPrefs {
 fn show_working_by_default() -> bool { true }
 
 fn show_resources_by_default() -> bool { true }
+
+fn keep_awake_by_default() -> bool { true }
 
 fn claude_auto_compact_by_default() -> bool { true }
 

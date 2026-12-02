@@ -208,6 +208,8 @@ pub(crate) mod live_duration;
 
 #[path = "resources_view.rs"]
 mod resources_view;
+#[path = "ops.rs"]
+mod ops;
 
 #[path = "side_session.rs"]
 mod side_session;
@@ -588,6 +590,7 @@ pub struct RootView {
     usage_page: usage_view::UsagePage,
     thread_accounts: BTreeMap<ThreadKey, Option<String>>,
     resources: resources_view::ResourcesView,
+    ops: ops::Ops,
     pub fanout_models: String,
     pub export_dest: Option<std::path::PathBuf>,
     pub last_export: Option<std::path::PathBuf>,
@@ -907,6 +910,7 @@ impl RootView {
             thread_accounts: BTreeMap::new(),
             usage_page: usage_view::UsagePage::with_tab(usage_tab),
             resources: Default::default(),
+            ops: Default::default(),
             fanout_models: String::new(),
             export_dest: None,
             last_export: None,
@@ -1478,6 +1482,11 @@ impl RootView {
             "settings.toggleResources" => {
                 self.fill.prefs.show_resources = !self.fill.prefs.show_resources;
                 self.resources.close_card();
+                self.save_ui_preferences()
+            }
+            "settings.toggleKeepAwake" => {
+                self.fill.prefs.keep_awake = !self.fill.prefs.keep_awake;
+                self.sync_keep_awake();
                 self.save_ui_preferences()
             }
             "settings.close" => {
@@ -9807,6 +9816,7 @@ fn start_refresh_tick(window: &mut Window, cx: &mut Context<RootView>) {
                     return;
                 }
                 root.refresh_resources(cx);
+                root.sync_keep_awake();
                 #[cfg(windows)]
                 root.open_unread_notification(handle, cx);
                 let models = {

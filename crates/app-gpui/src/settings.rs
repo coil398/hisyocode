@@ -2043,6 +2043,7 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
         }
         "language" => setting_value("日本語", theme).into_any_element(),
         "settings.toggleResources" => toggle(cx, id, label, root.fill.prefs.show_resources, theme, id).into_any_element(),
+        "settings.toggleKeepAwake" => toggle(cx, id, label, root.fill.prefs.keep_awake, theme, id).into_any_element(),
         "workspace.toggleGrouping" => toggle(cx, id, label, root.workspace_grouped(), theme, id).into_any_element(),
         "titles.setInstructions" => commands(cx, &[("titles.setInstructions", "編集")], theme).into_any_element(),
         "features.toggleWorking" => toggle(cx, id, label, root.fill.prefs.show_working, theme, id).into_any_element(),
@@ -4127,6 +4128,7 @@ mod tests {
                     "features.toggleAutoSettle",
                     "features.toggleAutoArchive",
                     "auto-archive-after",
+                    "settings.toggleKeepAwake",
                     "composer.toggleAutoCompact",
                     "features.toggleCacheCompact",
                     "compaction-details",
