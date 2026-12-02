@@ -100,6 +100,12 @@ pub(super) struct WindowWidths {
     pub(super) sidebar: f32,
     pub(super) panel: f32,
     pub(super) full_panel: f32,
+    /// 右パネルを会話の上に重ねる（狭い窓）。
+    pub(super) panel_overlay: bool,
+    /// 会話の右に並べるサイドセッション列の幅。0 なら閉じている。
+    pub(super) side: f32,
+    /// サイドセッション列を会話の上に重ねる。
+    pub(super) side_overlay: bool,
     pub(super) conversation: f32,
     pub(super) content: f32,
 }
@@ -131,7 +137,12 @@ impl RootView {
         let sidebar = self.sidebar_width(available);
         let chat = available - sidebar;
         let panel = self.right_panel_width(chat);
-        let conversation = chat - panel;
+        let panel_overlay = available <= f32::from(crate::theme::NARROW_W);
+        let flowing_panel = if panel_overlay { 0. } else { panel };
+        let side = if self.side_session_shown() { side_session::SIDE_W.min(chat * 0.9) } else { 0. };
+        let side_overlay = side > 0.
+            && (panel_overlay || chat - flowing_panel - side < f32::from(crate::theme::SIDE_FLOW_MIN_W));
+        let conversation = chat - flowing_panel - if side_overlay { 0. } else { side };
         let gutter = f32::from(crate::theme::SP_4) * 2.;
         let content = (conversation - gutter).clamp(0., f32::from(crate::theme::CHAT_W));
         WindowWidths {
@@ -139,6 +150,9 @@ impl RootView {
             sidebar,
             panel,
             full_panel: self.right_panel_full_width(chat),
+            panel_overlay,
+            side,
+            side_overlay,
             conversation,
             content,
         }

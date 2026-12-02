@@ -136,6 +136,8 @@
     "layout": {
       "CHAT_W": "760px",
       "WIDE_W": "720px",
+      "NARROW_W": "1024px",
+      "SIDE_FLOW_MIN_W": "480px",
       "SETTINGS_W": "640px",
       "PALETTE_W": "512px",
       "PALETTE_TOP": "80px",
