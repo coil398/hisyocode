@@ -771,7 +771,12 @@ fn pump(
     for msg in incoming {
         match msg {
             Incoming::Notification { method, params } => {
-                match map_notification(&method, params.as_ref().unwrap_or(&Value::Null)) {
+                let params = params.as_ref().unwrap_or(&Value::Null);
+                let native_id = lock(&state).native_id.clone();
+                if !should_process_notification(&method, params, native_id.as_deref()) {
+                    continue;
+                }
+                match map_notification(&method, params) {
                     Mapped::Event(event) => {
                         let event = attach_decision(&state, event);
                         apply_state(&state, &event);
@@ -826,6 +831,14 @@ fn pump(
             }
         }
     }
+}
+
+// Ignore notifications from child threads while preserving thread resolution events.
+fn should_process_notification(method: &str, params: &Value, native_id: Option<&str>) -> bool {
+    if method == "serverRequest/resolved" {
+        return true;
+    }
+    !matches!((params["threadId"].as_str(), native_id), (Some(thread_id), Some(native_id)) if thread_id != native_id)
 }
 
 fn attach_decision(state: &Arc<Mutex<LiveState>>, event: AgentEvent) -> AgentEvent {
@@ -1732,6 +1745,30 @@ mod tests {
 
     fn ignored(method: &str, params: Value) -> bool {
         matches!(map_notification(method, &params), Mapped::Ignore)
+    }
+
+    #[test]
+    fn notification_thread_filter_keeps_parent_and_unscoped_events() {
+        assert!(should_process_notification(
+            "turn/started",
+            &json!({"threadId":"parent"}),
+            Some("parent"),
+        ));
+        assert!(!should_process_notification(
+            "turn/started",
+            &json!({"threadId":"child"}),
+            Some("parent"),
+        ));
+        assert!(should_process_notification(
+            "account/rateLimits/updated",
+            &json!({}),
+            Some("parent"),
+        ));
+        assert!(should_process_notification(
+            "serverRequest/resolved",
+            &json!({"threadId":"child"}),
+            Some("parent"),
+        ));
     }
 
     fn sample_start(cwd: &str) -> StartParams {
