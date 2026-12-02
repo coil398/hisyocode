@@ -996,7 +996,7 @@ impl RootView {
         }
     }
 
-    fn apply_color_theme(&mut self, preset: ThemePreset) -> Result<(), String> {
+    pub(crate) fn apply_color_theme(&mut self, preset: ThemePreset) -> Result<(), String> {
         self.settings.set_theme_preset(preset);
         self.save_state_file("preferences.theme.save", self.settings.theme_save())?;
         self.fill.note(format!("カラーセット: {}", preset.label()));

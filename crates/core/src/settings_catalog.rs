@@ -100,6 +100,7 @@ impl Page {
                     &[
                         Row("theme", "テーマ", ""),
                         Row("color-theme", "カラーセット", ""),
+                        Row("custom-theme", "独自テーマ", ""),
                         Row("text-size", "文字の大きさ", ""),
                         Row("reduced-motion", "アニメーションを減らす", ""),
                         Row("language", "言語", ""),

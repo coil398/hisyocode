@@ -34,6 +34,8 @@ pub enum ThemePreset {
     Codex,
     Antigravity,
     Grok,
+    /// 自分で作った・取り込んだテーマ。`custom_theme` の一覧の番号。
+    Custom(u8),
 }
 
 impl ThemePreset {
@@ -45,23 +47,25 @@ impl ThemePreset {
         Self::Grok,
     ];
 
-    pub const fn id(self) -> &'static str {
+    pub fn id(self) -> &'static str {
         match self {
             Self::Default => "default",
             Self::Claude => "claude",
             Self::Codex => "codex",
             Self::Antigravity => "antigravity",
             Self::Grok => "grok",
+            Self::Custom(index) => crate::custom_theme::get(index).map_or("default", |custom| custom.id),
         }
     }
 
-    pub const fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
             Self::Default => "標準",
             Self::Claude => "Claude",
             Self::Codex => "Codex",
             Self::Antigravity => "Antigravity",
             Self::Grok => "Grok",
+            Self::Custom(index) => crate::custom_theme::get(index).map_or("標準", |custom| custom.name),
         }
     }
 
@@ -71,7 +75,7 @@ impl ThemePreset {
             "codex" => Self::Codex,
             "antigravity" | "agy" => Self::Antigravity,
             "grok" => Self::Grok,
-            _ => Self::Default,
+            id => crate::custom_theme::find(id).map_or(Self::Default, Self::Custom),
         }
     }
 
@@ -81,7 +85,7 @@ impl ThemePreset {
             Self::Claude => Self::Codex,
             Self::Codex => Self::Antigravity,
             Self::Antigravity => Self::Grok,
-            Self::Grok => Self::Default,
+            Self::Grok | Self::Custom(_) => Self::Default,
         }
     }
 
@@ -92,11 +96,13 @@ impl ThemePreset {
             Self::Codex => 2,
             Self::Antigravity => 3,
             Self::Grok => 4,
+            Self::Custom(index) => 16 + index,
         }
     }
 
     const fn from_u8(v: u8) -> Self {
         match v {
+            16.. => Self::Custom(v - 16),
             1 => Self::Claude,
             2 => Self::Codex,
             3 => Self::Antigravity,
@@ -105,7 +111,12 @@ impl ThemePreset {
         }
     }
 
-    pub const fn theme(self, light: bool) -> Theme {
+    pub fn theme(self, light: bool) -> Theme {
+        if let Self::Custom(index) = self {
+            return crate::custom_theme::get(index)
+                .and_then(|custom| if light { custom.light } else { custom.dark })
+                .unwrap_or(if light { DEFAULT_LIGHT } else { DEFAULT_DARK });
+        }
         match (self, light) {
             (Self::Default, false) => DEFAULT_DARK,
             (Self::Default, true) => DEFAULT_LIGHT,
@@ -117,6 +128,7 @@ impl ThemePreset {
             (Self::Antigravity, true) => ANTIGRAVITY_LIGHT,
             (Self::Grok, false) => GROK_DARK,
             (Self::Grok, true) => GROK_LIGHT,
+            (Self::Custom(_), _) => unreachable!(),
         }
     }
 }
@@ -331,6 +343,59 @@ pub struct Theme {
 impl Global for Theme {}
 
 impl Theme {
+    /// WCAG 2.1 のコントラスト比。
+    pub fn contrast(a: u32, b: u32) -> f64 {
+        fn channel(c: u32) -> f64 {
+            let s = f64::from(c & 0xFF) / 255.0;
+            if s <= 0.03928 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
+        }
+        fn luminance(rgb: u32) -> f64 {
+            0.2126 * channel(rgb >> 16) + 0.7152 * channel(rgb >> 8) + 0.0722 * channel(rgb)
+        }
+        let (la, lb) = (luminance(a), luminance(b));
+        (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+    }
+
+    /// 面に対して基準（文字 4.5、枠・フォーカス 3.0）を満たさない組み合わせ。
+    pub fn contrast_issues(&self) -> Vec<String> {
+        let surfaces = [
+            ("サイドバー", self.bg[0]),
+            ("背景", self.bg[1]),
+            ("控えめな面", self.bg[2]),
+            ("カード", self.card),
+            ("コード面", self.log),
+        ];
+        let texts = [
+            ("文字", self.fg[0]),
+            ("補助文字", self.fg[1]),
+            ("弱い文字", self.fg[2]),
+            ("アクセント", self.accent),
+            ("実行中", self.success),
+            ("要確認", self.warn),
+            ("エラー", self.danger),
+            ("応答待ち", self.info),
+            ("待機", self.idle),
+            ("完了", self.done),
+        ];
+        let edges = [("フォーカス枠", self.ring), ("枠線", self.line_strong)];
+        let mut issues = Vec::new();
+        for (group, minimum) in [(&texts[..], 4.5), (&edges[..], 3.0)] {
+            for (name, color) in group {
+                for (surface, background) in surfaces {
+                    let ratio = Self::contrast(*color, background);
+                    if ratio < minimum {
+                        issues.push(format!("{name}と{surface}のコントラストが {ratio:.1}:1 です（{minimum:.1}:1 以上が必要）"));
+                    }
+                }
+            }
+        }
+        let ratio = Self::contrast(self.on_accent, self.accent);
+        if ratio < 4.5 {
+            issues.push(format!("アクセント上の文字のコントラストが {ratio:.1}:1 です（4.5:1 以上が必要）"));
+        }
+        issues
+    }
+
     pub fn scrim(self) -> Rgba {
         rgba((self.bg[1] << 8) | 0xB3)
     }
@@ -859,9 +924,42 @@ mod tests {
         let design: serde_json::Value =
             serde_json::from_str(include_str!("../../../design-system.config.json")).unwrap();
         let colors = &design["tokens"]["colors"];
+        let tokens_of = |theme: Theme| [
+            ("bg_rail", theme.bg[0]),
+            ("bg_canvas", theme.bg[1]),
+            ("bg_elevated", theme.bg[2]),
+            ("fg_primary", theme.fg[0]),
+            ("fg_secondary", theme.fg[1]),
+            ("fg_muted", theme.fg[2]),
+            ("card", theme.card),
+            ("log", theme.log),
+            ("line", theme.line),
+            ("line_strong", theme.line_strong),
+            ("ring", theme.ring),
+            ("accent", theme.accent),
+            ("on_accent", theme.on_accent),
+            ("success", theme.success),
+            ("warn", theme.warn),
+            ("danger", theme.danger),
+            ("info", theme.info),
+            ("idle", theme.idle),
+            ("done", theme.done),
+        ];
         for (mode, light) in [("dark", false), ("light", true)] {
             for (name, color) in tokens_of(ThemePreset::Default.theme(light)) {
                 assert_eq!(colors[mode][name], format!("#{color:06X}"), "{mode} {name}");
+            }
+        }
+        let presets = colors["presets"].as_object().unwrap();
+        assert_eq!(presets.len(), ThemePreset::ALL.len());
+        for preset in ThemePreset::ALL {
+            for (mode, light) in [("dark", false), ("light", true)] {
+                let values = &presets[preset.id()][mode];
+                let expected = tokens_of(preset.theme(light));
+                assert_eq!(values.as_object().unwrap().len(), expected.len(), "{} {mode}", preset.id());
+                for (name, color) in expected {
+                    assert_eq!(values[name], format!("#{color:06X}"), "{} {mode} {name}", preset.id());
+                }
             }
         }
 
@@ -903,27 +1001,6 @@ mod tests {
             ("TOUCH_TARGET", TOUCH_TARGET),
         ];
         let z = [
-        let tokens_of = |theme: Theme| [
-            ("bg_rail", theme.bg[0]),
-            ("bg_canvas", theme.bg[1]),
-            ("bg_elevated", theme.bg[2]),
-            ("fg_primary", theme.fg[0]),
-            ("fg_secondary", theme.fg[1]),
-            ("fg_muted", theme.fg[2]),
-            ("card", theme.card),
-            ("log", theme.log),
-            ("line", theme.line),
-            ("line_strong", theme.line_strong),
-            ("ring", theme.ring),
-            ("accent", theme.accent),
-            ("on_accent", theme.on_accent),
-            ("success", theme.success),
-            ("warn", theme.warn),
-            ("danger", theme.danger),
-            ("info", theme.info),
-            ("idle", theme.idle),
-            ("done", theme.done),
-        ];
             ("Z_INLINE", Z_INLINE),
             ("Z_FLOAT", Z_FLOAT),
             ("Z_POPOVER", Z_POPOVER),
@@ -950,18 +1027,6 @@ mod tests {
             ("motion-pulse", MOTION_PULSE),
             ("motion-delay-tooltip", MOTION_DELAY_TOOLTIP),
             ("motion-delay-skeleton", MOTION_DELAY_SKELETON),
-        let presets = colors["presets"].as_object().unwrap();
-        assert_eq!(presets.len(), ThemePreset::ALL.len());
-        for preset in ThemePreset::ALL {
-            for (mode, light) in [("dark", false), ("light", true)] {
-                let values = &presets[preset.id()][mode];
-                let expected = tokens_of(preset.theme(light));
-                assert_eq!(values.as_object().unwrap().len(), expected.len(), "{} {mode}", preset.id());
-                for (name, color) in expected {
-                    assert_eq!(values[name], format!("#{color:06X}"), "{} {mode} {name}", preset.id());
-                }
-            }
-        }
         ];
         assert_eq!(motion.as_object().unwrap().len(), durations.len() + 3);
         for (key, duration) in durations {
@@ -1026,75 +1091,10 @@ mod tests {
 
     #[test]
     fn wcag_aa_contrast_holds_for_both_themes() {
-        fn linear_channel(c: u32) -> f64 {
-            let s = (c as f64) / 255.0;
-            if s <= 0.03928 {
-                s / 12.92
-            } else {
-                ((s + 0.055) / 1.055).powf(2.4)
-            }
-        }
-        fn relative_luminance(rgb: u32) -> f64 {
-            let r = linear_channel((rgb >> 16) & 0xFF);
-            let g = linear_channel((rgb >> 8) & 0xFF);
-            let b = linear_channel(rgb & 0xFF);
-            0.2126 * r + 0.7152 * g + 0.0722 * b
-        }
-        fn contrast(a: u32, b: u32) -> f64 {
-            let la = relative_luminance(a);
-            let lb = relative_luminance(b);
-            let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
-            (hi + 0.05) / (lo + 0.05)
-        }
-
         for preset in ThemePreset::ALL {
             for light in [false, true] {
-                let mode = if light { "LIGHT" } else { "DARK" };
-                let name = format!("{} {mode}", preset.id());
-                let theme = preset.theme(light);
-                let surfaces = [
-                    ("bg[0]", theme.bg[0]),
-                    ("bg[1]", theme.bg[1]),
-                    ("bg[2]", theme.bg[2]),
-                    ("card", theme.card),
-                    ("log", theme.log),
-                ];
-                let texts = [
-                    ("fg[0]", theme.fg[0]),
-                    ("fg[1]", theme.fg[1]),
-                    ("fg[2]", theme.fg[2]),
-                    ("accent", theme.accent),
-                    ("success", theme.success),
-                    ("warn", theme.warn),
-                    ("danger", theme.danger),
-                    ("info", theme.info),
-                    ("idle", theme.idle),
-                    ("done", theme.done),
-                ];
-                for (t_name, fg_color) in texts {
-                    for (s_name, bg_color) in surfaces {
-                        let ratio = contrast(fg_color, bg_color);
-                        assert!(
-                            ratio >= 4.5,
-                            "{name} {t_name} (0x{fg_color:06X}) on {s_name} (0x{bg_color:06X}) contrast {ratio:.2} < 4.5"
-                        );
-                    }
-                }
-                let on_accent_ratio = contrast(theme.on_accent, theme.accent);
-                assert!(
-                    on_accent_ratio >= 4.5,
-                    "{name} on_accent on accent contrast {on_accent_ratio:.2} < 4.5"
-                );
-
-                for (u_name, ui_color) in [("ring", theme.ring), ("line_strong", theme.line_strong)] {
-                    for (s_name, bg_color) in surfaces {
-                        let ratio = contrast(ui_color, bg_color);
-                        assert!(
-                            ratio >= 3.0,
-                            "{name} {u_name} (0x{ui_color:06X}) on {s_name} (0x{bg_color:06X}) contrast {ratio:.2} < 3.0"
-                        );
-                    }
-                }
+                let issues = preset.theme(light).contrast_issues();
+                assert!(issues.is_empty(), "{} light={light}: {issues:?}", preset.id());
             }
         }
     }

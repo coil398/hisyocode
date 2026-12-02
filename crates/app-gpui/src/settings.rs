@@ -1983,7 +1983,7 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
         "color-theme" => {
             let choices = ui::segment_control("settings-color-theme", theme);
             choices
-                .row(ThemePreset::ALL.map(|preset| {
+                .row(ThemePreset::ALL.into_iter().chain(crate::custom_theme::all()).map(|preset| {
                     choices
                         .item(
                             preset.id(),
@@ -2004,6 +2004,49 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                             cx.notify();
                         }))
                 }))
+                .into_any_element()
+        }
+        "custom-theme" => {
+            let swatches = crate::custom_theme::ACCENTS.map(|(label, accent)| {
+                ui::compact_button(
+                    SharedString::from(format!("settings-custom-theme-{label}")),
+                    label,
+                    ButtonVariant::Secondary,
+                    false,
+                    true,
+                    theme,
+                )
+                .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
+                    let result = crate::custom_theme::create_accent(root.settings.theme_preset, label, accent);
+                    root.last_error = result.and_then(|preset| root.apply_color_theme(preset)).err();
+                    cx.set_global(Theme::current());
+                    cx.notify();
+                }))
+            });
+            div().flex().flex_wrap().items_center().justify_end().gap_1()
+                .children(swatches)
+                .child(control_button("settings-custom-theme-import", "取り込む", false, theme)
+                    .on_click(cx.listener(|_, _: &gpui::ClickEvent, _, cx| {
+                        let paths = cx.prompt_for_paths(gpui::PathPromptOptions {
+                            files: true, directories: false, multiple: false, prompt: Some("テーマ".into()),
+                        });
+                        cx.spawn(async move |this, cx| {
+                            let result = match paths.await {
+                                Ok(Ok(Some(paths))) => match paths.into_iter().next() {
+                                    Some(path) => cx.background_executor()
+                                        .spawn(async move { crate::custom_theme::import(&path) }).await,
+                                    None => return,
+                                },
+                                Ok(Err(_)) => Err("テーマのファイルを開けませんでした".to_owned()),
+                                _ => return,
+                            };
+                            let _ = this.update(cx, |root, cx| {
+                                root.last_error = result.and_then(|preset| root.apply_color_theme(preset)).err();
+                                cx.set_global(Theme::current());
+                                cx.notify();
+                            });
+                        }).detach();
+                    })))
                 .into_any_element()
         }
         "text-size" => {
@@ -4155,6 +4198,7 @@ mod tests {
                 &[
                     "theme",
                     "color-theme",
+                    "custom-theme",
                     "text-size",
                     "reduced-motion",
                     "language",

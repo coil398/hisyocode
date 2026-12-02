@@ -1203,7 +1203,7 @@ pub(crate) mod tests {
             if Instant::now() >= deadline { panic!("usage events missing: {:?}", window.events); }
             thread::sleep(Duration::from_millis(10));
         };
-        assert!(rows[0].starts_with("上限  5h 60%"));
+        assert!(rows[0].starts_with("上限  5 時間 40.0% 使用"), "{}", rows[0]);
         assert!(rows[1].contains("1.5k / 200k（1%）"));
         assert!(rows[1].contains("累計 入力 1.2k / 出力 200 / キャッシュ 300"));
         assert_eq!(rows[2], "コスト  未計算");
@@ -1234,7 +1234,7 @@ pub(crate) mod tests {
         assert_eq!(row.native_session_id.as_deref(), Some("native-1"));
         assert_eq!(row.location, Location::Native);
         panel.refresh();
-        assert_eq!(panel.usage_lines(), ["fake plus 5h 60%".to_string()]);
+        assert_eq!(panel.usage_lines(), ["fake Plus 5 時間 40.0% 使用".to_string()]);
 
         panel.select_thread(0);
         panel.draft = "hello".into();

@@ -2295,7 +2295,7 @@ mod limit_tests {
             root.list.select(index);
             let header = root.thread_header_data();
             assert_eq!(header.limits.unwrap().snapshot.windows[0].used_percent, expected);
-            assert!(header.usage.unwrap().lines.iter().any(|line| line.contains(&format!("残り {}%", 100. - expected))));
+            assert!(header.usage.unwrap().lines.iter().any(|line| line.contains(&format!("{expected:.1}% 使用"))));
         }
 
         // The saved thread must resolve the same account without a live ThreadInfo.
@@ -2410,7 +2410,7 @@ mod limit_tests {
         });
         draw(cx);
         let panel = cx.debug_bounds("thread-info-popover").unwrap();
-        for selector in ["thread-info-usage", "limit-window-5時間-32.0%", "limit-window-週間-13.0%",
+        for selector in ["thread-info-usage", "limit-window-5 時間-32.0%", "limit-window-週間-13.0%",
             "limit-age-4 分前", "limit-reset", "limit-spinner"]
         {
             assert!(panel.contains(&cx.debug_bounds(selector).unwrap().center()), "{selector}");
