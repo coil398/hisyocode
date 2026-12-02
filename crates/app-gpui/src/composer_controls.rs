@@ -2249,7 +2249,7 @@ impl RootView {
         let worktree = if self.fresh_worktree() {
             let project = self.terminal_project()?;
             let branch = self.new_thread.worktree_branch.clone();
-            let base = self.new_thread.worktree_base.as_ref().map(|name| format!("refs/heads/{name}"));
+            let base = self.new_thread.worktree_base.clone();
             Some((project, branch, base))
         } else {
             None

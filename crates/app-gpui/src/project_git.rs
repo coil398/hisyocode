@@ -287,7 +287,7 @@ impl RootView {
                 // git validates the new name when starting the worktree.
                 self.new_thread.worktree_branch = Some(name);
             } else {
-                self.new_thread.worktree_base = Some(name);
+                self.new_thread.worktree_base = Some(format!("refs/heads/{name}"));
             }
             return Ok(());
         }
@@ -352,6 +352,15 @@ impl RootView {
         Ok(())
     }
 
+    /// 入力したリモートブランチかコミットを worktree の起点にする。
+    pub(super) fn set_worktree_base(&mut self) -> Result<(), String> {
+        let project = self.terminal_project()?;
+        let base = hisyocode_core::github::resolve_start(&project, &self.palette_query())?;
+        self.new_thread.worktree_base = Some(base);
+        self.palette.close();
+        Ok(())
+    }
+
     pub(super) fn create_branch(&mut self) -> Result<(), String> {
         let name = self.palette_query();
         if name.is_empty() {
@@ -368,7 +377,7 @@ impl RootView {
         let worktree = self.new_thread.open && self.fresh_worktree();
         let current = branches.current.as_deref().unwrap_or("detached HEAD");
         let branch = if worktree {
-            self.new_thread.worktree_base.as_deref().unwrap_or(current)
+            self.new_thread.worktree_base.as_deref().map_or(current, base_label)
         } else {
             current
         };
@@ -438,6 +447,14 @@ impl RootView {
                             cx.notify();
                         }))
                 })))
+            .when(self.new_thread.open && self.fresh_worktree(), |picker| picker.child(
+                ui::menu_row("worktree-base", Some(Icon::GitBranch), "起点を指定", false, true, theme)
+                    .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
+                        root.project_git.picker = false;
+                        root.edit_settings_key("git.worktreeBase");
+                        root.ensure_focus(cx).focus(window);
+                        cx.notify();
+                    }))))
             .child(ui::menu_row("create-branch", Some(Icon::Plus), "新しいブランチ", false, true, theme)
                 .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
                     root.project_git.picker = false;
@@ -728,4 +745,10 @@ mod tests {
         assert_eq!(root.panel_tab(), Some(PanelTab::Diff));
         assert_eq!(RootView::with_sessions(sessions).panel_tab(), None);
     }
+}
+
+/// 起点の表示名。ローカルブランチは名前、コミットは先頭 8 文字。
+fn base_label(base: &str) -> &str {
+    let name = base.strip_prefix("refs/heads/").unwrap_or(base);
+    if name.len() == 40 && name.bytes().all(|b| b.is_ascii_hexdigit()) { &name[..8] } else { name }
 }

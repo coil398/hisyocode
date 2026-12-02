@@ -893,6 +893,28 @@ impl RootView {
         Ok(())
     }
 
+    fn start_worktree_thread(
+        &mut self,
+        repo: Repository,
+        source: github::WorktreeSource,
+        draft: String,
+        cx: &mut Context<Self>,
+    ) {
+        let target = repo.clone();
+        self.run_github(
+            move || github::worktree_start(&target, &source),
+            move |root, start| match root.github_draft(&repo, draft) {
+                Ok(()) => {
+                    root.new_thread.worktree = Some(true);
+                    root.new_thread.worktree_base = Some(start.base);
+                    root.new_thread.worktree_branch = Some(start.branch);
+                }
+                Err(error) => root.last_error = Some(error),
+            },
+            cx,
+        );
+    }
+
     fn ask_github_rerun(&mut self, repo: Repository, id: u64, name: &str) {
         self.github.rerun = Some((repo, id));
         self.pending_confirm = Some(PendingConfirm {
@@ -1352,6 +1374,8 @@ impl RootView {
             Data::Issue(issue) => {
                 let target = repo.clone();
                 let draft = format!("# {}\n\n{}", issue.title, issue.body);
+                let worktree_repo = target.clone();
+                let worktree_draft = draft.clone();
                 let url = issue_url(repo, issue.number, &issue.url);
                 let issue_item = LinkItem::github("Issue", issue.number, &issue.title, url);
                 let number = issue.number;
@@ -1491,6 +1515,22 @@ impl RootView {
                                 )),
                             )
                             .child({
+                                let worktree = worktree_repo.clone();
+                                let draft = worktree_draft.clone();
+                                icon_label_button(
+                                    "github-issue-worktree",
+                                    "worktree で新規スレッド",
+                                    Icon::GitBranch,
+                                    ButtonVariant::Secondary,
+                                    None,
+                                    theme,
+                                )
+                                .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                                    let source = github::WorktreeSource::Issue { number };
+                                    root.start_worktree_thread(worktree.clone(), source, draft.clone(), cx);
+                                }))
+                            })
+                            .child({
                                 let link = issue_link(issue, issue_url(repo, issue.number, &issue.url));
                                 let linked = thread_links.iter().any(|item| item.url == link.url);
                                 ui::compact_button(
@@ -1543,6 +1583,8 @@ impl RootView {
                     draft.push_str(&review_text);
                 }
                 let target = repo.clone();
+                let worktree_repo = target.clone();
+                let worktree_draft = draft.clone();
                 let checkout = repo.clone();
                 let branch = pr.head_ref_name.clone();
                 let number = pr.number;
@@ -1612,6 +1654,23 @@ impl RootView {
                                     },
                                 )),
                             )
+                            .child({
+                                let worktree = worktree_repo.clone();
+                                let draft = worktree_draft.clone();
+                                let branch = pr.head_ref_name.clone();
+                                icon_label_button(
+                                    "github-pr-worktree",
+                                    "worktree で新規スレッド",
+                                    Icon::GitBranch,
+                                    ButtonVariant::Secondary,
+                                    None,
+                                    theme,
+                                )
+                                .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                                    let source = github::WorktreeSource::Pull { number, branch: branch.clone(), fork };
+                                    root.start_worktree_thread(worktree.clone(), source, draft.clone(), cx);
+                                }))
+                            })
                             .child({
                                 let link = pull_link(pr);
                                 let linked = thread_links.iter().any(|item| item.url == link.url);

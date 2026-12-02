@@ -707,6 +707,64 @@ pub fn edit_issue(repo: &Repository, number: u64, edit: &IssueEdit) -> Result<()
     gh(repo, issue_edit_args(number, edit)?).map(drop)
 }
 
+/// worktree の起点にするもの。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WorktreeSource {
+    Pull { number: u64, branch: String, fork: bool },
+    Issue { number: u64 },
+}
+
+/// worktree を切る起点とブランチ名。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorktreeStart {
+    pub base: String,
+    pub branch: String,
+}
+
+/// PR は先頭コミットを取得して起点にし、Issue は既定ブランチを起点にする。
+pub fn worktree_start(repo: &Repository, source: &WorktreeSource) -> Result<WorktreeStart, String> {
+    let git = |args: &[&str]| project_git::git(&repo.project, args).map(|out| String::from_utf8_lossy(&out).trim().to_owned());
+    match source {
+        WorktreeSource::Pull { number, branch, fork } => {
+            let refspec = if repo.host == GitHost::GitLab {
+                format!("merge-requests/{number}/head")
+            } else {
+                format!("pull/{number}/head")
+            };
+            git(&["fetch", "origin", &refspec])?;
+            let base = git(&["rev-parse", "--verify", "FETCH_HEAD^{commit}"])?;
+            let local = project_git::branches(&repo.project)?.ok_or(UNSUPPORTED_ORIGIN)?.local;
+            let branch = if *fork || local.iter().any(|name| name == branch) {
+                format!("pr-{number}")
+            } else {
+                branch.clone()
+            };
+            Ok(WorktreeStart { base, branch })
+        }
+        WorktreeSource::Issue { number } => {
+            let default = pr_open::default_base(&repo.project);
+            let remote = format!("origin/{default}");
+            let base = if git(&["rev-parse", "--verify", "--quiet", &format!("{remote}^{{commit}}")]).is_ok() {
+                remote
+            } else {
+                default
+            };
+            Ok(WorktreeStart { base, branch: format!("issue-{number}") })
+        }
+    }
+}
+
+/// 手で入力したリモートブランチやコミットが解決できるか確かめる。
+pub fn resolve_start(project: &ProjectDirectory, text: &str) -> Result<String, String> {
+    let text = text.trim();
+    if text.is_empty() || text.starts_with('-') {
+        return Err("起点を入力".into());
+    }
+    project_git::git(project, &["rev-parse", "--verify", "--quiet", &format!("{text}^{{commit}}")])
+        .map(|_| text.to_owned())
+        .map_err(|_| format!("{text} が見つかりません"))
+}
+
 pub fn switch_pull(repo: &Repository, number: u64, branch: &str, fork: bool) -> Result<(), String> {
     let branches = project_git::branches(&repo.project)?.ok_or(UNSUPPORTED_ORIGIN)?;
     if !fork && branches.local.iter().any(|local| local == branch) {
@@ -1044,5 +1102,23 @@ mod tests {
                 == "salsa.debian.org"),
             Some((GitHost::GitLab, "salsa.debian.org/Org/Team/App".into()))
         );
+    }
+
+    #[test]
+    fn worktree_start_resolves_commits_and_issue_base() {
+        let dir = tempfile::Builder::new().prefix("worktree-start").tempdir().unwrap();
+        let project = ProjectDirectory::new(dir.path(), Location::Native).unwrap();
+        let git = |args: &[&str]| project_git::git(&project, args).unwrap();
+        git(&["init", "-q", "-b", "main"]);
+        std::fs::write(dir.path().join("a"), "a").unwrap();
+        git(&["add", "."]);
+        git(&["-c", "user.name=QA", "-c", "user.email=qa@example.invalid", "commit", "-qm", "first"]);
+        let head = String::from_utf8(git(&["rev-parse", "HEAD"])).unwrap();
+        assert_eq!(resolve_start(&project, &head[..8]).unwrap(), head[..8]);
+        assert!(resolve_start(&project, "origin/missing").is_err());
+        assert!(resolve_start(&project, "--output=x").is_err());
+        let repo = Repository { project, host: GitHost::GitHub, slug: "github.com/example-repo/app".into(), branch: None };
+        let start = worktree_start(&repo, &WorktreeSource::Issue { number: 7 }).unwrap();
+        assert_eq!(start, WorktreeStart { base: "main".into(), branch: "issue-7".into() });
     }
 }

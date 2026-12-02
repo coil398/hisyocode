@@ -1719,6 +1719,7 @@ impl RootView {
             "project.addExclude" => self.add_project_exclude(),
             "diff.toggle" => self.toggle_panel_tab(PanelTab::Diff),
             "git.createBranch" => self.create_branch(),
+            "git.worktreeBase" => self.set_worktree_base(),
             "diff.comment" => self.add_diff_comment(),
             "diff.deleteComment" => self.delete_diff_comment(),
             "action.add" => self.add_project_action(),
