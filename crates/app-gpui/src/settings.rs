@@ -992,6 +992,14 @@ pub(crate) struct PanelRequest {
     pub data_revision: (u64, u64, u64),
 }
 
+impl PanelRequest {
+    /// 読み込み中に変わる版（data_revision）以外が同じなら、その結果は今の画面に使える。
+    pub(crate) fn same_view(&self, other: &Self) -> bool {
+        self.generation == other.generation && self.page == other.page && self.cwd == other.cwd
+            && self.action_project == other.action_project && self.share_url == other.share_url
+    }
+}
+
 pub(crate) enum UsageInput {
     Pending,
     Saved(ModelSummary),
@@ -1826,7 +1834,10 @@ fn storage_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootVie
     let data = root.frame_data();
     let storage = &data.settings.storage;
     let mut lines = div().flex().flex_col().gap_2().mt_2()
-        .when(storage.is_empty(), |lines| lines.child(hint("使用量を読み込み中…", theme)));
+        .when(storage.is_empty(), |lines| {
+            let loaded = data.settings.request.as_ref().is_some_and(|request| request.page == Page::Data);
+            lines.child(hint(if loaded { "使用量を取得できませんでした" } else { "使用量を読み込み中…" }, theme))
+        });
     for (index, (inventory, plan)) in storage.iter().enumerate() {
         let selector = if index == 0 { "storage-organize".into() } else { format!("storage-organize-{index}") };
         let button = crate::ui::compact_button(
@@ -1875,10 +1886,11 @@ fn storage_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootVie
         }));
     div().id("settings-row-storage-organize").debug_selector(|| "settings-row-storage-organize".into())
         .flex().flex_col().py_2().gap_2()
-        .child(div().flex().items_center().justify_between()
-            .child(div().flex().flex_col().child(row.1).child(hint(row.2, theme)))
-            .child(auto_switch))
+        .child(div().flex().flex_col().child(row.1).child(hint(row.2, theme)))
         .child(lines)
+        .child(div().flex().items_center().justify_between().gap_2()
+            .child("この PC を自動で整理")
+            .child(auto_switch))
         .into_any_element()
 }
 
