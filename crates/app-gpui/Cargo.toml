@@ -13,6 +13,7 @@ base64 = "0.22"
 image = { version = "0.25", default-features = false, features = ["bmp", "png"] }
 gpui.workspace = true
 hisyocode-core.workspace = true
+hisyocode-voice = { path = "../voice" }
 dirs.workspace = true
 hisyocode-server = { path = "../server" }
 pulldown-cmark = { version = "0.13", default-features = false }

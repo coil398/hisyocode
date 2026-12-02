@@ -2364,6 +2364,37 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
             }));
             commands(cx, &[("models.setPrice", "価格を編集")], theme).into_any_element()
         }
+        "voice-input" => {
+            let size = root.voice_size();
+            let installed = root.voice_model_installed(size);
+            let sizes = ui::segment_control("settings-voice-model", theme);
+            let languages = ui::segment_control("settings-voice-language", theme);
+            let language = root.fill.prefs.voice.language.clone();
+            let download_label = match root.voice_downloading() {
+                Some((_, percent)) => format!("取得中 {percent}%"),
+                None => "モデルを取得".to_owned(),
+            };
+            div().flex().flex_wrap().justify_end().items_center().gap_2()
+                .child(sizes.row(hisyocode_voice::Size::ALL.map(|option| {
+                    sizes.item(option.id(), option.id(), option == size, true)
+                        .debug_selector(move || format!("settings-voice-model-{}", option.id()))
+                        .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
+                            root.last_error = root.set_voice_model(option).err();
+                            cx.notify();
+                        }))
+                })))
+                .child(languages.row([("ja", "日本語"), ("en", "English"), ("", "自動")].map(|(code, label)| {
+                    languages.item(SharedString::from(format!("voice-language-{code}")), label, language == code, true)
+                        .debug_selector(move || format!("settings-voice-language-{code}"))
+                        .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
+                            root.last_error = root.set_voice_language(code).err();
+                            cx.notify();
+                        }))
+                })))
+                .when(!installed, |row| row.child(crate::root::command_button(cx, "voice.download", &download_label, theme)))
+                .child(crate::root::command_button(cx, "voice.vocabulary", "語彙を編集", theme))
+                .into_any_element()
+        }
         "default-permission" => {
             let selected = frame.default_permission.as_ref().unwrap_or(&PermissionMode::Supervised);
             let choices = ui::segment_control("settings-permission", theme);
@@ -4137,6 +4168,7 @@ mod tests {
                     "default-permission",
                     "features.toggleAutoWorktree",
                     "features.toggleSendKey",
+                    "voice-input",
                     "features.toggleSuggest",
                     "features.toggleAutoTitle",
                     "titles.setInstructions",

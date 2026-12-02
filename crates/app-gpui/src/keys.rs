@@ -51,6 +51,8 @@ pub fn default_bindings() -> &'static [Binding] {
         Binding { keys: "cmd-shift-y", command: "approval.always" },
         Binding { keys: "ctrl-shift-m", command: "composer.modelPicker" },
         Binding { keys: "cmd-shift-m", command: "composer.modelPicker" },
+        Binding { keys: "ctrl-shift-d", command: "voice.toggle" },
+        Binding { keys: "cmd-shift-d", command: "voice.toggle" },
         Binding { keys: "ctrl-shift-e", command: "files.toggle" },
         Binding { keys: "cmd-shift-e", command: "files.toggle" },
         Binding { keys: "ctrl-w", command: "file.close" },

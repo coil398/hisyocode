@@ -421,7 +421,9 @@ pub fn commands() -> &'static [(&'static str, &'static str)] {
         ("update.install", "更新を入れる"),
         ("thread.pinDrag", "ピンのドラッグを開始"),
         ("thread.pinDrop", "ピンをドロップ"),
-        ("voice.start", "音声入力を開始"),
+        ("voice.toggle", "音声入力の開始・停止"),
+        ("voice.download", "音声入力のモデルを取得"),
+        ("voice.vocabulary", "音声入力の語彙を設定"),
         ("focus.cycle", "次の操作欄に移動"),
     ]
 }
@@ -471,6 +473,7 @@ pub(crate) fn argument_prompt(id: &str) -> Option<(&'static str, &'static str)> 
         "features.setArchiveAfter" => Some(("features.setArchiveAfter", "「3日」「12時間」のように入力して Enter（数字だけなら日）")),
         "titles.setInstructions" => Some(("titles.setInstructions", "タイトル生成の指示文を入力")),
         "acp.add" => Some(("acp.add", "copilot / gemini / qwen / pi、または id=... command=... args=... の形で入力")),
+        "voice.vocabulary" => Some(("voice.vocabulary", "語彙をカンマ区切りで入力")),
         "acp.remove" => Some(("acp.remove", "登録を外す名前を入力")),
         "instance.upsert" => Some(("instance.upsert", "id=... provider=... bin=... の形で入力")),
         "instance.remove" => Some(("instance.remove", "削除するインスタンス ID を入力")),

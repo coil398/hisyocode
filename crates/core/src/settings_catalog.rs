@@ -134,6 +134,7 @@ impl Page {
                             "Shift+Enter で送信",
                             "オフなら Enter で送信、Shift+Enter で改行",
                         ),
+                        Row("voice-input", "音声入力", ""),
                         Row(
                             "features.toggleSuggest",
                             "次に送る文を提案",

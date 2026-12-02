@@ -897,7 +897,6 @@ fn fill_commands_on_the_box(cx: &mut TestAppContext) {
     let home = IsolatedHome::new();
     std::env::set_var("HISYOCODE_CLAUDE", "/tmp/hisyocode-missing-claude");
     std::env::set_var("HISYOCODE_CODEX", "/tmp/hisyocode-missing-codex");
-    std::env::set_var("HISYOCODE_STT", "/tmp/hisyocode-missing-stt");
     let folder = home.dir.join("proj");
     std::fs::create_dir_all(&folder).unwrap();
     let mut sess = session("s1", "作業", folder.clone(), false);
@@ -966,8 +965,8 @@ fn fill_commands_on_the_box(cx: &mut TestAppContext) {
         model.dispatch("sidebar.widen").unwrap();
         assert!(model.fill.sidebar.width > 260);
         assert_eq!(
-            model.dispatch("voice.start").unwrap_err(),
-            "音声入力の実行ファイルがありません"
+            model.dispatch("voice.toggle").unwrap_err(),
+            "文字起こしのモデルを取得していません"
         );
         model.palette.query = "claude".into();
         model.dispatch("provider.login").unwrap();
@@ -1437,19 +1436,17 @@ esac"#,
         ),
     );
     let editor = stub_tool(&bin, "editor", &format!(r#"echo "editor $*" >> '{}'"#, log.display()));
-    let stt = stub_tool(&bin, "stt", &format!(r#"echo "stt" >> '{}'"#, log.display()));
     let claude = stub_tool(&bin, "claude", &format!(r#"echo "claude $*" >> '{}'"#, log.display()));
     let codex = stub_tool(&bin, "codex", &format!(r#"echo "codex $*" >> '{}'"#, log.display()));
     let file = project.join("README.md");
     std::fs::write(&file, "# demo\n").unwrap();
 
-    let prev: Vec<(&str, Option<OsString>)> = ["HISYOCODE_GH", "HISYOCODE_EDITOR", "HISYOCODE_STT", "HISYOCODE_CLAUDE", "HISYOCODE_CODEX"]
+    let prev: Vec<(&str, Option<OsString>)> = ["HISYOCODE_GH", "HISYOCODE_EDITOR", "HISYOCODE_CLAUDE", "HISYOCODE_CODEX"]
         .into_iter()
         .map(|key| (key, std::env::var_os(key)))
         .collect();
     set_os_env("HISYOCODE_GH", gh.as_os_str());
     set_os_env("HISYOCODE_EDITOR", editor.as_os_str());
-    set_os_env("HISYOCODE_STT", stt.as_os_str());
     set_os_env("HISYOCODE_CLAUDE", claude.as_os_str());
     set_os_env("HISYOCODE_CODEX", codex.as_os_str());
 
@@ -1501,10 +1498,6 @@ esac"#,
         model.dispatch("file.openEditor").unwrap();
         assert!(model.fill.status.clone().unwrap().starts_with("エディタで開きました: "));
 
-        // 24 音声入力
-        model.dispatch("voice.start").unwrap();
-        assert_eq!(model.fill.status.as_deref(), Some("音声入力を起動しました"));
-
         // 42 Git ホストのログイン: 公式 CLI の引数だけ
         model.palette.query = "github".into();
         model.dispatch("git.login").unwrap();
@@ -1529,7 +1522,6 @@ esac"#,
         "gh pr merge --squash",
         "gh issue create --title 表示が崩れる --body 再現手順",
         "editor ",
-        "stt",
         "gh auth login",
     ] {
         assert!(calls.contains(expected), "{expected} が呼ばれていません:\n{calls}");

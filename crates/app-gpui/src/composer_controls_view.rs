@@ -281,7 +281,7 @@ impl RootView {
                         (self.claude_auto_compact_available(), "composer.toggleAutoCompact",
                             "Claude の自動圧縮", Icon::Minimize2, self.fill.prefs.claude_auto_compact),
                         (true, "composer.toggleWysiwyg", "書式を表示", Icon::Eye, self.fill.prefs.composer_wysiwyg),
-                        (hisyocode_core::voice_input::command().is_some(), "voice.start", "音声入力を開始", Icon::MessageSquare, false),
+                        (true, "voice.toggle", if self.voice.recording() { "音声入力を止める" } else { "音声入力を開始" }, Icon::MessageSquare, self.voice.recording()),
                     ];
                     trigger.child(self.composer_popover(
                         Corner::BottomLeft,

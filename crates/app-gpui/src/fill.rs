@@ -184,7 +184,9 @@ impl RootView {
             "update.install" => self.request_app_update(true),
             "thread.pinDrag" => self.start_pin_drag(),
             "thread.pinDrop" => self.drop_pin(),
-            "voice.start" => self.start_voice(),
+            "voice.toggle" => self.toggle_voice(),
+            "voice.download" => self.download_voice_model(),
+            "voice.vocabulary" => self.set_voice_vocabulary(),
             "focus.cycle" => self.cycle_focus(),
             "composer.cyclePermission" => self.cycle_allowed_permission(),
             _ => return None,
@@ -968,21 +970,6 @@ impl RootView {
         let _ = target;
         self.fill.pin_drag = None;
         self.fill.note("ピンをドロップしました");
-        Ok(())
-    }
-
-    fn start_voice(&mut self) -> Result<(), String> {
-        let Some(cmd) = hisyocode_core::voice_input::command() else {
-            return Err(hisyocode_core::voice_input::missing_message().into());
-        };
-        if !hisyocode_core::voice_input::available(&cmd) {
-            return Err(hisyocode_core::voice_input::missing_message().into());
-        }
-        let child = hisyocode_core::sys::cmd(&cmd.program)
-            .spawn()
-            .map_err(|e| format!("起動できません: {e}"))?;
-        self.running_actions.insert((None, "voice-input".into()), child);
-        self.fill.note("音声入力を起動しました");
         Ok(())
     }
 
