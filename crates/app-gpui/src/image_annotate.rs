@@ -244,11 +244,11 @@ impl RootView {
                         root.composer.replace_attachment(&old, item);
                         root.close_annotation(window, cx);
                     }
-                    Err(_) => {
+                    Err(error) => {
                         if let Some(annotation) = &mut root.annotation {
                             annotation.saving = false;
                         }
-                        root.last_error = Some("画像を保存できませんでした".into());
+                        root.last_error = Some(format!("画像を保存できませんでした\n{error}"));
                     }
                 }
                 cx.notify();

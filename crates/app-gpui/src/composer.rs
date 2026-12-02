@@ -56,9 +56,14 @@ impl Attachment {
         if text.len() as u64 > ATTACH_MAX_BYTES {
             return Err("貼り付けが大きすぎます".into());
         }
-        let name: String = name.chars()
+        let (stem, extension) = match name.rsplit_once('.') {
+            Some((stem, extension)) => (stem, format!(".{extension}")),
+            None => (name, String::new()),
+        };
+        let stem: String = stem.chars()
             .map(|ch| if ch.is_whitespace() { '-' } else if ch.is_control() || "/\\:*?\"<>|".contains(ch) { '_' } else { ch })
             .take(60).collect();
+        let name = format!("{stem}{extension}");
         let clock = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH).map_err(|err| err.to_string())?.as_nanos();
         let dir = home.join(".hisyocode").join("attachments").join(format!("text-{}-{clock}", std::process::id()));
@@ -456,6 +461,11 @@ impl Composer {
         self.attachments = next.attachments;
         self.attachment_epoch += 1;
         previous
+    }
+
+    #[cfg(test)]
+    pub(crate) fn history_is_empty(&self) -> bool {
+        self.history.is_empty()
     }
 
     pub fn restore_stash(&mut self) -> Result<(), String> {

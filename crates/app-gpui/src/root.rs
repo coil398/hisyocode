@@ -2695,6 +2695,9 @@ impl RootView {
     }
 
     fn send_composer(&mut self) -> Result<(), String> {
+        if self.composer_secret() && self.composer_has_prompt() {
+            return self.answer_user_input();
+        }
         if self.queue_editing.is_some() {
             return self.queue_apply_edit();
         }
@@ -2725,6 +2728,9 @@ impl RootView {
     }
 
     fn send_and_new(&mut self) -> Result<(), String> {
+        if self.composer_secret() && self.composer_has_prompt() {
+            return self.answer_user_input();
+        }
         if self.queue_editing.is_some() {
             return self.queue_apply_edit();
         }
@@ -13861,7 +13867,7 @@ mod tests {
     type RecordedAnswers = Arc<std::sync::Mutex<Vec<(String, BTreeMap<String, Vec<String>>)>>>;
 
     /// 起動するとすぐ質問を出し、回答を記録するだけのアダプタ。
-    struct QuestionAdapter(RecordedAnswers);
+    struct QuestionAdapter(RecordedAnswers, bool);
     struct QuestionLive(RecordedAnswers, std::sync::mpsc::Sender<hisyocode_core::agent::AgentEvent>);
 
     impl hisyocode_core::agent::Adapter for QuestionAdapter {
@@ -13877,7 +13883,7 @@ mod tests {
             let option = |label: &str| InputOption { label: label.into(), description: format!("{label} の説明") };
             let questions = vec![
                 InputQuestion { id: "0".into(), header: "形式".into(), question: "どの形式？".into(),
-                    options: vec![option("要約"), option("詳細")], is_secret: false, is_other: true, multi_select: false },
+                    options: vec![option("要約"), option("詳細")], is_secret: self.1, is_other: true, multi_select: false },
                 InputQuestion { id: "1".into(), header: "節".into(), question: "どの節を入れる？".into(),
                     options: vec![option("序論"), option("本論"), option("結論")], is_secret: false, is_other: true, multi_select: true },
             ];
@@ -13912,7 +13918,7 @@ mod tests {
     #[gpui::test]
     fn question_options_answer_on_click_and_allow_several_choices(cx: &mut gpui::TestAppContext) {
         let recorded = RecordedAnswers::default();
-        let adapter = QuestionAdapter(recorded.clone());
+        let adapter = QuestionAdapter(recorded.clone(), false);
         let (view, cx) = cx.add_window_view(move |_, _| {
             let mut live = LivePanel::new(Box::new(crate::live::LocalAgent::new(vec![Arc::new(adapter)])));
             live.cwd = "/tmp/example".into();
@@ -13953,6 +13959,36 @@ mod tests {
             ("1".to_string(), vec!["序論".to_string(), "結論".to_string()]),
         ]))]);
         view.read_with(cx, |root, _| assert!(root.input_choices.is_empty() && root.input_answers.is_empty()));
+    }
+
+    #[gpui::test]
+    fn enter_answers_a_secret_question_without_sending_a_message(cx: &mut gpui::TestAppContext) {
+        let adapter = QuestionAdapter(RecordedAnswers::default(), true);
+        let (view, cx) = cx.add_window_view(move |_, _| {
+            let mut live = LivePanel::new(Box::new(crate::live::LocalAgent::new(vec![Arc::new(adapter)])));
+            live.cwd = "/tmp/example".into();
+            let id = live.start().unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while live.pending.is_empty() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                live.refresh();
+            }
+            let mut root = RootView::with_sessions(vec![session(&id.0, "質問", TurnStatus::WaitingApproval)]);
+            root.live = live;
+            root.list.select(0);
+            root
+        });
+        view.update(cx, |root, _| {
+            assert!(root.composer_secret());
+            root.composer.set_draft("sk-secret-value");
+            root.send_composer().unwrap();
+            assert!(root.composer.history_is_empty());
+        });
+        view.read_with(cx, |root, _| {
+            let saved = root.input_answers.values().next().expect("answer recorded");
+            assert_eq!(saved.values().next(), Some(&vec!["sk-secret-value".to_string()]));
+            assert!(root.composer.draft.is_empty());
+        });
     }
 
     #[test]

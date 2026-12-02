@@ -89,13 +89,36 @@ pub(super) fn from_file_changes(changes: &Value) -> Option<String> {
                 side(&mut out, '-', content());
             }
             _ => {
-                let patch = change.get("unified_diff").and_then(Value::as_str)?;
                 out.push_str(&format!("@@ {path}\n"));
-                // 先頭の `@@ -a,b +c,d @@` はそのまま、本文は元の印を使う。
+                let patch = change.get("unified_diff").and_then(Value::as_str).unwrap_or("");
+                // 先頭の `@@ -a,b +c,d @@` は省き、本文は元の印を使う。
                 for line in patch.lines() {
                     if line.starts_with("@@") {
                         continue;
                     }
+                    out.push_str(line);
+                    out.push('\n');
+                }
+            }
+        }
+    }
+    finish(out)
+}
+
+/// Codex の fileChange 項目の `changes`（`{path, diff, kind}` の配列）から作る。
+pub(super) fn from_item_changes(changes: &Value) -> Option<String> {
+    let mut out = String::new();
+    for change in changes.as_array()? {
+        let path = change.get("path").and_then(Value::as_str)?;
+        let body = change.get("diff").and_then(Value::as_str).unwrap_or("");
+        let kind = change.get("kind");
+        let kind = kind.and_then(|kind| kind.as_str().or_else(|| kind.get("type").and_then(Value::as_str)));
+        out.push_str(&format!("@@ {path}\n"));
+        match kind {
+            Some("add") => side(&mut out, '+', body),
+            Some("delete") => side(&mut out, '-', body),
+            _ => {
+                for line in body.lines().filter(|line| !line.starts_with("@@")) {
                     out.push_str(line);
                     out.push('\n');
                 }
