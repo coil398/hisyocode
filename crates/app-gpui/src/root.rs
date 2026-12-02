@@ -217,6 +217,8 @@ use side_session::SideSession;
 mod composer_controls;
 #[path = "composer_mention.rs"]
 mod composer_mention;
+#[path = "image_annotate.rs"]
+mod image_annotate;
 use composer_controls::{ComposerMenu, FreshLaunch, FreshThread, Picker};
 
 #[path = "provider_accounts.rs"]
@@ -625,6 +627,7 @@ pub struct RootView {
     file_tabs: BTreeMap<FileTabScope, FileTabs>,
     preview_loading: file_preview::PreviewLoading,
     pub(crate) lightbox: Option<crate::transcript_image::Lightbox>,
+    annotation: Option<image_annotate::Annotation>,
     attachment_jobs: composer_controls::AttachmentJobs,
     pub last_action: Option<hisyocode_core::project_actions::ActionOutput>,
     pub running_actions: BTreeMap<(Option<std::path::PathBuf>, String), std::process::Child>,
@@ -971,6 +974,7 @@ impl RootView {
             file_tabs: BTreeMap::new(),
             preview_loading: Default::default(),
             lightbox: None,
+            annotation: None,
             attachment_jobs: Default::default(),
             last_action: None,
             running_actions: BTreeMap::new(),
@@ -9167,7 +9171,7 @@ impl Render for RootView {
         }
         self.sync_folder_browser(cx);
         self.reset_tool_expansion_for_thread();
-        let hide_hover = self.lightbox.is_some() || self.settings.open || self.palette.open
+        let hide_hover = self.lightbox.is_some() || self.annotation.is_some() || self.settings.open || self.palette.open
             || self.pending_confirm.is_some() || self.thread_actions_open || self.sidebar_context.is_some();
         crate::theme::hide_hover_tooltips(cx, hide_hover);
         if hide_hover {
@@ -9184,7 +9188,9 @@ impl Render for RootView {
         self.sync_unread_visibility(window);
         let theme = Theme::current();
         let focus = self.ensure_focus(cx).tab_stop(self.settings.open);
-        if let Some(lightbox) = &self.lightbox {
+        if let Some(annotation) = &self.annotation {
+            annotation.focus(window);
+        } else if let Some(lightbox) = &self.lightbox {
             lightbox.focus(window);
         } else if std::mem::take(&mut self.settings.focus_nav) || window.focused(cx).is_none()
             || (self.focus != Focus::List && self.focus != Focus::Settings && self.input_target().is_some())
@@ -9272,7 +9278,7 @@ impl Render for RootView {
                     cx.notify();
                 }
                 let stroke = keystroke_label(&event.keystroke);
-                if this.image_key(&stroke, window, cx) {
+                if this.annotation_key(&stroke, window, cx) || this.image_key(&stroke, window, cx) {
                     cx.stop_propagation();
                 } else if stroke == "escape" && cx.stop_active_drag(window) {
                     cx.stop_propagation();
@@ -9593,7 +9599,8 @@ impl Render for RootView {
             .child(crate::mcp_settings::approval(self, theme, cx))
             .child(self.text_mouse_capture(cx))
             .children(self.render_context_menu(cx))
-            .children(self.render_image_lightbox(window, cx));
+            .children(self.render_image_lightbox(window, cx))
+            .children(self.render_annotation(window, cx));
         ui_diagnostics::TimedElement(body.into_element())
     }
 }
@@ -15388,6 +15395,47 @@ mod tests {
         assert!(cx.debug_bounds("slash-command-@README.md").is_none());
         cx.simulate_keystrokes("tab");
         view.read_with(cx, |root, _| assert_eq!(root.composer.draft, "見て @src/main.rs "));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    fn attached_image_opens_the_editor_and_done_swaps_in_the_drawn_copy(cx: &mut gpui::TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("hisyocode-annotate-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("shot.png");
+        image::RgbaImage::from_pixel(200, 100, image::Rgba([255, 255, 255, 255])).save(&source).unwrap();
+        let (base, attached) = (dir.clone(), source.clone());
+        let (view, cx) = cx.add_window_view(move |_, _| {
+            let mut root = RootView::with_sessions(Vec::new());
+            root.term_base = Some(base);
+            root.new_thread.open = true;
+            root.composer.attachments.push(Attachment::read(&attached, true).unwrap());
+            root
+        });
+        cx.simulate_resize(gpui::size(px(960.), px(720.)));
+        cx.update(|window, cx| window.draw(cx).clear());
+        let open = cx.debug_bounds("composer-attachment-open").unwrap().center();
+        cx.simulate_click(open, gpui::Modifiers::default());
+        cx.update(|window, cx| window.draw(cx).clear());
+        let area = cx.debug_bounds("annotate-image").expect("editor is open");
+        let (from, to) = (area.origin + gpui::point(px(20.), px(20.)), area.origin + gpui::point(px(120.), px(60.)));
+        cx.simulate_event(gpui::MouseMoveEvent { position: from, ..Default::default() });
+        cx.simulate_event(gpui::MouseDownEvent { position: from, button: gpui::MouseButton::Left, click_count: 1, ..Default::default() });
+        cx.simulate_event(gpui::MouseMoveEvent { position: to, pressed_button: Some(gpui::MouseButton::Left), ..Default::default() });
+        cx.simulate_event(gpui::MouseUpEvent { position: to, button: gpui::MouseButton::Left, click_count: 1, ..Default::default() });
+        cx.update(|window, cx| window.draw(cx).clear());
+        let done = cx.debug_bounds("annotate-done").unwrap().center();
+        cx.simulate_click(done, gpui::Modifiers::default());
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear());
+        view.read_with(cx, |root, _| {
+            assert!(root.annotation.is_none());
+            let [item] = root.composer.attachments.as_slice() else { panic!("{:?}", root.composer.attachments) };
+            assert_ne!(item.path, source);
+            let drawn = image::open(&item.path).unwrap().to_rgba8();
+            assert_eq!(drawn.dimensions(), (200, 100));
+            assert!(drawn.pixels().any(|pixel| pixel.0 != [255, 255, 255, 255]));
+        });
         let _ = std::fs::remove_dir_all(&dir);
     }
 

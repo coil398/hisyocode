@@ -199,6 +199,14 @@ impl Composer {
         }
     }
 
+    /// 添付を同じ位置のまま別のファイルに差し替える。
+    pub(crate) fn replace_attachment(&mut self, old: &Path, new: Attachment) {
+        if let Some(slot) = self.attachments.iter_mut().find(|item| item.path == old) {
+            *slot = new;
+            self.attachment_epoch += 1;
+        }
+    }
+
     pub fn detach(&mut self, path: &Path) {
         self.attachments.retain(|item| item.path != path);
     }
@@ -564,13 +572,20 @@ impl Composer {
                         let path = item.path.clone();
                         let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned();
                         let image = is_image(&path);
+                        let open_path = path.clone();
                         div().when(image, |chip| chip.image_cache(crate::ui::file_image_cache(&path)))
                             .id(("composer-attachment", index)).flex().items_center().gap_1()
                             .h(px(36.)).max_w(px(200.)).px_1().rounded(crate::theme::R_SM)
                             .bg(rgb(theme.bg[2])).text_size(crate::theme::TEXT_MICRO)
                             .when(image, |chip| chip.child(
-                                gpui::img(path.clone()).size(px(28.)).flex_shrink_0()
-                                    .object_fit(gpui::ObjectFit::Contain)))
+                                div().id(("composer-attachment-open", index)).flex_shrink_0().cursor_pointer()
+                                    .debug_selector(|| "composer-attachment-open".into())
+                                    .tooltip(crate::theme::tooltip("画像に書き込む"))
+                                    .on_click(cx.listener(move |root, _: &gpui::ClickEvent, window, cx| {
+                                        root.open_annotation(&open_path, window, cx);
+                                    }))
+                                    .child(gpui::img(path.clone()).size(px(28.))
+                                        .object_fit(gpui::ObjectFit::Contain))))
                             .child(crate::theme::single_line(name))
                             .child(crate::ui::icon_close_button(("remove-attachment", index), "添付を外す", theme)
                                 .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
