@@ -3274,7 +3274,8 @@ fn connection_error(settings: &Settings, row: &str) -> Option<String> {
     } else {
         "phone-pair"
     };
-    (row == row_for_error).then(|| error.clone())
+    let listen_failed = error.contains("使用中") || error.contains("起動できな") || error.contains("選んだ IP");
+    (row == row_for_error || (row == "listen-scope" && listen_failed)).then(|| error.clone())
 }
 
 pub(crate) fn hint(label: impl Into<SharedString>, theme: Theme) -> gpui::Div {
