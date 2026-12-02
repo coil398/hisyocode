@@ -763,7 +763,8 @@ impl RootView {
         };
         let state = &self.right_panel.prompts;
         if state.error {
-            body = body.child(panel_message("指示文を読めません", theme));
+            body = body.child(div().py(theme::SP_2).child(
+                ui::error_banner_shell(theme).id("prompts-error").child("指示文を読み込めませんでした")));
         }
         let data = &state.data;
         if !data.instructions.is_empty() {
@@ -798,7 +799,7 @@ impl RootView {
             }
         }
         if turns.is_empty() && data.instructions.is_empty() && !state.error {
-            return if self.right_panel.prompts.reading {
+            return if state.checked_at.is_none() {
                 ui::empty_message(Some("読み込み中".into()), theme).into_any_element()
             } else {
                 ui::empty_message(Some("プロンプトはまだありません".into()), theme)
