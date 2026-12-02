@@ -8107,9 +8107,7 @@ impl RootView {
                 );
             }
             body = body.child(session_list::session_detail_header(session, &self.list.sessions, cx));
-        } else if self.active_login_terminal_ref().is_none() && !self.initial_list_pending()
-            && self.list.sessions.is_empty() && self.remotes.is_empty()
-        {
+        } else if self.active_login_terminal_ref().is_none() && !self.initial_list_pending() {
             body = body.child(self.empty_conversation(theme, cx));
         }
         body.when(self.active_login_terminal_ref().is_some(), |body| {
@@ -8119,8 +8117,11 @@ impl RootView {
 
     fn empty_conversation(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let no_workspaces = self.workspaces.workspaces.is_empty();
+        let no_threads = self.list.sessions.is_empty() && self.remotes.is_empty();
         let (glyph, title, action) = if no_workspaces {
             (Icon::Folder, "ワークスペースがありません", "フォルダを追加")
+        } else if !no_threads {
+            (Icon::MessageSquare, "スレッドを開いていません", "新規スレッド")
         } else {
             (Icon::MessageSquare, "スレッドがありません", "新規スレッド")
         };
