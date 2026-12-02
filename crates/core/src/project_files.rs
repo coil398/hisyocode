@@ -46,10 +46,10 @@ impl Entry {
 
 fn hidden(name: &str, directory: bool) -> bool {
     let name = name.to_ascii_lowercase();
-    name == ".git" || (directory && HIDDEN_DIRS.contains(&name.as_str()))
+    name.starts_with('.') || (directory && HIDDEN_DIRS.contains(&name.as_str()))
 }
 
-/// `show_excluded` が true なら `.git` と除外フォルダも並べる。
+/// `show_excluded` が true なら `.` で始まる名前と除外フォルダも並べる。
 pub fn list(root: &Path, directory: &Path, show_excluded: bool) -> std::io::Result<Vec<Entry>> {
     let mut rows = Vec::new();
     for item in fs::read_dir(root.join(directory))? {
@@ -280,7 +280,7 @@ mod tests {
             fs::create_dir_all(root.join(dir)).unwrap();
             fs::write(root.join(dir).join("nested.txt"), "").unwrap();
         }
-        for file in ["A.txt", "b.txt", "build.txt"] {
+        for file in ["A.txt", "b.txt", "build.txt", ".env"] {
             fs::write(root.join(file), "").unwrap();
         }
         let rows = |root: &Path, directory: &str| {
@@ -303,7 +303,7 @@ mod tests {
         assert_eq!(rows(&root, "alpha"), [("alpha/nested.txt".into(), false)]);
         let all: Vec<_> = list(&root, Path::new(""), true).unwrap().into_iter()
             .map(|row| relative_label(&row.path)).collect();
-        for shown in [".git", "node_modules", "target", ".venv", "dist", "build"] {
+        for shown in [".git", ".env", "node_modules", "target", ".venv", "dist", "build"] {
             assert!(all.iter().any(|name| name == shown), "{shown}");
         }
         let mut files: Vec<_> = index(&root, false)

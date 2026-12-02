@@ -799,7 +799,7 @@ impl RootView {
             }
         }
         if turns.is_empty() && data.instructions.is_empty() && !state.error {
-            return if state.checked_at.is_none() {
+            return if self.prompt_source().is_some() && state.checked_at.is_none() {
                 ui::empty_message(Some("読み込み中".into()), theme).into_any_element()
             } else {
                 ui::empty_message(Some("プロンプトはまだありません".into()), theme)

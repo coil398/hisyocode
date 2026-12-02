@@ -161,6 +161,22 @@ fn append_rows(parent: &Path, listings: &Listings, rows: &mut Vec<Entry>) {
     }
 }
 
+/// 描画のたびにファイルシステムを引かないよう、結果を数秒だけ覚える。
+fn root_exists_cached(root: &std::path::Path) -> bool {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    static CACHE: Mutex<Option<(std::path::PathBuf, Instant, bool)>> = Mutex::new(None);
+    let mut cache = CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some((path, at, exists)) = cache.as_ref() {
+        if path == root && at.elapsed() < Duration::from_secs(3) {
+            return *exists;
+        }
+    }
+    let exists = root.exists();
+    *cache = Some((root.to_path_buf(), Instant::now(), exists));
+    exists
+}
+
 fn max_width(chat_width: f32) -> f32 {
     (chat_width - 320.).max(MIN_WIDTH)
 }
@@ -183,7 +199,7 @@ impl RootView {
             Err(error) if error == "フォルダを選んでください" => Some("作業フォルダがありません".into()),
             Err(error) => Some(error),
             Ok(project) => project_files::filesystem_root(&project)
-                .is_ok_and(|root| !root.exists())
+                .is_ok_and(|root| !root_exists_cached(&root))
                 .then(|| "作業フォルダが見つかりません".into()),
         }
     }

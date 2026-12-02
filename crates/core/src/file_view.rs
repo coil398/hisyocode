@@ -237,7 +237,8 @@ pub fn open_in_editor(path: &Path, chosen: &str) -> Result<String, String> {
         .or_else(|| std::env::var("HISYOCODE_EDITOR").ok().map(|value| value.trim().to_string()))
         .filter(|value| !value.is_empty())
         .ok_or("エディタが設定されていません")?;
-    match crate::sys::cmd(&bin)
+    let program = crate::provider_login::program_path(&bin).unwrap_or_else(|| PathBuf::from(&bin));
+    match crate::sys::cmd(&program)
         .arg(path)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -265,6 +266,24 @@ mod tests {
         ));
         fs::write(&path, body).unwrap();
         path
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn opens_a_cmd_editor_found_through_pathext() {
+        let dir = std::env::temp_dir().join(format!("hisyocode-editor-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("fake-editor.cmd"), "@exit /b 0\r\n").unwrap();
+        let file = temp_file("open.txt", b"x");
+        let original = std::env::var_os("PATH").unwrap_or_default();
+        let mut paths = vec![dir.clone()];
+        paths.extend(std::env::split_paths(&original));
+        std::env::set_var("PATH", std::env::join_paths(paths).unwrap());
+        let result = open_in_editor(&file, "fake-editor");
+        std::env::set_var("PATH", original);
+        assert!(result.is_ok(), "{result:?}");
+        let _ = fs::remove_dir_all(dir);
+        let _ = fs::remove_file(&file);
     }
 
     #[test]
