@@ -19,6 +19,8 @@ mod view;
 #[path = "folder_browser.rs"]
 mod folder_browser;
 
+pub(super) use view::permission_icon;
+
 use folder_browser::FolderBrowser;
 
 pub(super) fn live_model_options(provider: &str) -> bool {

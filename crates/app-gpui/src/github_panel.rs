@@ -1386,7 +1386,6 @@ fn pull_item(repo: &Repository, pr: &Pull) -> LinkItem {
 fn list_surface(rows: Vec<AnyElement>, theme: Theme) -> Div {
     div()
         .w_full()
-        .max_w(px(960.))
         .flex()
         .flex_col()
         .when(!rows.is_empty(), |list| {

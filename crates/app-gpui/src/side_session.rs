@@ -19,6 +19,7 @@ const CONTEXT_CLOSE: &str = "</hisyocode-session-context>";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SideMenu {
+    Provider,
     Model,
     Effort,
     Permission,
@@ -565,38 +566,78 @@ impl RootView {
                     cx.notify();
                 })));
         let providers = self.side_providers();
-        let chips = div().id("side-session-providers").flex().flex_wrap().gap(crate::theme::SP_1)
-            .px(crate::theme::SP_3).py(crate::theme::SP_2)
-            .when(providers.is_empty(), |row| row.child(div().text_size(crate::theme::TEXT_XS)
-                .text_color(rgb(theme.fg[1])).child("使える AI がありません")))
-            .children(providers.into_iter().map(|provider| {
-                let selected = self.side.provider.as_ref() == Some(&provider);
-                let id = provider.0.clone();
-                crate::ui::button_shell(SharedString::from(format!("side-provider-{id}")), ButtonVariant::Secondary, selected, true, theme)
-                    .h(crate::theme::CONTROL_SM_H).px(crate::theme::SP_2).text_size(crate::theme::TEXT_XS)
-                    .children(crate::ui::provider_logo(&id, px(14.)))
-                    .child(crate::theme::single_line(crate::live::provider_label(&id).to_owned()).text_size(crate::theme::TEXT_XS))
-                    .on_click(cx.listener(move |root, _: &ClickEvent, window, cx| {
-                        root.choose_side_provider(provider.clone());
-                        root.ensure_focus(cx).focus(window);
-                        cx.notify();
-                    }))
-            }));
+        let provider_button = if providers.is_empty() {
+            div().text_size(crate::theme::TEXT_XS).text_color(rgb(theme.fg[1]))
+                .child("使える AI がありません").into_any_element()
+        } else {
+            let selected = self.side.provider.as_ref();
+            let label = selected.map(|id| crate::live::provider_label(id.as_str()).to_owned());
+            let mut button = crate::ui::button_shell("side-provider-button", ButtonVariant::Secondary,
+                self.side.menu == Some(SideMenu::Provider), true, theme)
+                .h(crate::theme::CONTROL_SM_H).px(crate::theme::SP_1_5).gap(crate::theme::SP_1);
+            if let Some(label) = label.as_ref() {
+                button = button.tooltip(crate::theme::tooltip(label.clone()));
+            }
+            if let Some(logo) = selected.and_then(|id| crate::ui::provider_logo(id.as_str(), px(14.))) {
+                button = button.child(logo);
+            } else if let Some(label) = label {
+                button = button.child(crate::theme::single_line(label).text_size(crate::theme::TEXT_XS));
+            }
+            let button = button.child(icon(Icon::ChevronDown, px(14.), theme.fg[1]))
+                .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
+                    root.side.menu = if root.side.menu == Some(SideMenu::Provider) { None } else { Some(SideMenu::Provider) };
+                    cx.notify();
+                }));
+            button.when(self.side.menu == Some(SideMenu::Provider), |button| {
+                let rows = providers.iter().enumerate().map(|(index, provider)| {
+                    let id = provider.0.clone();
+                    let provider = provider.clone();
+                    let selected = self.side.provider.as_ref() == Some(&provider);
+                    crate::ui::menu_row_shell(("side-provider", index), true, theme)
+                        .children(crate::ui::provider_logo(&id, px(16.)))
+                        .child(crate::theme::single_line(crate::live::provider_label(&id).to_owned()).flex_1().min_w_0())
+                        .children(selected.then(|| icon(Icon::Check, px(16.), theme.fg[0])))
+                        .on_click(cx.listener(move |root, _: &ClickEvent, window, cx| {
+                            root.choose_side_provider(provider.clone());
+                            root.side.menu = None;
+                            root.ensure_focus(cx).focus(window);
+                            cx.notify();
+                        }))
+                }).collect::<Vec<_>>();
+                button.child(crate::ui::trigger_popover(
+                    gpui::Corner::BottomLeft,
+                    crate::ui::popover_surface(theme).id("side-provider-menu").w(crate::theme::MENU_W_MIN)
+                        .p(crate::theme::SP_1).flex().flex_col()
+                        .on_mouse_down_out(cx.listener(|root, _: &gpui::MouseDownEvent, _, cx| {
+                            root.side.menu = None;
+                            cx.notify();
+                        }))
+                        .children(rows),
+                    None,
+                ))
+            }).into_any_element()
+        };
         let focused = self.focus == Focus::Side;
         let controls = self.render_side_controls(theme, cx);
         let input = div().p(crate::theme::SP_2).border_t_1().border_color(rgb(theme.line)).child(
             crate::ui::input_shell("side-session-field", focused, false, theme)
-                .flex().items_end().gap(crate::theme::SP_1).px(crate::theme::SP_2).py(crate::theme::SP_1_5)
-                .child(div().flex_1().min_w_0().max_h(px(120.)).overflow_hidden()
+                .flex().flex_col().gap(crate::theme::SP_1).px(crate::theme::SP_2).py(crate::theme::SP_1_5)
+                .child(div().w_full().min_w_0().max_h(px(120.)).overflow_hidden()
                     .child(input_field(&self.text_input, InputField::Side,
                         &self.side.draft, "指示を入力", cx)))
-                .child(icon_button("side-session-send", Icon::Send, "送信", ButtonVariant::Primary, false,
-                    !self.side.draft.trim().is_empty() && self.side.provider.is_some(), theme)
-                    .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
-                        root.last_error = root.send_side_session().err();
-                        root.ensure_focus(cx).focus(window);
-                        cx.notify();
-                    })))
+                .child(div().w_full().flex().items_center().gap(crate::theme::SP_1)
+                    .child(self.render_side_watch(theme, cx))
+                    .child(div().flex_1().min_w_0())
+                    .child(div().flex().items_center().gap(crate::theme::SP_1).min_w_0()
+                        .child(provider_button)
+                        .child(controls)
+                        .child(icon_button("side-session-send", Icon::Send, "送信", ButtonVariant::Primary, false,
+                            !self.side.draft.trim().is_empty() && self.side.provider.is_some(), theme)
+                            .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
+                                root.last_error = root.send_side_session().err();
+                                root.ensure_focus(cx).focus(window);
+                                cx.notify();
+                            })))))
                 .on_mouse_down(gpui::MouseButton::Left, cx.listener(|root, _: &gpui::MouseDownEvent, window, cx| {
                     root.focus = Focus::Side;
                     root.ensure_focus(cx).focus(window);
@@ -606,9 +647,6 @@ impl RootView {
         crate::ui::popover_surface(theme).w(width).h(height).flex().flex_col().overflow_hidden()
             .id("side-session-panel").debug_selector(|| "side-session-panel".into())
             .child(header)
-            .child(chips)
-            .child(controls)
-            .child(self.render_side_watch(theme, cx))
             .child(div().id("side-session-body").flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.side.scroll)
                 .px(crate::theme::SP_3).py(crate::theme::SP_2)
                 .child(self.render_side_transcript(theme, cx)))
@@ -619,18 +657,14 @@ impl RootView {
         let on = self.fill.prefs.side.watch;
         let title = self.side_watched_key().and_then(|key| self.sidebar_session(&key))
             .map(|session| self.presented_title(session).to_owned());
-        let detail = match (&title, on) {
-            (Some(title), _) => title.clone(),
-            (None, true) => "開いているセッションがありません".into(),
-            (None, false) => String::new(),
+        let tooltip = match (on, title) {
+            (true, Some(title)) => format!("開いているセッションを見る · {title}"),
+            (true, None) => "開いているセッションを見る · 開いているセッションがありません".into(),
+            (false, _) => "開いているセッションを見る".into(),
         };
-        div().id("side-session-watch").debug_selector(|| "side-session-watch".into())
-            .flex().items_center().gap(crate::theme::SP_2).px(crate::theme::SP_3).pb(crate::theme::SP_2)
-            .cursor_pointer()
-            .child(crate::ui::toggle_switch("side-watch-switch", "開いているセッションを見る", on, theme))
-            .child(crate::theme::single_line("開いているセッションを見る").flex_shrink_0().text_size(crate::theme::TEXT_XS))
-            .child(crate::theme::single_line(detail).flex_1().min_w_0()
-                .text_size(crate::theme::TEXT_XS).text_color(rgb(theme.fg[1])))
+        crate::ui::icon_button("side-session-watch", if on { Icon::Eye } else { Icon::EyeOff }, tooltip,
+            ButtonVariant::Ghost, on, true, theme)
+            .debug_selector(|| "side-session-watch".into())
             .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
                 root.toggle_side_watch();
                 root.ensure_focus(cx).focus(window);
@@ -643,7 +677,7 @@ impl RootView {
         let (_, location) = self.side_place();
         let values = self.side_values(provider, &location);
         let catalog = self.models.get(provider.as_str(), &location);
-        let mut row = div().flex().gap(crate::theme::SP_1).px(crate::theme::SP_3).pb(crate::theme::SP_1);
+        let mut row = div().flex().items_center().gap(crate::theme::SP_1).min_w_0();
 
         let model_label = values.model.as_ref().map(|model| model.display_name().to_owned())
             .or_else(|| values.model_id.clone()).unwrap_or_else(|| "モデル".into());
@@ -671,6 +705,8 @@ impl RootView {
         row = row.child(
             crate::ui::compact_button("side-model-button", &model_label, ButtonVariant::Secondary,
                 self.side.menu == Some(SideMenu::Model), true, theme)
+                .min_w_0().flex_shrink()
+                .tooltip(crate::theme::tooltip(model_label.clone()))
                 .relative().child(icon(Icon::ChevronDown, px(14.), theme.fg[1]))
                 .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
                     root.side.menu = if root.side.menu == Some(SideMenu::Model) { None } else { Some(SideMenu::Model) };
@@ -707,6 +743,7 @@ impl RootView {
             row = row.child(
                 crate::ui::compact_button("side-effort-button", &effort_label, ButtonVariant::Secondary,
                     self.side.menu == Some(SideMenu::Effort), true, theme)
+                    .flex_shrink_0()
                     .relative().child(icon(Icon::ChevronDown, px(14.), theme.fg[1]))
                     .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
                         root.side.menu = if root.side.menu == Some(SideMenu::Effort) { None } else { Some(SideMenu::Effort) };
@@ -743,8 +780,11 @@ impl RootView {
                 }))
         }).collect::<Vec<_>>();
         row.child(
-            crate::ui::compact_button("side-permission-button", permission_label, ButtonVariant::Secondary,
+            crate::ui::button_shell("side-permission-button", ButtonVariant::Secondary,
                 self.side.menu == Some(SideMenu::Permission), true, theme)
+                .h(crate::theme::CONTROL_SM_H).px(crate::theme::SP_1_5).flex_shrink_0()
+                .tooltip(crate::theme::tooltip(permission_label))
+                .child(icon(crate::root::composer_controls::permission_icon(&values.permission), px(14.), theme.fg[1]))
                 .relative().child(icon(Icon::ChevronDown, px(14.), theme.fg[1]))
                 .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
                     root.side.menu = if root.side.menu == Some(SideMenu::Permission) { None } else { Some(SideMenu::Permission) };
