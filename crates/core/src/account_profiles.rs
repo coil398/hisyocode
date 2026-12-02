@@ -427,11 +427,15 @@ pub fn names(home: &Path, provider: &str) -> Vec<String> {
 pub fn launch_choice_from(
     defaults: &crate::defaults::Defaults,
     prefs: &crate::ui_prefs::UiPrefs,
+    last: &BTreeMap<String, String>,
     provider: &str,
     location: &Location,
 ) -> Option<String> {
     if *location != Location::Native || !supported(provider) {
         return None;
+    }
+    if let Some(account) = last.get(&format!("{provider}@native")) {
+        return (!account.is_empty()).then(|| account.clone());
     }
     if let Some(choice) = prefs.new_thread.as_ref().filter(|choice| {
         choice.provider.as_ref().is_some_and(|id| id.0 == provider)
@@ -444,11 +448,38 @@ pub fn launch_choice_from(
         .filter(|account| !account.is_empty()).cloned()
 }
 
+/// 成功した新規スレッドで使ったアカウントを記録する。
+pub fn remember_launch(home: &Path, provider: &str, location: &Location, account: Option<&str>) {
+    if *location != Location::Native || !supported(provider) {
+        return;
+    }
+    let mut launches = last_launches(home);
+    launches.insert(format!("{provider}@native"), account.unwrap_or_default().to_owned());
+    let dir = home.join(".hisyocode");
+    let result = (|| {
+        crate::events::ensure_dir(&dir)?;
+        let bytes = serde_json::to_vec_pretty(&launches).map_err(|_| "起動アカウントを保存できませんでした")?;
+        crate::events::save_atomic(&dir, &dir.join("launch-accounts.json"), &bytes)
+    })();
+    if let Err(error) = result {
+        crate::dlog::err("account_profiles.remember_launch", error);
+    }
+}
+
+/// 新規スレッドで最後に使ったアカウントを読み込む。
+pub fn last_launches(home: &Path) -> BTreeMap<String, String> {
+    std::fs::read(home.join(".hisyocode/launch-accounts.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
 /// 新規スレッドのアカウント設定を読み込む。
 pub fn launch_choice(home: &Path, provider: &str, location: &Location) -> Option<String> {
     launch_choice_from(
         &crate::defaults::load(home),
         &crate::ui_prefs::load(home),
+        &last_launches(home),
         provider,
         location,
     )
@@ -477,7 +508,7 @@ mod tests {
     fn launch_choice_uses_saved_native_claude_account_when_defaults_have_no_provider_entry() {
         let defaults = crate::defaults::Defaults::default();
         let prefs = saved_claude_choice();
-        assert_eq!(launch_choice_from(&defaults, &prefs, "claude", &Location::Native).as_deref(), Some("new-claude"));
+        assert_eq!(launch_choice_from(&defaults, &prefs, &BTreeMap::new(), "claude", &Location::Native).as_deref(), Some("new-claude"));
 
         let home = tempfile::tempdir().unwrap();
         crate::defaults::save(home.path(), &defaults).unwrap();
@@ -491,7 +522,7 @@ mod tests {
         defaults.providers.insert("claude".into(), crate::defaults::ProviderDefaults {
             account: Some(String::new()), ..Default::default()
         });
-        assert_eq!(launch_choice_from(&defaults, &saved_claude_choice(), "claude", &Location::Native).as_deref(), Some("new-claude"));
+        assert_eq!(launch_choice_from(&defaults, &saved_claude_choice(), &BTreeMap::new(), "claude", &Location::Native).as_deref(), Some("new-claude"));
     }
 
     #[test]
@@ -501,11 +532,11 @@ mod tests {
             account: Some("work".into()), ..Default::default()
         });
         let mut prefs = saved_claude_choice();
-        assert_eq!(launch_choice_from(&defaults, &prefs, "claude", &Location::Native).as_deref(), Some("new-claude"));
+        assert_eq!(launch_choice_from(&defaults, &prefs, &BTreeMap::new(), "claude", &Location::Native).as_deref(), Some("new-claude"));
         prefs.new_thread.as_mut().unwrap().account_profile = None;
-        assert_eq!(launch_choice_from(&defaults, &prefs, "claude", &Location::Native), None);
+        assert_eq!(launch_choice_from(&defaults, &prefs, &BTreeMap::new(), "claude", &Location::Native), None);
         prefs.new_thread.as_mut().unwrap().provider = Some(crate::agent::ProviderId("codex".into()));
-        assert_eq!(launch_choice_from(&defaults, &prefs, "claude", &Location::Native).as_deref(), Some("work"));
+        assert_eq!(launch_choice_from(&defaults, &prefs, &BTreeMap::new(), "claude", &Location::Native).as_deref(), Some("work"));
     }
 
     #[test]
@@ -513,8 +544,29 @@ mod tests {
         let defaults = crate::defaults::Defaults::default();
         let mut prefs = saved_claude_choice();
         prefs.new_thread.as_mut().unwrap().provider = Some(crate::agent::ProviderId("codex".into()));
-        assert_eq!(launch_choice_from(&defaults, &prefs, "claude", &Location::Native), None);
-        assert_eq!(launch_choice_from(&defaults, &saved_claude_choice(), "claude", &Location::Wsl { distro: "Ubuntu".into() }), None);
+        assert_eq!(launch_choice_from(&defaults, &prefs, &BTreeMap::new(), "claude", &Location::Native), None);
+        assert_eq!(launch_choice_from(&defaults, &saved_claude_choice(), &BTreeMap::new(), "claude", &Location::Wsl { distro: "Ubuntu".into() }), None);
+    }
+
+    #[test]
+    fn last_launch_overrides_new_thread_choice_and_explicit_default_is_preserved() {
+        let defaults = crate::defaults::Defaults::default();
+        let prefs = saved_claude_choice();
+        let work = BTreeMap::from([("claude@native".into(), "work".into())]);
+        assert_eq!(launch_choice_from(&defaults, &prefs, &work, "claude", &Location::Native).as_deref(), Some("work"));
+        let default = BTreeMap::from([("claude@native".into(), String::new())]);
+        assert_eq!(launch_choice_from(&defaults, &prefs, &default, "claude", &Location::Native), None);
+        let codex = BTreeMap::from([("codex@native".into(), "work".into())]);
+        assert_eq!(launch_choice_from(&defaults, &prefs, &codex, "claude", &Location::Native).as_deref(), Some("new-claude"));
+    }
+
+    #[test]
+    fn remember_launch_round_trips() {
+        let home = tempfile::tempdir().unwrap();
+        remember_launch(home.path(), "claude", &Location::Native, Some("work"));
+        assert_eq!(last_launches(home.path()).get("claude@native").map(String::as_str), Some("work"));
+        remember_launch(home.path(), "claude", &Location::Native, None);
+        assert_eq!(last_launches(home.path()).get("claude@native").map(String::as_str), Some(""));
     }
 
     #[test]

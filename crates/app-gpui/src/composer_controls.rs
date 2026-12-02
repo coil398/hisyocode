@@ -1430,6 +1430,7 @@ impl RootView {
                                 hisyocode_core::account_profiles::launch_choice_from(
                                     &defaults,
                                     &self.fill.prefs,
+                                    &hisyocode_core::account_profiles::last_launches(&hisyocode_core::sys::home_dir()),
                                     row.provider.as_str(),
                                     &location,
                                 )
@@ -1848,7 +1849,9 @@ impl RootView {
             if self.new_thread.remote.is_none() && self.composer_location() == Location::Native {
                 if let Some(provider) = provider {
                     self.new_thread.account_profile = hisyocode_core::account_profiles::launch_choice_from(
-                        &defaults, &self.fill.prefs, provider.as_str(), &self.composer_location(),
+                        &defaults, &self.fill.prefs,
+                        &hisyocode_core::account_profiles::last_launches(&hisyocode_core::sys::home_dir()),
+                        provider.as_str(), &self.composer_location(),
                     );
                 }
             }
@@ -2228,6 +2231,14 @@ impl RootView {
                 }
                 launch.state = FreshLaunchState::Sent;
                 let workspace = launch.workspace;
+                if root.desktop_services && request.params.location == Location::Native {
+                    hisyocode_core::account_profiles::remember_launch(
+                        &hisyocode_core::sys::home_dir(),
+                        &request.provider.0,
+                        &request.params.location,
+                        request.params.account_profile.as_deref(),
+                    );
+                }
                 let workspace_result = root.record_local_fresh_launch(&id, key, request.provider, request.params, workspace);
                 if !root.desktop_services {
                     root.live.refresh();

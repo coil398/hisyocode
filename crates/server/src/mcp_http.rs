@@ -1470,15 +1470,59 @@ mod tests {
             }
             client.call(&full, "thread_launch", args)
         };
-        let saved = launch(None);
-        assert_eq!(saved["isError"], false, "{saved}");
-        assert_eq!(saved["structuredContent"]["account"], "new-claude", "{saved}");
-        let default = launch(Some(""));
-        assert_eq!(default["isError"], false, "{default}");
-        assert_eq!(default["structuredContent"]["account"], Value::Null, "{default}");
         let named = launch(Some("work"));
         assert_eq!(named["isError"], false, "{named}");
         assert_eq!(named["structuredContent"]["account"], "work", "{named}");
+        let remembered = launch(None);
+        assert_eq!(remembered["isError"], false, "{remembered}");
+        assert_eq!(remembered["structuredContent"]["account"], "work", "{remembered}");
+
+        let parent_id = named["structuredContent"]["thread_id"].as_str().unwrap();
+        hisyocode_core::event_replay::save_meta(&home, &hisyocode_core::event_replay::ThreadMeta {
+            account_profile: Some("work".into()), thread_id: parent_id.into(), agent: "claude".into(),
+            cwd: Some(home.to_string_lossy().into_owned()),
+            location: Some(hisyocode_core::agent::location::Location::Native),
+            title: None, native_session_id: None, model: None, parent: None,
+        }).unwrap();
+        let inherited = client.call(&full, "thread_launch", json!({
+            "workspace":1,"provider":"claude","permission_mode":"auto","prompt":"hello",
+            "parent_thread_id":parent_id
+        }));
+        assert_eq!(inherited["isError"], false, "{inherited}");
+        assert_eq!(inherited["structuredContent"]["account"], "work", "{inherited}");
+        let explicit_wins = client.call(&full, "thread_launch", json!({
+            "workspace":1,"provider":"claude","permission_mode":"auto","prompt":"hello",
+            "parent_thread_id":parent_id,"account":""
+        }));
+        assert_eq!(explicit_wins["isError"], false, "{explicit_wins}");
+        assert_eq!(explicit_wins["structuredContent"]["account"], Value::Null, "{explicit_wins}");
+
+        hisyocode_core::event_replay::save_meta(&home, &hisyocode_core::event_replay::ThreadMeta {
+            account_profile: Some("work".into()), thread_id: parent_id.into(), agent: "codex".into(),
+            cwd: Some(home.to_string_lossy().into_owned()),
+            location: Some(hisyocode_core::agent::location::Location::Native),
+            title: None, native_session_id: None, model: None, parent: None,
+        }).unwrap();
+        let wrong_provider = client.call(&full, "thread_launch", json!({
+            "workspace":1,"provider":"claude","permission_mode":"auto","prompt":"hello",
+            "parent_thread_id":parent_id
+        }));
+        assert_eq!(wrong_provider["isError"], true, "{wrong_provider}");
+        assert_eq!(wrong_provider["content"][0]["text"], "親スレッドとプロバイダーが違います");
+
+        let default = launch(Some(""));
+        assert_eq!(default["isError"], false, "{default}");
+        assert_eq!(default["structuredContent"]["account"], Value::Null, "{default}");
+        let remembered_default = launch(None);
+        assert_eq!(remembered_default["isError"], false, "{remembered_default}");
+        assert_eq!(remembered_default["structuredContent"]["account"], Value::Null, "{remembered_default}");
+
+        let missing_parent = client.call(&full, "thread_launch", json!({
+            "workspace":1,"provider":"claude","permission_mode":"auto","prompt":"hello",
+            "parent_thread_id":"missing-thread"
+        }));
+        assert_eq!(missing_parent["isError"], true, "{missing_parent}");
+        assert_eq!(missing_parent["content"][0]["text"], "親スレッドが見つかりません");
     }
 
     /// 最初の送信に失敗した起動では、本文のないスレッドだけを一覧から隠す。

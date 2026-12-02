@@ -111,7 +111,8 @@ fn schema(name: &str) -> Value {
                     {"type":"object","properties":{"type":{"const":"wsl"},"distro":{"type":"string"}},"required":["type","distro"]}
                 ]},
                 "provider":{"type":"string"}, "model":{"type":"string"}, "effort":{"type":"string"},
-                "account":{"type":"string","description":"アカウント名。空文字で既定アカウント。省略時は設定の既定、なければ最後に新規スレッドで選んだもの"},
+                "account":{"type":"string","description":"アカウント名。空文字で既定アカウント。省略時は親スレッド、なければ同じプロバイダーで前回使ったアカウント、なければ設定の既定"},
+                "parent_thread_id":{"type":"string","description":"このスレッドと同じアカウントで起動する。account を指定したときはそちらを使う"},
                 "permission_mode":{"enum":["supervised","auto_edits","auto","full_access"]},
                 "prompt":{"type":"string","minLength":1}
             }),
@@ -327,6 +328,8 @@ struct Launch {
     provider: String,
     #[serde(default)]
     account: Option<String>,
+    #[serde(default)]
+    parent_thread_id: Option<String>,
     model: Option<String>,
     effort: Option<String>,
     permission_mode: Option<LaunchPermission>,
@@ -855,11 +858,19 @@ fn launch(
         Vec::new()
     };
     let supervised = permission == PermissionMode::Supervised;
-    let account_profile = args.account.map(|name| {
+    let account_profile = if let Some(name) = args.account {
         (!name.trim().is_empty()).then_some(name)
-    }).unwrap_or_else(|| {
+    } else if let Some(parent_thread_id) = args.parent_thread_id.as_deref() {
+        let meta = event_replay::load_meta(home, parent_thread_id)
+            .ok_or("親スレッドが見つかりません")?;
+        if meta.agent != provider.0 {
+            return Err("親スレッドとプロバイダーが違います".into());
+        }
+        meta.account_profile
+    } else {
         hisyocode_core::account_profiles::launch_choice(home, &provider.0, &location)
-    });
+    };
+    let location_used = location.clone();
     let id = supervisor
         .start(
             &provider,
@@ -889,6 +900,9 @@ fn launch(
             return Err(error);
         }
     }
+    hisyocode_core::account_profiles::remember_launch(
+        home, &provider.0, &location_used, account_profile.as_deref(),
+    );
     Ok(json!({"thread_id":id,"after_seq":0,"account":account_profile}))
 }
 

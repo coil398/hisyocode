@@ -636,6 +636,9 @@ impl Phone {
         {
             return Err("このエージェントに写真を送れません".into());
         }
+        let launch_provider = incoming.provider.clone();
+        let launch_location = incoming.location.clone();
+        let launch_account = incoming.account_profile.clone();
         let response = crate::agent_rpc::dispatch(
             Some(supervisor),
             String::new(),
@@ -651,6 +654,9 @@ impl Phone {
         let mut started = response
             .body
             .ok_or_else(|| response.error.unwrap_or_else(|| "起動できません".into()))?;
+        account_profiles::remember_launch(
+            home, &launch_provider, &launch_location, launch_account.as_deref(),
+        );
         if sidebar.is_some() {
             let id: String = decode(started["threadId"].clone())?;
             self.web_started.insert(id);
