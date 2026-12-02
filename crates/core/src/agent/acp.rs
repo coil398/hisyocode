@@ -57,6 +57,8 @@ pub struct AcpProfile {
     /// 公式 ACP v1 に method が無いので、現状は常に false。
     pub fork: bool,
     pub rate_limits: bool,
+    /// `args` の後ろに足す固定の引数。登録した ACP コマンドの引数。
+    pub fixed_args: Vec<String>,
     /// 子プロセスへ渡す引数の全体（サブコマンドを含む）。
     pub args: fn(&StartParams) -> Vec<String>,
 }
@@ -75,6 +77,7 @@ impl AcpAdapter {
             images: true,
             fork: false,
             rate_limits: false,
+            fixed_args: Vec::new(),
             args: |params| {
                 let mut args: Vec<String> = params.additional_folders.iter()
                     .flat_map(|dir| ["--add-dir".into(), dir.clone()]).collect();
@@ -93,12 +96,35 @@ impl AcpAdapter {
             images: true,
             fork: false,
             rate_limits: false,
+            fixed_args: Vec::new(),
             args: |_| vec!["acp".into()],
         })
     }
 
     pub fn new(profile: AcpProfile) -> Self {
         Self { profile }
+    }
+
+    /// 登録済みの ACP 対応 AI のアダプター。表示名もここで覚える。
+    pub fn registered(home: &Path) -> Vec<Arc<dyn Adapter>> {
+        let agents = crate::acp_agents::list(home);
+        crate::acp_agents::remember_labels(&agents);
+        agents.iter().map(|agent| Arc::new(Self::custom(agent)) as Arc<dyn Adapter>).collect()
+    }
+
+    /// 登録した任意の ACP コマンド。
+    pub fn custom(agent: &crate::acp_agents::AcpAgent) -> Self {
+        Self::new(AcpProfile {
+            id: crate::acp_agents::interned(&agent.id),
+            program: crate::acp_agents::interned(&agent.command),
+            steer: false,
+            resume_method: Some("session/load"),
+            images: false,
+            fork: false,
+            rate_limits: false,
+            fixed_args: agent.args.clone(),
+            args: |_| Vec::new(),
+        })
     }
 }
 
@@ -184,7 +210,8 @@ impl AcpAdapter {
         } else {
             params
         };
-        let args = (self.profile.args)(effective);
+        let mut args = (self.profile.args)(effective);
+        args.extend(self.profile.fixed_args.iter().cloned());
         let (program, args) = if matches!(params.location, Location::Native) {
             native_command(self.native_program(), args)?
         } else {
@@ -1797,6 +1824,7 @@ mod tests {
             images: true,
             fork: false,
             rate_limits: false,
+            fixed_args: Vec::new(),
             args: no_extra,
         }
     }

@@ -600,7 +600,7 @@ pub fn provider_label(id: &str) -> &str {
         "grok" => "Grok",
         "cursor" => "Cursor",
         "devin" => "Devin",
-        other => other,
+        other => crate::acp_agents::label(other).unwrap_or(other),
     }
 }
 

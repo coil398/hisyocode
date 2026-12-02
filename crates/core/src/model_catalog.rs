@@ -113,7 +113,9 @@ pub struct ModelCatalog {
 
 impl ModelCatalog {
     pub fn get(&self, provider: &str, location: &Location) -> Option<&ModelList> {
-        let kind = provider_login::from_name(provider)?;
+        let Some(kind) = provider_login::from_name(provider) else {
+            return self.entries.iter().find(|entry| &entry.location == location && entry.provider == provider);
+        };
         self.entries.iter().find(|entry| {
             &entry.location == location && provider_login::from_name(&entry.provider) == Some(kind)
         })
@@ -185,13 +187,18 @@ fn refresh(first: bool) {
         }
     }
     let locations = location::try_list_location_choices(HostOs::current());
-    let jobs = prepare_refresh(&mut discovery().catalog, locations);
+    let jobs = prepare_refresh(&mut discovery().catalog, locations, &crate::acp_agents::list(&home));
 
     thread::scope(|scope| {
-        for (index, kind, location) in jobs {
+        for (index, target, location) in jobs {
             scope.spawn(move || {
                 let start = Instant::now();
-                let result = fetch(kind, &location);
+                let result = match target {
+                    Target::Provider(kind) => fetch(kind, &location),
+                    Target::Registered(agent) => {
+                        crate::agent::acp::AcpAdapter::custom(&agent).discover_models(&location).and_then(finish_catalog)
+                    }
+                };
                 let (name, count, reason) = {
                     let mut state = discovery();
                     let entry = &mut state.catalog.entries[index];
@@ -246,10 +253,17 @@ fn refresh(first: bool) {
     state.catalog.revision += 1;
 }
 
+/// モデル一覧を取りに行く相手。
+enum Target {
+    Provider(ProviderLogin),
+    Registered(crate::acp_agents::AcpAgent),
+}
+
 fn prepare_refresh(
     catalog: &mut ModelCatalog,
     locations: Result<Vec<Location>, location::LocationError>,
-) -> Vec<(usize, ProviderLogin, Location)> {
+    registered: &[crate::acp_agents::AcpAgent],
+) -> Vec<(usize, Target, Location)> {
     let mut entries = Vec::new();
     let mut jobs = Vec::new();
     let keep_wsl = locations.is_err();
@@ -271,7 +285,24 @@ fn prepare_refresh(
                     models: Vec::new(),
                 });
             entry.state = ModelState::Loading;
-            jobs.push((entries.len(), kind, location.clone()));
+            jobs.push((entries.len(), Target::Provider(kind), location.clone()));
+            entries.push(entry);
+        }
+        // 登録した ACP の AI は、この PC だけで探す。
+        if location != Location::Native {
+            continue;
+        }
+        for agent in registered {
+            let mut entry = catalog.get(&agent.id, &location).cloned().unwrap_or_else(|| ModelList {
+                provider: agent.id.clone(),
+                location: location.clone(),
+                state: ModelState::Loading,
+                failure: None,
+                fetched_at_ms: None,
+                models: Vec::new(),
+            });
+            entry.state = ModelState::Loading;
+            jobs.push((entries.len(), Target::Registered(agent.clone()), location.clone()));
             entries.push(entry);
         }
     }
@@ -907,7 +938,7 @@ mod tests {
             fetched_at_ms: Some(123),
         };
         let mut catalog = ModelCatalog { entries: vec![wsl.clone()], ..Default::default() };
-        let jobs = prepare_refresh(&mut catalog, Err(location::LocationError::Unsupported));
+        let jobs = prepare_refresh(&mut catalog, Err(location::LocationError::Unsupported), &[]);
         assert!(!jobs.is_empty());
         assert!(jobs.iter().all(|(index, _, location)| *location == Location::Native
             && catalog.entries[*index].location == Location::Native));
@@ -915,7 +946,7 @@ mod tests {
         save_cache(home.path(), &catalog.entries).unwrap();
         let cached = ModelList { state: ModelState::Ready, failure: None, ..wsl.clone() };
         assert_eq!(load_cache(home.path()).unwrap(), [cached]);
-        prepare_refresh(&mut catalog, Ok(vec![Location::Native]));
+        prepare_refresh(&mut catalog, Ok(vec![Location::Native]), &[]);
         assert!(catalog.get("Codex", &wsl.location).is_none());
     }
 

@@ -52,6 +52,7 @@ pub mod project_meta;
 pub mod provider_probe;
 pub mod provider_paths;
 pub mod account_profiles;
+pub mod acp_agents;
 pub mod account_transfer;
 pub mod prompt_suggest;
 pub mod providers;

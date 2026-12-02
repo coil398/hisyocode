@@ -165,6 +165,9 @@ impl RootView {
             "review.guide" => self.show_review_guide(),
             "provider.login" => self.login_provider(),
             "instance.list" => self.list_instances(),
+            "acp.add" => self.add_acp_agent(),
+            "acp.remove" => self.remove_acp_agent(),
+            "acp.list" => self.list_acp_agents(),
             "instance.upsert" => self.upsert_instance(),
             "instance.remove" => self.remove_instance(),
             "file.openEditor" => self.open_in_editor(),
@@ -728,6 +731,53 @@ impl RootView {
                         item.extra_args.join(" ")
                     )
                 })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        self.fill.note(text);
+        Ok(())
+    }
+
+    fn add_acp_agent(&mut self) -> Result<(), String> {
+        // `copilot`、または `id=mine command=my-agent args=serve,--stdio label=Mine`
+        let raw = query(self);
+        let raw = raw.trim();
+        let agent = if let Some(known) = hisyocode_core::acp_agents::from_catalog(raw) {
+            known
+        } else {
+            let mut agent = hisyocode_core::acp_agents::AcpAgent { id: String::new(), label: String::new(), command: String::new(), args: Vec::new() };
+            for part in raw.split_whitespace() {
+                let (key, value) = part.split_once('=').ok_or("形式は key=value")?;
+                match key {
+                    "id" => agent.id = value.into(),
+                    "label" => agent.label = value.into(),
+                    "command" => agent.command = value.into(),
+                    "args" => agent.args = value.split(',').filter(|arg| !arg.is_empty()).map(str::to_owned).collect(),
+                    _ => return Err("不明な項目".into()),
+                }
+            }
+            agent
+        };
+        let label = if agent.label.is_empty() { agent.id.clone() } else { agent.label.clone() };
+        hisyocode_core::acp_agents::upsert(&home(), agent)?;
+        self.fill.note(format!("{label} を登録しました（再起動後に反映）"));
+        Ok(())
+    }
+
+    fn remove_acp_agent(&mut self) -> Result<(), String> {
+        let id = query(self);
+        hisyocode_core::acp_agents::remove(&home(), id.trim())?;
+        self.fill.note(format!("{} の登録を外しました", id.trim()));
+        Ok(())
+    }
+
+    fn list_acp_agents(&mut self) -> Result<(), String> {
+        let agents = hisyocode_core::acp_agents::list(&home());
+        let text = if agents.is_empty() {
+            "登録なし".into()
+        } else {
+            agents.into_iter()
+                .map(|agent| format!("{}: {} {}", agent.id, agent.command, agent.args.join(" ")))
                 .collect::<Vec<_>>()
                 .join("\n")
         };

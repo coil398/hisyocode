@@ -111,15 +111,17 @@ impl CoreBackend {
     pub fn new() -> Self {
         use hisyocode_core::agent::{AgyAdapter, ClaudeAdapter, CodexAdapter, GrokAdapter, OpenCodeAdapter, Supervisor};
         use std::sync::Arc;
-        let supervisor = Arc::new(Supervisor::new(vec![
+        let mut adapters: Vec<Arc<dyn hisyocode_core::agent::Adapter>> = vec![
             Arc::new(CodexAdapter::new()),
             Arc::new(ClaudeAdapter::new()),
             Arc::new(OpenCodeAdapter::new()),
             Arc::new(AgyAdapter::new()),
             Arc::new(GrokAdapter::new()),
-                Arc::new(hisyocode_core::agent::acp::AcpAdapter::cursor()),
-                Arc::new(hisyocode_core::agent::acp::AcpAdapter::devin()),
-        ]));
+            Arc::new(hisyocode_core::agent::acp::AcpAdapter::cursor()),
+            Arc::new(hisyocode_core::agent::acp::AcpAdapter::devin()),
+        ];
+        adapters.extend(hisyocode_core::agent::acp::AcpAdapter::registered(&hisyocode_core::sys::home_dir()));
+        let supervisor = Arc::new(Supervisor::new(adapters));
         hisyocode_core::event_replay::persist_supervised(hisyocode_core::sys::home_dir(), &supervisor);
         Self { supervisor, mcp_remotes: None, phone_sidebar: None }
     }
