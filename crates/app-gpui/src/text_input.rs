@@ -955,7 +955,7 @@ struct PaintedInput {
 
 impl PaintedInput {
     fn shape_rows(&self, text: &str, input: &TextInput, window: &Window) -> Option<TextRows> {
-        let text: SharedString = field_display_text(self.field, text).into_owned().into();
+        let text: SharedString = input.display(self.field, text).into_owned().into();
         let runs = if let Some(theme) = self.markdown_theme {
             let composition = input.composition.as_ref().filter(|value| value.field == self.field);
             let ime = composition.map_or_else(Vec::new, |value| {
@@ -1140,9 +1140,15 @@ pub(crate) struct TextInput {
     filter: Option<String>,
     caret: CaretBlink,
     caret_timer: Option<Task<()>>,
+    /// 秘密の値を聞かれている間、送信欄を伏せ字で出す。描画のたびに root が決める。
+    pub(super) composer_secret: std::cell::Cell<bool>,
 }
 
 impl TextInput {
+    fn display<'a>(&self, field: InputField, text: &'a str) -> Cow<'a, str> {
+        field_display_text(field, text, field == InputField::Composer && self.composer_secret.get())
+    }
+
     fn markdown_for(&self, text: &SharedString) -> Rc<composer_markdown::MarkdownHighlights> {
         let mut cache = self.markdown.borrow_mut();
         if let Some((cached_text, highlights)) = cache.as_ref() {
@@ -1178,7 +1184,7 @@ pub(crate) fn input_field(
     hint: &str,
     cx: &mut Context<RootView>,
 ) -> Stateful<Div> {
-    input_field_with_id(input, field, None, None, committed, hint, false, cx)
+    input_field_with_id(input, field, None, None, committed, hint, false, false, cx)
 }
 
 pub(crate) fn composer_input_field(
@@ -1187,7 +1193,11 @@ pub(crate) fn composer_input_field(
     wysiwyg: bool,
     cx: &mut Context<RootView>,
 ) -> Stateful<Div> {
-    input_field_with_id(input, InputField::Composer, None, None, committed, "指示を入力", wysiwyg, cx)
+    let secret = input.composer_secret.get();
+    input_field_with_id(
+        input, InputField::Composer, None, None, committed,
+        if secret { "秘密の値" } else { "指示を入力" }, wysiwyg && !secret, secret, cx,
+    )
 }
 
 pub(crate) fn terminal_input_field(
@@ -1195,7 +1205,7 @@ pub(crate) fn terminal_input_field(
     slot: &str,
     cx: &mut Context<RootView>,
 ) -> Stateful<Div> {
-    input_field_with_id(input, InputField::Terminal, None, Some(slot), "", "", false, cx)
+    input_field_with_id(input, InputField::Terminal, None, Some(slot), "", "", false, false, cx)
 }
 
 pub(crate) fn settings_filter_field(
@@ -1211,6 +1221,7 @@ pub(crate) fn settings_filter_field(
         Some(id),
         committed,
         "モデルを絞り込む",
+        false,
         false,
         cx,
     )
@@ -1231,11 +1242,16 @@ pub(crate) fn plugin_url_field(
         committed,
         hint,
         false,
+        false,
         cx,
     )
 }
 
-fn field_display_text(field: InputField, text: &str) -> Cow<'_, str> {
+fn field_display_text(field: InputField, text: &str, secret: bool) -> Cow<'_, str> {
+    if secret {
+        // Keep the layout's byte offsets aligned with the underlying selection.
+        return Cow::Owned("*".repeat(text.len()));
+    }
     if let InputField::NativePlugin(id, key) = field {
         if super::plugin_host::native_plugin(id).is_some_and(|plugin| plugin.secret_field(key)) {
             // Keep the layout's byte offsets aligned with the underlying selection.
@@ -1253,6 +1269,7 @@ fn input_field_with_id(
     committed: &str,
     hint: &str,
     wysiwyg: bool,
+    secret: bool,
     cx: &mut Context<RootView>,
 ) -> Stateful<Div> {
     let active = input.target == Some(field) && (filter.is_none() || filter == input.filter.as_deref());
@@ -1264,7 +1281,7 @@ fn input_field_with_id(
     let empty = visible.is_empty();
     let theme = Theme::current();
     let base_color = rgb(if empty { theme.fg[2] } else { theme.fg[0] });
-    let visible = SharedString::from(field_display_text(field, visible).into_owned());
+    let visible = SharedString::from(field_display_text(field, visible, secret).into_owned());
     let text = StyledText::new(if empty {
         hint.to_owned().into()
     } else {
@@ -1801,7 +1818,9 @@ impl RootView {
     }
 
     fn record_text_history(&mut self, field: InputField, old_text: String, old_caret: usize, new_text: &str) {
-        if field == InputField::Terminal || old_text == new_text {
+        if field == InputField::Terminal || old_text == new_text
+            || (field == InputField::Composer && self.composer_secret())
+        {
             return;
         }
         let key = self.history_key(field);
@@ -2017,7 +2036,7 @@ impl RootView {
         let extend = same_field && event.modifiers.shift && event.button == MouseButton::Left;
         let count = if event.button == MouseButton::Right { 1 } else { event.click_count };
         let closest = count < 2 || extend;
-        let mut hit = if field_display_text(field, text) == displayed {
+        let mut hit = if self.text_input.display(field, text) == displayed {
             TextRows::from_layout(displayed, layout).hit(event.position, closest)
         } else {
             // A native IME edit can arrive between painting and dispatching this click.
@@ -2159,7 +2178,7 @@ impl RootView {
     fn drag_text_field(&mut self, point: Point<Pixels>) -> bool {
         let Some((field, drag)) = &self.text_input.drag else { return false };
         let (text, previous, _) = self.current_input(*field);
-        let displayed = field_display_text(*field, text);
+        let displayed = self.text_input.display(*field, text);
         let Some(painted) = self.text_input.painted.as_ref()
             .filter(|painted| painted.field == *field && painted.text.as_ref() == displayed) else { return false };
         let mut hit = painted.rows.hit(point, matches!(drag.unit, SelectionUnit::Character));
@@ -2285,7 +2304,7 @@ impl RootView {
         };
         let at = selection.head.byte;
         let painted = self.text_input.painted.as_ref().filter(|value| value.field == field);
-        let displayed = field_display_text(field, text);
+        let displayed = self.text_input.display(field, text);
         let updated_rows = painted.filter(|value| value.text.as_ref() != displayed)
             .and_then(|value| value.shape_rows(text, &self.text_input, window));
         let rows = updated_rows.as_ref().or_else(|| painted.filter(|value| value.text.as_ref() == displayed)
@@ -2351,6 +2370,9 @@ impl RootView {
         match action {
             EditMenuAction::SelectAll => self.set_input_selection(field, Selection::all(self.committed_input(field)), None),
             EditMenuAction::Copy | EditMenuAction::Cut => {
+                if field == InputField::Composer && self.composer_secret() {
+                    return;
+                }
                 let (text, selection, _) = self.current_input(field);
                 let range = selection.range();
                 if !range.is_empty() {
@@ -2573,7 +2595,7 @@ impl EntityInputHandler for RootView {
         let bytes = byte_range(text, range);
         let line_height = painted.layout.line_height();
         let updated_rows;
-        let rows = if painted.text.as_ref() == field_display_text(field, text) {
+        let rows = if painted.text.as_ref() == self.text_input.display(field, text) {
             &painted.rows
         } else {
             // XIM asks for candidate geometry immediately after delivering preedit.
@@ -2629,7 +2651,7 @@ impl EntityInputHandler for RootView {
             .as_ref()
             .filter(|value| value.field == field)?;
         let (text, _, _) = self.current_input(field);
-        if painted.text.as_ref() != field_display_text(field, text) {
+        if painted.text.as_ref() != self.text_input.display(field, text) {
             return None;
         }
         let byte = text.floor_char_boundary(painted.rows.hit(position, true).byte);
@@ -2731,10 +2753,10 @@ mod tests {
     fn notion_secret_fields_mask_the_text_and_keep_byte_offsets() {
         let text = "ntn_example文字";
         for field in ["token", "client_secret"] {
-            let displayed = field_display_text(InputField::NativePlugin("notion", field), text);
+            let displayed = field_display_text(InputField::NativePlugin("notion", field), text, false);
             assert_eq!(displayed, "*".repeat(text.len()));
         }
-        assert_eq!(field_display_text(InputField::NativePlugin("notion", "client_id"), text), text);
+        assert_eq!(field_display_text(InputField::NativePlugin("notion", "client_id"), text, false), text);
     }
 
     #[test]

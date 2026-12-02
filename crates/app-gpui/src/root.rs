@@ -2597,43 +2597,59 @@ impl RootView {
         Ok(())
     }
 
-    /// `picked` は押した選択肢。無ければ複数選択の選択と送信欄の文を答えにする。
+    /// `picked` は押した選択肢。無ければ複数選択の選択と送信欄の文を答えにする。送信欄の添付はどちらにも付く。
     fn submit_input_answer(&mut self, picked: Option<Vec<String>>) -> Result<(), String> {
         let (key, owner, request, remote) = self.pending_user_input()?;
         let ApprovalKind::UserInput { questions, .. } = &request.kind else { return Err("入力待ちがありません".into()); };
         let target = (key.clone(), request.id.clone());
         let index = self.input_answers.get(&target).map_or(0, BTreeMap::len);
-        let text = self.composer.draft.clone();
-        let typed = picked.is_none() && !text.trim().is_empty();
-        let values = picked.unwrap_or_else(|| {
+        let draft = self.composer.draft.clone();
+        let attached = self.composer.attachment_text();
+        let typed = picked.is_none() && (!draft.trim().is_empty() || !attached.is_empty());
+        let attach_only = picked.is_some() && !attached.is_empty();
+        let text = [draft.trim(), attached.as_str()].into_iter().filter(|part| !part.is_empty())
+            .collect::<Vec<_>>().join("\n\n");
+        let mut values = picked.unwrap_or_else(|| {
             let chosen = self.input_choices.get(&target).filter(|(question, _)| *question == index)
                 .map(|(_, options)| options.clone()).unwrap_or_default();
             let options = questions.get(index).map_or(&[][..], |question| &question.options[..]);
             chosen.iter().filter_map(|option| options.get(*option)).map(|option| option.label.clone())
                 .chain(typed.then(|| text.clone())).collect()
         });
+        if attach_only {
+            values.push(attached);
+        }
         if values.is_empty() {
             return Err("空".into());
         }
-        let draft = typed.then(|| text.clone());
+        let sent = (typed || attach_only).then(|| (draft, typed));
         let saved = self.input_answers.entry(target.clone()).or_default();
         let Some(answers) = collect_input_answer(saved, questions, values)? else {
             self.input_choices.remove(&target);
-            if typed { self.composer.set_draft(""); }
+            if let Some((_, typed)) = sent { self.clear_answered_input(typed); }
             return Ok(());
         };
         if let Some(agent) = remote {
-            return self.submit_approval(key, request.id, draft, move |id| agent.answer_input(&owner, id, &answers));
+            return self.submit_approval(key, request.id, sent, move |id| agent.answer_input(&owner, id, &answers));
         }
         if self.desktop_services {
             let client = self.live.client();
-            return self.submit_approval(key, request.id, draft, move |id| client.answer_input(&owner, id, &answers));
+            return self.submit_approval(key, request.id, sent, move |id| client.answer_input(&owner, id, &answers));
         }
         self.live.answer_input(&owner, &request.id, &answers)?;
         self.input_answers.remove(&target);
         self.input_choices.remove(&target);
-        if typed { self.composer.set_draft(""); }
+        if let Some((_, typed)) = sent { self.clear_answered_input(typed); }
         Ok(())
+    }
+
+    /// 答えに使った送信欄の文と添付を空にする。
+    fn clear_answered_input(&mut self, typed: bool) {
+        if typed {
+            self.composer.set_draft("");
+        }
+        self.composer.attachments.clear();
+        self.composer.attachment_epoch += 1;
     }
 
     fn export_diagnostics(&mut self) -> Result<(), String> {
@@ -3605,6 +3621,27 @@ impl RootView {
         })
     }
 
+    /// 答えを待っている今の質問。
+    fn current_input_question(&self) -> Option<&hisyocode_core::agent::InputQuestion> {
+        if self.displaying_hermes() || self.displaying_web_plugin() {
+            return None;
+        }
+        let (key, request) = if let Some((remote, thread)) = self.selected_remote() {
+            (remote.key(thread), self.remote_approvals().next()?)
+        } else {
+            let (owner, request) = self.local_approvals().next()?;
+            (ThreadKey(owner.0.clone()), request)
+        };
+        let ApprovalKind::UserInput { questions, .. } = &request.kind else { return None };
+        let index = self.input_answers.get(&(key, request.id.clone())).map_or(0, BTreeMap::len);
+        questions.get(index)
+    }
+
+    /// 秘密の値を聞かれている間は、送信欄を伏せ字にして下書きに残さない。
+    pub(crate) fn composer_secret(&self) -> bool {
+        self.current_input_question().is_some_and(|question| question.is_secret)
+    }
+
     fn send_remote(&mut self, open_new: bool) -> Result<(), String> {
         let (remote, thread) = self.selected_remote().ok_or("未選択")?;
         let agent = remote.agent();
@@ -3715,7 +3752,7 @@ impl RootView {
     }
 
     fn submit_approval(
-        &mut self, key: ThreadKey, id: String, draft: Option<String>,
+        &mut self, key: ThreadKey, id: String, sent: Option<(String, bool)>,
         answer: impl FnOnce(&str) -> Result<(), String> + Send + 'static,
     ) -> Result<(), String> {
         let selected = self.displayed_key();
@@ -3731,9 +3768,9 @@ impl RootView {
                 root.input_answers.remove(&approval);
                 root.input_choices.remove(&approval);
                 root.approval_answers.insert(approval, true);
-                if let Some(draft) = draft {
+                if let Some((draft, typed)) = sent {
                     if root.displayed_key() == selected && root.composer.draft == draft {
-                        root.composer.set_draft("");
+                        root.clear_answered_input(typed);
                     }
                 }
                 Ok(())

@@ -196,6 +196,14 @@ impl Composer {
         text
     }
 
+    /// 添付のパスだけを並べた文。添付が無ければ空。
+    pub(crate) fn attachment_text(&self) -> String {
+        let mut out = String::new();
+        append_paths(&mut out, "添付:", self.attachments.iter().filter(|item| !is_image(&item.path)));
+        append_paths(&mut out, "添付画像:", self.attachments.iter().filter(|item| is_image(&item.path)));
+        out
+    }
+
     pub fn message(&self) -> Result<String, String> {
         let text = self.draft.trim();
         if text.is_empty() && self.attachments.is_empty() {

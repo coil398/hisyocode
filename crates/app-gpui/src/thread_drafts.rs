@@ -169,7 +169,8 @@ impl RootView {
             .collect();
         let current = self.thread_drafts.owner.clone().or_else(|| self.displayed_draft_slot());
         if let Some(slot) = current {
-            let stash = PromptStash { draft: self.composer.draft.clone(), attachments: self.composer.attachments.clone() };
+            let draft = if self.composer_secret() { String::new() } else { self.composer.draft.clone() };
+            let stash = PromptStash { draft, attachments: self.composer.attachments.clone() };
             match saved_draft(&stash) {
                 Some(saved) => {
                     file.insert(slot.file_key(), saved);
