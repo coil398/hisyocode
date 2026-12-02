@@ -630,11 +630,47 @@ fn memory(bytes: u64) -> String {
     }
 }
 
+/// 1・2・4・5・8 の倍数で上端を切り上げる。
+fn nice_ceil(value: f64) -> f64 {
+    let exponent = 10f64.powf(value.max(1.).log10().floor());
+    let unit = value / exponent;
+    let step = [1., 2., 4., 5., 8., 10.]
+        .into_iter()
+        .find(|step| *step >= unit - 1e-9)
+        .unwrap_or(10.);
+    step * exponent
+}
+
+fn nice_memory(bytes: f64) -> f64 {
+    const GIB: f64 = 1024. * 1024. * 1024.;
+    const MIB: f64 = 1024. * 1024.;
+    let unit = if bytes >= GIB { GIB } else { MIB };
+    let top = nice_ceil(bytes / unit) * unit;
+    if unit == MIB && top >= GIB { GIB } else { top }
+}
+
+/// 上端に合わせた単位で目盛りをそろえる。
+fn memory_axis(value: f64, top: f64) -> String {
+    const MIB: f64 = 1024. * 1024.;
+    const GIB: f64 = 1024. * MIB;
+    if top >= GIB {
+        format!("{} GiB", trim_number(value / GIB))
+    } else {
+        format!("{} MiB", trim_number(value / MIB))
+    }
+}
+
+fn trim_number(value: f64) -> String {
+    let text = format!("{value:.2}");
+    text.trim_end_matches('0').trim_end_matches('.').to_owned()
+}
+
 #[derive(Clone, Copy)]
 struct Metric {
     label: &'static str,
     value: fn(Usage) -> Option<f64>,
-    format: fn(f64) -> String,
+    axis: fn(f64, f64) -> String,
+    nice: fn(f64) -> f64,
     axis_min: f64,
 }
 
@@ -642,25 +678,29 @@ const METRICS: [Metric; 4] = [
     Metric {
         label: "CPU",
         value: |u| u.cpu,
-        format: |v| format!("{v:.1}%"),
+        axis: |v, _| format!("{v:.0}%"),
+        nice: nice_ceil,
         axis_min: 100.,
     },
     Metric {
         label: "メモリ",
         value: |u| u.memory.map(|v| v as f64),
-        format: |v| memory(v as u64),
+        axis: memory_axis,
+        nice: nice_memory,
         axis_min: (1024 * 1024) as f64,
     },
     Metric {
         label: "GPU",
         value: |u| u.gpu,
-        format: |v| format!("{v:.1}%"),
+        axis: |v, _| format!("{v:.0}%"),
+        nice: nice_ceil,
         axis_min: 100.,
     },
     Metric {
         label: "専用 GPU メモリ",
         value: |u| u.gpu_memory.map(|v| v as f64),
-        format: |v| memory(v as u64),
+        axis: memory_axis,
+        nice: nice_memory,
         axis_min: (1024 * 1024) as f64,
     },
 ];
@@ -717,12 +757,12 @@ fn chart(
     let memory_top = total_memory
         .filter(|_| metric.label == "メモリ")
         .map(|bytes| bytes as f64);
-    let top = memory_top.unwrap_or_else(|| {
+    let top = (metric.nice)(memory_top.unwrap_or_else(|| {
         series
             .iter()
             .filter_map(|(_, value)| *value)
             .fold(metric.axis_min, f64::max)
-    });
+    }));
     div()
         .flex_1()
         .min_w_0()
@@ -747,8 +787,8 @@ fn chart(
                         .text_right()
                         .font_family(crate::theme::font_mono())
                         .text_color(rgb(theme.fg[1]))
-                        .child((metric.format)(top))
-                        .child((metric.format)(0.)),
+                        .child((metric.axis)(top, top))
+                        .child((metric.axis)(0., top)),
                 )
                 .child(
                     div()
@@ -809,7 +849,7 @@ fn chart(
                 .flex()
                 .justify_between()
                 .text_color(rgb(theme.fg[1]))
-                .child("5分前")
+                .child("5 分前")
                 .child("現在"),
         )
 }
@@ -837,6 +877,8 @@ mod tests {
         assert!(root.resources.sample_due(at + SAMPLE_EVERY, true, true));
         root.resources.close_card();
         assert_eq!(root.resources_visible(), (true, false));
+        assert!(root.resources.sample_due(at + SAMPLE_EVERY, true, false));
+        root.resources.received = 2;
         assert!(!root.resources.sample_due(at + SAMPLE_EVERY, true, false));
         assert!(root.resources.sample_due(at + SAMPLE_FOOTER, true, false));
     }
@@ -881,8 +923,6 @@ mod tests {
                             ..Usage::default()
                         },
                     },
-        assert!(root.resources.sample_due(at + SAMPLE_EVERY, true, false));
-        root.resources.received = 2;
                     Process {
                         pid: 413,
                         name: "hisyocode-server".into(),
@@ -979,6 +1019,7 @@ mod tests {
             assert!(cx.debug_bounds(selector).is_some(), "{selector}");
         }
         assert!(cx.debug_bounds("resources-thread-416-動作確認").is_some());
+        assert!(cx.debug_bounds("resources-pid-414").is_none());
         move_to(cx, card.center());
         assert!(view.read_with(cx, |root, _| root.resources.card_hovered));
         move_to(cx, point(px(700.), px(30.)));
@@ -1012,30 +1053,6 @@ mod tests {
     }
 
     #[gpui::test]
-    fn resource_settings_page_draws_history_with_footer_hidden(cx: &mut TestAppContext) {
-        let (view, cx) = cx.add_window_view(|_, _| {
-            let mut root = RootView::new();
-            root.fill.prefs.show_resources = false;
-            root
-        });
-        view.update(cx, |root, cx| {
-        assert!(cx.debug_bounds("resources-pid-414").is_none());
-            let at = Instant::now();
-            root.resources.receive(fake_sample(at - SAMPLE_EVERY));
-            root.resources.receive(fake_sample(at));
-            root.dispatch("settings.resources").unwrap();
-            assert_eq!(root.settings.page(), crate::settings::Page::Resources);
-            cx.notify();
-        });
-        cx.update(|window, cx| window.draw(cx).clear());
-        assert!(cx.debug_bounds("resources-page").is_some());
-        assert!(cx.debug_bounds("resources-chart-CPU").is_some());
-        assert!(cx.debug_bounds("resources-chart-メモリ").is_some());
-        assert!(cx.debug_bounds("resources-chart-GPU").is_some());
-        assert!(cx.debug_bounds("resources-footer").is_none());
-    }
-}
-    #[gpui::test]
     fn footer_keeps_its_width_before_the_first_cpu_value(cx: &mut TestAppContext) {
         let (view, cx) = cx.add_window_view(|_, _| {
             let mut root = RootView::new();
@@ -1058,3 +1075,43 @@ mod tests {
         assert_eq!(before.origin, after.origin);
     }
 
+    #[gpui::test]
+    fn resource_settings_page_draws_history_with_footer_hidden(cx: &mut TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::new();
+            root.fill.prefs.show_resources = false;
+            root
+        });
+        view.update(cx, |root, cx| {
+            let at = Instant::now();
+            root.resources.receive(fake_sample(at - SAMPLE_EVERY));
+            root.resources.receive(fake_sample(at));
+            root.dispatch("settings.resources").unwrap();
+            assert_eq!(root.settings.page(), crate::settings::Page::Resources);
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear());
+        assert!(cx.debug_bounds("resources-page").is_some());
+        assert!(cx.debug_bounds("resources-chart-CPU").is_some());
+        assert!(cx.debug_bounds("resources-chart-メモリ").is_some());
+        assert!(cx.debug_bounds("resources-chart-GPU").is_some());
+        assert!(cx.debug_bounds("resources-footer").is_none());
+    }
+}
+
+#[cfg(test)]
+mod axis_tests {
+    use super::*;
+
+    #[test]
+    fn axis_labels_use_round_values_and_one_unit() {
+        let gib = 1024. * 1024. * 1024.;
+        let top = nice_memory(39.17 * gib);
+        assert_eq!(memory_axis(top, top), "40 GiB");
+        assert_eq!(memory_axis(0., top), "0 GiB");
+        let top = nice_memory(300. * 1024. * 1024.);
+        assert_eq!(memory_axis(top, top), "400 MiB");
+        assert_eq!(nice_ceil(100.), 100.);
+        assert_eq!(nice_ceil(130.), 200.);
+    }
+}
