@@ -247,24 +247,15 @@ pub fn usage_label(state: &UsageState) -> String {
     match state {
         UsageState::Unknown => "不明".to_string(),
         UsageState::Known { snapshot, .. } => {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
             let mut parts = Vec::new();
-            if let Some(plan) = snapshot.plan.as_deref().filter(|plan| !plan.is_empty()) {
+            if let Some(plan) = snapshot.plan.as_deref().and_then(hisyocode_core::usage::plan_label) {
                 parts.push(plan.to_string());
             }
-            for window in &snapshot.windows {
-                // 枠の長さ（300m など）はラベルと重なるので出さない。リセットまでの残りを出す。
-                let mut text = format!("{} {}%", window.label, hisyocode_core::usage::remaining_percent(window));
-                if let Some(reset) = window.resets_at_ms {
-                    let now = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_millis() as u64)
-                        .unwrap_or(0);
-                    if reset > now {
-                        text.push_str(&format!("（リセット {}）", crate::fill::until_label(reset, now)));
-                    }
-                }
-                parts.push(text);
-            }
+            parts.extend(snapshot.windows.iter().map(|window| hisyocode_core::usage::window_summary(window, now)));
             if parts.is_empty() {
                 "不明".to_string()
             } else {
@@ -298,15 +289,13 @@ pub fn thread_usage_rows(
     let limits = match limits {
         UsageState::Unknown => "取得できません".to_string(),
         UsageState::Known { snapshot, .. } if snapshot.windows.is_empty() => "取得できません".to_string(),
-        UsageState::Known { snapshot, .. } => snapshot.windows.iter().map(|window| {
-            let mut line = format!("{} {}%", window.label, hisyocode_core::usage::remaining_percent(window));
-            if let Some(reset) = window.resets_at_ms {
-                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-                    .map(|duration| duration.as_millis() as u64).unwrap_or(0);
-                if reset > now { line.push_str(&format!("（リセット {}）", crate::fill::until_label(reset, now))); }
-            }
-            line
-        }).collect::<Vec<_>>().join(" / "),
+        UsageState::Known { snapshot, .. } => {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_millis() as u64).unwrap_or(0);
+            snapshot.windows.iter().map(|window| hisyocode_core::usage::window_summary(window, now))
+                .collect::<Vec<_>>().join(" / ")
+        }
+
     };
     let context_max = context_window_max(context, model);
     let tokens = context.map(|context| {

@@ -1794,13 +1794,7 @@ fn activity_label(at: u64) -> String {
     if at == 0 {
         return "時刻不明".into();
     }
-    let minutes = crate::sidebar::now_ms().saturating_sub(at) / 60_000;
-    match minutes {
-        0 => "たった今".into(),
-        1..=59 => format!("{minutes}分前"),
-        60..=1439 => format!("{}時間前", minutes / 60),
-        _ => format!("{}日前", minutes / 1440),
-    }
+    hisyocode_core::session::relative_time(at, crate::sidebar::now_ms())
 }
 
 #[cfg(test)]

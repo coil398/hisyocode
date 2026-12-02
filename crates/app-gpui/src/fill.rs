@@ -69,20 +69,6 @@ impl FillState {
     }
 }
 
-/// リセット時刻を「あと何分」で出す。時刻帯に依らない。
-pub fn until_label(until_ms: u64, now_ms: u64) -> String {
-    let minutes = until_ms.saturating_sub(now_ms).div_ceil(60_000);
-    if minutes < 60 {
-        format!("あと {minutes} 分")
-    } else if minutes < 24 * 60 && minutes % 60 == 0 {
-        format!("あと {} 時間", minutes / 60)
-    } else if minutes < 24 * 60 {
-        format!("あと {} 時間 {} 分", minutes / 60, minutes % 60)
-    } else {
-        format!("あと {} 日", minutes.div_ceil(24 * 60))
-    }
-}
-
 fn home() -> PathBuf {
     hisyocode_core::sys::home_dir()
 }
@@ -201,7 +187,7 @@ impl RootView {
             .min().ok_or("リセット時刻がありません")?;
         let key = self.selected_key().ok_or("未選択")?;
         self.sidebar.snooze_until(&self.list.sessions, &key, until)?;
-        self.fill.note(format!("リセットまでスヌーズ（{}）", until_label(until, now)));
+        self.fill.note(format!("リセットまでスヌーズ（{}）", hisyocode_core::session::remaining_time(until, now)));
         Ok(())
     }
 
@@ -521,7 +507,7 @@ impl RootView {
         }
         if !ready {
             return Err(match next {
-                Some(at) => format!("まだリセット前（{}）", until_label(at, now)),
+                Some(at) => format!("まだリセット前（{}）", hisyocode_core::session::remaining_time(at, now)),
                 None => "まだリセット前".into(),
             });
         }

@@ -7546,7 +7546,7 @@ impl RootView {
             limits.snapshot.windows.iter()
                 .find(|window| window.window_minutes == Some(300))
                 .or_else(|| limits.snapshot.windows.first())
-                .map(|window| format!("{} {:.0}%", usage_view::limit_window_label(window), window.used_percent))
+                .map(|window| format!("{} {:.0}%", hisyocode_core::usage::window_label(window), window.used_percent))
         });
         let cost = data.usage.as_ref().and_then(|usage| {
             usage.breakdown.as_ref().and_then(|usage| Self::thread_cost_label(&usage.total))
@@ -7719,13 +7719,14 @@ impl RootView {
         });
         let mut lines = Vec::new();
         if let Some(context) = context {
-            let used = context.used;
-            lines.push(match context.max.zip(used_percentage(used, context.max)) {
-                Some((max, percent)) => format!("コンテキスト {used} / {max} トークン ({percent:.1}%)"),
+            let short = |tokens| hisyocode_core::usage::format_context_tokens(Some(tokens));
+            let used = short(context.used);
+            lines.push(match context.max.zip(used_percentage(context.used, context.max)) {
+                Some((max, percent)) => format!("コンテキスト {used} / {} トークン ({percent:.1}%)", short(max)),
                 None => format!("コンテキスト {used} トークン"),
             });
             if let Some(threshold) = context.threshold {
-                lines.push(format!("自動圧縮 {threshold} トークン"));
+                lines.push(format!("自動圧縮 {} トークン", short(threshold)));
             }
             if compact_off {
                 lines.push("自動圧縮 オフ".into());
@@ -7745,12 +7746,11 @@ impl RootView {
             lines.push(tokens);
         }
         if let Some(snapshot) = limits {
-            if let Some(plan) = snapshot.plan.as_deref().filter(|plan| !plan.is_empty()) {
+            if let Some(plan) = snapshot.plan.as_deref().and_then(hisyocode_core::usage::plan_label) {
                 lines.push(format!("{} {plan}", session_list::agent_label(&session.agent)));
             }
             for limit in &snapshot.windows {
-                let reset = self.thread_rate_limit_reset(limit);
-                lines.push(format!("{} 残り {}%{reset}", limit.label, hisyocode_core::usage::remaining_percent(limit)));
+                lines.push(hisyocode_core::usage::window_summary(limit, self.sidebar.now_ms));
             }
         }
         let agy_tokens = breakdown.as_ref().filter(|usage| {
@@ -7822,19 +7822,13 @@ impl RootView {
         use hisyocode_core::usage::{auto_compact_tick, used_percentage};
         let percent = used_percentage(context.used, context.max)?;
         let tick = auto_compact_tick(context.threshold, context.max);
-        let fill = if percent >= 90.0 { theme.danger } else if percent >= 80.0 { theme.warn } else { theme.accent };
+        let fill = if percent >= 90.0 { theme.danger } else if percent >= 80.0 { theme.warn } else { theme.fg[1] };
         Some(div().id("context-usage-bar").debug_selector(|| "context-usage-bar".into())
             .relative().flex_shrink_0().w(px(36.)).h(px(4.))
             .rounded_full().bg(rgb(theme.line))
             .child(div().h_full().w(gpui::relative((percent / 100.0) as f32)).rounded_full().bg(rgb(fill)))
             .when_some(tick, |bar, tick| bar.child(div().absolute().left(gpui::relative(tick))
                 .top(px(0.)).bottom(px(0.)).w(px(1.)).bg(rgb(theme.fg[0])))))
-    }
-
-    fn thread_rate_limit_reset(&self, limit: &hisyocode_core::agent::RateWindow) -> String {
-        limit.resets_at_ms.filter(|reset| *reset > self.sidebar.now_ms)
-            .map(|reset| format!("（リセット {}）", crate::fill::until_label(reset, self.sidebar.now_ms)))
-            .unwrap_or_default()
     }
 
     fn progress_turn(&self) -> Option<&hisyocode_core::session::Turn> {
@@ -10288,8 +10282,8 @@ mod tests {
         cx.simulate_mouse_move(gauge.center(), None, gpui::Modifiers::default());
         draw(cx);
         let card = cx.debug_bounds("context-gauge-hover").unwrap();
-        for label in ["コンテキスト 23450 / 100000 トークン (23.4%)", "自動圧縮 80000 トークン",
-            "入力 12,000 · 出力 320", "5 時間 残り 68%", "週間 残り 90%（リセット あと 7 日）",
+        for label in ["コンテキスト 23k / 100k トークン (23.4%)", "自動圧縮 80k トークン",
+            "入力 12,000 · 出力 320", "5 時間 32.0% 使用", "週間 10.0% 使用（リセット あと 7 日）",
             "スレッドの費用 $0.44"] {
             let bounds = cx.debug_bounds(label).unwrap_or_else(|| panic!("missing row: {label}"));
             assert!(card.contains(&bounds.center()), "{label}");

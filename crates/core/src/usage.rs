@@ -361,8 +361,70 @@ pub fn auto_compact_tick(threshold: Option<u64>, max_tokens: Option<u64>) -> Opt
     (threshold > 0 && threshold < max_tokens).then(|| (threshold as f64 / max_tokens as f64) as f32)
 }
 
-pub fn remaining_percent(window: &RateWindow) -> u8 {
-    (100.0 - (window.used_percent as f64).clamp(0.0, 100.0)).round() as u8
+/// 利用枠の長さの呼び名。画面すべてで同じ。
+pub fn window_label(window: &RateWindow) -> &str {
+    match (window.window_minutes, window.label.as_str()) {
+        (Some(300), "Session" | "5h") => "5 時間",
+        (_, "Session") => "セッション",
+        (_, "Weekly" | "weekly" | "7d") => "週間",
+        (_, "Monthly") => "月間",
+        (_, "7d-overage") => "週間（超過込み）",
+        (_, other) => other,
+    }
+}
+
+/// 「週間 6.0% 使用（リセット あと 5 日）」。
+pub fn window_summary(window: &RateWindow, now_ms: u64) -> String {
+    let display = crate::usage_history::limit_display(window, now_ms);
+    let mut text = format!("{} {} 使用", window_label(window), display.percent);
+    if let Some(reset) = display.reset {
+        text.push_str(&format!("（リセット {reset}）"));
+    }
+    text
+}
+
+/// 今のペースでリセットまで持つか。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Forecast {
+    Enough,
+    /// 使い切るまでのミリ秒。
+    Exhausts(u64),
+}
+
+/// 枠の使用量が経過時間に比例して増え続けると仮定した見込み。経過が窓の 5% 未満、
+/// 窓の長さやリセットが不明、すでに使い切っているときは出さない。
+pub fn forecast(window: &RateWindow, now_ms: u64) -> Option<Forecast> {
+    let total = u64::from(window.window_minutes?) * 60_000;
+    let remaining = window.resets_at_ms?.checked_sub(now_ms).filter(|left| *left > 0 && *left < total)?;
+    let elapsed = (total - remaining) as f64;
+    let used = f64::from(window.used_percent.max(0.));
+    if elapsed < total as f64 * 0.05 || used >= 100. {
+        return None;
+    }
+    let until_full = (100. - used) / (used / elapsed);
+    Some(if used > 0. && until_full < remaining as f64 {
+        Forecast::Exhausts(until_full as u64)
+    } else {
+        Forecast::Enough
+    })
+}
+
+/// プランの内部 ID を製品名にする。知らない ID は出さない。
+pub fn plan_label(plan: &str) -> Option<&'static str> {
+    Some(match plan.trim().to_ascii_lowercase().as_str() {
+        "free" => "Free",
+        "go" => "Go",
+        "plus" => "Plus",
+        "pro" => "Pro",
+        "prolite" => "Pro Lite",
+        "promax" => "Pro Max",
+        "max" => "Max",
+        "team" => "Team",
+        "business" => "Business",
+        "enterprise" => "Enterprise",
+        "edu" => "Edu",
+        _ => return None,
+    })
 }
 
 pub fn kind_for_duration(minutes: Option<u32>) -> &'static str {
@@ -601,7 +663,22 @@ mod tests {
         assert_eq!(kind_for_duration(Some(43_200)), "monthly");
         assert_eq!(pace_of(80.0, 0.5), "ahead");
         let window = RateWindow { label: "5h".into(), used_percent: 40.4, window_minutes: Some(300), resets_at_ms: None };
-        assert_eq!(remaining_percent(&window), 60);
+        assert_eq!(window_summary(&window, 0), "5 時間 40.4% 使用");
+        let weekly = RateWindow { label: "Weekly".into(), used_percent: 6.0, window_minutes: Some(10_080), resets_at_ms: Some(5 * 86_400_000 + 14 * 3_600_000) };
+        assert_eq!(window_summary(&weekly, 0), "週間 6.0% 使用（リセット あと 5 日 14 時間）");
+        assert_eq!(plan_label("promax"), Some("Pro Max"));
+        assert_eq!(plan_label("self_serve_unknown"), None);
+        assert_eq!(crate::session::remaining_time(90_000, 0), "あと 2 分");
+        assert_eq!(crate::session::remaining_time(3_600_000, 0), "あと 1 時間");
+        assert_eq!(crate::session::remaining_time(30_000, 0), "あと 1 分未満");
+        let mut weekly = weekly;
+        weekly.resets_at_ms = Some(5 * 86_400_000);
+        weekly.used_percent = 60.;
+        // 2 日経過で 60%: あと 1.33 日で 100%、リセットまで 3 日。
+        assert!(matches!(forecast(&weekly, 0), Some(Forecast::Exhausts(ms)) if ms.abs_diff(115_200_000) < 1000));
+        weekly.used_percent = 10.;
+        assert_eq!(forecast(&weekly, 0), Some(Forecast::Enough));
+        assert_eq!(forecast(&weekly, 6 * 86_400_000), None);
     }
 
     #[test]
