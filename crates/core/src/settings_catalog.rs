@@ -169,7 +169,13 @@ impl Page {
                 ),
                 Group::Settings(
                     "作業の継続",
-                    &[Row("settings.toggleKeepAwake", "作業中は PC をスリープさせない", "")],
+                    &[
+                        Row("settings.toggleKeepAwake", "作業中は PC をスリープさせない", ""),
+                        Row("settings.toggleKeepRunning", "作業中は閉じても続ける", ""),
+                        Row("settings.toggleResumeWork", "再起動前の作業を自動で続ける", ""),
+                        Row("settings.toggleHibernate", "待機が続いた AI のプロセスを止める", ""),
+                        Row("hibernate-after", "待機の時間", ""),
+                    ],
                 ),
                 Group::Settings(
                     "自動アーカイブ",

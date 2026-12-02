@@ -217,6 +217,7 @@ pub fn commands() -> &'static [(&'static str, &'static str)] {
     &[
         ("thread.new", "新規スレッド"),
         ("settings.open", "設定"),
+        ("app.quit", "完全に終了"),
         ("usage.open", "使用量"),
         ("mcp.sharing", "外部アプリをつなぐ（MCP）"),
         ("palette.searchThreads", "スレッドを検索・移動"),

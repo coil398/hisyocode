@@ -816,6 +816,32 @@ impl Supervisor {
         live.stop()
     }
 
+    /// 待機のまま `idle_ms` 以上動きのないスレッドのプロセスを止め、止めたスレッドを返す。
+    /// `keep` のスレッド、承認待ちのあるスレッド、動いている子を持つスレッドは止めない。
+    pub fn hibernate_idle(&self, now_ms: Timestamp, idle_ms: u64, keep: &[ThreadId]) -> Vec<ThreadId> {
+        let targets: Vec<(ThreadId, Arc<dyn Live>)> = {
+            let guard = self.lock();
+            guard.sessions.iter()
+                .filter(|session| {
+                    let last = session.ring.back().map_or(0, |event| event.at_ms).max(session.started_at_ms);
+                    session.status == SessionStatus::Idle
+                        && session.pending.is_empty()
+                        && session.parent.is_none()
+                        && now_ms.saturating_sub(last) >= idle_ms
+                        && !keep.contains(&session.thread_id)
+                        && !guard.sessions.iter().any(|child| {
+                            child.parent.as_ref() == Some(&session.thread_id) && !child.status.is_exited()
+                        })
+                })
+                .map(|session| (session.thread_id.clone(), Arc::clone(&session.live)))
+                .collect()
+        };
+        targets.into_iter()
+            .filter(|(_, live)| live.stop().is_ok())
+            .map(|(thread, _)| thread)
+            .collect()
+    }
+
     pub fn forget(&self, thread_id: &ThreadId) -> Result<(), AgentError> {
         let (live, handle) = {
             let mut guard = self.lock();
@@ -1861,6 +1887,22 @@ mod tests {
             sup.events_since(&id, 0).unwrap_err(),
             AgentError::NotFound { .. }
         ));
+    }
+
+    #[test]
+    fn hibernate_stops_only_threads_idle_long_enough() {
+        let (_fake, sup) = boot(FakeScript::new("native-z"));
+        let rx = tap(&sup);
+        let idle = sup.start(&provider(), params()).unwrap();
+        let kept = sup.start(&provider(), params()).unwrap();
+        let _ = wait_until(&rx, |event| matches!(event.event, AgentEvent::Started { .. }));
+        let now = now_ms();
+        assert!(sup.hibernate_idle(now, 60_000, &[]).is_empty());
+        let later = now + 61_000;
+        assert_eq!(sup.hibernate_idle(later, 60_000, &[kept.clone()]), [idle.clone()]);
+        let _ = wait_until(&rx, |event| matches!(event.event, AgentEvent::Exited { .. }));
+        assert!(sup.status(&idle).unwrap().is_exited());
+        assert!(!sup.status(&kept).unwrap().is_exited());
     }
 
     #[test]

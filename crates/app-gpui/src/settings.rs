@@ -1295,6 +1295,7 @@ fn is_child_row(id: &str) -> bool {
         id,
         "titles.setInstructions"
             | "auto-archive-after"
+            | "hibernate-after"
             | "compact-threshold"
             | "cache-compact-claude-ttl"
             | "cache-compact-codex-ttl"
@@ -1308,6 +1309,7 @@ fn parent_row(id: &str) -> Option<&'static str> {
     match id {
         "titles.setInstructions" => Some("features.toggleAutoTitle"),
         "auto-archive-after" => Some("features.toggleAutoArchive"),
+        "hibernate-after" => Some("settings.toggleHibernate"),
         "compact-threshold" => Some("features.toggleAutoCompact"),
         "cache-compact-claude-ttl" | "cache-compact-tokens" => Some("features.toggleCacheCompact"),
         "cache-compact-codex-ttl" => Some("features.toggleCodexCacheCompact"),
@@ -1338,6 +1340,7 @@ fn parent_enabled(root: &RootView, id: &str) -> bool {
         "titles.setInstructions" | "auto-archive-after" | "compact-threshold" => {
             parent_row(id).is_none_or(|parent| resolved_toggle_on(root, parent))
         }
+        "hibernate-after" => root.fill.prefs.hibernate,
         "cache-compact-claude-ttl" => cache.enabled,
         "cache-compact-codex-ttl" => cache.codex_enabled,
         "cache-compact-opencode-ttl" => cache.opencode_enabled,
@@ -2044,6 +2047,14 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
         "language" => setting_value("日本語", theme).into_any_element(),
         "settings.toggleResources" => toggle(cx, id, label, root.fill.prefs.show_resources, theme, id).into_any_element(),
         "settings.toggleKeepAwake" => toggle(cx, id, label, root.fill.prefs.keep_awake, theme, id).into_any_element(),
+        "settings.toggleKeepRunning" => toggle(cx, id, label, root.fill.prefs.keep_running, theme, id).into_any_element(),
+        "settings.toggleResumeWork" => toggle(cx, id, label, root.fill.prefs.resume_work, theme, id).into_any_element(),
+        "settings.toggleHibernate" => toggle(cx, id, label, root.fill.prefs.hibernate, theme, id).into_any_element(),
+        "hibernate-after" => div().id("settings-hibernate-after").flex().items_center().gap_2()
+            .child(chip(cx, "hibernate-decrease", "−", theme, "settings.decreaseHibernate"))
+            .child(div().min_w(px(72.)).text_center().child(hisyocode_core::ui_prefs::hibernate_label(root.fill.prefs.hibernate_minutes)))
+            .child(chip(cx, "hibernate-increase", "＋", theme, "settings.increaseHibernate"))
+            .into_any_element(),
         "workspace.toggleGrouping" => toggle(cx, id, label, root.workspace_grouped(), theme, id).into_any_element(),
         "titles.setInstructions" => commands(cx, &[("titles.setInstructions", "編集")], theme).into_any_element(),
         "features.toggleWorking" => toggle(cx, id, label, root.fill.prefs.show_working, theme, id).into_any_element(),
@@ -4126,9 +4137,13 @@ mod tests {
                     "features.toggleWorking",
                     "features.toggleAutoPrLink",
                     "features.toggleAutoSettle",
+                    "settings.toggleKeepAwake",
+                    "settings.toggleKeepRunning",
+                    "settings.toggleResumeWork",
+                    "settings.toggleHibernate",
+                    "hibernate-after",
                     "features.toggleAutoArchive",
                     "auto-archive-after",
-                    "settings.toggleKeepAwake",
                     "composer.toggleAutoCompact",
                     "features.toggleCacheCompact",
                     "compaction-details",

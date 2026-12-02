@@ -1496,6 +1496,28 @@ impl RootView {
                 self.sync_keep_awake();
                 self.save_ui_preferences()
             }
+            "settings.toggleKeepRunning" => {
+                self.fill.prefs.keep_running = !self.fill.prefs.keep_running;
+                self.save_ui_preferences()
+            }
+            "settings.toggleResumeWork" => {
+                self.fill.prefs.resume_work = !self.fill.prefs.resume_work;
+                self.save_ui_preferences()
+            }
+            "settings.toggleHibernate" => {
+                self.fill.prefs.hibernate = !self.fill.prefs.hibernate;
+                self.save_ui_preferences()
+            }
+            "settings.decreaseHibernate" | "settings.increaseHibernate" => {
+                self.fill.prefs.hibernate_minutes = hisyocode_core::ui_prefs::step_hibernate_minutes(
+                    self.fill.prefs.hibernate_minutes, command == "settings.increaseHibernate",
+                );
+                self.save_ui_preferences()
+            }
+            "app.quit" => {
+                self.ops.quit_now = true;
+                Ok(())
+            }
             "settings.close" => {
                 self.close_settings();
                 Ok(())
@@ -9752,6 +9774,7 @@ fn open_window(cx: &mut App, startup: StartupData, monitor: Arc<ui_diagnostics::
                 let home = startup.home;
                 root.project_terminals = startup.project_terminals;
                 root.term_base = Some(home.clone());
+                root.ops.load_resume(&home);
                 root.unread = startup.unread;
                 root.unread.focused = window.is_window_active();
                 cx.observe_window_appearance(window, |root: &mut RootView, window, cx| {
@@ -9762,6 +9785,7 @@ fn open_window(cx: &mut App, startup: StartupData, monitor: Arc<ui_diagnostics::
                 cx.observe_window_activation(window, |root: &mut RootView, window, cx| {
                     root.sync_unread_visibility(window);
                     if window.is_window_active() {
+                        root.ops.quit_when_idle = false;
                         root.refresh_system_motion(cx);
                         root.refresh_frame(cx);
                     }
@@ -9828,6 +9852,14 @@ fn start_refresh_tick(window: &mut Window, cx: &mut Context<RootView>) {
     let started = cx.background_executor().now();
     #[cfg(windows)]
     let handle = window.window_handle();
+    let closing = cx.weak_entity();
+    window.on_window_should_close(cx, move |window, cx| {
+        let hold = closing.update(cx, |root, _| root.hold_for_work()).unwrap_or(false);
+        if hold {
+            window.minimize_window();
+        }
+        !hold
+    });
     cx.spawn_in(window, async move |this, cx| {
         let mut ticks: u64 = 0;
         loop {
@@ -9842,6 +9874,7 @@ fn start_refresh_tick(window: &mut Window, cx: &mut Context<RootView>) {
                 }
                 root.refresh_resources(cx);
                 root.sync_keep_awake();
+                root.drive_ops(cx);
                 #[cfg(windows)]
                 root.open_unread_notification(handle, cx);
                 let models = {
