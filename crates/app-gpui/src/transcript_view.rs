@@ -176,9 +176,10 @@ impl<'a> MarkdownView<'a> {
                         .map(|(i, line)| self.line(i, line, selection, None)),
                 ),
             Block::Quote(blocks) => div()
-                .border_l_2()
-                .border_color(rgb(theme.fg[2]))
-                .pl_3()
+                .bg(rgb(theme.bg[2]))
+                .rounded(theme::R_SM)
+                .px(theme::SP_3)
+                .py(theme::SP_2)
                 .text_color(rgb(theme.fg[1]))
                 .child(self.blocks(blocks, selection, next)),
             Block::List(items) => self.list(items, selection, next),
@@ -194,7 +195,7 @@ impl<'a> MarkdownView<'a> {
                 rows,
                 widths,
                 numeric,
-            } => self.table(align, rows, widths, numeric, selection),
+            } => self.table(id, align, rows, widths, numeric, selection),
             Block::Images(images) => self.images(images, &format!("markdown-{id}")),
             Block::Rule => div().my_2().h(px(1.)).bg(rgb(theme.line)),
         };
@@ -350,6 +351,7 @@ impl<'a> MarkdownView<'a> {
 
     fn table(
         &self,
+        id: usize,
         align: &[Alignment],
         rows: &[Vec<Arc<Line>>],
         widths: &[f32],
@@ -365,7 +367,24 @@ impl<'a> MarkdownView<'a> {
             .min_w_0()
             .overflow_x_scroll();
         scroll.style().restrict_scroll_to_axis = Some(true);
-        div().w_full().min_w_0().child(
+        let entity = self.entity.clone();
+        let region = selection.region().clone();
+        let checked = self.copied.as_ref().is_some_and(|(copied, index)| *copied == region && *index == id);
+        let cells: Vec<Vec<Arc<Line>>> = rows.to_vec();
+        div().w_full().min_w_0().flex().flex_col().gap(theme::SP_1)
+            .child(div().flex().justify_end().child(
+                crate::ui::button_shell(("copy-table", id), crate::ui::ButtonVariant::Ghost, false, true, theme)
+                    .debug_selector(|| "transcript-copy-table".into())
+                    .h(theme::CONTROL_SM_H).px(theme::SP_2).gap(theme::SP_1)
+                    .text_size(theme::TEXT_XS)
+                    .child(crate::ui::icon(if checked { crate::ui::Icon::Check } else { crate::ui::Icon::Copy }, theme::SP_3, theme.fg[1]))
+                    .child(if checked { "コピーしました" } else { "表をコピー" })
+                    .on_click(move |_: &ClickEvent, _, cx| {
+                        let text = table_text(&cells);
+                        let _ = entity.update(cx, |root, cx| root.copy_markdown_block(region.clone(), id, &text, cx));
+                    }),
+            ))
+            .child(
             scroll.child(
                 div()
                     .id("table-grid")
@@ -408,4 +427,15 @@ impl<'a> MarkdownView<'a> {
             ),
         )
     }
+}
+
+/// 表計算やドキュメントに貼れるタブ区切りの表。
+fn table_text(rows: &[Vec<Arc<Line>>]) -> String {
+    rows.iter()
+        .map(|row| row.iter()
+            .map(|cell| cell.text.replace(['\t', '\n', '\r'], " "))
+            .collect::<Vec<_>>()
+            .join("\t"))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
