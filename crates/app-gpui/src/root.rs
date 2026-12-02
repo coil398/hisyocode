@@ -7397,6 +7397,7 @@ impl RootView {
                         crate::ui::compact_button("thread-info-items", "フロートの項目",
                             ButtonVariant::Ghost, self.thread_info_items_open, true, theme)
                             .debug_selector(|| "thread-info-items".into())
+                            .px_0()
                             .child(disclosure_icon(self.thread_info_items_open, theme))
                             .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
                                 root.thread_info_items_open = !root.thread_info_items_open;
