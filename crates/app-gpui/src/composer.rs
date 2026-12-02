@@ -10,6 +10,13 @@ use hisyocode_core::session::{PermissionMode, ReasoningEffort};
 
 const HISTORY_CAP: usize = 50;
 const ATTACH_MAX_BYTES: u64 = 10 * 1024 * 1024;
+/// これ以上の貼り付けは入力欄に入れず、ファイルにして添える。
+const LONG_PASTE_CHARS: usize = 2000;
+const LONG_PASTE_LINES: usize = 50;
+
+pub(crate) fn is_long_paste(text: &str) -> bool {
+    text.chars().nth(LONG_PASTE_CHARS).is_some() || text.lines().nth(LONG_PASTE_LINES).is_some()
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Attachment {
@@ -31,6 +38,21 @@ impl Attachment {
             return Err("添付が大きすぎます".into());
         }
         Ok(Self { path: path.to_path_buf(), bytes })
+    }
+
+    /// 添付用の文字ファイルを `~/.hisyocode/attachments` に書く。
+    pub(crate) fn save_text(home: &Path, stem: &str, extension: &str, text: &str) -> Result<Self, String> {
+        let _span = hisyocode_core::dlog::slow("composer.text.save");
+        if text.len() as u64 > ATTACH_MAX_BYTES {
+            return Err("貼り付けが大きすぎます".into());
+        }
+        let dir = home.join(".hisyocode").join("attachments");
+        let clock = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).map_err(|err| err.to_string())?.as_nanos();
+        let path = dir.join(format!("{stem}-{}-{clock}.{extension}", std::process::id()));
+        std::fs::create_dir_all(dir).map_err(|err| err.to_string())?;
+        std::fs::write(&path, text).map_err(|err| err.to_string())?;
+        Ok(Self { path, bytes: text.len() as u64 })
     }
 
     pub(crate) fn save_image(
@@ -571,6 +593,25 @@ mod tests {
         let mut file = std::fs::File::create(&path).unwrap();
         file.write_all(body).unwrap();
         path
+    }
+
+    #[test]
+    fn long_pastes_are_detected_by_length_or_lines() {
+        assert!(!is_long_paste("短い文"));
+        assert!(!is_long_paste(&"あ".repeat(LONG_PASTE_CHARS)));
+        assert!(is_long_paste(&"あ".repeat(LONG_PASTE_CHARS + 1)));
+        assert!(!is_long_paste(&"a\n".repeat(LONG_PASTE_LINES)));
+        assert!(is_long_paste(&"a\n".repeat(LONG_PASTE_LINES + 1)));
+    }
+
+    #[test]
+    fn pasted_text_is_saved_as_an_attachment_file() {
+        let home = std::env::temp_dir().join(format!("paste-attachment-test-{}", std::process::id()));
+        let item = Attachment::save_text(&home, "paste", "txt", "本文\n二行目").unwrap();
+        assert!(item.path.starts_with(home.join(".hisyocode/attachments")));
+        assert_eq!(std::fs::read_to_string(&item.path).unwrap(), "本文\n二行目");
+        assert!(!is_image(&item.path));
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]

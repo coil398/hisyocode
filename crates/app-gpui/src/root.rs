@@ -215,6 +215,8 @@ use side_session::SideSession;
 
 #[path = "composer_controls.rs"]
 mod composer_controls;
+#[path = "composer_mention.rs"]
+mod composer_mention;
 use composer_controls::{ComposerMenu, FreshLaunch, FreshThread, Picker};
 
 #[path = "provider_accounts.rs"]
@@ -559,6 +561,7 @@ pub struct RootView {
     slash_scroll: gpui::ScrollHandle,
     slash_highlight: usize,
     slash_draft: String,
+    mention_index: Option<composer_mention::MentionIndex>,
     palette_shortcuts: BTreeMap<String, String>,
     pub sidebar: Sidebar,
     app_update: app_update::AppUpdate,
@@ -879,6 +882,7 @@ impl RootView {
             slash_scroll: gpui::ScrollHandle::new(),
             slash_highlight: 0,
             slash_draft: String::new(),
+            mention_index: None,
             palette_shortcuts: BTreeMap::new(),
             sidebar: Sidebar::empty(),
             app_update: app_update::AppUpdate::default(),
@@ -4097,7 +4101,7 @@ impl RootView {
         if !self.slash_keys_active() {
             return false;
         }
-        let count = self.composer.slash_completions(self.slash_commands()).count();
+        let count = self.completion_items().len();
         if count == 0 {
             return false;
         }
@@ -4112,7 +4116,7 @@ impl RootView {
         if !self.slash_keys_active() {
             return false;
         }
-        let items: Vec<_> = self.composer.slash_completions(self.slash_commands()).collect();
+        let items = self.completion_items();
         if items.is_empty() {
             return false;
         }
@@ -4121,8 +4125,20 @@ impl RootView {
         true
     }
 
+    /// `@` のファイル候補があればそれを、なければ先頭の `/` のコマンド候補を返す。
+    fn completion_items(&self) -> Vec<(String, String)> {
+        if self.mention_query().is_some() {
+            return self.mention_items();
+        }
+        self.composer.slash_completions(self.slash_commands()).collect()
+    }
+
     fn apply_completion(&mut self, command: &str) {
-        self.composer.apply_slash(command);
+        if self.mention_query().is_some() {
+            self.apply_mention(command);
+        } else {
+            self.composer.apply_slash(command);
+        }
         self.slash_draft.clear();
         self.reset_slash_highlight();
     }
@@ -8595,7 +8611,8 @@ impl RootView {
         cx: &mut Context<Self>,
     ) -> Option<gpui::AnyElement> {
         self.refresh_discovered_slash(cx);
-        let items: Vec<_> = self.composer.slash_completions(self.slash_commands()).collect();
+        self.refresh_mention_index(cx);
+        let items = self.completion_items();
         if items.is_empty() {
             if !self.slash_draft.is_empty() {
                 self.slash_draft.clear();
@@ -15345,6 +15362,33 @@ mod tests {
             assert_eq!(root.composer.draft, "/fixture-project ");
             assert!(root.live.threads.is_empty());
         });
+    }
+
+    #[gpui::test]
+    fn at_sign_lists_project_files_and_tab_inserts_the_path(cx: &mut gpui::TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("hisyocode-mention-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/main.rs"), "fn main() {}").unwrap();
+        std::fs::write(dir.join("README.md"), "x").unwrap();
+        let cwd = dir.display().to_string();
+        let (view, cx) = cx.add_window_view(move |_, _| {
+            let mut root = RootView::with_sessions(Vec::new());
+            root.new_thread.open = true;
+            root.new_thread.cwd = cwd;
+            root.focus = Focus::Composer;
+            root
+        });
+        cx.simulate_resize(gpui::size(px(960.), px(720.)));
+        cx.simulate_input("見て @main");
+        cx.update(|window, cx| window.draw(cx).clear());
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear());
+        assert!(cx.debug_bounds("slash-completions-popup").is_some());
+        assert!(cx.debug_bounds("slash-command-@src/main.rs").is_some());
+        assert!(cx.debug_bounds("slash-command-@README.md").is_none());
+        cx.simulate_keystrokes("tab");
+        view.read_with(cx, |root, _| assert_eq!(root.composer.draft, "見て @src/main.rs "));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[gpui::test]

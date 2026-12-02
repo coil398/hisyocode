@@ -1013,6 +1013,8 @@ pub(super) enum EditMenuAction {
     Cut,
     Copy,
     Paste,
+    /// 長くても入力欄へそのまま貼る。
+    PasteText,
     SelectAll,
 }
 
@@ -1704,7 +1706,12 @@ impl RootView {
         }
     }
 
-    fn current_input(&self, field: InputField) -> (&str, Selection, Option<Range<usize>>) {
+    /// 入力欄のキャレットのバイト位置。
+    pub(super) fn composer_caret(&self) -> usize {
+        self.current_input(InputField::Composer).1.head.byte
+    }
+
+    pub(super) fn current_input(&self, field: InputField) -> (&str, Selection, Option<Range<usize>>) {
         if let Some(value) = self.composition_for(Some(field)) {
             return (
                 &value.text,
@@ -1876,7 +1883,7 @@ impl RootView {
         true
     }
 
-    fn commit_input(&mut self, field: InputField, text: String, caret: usize) {
+    pub(super) fn commit_input(&mut self, field: InputField, text: String, caret: usize) {
         let old_text = self.committed_input(field).to_owned();
         let old_caret = self
             .text_input
@@ -2243,6 +2250,7 @@ impl RootView {
             "ctrl-c" | "cmd-c" => Some(EditMenuAction::Copy),
             "ctrl-x" | "cmd-x" => Some(EditMenuAction::Cut),
             "ctrl-v" | "cmd-v" => Some(EditMenuAction::Paste),
+            "ctrl-shift-v" | "cmd-shift-v" if field == InputField::Composer => Some(EditMenuAction::PasteText),
             "ctrl-a" | "cmd-a" => Some(EditMenuAction::SelectAll),
             _ => None,
         };
@@ -2383,7 +2391,7 @@ impl RootView {
                     }
                 }
             }
-            EditMenuAction::Paste => {
+            EditMenuAction::Paste | EditMenuAction::PasteText => {
                 #[cfg(windows)]
                 if field == InputField::Composer {
                     if let Some(image) = crate::windows_clipboard::capture_image() {
@@ -2408,6 +2416,10 @@ impl RootView {
                 if let Some(text) = text {
                     let text = text.replace("\r\n", "\n").replace('\r', "\n");
                     if field == InputField::Composer {
+                        if matches!(action, EditMenuAction::Paste) && crate::composer::is_long_paste(&text) {
+                            self.attach_pasted_text(text, cx);
+                            return;
+                        }
                         self.insert_input(field, &text);
                     } else {
                         self.insert_input(field, &text.replace('\n', " "));

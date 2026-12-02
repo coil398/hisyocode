@@ -553,6 +553,17 @@ impl RootView {
         });
     }
 
+    /// 長い貼り付けを文字ファイルにして添える。
+    pub(super) fn attach_pasted_text(&mut self, text: String, cx: &mut Context<Self>) {
+        let home = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
+        self.schedule_attachment(cx, move || {
+            match Attachment::save_text(&home, "paste", "txt", &text) {
+                Ok(attachment) => AttachmentResult { attachments: vec![attachment], clear_error: true, ..Default::default() },
+                Err(error) => AttachmentResult { error: Some(error), ..Default::default() },
+            }
+        });
+    }
+
     #[cfg(windows)]
     pub(super) fn attach_windows_clipboard_image(
         &mut self, raw: crate::windows_clipboard::RawImage, fallback: Option<String>, cx: &mut Context<Self>,

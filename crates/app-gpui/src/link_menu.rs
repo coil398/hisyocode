@@ -243,7 +243,7 @@ impl RootView {
     }
 
     pub(super) fn render_context_menu(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        use EditMenuAction::{Copy, Cut, Paste, SelectAll};
+        use EditMenuAction::{Copy, Cut, Paste, PasteText, SelectAll};
 
         let menu = self.context_menu.as_ref()?;
         let theme = Theme::current();
@@ -259,8 +259,9 @@ impl RootView {
                     ("text-menu-cut", "切り取り", Cut, selected),
                     ("text-menu-copy", "コピー", Copy, selected),
                     ("text-menu-paste", "貼り付け", Paste, true),
+                    ("text-menu-paste-text", "本文のまま貼り付け", PasteText, true),
                     ("text-menu-select-all", "すべて選択", SelectAll, true),
-                ] {
+                ].into_iter().filter(|(id, ..)| *id != "text-menu-paste-text" || field == InputField::Composer) {
                     add(id, label.into(), enabled, MenuAction::Edit(field, action));
                 }
                 None
