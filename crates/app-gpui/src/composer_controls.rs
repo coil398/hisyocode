@@ -1424,13 +1424,7 @@ impl RootView {
                             && location == Location::Native
                         {
                             let defaults = self.frame_data().defaults.clone();
-                            if let Some(account) = defaults
-                                .providers
-                                .get(row.provider.as_str())
-                                .and_then(|choice| choice.account.as_ref())
-                            {
-                                (!account.is_empty()).then(|| account.clone())
-                            } else if self.new_thread.provider_accounts.contains_key(row.provider.as_str()) {
+                            if self.new_thread.provider_accounts.contains_key(row.provider.as_str()) {
                                 self.new_thread.provider_accounts.get(row.provider.as_str()).cloned().unwrap_or(None)
                             } else {
                                 hisyocode_core::account_profiles::launch_choice_from(
@@ -2724,6 +2718,10 @@ mod tests {
             effort: Some("medium".into()),
             ultracode: false,
             permission: PermissionMode::Auto,
+        });
+        root.refresh.frame.defaults.providers.insert("claude".into(), hisyocode_core::defaults::ProviderDefaults {
+            account: Some("other".into()),
+            ..Default::default()
         });
         root.open_new_thread().unwrap();
         root.new_thread.cwd = home.display().to_string();
