@@ -588,7 +588,10 @@ pub(super) fn start_claude(
         use crate::provider_status::{account_status, AuthState};
         // 状態確認がタイムアウトしただけ (Unknown) なら起動を止めない。
         if account_status("claude", &params.location, profile) == AuthState::Unauthenticated {
-            return Err(AgentError::Rejected { message: "選んだ Claude アカウントでログインしてください".into() });
+            let name = params.account_profile.as_deref().expect("選択中のアカウント名");
+            return Err(AgentError::Rejected {
+                message: format!("Claude のアカウント「{name}」にログインしていません。設定の「アカウント」で「{name}」にログインしてから、もう一度送ってください。"),
+            });
         }
     }
     let title = branch_title.or_else(|| params.fork_from_native_id.as_ref().map(|_| "分岐"));
