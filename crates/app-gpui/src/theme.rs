@@ -860,28 +860,7 @@ mod tests {
             serde_json::from_str(include_str!("../../../design-system.config.json")).unwrap();
         let colors = &design["tokens"]["colors"];
         for (mode, light) in [("dark", false), ("light", true)] {
-            let theme = ThemePreset::Default.theme(light);
-            for (name, color) in [
-                ("bg_rail", theme.bg[0]),
-                ("bg_canvas", theme.bg[1]),
-                ("bg_elevated", theme.bg[2]),
-                ("fg_primary", theme.fg[0]),
-                ("fg_secondary", theme.fg[1]),
-                ("fg_muted", theme.fg[2]),
-                ("card", theme.card),
-                ("log", theme.log),
-                ("line", theme.line),
-                ("line_strong", theme.line_strong),
-                ("ring", theme.ring),
-                ("accent", theme.accent),
-                ("on_accent", theme.on_accent),
-                ("success", theme.success),
-                ("warn", theme.warn),
-                ("danger", theme.danger),
-                ("info", theme.info),
-                ("idle", theme.idle),
-                ("done", theme.done),
-            ] {
+            for (name, color) in tokens_of(ThemePreset::Default.theme(light)) {
                 assert_eq!(colors[mode][name], format!("#{color:06X}"), "{mode} {name}");
             }
         }
@@ -924,6 +903,27 @@ mod tests {
             ("TOUCH_TARGET", TOUCH_TARGET),
         ];
         let z = [
+        let tokens_of = |theme: Theme| [
+            ("bg_rail", theme.bg[0]),
+            ("bg_canvas", theme.bg[1]),
+            ("bg_elevated", theme.bg[2]),
+            ("fg_primary", theme.fg[0]),
+            ("fg_secondary", theme.fg[1]),
+            ("fg_muted", theme.fg[2]),
+            ("card", theme.card),
+            ("log", theme.log),
+            ("line", theme.line),
+            ("line_strong", theme.line_strong),
+            ("ring", theme.ring),
+            ("accent", theme.accent),
+            ("on_accent", theme.on_accent),
+            ("success", theme.success),
+            ("warn", theme.warn),
+            ("danger", theme.danger),
+            ("info", theme.info),
+            ("idle", theme.idle),
+            ("done", theme.done),
+        ];
             ("Z_INLINE", Z_INLINE),
             ("Z_FLOAT", Z_FLOAT),
             ("Z_POPOVER", Z_POPOVER),
@@ -950,6 +950,18 @@ mod tests {
             ("motion-pulse", MOTION_PULSE),
             ("motion-delay-tooltip", MOTION_DELAY_TOOLTIP),
             ("motion-delay-skeleton", MOTION_DELAY_SKELETON),
+        let presets = colors["presets"].as_object().unwrap();
+        assert_eq!(presets.len(), ThemePreset::ALL.len());
+        for preset in ThemePreset::ALL {
+            for (mode, light) in [("dark", false), ("light", true)] {
+                let values = &presets[preset.id()][mode];
+                let expected = tokens_of(preset.theme(light));
+                assert_eq!(values.as_object().unwrap().len(), expected.len(), "{} {mode}", preset.id());
+                for (name, color) in expected {
+                    assert_eq!(values[name], format!("#{color:06X}"), "{} {mode} {name}", preset.id());
+                }
+            }
+        }
         ];
         assert_eq!(motion.as_object().unwrap().len(), durations.len() + 3);
         for (key, duration) in durations {
