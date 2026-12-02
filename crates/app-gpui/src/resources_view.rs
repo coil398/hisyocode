@@ -387,10 +387,12 @@ impl RootView {
                                 theme,
                             ))
                             .children(charts(|row| row.app))
-                            .children(
-                                app.into_iter()
-                                    .map(|proc| process_row(proc, None, app_has_breakdown, theme)),
-                            ),
+                            .children(app_has_breakdown.then(|| {
+                                div().flex().flex_col().gap_1().children(
+                                    app.into_iter()
+                                        .map(|proc| process_row(proc, None, true, theme)),
+                                )
+                            })),
                     );
                 }
                 let mut providers = BTreeMap::<_, Vec<_>>::new();
@@ -458,10 +460,12 @@ impl RootView {
                         group(theme)
                             .child(summary("WSL VM", usage_text(totals.vm, true), theme))
                             .children(charts(|row| row.vm))
-                            .children(
-                                vm.into_iter()
-                                    .map(|proc| process_row(proc, None, false, theme)),
-                            ),
+                            .children((vm.len() > 1).then(|| {
+                                div().flex().flex_col().gap_1().children(
+                                    vm.into_iter()
+                                        .map(|proc| process_row(proc, None, true, theme)),
+                                )
+                            })),
                     );
                 }
                 if let Some(bytes) = domain.used_memory {
@@ -969,7 +973,6 @@ mod tests {
         for selector in [
             "resources-pid-412",
             "resources-pid-413",
-            "resources-pid-414",
             "resources-pid-415",
             "resources-pid-416",
         ] {
@@ -1016,6 +1019,7 @@ mod tests {
             root
         });
         view.update(cx, |root, cx| {
+        assert!(cx.debug_bounds("resources-pid-414").is_none());
             let at = Instant::now();
             root.resources.receive(fake_sample(at - SAMPLE_EVERY));
             root.resources.receive(fake_sample(at));
