@@ -2330,7 +2330,7 @@ mod tests {
                     await retry.waitFor();
                     if (shot) await page.screenshot({ path: shot, scale: "css" });
                     await retry.click();
-                    await queue.getByText("順番待ち").waitFor({ state: "detached" });
+                    await queue.getByText("キュー").waitFor({ state: "detached" });
 
                     const prompt = page.locator("#prompt");
                     const send = page.locator("#send");

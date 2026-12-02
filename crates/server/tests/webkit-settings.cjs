@@ -24,9 +24,11 @@ async function main() {
     const settings = page.locator("#settings");
     const tab = name => settings.getByRole("navigation").getByRole("button", { name, exact: true });
     const row = name => settings.getByRole("switch", { name, exact: true });
+    const segment = name => settings.getByRole("radiogroup", { name, exact: true });
+    const choice = (name, label) => segment(name).getByRole("radio", { name: label, exact: true });
     const select = name => settings.getByRole("combobox", { name, exact: true });
-    const showWorking = row("実行中の内容を見出しに出す");
-    const autoComplete = "応答が終わったら完了にする";
+    const showWorking = row("作業内容を一覧に出す");
+    const autoComplete = "応答が終わったら「完了」へ移す";
     const shot = name => screenshots && page.screenshot({ path: path.join(screenshots, `websettings-${name}.png`), caret: "hide", scale: "css" });
     const changed = () => page.waitForResponse(response =>
       response.request().method() === "POST" &&
@@ -46,10 +48,10 @@ async function main() {
     assert.equal(await settings.evaluate(node => node.getBoundingClientRect().width), 390);
     assert.equal(await tab("一般").evaluate(node => node.getBoundingClientRect().height >= 44), true);
     assert.deepEqual(await settings.getByRole("navigation").getByRole("button").allTextContents(),
-      ["一般", "プロバイダー", "プラグイン", "プロジェクト", "この端末", "接続"]);
+      ["一般", "プロジェクト", "プロバイダー", "プラグイン", "この端末", "接続"]);
     await shot("general-dark");
 
-    const pluginVisibility = row("サイドバーに出す");
+    const pluginVisibility = row("サイドバーに表示");
     const pluginPosition = select("サイドバーでの位置");
     assert.equal(await pluginVisibility.count(), 0);
     await tab("プラグイン").click();
@@ -84,7 +86,7 @@ async function main() {
     await shot("permissions-dark");
 
     await tab("プロバイダー").click();
-    await select("Codex · 既定のモデル").waitFor();
+    await select("Codex · モデル").waitFor();
     await shot("providers-dark");
     await tab("プラグイン").click();
     await row("ChatGPT").waitFor();
@@ -106,17 +108,21 @@ async function main() {
     await tab("一般").click();
     await page.emulateMedia({ colorScheme: "light" });
     await showWorking.waitFor();
+    assert.equal(await showWorking.evaluate(node => {
+      const box = node.getBoundingClientRect();
+      return box.width >= 44 && box.height >= 44;
+    }), true);
     await shot("general-light");
     await tab("この端末").click();
-    await select("テーマ").selectOption("dark");
+    await choice("テーマ", "ダーク").click();
     await page.waitForFunction(() => getComputedStyle(document.documentElement).colorScheme === "dark");
-    await select("文字の大きさ").selectOption("large");
+    await choice("文字の大きさ", "大きめ").click();
     await page.waitForFunction(() => document.documentElement.dataset.textSize === "large");
-    await row("Shift+Enter で送信").check();
-    assert.ok(await row("通知").isDisabled());
-    assert.equal(await row("通知").getAttribute("aria-describedby"), "setting-notifications-description");
+    assert.equal(await row("通知").count(), 0);
+    assert.equal(await choice("テーマ", "ダーク").evaluate(node => node.getBoundingClientRect().height >= 44), true);
+    assert.equal(await row("Shift+Enter で送信").count(), 0);
     await shot("device-dark");
-    await select("テーマ").selectOption("light");
+    await choice("テーマ", "ライト").click();
     await page.waitForFunction(() => getComputedStyle(document.documentElement).colorScheme === "light");
     await shot("device-light");
     await settings.getByRole("button", { name: "戻る", exact: true }).click();
@@ -130,19 +136,12 @@ async function main() {
     await settings.waitFor();
     await page.goBack();
     await page.locator("#conversation").waitFor();
-    const keyResults = await page.locator("#prompt").evaluate(node => [
-      { key: "Enter" },
-      { key: "Enter", shiftKey: true },
-      { key: "Enter", shiftKey: true, isComposing: true },
-    ].map(options => node.dispatchEvent(new KeyboardEvent("keydown", { ...options, cancelable: true }))));
-    assert.deepEqual(keyResults, [true, false, true]);
     // The device preference survives a full reload and never changes the desktop send key.
     await page.reload();
     await page.getByRole("button", { name: "設定", exact: true }).click();
     await tab("この端末").click();
-    assert.equal(await row("Shift+Enter で送信").isChecked(), true);
-    assert.equal(await select("文字の大きさ").inputValue(), "large");
-    assert.equal(await select("テーマ").inputValue(), "light");
+    assert.equal(await choice("文字の大きさ", "大きめ").getAttribute("aria-checked"), "true");
+    assert.equal(await choice("テーマ", "ライト").getAttribute("aria-checked"), "true");
     assert.equal(read(prefs).shift_enter_sends, false);
 
     await tab("接続").click();

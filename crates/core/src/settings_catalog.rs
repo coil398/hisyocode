@@ -996,10 +996,10 @@ impl Snapshot<'_> {
             // Connecting Notion requires OAuth and disconnecting removes the credential.
             sidebar_plugins::PluginKind::Native => return None,
         };
-        let mut field = Field::new(Row("plugin", "", ""), "toggle", value, false, storage)
-            .child(&desc.id, plugin_name(desc));
-        field.description.clone_from(&desc.description);
-        Some(field)
+        Some(
+            Field::new(Row("plugin", "", ""), "toggle", value, false, storage)
+                .child(&desc.id, plugin_name(desc)),
+        )
     }
 
     pub fn set(&self, id: &str, value: Value) -> Result<(), String> {

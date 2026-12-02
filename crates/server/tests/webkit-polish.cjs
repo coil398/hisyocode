@@ -223,7 +223,7 @@ async function run() {
       await page.routeWebSocket("**/phone", socket => socket.close());
       const shot = name => screenshot(page, name);
       let release, connecting = true, unauthorized = false, empty = false, detailStatus;
-      const connected = page.getByText(after ? "接続した" : "接続しました", { exact: true });
+      const connected = page.getByText("接続しました", { exact: true });
       const firstList = new Promise(resolve => { release = resolve; });
       await page.route("**/phone", async route => {
         if (unauthorized) return route.fulfill({ status: 401, json: {} });

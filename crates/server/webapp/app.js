@@ -117,7 +117,7 @@ function setOnline(online) {
     $("connection").classList.remove("connection-waiting");
     if (!wasOnline) {
       const notice = $("connection");
-      statusLabel($("connection-label"), "接続した", false);
+      statusLabel($("connection-label"), "接続しました", false);
       notice.classList.add("connection-success");
       show("connection", true);
       clearTimeout(state.connectionNotice);
@@ -366,8 +366,8 @@ async function pair(code) {
       "X-Hisyocode-Device-Name": encodeURIComponent(name + " · ウェブアプリ"),
     },
   });
-  if (status === 429) throw new Error("少し待って再試行");
-  if (status !== 200 || !data.deviceId) throw new Error("PC で新しい QR を出す");
+  if (status === 429) throw new Error("接続できませんでした。少し待ってから再試行してください");
+  if (status !== 200 || !data.deviceId) throw new Error("接続できませんでした。PC で新しい QR を出してください");
   $("pair-link").value = "";
   if (new URLSearchParams(location.hash.slice(1)).has("k")) history.replaceState(null, "", "/");
   await connect();
@@ -996,8 +996,9 @@ function drawTurns() {
 
 function messageActions(text) {
   const actions = element("details", null, "message-actions");
-  const menu = element("summary", "⋯");
+  const menu = element("summary");
   menu.setAttribute("aria-label", "メッセージの操作");
+  menu.append(icon("ellipsis"));
   const quote = button("引用", () => {
     const prompt = $("prompt");
     const quoteText = text.split("\n").map(line => `> ${line}`).join("\n");
@@ -1119,7 +1120,7 @@ async function answerApproval(fields) {
 function drawQueue(container) {
   container.replaceChildren(...state.detail.queue.map(item => {
     const card = element("div", null, "queued");
-    card.append(element("strong", "順番待ち"), element("p", item.text || ("写真 " + item.images + " 枚")));
+    card.append(element("strong", "キュー"), element("p", item.text || ("写真 " + item.images + " 枚")));
     if (item.error) card.append(element("p", item.error, "status-error"));
     const actions = element("div", null, "actions");
     if (!isActive(state.detail.thread.status) || state.detail.canSendNow) actions.append(button("今すぐ送る", event => act(event.currentTarget, "phone.queueNow", { id: item.id })));
@@ -1311,7 +1312,12 @@ async function showDiff(turn) {
       if (change.added != null) counts.append(element("span", "+" + change.added, "added"), " ");
       if (change.removed != null) counts.append(element("span", "−" + change.removed, "removed"));
       const name = element("summary");
-      name.append(icon("file-diff"), element("span", change.path, "diff-path"), counts, icon("chevron-right"));
+      const path = element("span", null, "diff-path");
+      change.path.split("/").forEach((part, index, parts) => {
+        path.append(part + (index < parts.length - 1 ? "/" : ""));
+        if (index < parts.length - 1) path.append(document.createElement("wbr"));
+      });
+      name.append(icon("file-diff"), path, counts, icon("chevron-right"));
       const patch = element("pre", null, "patch");
       file.append(name, patch);
       let loading = false;
@@ -1324,7 +1330,7 @@ async function showDiff(turn) {
           const response = await rpc(method, { ...fields, path: change.path });
           const [row] = turn == null ? response : response.files;
           if (row?.patch) drawPatch(patch, row.patch);
-          else patch.textContent = row?.patch === "" ? "差分なし" : "差分の記録がありません";
+          else patch.textContent = row?.patch === "" ? "" : "差分の記録がありません";
           patch.dataset.loaded = "true";
         } catch (error) {
           if (error === revoked) handleError(error);
@@ -1336,8 +1342,9 @@ async function showDiff(turn) {
       });
       return file;
     }));
-    if (!changes.length) files.append(element("p",
-      turn == null || result.captured ? "差分なし" : "このターンの差分は記録されていません", "muted"));
+    if (!changes.length && turn != null && !result.captured) {
+      files.append(element("p", "このターンの差分は記録されていません", "muted"));
+    }
   } catch (error) {
     if (error === revoked) handleError(error);
     else if (current()) files.replaceChildren(element("p", error.message, "status-error"));
