@@ -49,13 +49,14 @@ fn hidden(name: &str, directory: bool) -> bool {
     name == ".git" || (directory && HIDDEN_DIRS.contains(&name.as_str()))
 }
 
-pub fn list(root: &Path, directory: &Path) -> std::io::Result<Vec<Entry>> {
+/// `show_excluded` が true なら `.git` と除外フォルダも並べる。
+pub fn list(root: &Path, directory: &Path, show_excluded: bool) -> std::io::Result<Vec<Entry>> {
     let mut rows = Vec::new();
     for item in fs::read_dir(root.join(directory))? {
         let item = item?;
         let name = item.file_name();
         let kind = item.file_type()?;
-        if hidden(&name.to_string_lossy(), kind.is_dir()) {
+        if !show_excluded && hidden(&name.to_string_lossy(), kind.is_dir()) {
             continue;
         }
         // A directory symlink can lead back into the same tree.
@@ -86,7 +87,7 @@ pub struct SearchIndex {
     pub capped: bool,
 }
 
-pub fn index(root: &Path) -> SearchIndex {
+pub fn index(root: &Path, show_excluded: bool) -> SearchIndex {
     let mut index = SearchIndex::default();
     let mut walker = walkdir::WalkDir::new(root).min_depth(1).into_iter();
     for _ in 0..SEARCH_LIMIT {
@@ -101,7 +102,7 @@ pub fn index(root: &Path) -> SearchIndex {
             }
         };
         let kind = entry.file_type();
-        if hidden(&entry.file_name().to_string_lossy(), kind.is_dir()) {
+        if !show_excluded && hidden(&entry.file_name().to_string_lossy(), kind.is_dir()) {
             if kind.is_dir() {
                 walker.skip_current_dir();
             }
@@ -283,7 +284,7 @@ mod tests {
             fs::write(root.join(file), "").unwrap();
         }
         let rows = |root: &Path, directory: &str| {
-            list(root, Path::new(directory))
+            list(root, Path::new(directory), false)
                 .unwrap()
                 .into_iter()
                 .map(|row| (relative_label(&row.path), row.directory))
@@ -300,7 +301,12 @@ mod tests {
             ]
         );
         assert_eq!(rows(&root, "alpha"), [("alpha/nested.txt".into(), false)]);
-        let mut files: Vec<_> = index(&root)
+        let all: Vec<_> = list(&root, Path::new(""), true).unwrap().into_iter()
+            .map(|row| relative_label(&row.path)).collect();
+        for shown in [".git", "node_modules", "target", ".venv", "dist", "build"] {
+            assert!(all.iter().any(|name| name == shown), "{shown}");
+        }
+        let mut files: Vec<_> = index(&root, false)
             .files
             .iter()
             .map(|path| relative_label(path))

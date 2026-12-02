@@ -259,6 +259,9 @@ pub struct UiPrefs {
     pub last_permissions: BTreeMap<String, crate::session::PermissionMode>,
     #[serde(default)]
     pub right_panel: RightPanel,
+    /// ファイル一覧に `.git` と除外フォルダも出す。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub show_hidden_files: bool,
     #[serde(default)]
     pub thread_info: ThreadInfoCard,
 }
@@ -285,6 +288,7 @@ impl Default for UiPrefs {
             side: SideChoice::default(),
             last_permissions: BTreeMap::new(),
             right_panel: RightPanel::default(),
+            show_hidden_files: false,
             thread_info: ThreadInfoCard::default(),
         }
     }

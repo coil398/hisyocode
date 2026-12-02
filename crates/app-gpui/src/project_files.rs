@@ -293,6 +293,7 @@ impl RootView {
             }
         }
         self.sync_project_file_rank(cx);
+        let show_hidden = self.fill.prefs.show_hidden_files;
         let tree = self.project_files.active.as_mut().expect("open file panel");
         let Ok(root) = tree.root.clone() else { return };
         if tree.busy {
@@ -376,7 +377,7 @@ impl RootView {
                     let listings: Listings = needed
                         .into_iter()
                         .map(|directory| {
-                            let rows = project_files::list(&root, &directory).map_err(|err| {
+                            let rows = project_files::list(&root, &directory, show_hidden).map_err(|err| {
                                 hisyocode_core::dlog::err(
                                     "project_files.list",
                                     &format!("{}: {err}", root.join(&directory).display()),
@@ -394,7 +395,7 @@ impl RootView {
                         })
                         .collect();
                     let git = refresh_git.then(|| project_files::git_files(&project));
-                    let index = search.then(|| Arc::new(project_files::index(&root)));
+                    let index = search.then(|| Arc::new(project_files::index(&root, show_hidden)));
                     if let Some(watcher) = &mut watcher {
                         let current_git_dir = git
                             .as_ref()
@@ -731,6 +732,7 @@ impl RootView {
             let rows = tree.rows.clone();
             let id = tree.id;
             let generation = tree.rank_generation;
+            let shown_hidden = self.fill.prefs.show_hidden_files;
             let error = tree
                 .root
                 .as_ref()
@@ -768,6 +770,24 @@ impl RootView {
                             )
                             .flex_1().min_w_0(),
                         )
+                        .when(matches!(tree.project, FileProject::Local(_)), |field| field.child(
+                            ui::icon_button(
+                                "project-files-hidden",
+                                if shown_hidden { Icon::Eye } else { Icon::EyeOff },
+                                if shown_hidden { "隠しファイルを隠す" } else { "隠しファイルを表示" },
+                                ButtonVariant::Ghost, shown_hidden, true, theme,
+                            )
+                            .debug_selector(|| "project-files-hidden".into())
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                cx.stop_propagation();
+                                this.fill.prefs.show_hidden_files = !this.fill.prefs.show_hidden_files;
+                                if let Some(tree) = &mut this.project_files.active {
+                                    tree.refresh = true;
+                                }
+                                this.save_right_panel();
+                                cx.notify();
+                            })),
+                        ))
                         .when(!tree.query.is_empty(), |field| field.child(
                             crate::ui::icon_close_button("project-files-filter-clear", "検索をクリア", theme)
                                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {

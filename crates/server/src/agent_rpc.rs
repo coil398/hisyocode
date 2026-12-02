@@ -421,7 +421,7 @@ fn list_project_files(supervisor: &Supervisor, req: ProjectFilesBody) -> Result<
             return Err("相対パスを指定".into());
         }
         let target = project_target(&root, &root.join(&directory))?;
-        let rows = project_files::list(&target, Path::new("")).map_err(|_| "フォルダが読めない")?;
+        let rows = project_files::list(&target, Path::new(""), false).map_err(|_| "フォルダが読めない")?;
         Ok(rows.into_iter().filter_map(|entry| {
             let path = directory.join(entry.path);
             Some(ProjectFileEntry {
@@ -431,7 +431,7 @@ fn list_project_files(supervisor: &Supervisor, req: ProjectFilesBody) -> Result<
         }).collect())
     }).collect();
     let index = req.search.then(|| {
-        let index = project_files::index(&root);
+        let index = project_files::index(&root, false);
         ProjectFileIndex {
             files: index.files.iter().filter(|path| path.to_str().is_some()).map(|path| display_path(path)).collect(),
             capped: index.capped,
