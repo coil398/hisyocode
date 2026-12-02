@@ -1180,8 +1180,17 @@ fn pump(
                     let fatal_seen = st.fatal_seen;
                     let message = if unexpected {
                         let tail = proc.stderr_tail();
-                        let raw = if tail.is_empty() { "Claude が終了しました" } else { &tail };
-                        if st.auth_failed { auth_failure_message(&st, raw) } else { bound(raw, ITEM_TEXT_MAX_BYTES) }
+                        let raw = if tail.is_empty() { "詳細はありません" } else { &tail };
+                        if st.auth_failed {
+                            auth_failure_message(&st, raw)
+                        } else {
+                            let detail = bound(raw, ITEM_TEXT_MAX_BYTES);
+                            if st.account_is_default {
+                                format!("Claude（既定のアカウント）が途中で終了しました（{detail}）。もう一度送ってください。続く場合は設定の「アカウント」でログインを確認してください。")
+                            } else {
+                                format!("Claude（アカウント「{}」）が途中で終了しました（{detail}）。もう一度送ってください。続く場合は設定の「アカウント」で「{}」のログインを確認してください。", st.account_label, st.account_label)
+                            }
+                        }
                     } else { String::new() };
                     if unexpected {
                         if let Some(turn_id) = st.turn.as_ref().map(|turn| turn.id.clone()) {
@@ -3469,7 +3478,9 @@ print(json.dumps({"type":"result","subtype":"api_error","is_error":True,"result"
     fn unexpected_exit_publishes_and_fails_the_open_turn() {
         let script = "import sys\nsys.stdin.readline()\n";
         let (tx, rx) = mpsc::channel();
-        let live = start_live_for_test(one_prompt_claude(script), sample_start("/tmp/example"), tx).unwrap();
+        let mut params = sample_start("/tmp/example");
+        params.account_profile = Some("work".into());
+        let live = start_live_for_test(one_prompt_claude(script), params, tx).unwrap();
         live.send("本文").unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         let mut events = Vec::new();
@@ -3482,8 +3493,26 @@ print(json.dumps({"type":"result","subtype":"api_error","is_error":True,"result"
         }
         assert!(user_texts(&events).iter().any(|(_, text)| text == "本文"), "{events:?}");
         assert!(events.iter().any(|event| matches!(event, AgentEvent::TurnCompleted {
-            outcome: TurnOutcome::Failed { .. }, .. })), "{events:?}");
+            outcome: TurnOutcome::Failed { message }, .. }
+            if message.contains("Claude（アカウント「work」）が途中で終了しました"))), "{events:?}");
+        assert!(events.iter().any(|event| matches!(event, AgentEvent::Error {
+            message, fatal: true
+        } if message.contains("Claude（アカウント「work」）が途中で終了しました"))), "{events:?}");
         assert!(exited, "{events:?}");
+        let _ = live.stop();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unexpected_exit_names_the_default_account() {
+        let script = "import sys\nsys.stdin.readline()\n";
+        let (tx, rx) = mpsc::channel();
+        let live = start_live_for_test(one_prompt_claude(script), sample_start("/tmp/example"), tx).unwrap();
+        live.send("本文").unwrap();
+        let event = recv_until(&rx, Duration::from_secs(5), |event| matches!(event, AgentEvent::TurnCompleted {
+            outcome: TurnOutcome::Failed { message }, .. }
+            if message.contains("Claude（既定のアカウント）が途中で終了しました")));
+        assert!(matches!(event, AgentEvent::TurnCompleted { .. }), "{event:?}");
         let _ = live.stop();
     }
 
