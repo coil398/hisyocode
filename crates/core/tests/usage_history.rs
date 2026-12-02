@@ -285,12 +285,12 @@ fn uses_latest_limits_and_calculates_reset_with_an_injected_clock() {
     let display = limit_display(session, NOW);
     assert_eq!(display.used_percent, 34.5);
     assert_eq!(display.percent, "34.5%");
-    assert_eq!(display.reset.as_deref(), Some("あと 2時間 27分"));
+    assert_eq!(display.reset.as_deref(), Some("あと 2 時間 27 分"));
     let weekly = &snapshot.windows[1];
-    assert_eq!(limit_display(weekly, NOW).reset.as_deref(), Some("あと 2日 14時間"));
+    assert_eq!(limit_display(weekly, NOW).reset.as_deref(), Some("あと 2 日 14 時間"));
     assert_eq!(
         limit_display(session, session.resets_at_ms.unwrap() - 1).reset.as_deref(),
-        Some("あと 1分未満")
+        Some("あと 1 分未満")
     );
     assert_eq!(
         limit_display(session, session.resets_at_ms.unwrap()).reset,
