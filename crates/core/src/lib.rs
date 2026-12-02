@@ -46,6 +46,7 @@ pub mod prlink;
 pub mod project_providers;
 pub mod project_repos;
 pub mod project_actions;
+pub mod pr_diff;
 pub mod pr_open;
 pub mod pr_watch;
 pub mod project_meta;

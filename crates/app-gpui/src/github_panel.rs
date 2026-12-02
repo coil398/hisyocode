@@ -99,21 +99,22 @@ pub(super) struct GithubPanel {
     cache: HashMap<RepoKey, HashMap<Query, Cached>>,
     tab: Option<PanelTab>,
     shown: Option<Query>,
-    detail: Option<Query>,
+    pub(super) detail: Option<Query>,
     job_log: Option<SelectedJob>,
     issue_filter: IssueFilter,
     pub(super) search: String,
     submitted_search: String,
     runs_on_branch: bool,
-    refresh_now: bool,
+    pub(super) refresh_now: bool,
     rerun: Option<(Repository, u64)>,
     pub(super) editing: Option<&'static str>,
     drafts: HashMap<&'static str, String>,
     compose: Option<Compose>,
     submit: bool,
-    busy: usize,
+    pub(super) busy: usize,
     pr_form: bool,
     pr_draft: bool,
+    pub(super) review: super::github_review::ReviewState,
 }
 
 /// 詳細画面の入力欄が何を送るか。
@@ -141,6 +142,10 @@ impl GithubPanel {
 
     pub(super) fn set_draft(&mut self, key: &'static str, text: String) {
         self.drafts.insert(key, text);
+    }
+
+    pub(super) fn drafts_remove(&mut self, key: &'static str) {
+        self.drafts.remove(key);
     }
 
     pub(super) fn trim_cache(&mut self, limit: usize) -> usize {
@@ -171,7 +176,7 @@ impl GithubPanel {
         removed
     }
 
-    fn repo(&self) -> Option<&Repository> {
+    pub(super) fn repo(&self) -> Option<&Repository> {
         self.repository.as_ref()?.as_ref().ok()
     }
 
@@ -209,7 +214,7 @@ impl GithubPanel {
             matches!(
                 (tab, detail),
                 (PanelTab::Issue, Query::Issue(_))
-                    | (PanelTab::Pull, Query::Pull(_))
+                    | (PanelTab::Pull, Query::Pull(_) | Query::PullDiff(_))
                     | (PanelTab::Actions, Query::Run(_))
             )
         })
@@ -270,6 +275,7 @@ impl RootView {
             state.submitted_search.clear();
             state.issue_filter = IssueFilter::Open;
             state.runs_on_branch = false;
+            state.review.clear();
         }
         let opening = state.tab != tab && tab.is_some();
         state.tab = tab;
@@ -441,7 +447,7 @@ impl RootView {
         .detach();
     }
 
-    fn show_github_detail(&mut self, detail: Query, cx: &mut Context<Self>) {
+    pub(super) fn show_github_detail(&mut self, detail: Query, cx: &mut Context<Self>) {
         self.focus_composer();
         self.github.job_log = None;
         self.github.detail = Some(detail.clone());
@@ -507,7 +513,7 @@ impl RootView {
             return None;
         }
         match key {
-            "enter" if matches!(self.github.editing, Some("pr-body" | "review-body")) => self.type_text("\n"),
+            "enter" if matches!(self.github.editing, Some("pr-body" | "review-body" | "review-line")) => self.type_text("\n"),
             "enter" if self.github.editing == Some("compose") => self.github.submit = true,
             "enter" => {}
             "escape" => self.focus_composer(),
@@ -517,7 +523,7 @@ impl RootView {
     }
 
     /// 背景で実行し、失敗は画面のエラーに出す。
-    fn run_github<T: Send + 'static>(
+    pub(super) fn run_github<T: Send + 'static>(
         &mut self,
         work: impl FnOnce() -> Result<T, String> + Send + 'static,
         apply: impl FnOnce(&mut Self, T) + 'static,
@@ -616,7 +622,7 @@ impl RootView {
         );
     }
 
-    fn draft_field(
+    pub(super) fn draft_field(
         &self,
         id: &'static str,
         key: &'static str,
@@ -625,7 +631,7 @@ impl RootView {
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<Div> {
         let focused = self.focus == Focus::GithubDraft && self.github.editing == Some(key);
-        let multiline = matches!(key, "pr-body" | "review-body");
+        let multiline = matches!(key, "pr-body" | "review-body" | "review-line");
         ui::input_shell(id, focused, false, theme)
             .flex()
             .items_center()
@@ -1045,7 +1051,10 @@ impl RootView {
                         .on_click(cx.listener(
                             |root, _: &ClickEvent, _, cx| {
                                 if root.github.job_log.take().is_none() {
-                                    root.github.detail = None;
+                                    root.github.detail = match root.github.detail {
+                                        Some(Query::PullDiff(number)) => Some(Query::Pull(number)),
+                                        _ => None,
+                                    };
                                 }
                                 cx.notify();
                             },
@@ -1554,6 +1563,7 @@ impl RootView {
                         &issue.comments,
                         self.sidebar.now_ms,
                         theme,
+                        is_github.then_some(&mut *cx),
                     ))
             }
             Data::Pull(detail) => {
@@ -1654,6 +1664,27 @@ impl RootView {
                                     },
                                 )),
                             )
+                            .child(
+                                icon_label_button("github-pr-diff", "差分", Icon::FileDiff, ButtonVariant::Secondary, None, theme)
+                                    .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                                        root.show_pull_diff(number, None, cx);
+                                    })),
+                            )
+                            .child({
+                                let (title, body) = (pr.title.clone(), detail.body.clone());
+                                let guiding = self.github.review.guiding();
+                                ui::compact_button(
+                                    "github-pr-guide",
+                                    if guiding { "作成中" } else { "読む順番" },
+                                    ButtonVariant::Secondary,
+                                    false,
+                                    !guiding,
+                                    theme,
+                                )
+                                .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                                    root.generate_guide(number, title.clone(), body.clone(), cx);
+                                }))
+                            })
                             .child({
                                 let worktree = worktree_repo.clone();
                                 let draft = worktree_draft.clone();
@@ -1688,6 +1719,7 @@ impl RootView {
                             })
                             .child(browser(pr_item, theme, cx)),
                     )
+                    .children(self.render_guide(number, theme, cx))
                     .children(body(&detail.body, theme, "github-pr-body"))
                     .when(!pr.checks.is_empty(), |panel| panel.child(div().flex().flex_col().gap(theme::SP_2)
                         .child(div().flex().items_center().justify_between().child(ui::section_heading("チェック", theme))
@@ -1704,14 +1736,21 @@ impl RootView {
                         row.id(("github-check", index)).when(url.is_some(), |row| row.cursor_pointer().hover(|row| row.bg(rgb(theme.bg[2]))))
                             .on_click(move |_, _, _| { if let Some(url) = url.as_deref().and_then(hisyocode_core::thread_details::browser_url) { let _ = hisyocode_core::sys::open_url(&url); } })
                     })))))
-                    .child(comments("コメント", &detail.comments, self.sidebar.now_ms, theme))
-                    .child(comments("レビュー", &detail.reviews, self.sidebar.now_ms, theme))
+                    .child(comments("コメント", &detail.comments, self.sidebar.now_ms, theme, is_github.then_some(&mut *cx)))
+                    .child(comments("レビュー", &detail.reviews, self.sidebar.now_ms, theme, is_github.then_some(&mut *cx)))
                     .when_some(detail.inline.as_ref(), |panel, result| match result {
-                        Ok(inline) => panel.child(comments("差分へのコメント", inline, self.sidebar.now_ms, theme)),
+                        Ok(inline) => panel.child(comments("差分へのコメント", inline, self.sidebar.now_ms, theme, is_github.then_some(&mut *cx))),
                         Err(error) => {
                             panel.child(message(error, theme).text_color(rgb(theme.danger)))
                         }
                     })
+            }
+            Data::PullDiff(files) => {
+                let number = match self.github.detail {
+                    Some(Query::PullDiff(number)) => number,
+                    _ => 0,
+                };
+                self.render_pull_diff(number, files, repo, theme, cx)
             }
             Data::Run(detail, log) => {
                 let run = &detail.run;
@@ -2738,7 +2777,7 @@ fn relative_time_label(iso: &str, now_ms: u64) -> Option<(String, String)> {
     Some((label, tooltip))
 }
 
-fn message(text: &str, theme: Theme) -> Div {
+pub(super) fn message(text: &str, theme: Theme) -> Div {
     div()
         .px_1()
         .py_1()
@@ -2746,7 +2785,7 @@ fn message(text: &str, theme: Theme) -> Div {
         .child(text.to_owned())
 }
 
-fn actions() -> Div {
+pub(super) fn actions() -> Div {
     div().flex().flex_wrap().gap_1()
 }
 
@@ -3253,7 +3292,13 @@ fn comment_heading(comment: &Comment) -> String {
         .join(" · ")
 }
 
-fn comments(section: &str, comments: &[Comment], now_ms: u64, theme: Theme) -> Div {
+fn comments(
+    section: &str,
+    comments: &[Comment],
+    now_ms: u64,
+    theme: Theme,
+    mut react: Option<&mut Context<RootView>>,
+) -> Div {
     if comments.is_empty() {
         return crate::ui::empty_message(None, theme);
     }
@@ -3364,6 +3409,35 @@ fn comments(section: &str, comments: &[Comment], now_ms: u64, theme: Theme) -> D
                         &format!("github-comment-body-{section}-{index}"),
                     )))
                 })
+                .when_some(
+                    comment.reaction_id().map(str::to_owned).zip(react.as_deref_mut()),
+                    |card, (subject, cx)| {
+                        card.child(
+                            actions().px(theme::SP_3).pb(theme::SP_2).children(
+                                [
+                                    (github::Reaction::ThumbsUp, "賛成"),
+                                    (github::Reaction::Heart, "ハート"),
+                                    (github::Reaction::Hooray, "喜び"),
+                                    (github::Reaction::Eyes, "確認"),
+                                ]
+                                .map(|(reaction, label)| {
+                                    let subject = subject.clone();
+                                    ui::compact_button(
+                                        gpui::SharedString::from(format!("github-react-{section}-{index}-{label}")),
+                                        label,
+                                        ButtonVariant::Ghost,
+                                        false,
+                                        true,
+                                        theme,
+                                    )
+                                    .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                                        root.react_to(subject.clone(), reaction, cx);
+                                    }))
+                                }),
+                            ),
+                        )
+                    },
+                )
         }))
 }
 
@@ -3585,6 +3659,7 @@ mod tests {
                 created_at: Some("2026-11-29T10:00:00Z".into()),
                 path: path.map(str::to_owned),
                 line: path.map(|_| 18),
+                ..Default::default()
             }
         }
 

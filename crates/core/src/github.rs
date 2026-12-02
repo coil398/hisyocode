@@ -140,6 +140,7 @@ pub enum Query {
     Runs(Option<String>),
     Issue(u64),
     Pull(u64),
+    PullDiff(u64),
     Run(u64),
     JobLog(u64),
 }
@@ -176,6 +177,7 @@ impl Query {
                 "number,title,body,comments,url,state,author,updatedAt,labels,assignees",
             ],
             Self::Pull(_) => vec!["pr", "view", "--json", PR_DETAIL_FIELDS],
+            Self::PullDiff(_) => vec!["pr", "diff", "--color=never"],
             Self::Run(id) => {
                 return vec![
                     "run".into(),
@@ -207,7 +209,9 @@ impl Query {
             }
             Self::BranchPull(branch) => args.push(format!("--head={branch}")),
             Self::Runs(Some(branch)) => args.push(format!("--branch={branch}")),
-            Self::Issue(number) | Self::Pull(number) => args.push(number.to_string()),
+            Self::Issue(number) | Self::Pull(number) | Self::PullDiff(number) => {
+                args.push(number.to_string())
+            }
             Self::Pulls | Self::Runs(None) | Self::Run(_) | Self::JobLog(_) => {}
         }
         args
@@ -238,9 +242,14 @@ pub struct Issue {
     pub url: String,
 }
 
-#[derive(Debug, PartialEq, Deserialize)]
+#[derive(Debug, Default, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Comment {
+    /// GraphQL のノード ID。`gh pr view` は `id`、REST は `node_id` で返す。
+    #[serde(default, rename = "id", deserialize_with = "string_id")]
+    pub gql_id: Option<String>,
+    #[serde(default, rename = "node_id")]
+    pub rest_node_id: Option<String>,
     #[serde(alias = "user")]
     pub author: Option<User>,
     pub body: String,
@@ -250,6 +259,20 @@ pub struct Comment {
     pub path: Option<String>,
     #[serde(default)]
     pub line: Option<u64>,
+}
+
+fn string_id<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    Ok(match serde_json::Value::deserialize(deserializer)? {
+        serde_json::Value::String(id) => Some(id),
+        _ => None,
+    })
+}
+
+impl Comment {
+    /// リアクションを付けるときの対象 ID。
+    pub fn reaction_id(&self) -> Option<&str> {
+        self.rest_node_id.as_deref().or(self.gql_id.as_deref())
+    }
 }
 
 #[derive(Debug, PartialEq, Deserialize)]
@@ -445,6 +468,7 @@ pub enum Data {
     Runs(Vec<Run>),
     Issue(IssueDetail),
     Pull(PullDetail),
+    PullDiff(Vec<crate::pr_diff::DiffFile>),
     Run(RunDetail, Option<Result<String, String>>),
     JobLog(Vec<String>),
 }
@@ -460,6 +484,7 @@ fn parse(query: &Query, bytes: &[u8]) -> Result<Data, String> {
         Query::Runs(_) => Data::Runs(json(bytes)?),
         Query::Issue(_) => Data::Issue(json(bytes)?),
         Query::Pull(_) => Data::Pull(json(bytes)?),
+        Query::PullDiff(_) => Data::PullDiff(crate::pr_diff::parse(&String::from_utf8_lossy(bytes))),
         Query::Run(_) => Data::Run(json(bytes)?, None),
         Query::JobLog(_) => Data::JobLog(log_lines(bytes)),
     })
@@ -501,11 +526,32 @@ fn cli_output(
     action: &str,
     launch: LaunchSpec,
 ) -> Result<Output, String> {
+    cli_output_with_input(repo, cli, action, launch, None)
+}
+
+fn cli_output_with_input(
+    repo: &Repository,
+    cli: &str,
+    action: &str,
+    launch: LaunchSpec,
+    input: Option<&[u8]>,
+) -> Result<Output, String> {
+    use std::io::Write;
     crate::project_files::filesystem_root(&repo.project)?;
     let mut command = crate::sys::cmd(&launch.program);
     location::apply_to_command(&launch, &mut command);
     let started = Instant::now();
-    let result = command.output().map_err(|error| {
+    let result = (|| {
+        let Some(input) = input else { return command.output() };
+        let mut child = command
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()?;
+        child.stdin.take().expect("piped stdin").write_all(input)?;
+        child.wait_with_output()
+    })()
+    .map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
             format!("{cli} が見つからない")
         } else {
@@ -549,6 +595,129 @@ fn gh(repo: &Repository, args: Vec<String>) -> Result<Vec<u8>, String> {
         .success()
         .then_some(output.stdout)
         .ok_or_else(|| gh_error(output.status, &output.stderr))
+}
+
+fn gh_input(repo: &Repository, args: Vec<String>, input: &[u8]) -> Result<Vec<u8>, String> {
+    let action = format!("{} {}", args[0], args[1]);
+    let launch = gh_launch(repo, &pr_open::gh_bin(), args, HostOs::current())?;
+    let output = cli_output_with_input(repo, "gh", &action, launch, Some(input))?;
+    output
+        .status
+        .success()
+        .then_some(output.stdout)
+        .ok_or_else(|| gh_error(output.status, &output.stderr))
+}
+
+/// 差分の行につけた下書きコメント。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LineComment {
+    pub path: String,
+    pub line: u32,
+    pub side: crate::pr_diff::Side,
+    pub body: String,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ReviewEvent {
+    #[default]
+    Comment,
+    Approve,
+    RequestChanges,
+}
+
+impl ReviewEvent {
+    fn api(self) -> &'static str {
+        match self {
+            Self::Comment => "COMMENT",
+            Self::Approve => "APPROVE",
+            Self::RequestChanges => "REQUEST_CHANGES",
+        }
+    }
+}
+
+fn review_payload(event: ReviewEvent, body: &str, comments: &[LineComment]) -> Result<serde_json::Value, String> {
+    if comments.is_empty() && body.trim().is_empty() && event != ReviewEvent::Approve {
+        return Err("コメントが空".into());
+    }
+    Ok(serde_json::json!({
+        "event": event.api(),
+        "body": body,
+        "comments": comments.iter().map(|comment| serde_json::json!({
+            "path": comment.path,
+            "line": comment.line,
+            "side": comment.side.api(),
+            "body": comment.body,
+        })).collect::<Vec<_>>(),
+    }))
+}
+
+/// 下書きの行コメントをまとめて一つのレビューとして出す。GitHub だけ。
+pub fn submit_review(
+    repo: &Repository,
+    number: u64,
+    event: ReviewEvent,
+    body: &str,
+    comments: &[LineComment],
+) -> Result<(), String> {
+    if repo.host != GitHost::GitHub {
+        return Err("この操作は GitHub だけ".into());
+    }
+    let payload = review_payload(event, body, comments)?;
+    let (host, slug) = repo.slug.split_once('/').expect("validated repository");
+    let args = vec![
+        "api".into(),
+        format!("repos/{slug}/pulls/{number}/reviews"),
+        "--hostname".into(),
+        host.into(),
+        "--method".into(),
+        "POST".into(),
+        "--input".into(),
+        "-".into(),
+    ];
+    gh_input(repo, args, payload.to_string().as_bytes()).map(drop)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reaction {
+    ThumbsUp,
+    Heart,
+    Hooray,
+    Eyes,
+}
+
+impl Reaction {
+    fn api(self) -> &'static str {
+        match self {
+            Self::ThumbsUp => "THUMBS_UP",
+            Self::Heart => "HEART",
+            Self::Hooray => "HOORAY",
+            Self::Eyes => "EYES",
+        }
+    }
+}
+
+/// コメントにリアクションを付ける。GitHub だけ。
+pub fn react(repo: &Repository, subject: &str, reaction: Reaction) -> Result<(), String> {
+    if repo.host != GitHost::GitHub {
+        return Err("この操作は GitHub だけ".into());
+    }
+    let (host, _) = repo.slug.split_once('/').expect("validated repository");
+    gh(
+        repo,
+        vec![
+            "api".into(),
+            "graphql".into(),
+            "--hostname".into(),
+            host.into(),
+            "-f".into(),
+            "query=mutation($id:ID!,$content:ReactionContent!){addReaction(input:{subjectId:$id,content:$content}){reaction{content}}}".into(),
+            "-f".into(),
+            format!("id={subject}"),
+            "-f".into(),
+            format!("content={}", reaction.api()),
+        ],
+    )
+    .map(drop)
 }
 
 pub fn read(repo: &Repository, query: &Query) -> Result<Data, String> {
@@ -800,6 +969,32 @@ mod tests {
     const PR_VIEW: &[u8] = include_bytes!("../tests/fixtures/github/cli-pr-view.json");
     const RUN_LIST: &[u8] = include_bytes!("../tests/fixtures/github/hisyocode-run-list.json");
     const RUN_VIEW: &[u8] = include_bytes!("../tests/fixtures/github/hisyocode-run-view.json");
+
+    #[test]
+    fn review_payload_carries_line_comments_and_rejects_empty_reviews() {
+        let comment = LineComment {
+            path: "src/a.rs".into(),
+            line: 12,
+            side: crate::pr_diff::Side::Right,
+            body: "ここは分けたい".into(),
+        };
+        let payload = review_payload(ReviewEvent::RequestChanges, "全体", &[comment]).unwrap();
+        assert_eq!(payload["event"], "REQUEST_CHANGES");
+        assert_eq!(payload["comments"][0]["line"], 12);
+        assert_eq!(payload["comments"][0]["side"], "RIGHT");
+        assert!(review_payload(ReviewEvent::Comment, " ", &[]).is_err());
+        assert!(review_payload(ReviewEvent::Approve, "", &[]).is_ok());
+    }
+
+    #[test]
+    fn comment_reaction_id_prefers_rest_node_id_and_ignores_numeric_ids() {
+        let rest: Comment = serde_json::from_str(r#"{"id":5,"node_id":"PRRC_x","body":"b","user":null}"#).unwrap();
+        assert_eq!(rest.reaction_id(), Some("PRRC_x"));
+        let view: Comment = serde_json::from_str(r#"{"id":"IC_y","body":"b","author":null}"#).unwrap();
+        assert_eq!(view.reaction_id(), Some("IC_y"));
+        let plain: Comment = serde_json::from_str(r#"{"id":7,"body":"b","author":null}"#).unwrap();
+        assert_eq!(plain.reaction_id(), None);
+    }
 
     #[test]
     fn issue_edits_become_gh_arguments() {

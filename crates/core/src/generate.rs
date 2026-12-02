@@ -50,6 +50,60 @@ pub fn parse_pr_draft(output: &str) -> Option<(String, String)> {
     Some((title.to_owned(), body.trim().to_owned()))
 }
 
+/// 読む順番の案内の一件。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GuideItem {
+    pub path: String,
+    pub note: String,
+}
+
+const GUIDE_DIFF_MAX: usize = 20 * 1024;
+
+/// 差分の変更ファイルを、読む順に並べて注意点を添えさせる指示。
+pub fn guide_prompt(title: &str, body: &str, files: &[crate::pr_diff::DiffFile]) -> String {
+    let mut prompt = format!(
+        "次の Pull Request を理解する順にレビューしたい。変更ファイルを読む順に並べ、各ファイルで見るべき点や注意点を日本語で一言（40 字以内）添えてください。\n\
+         出力は 1 行 1 ファイルで `パス | 一言` の形だけ。最大 12 行。前置き、番号、説明は書かない。パスは下の一覧にあるものだけを使う。\n\
+         件名: {title}\n本文: {}\n--- 変更ファイル ---\n",
+        body.trim().chars().take(600).collect::<String>()
+    );
+    for file in files {
+        prompt.push_str(&format!("{} (+{} -{})\n", file.path, file.added, file.removed));
+    }
+    prompt.push_str("--- 差分 ---\n");
+    let mut used = 0;
+    for file in files.iter().filter(|file| !file.binary) {
+        for line in &file.lines {
+            let text = format!("{}\n", line.text);
+            if used + text.len() > GUIDE_DIFF_MAX {
+                return prompt;
+            }
+            used += text.len();
+            prompt.push_str(&text);
+        }
+    }
+    prompt
+}
+
+/// `guide_prompt` の返答から、差分にあるファイルだけを順番どおりに取り出す。
+pub fn parse_guide(output: &str, files: &[crate::pr_diff::DiffFile]) -> Vec<GuideItem> {
+    let mut items: Vec<GuideItem> = Vec::new();
+    for line in output.lines() {
+        let Some((path, note)) = line.split_once('|') else { continue };
+        let plain = path.trim().trim_matches('`');
+        let numbered = plain
+            .trim_start_matches(|c: char| c.is_ascii_digit() || matches!(c, '.' | ')' | '-' | '*' | ' '))
+            .trim_matches('`')
+            .trim();
+        let Some(file) = files.iter().find(|file| file.path == plain || file.path == numbered) else { continue };
+        if items.iter().any(|item| item.path == file.path) {
+            continue;
+        }
+        items.push(GuideItem { path: file.path.clone(), note: note.trim().to_owned() });
+    }
+    items
+}
+
 /// 英数字とハイフンだけのブランチ名。空なら None。
 pub fn branch_name(input: &str) -> Option<String> {
     let excerpt = excerpt(input, 80)?;
@@ -135,5 +189,27 @@ mod tests {
         assert_eq!(title, "差分を左右に並べる");
         assert_eq!(body, "## 概要\n中身");
         assert!(parse_pr_draft("  \n").is_none());
+    }
+
+    #[test]
+    fn guide_keeps_only_files_in_the_diff_in_answer_order() {
+        use crate::pr_diff::{DiffFile, DiffLine, LineKind};
+        let file = |path: &str| DiffFile {
+            path: path.into(),
+            added: 1,
+            removed: 0,
+            binary: false,
+            lines: vec![DiffLine { kind: LineKind::Add, old: None, new: Some(1), text: "x".into() }],
+        };
+        let files = [file("src/a.rs"), file("src/b.rs")];
+        let items = parse_guide("1. `src/b.rs` | 入口\nsrc/none.rs | 無い\nsrc/a.rs | 本体\nsrc/b.rs | 重複", &files);
+        assert_eq!(
+            items,
+            [
+                GuideItem { path: "src/b.rs".into(), note: "入口".into() },
+                GuideItem { path: "src/a.rs".into(), note: "本体".into() },
+            ]
+        );
+        assert!(guide_prompt("件名", "本文", &files).contains("src/a.rs (+1 -0)"));
     }
 }
