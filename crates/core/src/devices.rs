@@ -272,13 +272,15 @@ pub fn screenshot(device: &Device) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-/// `adb shell input text` に渡せる形にする。空白は `%s`。
+/// `adb shell input text` に渡せる形にする。空白は `%s`。`%` と先頭の `#` は送れない。
 pub fn android_text_arg(text: &str) -> Result<String, String> {
     let mut out = String::new();
+    if text.starts_with('#') {
+        return Err("この文字は送れません".into());
+    }
     for ch in text.chars() {
         match ch {
             ' ' => out.push_str("%s"),
-            '%' => out.push_str("%%"),
             ch if ch.is_ascii_alphanumeric() => out.push(ch),
             '.' | ',' | '_' | '-' | '@' | ':' | '/' | '=' | '+' | '?' | '#' => out.push(ch),
             _ => return Err("この文字は送れません".into()),
@@ -377,7 +379,10 @@ mod tests {
 
     #[test]
     fn android_text_escapes_spaces_and_rejects_unsendable_characters() {
-        assert_eq!(android_text_arg("a b%").unwrap(), "a%sb%%");
+        assert_eq!(android_text_arg("a b").unwrap(), "a%sb");
+        assert!(android_text_arg("50%").is_err());
+        assert!(android_text_arg("#tag").is_err());
+        assert_eq!(android_text_arg("a#b").unwrap(), "a#b");
         assert!(android_text_arg("日本語").is_err());
         assert!(android_text_arg("a;b").is_err());
     }

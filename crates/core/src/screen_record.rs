@@ -6,8 +6,13 @@ use std::time::Instant;
 
 /// 添付の上限（10MB）に収めるための録画の長さ。
 pub const MAX_SECONDS: u32 = 60;
-#[cfg(any(windows, test))]
+#[cfg(any(target_os = "macos", windows, test))]
 const MAX_BYTES: u64 = 9_000_000;
+
+#[cfg(target_os = "macos")]
+const TOOL: &str = "screencapture";
+#[cfg(windows)]
+const TOOL: &str = "ffmpeg";
 
 /// 録る範囲。macOS はポイント、Windows は物理ピクセル。
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -95,7 +100,7 @@ pub fn start(region: Region, dir: &Path, stamp: u128) -> Result<Recording, Strin
     };
     let child = command.stdin(Stdio::piped()).stdout(Stdio::null()).spawn().map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
-            "ffmpeg が見つかりませんでした".to_owned()
+            format!("{TOOL} が見つかりませんでした")
         } else {
             error.to_string()
         }
@@ -121,24 +126,54 @@ impl Recording {
     /// 録画を止めて動画のパスを返す。終わるまで待つ。
     pub fn stop(mut self) -> Result<PathBuf, String> {
         if matches!(self.child.try_wait(), Ok(None)) {
+            if let Some(mut stdin) = self.child.stdin.take() {
+                let _ = std::io::Write::write_all(&mut stdin, b"q\n");
+            }
             #[cfg(unix)]
             {
                 let _ = crate::sys::cmd("kill").args(["-INT", &self.child.id().to_string()]).status();
             }
-            #[cfg(not(unix))]
-            if let Some(mut stdin) = self.child.stdin.take() {
-                let _ = std::io::Write::write_all(&mut stdin, b"q");
-            }
         }
         let _ = self.child.wait();
         match std::fs::metadata(&self.path) {
-            Ok(meta) if meta.len() > 0 => Ok(self.path),
+            Ok(meta) if meta.len() > 0 => {}
             _ => {
                 let _ = std::fs::remove_file(&self.path);
-                Err("録画できませんでした".into())
+                return Err("録画できませんでした".into());
             }
         }
+        #[cfg(target_os = "macos")]
+        shrink(&self.path)?;
+        Ok(self.path)
     }
+}
+
+/// macOS の録画は大きさの上限がないので、添付の上限に収まるまで解像度を落として書き直す。
+#[cfg(target_os = "macos")]
+fn shrink(path: &Path) -> Result<(), String> {
+    let size = |path: &Path| std::fs::metadata(path).map_or(u64::MAX, |meta| meta.len());
+    if size(path) <= MAX_BYTES {
+        return Ok(());
+    }
+    let small = path.with_extension("small.mov");
+    for preset in ["Preset1280x720", "Preset640x480"] {
+        let _ = std::fs::remove_file(&small);
+        let done = crate::sys::cmd("avconvert")
+            .args(["--preset", preset, "--source"])
+            .arg(path)
+            .arg("--output")
+            .arg(&small)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success());
+        if done && size(&small) <= MAX_BYTES {
+            return std::fs::rename(&small, path).map_err(|error| error.to_string());
+        }
+    }
+    let _ = std::fs::remove_file(&small);
+    let _ = std::fs::remove_file(path);
+    Err("録画が大きすぎました".into())
 }
 
 #[cfg(test)]

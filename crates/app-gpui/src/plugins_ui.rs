@@ -1568,7 +1568,7 @@ impl RootView {
                         .child(format!("{elapsed}秒")),
                 )
             })
-            .child(
+            .when(cfg!(any(target_os = "macos", windows)), |bar| bar.child(
                 icon_button(
                     "plugin-record",
                     Icon::Video,
@@ -1583,7 +1583,7 @@ impl RootView {
                     root.toggle_plugin_recording(window, cx);
                     cx.notify();
                 })),
-            )
+            ))
             .child(
                 icon_button(
                     "plugin-bookmarks-toggle",
