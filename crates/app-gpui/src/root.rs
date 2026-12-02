@@ -281,6 +281,7 @@ pub enum Focus {
     Files,
     FileFilter,
     BrowserAddress,
+    DeviceText,
     IssueSearch,
     HermesPanel,
     LoginTerminal,
@@ -296,7 +297,7 @@ impl Focus {
             Self::Composer => "composer",
             Self::Palette => "palette",
             Self::Terminal | Self::LoginTerminal => "terminal",
-            Self::Files | Self::FileFilter | Self::BrowserAddress | Self::IssueSearch => "files",
+            Self::Files | Self::FileFilter | Self::BrowserAddress | Self::DeviceText | Self::IssueSearch => "files",
             Self::HermesPanel => "hermes",
             Self::Settings => "settings",
             Self::Find => "find",
@@ -1116,6 +1117,9 @@ impl RootView {
         if let Some(result) = self.github_search_key(&normalized) {
             return result;
         }
+        if let Some(result) = self.device_text_key(&normalized) {
+            return result;
+        }
         if let Some(result) = self.browser_address_key(&normalized) {
             return result;
         }
@@ -1847,7 +1851,7 @@ impl RootView {
                 }
                 self.focus = match self.focus {
                     Focus::Composer | Focus::Terminal | Focus::LoginTerminal | Focus::Settings | Focus::Find | Focus::Side => Focus::List,
-                    Focus::List | Focus::Palette | Focus::Files | Focus::FileFilter | Focus::BrowserAddress | Focus::IssueSearch | Focus::HermesPanel => Focus::Composer,
+                    Focus::List | Focus::Palette | Focus::Files | Focus::FileFilter | Focus::BrowserAddress | Focus::DeviceText | Focus::IssueSearch | Focus::HermesPanel => Focus::Composer,
                 };
                 Ok(())
             }

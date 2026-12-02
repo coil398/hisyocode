@@ -377,6 +377,7 @@ pub(crate) enum InputField {
     WorkspaceName,
     FileFilter,
     BrowserAddress,
+    DeviceText,
     IssueSearch,
     Side,
     Terminal,
@@ -1416,6 +1417,8 @@ impl RootView {
             Some(InputField::Find)
         } else if self.focus == Focus::IssueSearch && self.panel_tab() == Some(super::PanelTab::Issue) {
             Some(InputField::IssueSearch)
+        } else if self.focus == Focus::DeviceText && self.panel_tab() == Some(super::PanelTab::Devices) {
+            Some(InputField::DeviceText)
         } else if self.focus == Focus::BrowserAddress {
             Some(InputField::BrowserAddress)
         } else if self.focus == Focus::FileFilter {
@@ -1681,6 +1684,7 @@ impl RootView {
             InputField::IssueSearch => &self.github.search,
             InputField::Side => &self.side.draft,
             InputField::BrowserAddress => &self.right_panel.address,
+            InputField::DeviceText => self.right_panel.device_text(),
             InputField::Folder | InputField::Model => &self.picker.query,
             InputField::WorkspaceName => self.workspace_editor.as_ref().map_or("", |editor| editor.draft.name.as_str()),
             InputField::Terminal => "",
@@ -1918,6 +1922,7 @@ impl RootView {
             InputField::Find => self.set_find_query(text),
             InputField::FileFilter => self.set_project_file_query(text),
             InputField::BrowserAddress => self.right_panel.address = text,
+            InputField::DeviceText => self.right_panel.set_device_text(text),
             InputField::IssueSearch => self.github.search = text,
             InputField::Side => self.side.draft = text,
             InputField::Folder | InputField::Model => self.set_picker_query(text),
@@ -1970,6 +1975,7 @@ impl RootView {
             InputField::IssueSearch => self.focus = Focus::IssueSearch,
             InputField::Side => self.focus = Focus::Side,
             InputField::BrowserAddress => self.focus = Focus::BrowserAddress,
+            InputField::DeviceText => self.focus = Focus::DeviceText,
             InputField::Model => self.focus_model_search(),
             InputField::PluginPageUrl | InputField::PluginBookmarkTitle | InputField::PluginBookmarkUrl => {
                 self.focus_composer();

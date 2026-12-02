@@ -528,6 +528,16 @@ impl RootView {
         self.schedule_attachment(cx, move || Self::check_attachment_paths(paths, true, true));
     }
 
+    pub(super) fn attach_recording(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.schedule_attachment(cx, move || {
+            let result = Self::check_attachment_paths(vec![path.clone()], true, false);
+            if result.attachments.is_empty() {
+                let _ = std::fs::remove_file(&path);
+            }
+            result
+        });
+    }
+
     fn schedule_attachment(
         &mut self, cx: &mut Context<Self>, work: impl FnOnce() -> AttachmentResult + Send + 'static,
     ) {

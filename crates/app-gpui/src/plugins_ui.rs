@@ -35,6 +35,7 @@ pub(crate) struct PluginsPanel {
     pub(crate) settings_editing: Option<(InputField, Option<String>)>,
     pub(crate) page_editing: Option<InputField>,
     pub(crate) bookmarks_open: bool,
+    pub(crate) recording: Option<hisyocode_core::screen_record::Recording>,
     pub(crate) context_key: Option<hisyocode_core::threads::ThreadKey>,
     pub(crate) context_session: Option<std::sync::Arc<hisyocode_core::session::Session>>,
     pub(crate) context_remote: Option<(String, hisyocode_core::agent::ThreadId)>,
@@ -1303,6 +1304,82 @@ impl RootView {
             .collect()
     }
 
+    fn toggle_plugin_recording(&mut self, window: &gpui::Window, cx: &mut Context<Self>) {
+        if let Some(recording) = self.plugins.recording.take() {
+            self.finish_plugin_recording(recording, cx);
+            return;
+        }
+        let Some(id) = self.plugins.selected.clone() else { return };
+        let Some(web) = self.plugins.webview.borrow().last_bounds(&id) else {
+            self.last_error = Some("録画する画面がありません".into());
+            return;
+        };
+        let origin = window.bounds().origin;
+        let scale = if cfg!(windows) { f64::from(window.scale_factor()) } else { 1. };
+        let region = hisyocode_core::screen_record::Region {
+            x: (f64::from(f32::from(origin.x)) + web.x) * scale,
+            y: (f64::from(f32::from(origin.y)) + web.y) * scale,
+            width: web.width * scale,
+            height: web.height * scale,
+        };
+        let home = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_nanos());
+        match hisyocode_core::screen_record::start(region, &home.join(".hisyocode").join("attachments"), stamp) {
+            Ok(recording) => {
+                self.plugins.recording = Some(recording);
+                self.last_error = None;
+                let recorded_id = id.clone();
+                cx.spawn(async move |root, cx| loop {
+                    cx.background_executor().timer(std::time::Duration::from_millis(500)).await;
+                    let alive = root
+                        .update(cx, |root, cx| {
+                            if root.plugins.selected.as_deref() != Some(recorded_id.as_str()) || !root.displaying_web_plugin() {
+                                root.plugins.recording = None;
+                                cx.notify();
+                                return false;
+                            }
+                            let ended = root.plugins.recording.as_mut().map(|recording| recording.exited());
+                            match ended {
+                                None => false,
+                                Some(true) => {
+                                    if let Some(recording) = root.plugins.recording.take() {
+                                        root.finish_plugin_recording(recording, cx);
+                                    }
+                                    false
+                                }
+                                Some(false) => {
+                                    cx.notify();
+                                    true
+                                }
+                            }
+                        })
+                        .unwrap_or(false);
+                    if !alive {
+                        break;
+                    }
+                })
+                .detach();
+            }
+            Err(error) => self.last_error = Some(error),
+        }
+    }
+
+    fn finish_plugin_recording(&mut self, recording: hisyocode_core::screen_record::Recording, cx: &mut Context<Self>) {
+        cx.spawn(async move |root, cx| {
+            let result = cx.background_executor().spawn(async move { recording.stop() }).await;
+            let _ = root.update(cx, |root, cx| {
+                match result {
+                    Ok(path) => root.attach_recording(path, cx),
+                    Err(error) => root.last_error = Some(error),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn render_web_plugin_header(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::current();
         let Some(id) = self.plugins.selected.clone() else {
@@ -1325,6 +1402,7 @@ impl RootView {
             });
         let open_id = id.clone();
         let save_id = id.clone();
+        let recording = self.plugins.recording.as_ref().map(|recording| recording.elapsed_secs());
         let home_tip = format!("{} のホームへ戻る", desc.name);
         let editing_url = self.plugins.page_editing == Some(InputField::PluginPageUrl);
         let status_chip = self
@@ -1487,6 +1565,31 @@ impl RootView {
                         })),
                 )
             })
+            .when_some(recording.as_ref(), |bar, elapsed| {
+                bar.child(
+                    div()
+                        .text_size(crate::theme::TEXT_XS)
+                        .text_color(rgb(theme.danger))
+                        .flex_shrink_0()
+                        .child(format!("{elapsed}秒")),
+                )
+            })
+            .when(cfg!(any(target_os = "macos", windows)), |bar| bar.child(
+                icon_button(
+                    "plugin-record",
+                    Icon::Video,
+                    if recording.is_some() { "録画を止めて添付" } else { "操作を録画" },
+                    if recording.is_some() { ButtonVariant::Danger } else { ButtonVariant::Ghost },
+                    recording.is_some(),
+                    true,
+                    theme,
+                )
+                .debug_selector(|| "plugin-record".into())
+                .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
+                    root.toggle_plugin_recording(window, cx);
+                    cx.notify();
+                })),
+            ))
             .child(
                 icon_button(
                     "plugin-bookmarks-toggle",

@@ -38,13 +38,16 @@ use hooks::{Disclosure, HookRow};
 #[path = "mcp_panel.rs"]
 mod mcp;
 
+#[path = "device_panel.rs"]
+mod device_panel;
+
 #[path = "shell_subagents.rs"]
 mod shell_subagents;
 use shell_subagents::ShellSubagents;
 
 pub(super) use hisyocode_core::ui_prefs::PanelTab;
 
-const TABS: [(PanelTab, &str); 11] = [
+const TABS: [(PanelTab, &str); 12] = [
     (PanelTab::Files, "ファイル"),
     (PanelTab::Diff, "差分"),
     (PanelTab::Browser, "ブラウザ"),
@@ -56,6 +59,7 @@ const TABS: [(PanelTab, &str); 11] = [
     (PanelTab::Hooks, "フック"),
     (PanelTab::Prompts, "プロンプト"),
     (PanelTab::Mcp, "MCP"),
+    (PanelTab::Devices, "エミュレーター"),
 ];
 
 #[derive(Default)]
@@ -76,8 +80,19 @@ pub(super) struct RightPanel {
     filesystems: session_hooks::Filesystems,
     hooks: HookPanel,
     mcp: mcp::McpPanel,
+    devices: device_panel::DevicePanel,
     prompts: PromptPanel,
     artifacts: Artifacts,
+}
+
+impl RightPanel {
+    pub(super) fn device_text(&self) -> &str {
+        self.devices.text()
+    }
+
+    pub(super) fn set_device_text(&mut self, text: String) {
+        self.devices.set_text(text);
+    }
 }
 
 struct PanelReveal {
@@ -312,7 +327,7 @@ impl RootView {
         }
     }
 
-    pub(super) fn sync_right_panel_content(&mut self, window: &Window, cx: &mut Context<Self>) {
+    pub(super) fn sync_right_panel_content(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Keep the current tab's data until the clip reaches zero on close.
         if self.panel_tab().is_none() && self.right_panel.visible_tab.is_some() {
             return;
@@ -322,6 +337,7 @@ impl RootView {
         self.sync_session_hooks(cx);
         self.sync_session_prompts(cx);
         self.sync_session_mcp(cx);
+        self.sync_devices(window, cx);
         if !self.desktop_services || window.is_window_active() {
             if !self.settings.open && !self.usage_page.open {
                 self.sync_browser_ports(cx);
@@ -445,6 +461,7 @@ impl RootView {
             PanelTab::Hooks => self.render_hooks_tab(theme, cx),
             PanelTab::Prompts => self.render_prompts_tab(theme, cx),
             PanelTab::Mcp => self.render_mcp_tab(theme, cx),
+            PanelTab::Devices => self.render_devices_tab(theme, cx),
             PanelTab::Worker => self.render_agy_worker_tab(theme, cx),
             PanelTab::Issue | PanelTab::Pull | PanelTab::Actions => self.render_github_tab(tab, theme, cx),
             PanelTab::Hermes => self.render_hermes_right_panel(theme, cx),
