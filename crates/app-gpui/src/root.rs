@@ -236,6 +236,8 @@ use right_panel::{PanelTab, RightPanel};
 mod github_panel;
 #[path = "github_review.rs"]
 mod github_review;
+#[path = "github_projects.rs"]
+mod github_projects;
 #[path = "link_menu.rs"]
 mod link_menu;
 pub(crate) use link_menu::{DragLink, LinkItem};

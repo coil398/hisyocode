@@ -300,6 +300,7 @@ fn read_project(
             Data::PullDiff(crate::pr_diff::parse(&text))
         }
         Query::Runs(_) | Query::Run(_) | Query::JobLog(_) => return Err(GITHUB_ACTIONS_ONLY.into()),
+        Query::Projects | Query::Project(_) => return Err("Projects は GitHub 用".into()),
     })
 }
 

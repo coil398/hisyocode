@@ -141,6 +141,8 @@ pub enum Query {
     Issue(u64),
     Pull(u64),
     PullDiff(u64),
+    Projects,
+    Project(u64),
     Run(u64),
     JobLog(u64),
 }
@@ -178,6 +180,7 @@ impl Query {
             ],
             Self::Pull(_) => vec!["pr", "view", "--json", PR_DETAIL_FIELDS],
             Self::PullDiff(_) => vec!["pr", "diff", "--color=never"],
+            Self::Projects | Self::Project(_) => return Vec::new(),
             Self::Run(id) => {
                 return vec![
                     "run".into(),
@@ -212,7 +215,7 @@ impl Query {
             Self::Issue(number) | Self::Pull(number) | Self::PullDiff(number) => {
                 args.push(number.to_string())
             }
-            Self::Pulls | Self::Runs(None) | Self::Run(_) | Self::JobLog(_) => {}
+            Self::Pulls | Self::Runs(None) | Self::Run(_) | Self::JobLog(_) | Self::Projects | Self::Project(_) => {}
         }
         args
     }
@@ -469,6 +472,8 @@ pub enum Data {
     Issue(IssueDetail),
     Pull(PullDetail),
     PullDiff(Vec<crate::pr_diff::DiffFile>),
+    Projects(Vec<ProjectSummary>),
+    Project(ProjectBoard),
     Run(RunDetail, Option<Result<String, String>>),
     JobLog(Vec<String>),
 }
@@ -486,6 +491,7 @@ fn parse(query: &Query, bytes: &[u8]) -> Result<Data, String> {
         Query::Pull(_) => Data::Pull(json(bytes)?),
         Query::PullDiff(_) => Data::PullDiff(crate::pr_diff::parse(&String::from_utf8_lossy(bytes))),
         Query::Run(_) => Data::Run(json(bytes)?, None),
+        Query::Projects | Query::Project(_) => unreachable!("read handles Projects"),
         Query::JobLog(_) => Data::JobLog(log_lines(bytes)),
     })
 }
@@ -496,7 +502,7 @@ fn gh_launch(
     mut args: Vec<String>,
     host: HostOs,
 ) -> Result<LaunchSpec, String> {
-    if args[0] != "api" {
+    if !matches!(args[0].as_str(), "api" | "project") {
         args.extend(["--repo".into(), repo.slug.clone()]);
     }
     let args: Vec<_> = args.iter().map(String::as_str).collect();
@@ -505,7 +511,9 @@ fn gh_launch(
 
 fn gh_error(status: ExitStatus, stderr: &[u8]) -> String {
     let error = String::from_utf8_lossy(stderr);
-    if status.code() == Some(4)
+    if error.contains("missing required scopes") {
+        "Projects には gh auth refresh -s project が必要".into()
+    } else if status.code() == Some(4)
         || error.contains("gh auth login")
         || error.contains("HTTP 401")
         || error.contains("Bad credentials")
@@ -720,9 +728,197 @@ pub fn react(repo: &Repository, subject: &str, reaction: Reaction) -> Result<(),
     .map(drop)
 }
 
+#[derive(Debug, PartialEq, Deserialize)]
+pub struct ProjectSummary {
+    pub number: u64,
+    pub title: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StatusOption {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct ProjectItem {
+    pub id: String,
+    pub title: String,
+    pub status: Option<String>,
+    pub kind: String,
+    pub number: Option<u64>,
+    pub url: Option<String>,
+    pub repository: Option<String>,
+}
+
+/// Projects のボード。列は「Status」フィールドの選択肢。
+#[derive(Debug, PartialEq)]
+pub struct ProjectBoard {
+    pub id: String,
+    pub number: u64,
+    pub title: String,
+    pub status_field: Option<String>,
+    pub columns: Vec<StatusOption>,
+    pub items: Vec<ProjectItem>,
+}
+
+fn project_owner(repo: &Repository) -> &str {
+    repo.slug.split('/').nth(1).expect("validated repository")
+}
+
+fn parse_projects(bytes: &[u8]) -> Result<Vec<ProjectSummary>, String> {
+    #[derive(Deserialize)]
+    struct List {
+        projects: Vec<ProjectSummary>,
+    }
+    Ok(json::<List>(bytes)?.projects)
+}
+
+fn parse_board(view: &[u8], fields: &[u8], items: &[u8]) -> Result<ProjectBoard, String> {
+    #[derive(Deserialize)]
+    struct View {
+        id: String,
+        number: u64,
+        title: String,
+    }
+    #[derive(Deserialize)]
+    struct Fields {
+        fields: Vec<Field>,
+    }
+    #[derive(Deserialize)]
+    struct Field {
+        id: String,
+        name: String,
+        #[serde(default)]
+        options: Vec<Opt>,
+    }
+    #[derive(Deserialize)]
+    struct Opt {
+        id: String,
+        name: String,
+    }
+    #[derive(Deserialize)]
+    struct Items {
+        items: Vec<Item>,
+    }
+    #[derive(Deserialize)]
+    struct Item {
+        id: String,
+        #[serde(default)]
+        title: String,
+        #[serde(default)]
+        status: Option<String>,
+        #[serde(default)]
+        content: Option<Content>,
+    }
+    #[derive(Deserialize)]
+    struct Content {
+        #[serde(rename = "type", default)]
+        kind: String,
+        #[serde(default)]
+        number: Option<u64>,
+        #[serde(default)]
+        url: Option<String>,
+        #[serde(default)]
+        repository: Option<String>,
+    }
+    let view: View = json(view)?;
+    let fields: Fields = json(fields)?;
+    let items: Items = json(items)?;
+    let status = fields
+        .fields
+        .into_iter()
+        .find(|field| field.name == "Status" && !field.options.is_empty());
+    let (status_field, columns) = match status {
+        Some(field) => (
+            Some(field.id),
+            field
+                .options
+                .into_iter()
+                .map(|option| StatusOption { id: option.id, name: option.name })
+                .collect(),
+        ),
+        None => (None, Vec::new()),
+    };
+    Ok(ProjectBoard {
+        id: view.id,
+        number: view.number,
+        title: view.title,
+        status_field,
+        columns,
+        items: items
+            .items
+            .into_iter()
+            .map(|item| {
+                let content = item.content.unwrap_or(Content {
+                    kind: String::new(),
+                    number: None,
+                    url: None,
+                    repository: None,
+                });
+                ProjectItem {
+                    id: item.id,
+                    title: item.title,
+                    status: item.status,
+                    kind: content.kind,
+                    number: content.number,
+                    url: content.url,
+                    repository: content.repository,
+                }
+            })
+            .collect(),
+    })
+}
+
+fn read_projects(repo: &Repository, query: &Query) -> Result<Data, String> {
+    let owner = project_owner(repo).to_owned();
+    let call = |args: &[&str]| gh(repo, args.iter().map(|arg| (*arg).to_owned()).collect());
+    match query {
+        Query::Projects => Ok(Data::Projects(parse_projects(&call(&[
+            "project", "list", "--owner", &owner, "--format", "json", "--limit", "30",
+        ])?)?)),
+        Query::Project(number) => {
+            let number = number.to_string();
+            let view = call(&["project", "view", &number, "--owner", &owner, "--format", "json"])?;
+            let fields = call(&[
+                "project", "field-list", &number, "--owner", &owner, "--format", "json", "--limit", "50",
+            ])?;
+            let items = call(&[
+                "project", "item-list", &number, "--owner", &owner, "--format", "json", "--limit", "100",
+            ])?;
+            Ok(Data::Project(parse_board(&view, &fields, &items)?))
+        }
+        _ => unreachable!("Projects queries only"),
+    }
+}
+
+/// カードを別の列へ動かす。
+pub fn move_project_item(
+    repo: &Repository,
+    project_id: &str,
+    field_id: &str,
+    item: &str,
+    option_id: &str,
+) -> Result<(), String> {
+    gh(
+        repo,
+        [
+            "project", "item-edit", "--id", item, "--project-id", project_id, "--field-id", field_id,
+            "--single-select-option-id", option_id,
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect(),
+    )
+    .map(drop)
+}
+
 pub fn read(repo: &Repository, query: &Query) -> Result<Data, String> {
     if repo.host == GitHost::GitLab {
         return gitlab::read(repo, query);
+    }
+    if matches!(query, Query::Projects | Query::Project(_)) {
+        return read_projects(repo, query);
     }
     let mut data = parse(query, &gh(repo, query.args())?)?;
     match (&mut data, query) {
@@ -994,6 +1190,19 @@ mod tests {
         assert_eq!(view.reaction_id(), Some("IC_y"));
         let plain: Comment = serde_json::from_str(r#"{"id":7,"body":"b","author":null}"#).unwrap();
         assert_eq!(plain.reaction_id(), None);
+    }
+
+    #[test]
+    fn project_board_groups_items_by_status_columns() {
+        let view = r#"{"id":"PVT_1","number":3,"title":"Roadmap","url":"u"}"#;
+        let fields = r#"{"fields":[{"id":"F0","name":"Title","type":"ProjectV2Field"},{"id":"F1","name":"Status","type":"ProjectV2SingleSelectField","options":[{"id":"o1","name":"Todo"},{"id":"o2","name":"Done"}]}],"totalCount":2}"#;
+        let items = r#"{"items":[{"id":"I1","title":"直す","status":"Todo","content":{"type":"Issue","number":9,"url":"https://github.com/example-repo/app/issues/9","repository":"example-repo/app","title":"直す"}},{"id":"I2","title":"メモ","content":{"type":"DraftIssue"}}],"totalCount":2}"#;
+        let board = parse_board(view.as_bytes(), fields.as_bytes(), items.as_bytes()).unwrap();
+        assert_eq!((board.id.as_str(), board.status_field.as_deref()), ("PVT_1", Some("F1")));
+        assert_eq!(board.columns.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["Todo", "Done"]);
+        assert_eq!(board.items[0].number, Some(9));
+        assert_eq!(board.items[1].status, None);
+        assert_eq!(parse_projects(r#"{"projects":[{"number":3,"title":"Roadmap"}],"totalCount":1}"#.as_bytes()).unwrap().len(), 1);
     }
 
     #[test]

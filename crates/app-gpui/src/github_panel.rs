@@ -115,6 +115,7 @@ pub(super) struct GithubPanel {
     pr_form: bool,
     pr_draft: bool,
     pub(super) review: super::github_review::ReviewState,
+    pub(super) projects: super::github_projects::ProjectState,
 }
 
 /// 詳細画面の入力欄が何を送るか。
@@ -200,6 +201,7 @@ impl GithubPanel {
         match tab {
             PanelTab::Issue => Query::Issues(self.issue_filter, self.submitted_search.clone()),
             PanelTab::Pull => Query::Pulls,
+            PanelTab::Projects => Query::Projects,
             PanelTab::Actions => Query::Runs(
                 self.repo()
                     .and_then(|repo| repo.branch.clone())
@@ -216,6 +218,7 @@ impl GithubPanel {
                 (PanelTab::Issue, Query::Issue(_))
                     | (PanelTab::Pull, Query::Pull(_) | Query::PullDiff(_))
                     | (PanelTab::Actions, Query::Run(_))
+                    | (PanelTab::Projects, Query::Project(_))
             )
         })
     }
@@ -251,7 +254,7 @@ impl RootView {
         }
         let tab = self
             .panel_tab()
-            .filter(|tab| matches!(tab, PanelTab::Issue | PanelTab::Pull | PanelTab::Actions));
+            .filter(|tab| matches!(tab, PanelTab::Issue | PanelTab::Pull | PanelTab::Actions | PanelTab::Projects));
         let header = !self.new_thread.open
             && !self.displaying_hermes()
             && !self.displaying_web_plugin()
@@ -335,7 +338,7 @@ impl RootView {
             return;
         };
         if let Some(tab) =
-            tab.filter(|tab| *tab != PanelTab::Actions || repo.host == GitHost::GitHub)
+            tab.filter(|tab| !matches!(tab, PanelTab::Actions | PanelTab::Projects) || repo.host == GitHost::GitHub)
         {
             let list = state.list_query(tab);
             let changed = state.shown.replace(list.clone()).as_ref() != Some(&list);
@@ -861,7 +864,7 @@ impl RootView {
         )
     }
 
-    fn github_draft(&mut self, repo: &Repository, draft: String) -> Result<(), String> {
+    pub(super) fn github_draft(&mut self, repo: &Repository, draft: String) -> Result<(), String> {
         if self.new_thread.open
             && (!self.composer.draft.is_empty() || !self.composer.attachments.is_empty())
         {
@@ -899,7 +902,7 @@ impl RootView {
         Ok(())
     }
 
-    fn start_worktree_thread(
+    pub(super) fn start_worktree_thread(
         &mut self,
         repo: Repository,
         source: github::WorktreeSource,
@@ -1105,6 +1108,9 @@ impl RootView {
         );
         if tab == PanelTab::Actions && repo.host == GitHost::GitLab {
             return panel.child(message(github::GITHUB_ACTIONS_ONLY, theme)).into_any_element();
+        }
+        if tab == PanelTab::Projects && repo.host != GitHost::GitHub {
+            return panel.child(message("Projects は GitHub 用", theme)).into_any_element();
         }
         if detail.is_none() {
             match tab {
@@ -1752,6 +1758,7 @@ impl RootView {
                 };
                 self.render_pull_diff(number, files, repo, theme, cx)
             }
+            Data::Projects(_) | Data::Project(_) => self.render_projects(data, repo, theme, cx),
             Data::Run(detail, log) => {
                 let run = &detail.run;
                 let run_item = LinkItem::github_run(&run.workflow_name, run_url(repo, run));
@@ -2015,6 +2022,7 @@ fn cached_item_count(cached: Option<&Cached>) -> usize {
         Some(Data::Issues(items)) => items.len(),
         Some(Data::Pulls(items)) => items.len(),
         Some(Data::Runs(items)) => items.len(),
+        Some(Data::Projects(items)) => items.len(),
         _ => 0,
     }
 }
