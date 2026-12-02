@@ -116,6 +116,7 @@ pub(super) struct GithubPanel {
     pr_draft: bool,
     pub(super) review: super::github_review::ReviewState,
     pub(super) projects: super::github_projects::ProjectState,
+    pub(super) tracker: super::tracker_panel::TrackerState,
 }
 
 /// 詳細画面の入力欄が何を送るか。
@@ -244,6 +245,7 @@ impl RootView {
     }
 
     pub(super) fn sync_github(&mut self, cx: &mut Context<Self>) {
+        self.sync_tracker(cx);
         if std::mem::take(&mut self.github.submit) {
             self.submit_compose(cx);
         }
@@ -518,6 +520,7 @@ impl RootView {
         match key {
             "enter" if matches!(self.github.editing, Some("pr-body" | "review-body" | "review-line")) => self.type_text("\n"),
             "enter" if self.github.editing == Some("compose") => self.github.submit = true,
+            "enter" if self.github.editing == Some("tracker-search") => self.github.tracker.submit = true,
             "enter" => {}
             "escape" => self.focus_composer(),
             _ => return None,
@@ -1106,7 +1109,7 @@ impl RootView {
                     })),
                 ),
         );
-        if tab == PanelTab::Actions && repo.host == GitHost::GitLab {
+        if tab == PanelTab::Actions && repo.host != GitHost::GitHub {
             return panel.child(message(github::GITHUB_ACTIONS_ONLY, theme)).into_any_element();
         }
         if tab == PanelTab::Projects && repo.host != GitHost::GitHub {
@@ -1135,12 +1138,18 @@ impl RootView {
         };
         let mut scroll = panel_scroll(scroll_id).pt(theme::SP_3).pb(theme::SP_4)
             .when_some(job, |scroll, job| scroll.track_scroll(&job.scroll));
-        if let Some(error) = cached.and_then(|cached| cached.error.as_deref()) {
+        let login = cached
+            .and_then(|cached| cached.error.as_deref())
+            .filter(|error| *error == github::NEED_LOGIN)
+            .and_then(|_| host_service(repo));
+        if let Some(service) = login {
+            scroll = scroll.child(self.render_service_connect(&service, theme, cx));
+        } else if let Some(error) = cached.and_then(|cached| cached.error.as_deref()) {
             scroll = scroll.child(
                 ui::error_banner_shell(theme)
                     .id("github-error")
                     .tooltip(theme::tooltip(error.to_owned()))
-                    .child("GitHub を読み込めません。接続を確認してください"),
+                    .child(format!("{} を読み込めません。接続を確認してください", hisyocode_core::githost::host_label(&repo.host))),
             );
         }
         if let Some(data) = cached.and_then(|cached| cached.data.as_ref()) {
@@ -1577,7 +1586,7 @@ impl RootView {
                 let pr_item = pull_item(repo, pr);
                 let is_github = repo.host == GitHost::GitHub;
                 let reference = pull_reference(repo, pr.number);
-                let kind = if is_github { "PR" } else { "MR" };
+                let kind = if repo.host == GitHost::GitLab { "MR" } else { "PR" };
                 let inline = detail
                     .inline
                     .as_ref()
@@ -1969,6 +1978,15 @@ fn issue_link(issue: &github::IssueDetail, url: String) -> hisyocode_core::prlin
         url,
         title: Some(issue.title.clone()),
         state: link_state(&issue.state),
+    }
+}
+
+fn host_service(repo: &Repository) -> Option<hisyocode_core::service_auth::Service> {
+    use hisyocode_core::service_auth::Service;
+    match repo.host {
+        GitHost::Bitbucket => Some(Service::Bitbucket),
+        GitHost::Gitea | GitHost::Forgejo => repo.slug.split('/').next().map(|host| Service::Gitea(host.to_owned())),
+        _ => None,
     }
 }
 
@@ -2606,7 +2624,7 @@ fn state_badge(label: &str, color: u32, theme: Theme) -> Div {
         .child(label.to_owned())
 }
 
-fn quiet_pill(label: &str, theme: Theme) -> Div {
+pub(super) fn quiet_pill(label: &str, theme: Theme) -> Div {
     div()
         .px(theme::SP_1_5)
         .py(theme::SP_HALF)
@@ -2620,7 +2638,7 @@ fn quiet_pill(label: &str, theme: Theme) -> Div {
         .child(label.to_owned())
 }
 
-fn icon_label_button(
+pub(super) fn icon_label_button(
     id: &'static str,
     label: &str,
     icon: Icon,
@@ -2764,7 +2782,7 @@ fn time(iso: &str) -> String {
     )
 }
 
-fn relative_time_label(iso: &str, now_ms: u64) -> Option<(String, String)> {
+pub(super) fn relative_time_label(iso: &str, now_ms: u64) -> Option<(String, String)> {
     if iso.trim().is_empty() {
         return None;
     }
@@ -2797,7 +2815,7 @@ pub(super) fn actions() -> Div {
     div().flex().flex_wrap().gap_1()
 }
 
-fn browser(item: LinkItem, theme: Theme, cx: &mut Context<RootView>) -> gpui::Stateful<Div> {
+pub(super) fn browser(item: LinkItem, theme: Theme, cx: &mut Context<RootView>) -> gpui::Stateful<Div> {
     let url = match &item.kind {
         super::link_menu::LinkKind::Web { url } => url.clone(),
         super::link_menu::LinkKind::File { .. } => String::new(),
@@ -2821,7 +2839,7 @@ fn browser(item: LinkItem, theme: Theme, cx: &mut Context<RootView>) -> gpui::St
     with_link_actions(button, item, false, cx)
 }
 
-fn body(text: &str, theme: Theme, id_prefix: &str) -> Option<Div> {
+pub(super) fn body(text: &str, theme: Theme, id_prefix: &str) -> Option<Div> {
     markdown_body(text, theme, id_prefix).map(|content| {
         div()
             .w_full()
@@ -3300,7 +3318,7 @@ fn comment_heading(comment: &Comment) -> String {
         .join(" · ")
 }
 
-fn comments(
+pub(super) fn comments(
     section: &str,
     comments: &[Comment],
     now_ms: u64,

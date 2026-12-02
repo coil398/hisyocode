@@ -238,6 +238,8 @@ mod github_panel;
 mod github_review;
 #[path = "github_projects.rs"]
 mod github_projects;
+#[path = "tracker_panel.rs"]
+mod tracker_panel;
 #[path = "link_menu.rs"]
 mod link_menu;
 pub(crate) use link_menu::{DragLink, LinkItem};

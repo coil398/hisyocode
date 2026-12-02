@@ -64,6 +64,7 @@ pub enum PanelTab {
     Pull,
     Actions,
     Projects,
+    Tracker,
     Hermes,
     Mcp,
 }

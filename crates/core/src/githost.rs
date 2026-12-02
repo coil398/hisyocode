@@ -63,7 +63,7 @@ pub fn detect(url: &str) -> GitHost {
         GitHost::Bitbucket
     } else if host == "dev.azure.com" || host.ends_with(".visualstudio.com") {
         GitHost::AzureDevOps
-    } else if host.contains("forgejo") {
+    } else if host == "codeberg.org" || host.ends_with(".codeberg.org") || host.contains("forgejo") {
         GitHost::Forgejo
     } else if host.contains("gitea") {
         GitHost::Gitea

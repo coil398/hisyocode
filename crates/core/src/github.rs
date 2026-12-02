@@ -15,8 +15,12 @@ use crate::{
 
 #[path = "gitlab.rs"]
 mod gitlab;
+#[path = "host_rest.rs"]
+mod host_rest;
 
-pub const UNSUPPORTED_ORIGIN: &str = "GitHub・GitLab の origin が見つからない";
+pub use host_rest::NEED_LOGIN;
+
+pub const UNSUPPORTED_ORIGIN: &str = "対応する Git ホストの origin が見つからない";
 pub const GITHUB_ACTIONS_ONLY: &str = "Actions は GitHub 用";
 const NOT_LOGGED_IN: &str =
     "gh にログインしていません（設定→プロバイダーではなく gh auth login が必要）";
@@ -116,6 +120,11 @@ fn origin_repository(
             GitHost::GitLab,
             format!("{}/{path}", host.to_ascii_lowercase()),
         )),
+        host_kind @ (GitHost::Gitea | GitHost::Forgejo | GitHost::Bitbucket)
+            if path.matches('/').count() == 1 =>
+        {
+            Some((host_kind, format!("{}/{path}", host.to_ascii_lowercase())))
+        }
         GitHost::Other(_) if valid(&bare_host) && configured_gitlab(&bare_host) => Some((
             GitHost::GitLab,
             format!("{}/{path}", host.to_ascii_lowercase()),
@@ -917,6 +926,9 @@ pub fn read(repo: &Repository, query: &Query) -> Result<Data, String> {
     if repo.host == GitHost::GitLab {
         return gitlab::read(repo, query);
     }
+    if matches!(repo.host, GitHost::Gitea | GitHost::Forgejo | GitHost::Bitbucket) {
+        return host_rest::read(repo, query);
+    }
     if matches!(query, Query::Projects | Query::Project(_)) {
         return read_projects(repo, query);
     }
@@ -1077,6 +1089,8 @@ pub fn edit_issue(repo: &Repository, number: u64, edit: &IssueEdit) -> Result<()
 pub enum WorktreeSource {
     Pull { number: u64, branch: String, fork: bool },
     Issue { number: u64 },
+    /// 課題管理サービスの課題。ブランチ名は課題が決める。
+    Named { branch: String },
 }
 
 /// worktree を切る起点とブランチ名。
@@ -1106,7 +1120,12 @@ pub fn worktree_start(repo: &Repository, source: &WorktreeSource) -> Result<Work
             };
             Ok(WorktreeStart { base, branch })
         }
-        WorktreeSource::Issue { number } => {
+        WorktreeSource::Issue { .. } | WorktreeSource::Named { .. } => {
+            let branch = match source {
+                WorktreeSource::Issue { number } => format!("issue-{number}"),
+                WorktreeSource::Named { branch } => safe_branch(branch),
+                WorktreeSource::Pull { .. } => unreachable!(),
+            };
             let default = pr_open::default_base(&repo.project);
             let remote = format!("origin/{default}");
             let base = if git(&["rev-parse", "--verify", "--quiet", &format!("{remote}^{{commit}}")]).is_ok() {
@@ -1114,9 +1133,18 @@ pub fn worktree_start(repo: &Repository, source: &WorktreeSource) -> Result<Work
             } else {
                 default
             };
-            Ok(WorktreeStart { base, branch: format!("issue-{number}") })
+            Ok(WorktreeStart { base, branch })
         }
     }
+}
+
+fn safe_branch(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '/') { c } else { '-' })
+        .collect();
+    let cleaned = cleaned.trim_matches(|c| c == '-' || c == '/').replace("//", "/");
+    if cleaned.is_empty() { "issue".into() } else { cleaned }
 }
 
 /// 手で入力したリモートブランチやコミットが解決できるか確かめる。
@@ -1485,6 +1513,23 @@ mod tests {
     }
 
     #[test]
+    fn identifies_gitea_forgejo_and_bitbucket_origins() {
+        assert_eq!(
+            origin_repository("https://gitea.example.com/org/app.git", |_| false),
+            Some((GitHost::Gitea, "gitea.example.com/org/app".into()))
+        );
+        assert_eq!(
+            origin_repository("git@codeberg.org:user/app.git", |_| false),
+            Some((GitHost::Forgejo, "codeberg.org/user/app".into()))
+        );
+        assert_eq!(
+            origin_repository("git@bitbucket.org:team/app.git", |_| false),
+            Some((GitHost::Bitbucket, "bitbucket.org/team/app".into()))
+        );
+        assert!(origin_repository("https://bitbucket.org/team/app/extra", |_| false).is_none());
+    }
+
+    #[test]
     fn identifies_gitlab_origin_with_nested_namespace_and_web_port() {
         for origin in [
             "https://user:example-secret@gitlab.example.com/Org/Sub/App.git",
@@ -1524,5 +1569,7 @@ mod tests {
         let repo = Repository { project, host: GitHost::GitHub, slug: "github.com/example-repo/app".into(), branch: None };
         let start = worktree_start(&repo, &WorktreeSource::Issue { number: 7 }).unwrap();
         assert_eq!(start, WorktreeStart { base: "main".into(), branch: "issue-7".into() });
+        let named = worktree_start(&repo, &WorktreeSource::Named { branch: "coil/eng-12: 直す".into() }).unwrap();
+        assert_eq!(named.branch, "coil/eng-12");
     }
 }
