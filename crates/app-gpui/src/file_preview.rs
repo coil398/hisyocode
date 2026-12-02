@@ -145,17 +145,26 @@ struct LoadedPreview {
     index: LineIndex,
 }
 
-impl LoadedPreview {
+enum PreviewTarget {
+    File(LoadedPreview),
+    Directory(PathBuf),
+}
+
+impl PreviewTarget {
     fn load(path: &Path) -> Result<Self, String> {
         let _span = hisyocode_core::dlog::slow("file_preview.load");
         let path = path.canonicalize().map_err(|err| match err.kind() {
             std::io::ErrorKind::NotFound => "ファイルがありません",
             _ => "ファイルを開けません",
         })?;
-        let file = file_view::load(&path)?;
-        Ok(Self::prepare(file))
+        if path.is_dir() {
+            return Ok(Self::Directory(path));
+        }
+        file_view::load(&path).map(|file| Self::File(LoadedPreview::prepare(file)))
     }
+}
 
+impl LoadedPreview {
     fn prepare(file: file_view::TextFile) -> Self {
         let text = Arc::from(file.text.as_str());
         let index = LineIndex::new(&text, markdown_path(&file.path));
@@ -286,26 +295,39 @@ impl RootView {
         self.preview_loading.in_flight_palette = palette;
         self.preview_loading.job = Some(cx.spawn(async move |root, cx| {
             let worker = cx.background_executor().clone();
-            let mut result = worker.spawn(async move { LoadedPreview::load(&path) }).await;
+            let target = worker.spawn(async move { PreviewTarget::load(&path) }).await;
             let current = |root: &RootView| {
                 root.preview_loading.generation == generation && root.file_tab_scope() == scope
             };
-            if result.as_ref().is_ok_and(|preview| preview.file.kind == Kind::Pdf)
-                && root.update(cx, |root, _| current(root) && root.preview_palette_current(palette)).unwrap_or(false)
-            {
-                let mut file = result.expect("PDF preview loaded").file;
-                result = worker.spawn(async move {
-                    let _span = hisyocode_core::dlog::slow("file_preview.pdf");
-                    file.text = file_view::open_external(&file.path)?;
-                    Ok(LoadedPreview::prepare(file))
-                }).await;
-            }
+            let mut still_selected = || root.update(cx, |root, _| {
+                current(root) && root.preview_palette_current(palette)
+            }).unwrap_or(false);
+            let result = match target {
+                Ok(PreviewTarget::Directory(path)) if still_selected() => worker.spawn(async move {
+                    hisyocode_core::sys::open_directory(&path).map(|()| None)
+                }).await,
+                Ok(PreviewTarget::Directory(_)) => Ok(None),
+                Ok(PreviewTarget::File(loaded)) if loaded.file.kind == Kind::Pdf && still_selected() => {
+                    let mut file = loaded.file;
+                    worker.spawn(async move {
+                        let _span = hisyocode_core::dlog::slow("file_preview.pdf");
+                        file.text = file_view::open_external(&file.path)?;
+                        Ok(Some(LoadedPreview::prepare(file)))
+                    }).await
+                }
+                Ok(PreviewTarget::File(loaded)) => Ok(Some(loaded)),
+                Err(error) => Err(error),
+            };
             let _ = root.update(cx, |root, cx| {
                 if current(root) {
                     root.preview_loading.job = None;
                     root.preview_loading.in_flight_palette = None;
                     if root.preview_palette_current(palette) {
-                        root.last_error = result.map(|preview| root.apply_file_preview(scope.clone(), preview, line)).err();
+                        root.last_error = result.map(|preview| {
+                            if let Some(preview) = preview {
+                                root.apply_file_preview(scope.clone(), preview, line);
+                            }
+                        }).err();
                         if palette.is_some() && root.last_error.is_none() {
                             root.palette.close();
                             root.clear_diff_comment_target();
@@ -882,6 +904,19 @@ mod tests {
             assert_eq!(root.last_error.as_deref(), Some("ファイルがありません"));
             assert_eq!(root.file_tabs[&root.file_tab_scope()].files.len(), 2);
         });
+    }
+
+    #[test]
+    fn compare_folder_is_a_directory_target_not_a_failed_file_preview() {
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().join("compare");
+        std::fs::create_dir(&folder).unwrap();
+        let file = folder.join("before-after.jpg");
+        std::fs::write(&file, b"stub image").unwrap();
+        assert!(matches!(PreviewTarget::load(&folder), Ok(PreviewTarget::Directory(path))
+            if path == folder.canonicalize().unwrap()));
+        assert!(matches!(PreviewTarget::load(&file), Ok(PreviewTarget::File(preview))
+            if preview.file.kind == Kind::Image));
     }
 
     #[gpui::test]

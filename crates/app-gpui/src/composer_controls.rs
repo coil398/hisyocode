@@ -39,6 +39,7 @@ pub(super) enum ComposerMenu {
 #[derive(Default)]
 pub(super) struct FreshThread {
     pub(super) account_profile: Option<String>,
+    provider_accounts: BTreeMap<String, Option<String>>,
     pub(super) open: bool,
     pub(super) cwd: String,
     pub(super) workspace: Option<u64>,
@@ -1465,11 +1466,29 @@ impl RootView {
                 let model_id = row.model.id;
                 if self.new_composer() {
                     if self.new_thread.provider.as_ref() != Some(&row.provider) {
-                        self.new_thread.account_profile = if row.provider.as_str() == "claude" {
+                        if let Some(provider) = self.new_thread.provider.as_ref() {
+                            self.new_thread.provider_accounts.insert(
+                                provider.0.clone(),
+                                self.new_thread.account_profile.clone(),
+                            );
+                        }
+                        let location = self.composer_location();
+                        self.new_thread.account_profile = if let Some(account) =
+                            self.new_thread.provider_accounts.get(row.provider.as_str())
+                        {
+                            account.clone()
+                        } else if row.provider.as_str() == "claude" {
                             self.fresh_claude_account()
-                        } else if self.new_thread.remote.is_none() && self.composer_location() == Location::Native {
-                            self.frame_data().defaults.provider(row.provider.as_str(), &self.models).account
-                                .filter(|account| !account.is_empty())
+                        } else if self.new_thread.remote.is_none()
+                            && location == Location::Native
+                        {
+                            hisyocode_core::account_profiles::launch_choice_from(
+                                &self.frame_data().defaults.clone(),
+                                &self.fill.prefs,
+                                &hisyocode_core::account_profiles::last_launches(&hisyocode_core::sys::home_dir()),
+                                row.provider.as_str(),
+                                &location,
+                            )
                         } else {
                             None
                         };
@@ -1844,9 +1863,14 @@ impl RootView {
         };
         let account_profile = saved.filter(|_| use_saved_model).and_then(|choice| choice.account_profile.clone());
         let speed = saved.filter(|_| use_saved_model).and_then(|choice| choice.service_tier);
+        let mut provider_accounts = BTreeMap::new();
+        if let Some(provider) = provider.as_ref() {
+            provider_accounts.insert(provider.0.clone(), account_profile.clone());
+        }
         let ultracode = saved.filter(|_| use_saved_model).map_or(self.composer.ultracode, |choice| choice.ultracode);
         self.new_thread = FreshThread {
             account_profile,
+            provider_accounts,
             open, cwd, provider: provider.clone(), location, remote: remote_id,
             previous_composer: open.then_some(previous_composer), empty_initialized: !open,
             waiting_default_permission,
@@ -1870,9 +1894,10 @@ impl RootView {
         // 設定で既定の承認方法を決めていればそちらを優先する。
         self.restore_last_permission();
         if self.new_thread.remote.is_some() { return; }
-        let defaults = &self.frame_data().defaults;
+        let defaults = self.frame_data().defaults.clone();
         let permission = (!defaults.permission.is_empty()).then(|| defaults.permission_mode());
-        let choice = self.composer_provider().map(|provider| defaults.provider(provider.as_str(), &self.models));
+        let provider = self.composer_provider();
+        let choice = provider.as_ref().map(|provider| defaults.provider(provider.as_str(), &self.models));
         if let Some(permission) = permission {
             self.composer.permission = permission;
         }
@@ -1885,8 +1910,14 @@ impl RootView {
             }
             if self.composer_provider().is_some_and(|id| id.as_str() == "claude") {
                 self.new_thread.account_profile = self.fresh_claude_account();
-            } else if let Some(account) = choice.account.filter(|_| self.composer_location() == Location::Native) {
-                self.new_thread.account_profile = (!account.is_empty()).then_some(account);
+            } else if self.new_thread.remote.is_none() && self.composer_location() == Location::Native {
+                if let Some(provider) = provider {
+                    self.new_thread.account_profile = hisyocode_core::account_profiles::launch_choice_from(
+                        &defaults, &self.fill.prefs,
+                        &hisyocode_core::account_profiles::last_launches(&hisyocode_core::sys::home_dir()),
+                        provider.as_str(), &self.composer_location(),
+                    );
+                }
             }
         }
     }
@@ -2042,6 +2073,7 @@ impl RootView {
             let provider = self.composer_provider().or_else(|| self.new_thread.provider.clone());
             self.new_thread.workspace = None;
             self.new_thread.account_profile = None;
+            self.new_thread.provider_accounts.clear();
             self.new_thread.remote = remote;
             self.new_thread.location = location;
             self.new_thread.provider = provider;
@@ -2287,6 +2319,14 @@ impl RootView {
                 }
                 launch.state = FreshLaunchState::Sent;
                 let workspace = launch.workspace;
+                if root.desktop_services && request.params.location == Location::Native {
+                    hisyocode_core::account_profiles::remember_launch(
+                        &hisyocode_core::sys::home_dir(),
+                        &request.provider.0,
+                        &request.params.location,
+                        request.params.account_profile.as_deref(),
+                    );
+                }
                 let workspace_result = root.record_local_fresh_launch(&id, key, request.provider, request.params, workspace);
                 if !root.desktop_services {
                     root.live.refresh();
@@ -2762,6 +2802,52 @@ mod tests {
                 assert_eq!(hisyocode_core::event_replay::load_meta(&home, "h-profile-claude").unwrap().account_profile.as_deref(), Some("work"));
             }
         }
+    }
+
+    #[test]
+    fn provider_switch_restores_saved_account_for_the_selected_provider() {
+        use hisyocode_core::ui_prefs::NewThreadChoice;
+
+        let home = hisyocode_core::sys::home_dir();
+        let mut root = RootView::with_sessions(vec![]);
+        root.live = fake_live();
+        root.live.providers.push(hisyocode_core::agent::ProviderInfo {
+            id: ProviderId("claude".into()),
+            ..root.live.providers[0].clone()
+        });
+        root.fill.prefs.new_thread = Some(NewThreadChoice {
+            service_tier: None,
+            account_profile: Some("work".into()),
+            location: Location::Native,
+            remote: None,
+            provider: Some(ProviderId("codex".into())),
+            model: Some("gpt".into()),
+            effort: Some("medium".into()),
+            ultracode: false,
+            permission: PermissionMode::Auto,
+        });
+        root.refresh.frame.defaults.providers.insert("codex".into(), hisyocode_core::defaults::ProviderDefaults {
+            account: Some("other".into()),
+            ..Default::default()
+        });
+        root.open_new_thread().unwrap();
+        root.new_thread.cwd = home.display().to_string();
+        catalog(&mut root, "claude", Location::Native, vec![model("opus", "Opus", true)]);
+        catalog(&mut root, "codex", Location::Native, vec![model("gpt", "GPT", true)]);
+        root.open_model_picker();
+
+        root.activate_model_row(0, PickerRow::Model(ModelRow {
+            provider: ProviderId("claude".into()),
+            model: model("opus", "Opus", true),
+            favorite: false,
+        }));
+        assert_eq!(root.new_thread.account_profile, None);
+        root.activate_model_row(0, PickerRow::Model(ModelRow {
+            provider: ProviderId("codex".into()),
+            model: model("gpt", "GPT", true),
+            favorite: false,
+        }));
+        assert_eq!(root.new_thread.account_profile.as_deref(), Some("work"));
     }
 
     #[gpui::test]

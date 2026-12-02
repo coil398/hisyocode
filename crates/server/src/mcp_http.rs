@@ -1225,6 +1225,18 @@ mod tests {
                 },
             ],
         });
+        script.rules.push(FakeRule {
+            text: "failed".into(),
+            events: vec![
+                AgentEvent::Status { status: RunStatus::Running },
+                AgentEvent::TurnStarted { turn_id: "3".into() },
+                AgentEvent::TurnCompleted {
+                    turn_id: "3".into(),
+                    outcome: TurnOutcome::Failed { message: "x".into() },
+                },
+                AgentEvent::Status { status: RunStatus::Idle },
+            ],
+        });
         let client = Client::start(Authorization::memory(), script);
         let mut workspaces = hisyocode_core::workspaces::Workspaces::default();
         workspaces.put(hisyocode_core::workspaces::Workspace {
@@ -1322,6 +1334,46 @@ mod tests {
             )["reason"],
             "timeout"
         );
+        let failed = ok(&supervised, "thread_launch", json!({"workspace":1,"provider":"fake","prompt":"failed"}));
+        let failed_id = failed["thread_id"].as_str().unwrap();
+        let failed_wait = ok(&read, "thread_wait", json!({"thread_id":failed_id,"after_seq":0,"timeout_ms":2000}));
+        assert_eq!(failed_wait["reason"], "turn_end");
+        assert_eq!(failed_wait["last_error"], "x");
+        let failed_list = ok(&read, "thread_list", json!({"workspace":1,"state":"要対応","limit":10}));
+        let failed_row = failed_list["threads"].as_array().unwrap().iter().find(|row| row["thread_id"] == failed_id).unwrap();
+        assert_eq!(failed_row["state"], "要対応");
+        assert_eq!(failed_row["last_error"], "x");
+        let failed_read = ok(&read, "thread_read", json!({"thread_id":failed_id}));
+        assert_eq!(failed_read["state"], "要対応");
+        assert_eq!(failed_read["last_error"], "x");
+        let saved_id = ThreadId(failed_id.into());
+        hisyocode_core::event_replay::persist(
+            &home,
+            &hisyocode_core::agent::ThreadEvent {
+                thread_id: saved_id,
+                seq: 1,
+                at_ms: 1,
+                event: AgentEvent::TurnCompleted {
+                    turn_id: "3".into(),
+                    outcome: TurnOutcome::Failed { message: "x".into() },
+                },
+            },
+            Some(&hisyocode_core::event_replay::MetaHint {
+                agent: "fake".into(),
+                cwd: Some(home.to_string_lossy().into_owned()),
+                location: Some(hisyocode_core::agent::location::Location::Native),
+                title: Some("failed".into()),
+                ..Default::default()
+            }),
+        ).unwrap();
+        assert_eq!(ok(&supervised, "thread_stop", json!({"thread_id":failed_id}))["ok"], true);
+        let restarted = Client::start(Authorization::memory(), FakeScript::new("restarted"));
+        let restarted_read = restarted.auth.issue_bearer("reader", Scope::Read, restarted.now()).unwrap();
+        let after_restart = restarted.call(&restarted_read, "thread_list", json!({"workspace":1,"limit":10}));
+        let rows = &after_restart["structuredContent"]["threads"];
+        let saved = rows.as_array().unwrap().iter().find(|row| row["thread_id"] == failed_id).unwrap_or_else(|| panic!("{after_restart}"));
+        assert_eq!(saved["state"], "要対応");
+        assert_eq!(saved["last_error"], "x");
         assert_eq!(
             client.call(&read, "thread_stop", json!({"thread_id":id}))["isError"],
             true
@@ -1379,6 +1431,92 @@ mod tests {
         assert_eq!(sent["isError"], true, "{sent}");
     }
 
+    #[test]
+    fn mcp_launch_uses_saved_account_unless_account_is_explicit() {
+        let _isolation = crate::backend::IsolatedHome::new();
+        let home = hisyocode_core::sys::home_dir();
+        for name in ["new-claude", "work"] {
+            std::fs::create_dir_all(home.join(".hisyocode/claude-profiles").join(name)).unwrap();
+        }
+        hisyocode_core::account_profiles::remember_claude(
+            &home, &hisyocode_core::agent::location::Location::Native, Some("new-claude"),
+        ).unwrap();
+        let mut script = FakeScript::new("claude-native");
+        script.provider_id = Some("claude".into());
+        let client = Client::start(Authorization::memory(), script);
+        let mut workspaces = hisyocode_core::workspaces::Workspaces::default();
+        workspaces.put(hisyocode_core::workspaces::Workspace {
+            folder: home.to_string_lossy().into_owned(),
+            name: "qa".into(),
+            ..Default::default()
+        });
+        workspaces.save(&home).unwrap();
+        let full = client.auth.issue_bearer("full", Scope::Full, client.now()).unwrap();
+
+        let launch = |account: Option<&str>| {
+            let mut args = json!({
+                "workspace":1,"provider":"claude","permission_mode":"auto","prompt":"hello"
+            });
+            if let Some(account) = account {
+                args["account"] = json!(account);
+            }
+            client.call(&full, "thread_launch", args)
+        };
+        let named = launch(Some("work"));
+        assert_eq!(named["isError"], false, "{named}");
+        assert_eq!(named["structuredContent"]["account"], "work", "{named}");
+        let remembered = launch(None);
+        assert_eq!(remembered["isError"], false, "{remembered}");
+        assert_eq!(remembered["structuredContent"]["account"], "new-claude", "{remembered}");
+
+        let parent_id = named["structuredContent"]["thread_id"].as_str().unwrap();
+        hisyocode_core::event_replay::save_meta(&home, &hisyocode_core::event_replay::ThreadMeta {
+            account_profile: Some("work".into()), thread_id: parent_id.into(), agent: "claude".into(),
+            cwd: Some(home.to_string_lossy().into_owned()),
+            location: Some(hisyocode_core::agent::location::Location::Native),
+            title: None, native_session_id: None, model: None, parent: None,
+        }).unwrap();
+        let inherited = client.call(&full, "thread_launch", json!({
+            "workspace":1,"provider":"claude","permission_mode":"auto","prompt":"hello",
+            "parent_thread_id":parent_id
+        }));
+        assert_eq!(inherited["isError"], false, "{inherited}");
+        assert_eq!(inherited["structuredContent"]["account"], "work", "{inherited}");
+        let explicit_wins = client.call(&full, "thread_launch", json!({
+            "workspace":1,"provider":"claude","permission_mode":"auto","prompt":"hello",
+            "parent_thread_id":parent_id,"account":""
+        }));
+        assert_eq!(explicit_wins["isError"], false, "{explicit_wins}");
+        assert_eq!(explicit_wins["structuredContent"]["account"], Value::Null, "{explicit_wins}");
+
+        hisyocode_core::event_replay::save_meta(&home, &hisyocode_core::event_replay::ThreadMeta {
+            account_profile: Some("work".into()), thread_id: parent_id.into(), agent: "codex".into(),
+            cwd: Some(home.to_string_lossy().into_owned()),
+            location: Some(hisyocode_core::agent::location::Location::Native),
+            title: None, native_session_id: None, model: None, parent: None,
+        }).unwrap();
+        let wrong_provider = client.call(&full, "thread_launch", json!({
+            "workspace":1,"provider":"claude","permission_mode":"auto","prompt":"hello",
+            "parent_thread_id":parent_id
+        }));
+        assert_eq!(wrong_provider["isError"], true, "{wrong_provider}");
+        assert_eq!(wrong_provider["content"][0]["text"], "親スレッドとプロバイダーが違います");
+
+        let default = launch(Some(""));
+        assert_eq!(default["isError"], false, "{default}");
+        assert_eq!(default["structuredContent"]["account"], Value::Null, "{default}");
+        let remembered_default = launch(None);
+        assert_eq!(remembered_default["isError"], false, "{remembered_default}");
+        assert_eq!(remembered_default["structuredContent"]["account"], "new-claude", "{remembered_default}");
+
+        let missing_parent = client.call(&full, "thread_launch", json!({
+            "workspace":1,"provider":"claude","permission_mode":"auto","prompt":"hello",
+            "parent_thread_id":"missing-thread"
+        }));
+        assert_eq!(missing_parent["isError"], true, "{missing_parent}");
+        assert_eq!(missing_parent["content"][0]["text"], "親スレッドが見つかりません");
+    }
+
     /// 最初の送信に失敗した起動では、本文のないスレッドだけを一覧から隠す。
     #[test]
     fn failed_launch_hides_only_threads_without_a_prompt() {
@@ -1396,7 +1534,9 @@ mod tests {
                     AgentEvent::Status { status: RunStatus::Idle },
                 ],
             });
-            Supervisor::new(vec![Arc::new(FakeAdapter::new(script))])
+            let supervisor = Supervisor::new(vec![Arc::new(FakeAdapter::new(script))]);
+            hisyocode_core::event_replay::persist_supervised(home.clone(), &supervisor);
+            supervisor
         };
         let start = |supervisor: &Supervisor| supervisor.start(&ProviderId("fake".into()), StartParams {
             account_profile: None,

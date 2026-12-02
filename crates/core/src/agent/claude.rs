@@ -105,6 +105,7 @@ impl Adapter for ClaudeAdapter {
             rate_limits: true,
             models: true,
             images: true,
+            mid_turn_prompt: true,
         }
     }
 
@@ -140,6 +141,9 @@ impl Adapter for ClaudeAdapter {
 }
 
 struct LiveState {
+    account_label: String,
+    account_is_default: bool,
+    auth_failed: bool,
     native_id: Option<String>,
     pending: HashMap<String, PendingApproval>,
     control_replies: HashMap<String, Sender<Result<(), AgentError>>>,
@@ -585,7 +589,10 @@ pub(super) fn start_claude(
         use crate::provider_status::{account_status, AuthState};
         // 状態確認がタイムアウトしただけ (Unknown) なら起動を止めない。
         if account_status("claude", &params.location, profile) == AuthState::Unauthenticated {
-            return Err(AgentError::Rejected { message: "選んだ Claude アカウントでログインしてください".into() });
+            let name = params.account_profile.as_deref().expect("選択中のアカウント名");
+            return Err(AgentError::Rejected {
+                message: format!("Claude のアカウント「{name}」にログインしていません。設定の「アカウント」で「{name}」にログインしてから、もう一度送ってください。"),
+            });
         }
     }
     let title = branch_title.or_else(|| params.fork_from_native_id.as_ref().map(|_| "分岐"));
@@ -830,6 +837,9 @@ fn start_live(
         }
     };
     let state = Arc::new(Mutex::new(LiveState {
+        account_label: params.account_profile.clone().unwrap_or_else(|| "既定のアカウント".into()),
+        account_is_default: params.account_profile.is_none(),
+        auth_failed: false,
         native_id: None,
         pending: HashMap::new(),
         control_replies: HashMap::new(),
@@ -1164,18 +1174,39 @@ fn pump(
                 lock(&state).unknown.fetch_add(1, Ordering::Relaxed);
             }
             ProcLine::Closed { code } => {
-                let (unexpected, fatal_seen) = {
+                let (unexpected, fatal_seen, message) = {
                     let mut st = lock(&state);
                     st.control_replies.clear();
-                    (!st.stopped, st.fatal_seen)
+                    let unexpected = !st.stopped;
+                    let fatal_seen = st.fatal_seen;
+                    let message = if unexpected {
+                        let tail = proc.stderr_tail();
+                        let raw = if tail.is_empty() { "詳細はありません" } else { &tail };
+                        if st.auth_failed {
+                            auth_failure_message(&st, raw)
+                        } else {
+                            let detail = bound(raw, ITEM_TEXT_MAX_BYTES);
+                            if st.account_is_default {
+                                format!("Claude（既定のアカウント）が途中で終了しました（{detail}）。もう一度送ってください。続く場合は設定の「アカウント」でログインを確認してください。")
+                            } else {
+                                format!("Claude（アカウント「{}」）が途中で終了しました（{detail}）。もう一度送ってください。続く場合は設定の「アカウント」で「{}」のログインを確認してください。", st.account_label, st.account_label)
+                            }
+                        }
+                    } else { String::new() };
+                    if unexpected {
+                        if let Some(turn_id) = st.turn.as_ref().map(|turn| turn.id.clone()) {
+                            if !st.started { st.publish_turn(&events); }
+                            let _ = events.send(AgentEvent::TurnCompleted {
+                                turn_id, outcome: TurnOutcome::Failed { message: message.clone() },
+                            });
+                            st.turn = None;
+                        }
+                        finish_queued_turns(&mut st, &events);
+                        st.auth_failed = false;
+                    }
+                    (unexpected, fatal_seen, message)
                 };
                 if unexpected && !fatal_seen {
-                    let tail = proc.stderr_tail();
-                    let message = if tail.is_empty() {
-                        "claude exited".into()
-                    } else {
-                        bound(&tail, ITEM_TEXT_MAX_BYTES)
-                    };
                     let _ = events.send(AgentEvent::Error {
                         message,
                         fatal: true,
@@ -1510,11 +1541,22 @@ fn handle_result(value: &Value, state: &Arc<Mutex<LiveState>>, events: &Sender<A
     let subtype = value.get("subtype").and_then(Value::as_str).unwrap_or("");
     let message = result_message(value);
     if !started && is_error {
-        lock(state).fatal_seen = true;
+        let mut state = lock(state);
+        state.fatal_seen = true;
+        let failed_message = if state.auth_failed { auth_failure_message(&state, &message) } else { bound(&message, ITEM_TEXT_MAX_BYTES) };
         let _ = events.send(AgentEvent::Error {
-            message: bound(&message, ITEM_TEXT_MAX_BYTES),
+            message: failed_message.clone(),
             fatal: true,
         });
+        let had_open_turn = state.turn.is_some() || !state.queued_turns.is_empty();
+        if let Some(turn_id) = state.turn.as_ref().map(|turn| turn.id.clone()) {
+            state.publish_turn(events);
+            let _ = events.send(AgentEvent::TurnCompleted { turn_id, outcome: TurnOutcome::Failed { message: failed_message } });
+            state.turn = None;
+        }
+        finish_queued_turns(&mut state, events);
+        state.auth_failed = false;
+        if had_open_turn { let _ = events.send(AgentEvent::Status { status: RunStatus::Idle }); }
         return;
     }
     let records = std::mem::take(&mut lock(state).reported_usage);
@@ -1540,11 +1582,12 @@ fn handle_result(value: &Value, state: &Arc<Mutex<LiveState>>, events: &Sender<A
             }
         }
     }
+    let auth_failed = lock(state).auth_failed;
     let outcome = if is_interrupted(subtype, value) || (interrupt_requested && is_error) {
         TurnOutcome::Interrupted
     } else if is_error {
         TurnOutcome::Failed {
-            message: bound(&message, ITEM_TEXT_MAX_BYTES),
+            message: if auth_failed { auth_failure_message(&lock(state), &message) } else { bound(&message, ITEM_TEXT_MAX_BYTES) },
         }
     } else {
         TurnOutcome::Completed
@@ -1556,7 +1599,18 @@ fn handle_result(value: &Value, state: &Arc<Mutex<LiveState>>, events: &Sender<A
     state.stream_messages.clear();
     let turn_id = state.turn.take().map(|turn| turn.id)
         .unwrap_or_else(|| value["uuid"].as_str().or(value["session_id"].as_str()).unwrap_or("turn").into());
+    if let Some(uuids) = value.get("user_message_uuids").and_then(Value::as_array) {
+        let completed: std::collections::HashSet<&str> = uuids.iter().filter_map(Value::as_str).collect();
+        let mut index = 0;
+        while index < state.queued_turns.len() {
+            if completed.contains(state.queued_turns[index].uuid.as_str()) {
+                let queued = state.queued_turns.remove(index).expect("queued turn exists");
+                let _ = events.send(queued.user_item(&turn_id));
+            } else { index += 1; }
+        }
+    }
     let _ = events.send(AgentEvent::TurnCompleted { turn_id, outcome });
+    state.auth_failed = false;
     state.turn = state.queued_turns.pop_front();
     let status = if state.turn.is_some() {
         state.publish_turn(events);
@@ -1565,6 +1619,25 @@ fn handle_result(value: &Value, state: &Arc<Mutex<LiveState>>, events: &Sender<A
         RunStatus::Idle
     };
     let _ = events.send(AgentEvent::Status { status });
+}
+
+fn auth_failure_message(state: &LiveState, message: &str) -> String {
+    if state.account_is_default {
+        format!("Claude の既定のアカウントでログインできませんでした（{message}）。設定の「アカウント」で再ログインするか、新しいスレッドで別のアカウントを選んでから、もう一度送ってください。")
+    } else {
+        format!("Claude のアカウント「{}」でログインできませんでした（{message}）。設定の「アカウント」で「{}」に再ログインしてから、もう一度送ってください。", state.account_label, state.account_label)
+    }
+}
+
+fn finish_queued_turns(state: &mut LiveState, events: &Sender<AgentEvent>) {
+    for turn in state.queued_turns.drain(..) {
+        let _ = events.send(AgentEvent::TurnStarted { turn_id: turn.id.clone() });
+        let _ = events.send(turn.user_item(&turn.id));
+        let _ = events.send(AgentEvent::TurnCompleted {
+            turn_id: turn.id,
+            outcome: TurnOutcome::Failed { message: "Claude が終了したため、このメッセージは届いていません。もう一度送ってください。".into() },
+        });
+    }
 }
 
 fn is_interrupted(subtype: &str, value: &Value) -> bool {
@@ -1675,6 +1748,9 @@ fn turn_id_of(value: &Value, state: &Arc<Mutex<LiveState>>) -> String {
 }
 
 fn handle_assistant(value: &Value, state: &Arc<Mutex<LiveState>>, events: &Sender<AgentEvent>) {
+    if value.get("error").and_then(Value::as_str) == Some("authentication_failed") {
+        lock(state).auth_failed = true;
+    }
     let message = match value.get("message") {
         Some(m) => m,
         None => {
@@ -2416,6 +2492,9 @@ pub fn response_for(
 fn replay(lines: &str) -> (Vec<AgentEvent>, Arc<Mutex<LiveState>>) {
     let (tx, rx) = std::sync::mpsc::channel();
     let state = Arc::new(Mutex::new(LiveState {
+        account_label: "既定のアカウント".into(),
+        account_is_default: true,
+        auth_failed: false,
         native_id: None,
         pending: HashMap::new(),
         control_replies: HashMap::new(),
@@ -3210,6 +3289,7 @@ mod tests {
     #[test]
     fn steer_is_unsupported() {
         assert!(!ClaudeAdapter::new().capabilities().steer);
+        assert!(ClaudeAdapter::new().capabilities().mid_turn_prompt);
     }
 
     #[test]
@@ -3243,6 +3323,16 @@ mod tests {
         super::super::location::LaunchSpec {
             program: "python3".into(),
             args: vec!["-u".into(), script.to_string()],
+            cwd: None,
+            env: Vec::new(),
+        }
+    }
+
+    #[cfg(unix)]
+    fn one_prompt_claude(script: &str) -> super::super::location::LaunchSpec {
+        super::super::location::LaunchSpec {
+            program: "python3".into(),
+            args: vec!["-u".into(), "-c".into(), script.into()],
             cwd: None,
             env: Vec::new(),
         }
@@ -3336,6 +3426,123 @@ time.sleep(30)
             AgentEvent::Item { kind: ItemKind::UserMessage, text, .. } => Some((at, text.clone())),
             _ => None,
         }).collect()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn authentication_failure_names_the_selected_or_default_account_and_closes_the_turn() {
+        let script = r#"
+import json, sys
+sys.stdin.readline()
+def out(o): print(json.dumps(o), flush=True)
+out({"type":"assistant","error":"authentication_failed","message":{"model":"<synthetic>","content":[{"type":"text","text":"Not logged in · Please run /login"}]}})
+out({"type":"result","subtype":"success","is_error":True,"terminal_reason":"api_error","result":"Not logged in · Please run /login"})
+"#;
+        for (profile, expected) in [
+            (Some("new-claude"), "Claude のアカウント「new-claude」でログインできませんでした"),
+            (None, "Claude の既定のアカウントでログインできませんでした"),
+        ] {
+            let (tx, rx) = mpsc::channel();
+            let mut params = sample_start("/tmp/example");
+            params.account_profile = profile.map(str::to_owned);
+            let live = start_live_for_test(one_prompt_claude(script), params, tx).unwrap();
+            live.send("本文").unwrap();
+            let events = until_idle(&rx, 1);
+            assert!(events.iter().any(|event| matches!(event,
+                AgentEvent::TurnCompleted { outcome: TurnOutcome::Failed { message }, .. }
+                    if message.contains(expected))));
+            assert!(matches!(events.last(), Some(AgentEvent::Status { status: RunStatus::Idle })), "{events:?}");
+            assert!(user_texts(&events).iter().any(|(_, text)| text == "本文"), "{events:?}");
+            let _ = live.stop();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn result_error_before_init_publishes_and_closes_the_turn() {
+        let script = r#"
+import json, sys
+sys.stdin.readline()
+print(json.dumps({"type":"result","subtype":"api_error","is_error":True,"result":"rejected"}), flush=True)
+"#;
+        let (tx, rx) = mpsc::channel();
+        let live = start_live_for_test(one_prompt_claude(script), sample_start("/tmp/example"), tx).unwrap();
+        live.send("本文").unwrap();
+        let events = until_idle(&rx, 1);
+        assert!(user_texts(&events).iter().any(|(_, text)| text == "本文"), "{events:?}");
+        assert!(events.iter().any(|event| matches!(event, AgentEvent::TurnCompleted {
+            outcome: TurnOutcome::Failed { message }, .. } if message == "rejected")), "{events:?}");
+        assert!(matches!(events.last(), Some(AgentEvent::Status { status: RunStatus::Idle })), "{events:?}");
+        let _ = live.stop();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unexpected_exit_publishes_and_fails_the_open_turn() {
+        let script = "import sys\nsys.stdin.readline()\n";
+        let (tx, rx) = mpsc::channel();
+        let mut params = sample_start("/tmp/example");
+        params.account_profile = Some("work".into());
+        let live = start_live_for_test(one_prompt_claude(script), params, tx).unwrap();
+        live.send("本文").unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut events = Vec::new();
+        let mut exited = false;
+        while std::time::Instant::now() < deadline {
+            let event = rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())).expect("event");
+            exited = matches!(event, AgentEvent::Exited { .. });
+            events.push(event);
+            if exited { break; }
+        }
+        assert!(user_texts(&events).iter().any(|(_, text)| text == "本文"), "{events:?}");
+        assert!(events.iter().any(|event| matches!(event, AgentEvent::TurnCompleted {
+            outcome: TurnOutcome::Failed { message }, .. }
+            if message.contains("Claude（アカウント「work」）が途中で終了しました"))), "{events:?}");
+        assert!(events.iter().any(|event| matches!(event, AgentEvent::Error {
+            message, fatal: true
+        } if message.contains("Claude（アカウント「work」）が途中で終了しました"))), "{events:?}");
+        assert!(exited, "{events:?}");
+        let _ = live.stop();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unexpected_exit_names_the_default_account() {
+        let script = "import sys\nsys.stdin.readline()\n";
+        let (tx, rx) = mpsc::channel();
+        let live = start_live_for_test(one_prompt_claude(script), sample_start("/tmp/example"), tx).unwrap();
+        live.send("本文").unwrap();
+        let event = recv_until(&rx, Duration::from_secs(5), |event| matches!(event, AgentEvent::TurnCompleted {
+            outcome: TurnOutcome::Failed { message }, .. }
+            if message.contains("Claude（既定のアカウント）が途中で終了しました")));
+        assert!(matches!(event, AgentEvent::TurnCompleted { .. }), "{event:?}");
+        let _ = live.stop();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn result_uuid_absorbs_a_queued_message_into_the_current_turn() {
+        let script = r#"
+import json, sys
+def read(): return json.loads(sys.stdin.readline())
+def out(o): print(json.dumps(o), flush=True)
+first = read()
+out({"type":"system","subtype":"init","session_id":"s1","model":"m"})
+second = read()
+out({"type":"result","subtype":"success","is_error":False,"user_message_uuids":[second["uuid"]]})
+"#;
+        let (tx, rx) = mpsc::channel();
+        let live = start_live_for_test(one_prompt_claude(script), sample_start("/tmp/example"), tx).unwrap();
+        live.send("first").unwrap();
+        recv_until(&rx, Duration::from_secs(5), |event| matches!(event, AgentEvent::Started { .. }));
+        live.send("second").unwrap();
+        let events = until_idle(&rx, 1);
+        let second = user_texts(&events).iter().find(|(_, text)| text == "second").map(|(index, _)| *index).expect("second prompt");
+        let completed = events.iter().position(|event| matches!(event, AgentEvent::TurnCompleted { .. })).unwrap();
+        assert!(second < completed, "{events:?}");
+        assert!(!events[completed..].iter().any(|event| matches!(event, AgentEvent::TurnStarted { .. })), "{events:?}");
+        assert!(matches!(events.last(), Some(AgentEvent::Status { status: RunStatus::Idle })), "{events:?}");
+        let _ = live.stop();
     }
 
     /// 作業中に送った文は、Claude が取り込んだ所（返信より前）に出て、ターンが終われば止まる。

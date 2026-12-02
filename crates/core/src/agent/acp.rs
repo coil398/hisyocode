@@ -119,6 +119,7 @@ impl Adapter for AcpAdapter {
             approvals: true,
             rate_limits: self.profile.rate_limits,
             models: true,
+            mid_turn_prompt: false,
         }
     }
 

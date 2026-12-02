@@ -97,6 +97,13 @@ fn queue_thread_busy(status: SessionStatus) -> bool {
     matches!(status, SessionStatus::Running | SessionStatus::WaitingApproval)
 }
 
+/// 作業中に送った文をアダプタが預かって同じターンへ取り込み、steer は持たないプロバイダーか。
+fn queue_mid_turn_prompt(supervisor: &hisyocode_core::agent::Supervisor, thread: &ThreadId) -> bool {
+    supervisor.list().iter().find(|info| &info.thread_id == thread)
+        .and_then(|info| supervisor.provider_capabilities(&info.provider))
+        .is_some_and(|caps| caps.mid_turn_prompt && !caps.steer)
+}
+
 fn force_queued_prompt(
     supervisor: &hisyocode_core::agent::Supervisor, thread: &ThreadId, item: &QueueItem,
 ) -> Result<QueueDelivery, String> {
@@ -2017,13 +2024,23 @@ impl RootView {
         self.refresh_provisional_owned();
     }
 
+    /// The previous operation's transient notices do not follow the user to another conversation.
+    fn dismiss_selection_notices(&mut self) {
+        self.sidebar.dismiss_toast();
+        self.fill.status = None;
+        self.fill.announcement = None;
+        self.last_error = None;
+        self.live.last_error = None;
+        self.expanded_error = None;
+    }
+
     pub fn select_key(&mut self, key: &ThreadKey) {
         self.claim_thread_draft();
         self.leave_fullscreen_terminal();
         if self.displayed_key().as_ref() != Some(key) {
             self.selection_revision += 1;
             self.refresh.live_select = None;
-            self.sidebar.dismiss_toast();
+            self.dismiss_selection_notices();
         }
         self.clear_readonly_selection();
         self.usage_page.open = false;
@@ -2727,7 +2744,7 @@ impl RootView {
         // 送れたので、このスレッドの前の失敗は消す。
         self.thread_errors.remove(&key);
         self.recent_sent_prompts.insert(key, accepted);
-        if let Some(error) = compact_error {
+        if let Some(error) = compact_error.filter(|_| selected) {
             self.fill.note(error);
         }
         if selected && send.open_new && self.composer.draft.is_empty() && self.composer.attachments.is_empty() {
@@ -2737,7 +2754,9 @@ impl RootView {
                 return;
             }
         }
-        self.fill.announce(hisyocode_core::announce::sent());
+        if selected {
+            self.fill.announce(hisyocode_core::announce::sent());
+        }
     }
 
     fn send_local_prompt(
@@ -2749,7 +2768,7 @@ impl RootView {
         }
         let mut options = self.composer_turn_options();
         let target = self.local_send_target(text)?;
-        let cutoff = self.cache_compact_cutoff(self.list.selected_session(), text);
+        let cutoff = if self.is_selected_busy() { None } else { self.cache_compact_cutoff(self.list.selected_session(), text) };
         let key = self.selected_key();
         let pending = key.as_ref().and_then(|key| self.show_pending_prompt(key, text, images, reveal));
         options.send_id = key.as_ref().and_then(|key| self.track_pending_send(key, pending));
@@ -3037,6 +3056,10 @@ impl RootView {
             }
             if let Some(thread) = thread {
                 let supervisor = self.live.supervisor_handle().ok_or("このスレッドはアプリから操作できません")?;
+                if queue_mid_turn_prompt(&supervisor, &thread) {
+                    let item = self.queue.remove(&id).map_err(str::to_owned)?;
+                    return self.send_queued_prompt(item);
+                }
                 let delivered = force_queued_prompt(&supervisor, &thread, &item);
                 if matches!(delivered, Ok(QueueDelivery::Steered)) {
                     self.show_pending_prompt(&key, &item.text, &item.images, true);
@@ -3362,7 +3385,7 @@ impl RootView {
         if self.remote_selected.as_ref().is_none_or(|(id, selected)| *id != remote_id || *selected != thread) {
             self.selection_revision += 1;
             self.refresh.live_select = None;
-            self.sidebar.dismiss_toast();
+            self.dismiss_selection_notices();
         }
         self.cancel_queue_edit();
         self.leave_hermes();
@@ -3403,7 +3426,9 @@ impl RootView {
     /// スレッドの操作の失敗を、そのスレッドを開いている間だけ出す。対象がなければ全体のエラーとして返す。
     pub(crate) fn thread_failed(&mut self, key: Option<ThreadKey>, error: String) -> Result<(), String> {
         let Some(key) = key else { return Err(error) };
-        self.fill.announce(hisyocode_core::announce::error(&error));
+        if self.displayed_key().as_ref() == Some(&key) {
+            self.fill.announce(hisyocode_core::announce::error(&error));
+        }
         self.thread_errors.insert(key, error);
         Ok(())
     }
@@ -3449,12 +3474,15 @@ impl RootView {
                 if let Some(key) = &selected {
                     root.thread_errors.remove(key);
                 }
+                let still_selected = root.displayed_key() == selected;
                 root.finish_remote_composer(selected, &draft, &attachments, open_new)?;
-                if compact { root.last_compact = Some("圧縮しました".into()); }
-                if let Some(error) = compact_error {
-                    root.fill.note(error);
+                if still_selected {
+                    if compact { root.last_compact = Some("圧縮しました".into()); }
+                    if let Some(error) = compact_error {
+                        root.fill.note(error);
+                    }
+                    root.fill.announce(hisyocode_core::announce::sent());
                 }
-                root.fill.announce(hisyocode_core::announce::sent());
                 Ok(())
             }))
         })
@@ -9717,7 +9745,7 @@ mod tests {
             root.select_key(&second);
         });
         cx.run_until_parked();
-        assert_eq!(view.read_with(cx, |root, _| root.fill.status.clone()).as_deref(), Some("12"));
+        assert!(view.read_with(cx, |root, _| root.fill.status.is_none()));
     }
 
     #[gpui::test]
@@ -14401,6 +14429,50 @@ mod tests {
         root.queue_selected = Some(item.id);
         root.dispatch("queue.sendNow").unwrap();
         assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap(), "send now");
+    }
+
+    #[test]
+    fn queue_send_now_without_desktop_services_sends_mid_turn_without_interrupting() {
+        use hisyocode_core::agent::{AgentEvent, FakeRule, FakeScript, StartParams, TurnOutcome};
+        use std::sync::{Arc, mpsc};
+        use std::time::Duration;
+
+        let mut script = FakeScript::new("native-queue");
+        script.capabilities = Capabilities { steer: false, mid_turn_prompt: true, ..Capabilities::all() };
+        script.rules.push(FakeRule {
+            text: "working".into(),
+            events: vec![AgentEvent::TurnStarted { turn_id: "original".into() }],
+        });
+        let mut root = RootView::new();
+        root.live = LivePanel::fake(script);
+        let supervisor = root.live.supervisor_handle().unwrap();
+        let (tx, rx) = mpsc::channel();
+        supervisor.subscribe(Arc::new(move |event| { let _ = tx.send(event.event.clone()); }));
+        let thread = supervisor.start(&ProviderId("fake".into()), StartParams {
+            service_tier: None,
+            account_profile: None,
+            cwd: std::env::temp_dir(), additional_folders: Vec::new(), model: None,
+            permission_mode: hisyocode_core::session::PermissionMode::Supervised,
+            initial_prompt: None, resume_native_id: None, fork_from_native_id: None,
+            effort: None, location: Location::Native,
+        }).unwrap();
+        supervisor.send(&thread, "working").unwrap();
+        while !matches!(rx.recv_timeout(Duration::from_secs(3)).unwrap(), AgentEvent::TurnStarted { .. }) {}
+        root.live.refresh();
+        root.list = SessionList::new(vec![session(&thread.0, "queue", TurnStatus::Running)]);
+        root.list.select(0);
+        let key = root.selected_key().unwrap();
+        let first = root.queue.enqueue(key.clone(), "wait in queue", 1).unwrap();
+        let selected = root.queue.enqueue(key.clone(), "change direction", 2).unwrap();
+        root.queue_selected = Some(selected.id);
+        root.dispatch("queue.sendNow").unwrap();
+        loop {
+            let event = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            assert!(!matches!(event, AgentEvent::TurnCompleted { outcome: TurnOutcome::Interrupted, .. }));
+            if matches!(&event, AgentEvent::Item { text, .. } if text == "change direction") { break; }
+        }
+        assert_eq!(root.queue.list(&key), [first]);
+        assert!(root.queue_send_now_held.is_empty());
     }
 
     #[test]

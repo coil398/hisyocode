@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use hisyocode_core::{
     agent::{
         location::Location, AgentEvent, ApprovalDecision, ApprovalKind, ApprovalRequest,
-        ProviderId, SessionStatus, StartParams, Supervisor, ThreadId, ThreadInfo,
+        ProviderId, SessionStatus, StartParams, Supervisor, ThreadId, ThreadInfo, TurnOutcome,
     },
     event_replay::{self, ThreadMeta},
     session::{PermissionMode, Session},
@@ -111,6 +111,8 @@ fn schema(name: &str) -> Value {
                     {"type":"object","properties":{"type":{"const":"wsl"},"distro":{"type":"string"}},"required":["type","distro"]}
                 ]},
                 "provider":{"type":"string"}, "model":{"type":"string"}, "effort":{"type":"string"},
+                "account":{"type":"string","description":"アカウント名。空文字で既定アカウント。省略時は親スレッド、なければ同じプロバイダーで前回使ったアカウント、なければ設定の既定"},
+                "parent_thread_id":{"type":"string","description":"このスレッドと同じアカウントで起動する。account を指定したときはそちらを使う"},
                 "permission_mode":{"enum":["supervised","auto_edits","auto","full_access"]},
                 "prompt":{"type":"string","minLength":1}
             }),
@@ -324,6 +326,10 @@ struct Launch {
     folder: Option<PathBuf>,
     location: Option<Location>,
     provider: String,
+    #[serde(default)]
+    account: Option<String>,
+    #[serde(default)]
+    parent_thread_id: Option<String>,
     model: Option<String>,
     effort: Option<String>,
     permission_mode: Option<LaunchPermission>,
@@ -596,7 +602,19 @@ fn call(
             #[cfg(not(test))]
             model_catalog::request_refresh(false);
             let catalog = model_catalog::snapshot(None).unwrap_or_default();
-            Ok(json!({"providers":supervisor.providers(),
+            let providers = supervisor.providers().into_iter().map(|provider| {
+                let id = provider.id.0.clone();
+                json!({
+                    "id":provider.id,
+                    "capabilities":provider.capabilities,
+                    "availability":provider.availability,
+                    "accounts":hisyocode_core::account_profiles::names(home, &id),
+                    "default_account":hisyocode_core::account_profiles::launch_choice(
+                        home, &id, &hisyocode_core::agent::location::Location::Native,
+                    ),
+                })
+            }).collect::<Vec<_>>();
+            Ok(json!({"providers":providers,
                 "locations":list_location_choices(HostOs::current()), "models":catalog.entries,
                 "refreshing":catalog.refreshing}))
         }
@@ -697,8 +715,8 @@ fn list(supervisor: &Supervisor, home: &Path, args: List) -> Result<Value, Strin
     live.sort_by_key(|info| std::cmp::Reverse(info.started_at_ms));
     let mut rows = Vec::new();
     let limit = args.limit.unwrap_or(50).clamp(1, 200);
-    let mut append = |meta: ThreadMeta, status: SessionStatus| {
-        let state = State::from_status(status);
+    let mut append = |meta: ThreadMeta, status: SessionStatus, last_error: Option<String>| {
+        let state = state_with_error(status, last_error.is_some());
         let key = event_replay::session_from_events(&meta.thread_id, Some(&meta), &[]);
         if hisyocode_core::threads::is_deleted(store.threads.get(&ThreadKey::of(&key))) {
             return false;
@@ -717,25 +735,30 @@ fn list(supervisor: &Supervisor, home: &Path, args: List) -> Result<Value, Strin
         {
             rows.push(json!({
                 "thread_id":meta.thread_id,"provider":meta.agent,"title":meta.title,"folder":meta.cwd,
-                "location":meta.location,"workspace":workspace,"state":state,"status":status
+                "location":meta.location,"workspace":workspace,"state":state,"status":status,
+                "last_error":last_error
             }));
         }
         rows.len() >= limit
     };
-    for (meta, status) in live
+    for (meta, status, status_info) in live
         .iter()
-        .filter_map(|info| live_meta(supervisor, info).map(|meta| (meta, display_status(info))))
+        .filter_map(|info| live_meta(supervisor, info).map(|meta| (meta, display_status(info), Some(info))))
         .chain(
             event_replay::list_thread_ids(home)
                 .into_iter()
                 .filter(|id| !live.iter().any(|i| &i.thread_id.0 == id))
                 .filter_map(|id| {
                     event_replay::load_meta(home, &id)
-                        .map(|meta| (meta, SessionStatus::Exited { code: None }))
+                        .map(|meta| (meta, SessionStatus::Exited { code: None }, None))
                 }),
         )
     {
-        if append(meta, status) {
+        let last_error = match status_info {
+            Some(info) => last_error(supervisor, home, &meta.thread_id, Some(info)),
+            None => hisyocode_core::events::last_turn_error(home, &meta.thread_id),
+        };
+        if append(meta, status, last_error) {
             break;
         }
     }
@@ -757,11 +780,35 @@ fn read(supervisor: &Supervisor, home: &Path, args: Read) -> Result<Value, Strin
     let status = info
         .as_ref()
         .map_or(SessionStatus::Exited { code: None }, display_status);
+    let last_error = last_error(supervisor, home, &id.0, info.as_ref());
     Ok(json!({
         "thread_id":id,"title":session.title,"folder":session.cwd,"model":session.model,
-        "status":status,"state":State::from_status(status),"pending_approvals":pending,
+        "status":status,"state":state_with_error(status, last_error.is_some()),"last_error":last_error,"pending_approvals":pending,
         "turns":&session.turns[offset..end],"offset":offset,"total":total,"next_offset":(end < total).then_some(end)
     }))
+}
+
+fn state_with_error(status: SessionStatus, has_error: bool) -> State {
+    if has_error && matches!(status, SessionStatus::Idle | SessionStatus::Exited { .. }) {
+        State::Action
+    } else {
+        State::from_status(status)
+    }
+}
+
+fn last_error(supervisor: &Supervisor, home: &Path, id: &str, info: Option<&ThreadInfo>) -> Option<String> {
+    let Some(info) = info else {
+        return hisyocode_core::events::last_turn_error(home, id);
+    };
+    let events = supervisor.events_since(&info.thread_id, 0).ok()?.events;
+    let outcome = events.iter().rev().find_map(|entry| match &entry.event {
+        AgentEvent::TurnCompleted { outcome, .. } => Some(outcome),
+        _ => None,
+    })?;
+    match outcome {
+        TurnOutcome::Failed { message } => Some(message.clone()),
+        TurnOutcome::Completed | TurnOutcome::Interrupted => None,
+    }
 }
 
 fn launch(
@@ -813,12 +860,24 @@ fn launch(
         Vec::new()
     };
     let supervised = permission == PermissionMode::Supervised;
+    let account_profile = if let Some(name) = args.account {
+        (!name.trim().is_empty()).then_some(name)
+    } else if let Some(parent_thread_id) = args.parent_thread_id.as_deref() {
+        let meta = event_replay::load_meta(home, parent_thread_id)
+            .ok_or("親スレッドが見つかりません")?;
+        if meta.agent != provider.0 {
+            return Err("親スレッドとプロバイダーが違います".into());
+        }
+        meta.account_profile
+    } else {
+        hisyocode_core::account_profiles::launch_choice(home, &provider.0, &location)
+    };
+    let location_used = location.clone();
     let id = supervisor
         .start(
             &provider,
             StartParams {
-                account_profile: (provider.as_str() == "claude")
-                    .then(|| hisyocode_core::account_profiles::last_claude(home, &location)).flatten(),
+                account_profile: account_profile.clone(),
                 cwd,
                 location,
                 additional_folders,
@@ -844,7 +903,10 @@ fn launch(
             return Err(error);
         }
     }
-    Ok(json!({"thread_id":id,"after_seq":0}))
+    hisyocode_core::account_profiles::remember_launch(
+        home, &provider.0, &location_used, account_profile.as_deref(),
+    );
+    Ok(json!({"thread_id":id,"after_seq":0,"account":account_profile}))
 }
 
 #[cfg(test)]
@@ -857,22 +919,14 @@ pub(crate) fn thread_session(supervisor: &Supervisor, home: &Path, id: &ThreadId
 pub(crate) fn hide_if_empty(supervisor: &Supervisor, home: &Path, id: &ThreadId) {
     let info = live_thread(supervisor, id);
     let Ok(history) = session(supervisor, home, id, info.as_ref()) else { return };
-    if !history.session.turns.is_empty() {
+    if history.session.turns.iter().flat_map(|turn| &turn.items).any(|item| matches!(
+        item,
+        hisyocode_core::session::TurnItem::UserMessage { .. }
+            | hisyocode_core::session::TurnItem::Attachment { .. }
+    )) {
         return;
     }
-    let key = ThreadKey::of(&history.session);
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_millis() as u64);
-    let result = hisyocode_core::threads::MetaStore::load(home).and_then(|mut store| {
-        store.delete(key.clone(), now);
-        let meta = store.threads.get(&key).cloned();
-        hisyocode_core::threads::MetaStore::save_changes(home, &[(key, meta)])
-    });
-    hisyocode_core::dlog::kv(
-        "mcp.launch_cleanup",
-        &[("status", if result.is_ok() { "hidden" } else { "hide_failed" })],
-    );
+    event_replay::hide_if_no_prompt(home, &id.0);
 }
 
 fn send_prompt(
@@ -979,8 +1033,17 @@ fn wait(
         };
         if let Some(reason) = reason {
             let page = &events[..events.len().min(200)];
+            let outcome = page.iter().rev().find_map(|event| match &event.event {
+                AgentEvent::TurnCompleted { outcome, .. } => Some(outcome),
+                _ => None,
+            });
+            let last_error = outcome.and_then(|outcome| match outcome {
+                TurnOutcome::Failed { message } => Some(message.clone()),
+                TurnOutcome::Completed | TurnOutcome::Interrupted => None,
+            });
             return Ok(
                 json!({"reason":reason, "status":display_status(&info), "events":page,
+                "last_error":last_error,
                 "next_seq":page.last().map_or(after, |event| event.seq),
                 "has_more":page.len() < events.len(), "truncated":window.truncated}),
             );

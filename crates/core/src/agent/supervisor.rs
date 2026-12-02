@@ -873,10 +873,13 @@ impl Supervisor {
         let inner = Arc::downgrade(&self.inner);
         self.subscribe(Arc::new(move |event| {
             let id = &event.thread_id;
-            let hint = inner.upgrade().and_then(|inner| {
+            let (hint, hide_empty) = inner.upgrade().and_then(|inner| {
                 let guard = lock_of(&inner);
                 let session = find(&guard.sessions, id)?;
-                Some(crate::event_replay::MetaHint {
+                let hide_empty = session.params.resume_native_id.is_none()
+                    && session.params.fork_from_native_id.is_none()
+                    && session.resumed_after.is_none();
+                Some((crate::event_replay::MetaHint {
                     account_profile: session.params.account_profile.clone(),
                     agent: session.provider.0.clone(),
                     cwd: Some(session.params.cwd.to_string_lossy().into_owned()),
@@ -885,10 +888,13 @@ impl Supervisor {
                     location: Some(session.params.location.clone()),
                     parent: session.parent.as_ref().map(|parent| parent.0.clone()),
                     title: session.prompt_title.clone(),
-                })
-            });
+                }, hide_empty))
+            }).map(|(hint, hide_empty)| (Some(hint), hide_empty)).unwrap_or((None, false));
             if let Err(error) = crate::event_replay::persist(&base, event, hint.as_ref()) {
                 crate::dlog::err("events.persist", &format!("thread={} {error}", id.0));
+            }
+            if hide_empty && matches!(event.event, AgentEvent::Exited { .. }) {
+                crate::event_replay::hide_if_no_prompt(&base, &id.0);
             }
         }));
     }
@@ -1416,6 +1422,78 @@ mod tests {
             AgentEvent::Exited { code: Some(3) }));
         assert!(find(&sup.lock().sessions, &id).unwrap().pump.is_none());
         sup.shutdown();
+    }
+
+    #[test]
+    fn exited_history_hides_only_threads_without_a_prompt() {
+        use crate::event_replay;
+
+        fn wait_hidden(home: &std::path::Path, id: &ThreadId) -> bool {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                if let Ok(session) = event_replay::replay(home, &id.0) {
+                    if let Ok(store) = crate::threads::MetaStore::load(home) {
+                        if crate::threads::is_deleted(store.threads.get(&crate::threads::ThreadKey::of(&session))) {
+                            return true;
+                        }
+                    }
+                }
+                if Instant::now() >= deadline { return false; }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        let home = tempfile::tempdir().unwrap();
+        let mut empty_script = FakeScript::new("empty-exit-native");
+        empty_script.after_start.push(AgentEvent::Exited { code: Some(1) });
+        let (_, empty_sup) = boot(empty_script);
+        event_replay::persist_supervised(home.path().to_path_buf(), &empty_sup);
+        let empty_id = empty_sup.start(&provider(), params()).unwrap();
+        assert!(wait_hidden(home.path(), &empty_id));
+        empty_sup.shutdown();
+
+        let mut resumed_script = FakeScript::new("resumed-empty-exit-native");
+        resumed_script.after_start.push(AgentEvent::Exited { code: Some(1) });
+        let (_, resumed_sup) = boot(resumed_script);
+        event_replay::persist_supervised(home.path().to_path_buf(), &resumed_sup);
+        let mut resumed_params = params();
+        resumed_params.resume_native_id = Some("existing-native-session".into());
+        let resumed_id = resumed_sup.start(&provider(), resumed_params).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !resumed_sup.status(&resumed_id).is_some_and(|status| status.is_exited()) {
+            assert!(Instant::now() < deadline, "resumed thread did not exit");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let resumed_session = event_replay::replay(home.path(), &resumed_id.0).unwrap();
+        let store = crate::threads::MetaStore::load(home.path()).unwrap();
+        assert!(!crate::threads::is_deleted(
+            store.threads.get(&crate::threads::ThreadKey::of(&resumed_session))
+        ));
+        resumed_sup.shutdown();
+
+        let mut sent_script = FakeScript::new("sent-exit-native");
+        sent_script.rules.push(FakeRule {
+            text: "hello".into(),
+            events: vec![AgentEvent::Exited { code: Some(0) }],
+        });
+        let (_, sent_sup) = boot(sent_script);
+        event_replay::persist_supervised(home.path().to_path_buf(), &sent_sup);
+        let sent_id = sent_sup.start(&provider(), params()).unwrap();
+        sent_sup.send(&sent_id, "hello").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let sent_session = loop {
+            if let Ok(session) = event_replay::replay(home.path(), &sent_id.0) {
+                if session.turns.iter().flat_map(|turn| &turn.items)
+                    .any(|item| matches!(item, crate::session::TurnItem::UserMessage { .. })) {
+                    break session;
+                }
+            }
+            assert!(Instant::now() < deadline, "sent thread history was not persisted");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let store = crate::threads::MetaStore::load(home.path()).unwrap();
+        assert!(!crate::threads::is_deleted(store.threads.get(&crate::threads::ThreadKey::of(&sent_session))));
+        sent_sup.shutdown();
     }
 
     #[test]

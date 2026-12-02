@@ -443,9 +443,156 @@ pub fn names(home: &Path, provider: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// 新規スレッドで使うアカウントを設定から選ぶ。
+pub fn launch_choice_from(
+    defaults: &crate::defaults::Defaults,
+    prefs: &crate::ui_prefs::UiPrefs,
+    last: &BTreeMap<String, String>,
+    provider: &str,
+    location: &Location,
+) -> Option<String> {
+    if *location != Location::Native || !supported(provider) {
+        return None;
+    }
+    if let Some(account) = last.get(&format!("{provider}@native")) {
+        return (!account.is_empty()).then(|| account.clone());
+    }
+    if let Some(choice) = prefs.new_thread.as_ref().filter(|choice| {
+        choice.provider.as_ref().is_some_and(|id| id.0 == provider)
+            && choice.location == *location
+            && choice.remote.is_none()
+    }) {
+        return choice.account_profile.clone();
+    }
+    defaults.providers.get(provider).and_then(|choice| choice.account.as_ref())
+        .filter(|account| !account.is_empty()).cloned()
+}
+
+/// 成功した新規スレッドで使ったアカウントを記録する。
+/// Claude は明示して選んだものだけを `remember_claude` で覚える。
+pub fn remember_launch(home: &Path, provider: &str, location: &Location, account: Option<&str>) {
+    if provider == "claude" || *location != Location::Native || !supported(provider) {
+        return;
+    }
+    let mut launches = last_launches(home);
+    launches.insert(format!("{provider}@native"), account.unwrap_or_default().to_owned());
+    let dir = home.join(".hisyocode");
+    let result = (|| {
+        crate::events::ensure_dir(&dir)?;
+        let bytes = serde_json::to_vec_pretty(&launches).map_err(|_| "起動アカウントを保存できませんでした")?;
+        crate::events::save_atomic(&dir, &dir.join("launch-accounts.json"), &bytes)
+    })();
+    if let Err(error) = result {
+        crate::dlog::err("account_profiles.remember_launch", error);
+    }
+}
+
+/// 新規スレッドで最後に使ったアカウントを読み込む。
+pub fn last_launches(home: &Path) -> BTreeMap<String, String> {
+    std::fs::read(home.join(".hisyocode/launch-accounts.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+/// 新規スレッドのアカウント設定を読み込む。Claude は実行先で最後に選んだものを使う。
+pub fn launch_choice(home: &Path, provider: &str, location: &Location) -> Option<String> {
+    if provider == "claude" {
+        return last_claude(home, location);
+    }
+    launch_choice_from(
+        &crate::defaults::load(home),
+        &crate::ui_prefs::load(home),
+        &last_launches(home),
+        provider,
+        location,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn saved_codex_choice() -> crate::ui_prefs::UiPrefs {
+        let mut prefs = crate::ui_prefs::UiPrefs::default();
+        prefs.new_thread = Some(crate::ui_prefs::NewThreadChoice {
+            service_tier: None,
+            account_profile: Some("new-codex".into()),
+            location: Location::Native,
+            remote: None,
+            provider: Some(crate::agent::ProviderId("codex".into())),
+            model: Some("opus".into()),
+            effort: Some("medium".into()),
+            ultracode: false,
+            permission: crate::session::PermissionMode::Auto,
+        });
+        prefs
+    }
+
+    #[test]
+    fn launch_choice_uses_saved_native_codex_account_when_defaults_have_no_provider_entry() {
+        let defaults = crate::defaults::Defaults::default();
+        let prefs = saved_codex_choice();
+        assert_eq!(launch_choice_from(&defaults, &prefs, &BTreeMap::new(), "codex", &Location::Native).as_deref(), Some("new-codex"));
+
+        let home = tempfile::tempdir().unwrap();
+        crate::defaults::save(home.path(), &defaults).unwrap();
+        crate::ui_prefs::save(home.path(), &prefs).unwrap();
+        assert_eq!(launch_choice(home.path(), "codex", &Location::Native).as_deref(), Some("new-codex"));
+    }
+
+    #[test]
+    fn launch_choice_saved_account_overrides_empty_provider_default() {
+        let mut defaults = crate::defaults::Defaults::default();
+        defaults.providers.insert("codex".into(), crate::defaults::ProviderDefaults {
+            account: Some(String::new()), ..Default::default()
+        });
+        assert_eq!(launch_choice_from(&defaults, &saved_codex_choice(), &BTreeMap::new(), "codex", &Location::Native).as_deref(), Some("new-codex"));
+    }
+
+    #[test]
+    fn launch_choice_uses_provider_default_only_without_matching_history() {
+        let mut defaults = crate::defaults::Defaults::default();
+        defaults.providers.insert("codex".into(), crate::defaults::ProviderDefaults {
+            account: Some("work".into()), ..Default::default()
+        });
+        let mut prefs = saved_codex_choice();
+        assert_eq!(launch_choice_from(&defaults, &prefs, &BTreeMap::new(), "codex", &Location::Native).as_deref(), Some("new-codex"));
+        prefs.new_thread.as_mut().unwrap().account_profile = None;
+        assert_eq!(launch_choice_from(&defaults, &prefs, &BTreeMap::new(), "codex", &Location::Native), None);
+        prefs.new_thread.as_mut().unwrap().provider = Some(crate::agent::ProviderId("claude".into()));
+        assert_eq!(launch_choice_from(&defaults, &prefs, &BTreeMap::new(), "codex", &Location::Native).as_deref(), Some("work"));
+    }
+
+    #[test]
+    fn launch_choice_requires_matching_provider_and_native_location() {
+        let defaults = crate::defaults::Defaults::default();
+        let mut prefs = saved_codex_choice();
+        prefs.new_thread.as_mut().unwrap().provider = Some(crate::agent::ProviderId("claude".into()));
+        assert_eq!(launch_choice_from(&defaults, &prefs, &BTreeMap::new(), "codex", &Location::Native), None);
+        assert_eq!(launch_choice_from(&defaults, &saved_codex_choice(), &BTreeMap::new(), "codex", &Location::Wsl { distro: "Ubuntu".into() }), None);
+    }
+
+    #[test]
+    fn last_launch_overrides_new_thread_choice_and_explicit_default_is_preserved() {
+        let defaults = crate::defaults::Defaults::default();
+        let prefs = saved_codex_choice();
+        let work = BTreeMap::from([("codex@native".into(), "work".into())]);
+        assert_eq!(launch_choice_from(&defaults, &prefs, &work, "codex", &Location::Native).as_deref(), Some("work"));
+        let default = BTreeMap::from([("codex@native".into(), String::new())]);
+        assert_eq!(launch_choice_from(&defaults, &prefs, &default, "codex", &Location::Native), None);
+        let claude = BTreeMap::from([("claude@native".into(), "work".into())]);
+        assert_eq!(launch_choice_from(&defaults, &prefs, &claude, "codex", &Location::Native).as_deref(), Some("new-codex"));
+    }
+
+    #[test]
+    fn remember_launch_round_trips() {
+        let home = tempfile::tempdir().unwrap();
+        remember_launch(home.path(), "codex", &Location::Native, Some("work"));
+        assert_eq!(last_launches(home.path()).get("codex@native").map(String::as_str), Some("work"));
+        remember_launch(home.path(), "codex", &Location::Native, None);
+        assert_eq!(last_launches(home.path()).get("codex@native").map(String::as_str), Some(""));
+    }
 
     #[test]
     fn accounts_keep_free_display_names() {

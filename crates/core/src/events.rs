@@ -9,7 +9,7 @@
 //! （ファイルは上書きしない）。
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -111,6 +111,42 @@ pub fn load(base: &Path, thread_id: &str) -> Result<Vec<ThreadEvent>, &'static s
     let _timer = crate::dlog::slow("events.read");
     let path = log_path(base, thread_id)?;
     read_log(&path)
+}
+
+/// 保存済み会話の最後のターン失敗を、イベントログ末尾だけから調べる。
+pub fn last_turn_error(base: &Path, thread_id: &str) -> Option<String> {
+    const TAIL_BYTES: u64 = 256 * 1024;
+    let path = log_path(base, thread_id).ok()?;
+    let mut file = File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let start = len.saturating_sub(TAIL_BYTES);
+    let begins_mid_line = if start > 0 {
+        file.seek(SeekFrom::Start(start - 1)).ok()?;
+        let mut previous = [0];
+        file.read_exact(&mut previous).ok()?;
+        previous[0] != b'\n'
+    } else {
+        false
+    };
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut bytes = Vec::with_capacity((len - start) as usize);
+    file.read_to_end(&mut bytes).ok()?;
+    if begins_mid_line {
+        let newline = bytes.iter().position(|byte| *byte == b'\n')?;
+        bytes.drain(..=newline);
+    }
+
+    let mut outcome = None;
+    for line in bytes.split(|byte| *byte == b'\n').filter(|line| !line.is_empty()) {
+        let Ok(event) = serde_json::from_slice::<ThreadEvent>(line) else { continue };
+        if let AgentEvent::TurnCompleted { outcome: turn, .. } = event.event {
+            outcome = Some(turn);
+        }
+    }
+    match outcome? {
+        crate::agent::TurnOutcome::Failed { message } => Some(message),
+        crate::agent::TurnOutcome::Completed | crate::agent::TurnOutcome::Interrupted => None,
+    }
 }
 
 /// `seq` より新しいイベント。窓を超えた分は切り、`truncated` を立てる。
@@ -509,6 +545,38 @@ mod tests {
                     outcome: None,
                 },
         }
+    }
+
+    fn turn_event(thread: &str, seq: u64, outcome: crate::agent::TurnOutcome) -> ThreadEvent {
+        ThreadEvent {
+            thread_id: ThreadId(thread.to_string()),
+            seq,
+            at_ms: seq,
+            event: AgentEvent::TurnCompleted { turn_id: seq.to_string(), outcome },
+        }
+    }
+
+    #[test]
+    fn last_turn_error_uses_the_last_turn_outcome() {
+        let tmp = Tmp::new("last-turn-error");
+        append(tmp.0.as_path(), &turn_event("failed", 1, crate::agent::TurnOutcome::Failed { message: "broken".into() })).unwrap();
+        assert_eq!(last_turn_error(&tmp.0, "failed").as_deref(), Some("broken"));
+
+        append(tmp.0.as_path(), &turn_event("failed", 2, crate::agent::TurnOutcome::Completed)).unwrap();
+        assert_eq!(last_turn_error(&tmp.0, "failed"), None);
+    }
+
+    #[test]
+    fn last_turn_error_reads_a_long_log_tail() {
+        let tmp = Tmp::new("last-turn-error-long");
+        let text = "x".repeat(1024);
+        for seq in 0..320 {
+            append(tmp.0.as_path(), &ev("long", seq, seq, &text)).unwrap();
+        }
+        append(tmp.0.as_path(), &turn_event("long", 321, crate::agent::TurnOutcome::Failed { message: "tail failure".into() })).unwrap();
+        let path = log_path(&tmp.0, "long").unwrap();
+        assert!(fs::metadata(path).unwrap().len() > 300 * 1024);
+        assert_eq!(last_turn_error(&tmp.0, "long").as_deref(), Some("tail failure"));
     }
 
     #[test]

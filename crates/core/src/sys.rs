@@ -290,6 +290,26 @@ pub fn open_path(path: &Path) -> Result<(), String> {
     open_impl(path.as_os_str())
 }
 
+/// ディレクトリをファイルマネージャで開く。macOS のバンドルを起動しない。
+pub fn open_directory(path: &Path) -> Result<(), String> {
+    let path = path.canonicalize().map_err(|_| "フォルダがありません".to_string())?;
+    if !path.is_dir() {
+        return Err("フォルダではありません".into());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let status = cmd("open").args(["-a", "Finder"]).arg(&path)
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+            .status().map_err(|_| "フォルダを開けませんでした".to_string())?;
+        if !status.success() {
+            return Err("フォルダを開けませんでした".into());
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    open_path(&path)
+}
+
 /// URL を既定のブラウザで開く。
 pub fn open_url(url: &str) -> Result<(), String> {
     open_impl(OsStr::new(url))
