@@ -498,6 +498,7 @@ pub struct RootView {
     detail_list_drawn: Option<usize>,
     sidebar_scroll: gpui::ScrollHandle,
     keyboard_navigation: bool,
+    list_stop_focused: bool,
     sidebar_folds: std::cell::RefCell<BTreeMap<String, SidebarFold>>,
     sidebar_rows_seen: std::cell::RefCell<Option<BTreeMap<ThreadKey, Instant>>>,
     sidebar_drag: Option<(gpui::Pixels, u32)>,
@@ -933,6 +934,7 @@ impl RootView {
             detail_list_hit: None,
             sidebar_scroll: gpui::ScrollHandle::new(),
             keyboard_navigation: false,
+            list_stop_focused: false,
             sidebar_folds: Default::default(),
             sidebar_rows_seen: Default::default(),
             sidebar_drag: None,
@@ -4636,7 +4638,7 @@ impl RootView {
             .transition_colors(crate::theme::MOTION_FAST, crate::theme::ease_out,
                 |cx| !crate::theme::reduce_motion(cx))
             .when(selected, |row| row.bg(rgb(theme.bg[2])))
-            .when(selected && self.focus == Focus::List && self.keyboard_navigation,
+            .when(selected && self.focus == Focus::List && self.keyboard_navigation && !self.list_stop_focused,
                 |row| row.border_color(rgb(theme.ring)))
             .when(!selected, |row| row.hover(|style| style.bg(rgb(theme.bg[2]))))
             .when(*depth > 0, |row| row.child(
@@ -4734,14 +4736,16 @@ impl RootView {
         );
         if archived {
             row = row.child(
-                div().flex().items_center().gap_1().flex_shrink_0().invisible()
-                    .group_hover(row_id, |style| style.visible())
+                div().flex().items_center().gap_1().flex_shrink_0()
                     .children([
                         ("thread.unarchive", Icon::ArrowUp, "アーカイブ解除"),
                         ("thread.delete", Icon::EyeOff, "一覧から外す"),
                     ].into_iter().map(|(command, glyph, label)| {
                         let key = key.clone();
-                        icon_button(command, glyph, label, ButtonVariant::Ghost, false, true, theme)
+                        crate::ui::reveal_on_hover(
+                            icon_button(command, glyph, label, ButtonVariant::Ghost, false, true, theme),
+                            row_id.clone(), theme,
+                        )
                             .size(px(22.))
                             .debug_selector(|| format!("{command}-{}", key.0))
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -9288,21 +9292,28 @@ impl Render for RootView {
                     && !this.settings.open && !this.palette.open && !this.new_thread.open && this.composer_menu.is_none()
                     && !this.file_preview_visible()
                 {
+                    this.list_stop_focused = false;
                     this.ensure_focus(cx).focus(window);
                     return;
+                }
+                if this.list_stop_focused && matches!(event.keystroke.key.as_str(), "up" | "down") {
+                    this.list_stop_focused = false;
+                    this.ensure_focus(cx).focus(window);
                 }
                 if event.keystroke.key == "tab"
                     && !modifiers.control && !modifiers.alt && !modifiers.platform && !modifiers.function
                     && this.focus == Focus::List && !this.settings.open && !this.palette.open && !this.new_thread.open
                 {
-                    if modifiers.shift {
-                        window.focus_prev();
-                    } else {
-                        window.focus_next();
-                    }
-                    if window.focused(cx) != focused {
+                    let moved = if modifiers.shift { window.focus_prev_no_wrap() } else { window.focus_next_no_wrap() };
+                    if moved {
+                        this.list_stop_focused = true;
+                        cx.stop_propagation();
+                        cx.notify();
                         return;
                     }
+                    // 最後の操作を過ぎたら入力欄へ出る。
+                    this.list_stop_focused = false;
+                    this.ensure_focus(cx).focus(window);
                 }
                 let submit = event.keystroke.key == "enter" && this.palette.open;
                 let copy_ref = submit && this.palette.selected_item().is_some_and(|item| item.id == "thread.copyRef");
