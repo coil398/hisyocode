@@ -1670,7 +1670,10 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                 );
             }
             if root.can_export_thread() {
-                chip(cx, "settings-export-thread", "書き出す", theme, "thread.export").into_any_element()
+                div().flex().gap_1()
+                    .child(chip(cx, "settings-export-thread", "書き出す", theme, "thread.export"))
+                    .child(chip(cx, "settings-export-messages", "発言だけ", theme, "thread.exportMessages"))
+                    .into_any_element()
             } else {
                 div().into_any_element()
             }

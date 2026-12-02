@@ -6,7 +6,10 @@ use std::time::Duration;
 
 use super::location::{self, HostOs, Location};
 use super::{AgentEvent, DeltaStream, ItemKind, ItemPhase, ProviderId, StartParams, Supervisor, ThreadEvent, ThreadId, TurnOutcome};
+use crate::project_files::{filesystem_root, git_path};
+use crate::project_git::git;
 use crate::session::PermissionMode;
+use crate::terminal::ProjectDirectory;
 
 #[derive(Debug, Clone)]
 pub struct DelegateRequest {
@@ -139,6 +142,94 @@ pub fn prepare_worktree(
     Ok((dir, branch))
 }
 
+#[derive(Debug)]
+pub struct ChildWorktreeStatus {
+    pub branch: Option<String>,
+    pub dirty: bool,
+}
+
+pub fn is_child_worktree_path(path: &Path) -> bool {
+    path.ancestors().nth(2).is_some_and(|root| root.ends_with(".hisyocode/worktrees"))
+}
+
+pub fn child_worktree_status(project: &ProjectDirectory) -> Result<Option<ChildWorktreeStatus>, String> {
+    read_child_worktree(project, &worktree_base(&project.location)?)
+        .map(|worktree| worktree.map(|(status, _, _)| status))
+}
+
+pub fn remove_child_worktree(project: &ProjectDirectory) -> Result<(), String> {
+    let start = std::time::Instant::now();
+    let result = worktree_base(&project.location).and_then(|base| remove_child_worktree_in(project, &base));
+    crate::dlog::kv("delegate.worktree.remove", &[
+        ("path", &project.cwd.to_string_lossy()),
+        ("result", result.as_ref().err().map_or("ok", String::as_str)),
+        ("ms", &start.elapsed().as_millis().to_string()),
+    ]);
+    result
+}
+
+fn worktree_base(location: &Location) -> Result<PathBuf, String> {
+    if let Location::Wsl { distro } = location {
+        if HostOs::current() == HostOs::Windows {
+            location::validate_distro(distro).map_err(|err| err.to_string())?;
+            let home = wsl_worktree_home(distro)?;
+            return Ok(PathBuf::from(format!("{}/.hisyocode", home.trim_end_matches('/'))));
+        }
+    }
+    Ok(crate::sys::home_dir().join(".hisyocode"))
+}
+
+fn read_child_worktree(
+    project: &ProjectDirectory,
+    base: &Path,
+) -> Result<Option<(ChildWorktreeStatus, PathBuf, PathBuf)>, String> {
+    let root = base.join("worktrees");
+    let outside = || "管理下の worktree ではない".to_string();
+    let relative = project.cwd.strip_prefix(&root).map_err(|_| outside())?;
+    if relative.components().count() != 2
+        || !relative.components().all(|component| matches!(component, std::path::Component::Normal(_)))
+    {
+        return Err(outside());
+    }
+    let canonicalize = |path: &Path| std::fs::canonicalize(path).map_err(|err| err.to_string());
+    let target = match std::fs::canonicalize(filesystem_root(project)?) {
+        Ok(path) => path,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err.to_string()),
+    };
+    let fs_base = filesystem_root(&ProjectDirectory::new(base, project.location.clone())?)?;
+    if target != canonicalize(&fs_base)?.join("worktrees").join(relative) {
+        return Err(outside());
+    }
+
+    let paths = git(project, &["rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir", "--show-toplevel"])?;
+    let paths: Vec<_> = paths.strip_suffix(b"\n").unwrap_or(&paths).split(|byte| *byte == b'\n')
+        .map(|line| if cfg!(windows) { line.strip_suffix(b"\r").unwrap_or(line) } else { line }).collect();
+    let [git_dir, common, top] = paths.as_slice() else { return Err(outside()) };
+    let top = git_path(top);
+    let top_project = ProjectDirectory::new(&top, project.location.clone())?;
+    if git_dir == common || canonicalize(&filesystem_root(&top_project)?)? != target {
+        return Err(outside());
+    }
+
+    let branch = git(project, &["branch", "--show-current"])?;
+    let branch = String::from_utf8_lossy(&branch).trim().to_owned();
+    // Ignored files are build output; Git's unforced remove deletes them with the worktree.
+    let status = git(project, &["status", "--porcelain", "-z", "-unormal", "--ignore-submodules=none"])?;
+    let status = ChildWorktreeStatus { branch: (!branch.is_empty()).then_some(branch), dirty: !status.is_empty() };
+    Ok(Some((status, git_path(common), top)))
+}
+
+fn remove_child_worktree_in(project: &ProjectDirectory, base: &Path) -> Result<(), String> {
+    let (status, common, top) = read_child_worktree(project, base)?.ok_or("worktree が見つからない")?;
+    if status.dirty {
+        return Err("未コミットのファイルがある".into());
+    }
+    let repo = ProjectDirectory::new(&common, project.location.clone())?;
+    let top = top.to_str().ok_or("worktree のパスを読めない")?;
+    git(&repo, &["worktree", "remove", "--", top]).map(drop)
+}
+
 fn git_root(path: &Path) -> Result<PathBuf, String> {
     let out = crate::sys::cmd("git").args(["-C", &path.to_string_lossy(), "rev-parse", "--show-toplevel"]).output().map_err(|e| e.to_string())?;
     if !out.status.success() { return Err("git リポジトリが見つからない".into()); }
@@ -164,6 +255,15 @@ fn wsl_git_argv(distro: &str, args: &[&str]) -> Vec<String> {
 
 fn wsl_home_argv(distro: &str) -> Vec<String> {
     vec!["-d".into(), distro.into(), "--exec".into(), "sh".into(), "-c".into(), r#"printf %s "$HOME""#.into()]
+}
+
+fn wsl_worktree_home(distro: &str) -> Result<String, String> {
+    let bytes = location::capture_wsl(&wsl_home_argv(distro)).map_err(|e| e.to_string())?;
+    let home = location::decode_wsl_text(&bytes).trim().to_string();
+    if !home.starts_with('/') || home.contains('\n') || home.contains('\0') {
+        return Err("WSL の HOME が Linux パスではない".into());
+    }
+    Ok(home)
 }
 
 fn wsl_show_ref_argv(distro: &str, repo: &str, branch: &str) -> Vec<String> {
@@ -200,11 +300,7 @@ fn create_wsl_worktree(distro: &str, cwd: &Path, task: &str, branch: Option<Stri
         Some(branch) => branch,
         None => unique_wsl_branch(distro, &root, &branch_base(task)),
     };
-    let home_bytes = location::capture_wsl(&wsl_home_argv(distro)).map_err(|e| e.to_string())?;
-    let home = location::decode_wsl_text(&home_bytes).trim().to_string();
-    if !home.starts_with('/') || home.contains('\n') || home.contains('\0') {
-        return Err("WSL の HOME が Linux パスではない".into());
-    }
+    let home = wsl_worktree_home(distro)?;
     let dest = wsl_worktree_path(&home, Path::new(&root), &branch)?;
     let dest_s = dest.to_string_lossy().to_string();
     let exists = location::capture_wsl(&["-d".into(), distro.into(), "--exec".into(), "test".into(), "-d".into(), dest_s.clone()]).is_ok();
@@ -345,6 +441,67 @@ mod tests {
         assert!(git(&["branch", &first]).status.success());
         assert_eq!(unique_branch(&path, &first), format!("{first}-1"));
         std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn child_worktree_removal_rechecks_changes_and_keeps_the_branch() {
+        let fixture = tempfile::tempdir().unwrap();
+        let base = fixture.path().join(".hisyocode");
+        let repo = ProjectDirectory::new(&fixture.path().join("parent repo"), Location::Native).unwrap();
+        std::fs::create_dir(&repo.cwd).unwrap();
+        git(&repo, &["init", "-q"]).unwrap();
+        let commit = |project: &ProjectDirectory| {
+            git(project, &[
+                "-c", "core.hooksPath=.", "-c", "user.email=test@example.com", "-c", "user.name=Test",
+                "commit", "-qm", "fixture",
+            ]).unwrap();
+        };
+        std::fs::write(repo.cwd.join("file"), "initial").unwrap();
+        std::fs::write(repo.cwd.join(".gitignore"), "ignored\n").unwrap();
+        git(&repo, &["add", "file", ".gitignore"]).unwrap();
+        commit(&repo);
+        let path = crate::worktrees::create_worktree(&repo.cwd, "hisyocode/child", &base).unwrap();
+        let child = ProjectDirectory::new(&path, Location::Native).unwrap();
+        let status = || read_child_worktree(&child, &base).unwrap().unwrap().0;
+        assert!(is_child_worktree_path(&child.cwd));
+        assert_eq!(status().branch.as_deref(), Some("hisyocode/child"));
+        assert!(!status().dirty);
+
+        std::fs::write(path.join("file"), "edited").unwrap();
+        let assert_preserved = |name: &str, content: &str| {
+            assert!(status().dirty);
+            assert_eq!(remove_child_worktree_in(&child, &base).unwrap_err(), "未コミットのファイルがある");
+            assert_eq!(std::fs::read_to_string(path.join(name)).unwrap(), content);
+        };
+        assert_preserved("file", "edited");
+        git(&child, &["add", "file"]).unwrap();
+        assert_preserved("file", "edited");
+        commit(&child);
+        std::fs::write(path.join("untracked"), "keep").unwrap();
+        assert_preserved("untracked", "keep");
+        std::fs::remove_file(path.join("untracked")).unwrap();
+        std::fs::write(path.join("ignored"), "build output").unwrap();
+        assert!(!status().dirty);
+
+        let head = git(&child, &["rev-parse", "HEAD"]).unwrap();
+        remove_child_worktree_in(&child, &base).unwrap();
+        assert!(!path.exists());
+        assert!(read_child_worktree(&child, &base).unwrap().is_none());
+        assert_eq!(git(&repo, &["rev-parse", "refs/heads/hisyocode/child"]).unwrap(), head);
+        assert_eq!(std::fs::read_to_string(repo.cwd.join("file")).unwrap(), "initial");
+    }
+
+    #[test]
+    fn child_worktree_removal_rejects_an_ordinary_repo_at_a_managed_path() {
+        let fixture = tempfile::tempdir().unwrap();
+        let base = fixture.path().join(".hisyocode");
+        let path = base.join("worktrees").join("project").join("ordinary");
+        std::fs::create_dir_all(&path).unwrap();
+        let repo = ProjectDirectory::new(&path, Location::Native).unwrap();
+        git(&repo, &["init", "-q"]).unwrap();
+        assert!(is_child_worktree_path(&path));
+        assert!(remove_child_worktree_in(&repo, &base).is_err());
+        assert!(path.join(".git").is_dir());
     }
 
     #[test]

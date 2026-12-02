@@ -1,6 +1,6 @@
 use crate::ui_diagnostics;
 use std::cell::OnceCell;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -13,11 +13,12 @@ use gpui::{ExternalPaths,
 use hisyocode_core::queue::{QueueItem, QueueStore, ThreadState};
 use hisyocode_core::session::{AgentKind, ErrorClass, Session, TurnItem, TurnStatus};
 use hisyocode_core::agent::{parse_slash, ApprovalDecision, ApprovalKind, ApprovalRequest, Capabilities, ProviderId, SessionStatus, SlashCommand, SlashOp, StartParams, ThreadId, ThreadInfo, TurnOptions};
+use hisyocode_core::agent::delegate;
 use hisyocode_core::agent::location::Location;
 use hisyocode_core::links::{self, Remote};
 use hisyocode_core::model_catalog::{self, ModelCatalog};
 use hisyocode_core::model_prefs::{self, ModelPrefs};
-use hisyocode_core::terminal::{ShellChoice, Terminal};
+use hisyocode_core::terminal::{ProjectDirectory, ShellChoice, Terminal};
 use hisyocode_core::threads::{self, ThreadKey};
 use hisyocode_core::usage_history::{ThreadBreakdown, Totals};
 use hisyocode_core::ui_prefs::ThreadInfoItem;
@@ -433,8 +434,12 @@ pub struct RootView {
     detail_scroll: gpui::ScrollHandle,
     detail_list: gpui::ListState,
     detail_list_widths: Option<(gpui::Pixels, gpui::Pixels)>,
-    detail_rows: Arc<Vec<session_list::TranscriptRow>>,
-    detail_row_stamps: Vec<u64>,
+    detail_rows: session_list::TranscriptRows,
+    detail_row_source: Option<DetailRowSource>,
+    detail_row_stamps: HashMap<session_list::TranscriptRow, u64>,
+    detail_row_hit: Option<(u32, usize)>,
+    detail_work_changes: BTreeSet<session_list::WorkLogKey>,
+    detail_item_changes: BTreeSet<(u32, usize)>,
     detail_list_key: Option<ThreadKey>,
     detail_list_hit: Option<(u32, usize)>,
     sidebar_scroll: gpui::ScrollHandle,
@@ -457,6 +462,7 @@ pub struct RootView {
     manual_job_busy: bool,
     selection_revision: u64,
     pending_merge_cwd: Option<std::path::PathBuf>,
+    pending_child_worktree: Option<ProjectDirectory>,
     sending_threads: BTreeMap<ThreadKey, ComposerSend>,
     recent_sent_prompts: BTreeMap<ThreadKey, AcceptedPrompt>,
     pending_prompts: BTreeMap<ThreadKey, Vec<PendingPrompt>>,
@@ -570,6 +576,32 @@ pub struct RootView {
     pub last_rollback: Option<String>,
     pub last_compact: Option<String>,
     pub fill: crate::fill::FillState,
+}
+
+#[derive(Clone)]
+pub(crate) enum TranscriptRevision {
+    Local(u64, u64),
+    Snapshot(std::sync::Weak<Session>),
+    Hermes(u64),
+}
+
+#[derive(PartialEq)]
+struct DetailRowSource {
+    target: (ThreadKey, TranscriptRevision),
+    expand_all: bool,
+    pending: Vec<(usize, Option<String>)>,
+}
+
+impl PartialEq for TranscriptRevision {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Local(list, detail), Self::Local(other_list, other_detail)) =>
+                (list, detail) == (other_list, other_detail),
+            (Self::Snapshot(session), Self::Snapshot(other)) => session.ptr_eq(other),
+            (Self::Hermes(revision), Self::Hermes(other)) => revision == other,
+            _ => false,
+        }
+    }
 }
 
 impl RootView {
@@ -737,6 +769,7 @@ impl RootView {
             manual_job_busy: false,
             selection_revision: 0,
             pending_merge_cwd: None,
+            pending_child_worktree: None,
             sending_threads: BTreeMap::new(),
             recent_sent_prompts: BTreeMap::new(),
             pending_prompts: BTreeMap::new(),
@@ -804,7 +837,11 @@ impl RootView {
             detail_list: gpui::ListState::new(0, gpui::ListAlignment::Bottom, TRANSCRIPT_OVERDRAW),
             detail_list_widths: None,
             detail_rows: Default::default(),
-            detail_row_stamps: Vec::new(),
+            detail_row_source: None,
+            detail_row_stamps: HashMap::new(),
+            detail_row_hit: None,
+            detail_work_changes: BTreeSet::new(),
+            detail_item_changes: BTreeSet::new(),
             detail_list_key: None,
             window_regions: None,
             sidebar_layout_cache: None,
@@ -1211,6 +1248,7 @@ impl RootView {
                     self.composer_menu = None;
                     self.fill.cards_for = None;
                     self.pending_confirm = None;
+                    self.pending_child_worktree = None;
                 }
                 self.palette.begin(command == "palette.searchThreads");
                 self.last_error = None;
@@ -1226,6 +1264,7 @@ impl RootView {
                     return Ok(());
                 }
                 if self.pending_confirm.take().is_some() {
+                    self.pending_child_worktree = None;
                     self.focus = Focus::Composer;
                     return Ok(());
                 }
@@ -1351,7 +1390,7 @@ impl RootView {
             }
             "composer.sendAndNew" => self.send_and_new(),
             "find.open" => {
-                if self.remote_selected.is_some() || self.displaying_hermes() || self.displaying_web_plugin() || self.new_thread.open {
+                if self.displaying_web_plugin() || self.new_thread.open {
                     return Err("この画面では検索できない".into());
                 }
                 self.palette.close();
@@ -1441,7 +1480,8 @@ impl RootView {
                 self.save_compact_threshold(self.refresh.frame.features.auto_compact_threshold.saturating_add(1))
             }
             "thread.rollback" => self.rollback_thread(),
-            "thread.export" => self.export_thread(),
+            "thread.export" => self.export_thread(false),
+            "thread.exportMessages" => self.export_thread(true),
             "thread.fork" => self.fork_thread(),
             "thread.compact" => self.compact_thread(),
             "pr.review" => self.review_pull_request(),
@@ -1638,6 +1678,7 @@ impl RootView {
         self.palette.close();
         self.composer_menu = None;
         self.pending_confirm = None;
+        self.pending_child_worktree = None;
         self.settings.refresh_ips();
         self.settings.data_generation += 1;
         self.settings.open = true;
@@ -1721,6 +1762,7 @@ impl RootView {
         self.palette.close();
         self.settings.open = false;
         self.pending_confirm = None;
+        self.pending_child_worktree = None;
     }
 
     fn close_thread_info(&mut self) {
@@ -2207,6 +2249,62 @@ impl RootView {
         }, |root, text| {
             if !root.desktop_services { root.live.refresh(); }
             root.fill.note(text);
+            Ok(())
+        })
+    }
+
+    fn child_worktree_project(&self, session: &Session) -> Option<ProjectDirectory> {
+        let parent_id = session.parent.as_ref()?;
+        let project = ProjectDirectory::new(session.cwd.as_ref()?, self.live.session_location(session)).ok()?;
+        if !delegate::is_child_worktree_path(&project.cwd) {
+            return None;
+        }
+        let inherits_parent_cwd = self.list.sessions.iter().find(|parent| parent.id == *parent_id)
+            .and_then(|parent| ProjectDirectory::new(parent.cwd.as_ref()?, self.live.session_location(parent)).ok())
+            .is_some_and(|parent| project == parent);
+        (!inherits_parent_cwd).then_some(project)
+    }
+
+    fn child_worktree_in_use(supervisor: &hisyocode_core::agent::Supervisor, project: &ProjectDirectory) -> bool {
+        supervisor.list().into_iter().any(|thread| {
+            matches!(thread.status, SessionStatus::Running | SessionStatus::WaitingApproval)
+                && supervisor.start_meta(&thread.thread_id).is_some_and(|(_, params, _)| {
+                    ProjectDirectory::new(&params.cwd, params.location).is_ok_and(|working| {
+                        working.location == project.location && working.cwd.starts_with(&project.cwd)
+                    })
+                })
+        })
+    }
+
+    fn inspect_child_worktree(&mut self, project: ProjectDirectory) -> Result<(), String> {
+        let supervisor = self.live.supervisor_handle().ok_or("worktree の状態を確認できない")?;
+        self.manual_command("worktree.inspect", move || {
+            let status = delegate::child_worktree_status(&project).map_err(|error| {
+                hisyocode_core::dlog::err("delegate.worktree.inspect", &format!("{} {error}", project.cwd.display()));
+            });
+            let path = project.cwd.display();
+            let (detail, can_remove) = match status {
+                Ok(Some(status)) => {
+                    let branch = status.branch.as_deref().unwrap_or("detached HEAD");
+                    let changed = if status.dirty { "未コミットのファイルあり" } else { "変更なし" };
+                    let in_use = Self::child_worktree_in_use(&supervisor, &project);
+                    let busy = if in_use { "\nエージェントが作業中" } else { "" };
+                    (format!("{path}\nブランチ {branch}\n{changed}{busy}"), !status.dirty && !in_use)
+                }
+                Ok(None) => (format!("{path}\nフォルダが見つからない"), false),
+                Err(()) => (format!("{path}\n状態を確認できない"), false),
+            };
+            Ok((can_remove.then_some(project), detail))
+        }, |root, (target, detail)| {
+            root.pending_confirm = Some(PendingConfirm {
+                command: if target.is_some() { "worktree.remove" } else { "worktree.inspect" }.into(),
+                title: "worktree".into(),
+                detail,
+                thread_keys: Vec::new(),
+            });
+            root.pending_child_worktree = target;
+            root.project_git.picker = false;
+            root.palette.close();
             Ok(())
         })
     }
@@ -4374,7 +4472,13 @@ impl RootView {
 
     fn toggle_feature(&mut self, which: &str) -> Result<(), String> {
         let home = hisyocode_core::sys::home_dir();
-        hisyocode_core::settings_layers::toggle(&home, self.active_cwd().as_deref(), which)?;
+        let cwd = self.active_cwd();
+        let cwd = if which == "compact" {
+            self.settings_project_path().or(cwd)
+        } else {
+            cwd
+        };
+        hisyocode_core::settings_layers::toggle(&home, cwd.as_deref(), which)?;
         Ok(())
     }
 
@@ -4395,11 +4499,15 @@ impl RootView {
         if self.composer_remote().is_some() {
             return None;
         }
+        Self::local_settings_path(path, &self.composer_location())
+    }
+
+    fn local_settings_path(path: &std::path::Path, location: &Location) -> Option<std::path::PathBuf> {
         if cfg!(windows) {
-            if let Location::Wsl { distro } = self.composer_location() {
+            if let Location::Wsl { distro } = location {
                 let raw = path.to_string_lossy();
                 if raw.starts_with('/') && !raw.starts_with("//") {
-                    return hisyocode_core::agent::location::windows_view(&raw, &distro)
+                    return hisyocode_core::agent::location::windows_view(&raw, distro)
                         .ok().map(Into::into);
                 }
             }
@@ -5001,6 +5109,24 @@ impl RootView {
         let Some(pending) = self.pending_confirm.take() else {
             return Err("確認するものがない".into());
         };
+        let worktree = self.pending_child_worktree.take();
+        if pending.command == "worktree.inspect" {
+            return Ok(());
+        }
+        if pending.command == "worktree.remove" {
+            let project = worktree.ok_or("worktree が見つからない")?;
+            let supervisor = self.live.supervisor_handle().ok_or("worktree を削除できない")?;
+            return self.serial_command("worktree.remove", move || {
+                if Self::child_worktree_in_use(&supervisor, &project) {
+                    return Err("エージェントが作業中".into());
+                }
+                delegate::remove_child_worktree(&project)
+            }, |root, result| {
+                result?;
+                root.fill.note("worktree を削除した");
+                Ok(())
+            });
+        }
         if pending.command == "github.rerun" {
             return self.confirm_github_rerun();
         }
@@ -5043,6 +5169,7 @@ impl RootView {
         if !self.expanded_tools.remove(&key) {
             self.expanded_tools.insert(key);
         }
+        self.detail_item_changes.insert(key);
         self.detail_follow.keep_offset();
     }
 
@@ -5053,28 +5180,23 @@ impl RootView {
     pub(crate) fn toggle_work_log(&mut self, key: session_list::WorkLogKey, open: bool) {
         self.reset_tool_expansion_for_thread();
         let Some(thread) = self.displayed_key() else { return };
-        let last_block = |rows: &[session_list::TranscriptRow]| {
-            matches!(rows.last(), Some(session_list::TranscriptRow::WorkLog { key: last, .. }) if *last == key)
-        };
+        let last_block = matches!(self.detail_rows.len().checked_sub(1).and_then(|last| self.detail_rows.row(last)),
+            Some(session_list::TranscriptRow::WorkLog { key: last, .. }) if last == key);
         let virtualized = self.detail_list_key.as_ref() == Some(&thread);
         self.follow_work_log = if virtualized {
             let count = self.detail_list.item_count();
             let at_bottom = self.detail_list.logical_scroll_top().item_ix == count;
-            at_bottom || (last_block(&self.detail_rows) && self.detail_list.bounds_for_item(count - 1)
+            at_bottom || (last_block && self.detail_list.bounds_for_item(count - 1)
                     .is_some_and(|row| {
                         let viewport = self.detail_list.viewport_bounds();
                         row.top() >= viewport.top() && row.bottom() <= viewport.bottom()
                     }))
         } else {
             let remaining = self.detail_scroll.offset().y + self.detail_scroll.max_offset().height;
-            remaining <= px(1.) || (remaining <= crate::theme::SP_4
-                && self.transcript_session().is_some_and(|session| {
-                    let rows = session_list::transcript_rows(session, self.expand_all_tools,
-                        self.transcript_hit(), self.selected_work_logs());
-                    last_block(&rows)
-                }))
+            remaining <= px(1.) || (remaining <= crate::theme::SP_4 && last_block)
         };
         self.work_logs.entry(thread).or_default().choices.entry(key).or_default().open = Some(!open);
+        self.detail_work_changes.insert(key);
         if !self.follow_work_log {
             self.detail_follow.keep_offset();
         }
@@ -5084,6 +5206,7 @@ impl RootView {
         self.reset_tool_expansion_for_thread();
         if let Some(thread) = self.displayed_key() {
             self.work_logs.entry(thread).or_default().choices.entry(key).or_default().show_all = true;
+            self.detail_work_changes.insert(key);
         }
         self.detail_follow.keep_offset();
     }
@@ -5093,6 +5216,7 @@ impl RootView {
         if !self.expanded_reasoning.remove(&key) {
             self.expanded_reasoning.insert(key);
         }
+        self.detail_item_changes.insert((key.0, key.1));
         self.detail_follow.keep_offset();
     }
 
@@ -5181,46 +5305,39 @@ impl RootView {
         })
     }
 
-    fn auto_compact_targets(&mut self, features: hisyocode_core::extra::Features) -> Vec<(String, ThreadId)> {
-        if !features.auto_compact {
-            self.auto_compacted.clear();
-            return Vec::new();
-        }
-        let threshold = features.auto_compact_threshold;
+    fn auto_compact_project(session: &Session, thread: &ThreadInfo) -> Option<std::path::PathBuf> {
+        session.cwd.as_deref().filter(|cwd| !cwd.as_os_str().is_empty())
+            .and_then(|cwd| Self::local_settings_path(cwd, &thread.location))
+    }
+
+    fn auto_compact_targets(
+        &mut self,
+        projects: &BTreeMap<Option<std::path::PathBuf>, bool>,
+        threshold: u8,
+    ) -> Vec<(ThreadId, f64)> {
         let mut targets = Vec::new();
         for session in &self.list.sessions {
-            let already = self.auto_compacted.contains(&session.id.0);
-            let (used, max) = match &session.context {
-                Some(ctx) => (ctx.used, ctx.max),
-                None => continue,
-            };
-            if hisyocode_core::extra::should_auto_compact(true, threshold, used, max, already) {
-                if let Some(thread) = self.live.thread_info(&session.id.0).filter(|thread| {
-                    thread.status == hisyocode_core::agent::SessionStatus::Idle
-                        && !self.thread_send_pending(&ThreadKey::of(session))
-                }) {
-                    targets.push((session.id.0.clone(), thread.thread_id.clone()));
-                }
-            } else if !already {
+            let Some(context) = &session.context else { continue };
+            let Some(thread) = self.live.thread_info(&session.id.0) else { continue };
+            let Some(&enabled) = projects.get(&Self::auto_compact_project(session, thread)) else {
                 continue;
-            } else if !hisyocode_core::extra::should_auto_compact(true, threshold, used, max, false) {
-                self.auto_compacted.remove(&session.id.0);
+            };
+            if !hisyocode_core::extra::should_auto_compact(enabled, threshold, context.used, context.max, false) {
+                self.auto_compacted.remove(&thread.thread_id.0);
+            } else if thread.status == SessionStatus::Idle
+                && !self.auto_compacted.contains(&thread.thread_id.0)
+                && !self.thread_send_pending(&ThreadKey::of(session))
+            {
+                if let Some(percent) = hisyocode_core::usage::used_percentage(context.used, context.max) {
+                    targets.push((thread.thread_id.clone(), percent));
+                }
             }
         }
         targets
     }
 
-    pub fn maybe_auto_compact(&mut self) {
-        for (session_id, thread_id) in self.auto_compact_targets(self.resolved_features()) {
-            if self.live.compact_thread(&thread_id).is_ok() {
-                self.did_auto_compact(session_id);
-            }
-        }
-    }
-
-    fn did_auto_compact(&mut self, session_id: String) {
-        self.auto_compacted.insert(session_id);
-        let text = "自動で圧縮した".to_string();
+    fn did_auto_compact(&mut self) {
+        let text = "自動圧縮を開始".to_string();
         self.last_compact = Some(text.clone());
         self.fill.note(text);
     }
@@ -5824,8 +5941,11 @@ impl RootView {
     }
 
     fn transcript_session(&self) -> Option<&Session> {
-        if self.displaying_hermes() || self.displaying_web_plugin() {
+        if self.displaying_web_plugin() {
             return None;
+        }
+        if self.displaying_hermes() {
+            return self.hermes.transcript();
         }
         if let Some((remote, thread)) = self.selected_remote() {
             return remote.session(thread);
@@ -5833,15 +5953,44 @@ impl RootView {
         self.list.selected_session()
     }
 
+    pub(crate) fn transcript_target(&self) -> Option<(ThreadKey, TranscriptRevision)> {
+        let key = self.displayed_key()?;
+        let revision = if self.displaying_hermes() {
+            self.hermes.transcript()?;
+            TranscriptRevision::Hermes(self.hermes.transcript_revision)
+        } else if let Some((remote, thread)) = self.selected_remote() {
+            TranscriptRevision::Snapshot(Arc::downgrade(&remote.session_ref(thread)?))
+        } else {
+            self.list.selected_session()?;
+            self.list.selected_detail().map_or(
+                TranscriptRevision::Local(self.refresh.revision, self.list.detail_revision),
+                |session| TranscriptRevision::Snapshot(Arc::downgrade(session)),
+            )
+        };
+        Some((key, revision))
+    }
+
+    pub(crate) fn transcript_snapshot(&self) -> Option<Arc<Session>> {
+        if self.displaying_hermes() {
+            self.hermes.transcript().map(|session| Arc::new(session.clone()))
+        } else if let Some((remote, thread)) = self.selected_remote() {
+            remote.session_ref(thread)
+        } else {
+            self.list.selected_snapshot()
+        }
+    }
+
     fn transcript_hit(&self) -> Option<(u32, usize)> {
-        if self.remote_selected.is_some() || self.displaying_hermes() || self.displaying_web_plugin() || !self.find.open {
+        if !self.find.open {
             return None;
         }
         self.find.current().map(|hit| (hit.turn, hit.item))
     }
 
     fn transcript_plan(&self, session: &Session) -> Option<&session_list::TranscriptPlan> {
-        if let Some((remote, thread)) = self.selected_remote() {
+        if self.displaying_hermes() {
+            self.hermes.transcript_plan.as_ref()
+        } else if let Some((remote, thread)) = self.selected_remote() {
             remote.transcript_plan(thread)
         } else {
             self.owned_transcript_plan(session)
@@ -5851,6 +6000,7 @@ impl RootView {
     fn render_transcript_rows(
         &self,
         rows: &[session_list::TranscriptRow],
+        find_scroll: Option<(usize, gpui::ScrollHandle)>,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let _span = ui_diagnostics::span("render.transcript.rows");
@@ -5866,152 +6016,131 @@ impl RootView {
         };
         let local = self.remote_selected.is_none();
         let hit = self.transcript_hit();
-        let query = (local && self.find.open && !self.find.query.trim().is_empty())
+        let query = (self.find.open && !self.find.query.trim().is_empty())
             .then_some(self.find.query.as_str());
         let pending = local.then(|| self.pending_prompts.get(&ThreadKey::of(session)))
             .flatten().map_or(&[][..], Vec::as_slice);
         session_list::render_rows(
-            session, rows, local, self.expand_all_tools, hit, query,
+            session, rows, &self.detail_rows, find_scroll, local, self.expand_all_tools, hit, query,
             &self.expanded_tools, &self.expanded_reasoning, &self.markdown_cache, pending, self.visible_live_durations(),
             self.transcript_plan(session), cx,
         ).into_any_element()
     }
 
-    /// 仮想リスト各行の高さに関わる状態だけを軽量にハッシュ化する。
-    fn detail_row_stamps(
-        &self,
-        rows: &[session_list::TranscriptRow],
-        hit: Option<(u32, usize)>,
-    ) -> Vec<u64> {
+    /// Track the layout inputs of measured rows across transcript revisions.
+    fn detail_row_stamp(&self, row: &session_list::TranscriptRow, hit: Option<(u32, usize)>) -> u64 {
         use std::collections::hash_map::DefaultHasher;
         use std::hash::{Hash, Hasher};
 
-        let Some(session) = self.transcript_session() else {
-            return Vec::new();
-        };
+        let session = self.transcript_session().expect("transcript row source");
         let thread_key = ThreadKey::of(session);
         let cache = self.markdown_cache.borrow();
         let stubs = self.history_stubs();
-        let finding =
-            self.remote_selected.is_none() && self.find.open && !self.find.query.trim().is_empty();
-        rows.iter()
-            .map(|row| {
-                let mut hasher = DefaultHasher::new();
-                match row {
-                    session_list::TranscriptRow::History(pos) => {
-                        pos.hash(&mut hasher);
-                        stubs.and_then(|stubs| stubs.get(pos))
-                            .and_then(|stub| stub.title.as_ref()).hash(&mut hasher);
-                    }
-                    session_list::TranscriptRow::Item(turn_index, item_index) => {
-                        let turn = &session.turns[*turn_index];
-                        let key = (turn.index, *item_index);
-                        0u8.hash(&mut hasher);
-                        (hit == Some(key)).hash(&mut hasher);
-                        finding.hash(&mut hasher);
-                        self.expanded_tools.contains(&key).hash(&mut hasher);
-                        match &turn.items[*item_index] {
-                            TurnItem::UserMessage { text }
-                            | TurnItem::AssistantMessage { text } => {
-                                let mine = matches!(
-                                    &turn.items[*item_index],
-                                    TurnItem::UserMessage { .. }
-                                );
-                                (
-                                    0u8,
-                                    mine,
-                                    text.len(),
-                                    cache.row_versions(&thread_key, key),
-                                )
-                                    .hash(&mut hasher);
-                            }
-                            TurnItem::Error { message, .. } => {
-                                (1u8, message.len()).hash(&mut hasher);
-                            }
-                            TurnItem::Command {
-                                command, output, ..
-                            } => {
-                                (2u8, command.len(), output.as_deref().map(str::len))
-                                    .hash(&mut hasher);
-                            }
-                            other => {
-                                (
-                                    3u8,
-                                    std::mem::discriminant(other),
-                                    session_list::item_text(other).map(|text| text.len()),
-                                )
-                                    .hash(&mut hasher);
-                            }
-                        }
-                    }
-                    session_list::TranscriptRow::Attachments { turn, range } => {
-                        (4u8, range.len(), cache.row_versions(&thread_key, (session.turns[*turn].index, range.start)))
+        let mut hasher = DefaultHasher::new();
+        match row {
+            session_list::TranscriptRow::History(pos) => {
+                pos.hash(&mut hasher);
+                stubs.and_then(|stubs| stubs.get(pos))
+                    .and_then(|stub| stub.title.as_ref()).hash(&mut hasher);
+            }
+            session_list::TranscriptRow::Item(turn_index, item_index) => {
+                let turn = &session.turns[*turn_index];
+                let key = (turn.index, *item_index);
+                0u8.hash(&mut hasher);
+                (hit == Some(key)).hash(&mut hasher);
+                self.expanded_tools.contains(&key).hash(&mut hasher);
+                match &turn.items[*item_index] {
+                    TurnItem::UserMessage { text }
+                    | TurnItem::AssistantMessage { text } => {
+                        let mine = matches!(
+                            &turn.items[*item_index],
+                            TurnItem::UserMessage { .. }
+                        );
+                        (
+                            0u8,
+                            mine,
+                            text.len(),
+                            cache.row_versions(&thread_key, key),
+                        )
                             .hash(&mut hasher);
                     }
-                    session_list::TranscriptRow::Pending(id) =>
-                        (5u8, id, cache.row_versions(&thread_key, (u32::MAX, *id))).hash(&mut hasher),
-                    session_list::TranscriptRow::WorkLog { open, .. } => {
-                        (1u8, *open).hash(&mut hasher);
+                    TurnItem::Error { message, .. } => {
+                        (1u8, message.len()).hash(&mut hasher);
                     }
-                    session_list::TranscriptRow::WorkMore { hidden, .. } => {
-                        (2u8, *hidden).hash(&mut hasher);
+                    TurnItem::Command {
+                        command, output, ..
+                    } => {
+                        (2u8, command.len(), output.as_deref().map(str::len))
+                            .hash(&mut hasher);
                     }
-                    session_list::TranscriptRow::WorkItem(turn_index, item_index) => {
-                        let turn = &session.turns[*turn_index];
-                        let key = (turn.index, *item_index);
-                        let active = turn.status.is_active();
-                        3u8.hash(&mut hasher);
-                        (hit == Some(key)).hash(&mut hasher);
-                        finding.hash(&mut hasher);
-                        match &turn.items[*item_index] {
-                            TurnItem::Reasoning { text } => {
-                                let open = hit == Some(key)
-                                    || (self.expand_all_tools
-                                        ^ self.expanded_reasoning
-                                            .contains(&(turn.index, *item_index, active)));
-                                (0u8, open, open.then_some(text.len())).hash(&mut hasher);
-                            }
-                            TurnItem::Command {
-                                command, output, ..
-                            } => {
-                                let open = hit == Some(key)
-                                    || (self.expand_all_tools ^ self.expanded_tools.contains(&key));
-                                (
-                                    1u8,
-                                    open,
-                                    open.then(|| (command.len(), output.as_deref().map(str::len))),
-                                )
-                                    .hash(&mut hasher);
-                            }
-                            other => {
-                                let open = hit == Some(key)
-                                    || (self.expand_all_tools ^ self.expanded_tools.contains(&key));
-                                (
-                                    2u8,
-                                    open,
-                                    open.then(|| {
-                                        session_list::item_text(other).map(|text| text.len())
-                                    }),
-                                )
-                                    .hash(&mut hasher);
-                            }
-                        }
+                    other => {
+                        (
+                            3u8,
+                            std::mem::discriminant(other),
+                            session_list::item_text(other).map(|text| text.len()),
+                        )
+                            .hash(&mut hasher);
                     }
                 }
-                hasher.finish()
-            })
-            .collect()
+            }
+            session_list::TranscriptRow::Attachments { turn, range } => {
+                (4u8, range.len(), cache.row_versions(&thread_key, (session.turns[*turn].index, range.start)))
+                    .hash(&mut hasher);
+            }
+            session_list::TranscriptRow::Pending(id) =>
+                (5u8, id, cache.row_versions(&thread_key, (u32::MAX, *id))).hash(&mut hasher),
+            session_list::TranscriptRow::WorkLog { open, .. } => {
+                (1u8, *open).hash(&mut hasher);
+            }
+            session_list::TranscriptRow::WorkMore { hidden, .. } => {
+                (2u8, *hidden).hash(&mut hasher);
+            }
+            session_list::TranscriptRow::WorkItem(turn_index, item_index) => {
+                let turn = &session.turns[*turn_index];
+                let key = (turn.index, *item_index);
+                let active = turn.status.is_active();
+                3u8.hash(&mut hasher);
+                (hit == Some(key)).hash(&mut hasher);
+                match &turn.items[*item_index] {
+                    TurnItem::Reasoning { text } => {
+                        let open = hit == Some(key)
+                            || (self.expand_all_tools
+                                ^ self.expanded_reasoning
+                                    .contains(&(turn.index, *item_index, active)));
+                        (0u8, open, open.then_some(text.len())).hash(&mut hasher);
+                    }
+                    TurnItem::Command {
+                        command, output, ..
+                    } => {
+                        let open = hit == Some(key)
+                            || (self.expand_all_tools ^ self.expanded_tools.contains(&key));
+                        (
+                            1u8,
+                            open,
+                            open.then(|| (command.len(), output.as_deref().map(str::len))),
+                        )
+                            .hash(&mut hasher);
+                    }
+                    other => {
+                        let open = hit == Some(key)
+                            || (self.expand_all_tools ^ self.expanded_tools.contains(&key));
+                        (
+                            2u8,
+                            open,
+                            open.then(|| {
+                                session_list::item_text(other).map(|text| text.len())
+                            }),
+                        )
+                            .hash(&mut hasher);
+                    }
+                }
+            }
+        }
+        hasher.finish()
     }
 
-    /// 仮想リストの 1 行だけを再計測対象へ戻し、同じ行を読みかけの位置は保ったままにする。
-    fn invalidate_detail_list_row(list: &gpui::ListState, item_ix: usize) {
-        let count = list.item_count();
-        let top = list.logical_scroll_top();
-        let restore = (top.item_ix < count && top.item_ix == item_ix).then_some(top);
-        list.splice(item_ix..item_ix + 1, 1);
-        if let Some(top) = restore {
-            list.scroll_to(top);
-        }
+    pub(crate) fn transcript_item_changed(&mut self, key: (u32, usize)) {
+        self.detail_item_changes.insert(key);
     }
 
     fn prefetch_detail_history(&mut self, hit: Option<(u32, usize)>, cx: &mut Context<Self>) {
@@ -6034,8 +6163,8 @@ impl RootView {
         let last = (first..self.detail_rows.len()).take_while(|&ix|
             ix == first || self.detail_list.bounds_for_item(ix + 1).is_some_and(|bounds| bounds.top() < bottom)
         ).last().unwrap_or(first);
-        let mut turns = self.detail_rows[first..=last].iter()
-            .map(session_list::TranscriptRow::turn_pos)
+        let mut turns = (first..=last).filter_map(|index| self.detail_rows.row(index))
+            .map(|row| row.turn_pos())
             .filter(|&pos| pos != usize::MAX);
         let window = turns.next().map_or(0..0, |first| {
             first.saturating_sub(2)..turns.next_back().unwrap_or(first).saturating_add(3)
@@ -6043,36 +6172,154 @@ impl RootView {
         self.request_history_window(window, cx);
     }
 
+    fn detail_row_source(&self) -> Option<DetailRowSource> {
+        let target = self.transcript_target()?;
+        let pending = self.pending_prompts.get(&target.0).into_iter().flatten()
+            .map(|prompt| (prompt.id, prompt.send_id.clone())).collect();
+        Some(DetailRowSource { target, expand_all: self.expand_all_tools, pending })
+    }
+
+    fn replace_detail_rows(
+        &mut self, rows: &[session_list::TranscriptRow], hit: Option<(u32, usize)>,
+    ) {
+        let old = self.detail_rows.flatten();
+        let top = self.detail_list.logical_scroll_top();
+        let restore = self.history_stubs().and_then(|_| {
+            let previous = old.get(top.item_ix.checked_sub(1)?)?;
+            let pos = previous.turn_pos();
+            if pos == usize::MAX {
+                return None;
+            }
+            let first = rows.iter().position(|row| row.turn_pos() == pos)?;
+            let same = rows[first..].iter()
+                .take_while(|row| matches!(row.turn_pos(), candidate if candidate == pos || candidate == usize::MAX))
+                .position(|row| row.same_slot(previous));
+            Some(gpui::ListOffset {
+                item_ix: first + same.unwrap_or(0) + 1,
+                offset_in_item: same.map_or(px(0.), |_| top.offset_in_item),
+            })
+        });
+        let prefix = old.iter().zip(rows).take_while(|(a, b)| a.same_slot(b)).count();
+        let suffix = old[prefix..].iter().rev().zip(rows[prefix..].iter().rev())
+            .take_while(|(a, b)| a.same_slot(b)).count();
+        if prefix + suffix < old.len() || prefix + suffix < rows.len() {
+            let range = prefix + 1..old.len() - suffix + 1;
+            let replace_pending = old.get(top.item_ix.saturating_sub(1)).is_some_and(|row|
+                matches!(row, session_list::TranscriptRow::Pending(_)))
+                && rows.get(top.item_ix.saturating_sub(1)).is_some_and(|row|
+                    matches!(row, session_list::TranscriptRow::Item(..) | session_list::TranscriptRow::Attachments { .. }));
+            self.detail_list.splice(range.clone(), rows.len() - prefix - suffix);
+            if replace_pending && range.contains(&top.item_ix) {
+                self.detail_list.scroll_to(top);
+            }
+        }
+        // An owned history window can materialize several rows in place of a placeholder.
+        if let Some(top) = restore.filter(|_| old != rows) {
+            self.detail_list.scroll_to(top);
+        }
+        let unchanged = old.iter().zip(rows).take(prefix).enumerate()
+            .chain((rows.len() - suffix..rows.len()).zip(old[old.len() - suffix..].iter().zip(&rows[rows.len() - suffix..])));
+        let mut retained = HashMap::new();
+        for (index, (previous, current)) in unchanged {
+            if let Some(&stamp) = self.detail_row_stamps.get(previous) {
+                if stamp == self.detail_row_stamp(current, hit) {
+                    retained.insert(current.clone(), stamp);
+                } else {
+                    session_list::invalidate_list_row(&self.detail_list, index + 1);
+                }
+            }
+        }
+        self.detail_row_stamps = retained;
+    }
+
+    fn sync_detail_rows(&mut self, key: Option<&ThreadKey>, hit: Option<(u32, usize)>) {
+        let source = self.detail_row_source();
+        let list = self.detail_list_key.as_ref().filter(|listed| Some(*listed) == key)
+            .map(|_| self.detail_list.clone());
+        let mut items = std::mem::take(&mut self.detail_item_changes);
+        let mut work = std::mem::take(&mut self.detail_work_changes);
+        if source != self.detail_row_source {
+            if source.as_ref().map(|source| &source.target.0)
+                != self.detail_row_source.as_ref().map(|source| &source.target.0)
+            {
+                self.detail_list_hit = None;
+            }
+            if let Some(source) = &source {
+                let key = &source.target.0;
+                let latest = self.transcript_session().and_then(|session| session.turns.last())
+                    .map(|turn| (session_list::WorkLogTurn::from(turn), turn.status.is_active()));
+                if let Some((turn, active)) = latest {
+                    if active || self.work_logs.contains_key(key) {
+                        self.work_logs.entry(key.clone()).or_default().observe_latest(turn, active);
+                    }
+                }
+                let previous = self.detail_row_source.as_ref().filter(|previous|
+                    previous.target.0 == source.target.0 && previous.expand_all == source.expand_all
+                        && previous.pending.is_empty() && source.pending.is_empty())
+                    .map(|previous| previous.target.1.clone());
+                let patched = list.as_ref().zip(previous.as_ref())
+                    .is_some_and(|(list, previous)| self.patch_history_rows(previous, list, hit));
+                if !patched {
+                    let session = self.transcript_session().expect("transcript source");
+                    let plan = self.transcript_plan(session);
+                    let logs = self.selected_work_logs();
+                    let mut rows = plan.and_then(|plan| plan.default_rows(self.expand_all_tools, hit, logs))
+                        .map(Arc::unwrap_or_clone)
+                        .unwrap_or_else(|| session_list::windowed_rows(
+                            session, self.expand_all_tools, hit, logs, self.history_stubs(), plan,
+                        ));
+                    if let Some((session, prompts)) = self.list.selected_session()
+                        .filter(|session| self.remote_selected.is_none() && key == &ThreadKey::of(session))
+                        .zip(self.pending_prompts.get_mut(key))
+                    {
+                        pending_prompt::reconcile_prompts(session, prompts, &mut rows);
+                        if prompts.is_empty() {
+                            self.pending_prompts.remove(key);
+                        }
+                    }
+                    if list.is_some() {
+                        self.replace_detail_rows(&rows, hit);
+                    }
+                    let session = self.transcript_session().expect("transcript source");
+                    self.detail_rows = session_list::TranscriptRows::new(session, rows, self.transcript_plan(session));
+                }
+            } else {
+                if let Some(list) = &list {
+                    list.splice(1..list.item_count(), 0);
+                    self.detail_list_hit = None;
+                    self.detail_row_stamps.clear();
+                }
+                self.detail_rows = Default::default();
+            }
+            self.detail_row_source = self.detail_row_source();
+        }
+        let current_work = hit.and_then(|hit| self.detail_rows.work_at(hit));
+        if hit != self.detail_row_hit {
+            let previous_work = self.detail_row_hit.and_then(|hit| self.detail_rows.work_at(hit));
+            work.extend(previous_work);
+            work.extend(current_work);
+            items.extend(self.detail_row_hit);
+            items.extend(hit);
+        }
+        let logs = key.and_then(|key| self.work_logs.get(key));
+        for work in work {
+            self.detail_rows.update_work(work, current_work, self.expand_all_tools, logs, list.as_ref());
+        }
+        if let Some(list) = &list {
+            for item in items {
+                if let Some(index) = self.detail_rows.index_of(item) {
+                    session_list::invalidate_list_row(list, index + 1);
+                }
+            }
+        }
+        self.detail_row_hit = hit;
+    }
+
     fn render_detail(&mut self, content_width: gpui::Pixels, cx: &mut Context<Self>) -> gpui::AnyElement {
         let _span = ui_diagnostics::span("render.transcript");
         let key = self.displayed_key();
         let hit = self.transcript_hit();
-        if let Some(key) = &key {
-            let latest = self.transcript_session().or_else(|| self.hermes.transcript())
-                .and_then(|session| session.turns.last())
-                .map(|turn| (session_list::WorkLogTurn::from(turn), turn.status.is_active()));
-            if let Some((turn, active)) = latest {
-                if active || self.work_logs.contains_key(key) {
-                    self.work_logs.entry(key.clone()).or_default().observe_latest(turn, active);
-                }
-            }
-        }
-        let mut rows = self.transcript_session().map_or_else(Arc::default, |session| {
-            let plan = self.transcript_plan(session);
-            let logs = self.selected_work_logs();
-            plan.and_then(|plan| plan.default_rows(self.expand_all_tools, hit, logs)).unwrap_or_else(|| {
-                Arc::new(session_list::windowed_rows(session, self.expand_all_tools, hit, logs, self.history_stubs(), plan))
-            })
-        });
-        if let Some((session, prompts)) = self.list.selected_session()
-            .filter(|session| self.remote_selected.is_none() && key.as_ref() == Some(&ThreadKey::of(session)))
-            .and_then(|session| self.pending_prompts.get_mut(key.as_ref()?).map(|prompts| (session, prompts)))
-        {
-            pending_prompt::reconcile_prompts(session, prompts, Arc::make_mut(&mut rows));
-            if prompts.is_empty() {
-                self.pending_prompts.remove(key.as_ref().unwrap());
-            }
-        }
+        self.sync_detail_rows(key.as_ref(), hit);
         let scroll_to_sent = self.scroll_to_sent_prompt.take().is_some_and(|(sent_key, _)| key.as_ref() == Some(&sent_key));
         let mut detail = div().id("detail").debug_selector(|| "detail".into())
             .tab_group()
@@ -6083,93 +6330,24 @@ impl RootView {
         let offset: f32 = self.detail_scroll.offset().y.into();
         let max: f32 = self.detail_scroll.max_offset().height.into();
         let windowed = self.history_stubs().is_some();
-        let virtualized = rows.len() > 32 || (key.is_some() && self.detail_list_key == key)
-            || self.history_stubs().is_some_and(|stubs| !stubs.is_empty());
+        let virtualized = key.is_some() && (self.detail_rows.len() > 32 || self.detail_list_key == key
+            || self.history_stubs().is_some_and(|stubs| !stubs.is_empty()));
         let follow_work_log = std::mem::take(&mut self.follow_work_log);
-        let stamps = if virtualized {
-            self.detail_row_stamps(&rows, hit)
-        } else {
-            Vec::new()
-        };
         let away;
+        detail = detail.when(self.find.open, |detail| detail.child(self.render_find_bar(content_width, cx)));
         if virtualized {
-            let rows_changed = rows != self.detail_rows;
-            let stamps_changed = stamps != self.detail_row_stamps;
             if self.detail_list_key != key {
                 self.detail_list_key = key.clone();
-                self.detail_list.reset(rows.len() + 1);
+                self.detail_list.reset(self.detail_rows.len() + 1);
+                self.detail_row_stamps.clear();
                 self.detail_list_hit = None;
                 let previous = self.detail_follow.last_key.borrow_mut().take();
                 if key.as_ref().map(|key| &key.0) == previous.as_ref() && max > 0.0 && offset + max > 1.0 {
-                    // The old viewport stored pixels. Keep the reader near that position
-                    // when the transcript first crosses the virtualization threshold.
+                    // Keep the reader near the old viewport when a transcript first becomes a list.
                     let previous_count = 32.0;
                     let item_ix = (previous_count * (-offset / max)).floor() as usize;
                     self.detail_list.scroll_to(gpui::ListOffset { item_ix, offset_in_item: px(0.) });
                 }
-            } else if rows_changed {
-                let old = &self.detail_rows;
-                let top = self.detail_list.logical_scroll_top();
-                let restore = windowed.then(|| {
-                    let previous = old.get(top.item_ix.checked_sub(1)?)?;
-                    let pos = previous.turn_pos();
-                    if pos == usize::MAX {
-                        return None;
-                    }
-                    let first = rows.iter().position(|row| row.turn_pos() == pos)?;
-                    let same = rows[first..].iter()
-                        .take_while(|row| matches!(row.turn_pos(), candidate if candidate == pos || candidate == usize::MAX))
-                        .position(|row| row.same_slot(previous));
-                    Some(gpui::ListOffset {
-                        item_ix: first + same.unwrap_or(0) + 1,
-                        offset_in_item: same.map_or(px(0.), |_| top.offset_in_item),
-                    })
-                }).flatten();
-                let prefix = old.iter().zip(rows.iter()).take_while(|(a, b)| a.same_slot(b)).count();
-                let suffix = if prefix < old.len() || prefix < rows.len() {
-                    let suffix = old[prefix..].iter().rev().zip(rows[prefix..].iter().rev())
-                        .take_while(|(a, b)| a.same_slot(b)).count();
-                    let range = prefix + 1..old.len() - suffix + 1;
-                    let top = self.detail_list.logical_scroll_top();
-                    let replace_pending = old.get(top.item_ix.saturating_sub(1)).is_some_and(|row|
-                        matches!(row, session_list::TranscriptRow::Pending(_)))
-                        && rows.get(top.item_ix.saturating_sub(1)).is_some_and(|row|
-                            matches!(row, session_list::TranscriptRow::Item(..) | session_list::TranscriptRow::Attachments { .. }));
-                    self.detail_list.splice(range.clone(), rows.len() - prefix - suffix);
-                    if replace_pending && range.contains(&top.item_ix) {
-                        self.detail_list.scroll_to(top);
-                    }
-                    suffix
-                } else {
-                    0
-                };
-                if let Some(top) = restore {
-                    self.detail_list.scroll_to(top);
-                }
-                for index in 0..prefix {
-                    if self.detail_row_stamps.get(index) != stamps.get(index) {
-                        Self::invalidate_detail_list_row(&self.detail_list, index + 1);
-                    }
-                }
-                for suffix_offset in 0..suffix {
-                    let old_index = old.len() - suffix + suffix_offset;
-                    let new_index = rows.len() - suffix + suffix_offset;
-                    if self.detail_row_stamps.get(old_index) != stamps.get(new_index) {
-                        Self::invalidate_detail_list_row(&self.detail_list, new_index + 1);
-                    }
-                }
-            } else if stamps_changed {
-                for (index, stamp) in stamps.iter().enumerate() {
-                    if self.detail_row_stamps.get(index) != Some(stamp) {
-                        Self::invalidate_detail_list_row(&self.detail_list, index + 1);
-                    }
-                }
-            }
-            if rows_changed {
-                self.detail_rows = rows;
-            }
-            if stamps_changed {
-                self.detail_row_stamps = stamps;
             }
             if follow_work_log {
                 self.detail_list.scroll_to(gpui::ListOffset {
@@ -6178,9 +6356,7 @@ impl RootView {
             }
             if hit != self.detail_list_hit {
                 if let Some(hit) = hit {
-                    if let Some(index) = self.transcript_session().and_then(|session|
-                        self.detail_rows.iter().position(|row| row.matches(session, hit)))
-                    {
+                    if let Some(index) = self.detail_rows.index_of(hit) {
                         self.detail_list.scroll_to(gpui::ListOffset { item_ix: index + 1, offset_in_item: px(0.) });
                         self.detail_list_hit = Some(hit);
                     }
@@ -6196,7 +6372,6 @@ impl RootView {
                 self.detail_list.scroll_to(gpui::ListOffset { item_ix: self.detail_list.item_count(), offset_in_item: px(0.) });
             }
             away = self.detail_list.logical_scroll_top().item_ix < self.detail_list.item_count();
-            let rows = self.detail_rows.clone();
             let root = cx.entity();
             let measure_root = root.clone();
             let scroll_root = root.downgrade();
@@ -6252,14 +6427,18 @@ impl RootView {
                 gpui::list(self.detail_list.clone(), move |index, _, cx| {
                     root.update(cx, |root, cx| {
                         // リストの内在幅の計測でも、吹き出しの割合は会話の幅を基準にする。
+                        let (gap, content) = if index == 0 {
+                            (crate::theme::SP_3, root.render_transcript_header(cx).into_any_element())
+                        } else {
+                            let row = root.detail_rows.row(index - 1).expect("virtual transcript row");
+                            let content = root.render_transcript_rows(std::slice::from_ref(&row), None, cx);
+                            let stamp = root.detail_row_stamp(&row, root.transcript_hit());
+                            let gap = row.gap_before();
+                            root.detail_row_stamps.insert(row, stamp);
+                            (gap, content)
+                        };
                         div().w_full().px(crate::theme::SP_4)
-                            .child(div().w(content_width).mx_auto()
-                                .pt(if index == 0 { crate::theme::SP_3 } else { rows[index - 1].gap_before() })
-                                .child(if index == 0 {
-                                    root.render_transcript_header(cx).into_any_element()
-                                } else {
-                                    root.render_transcript_rows(&rows[index - 1..index], cx)
-                                }))
+                            .child(div().w(content_width).mx_auto().pt(gap).child(content))
                             .into_any_element()
                     })
                 }).flex_1().w_full().min_h_0().pb(crate::theme::SP_4)
@@ -6267,6 +6446,14 @@ impl RootView {
         } else {
             self.detail_list_key = None;
             self.detail_row_stamps.clear();
+            let rows = self.detail_rows.flatten();
+            let find_scroll = if hit != self.detail_list_hit {
+                self.detail_list_hit = hit;
+                hit.and_then(|hit| self.detail_rows.index_of(hit))
+                    .map(|row| (row, self.detail_scroll.clone()))
+            } else {
+                None
+            };
             let follow = self.detail_follow.step(key.map(|key| key.0), offset, max) || follow_work_log || scroll_to_sent;
             away = !follow && offset + max > 1.;
             if follow {
@@ -6283,7 +6470,7 @@ impl RootView {
                 div().flex().flex_col().flex_shrink_0().w(content_width).min_w_0()
                     .min_h_full().pt_3().pb_4()
                     .child(self.render_transcript_header(cx))
-                    .when(!rows.is_empty(), |content| content.child(self.render_transcript_rows(&rows, cx))),
+                    .when(!rows.is_empty(), |content| content.child(self.render_transcript_rows(&rows, find_scroll, cx))),
             ));
         }
         let theme = Theme::current();
@@ -6307,7 +6494,7 @@ impl RootView {
 
     fn thread_header_data(&self) -> ThreadHeaderData<'_> {
         let remote = self.selected_remote();
-        let session = self.transcript_session();
+        let session = if self.displaying_hermes() { None } else { self.transcript_session() };
         let live = match remote {
             Some((remote, thread)) if remote.connected() => remote.panel.threads.iter().find(|info| &info.thread_id == thread),
             Some(_) => None,
@@ -6353,6 +6540,7 @@ impl RootView {
         let can_interrupt = (self.file_view().is_some() || self.progress_turn().is_none())
             && live.is_some_and(|info| info.status == hisyocode_core::agent::SessionStatus::Running);
         let can_stop = live.is_some_and(|info| !info.status.is_exited());
+        let worktree = if remote.is_none() { session.and_then(|session| self.child_worktree_project(session)) } else { None };
         div()
             .id("detail-header")
             .debug_selector(|| "detail-header".into())
@@ -6390,12 +6578,13 @@ impl RootView {
                     })
                     .child(div().id("thread-header-controls").flex().items_center().gap_1().min_w_0()
                         .overflow_x_scroll()
-                        .when(remote.is_none(), |controls| controls.child(
-                            icon_button("find.open", Icon::Search, "検索", ButtonVariant::Ghost,
-                                self.find.open, true, theme)
-                                .debug_selector(|| "find.open".into())
-                                .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
-                                    root.activate_from_button("find.open", window, cx);
+                        .when(session.is_some(), |controls| controls.child(self.render_find_button(cx)))
+                        .when_some(worktree, |controls, project| controls.child(
+                            icon_button("child-worktree", Icon::Folder, "worktree", ButtonVariant::Ghost, false, true, theme)
+                                .debug_selector(|| "child-worktree".into())
+                                .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                                    root.last_error = root.inspect_child_worktree(project.clone()).err();
+                                    cx.notify();
                                 }))))
                         .child(self.render_terminal_toggle(cx))
                         .child(self.render_right_panel_toggle(cx))
@@ -6789,17 +6978,7 @@ impl RootView {
     }
 
     fn progress_turn(&self) -> Option<&hisyocode_core::session::Turn> {
-        if self.displaying_web_plugin() {
-            return None;
-        }
-        let session = if self.displaying_hermes() {
-            self.hermes.transcript()
-        } else if let Some((remote, thread)) = self.selected_remote() {
-            remote.session(thread)
-        } else {
-            self.list.selected_session()
-        };
-        session?.turns.last().filter(|turn| turn.status.is_active())
+        self.transcript_session()?.turns.last().filter(|turn| turn.status.is_active())
     }
 
     fn visible_live_durations(&self) -> Option<&live_duration::LiveDurations> {
@@ -6843,17 +7022,18 @@ impl RootView {
         reconnecting.then(|| row.child("接続中…"))
     }
 
-    fn render_transcript_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let _span = ui_diagnostics::span("render.transcript.header");
+    fn render_find_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        icon_button("find.open", Icon::Search, "検索", ButtonVariant::Ghost,
+            self.find.open, true, Theme::current())
+            .debug_selector(|| "find.open".into())
+            .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
+                root.activate_from_button("find.open", window, cx);
+            }))
+    }
+
+    fn render_find_bar(&self, width: gpui::Pixels, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::current();
-        let mut body = div().flex().flex_col().flex_1().min_w_0().w_full();
-        if self.displaying_web_plugin() { return body.child(self.render_web_plugin_body(cx)); }
-        if self.displaying_hermes() { return body.child(self.render_hermes_transcript(cx)); }
-        if let Some((remote, thread)) = self.selected_remote() {
-            return body.when_some(remote.session(thread), |body, session| {
-                body.child(session_list::session_detail_header(session, &[], cx))
-            });
-        }
+        let mut body = div().w(width).min_w_0().flex_shrink_0();
         if self.find.open {
             body = body.child(
                 div()
@@ -6899,6 +7079,7 @@ impl RootView {
                     .child(
                         div()
                             .id("find-prev")
+                            .debug_selector(|| "find-prev".into())
                             .px_2()
                             .py_1()
                             .rounded(px(6.))
@@ -6913,6 +7094,7 @@ impl RootView {
                     .child(
                         div()
                             .id("find-next")
+                            .debug_selector(|| "find-next".into())
                             .px_2()
                             .py_1()
                             .rounded(px(6.))
@@ -6954,6 +7136,20 @@ impl RootView {
                         )),
                 );
             }
+        }
+        body
+    }
+
+    fn render_transcript_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let _span = ui_diagnostics::span("render.transcript.header");
+        let theme = Theme::current();
+        let mut body = div().flex().flex_col().flex_1().min_w_0().w_full();
+        if self.displaying_web_plugin() { return body.child(self.render_web_plugin_body(cx)); }
+        if self.displaying_hermes() { return body.child(self.render_hermes_transcript(cx)); }
+        if let Some((remote, thread)) = self.selected_remote() {
+            return body.when_some(remote.session(thread), |body, session| {
+                body.child(session_list::session_detail_header(session, &[], cx))
+            });
         }
         if let Some(session) = self.list.selected_session() {
             if let Some(git) = self.git_status.as_ref().filter(|_| session.cwd == self.git_status_cwd) {
@@ -8324,13 +8520,13 @@ impl RootView {
                                         theme,
                                     )
                                     .debug_selector(|| "confirm-no".into())
-                                    .child(SharedString::from("キャンセル"))
+                                    .child(if pending.command == "worktree.inspect" { "閉じる" } else { "キャンセル" })
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                         let _ = this.dispatch("palette.close");
                                         cx.notify();
                                     })),
                                 )
-                                .child(
+                                .when(pending.command != "worktree.inspect", |row| row.child(
                                     crate::ui::button_shell(
                                         "confirm-yes",
                                         yes_variant,
@@ -8339,12 +8535,12 @@ impl RootView {
                                         theme,
                                     )
                                     .debug_selector(|| "confirm-yes".into())
-                                    .child(SharedString::from("実行"))
+                                    .child(if pending.command == "worktree.remove" { "削除" } else { "実行" })
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                         let _ = this.dispatch("confirm");
                                         cx.notify();
                                     })),
-                                )
+                                ))
                         }),
                 )
         } else {
@@ -8614,6 +8810,57 @@ const TRANSCRIPT_OVERDRAW: gpui::Pixels = px(256.);
 
 #[cfg(test)]
 pub(super) use tests::session as test_session;
+
+#[cfg(test)]
+pub(crate) fn assert_displayed_transcript_find(
+    cx: &mut gpui::TestAppContext, root: RootView, first: (u32, usize), second: (u32, usize),
+) {
+    let clock = cx.executor();
+    let (view, cx) = cx.add_window_view(|_, _| root);
+    let draw = |cx: &mut gpui::VisualTestContext| cx.update(crate::ui_diagnostics::draw_for_bounds);
+    cx.simulate_resize(size(px(960.), px(720.)));
+    draw(cx);
+    let search_button = cx.debug_bounds("find.open").expect("search button");
+    cx.simulate_click(search_button.center(), gpui::Modifiers::default());
+    assert!(view.read_with(cx, |root, _| root.find.open));
+    cx.simulate_keystrokes("escape ctrl-f");
+    view.update(cx, |root, cx| {
+        assert!(root.find.open);
+        root.type_text("検索対象");
+        cx.notify();
+    });
+    draw(cx);
+    cx.run_until_parked();
+    clock.advance_clock(Duration::from_millis(40));
+    cx.run_until_parked();
+    draw(cx);
+    let assert_hit = |cx: &mut gpui::VisualTestContext, hit: (u32, usize), status: &str| {
+        draw(cx);
+        let bounds = cx.debug_bounds("find-current-hit").expect("highlighted match");
+        let viewport = view.read_with(cx, |root, _| {
+            assert_eq!(root.detail_list_hit, Some(hit));
+            assert_eq!(root.find.status(), status);
+            if root.detail_list_key.is_some() {
+                root.detail_list.viewport_bounds()
+            } else {
+                root.detail_scroll.bounds()
+            }
+        });
+        assert!(bounds.top() < viewport.bottom() && bounds.bottom() > viewport.top(),
+            "match {hit:?} at {bounds:?} outside {viewport:?}");
+    };
+    assert_hit(cx, first, "1 / 2");
+
+    let next = cx.debug_bounds("find-next").expect("next after jump");
+    cx.simulate_click(next.center(), gpui::Modifiers::default());
+    draw(cx);
+    assert_hit(cx, second, "2 / 2");
+
+    let previous = cx.debug_bounds("find-prev").expect("previous after jump");
+    cx.simulate_click(previous.center(), gpui::Modifiers::default());
+    draw(cx);
+    assert_hit(cx, first, "1 / 2");
+}
 
 #[cfg(test)]
 mod tests {
@@ -10513,6 +10760,55 @@ mod tests {
         assert_eq!(offset(cx), (43, 43));
     }
 
+    #[test]
+    fn transcript_find_and_work_log_updates_keep_the_index_and_scroll_anchor() {
+        for messages in [128, 65_536] {
+            let mut row = session("indexed-rows", "作業", TurnStatus::Completed);
+            row.turns[0].items = vec![
+                TurnItem::Reasoning { text: "最初の一致".into() },
+                TurnItem::AssistantMessage { text: "発言".into() },
+                TurnItem::Reasoning { text: "次の一致".into() },
+                TurnItem::AssistantMessage { text: "発言".into() },
+                TurnItem::OtherTool { name: "別の作業".into() },
+            ];
+            row.turns[0].items.extend((0..messages).map(|_| TurnItem::AssistantMessage {
+                text: "発言".into(),
+            }));
+            let work = session_list::WorkLogKey::new(&row.turns[0], 2);
+            let mut root = RootView::with_sessions(vec![row]);
+            root.list.select(0);
+            let key = root.displayed_key().unwrap();
+            root.sync_detail_rows(Some(&key), None);
+            let index_storage = root.detail_rows.storage();
+            let initial = root.detail_rows.len();
+            root.detail_list_key = Some(key.clone());
+            root.detail_list.reset(initial + 1);
+            let anchor = (0, 5 + messages / 2);
+            let top = gpui::ListOffset { item_ix: root.detail_rows.index_of(anchor).unwrap() + 1, offset_in_item: px(3.) };
+            root.detail_list.scroll_to(top);
+
+            let start = Instant::now();
+            for step in 0..512 {
+                let hit = (0, if step % 2 == 0 { 0 } else { 2 });
+                let previous = (0, 2 - hit.1);
+                root.sync_detail_rows(Some(&key), Some(hit));
+                assert!(root.detail_rows.index_of(hit).is_some());
+                assert!(root.detail_rows.index_of(previous).is_none());
+                root.toggle_work_log(work, false);
+                root.sync_detail_rows(Some(&key), Some(hit));
+                assert_eq!(root.detail_list.item_count(), initial + 3);
+                root.toggle_work_log(work, true);
+                root.sync_detail_rows(Some(&key), Some(hit));
+                assert_eq!(root.detail_list.item_count(), initial + 2);
+                assert_eq!(root.detail_rows.storage(), index_storage);
+                let offset = root.detail_list.logical_scroll_top();
+                assert_eq!(offset.item_ix, root.detail_rows.index_of(anchor).unwrap() + 1);
+                assert_eq!(offset.offset_in_item, px(3.));
+            }
+            eprintln!("transcript messages={messages} find moves=512 work log toggles=1024 elapsed={:?}", start.elapsed());
+        }
+    }
+
     #[gpui::test]
     fn streaming_work_log_keeps_the_reader_on_an_older_entry(cx: &mut gpui::TestAppContext) {
         let (view, cx) = cx.add_window_view(|_, _| {
@@ -11645,6 +11941,44 @@ mod tests {
         root.select_key(&child);
         assert_eq!(root.visible_sidebar_keys(), [parent, child]);
         std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[gpui::test]
+    fn child_worktree_header_shows_missing_path_without_delete(cx: &mut gpui::TestAppContext) {
+        let unique = temp_home("child-worktree");
+        let path = hisyocode_core::sys::home_dir().join(".hisyocode").join("worktrees")
+            .join(unique.file_name().unwrap()).join("child");
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut child = session("h-child", "子の作業", TurnStatus::Completed);
+            child.parent = Some(hisyocode_core::session::SessionId("h-parent".into()));
+            child.cwd = Some(path.clone());
+            let mut inherited = child.clone();
+            inherited.id.0 = "h-inherited".into();
+            inherited.parent = Some(child.id.clone());
+            let mut root = RootView::with_sessions(vec![child, inherited]);
+            root.fill.prefs.thread_info.visible = false;
+            root.list.select(0);
+            root
+        });
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        let button = cx.debug_bounds("child-worktree").unwrap().center();
+        cx.simulate_click(button, gpui::Modifiers::default());
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        view.read_with(cx, |root, _| {
+            let pending = root.pending_confirm.as_ref().unwrap();
+            assert_eq!(pending.detail, format!("{}\nフォルダが見つからない", path.display()));
+            assert!(root.pending_child_worktree.is_none());
+        });
+        assert!(cx.debug_bounds("confirm-yes").is_none());
+        let close = cx.debug_bounds("confirm-no").unwrap().center();
+        cx.simulate_click(close, gpui::Modifiers::default());
+        view.update(cx, |root, _| {
+            assert!(root.pending_confirm.is_none());
+            root.select_key(&ThreadKey("codex/h-inherited".into()));
+            let selected = root.transcript_session().unwrap();
+            assert_eq!(selected.id.0, "h-inherited");
+            assert!(root.child_worktree_project(selected).is_none());
+        });
     }
 
     pub(super) fn temp_home(name: &str) -> std::path::PathBuf {

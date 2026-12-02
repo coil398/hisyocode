@@ -14,7 +14,7 @@ pub(crate) struct PendingPrompt {
     pub(crate) item: TurnItem,
     pub(crate) images: Vec<PathBuf>,
     claude: bool,
-    send_id: Option<String>,
+    pub(super) send_id: Option<String>,
     // Only match items appended after the history visible when sending.
     from: (u32, usize),
 }

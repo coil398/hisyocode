@@ -438,6 +438,10 @@ pub enum AgentEvent {
     ContextCompacted {
         context: Option<crate::session::ContextWindow>,
     },
+    AutoCompactionStarted {
+        used_percent: f64,
+        threshold_percent: u8,
+    },
     CacheCompactionStarted,
     RateLimits {
         snapshot: RateLimitSnapshot,

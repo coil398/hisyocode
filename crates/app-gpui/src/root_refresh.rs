@@ -154,13 +154,39 @@ struct OwnedEntry {
 
 struct WindowedHistory {
     key: ThreadKey,
-    stubs: BTreeMap<usize, TurnStub>,
+    stubs: Arc<BTreeMap<usize, TurnStub>>,
     shell_calls: Arc<[hisyocode_core::subagents::external::Call]>,
     plan: session_list::TranscriptPlan,
     source: std::sync::Weak<Session>,
+    row_window_change: Option<(std::sync::Weak<Session>, Vec<usize>)>,
     progress: Option<TurnProgress>,
     find_query: String,
     archived_hits: Arc<[hisyocode_core::search::SessionHit]>,
+}
+
+fn changed_history_window(
+    previous: &Session, previous_stubs: &BTreeMap<usize, TurnStub>,
+    current: &Session, stubs: &BTreeMap<usize, TurnStub>,
+) -> Option<Vec<usize>> {
+    if previous.turns.len() != current.turns.len() || previous.agent != current.agent
+        || previous.cwd != current.cwd || previous.location != current.location
+    {
+        return None;
+    }
+    let mut turns = Vec::new();
+    for (pos, (before, after)) in previous.turns.iter().zip(&current.turns).enumerate() {
+        let stub_before = previous_stubs.get(&pos);
+        let stub_after = stubs.get(&pos);
+        if before.index != after.index {
+            return None;
+        }
+        if stub_before.is_some() != stub_after.is_some() {
+            turns.push(pos);
+        } else if before != after || stub_before != stub_after {
+            return None;
+        }
+    }
+    Some(turns)
 }
 
 #[derive(PartialEq, Eq)]
@@ -450,7 +476,7 @@ impl RootView {
 
     pub(super) fn history_stubs(&self) -> Option<&BTreeMap<usize, TurnStub>> {
         let history = self.refresh.history.as_ref()?;
-        (self.displayed_key().as_ref() == Some(&history.key)).then_some(&history.stubs)
+        (self.displayed_key().as_ref() == Some(&history.key)).then_some(history.stubs.as_ref())
     }
 
     pub(super) fn history_shell_calls(&self, key: &ThreadKey) -> Option<Arc<[hisyocode_core::subagents::external::Call]>> {
@@ -463,11 +489,25 @@ impl RootView {
         std::ptr::eq(session, history.source.as_ptr()).then_some(&history.plan)
     }
 
-    pub(crate) fn find_target(&self) -> Option<(ThreadKey, u64)> {
-        let session = self.list.selected_session().filter(|_| {
-            self.remote_selected.is_none() && !self.displaying_hermes() && !self.displaying_web_plugin()
-        })?;
-        Some((ThreadKey::of(session), self.refresh.revision))
+    pub(super) fn patch_history_rows(
+        &mut self, previous: &TranscriptRevision, list: &gpui::ListState, hit: Option<(u32, usize)>,
+    ) -> bool {
+        let TranscriptRevision::Snapshot(previous) = previous else { return false };
+        let Some(history) = &self.refresh.history else { return false };
+        let Some((source, turns)) = &history.row_window_change else { return false };
+        let Some(session) = self.list.selected_session() else { return false };
+        if !previous.ptr_eq(source) || !std::ptr::eq(session, history.source.as_ptr()) {
+            return false;
+        }
+        let logs = self.work_logs.get(&history.key);
+        for &pos in turns {
+            let turn = &session.turns[pos];
+            let rows = session_list::windowed_turn_rows(
+                pos, turn, history.stubs.get(&pos), self.expand_all_tools, hit, logs,
+            );
+            self.detail_rows.replace_turn(pos, turn, rows, &history.plan, list, &mut self.detail_row_stamps);
+        }
+        true
     }
 
     pub(crate) fn archived_find_hits(&mut self) -> Arc<[hisyocode_core::search::SessionHit]> {
@@ -674,6 +714,12 @@ impl RootView {
         let window = self.refresh.history.as_ref().filter(|history| history.key == key)
             .map_or(0..0, |_| self.refresh.window.clone());
         let window_after = window.clone();
+        let previous_history = self.refresh.history.as_ref().filter(|history| history.key == key)
+            .and_then(|history| {
+                std::ptr::eq(session, history.source.as_ptr())
+                    .then(|| history.source.upgrade().map(|session| (session, history.stubs.clone())))
+                    .flatten()
+            });
         let thread = session.id.0.clone();
         let agy = self.usage_page.agy.clone();
         let agy_source = is_agy.then(|| (
@@ -716,10 +762,14 @@ impl RootView {
                         let progress = session.turns.last().filter(|turn| turn.status.is_active())
                             .map(TurnProgress::from_turn);
                         let plan = session_list::TranscriptPlan::prepare(&session, Some(&stubs));
+                        let row_window_change = previous_history.and_then(|(previous, previous_stubs)| {
+                            let positions = changed_history_window(&previous, &previous_stubs, &session, &stubs)?;
+                            Some((Arc::downgrade(&previous), positions))
+                        });
                         let session = Arc::new(session);
                         let source = Arc::downgrade(&session);
                         let history = WindowedHistory {
-                            key: background_key, stubs, plan, source, progress, find_query,
+                            key: background_key, stubs: Arc::new(stubs), plan, source, row_window_change, progress, find_query,
                             shell_calls: entry.history.shell_calls().into(),
                             archived_hits: archived_hits.into(),
                         };
@@ -791,11 +841,13 @@ impl RootView {
                     root.refresh.agy_usage_checked = is_agy.then(std::time::Instant::now);
                     if let Some((session, history)) = detail {
                         root.refresh.window = window_after;
+                        let previous_session = root.list.take_detail();
                         root.list.set_detail(session);
                         root.markdown_cache.borrow_mut()
                             .retain_turns(|turn| !history.stubs.contains_key(&(turn as usize)));
-                        root.refresh.history = Some(history);
+                        let previous_history = root.refresh.history.replace(history);
                         root.refresh_find();
+                        cx.background_executor().spawn(async move { drop((previous_session, previous_history)); }).detach();
                     }
                     root.refresh.compact_threshold = threshold;
                     root.refresh_suggestions();
@@ -886,6 +938,14 @@ impl RootView {
             .clone()
             .unwrap_or_else(hisyocode_core::sys::home_dir);
         let cwd = self.active_cwd();
+        let compact_cwd = self.settings_project_path();
+        let compact_projects: BTreeSet<_> = self.list.sessions.iter()
+            .filter(|session| session.context.is_some())
+            .filter_map(|session| {
+                let thread = self.live.thread_info(&session.id.0)?;
+                (!thread.status.is_exited()).then(|| Self::auto_compact_project(session, thread))
+            })
+            .collect();
         let comment_cwd = self
             .list
             .selected_session()
@@ -902,14 +962,27 @@ impl RootView {
         let writes = self.state_writer.as_ref().map(StateWriter::file_revision);
         let saved = self.state_writer.as_ref().and_then(StateWriter::after_pending_files);
         cx.spawn(async move |this, cx| {
-            let mut frame = cx
+            let (mut frame, compact_projects) = cx
                 .background_executor()
                 .spawn(async move {
                     if let Some(saved) = saved {
                         let _ = saved.recv();
                     }
                     let _span = hisyocode_core::dlog::slow("settings.refresh");
-                    let resolved = settings_layers::resolve_in(&home, cwd.as_deref());
+                    let mut resolved = settings_layers::resolve_in(&home, cwd.as_deref());
+                    let compact_projects: BTreeMap<_, _> = compact_projects.into_iter()
+                        .map(|project| {
+                            let enabled = if project == cwd {
+                                resolved.auto_compact.value
+                            } else {
+                                settings_layers::resolve_in(&home, project.as_deref()).auto_compact.value
+                            };
+                            (project, enabled)
+                        })
+                        .collect();
+                    if let Some(path) = compact_cwd.as_deref().filter(|path| Some(*path) != cwd.as_deref()) {
+                        resolved.auto_compact = settings_layers::resolve_in(&home, Some(path)).auto_compact;
+                    }
                     let mut features = extra::get_in(&home);
                     resolved.apply_to(&mut features);
                     let projects = project_meta::load(&home);
@@ -929,7 +1002,7 @@ impl RootView {
                         });
                         crate::settings::PanelData::load(&home, request, prefs.clone(), summary, qr, history_files)
                     });
-                    FrameData {
+                    (FrameData {
                         features,
                         resolved: Some(resolved),
                         projects,
@@ -939,13 +1012,16 @@ impl RootView {
                         settings,
                         model_prefs,
                         default_permission: Some(default_permission),
-                    }
+                    }, compact_projects)
                 })
                 .await;
             let _ = this.update(cx, |root, cx| {
                 root.refresh.frame_busy = false;
-                if root.selection_revision != selection_revision
-                    || root.state_writer.as_ref().map(StateWriter::file_revision) != writes {
+                if root.state_writer.as_ref().map(StateWriter::file_revision) != writes {
+                    return;
+                }
+                root.auto_compact_background(&compact_projects, frame.features.auto_compact_threshold, cx);
+                if root.selection_revision != selection_revision {
                     return;
                 }
                 if root.refresh.project_revision != project_revision {
@@ -968,7 +1044,6 @@ impl RootView {
                 let features = &root.refresh.frame.features;
                 root.sidebar.auto_settle_enabled = features.auto_settle;
                 root.refresh_suggestions();
-                root.auto_compact_background(cx);
                 cx.notify();
             });
         })
@@ -1526,34 +1601,36 @@ impl RootView {
         .detach();
     }
 
-    fn auto_compact_background(&mut self, cx: &mut Context<Self>) {
-        if !self.refresh.frame.features.auto_compact {
-            self.auto_compacted.clear();
-            return;
-        }
-        let targets = self.auto_compact_targets(self.refresh.frame.features.clone());
+    fn auto_compact_background(
+        &mut self, projects: &BTreeMap<Option<PathBuf>, bool>, threshold: u8, cx: &mut Context<Self>,
+    ) {
+        let Some(supervisor) = self.live.supervisor_handle() else { return };
+        let threshold = extra::clamp_compact_threshold(threshold);
+        let targets = self.auto_compact_targets(projects, threshold);
         if targets.is_empty() {
             return;
         }
         self.auto_compacted
-            .extend(targets.iter().map(|(id, _)| id.clone()));
-        let client = self.live.client();
+            .extend(targets.iter().map(|(id, _)| id.0.clone()));
         cx.spawn(async move |this, cx| {
             let results = cx
                 .background_executor()
                 .spawn(async move {
                     targets
                         .into_iter()
-                        .map(|(id, thread)| (id, client.compact(&thread)))
+                        .map(|(id, percent)| (supervisor.compact_automatically(&id, percent, threshold), id))
                         .collect::<Vec<_>>()
                 })
                 .await;
             let _ = this.update(cx, |root, cx| {
-                for (id, result) in results {
-                    if result.is_ok() {
-                        root.did_auto_compact(id);
+                for (result, id) in results {
+                    if matches!(result, Ok(true)) {
+                        root.did_auto_compact();
                     } else {
-                        root.auto_compacted.remove(&id);
+                        root.auto_compacted.remove(&id.0);
+                        if let Err(error) = result {
+                            hisyocode_core::dlog::err("thread.auto_compact", &format!("thread={} {error}", id.0));
+                        }
                     }
                 }
                 cx.notify();
@@ -2428,6 +2505,100 @@ mod owned_watch_tests {
     use std::time::Duration;
 
     #[gpui::test]
+    fn auto_compact_uses_each_project_and_reopens_at_the_same_position(cx: &mut gpui::TestAppContext) {
+        use hisyocode_core::agent::{FakeRule, FakeScript, StartParams, TurnOutcome};
+        use hisyocode_core::session::{ContextWindow, PermissionMode, TurnItem};
+
+        let home = tempfile::tempdir().unwrap();
+        let on = home.path().join("on");
+        let off = home.path().join("off");
+        for (cwd, enabled) in [(&on, true), (&off, false)] {
+            settings_layers::save_patch(&settings_layers::project_path(cwd), &settings_layers::LayerPatch {
+                auto_compact: Some(enabled),
+                ..Default::default()
+            }).unwrap();
+        }
+        let mut script = FakeScript::new("native-auto-compact");
+        script.after_start = vec![
+            AgentEvent::TurnStarted { turn_id: "before".into() },
+            AgentEvent::Item {
+                turn_id: "before".into(), item_id: "answer".into(), phase: ItemPhase::Completed,
+                kind: ItemKind::AgentMessage, text: "圧縮前の返事".into(), exit_code: None, outcome: None,
+            },
+            AgentEvent::ContextWindow { context: ContextWindow {
+                used: 90_500, max: Some(100_000), auto_compact_threshold: None,
+            }},
+            AgentEvent::TurnCompleted { turn_id: "before".into(), outcome: TurnOutcome::Completed },
+        ];
+        script.rules.push(FakeRule {
+            text: "次のターン".into(),
+            events: vec![AgentEvent::TurnCompleted { turn_id: "send".into(), outcome: TurnOutcome::Completed }],
+        });
+        let mut root = RootView::new();
+        root.refresh.home = Some(home.path().to_owned());
+        root.live = LivePanel::fake(script);
+        let supervisor = root.live.supervisor_handle().unwrap();
+        event_replay::persist_supervised(home.path().to_owned(), &supervisor);
+        let start = |cwd| supervisor.start(&ProviderId("fake".into()), StartParams {
+            cwd, additional_folders: Vec::new(), model: None,
+            permission_mode: PermissionMode::Supervised, initial_prompt: None, resume_native_id: None,
+            fork_from_native_id: None, effort: None, location: Location::Native,
+        }).unwrap();
+        let enabled = start(on);
+        let disabled = start(off);
+        root.live.refresh();
+        root.list = SessionList::new([&enabled, &disabled].into_iter().map(|thread| {
+            session_list::load_thread(home.path(), &thread.0, None).unwrap()
+        }).collect());
+        let view = cx.new(|_| root);
+        view.update(cx, |root, cx| {
+            let on = ThreadKey::of(&root.list.sessions[0]);
+            let off = ThreadKey::of(&root.list.sessions[1]);
+            root.select_key(&on);
+            root.refresh_frame(cx);
+            root.select_key(&off);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |root, _| assert!(root.auto_compacted.contains(&enabled.0)));
+
+        for (index, selected_setting) in [(1, false), (0, true)] {
+            view.update(cx, |root, cx| {
+                let key = ThreadKey::of(&root.list.sessions[index]);
+                root.select_key(&key);
+                root.refresh_frame(cx);
+            });
+            cx.run_until_parked();
+            view.read_with(cx, |root, _| {
+                assert_eq!(root.refresh.frame.features.auto_compact, selected_setting);
+                assert!(root.auto_compacted.contains(&enabled.0));
+                assert!(!root.auto_compacted.contains(&disabled.0));
+            });
+        }
+        let (tx, rx) = mpsc::channel();
+        supervisor.subscribe(Arc::new(move |record| {
+            if matches!(&record.event, AgentEvent::TurnCompleted { turn_id, .. } if turn_id == "send") {
+                let _ = tx.send(());
+            }
+        }));
+        supervisor.send(&enabled, "次のターン").unwrap();
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let reopened = session_list::load_thread(home.path(), &enabled.0, None).unwrap();
+        assert_eq!(reopened.turns.len(), 2);
+        assert!(matches!(&reopened.turns[0].items[..],
+            [TurnItem::AssistantMessage { text: before }, TurnItem::Notice { text }]
+                if before == "圧縮前の返事" && text == "自動圧縮を開始（使用率 90.5%・設定 80%）"));
+        let rows = session_list::transcript_rows(&reopened, false, None, None);
+        assert_eq!(rows, [
+            session_list::TranscriptRow::Item(0, 0),
+            session_list::TranscriptRow::Item(0, 1),
+            session_list::TranscriptRow::Item(1, 0),
+        ]);
+        let off = session_list::load_thread(home.path(), &disabled.0, None).unwrap();
+        assert!(matches!(&off.turns[0].items[..], [TurnItem::AssistantMessage { .. }]));
+    }
+
+    #[gpui::test]
     fn composer_send_to_first_bubble(cx: &mut gpui::TestAppContext) {
         use hisyocode_core::agent::{FakeRule, FakeScript, StartParams, TurnOutcome};
         use std::time::Instant;
@@ -2565,9 +2736,10 @@ mod owned_watch_tests {
             }
         };
         settle(cx);
-        view.read_with(cx, |root, _| {
+        let layout_storage = view.read_with(cx, |root, _| {
             assert!(root.history_stubs().unwrap().contains_key(&0));
             assert!(root.list.selected_session().unwrap().turns[0].items.is_empty());
+            root.detail_rows.storage()
         });
 
         cx.update(crate::ui_diagnostics::draw_for_bounds);
@@ -2582,7 +2754,8 @@ mod owned_watch_tests {
             let session = root.list.selected_session().unwrap();
             assert_eq!(session.turns[0].items, [TurnItem::UserMessage { text: "scroll-fixture-0".into() }]);
             assert!(session.turns[20].items.is_empty());
-            assert!(root.detail_rows.contains(&session_list::TranscriptRow::Item(0, 0)));
+            assert!(root.detail_rows.flatten().contains(&session_list::TranscriptRow::Item(0, 0)));
+            assert_eq!(root.detail_rows.storage(), layout_storage);
         });
 
         view.update(cx, |root, cx| {
@@ -2596,7 +2769,8 @@ mod owned_watch_tests {
             let session = root.list.selected_session().unwrap();
             assert!(session.turns[0].items.is_empty());
             assert!(!session.turns[39].items.is_empty());
-            assert!(root.detail_rows.contains(&session_list::TranscriptRow::History(0)));
+            assert!(root.detail_rows.flatten().contains(&session_list::TranscriptRow::History(0)));
+            assert_eq!(root.detail_rows.storage(), layout_storage);
         });
 
         view.update(cx, |root, cx| {
@@ -2611,6 +2785,7 @@ mod owned_watch_tests {
             let session = root.list.selected_session().unwrap();
             assert!(!session.turns[20].items.is_empty());
             assert_eq!(root.detail_list_hit, Some((20, 0)));
+            assert_eq!(root.detail_rows.storage(), layout_storage);
         });
 
         event_replay::append(home.path(), &ThreadEvent {
@@ -2628,7 +2803,7 @@ mod owned_watch_tests {
             view.update(cx, |root, cx| root.poll_owned_list(cx));
             settle(cx);
             if view.read_with(cx, |root, _| {
-                root.detail_rows.contains(&session_list::TranscriptRow::Item(39, 1))
+                root.detail_rows.flatten().contains(&session_list::TranscriptRow::Item(39, 1))
             }) {
                 break;
             }

@@ -545,7 +545,10 @@ impl History {
                 .flatten()
             {
                 if let Some(update) = turn.tool_updates.get(&index) {
-                    tool_updates.insert(items.len(), *update);
+                    tool_updates.insert(items.len(), crate::session::ToolUpdate {
+                        order: update.order, finished: update.finished, operation: update.operation,
+                        outcome: update.outcome, output: None,
+                    });
                 }
                 items.push(tool_preview(&turn.items[index]));
             }
@@ -938,6 +941,7 @@ mod tests {
             AgentEvent::TurnStarted { turn_id: "first".into() },
             AgentEvent::TurnCompleted { turn_id: "first".into(), outcome: TurnOutcome::Completed },
             AgentEvent::CacheCompactionStarted,
+            AgentEvent::AutoCompactionStarted { used_percent: 90.5, threshold_percent: 80 },
         ];
         for index in 0..RECENT_TURNS + 2 {
             let turn_id = format!("later-{index}");
@@ -960,11 +964,15 @@ mod tests {
         assert!(visible.turns[0].items.is_empty());
         let restored = expanded(&history, &path);
         assert_eq!(restored, replay(home.path(), ID).unwrap());
-        let [TurnItem::Attachment { .. }, TurnItem::Hook(run), TurnItem::HookContext(context), TurnItem::Notice { .. }] =
+        let [
+            TurnItem::Attachment { .. }, TurnItem::Hook(run), TurnItem::HookContext(context),
+            TurnItem::Notice { .. }, TurnItem::Notice { text: auto_compaction },
+        ] =
             restored.turns[0].items.as_slice() else { panic!("missing restored startup items") };
         assert_eq!(run.output, "late hook output");
         assert_eq!(run.status, crate::agent::HookStatus::Unknown);
         assert_eq!(context.text, "startup context");
+        assert_eq!(auto_compaction, "自動圧縮を開始（使用率 90.5%・設定 80%）");
         assert_eq!(stubs[&0].hook_items.as_deref().unwrap(), &restored.turns[0].items[1..3]);
     }
 

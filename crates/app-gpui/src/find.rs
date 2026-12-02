@@ -7,7 +7,7 @@ use hisyocode_core::search::{hits_in_session, snippet, Query, SessionHit, Term};
 use hisyocode_core::session::{Session, TurnItem};
 use hisyocode_core::threads::ThreadKey;
 
-use crate::root::RootView;
+use crate::root::{RootView, TranscriptRevision};
 use crate::transcript_cache::{MarkdownCache, SearchText};
 
 #[derive(Default)]
@@ -19,8 +19,8 @@ pub struct FindBar {
     generation: u64,
     dirty: bool,
     debounce: bool,
-    target: Option<(ThreadKey, u64)>,
-    source: Option<(u64, Arc<Session>)>,
+    target: Option<(ThreadKey, TranscriptRevision)>,
+    source: Option<Arc<Session>>,
     job: Option<gpui::Task<()>>,
 }
 
@@ -37,19 +37,18 @@ impl FindBar {
         self.dirty = self.open && !self.query.trim().is_empty();
         if clear || !self.dirty {
             self.hits.clear();
-        }
-        if !self.dirty {
             self.index = 0;
         }
     }
 
-    fn apply(&mut self, generation: u64, hits: Vec<SessionHit>) -> bool {
+    fn apply(&mut self, generation: u64, hits: Vec<SessionHit>) -> Vec<SessionHit> {
         if !self.open || self.generation != generation {
-            return false;
+            return hits;
         }
-        self.index = self.index.min(hits.len().saturating_sub(1));
-        self.hits = hits;
-        true
+        self.index = self.current()
+            .and_then(|current| hits.binary_search_by_key(&(current.turn, current.item), |hit| (hit.turn, hit.item)).ok())
+            .unwrap_or_else(|| self.index.min(hits.len().saturating_sub(1)));
+        std::mem::replace(&mut self.hits, hits)
     }
 
     pub fn next(&mut self) {
@@ -81,12 +80,12 @@ impl FindBar {
 
 impl RootView {
     pub(crate) fn refresh_find(&mut self) {
-        let target = self.find_target();
-        let clear = self.find.target != target;
-        self.find.target = target;
-        if clear {
+        let target = self.find.open.then(|| self.transcript_target()).flatten();
+        let clear = self.find.target.as_ref().map(|(key, _)| key) != target.as_ref().map(|(key, _)| key);
+        if self.find.target != target {
             self.find.source = None;
         }
+        self.find.target = target;
         self.find.invalidate(clear);
     }
 
@@ -98,7 +97,7 @@ impl RootView {
     }
 
     pub(crate) fn sync_find(&mut self, cx: &mut Context<Self>) {
-        if self.find.open && self.find.target != self.find_target() {
+        if self.find.open && self.find.target != self.transcript_target() {
             self.refresh_find();
         }
         if !std::mem::take(&mut self.find.dirty) || !self.find.open {
@@ -111,19 +110,18 @@ impl RootView {
             if debounce {
                 cx.background_executor().timer(Duration::from_millis(40)).await;
             }
-            let Ok(Some((session, display, query, archived, revision))) = root.update(cx, |root, _| {
-                if !root.find.open || root.find.generation != generation || root.find_target() != target {
+            let Ok(Some((session, display, query, archived))) = root.update(cx, |root, _| {
+                if !root.find.open || root.find.generation != generation || root.transcript_target() != target {
                     return None;
                 }
                 root.find.debounce = false;
-                let revision = root.list.detail_revision;
-                if root.find.source.as_ref().is_none_or(|(captured, _)| *captured != revision) {
-                    root.find.source = root.list.selected_snapshot().map(|session| (revision, session));
+                if root.find.source.is_none() {
+                    root.find.source = root.transcript_snapshot();
                 }
-                let (_, session) = root.find.source.clone()?;
+                let session = root.find.source.clone()?;
                 let display = root.markdown_cache.borrow().search_text(&ThreadKey::of(&session));
                 let archived = root.archived_find_hits();
-                Some((session, display, root.find.query.clone(), archived, revision))
+                Some((session, display, root.find.query.clone(), archived))
             }) else { return };
             let hits = cx.background_executor().spawn(async move {
                 search(&session, display.as_deref(), &query, &archived)
@@ -132,9 +130,12 @@ impl RootView {
                 if !root.find.open || root.find.generation != generation {
                     return;
                 }
-                if root.find_target() == target && root.list.detail_revision == revision {
-                    root.find.apply(generation, hits);
+                if root.transcript_target() == target {
+                    let previous = root.find.apply(generation, hits);
                     root.find.job = None;
+                    if !previous.is_empty() {
+                        cx.background_executor().spawn(async move { drop(previous); }).detach();
+                    }
                 } else {
                     root.refresh_find();
                 }
@@ -263,9 +264,10 @@ mod tests {
         cx.run_until_parked();
         view.update(cx, |root, _| {
             assert_eq!(root.find.current().unwrap().item, 0);
-            assert!(!root.find.apply(old_generation, vec![SessionHit {
+            let rejected = root.find.apply(old_generation, vec![SessionHit {
                 turn: 0, item: 1, snippet: "old result".into(),
-            }]));
+            }]);
+            assert_eq!(rejected[0].snippet, "old result");
             assert_eq!(root.find.current().unwrap().item, 0);
         });
     }
@@ -332,7 +334,7 @@ mod tests {
             bar.open = true;
             let display = cache.search_text(&ThreadKey::of(&session));
             let hits = search(&session, display.as_deref(), &bar.query, &[]);
-            assert!(bar.apply(bar.generation, hits));
+            bar.apply(bar.generation, hits);
             let hit = bar.current().unwrap();
             assert_eq!(hit.item, 2);
             assert!(hit.snippet.contains("a bold word in a.rs:42"));
@@ -347,7 +349,7 @@ mod tests {
         assert_eq!(bar.status(), "スレッド内を検索");
         bar.query = "ミドルウェア".into();
         let hits = search(&session, None, &bar.query, &[]);
-        assert!(bar.apply(bar.generation, hits));
+        bar.apply(bar.generation, hits);
         assert_eq!(bar.hits.len(), 1);
         assert_eq!(bar.status(), "1 / 1");
         bar.next();
@@ -355,7 +357,7 @@ mod tests {
         bar.query.push_str("zzz");
         bar.invalidate(true);
         let hits = search(&session, None, &bar.query, &[]);
-        assert!(bar.apply(bar.generation, hits));
+        bar.apply(bar.generation, hits);
         assert!(bar.hits.is_empty());
         assert_eq!(bar.status(), "0 件");
         bar.close();

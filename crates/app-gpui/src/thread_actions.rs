@@ -1,5 +1,7 @@
 //! Actions shared by the thread header and sidebar context menu.
 
+use std::borrow::Cow;
+use std::path::{Path, PathBuf};
 use std::{cell::Cell, rc::Rc};
 
 use gpui::prelude::*;
@@ -10,6 +12,7 @@ use hisyocode_core::agent::{Capabilities, ProviderId, StartParams, ThreadId};
 use hisyocode_core::handoff::{self, Budget};
 use hisyocode_core::session::{Session, TurnItem};
 use hisyocode_core::threads::{AutoSettle, Placement, ThreadKey};
+use hisyocode_core::tool_view;
 
 use super::{PendingConfirm, RootView, SidebarContext, Theme, keys};
 
@@ -116,6 +119,7 @@ impl RootView {
             ("detail.cards", "詳細カードを出す"),
             ("thread.compact", "会話を圧縮する"),
             ("thread.export", "会話を書き出す"),
+            ("thread.exportMessages", "発言だけ書き出す"),
             ("detail.cycleTools", if tools_open { "ツールをすべて閉じる" } else { "ツールをすべて開く" }),
         ]);
         if !key.0.starts_with('@') {
@@ -360,31 +364,62 @@ impl RootView {
         self.displayed_key().is_some_and(|key| self.sidebar_session(&key).is_some())
     }
 
-    pub(super) fn export_thread(&mut self) -> Result<(), String> {
+    pub(super) fn export_thread(&mut self, messages_only: bool) -> Result<(), String> {
         let key = self.displayed_key().ok_or("未選択")?;
         let session = self.sidebar_session(&key).ok_or("会話を読み込んでいない")?;
-        let full = self.owned_history_for(session);
-        let session = full.as_ref().unwrap_or(session);
-        let mut text = format!("# {}\n", self.presented_title(session));
-        for turn in &session.turns {
-            for item in &turn.items {
-                match item {
-                    TurnItem::UserMessage { text: message } => text.push_str(&format!("\n## ユーザー\n\n{message}\n")),
-                    TurnItem::AssistantMessage { text: message } => text.push_str(&format!("\n## エージェント\n\n{message}\n")),
-                    _ => {}
-                }
-            }
-        }
+        let title = self.presented_title(session).to_owned();
+        let history = self.owned_history_target(session).map(|home| {
+            (home.to_owned(), session.id.0.clone(), self.live.supervisor_handle())
+        });
+        let snapshot = if history.is_none() {
+            self.selected_remote().and_then(|(remote, thread)| remote.session_ref(thread))
+                .or_else(|| self.list.selected_snapshot())
+        } else {
+            None
+        };
         let home = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
-        let dir = home.join(".hisyocode").join("exports");
-        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-            .map_err(|err| err.to_string())?.as_nanos();
-        let path = dir.join(format!("thread-{}-{stamp}.md", std::process::id()));
-        std::fs::create_dir_all(dir).map_err(|err| err.to_string())?;
-        std::fs::write(&path, text).map_err(|err| err.to_string())?;
-        self.fill.note(format!("会話を書き出した {}", path.display()));
-        self.last_thread_export = Some(path);
-        Ok(())
+        let export_title = title.clone();
+        self.serial_command("export.thread", move || {
+            use hisyocode_core::{dlog, event_replay, events};
+
+            let started = std::time::Instant::now();
+            let mode = if messages_only { "messages" } else { "conversation" };
+            dlog::kv("thread.export.start", &[("thread", &key.0), ("mode", mode)]);
+            let result: Result<_, String> = (|| {
+                let session = if let Some((home, id, supervisor)) = history {
+                    let session = event_replay::replay_with_supervisor(&home, &id, supervisor.as_ref())
+                        .map_err(|error| format!("履歴を読めない: {error}"))?;
+                    if session.turns.is_empty() && !events::log_path(&home, &id)?.is_file() {
+                        return Err("履歴が見つからない".into());
+                    }
+                    std::sync::Arc::new(session)
+                } else {
+                    snapshot.ok_or("履歴を読めない")?
+                };
+                let text = thread_markdown(&export_title, &session, messages_only);
+                let dir = home.join(".hisyocode").join("exports");
+                let path = save_thread_markdown(&dir, &text)
+                    .map_err(|error| format!("保存できない: {error}"))?;
+                dlog::kv("thread.export.done", &[
+                    ("thread", &key.0), ("mode", mode),
+                    ("turns", &session.turns.len().to_string()), ("bytes", &text.len().to_string()),
+                    ("ms", &started.elapsed().as_millis().to_string()),
+                ]);
+                Ok(path)
+            })();
+            if let Err(error) = &result {
+                dlog::kv("thread.export.failed", &[
+                    ("thread", &key.0), ("mode", mode), ("error", error),
+                    ("ms", &started.elapsed().as_millis().to_string()),
+                ]);
+            }
+            result
+        }, move |root, result| {
+            let path = result.map_err(|error| format!("「{title}」を書き出せなかった（{error}）"))?;
+            root.fill.note(format!("「{title}」を書き出した {}", path.display()));
+            root.last_thread_export = Some(path);
+            Ok(())
+        })
     }
 
     pub(super) fn fork_thread(&mut self) -> Result<(), String> {
@@ -476,6 +511,96 @@ impl RootView {
     }
 }
 
+fn thread_markdown(title: &str, session: &Session, messages_only: bool) -> String {
+    use crate::session_list::{file_change_text, tool_status_in_turn};
+
+    let mut text = format!("# {title}\n");
+    for turn in &session.turns {
+        for (index, item) in turn.items.iter().enumerate() {
+            match item {
+                TurnItem::UserMessage { text: message } => {
+                    let message = if messages_only { without_attachment_refs(message) } else { message };
+                    if !message.is_empty() {
+                        text.push_str(&format!("\n## ユーザー\n\n{message}\n"));
+                    }
+                }
+                TurnItem::AssistantMessage { text: message } => {
+                    text.push_str(&format!("\n## エージェント\n\n{message}\n"));
+                }
+                TurnItem::Attachment { path } if !messages_only => {
+                    text.push_str("\n## 添付\n");
+                    append_export_code(&mut text, &path.to_string_lossy());
+                }
+                _ if !messages_only => {
+                    let stored_output = turn.tool_updates.get(&index).and_then(|update| update.output.as_deref());
+                    let (heading, input, output) = match item {
+                        TurnItem::Command { command, output, .. } => {
+                            ("コマンド", Cow::Borrowed(command.as_str()), output.as_deref())
+                        }
+                        TurnItem::FileChange { path, additions, deletions } => {
+                            ("ファイル変更", file_change_text(path, *additions, *deletions).into(), stored_output)
+                        }
+                        TurnItem::McpCall { server, tool } => ("MCP", format!("{server} / {tool}").into(), stored_output),
+                        TurnItem::OtherTool { name } => ("ツール", Cow::Borrowed(name.as_str()), stored_output),
+                        _ => continue,
+                    };
+                    text.push_str(&format!("\n## {heading}\n"));
+                    append_export_code(&mut text, &input);
+                    text.push_str("\n### 結果\n");
+                    if let Some(status) = tool_status_in_turn(turn, index) {
+                        text.push_str(&format!("\n{}\n", tool_view::command_summary("", &status, &None)));
+                    } else if output.is_none() {
+                        text.push_str("\n結果不明\n");
+                    }
+                    if let Some(output) = output {
+                        append_export_code(&mut text, output);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    text
+}
+
+fn append_export_code(text: &mut String, value: &str) {
+    text.push('\n');
+    for line in value.lines() {
+        text.push_str("    ");
+        text.push_str(line);
+        text.push('\n');
+    }
+}
+
+// The composer appends a section per attachment type, separated by blank lines.
+fn without_attachment_refs(mut message: &str) -> &str {
+    loop {
+        let (body, section) = message.rsplit_once("\n\n").unwrap_or(("", message));
+        let Some((heading, paths)) = section.split_once('\n') else { break };
+        if !matches!(heading, "添付:" | "添付画像:") || paths.is_empty()
+            || !paths.lines().all(|path| path.starts_with('/') || path.starts_with("\\\\")
+                || matches!(path.as_bytes(), [b'A'..=b'Z' | b'a'..=b'z', b':', b'/' | b'\\', ..]))
+        {
+            break;
+        }
+        message = body;
+    }
+    message
+}
+
+fn save_thread_markdown(dir: &Path, text: &str) -> std::io::Result<PathBuf> {
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .map_err(std::io::Error::other)?.as_nanos();
+    std::fs::create_dir_all(dir)?;
+    let path = dir.join(format!("thread-{}-{stamp}.md", std::process::id()));
+    let tmp = path.with_extension("tmp");
+    if let Err(error) = std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, &path)) {
+        let _ = std::fs::remove_file(tmp);
+        return Err(error);
+    }
+    Ok(path)
+}
+
 fn thread_menu_surface(theme: Theme) -> gpui::Div {
     div().occlude().flex().flex_col().w(MENU_WIDTH).p_1().rounded(crate::theme::R_MD)
         .bg(rgb(theme.card)).border_1().border_color(rgb(theme.line_strong))
@@ -497,6 +622,90 @@ fn session_provider(session: &hisyocode_core::session::Session) -> ProviderId {
 mod tests {
     use super::*;
     use hisyocode_core::session::TurnStatus;
+
+    #[test]
+    fn markdown_export_keeps_attachments_and_tool_results_in_item_order() {
+        use hisyocode_core::agent::{AgentEvent, ItemKind, ItemOutcome, ItemPhase, ThreadEvent, TurnOutcome};
+
+        let item = |item_id: &str, kind, phase, text: &str, outcome| AgentEvent::Item {
+            turn_id: "turn".into(), item_id: item_id.into(), kind, phase, text: text.into(),
+            exit_code: None, outcome,
+        };
+        let result_kind = || ItemKind::Other { name: "tool_result".into() };
+        let home = tempfile::tempdir().unwrap();
+        let id = ThreadId("h-export".into());
+        let events = [
+            AgentEvent::Attachment { path: "/tmp/before.png".into() },
+            AgentEvent::TurnStarted { turn_id: "turn".into() },
+            item("user", ItemKind::UserMessage, ItemPhase::Completed,
+                "確認して\n\n添付:\nC:\\work\\notes.md\n\n添付画像:\n/tmp/inline.png", None),
+            item("search", ItemKind::ToolCall, ItemPhase::Started, r#"Search {"query":"answer"}"#, None),
+            item("search", result_kind(), ItemPhase::Completed, "結果1\n```\n結果2", None),
+            item("exec", ItemKind::Command, ItemPhase::Started, "cat missing", None),
+            item("exec", result_kind(), ItemPhase::Completed, "No such file", Some(ItemOutcome::Failed)),
+            AgentEvent::Attachment { path: "/tmp/after.png".into() },
+            item("assistant", ItemKind::AgentMessage, ItemPhase::Completed, "報告", None),
+            AgentEvent::TurnCompleted { turn_id: "turn".into(), outcome: TurnOutcome::Completed },
+        ];
+        for (i, event) in events.into_iter().enumerate() {
+            hisyocode_core::event_replay::append(home.path(), &ThreadEvent {
+                thread_id: id.clone(), seq: i as u64 + 1, at_ms: i as u64, event,
+            }).unwrap();
+        }
+        let session = hisyocode_core::event_replay::replay(home.path(), &id.0).unwrap();
+        let full = thread_markdown("確認", &session, false);
+        let expected = ["/tmp/before.png", "確認して", "C:\\work\\notes.md", "/tmp/inline.png", "Search",
+            "    結果1\n    ```\n    結果2", "cat missing", "失敗", "No such file", "/tmp/after.png", "報告"];
+        let offsets: Vec<_> = expected.iter().map(|part| full.find(part).unwrap_or_else(|| panic!("missing {part}"))).collect();
+        assert!(offsets.windows(2).all(|pair| pair[0] < pair[1]));
+        assert_eq!(thread_markdown("確認", &session, true), "# 確認\n\n## ユーザー\n\n確認して\n\n## エージェント\n\n報告\n");
+        assert_eq!(without_attachment_refs("添付:\n説明します"), "添付:\n説明します");
+        assert_eq!(without_attachment_refs("本文\n\n添付:\n\\\\server\\share\\notes.md"), "本文");
+    }
+
+    #[gpui::test]
+    fn markdown_export_reports_the_original_conversation_after_switching(cx: &mut gpui::TestAppContext) {
+        let home = tempfile::tempdir().unwrap();
+        let blocked_home = home.path().join("not-a-directory");
+        std::fs::write(&blocked_home, "").unwrap();
+        let view = cx.new(|_| {
+            let mut root = RootView::with_sessions(vec![
+                super::super::tests::session("export-a", "元の会話", TurnStatus::Completed),
+                super::super::tests::session("export-b", "別の会話", TurnStatus::Completed),
+            ]);
+            root.desktop_services = true;
+            root.term_base = Some(home.path().to_owned());
+            root.list.select(1);
+            root
+        });
+        view.update(cx, |root, cx| {
+            let target = ThreadKey::of(&root.list.sessions[0]);
+            assert!(root.thread_menu_items(&target).other.iter().any(|item| item.0 == "thread.exportMessages"));
+            root.run_thread_menu_action(&target, "thread.exportMessages").unwrap();
+            assert!(root.last_thread_export.is_none());
+            assert!(!home.path().join(".hisyocode/exports").exists());
+            root.drive_manual_jobs(cx);
+            root.list.select(1);
+        });
+        cx.run_until_parked();
+        let saved = view.read_with(cx, |root, _| {
+            assert!(root.fill.status.as_deref().unwrap().starts_with("「元の会話」を書き出した"));
+            root.last_thread_export.clone().unwrap()
+        });
+        assert!(std::fs::read_to_string(&saved).unwrap().starts_with("# 元の会話\n"));
+
+        view.update(cx, |root, cx| {
+            root.term_base = Some(blocked_home);
+            root.dispatch("thread.export").unwrap();
+            root.drive_manual_jobs(cx);
+            root.list.select(0);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |root, _| {
+            assert!(root.last_error.as_deref().unwrap().starts_with("「別の会話」を書き出せなかった"));
+            assert_eq!(root.last_thread_export.as_ref(), Some(&saved));
+        });
+    }
 
     #[gpui::test]
     fn header_submenu_flips_with_the_measured_parent_position(cx: &mut gpui::TestAppContext) {
@@ -619,7 +828,8 @@ mod tests {
         root.type_text("変更後");
         root.dispatch("confirm").unwrap();
         assert_eq!(root.sidebar.store.threads[&target].title.as_deref(), Some("変更後"));
-        root.term_base = Some(std::env::temp_dir().join("context-menu-export"));
+        let home = tempfile::tempdir().unwrap();
+        root.term_base = Some(home.path().to_owned());
         root.run_thread_menu_action(&target, "thread.export").unwrap();
         let export = root.last_thread_export.as_ref().unwrap();
         assert!(std::fs::read_to_string(export).unwrap().starts_with("# 変更後\n"));

@@ -305,6 +305,7 @@ pub fn commands() -> &'static [(&'static str, &'static str)] {
         ("titles.setInstructions", "タイトルの指示文を編集"),
         ("git.login", "Git ホストへログイン"),
         ("thread.export", "会話を書き出す"),
+        ("thread.exportMessages", "発言だけ書き出す"),
         ("thread.fork", "会話をフォーク"),
         ("thread.rollback", "会話を巻き戻す"),
         ("thread.compact", "会話を圧縮する"),
