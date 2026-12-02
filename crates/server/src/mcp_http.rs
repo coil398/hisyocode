@@ -1225,6 +1225,18 @@ mod tests {
                 },
             ],
         });
+        script.rules.push(FakeRule {
+            text: "failed".into(),
+            events: vec![
+                AgentEvent::Status { status: RunStatus::Running },
+                AgentEvent::TurnStarted { turn_id: "3".into() },
+                AgentEvent::TurnCompleted {
+                    turn_id: "3".into(),
+                    outcome: TurnOutcome::Failed { message: "x".into() },
+                },
+                AgentEvent::Status { status: RunStatus::Idle },
+            ],
+        });
         let client = Client::start(Authorization::memory(), script);
         let mut workspaces = hisyocode_core::workspaces::Workspaces::default();
         workspaces.put(hisyocode_core::workspaces::Workspace {
@@ -1322,6 +1334,45 @@ mod tests {
             )["reason"],
             "timeout"
         );
+        let failed = ok(&supervised, "thread_launch", json!({"workspace":1,"provider":"fake","prompt":"failed"}));
+        let failed_id = failed["thread_id"].as_str().unwrap();
+        let failed_wait = ok(&read, "thread_wait", json!({"thread_id":failed_id,"after_seq":0,"timeout_ms":2000}));
+        assert_eq!(failed_wait["reason"], "turn_end");
+        assert_eq!(failed_wait["last_error"], "x");
+        let failed_list = ok(&read, "thread_list", json!({"workspace":1,"state":"要対応","limit":10}));
+        let failed_row = failed_list["threads"].as_array().unwrap().iter().find(|row| row["thread_id"] == failed_id).unwrap();
+        assert_eq!(failed_row["state"], "要対応");
+        assert_eq!(failed_row["last_error"], "x");
+        let failed_read = ok(&read, "thread_read", json!({"thread_id":failed_id}));
+        assert_eq!(failed_read["state"], "要対応");
+        assert_eq!(failed_read["last_error"], "x");
+        let saved_id = ThreadId(failed_id.into());
+        hisyocode_core::event_replay::persist(
+            &home,
+            &hisyocode_core::agent::ThreadEvent {
+                thread_id: saved_id,
+                seq: 1,
+                at_ms: 1,
+                event: AgentEvent::TurnCompleted {
+                    turn_id: "3".into(),
+                    outcome: TurnOutcome::Failed { message: "x".into() },
+                },
+            },
+            Some(&hisyocode_core::event_replay::MetaHint {
+                agent: "fake".into(),
+                cwd: Some(home.to_string_lossy().into_owned()),
+                location: Some(hisyocode_core::agent::location::Location::Native),
+                title: Some("failed".into()),
+                ..Default::default()
+            }),
+        ).unwrap();
+        assert_eq!(ok(&supervised, "thread_stop", json!({"thread_id":failed_id}))["ok"], true);
+        let restarted = Client::start(Authorization::memory(), FakeScript::new("restarted"));
+        let restarted_read = restarted.auth.issue_bearer("reader", Scope::Read, restarted.now()).unwrap();
+        let after_restart = restarted.call(&restarted_read, "thread_list", json!({"workspace":1,"limit":10}));
+        let rows = &after_restart["structuredContent"]["threads"];
+        let saved = rows.as_array().unwrap().iter().find(|row| row["thread_id"] == failed_id).unwrap_or_else(|| panic!("{after_restart}"));
+        assert!(saved["last_error"].is_null());
         assert_eq!(
             client.call(&read, "thread_stop", json!({"thread_id":id}))["isError"],
             true

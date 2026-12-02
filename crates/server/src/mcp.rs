@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use hisyocode_core::{
     agent::{
         location::Location, AgentEvent, ApprovalDecision, ApprovalKind, ApprovalRequest,
-        ProviderId, SessionStatus, StartParams, Supervisor, ThreadId, ThreadInfo,
+        ProviderId, SessionStatus, StartParams, Supervisor, ThreadId, ThreadInfo, TurnOutcome,
     },
     event_replay::{self, ThreadMeta},
     session::{PermissionMode, Session},
@@ -712,8 +712,8 @@ fn list(supervisor: &Supervisor, home: &Path, args: List) -> Result<Value, Strin
     live.sort_by_key(|info| std::cmp::Reverse(info.started_at_ms));
     let mut rows = Vec::new();
     let limit = args.limit.unwrap_or(50).clamp(1, 200);
-    let mut append = |meta: ThreadMeta, status: SessionStatus| {
-        let state = State::from_status(status);
+    let mut append = |meta: ThreadMeta, status: SessionStatus, last_error: Option<String>| {
+        let state = state_with_error(status, last_error.is_some());
         let key = event_replay::session_from_events(&meta.thread_id, Some(&meta), &[]);
         if hisyocode_core::threads::is_deleted(store.threads.get(&ThreadKey::of(&key))) {
             return false;
@@ -732,25 +732,27 @@ fn list(supervisor: &Supervisor, home: &Path, args: List) -> Result<Value, Strin
         {
             rows.push(json!({
                 "thread_id":meta.thread_id,"provider":meta.agent,"title":meta.title,"folder":meta.cwd,
-                "location":meta.location,"workspace":workspace,"state":state,"status":status
+                "location":meta.location,"workspace":workspace,"state":state,"status":status,
+                "last_error":last_error
             }));
         }
         rows.len() >= limit
     };
-    for (meta, status) in live
+    for (meta, status, status_info) in live
         .iter()
-        .filter_map(|info| live_meta(supervisor, info).map(|meta| (meta, display_status(info))))
+        .filter_map(|info| live_meta(supervisor, info).map(|meta| (meta, display_status(info), Some(info))))
         .chain(
             event_replay::list_thread_ids(home)
                 .into_iter()
                 .filter(|id| !live.iter().any(|i| &i.thread_id.0 == id))
                 .filter_map(|id| {
                     event_replay::load_meta(home, &id)
-                        .map(|meta| (meta, SessionStatus::Exited { code: None }))
+                        .map(|meta| (meta, SessionStatus::Exited { code: None }, None))
                 }),
         )
     {
-        if append(meta, status) {
+        let last_error = status_info.and_then(|info| last_error(supervisor, home, &meta.thread_id, Some(info)));
+        if append(meta, status, last_error) {
             break;
         }
     }
@@ -772,11 +774,36 @@ fn read(supervisor: &Supervisor, home: &Path, args: Read) -> Result<Value, Strin
     let status = info
         .as_ref()
         .map_or(SessionStatus::Exited { code: None }, display_status);
+    let last_error = last_error(supervisor, home, &id.0, info.as_ref());
     Ok(json!({
         "thread_id":id,"title":session.title,"folder":session.cwd,"model":session.model,
-        "status":status,"state":State::from_status(status),"pending_approvals":pending,
+        "status":status,"state":state_with_error(status, last_error.is_some()),"last_error":last_error,"pending_approvals":pending,
         "turns":&session.turns[offset..end],"offset":offset,"total":total,"next_offset":(end < total).then_some(end)
     }))
+}
+
+fn state_with_error(status: SessionStatus, has_error: bool) -> State {
+    if has_error && matches!(status, SessionStatus::Idle | SessionStatus::Exited { .. }) {
+        State::Action
+    } else {
+        State::from_status(status)
+    }
+}
+
+fn last_error(supervisor: &Supervisor, home: &Path, id: &str, info: Option<&ThreadInfo>) -> Option<String> {
+    let events = if let Some(info) = info {
+        supervisor.events_since(&info.thread_id, 0).ok()?.events
+    } else {
+        hisyocode_core::events::load(home, id).ok()?
+    };
+    let outcome = events.iter().rev().find_map(|entry| match &entry.event {
+        AgentEvent::TurnCompleted { outcome, .. } => Some(outcome),
+        _ => None,
+    })?;
+    match outcome {
+        TurnOutcome::Failed { message } => Some(message.clone()),
+        TurnOutcome::Completed | TurnOutcome::Interrupted => None,
+    }
 }
 
 fn launch(
@@ -997,8 +1024,17 @@ fn wait(
         };
         if let Some(reason) = reason {
             let page = &events[..events.len().min(200)];
+            let outcome = page.iter().rev().find_map(|event| match &event.event {
+                AgentEvent::TurnCompleted { outcome, .. } => Some(outcome),
+                _ => None,
+            });
+            let last_error = outcome.and_then(|outcome| match outcome {
+                TurnOutcome::Failed { message } => Some(message.clone()),
+                TurnOutcome::Completed | TurnOutcome::Interrupted => None,
+            });
             return Ok(
                 json!({"reason":reason, "status":display_status(&info), "events":page,
+                "last_error":last_error,
                 "next_seq":page.last().map_or(after, |event| event.seq),
                 "has_more":page.len() < events.len(), "truncated":window.truncated}),
             );
