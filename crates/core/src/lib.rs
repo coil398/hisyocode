@@ -93,6 +93,7 @@ pub mod presets;
 pub mod file_seen;
 pub mod announce;
 pub mod review_guide;
+pub mod provider_install;
 pub mod provider_login;
 pub mod provider_status;
 pub mod provider_update;

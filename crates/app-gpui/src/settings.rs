@@ -2163,6 +2163,9 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                     "opencode" => "https://opencode.ai/docs/",
                     _ => "",
                 };
+                let can_install = hisyocode_core::provider_login::from_name(&provider)
+                    .is_some_and(|kind| hisyocode_core::provider_install::installable(kind, &location));
+                let (install_location, install_provider) = (location.clone(), provider.clone());
                 let version = version.map(str::to_owned);
                 div().flex().flex_col().flex_shrink_0()
                     .child(setting_row(
@@ -2175,12 +2178,20 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                                 setting_value(status_text, theme).id(SharedString::from(format!("provider-status-{key}")))
                                     .when_some(version, |status, version| status.tooltip(theme::tooltip(version)))
                             ))
-                            .when(not_installed && !install_url.is_empty(), |row| row.child(
+                            .when(not_installed && (can_install || !install_url.is_empty()), |row| row.child({
+                                let (location, provider) = (install_location, install_provider);
                                 ui::compact_button(SharedString::from(format!("provider-install-{key}")), "インストール",
                                     ButtonVariant::Secondary, false, true, theme)
-                                    .tooltip(theme::tooltip("公式のインストール手順を開く"))
-                                    .on_click(move |_, _, cx| cx.open_url(install_url))
-                            ))
+                                    .when(!can_install, |button| button.tooltip(theme::tooltip("公式のインストール手順を開く")))
+                                    .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
+                                        if can_install {
+                                            root.last_error = root.install_provider_at(&provider, location.clone(), cx).err();
+                                            cx.notify();
+                                        } else {
+                                            cx.open_url(install_url);
+                                        }
+                                    }))
+                            }))
                             .when_some(latest, |row, latest| row.child(
                                 div().id(SharedString::from(format!("provider-latest-{key}"))).text_color(rgb(theme.warn))
                                     .tooltip(theme::tooltip(latest.to_owned())).child("更新あり"),

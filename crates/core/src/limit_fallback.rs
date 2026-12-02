@@ -100,7 +100,8 @@ mod tests {
         assert_eq!(second, Some(Step::Model("sonnet".into())));
         let tried = vec!["account:sub".into(), "model:sonnet".into()];
         assert_eq!(next_step(&rule, None, Some("opus"), &tried), None);
-        assert_eq!(next_step(&rule, Some("sub"), Some("sonnet"), &[]), None);
+        assert_eq!(next_step(&rule, Some("sub"), Some("sonnet"), &[]), Some(Step::Account(None)));
+        assert_eq!(next_step(&rule, Some("sub"), Some("sonnet"), &["account:".into()]), None);
     }
 
     #[test]
