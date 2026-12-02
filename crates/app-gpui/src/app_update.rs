@@ -116,9 +116,13 @@ impl RootView {
                         panel.updating = None;
                     }
                 }
-                if let Err(error) = result {
-                    dlog::err("remote.update", &error);
-                    root.last_error = Some(error);
+                match result {
+                    Ok(None) => root.last_error = Some("接続先に新しい版はありませんでした".into()),
+                    Err(error) => {
+                        dlog::err("remote.update", &error);
+                        root.last_error = Some(error);
+                    }
+                    Ok(Some(_)) => {}
                 }
                 cx.notify();
             });

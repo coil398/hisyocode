@@ -2674,7 +2674,7 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                     let id = remote.remote.id.clone();
                     let state = match (&remote.app_version, remote.is_updating()) {
                         (_, true) => format!("{} · 更新中", remote.connection_label()),
-                        (Some(version), false) => format!("{} · {version}", remote.connection_label()),
+                        (Some((version, _)), false) => format!("{} · {version}", remote.connection_label()),
                         (None, false) => remote.connection_label().to_owned(),
                     };
                     let update = remote.outdated() && !remote.is_updating();

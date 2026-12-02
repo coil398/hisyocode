@@ -234,7 +234,7 @@ impl<B: Backend> Loopback<B> {
             "pending.flush" => crate::pending_rpc::flush(&mut self.backend, id, body),
             "app.version" => json_ok(id, serde_json::json!({
                 "version": hisyocode_core::version(),
-                "updatable": hisyocode_core::release_update::supported(),
+                "updatable": hisyocode_core::release_update::supported() && !hisyocode_core::release_update::development(),
             })),
             "app.update" => app_update(id),
             _ => fail(id, "unknown method"),
@@ -635,8 +635,12 @@ fn capabilities(id: String) -> RpcResponse {
 }
 
 /// このアプリの更新を確認し、あれば入れ替えて再起動する。入れ替えは応答のあとも続く。
-fn app_update(id: String) -> RpcResponse {
+/// 確認は通信を待つので、RPC の worker ではなく接続ごとのスレッドから呼ぶ。
+pub(crate) fn app_update(id: String) -> RpcResponse {
     use hisyocode_core::release_update;
+    if release_update::development() {
+        return fail(id, release_update::UNSUPPORTED);
+    }
     if !release_update::supported() {
         return fail(id, release_update::managed()
             .map_or_else(|| release_update::UNSUPPORTED.to_owned(), |name| format!("{name} で更新してください")));

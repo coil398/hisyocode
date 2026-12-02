@@ -773,10 +773,11 @@ impl RemoteAgent {
         agent.call_with_timeout("mcp.call", json!({"scope":scope,"tool":tool,"arguments":args}), Duration::from_secs(45))
     }
 
-    /// つないだ PC の hisyocode のバージョン。
-    pub(crate) fn app_version(&self) -> Result<String, String> {
+    /// つないだ PC の hisyocode のバージョンと、アプリ内で更新できるか。
+    pub(crate) fn app_version(&self) -> Result<(String, bool), String> {
         let value: Value = self.call("app.version", json!({}))?;
-        value.get("version").and_then(Value::as_str).map(str::to_owned).ok_or_else(|| "バージョンが届かない".into())
+        let version = value.get("version").and_then(Value::as_str).map(str::to_owned).ok_or("バージョンが届かない")?;
+        Ok((version, value.get("updatable").and_then(Value::as_bool).unwrap_or(false)))
     }
 
     /// つないだ PC の更新を始める。更新があれば新しいバージョンを返す。
@@ -1031,7 +1032,7 @@ pub(crate) struct RemotePanel {
     refreshing: bool,
     port_forwards: Arc<Mutex<PortForwards>>,
     next_poll_ms: u64,
-    pub(crate) app_version: Option<String>,
+    pub(crate) app_version: Option<(String, bool)>,
     pub(crate) updating: Option<Instant>,
 }
 
@@ -1287,7 +1288,7 @@ pub(crate) struct RemotePoll {
 }
 
 pub(crate) struct RemoteSnapshot {
-    app_version: Option<String>,
+    app_version: Option<(String, bool)>,
     catalog: Option<(Vec<ProviderInfo>, Vec<Location>)>,
     models: Option<Result<Option<ModelCatalog>, String>>,
     history: RemoteHistoryDiff,
@@ -1389,7 +1390,7 @@ impl RemotePanel {
 
     /// この PC より古いバージョンで動いているか。
     pub(crate) fn outdated(&self) -> bool {
-        self.app_version.as_deref().is_some_and(|version| hisyocode_core::release_update::is_older(version, hisyocode_core::version()))
+        self.app_version.as_ref().is_some_and(|(version, updatable)| *updatable && hisyocode_core::release_update::is_older(version, hisyocode_core::version()))
     }
 
     pub(crate) fn is_updating(&self) -> bool {

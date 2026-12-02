@@ -161,9 +161,12 @@ fn valid_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// 名前ごとに別のファイルにする。記号を置き換えた結果が同じ名前どうしを、名前の FNV-1a で分ける。
 fn file_name(name: &str) -> String {
+    let name = name.to_lowercase();
     let stem: String = name.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
-    format!("{stem}.json")
+    let hash = name.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3));
+    format!("{stem}-{hash:016x}.json")
 }
 
 fn explain(issues: &[String]) -> String {
@@ -250,7 +253,9 @@ fn with_accent(base: Theme, accent: u32) -> Theme {
 
 /// 今のカラーセットのアクセント色だけを変えた独自テーマを、ダーク・ライト両方で作る。
 pub fn create_accent(base: ThemePreset, label: &str, accent: u32) -> Result<ThemePreset, String> {
-    let name = format!("{}・{label}", base.label());
+    let base_label = base.label();
+    let original = ACCENTS.iter().find_map(|(accent_label, _)| base_label.strip_suffix(&format!("・{accent_label}"))).unwrap_or(base_label);
+    let name = format!("{original}・{label}");
     let mut saved = None;
     for light in [false, true] {
         saved = Some(store(&dir(), &name, light, with_accent(base.theme(light), accent))?);
@@ -418,6 +423,17 @@ mod tests {
         assert_eq!(loaded[0].name, "テスト");
         assert_eq!(loaded[0].dark, Some(dark));
         assert_eq!(loaded[0].light, Some(light));
+    }
+
+    #[test]
+    fn similar_names_use_separate_files() {
+        assert_ne!(file_name("A B"), file_name("A_B"));
+        assert_eq!(file_name("Abc"), file_name("abc"));
+        let dir = tempfile::tempdir().unwrap();
+        let theme = with_accent(ThemePreset::Default.theme(false), ACCENTS[0].1);
+        store(dir.path(), "A B", false, theme).unwrap();
+        store(dir.path(), "A_B", false, theme).unwrap();
+        assert_eq!(load_dir(dir.path()).len(), 2);
     }
 
     #[test]

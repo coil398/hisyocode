@@ -37,7 +37,7 @@ pub fn managed() -> Option<&'static str> {
 fn managed_by(exe: &Path) -> Option<&'static str> {
     let path = exe.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
     let has = |part: &str| path.contains(part);
-    if has("/caskroom/") || has("/cellar/") || has("/linuxbrew/") || has("/homebrew/") {
+    if has("/cellar/") || has("/linuxbrew/") || has("/homebrew/") {
         Some("Homebrew")
     } else if has("/nix/store/") {
         Some("Nix")
@@ -45,7 +45,7 @@ fn managed_by(exe: &Path) -> Option<&'static str> {
         Some("Scoop")
     } else if has("/winget/packages/") {
         Some("WinGet")
-    } else if path.starts_with("/usr/") || path.starts_with("/opt/") {
+    } else if path.starts_with("/usr/bin/") || path.starts_with("/usr/lib/") {
         Some("パッケージマネージャー")
     } else {
         None
@@ -780,7 +780,7 @@ mod tests {
     #[test]
     fn package_manager_installs_are_recognized_by_path() {
         for (path, name) in [
-            ("/opt/homebrew/Caskroom/hisyocode/0.9.1/hisyocode.app/Contents/MacOS/hisyocode", "Homebrew"),
+            ("/opt/homebrew/Cellar/hisyocode/0.9.1/bin/hisyocode", "Homebrew"),
             ("/home/linuxbrew/.linuxbrew/Cellar/hisyocode/0.9.1/bin/hisyocode", "Homebrew"),
             ("/nix/store/abc-hisyocode/bin/hisyocode", "Nix"),
             ("C:\\Users\\a\\scoop\\apps\\hisyocode\\current\\hisyocode.exe", "Scoop"),
@@ -789,6 +789,8 @@ mod tests {
             assert_eq!(managed_by(Path::new(path)), Some(name), "{path}");
         }
         assert_eq!(managed_by(Path::new("/home/a/.local/bin/hisyocode")), None);
+        assert_eq!(managed_by(Path::new("/opt/hisyocode/hisyocode")), None);
+        assert_eq!(managed_by(Path::new("/usr/local/bin/hisyocode")), None);
         assert_eq!(managed_by(Path::new("/Applications/hisyocode.app/Contents/MacOS/hisyocode")), None);
     }
 

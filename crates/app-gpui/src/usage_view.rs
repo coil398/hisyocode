@@ -2236,7 +2236,7 @@ fn limit_window(index: usize, window: &RateWindow, now: u64, theme: Theme) -> Di
             let (text, color) = match forecast {
                 Forecast::Enough => ("リセットまで足りる見込み".to_owned(), theme.fg[1]),
                 Forecast::Exhausts(ms) => (
-                    format!("このペースだと {} 後に上限", hisyocode_core::session::duration_text(ms)),
+                    format!("このペースだと {}後に上限", hisyocode_core::session::duration_text(ms)),
                     theme.warn,
                 ),
             };

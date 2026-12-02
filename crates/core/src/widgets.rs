@@ -1452,7 +1452,7 @@ fn slack_when(ts: &str) -> String {
         let tod = ((n + 9 * 3600).rem_euclid(86400)) as u64;
         format!("{:02}:{:02}", tod / 3600, (tod % 3600) / 60)
     } else {
-        format!("{}日前", (age / 86400).max(1))
+        format!("{} 日前", (age / 86400).max(1))
     }
 }
 

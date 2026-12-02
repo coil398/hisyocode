@@ -1020,6 +1020,8 @@ fn handle_http_rpc<I, B: Backend + 'static>(
             Ok(body) => crate::json_ok(request.id, body),
             Err(error) => crate::fail(request.id, error),
         }
+    } else if request.method == "app.update" {
+        crate::app_update(request.id)
     } else if request.method == "agent.projectGit" {
         crate::agent_rpc::linked_git(shared.supervisor.as_ref(), request)
     } else {

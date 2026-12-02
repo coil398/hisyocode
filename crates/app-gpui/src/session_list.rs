@@ -2021,7 +2021,7 @@ pub fn usage_text(session: &Session) -> String {
 }
 
 pub(crate) fn token_usage_text(usage: &hisyocode_core::session::TokenUsage) -> String {
-    use hisyocode_core::usage::format_exact_tokens;
+    use hisyocode_core::usage::format_context_tokens;
     let any_nonzero = usage.input != 0
         || usage.cached_input != 0
         || usage.cache_write != 0
@@ -2032,19 +2032,19 @@ pub(crate) fn token_usage_text(usage: &hisyocode_core::session::TokenUsage) -> S
     }
     let mut parts = Vec::new();
     if usage.input != 0 {
-        parts.push(format!("入力 {}", format_exact_tokens(usage.input)));
+        parts.push(format!("入力 {}", format_context_tokens(Some(usage.input))));
     }
     if usage.cached_input != 0 {
-        parts.push(format!("キャッシュ読込 {}", format_exact_tokens(usage.cached_input)));
+        parts.push(format!("キャッシュ読込 {}", format_context_tokens(Some(usage.cached_input))));
     }
     if usage.cache_write != 0 {
-        parts.push(format!("キャッシュ書込 {}", format_exact_tokens(usage.cache_write)));
+        parts.push(format!("キャッシュ書込 {}", format_context_tokens(Some(usage.cache_write))));
     }
     if usage.output != 0 {
-        parts.push(format!("出力 {}", format_exact_tokens(usage.output)));
+        parts.push(format!("出力 {}", format_context_tokens(Some(usage.output))));
     }
     if usage.reasoning != 0 {
-        parts.push(format!("推論 {}", format_exact_tokens(usage.reasoning)));
+        parts.push(format!("推論 {}", format_context_tokens(Some(usage.reasoning))));
     }
     join_meta(parts)
 }

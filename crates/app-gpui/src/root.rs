@@ -10283,7 +10283,7 @@ mod tests {
         draw(cx);
         let card = cx.debug_bounds("context-gauge-hover").unwrap();
         for label in ["コンテキスト 23k / 100k トークン (23.4%)", "自動圧縮 80k トークン",
-            "入力 12,000 · 出力 320", "5 時間 32.0% 使用", "週間 10.0% 使用（リセット あと 7 日）",
+            "入力 12k · 出力 320", "5 時間 32.0% 使用", "週間 10.0% 使用（リセット あと 7 日）",
             "スレッドの費用 $0.44"] {
             let bounds = cx.debug_bounds(label).unwrap_or_else(|| panic!("missing row: {label}"));
             assert!(card.contains(&bounds.center()), "{label}");
