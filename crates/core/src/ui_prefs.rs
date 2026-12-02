@@ -230,6 +230,12 @@ pub struct UiPrefs {
     /// 入力欄で Shift+Enter を送信、Enter を改行にする。既定は Enter で送信。
     #[serde(default)]
     pub shift_enter_sends: bool,
+    /// 既定ブランチを定期的に取得して最新に保つ。
+    #[serde(default)]
+    pub keep_default_fresh: bool,
+    /// スカッシュマージの本文から AI の共著者行を外す。
+    #[serde(default)]
+    pub strip_ai_coauthors: bool,
     #[serde(default)]
     pub cache_compact: CacheCompactPrefs,
     /// Claude の自動圧縮。オフなら hisyocode が起動する Claude にだけ止める設定を渡す。
@@ -272,6 +278,8 @@ impl Default for UiPrefs {
             show_resources: show_resources_by_default(),
             prefer_steer: false,
             shift_enter_sends: false,
+            keep_default_fresh: false,
+            strip_ai_coauthors: false,
             cache_compact: CacheCompactPrefs::default(),
             claude_auto_compact: claude_auto_compact_by_default(),
             composer_wysiwyg: composer_wysiwyg_by_default(),

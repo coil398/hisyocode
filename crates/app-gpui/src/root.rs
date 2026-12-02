@@ -248,6 +248,9 @@ mod thread_actions;
 #[path = "project_git.rs"]
 mod project_git;
 
+#[path = "git_flow_view.rs"]
+mod git_flow_view;
+
 #[path = "queue_view.rs"]
 mod queue_view;
 
@@ -1687,6 +1690,8 @@ impl RootView {
             "thread.retitle" => self.retitle_thread(),
             "thread.rename" => self.rename_thread(),
             "titles.setInstructions" => self.set_title_instructions(),
+            "git.setBranchPrefix" => self.set_branch_prefix(),
+            "git.setBranchInstructions" => self.set_branch_instructions(),
             "git.login" => self.login_git_host(),
             "folder.open" => self.open_folder_from_palette(),
             "files.toggle" => self.toggle_panel_tab(PanelTab::Files),
@@ -5526,6 +5531,24 @@ impl RootView {
         Ok(())
     }
 
+    fn set_branch_prefix(&mut self) -> Result<(), String> {
+        let prefix = self.palette_query();
+        self.save_state_file("preferences.branch.prefix", move || {
+            hisyocode_core::generate::save_branch_prefix(&hisyocode_core::sys::home_dir(), &prefix)
+        })?;
+        self.palette.close();
+        Ok(())
+    }
+
+    fn set_branch_instructions(&mut self) -> Result<(), String> {
+        let instructions = self.palette_query();
+        self.save_state_file("preferences.branch.instructions", move || {
+            hisyocode_core::generate::save_branch_instructions(&hisyocode_core::sys::home_dir(), &instructions)
+        })?;
+        self.palette.close();
+        Ok(())
+    }
+
     fn login_git_host(&mut self) -> Result<(), String> {
         use hisyocode_core::githost;
         let named = githost::host_from_name(&self.palette_query());
@@ -5653,8 +5676,9 @@ impl RootView {
             let cwd = self.pending_merge_cwd.take().ok_or("マージ対象が不明")?;
             let method = hisyocode_core::pr_open::MergeMethod::parse(method)?;
             let expected_head = expected_head.to_owned();
+            let strip_ai = self.fill.prefs.strip_ai_coauthors;
             return self.manual_command("gh.pr.merge", move || {
-                hisyocode_core::pr_open::merge(&cwd, method, &expected_head)
+                hisyocode_core::pr_open::merge(&cwd, method, &expected_head, strip_ai)
             }, Self::report_pr);
         }
         Err("確認するものがありません".into())
@@ -9089,6 +9113,7 @@ impl Render for RootView {
         self.sync_right_panel_content(window, cx);
         if (!self.desktop_services || window.is_window_active()) && !self.settings.open && !self.usage_page.open {
             self.sync_project_git(cx);
+            self.sync_git_flow(cx);
         }
         self.sync_folder_browser(cx);
         self.reset_tool_expansion_for_thread();

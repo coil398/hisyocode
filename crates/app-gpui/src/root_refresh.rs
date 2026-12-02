@@ -1782,6 +1782,48 @@ impl RootView {
         Ok(())
     }
 
+    /// 最初の依頼から付けた仮のブランチ名を、作業内容に合わせた名前へ付け直す。
+    fn start_branch_rename(&mut self, key: &ThreadKey, cx: &mut Context<Self>) {
+        let Some(home) = self.term_base.clone() else { return };
+        let Some(session) = self.list.index_of(key).and_then(|index| self.list.sessions.get(index)) else { return };
+        let Some(input) = self.list.title_inputs.get(key).cloned() else { return };
+        let Some(cwd) = session.cwd.clone().filter(|cwd| hisyocode_core::agent::delegate::is_child_worktree_path(cwd)) else { return };
+        let location = session.location.clone().unwrap_or_default();
+        let agent = session.agent.clone();
+        let native_id = session.id.0.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_executor().spawn(async move {
+                let project = hisyocode_core::terminal::ProjectDirectory::new(&cwd, location.clone())?;
+                let Some(branch) = hisyocode_core::agent::delegate::child_worktree_status(&project)?
+                    .and_then(|status| status.branch) else { return Ok(None) };
+                if !hisyocode_core::generate::is_provisional_branch(&home, &branch, input.first_request()) {
+                    return Ok(None);
+                }
+                let account = hisyocode_core::event_replay::load_meta(&home, &native_id)
+                    .and_then(|meta| meta.account_profile);
+                let slug = titles::TitleCli.generate_branch(
+                    &home, &agent, &location, account.as_deref(), &input,
+                    &hisyocode_core::generate::branch_instructions(&home),
+                ).map_err(str::to_owned)?;
+                let name = format!("{}{slug}", hisyocode_core::generate::branch_prefix(&home));
+                if name == branch {
+                    return Ok(None);
+                }
+                hisyocode_core::project_git::rename_branch(&project, &branch, &name).map(Some)
+            }).await;
+            let _ = this.update(cx, |root, cx| {
+                match result {
+                    Ok(Some(_)) => {
+                        root.project_git.dirty = true;
+                        cx.notify();
+                    }
+                    Ok(None) => {}
+                    Err(error) => hisyocode_core::dlog::err("thread.branch.rename", &error),
+                }
+            });
+        }).detach();
+    }
+
     fn title_candidates(&self) -> impl Iterator<Item = (&Session, ThreadKey)> {
         self.list.sessions.iter().filter(|session| !session.title_from_provider).filter_map(|session| {
             let key = ThreadKey::of(session);
@@ -1799,6 +1841,7 @@ impl RootView {
             let job = self.refresh.title_job.take().expect("polled title job");
             match result {
                 Ok(title) => {
+                    self.start_branch_rename(&job.key, cx);
                     let undo = self.sidebar.store.finish_title(job.key, title, job.explicit, self.sidebar.now_ms);
                     self.sidebar.persist_title_change(undo);
                     self.palette.invalidate_search();

@@ -129,6 +129,14 @@ impl RootView {
             "thread.snoozeUntilReset" => self.snooze_until_reset(),
             "features.toggleWorking" => self.toggle_working(),
             "features.toggleSendKey" => self.toggle_send_key(),
+            "git.toggleKeepDefaultFresh" => {
+                self.fill.prefs.keep_default_fresh ^= true;
+                self.save_ui_preferences()
+            }
+            "git.toggleStripAiCoauthor" => {
+                self.fill.prefs.strip_ai_coauthors ^= true;
+                self.save_ui_preferences()
+            }
             "features.toggleCacheCompact" => {
                 self.fill.prefs.cache_compact.enabled ^= true;
                 self.save_ui_preferences()

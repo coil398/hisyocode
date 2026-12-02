@@ -173,6 +173,15 @@ fn push(project: &ProjectDirectory) -> Result<(), String> {
     .map_err(short_error)
 }
 
+fn sync(project: &ProjectDirectory) -> Result<String, String> {
+    if state(project)?.upstream.is_none() {
+        return push(project).map(|()| "送信しました".into());
+    }
+    let pulled = pull(project)?;
+    push(project)?;
+    Ok(if pulled == "最新です" { "同期しました".into() } else { pulled })
+}
+
 fn default_branch(project: &ProjectDirectory) -> Option<String> {
     let head = git(project, &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]).ok().map(text)?;
     head.strip_prefix("origin/").map(str::to_owned)
@@ -257,9 +266,7 @@ pub fn run(project: &ProjectDirectory, action: &Action) -> Result<String, String
     let started = std::time::Instant::now();
     let result = match action {
         Action::Pull => pull(project),
-        Action::Sync => pull(project).and_then(|pulled| push(project).map(|()| pulled)).map(|pulled| {
-            if pulled == "最新です" { "同期しました".into() } else { pulled }
-        }),
+        Action::Sync => sync(project),
         Action::Continue => continue_operation(project),
         Action::Abort => {
             let operation = state(project)?.operation.ok_or("途中の操作がありません")?;

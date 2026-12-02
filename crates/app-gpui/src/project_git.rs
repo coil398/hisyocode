@@ -7,26 +7,28 @@ use std::time::{Duration, Instant};
 use gpui::prelude::*;
 use crate::{theme, ui::{self, ButtonVariant, Icon}};
 use gpui::{AnyElement, ClickEvent, Context, ListAlignment, ListState, StyledText, div, list, px, rgb};
+use hisyocode_core::git_flow;
 use hisyocode_core::project_git::{self, Branches, FileDiff, PatchRequest, PatchUpdate, UntrackedPatch};
 use hisyocode_core::terminal::ProjectDirectory;
 use hisyocode_core::watch::ProjectWatcher;
 
-use super::{RootView, Theme, file_preview::Syntax, project_terminal::ProjectTarget, right_panel::PanelTab, toolbar_button};
+use super::{RootView, Theme, file_preview::Syntax, git_flow_view::GitFlow, project_terminal::ProjectTarget, right_panel::PanelTab, toolbar_button};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DiffTab {
     Turn,
     Branch,
+    History,
 }
 
 #[derive(Default)]
 pub(super) struct ProjectGit {
-    project: Option<ProjectTarget>,
-    revision: usize,
+    pub(super) project: Option<ProjectTarget>,
+    pub(super) revision: usize,
     pub(super) branches: Option<Branches>,
     last_read: Option<Instant>,
     pub(super) reading: bool,
-    dirty: bool,
+    pub(super) dirty: bool,
     pub(super) switching: bool,
     pub(super) picker: bool,
     pub(super) files_revision: u64,
@@ -38,6 +40,7 @@ pub(super) struct ProjectGit {
     list: DiffList,
     comment: Option<(ProjectDirectory, PathBuf, u32)>,
     summary: Option<(DiffTab, String)>,
+    pub(super) flow: GitFlow,
 }
 
 const PATCH_PAGE_LINES: usize = 160;
@@ -65,6 +68,7 @@ impl ProjectGit {
     }
 
     fn clear_diff(&mut self) {
+        self.flow.clear();
         self.summary = None;
         self.revision += 1;
         self.files_revision += 1;
@@ -148,7 +152,7 @@ impl RootView {
         }).collect::<Vec<_>>();
         let mut watcher = state.watcher.take();
         cx.spawn(async move |view, cx| {
-            let (branches, files, updated, watcher) = cx.background_executor().spawn(async move {
+            let (branches, files, updated, watcher, flow) = cx.background_executor().spawn(async move {
                 let started = Instant::now();
                 let mut updated = Vec::new();
                 let refresh = match &project {
@@ -184,10 +188,16 @@ impl RootView {
                         (None, diff_open.then_some(Err(error)))
                     }
                 };
-                (branches, files, updated, watcher)
+                let flow = match &project {
+                    ProjectTarget::Local(project) if diff_open && branches.is_some() => git_flow::state(project)
+                        .inspect_err(|error| hisyocode_core::dlog::err("git_flow.state", error)).ok(),
+                    _ => None,
+                };
+                (branches, files, updated, watcher, flow)
             }).await;
             let _ = view.update(cx, |root, cx| {
                 let diff_open = root.project_diff_visible();
+                let by_agent = branches.as_ref().is_some_and(|branches| root.repo_busy(&branches.root));
                 let state = &mut root.project_git;
                 if state.revision != revision {
                     return;
@@ -200,8 +210,12 @@ impl RootView {
                 {
                     state.clear_diff();
                 }
+                if branches_changed {
+                    state.flow.reload_history();
+                }
                 state.branches = branches;
                 if diff_open {
+                    state.flow.state = flow;
                     let mut reload = Vec::new();
                     if let Some(files) = files {
                         for (request, update) in updated {
@@ -210,7 +224,12 @@ impl RootView {
                                 continue;
                             }
                             match update {
-                                PatchUpdate::Loaded(patch) => { state.patches.insert(path, patch); }
+                                PatchUpdate::Loaded(patch) => {
+                                    if let Ok(file) = &patch.result {
+                                        state.flow.record(&path, file, by_agent);
+                                    }
+                                    state.patches.insert(path, patch);
+                                }
                                 PatchUpdate::Invalidated => {
                                     state.patches.remove(&path);
                                     if state.display.get(&(path.clone(), true)).is_some_and(|display| display.open) {
@@ -221,6 +240,11 @@ impl RootView {
                             }
                         }
                         state.set_files(files, &mut reload);
+                        if let Some(Ok(files)) = &state.files {
+                            for file in files.iter().filter(|file| !file.untracked) {
+                                state.flow.record(&file.path, file, by_agent);
+                            }
+                        }
                     }
                     state.watcher = watcher;
                     for path in reload {
@@ -252,9 +276,13 @@ impl RootView {
                 (path, patch)
             }).await;
             let _ = view.update(cx, |root, cx| {
+                let by_agent = root.project_git.branches.as_ref().is_some_and(|branches| root.repo_busy(&branches.root));
                 let state = &mut root.project_git;
                 if state.revision != revision || !state.loading.remove(&path) {
                     return;
+                }
+                if let Ok(file) = &patch.result {
+                    state.flow.record(&path, file, by_agent);
                 }
                 state.patches.insert(path, patch);
                 cx.notify();
@@ -480,19 +508,33 @@ impl RootView {
         };
         let tabs = crate::ui::tabs("diff-tabs", theme);
         let summary = self.project_git.summary.as_ref();
+        let history = self.project_git.flow.history_open && !self.terminal_remote();
         div().id("diff-panel").flex().flex_col().flex_1().min_h_0().min_w_0()
+            .children(self.render_flow_bar(cx))
             .when(!self.terminal_remote(), |panel| panel.child(div().flex().flex_wrap().items_center().gap(theme::SP_1)
                 .px(theme::SP_3).py(theme::SP_2).flex_shrink_0()
                 .child(tabs.row([
                     (DiffTab::Turn, "ターンの差分"),
                     (DiffTab::Branch, "ブランチを比較"),
+                    (DiffTab::History, "履歴"),
                 ].map(|(tab, label)| {
-                    tabs.item(label, label, summary.is_some_and(|(selected, _)| *selected == tab), true)
+                    let selected = if tab == DiffTab::History {
+                        history
+                    } else {
+                        !history && summary.is_some_and(|(selected, _)| *selected == tab)
+                    };
+                    tabs.item(label, label, selected, true)
                         .debug_selector(move || format!("diff-tab-{label}"))
                         .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                            if tab == DiffTab::History {
+                                root.project_git.flow.history_open = true;
+                                cx.notify();
+                                return;
+                            }
+                            root.project_git.flow.history_open = false;
                             let result = match tab {
                                 DiffTab::Turn => root.turn_diff_summary(),
-                                DiffTab::Branch => root.branch_compare_summary(),
+                                _ => root.branch_compare_summary(),
                             };
                             match result {
                                 Ok(text) => {
@@ -505,14 +547,14 @@ impl RootView {
                         }))
                 })))
                 .child(super::command_button(cx, "review.guide", "レビュー", theme))))
-            .when_some(summary, |panel, (_, text)| panel.child(
+            .when_some(summary.filter(|_| !history), |panel, (_, text)| panel.child(
                 ui::surface_motion(("diff-summary-motion", summary.map_or(0, |(tab, _)| *tab as usize)),
                     div().id("diff-summary").max_h(theme::SP_12 * 3.).overflow_y_scroll()
                         .px(theme::SP_3).py(theme::SP_2).border_b_1().border_color(rgb(theme.line))
                         .text_size(theme::TEXT_SM).text_color(rgb(theme.fg[1])).child(text.clone()),
                     theme::MOTION_FAST, px(0.)),
             ))
-            .child(body)
+            .child(if history { self.render_history(cx) } else { body })
             .into_any_element()
     }
 
@@ -572,7 +614,7 @@ impl RootView {
             .into_any_element()
     }
 
-    fn render_patch(&self, index: usize, file: &FileDiff, page: usize, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_patch(&self, index: usize, file: &FileDiff, page: usize, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::current();
         let syntax = Syntax::for_path(&file.path);
         let total: usize = file.hunks.iter().map(|hunk| hunk.lines.len()).sum();
@@ -580,6 +622,8 @@ impl RootView {
         let first = page * PATCH_PAGE_LINES;
         let end = first + PATCH_PAGE_LINES;
         let key = (file.path.clone(), file.untracked);
+        let flow = &self.project_git.flow;
+        let show_owner = flow.tracks(&file.path);
         div()
             .children(file.summary.iter().map(|line| div().px_2().py_1().text_size(crate::theme::TEXT_XS).child(line.clone())))
             .children(file.hunks.iter().enumerate().scan(0, |offset, (index, hunk)| {
@@ -615,11 +659,16 @@ impl RootView {
                                 }
                                 let colors = syntax.map_or_else(Vec::new, |syntax| syntax.highlights(&text, theme));
                                 let number = |value: Option<u32>| value.map(|n| n.to_string()).unwrap_or_default();
+                                let owner = (line.mark == '+').then(|| flow.is_ai(&file.path, &line.text)).flatten();
                                 div().flex().whitespace_nowrap().min_w_full()
                                     .when(line.mark == '+', |row| row.bg(Theme::mix(theme.success, theme.card, 13)))
                                     .when(line.mark == '-', |row| row.bg(Theme::mix(theme.danger, theme.card, 13)))
                                     .children([line.old, line.new].map(|n| div().w(px(36.)).pr_1().flex_shrink_0()
                                         .text_right().text_color(rgb(theme.fg[1])).child(number(n))))
+                                    .when(show_owner, |row| row.child(div().w(px(22.)).flex_shrink_0()
+                                        .text_size(crate::theme::TEXT_MICRO)
+                                        .text_color(rgb(if owner == Some(true) { theme.accent } else { theme.fg[1] }))
+                                        .children(owner.map(|ai| if ai { "AI" } else { "手" }))))
                                     .child(div().w(px(18.)).flex_shrink_0().child(line.mark.to_string()))
                                     .child(StyledText::new(text).with_highlights(colors))
                             })))
