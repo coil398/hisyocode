@@ -7660,11 +7660,12 @@ impl RootView {
             .when(remote.is_none(), |panel| {
                 let changes = visible(ThreadInfoItem::Changes);
                 let pr = changes.then(|| self.render_github_pr_status(theme, cx)).flatten();
+                let links = if changes { self.render_thread_links(theme, cx) } else { Vec::new() };
                 let branches = branches.filter(|_| changes);
-                if pr.is_none() && branches.is_none() && editor.is_none() {
+                if pr.is_none() && links.is_empty() && branches.is_none() && editor.is_none() {
                     return panel;
                 }
-                panel.child(div().flex().flex_wrap().gap_1().children(pr)
+                panel.child(div().flex().flex_wrap().gap_1().children(pr).children(links)
                     .when_some(branches, |row, branches| {
                         let label = if branches.changed == 0 { "差分".into() } else { format!("変更 {} 件", branches.changed) };
                         row.child(toolbar_button("thread-info-diff", &label, "差分を開く", theme)
@@ -8394,10 +8395,11 @@ impl RootView {
         };
         let mut chips: Vec<(String, String, String)> = Vec::new();
         let key = ThreadKey::of(session);
-        if let Some(pr) = self.sidebar.store.threads.get(&key).and_then(|meta| meta.pr.as_ref()) {
-            let label = format!("PR #{}", pr.number);
-            let value = if pr.url.is_empty() { label.clone() } else { pr.url.clone() };
-            chips.push(("chip-pr".into(), label, value));
+        for (index, link) in self.sidebar.store.threads.get(&key).map(|meta| meta.links.as_slice()).unwrap_or_default().iter().enumerate() {
+            let kind = if link.kind == hisyocode_core::prlink::LinkKind::Issue { "Issue" } else { "PR" };
+            let label = format!("{kind} #{}", link.number);
+            let value = if link.url.is_empty() { label.clone() } else { link.url.clone() };
+            chips.push((format!("chip-pr-{index}"), label, value));
         }
         if let Some(file) = self.file_view() {
             let name = file

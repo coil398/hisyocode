@@ -5,7 +5,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::session::{GitContext, Session};
-use crate::threads::{MetaStore, ThreadKey, Undo};
+use crate::threads::{MetaStore, ThreadKey};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -15,9 +15,19 @@ pub enum PrState {
     Closed,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LinkKind {
+    #[default]
+    Pr,
+    Issue,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PrLink {
+    #[serde(default)]
+    pub kind: LinkKind,
     pub number: u64,
     pub url: String,
     pub title: Option<String>,
@@ -33,10 +43,15 @@ pub fn view(cwd: &Path, url: Option<&str>, gh: &dyn Gh) -> Result<PrLink, String
     let mut args = vec!["pr", "view"];
     args.extend(url);
     args.extend(["--json", "number,url,title,state"]);
-    parse_view(&gh.run(cwd, &args)?)
+    parse_view(&gh.run(cwd, &args)?, LinkKind::Pr)
 }
 
-pub fn parse_view(raw: &str) -> Result<PrLink, String> {
+/// `gh issue view URL --json number,url,title,state`
+pub fn view_issue(cwd: &Path, url: &str, gh: &dyn Gh) -> Result<PrLink, String> {
+    parse_view(&gh.run(cwd, &["issue", "view", url, "--json", "number,url,title,state"])?, LinkKind::Issue)
+}
+
+pub fn parse_view(raw: &str, kind: LinkKind) -> Result<PrLink, String> {
     #[derive(Deserialize)]
     struct Raw {
         number: u64,
@@ -52,6 +67,7 @@ pub fn parse_view(raw: &str) -> Result<PrLink, String> {
         _ => PrState::Open,
     };
     Ok(PrLink {
+        kind,
         number: raw.number,
         url: raw.url,
         title: raw.title,
@@ -59,15 +75,27 @@ pub fn parse_view(raw: &str) -> Result<PrLink, String> {
     })
 }
 
-pub fn set_pr(store: &mut MetaStore, key: ThreadKey, pr: PrLink, now: u64) -> Undo {
-    store.set_pr(key, Some(pr), now)
+/// 手で入力した番号か URL を、会話の作業フォルダの GitHub で PR か Issue として探す。
+/// 番号だけなら PR を先に、なければ Issue を探す。
+pub fn find(cwd: &Path, reference: &str, gh: &dyn Gh) -> Result<PrLink, String> {
+    let reference = reference.trim().trim_start_matches('#');
+    if reference.is_empty() {
+        return Err("番号か URL が空".into());
+    }
+    if reference.contains("/issues/") {
+        return view_issue(cwd, reference, gh);
+    }
+    view(cwd, Some(reference), gh).or_else(|pr_error| {
+        if reference.contains("/pull/") {
+            Err(pr_error)
+        } else {
+            view_issue(cwd, reference, gh).map_err(|_| pr_error)
+        }
+    })
 }
 
-pub fn clear_pr(store: &mut MetaStore, key: ThreadKey, now: u64) -> Undo {
-    store.set_pr(key, None, now)
-}
-
-/// `auto_link` が false なら新規リンクはしない。既にリンクがあるスレッドは状態だけ更新する。
+/// 現在のブランチの PR を足す。つないだ PR と Issue は状態だけ更新する。
+/// `auto_link` が false なら新規リンクはしない。
 pub fn refresh(
     sessions: &[Session],
     store: &mut MetaStore,
@@ -78,8 +106,8 @@ pub fn refresh(
     let mut updated = 0usize;
     for session in sessions {
         let key = ThreadKey::of(session);
-        let linked = store.threads.get(&key).and_then(|meta| meta.pr.clone());
-        if linked.is_none() && !auto_link {
+        let linked = store.threads.get(&key).map(|meta| meta.links.clone()).unwrap_or_default();
+        if linked.is_empty() && !auto_link {
             continue;
         }
         let Some(cwd) = session.cwd.as_deref().or_else(|| {
@@ -90,14 +118,26 @@ pub fn refresh(
         }) else {
             continue;
         };
-        let Ok(pr) = view(cwd, linked.as_ref().map(|pr| pr.url.as_str()), gh) else {
-            continue;
-        };
-        if linked.as_ref() == Some(&pr) {
-            continue;
+        for item in &linked {
+            let fresh = match item.kind {
+                LinkKind::Pr => view(cwd, Some(&item.url), gh),
+                LinkKind::Issue => view_issue(cwd, &item.url, gh),
+            };
+            if let Ok(fresh) = fresh {
+                if fresh != *item {
+                    store.link(key.clone(), fresh, now);
+                    updated += 1;
+                }
+            }
         }
-        store.set_pr(key, Some(pr), now);
-        updated += 1;
+        if auto_link {
+            if let Ok(branch) = view(cwd, None, gh) {
+                if !linked.iter().any(|item| item.url == branch.url) {
+                    store.link(key.clone(), branch, now);
+                    updated += 1;
+                }
+            }
+        }
     }
     updated
 }
@@ -195,6 +235,7 @@ mod tests {
     fn parse_view_reads_merged_state() {
         let pr = parse_view(
             r#"{"number":7,"url":"https://github.com/example-repo/app/pull/7","title":"fix","state":"MERGED"}"#,
+            LinkKind::Pr,
         )
         .unwrap();
         assert_eq!(pr.number, 7);
@@ -203,7 +244,7 @@ mod tests {
     }
 
     #[test]
-    fn refresh_links_only_when_enabled_and_follows_the_same_pr_after_branch_switch() {
+    fn refresh_links_only_when_enabled_and_keeps_every_linked_item_after_branch_switch() {
         let sessions = vec![session()];
         let mut store = MetaStore::default();
         let gh = FakeGh { branch_pr: 1 };
@@ -211,12 +252,31 @@ mod tests {
         assert!(store.threads.is_empty());
         assert_eq!(refresh(&sessions, &mut store, true, 11, &gh), 1);
         let key = ThreadKey::of(&sessions[0]);
-        assert_eq!(store.threads[&key].pr.as_ref().unwrap().number, 1);
-        assert_eq!(store.threads[&key].pr.as_ref().unwrap().state, PrState::Open);
+        assert_eq!(store.threads[&key].links.len(), 1);
+        assert_eq!(store.threads[&key].links[0].state, PrState::Open);
         let gh = FakeGh { branch_pr: 2 };
-        assert_eq!(refresh(&sessions, &mut store, false, 12, &gh), 1);
-        let pr = store.threads[&key].pr.as_ref().unwrap();
-        assert_eq!(pr.number, 1);
-        assert_eq!(pr.state, PrState::Merged);
+        assert_eq!(refresh(&sessions, &mut store, true, 12, &gh), 2);
+        let links = &store.threads[&key].links;
+        assert_eq!(links.len(), 2);
+        assert_eq!((links[0].number, links[0].state), (1, PrState::Merged));
+        assert_eq!(links[1].number, 2);
+        store.unlink(key.clone(), &links[0].url.clone(), 13);
+        assert_eq!(store.threads[&key].links.len(), 1);
+    }
+
+    #[test]
+    fn find_falls_back_from_pull_request_to_issue() {
+        struct IssueOnly;
+        impl Gh for IssueOnly {
+            fn run(&self, _cwd: &Path, args: &[&str]) -> Result<String, String> {
+                match args {
+                    ["issue", "view", "5", ..] => Ok(r#"{"number":5,"url":"https://github.com/example-repo/app/issues/5","title":"bug","state":"OPEN"}"#.into()),
+                    _ => Err("pr がありません".into()),
+                }
+            }
+        }
+        let found = find(Path::new("."), "#5", &IssueOnly).unwrap();
+        assert_eq!((found.kind, found.number), (LinkKind::Issue, 5));
+        assert!(find(Path::new("."), "9", &IssueOnly).is_err());
     }
 }

@@ -686,6 +686,73 @@ impl RootView {
             )
     }
 
+    fn thread_links(&self) -> Vec<hisyocode_core::prlink::PrLink> {
+        self.list
+            .selected_session()
+            .and_then(|session| self.sidebar.store.threads.get(&hisyocode_core::threads::ThreadKey::of(session)))
+            .map(|meta| meta.links.clone())
+            .unwrap_or_default()
+    }
+
+    fn toggle_thread_link(&mut self, link: hisyocode_core::prlink::PrLink, cx: &mut Context<Self>) {
+        let Some(key) = self.list.selected_session().map(hisyocode_core::threads::ThreadKey::of) else { return };
+        if self.thread_links().iter().any(|item| item.url == link.url) {
+            self.sidebar.unlink_item(key, &link.url);
+        } else {
+            self.sidebar.link_item(key, link);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn render_thread_links(&self, theme: Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        self.thread_links()
+            .into_iter()
+            .enumerate()
+            .map(|(index, link)| {
+                use hisyocode_core::prlink::{LinkKind, PrState};
+                let issue = link.kind == LinkKind::Issue;
+                let label = format!("{} #{}", if issue { "Issue" } else { "PR" }, link.number);
+                let state = match link.state {
+                    PrState::Open => "オープン",
+                    PrState::Merged => "マージ済み",
+                    PrState::Closed => "クローズ",
+                };
+                let tooltip = match &link.title {
+                    Some(title) => format!("{title}（{state}）"),
+                    None => state.to_owned(),
+                };
+                let number = link.number;
+                let url = link.url.clone();
+                let item = if issue {
+                    LinkItem::github("Issue", number, link.title.as_deref().unwrap_or_default(), link.url.clone())
+                } else {
+                    LinkItem::github("PR", number, link.title.as_deref().unwrap_or_default(), link.url.clone())
+                };
+                let open = toolbar_button(("github-thread-link", index), &label, &tooltip, theme)
+                    .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                        root.close_thread_info();
+                        root.show_panel_tab(if issue { PanelTab::Issue } else { PanelTab::Pull });
+                        root.show_github_detail(if issue { Query::Issue(number) } else { Query::Pull(number) }, cx);
+                    }));
+                div()
+                    .flex()
+                    .items_center()
+                    .child(with_link_actions(open, item, true, cx))
+                    .child(
+                        ui::icon_close_button(("github-thread-unlink", index), "外す", theme).on_click(
+                            cx.listener(move |root, _: &ClickEvent, _, cx| {
+                                if let Some(key) = root.list.selected_session().map(hisyocode_core::threads::ThreadKey::of) {
+                                    root.sidebar.unlink_item(key, &url);
+                                    cx.notify();
+                                }
+                            }),
+                        ),
+                    )
+                    .into_any_element()
+            })
+            .collect()
+    }
+
     fn begin_compose(&mut self, compose: Compose, window: &mut gpui::Window, cx: &mut Context<Self>) {
         self.github.compose = Some(compose);
         self.github.drafts.remove("compose");
@@ -1234,6 +1301,8 @@ impl RootView {
         theme: Theme,
         cx: &mut Context<Self>,
     ) -> Div {
+        let thread_links = self.thread_links();
+        let can_link = self.list.selected_session().is_some();
         match data {
             Data::Issues(issues) => list_surface(
                 issues
@@ -1421,6 +1490,21 @@ impl RootView {
                                     },
                                 )),
                             )
+                            .child({
+                                let link = issue_link(issue, issue_url(repo, issue.number, &issue.url));
+                                let linked = thread_links.iter().any(|item| item.url == link.url);
+                                ui::compact_button(
+                                    "github-issue-link",
+                                    if linked { "スレッドから外す" } else { "スレッドにつなぐ" },
+                                    ButtonVariant::Secondary,
+                                    false,
+                                    can_link,
+                                    theme,
+                                )
+                                .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                                    root.toggle_thread_link(link.clone(), cx);
+                                }))
+                            })
                             .child(browser(issue_item, theme, cx)),
                     )
                     .children(self.render_compose(theme, cx))
@@ -1528,6 +1612,21 @@ impl RootView {
                                     },
                                 )),
                             )
+                            .child({
+                                let link = pull_link(pr);
+                                let linked = thread_links.iter().any(|item| item.url == link.url);
+                                ui::compact_button(
+                                    "github-pr-link",
+                                    if linked { "スレッドから外す" } else { "スレッドにつなぐ" },
+                                    ButtonVariant::Secondary,
+                                    false,
+                                    can_link,
+                                    theme,
+                                )
+                                .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                                    root.toggle_thread_link(link.clone(), cx);
+                                }))
+                            })
                             .child(browser(pr_item, theme, cx)),
                     )
                     .children(body(&detail.body, theme, "github-pr-body"))
@@ -1736,6 +1835,35 @@ impl RootView {
                 }
             }
         }
+    }
+}
+
+fn link_state(state: &str) -> hisyocode_core::prlink::PrState {
+    use hisyocode_core::prlink::PrState;
+    match state.to_ascii_lowercase().as_str() {
+        "merged" => PrState::Merged,
+        "closed" => PrState::Closed,
+        _ => PrState::Open,
+    }
+}
+
+fn pull_link(pr: &Pull) -> hisyocode_core::prlink::PrLink {
+    hisyocode_core::prlink::PrLink {
+        kind: hisyocode_core::prlink::LinkKind::Pr,
+        number: pr.number,
+        url: pr.url.clone(),
+        title: Some(pr.title.clone()),
+        state: link_state(&pr.state),
+    }
+}
+
+fn issue_link(issue: &github::IssueDetail, url: String) -> hisyocode_core::prlink::PrLink {
+    hisyocode_core::prlink::PrLink {
+        kind: hisyocode_core::prlink::LinkKind::Issue,
+        number: issue.number,
+        url,
+        title: Some(issue.title.clone()),
+        state: link_state(&issue.state),
     }
 }
 
