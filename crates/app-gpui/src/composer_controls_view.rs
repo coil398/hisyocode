@@ -63,8 +63,8 @@ fn popup_surface(id: &'static str, theme: Theme) -> gpui::Stateful<gpui::Div> {
         .overflow_hidden()
 }
 
-fn menu_row(id: impl Into<gpui::ElementId>, theme: Theme) -> gpui::Stateful<gpui::Div> {
-    crate::ui::menu_row_shell(id, true, theme).flex_shrink_0().min_w_0()
+fn menu_row(id: impl Into<gpui::ElementId>, enabled: bool, theme: Theme) -> gpui::Stateful<gpui::Div> {
+    crate::ui::menu_row_shell(id, enabled, theme).flex_shrink_0().min_w_0()
 }
 
 fn subdued(text: impl Into<SharedString>, theme: Theme) -> impl IntoElement {
@@ -747,9 +747,8 @@ impl RootView {
                                         .when(selected, |row| row.child(icon(Icon::Check, SP_4, theme.fg[0])))
                                         .when(
                                             selected && self.picker.focus == PickerFocus::Providers,
-                                            |row| row.border_color(rgb(theme.ring)),
+                                            |row| row.bg(rgb(theme.bg[2])),
                                         )
-                                        .when(entry.disabled.is_some(), |row| row.text_color(rgb(theme.fg[1])))
                                         .when(entry.disabled.is_none(), |row| {
                                             row.cursor_pointer().on_click(cx.listener(
                                                 move |this, _: &ClickEvent, _, cx| {
@@ -829,11 +828,11 @@ impl RootView {
         theme: Theme,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
-        let button = menu_row(("picker-row", index), theme)
+        let build = |enabled: bool| menu_row(("picker-row", index), enabled, theme)
             .when(show_provider, |row| row.h(crate::theme::text_units(42.)))
             .when(highlight == Some(index), |row| row.bg(rgb(theme.bg[2])));
         match &row {
-            PickerRow::Group(name, expanded, len) => button
+            PickerRow::Group(name, expanded, len) => build(true)
                 .cursor_pointer()
                 .text_color(rgb(theme.fg[1]))
                 .child(crate::ui::animated_disclosure_icon(*expanded, px(14.), theme.fg[1]))
@@ -850,6 +849,7 @@ impl RootView {
                     && active_model
                         .map_or(item.model.is_default, |id| model_matches(&item.model, id));
                 let enabled = show_switch || current;
+                let button = build(enabled);
                 let favorite = item.favorite;
                 let provider = item.provider.clone();
                 let model = item.model.id.clone();
@@ -926,7 +926,6 @@ impl RootView {
                             })
                             .children(shortcut.map(|key| subdued(key.clone(), theme))),
                     )
-                    .when(!enabled, |row| row.opacity(0.48))
                     .when(enabled, |button| {
                         button.cursor_pointer().on_click(cx.listener(
                             move |root, _: &ClickEvent, _, cx| {
@@ -977,7 +976,7 @@ impl RootView {
             .children(levels.iter().enumerate().map(|(index, level)| {
                 let current = selected == Some(level.as_str());
                 let default = row.model.default_effort.as_ref() == Some(level);
-                menu_row(("effort-level", index), theme)
+                menu_row(("effort-level", index), can_edit, theme)
                     .child(effort_glyph(level, levels, theme))
                     .child(div().flex_1().child(row.model.effort_label(level).to_owned()))
                     .when(default, |row| row.child(subdued("既定", theme)))
@@ -985,12 +984,8 @@ impl RootView {
                     .when(
                         self.picker.focus == PickerFocus::Effort
                             && self.picker.effort_highlight == index,
-                        |row| {
-                            row.bg(rgb(theme.bg[2]))
-                                .border_color(rgb(theme.ring))
-                        },
+                        |row| row.bg(rgb(theme.bg[1])),
                     )
-                    .when(!can_edit, |row| row.opacity(0.48))
                     .when(can_edit, |button| {
                         let row = row.clone();
                         let current_rows = current_rows.clone();
@@ -1011,7 +1006,7 @@ impl RootView {
                         .enumerate().map(|(index, speed)| {
                             let row = row.clone();
                             let rows = current_rows.clone();
-                            menu_row(("codex-speed", index), theme)
+                            menu_row(("codex-speed", index), can_edit, theme)
                                 .child(div().flex_1().child(speed.label()))
                                 .when(selected == speed, |button| button.child(crate::ui::icon(Icon::Check, px(14.), theme.fg[0])))
                                 .when(can_edit, |button| button.cursor_pointer().on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
@@ -1029,13 +1024,12 @@ impl RootView {
                 column
                     .child(div().h(px(1.)).my_1().flex_shrink_0().bg(rgb(theme.line)))
                     .child(
-                        menu_row("effort-ultracode", theme)
+                        menu_row("effort-ultracode", can_edit, theme)
                             .debug_selector(|| "effort-ultracode".into())
                             .tooltip(crate::theme::tooltip("xhigh 以上の思考量で、ワークフローを積極的に使う"))
                             .child(div().flex_1().child("ultracode"))
                             .child(crate::ui::toggle_switch("effort-ultracode-switch", "ultracode", on, theme))
                             .when(on, |row| row.text_color(rgb(theme.fg[0])))
-                            .when(!can_edit, |row| row.opacity(0.48))
                             .when(can_edit, |button| {
                                 button.cursor_pointer().on_click(cx.listener(
                                     move |root, _: &ClickEvent, _, cx| {
@@ -1172,11 +1166,10 @@ impl RootView {
             .children(workspace.folders().enumerate().map(|(index, path)| {
                 let selected = same_folder(path, &self.new_thread.cwd, &workspace.location);
                 let choice = path.to_owned();
-                menu_row(("workspace-folder-option", index), theme)
+                menu_row(("workspace-folder-option", index), true, theme)
                     .debug_selector(move || format!("workspace-folder-option-{index}"))
                     .h_auto().py_1().cursor_pointer()
-                    .when(selected, |row| row.bg(rgb(theme.bg[2])))
-                    .when(self.picker.highlight == Some(index), |row| row.border_color(rgb(theme.ring)))
+                    .when(self.picker.highlight == Some(index), |row| row.bg(rgb(theme.bg[2])))
                     .child(workspace_folder_details(path, index == 0, None, theme))
                     .when(selected, |row| row.child(div().flex_shrink_0()
                         .text_size(crate::theme::TEXT_XS).text_color(rgb(theme.fg[0])).child(crate::ui::icon(Icon::Check, px(14.), theme.fg[0]))))
@@ -1187,13 +1180,13 @@ impl RootView {
                     }))
             }))
             .child(
-                menu_row("workspace-folder-other", theme)
+                crate::ui::menu_row("workspace-folder-other", None, "ほかのフォルダを選ぶ…", false, true, theme)
+                    .flex_shrink_0()
                     .debug_selector(|| "workspace-folder-other".into())
                     .cursor_pointer()
                     .when(self.picker.highlight == Some(workspace.additional_folders.len() + 1), |row| {
-                        row.border_color(rgb(theme.ring))
+                        row.bg(rgb(theme.bg[2]))
                     })
-                    .child(crate::theme::single_line("ほかのフォルダを選ぶ…").text_size(crate::theme::TEXT_SM))
                     .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
                         root.open_generic_folder_picker();
                         cx.notify();
@@ -1232,11 +1225,11 @@ impl RootView {
                     rows.len(),
                     cx.processor(move |root, range: std::ops::Range<usize>, _, cx| {
                         range.filter_map(|index| rows.get(index).cloned().map(|row| {
-                            menu_row(("folder-browser-row", index), theme)
+                            crate::ui::menu_row(("folder-browser-row", index), None, row.name.clone(), false, true, theme)
+                                .flex_shrink_0()
                                 .debug_selector(move || format!("folder-browser-row-{index}"))
                                 .cursor_pointer()
                                 .when(root.picker.folder.highlight == Some(index), |row| row.bg(rgb(theme.bg[2])))
-                                .child(crate::theme::single_line(row.name.clone()).flex_1())
                                 .when(row.git, |row| row.child(subdued("Git", theme)))
                                 .on_click(cx.listener(move |root, event: &ClickEvent, _, cx| {
                                     root.click_folder_row(index, &row, event.click_count(), cx);
@@ -1264,10 +1257,10 @@ impl RootView {
                     .when(list_height.is_none(), |list| list.max_h(crate::theme::text_units(64.)))
                     .overflow_y_scroll()
                     .children(recent.into_iter().enumerate().map(|(index, folder)| {
-                        menu_row(("recent-folder", index), theme)
+                        crate::ui::menu_row(("recent-folder", index), None, folder.clone(), false, true, theme)
+                            .flex_shrink_0()
                             .debug_selector(move || format!("recent-folder-{index}"))
                             .cursor_pointer()
-                            .child(crate::theme::single_line(folder.clone()))
                             .tooltip(crate::theme::tooltip(folder.clone()))
                             .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
                                 root.select_browser_folder(folder.clone());
