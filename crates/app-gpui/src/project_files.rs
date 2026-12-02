@@ -228,6 +228,7 @@ impl RootView {
                     | Focus::FileFilter
                     | Focus::BrowserAddress
                     | Focus::IssueSearch
+                    | Focus::GithubDraft
                     | Focus::HermesPanel
             ) {
                 self.focus_composer();

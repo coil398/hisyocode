@@ -107,9 +107,40 @@ pub(super) struct GithubPanel {
     runs_on_branch: bool,
     refresh_now: bool,
     rerun: Option<(Repository, u64)>,
+    pub(super) editing: Option<&'static str>,
+    drafts: HashMap<&'static str, String>,
+    compose: Option<Compose>,
+    submit: bool,
+    busy: usize,
+}
+
+/// 詳細画面の入力欄が何を送るか。
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Compose {
+    IssueComment(u64),
+    IssueLabels(u64),
+    IssueAssignees(u64),
+}
+
+impl Compose {
+    fn hint(&self) -> &'static str {
+        match self {
+            Self::IssueComment(_) => "コメントを入力",
+            Self::IssueLabels(_) => "ラベル（外すときは -名前）",
+            Self::IssueAssignees(_) => "担当（外すときは -名前）",
+        }
+    }
 }
 
 impl GithubPanel {
+    pub(super) fn draft(&self, key: &'static str) -> &str {
+        self.drafts.get(key).map_or("", String::as_str)
+    }
+
+    pub(super) fn set_draft(&mut self, key: &'static str, text: String) {
+        self.drafts.insert(key, text);
+    }
+
     pub(super) fn trim_cache(&mut self, limit: usize) -> usize {
         let count = self.cache.values().map(HashMap::len).sum::<usize>();
         let excess = count.saturating_sub(limit);
@@ -203,6 +234,9 @@ impl RootView {
     }
 
     pub(super) fn sync_github(&mut self, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.github.submit) {
+            self.submit_compose(cx);
+        }
         if self.settings.open || self.usage_page.open || self.fullscreen_terminal() {
             self.github.tab = None;
             self.github.shown = None;
@@ -454,6 +488,156 @@ impl RootView {
         self.github.detail = None;
         self.github.job_log = None;
         self.github.refresh_now = true;
+    }
+
+    pub(super) fn focus_github_draft(&mut self, key: &'static str) {
+        self.focus = Focus::GithubDraft;
+        self.github.editing = Some(key);
+    }
+
+    pub(super) fn github_draft_key(&mut self, key: &str) -> Option<Result<(), String>> {
+        if self.focus != Focus::GithubDraft
+            || self.github.editing.is_none()
+            || self.palette.open
+            || self.settings.open
+            || self.pending_confirm.is_some()
+        {
+            return None;
+        }
+        match key {
+            "enter" if self.github.editing == Some("body") => self.type_text("\n"),
+            "enter" => self.github.submit = true,
+            "escape" => self.focus_composer(),
+            _ => return None,
+        }
+        Some(Ok(()))
+    }
+
+    /// 背景で実行し、失敗は画面のエラーに出す。
+    fn run_github<T: Send + 'static>(
+        &mut self,
+        work: impl FnOnce() -> Result<T, String> + Send + 'static,
+        apply: impl FnOnce(&mut Self, T) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        self.github.busy += 1;
+        cx.spawn(async move |view, cx| {
+            let result = cx.background_executor().spawn(async move { work() }).await;
+            let _ = view.update(cx, |root, cx| {
+                root.github.busy = root.github.busy.saturating_sub(1);
+                match result {
+                    Ok(value) => {
+                        root.last_error = None;
+                        apply(root, value);
+                    }
+                    Err(error) => root.last_error = Some(error),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn begin_compose(&mut self, compose: Compose, window: &mut gpui::Window, cx: &mut Context<Self>) {
+        self.github.compose = Some(compose);
+        self.github.drafts.remove("compose");
+        self.focus_github_draft("compose");
+        self.ensure_focus(cx).focus(window);
+        cx.notify();
+    }
+
+    fn finish_github_edit(&mut self, note: &str) {
+        self.github.compose = None;
+        self.github.drafts.remove("compose");
+        self.github.refresh_now = true;
+        self.focus_composer();
+        self.fill.note(note);
+    }
+
+    fn submit_compose(&mut self, cx: &mut Context<Self>) {
+        let Some(compose) = self.github.compose.clone() else { return };
+        let Some(repo) = self.github.repo().cloned() else { return };
+        let text = self.github.draft("compose").trim().to_owned();
+        let (number, edit, note) = match compose {
+            Compose::IssueComment(number) => (number, github::IssueEdit::Comment(text), "コメントしました"),
+            Compose::IssueLabels(number) => {
+                let (add, remove) = github::split_changes(&text);
+                (number, github::IssueEdit::Labels { add, remove }, "ラベルを変更しました")
+            }
+            Compose::IssueAssignees(number) => {
+                let (add, remove) = github::split_changes(&text);
+                (number, github::IssueEdit::Assignees { add, remove }, "担当を変更しました")
+            }
+        };
+        self.run_github(
+            move || github::edit_issue(&repo, number, &edit),
+            move |root, ()| root.finish_github_edit(note),
+            cx,
+        );
+    }
+
+    fn set_issue_state(&mut self, number: u64, close: bool, cx: &mut Context<Self>) {
+        let Some(repo) = self.github.repo().cloned() else { return };
+        let edit = if close { github::IssueEdit::Close } else { github::IssueEdit::Reopen };
+        let note = if close { "Issue を閉じました" } else { "Issue を開き直しました" };
+        self.run_github(
+            move || github::edit_issue(&repo, number, &edit),
+            move |root, ()| root.finish_github_edit(note),
+            cx,
+        );
+    }
+
+    /// 入力欄と送信ボタン。詳細画面の下に置く。
+    fn render_compose(&self, theme: Theme, cx: &mut Context<Self>) -> Option<Div> {
+        let compose = self.github.compose.as_ref()?;
+        let focused = self.focus == Focus::GithubDraft && self.github.editing == Some("compose");
+        Some(
+            div()
+                .flex()
+                .items_center()
+                .gap(theme::SP_1_5)
+                .child(
+                    ui::input_shell("github-compose-field", focused, false, theme)
+                        .flex()
+                        .items_center()
+                        .flex_1()
+                        .min_w_0()
+                        .h(theme::CONTROL_H)
+                        .px(theme::SP_2)
+                        .child(
+                            input_field(
+                                &self.text_input,
+                                InputField::GithubDraft("compose"),
+                                self.github.draft("compose"),
+                                compose.hint(),
+                                cx,
+                            )
+                            .flex_1()
+                            .min_w_0(),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|root, _: &MouseDownEvent, window, cx| {
+                                root.focus_github_draft("compose");
+                                root.ensure_focus(cx).focus(window);
+                                cx.notify();
+                            }),
+                        ),
+                )
+                .child(
+                    ui::compact_button(
+                        "github-compose-submit",
+                        "送信",
+                        ButtonVariant::Secondary,
+                        false,
+                        self.github.busy == 0,
+                        theme,
+                    )
+                    .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
+                        root.submit_compose(cx);
+                    })),
+                ),
+        )
     }
 
     fn github_draft(&mut self, repo: &Repository, draft: String) -> Result<(), String> {
@@ -950,7 +1134,10 @@ impl RootView {
                 let draft = format!("# {}\n\n{}", issue.title, issue.body);
                 let url = issue_url(repo, issue.number, &issue.url);
                 let issue_item = LinkItem::github("Issue", issue.number, &issue.title, url);
-                let state_label = if issue.state.eq_ignore_ascii_case("CLOSED") {
+                let number = issue.number;
+                let closed = issue.state.eq_ignore_ascii_case("CLOSED");
+                let is_github = repo.host == GitHost::GitHub;
+                let state_label = if closed {
                     "クローズ"
                 } else {
                     "オープン"
@@ -1024,8 +1211,48 @@ impl RootView {
                             ),
                         )
                     })
+                    .when(!issue.assignees.is_empty(), |panel| {
+                        panel.child(
+                            div().flex().flex_wrap().items_center().gap(theme::SP_2)
+                                .child(div().text_size(theme::TEXT_XS).text_color(rgb(theme.fg[2])).child("担当"))
+                                .children(issue.assignees.iter().map(|user| quiet_pill(&user.login, theme))),
+                        )
+                    })
                     .child(
                         actions()
+                            .when(is_github, |bar| {
+                                bar.child(
+                                    ui::compact_button("github-issue-comment", "コメント", ButtonVariant::Secondary, false, true, theme)
+                                        .on_click(cx.listener(move |root, _: &ClickEvent, window, cx| {
+                                            root.begin_compose(Compose::IssueComment(number), window, cx);
+                                        })),
+                                )
+                                .child(
+                                    ui::compact_button("github-issue-labels", "ラベル", ButtonVariant::Secondary, false, true, theme)
+                                        .on_click(cx.listener(move |root, _: &ClickEvent, window, cx| {
+                                            root.begin_compose(Compose::IssueLabels(number), window, cx);
+                                        })),
+                                )
+                                .child(
+                                    ui::compact_button("github-issue-assign", "担当", ButtonVariant::Secondary, false, true, theme)
+                                        .on_click(cx.listener(move |root, _: &ClickEvent, window, cx| {
+                                            root.begin_compose(Compose::IssueAssignees(number), window, cx);
+                                        })),
+                                )
+                                .child(
+                                    ui::compact_button(
+                                        "github-issue-state",
+                                        if closed { "開き直す" } else { "閉じる" },
+                                        ButtonVariant::Secondary,
+                                        false,
+                                        true,
+                                        theme,
+                                    )
+                                    .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                                        root.set_issue_state(number, !closed, cx);
+                                    })),
+                                )
+                            })
                             .child(
                                 icon_label_button(
                                     "github-issue-thread",
@@ -1045,6 +1272,7 @@ impl RootView {
                             )
                             .child(browser(issue_item, theme, cx)),
                     )
+                    .children(self.render_compose(theme, cx))
                     .children(body(&issue.body, theme, "github-issue-body"))
                     .child(comments(
                         "コメント",

@@ -378,6 +378,7 @@ pub(crate) enum InputField {
     FileFilter,
     BrowserAddress,
     IssueSearch,
+    GithubDraft(&'static str),
     Side,
     Terminal,
 }
@@ -1287,7 +1288,7 @@ fn input_field_with_id(
     let left_filter = filter.map(str::to_owned);
     let right_filter = left_filter.clone();
     let entity = cx.entity();
-    let single_line = !matches!(field, InputField::Composer | InputField::Side);
+    let single_line = !matches!(field, InputField::Composer | InputField::Side | InputField::GithubDraft("body"));
     let input_scroll = input.single_scroll.clone();
     let elem_id: SharedString = match filter.or(id_tag) {
         Some(tag) => format!("text-input-{field:?}-{tag}").into(),
@@ -1416,6 +1417,8 @@ impl RootView {
             Some(InputField::Find)
         } else if self.focus == Focus::IssueSearch && self.panel_tab() == Some(super::PanelTab::Issue) {
             Some(InputField::IssueSearch)
+        } else if self.focus == Focus::GithubDraft && self.github.editing.is_some() {
+            self.github.editing.map(InputField::GithubDraft)
         } else if self.focus == Focus::BrowserAddress {
             Some(InputField::BrowserAddress)
         } else if self.focus == Focus::FileFilter {
@@ -1679,6 +1682,7 @@ impl RootView {
             InputField::Find => &self.find.query,
             InputField::FileFilter => self.project_file_query(),
             InputField::IssueSearch => &self.github.search,
+            InputField::GithubDraft(key) => self.github.draft(key),
             InputField::Side => &self.side.draft,
             InputField::BrowserAddress => &self.right_panel.address,
             InputField::Folder | InputField::Model => &self.picker.query,
@@ -1919,6 +1923,7 @@ impl RootView {
             InputField::FileFilter => self.set_project_file_query(text),
             InputField::BrowserAddress => self.right_panel.address = text,
             InputField::IssueSearch => self.github.search = text,
+            InputField::GithubDraft(key) => self.github.set_draft(key, text),
             InputField::Side => self.side.draft = text,
             InputField::Folder | InputField::Model => self.set_picker_query(text),
             InputField::WorkspaceName => {
@@ -1968,6 +1973,7 @@ impl RootView {
             InputField::Find => self.focus = Focus::Find,
             InputField::FileFilter => self.focus_file_filter(),
             InputField::IssueSearch => self.focus = Focus::IssueSearch,
+            InputField::GithubDraft(key) => self.focus_github_draft(key),
             InputField::Side => self.focus = Focus::Side,
             InputField::BrowserAddress => self.focus = Focus::BrowserAddress,
             InputField::Model => self.focus_model_search(),

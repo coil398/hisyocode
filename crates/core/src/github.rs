@@ -173,7 +173,7 @@ impl Query {
                 "issue",
                 "view",
                 "--json",
-                "number,title,body,comments,url,state,author,updatedAt,labels",
+                "number,title,body,comments,url,state,author,updatedAt,labels,assignees",
             ],
             Self::Pull(_) => vec!["pr", "view", "--json", PR_DETAIL_FIELDS],
             Self::Run(id) => {
@@ -268,6 +268,8 @@ pub struct IssueDetail {
     pub updated_at: String,
     #[serde(default)]
     pub labels: Vec<Label>,
+    #[serde(default)]
+    pub assignees: Vec<User>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -638,6 +640,73 @@ pub fn rerun(repo: &Repository, id: u64) -> Result<(), String> {
     .map(drop)
 }
 
+/// Issue への操作。GitHub の `gh issue` だけが対応する。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum IssueEdit {
+    Comment(String),
+    Close,
+    Reopen,
+    Labels { add: Vec<String>, remove: Vec<String> },
+    Assignees { add: Vec<String>, remove: Vec<String> },
+}
+
+/// `a, -b` のような入力を追加と削除に分ける。
+pub fn split_changes(text: &str) -> (Vec<String>, Vec<String>) {
+    let mut add = Vec::new();
+    let mut remove = Vec::new();
+    for item in text.split(|c: char| c == ',' || c == '、' || c.is_whitespace()) {
+        let item = item.trim();
+        if let Some(name) = item.strip_prefix('-') {
+            if !name.is_empty() {
+                remove.push(name.to_owned());
+            }
+        } else if !item.is_empty() {
+            add.push(item.trim_start_matches('+').to_owned());
+        }
+    }
+    (add, remove)
+}
+
+fn issue_edit_args(number: u64, edit: &IssueEdit) -> Result<Vec<String>, String> {
+    let number = number.to_string();
+    let mut args: Vec<String> = vec!["issue".into()];
+    match edit {
+        IssueEdit::Comment(body) => {
+            if body.trim().is_empty() {
+                return Err("コメントが空".into());
+            }
+            args.extend(["comment".into(), number, "--body".into(), body.clone()]);
+        }
+        IssueEdit::Close => args.extend(["close".into(), number]),
+        IssueEdit::Reopen => args.extend(["reopen".into(), number]),
+        IssueEdit::Labels { add, remove } | IssueEdit::Assignees { add, remove } => {
+            if add.is_empty() && remove.is_empty() {
+                return Err("変更がありません".into());
+            }
+            let (add_flag, remove_flag) = if matches!(edit, IssueEdit::Labels { .. }) {
+                ("--add-label", "--remove-label")
+            } else {
+                ("--add-assignee", "--remove-assignee")
+            };
+            args.extend(["edit".into(), number]);
+            if !add.is_empty() {
+                args.extend([add_flag.into(), add.join(",")]);
+            }
+            if !remove.is_empty() {
+                args.extend([remove_flag.into(), remove.join(",")]);
+            }
+        }
+    }
+    Ok(args)
+}
+
+pub fn edit_issue(repo: &Repository, number: u64, edit: &IssueEdit) -> Result<(), String> {
+    if repo.host != GitHost::GitHub {
+        return Err("この操作は GitHub だけ".into());
+    }
+    gh(repo, issue_edit_args(number, edit)?).map(drop)
+}
+
 pub fn switch_pull(repo: &Repository, number: u64, branch: &str, fork: bool) -> Result<(), String> {
     let branches = project_git::branches(&repo.project)?.ok_or(UNSUPPORTED_ORIGIN)?;
     if !fork && branches.local.iter().any(|local| local == branch) {
@@ -673,6 +742,29 @@ mod tests {
     const PR_VIEW: &[u8] = include_bytes!("../tests/fixtures/github/cli-pr-view.json");
     const RUN_LIST: &[u8] = include_bytes!("../tests/fixtures/github/hisyocode-run-list.json");
     const RUN_VIEW: &[u8] = include_bytes!("../tests/fixtures/github/hisyocode-run-view.json");
+
+    #[test]
+    fn issue_edits_become_gh_arguments() {
+        let args = |edit| issue_edit_args(7, &edit).unwrap();
+        assert_eq!(args(IssueEdit::Close), ["issue", "close", "7"]);
+        assert_eq!(args(IssueEdit::Reopen), ["issue", "reopen", "7"]);
+        assert_eq!(
+            args(IssueEdit::Comment("確認しました".into())),
+            ["issue", "comment", "7", "--body", "確認しました"]
+        );
+        let (add, remove) = split_changes("bug, -wontfix +help");
+        assert_eq!((add.as_slice(), remove.as_slice()), (&["bug".to_owned(), "help".to_owned()][..], &["wontfix".to_owned()][..]));
+        assert_eq!(
+            args(IssueEdit::Labels { add, remove }),
+            ["issue", "edit", "7", "--add-label", "bug,help", "--remove-label", "wontfix"]
+        );
+        assert_eq!(
+            args(IssueEdit::Assignees { add: vec!["@me".into()], remove: Vec::new() }),
+            ["issue", "edit", "7", "--add-assignee", "@me"]
+        );
+        assert!(issue_edit_args(7, &IssueEdit::Comment("  ".into())).is_err());
+        assert!(issue_edit_args(7, &IssueEdit::Labels { add: Vec::new(), remove: Vec::new() }).is_err());
+    }
 
     #[test]
     fn parses_issue_list_and_view() {

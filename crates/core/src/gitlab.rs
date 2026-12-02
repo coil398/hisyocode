@@ -245,6 +245,7 @@ fn read_project(
                 author: issue.author,
                 updated_at: issue.updated_at,
                 labels: issue.labels,
+                assignees: Vec::new(),
                 comments: comments(&api(
                     &format!("{endpoint}/notes"),
                     &["sort=asc", "per_page=100"],
