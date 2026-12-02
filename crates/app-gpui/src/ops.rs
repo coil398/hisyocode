@@ -24,8 +24,10 @@ pub(super) struct Ops {
     hibernate_checked: Option<Instant>,
     /// 休止した会話。開くと同じ会話でつなぎ直す。
     pub(super) hibernated: BTreeSet<ThreadKey>,
-    /// 前回の終了時に作業中だった会話。読み込み済みなら Some。
+    /// 前回の終了時に作業中だった会話。再開を処理するまで Some。
     resume: Option<Vec<String>>,
+    /// 最初の一覧読み込みで再開を処理し終えたら true。保存はそれ以後に始める。
+    loaded: bool,
     saved_working: Vec<String>,
 }
 
@@ -93,7 +95,7 @@ impl RootView {
     }
 
     fn save_working_threads(&mut self) {
-        let (Some(home), true) = (self.term_base.clone(), self.ops.resume.is_some()) else { return };
+        let (Some(home), true) = (self.term_base.clone(), self.ops.loaded) else { return };
         if !self.fill.prefs.resume_work {
             return;
         }
@@ -125,6 +127,7 @@ impl RootView {
                     || self.queue.threads.get(&key).is_some_and(|queue| !queue.items.is_empty())
             })
             .map(|session| ThreadId(session.id.0.clone()))
+            .chain(self.side.thread.clone())
             .collect();
         let idle_ms = u64::from(self.fill.prefs.hibernate_minutes.max(1)) * 60_000;
         cx.spawn(async move |root, cx| {
@@ -150,7 +153,9 @@ impl RootView {
 
     /// 前回の終了時に作業中だった会話の続きを始める。会話の一覧を最初に読み込んだ直後に呼ぶ。
     pub(super) fn resume_interrupted_work(&mut self, cx: &mut Context<Self>) {
-        let Some(ids) = self.ops.resume.take().filter(|_| self.fill.prefs.resume_work) else { return };
+        let ids = self.ops.resume.take();
+        self.ops.loaded = true;
+        let Some(ids) = ids.filter(|_| self.fill.prefs.resume_work) else { return };
         let Some(home) = self.term_base.clone() else { return };
         let mut resumed = 0;
         for id in ids {
@@ -220,5 +225,22 @@ mod tests {
         root.fill.prefs.keep_running = false;
         assert!(!root.hold_for_work());
         assert!(!root.ops.quit_when_idle);
+    }
+
+    #[test]
+    fn working_threads_are_saved_only_after_the_first_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut root = RootView::new();
+        root.term_base = Some(dir.path().to_path_buf());
+        root.fill.prefs.resume_work = true;
+        root.ops.load_resume(dir.path());
+        root.save_working_threads();
+        assert!(hisyocode_core::resume_work::load(dir.path()).is_empty());
+        assert!(!dir.path().join("working.json").exists());
+        root.ops.resume = None;
+        root.ops.loaded = true;
+        root.live.threads = vec![thread(SessionStatus::Running)];
+        root.save_working_threads();
+        assert_eq!(hisyocode_core::resume_work::load(dir.path()), vec!["h-1".to_string()]);
     }
 }

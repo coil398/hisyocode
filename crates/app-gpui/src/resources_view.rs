@@ -556,7 +556,7 @@ impl RootView {
         self.resources.close_card();
         self.pending_confirm = Some(super::PendingConfirm {
             command: "resource.stop".into(),
-            title: format!("{name} を止める？"),
+            title: format!("「{name}」を停止"),
             detail: "実行中の作業は中断されます".into(),
             thread_keys: Vec::new(),
         });

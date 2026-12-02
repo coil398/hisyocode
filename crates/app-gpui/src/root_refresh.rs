@@ -497,14 +497,15 @@ impl RootView {
         self.reconcile_background_prompts();
         self.refresh_find();
         if first {
+            self.resume_interrupted_work(cx);
             let lost: Vec<_> = self.list.sessions.iter()
                 .filter(|session| acp_lost_turn(session))
                 .map(ThreadKey::of)
+                .filter(|key| !self.refresh.reconnecting.contains_key(key))
                 .collect();
             for key in lost {
                 self.reconnect_acp(&key, "startup_interrupted_turn", cx);
             }
-            self.resume_interrupted_work(cx);
         }
         if first && self.term_base.is_some() {
             self.start_meta_hooks(cx);
