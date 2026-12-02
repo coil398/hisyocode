@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use gpui::prelude::*;
 use gpui::{div, point, px, rgb, size, Bounds, Context, Div, PathBuilder, SharedString};
 use hisyocode_core::agent::Supervisor;
-use hisyocode_core::resources::{AgentProcess, Domain, Owner, Process, Sample, Sampler, Usage};
+use hisyocode_core::resources::{AgentProcess, Domain, Owner, Process, Sample, Sampler, Strain, StrainWatch, Usage};
 
 use super::RootView;
 use crate::theme::{Theme, SP_2, SP_3, SP_4, TEXT_MICRO, TEXT_XS};
@@ -66,6 +66,10 @@ pub(super) struct ResourcesView {
     sampler: Option<(Sampler, Supervisor)>,
     last_sample: Option<Instant>,
     received: u32,
+    pub(super) pending_stop: Option<hisyocode_core::agent::ThreadId>,
+    strain: StrainWatch,
+    /// 画面に出している逼迫の知らせ。種類ごとの文面。
+    pub(super) strained: Vec<(Strain, String)>,
 }
 
 impl ResourcesView {
@@ -204,9 +208,11 @@ impl RootView {
                 .background_executor()
                 .spawn(async move {
                     let sample = sampler.sample(&supervisor.agent_processes());
-                    (sampler, supervisor, sample)
+                    let disk = hisyocode_core::sys::free_disk_bytes(&hisyocode_core::sys::home_dir());
+                    (sampler, supervisor, (sample, disk))
                 })
                 .await;
+            let (sample, disk) = sample;
             let _ = root.update(cx, |root, cx| {
                 root.resources.sampler = Some((sampler, supervisor));
                 let (footer, detail) = root.resources_visible();
@@ -218,6 +224,7 @@ impl RootView {
                         root.release_memory_pressure(rss, limit, cx);
                     }
                 }
+                root.observe_strain(&sample, disk, cx);
                 root.resources.receive(sample);
                 if detail && !footer {
                     cx.notify();
@@ -231,6 +238,53 @@ impl RootView {
             });
         })
         .detach();
+    }
+
+    fn observe_strain(&mut self, sample: &Sample, disk: Option<u64>, cx: &mut Context<Self>) {
+        let used = sample.host.used_memory.zip(sample.host.total_memory);
+        let entered = self.resources.strain.observe(used, disk);
+        let active = self.resources.strain.active();
+        self.resources.strained.retain(|(kind, _)| active.contains(kind));
+        for kind in entered {
+            let text = match kind {
+                Strain::Memory => {
+                    let top = sample.host.processes.iter()
+                        .filter_map(|proc| match &proc.owner {
+                            Owner::Agent(agent) => Some((agent, proc.usage.memory?)),
+                            _ => None,
+                        })
+                        .max_by_key(|(_, bytes)| *bytes);
+                    match top {
+                        Some((agent, bytes)) => format!(
+                            "メモリの空きが少なくなりました（{} が {}）",
+                            self.resource_thread_title(agent).unwrap_or(agent.provider.as_str()),
+                            memory(bytes),
+                        ),
+                        None => "メモリの空きが少なくなりました".into(),
+                    }
+                }
+                Strain::Disk => match disk {
+                    Some(free) => format!("ディスクの空きが少なくなりました（残り {}）", memory(free)),
+                    None => "ディスクの空きが少なくなりました".into(),
+                },
+            };
+            self.resources.strained.push((kind, text.clone()));
+            if self.refresh.frame.features.notify && hisyocode_core::notify::os_enabled() {
+                cx.background_executor().spawn(async move {
+                    hisyocode_core::notify::post(
+                        true, &mut hisyocode_core::notify::OsSink,
+                        hisyocode_core::notify::Kind::Failed, &text,
+                    );
+                }).detach();
+            }
+        }
+        if !self.resources.strained.is_empty() {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn dismiss_strain(&mut self, kind: Strain) {
+        self.resources.strained.retain(|(shown, _)| *shown != kind);
     }
 
     fn release_memory_pressure(&mut self, rss: u64, limit: u64, cx: &mut Context<Self>) {
@@ -312,7 +366,7 @@ impl RootView {
                                     .overflow_y_scroll()
                                     .p_3()
                                     .on_hover(track_hover(cx, true))
-                                    .child(self.resource_detail(sample, false, theme)),
+                                    .child(self.resource_detail(sample, false, theme, cx)),
                                 crate::theme::MOTION_POP,
                                 crate::theme::MOTION_SHIFT,
                             )),
@@ -323,7 +377,7 @@ impl RootView {
         div().relative().min_w_0().child(button).children(card)
     }
 
-    pub(crate) fn resource_page(&self, theme: Theme) -> Div {
+    pub(crate) fn resource_page(&self, theme: Theme, cx: &Context<Self>) -> Div {
         let Some(sample) = &self.resources.sample else {
             let label = if Sampler::SUPPORTED {
                 "計測中…"
@@ -338,10 +392,10 @@ impl RootView {
             .flex()
             .flex_col()
             .gap_4()
-            .child(self.resource_detail(sample, true, theme))
+            .child(self.resource_detail(sample, true, theme, cx))
     }
 
-    fn resource_detail(&self, sample: &Sample, large: bool, theme: Theme) -> Div {
+    fn resource_detail(&self, sample: &Sample, large: bool, theme: Theme, cx: &Context<Self>) -> Div {
         div()
             .flex()
             .flex_col()
@@ -427,25 +481,22 @@ impl RootView {
                                     ))
                                     .children(threads.into_values().map(|processes| {
                                         let title = self.resource_thread_title(processes[0].1);
-                                        div()
-                                            .flex()
-                                            .flex_col()
-                                            .gap_1()
-                                            .when_some(
-                                                title.filter(|_| processes.len() > 1),
-                                                |thread, title| {
-                                                    thread.child(summary(
-                                                        title,
-                                                        usage_text(sum(processes
-                                                            .iter()
-                                                            .map(|(proc, _)| *proc)), true),
-                                                        theme,
-                                                    ))
-                                                },
+                                        let thread = processes[0].1.thread.clone();
+                                        let stop = self.stop_button(&thread, title.unwrap_or(provider), theme, cx);
+                                        let grouped = processes.len() > 1;
+                                        let head = title.filter(|_| grouped).map(|title| {
+                                            summary(
+                                                title,
+                                                usage_text(sum(processes.iter().map(|(proc, _)| *proc)), true),
+                                                theme,
                                             )
-                                            .children(processes.into_iter().map(|(proc, _)| {
-                                                process_row(proc, title, true, theme)
-                                            }))
+                                        });
+                                        let mut rows = div().flex().flex_col().gap_1().min_w_0().flex_1();
+                                        rows = rows.children(head);
+                                        rows = rows.children(processes.into_iter().map(|(proc, _)| {
+                                            process_row(proc, title, true, theme)
+                                        }));
+                                        div().flex().items_start().gap_1().child(rows).child(stop)
                                     }))
                             })),
                     );
@@ -482,6 +533,45 @@ impl RootView {
                 section
             }))
     }
+    fn stop_button(
+        &self,
+        thread: &hisyocode_core::agent::ThreadId,
+        name: &str,
+        theme: Theme,
+        cx: &Context<Self>,
+    ) -> gpui::Stateful<Div> {
+        let id = SharedString::from(format!("resources-stop-{}", thread.as_str()));
+        let selector = id.to_string();
+        let thread = thread.clone();
+        let name = name.to_owned();
+        ui::icon_button(id, Icon::CircleStop, "止める", ButtonVariant::Danger, false, true, theme)
+            .debug_selector(move || selector)
+            .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
+                root.ask_resource_stop(thread.clone(), &name);
+                cx.notify();
+            }))
+    }
+
+    pub(super) fn ask_resource_stop(&mut self, thread: hisyocode_core::agent::ThreadId, name: &str) {
+        self.resources.close_card();
+        self.pending_confirm = Some(super::PendingConfirm {
+            command: "resource.stop".into(),
+            title: format!("{name} を止める？"),
+            detail: "実行中の作業は中断されます".into(),
+            thread_keys: Vec::new(),
+        });
+        self.resources.pending_stop = Some(thread);
+    }
+
+    pub(super) fn confirm_resource_stop(&mut self) -> Result<(), String> {
+        let thread = self.resources.pending_stop.take().ok_or("止める対象がありません")?;
+        let client = self.live.client();
+        self.manual_command("resource.stop", move || client.stop(&thread), |root, ()| {
+            root.fill.note("止めました");
+            Ok(())
+        })
+    }
+
     fn resource_thread_title<'a>(&'a self, agent: &'a AgentProcess) -> Option<&'a str> {
         self.list
             .sessions
@@ -1049,6 +1139,32 @@ mod tests {
         view.read_with(cx, |root, _| {
             assert!(!root.resources.hovered());
             assert!(!root.settings.open);
+        });
+    }
+
+    #[gpui::test]
+    fn agent_rows_ask_before_stopping_their_thread(cx: &mut TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::new();
+            root.fill.prefs.show_resources = false;
+            root
+        });
+        view.update(cx, |root, cx| {
+            root.resources.receive(fake_sample(Instant::now()));
+            root.dispatch("settings.resources").unwrap();
+            cx.notify();
+        });
+        cx.simulate_resize(size(px(960.), px(1400.)));
+        cx.update(|window, cx| window.draw(cx).clear());
+        assert!(cx.debug_bounds("resources-stop-fake-thread").is_some());
+        view.update(cx, |root, cx| {
+            root.ask_resource_stop(ThreadId("fake-thread".into()), "動作確認");
+            cx.notify();
+        });
+        view.read_with(cx, |root, _| {
+            let pending = root.pending_confirm.as_ref().unwrap();
+            assert_eq!(pending.command, "resource.stop");
+            assert_eq!(root.resources.pending_stop.as_ref().map(|id| id.as_str()), Some("fake-thread"));
         });
     }
 

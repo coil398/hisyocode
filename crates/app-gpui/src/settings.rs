@@ -1885,7 +1885,7 @@ fn storage_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootVie
 fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView>) -> gpui::AnyElement {
     use hisyocode_core::settings_catalog;
     let Row(id, label, description) = row;
-    if id == "resources" { return root.resource_page(theme).into_any_element(); }
+    if id == "resources" { return root.resource_page(theme, cx).into_any_element(); }
     if id == "agent-mcp" { return crate::agent_mcp_settings::element(root, theme, cx).into_any_element(); }
     if id == "mcp" { return crate::mcp_settings::element(root, theme, cx).into_any_element(); }
     if id == "plugins-visibility" { return root.render_plugins_visibility_settings(row, theme, cx); }

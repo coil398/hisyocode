@@ -1422,6 +1422,7 @@ impl RootView {
                     self.pending_child_worktree = None;
                     if pending.command == "action.trust" { self.record_action_permission(false)?; }
                     if pending.command == "storage.cleanup" { self.pending_storage_plan = None; }
+                    if pending.command == "resource.stop" { self.resources.pending_stop = None; }
                     self.settings.account_delete = None;
                     self.focus = if self.fullscreen_terminal() { Focus::Terminal }
                         else if self.settings.open { Focus::Settings } else { Focus::Composer };
@@ -1476,6 +1477,12 @@ impl RootView {
             "settings.resources" => {
                 self.open_settings();
                 self.settings.select_page(crate::settings::Page::Resources);
+                self.remember_settings_page();
+                Ok(())
+            }
+            "settings.data" => {
+                self.open_settings();
+                self.settings.select_page(crate::settings::Page::Data);
                 self.remember_settings_page();
                 Ok(())
             }
@@ -5624,6 +5631,7 @@ impl RootView {
             });
         }
         if pending.command == "action.trust" { return self.record_action_permission(true); }
+        if pending.command == "resource.stop" { return self.confirm_resource_stop(); }
         if pending.command == "github.rerun" {
             return self.confirm_github_rerun();
         }
@@ -8358,6 +8366,23 @@ impl RootView {
                         crate::theme::MOTION_POP, crate::theme::MOTION_SHIFT)).with_priority(crate::theme::Z_TOAST),
                 ))
             })
+            .children(self.resources.strained.iter().map(|(kind, text)| {
+                let (command, label, id) = match kind {
+                    hisyocode_core::resources::Strain::Memory => ("settings.resources", "リソース", "strain-memory"),
+                    hisyocode_core::resources::Strain::Disk => ("settings.data", "データ", "strain-disk"),
+                };
+                let kind = *kind;
+                div().py(crate::theme::SP_2).min_w_0().child(
+                    crate::ui::error_banner_shell(theme)
+                        .id(id)
+                        .child(div().flex_1().min_w_0().child(text.clone()))
+                        .child(command_button(cx, command, label, theme))
+                        .child(crate::ui::icon_close_button((id, 1usize), "閉じる", theme)
+                            .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                                root.dismiss_strain(kind);
+                                cx.notify();
+                            }))))
+            }))
             .when_some(self.shown_error(), |parent, error| {
                 let (message, detail) = error.split_once('\n').unwrap_or((error, error));
                 let has_detail = message != detail;

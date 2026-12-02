@@ -150,6 +150,61 @@ impl Sampler {
     }
 }
 
+/// 空きが足りなくなったもの。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Strain {
+    Memory,
+    Disk,
+}
+
+/// メモリとディスクの逼迫を見張る。入ったときに一度だけ知らせ、回復するまで繰り返さない。
+#[derive(Default)]
+pub struct StrainWatch {
+    memory: bool,
+    disk: bool,
+}
+
+impl StrainWatch {
+    const MEMORY_ENTER_PCT: u64 = 90;
+    const MEMORY_LEAVE_PCT: u64 = 85;
+    const DISK_ENTER: u64 = 5 * 1024 * 1024 * 1024;
+    const DISK_LEAVE: u64 = 7 * 1024 * 1024 * 1024;
+
+    /// 新しく逼迫に入ったものを返す。取得できなかった値は前の判定を保つ。
+    pub fn observe(&mut self, memory: Option<(u64, u64)>, disk_free: Option<u64>) -> Vec<Strain> {
+        let mut entered = Vec::new();
+        if let Some((used, total)) = memory.filter(|(_, total)| *total > 0) {
+            let percent = used.saturating_mul(100) / total;
+            if !self.memory && percent >= Self::MEMORY_ENTER_PCT {
+                self.memory = true;
+                entered.push(Strain::Memory);
+            } else if self.memory && percent < Self::MEMORY_LEAVE_PCT {
+                self.memory = false;
+            }
+        }
+        if let Some(free) = disk_free {
+            if !self.disk && free < Self::DISK_ENTER {
+                self.disk = true;
+                entered.push(Strain::Disk);
+            } else if self.disk && free > Self::DISK_LEAVE {
+                self.disk = false;
+            }
+        }
+        entered
+    }
+
+    pub fn active(&self) -> Vec<Strain> {
+        let mut active = Vec::new();
+        if self.memory {
+            active.push(Strain::Memory);
+        }
+        if self.disk {
+            active.push(Strain::Disk);
+        }
+        active
+    }
+}
+
 #[derive(Default)]
 struct Thresholds {
     cpu_since: Option<Instant>,
@@ -301,6 +356,20 @@ fn pdh_pid(instance: &str, engine_3d: bool) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strain_is_reported_once_until_it_recovers() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let mut watch = StrainWatch::default();
+        assert!(watch.observe(Some((80, 100)), Some(50 * GIB)).is_empty());
+        assert_eq!(watch.observe(Some((92, 100)), Some(4 * GIB)), [Strain::Memory, Strain::Disk]);
+        assert!(watch.observe(Some((95, 100)), Some(3 * GIB)).is_empty());
+        assert!(watch.observe(Some((87, 100)), Some(6 * GIB)).is_empty());
+        assert_eq!(watch.active(), [Strain::Memory, Strain::Disk]);
+        assert!(watch.observe(Some((80, 100)), Some(8 * GIB)).is_empty());
+        assert!(watch.active().is_empty());
+        assert_eq!(watch.observe(Some((91, 100)), None), [Strain::Memory]);
+    }
 
     #[test]
     fn cpu_deltas_use_all_logical_cpus_and_ignore_reused_pids() {
