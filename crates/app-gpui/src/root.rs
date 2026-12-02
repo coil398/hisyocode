@@ -5696,7 +5696,7 @@ impl RootView {
         Ok(())
     }
 
-    fn save_compact_threshold(&mut self, value: u8) -> Result<(), String> {
+    pub(crate) fn save_compact_threshold(&mut self, value: u8) -> Result<(), String> {
         let home = hisyocode_core::sys::home_dir();
         let threshold = hisyocode_core::extra::clamp_compact_threshold(value);
         self.save_state_file("preferences.compact.save", move || hisyocode_core::settings_catalog::update(|| {
@@ -5705,6 +5705,29 @@ impl RootView {
             hisyocode_core::extra::save_in(&home, features).map(|_| ())
         }))?;
         self.refresh.frame.features.auto_compact_threshold = threshold;
+        Ok(())
+    }
+
+    /// 自動圧縮を、ユーザー層とプロジェクト層の両方でオフ・既定の使用率へ戻す。
+    pub(crate) fn reset_compaction_features(&mut self) -> Result<(), String> {
+        let home = self.refresh_home();
+        let mut dirs: Vec<std::path::PathBuf> = self.active_cwd().into_iter().collect();
+        if let Some(path) = self.settings_project_path().filter(|path| !dirs.contains(path)) {
+            dirs.push(path);
+        }
+        self.save_state_file("preferences.compact.reset", move || {
+            hisyocode_core::settings_catalog::update(|| crate::settings::reset_compaction_features_in(&home, &dirs))
+        })?;
+        let frame = &mut self.refresh.frame;
+        frame.features.auto_compact = false;
+        frame.features.auto_compact_threshold = hisyocode_core::extra::compact_threshold();
+        if let Some(resolved) = frame.resolved.as_mut() {
+            resolved.auto_compact = hisyocode_core::settings_layers::ResolvedFlag {
+                value: false,
+                source: hisyocode_core::settings_layers::Layer::Default,
+                mixed: false,
+            };
+        }
         Ok(())
     }
 
@@ -13583,7 +13606,7 @@ mod tests {
         });
         cx.update(|window, cx| window.draw(cx).clear());
         assert!(cx.debug_bounds("settings-scroll").is_some());
-        assert!(cx.debug_bounds("settings-project-empty").is_none());
+        assert!(cx.debug_bounds("settings-project-empty").is_some());
         assert!(cx.debug_bounds("settings-row-project-actions").is_none());
         assert!(cx.debug_bounds("settings-row-repository").is_none());
         assert!(cx.debug_bounds("settings-row-issues").is_none());
@@ -14069,8 +14092,7 @@ mod tests {
         assert!(cx.debug_bounds("settings-row-history").is_none());
         view.update(cx, |root, cx| {
             root.handle_key("down").unwrap();
-            root.handle_key("down").unwrap();
-            assert_eq!(root.settings.page(), Page::Plugins);
+            assert_eq!(root.settings.page(), Page::Project);
             root.handle_key("down").unwrap();
             assert_eq!(root.settings.page(), Page::Keys);
             cx.notify();

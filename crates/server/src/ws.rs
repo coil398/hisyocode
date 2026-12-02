@@ -2103,7 +2103,7 @@ mod tests {
                 .iter().map(|row| row["id"].as_str().unwrap()).collect::<Vec<_>>()
         };
         assert_eq!(group("plugins", "サイドバー"), ["plugins-visibility", "plugins-position"]);
-        assert!(group("general", "動き").contains(&"default-permission"));
+        assert!(group("general", "新規スレッドと入力").contains(&"default-permission"));
         assert_eq!(group("plugins", "組み込み"), [
             "plugin.chatgpt", "plugin.claude", "plugin.gemini", "plugin.grok-bot",
             "plugin.dot", "plugin.muse", "plugin.hermes",

@@ -697,6 +697,10 @@ impl RootView {
         self.refresh.home.as_deref()
     }
 
+    pub(super) fn refresh_home(&self) -> PathBuf {
+        self.refresh.home.clone().unwrap_or_else(hisyocode_core::sys::home_dir)
+    }
+
     pub(super) fn phone_history(&self) -> Option<hisyocode_server::phone_sidebar::ReadHistory> {
         let histories = self.refresh.owned_watcher.as_ref()?.histories.clone();
         let home = self.refresh.home.clone()?;
