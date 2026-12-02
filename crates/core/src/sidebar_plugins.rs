@@ -49,6 +49,8 @@ pub enum PluginKind {
     WebPage,
 }
 
+pub const DOT_URL: &str = "https://chatgpt.com/dots";
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginBookmark {
     pub title: String,
@@ -172,7 +174,7 @@ pub fn builtins() -> Vec<PluginDescriptor> {
             name: "Dot".into(),
             description: "OpenAI Dot のブラウザページへ接続".into(),
             kind: PluginKind::WebPage,
-            default_url: Some("https://chatgpt.com/dots".into()),
+            default_url: Some(DOT_URL.into()),
             icon: Some("openai".into()),
             mcp_client: None,
             builtin: true,
@@ -529,7 +531,7 @@ mod tests {
         assert_eq!(list[1].default_url.as_deref(), Some("https://claude.ai"));
         assert_eq!(list[2].default_url.as_deref(), Some("https://gemini.google.com"));
         assert_eq!(list[3].default_url.as_deref(), Some("https://grok.com"));
-        assert_eq!(list[4].default_url.as_deref(), Some("https://chatgpt.com/dots"));
+        assert_eq!(list[4].default_url.as_deref(), Some(DOT_URL));
         assert_eq!(list[5].default_url.as_deref(), Some("https://muse.ai"));
         assert!(list
             .iter()

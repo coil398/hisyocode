@@ -8648,7 +8648,9 @@ mod tests {
         assert!(newer.last_beat_at > old.last_beat_at);
         assert!(agents.windows(2).any(|w| w[0].last_beat_at > w[1].last_beat_at));
         assert!(
-            warnings().iter().any(|warning| warning.contains("WAL")),
+            warnings().iter().any(|warning| {
+                warning.contains(db.to_string_lossy().as_ref()) && warning.contains("WAL")
+            }),
             "oversized fixture WAL did not produce a scan warning"
         );
         for w in agents.windows(2) {

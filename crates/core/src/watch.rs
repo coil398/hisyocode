@@ -1068,6 +1068,14 @@ mod tests {
                 assert_eq!(rows, initial);
             }
         }
+
+        let event = Event::new(EventKind::Modify(notify::event::ModifyKind::Any))
+            .add_path(shared_event)
+            .add_path(shared_log);
+        let mut selected = HashSet::new();
+        assert!(routing_monitor.change(&routing_roots, event, &mut selected));
+        assert_eq!(selected, initial_roots);
+        assert_eq!(collect(&selected), initial);
     }
 
     #[test]
