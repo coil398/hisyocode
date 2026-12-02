@@ -18,6 +18,8 @@ struct ThreadView: View {
     @State private var loadingEarlier = false
     @State private var following = true
     @State private var showDiff = false
+    @State private var showWorkspace = false
+    @State private var workspaceFile: String?
     @State private var picked: [PhotosPickerItem] = []
     @State private var photos: [Photo] = []
     @State private var loadedSelection: [PhotosPickerItem] = []
@@ -60,6 +62,12 @@ struct ThreadView: View {
                 if following { reader.scrollTo("bottom", anchor: .bottom) }
             }
             .scrollDismissesKeyboard(.interactively)
+            .environment(\.openURL, OpenURLAction { url in
+                guard url.scheme == nil, let thread = detail?.thread, thread.cwd != nil else { return .systemAction }
+                workspaceFile = WorkspaceLink.relativePath(url.absoluteString, root: thread.cwd)
+                showWorkspace = true
+                return .handled
+            })
         }
         .overlay {
             if detail == nil && error == nil { ProgressView() }
@@ -73,13 +81,21 @@ struct ThreadView: View {
                     if let detail {
                         StatusIcon(status: detail.thread.status, approvals: detail.thread.approvalCount)
                     }
+                    Button("作業フォルダ", systemImage: "folder") { workspaceFile = nil; showWorkspace = true }
+                        .labelStyle(.iconOnly)
+                        .keyboardShortcut("e", modifiers: .command)
+                        .disabled(detail?.thread.cwd == nil)
                     Button("差分", systemImage: "doc.text.magnifyingglass") { showDiff = true }
                         .labelStyle(.iconOnly)
+                        .keyboardShortcut("d", modifiers: .command)
                         .disabled(detail == nil)
                 }
             }
         }
         .sheet(isPresented: $showDiff) { DiffView(computer: computer, target: currentTarget) }
+        .sheet(isPresented: $showWorkspace) {
+            if let thread = detail?.thread { WorkspaceView(computer: computer, thread: thread, file: workspaceFile) }
+        }
         .refreshable { await refresh() }
         .task(id: scenePhase) {
             if scenePhase == .active { await live() }
@@ -161,10 +177,13 @@ struct ThreadView: View {
                         if detail.canInterrupt {
                             Button("停止", systemImage: "stop.fill") { perform("phone.interrupt", currentTarget.fields) }
                                 .labelStyle(.iconOnly)
+                                .keyboardShortcut(".", modifiers: .command)
                                 .buttonStyle(.bordered)
                         }
                         if detail.canSendNow {
-                            Button("今すぐ送る") { send(now: true) }.disabled(!canSubmit)
+                            Button("今すぐ送る") { send(now: true) }
+                                .keyboardShortcut(.return, modifiers: [.command, .shift])
+                                .disabled(!canSubmit)
                         }
                         Button(detail.thread.status.isBusy ? "キューに追加" : "送る",
                                systemImage: detail.thread.status.isBusy ? "text.badge.plus" : "arrow.up") {
@@ -172,6 +191,7 @@ struct ThreadView: View {
                         }
                         .labelStyle(.iconOnly)
                         .buttonStyle(.borderedProminent)
+                        .keyboardShortcut(.return, modifiers: .command)
                         .disabled(!canSubmit)
                     }
                 }
@@ -482,8 +502,10 @@ private struct ApprovalView: View {
                 HStack {
                     Button("拒否", role: .destructive) { submit(["allow": .bool(false)]) }
                         .buttonStyle(.bordered)
+                        .keyboardShortcut(.delete, modifiers: .command)
                     Button("許可") { submit(["allow": .bool(true)]) }
                         .buttonStyle(.borderedProminent)
+                        .keyboardShortcut("y", modifiers: .command)
                 }
             } else if !approval.questions.isEmpty {
                 ForEach(approval.questions) { question in

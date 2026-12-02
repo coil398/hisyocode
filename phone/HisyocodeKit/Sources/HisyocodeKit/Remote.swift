@@ -10,8 +10,8 @@ public enum RemoteError: LocalizedError, Equatable, Sendable {
     public var errorDescription: String? {
         switch self {
         case .invalidLink: "共有 URL を確認"
-        case .pairingRejected: "PC で新しい QR を出す"
-        case .throttled: "少し待って再試行"
+        case .pairingRejected: "接続できませんでした。PC で新しい QR を出してください"
+        case .throttled: "接続できませんでした。少し待ってから再試行してください"
         case .revoked: "接続が解除されました"
         case .unreachable: "PC に接続できません"
         case .invalidResponse: "PC の応答を読めません"

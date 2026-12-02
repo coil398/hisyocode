@@ -52,7 +52,10 @@ struct ModelPicker: View {
 
 struct NewThreadView: View {
     let computer: Computer
-    let project: Project
+    let name: String
+    let cwd: String?
+    let location: Location
+    let initialText: String
     let finished: (ThreadTarget) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var providers: [Provider] = []
@@ -60,9 +63,23 @@ struct NewThreadView: View {
     @State private var model = ""
     @State private var effort = ""
     @State private var catalog: ModelCatalog?
-    @State private var text = ""
+    @State private var text: String
     @State private var pending = false
     @State private var error: String?
+
+    init(computer: Computer, project: Project, finished: @escaping (ThreadTarget) -> Void) {
+        self.init(computer: computer, name: project.name, cwd: project.cwd, location: project.location, initialText: "", finished: finished)
+    }
+
+    init(computer: Computer, name: String, cwd: String?, location: Location, initialText: String, finished: @escaping (ThreadTarget) -> Void) {
+        self.computer = computer
+        self.name = name
+        self.cwd = cwd
+        self.location = location
+        self.initialText = initialText
+        self.finished = finished
+        _text = State(initialValue: initialText)
+    }
 
     var body: some View {
         NavigationStack {
@@ -72,12 +89,12 @@ struct NewThreadView: View {
                 Picker("エージェント", selection: $provider) {
                     ForEach(providers) { Text(providerName($0.id)).tag($0.id) }
                 }
-                if let models = catalog?.models(provider: provider, location: project.location), !models.isEmpty {
+                if let models = catalog?.models(provider: provider, location: location), !models.isEmpty {
                     ModelPicker(models: models, model: $model, effort: $effort)
                 }
                 TextField("メッセージ", text: $text, axis: .vertical).lineLimit(3...12)
             }
-            .navigationTitle(project.name)
+            .navigationTitle(name)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("閉じる") { dismiss() }.disabled(pending) }
                 ToolbarItem(placement: .confirmationAction) {
@@ -100,13 +117,13 @@ struct NewThreadView: View {
     }
 
     private func start() async {
-        guard !pending, let cwd = project.cwd else { return }
+        guard !pending, let cwd else { return }
         pending = true
         defer { pending = false }
         var fields = turnOptions(model: model, effort: effort)
         fields["provider"] = .string(provider)
         fields["cwd"] = .string(cwd)
-        fields["location"] = project.location.json
+        fields["location"] = location.json
         if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { fields["initialPrompt"] = .string(text) }
         do {
             let started: StartedThread = try await computer.remote().call(RPCRequest("phone.start", fields))

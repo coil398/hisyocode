@@ -5,9 +5,9 @@ iPhone のカメラで PC の「設定」→「スマホ・別 PC」→「スマ
 ## Mac でビルド
 
 1. Xcode 16 以降 で `phone/HisyocodePhone.xcodeproj` を開く。
-2. `phone/Config.xcconfig` で `PRODUCT_BUNDLE_IDENTIFIER` を自分の Bundle ID に設定する。
-3. `HisyocodePhone` ターゲットの **Signing & Capabilities** で自動署名を有効にし、Apple Account の Team を選ぶ。
-4. iOS 17 以降の iPhone を接続して、実行先に選び **Run**。iPhone が求めたらデベロッパモードを有効にする。
+2. `phone/Config.xcconfig` で `HISYOCODE_BUNDLE_ID` を自分の Bundle ID に設定する。共有拡張の Bundle ID は `<Bundle ID>.share`、App Group は `group.<Bundle ID>`、キーチェーン共有は `<Bundle ID>.shared`。Apple Developer のアカウントで App Group を有効にする。
+3. `HisyocodePhone` と `HisyocodeShare` の両ターゲットの **Signing & Capabilities** で自動署名を有効にし、Apple Account の Team を選ぶ。
+4. iOS 17 以降の iPhone または iPad を接続して、実行先に選び **Run**。iPhone が求めたらデベロッパモードを有効にする。
 
 共有 JSON と通信モデルのテストは Mac のターミナルから実行する。
 
@@ -30,14 +30,34 @@ swift test
 - 実行中の送信は PC 側の接続サーバーで順番待ちする。「今すぐ送る」は実行中のターンに差し込むか、対応するプロバイダーで中断して次に送る。接続サーバーを停止する前にキューを確認する。
 - スレッド右上の「差分」で、スレッドの作業フォルダが属する Git リポジトリの現在の変更を見る。同じ作業ツリーを使うスレッドでは差分を共有する。
 
+## 作業フォルダ
+
+スレッド右上のフォルダのボタンで、そのスレッドの作業フォルダを開く。「ファイル」でフォルダをたどって読む。会話のファイル名のリンクからも開ける。「ターミナル」は作業フォルダのシェルで、入力・コピー・貼り付けができる。閉じても PC に残る。「変更」でブランチ・PR とチェック・変更したファイルを見て、コミットと push ができる。オープンな PR から新しいスレッドも始められる。
+
+## iPad のキーボード
+
+| 操作 | キー |
+|---|---|
+| スレッドを検索 | ⌘K |
+| スレッドを切り替え（一覧の上から 1〜9 番目） | ⌘1〜⌘9 |
+| 送る | ⌘Return |
+| 今すぐ送る | ⇧⌘Return |
+| 停止 | ⌘. |
+| 許可 / 拒否 | ⌘Y / ⌘Delete |
+| 作業フォルダ / 差分 | ⌘E / ⌘D |
+
+## 共有メニュー
+
+ほかのアプリの共有メニューで「HISYOCODE」を選ぶと、会話の一覧が出る。押した会話へ画像（4 枚まで）・テキスト・URL・テキストファイルを送る。先にアプリで PC をつなぐ。
+
 ## 通知
 
 iPhone の「接続」→「通知」で「バックグラウンド更新」をオンにする。通知の許可と、iOS の「App のバックグラウンド更新」が必要。更新時刻は iOS が決める。完了・失敗・承認待ちの通知を開くと、そのスレッドに移る。
 
 ### APNs
 
-1. Apple Developer Program の App ID で Push Notifications を有効にする。App ID と `PRODUCT_BUNDLE_IDENTIFIER` を揃える。
-2. `Config.xcconfig` の `HISYOCODE_PUSH_ENTITLEMENTS` を `HisyocodePhone/Push.entitlements` に設定する。実機での開発署名は `HISYOCODE_APNS_ENVIRONMENT = development`。配布署名は `production`。Xcode のプロビジョニングプロファイルを確認してビルドする。
+1. Apple Developer Program の App ID で Push Notifications を有効にする。App ID と `HISYOCODE_BUNDLE_ID` を揃える。
+2. `Config.xcconfig` の `HISYOCODE_PUSH_ENTITLEMENTS` と `HISYOCODE_ENTITLEMENTS` を `HisyocodePhone/Push.entitlements` に設定する。実機での開発署名は `HISYOCODE_APNS_ENVIRONMENT = development`。配布署名は `production`。Xcode のプロビジョニングプロファイルを確認してビルドする。
 3. 接続サーバーを動かす PC に APNs の `.p8` を置く。次の形式で設定 JSON を作り、PC の「設定」→「スマホ・別 PC」→「詳細設定」→「APNs 設定を開く」で選ぶ。`sandbox` は開発署名なら `true`、配布署名なら `false`。Windows のパスは JSON 内で `C:/...` のように書ける。鍵はリポジトリの外に置く。
 
 ```json

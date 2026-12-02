@@ -7,6 +7,22 @@ struct RootView: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var pairing = false
     @State private var connections = false
+    @State private var palette = false
+
+    // キーボードのショートカット。見えない操作として常に有効にする。
+    private var shortcuts: some View {
+        ZStack {
+            Button("スレッドを検索") { palette = true }
+                .keyboardShortcut("k", modifiers: .command)
+            ForEach(Array(store.recentThreads.prefix(9).enumerated()), id: \.offset) { index, thread in
+                Button(thread.title) { store.path = [thread.target] }
+                    .keyboardShortcut(KeyEquivalent(Character(String(index + 1))), modifiers: .command)
+            }
+        }
+        .opacity(0)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
 
     var body: some View {
         NavigationStack(path: $store.path) {
@@ -45,6 +61,13 @@ struct RootView: View {
                 }
             }
         }
+        .background { shortcuts }
+        .sheet(isPresented: $palette) {
+            ThreadPalette(threads: store.recentThreads) { thread in
+                palette = false
+                store.path = [thread.target]
+            }
+        }
         .sheet(isPresented: $pairing) { PairView() }
         .sheet(isPresented: $connections) { ConnectionsView() }
         .onChange(of: notifications.destination, initial: true) { _, destination in
@@ -66,6 +89,7 @@ struct RootView: View {
 struct ProjectsView: View {
     let computer: Computer
     let open: (ThreadTarget) -> Void
+    @EnvironmentObject private var store: PairStore
     @Environment(\.scenePhase) private var scenePhase
     @State private var projects: [Project] = []
     @State private var collapsed: Set<String> = []
@@ -136,6 +160,8 @@ struct ProjectsView: View {
 
     private func apply(_ snapshot: [Project]) {
         if snapshot != projects { projects = snapshot }
+        let threads = snapshot.flatMap(\.threads)
+        if threads != store.recentThreads { store.recentThreads = threads }
         loaded = true
         error = nil
         PhoneNotifications.observe(snapshot, computer: computer.id)
@@ -169,6 +195,41 @@ struct ProjectsView: View {
                 if self.error == nil { self.error = "ライブ接続を再試行中" }
                 try? await Task.sleep(for: .seconds(3))
             }
+        }
+    }
+}
+
+struct ThreadPalette: View {
+    let threads: [ThreadSummary]
+    let open: (ThreadSummary) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var query = ""
+    @FocusState private var focused: Bool
+
+    private var matches: [ThreadSummary] {
+        let text = query.trimmingCharacters(in: .whitespaces)
+        return text.isEmpty ? threads : threads.filter { $0.title.localizedCaseInsensitiveContains(text) }
+    }
+
+    var body: some View {
+        NavigationStack {
+            List(matches) { thread in
+                Button { open(thread) } label: { ThreadRow(thread: thread) }
+                    .buttonStyle(.plain)
+            }
+            .safeAreaInset(edge: .top) {
+                TextField("スレッドを検索", text: $query)
+                    .textFieldStyle(.roundedBorder)
+                    .focused($focused)
+                    .onSubmit { if let first = matches.first { open(first) } }
+                    .padding(.horizontal)
+                    .padding(.vertical, 8)
+                    .background(.bar)
+            }
+            .navigationTitle("スレッド")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { Button("閉じる") { dismiss() } }
+            .onAppear { focused = true }
         }
     }
 }

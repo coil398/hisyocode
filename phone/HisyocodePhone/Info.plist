@@ -21,6 +21,10 @@
     <array>
         <string>fetch</string>
     </array>
+    <key>HisyocodeAppGroup</key>
+    <string>$(HISYOCODE_APP_GROUP)</string>
+    <key>HisyocodeKeychainGroup</key>
+    <string>$(AppIdentifierPrefix)$(HISYOCODE_BUNDLE_ID).shared</string>
     <key>HisyocodePushEntitlements</key>
     <string>$(HISYOCODE_PUSH_ENTITLEMENTS)</string>
 </dict>
