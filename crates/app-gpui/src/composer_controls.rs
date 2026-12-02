@@ -416,7 +416,7 @@ struct AttachmentResult {
 
 impl AttachmentResult {
     fn picker_error(error: impl std::fmt::Display) -> Self {
-        Self { error: Some(format!("ファイルを選べなかった\n{error}")), ..Self::default() }
+        Self { error: Some(format!("ファイルを選べませんでした\n{error}")), ..Self::default() }
     }
 }
 
