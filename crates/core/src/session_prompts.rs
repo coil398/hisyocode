@@ -15,7 +15,33 @@ use serde_json::Value;
 use crate::agent::location::{self, Location};
 use crate::scan::{self, decode_message_entities, injected_user_turn};
 use crate::session::{AgentKind, HookContext};
-use crate::session_hooks::{wsl_link_target, Filesystem, Provider};
+use crate::session_hooks::{wsl_link_target, Filesystem, Provider as HookProvider};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Provider {
+    Claude,
+    Codex,
+    Cursor,
+    Antigravity,
+    OpenCode,
+    Grok,
+    Devin,
+}
+
+impl Provider {
+    pub fn for_id(id: &str) -> Option<Self> {
+        match id {
+            "claude" => Some(Self::Claude),
+            "codex" => Some(Self::Codex),
+            "cursor" => Some(Self::Cursor),
+            "agy" | "antigravity" => Some(Self::Antigravity),
+            "opencode" => Some(Self::OpenCode),
+            "grok" => Some(Self::Grok),
+            "devin" => Some(Self::Devin),
+            _ => None,
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Query {
@@ -28,7 +54,15 @@ pub struct Query {
 
 impl Query {
     pub fn provider(agent: &AgentKind) -> Option<Provider> {
-        Provider::for_agent(agent).filter(|provider| *provider != Provider::Cursor)
+        match agent {
+            AgentKind::Claude => Some(Provider::Claude),
+            AgentKind::Codex => Some(Provider::Codex),
+            AgentKind::Cursor => Some(Provider::Cursor),
+            AgentKind::OpenCode => Some(Provider::OpenCode),
+            AgentKind::Grok => Some(Provider::Grok),
+            AgentKind::Devin => Some(Provider::Devin),
+            AgentKind::Other(id) => Provider::for_id(id),
+        }
     }
 }
 
@@ -90,12 +124,7 @@ impl Reader {
     pub fn read(&mut self, home: &Path, query: &Query, filesystem: &Filesystem) -> Prompts {
         let _span = crate::dlog::slow("session_prompts.read");
         let paths = SessionPaths::new(query, filesystem);
-        let id = query
-            .native_id
-            .clone()
-            .or_else(|| crate::event_replay::native_session_id(home, &query.thread));
-        let id = id.as_deref().unwrap_or(&query.thread);
-        let recorded = transcript_path(query, &paths, id)
+        let recorded = transcript_path(home, query, &paths)
             .and_then(|path| self.recorded(&path, query.provider).ok())
             .unwrap_or_default();
         let instructions = recorded
@@ -210,9 +239,67 @@ impl Reader {
                     }
                 }
             }
-            Provider::Cursor => {}
+            Provider::Cursor => {
+                let mut files = rule_files(&paths.config, "mdc", usize::MAX);
+                if let Some(cwd) = &paths.cwd {
+                    let dirs = directory_chain(cwd, false);
+                    files.extend(rule_files(&dirs[0].join(".cursor"), "mdc", usize::MAX));
+                    files.push(dirs[0].join("CLAUDE.md"));
+                    files.extend(dirs.into_iter().map(|dir| dir.join("AGENTS.md")));
+                }
+                return self.instruction_files(files);
+            }
+            Provider::OpenCode => {
+                let mut files = vec![paths.config.join("AGENTS.md")];
+                if let Some(cwd) = &paths.cwd {
+                    if cwd.starts_with(&paths.home) {
+                        files.extend(
+                            cwd.ancestors()
+                                .take_while(|dir| *dir != paths.home.as_path())
+                                .map(|dir| dir.join("AGENTS.md")),
+                        );
+                    } else {
+                        let dirs = directory_chain(cwd, false);
+                        if dirs[0].join(".git").exists() {
+                            files.extend(dirs.into_iter().rev().map(|dir| dir.join("AGENTS.md")));
+                        }
+                    }
+                }
+                return self.instruction_files(files);
+            }
+            Provider::Grok => {
+                let mut files = vec![paths.config.join("AGENTS.md")];
+                files.extend(rule_files(&paths.config, "md", 1));
+                if let Some(cwd) = &paths.cwd {
+                    for dir in directory_chain(cwd, false) {
+                        files.push(dir.join("AGENTS.md"));
+                        files.extend(rule_files(&dir.join(".grok"), "md", 1));
+                    }
+                }
+                return self.instruction_files(files);
+            }
+            Provider::Devin => {
+                let mut files = vec![paths.config.join("AGENTS.md")];
+                if let Some(cwd) = &paths.cwd {
+                    for dir in directory_chain(cwd, false) {
+                        files.push(dir.join("AGENTS.md"));
+                    }
+                }
+                return self.instruction_files(files);
+            }
         }
         out
+    }
+
+    fn instruction_files(&mut self, files: Vec<PathBuf>) -> Vec<Instruction> {
+        let mut seen = HashSet::new();
+        files
+            .into_iter()
+            .filter_map(|path| {
+                let (target, text) = self.file(&path)?;
+                (!text.trim().is_empty() && seen.insert(target)).then(|| instruction(&path, &text))
+            })
+            .collect()
     }
 
     fn first_file<'a>(
@@ -255,10 +342,12 @@ impl Reader {
                 }) {
                     return Ok(old.prompts.clone());
                 }
-                let prompts = Arc::new(read_transcript(
-                    BufReader::new(File::open(&target)?),
-                    provider,
-                )?);
+                let reader = BufReader::new(File::open(&target)?);
+                let prompts = Arc::new(if provider == Provider::Devin {
+                    read_devin_transcript(reader)?
+                } else {
+                    read_transcript(reader, provider)?
+                });
                 self.transcript = Some(CachedTranscript {
                     path: target,
                     stamp,
@@ -290,21 +379,54 @@ struct SessionPaths {
 
 impl SessionPaths {
     fn new(query: &Query, filesystem: &Filesystem) -> Self {
-        let directory = match query.provider {
-            Provider::Claude => ".claude",
-            Provider::Codex => ".codex",
-            Provider::Antigravity | Provider::Cursor => ".gemini/antigravity-cli",
+        let home = filesystem.home();
+        let native_setting = |key| {
+            (query.location == Location::Native && home == crate::sys::home_dir())
+                .then(|| std::env::var_os(key))
+                .flatten()
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+        };
+        let (config, managed) = match query.provider {
+            Provider::Claude | Provider::Codex => {
+                let (provider, directory) = if query.provider == Provider::Claude {
+                    (HookProvider::Claude, ".claude")
+                } else {
+                    (HookProvider::Codex, ".codex")
+                };
+                let config = filesystem
+                    .config_override(provider)
+                    .unwrap_or_else(|| home.join(directory));
+                (config, filesystem.system(provider))
+            }
+            Provider::Antigravity => (home.join(".gemini/antigravity-cli"), None),
+            Provider::Cursor => (home.join(".cursor"), None),
+            Provider::Grok => (home.join(".grok"), None),
+            Provider::OpenCode => {
+                let config = native_setting("OPENCODE_CONFIG_DIR").unwrap_or_else(|| {
+                    native_setting("XDG_CONFIG_HOME")
+                        .unwrap_or_else(|| home.join(".config"))
+                        .join("opencode")
+                });
+                (config, None)
+            }
+            Provider::Devin => {
+                let config = if cfg!(windows) && query.location == Location::Native {
+                    native_setting("APPDATA").unwrap_or_else(|| home.join("AppData/Roaming"))
+                } else {
+                    home.join(".config")
+                };
+                (config.join("devin"), None)
+            }
         };
         Self {
-            home: filesystem.home().to_owned(),
+            home: home.to_owned(),
             cwd: query
                 .cwd
                 .as_deref()
                 .and_then(|cwd| filesystem.project(cwd, &query.location)),
-            config: filesystem
-                .config_override(query.provider)
-                .unwrap_or_else(|| filesystem.home().join(directory)),
-            managed: filesystem.system(query.provider),
+            config,
+            managed,
         }
     }
 }
@@ -331,6 +453,25 @@ fn directory_chain(cwd: &Path, claude: bool) -> Vec<&Path> {
     }
     dirs.reverse();
     dirs
+}
+
+fn rule_files(config: &Path, extension: &str, depth: usize) -> Vec<PathBuf> {
+    walkdir::WalkDir::new(config.join("rules"))
+        .min_depth(1)
+        .max_depth(depth)
+        .sort_by_file_name()
+        .into_iter()
+        .filter_entry(|entry| !credential_path(&entry.path().to_string_lossy()))
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            (entry.file_type().is_file() || entry.path_is_symlink())
+                && entry
+                    .path()
+                    .extension()
+                    .is_some_and(|suffix| suffix == extension)
+        })
+        .map(walkdir::DirEntry::into_path)
+        .collect()
 }
 
 struct ClaudeMemory<'a> {
@@ -537,7 +678,18 @@ fn redact(text: &str) -> String {
     TOKEN.replace_all(&url, "[伏字]").into_owned()
 }
 
-fn transcript_path(query: &Query, paths: &SessionPaths, id: &str) -> Option<PathBuf> {
+fn transcript_path(home: &Path, query: &Query, paths: &SessionPaths) -> Option<PathBuf> {
+    if matches!(
+        query.provider,
+        Provider::Cursor | Provider::OpenCode | Provider::Grok
+    ) {
+        return None;
+    }
+    let native_id = query
+        .native_id
+        .clone()
+        .or_else(|| crate::event_replay::native_session_id(home, &query.thread));
+    let id = native_id.as_deref().unwrap_or(&query.thread);
     let runtime = match query.provider {
         Provider::Claude => "claude",
         Provider::Codex => "codex",
@@ -552,7 +704,21 @@ fn transcript_path(query: &Query, paths: &SessionPaths, id: &str) -> Option<Path
             )
             .filter(|path| path.is_file());
         }
-        Provider::Cursor => return None,
+        Provider::Devin => {
+            if id.is_empty()
+                || !id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            {
+                return None;
+            }
+            let path = paths
+                .home
+                .join(".local/share/devin/cli/transcripts")
+                .join(format!("{id}.json"));
+            return path.is_file().then_some(path);
+        }
+        Provider::Cursor | Provider::OpenCode | Provider::Grok => return None,
     };
     let in_location = |path: &Path| {
         let unc = location::unc_linux(&path.to_string_lossy());
@@ -672,14 +838,8 @@ fn read_transcript(mut reader: impl BufRead, provider: Provider) -> io::Result<R
         let Ok(record) = parsed else { continue };
         let at = record["timestamp"]
             .as_str()
-            .or_else(|| record["created_at"].as_str());
-        let at = at.filter(|at| {
-            at.len() <= 35
-                && at
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || b"-T:.Z+ ".contains(&b))
-                && scan::datetime_ms(at).is_some()
-        });
+            .or_else(|| record["created_at"].as_str())
+            .filter(|at| recorded_timestamp(at));
         match provider {
             Provider::Claude => claude_record(&record, at, &mut transcript),
             Provider::Codex => codex_record(&record, at, &mut transcript),
@@ -692,12 +852,51 @@ fn read_transcript(mut reader: impl BufRead, provider: Provider) -> io::Result<R
                 }
                 _ => {}
             },
-            Provider::Cursor => {}
+            Provider::Cursor | Provider::OpenCode | Provider::Grok | Provider::Devin => {}
         }
     }
     transcript.finish_turn();
     Ok(RecordedPrompts {
         instructions: transcript.instructions,
+        turns: transcript.turns.into(),
+    })
+}
+
+fn recorded_timestamp(at: &str) -> bool {
+    at.len() <= 35
+        && at
+            .bytes()
+            .all(|b| b.is_ascii_digit() || b"-T:.Z+ ".contains(&b))
+        && scan::datetime_ms(at).is_some()
+}
+
+fn read_devin_transcript(reader: impl io::Read) -> io::Result<RecordedPrompts> {
+    #[derive(Deserialize)]
+    struct DevinTranscript {
+        steps: Vec<DevinStep>,
+    }
+
+    #[derive(Deserialize)]
+    struct DevinStep {
+        source: String,
+        timestamp: String,
+        message: String,
+    }
+
+    let record: DevinTranscript = serde_json::from_reader(reader)?;
+    let mut transcript = Transcript::default();
+    for step in record.steps {
+        let at = recorded_timestamp(&step.timestamp).then_some(step.timestamp.as_str());
+        match step.source.as_str() {
+            "user" => transcript.start(at),
+            "agent" if transcript.number == 0 => transcript.start(None),
+            "system" => transcript.add(&step.message, at),
+            _ => {}
+        }
+    }
+    transcript.finish_turn();
+    Ok(RecordedPrompts {
+        instructions: None,
         turns: transcript.turns.into(),
     })
 }
@@ -1036,6 +1235,153 @@ mod tests {
                     .replace('\\', "/")
             })
             .collect()
+    }
+
+    #[test]
+    fn new_providers_read_instruction_files_for_the_selected_workspace() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        for file in [
+            ".cursor/rules/user.mdc",
+            ".cursor/rules/ignored.md",
+            ".config/opencode/AGENTS.md",
+            ".config/devin/AGENTS.md",
+            ".grok/rules/user.md",
+            ".grok/rules/nested/ignored.md",
+            "work/AGENTS.md",
+            "work/repo/.git",
+            "work/repo/AGENTS.md",
+            "work/repo/CLAUDE.md",
+            "work/repo/.cursor/rules/nested/project.mdc",
+            "work/repo/.grok/rules/project.md",
+            "work/repo/pkg/AGENTS.md",
+            "work/repo/sibling/AGENTS.md",
+        ] {
+            write(home, file, "instructions");
+        }
+        let filesystem = crate::session_hooks::Filesystems::default()
+            .resolve(home.to_owned(), &Location::Native)
+            .unwrap();
+        let cases: [(_, _, &[&str]); 4] = [
+            (
+                AgentKind::Cursor,
+                "cursor",
+                &[
+                    ".cursor/rules/user.mdc",
+                    "work/repo/.cursor/rules/nested/project.mdc",
+                    "work/repo/CLAUDE.md",
+                    "work/repo/AGENTS.md",
+                    "work/repo/pkg/AGENTS.md",
+                ],
+            ),
+            (
+                AgentKind::OpenCode,
+                "opencode",
+                &[
+                    ".config/opencode/AGENTS.md",
+                    "work/repo/pkg/AGENTS.md",
+                    "work/repo/AGENTS.md",
+                    "work/AGENTS.md",
+                ],
+            ),
+            (
+                AgentKind::Grok,
+                "grok",
+                &[
+                    ".grok/rules/user.md",
+                    "work/repo/AGENTS.md",
+                    "work/repo/.grok/rules/project.md",
+                    "work/repo/pkg/AGENTS.md",
+                ],
+            ),
+            (
+                AgentKind::Devin,
+                "devin",
+                &[
+                    if cfg!(windows) {
+                        "AppData/Roaming/devin/AGENTS.md"
+                    } else {
+                        ".config/devin/AGENTS.md"
+                    },
+                    "work/repo/AGENTS.md",
+                    "work/repo/pkg/AGENTS.md",
+                ],
+            ),
+        ];
+        if cfg!(windows) {
+            write(home, "AppData/Roaming/devin/AGENTS.md", "instructions");
+        }
+        let mut reader = Reader::default();
+        for (agent, id, expected) in cases {
+            let provider = Query::provider(&agent).unwrap();
+            assert_eq!(Provider::for_id(id), Some(provider));
+            let prompts = reader.read(
+                home,
+                &Query {
+                    provider,
+                    location: Location::Native,
+                    cwd: Some(home.join("work/repo/pkg")),
+                    thread: "missing".into(),
+                    native_id: None,
+                },
+                &filesystem,
+            );
+            assert_eq!(sources(&prompts.instructions, home), expected);
+            assert!(prompts.turns.is_empty());
+        }
+    }
+
+    #[test]
+    fn devin_reads_system_steps_for_the_native_session_in_turn_order() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let filesystem = crate::session_hooks::Filesystems::default()
+            .resolve(home.to_owned(), &Location::Native)
+            .unwrap();
+        write(
+            home,
+            ".local/share/devin/cli/transcripts/quiet-river.json",
+            r#"{
+            "session_id":"quiet-river",
+            "steps":[
+                {"source":"system","timestamp":"2026-10-02T04:04:32.258323914+00:00","message":"initial instructions"},
+                {"source":"agent","timestamp":"2026-10-02T04:04:33+00:00","message":"assistant output"},
+                {"source":"user","timestamp":"2026-10-02T04:04:34+00:00","message":"typed question"},
+                {"source":"system","timestamp":"2026-10-02T04:04:35+00:00","message":"<rules>project rules</rules>\nAPI_KEY=example-secret"},
+                {"source":"user","timestamp":"2026-10-02T04:04:36+00:00","message":"another question"}
+            ]
+        }"#,
+        );
+        let mut reader = Reader::default();
+        let mut query = Query {
+            provider: Provider::Devin,
+            location: Location::Native,
+            cwd: None,
+            thread: "h-managed".into(),
+            native_id: Some("quiet-river".into()),
+        };
+        let prompts = reader.read(home, &query, &filesystem);
+        assert_eq!(
+            &*prompts.turns,
+            &[
+                InjectedTurn {
+                    number: 1,
+                    timestamp: Some("2026-10-02T04:04:32.258323914+00:00".into()),
+                    context: vec![InjectedPrompt::Text("initial instructions".into())],
+                },
+                InjectedTurn {
+                    number: 2,
+                    timestamp: Some("2026-10-02T04:04:34+00:00".into()),
+                    context: vec![InjectedPrompt::Text(
+                        "<rules>project rules</rules>\nAPI_KEY=[伏字]".into()
+                    )],
+                },
+            ]
+        );
+        query.native_id = Some("missing".into());
+        assert_eq!(reader.read(home, &query, &filesystem), Prompts::default());
+        query.native_id = Some("../transcripts/quiet-river".into());
+        assert_eq!(reader.read(home, &query, &filesystem), Prompts::default());
     }
 
     #[test]

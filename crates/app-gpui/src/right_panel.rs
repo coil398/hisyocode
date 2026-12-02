@@ -575,10 +575,9 @@ impl RootView {
                 let data = match query {
                     PanelSource::Local(query) => {
                         let home = home.unwrap_or_else(hisyocode_core::sys::home_dir);
-                        Ok(filesystems.resolve(home.clone(), &query.location).map_or_else(
-                            Prompts::default,
-                            |fs| reader.read(&home, &query, &fs),
-                        ))
+                        filesystems.resolve(home.clone(), &query.location)
+                            .ok_or_else(|| "設定を読めない".to_owned())
+                            .map(|fs| reader.read(&home, &query, &fs))
                     }
                     PanelSource::Remote(query) => remote.ok_or_else(|| "接続先が見つからない".to_owned())
                         .and_then(|agent| agent.session_prompts(&query.thread)),
@@ -594,7 +593,7 @@ impl RootView {
                     root.sync_session_prompts(cx);
                     return;
                 }
-                state.checked_at = Some(Instant::now());
+                let first_read = state.checked_at.replace(Instant::now()).is_none();
                 let changed = match data {
                     Ok(data) => {
                         let recovered = std::mem::take(&mut state.error);
@@ -606,13 +605,13 @@ impl RootView {
                         }
                     }
                     Err(error) if !state.error => {
-                        hisyocode_core::dlog::err("remote.session_prompts", &error);
+                        hisyocode_core::dlog::err("session_prompts.panel_error", &error);
                         state.error = true;
                         true
                     }
                     Err(_) => false,
                 };
-                if changed {
+                if changed || first_read {
                     root.notify_right_panel(cx);
                 }
             });
@@ -622,10 +621,11 @@ impl RootView {
     fn render_prompts_tab(&self, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
         let mut body = panel_scroll("session-prompts").gap_1();
         let Some(thread) = self.panel_key() else { return body.into_any_element() };
-        if self.right_panel.prompts.error {
+        let state = &self.right_panel.prompts;
+        if state.error {
             body = body.child(panel_message("指示文を読めない", theme));
         }
-        let data = &self.right_panel.prompts.data;
+        let data = &state.data;
         if !data.instructions.is_empty() {
             body = body.child(prompt_heading("prompt-instructions", "指示ファイル", theme));
             for file in data.instructions.iter() {
@@ -657,7 +657,12 @@ impl RootView {
                 }
             }
         }
-        if !turns.is_empty() {
+        if turns.is_empty() {
+            if !state.error && state.checked_at.is_some() && data.instructions.is_empty() {
+                body = body.child(panel_message("記録なし", theme)
+                    .debug_selector(|| "prompt-no-records".into()));
+            }
+        } else {
             body = body.child(prompt_heading("prompt-turns", "ターンごとの追加プロンプト", theme));
             for (number, (timestamp, prompts)) in turns {
                 let key = (thread.clone(), format!("prompt-turn:{number}"));
@@ -2254,6 +2259,7 @@ mod tests {
             cx.notify();
         });
         assert!(cx.debug_bounds("prompt-instructions").is_none());
+        assert!(cx.debug_bounds("prompt-no-records").is_none());
         view.read_with(cx, |root, _| assert!(root.right_panel.prompts.reading));
         cx.run_until_parked();
         assert!(cx.debug_bounds("prompt-instructions").is_some());
@@ -2282,6 +2288,7 @@ mod tests {
         draw(cx);
         cx.run_until_parked();
         draw(cx);
+        assert!(cx.debug_bounds("prompt-no-records").is_some());
         view.read_with(cx, |root, _| {
             assert_eq!(root.panel_tab(), Some(PanelTab::Prompts));
             let data = &root.right_panel.prompts.data;

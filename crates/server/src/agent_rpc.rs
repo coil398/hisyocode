@@ -116,12 +116,12 @@ impl PanelReaders {
             let project = ProjectDirectory::new(&params.cwd, params.location)?;
             return encode(project_listeners(&project)?.into_keys().collect::<Vec<_>>());
         }
-        let provider = session_hooks::Provider::for_id(provider.as_str()).ok_or("プロバイダーを確認")?;
         let home = hisyocode_core::sys::home_dir();
         match method {
             "agent.sessionHooks" | "agent.sessionPrompts" => {
                 let fs = self.filesystems.resolve(home.clone(), &params.location).ok_or("設定を読めない")?;
                 if method == "agent.sessionHooks" {
+                    let provider = session_hooks::Provider::for_id(provider.as_str()).ok_or("プロバイダーを確認")?;
                     let cwd = Some(params.cwd.as_path());
                     let hooks = self.hooks.read(&[provider], &fs, &params.location, cwd);
                     encode(SessionHooks {
@@ -129,6 +129,7 @@ impl PanelReaders {
                         hooks: session_hooks::describe_hooks(hooks, &fs, &params.location, cwd),
                     })
                 } else {
+                    let provider = session_prompts::Provider::for_id(provider.as_str()).ok_or("プロバイダーを確認")?;
                     let query = session_prompts::Query {
                         provider, location: params.location, cwd: Some(params.cwd),
                         thread: thread.into(), native_id,
@@ -136,7 +137,7 @@ impl PanelReaders {
                     encode(self.prompts.read(&home, &query, &fs))
                 }
             }
-            "agent.agyWorker" if provider == session_hooks::Provider::Antigravity => {
+            "agent.agyWorker" if matches!(provider.as_str(), "agy" | "antigravity") => {
                 let Some(conversation) = agy::conversation_id(&home, thread, native_id) else {
                     return encode(WorkerResult::Ok(None));
                 };
@@ -1164,6 +1165,23 @@ mod tests {
         }
         drop(rpc);
         fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn remote_panel_reads_grok_rules() {
+        let root = std::env::temp_dir().join(format!("hisyocode-grok-rules-{}", uuid::Uuid::new_v4()));
+        let rules = root.join(".grok/rules");
+        fs::create_dir_all(&rules).unwrap();
+        let path = rules.join("project.md");
+        fs::write(&path, "Project rule").unwrap();
+        let (mut rpc, thread) = remote_panel_thread("grok", &root, "remote-grok");
+        let response = rpc.call(request("prompts", "agent.sessionPrompts", json!({"threadId": thread})));
+        assert_eq!(response.error, None);
+        let prompts: session_prompts::Prompts = serde_json::from_value(response.body.unwrap()).unwrap();
+        assert!(prompts.instructions.iter().any(|file| Path::new(&file.source) == path && &*file.text == "Project rule"));
+        assert!(prompts.turns.is_empty());
+        drop(rpc);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

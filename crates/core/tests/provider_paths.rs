@@ -138,7 +138,10 @@ fn check_overrides(home: &Path) {
         .iter()
         .any(|row| row.runtime == "opencode" && row.session_id == "ses_profile"));
     let filesystem = Filesystems::default().resolve(home.to_owned(), &Location::Native).unwrap();
-    for (provider, directory) in [(Provider::Claude, &claude), (Provider::Codex, &codex)] {
+    for (provider, prompt_provider, directory) in [
+        (Provider::Claude, session_prompts::Provider::Claude, &claude),
+        (Provider::Codex, session_prompts::Provider::Codex, &codex),
+    ] {
         let rows = session_hooks::Reader::default().read(&[provider], &filesystem, &Location::Native, None);
         assert!(
             rows.iter().any(|row| row.source.starts_with(directory)),
@@ -148,7 +151,7 @@ fn check_overrides(home: &Path) {
         let prompts = session_prompts::Reader::default().read(
             home,
             &Query {
-                provider,
+                provider: prompt_provider,
                 location: Location::Native,
                 cwd: None,
                 thread: "test".into(),
