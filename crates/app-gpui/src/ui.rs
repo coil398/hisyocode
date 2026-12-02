@@ -94,6 +94,7 @@ lucide_icons! {
     Star => "star",
     StarFilled => "star-filled",
     Terminal => "terminal",
+    Video => "video",
     X => "x",
 }
 
