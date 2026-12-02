@@ -230,6 +230,9 @@ pub struct UiPrefs {
     /// 入力欄で Shift+Enter を送信、Enter を改行にする。既定は Enter で送信。
     #[serde(default)]
     pub shift_enter_sends: bool,
+    /// OS 通知の音。空は種類ごとの既定、`none` は無音。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub notify_sound: String,
     #[serde(default)]
     pub cache_compact: CacheCompactPrefs,
     /// Claude の自動圧縮。オフなら hisyocode が起動する Claude にだけ止める設定を渡す。
@@ -272,6 +275,7 @@ impl Default for UiPrefs {
             show_resources: show_resources_by_default(),
             prefer_steer: false,
             shift_enter_sends: false,
+            notify_sound: String::new(),
             cache_compact: CacheCompactPrefs::default(),
             claude_auto_compact: claude_auto_compact_by_default(),
             composer_wysiwyg: composer_wysiwyg_by_default(),

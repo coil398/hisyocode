@@ -570,18 +570,42 @@ pub(crate) const BANNER_COMMAND: &str = "osascript";
 pub(crate) const BANNER_COMMAND: &str = "notify-send";
 
 #[cfg(target_os = "macos")]
+const CLICK_PROGRAM: &str = "alerter";
+#[cfg(target_os = "macos")]
+const CLICK_RESULT: &str = "@CONTENTCLICKED";
+#[cfg(all(unix, not(target_os = "macos")))]
+const CLICK_PROGRAM: &str = BANNER_COMMAND;
+#[cfg(all(unix, not(target_os = "macos")))]
+const CLICK_RESULT: &str = "default";
+
+#[cfg(target_os = "macos")]
+fn sound_for(kind: &str) -> Option<String> {
+    let chosen = crate::notify::sound();
+    match chosen.as_str() {
+        "none" => None,
+        "" => Some(
+            match kind {
+                "permit" => "Glass",
+                "error" => "Basso",
+                "whip" => "Purr",
+                "update" => "Submarine",
+                "done" => "Tink",
+                _ => "Pop",
+            }
+            .into(),
+        ),
+        name => Some(name.into()),
+    }
+}
+
+#[cfg(target_os = "macos")]
 pub fn banner(kind: &str, subtitle: &str, body: &str) -> Result<(), String> {
-    let sound = match kind {
-        "permit" => "Glass",
-        "error" => "Basso",
-        "whip" => "Purr",
-        "update" => "Submarine",
-        "done" => "Tink",
-        _ => "Pop",
-    };
     let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+    let sound = sound_for(kind)
+        .map(|name| format!(r#" sound name "{name}""#))
+        .unwrap_or_default();
     let script = format!(
-        r#"display notification "{}" with title "{}" subtitle "{}" sound name "{}""#,
+        r#"display notification "{}" with title "{}" subtitle "{}"{}"#,
         esc(body),
         esc("HISYOCODE"),
         esc(subtitle),
@@ -591,8 +615,125 @@ pub fn banner(kind: &str, subtitle: &str, body: &str) -> Result<(), String> {
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
+fn banner_args(subtitle: &str, body: &str, with_action: bool) -> Vec<String> {
+    let mut args = Vec::new();
+    match crate::notify::sound().as_str() {
+        "" => {}
+        "none" => args.extend(["-h".to_owned(), "boolean:suppress-sound:true".to_owned()]),
+        name => args.extend(["-h".to_owned(), format!("string:sound-name:{name}")]),
+    }
+    if with_action {
+        args.extend(["--action=default=開く".to_owned(), "--wait".to_owned()]);
+    }
+    args.extend(["--".to_owned(), subtitle.to_owned(), body.to_owned()]);
+    args
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
 pub fn banner(_kind: &str, subtitle: &str, body: &str) -> Result<(), String> {
-    run_banner_command(BANNER_COMMAND, &["--", subtitle, body])
+    let args = banner_args(subtitle, body, false);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    run_banner_command(BANNER_COMMAND, &args)
+}
+
+/// 押せる通知を出せるか。Linux は notify-send の `--action`、macOS は alerter が要る。
+#[cfg(unix)]
+fn click_supported() -> bool {
+    static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        if !has_bin(CLICK_PROGRAM) {
+            return false;
+        }
+        #[cfg(target_os = "macos")]
+        return true;
+        #[cfg(not(target_os = "macos"))]
+        cmd(CLICK_PROGRAM)
+            .arg("--help")
+            .output()
+            .is_ok_and(|output| String::from_utf8_lossy(&output.stdout).contains("--action"))
+    })
+}
+
+#[cfg(unix)]
+fn click_args(kind: &str, subtitle: &str, body: &str) -> Vec<String> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut args = vec![
+            "-title".to_owned(),
+            "HISYOCODE".to_owned(),
+            "-subtitle".to_owned(),
+            subtitle.to_owned(),
+            "-message".to_owned(),
+            body.to_owned(),
+            "-timeout".to_owned(),
+            "60".to_owned(),
+        ];
+        if let Some(name) = sound_for(kind) {
+            args.extend(["-sound".to_owned(), name]);
+        }
+        args
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = kind;
+        banner_args(subtitle, body, true)
+    }
+}
+
+/// 通知を押したら `activate` を呼ぶ。押せる通知を出せない環境では表示だけ。
+#[cfg(unix)]
+pub(crate) fn banner_with_activation(
+    kind: &str,
+    subtitle: &str,
+    body: &str,
+    activate: impl FnOnce() + Send + 'static,
+) -> Result<(), String> {
+    if !click_supported() {
+        return banner(kind, subtitle, body);
+    }
+    run_clickable_command(CLICK_PROGRAM, &click_args(kind, subtitle, body), CLICK_RESULT, activate)
+}
+
+#[cfg(unix)]
+fn run_clickable_command(
+    program: &str,
+    args: &[String],
+    click: &'static str,
+    activate: impl FnOnce() + Send + 'static,
+) -> Result<(), String> {
+    let child = cmd(program)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| match error.kind() {
+            std::io::ErrorKind::NotFound => format!("{program} がない"),
+            _ => format!("{program} を起動できない（{error}）"),
+        })?;
+    let (sent, result) = std::sync::mpsc::channel();
+    let program = program.to_owned();
+    std::thread::Builder::new()
+        .name("os-notification".into())
+        .spawn(move || {
+            let outcome = child
+                .wait_with_output()
+                .map_err(|error| format!("{program} を待てない（{error}）"))
+                .and_then(|output| {
+                    if !output.status.success() {
+                        return Err(banner_failure(&program, &output));
+                    }
+                    Ok(String::from_utf8_lossy(&output.stdout)
+                        .lines()
+                        .any(|line| line.trim() == click))
+                });
+            if matches!(outcome, Ok(true)) {
+                activate();
+            }
+            let _ = sent.send(outcome.map(|_| ()));
+        })
+        .map_err(|error| format!("通知を起動できない（{error}）"))?;
+    // 出せなかったときだけ直ちに分かる。押されるまで待ち続けない。
+    result.recv_timeout(std::time::Duration::from_millis(400)).unwrap_or(Ok(()))
 }
 
 #[cfg(unix)]
@@ -608,6 +749,11 @@ fn run_banner_command(program: &str, args: &[&str]) -> Result<(), String> {
     if output.status.success() {
         return Ok(());
     }
+    Err(banner_failure(program, &output))
+}
+
+#[cfg(unix)]
+fn banner_failure(program: &str, output: &std::process::Output) -> String {
     let status = output.status.code().map_or_else(
         || "中断".to_owned(),
         |code| format!("終了コード {code}"),
@@ -618,23 +764,24 @@ fn run_banner_command(program: &str, args: &[&str]) -> Result<(), String> {
         reason.push_str(" · ");
         reason.extend(detail.chars().take(100));
     }
-    Err(reason)
+    reason
 }
 
 #[cfg(windows)]
 pub fn banner(_kind: &str, subtitle: &str, body: &str) -> Result<(), String> {
-    banner_with_activation(subtitle, body, || {})
+    banner_with_activation(_kind, subtitle, body, || {})
 }
 
 #[cfg(windows)]
 pub(crate) fn banner_with_activation(
+    _kind: &str,
     subtitle: &str,
     body: &str,
     activate: impl FnOnce() + Send + 'static,
 ) -> Result<(), String> {
     use windows_sys::Win32::UI::{
         Shell::{
-            Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIIF_INFO, NIIF_RESPECT_QUIET_TIME,
+            Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIIF_INFO, NIIF_NOSOUND, NIIF_RESPECT_QUIET_TIME,
             NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NIN_BALLOONHIDE, NIN_BALLOONTIMEOUT,
             NIN_BALLOONUSERCLICK, NOTIFYICONDATAW, NOTIFYICON_VERSION_4,
         },
@@ -661,6 +808,7 @@ pub(crate) fn banner_with_activation(
     const CALLBACK: u32 = WM_APP + 1;
     let title = format!("HISYOCODE · {subtitle}");
     let body = body.to_owned();
+    let silent = crate::notify::sound() == "none";
     // 送信結果を返し、クリックは通知スレッドで待つ。
     let (submitted, result) = std::sync::mpsc::channel();
     let worker = std::thread::Builder::new().name("os-notification".into()).spawn(move || {
@@ -689,7 +837,8 @@ pub(crate) fn banner_with_activation(
                 icon.Anonymous.uVersion = NOTIFYICON_VERSION_4;
                 Shell_NotifyIconW(NIM_SETVERSION, &icon);
                 icon.uFlags = NIF_INFO;
-                icon.dwInfoFlags = NIIF_INFO | NIIF_RESPECT_QUIET_TIME;
+                icon.dwInfoFlags = NIIF_INFO | NIIF_RESPECT_QUIET_TIME
+                    | if silent { NIIF_NOSOUND } else { 0 };
                 icon.szInfoTitle = text_wide(&title);
                 icon.szInfo = text_wide(&body);
                 if SetTimer(hwnd, 1, 60_000, None) != 0 && Shell_NotifyIconW(NIM_MODIFY, &icon) != 0 {

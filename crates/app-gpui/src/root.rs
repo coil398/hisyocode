@@ -379,7 +379,7 @@ struct SidebarThreadRow {
 enum SidebarContext {
     Thread(ThreadKey),
     Folder(String),
-    Unread { keys: Vec<ThreadKey>, web: Vec<String> },
+    Unread { keys: Vec<ThreadKey>, web: Vec<String>, workspace: Option<u64> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1030,6 +1030,15 @@ impl RootView {
         self.fill.prefs.reduced_motion = setting;
         let system = cx.try_global::<crate::theme::MotionPreference>().is_some_and(|preference| preference.system);
         cx.set_global(crate::theme::MotionPreference { system, setting });
+        if self.desktop_services {
+            self.last_error = self.save_ui_preferences().err();
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn set_notify_sound(&mut self, sound: &str, cx: &mut Context<Self>) {
+        self.fill.prefs.notify_sound = sound.to_owned();
+        hisyocode_core::notify::set_sound(sound);
         if self.desktop_services {
             self.last_error = self.save_ui_preferences().err();
         }
@@ -9706,6 +9715,7 @@ fn open_window(cx: &mut App, startup: StartupData, monitor: Arc<ui_diagnostics::
         },
         move |window, cx| {
             cx.set_global(Theme::current());
+            hisyocode_core::notify::set_sound(&startup.fill.prefs.notify_sound);
             cx.set_global(crate::theme::MotionPreference {
                 system: false,
                 setting: startup.fill.prefs.reduced_motion,
@@ -9806,7 +9816,6 @@ fn open_window(cx: &mut App, startup: StartupData, monitor: Arc<ui_diagnostics::
 /// バックグラウンドの更新結果を受け取る。
 fn start_refresh_tick(window: &mut Window, cx: &mut Context<RootView>) {
     let started = cx.background_executor().now();
-    #[cfg(windows)]
     let handle = window.window_handle();
     cx.spawn_in(window, async move |this, cx| {
         let mut ticks: u64 = 0;
@@ -9821,7 +9830,6 @@ fn start_refresh_tick(window: &mut Window, cx: &mut Context<RootView>) {
                     return;
                 }
                 root.refresh_resources(cx);
-                #[cfg(windows)]
                 root.open_unread_notification(handle, cx);
                 let models = {
                     let _span = ui_diagnostics::span("model_catalog.snapshot");

@@ -109,6 +109,7 @@ impl Page {
                             "サイドバーの左下に使用率を表示",
                         ),
                         Row("os-notify", "OS 通知", ""),
+                        Row("notify-sound", "通知音", ""),
                         Row(
                             "workspace.toggleGrouping",
                             "サイドバーをワークスペースでまとめる",

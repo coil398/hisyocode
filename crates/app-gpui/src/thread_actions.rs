@@ -42,11 +42,16 @@ impl RootView {
         } else {
             ("thread.markUnread", "未読にする")
         };
+        let mute = if self.workspaces.muted_threads.contains(key) {
+            ("thread.unmute", "通知を再開")
+        } else {
+            ("thread.mute", "通知を止める")
+        };
         if key.0.starts_with("hermes:") {
-            return ThreadMenu { primary: vec![unread], copy: self.thread_copy_items(key), pr: Vec::new(), other: Vec::new() };
+            return ThreadMenu { primary: vec![unread, mute], copy: self.thread_copy_items(key), pr: Vec::new(), other: Vec::new() };
         }
         let mut menu = ThreadMenu {
-            primary: vec![unread, ("thread.rename", "タイトルを書き換える")],
+            primary: vec![unread, mute, ("thread.rename", "タイトルを書き換える")],
             copy: self.thread_copy_items(key),
             pr: Vec::new(),
             other: Vec::new(),
@@ -95,7 +100,7 @@ impl RootView {
                     !session.title_from_provider && hisyocode_core::titles::supported(&session.agent)
                 })
             {
-                menu.primary.insert(2, ("thread.retitle", "タイトルを生成し直す"));
+                menu.primary.insert(3, ("thread.retitle", "タイトルを生成し直す"));
             }
             menu.other.push(("thread.mention", "スレッドの参照を入力"));
             if let Some(cwd) = self.sidebar_session(key).and_then(|session| session.cwd.as_deref()) {
@@ -203,6 +208,15 @@ impl RootView {
             self.mark_thread_unread(key, command == "thread.markUnread");
             return Ok(());
         }
+        if matches!(command, "thread.mute" | "thread.unmute") {
+            return self.change_workspaces(|workspaces| {
+                if command == "thread.mute" {
+                    workspaces.muted_threads.insert(key.clone());
+                } else {
+                    workspaces.muted_threads.remove(key);
+                }
+            });
+        }
         if self.sidebar_session(key).is_none() && !key.0.starts_with('@') {
             return Err("スレッドが見つかりません".into());
         }
@@ -288,12 +302,12 @@ impl RootView {
                             .top(position.y.min(viewport.height - height).max(px(4.)))
                             .child(self.thread_menu(key, items, theme, cx))
                     }
-                    SidebarContext::Unread { keys, web } => div().absolute().child(
+                    SidebarContext::Unread { keys, web, workspace } => div().absolute().child(
                         gpui::anchored().position(*position)
                             .snap_to_window_with_margin(crate::theme::SP_2)
-                            .child(thread_menu_surface(theme).p_1().child(
-                                self.mark_all_read_row(keys.clone(), web.clone(), theme, cx),
-                            )),
+                            .child(thread_menu_surface(theme).p_1()
+                                .child(self.mark_all_read_row(keys.clone(), web.clone(), theme, cx))
+                                .when_some(*workspace, |menu, id| menu.child(self.workspace_mute_row(id, theme, cx)))),
                     ),
                     SidebarContext::Folder(group) => div().absolute().child(
                         gpui::anchored()
@@ -319,6 +333,22 @@ impl RootView {
                 for id in &web {
                     root.unread.clear_web(id);
                 }
+                cx.notify();
+            }))
+    }
+
+    fn workspace_mute_row(&self, id: u64, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let muted = self.workspaces.muted.contains(&id);
+        crate::ui::compact_button("workspace-mute", if muted { "通知を再開" } else { "通知を止める" },
+            crate::ui::ButtonVariant::Ghost, false, true, theme)
+            .debug_selector(|| "workspace-mute".into())
+            .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                root.sidebar_context = None;
+                root.last_error = root.change_workspaces(|workspaces| {
+                    if !workspaces.muted.remove(&id) {
+                        workspaces.muted.insert(id);
+                    }
+                }).err();
                 cx.notify();
             }))
     }

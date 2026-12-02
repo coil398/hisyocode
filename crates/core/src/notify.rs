@@ -6,6 +6,42 @@ use crate::session::TurnStatus;
 use std::sync::Mutex;
 
 static LAST_OS_ERROR: Mutex<Option<String>> = Mutex::new(None);
+static SOUND: Mutex<String> = Mutex::new(String::new());
+
+/// 通知音の選択肢。空は種類ごとの既定、`none` は無音。
+pub fn sound_choices() -> &'static [(&'static str, &'static str)] {
+    #[cfg(target_os = "macos")]
+    return &[
+        ("", "標準"),
+        ("none", "なし"),
+        ("Tink", "Tink"),
+        ("Glass", "Glass"),
+        ("Pop", "Pop"),
+        ("Ping", "Ping"),
+        ("Hero", "Hero"),
+        ("Submarine", "Submarine"),
+        ("Basso", "Basso"),
+    ];
+    #[cfg(all(unix, not(target_os = "macos")))]
+    return &[
+        ("", "標準"),
+        ("none", "なし"),
+        ("message-new-instant", "メッセージ"),
+        ("complete", "完了"),
+        ("bell", "ベル"),
+        ("dialog-warning", "警告"),
+    ];
+    #[cfg(windows)]
+    return &[("", "標準"), ("none", "なし")];
+}
+
+pub fn set_sound(id: &str) {
+    *SOUND.lock().unwrap_or_else(|error| error.into_inner()) = id.to_owned();
+}
+
+pub fn sound() -> String {
+    SOUND.lock().unwrap_or_else(|error| error.into_inner()).clone()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -95,8 +131,8 @@ pub fn os_problem() -> Option<String> {
 /// 実 OS。テストでは使わない。
 pub struct OsSink;
 
-#[cfg(windows)]
 impl OsSink {
+    /// 通知を押したら `activate` を呼ぶ。Linux は notify-send の `--action`、macOS は alerter が要る。
     pub fn post_with_activation(
         &mut self,
         kind: Kind,
@@ -105,7 +141,7 @@ impl OsSink {
     ) {
         if !body.trim().is_empty() {
             let start = std::time::Instant::now();
-            let result = crate::sys::banner_with_activation(kind.subtitle(), body, activate);
+            let result = crate::sys::banner_with_activation(kind.as_str(), kind.subtitle(), body, activate);
             record_os_result(kind, start, result);
         }
     }

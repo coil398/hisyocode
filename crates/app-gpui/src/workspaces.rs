@@ -27,7 +27,7 @@ pub(super) fn sidebar_group(section: &str) -> Option<&str> {
         .then(|| section.split('/').next().unwrap_or(section))
 }
 
-fn workspace_section_id(section: &str) -> Option<u64> {
+pub(super) fn workspace_section_id(section: &str) -> Option<u64> {
     let group = section.split('/').next()?;
     group.strip_prefix("workspace:")?.parse().ok()
 }
@@ -156,7 +156,7 @@ impl RootView {
         self.change_workspaces(|prefs| prefs.grouped = Some(grouped))
     }
 
-    fn change_workspaces(&mut self, change: impl FnOnce(&mut Workspaces)) -> Result<(), String> {
+    pub(super) fn change_workspaces(&mut self, change: impl FnOnce(&mut Workspaces)) -> Result<(), String> {
         if let Some(error) = &self.workspace_error {
             return Err(error.clone());
         }
