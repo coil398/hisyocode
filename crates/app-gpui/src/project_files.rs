@@ -381,7 +381,14 @@ impl RootView {
                                     "project_files.list",
                                     &format!("{}: {err}", root.join(&directory).display()),
                                 );
-                                "フォルダが読めません".to_string()
+                                match (err.kind(), directory.as_os_str().is_empty()) {
+                                    (std::io::ErrorKind::NotFound, true) => {
+                                        "作業フォルダが見つかりません。別のフォルダで新規スレッドを開いてください"
+                                    }
+                                    (std::io::ErrorKind::NotFound, false) => "フォルダが見つかりません",
+                                    (std::io::ErrorKind::PermissionDenied, _) => "フォルダを読む権限がありません",
+                                    _ => "フォルダを読み込めませんでした",
+                                }.to_string()
                             });
                             (directory, rows)
                         })
@@ -724,7 +731,7 @@ impl RootView {
             let rows = tree.rows.clone();
             let id = tree.id;
             let generation = tree.rank_generation;
-            let message = tree
+            let error = tree
                 .root
                 .as_ref()
                 .err()
@@ -740,8 +747,9 @@ impl RootView {
                         .as_ref()
                         .and_then(|path| tree.listings.get(path))
                         .and_then(|result| result.as_ref().err().map(String::as_str))
-                })
-                .or_else(|| (rows.is_empty() && (tree.busy || tree.rank_dirty || tree.rank_job.is_some())).then_some("読み込み中…"));
+                });
+            let message = (error.is_none() && rows.is_empty()
+                && (tree.busy || tree.rank_dirty || tree.rank_job.is_some())).then_some("読み込み中…");
             contents = contents
                 .child(
                     ui::input_shell("project-files-filter", self.focus == Focus::FileFilter, false, theme)
@@ -775,8 +783,12 @@ impl RootView {
                             cx.notify();
                         })),
                 )
+                .when_some(error, |contents, error| {
+                    contents.child(div().px(theme::SP_3).pb(theme::SP_2).child(
+                        ui::error_banner_shell(theme).id("project-files-error").child(error.to_owned())))
+                })
                 .when_some(message, |contents, message| {
-                    contents.child(ui::empty_message(Some(message.to_owned().into()), theme))
+                    contents.child(ui::empty_message(Some(message.into()), theme))
                 })
                 .child(
                     uniform_list(
@@ -811,6 +823,9 @@ impl RootView {
                         )
                     },
                 );
+        }
+        else if let Some(reason) = self.folder_unavailable() {
+            contents = contents.child(ui::empty_message(Some(reason.into()), theme));
         }
         div().id("project-files").flex().flex_col().flex_1().min_h_0().min_w_0()
             .child(contents).into_any_element()
