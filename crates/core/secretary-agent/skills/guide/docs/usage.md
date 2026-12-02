@@ -335,6 +335,14 @@ iPad にも対応する。キーボードをつなぐと、⌘K でスレッド�
 
 iPhone の「接続」→「通知」で「バックグラウンド更新」をオンにする。iOS が更新したときに完了・失敗・承認待ちを通知する。APNs は PC の「スマホ・別 PC」→「詳細設定」→「プッシュ通知 (APNs)」の「APNs 設定を開く」。ビルドと通知の設定は [iPhone 版 README](https://github.com/coil398/hisyocode/blob/main/phone/README.md)。
 
+#### Android アプリ
+
+Android で「QR を読む」を押し、PC の「設定」→「スマホ・別 PC」→「スマホをつなぐ」の「つなぐ」で出た QR を読む。QR の下の「コピー」で取った URL を貼ってもつなげる。右上のメニューで PC を切り替え、追加し、「この PC を外す」で解除できる。PC の「つないだスマホ」からも外せる。
+
+プロジェクトごとのスレッド一覧から会話を開き、メッセージの送信、承認（許可・拒否）、停止、キューの「今すぐ送る」と「取り消す」ができる。一覧の「通知」をオンにして通知を許可すると、完了・失敗・承認待ちを約 15 分ごとに確かめて通知する。通知を押すとそのスレッドが開く。
+
+ほかのアプリの共有メニューで「HISYOCODE」を選ぶと会話の一覧が出る。押した会話へ画像（4 枚まで）・テキスト・テキストファイルを送る。ビルドは [Android 版 README](https://github.com/coil398/hisyocode/blob/main/android/README.md)。
+
 ### プラグイン
 
 左サイドバーに ChatGPT（`https://chatgpt.com`）、Claude（`https://claude.ai`）、Gemini（`https://gemini.google.com`）、Grok Bot（`https://grok.com`）、Dot、Muse（`https://muse.ai`）、Hermes、Notion、任意の Web ページをつなぐ。未接続のプラグインはサイドバーに出ない。
