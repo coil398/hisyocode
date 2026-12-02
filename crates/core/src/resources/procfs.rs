@@ -10,6 +10,7 @@ struct Procfs {
     ticks: HashMap<u32, (u64, u64)>,
     system: Option<u64>,
     used_memory: Option<u64>,
+    total_memory: Option<u64>,
 }
 
 impl Procfs {
@@ -63,6 +64,7 @@ impl Procfs {
             distro,
             at,
             used_memory: self.used_memory,
+            total_memory: self.total_memory,
             processes,
         }
     }
@@ -82,14 +84,17 @@ fn kilobytes(line: &str, label: &str) -> Option<u64> {
         .flatten()
 }
 
-fn used_memory(meminfo: &str) -> Option<u64> {
+fn memory(meminfo: &str) -> (Option<u64>, Option<u64>) {
     let total = meminfo
         .lines()
-        .find_map(|line| kilobytes(line, "MemTotal:"))?;
+        .find_map(|line| kilobytes(line, "MemTotal:"));
     let available = meminfo
         .lines()
-        .find_map(|line| kilobytes(line, "MemAvailable:"))?;
-    total.checked_sub(available)
+        .find_map(|line| kilobytes(line, "MemAvailable:"));
+    let used = total
+        .zip(available)
+        .and_then(|(total, available)| total.checked_sub(available));
+    (used, total)
 }
 
 #[cfg(target_os = "linux")]
@@ -122,15 +127,18 @@ fn sample_host(
 ) -> super::Sample {
     use std::fs;
 
+    let (used_memory, total_memory) = fs::read_to_string("/proc/meminfo")
+        .ok()
+        .as_deref()
+        .map_or((None, None), memory);
     let mut proc = Procfs {
         system: fs::read_to_string("/proc/stat")
             .ok()
             .as_deref()
             .and_then(|stat| stat.lines().next())
             .and_then(cpu_total),
-        used_memory: fs::read_to_string("/proc/meminfo").ok()
-            .as_deref()
-            .and_then(used_memory),
+        used_memory,
+        total_memory,
         ..Default::default()
     };
     if let Ok(dirs) = fs::read_dir("/proc") {
@@ -227,9 +235,11 @@ pub(super) fn guest(
     roots: Vec<(u32, Owner)>,
     cpu: &mut CpuDeltas,
 ) -> Domain {
+    let (used_memory, total_memory) = memory(text);
     let mut proc = Procfs {
         system: text.lines().find_map(cpu_total),
-        used_memory: used_memory(text),
+        used_memory,
+        total_memory,
         ..Default::default()
     };
     let mut rss = HashMap::new();
@@ -261,8 +271,8 @@ mod tests {
         assert_eq!(cpu_total("cpu  10 20 30 40 1 2 3 4 10 20"), Some(110));
         assert_eq!(kilobytes("VmRSS:\t    2048 kB", "VmRSS:"), Some(2_097_152));
         assert_eq!(
-            used_memory("MemTotal: 9000 kB\nMemFree: 1000 kB\nMemAvailable: 5000 kB\n"),
-            Some(4_096_000)
+            memory("MemTotal: 9000 kB\nMemFree: 1000 kB\nMemAvailable: 5000 kB\n"),
+            (Some(4_096_000), Some(9_216_000))
         );
     }
 

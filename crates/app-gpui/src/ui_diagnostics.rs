@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 const STALL: Duration = Duration::from_millis(500);
 const SLOW: Duration = Duration::from_millis(50);
-const SAMPLE: Duration = Duration::from_millis(40);
+const SAMPLE: Duration = Duration::from_millis(100);
 
 thread_local! {
     static UI: RefCell<Weak<Monitor>> = const { RefCell::new(Weak::new()) };

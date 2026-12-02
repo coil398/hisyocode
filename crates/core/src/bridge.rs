@@ -74,7 +74,7 @@ fn load_file() -> FileCfg {
 
 fn save_file(c: &FileCfg) -> Result<(), String> {
     let path = cfg_path();
-    let dir = path.parent().ok_or_else(|| "設定の保存先がない".to_string())?;
+    let dir = path.parent().ok_or_else(|| "設定の保存先がありません".to_string())?;
     crate::events::ensure_dir(dir).map_err(|e| e.to_string())?;
     let bytes = serde_json::to_vec_pretty(c).map_err(|e| e.to_string())?;
     crate::events::save_atomic(dir, &path, &bytes).map_err(|e| e.to_string())
@@ -178,7 +178,7 @@ pub fn listen_ips() -> Vec<String> {
     crate::sys::listen_ips()
 }
 
-fn tailscale_bin() -> Option<PathBuf> {
+pub fn tailscale_bin() -> Option<PathBuf> {
     for p in [
         "tailscale",
         "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
@@ -202,6 +202,13 @@ fn tailscale_bin() -> Option<PathBuf> {
                 return Some(path);
             }
         }
+    }
+    #[cfg(windows)]
+    if let Some(path) = std::env::var_os("ProgramFiles")
+        .map(|dir| PathBuf::from(dir).join("Tailscale/tailscale.exe"))
+        .filter(|path| path.is_file())
+    {
+        return Some(path);
     }
     None
 }
@@ -249,7 +256,7 @@ fn tailscale_status() -> Option<Ts> {
 }
 
 fn tailscale_serve(port: u16) -> Result<(), String> {
-    let bin = tailscale_bin().ok_or_else(|| "Tailscale がない".to_string())?;
+    let bin = tailscale_bin().ok_or_else(|| "Tailscale がありません".to_string())?;
     let target = format!("http://127.0.0.1:{port}");
     let st = crate::sys::cmd(&bin)
         .args(["serve", "--bg", &target])
@@ -448,14 +455,14 @@ fn handle(mut stream: TcpStream) {
                         }
                     }
                     None if !id.is_empty() => {
-                        json_result(&mut stream, Err(format!("エージェント {id} はない")));
+                        json_result(&mut stream, Err(format!("エージェント {id} はありません")));
                         return;
                     }
                     None => {}
                 }
             }
             if req.runtime.is_empty() || req.session_id.is_empty() {
-                json_result(&mut stream, Err("runtime と sessionId、または id が要る".into()));
+                json_result(&mut stream, Err("runtime と sessionId、または id が必要です".into()));
                 return;
             }
             let out = if host.is_empty() {
@@ -481,7 +488,7 @@ fn handle(mut stream: TcpStream) {
                         cwd = s.cwd;
                     }
                     None => {
-                        json_result(&mut stream, Err(format!("エージェント {id} はない")));
+                        json_result(&mut stream, Err(format!("エージェント {id} はありません")));
                         return;
                     }
                 }
@@ -509,7 +516,7 @@ fn handle(mut stream: TcpStream) {
                             && s.permit.kind.is_empty()
                             && s.permit.call_id.is_empty()
                         {
-                            json_result(&mut stream, Err("承認待ちはない".into()));
+                            json_result(&mut stream, Err("承認待ちはありません".into()));
                             return;
                         }
                         req.runtime = s.runtime;
@@ -520,7 +527,7 @@ fn handle(mut stream: TcpStream) {
                         }
                     }
                     None => {
-                        json_result(&mut stream, Err(format!("エージェント {id} はない")));
+                        json_result(&mut stream, Err(format!("エージェント {id} はありません")));
                         return;
                     }
                 }
@@ -535,9 +542,9 @@ fn handle(mut stream: TcpStream) {
         ("POST", "/api/cancel") => {
             let qid = json_str(body, "id").unwrap_or_default();
             if qid.is_empty() {
-                json_result(&mut stream, Err("id が要る".into()));
+                json_result(&mut stream, Err("id が必要です".into()));
             } else if !crate::send::list().iter().any(|p| p.id == qid) {
-                json_result(&mut stream, Err(format!("キューに {qid} はない")));
+                json_result(&mut stream, Err(format!("キューに {qid} はありません")));
             } else {
                 match crate::send::cancel(&qid) {
                     Ok(q) => {

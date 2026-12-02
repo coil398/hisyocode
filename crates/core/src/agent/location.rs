@@ -975,26 +975,17 @@ pub fn list_distros(host: HostOs) -> Result<Vec<Distro>, LocationError> {
 /// 起動場所の選択肢。常に `Native` を先頭に置く。Windows では `wsl.exe -l -v` で得たディストロを足す。
 /// Unix ホストでは `Native` だけ。
 pub fn list_location_choices(host: HostOs) -> Vec<Location> {
+    try_list_location_choices(host).unwrap_or_else(|_| vec![Location::Native])
+}
+
+pub fn try_list_location_choices(host: HostOs) -> Result<Vec<Location>, LocationError> {
     let mut out = vec![Location::Native];
-    if host != HostOs::Windows {
-        return out;
-    }
-    match list_distros(host) {
-        Ok(distros) => {
-            for distro in distros {
-                if distro.internal {
-                    continue;
-                }
-                if validate_distro(&distro.name).is_ok() {
-                    out.push(Location::Wsl {
-                        distro: distro.name,
-                    });
-                }
-            }
+    for distro in list_distros(host)? {
+        if !distro.internal && validate_distro(&distro.name).is_ok() {
+            out.push(Location::Wsl { distro: distro.name });
         }
-        Err(_) => {}
     }
-    out
+    Ok(out)
 }
 
 /// Windows では `wsl.exe -d <distro> --exec bash -lc 'printf %s "$HOME"'`。
@@ -1924,12 +1915,14 @@ printf 'test:x:1000:1000::/tmp:%s\n' "$TEST_SHELL"
             r#"{"type":"wsl","distro":"Ubuntu"}"#
         );
         let params = StartParams {
+            account_profile: None,
             cwd: PathBuf::from("."),
             additional_folders: Vec::new(),
             model: None,
             permission_mode: PermissionMode::Supervised,
             initial_prompt: None,
             resume_native_id: None,
+            service_tier: None,
             fork_from_native_id: None,
             effort: None,
             location: wsl,

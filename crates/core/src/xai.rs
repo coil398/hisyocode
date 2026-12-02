@@ -17,7 +17,7 @@ pub fn chat_ex(
     model: &str,
     images: &[ImagePart],
 ) -> Result<String, String> {
-    let tok = token_key().ok_or("XAI_API_KEY がない")?;
+    let tok = token_key().ok_or("XAI_API_KEY がありません")?;
     post_ex(
         "https://api.x.ai/v1/chat/completions",
         &tok,

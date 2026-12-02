@@ -70,7 +70,7 @@ pub fn read_request(stream: &mut TcpStream) -> Result<HttpRequest, &'static str>
     let mut rest = raw[split + 4..].to_vec();
     let (method, path, query, headers) = parse_head(&head)?;
     let (length, chunked) = body_framing(&headers)?;
-    let max_body = if method == "POST" && path == "/rpc" {
+    let max_body = if method == "POST" && matches!(path.as_str(), "/rpc" | "/phone") {
         MAX_RPC_BODY
     } else {
         MAX_BODY
@@ -205,8 +205,8 @@ fn body_framing(headers: &[(String, String)]) -> Result<(usize, bool), &'static 
     Ok((cl.unwrap_or(0), chunked))
 }
 
-fn read_chunked_body(
-    stream: &mut TcpStream,
+fn read_chunked_body<R: Read>(
+    stream: &mut R,
     initial: &[u8],
     max_body: usize,
 ) -> Result<(Vec<u8>, Vec<u8>), &'static str> {
@@ -214,7 +214,7 @@ fn read_chunked_body(
     let mut cursor = 0usize;
     let mut out = Vec::new();
     let mut buf = [0u8; 512];
-    let ensure_line = |raw: &mut Vec<u8>, cursor: usize, stream: &mut TcpStream, buf: &mut [u8]| -> Result<usize, &'static str> {
+    let ensure_line = |raw: &mut Vec<u8>, cursor: usize, stream: &mut R, buf: &mut [u8]| -> Result<usize, &'static str> {
         loop {
             if let Some(pos) = raw[cursor..].windows(2).position(|w| w == b"\r\n") {
                 return Ok(cursor + pos);
@@ -239,8 +239,12 @@ fn read_chunked_body(
         let size = usize::from_str_radix(hex_part, 16).map_err(|_| "bad request")?;
         cursor = line_end + 2;
         if size == 0 {
+            let start = cursor;
             loop {
                 let trailer_end = ensure_line(&mut raw, cursor, stream, &mut buf)?;
+                if trailer_end + 2 - start > MAX_HEAD {
+                    return Err("bad request");
+                }
                 if trailer_end == cursor {
                     cursor += 2;
                     break;
@@ -274,6 +278,21 @@ fn read_chunked_body(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chunked_trailer_budget_includes_all_fields_and_the_final_crlf() {
+        // Eight bytes per field, with a shorter final field and the empty line.
+        let fields = "X: abc\r\n".repeat(MAX_HEAD / 8 - 1);
+        for (last, accepted) in [("X: a", true), ("X: ab", false)] {
+            let input = format!("1\r\na\r\n0\r\n{fields}{last}\r\n\r\n");
+            let result = read_chunked_body(&mut input.as_bytes(), &[], 1);
+            if accepted {
+                assert_eq!(result.unwrap(), (b"a".to_vec(), Vec::new()));
+            } else {
+                assert_eq!(result.unwrap_err(), "bad request");
+            }
+        }
+    }
 
     #[test]
     fn parse_get_and_query_flag() {

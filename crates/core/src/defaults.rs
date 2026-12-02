@@ -2,7 +2,7 @@
 
 use crate::session::PermissionMode;
 use serde::{Deserialize, Serialize};
-use std::fs;
+use std::{collections::BTreeMap, fs};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -15,12 +15,39 @@ pub struct Defaults {
     pub service_tier: String,
     #[serde(default)]
     pub permission: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub providers: BTreeMap<String, ProviderDefaults>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderDefaults {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
 }
 
 impl Defaults {
+    pub fn provider(&self, id: &str, models: &crate::model_catalog::ModelCatalog) -> ProviderDefaults {
+        if let Some(choice) = self.providers.get(id) {
+            return choice.clone();
+        }
+        let found = !self.model.is_empty() && models.entries.iter().any(|entry| {
+            entry.provider.eq_ignore_ascii_case(id) && entry.models.iter().any(|model| model.matches_id(&self.model))
+        });
+        if found {
+            ProviderDefaults { model: Some(self.model.clone()), effort: Some(self.effort.clone()), account: None }
+        } else {
+            ProviderDefaults::default()
+        }
+    }
+
     pub fn permission_mode(&self) -> PermissionMode {
         match self.permission.as_str() {
             "auto_edits" => PermissionMode::AutoEdits,
+            "auto_review" => PermissionMode::AutoReview,
             "auto" => PermissionMode::Auto,
             "full_access" => PermissionMode::FullAccess,
             _ => PermissionMode::Supervised,
@@ -31,6 +58,7 @@ impl Defaults {
         self.permission = match mode {
             PermissionMode::Supervised => "supervised",
             PermissionMode::AutoEdits => "auto_edits",
+            PermissionMode::AutoReview => "auto_review",
             PermissionMode::Auto => "auto",
             PermissionMode::FullAccess => "full_access",
         }.into();
@@ -49,15 +77,10 @@ pub fn load(home: &Path) -> Defaults {
 }
 
 pub fn save(home: &Path, defaults: &Defaults) -> Result<(), String> {
-    let dest = path(home);
-    if let Some(dir) = dest.parent() {
-        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    }
-    fs::write(
-        dest,
-        serde_json::to_string_pretty(defaults).map_err(|e| e.to_string())?,
-    )
-    .map_err(|e| e.to_string())
+    let dir = home.join(".hisyocode");
+    crate::events::ensure_dir(&dir).map_err(|error| error.to_string())?;
+    let bytes = serde_json::to_vec_pretty(defaults).map_err(|error| error.to_string())?;
+    crate::events::save_atomic(&dir, &path(home), &bytes).map_err(|error| error.to_string())
 }
 
 #[cfg(test)]
@@ -100,6 +123,7 @@ mod tests {
                 effort: "high".into(),
                 service_tier: "flex".into(),
                 permission: "supervised".into(),
+                ..Defaults::default()
             },
         )
         .unwrap();

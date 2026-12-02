@@ -484,12 +484,14 @@ mod tests {
             .start(
                 &ProviderId("fake".into()),
                 StartParams {
+                    account_profile: None,
                     cwd: home.clone(),
                     additional_folders: Vec::new(),
                     model: None,
                     permission_mode: crate::session::PermissionMode::Supervised,
                     initial_prompt: None,
                     resume_native_id: None,
+                    service_tier: None,
                     fork_from_native_id: None,
                     effort: None,
                     location: Location::Native,

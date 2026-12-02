@@ -45,7 +45,7 @@ fn thread_delegate_starts_child_and_returns_its_first_result(cx: &mut TestAppCon
             std::thread::sleep(Duration::from_millis(10));
             model.live.refresh();
         }
-        let meta = ThreadMeta { thread_id: parent.0.clone(), agent: "codex".into(), cwd: Some(cwd.display().to_string()), location: None, title: None, native_session_id: Some("native".into()), model: None, parent: None };
+        let meta = ThreadMeta { account_profile: None, thread_id: parent.0.clone(), agent: "codex".into(), cwd: Some(cwd.display().to_string()), location: None, title: None, native_session_id: Some("native".into()), model: None, parent: None };
         let started = ThreadEvent { thread_id: parent.clone(), seq: 1, at_ms: 1, event: AgentEvent::Started { native_session_id: "native".into(), model: "fake".into() } };
         event_replay::save_meta(&home.dir, &meta).unwrap();
         event_replay::append(&home.dir, &started).unwrap();
@@ -71,7 +71,7 @@ fn thread_delegate_starts_child_and_returns_its_first_result(cx: &mut TestAppCon
             std::thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(model.list.selected_session().unwrap().id.0, "native");
-        assert!(model.fill.status.as_deref().unwrap_or_default().contains("子スレッドを始めた"));
+        assert!(model.fill.status.as_deref().unwrap_or_default().contains("子スレッドを始めました"));
         assert!(model.live.threads.iter().any(|thread| thread.thread_id == child));
     });
 }
@@ -193,6 +193,7 @@ fn session(id: &str, title: &str, cwd: PathBuf, limited: bool) -> Session {
         usage: None,
         user_message_sends: Default::default(),
         tool_updates: Default::default(),
+        event_ids: Default::default(),
         reported_usage: Vec::new(),
         checkpoint: None,
     };
@@ -206,6 +207,7 @@ fn session(id: &str, title: &str, cwd: PathBuf, limited: bool) -> Session {
         id: SessionId(id.to_string()),
         agent: AgentKind::Claude,
         title: Some(title.to_string()),
+        title_from_provider: false,
         cwd: Some(cwd),
         location: None,
         git: None,
@@ -255,12 +257,12 @@ fn opens_settings_from_keystroke_and_toggles_feature_chips(cx: &mut TestAppConte
     view.update(cx, |model, _cx| {
         model.handle_key("ctrl-,").unwrap();
         assert!(model.settings.open);
-        assert!(model.feature_chip_labels().iter().any(|label| label == "自動タイトル: オフ"));
+        assert!(model.feature_chip_labels().iter().any(|label| label == "自動タイトル: オン"));
         model.open_folder_path(&folder).unwrap();
         model.dispatch("features.toggleAutoTitle").unwrap();
         let labels = model.feature_chip_labels();
         assert!(
-            labels.iter().any(|label| label.contains("自動タイトル: オン") && label.contains("プロジェクト")),
+            labels.iter().any(|label| label.contains("自動タイトル: オフ") && label.contains("プロジェクト")),
             "{labels:?}"
         );
         let saved = std::fs::read_to_string(folder.join(".hisyocode/settings.json")).unwrap();
@@ -329,7 +331,7 @@ fn opens_text_file_outside_folder(cx: &mut TestAppContext) {
     });
     settle(cx);
     view.read_with(cx, |model, _| {
-        assert_eq!(model.last_error.as_deref(), Some("外部ビューアがない"));
+        assert_eq!(model.last_error.as_deref(), Some("外部ビューアがありません"));
         assert!(model.file_view().is_none());
     });
 }
@@ -483,6 +485,12 @@ fn settle_runs_project_hook(cx: &mut TestAppContext) {
     let home = IsolatedHome::new();
     let folder = home.dir.join("proj");
     std::fs::create_dir_all(&folder).unwrap();
+    let project = hisyocode_core::terminal::ProjectDirectory::new(
+        &folder,
+        hisyocode_core::agent::location::Location::Native,
+    )
+    .unwrap();
+    hisyocode_core::project_actions::set_permission(&home.dir, &project, true).unwrap();
     let sess = session("term-1", "T", folder.clone(), false);
     let (view, cx) = cx.add_window_view(|_window, _cx| RootView::with_sessions(vec![sess]));
     view.update(cx, |model, _cx| {
@@ -519,6 +527,9 @@ fn schedule_issues_and_probe(cx: &mut TestAppContext) {
         let jobs = hisyocode_core::schedule::load(&folder);
         hisyocode_core::schedule::set_next(&folder, &jobs.jobs[0].id, 0).unwrap();
         model.poll_schedule();
+        assert!(model.last_action.is_none());
+        model.handle_key("enter").unwrap();
+        model.poll_schedule();
         let out = model.last_action.as_ref().expect("schedule");
         assert!(out.stdout.contains("scheduled-ok"), "{}", out.stdout);
         model.palette.query = "仕事".into();
@@ -548,7 +559,7 @@ fn service_install_and_remove_without_applying(cx: &mut TestAppContext) {
         match model.dispatch("service.install") {
             Ok(()) => {
                 let label = model.service_label();
-                assert!(label.contains("未有効") || label.contains("有効"), "{label}");
+                assert!(label.contains("停止中") || label.contains("有効"), "{label}");
                 assert!(!label.starts_with("常駐: 未登録"));
                 let status = hisyocode_core::resident::status(&home.dir);
                 assert!(status.registered);
@@ -563,11 +574,11 @@ fn service_install_and_remove_without_applying(cx: &mut TestAppContext) {
                 assert!(!path.exists());
                 assert!(!hisyocode_core::resident::status(&home.dir).registered);
             }
-            Err(err) if err == "この環境ではサーバーを常駐できない"
+            Err(err) if err == "この環境ではサーバーを常駐できません"
                 && hisyocode_core::resident::detect().is_none() => {
                 assert_eq!(model.service_label(), "常駐: 未登録");
             }
-            Err(err) if err == "hisyocode-server が見つからない" => {
+            Err(err) if err == "hisyocode-server が見つかりません" => {
                 // 実行ファイルが無い環境では登録できないことだけ確認する。
                 assert_eq!(model.service_label(), "常駐: 未登録");
             }
@@ -592,6 +603,7 @@ fn restores_owned_history_tools_rollback_compact_and_pr_confirm(cx: &mut TestApp
     event_replay::save_meta(
         &home.dir,
         &ThreadMeta {
+            account_profile: None,
             thread_id: "owned-1".into(),
             agent: "codex".into(),
             cwd: Some(folder.display().to_string()),
@@ -774,7 +786,7 @@ fn restores_owned_history_tools_rollback_compact_and_pr_confirm(cx: &mut TestApp
 
         let err = model.dispatch("thread.rollback").unwrap_err();
         assert!(
-            err.contains("会話 ID がない"),
+            err.contains("会話 ID がありません"),
             "{err}"
         );
 
@@ -788,10 +800,10 @@ fn restores_owned_history_tools_rollback_compact_and_pr_confirm(cx: &mut TestApp
         assert_eq!(model.resolved_features().auto_compact_threshold, 70);
 
         model.open_folder_path(&folder).unwrap();
-        assert_eq!(model.dispatch("pr.merge").unwrap_err(), "gh がない");
+        assert_eq!(model.dispatch("pr.merge").unwrap_err(), "gh がありません");
         assert!(model.pending_confirm.is_none());
         model.composer.draft = "lgtm".into();
-        assert_eq!(model.dispatch("pr.review").unwrap_err(), "gh がない");
+        assert_eq!(model.dispatch("pr.review").unwrap_err(), "gh がありません");
     });
 }
 
@@ -808,7 +820,7 @@ fn refuses_rollback_without_official_method_and_compacts_manually(
     view.update(cx, |model, _cx| {
         model.list.select(0);
         let err = model.dispatch("thread.rollback").unwrap_err();
-        assert!(err.contains("対応していない") || err.contains("手順がない"), "{err}");
+        assert!(err.contains("対応していません") || err.contains("手順がありません"), "{err}");
 
         model.live = hisyocode::live::LivePanel::fake(hisyocode_core::agent::FakeScript::new("native-1"));
         model.live.cwd = folder.display().to_string();
@@ -822,7 +834,7 @@ fn refuses_rollback_without_official_method_and_compacts_manually(
         let idx = model.list.sessions.len() - 1;
         model.list.selected = Some(idx);
         model.dispatch("thread.compact").unwrap();
-        assert_eq!(model.last_compact.as_deref(), Some("圧縮した"));
+        assert_eq!(model.last_compact.as_deref(), Some("圧縮しました"));
     });
     let _ = home;
 }
@@ -854,10 +866,7 @@ fn retitle_stack_login_and_instructions(cx: &mut TestAppContext) {
     view.update(cx, |model, cx| {
         assert_eq!(model.dispatch("thread.retitle").unwrap_err(), "未選択");
         model.list.select(0);
-        assert_eq!(
-            model.dispatch("thread.retitle").unwrap_err(),
-            "起動中のセッションだけで使える"
-        );
+        model.dispatch("thread.retitle").unwrap();
         model.palette.query = "日本語で短く".into();
         model.dispatch("titles.setInstructions").unwrap();
         assert_eq!(
@@ -865,30 +874,20 @@ fn retitle_stack_login_and_instructions(cx: &mut TestAppContext) {
             "日本語で短く"
         );
 
-        model.live = hisyocode::live::LivePanel::fake(hisyocode_core::agent::FakeScript::new("native-1"));
-        model.live.cwd = folder.display().to_string();
-        model.open_folder_path(&folder).unwrap();
-        model.composer.set_draft("最初の質問");
-        model.dispatch("composer.send").unwrap();
-        let thread_id = model.live.threads[0].thread_id.0.clone();
-        model.list.sessions[0].id = hisyocode_core::session::SessionId(thread_id);
-        model.list.select(0);
-        model.dispatch("thread.retitle").unwrap();
-        assert_eq!(model.last_copied.as_deref(), Some("タイトルの再生成を依頼した"));
-
         model.palette.query = "新しい題".into();
         model.dispatch("thread.rename").unwrap();
         assert_eq!(model.list.sessions[0].title.as_deref(), Some("新しい題"));
+        assert_eq!(model.dispatch("thread.retitle").unwrap_err(), "手動で付けたタイトルがあります");
 
         model.open_folder_path(&folder).unwrap();
-        assert_eq!(model.dispatch("pr.stack").unwrap_err(), "gh がない");
+        assert_eq!(model.dispatch("pr.stack").unwrap_err(), "gh がありません");
         model.palette.query = "github".into();
         model.dispatch("git.login").unwrap();
-        assert_eq!(wait_for_login_outcome(model, cx).unwrap_err(), "gh がない");
+        assert_eq!(wait_for_login_outcome(model, cx).unwrap_err(), "gh がありません");
         model.palette.query = "bitbucket".into();
         model.dispatch("git.login").unwrap();
         let err = wait_for_login_outcome(model, cx).unwrap_err();
-        assert!(err.contains("公式のログイン手順がない"), "{err}");
+        assert!(err.contains("公式のログイン手順がありません"), "{err}");
     });
 }
 
@@ -962,23 +961,23 @@ fn fill_commands_on_the_box(cx: &mut TestAppContext) {
         model.dispatch("job.list").unwrap();
         model.palette.query = "調査 本文".into();
         model.dispatch("job.add").unwrap();
-        assert!(model.fill.status.as_deref().unwrap().contains("ジョブを作った"));
+        assert!(model.fill.status.as_deref().unwrap().contains("ジョブを作りました"));
 
         model.dispatch("sidebar.widen").unwrap();
         assert!(model.fill.sidebar.width > 260);
         assert_eq!(
             model.dispatch("voice.start").unwrap_err(),
-            "音声入力の実行ファイルがない"
+            "音声入力の実行ファイルがありません"
         );
         model.palette.query = "claude".into();
         model.dispatch("provider.login").unwrap();
-        assert_eq!(wait_for_login_outcome(model, cx).unwrap_err(), "claude がない");
+        assert_eq!(wait_for_login_outcome(model, cx).unwrap_err(), "claude がありません");
         model.palette.query = "codex".into();
         model.dispatch("provider.login").unwrap();
-        assert_eq!(wait_for_login_outcome(model, cx).unwrap_err(), "codex がない");
+        assert_eq!(wait_for_login_outcome(model, cx).unwrap_err(), "codex がありません");
 
         assert_eq!(model.dispatch("composer.toggleSteer").unwrap_err(), "このプロバイダーは割り込み送信に未対応");
-        assert_eq!(model.dispatch("thread.snoozeUntilReset").unwrap_err(), "リセット時刻がない");
+        assert_eq!(model.dispatch("thread.snoozeUntilReset").unwrap_err(), "リセット時刻がありません");
         model.dispatch("thread.newClose").unwrap();
         // 選択中の Claude では 4 種を循環する。
         for expected in [
@@ -1069,6 +1068,7 @@ fn real_machine_review_fixes(cx: &mut TestAppContext) {
         use hisyocode_core::agent::{ProviderId, RateLimitSnapshot, RateWindow, UsageState};
         model.live.usage = vec![(
             ProviderId("codex".into()),
+            None,
             UsageState::Known {
                 snapshot: RateLimitSnapshot {
                     windows: vec![RateWindow {
@@ -1128,11 +1128,11 @@ fn real_machine_review_fixes(cx: &mut TestAppContext) {
         let diff = model.fill.status.clone().unwrap();
         assert!(diff.contains("README.md +2 -2"), "{diff}");
         model.dispatch("composer.cyclePermission").unwrap();
-        assert_eq!(model.fill.status.as_deref(), Some("承認方法: Default"));
+        assert_eq!(model.fill.status.as_deref(), Some("承認方法: Ask for approval"));
 
         // 観察中のスレッドのやり直しは理由を出す。
         let err = model.dispatch("thread.restart").unwrap_err();
-        assert_eq!(err, "このスレッドはアプリから操作できない");
+        assert_eq!(err, "このスレッドはアプリから操作できません");
 
         // プリセットは選択中のフォルダとモデルを拾う。
         model.palette.query = "docs".into();
@@ -1325,13 +1325,13 @@ fn gaps_permission_levels_follow_the_provider(cx: &mut TestAppContext) {
             .unwrap();
         model.list.select(at);
         let summary = model.permission_summary();
-        assert_eq!(summary, "選べる承認方法: Read Only / Default / Default / Full Access");
+        assert_eq!(summary, "選べる承認方法: Read Only / Ask for approval / Auto Review / Workspace (never) / Full Access");
         let mut seen = Vec::new();
-        for _ in 0..4 {
+        for _ in 0..5 {
             model.dispatch("composer.cyclePermission").unwrap();
             seen.push(hisyocode::composer::permission_label(Some("codex"), &model.current_permission()));
         }
-        assert_eq!(seen, vec!["Default", "Default", "Full Access", "Read Only"]);
+        assert_eq!(seen, vec!["Ask for approval", "Auto Review", "Workspace (never)", "Full Access", "Read Only"]);
         assert_eq!(model.fill.status.as_deref(), Some("承認方法: Read Only"));
         // 宣言の無いプロバイダーは監督のみ。偽装しない。
         let other = model
@@ -1376,7 +1376,7 @@ fn gaps_key_list_and_repo_result_are_shown(cx: &mut TestAppContext) {
         assert!(model.is_fresh_thread());
         assert_eq!(model.active_cwd().as_deref(), Some(project.as_path()));
         let message = model.repo_message.clone().expect("新規画面に出す結果");
-        assert!(message.starts_with("リポジトリを作った: "), "{message}");
+        assert!(message.starts_with("リポジトリを作りました: "), "{message}");
         assert_eq!(model.fill.status.as_deref(), Some(message.as_str()));
         // 新規を開くと前の結果は消える。
         model.dispatch("thread.new").unwrap();
@@ -1499,16 +1499,16 @@ esac"#,
         // 53 エディタで開く
         model.palette.query = file.display().to_string();
         model.dispatch("file.openEditor").unwrap();
-        assert!(model.fill.status.clone().unwrap().starts_with("エディタで開いた: "));
+        assert!(model.fill.status.clone().unwrap().starts_with("エディタで開きました: "));
 
         // 24 音声入力
         model.dispatch("voice.start").unwrap();
-        assert_eq!(model.fill.status.as_deref(), Some("音声入力を起動した"));
+        assert_eq!(model.fill.status.as_deref(), Some("音声入力を起動しました"));
 
         // 42 Git ホストのログイン: 公式 CLI の引数だけ
         model.palette.query = "github".into();
         model.dispatch("git.login").unwrap();
-        assert_eq!(wait_for_login_outcome(model, cx).unwrap(), "gh auth login を起動した");
+        assert_eq!(wait_for_login_outcome(model, cx).unwrap(), "gh auth login を起動しました");
 
         // プロバイダーのログインは対話端末を開くため、コマンド構築だけを確認する。
         let claude = hisyocode_core::provider_login::login_cmd(hisyocode_core::provider_login::ProviderLogin::Claude);
@@ -1532,7 +1532,7 @@ esac"#,
         "stt",
         "gh auth login",
     ] {
-        assert!(calls.contains(expected), "{expected} が呼ばれていない:\n{calls}");
+        assert!(calls.contains(expected), "{expected} が呼ばれていません:\n{calls}");
     }
     // トークンや認証ファイルの引数は渡さない。
     assert!(!calls.contains("--with-token") && !calls.contains("--with-api-key"), "{calls}");
@@ -1555,6 +1555,7 @@ fn gaps_live_rollback_resume_at_reset_and_restart_succeed(cx: &mut TestAppContex
     event_replay::save_meta(
         &home.dir,
         &ThreadMeta {
+            account_profile: None,
             thread_id: "h-owned-1".into(),
             agent: "codex".into(),
             cwd: Some(folder.display().to_string()),
@@ -1606,6 +1607,7 @@ fn gaps_live_rollback_resume_at_reset_and_restart_succeed(cx: &mut TestAppContex
         let usage = |reset: u64| {
             vec![(
                 ProviderId("codex".into()),
+                None,
                 UsageState::Known {
                     snapshot: RateLimitSnapshot {
                         windows: vec![RateWindow {
@@ -1627,7 +1629,7 @@ fn gaps_live_rollback_resume_at_reset_and_restart_succeed(cx: &mut TestAppContex
         assert!(model.live.threads.is_empty());
         model.live.usage = usage(999_000);
         model.dispatch("thread.resumeAtReset").unwrap();
-        assert_eq!(model.fill.status.as_deref(), Some("再開した"));
+        assert_eq!(model.fill.status.as_deref(), Some("再開しました"));
         assert_eq!(model.live.threads.len(), 1);
         // 入力欄側の設定（フォルダ・再開用の番号）は書き換えない。
         assert!(model.live.cwd.is_empty() && model.live.resume_native_id.is_empty());
@@ -1645,7 +1647,7 @@ fn gaps_live_rollback_resume_at_reset_and_restart_succeed(cx: &mut TestAppContex
         assert!(resumed.events.iter().any(|event| event.seq > seq));
         assert!(resumed.events.iter().all(|event| event.thread_id.0 == "h-owned-1"));
         model.live.usage = usage(999_000);
-        assert_eq!(model.dispatch("thread.resumeAtReset").unwrap_err(), "すでに起動している");
+        assert_eq!(model.dispatch("thread.resumeAtReset").unwrap_err(), "すでに起動しています");
         assert_eq!(model.live.threads.len(), 1);
 
         // 10 同じスレッドでやり直す: 同じ ThreadId のまま、スレッドは増えない。

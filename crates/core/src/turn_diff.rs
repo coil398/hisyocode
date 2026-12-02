@@ -4,7 +4,7 @@ use crate::checkpoint::{DiffStat, WorkingChange};
 
 pub fn format_stats(stats: &[DiffStat]) -> String {
     if stats.is_empty() {
-        return "変更ファイルはない".into();
+        return "変更ファイルはありません".into();
     }
     let mut lines = vec![format!("変更ファイル {} 件", stats.len())];
     for stat in stats {
@@ -20,7 +20,7 @@ pub fn format_stats(stats: &[DiffStat]) -> String {
 
 pub fn format_working(changes: &[WorkingChange]) -> String {
     if changes.is_empty() {
-        return "未コミットの変更はない".into();
+        return "未コミットの変更はありません".into();
     }
     let mut lines = vec![format!("未コミット {} 件", changes.len())];
     for change in changes {
@@ -32,7 +32,7 @@ pub fn format_working(changes: &[WorkingChange]) -> String {
 pub fn format_ahead_behind(counts: Option<(u64, u64)>) -> String {
     match counts {
         Some((behind, ahead)) => format!("upstream より遅れ {behind} / 進み {ahead}"),
-        None => "比較できる upstream がない".into(),
+        None => "比較できる upstream がありません".into(),
     }
 }
 
@@ -43,7 +43,7 @@ mod tests {
 
     #[test]
     fn formats_empty_and_counts() {
-        assert_eq!(format_stats(&[]), "変更ファイルはない");
+        assert_eq!(format_stats(&[]), "変更ファイルはありません");
         let text = format_stats(&[DiffStat {
             path: PathBuf::from("src/a.rs"),
             additions: 3,

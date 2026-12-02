@@ -19,12 +19,15 @@ mod gitlab;
 pub const UNSUPPORTED_ORIGIN: &str = "GitHub・GitLab の origin が見つからない";
 pub const GITHUB_ACTIONS_ONLY: &str = "Actions は GitHub 用";
 const NOT_LOGGED_IN: &str =
-    "gh にログインしていない（設定→プロバイダーではなく gh auth login が必要）";
+    "gh にログインしていません（設定→プロバイダーではなく gh auth login が必要）";
+
+pub fn timestamp_ms(iso: &str) -> Option<u64> {
+    crate::scan::datetime_ms(iso)
+}
 
 const ISSUE_FIELDS: &str = "number,title,labels,author,updatedAt,url,state";
-const PR_FIELDS: &str =
-    "number,title,headRefName,author,reviewDecision,statusCheckRollup,url,isCrossRepository";
-const PR_DETAIL_FIELDS: &str = "number,title,headRefName,author,reviewDecision,statusCheckRollup,url,isCrossRepository,body,changedFiles,reviews,comments";
+const PR_FIELDS: &str = "number,title,headRefName,author,reviewDecision,statusCheckRollup,url,isCrossRepository,isDraft,updatedAt,additions,deletions,changedFiles,baseRefName,state";
+const PR_DETAIL_FIELDS: &str = "number,title,headRefName,author,reviewDecision,statusCheckRollup,url,isCrossRepository,body,changedFiles,reviews,comments,isDraft,updatedAt,additions,deletions,baseRefName,state";
 const RUN_FIELDS: &str =
     "databaseId,workflowName,status,conclusion,headBranch,event,createdAt,startedAt,updatedAt,url";
 
@@ -166,7 +169,12 @@ impl Query {
             ],
             Self::BranchPull(_) => vec!["pr", "list", "--state", "open", "--json", PR_FIELDS],
             Self::Runs(_) => vec!["run", "list", "--limit", "30", "--json", RUN_FIELDS],
-            Self::Issue(_) => vec!["issue", "view", "--json", "number,title,body,comments,url"],
+            Self::Issue(_) => vec![
+                "issue",
+                "view",
+                "--json",
+                "number,title,body,comments,url,state,author,updatedAt,labels",
+            ],
             Self::Pull(_) => vec!["pr", "view", "--json", PR_DETAIL_FIELDS],
             Self::Run(id) => {
                 return vec![
@@ -175,7 +183,7 @@ impl Query {
                     id.to_string(),
                     "--json".into(),
                     format!("{RUN_FIELDS},jobs"),
-                ]
+                ];
             }
             Self::JobLog(id) => {
                 return vec![
@@ -206,17 +214,17 @@ impl Query {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, PartialEq, Deserialize)]
 pub struct User {
     pub login: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, PartialEq, Deserialize)]
 pub struct Label {
     pub name: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Issue {
     pub number: u64,
@@ -225,10 +233,12 @@ pub struct Issue {
     pub author: Option<User>,
     pub updated_at: String,
     #[serde(default)]
+    pub state: String,
+    #[serde(default)]
     pub url: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Comment {
     #[serde(alias = "user")]
@@ -242,16 +252,39 @@ pub struct Comment {
     pub line: Option<u64>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct IssueDetail {
     pub number: u64,
     pub title: String,
     pub url: String,
     pub body: String,
     pub comments: Vec<Comment>,
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub author: Option<User>,
+    #[serde(default)]
+    pub updated_at: String,
+    #[serde(default)]
+    pub labels: Vec<Label>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CheckCounts {
+    pub passed: usize,
+    pub failed: usize,
+    pub pending: usize,
+    pub skipped: usize,
+}
+
+impl CheckCounts {
+    pub fn total(&self) -> usize {
+        self.passed + self.failed + self.pending + self.skipped
+    }
+}
+
+#[derive(Debug, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Pull {
     pub number: u64,
@@ -263,6 +296,20 @@ pub struct Pull {
     pub checks: Vec<Check>,
     pub url: String,
     pub is_cross_repository: bool,
+    #[serde(default)]
+    pub is_draft: bool,
+    #[serde(default)]
+    pub updated_at: String,
+    #[serde(default)]
+    pub additions: u64,
+    #[serde(default)]
+    pub deletions: u64,
+    #[serde(default)]
+    pub changed_files: u64,
+    #[serde(default)]
+    pub base_ref_name: String,
+    #[serde(default)]
+    pub state: String,
 }
 
 fn checks<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<Check>, D::Error> {
@@ -270,20 +317,21 @@ fn checks<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<Check
 }
 
 impl Pull {
-    pub fn is_branch(&self, branch: &str) -> bool {
-        !self.is_cross_repository && self.head_ref_name == branch
+    pub fn check_counts(&self) -> CheckCounts {
+        let mut counts = CheckCounts::default();
+        for check in &self.checks {
+            match check.state {
+                CheckState::Passed => counts.passed += 1,
+                CheckState::Failed => counts.failed += 1,
+                CheckState::Pending => counts.pending += 1,
+                CheckState::Skipped => counts.skipped += 1,
+            }
+        }
+        counts
     }
 
-    pub fn checks_summary(&self) -> String {
-        let mut totals = [0; 3];
-        for check in &self.checks {
-            totals[match check.state {
-                CheckState::Passed => 0,
-                CheckState::Failed => 1,
-                CheckState::Pending | CheckState::Skipped => 2,
-            }] += 1;
-        }
-        format!("✓ {}  ✗ {}  • {}", totals[0], totals[1], totals[2])
+    pub fn is_branch(&self, branch: &str) -> bool {
+        !self.is_cross_repository && self.head_ref_name == branch
     }
 
     pub fn checks_state(&self) -> CheckState {
@@ -311,20 +359,19 @@ impl Pull {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PullDetail {
     #[serde(flatten)]
     pub pull: Pull,
     pub body: String,
-    pub changed_files: Option<u64>,
     pub comments: Vec<Comment>,
     pub reviews: Vec<Comment>,
     #[serde(skip)]
     pub inline: Option<Result<Vec<Comment>, String>>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Run {
     pub database_id: u64,
@@ -365,7 +412,7 @@ impl Run {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, PartialEq, Deserialize)]
 pub struct Job {
     #[serde(rename = "databaseId")]
     pub database_id: u64,
@@ -375,33 +422,33 @@ pub struct Job {
     pub steps: Vec<Step>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, PartialEq, Deserialize)]
 pub struct Step {
     pub name: String,
     pub status: String,
     pub conclusion: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, PartialEq, Deserialize)]
 pub struct RunDetail {
     #[serde(flatten)]
     pub run: Run,
     pub jobs: Vec<Job>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub enum Data {
     Issues(Vec<Issue>),
     Pulls(Vec<Pull>),
     Runs(Vec<Run>),
     Issue(IssueDetail),
     Pull(PullDetail),
-    Run(RunDetail),
+    Run(RunDetail, Option<Result<String, String>>),
     JobLog(Vec<String>),
 }
 
 fn json<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, String> {
-    serde_json::from_slice(bytes).map_err(|err| format!("gh の応答を読めない（{err}）"))
+    serde_json::from_slice(bytes).map_err(|err| format!("gh の応答を読めません（{err}）"))
 }
 
 fn parse(query: &Query, bytes: &[u8]) -> Result<Data, String> {
@@ -411,7 +458,7 @@ fn parse(query: &Query, bytes: &[u8]) -> Result<Data, String> {
         Query::Runs(_) => Data::Runs(json(bytes)?),
         Query::Issue(_) => Data::Issue(json(bytes)?),
         Query::Pull(_) => Data::Pull(json(bytes)?),
-        Query::Run(_) => Data::Run(json(bytes)?),
+        Query::Run(_) => Data::Run(json(bytes)?, None),
         Query::JobLog(_) => Data::JobLog(log_lines(bytes)),
     })
 }
@@ -438,7 +485,7 @@ fn gh_error(status: ExitStatus, stderr: &[u8]) -> String {
     {
         NOT_LOGGED_IN.into()
     } else if status.code() == Some(127) {
-        "gh が見つからない".into()
+        "gh が見つかりません".into()
     } else if error.trim().is_empty() {
         format!("gh が失敗（{status}）")
     } else {
@@ -507,24 +554,48 @@ pub fn read(repo: &Repository, query: &Query) -> Result<Data, String> {
         return gitlab::read(repo, query);
     }
     let mut data = parse(query, &gh(repo, query.args())?)?;
-    if let (Data::Pull(detail), Query::Pull(number)) = (&mut data, query) {
-        let (host, slug) = repo.slug.split_once('/').expect("validated repository");
-        let args = [
-            "api".into(),
-            format!("repos/{slug}/pulls/{number}/comments"),
-            "--hostname".into(),
-            host.into(),
-            "--paginate".into(),
-        ];
-        detail.inline = Some(gh(repo, args.into()).and_then(|bytes| {
-            // --paginate emits a JSON array per page.
-            let mut comments = Vec::new();
-            for page in serde_json::Deserializer::from_slice(&bytes).into_iter::<Vec<Comment>>() {
-                comments
-                    .extend(page.map_err(|err| format!("レビューコメントを読めない（{err}）"))?);
-            }
-            Ok(comments)
-        }));
+    match (&mut data, query) {
+        (Data::Pull(detail), Query::Pull(number)) => {
+            let (host, slug) = repo.slug.split_once('/').expect("validated repository");
+            let args = [
+                "api".into(),
+                format!("repos/{slug}/pulls/{number}/comments"),
+                "--hostname".into(),
+                host.into(),
+                "--paginate".into(),
+            ];
+            detail.inline = Some(gh(repo, args.into()).and_then(|bytes| {
+                // --paginate emits a JSON array per page.
+                let mut comments = Vec::new();
+                for page in serde_json::Deserializer::from_slice(&bytes).into_iter::<Vec<Comment>>()
+                {
+                    comments.extend(
+                        page.map_err(|err| format!("レビューコメントを読めません（{err}）"))?,
+                    );
+                }
+                Ok(comments)
+            }));
+        }
+        (Data::Run(detail, log), Query::Run(id))
+            if detail
+                .jobs
+                .iter()
+                .any(|job| matches!(job.conclusion.as_str(), "failure" | "timed_out")) =>
+        {
+            *log = Some(
+                gh(
+                    repo,
+                    vec![
+                        "run".into(),
+                        "view".into(),
+                        id.to_string(),
+                        "--log-failed".into(),
+                    ],
+                )
+                .map(|bytes| log_tail(&bytes)),
+            );
+        }
+        _ => {}
     }
     Ok(data)
 }
@@ -546,6 +617,12 @@ fn log_lines(bytes: &[u8]) -> Vec<String> {
             cleaned
         })
         .collect()
+}
+
+fn log_tail(bytes: &[u8]) -> String {
+    let bytes = &bytes[bytes.len().saturating_sub(24 * 1024)..];
+    let lines = log_lines(bytes);
+    lines[lines.len().saturating_sub(80)..].join("\n").trim_end().to_owned()
 }
 
 pub fn rerun(repo: &Repository, id: u64) -> Result<(), String> {
@@ -616,6 +693,7 @@ mod tests {
         assert!(issue.author.is_some());
         assert!(!issue.labels.is_empty());
         assert!(issue.updated_at.ends_with('Z'));
+        assert_eq!(issue.state, "OPEN");
         assert!(!issue.url.is_empty());
         let Data::Issue(view) = parse(&Query::Issue(15179), ISSUE_VIEW).unwrap() else {
             panic!("expected issue")
@@ -624,6 +702,10 @@ mod tests {
         assert_eq!(view.title, issue.title);
         assert!(!view.body.is_empty());
         assert_eq!(view.comments.len(), 2);
+        assert_eq!(view.state, "");
+        assert!(view.author.is_none());
+        assert_eq!(view.updated_at, "");
+        assert!(view.labels.is_empty());
         assert!(view.comments[0].author.is_some());
     }
 
@@ -644,13 +726,28 @@ mod tests {
         assert_eq!(pr.number, 15183);
         assert!(pr.is_cross_repository);
         assert!(!pr.is_branch(&pr.head_ref_name));
-        assert_eq!(pr.checks_summary(), "✓ 2  ✗ 0  • 5");
+        assert!(!pr.is_draft);
+        assert_eq!(pr.updated_at, "");
+        assert_eq!(pr.additions, 0);
+        assert_eq!(pr.deletions, 0);
+        assert_eq!(pr.changed_files, 0);
+        assert_eq!(pr.base_ref_name, "");
+        assert_eq!(pr.state, "");
+        assert_eq!(
+            pr.check_counts(),
+            CheckCounts {
+                passed: 2,
+                failed: 0,
+                pending: 0,
+                skipped: 5
+            }
+        );
         assert_eq!(pr.checks_state(), CheckState::Passed);
         let Data::Pull(detail) = parse(&Query::Pull(15183), PR_VIEW).unwrap() else {
             panic!("expected pull")
         };
         assert_eq!(detail.pull.number, pr.number);
-        assert_eq!(detail.changed_files, Some(4));
+        assert_eq!(detail.pull.changed_files, 4);
         assert_eq!(
             detail.pull.review_decision.as_deref(),
             Some("REVIEW_REQUIRED")
@@ -658,6 +755,49 @@ mod tests {
         assert!(!detail.body.is_empty());
         assert_eq!(detail.reviews.len(), 1);
         assert_eq!(detail.comments.len(), 1);
+    }
+
+    #[test]
+    fn legacy_issue_and_pull_fields_default_and_check_counts_distinguish_states() {
+        let issue: IssueDetail =
+            serde_json::from_str(r#"{"number":1,"title":"x","url":"u","body":"","comments":[]}"#)
+                .unwrap();
+        assert_eq!(issue.state, "");
+        assert!(issue.author.is_none());
+        assert!(issue.labels.is_empty());
+        let pull: Pull = serde_json::from_str(r#"{"number":1,"title":"x","headRefName":"b","author":null,"reviewDecision":null,"statusCheckRollup":[{"__typename":"CheckRun","name":"a","status":"COMPLETED","conclusion":"SUCCESS"},{"__typename":"CheckRun","name":"b","status":"COMPLETED","conclusion":"FAILURE"},{"__typename":"CheckRun","name":"c","status":"IN_PROGRESS","conclusion":null},{"__typename":"CheckRun","name":"d","status":"COMPLETED","conclusion":"SKIPPED"}],"url":"u","isCrossRepository":false}"#).unwrap();
+        assert!(!pull.is_draft);
+        assert_eq!(pull.updated_at, "");
+        assert_eq!(pull.check_counts().total(), 4);
+        assert_eq!(pull.check_counts().failed, 1);
+        assert_eq!(
+            pull.check_counts(),
+            CheckCounts {
+                passed: 1,
+                failed: 1,
+                pending: 1,
+                skipped: 1
+            }
+        );
+
+        let pull: Pull = serde_json::from_str(r#"{"number":2,"title":"y","headRefName":"topic","author":null,"reviewDecision":null,"statusCheckRollup":[],"url":"u","isCrossRepository":false,"isDraft":true,"updatedAt":"2026-11-30T07:30:00Z","additions":12,"deletions":4,"changedFiles":3,"baseRefName":"main","state":"OPEN"}"#).unwrap();
+        assert!(pull.is_draft);
+        assert_eq!(pull.updated_at, "2026-11-30T07:30:00Z");
+        assert_eq!(
+            (pull.additions, pull.deletions, pull.changed_files),
+            (12, 4, 3)
+        );
+        assert_eq!(pull.base_ref_name, "main");
+        assert_eq!(pull.state, "OPEN");
+
+        let issue: IssueDetail = serde_json::from_str(r#"{"number":9,"title":"z","url":"u","body":"","comments":[],"state":"CLOSED","author":{"login":"alice"},"updatedAt":"2026-11-30T07:30:00Z","labels":[{"name":"bug"}]}"#).unwrap();
+        assert_eq!(issue.state, "CLOSED");
+        assert_eq!(
+            issue.author.as_ref().map(|author| author.login.as_str()),
+            Some("alice")
+        );
+        assert_eq!(issue.updated_at, "2026-11-30T07:30:00Z");
+        assert_eq!(issue.labels[0].name, "bug");
     }
 
     #[test]
@@ -670,7 +810,7 @@ mod tests {
         assert!(run.failed());
         assert_eq!(run.elapsed_seconds(0), Some(569));
         assert!(!runs[1].failed());
-        let Data::Run(view) = parse(&Query::Run(run.database_id), RUN_VIEW).unwrap() else {
+        let Data::Run(view, None) = parse(&Query::Run(run.database_id), RUN_VIEW).unwrap() else {
             panic!("expected run")
         };
         assert_eq!(view.run.database_id, run.database_id);
@@ -683,6 +823,12 @@ mod tests {
         assert!(view.jobs.iter().any(|job| {
             job.conclusion == "failure" && job.steps.iter().any(|step| step.conclusion == "failure")
         }));
+        let lines = (1..=100).map(|n| format!("line {n}\n")).collect::<String>();
+        let tail = log_tail(lines.as_bytes());
+        assert_eq!(tail.lines().count(), 80);
+        assert!(tail.starts_with("line 21\n"));
+        assert!(tail.ends_with("line 100"));
+        assert_eq!(log_tail(b"\x1b[31merror\x1b[0m\n"), "error");
     }
 
     #[test]

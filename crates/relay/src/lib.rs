@@ -32,6 +32,7 @@ const TOO_MANY: &str = "too many connections";
 const REFUSED_ADDRESS: &str = "refused address";
 const BIND_FAILED: &str = "bind failed";
 const TURN_WAIT: Duration = Duration::from_millis(5);
+type MonotonicClock = Arc<dyn Fn() -> Instant + Send + Sync>;
 
 /// Limits for a relay process. Room admission reads `max_rooms` and `max_queued_frames`.
 ///
@@ -216,6 +217,7 @@ pub struct Relay {
 
 struct Inner {
     config: RelayConfig,
+    clock: MonotonicClock,
     admission: Arc<dyn Admission>,
     state: Mutex<State>,
     ip_counts: Mutex<HashMap<IpAddr, usize>>,
@@ -336,6 +338,15 @@ impl Relay {
         config: RelayConfig,
         admission: impl Admission + 'static,
     ) -> Result<Self, &'static str> {
+        Self::bind_with_clock(addr, config, admission, Arc::new(Instant::now))
+    }
+
+    fn bind_with_clock(
+        addr: SocketAddr,
+        config: RelayConfig,
+        admission: impl Admission + 'static,
+        clock: MonotonicClock,
+    ) -> Result<Self, &'static str> {
         if !address_allowed(addr) {
             return Err(REFUSED_ADDRESS);
         }
@@ -349,6 +360,7 @@ impl Relay {
         };
         let inner = Arc::new(Inner {
             config,
+            clock,
             admission: Arc::new(admission),
             state: Mutex::new(State {
                 rooms: HashMap::new(),
@@ -688,12 +700,13 @@ fn reject(status: StatusCode, body: &'static str) -> ErrorResponse {
 fn drive(mut socket: WebSocket<TcpStream>, joined: Joined) {
     let timeout = joined.inner.config.socket_timeout;
     let idle_timeout = joined.inner.config.idle_timeout;
-    let mut last_frame = Instant::now();
+    let clock = &joined.inner.clock;
+    let mut last_frame = clock();
     loop {
         if joined.inner.stop.load(Ordering::SeqCst) {
             break;
         }
-        if last_frame.elapsed() >= idle_timeout {
+        if clock().saturating_duration_since(last_frame) >= idle_timeout {
             let _ = socket.close(None);
             let _ = flush_socket(&mut socket, timeout);
             break;
@@ -703,7 +716,7 @@ fn drive(mut socket: WebSocket<TcpStream>, joined: Joined) {
         }
         match socket.read() {
             Ok(Message::Binary(bytes)) => {
-                last_frame = Instant::now();
+                last_frame = clock();
                 if !forward(
                     &joined.inner,
                     joined.room,
@@ -721,12 +734,12 @@ fn drive(mut socket: WebSocket<TcpStream>, joined: Joined) {
                 break;
             }
             Ok(Message::Ping(_)) => {
-                last_frame = Instant::now();
+                last_frame = clock();
                 if !flush_socket(&mut socket, timeout) {
                     break;
                 }
             }
-            Ok(Message::Pong(_)) => last_frame = Instant::now(),
+            Ok(Message::Pong(_)) => last_frame = clock(),
             Ok(Message::Close(_)) => break,
             Err(tungstenite::Error::Io(err)) if is_block(&err) => {
                 match joined.rx.recv_timeout(turn_wait(timeout)) {
@@ -1335,10 +1348,19 @@ mod tests {
 
     #[test]
     fn idle_timeout_closes_silence_and_frames_keep_the_connection() {
-        let relay = start(RelayConfig {
-            idle_timeout: Duration::from_millis(200),
-            ..test_config(4, 1024)
-        });
+        let now = Arc::new(Mutex::new(Instant::now()));
+        let relay_now = Arc::clone(&now);
+        let relay = Relay::bind_with_clock(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            RelayConfig {
+                socket_timeout: Duration::from_millis(20),
+                idle_timeout: Duration::from_millis(200),
+                ..test_config(4, 1024)
+            },
+            test_admission(),
+            Arc::new(move || *lock(&relay_now)),
+        )
+        .unwrap();
         let port = relay.local_addr().port();
         let mut silent = match dial(port, &room_path(20), Some("environment")) {
             Ok(socket) => socket,
@@ -1351,31 +1373,37 @@ mod tests {
         {
             panic!("mismatch");
         }
+        if silent.send(Message::Ping(Vec::new().into())).is_err() {
+            panic!("mismatch");
+        }
+        if !matches!(silent.read(), Ok(Message::Pong(_))) {
+            panic!("mismatch");
+        }
+        *lock(&now) += Duration::from_millis(201);
         expect_closed(&mut silent);
 
         let mut active = match dial(port, &room_path(21), Some("environment")) {
             Ok(socket) => socket,
             Err(_) => panic!("mismatch"),
         };
-        let started = Instant::now();
-        let mut tick = 0u8;
-        while started.elapsed() < Duration::from_millis(500) {
+        let mut peer = match dial(port, &room_path(21), Some("client")) {
+            Ok(socket) => socket,
+            Err(_) => panic!("mismatch"),
+        };
+        for tick in 0u8..6 {
             send_bin(&mut active, &[tick]);
-            tick = tick.wrapping_add(1);
-            let pause = Duration::from_millis(50);
-            if started.elapsed() + pause < Duration::from_millis(500) {
-                thread::sleep(pause);
-            }
+            let received = match peer.read() {
+                Ok(Message::Binary(bytes)) => bytes.as_ref().to_vec(),
+                Ok(message) => panic!("unexpected message at tick {tick}: {message:?}"),
+                Err(error) => panic!("read failed at tick {tick}: {error:?}"),
+            };
+            assert_eq!(received, [tick]);
+            send_bin(&mut peer, &[tick]);
+            assert_eq!(read_bin(&mut active), [tick]);
+            *lock(&now) += Duration::from_millis(100);
         }
-        send_bin(&mut active, b"still-open");
-        if active
-            .get_ref()
-            .set_read_timeout(Some(Duration::from_millis(100)))
-            .is_err()
-        {
-            panic!("mismatch");
-        }
-        expect_idle(&mut active);
+        send_bin(&mut peer, b"still-open");
+        assert_eq!(read_bin(&mut active), b"still-open");
     }
 
     #[test]

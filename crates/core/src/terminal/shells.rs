@@ -71,6 +71,26 @@ pub fn list_shells_on(host: HostOs, distros: &[String]) -> Vec<ShellChoice> {
     list_shells(host, distros, |program| which_exists(program))
 }
 
+/// User shell for an independent terminal. WSL resolves its Linux home itself.
+pub fn home_shell() -> Result<(ShellChoice, Option<std::path::PathBuf>), String> {
+    let host = HostOs::current();
+    let distros = if host == HostOs::Windows {
+        crate::agent::location::list_distros(host).unwrap_or_default().into_iter()
+            .find(|distro| distro.is_default && !distro.internal)
+            .map(|distro| distro.name).into_iter().collect()
+    } else {
+        Vec::new()
+    };
+    let choices = list_shells_on(host, &distros);
+    if let Some(mut wsl) = choices.iter().find(|shell| matches!(shell.location, Location::Wsl { .. })).cloned() {
+        wsl.args.extend(["--cd".into(), "~".into()]);
+        return Ok((wsl, None));
+    }
+    let choice = choices.into_iter().find(|shell| host == HostOs::Unix || shell.id == "pwsh")
+        .ok_or("シェルがありません")?;
+    Ok((choice, Some(crate::sys::home_dir())))
+}
+
 fn which_exists(program: &str) -> bool {
     let path = std::path::Path::new(program);
     if path.is_absolute() || program.contains('/') || program.contains('\\') {
@@ -136,7 +156,7 @@ pub(super) fn windows_launch_spec(
             crate::agent::location::validate_distro(distro).map_err(|err| err.to_string())?;
             Ok(LaunchSpec {
                 program: "wsl.exe".into(),
-                args: vec!["-d".into(), distro.clone()],
+                args: choice.args.clone(),
                 cwd: None,
                 env: Vec::new(),
             })

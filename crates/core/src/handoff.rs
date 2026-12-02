@@ -177,6 +177,7 @@ mod tests {
             id: SessionId("src".into()),
             agent: AgentKind::Codex,
             title: Some("src".into()),
+            title_from_provider: false,
             cwd: Some(PathBuf::from("/tmp/example")),
             location: None,
             git: None,
@@ -210,6 +211,7 @@ mod tests {
                 usage: None,
                 user_message_sends: Default::default(),
                 tool_updates: Default::default(),
+                event_ids: Default::default(),
                 reported_usage: Vec::new(),
                 checkpoint: None,
             });

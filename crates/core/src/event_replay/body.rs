@@ -116,6 +116,10 @@ fn apply_change(
 ) -> io::Result<()> {
     match change {
         Change::Item { slot, part, prefix } => {
+            let len = turn.items.len();
+            if *slot > len || prefix.as_deref().is_some_and(|parts| parts.iter().any(|&part| part >= len)) {
+                return Err(unexpected_record());
+            }
             let AgentEvent::Item {
                 phase,
                 kind,
@@ -139,25 +143,33 @@ fn apply_change(
                 (*phase, *exit_code, *outcome),
                 (order, event.at_ms),
             );
+            record_work_item_id(turn, *slot, event.seq, *part);
         }
         Change::Delta(slot) => {
+            if *slot > turn.items.len() {
+                return Err(unexpected_record());
+            }
             let AgentEvent::Delta { stream, text, .. } = &event.event else {
                 return Err(unexpected_record());
             };
             apply_delta_content(turn, *slot, *stream, text, order);
+            record_work_item_id(turn, *slot, event.seq, 0);
         }
-        Change::Push => turn
-            .items
-            .push(pushed_item(event).ok_or_else(unexpected_record)?),
+        Change::Push => push_event_item(turn, event, pushed_item(event).ok_or_else(unexpected_record)?),
         Change::PrependAttachment(slot) => {
-            turn.items
-                .insert(*slot, pushed_item(event).ok_or_else(unexpected_record)?);
+            if *slot > turn.items.len() {
+                return Err(unexpected_record());
+            }
+            turn.event_ids.shift_work_items(1);
+            turn.items.insert(*slot, pushed_item(event).ok_or_else(unexpected_record)?);
         }
         Change::Subagent(slot) => {
-            update_subagent(&mut turn.items[*slot], event);
+            update_subagent(turn.items.get_mut(*slot).ok_or_else(unexpected_record)?, event);
         }
-        Change::Hook { slot, started_at } => update_hook(&mut turn.items[*slot], event, *started_at),
-        Change::Reject(slot) => mark_command_rejected(&mut turn.items[*slot]),
+        Change::Hook { slot, started_at } => {
+            update_hook(turn.items.get_mut(*slot).ok_or_else(unexpected_record)?, event, *started_at);
+        }
+        Change::Reject(slot) => mark_command_rejected(turn.items.get_mut(*slot).ok_or_else(unexpected_record)?),
     }
     Ok(())
 }

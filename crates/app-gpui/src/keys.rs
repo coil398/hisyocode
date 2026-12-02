@@ -8,9 +8,12 @@ pub struct Binding {
     pub command: &'static str,
 }
 
+pub(crate) const FULLSCREEN_TERMINAL: &str = if cfg!(target_os = "macos") { "cmd-shift-t" } else { "ctrl-shift-t" };
+
 /// 既定。macOS 用に cmd も同じコマンドへ載せる。
 pub fn default_bindings() -> &'static [Binding] {
     &[
+        Binding { keys: FULLSCREEN_TERMINAL, command: "terminal.fullscreen" },
         Binding { keys: "ctrl-`", command: "terminal.toggle" },
         Binding { keys: "cmd-`", command: "terminal.toggle" },
         Binding { keys: "ctrl-k", command: "palette.open" },
@@ -32,6 +35,8 @@ pub fn default_bindings() -> &'static [Binding] {
         Binding { keys: "cmd-shift-z", command: "thread.snooze" },
         Binding { keys: "ctrl-shift-a", command: "thread.archive" },
         Binding { keys: "cmd-shift-a", command: "thread.archive" },
+        Binding { keys: "ctrl-j", command: "side.toggle" },
+        Binding { keys: "cmd-j", command: "side.toggle" },
         Binding { keys: "ctrl-f", command: "find.open" },
         Binding { keys: "cmd-f", command: "find.open" },
         Binding { keys: "ctrl-s", command: "composer.stash" },
@@ -264,7 +269,7 @@ pub(crate) fn shortcut_labels(focus: &str) -> std::collections::BTreeMap<String,
 pub fn unassign(home: &Path, keys: &str) -> Result<UserKeys, String> {
     let keys = normalize(keys);
     if keys.is_empty() {
-        return Err("キーが空".into());
+        return Err("キーを入力してください".into());
     }
     let mut user = load(home);
     user.bindings.retain(|binding| normalize(&binding.keys) != keys);
@@ -276,15 +281,43 @@ pub fn unassign(home: &Path, keys: &str) -> Result<UserKeys, String> {
 }
 
 pub fn bind(home: &Path, keys: &str, command: &str) -> Result<UserKeys, String> {
+    bind_replacing(home, keys, command, None)
+}
+
+pub(crate) fn bind_replacing(
+    home: &Path,
+    keys: &str,
+    command: &str,
+    previous: Option<&str>,
+) -> Result<UserKeys, String> {
     let keys = normalize(keys);
     let command = command.trim();
     if keys.is_empty() {
-        return Err("キーが空".into());
+        return Err("キーを入力してください".into());
     }
     if command.is_empty() {
-        return Err("コマンドが空".into());
+        return Err("コマンドを入力してください".into());
     }
     let mut user = load(home);
+    let mut when = None;
+    let previous = previous.map(normalize).filter(|previous| *previous != keys);
+    if let Some(previous) = &previous {
+        if let Some(index) = user
+            .bindings
+            .iter()
+            .position(|binding| normalize(&binding.keys) == *previous && binding.command == command)
+        {
+            when = user.bindings.remove(index).when;
+        }
+        if !user.unassign.iter().any(|key| normalize(key) == *previous)
+            && !user
+                .bindings
+                .iter()
+                .any(|binding| normalize(&binding.keys) == *previous)
+        {
+            user.unassign.push(previous.clone());
+        }
+    }
     user.unassign.retain(|item| normalize(item) != keys);
     if let Some(binding) = user
         .bindings
@@ -292,11 +325,14 @@ pub fn bind(home: &Path, keys: &str, command: &str) -> Result<UserKeys, String> 
         .find(|binding| normalize(&binding.keys) == keys)
     {
         binding.command = command.to_string();
+        if previous.is_some() {
+            binding.when = when;
+        }
     } else {
         user.bindings.push(UserBinding {
             keys,
             command: command.to_string(),
-            when: None,
+            when,
         });
     }
     save(home, &user)?;
@@ -323,12 +359,53 @@ pub(crate) fn display_lines(home: &Path, default_limit: usize) -> Vec<String> {
     describe_bindings(home, default_limit, true).into_iter().map(|(_, line)| line).collect()
 }
 
-pub(crate) fn display_groups(home: &Path) -> std::collections::BTreeMap<&'static str, Vec<String>> {
+#[derive(PartialEq)]
+pub(crate) struct SettingsBinding {
+    pub keys: String,
+    pub shortcut: String,
+    pub command: Option<String>,
+    pub label: String,
+}
+
+pub(crate) fn display_groups(
+    home: &Path,
+) -> std::collections::BTreeMap<&'static str, Vec<SettingsBinding>> {
+    let user = load(home);
     let mut groups = std::collections::BTreeMap::<_, Vec<_>>::new();
-    for (category, line) in describe_bindings(home, usize::MAX, true) {
-        if !category.is_empty() {
-            groups.entry(category).or_default().push(line);
-        }
+    let bindings = user
+        .bindings
+        .iter()
+        .map(|binding| (binding.keys.as_str(), binding.command.as_str()))
+        .chain(defaults_for_this_os().into_iter().filter_map(|binding| {
+            let key = normalize(binding.keys);
+            (!user
+                .bindings
+                .iter()
+                .any(|entry| normalize(&entry.keys) == key)
+                && !user.unassign.iter().any(|entry| normalize(entry) == key))
+            .then_some((binding.keys, binding.command))
+        }));
+    for (keys, command) in bindings {
+        groups
+            .entry(binding_category(command))
+            .or_default()
+            .push(SettingsBinding {
+                keys: keys.to_owned(),
+                shortcut: display_key(keys),
+                command: Some(command.to_owned()),
+                label: command_label(command, true),
+            });
+    }
+    for keys in user.unassign {
+        groups
+            .entry("割り当てを外したキー")
+            .or_default()
+            .push(SettingsBinding {
+                shortcut: display_key(&keys),
+                keys,
+                command: None,
+                label: "割り当てなし".into(),
+            });
     }
     groups
 }
@@ -348,22 +425,26 @@ fn binding_category(command: &str) -> &'static str {
     }
 }
 
-fn describe_bindings(home: &Path, default_limit: usize, display: bool) -> Vec<(&'static str, String)> {
-    let command_label = |id: &str| -> String {
-        if display {
-            match id {
-                "palette.open" => return "コマンドパレット".into(),
-                "palette.close" => return "閉じる".into(),
-                "cursor.up" => return "上のスレッドへ".into(),
-                "cursor.down" => return "下のスレッドへ".into(),
-                _ => {}
-            }
-            if let Some((_, label)) = crate::palette::commands().iter().find(|(key, _)| key == &id) {
-                return (*label).into();
-            }
+fn command_label(id: &str, display: bool) -> String {
+    if display {
+        match id {
+            "palette.open" => return "コマンドパレット".into(),
+            "palette.close" => return "閉じる".into(),
+            "cursor.up" => return "上のスレッドへ".into(),
+            "cursor.down" => return "下のスレッドへ".into(),
+            _ => {}
         }
-        id.to_owned()
-    };
+        if let Some((_, label)) = crate::palette::commands()
+            .iter()
+            .find(|(key, _)| key == &id)
+        {
+            return (*label).into();
+        }
+    }
+    id.to_owned()
+}
+
+fn describe_bindings(home: &Path, default_limit: usize, display: bool) -> Vec<(&'static str, String)> {
     let key_label = |key: &str| if display { display_key(key) } else { key.to_owned() };
     let user = load(home);
     let mut lines = Vec::new();
@@ -374,7 +455,14 @@ fn describe_bindings(home: &Path, default_limit: usize, display: bool) -> Vec<(&
             .filter(|w| !w.trim().is_empty())
             .map(|w| format!("（{w} のとき）"))
             .unwrap_or_default();
-        lines.push((binding_category(&binding.command), format!("変更 {} → {}{when}", key_label(&binding.keys), command_label(&binding.command))));
+        lines.push((
+            binding_category(&binding.command),
+            format!(
+                "変更 {} → {}{when}",
+                key_label(&binding.keys),
+                command_label(&binding.command, display)
+            ),
+        ));
     }
     for keys in &user.unassign {
         lines.push(("割り当てを外したキー", format!("外した {}", key_label(keys))));
@@ -386,7 +474,16 @@ fn describe_bindings(home: &Path, default_limit: usize, display: bool) -> Vec<(&
             !user.bindings.iter().any(|b| normalize(&b.keys) == keys)
                 && !user.unassign.iter().any(|u| normalize(u) == keys)
         })
-        .map(|binding| (binding_category(binding.command), format!("{} → {}", key_label(binding.keys), command_label(binding.command))))
+        .map(|binding| {
+            (
+                binding_category(binding.command),
+                format!(
+                    "{} → {}",
+                    key_label(binding.keys),
+                    command_label(binding.command, display)
+                ),
+            )
+        })
         .collect();
     let shown = defaults.len().min(default_limit);
     lines.extend(defaults.iter().take(shown).cloned());

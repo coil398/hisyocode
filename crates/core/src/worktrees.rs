@@ -75,7 +75,7 @@ pub(crate) fn create_worktree_from(
                 .unwrap_or(false);
         if !matches {
             return Err(WorkspaceError::Io(format!(
-                "worktree の作成先がすでにあり、ブランチ {branch} と一致しない: {}",
+                "worktree の作成先がすでにあり、ブランチ {branch} と一致しません: {}",
                 dest.display()
             )));
         }

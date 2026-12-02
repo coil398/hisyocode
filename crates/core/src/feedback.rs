@@ -1,5 +1,8 @@
 use serde::{Deserialize, Serialize};
-use std::fs;
+use std::io::Write;
+use std::process::{Command, Stdio};
+
+use crate::sys::cmd;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const DEFAULT_REPO: &str = "coil398/hisyocode";
@@ -152,24 +155,7 @@ pub fn create_labeled(
             img.name, repo, path
         ));
     }
-    let mut flag = String::new();
-    for l in labels {
-        if l.is_empty() {
-            continue;
-        }
-        flag.push_str(" --label ");
-        flag.push_str(&sh_quote(l));
-    }
-    if flag.is_empty() {
-        flag.push_str(" --label feedback");
-    }
-    let cmd = format!(
-        "gh issue create --repo {}{flag} --title {} --body {}",
-        sh_quote(&repo),
-        sh_quote(&title),
-        sh_quote(&md)
-    );
-    let out = zsh(&cmd)?;
+    let out = submit_issue(cmd("gh"), &repo, &title, &md, labels)?;
     let url = out
         .lines()
         .rev()
@@ -180,24 +166,32 @@ pub fn create_labeled(
     Ok(url)
 }
 
+fn submit_issue(mut gh: Command, repo: &str, title: &str, body: &str, labels: &[&str]) -> Result<String, String> {
+    gh.args(["issue", "create", "--repo", repo, "--title", title, "--body-file", "-"]);
+    if labels.iter().all(|label| label.is_empty()) {
+        gh.args(["--label", "feedback"]);
+    } else {
+        for label in labels.iter().filter(|label| !label.is_empty()) {
+            gh.args(["--label", label]);
+        }
+    }
+    run_gh(&mut gh, Some(body))
+}
+
 pub fn list() -> Result<Vec<FeedbackIssue>, String> {
-    let repo = repo();
-    let cmd = format!(
-        "gh issue list --repo {} --label feedback --state all --limit 50 --json number,title,url,state,createdAt,updatedAt,body,comments,labels",
-        sh_quote(&repo)
-    );
-    let out = zsh(&cmd)?;
+    let out = run_gh(cmd("gh").args([
+        "issue", "list", "--repo", &repo(), "--label", "feedback", "--state", "all",
+        "--limit", "50", "--json", "number,title,url,state,createdAt,updatedAt,body,comments,labels",
+    ]), None)?;
     let rows: Vec<GhIssue> = serde_json::from_str(&out).map_err(|e| e.to_string())?;
     Ok(rows.into_iter().map(issue_from_gh).collect())
 }
 
 pub fn thread(number: u64) -> Result<FeedbackThread, String> {
-    let repo = repo();
-    let cmd = format!(
-        "gh issue view {number} --repo {} --comments --json number,title,url,state,createdAt,updatedAt,body,author,comments,labels",
-        sh_quote(&repo)
-    );
-    let out = zsh(&cmd)?;
+    let out = run_gh(cmd("gh").args([
+        "issue", "view", &number.to_string(), "--repo", &repo(), "--comments", "--json",
+        "number,title,url,state,createdAt,updatedAt,body,author,comments,labels",
+    ]), None)?;
     let row: GhIssue = serde_json::from_str(&out).map_err(|e| e.to_string())?;
     let comments = match row.comments {
         Some(GhComments::List(list)) => list
@@ -230,13 +224,9 @@ pub fn reply(number: u64, body: String) -> Result<String, String> {
     if body.is_empty() {
         return Err("内容が空".into());
     }
-    let repo = repo();
-    let cmd = format!(
-        "gh issue comment {number} --repo {} --body {}",
-        sh_quote(&repo),
-        sh_quote(&body)
-    );
-    zsh(&cmd)
+    run_gh(cmd("gh").args([
+        "issue", "comment", &number.to_string(), "--repo", &repo(), "--body-file", "-",
+    ]), Some(&body))
 }
 
 fn issue_from_gh(row: GhIssue) -> FeedbackIssue {
@@ -289,17 +279,9 @@ fn upload(repo: &str, path: &str, b64: &str, _mime: &str) -> Result<(), String> 
         "message": format!("feedback {path}"),
         "content": b64,
     });
-    let tmp = std::env::temp_dir().join(format!("hisyocode-fb-{}.json", std::process::id()));
-    fs::write(&tmp, payload.to_string()).map_err(|e| e.to_string())?;
-    let cmd = format!(
-        "gh api --method PUT --input {} repos/{}/contents/{}",
-        sh_quote(&tmp.to_string_lossy()),
-        repo,
-        path
-    );
-    let result = zsh(&cmd);
-    let _ = fs::remove_file(&tmp);
-    result?;
+    run_gh(cmd("gh").args([
+        "api", "--method", "PUT", "--input", "-", &format!("repos/{repo}/contents/{path}"),
+    ]), Some(&payload.to_string()))?;
     Ok(())
 }
 
@@ -332,7 +314,7 @@ pub fn capture_front() -> Result<FeedbackImage, String> {
     let bytes = crate::sys::screenshot()?;
     let b64 = crate::oauth::b64_bytes(&bytes);
     if b64.is_empty() {
-        return Err("画面の変換ができない".into());
+        return Err("画面の変換ができません".into());
     }
     Ok(FeedbackImage {
         name: "screen.png".into(),
@@ -363,40 +345,64 @@ pub fn diagnostics() -> String {
 }
 
 fn ensure_label(name: &str) -> Result<(), String> {
-    let repo = repo();
-    let cmd = format!(
-        "gh label create {} --repo {} --color d73a4a --description バグ",
-        sh_quote(name),
-        sh_quote(&repo)
-    );
-    match zsh(&cmd) {
+    match run_gh(cmd("gh").args([
+        "label", "create", name, "--repo", &repo(), "--color", "d73a4a", "--description", "バグ",
+    ]), None) {
         Ok(_) => Ok(()),
         Err(e) if e.to_lowercase().contains("already") => Ok(()),
         Err(_) => Ok(()),
     }
 }
 
-fn zsh(cmd: &str) -> Result<String, String> {
-    crate::sys::shell(cmd, None).map_err(|msg| {
-        if msg.contains("gh: command not found") || msg.contains("not found") {
-            "gh が入っていない".into()
-        } else if msg.to_lowercase().contains("auth") {
+fn run_gh(command: &mut Command, input: Option<&str>) -> Result<String, String> {
+    let mut child = command
+        .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
+        .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()
+        .map_err(|error| match error.kind() {
+            std::io::ErrorKind::NotFound => "gh が入っていません".into(),
+            _ => error.to_string(),
+        })?;
+    let (out, written) = std::thread::scope(|scope| {
+        let writer = child.stdin.take().zip(input).map(|(mut pipe, body)| {
+            scope.spawn(move || pipe.write_all(body.as_bytes()))
+        });
+        let out = child.wait_with_output();
+        (out, writer.map(|thread| thread.join().expect("gh stdin writer")))
+    });
+    let out = out.map_err(|e| e.to_string())?;
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let msg = if stderr.trim().is_empty() { &stdout } else { stderr.trim() };
+        return Err(if msg.to_lowercase().contains("auth") {
             "gh にログインして".into()
         } else if msg.is_empty() {
             "送信に失敗".into()
         } else {
-            msg
-        }
-    })
-}
-
-fn sh_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
+            msg.into()
+        });
+    }
+    written.transpose().map_err(|e| e.to_string())?;
+    Ok(stdout)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn issue_preserves_title_labels_and_long_multiline_body() {
+        let mut gh = cmd("python3");
+        gh.args(["-c", "import json, sys; print(json.dumps([sys.argv[1:], sys.stdin.read()]))"]);
+        let title = "読み取り & 書き込み | '案'";
+        let body = "長い本文と改行\n".repeat(12_000);
+        let output = submit_issue(gh, "owner/project", title, &body, &["feedback", "要 確認"]).unwrap();
+        let (args, received): (Vec<String>, String) = serde_json::from_str(&output).unwrap();
+        assert_eq!(args, ["issue", "create", "--repo", "owner/project", "--title", title,
+            "--body-file", "-", "--label", "feedback", "--label", "要 確認"]);
+        assert_eq!(received, body);
+    }
 
     #[test]
     fn diagnostics_has_version() {

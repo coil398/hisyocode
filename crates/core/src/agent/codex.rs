@@ -16,6 +16,7 @@
 //! |------------------|----------------|----------------------|-------------------|
 //! | Supervised       | untrusted      | read-only            | user              |
 //! | AutoEdits        | on-request     | workspace-write      | user              |
+//! | AutoReview       | on-request     | workspace-write      | auto_review       |
 //! | Auto             | never          | workspace-write      | user              |
 //! | FullAccess       | never          | danger-full-access   | user              |
 //!
@@ -90,6 +91,7 @@ impl Adapter for CodexAdapter {
             rate_limits: true,
             models: true,
             images: true,
+            mid_turn_prompt: false,
         }
     }
 
@@ -140,7 +142,29 @@ struct PendingApproval {
     params: Value,
 }
 
+#[derive(Default)]
+struct TierCatalog(std::sync::OnceLock<Vec<crate::model_catalog::Model>>);
+
+impl TierCatalog {
+    fn apply(&self, rpc: &RpcClient, body: &mut Value, model: Option<&str>, speed: Option<super::CodexSpeed>) {
+        let Some(speed) = speed else { return };
+        let id = speed.tier_id().filter(|_| {
+            if self.0.get().is_none() {
+                if let Ok(models) = crate::model_catalog::codex_model_list(rpc) {
+                    let _ = self.0.set(models);
+                }
+            }
+            self.0.get().is_some_and(|models| models.iter()
+                .find(|row| model.is_some_and(|id| row.matches_id(id)))
+                .is_some_and(|row| row.service_tiers.contains(&speed)))
+        });
+        body["serviceTier"] = json!(id);
+    }
+}
+
 struct CodexLive {
+    tier_catalog: TierCatalog,
+    current_model: Mutex<String>,
     rpc: Arc<RpcClient>,
     state: Arc<Mutex<LiveState>>,
     effort: Option<String>,
@@ -358,18 +382,14 @@ impl CodexLive {
         if let Some(model) = &options.model {
             params["model"] = json!(model);
         }
+        let model = options.model.clone().unwrap_or_else(|| lock(&self.current_model).clone());
+        self.tier_catalog.apply(&self.rpc, &mut params, Some(&model), options.service_tier);
         let mode = options.permission_mode.clone().or_else(|| lock(&self.state).permission_mode.clone());
         if let Some(mode) = mode {
-            let (approval, sandbox) = permission_policy(&mode);
-            let sandbox = match sandbox {
-                "read-only" => "readOnly",
-                "workspace-write" => "workspaceWrite",
-                _ => "dangerFullAccess",
-            };
-            params["approvalPolicy"] = json!(approval);
-            params["sandboxPolicy"] = json!({"type": sandbox});
+            apply_turn_permission(&mut params, &mode);
         }
         self.rpc.request_until_closed("turn/start", params).map_err(map_rpc)?;
+        *lock(&self.current_model) = model;
         Ok(())
     }
 
@@ -381,11 +401,16 @@ impl CodexLive {
         state.native_id.clone().ok_or(AgentError::NotRunning)
     }
 }
+pub(crate) const SPEED_FEATURE_ARGS: &[&str] = &[
+    "-c", "features.fast_mode=true", "-c", "features.ultrafast_mode=true",
+];
+
 fn app_server_launch(
     location: &Location,
     cwd: Option<String>,
     host: HostOs,
     overrides: Vec<String>,
+    profile: Option<&crate::account_profiles::ProfilePaths>,
 ) -> Result<LaunchSpec, AgentError> {
     let env = match location {
         Location::Wsl { distro } => super::location::wsl_login_path(distro)
@@ -394,23 +419,18 @@ fn app_server_launch(
         Location::Native => Vec::new(),
     };
     let mut args = vec!["app-server".into()];
+    args.extend(SPEED_FEATURE_ARGS.iter().map(|arg| (*arg).to_owned()));
     args.extend(overrides);
     let (program, args) = if matches!(location, Location::Native) {
         native_codex_command(args)
     } else {
         ("codex".into(), args)
     };
-    build_launch(
-        location,
-        &CommandSpec {
-            program,
-            args,
-            cwd,
-            env,
-        },
-        host,
-    )
-    .map_err(|err| AgentError::Io {
+    let mut spec = CommandSpec { program, args, cwd, env };
+    if let Some(profile) = profile {
+        profile.configure("codex", location, &mut spec);
+    }
+    build_launch(location, &spec, host).map_err(|err| AgentError::Io {
         message: err.to_string(),
     })
 }
@@ -421,7 +441,7 @@ pub(super) fn probe_rate_limits(location: &Location) -> Result<Option<RateLimitS
         Location::Native => None,
         Location::Wsl { .. } => Some("/".into()),
     };
-    let launch = app_server_launch(location, cwd, HostOs::current(), Vec::new())?;
+    let launch = app_server_launch(location, cwd, HostOs::current(), Vec::new(), None)?;
     let rpc = RpcClient::spawn(&launch, WireStyle::Lite)?;
     handshake(&rpc)?;
     request_rate_limits(&rpc)
@@ -440,8 +460,20 @@ fn start_live(
         .map_err(|err| AgentError::Io {
             message: err.to_string(),
         })?;
-    let overrides = crate::mcp_selection::codex_args(&crate::sys::home_dir(), &params.location, &params.cwd)?;
-    let launch = app_server_launch(&params.location, Some(cwd.clone()), HostOs::current(), overrides)?;
+    let home = crate::sys::home_dir();
+    let profile = crate::account_profiles::selected(&home, &params.location, "codex", params.account_profile.as_deref())?;
+    let mut overrides = crate::mcp_selection::codex_args(
+        &home, &params.location, &params.cwd, profile.as_ref().map(|profile| profile.host.as_path()),
+    )?;
+    if profile.is_some() {
+        overrides.extend(["-c", crate::account_profiles::CODEX_FILE_AUTH, "-c", r#"model_provider="openai""#].map(String::from));
+    }
+    let mut launch = app_server_launch(
+        &params.location, Some(cwd.clone()), HostOs::current(), overrides, profile.as_ref(),
+    )?;
+    if let Some(endpoint) = crate::mcp_selection::hisyocode_endpoint(&params.location) {
+        launch.env.push((crate::mcp_selection::HISYOCODE_TOKEN_ENV.into(), endpoint.token));
+    }
     let rpc = Arc::new(RpcClient::spawn_for(&launch, WireStyle::Lite, "codex", &params)?);
     let incoming = match rpc.take_incoming() {
         Some(rx) => rx,
@@ -457,7 +489,17 @@ fn start_live(
         return Err(rpc.failed_start(err));
     }
 
-    let native_id = match handshake_thread(&rpc, &params, &cwd) {
+    if params.account_profile.is_some() {
+        let account = rpc.request("account/read", json!({"refreshToken": false}), INIT_TIMEOUT);
+        // 問い合わせに失敗しただけなら起動を止めない。ChatGPT 以外と分かったときだけ断る。
+        if account.is_ok_and(|reply| reply.pointer("/account/type").and_then(Value::as_str) != Some("chatgpt")) {
+            return Err(rpc.failed_start(AgentError::Rejected {
+                message: "選んだ Codex プロファイルで ChatGPT にログインしてください".into(),
+            }));
+        }
+    }
+    let tier_catalog = TierCatalog::default();
+    let native_id = match handshake_thread(&rpc, &params, &cwd, &tier_catalog) {
         Ok(v) => v,
         Err(err) => return Err(rpc.failed_start(err)),
     };
@@ -471,6 +513,10 @@ fn start_live(
         model: native_id.model.clone(),
     });
 
+    if let Some(title) = native_id.name {
+        let _ = events.send(AgentEvent::Title { title });
+    }
+
     let state = Arc::new(Mutex::new(LiveState {
         native_id: Some(native_id.id),
         current_turn: None,
@@ -478,6 +524,8 @@ fn start_live(
         decisions: HashMap::new(),
         unknown: AtomicU64::new(0),
         stopped: false,
+        // Overrides are only needed after a change. The first turn inherits the
+        // thread configuration, including its additional writable roots.
         permission_mode: None,
     }));
 
@@ -497,6 +545,8 @@ fn start_live(
     let live = CodexLive {
         rpc,
         state,
+        current_model: Mutex::new(native_id.model),
+        tier_catalog,
         effort: params.effort.clone(),
         location: params.location.clone(),
         events,
@@ -513,6 +563,7 @@ fn start_live(
 struct OpenedThread {
     id: String,
     model: String,
+    name: Option<String>,
 }
 
 pub(crate) fn handshake(rpc: &RpcClient) -> Result<(), AgentError> {
@@ -526,8 +577,10 @@ fn handshake_thread(
     rpc: &RpcClient,
     params: &StartParams,
     cwd: &str,
+    tiers: &TierCatalog,
 ) -> Result<OpenedThread, AgentError> {
-    let (method, body) = thread_open_params(params, cwd);
+    let (method, mut body) = thread_open_params(params, cwd);
+    tiers.apply(rpc, &mut body, params.model.as_deref(), params.service_tier);
     let result = rpc.request(method, body, THREAD_TIMEOUT).map_err(map_rpc)?;
     parse_thread_open(&result)
 }
@@ -549,6 +602,7 @@ fn parse_thread_open(result: &Value) -> Result<OpenedThread, AgentError> {
     Ok(OpenedThread {
         id: id.to_string(),
         model,
+        name: thread["name"].as_str().and_then(crate::provider_titles::usable).map(str::to_owned),
     })
 }
 
@@ -571,11 +625,11 @@ fn thread_revert_params(thread_id: &str, before_turn_id: &str) -> Result<(&'stat
 }
 
 fn thread_open_params(params: &StartParams, cwd: &str) -> (&'static str, Value) {
-    let (policy, sandbox) = permission_policy(&params.permission_mode);
+    let (policy, sandbox, reviewer) = permission_policy(&params.permission_mode);
     let mut body = json!({
         "cwd": cwd,
         "approvalPolicy": policy,
-        "approvalsReviewer": "user",
+        "approvalsReviewer": reviewer,
         "sandbox": sandbox,
     });
     if !params.additional_folders.is_empty() {
@@ -609,13 +663,26 @@ fn thread_open_params(params: &StartParams, cwd: &str) -> (&'static str, Value) 
     ("thread/start", body)
 }
 
+fn apply_turn_permission(params: &mut Value, mode: &PermissionMode) {
+    let (approval, _, reviewer) = permission_policy(mode);
+    let sandbox = match mode {
+        PermissionMode::Supervised => "readOnly",
+        PermissionMode::AutoEdits | PermissionMode::AutoReview | PermissionMode::Auto => "workspaceWrite",
+        PermissionMode::FullAccess => "dangerFullAccess",
+    };
+    params["approvalsReviewer"] = json!(reviewer);
+    params["approvalPolicy"] = json!(approval);
+    params["sandboxPolicy"] = json!({"type": sandbox});
+}
+
 /// Supervised は承認を必ず hisyocode へ届ける。
-pub fn permission_policy(mode: &PermissionMode) -> (&'static str, &'static str) {
+fn permission_policy(mode: &PermissionMode) -> (&'static str, &'static str, &'static str) {
     match mode {
-        PermissionMode::Supervised => ("untrusted", "read-only"),
-        PermissionMode::AutoEdits => ("on-request", "workspace-write"),
-        PermissionMode::Auto => ("never", "workspace-write"),
-        PermissionMode::FullAccess => ("never", "danger-full-access"),
+        PermissionMode::Supervised => ("untrusted", "read-only", "user"),
+        PermissionMode::AutoEdits => ("on-request", "workspace-write", "user"),
+        PermissionMode::AutoReview => ("on-request", "workspace-write", "auto_review"),
+        PermissionMode::Auto => ("never", "workspace-write", "user"),
+        PermissionMode::FullAccess => ("never", "danger-full-access", "user"),
     }
 }
 
@@ -704,7 +771,12 @@ fn pump(
     for msg in incoming {
         match msg {
             Incoming::Notification { method, params } => {
-                match map_notification(&method, params.as_ref().unwrap_or(&Value::Null)) {
+                let params = params.as_ref().unwrap_or(&Value::Null);
+                let native_id = lock(&state).native_id.clone();
+                if !should_process_notification(&method, params, native_id.as_deref()) {
+                    continue;
+                }
+                match map_notification(&method, params) {
                     Mapped::Event(event) => {
                         let event = attach_decision(&state, event);
                         apply_state(&state, &event);
@@ -759,6 +831,14 @@ fn pump(
             }
         }
     }
+}
+
+// Ignore notifications from child threads while preserving thread resolution events.
+fn should_process_notification(method: &str, params: &Value, native_id: Option<&str>) -> bool {
+    if method == "serverRequest/resolved" {
+        return true;
+    }
+    !matches!((params["threadId"].as_str(), native_id), (Some(thread_id), Some(native_id)) if thread_id != native_id)
 }
 
 fn attach_decision(state: &Arc<Mutex<LiveState>>, event: AgentEvent) -> AgentEvent {
@@ -990,6 +1070,11 @@ fn map_item(params: &Value, phase: ItemPhase) -> Mapped {
         }
         return Mapped::Events(contexts);
     }
+    let images = if phase == ItemPhase::Completed {
+        crate::conversation_image::codex_images(item)
+    } else {
+        Vec::new()
+    };
     let (kind, text) = item_kind_text(typ, item);
     let (exit_code, outcome) = item_result(typ, item);
     let event = AgentEvent::Item {
@@ -1001,7 +1086,15 @@ fn map_item(params: &Value, phase: ItemPhase) -> Mapped {
         exit_code,
         outcome,
     };
-    if typ == "collabAgentToolCall" {
+    if !images.is_empty() {
+        let image = AgentEvent::OutputImages {
+            turn_id: params["turnId"].as_str().unwrap_or("").into(),
+            item_id: item["id"].as_str().unwrap_or("").into(),
+            images,
+            tool: true,
+        };
+        Mapped::Events(vec![event, image])
+    } else if typ == "collabAgentToolCall" {
         let mut report = collab_events(item);
         report.insert(0, event);
         Mapped::Events(report)
@@ -1477,6 +1570,7 @@ fn parse_user_input_questions(params: &Value) -> Vec<crate::agent::InputQuestion
                     .get("isOther")
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
+                multi_select: false,
             })
         })
         .collect()
@@ -1579,7 +1673,7 @@ fn find_in_path(name: &str) -> Option<PathBuf> {
     None
 }
 
-fn native_codex_command(args: Vec<String>) -> (String, Vec<String>) {
+pub(crate) fn native_codex_command(args: Vec<String>) -> (String, Vec<String>) {
     #[cfg(windows)]
     if let Some((path, mut prefix)) = crate::provider_login::native_cli("codex") {
         prefix.extend(args);
@@ -1653,14 +1747,40 @@ mod tests {
         matches!(map_notification(method, &params), Mapped::Ignore)
     }
 
+    #[test]
+    fn notification_thread_filter_keeps_parent_and_unscoped_events() {
+        assert!(should_process_notification(
+            "turn/started",
+            &json!({"threadId":"parent"}),
+            Some("parent"),
+        ));
+        assert!(!should_process_notification(
+            "turn/started",
+            &json!({"threadId":"child"}),
+            Some("parent"),
+        ));
+        assert!(should_process_notification(
+            "account/rateLimits/updated",
+            &json!({}),
+            Some("parent"),
+        ));
+        assert!(should_process_notification(
+            "serverRequest/resolved",
+            &json!({"threadId":"child"}),
+            Some("parent"),
+        ));
+    }
+
     fn sample_start(cwd: &str) -> StartParams {
         StartParams {
+            account_profile: None,
             cwd: PathBuf::from(cwd),
             additional_folders: Vec::new(),
             model: None,
             permission_mode: PermissionMode::Supervised,
             initial_prompt: None,
             resume_native_id: None,
+            service_tier: None,
             fork_from_native_id: None,
             effort: None,
             location: Default::default(),
@@ -1733,10 +1853,16 @@ mod tests {
     fn rate_limit_probe_uses_the_selected_wsl_launch() {
         for distro in ["Ubuntu", "Debian"] {
             let location = Location::Wsl { distro: distro.into() };
-            let launch = app_server_launch(&location, Some("/".into()), HostOs::Windows, Vec::new()).unwrap();
+            let launch = app_server_launch(&location, Some("/".into()), HostOs::Windows, Vec::new(), None).unwrap();
             assert_eq!(launch.program, "wsl.exe");
             assert_eq!(&launch.args[..4], ["-d", distro, "--cd", "/"]);
-            assert!(launch.args.ends_with(&["codex".into(), "app-server".into()]));
+            assert!(launch.args.ends_with(
+                &["codex", "app-server"]
+                    .into_iter()
+                    .chain(SPEED_FEATURE_ARGS.iter().copied())
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>(),
+            ));
             assert_eq!(launch.cwd, None);
         }
     }
@@ -1762,22 +1888,48 @@ mod tests {
     }
 
     #[test]
+    fn auto_review_open_and_turn_overrides() {
+        let mut start = sample_start("/project");
+        start.permission_mode = PermissionMode::AutoReview;
+        for method in ["thread/start", "thread/resume", "thread/fork"] {
+            start.resume_native_id = (method == "thread/resume").then(|| "thread".into());
+            start.fork_from_native_id = (method == "thread/fork").then(|| "thread".into());
+            let (sent, params) = thread_open_params(&start, "/project");
+            assert_eq!(sent, method);
+            assert_eq!(params["approvalPolicy"], "on-request");
+            assert_eq!(params["sandbox"], "workspace-write");
+            assert_eq!(params["approvalsReviewer"], "auto_review");
+        }
+        let mut turn = turn_start_params("thread", "hello", None);
+        for (mode, policy, reviewer) in [
+            (PermissionMode::AutoReview, "on-request", "auto_review"),
+            (PermissionMode::AutoEdits, "on-request", "user"),
+            (PermissionMode::Auto, "never", "user"),
+        ] {
+            apply_turn_permission(&mut turn, &mode);
+            assert_eq!(turn["sandboxPolicy"], json!({"type":"workspaceWrite"}));
+            assert_eq!(turn["approvalPolicy"], policy);
+            assert_eq!(turn["approvalsReviewer"], reviewer);
+        }
+    }
+
+    #[test]
     fn permission_mode_maps_to_schema_enums() {
         assert_eq!(
             permission_policy(&PermissionMode::Supervised),
-            ("untrusted", "read-only")
+            ("untrusted", "read-only", "user")
         );
         assert_eq!(
             permission_policy(&PermissionMode::AutoEdits),
-            ("on-request", "workspace-write")
+            ("on-request", "workspace-write", "user")
         );
         assert_eq!(
             permission_policy(&PermissionMode::Auto),
-            ("never", "workspace-write")
+            ("never", "workspace-write", "user")
         );
         assert_eq!(
             permission_policy(&PermissionMode::FullAccess),
-            ("never", "danger-full-access")
+            ("never", "danger-full-access", "user")
         );
     }
 
@@ -2360,7 +2512,7 @@ mod tests {
         let incoming = rpc.take_incoming().unwrap();
         let start = sample_start("/tmp");
         handshake(&rpc).unwrap();
-        let opened = handshake_thread(&rpc, &start, "/tmp").unwrap();
+        let opened = handshake_thread(&rpc, &start, "/tmp", &TierCatalog::default()).unwrap();
         assert_eq!(opened.id, "thread-1");
         let _ = tx.send(AgentEvent::Started {
             native_session_id: opened.id.clone(),
@@ -2380,6 +2532,8 @@ mod tests {
         let pump_tx = tx.clone();
         thread::spawn(move || pump(incoming, pump_rpc, pump_state, pump_tx));
         let live = CodexLive {
+            tier_catalog: TierCatalog::default(),
+            current_model: Mutex::new(opened.model),
             rpc,
             state,
             effort: None,
@@ -2465,12 +2619,14 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let result = CodexAdapter::new().start(
             StartParams {
+                account_profile: None,
                 cwd: dir.clone(),
                 additional_folders: Vec::new(),
                 model: None,
                 permission_mode: PermissionMode::Supervised,
                 initial_prompt: None,
                 resume_native_id: None,
+                service_tier: None,
                 fork_from_native_id: None,
                 effort: None,
                 location: Default::default(),

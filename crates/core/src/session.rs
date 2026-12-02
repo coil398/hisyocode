@@ -10,6 +10,16 @@ use crate::scan::{
 /// ミリ秒。scan の `started_at` / `Turn.at` と同じ。
 pub type Timestamp = u64;
 
+pub fn relative_time(at: Timestamp, now: Timestamp) -> String {
+    let age = now.saturating_sub(at) / 1000;
+    match age {
+        0..60 => "たった今".into(),
+        60..3600 => format!("{} 分前", age / 60),
+        3600..86400 => format!("{} 時間前", age / 3600),
+        _ => format!("{} 日前", age / 86400),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct SessionId(pub String);
@@ -25,11 +35,27 @@ pub enum AgentKind {
     Other(String),
 }
 
+impl AgentKind {
+    pub fn runtime_name(&self) -> &str {
+        match self {
+            Self::Codex => "codex",
+            Self::Claude => "claude",
+            Self::Cursor => "cursor",
+            Self::Grok => "grok",
+            Self::OpenCode => "opencode",
+            Self::Devin => "devin",
+            Self::Other(name) => name,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Session {
     pub id: SessionId,
     pub agent: AgentKind,
     pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub title_from_provider: bool,
     pub cwd: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub location: Option<crate::agent::location::Location>,
@@ -81,10 +107,31 @@ pub struct Turn {
     pub user_message_sends: BTreeMap<usize, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub tool_updates: BTreeMap<usize, ToolUpdate>,
+    #[serde(default, skip_serializing_if = "TurnEventIds::is_empty")]
+    pub event_ids: TurnEventIds,
     pub usage: Option<TokenUsage>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reported_usage: Vec<ReportedUsage>,
     pub checkpoint: Option<CheckpointRef>,
+}
+
+/// Event sequence numbers identify the original turn and work items across projections.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnEventIds {
+    pub turn: Option<u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub work_items: BTreeMap<usize, (u64, usize)>,
+}
+
+impl TurnEventIds {
+    fn is_empty(&self) -> bool {
+        self.turn.is_none() && self.work_items.is_empty()
+    }
+
+    pub(crate) fn shift_work_items(&mut self, count: usize) {
+        self.work_items = std::mem::take(&mut self.work_items).into_iter()
+            .map(|(index, id)| (index + count, id)).collect();
+    }
 }
 
 /// The last lifecycle event per tool, indexed by its position in `Turn::items`.
@@ -94,6 +141,8 @@ pub struct ToolUpdate {
     pub(crate) finished: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) operation: Option<ToolOperation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) arguments: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outcome: Option<crate::agent::ItemOutcome>,
     // Full replay retains the result for export. The underlying event owns the serialized copy.
@@ -106,12 +155,14 @@ pub(crate) enum ToolOperation {
     Command,
     Edit,
     Read,
+    Write,
     Tool,
 }
 
 impl Turn {
     pub(crate) fn prepend_user_message(&mut self, text: String) {
         self.items.insert(0, TurnItem::UserMessage { text });
+        self.event_ids.shift_work_items(1);
         self.user_message_sends = std::mem::take(&mut self.user_message_sends).into_iter()
             .map(|(index, id)| (index + 1, id)).collect();
         self.tool_updates = std::mem::take(&mut self.tool_updates).into_iter()
@@ -127,6 +178,18 @@ pub enum TurnStatus {
     Failed(ErrorClass),
     WaitingApproval,
     Unknown,
+}
+
+pub fn thread_status_label(status: &str) -> &'static str {
+    match status {
+        "starting" => "起動中",
+        "running" => "実行中",
+        "waitingApproval" | "attention" => "要対応",
+        "completed" => "完了",
+        "failed" => "失敗",
+        "interrupted" | "exited" => "停止",
+        _ => "",
+    }
 }
 
 impl TurnStatus {
@@ -164,6 +227,7 @@ pub enum TurnItem {
     Subagent { child: SessionId },
     ProviderSubagent(crate::subagents::Report),
     Attachment { path: PathBuf },
+    OutputImages { images: Vec<crate::conversation_image::ConversationImage>, tool: bool },
     Error { class: ErrorClass, message: String },
 }
 
@@ -258,10 +322,11 @@ pub enum ApprovalKind {
 }
 
 /// 送信と設定側。ログからは読まない。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum PermissionMode {
     Supervised,
     AutoEdits,
+    AutoReview,
     Auto,
     FullAccess,
 }
@@ -345,6 +410,7 @@ pub fn from_agent(agent: &Agent) -> Session {
         id: session_id(agent),
         agent: agent_kind(&agent.runtime),
         title: nonempty(&agent.name),
+        title_from_provider: agent.title_from_provider,
         cwd: nonempty(&agent.cwd).map(PathBuf::from),
         location: crate::agent::location::unc_linux(&agent.path)
             .map(|(distro, _)| crate::agent::location::Location::Wsl { distro }),
@@ -872,6 +938,7 @@ fn native_codex_turns(agent: &Agent) -> Vec<Turn> {
                 usage,
                 user_message_sends: Default::default(),
                 tool_updates: Default::default(),
+                event_ids: Default::default(),
                 reported_usage: Vec::new(),
                 checkpoint: None,
             }
@@ -1042,6 +1109,7 @@ fn turn_from_group(
         usage: None,
         user_message_sends: Default::default(),
         tool_updates: Default::default(),
+        event_ids: Default::default(),
         reported_usage: Vec::new(),
         checkpoint: None,
     }
@@ -1114,6 +1182,7 @@ fn synthetic_turn(index: u32, at: u64, items: Vec<TurnItem>) -> Turn {
         usage: None,
         user_message_sends: Default::default(),
         tool_updates: Default::default(),
+        event_ids: Default::default(),
         reported_usage: Vec::new(),
         checkpoint: None,
     }

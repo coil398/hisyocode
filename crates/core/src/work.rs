@@ -54,10 +54,16 @@ pub fn add(title: &str, body: &str) -> Job {
     job
 }
 
+pub(crate) fn find(job_id: &str) -> Result<Job, String> {
+    list().into_iter()
+        .find(|j| j.id == job_id || j.title == job_id)
+        .ok_or_else(|| "仕事がありません".into())
+}
+
 pub(crate) fn mark_assigned(job_id: &str, agent_id: &str) -> Result<Job, String> {
     let mut rows = list();
-    let Some(job) = rows.iter_mut().find(|j| j.id == job_id || j.title == job_id) else {
-        return Err("仕事がない".into());
+    let Some(job) = rows.iter_mut().find(|j| j.id == job_id) else {
+        return Err("仕事がありません".into());
     };
     job.status = "assigned".into();
     job.agent_id = agent_id.into();
@@ -67,22 +73,23 @@ pub(crate) fn mark_assigned(job_id: &str, agent_id: &str) -> Result<Job, String>
 }
 
 pub fn assign(job_id: &str, agent_id: &str) -> Result<Job, String> {
-    let job = mark_assigned(job_id, agent_id)?;
+    let job = find(job_id)?;
     let agents = crate::scan::last_list();
     let Some(s) = agents
         .iter()
         .find(|s| s.id == agent_id || s.name == agent_id || s.session_id == agent_id)
     else {
-        return Ok(job);
+        return Err("エージェントがありません".into());
     };
-    let _ = crate::send::send(crate::send::SendReq {
+    crate::send::send(crate::send::SendReq {
         runtime: s.runtime.clone(),
         session_id: s.session_id.clone(),
         cwd: s.cwd.clone(),
         text: prompt(&job),
         mode: String::new(),
         client_id: String::new(),
-    });
+    })?;
+    let job = mark_assigned(&job.id, agent_id)?;
     crate::extra::audit("assign", &format!("{} → {}", job.id, s.name));
     Ok(job)
 }
@@ -98,7 +105,7 @@ pub(crate) fn prompt(job: &Job) -> String {
 pub fn done(job_id: &str) -> Result<Job, String> {
     let mut rows = list();
     let Some(job) = rows.iter_mut().find(|j| j.id == job_id || j.title == job_id) else {
-        return Err("仕事がない".into());
+        return Err("仕事がありません".into());
     };
     job.status = "done".into();
     let job = job.clone();

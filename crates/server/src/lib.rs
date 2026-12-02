@@ -16,6 +16,13 @@ pub mod queue_rpc;
 pub mod search_rpc;
 pub mod link;
 pub mod pairing;
+pub mod phone_auth;
+mod phone_images;
+mod phone_rpc;
+pub mod phone_sidebar;
+pub mod phone_push;
+mod phone_web;
+mod web_push;
 pub mod pending_rpc;
 pub mod port_tunnel;
 pub mod terminal_tunnel;
@@ -929,6 +936,7 @@ mod tests {
             usage: None,
             user_message_sends: Default::default(),
             tool_updates: Default::default(),
+            event_ids: Default::default(),
             reported_usage: Vec::new(),
             checkpoint: None,
         });

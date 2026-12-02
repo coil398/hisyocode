@@ -267,6 +267,31 @@ fn parse_diff(bytes: &[u8]) -> Vec<FileDiff> {
     out
 }
 
+pub(crate) fn commit_diff(
+    project: &ProjectDirectory,
+    from: &str,
+    to: &str,
+    path: Option<&Path>,
+) -> Result<Vec<FileDiff>, String> {
+    let mut args = vec![
+        "--literal-pathspecs",
+        "diff",
+        "--raw",
+        "-z",
+        "--patch",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-renames",
+        from,
+        to,
+        "--",
+    ];
+    let path = path.map(Path::to_string_lossy);
+    args.extend(path.as_deref());
+    Ok(parse_diff(&git(project, &args)?))
+}
+
 #[derive(serde::Deserialize, serde::Serialize)]
 pub struct WorkingDiff {
     pub files: Vec<FileDiff>,
@@ -510,7 +535,7 @@ fn read_line<'a>(data: &mut &'a [u8]) -> Result<&'a [u8], String> {
 }
 
 fn invalid_batch() -> String {
-    "git: WSL の応答を読み取れない".into()
+    "git: WSL の応答を読み取れません".into()
 }
 
 fn read_frame<'a>(data: &mut &'a [u8]) -> Result<(i32, &'a [u8]), String> {
@@ -582,6 +607,7 @@ mod tests {
         let dir = tempfile::Builder::new().prefix(name).tempdir().unwrap();
         let project = ProjectDirectory::new(dir.path(), Location::Native).unwrap();
         git(&project, &["init", "-q", "-b", "main"]).unwrap();
+        git(&project, &["config", "core.autocrlf", "false"]).unwrap();
         (dir, project)
     }
 
@@ -639,9 +665,10 @@ mod tests {
         std::fs::remove_file(repo.cwd.join("delete.txt")).unwrap();
         std::fs::write(repo.cwd.join("untracked.txt"), "new\n").unwrap();
 
+        let root = branches(&repo).unwrap().unwrap().root;
         let diff = refresh(&repo, true, &[]).unwrap().unwrap().diff.unwrap().unwrap();
         assert_eq!(diff.files.len(), 3, "{:?}", diff.files);
-        assert_eq!(diff.watch, HashSet::from([repo.cwd.clone(), repo.cwd.join(".git")]));
+        assert_eq!(diff.watch, HashSet::from([root.clone(), root.join(".git")]));
         assert!(diff.files[0].deleted);
         assert_eq!(diff.files[0].removed, 1);
         let change = &diff.files[1];

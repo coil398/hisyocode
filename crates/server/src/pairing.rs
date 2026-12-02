@@ -267,6 +267,7 @@ pub struct Pairing<I> {
     ticket_ttl: Duration,
     codes: HashMap<PairingCode, CodePhase>,
     tickets: HashMap<Ticket, TicketPhase>,
+    phone_claimed: std::collections::HashSet<Ticket>,
 }
 
 impl<I> Pairing<I> {
@@ -276,6 +277,7 @@ impl<I> Pairing<I> {
             ticket_ttl,
             codes: HashMap::new(),
             tickets: HashMap::new(),
+            phone_claimed: Default::default(),
         }
     }
 
@@ -343,6 +345,7 @@ impl<I: Issuer> Pairing<I> {
         self.tickets.retain(|_, phase| {
             !matches!(phase, TicketPhase::Open { expires_at, .. } if *expires_at <= now)
         });
+        self.phone_claimed.retain(|ticket| self.tickets.contains_key(ticket));
         if self.tickets.len() > 1024 {
             self.tickets.retain(|_, phase| !matches!(phase, TicketPhase::Spent));
         }
@@ -372,6 +375,21 @@ impl<I: Issuer> Pairing<I> {
         self.check_open(code, now)?;
         self.prune(now);
         self.codes.insert(code.clone(), CodePhase::Spent);
+        Ok(())
+    }
+
+    /// A share ticket can enroll one phone and still serve existing browser clients.
+    pub(crate) fn claim_for_phone(&mut self, code: &PairingCode, now: SystemTime) -> Result<(), RedeemError> {
+        if self.check_open(code, now).is_ok() {
+            return self.claim_for_relay(code, now);
+        }
+        let presented = std::str::from_utf8(code.as_bytes()).map_err(|_| RedeemError::NotFound)?;
+        if self.inspect_ticket(presented, now) != Ok(TokenScope::Write) {
+            return Err(RedeemError::NotFound);
+        }
+        if !self.phone_claimed.insert(Ticket::new(presented.to_owned())) {
+            return Err(RedeemError::AlreadyUsed);
+        }
         Ok(())
     }
 

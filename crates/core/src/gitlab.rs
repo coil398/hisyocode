@@ -45,6 +45,8 @@ struct IssueResponse {
     labels: Vec<String>,
     author: Option<Author>,
     updated_at: String,
+    #[serde(default)]
+    state: String,
 }
 
 impl From<IssueResponse> for Issue {
@@ -60,6 +62,7 @@ impl From<IssueResponse> for Issue {
             author: issue.author.map(User::from),
             updated_at: issue.updated_at,
             url: issue.web_url,
+            state: issue.state,
         }
     }
 }
@@ -75,6 +78,14 @@ struct MergeRequest {
     source_project_id: Option<u64>,
     target_project_id: u64,
     changes_count: Option<String>,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    updated_at: String,
+    #[serde(default)]
+    target_branch: String,
+    #[serde(default)]
+    state: String,
 }
 
 impl From<MergeRequest> for Pull {
@@ -88,6 +99,13 @@ impl From<MergeRequest> for Pull {
             checks: Vec::new(),
             url: mr.web_url,
             is_cross_repository: mr.source_project_id != Some(mr.target_project_id),
+            is_draft: mr.draft,
+            updated_at: mr.updated_at,
+            additions: 0,
+            deletions: 0,
+            changed_files: mr.changes_count.as_deref().and_then(|count| count.parse().ok()).unwrap_or_default(),
+            base_ref_name: mr.target_branch,
+            state: mr.state,
         }
     }
 }
@@ -215,11 +233,18 @@ fn read_project(
         Query::Issue(number) => {
             let endpoint = format!("{project}/issues/{number}");
             let issue: IssueResponse = json(&api(&endpoint, &[], false)?)?;
+            let mut issue = issue;
+            let body = issue.description.take().unwrap_or_default();
+            let issue = Issue::from(issue);
             Data::Issue(IssueDetail {
-                number: issue.iid,
+                number: issue.number,
                 title: issue.title,
-                url: issue.web_url,
-                body: issue.description.unwrap_or_default(),
+                url: issue.url,
+                body,
+                state: issue.state,
+                author: issue.author,
+                updated_at: issue.updated_at,
+                labels: issue.labels,
                 comments: comments(&api(
                     &format!("{endpoint}/notes"),
                     &["sort=asc", "per_page=100"],
@@ -232,10 +257,6 @@ fn read_project(
             let mut mr: MergeRequest = json(&api(&endpoint, &[], false)?)?;
             Data::Pull(PullDetail {
                 body: mr.description.take().unwrap_or_default(),
-                changed_files: mr
-                    .changes_count
-                    .as_deref()
-                    .and_then(|count| count.parse().ok()),
                 pull: mr.into(),
                 comments: comments(&api(
                     &format!("{endpoint}/notes"),
@@ -340,7 +361,7 @@ mod tests {
         };
         assert_eq!(detail.pull.url, pulls[0].url);
         assert_eq!(detail.body, "Summary");
-        assert_eq!(detail.changed_files, None);
+        assert_eq!(detail.pull.changed_files, 0);
         assert_eq!(detail.comments[0].body, "Needs a test");
     }
 }

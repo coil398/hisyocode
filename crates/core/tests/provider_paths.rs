@@ -172,6 +172,7 @@ fn check_overrides(home: &Path) {
     event_replay::save_meta(
         home,
         &ThreadMeta {
+            account_profile: None,
             thread_id: thread.clone(),
             agent: "claude".into(),
             cwd: Some("/tmp/hs-flow".into()),

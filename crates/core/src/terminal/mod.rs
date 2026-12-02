@@ -20,9 +20,10 @@ use crate::agent::location::HostOs;
 pub use persist::{SavedTerminal, load, persist_path, save};
 pub use project::{ProjectDirectory, ProjectTerminal};
 pub use render::{display_lines, TerminalStyle};
+pub use alacritty_terminal::term::TermMode as TerminalMode;
 pub use alacritty_terminal::term::cell::Flags as TerminalFlags;
 pub use alacritty_terminal::vte::ansi::{Color as TerminalColor, CursorShape as TerminalCursorShape, NamedColor as TerminalNamedColor};
-pub use shells::{ShellChoice, list_shells, list_shells_on};
+pub use shells::{home_shell, ShellChoice, list_shells, list_shells_on};
 
 /// 5000 行 / 8MiB で切る。
 pub const MAX_LINES: usize = 5_000;
@@ -224,6 +225,22 @@ impl Terminal {
         Ok(())
     }
 
+    pub fn start_command(
+        &mut self,
+        id: &str,
+        launch: &crate::agent::location::LaunchSpec,
+        remove_env: &[&str],
+    ) -> Result<(), String> {
+        self.close()?;
+        #[cfg(unix)]
+        let io = unix::UnixPty::spawn_launch(launch, remove_env)?;
+        #[cfg(windows)]
+        let io = windows::WinPty::spawn_launch(launch, remove_env)?;
+        self.shell_id = Some(id.to_owned());
+        self.attach(Box::new(io));
+        Ok(())
+    }
+
     pub fn exit_code(&mut self) -> Result<Option<i32>, String> {
         self.io.as_mut().map_or(Ok(None), |io| io.exit_code())
     }
@@ -264,16 +281,16 @@ pub fn spawn_shell(
         }
         #[cfg(unix)]
         (HostOs::Unix, crate::agent::location::Location::Wsl { .. }) => {
-            Err("このホストでは WSL を起動できない".into())
+            Err("このホストでは WSL を起動できません".into())
         }
         #[cfg(windows)]
         (HostOs::Windows, _) => Ok(Box::new(windows::WinPty::spawn(choice, cwd)?)),
         #[cfg(windows)]
-        (HostOs::Unix, _) => Err("このホストではそのシェルを起動できない".into()),
+        (HostOs::Unix, _) => Err("このホストではそのシェルを起動できません".into()),
         #[cfg(not(any(unix, windows)))]
-        _ => Err("このホストでは端末を起動できない".into()),
+        _ => Err("このホストでは端末を起動できません".into()),
         #[cfg(all(unix, not(windows)))]
-        (HostOs::Windows, _) => Err("このホストではそのシェルを起動できない".into()),
+        (HostOs::Windows, _) => Err("このホストではそのシェルを起動できません".into()),
     }
 }
 
@@ -354,5 +371,47 @@ mod tests {
         assert!(has_line(&snapshot, "received <pty input>"), "{:?}", snapshot.lines);
         term.close().unwrap();
         assert!(!term.running());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_unix_pty_runs_in_utf8_path_and_reports_exit_code() {
+        use crate::agent::location::Location;
+
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path().join("日本語 space");
+        std::fs::create_dir(&cwd).unwrap();
+        let choice = ShellChoice {
+            id: "sh".into(),
+            label: "sh".into(),
+            program: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                "test -t 0 && test -t 1 || exit 21; pwd; printf 'PTY日本語\\n'; read -r line; stty size; exit 7".into(),
+            ],
+            location: Location::Native,
+        };
+        let mut term = Terminal::new("macos-pty-test", Some(cwd.clone()));
+        term.start(&choice, HostOs::Unix).unwrap();
+        term.resize(111, 31).unwrap();
+        term.write(b"go\n").unwrap();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut body = String::new();
+        let mut exit_code = None;
+        while std::time::Instant::now() < deadline {
+            term.poll().unwrap();
+            body = term.snapshot().lines.join("\n");
+            exit_code = term.exit_code().unwrap();
+            if exit_code.is_some() && body.contains("PTY日本語") && body.contains("31 111") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        assert!(body.contains(cwd.to_str().unwrap()), "{body}");
+        assert!(body.contains("PTY日本語"), "{body}");
+        assert!(body.contains("31 111"), "{body}");
+        assert_eq!(exit_code, Some(7));
     }
 }

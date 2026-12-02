@@ -1,0 +1,173 @@
+{
+  "detail": {
+    "body": {
+      "approvals": [
+        {
+          "buttons": true,
+          "detail": "cargo test",
+          "id": "approval-1",
+          "kind": "command",
+          "questions": []
+        }
+      ],
+      "canInterrupt": false,
+      "canSend": true,
+      "canSendNow": false,
+      "canSteer": false,
+      "effort": null,
+      "model": "gpt-test",
+      "observed": [
+        704,
+        9
+      ],
+      "permissionMode": "Supervised",
+      "queue": [],
+      "supportsImages": false,
+      "thread": {
+        "approvalCount": 1,
+        "cwd": "project",
+        "key": "codex/hisyocode/1",
+        "location": {
+          "type": "native"
+        },
+        "notice": "approval:1:approval-1",
+        "parent": null,
+        "provider": "codex",
+        "status": "waitingApproval",
+        "statusLabel": "要対応",
+        "threadId": null,
+        "title": "日本語のスレッド",
+        "unread": true,
+        "updatedAt": 704
+      },
+      "totalTurns": 1,
+      "turns": [
+        {
+          "index": 1,
+          "items": [
+            {
+              "detail": null,
+              "kind": "user",
+              "text": "テストを確認"
+            },
+            {
+              "detail": null,
+              "kind": "assistant",
+              "text": "**確認中**\n\n```sh\ncargo test\n```"
+            },
+            {
+              "detail": "running 1 test",
+              "kind": "command",
+              "text": "cargo test"
+            }
+          ]
+        }
+      ]
+    },
+    "error": null,
+    "id": "phone.detail"
+  },
+  "diff": {
+    "body": [
+      {
+        "added": 1,
+        "patch": "--- a/main.rs\n+++ b/main.rs\n@@ -1 +1 @@\n-old\n+new\n",
+        "path": "main.rs",
+        "removed": 1,
+        "untracked": false
+      }
+    ],
+    "error": null,
+    "id": "phone.diff"
+  },
+  "error": {
+    "body": null,
+    "error": "スレッドが見つかりません",
+    "id": "phone.detail"
+  },
+  "list": {
+    "body": [
+      {
+        "cwd": "project",
+        "id": "native:project",
+        "location": {
+          "type": "native"
+        },
+        "name": "project",
+        "threads": [
+          {
+            "approvalCount": 1,
+            "cwd": "project",
+            "key": "codex/hisyocode/1",
+            "location": {
+              "type": "native"
+            },
+            "notice": "approval:1:approval-1",
+            "parent": null,
+            "provider": "codex",
+            "status": "waitingApproval",
+            "statusLabel": "要対応",
+            "threadId": null,
+            "title": "日本語のスレッド",
+            "unread": true,
+            "updatedAt": 704
+          }
+        ],
+        "unreadCount": 1
+      }
+    ],
+    "error": null,
+    "id": "phone.list"
+  },
+  "models": {
+    "body": {
+      "entries": [
+        {
+          "fetchedAtMs": 704,
+          "location": {
+            "type": "native"
+          },
+          "models": [
+            {
+              "efforts": [
+                "high"
+              ],
+              "id": "gpt-test",
+              "isDefault": true,
+              "name": "gpt-test"
+            },
+            {
+              "id": "default",
+              "isDefault": true,
+              "name": "default"
+            }
+          ],
+          "provider": "codex",
+          "state": "ready"
+        }
+      ],
+      "refreshing": false,
+      "revision": 3
+    },
+    "error": null,
+    "id": "agent.models"
+  },
+  "noModelUpdate": {
+    "body": null,
+    "error": null,
+    "id": "agent.models"
+  },
+  "pair": {
+    "computerName": "開発 PC",
+    "deviceId": "fixture-device",
+    "token": "fixture-only-token"
+  },
+  "status": {
+    "body": {
+      "ok": true,
+      "push": false
+    },
+    "error": null,
+    "id": "phone.status"
+  }
+}

@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{BufRead, Read, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -72,7 +72,7 @@ pub fn load_file() -> OAuthFile {
 
 fn save_file(f: &OAuthFile) -> Result<(), String> {
     let path = oauth_path();
-    let dir = path.parent().ok_or_else(|| "設定の保存先がない".to_string())?;
+    let dir = path.parent().ok_or_else(|| "設定の保存先がありません".to_string())?;
     crate::events::ensure_dir(dir).map_err(|e| e.to_string())?;
     let bytes = serde_json::to_vec_pretty(f).map_err(|e| e.to_string())?;
     crate::events::save_atomic(dir, &path, &bytes).map_err(|e| e.to_string())
@@ -369,19 +369,27 @@ pub fn listen_code_with_state(
 ) -> Result<String, String> {
     let listener = TcpListener::bind(("127.0.0.1", port)).map_err(|e| {
         if e.kind() == std::io::ErrorKind::AddrInUse {
-            "前のログインが残っている。やめてからやり直す".into()
+            "前のログインが残っています。やめてからやり直してください".into()
         } else {
             e.to_string()
         }
     })?;
+    listen_code_on_listener(listener, timeout, expected_state)
+}
+
+fn listen_code_on_listener(
+    listener: TcpListener,
+    timeout: Duration,
+    expected_state: Option<&str>,
+) -> Result<String, String> {
     let _ = listener.set_nonblocking(true);
     let start = Instant::now();
     let (mut stream, _) = loop {
         if LISTEN_CANCEL.load(Ordering::SeqCst) {
-            return Err("やめた".into());
+            return Err("やめました".into());
         }
         if start.elapsed() > timeout {
-            return Err("時間切れ。もう一度やり直す".into());
+            return Err("時間切れです。もう一度やり直してください".into());
         }
         match listener.accept() {
             Ok(x) => break x,
@@ -391,10 +399,19 @@ pub fn listen_code_with_state(
             Err(e) => return Err(e.to_string()),
         }
     };
-    let mut buf = [0u8; 8192];
-    let n = stream.read(&mut buf).unwrap_or(0);
-    let req = String::from_utf8_lossy(&buf[..n]);
-    let first = req.lines().next().unwrap_or("");
+    stream
+        .set_nonblocking(false)
+        .map_err(|error| error.to_string())?;
+    let remaining = timeout.saturating_sub(start.elapsed());
+    if remaining.is_zero() {
+        return Err("時間切れです。もう一度やり直してください".into());
+    }
+    stream
+        .set_read_timeout(Some(remaining))
+        .map_err(|error| error.to_string())?;
+    let request_line = read_callback_request_line(&mut stream)
+        .map_err(|error| error.to_string())?;
+    let first = String::from_utf8_lossy(&request_line);
     let qs = first.split(' ').nth(1).unwrap_or("").split('?').nth(1).unwrap_or("");
     let mut code = String::new();
     let mut state_param = String::new();
@@ -412,15 +429,29 @@ pub fn listen_code_with_state(
         if !matched {
             let html = "HTTP/1.1 400 Bad Request\r\nContent-Type: text/html; charset=utf-8\r\n\r\n状態が一致しません。もう一度やり直してください。";
             let _ = stream.write_all(html.as_bytes());
-            return Err("状態が一致しない。やり直す".into());
+            return Err("状態が一致しません。やり直してください".into());
         }
     }
     let html = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n\r\nつながりました。このタブを閉じて、hisyocode に戻ってください。";
     let _ = stream.write_all(html.as_bytes());
     if code.is_empty() {
-        return Err("許可されなかった".into());
+        return Err("許可されませんでした".into());
     }
     Ok(urldec(&code))
+}
+
+fn read_callback_request_line(reader: &mut impl Read) -> std::io::Result<Vec<u8>> {
+    const MAX_REQUEST_LINE_BYTES: usize = 8192;
+    let mut line = Vec::new();
+    let read = std::io::BufReader::new(reader.take(MAX_REQUEST_LINE_BYTES as u64))
+        .read_until(b'\n', &mut line)?;
+    if read == 0 || line.last() != Some(&b'\n') {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "callback request line is missing or too large",
+        ));
+    }
+    Ok(line)
 }
 
 fn urldec(s: &str) -> String {
@@ -557,7 +588,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(120));
         cancel_listen();
         let r = h.join().expect("join");
-        assert_eq!(r.unwrap_err(), "やめた");
+        assert_eq!(r.unwrap_err(), "やめました");
     }
 
     #[test]
@@ -581,6 +612,40 @@ mod tests {
     }
 
     #[test]
+    fn callback_request_line_is_read_across_partial_reads() {
+        struct Chunked<'a> {
+            request: &'a [u8],
+            offset: usize,
+        }
+
+        impl Read for Chunked<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.offset == self.request.len() {
+                    return Ok(0);
+                }
+                let size = buf.len().min(3).min(self.request.len() - self.offset);
+                buf[..size].copy_from_slice(&self.request[self.offset..self.offset + size]);
+                self.offset += size;
+                Ok(size)
+            }
+        }
+
+        let mut request =
+            b"GET /callback?code=ok-code&state=expected-state HTTP/1.1\r\nHost: localhost\r\nCookie: "
+                .to_vec();
+        request.extend(std::iter::repeat(b'x').take(10_000));
+        request.extend_from_slice(b"\r\n\r\n");
+        let mut reader = Chunked {
+            request: &request,
+            offset: 0,
+        };
+        assert_eq!(
+            read_callback_request_line(&mut reader).unwrap(),
+            b"GET /callback?code=ok-code&state=expected-state HTTP/1.1\r\n"
+        );
+    }
+
+    #[test]
     fn b64_and_pkce_match_rfc4648() {
         assert_eq!(b64(""), "");
         assert_eq!(b64("f"), "Zg==");
@@ -599,12 +664,13 @@ mod tests {
     fn listen_code_with_state_rejects_mismatch_and_accepts_match() {
         let _guard = LISTEN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
-        fn pick_port() -> u16 {
-            TcpListener::bind(("127.0.0.1", 0))
-                .unwrap()
-                .local_addr()
-                .unwrap()
-                .port()
+        fn start_listener() -> (u16, std::thread::JoinHandle<Result<String, String>>) {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let handle = std::thread::spawn(move || {
+                listen_code_on_listener(listener, Duration::from_secs(5), Some("expected-state"))
+            });
+            (port, handle)
         }
 
         fn send_callback(port: u16, req: &str) -> String {
@@ -625,10 +691,7 @@ mod tests {
         }
 
         reset_listen();
-        let bad_port = pick_port();
-        let h_bad = std::thread::spawn(move || {
-            listen_code_with_state(bad_port, Duration::from_secs(5), Some("expected-state"))
-        });
+        let (bad_port, h_bad) = start_listener();
         let bad_resp = send_callback(
             bad_port,
             "GET /callback?code=bad&state=wrong HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
@@ -637,10 +700,7 @@ mod tests {
         assert!(h_bad.join().unwrap().is_err());
 
         reset_listen();
-        let ok_port = pick_port();
-        let h_ok = std::thread::spawn(move || {
-            listen_code_with_state(ok_port, Duration::from_secs(5), Some("expected-state"))
-        });
+        let (ok_port, h_ok) = start_listener();
         let ok_resp = send_callback(
             ok_port,
             "GET /callback?code=ok-code&state=expected-state HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",

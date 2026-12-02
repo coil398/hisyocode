@@ -6,6 +6,7 @@ mod test_home;
 #[path = "../../../third_party/gpui/src/platform/windows/ime_composition.rs"]
 mod windows_ime_composition;
 
+pub mod app_menu;
 pub mod composer;
 #[cfg(any(windows, test))]
 mod windows_clipboard;
@@ -17,6 +18,7 @@ pub mod remote;
 pub mod palette;
 mod prose;
 mod transcript_link;
+mod transcript_image;
 mod transcript_cache;
 mod transcript_markdown;
 mod transcript_view;
@@ -27,6 +29,7 @@ pub mod settings;
 mod agent_mcp_settings;
 mod mcp_settings;
 pub mod sidebar;
+mod motion_preference;
 pub mod theme;
 pub mod ui;
 mod webview;

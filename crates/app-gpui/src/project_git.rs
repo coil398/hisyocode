@@ -5,12 +5,19 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
+use crate::{theme, ui::{self, ButtonVariant, Icon}};
 use gpui::{AnyElement, ClickEvent, Context, ListAlignment, ListState, StyledText, div, list, px, rgb};
 use hisyocode_core::project_git::{self, Branches, FileDiff, PatchRequest, PatchUpdate, UntrackedPatch};
 use hisyocode_core::terminal::ProjectDirectory;
 use hisyocode_core::watch::ProjectWatcher;
 
 use super::{RootView, Theme, file_preview::Syntax, project_terminal::ProjectTarget, right_panel::PanelTab, toolbar_button};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DiffTab {
+    Turn,
+    Branch,
+}
 
 #[derive(Default)]
 pub(super) struct ProjectGit {
@@ -30,6 +37,7 @@ pub(super) struct ProjectGit {
     loading: HashSet<PathBuf>,
     list: DiffList,
     comment: Option<(ProjectDirectory, PathBuf, u32)>,
+    summary: Option<(DiffTab, String)>,
 }
 
 const PATCH_PAGE_LINES: usize = 160;
@@ -57,6 +65,7 @@ impl ProjectGit {
     }
 
     fn clear_diff(&mut self) {
+        self.summary = None;
         self.revision += 1;
         self.files_revision += 1;
         self.files = None;
@@ -67,9 +76,15 @@ impl ProjectGit {
         self.list.0.reset(0);
     }
 
-    fn set_files(&mut self, files: Result<Vec<FileDiff>, String>) {
+    fn set_files(&mut self, files: Result<Vec<FileDiff>, String>, reload: &mut Vec<PathBuf>) {
         let old = self.files.as_ref().and_then(|files| files.as_ref().ok());
         let new = files.as_ref().ok();
+        if let Some(files) = new {
+            let untracked: HashSet<_> = files.iter().filter(|file| file.untracked).map(|file| &file.path).collect();
+            self.patches.retain(|path, _| untracked.contains(path));
+            self.display.retain(|(path, was_untracked), _| !was_untracked || untracked.contains(path));
+            reload.retain(|path| untracked.contains(path));
+        }
         let len = new.map_or(0, Vec::len);
         let same_rows = old.zip(new).is_some_and(|(old, new)| {
             old.len() == new.len() && old.iter().zip(new)
@@ -116,7 +131,8 @@ impl RootView {
         if !diff_open && state.files.is_some() {
             state.clear_diff();
         }
-        let timed = state.last_read.is_none_or(|last| last.elapsed() >= Duration::from_secs(3));
+        let interval = if diff_open || state.picker { Duration::from_secs(3) } else { Duration::from_secs(10) };
+        let timed = state.last_read.is_none_or(|last| last.elapsed() >= interval);
         let wanted = diff_open && state.files.is_none()
             && (state.last_read.is_none() || state.branches.is_some());
         if !timed && !wanted && !state.dirty {
@@ -178,6 +194,7 @@ impl RootView {
                 }
                 state.reading = false;
                 state.last_read = Some(Instant::now());
+                let branches_changed = state.branches != branches;
                 if state.branches.as_ref().map(|b| &b.root) != branches.as_ref().map(|b| &b.root)
                     || (branches.is_none() && files.is_none() && state.files.is_some())
                 {
@@ -203,19 +220,16 @@ impl RootView {
                                 PatchUpdate::Unchanged => {}
                             }
                         }
-                        if let Ok(files) = &files {
-                            let untracked: HashSet<_> = files.iter().filter(|file| file.untracked).map(|file| &file.path).collect();
-                            state.patches.retain(|path, _| untracked.contains(path));
-                            reload.retain(|path| untracked.contains(path));
-                        }
-                        state.set_files(files);
+                        state.set_files(files, &mut reload);
                     }
                     state.watcher = watcher;
                     for path in reload {
                         root.load_untracked_patch(path, cx);
                     }
                 }
-                cx.notify();
+                if diff_open || branches_changed {
+                    cx.notify();
+                }
             });
         }).detach();
     }
@@ -360,7 +374,7 @@ impl RootView {
         };
         let label = if self.project_git.switching { "切り替え中…" } else { branch };
         div().id("fresh-git-controls").flex().items_center().gap_1()
-            .min_w_0().pb_2().text_size(crate::theme::TEXT_XS)
+            .min_w_0().text_size(crate::theme::TEXT_XS)
             .child(div().relative().min_w_0()
                 .child(toolbar_button("composer-branch", label, "ブランチを選ぶ", theme)
                     .debug_selector(|| "composer-branch".into())
@@ -380,12 +394,12 @@ impl RootView {
                                     .snap_to_window_with_margin(px(8.))
                                     .child(self.render_branch_picker(branches, branch, cx)),
                             )
-                            .with_priority(2),
+                            .with_priority(crate::theme::Z_POPOVER),
                         ),
                     )
                 }))
-            .child(div().id("branch-change-count").text_color(rgb(theme.fg[1]))
-                .child(format!("変更 {} 件", branches.changed)))
+            .when(branches.changed > 0, |row| row.child(div().id("branch-change-count").flex_shrink_0()
+                .text_color(rgb(theme.fg[1])).child(format!("変更 {} 件", branches.changed))))
             .when(self.new_thread.open && !self.terminal_remote() && self.new_thread.workspace.is_none() && branches.has_head, |row| row
                 .children([("この場所で", false), ("新しい worktree", true)].map(|(label, mode)| {
                     toolbar_button(("workspace-mode", usize::from(mode)), label, label, theme)
@@ -412,21 +426,20 @@ impl RootView {
         crate::ui::popover_surface(theme)
             .id("branch-picker")
             .debug_selector(|| "branch-picker".into())
-            .w(px(248.))
-            .p_1()
+            .w(theme::MENU_W_MIN)
+            .p(theme::SP_1)
             .child(div().id("branch-options").max_h(px(210.)).overflow_y_scroll()
                 .children(branches.local.iter().enumerate().map(|(i, name)| {
                     let name = name.clone();
-                    toolbar_button(("local-branch", i), &name, &name, theme)
-                        .justify_start().max_w_full().my_1()
-                        .when(name == current, |row| row.text_color(rgb(theme.accent)))
+                    ui::menu_row(("local-branch", i), None, name.clone(), name == current, true, theme)
+                        .tooltip(theme::tooltip(name.clone()))
                         .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
                             root.last_error = root.change_branch(name.clone(), false).err();
                             cx.notify();
                         }))
                 })))
-            .child(toolbar_button("create-branch", "新しいブランチ", "新しいブランチ", theme)
-                .justify_start().on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
+            .child(ui::menu_row("create-branch", Some(Icon::Plus), "新しいブランチ", false, true, theme)
+                .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
                     root.project_git.picker = false;
                     root.close_thread_info();
                     root.edit_settings_key("git.createBranch");
@@ -444,6 +457,8 @@ impl RootView {
             None => {
                 let label = if self.project_git.project.is_none() {
                     None
+                } else if self.project_git.last_read.is_some() && self.project_git.branches.is_none() {
+                    Some("Git リポジトリがありません")
                 } else if self.project_git.reading {
                     Some("読み込み中…")
                 } else if self.project_git.last_read.is_some() && self.project_git.branches.is_none() {
@@ -451,20 +466,52 @@ impl RootView {
                 } else {
                     None
                 };
-                div().when_some(label, |body, label| body.p_3().child(label)).into_any_element()
+                crate::ui::empty_message(label.map(Into::into), theme).into_any_element()
             }
-            Some(Err(error)) => div().p_3().text_color(rgb(theme.danger)).child(error.clone()).into_any_element(),
+            Some(Err(error)) => div().p(theme::SP_3).child(ui::error_banner_shell(theme)
+                .id("diff-error").tooltip(theme::tooltip(error.clone()))
+                .child("差分を読み込めません。作業フォルダを確認してください")).into_any_element(),
+            Some(Ok(files)) if files.is_empty() => crate::ui::empty_message(Some("変更なし".into()), theme).into_any_element(),
             Some(Ok(_)) => list(self.project_git.list.0.clone(), cx.processor(|root, index, _, cx| {
                 let file = root.project_git.files.as_ref().and_then(|files| files.as_ref().ok())
                     .and_then(|files| files.get(index).map(|file| (file, files.len())));
                 file.map_or_else(|| div().into_any_element(), |(file, count)| root.render_file_diff(index, file, count, cx))
             })).flex_1().min_h_0().into_any_element(),
         };
+        let tabs = crate::ui::tabs("diff-tabs", theme);
+        let summary = self.project_git.summary.as_ref();
         div().id("diff-panel").flex().flex_col().flex_1().min_h_0().min_w_0()
-            .when(!self.terminal_remote(), |panel| panel.child(div().flex().flex_wrap().gap_1().px_2().py_1().flex_shrink_0()
-                .child(super::command_button(cx, "diff.turn", "ターンの差分", theme))
-                .child(super::command_button(cx, "git.compare", "ブランチを比較", theme))
-                .child(super::command_button(cx, "review.guide", "レビュー案内", theme))))
+            .when(!self.terminal_remote(), |panel| panel.child(div().flex().flex_wrap().items_center().gap(theme::SP_1)
+                .px(theme::SP_3).py(theme::SP_2).flex_shrink_0()
+                .child(tabs.row([
+                    (DiffTab::Turn, "ターンの差分"),
+                    (DiffTab::Branch, "ブランチを比較"),
+                ].map(|(tab, label)| {
+                    tabs.item(label, label, summary.is_some_and(|(selected, _)| *selected == tab), true)
+                        .debug_selector(move || format!("diff-tab-{label}"))
+                        .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                            let result = match tab {
+                                DiffTab::Turn => root.turn_diff_summary(),
+                                DiffTab::Branch => root.branch_compare_summary(),
+                            };
+                            match result {
+                                Ok(text) => {
+                                    root.project_git.summary = Some((tab, text));
+                                    root.last_error = None;
+                                }
+                                Err(error) => root.last_error = Some(error),
+                            }
+                            cx.notify();
+                        }))
+                })))
+                .child(super::command_button(cx, "review.guide", "レビュー", theme))))
+            .when_some(summary, |panel, (_, text)| panel.child(
+                ui::surface_motion(("diff-summary-motion", summary.map_or(0, |(tab, _)| *tab as usize)),
+                    div().id("diff-summary").max_h(theme::SP_12 * 3.).overflow_y_scroll()
+                        .px(theme::SP_3).py(theme::SP_2).border_b_1().border_color(rgb(theme.line))
+                        .text_size(theme::TEXT_SM).text_color(rgb(theme.fg[1])).child(text.clone()),
+                    theme::MOTION_FAST, px(0.)),
+            ))
             .child(body)
             .into_any_element()
     }
@@ -481,7 +528,11 @@ impl RootView {
         let page = state.display.get(&(path.clone(), untracked)).map_or(0, |display| display.page);
         div().id(("diff-file", index)).border_b_1().border_color(rgb(theme.line))
             .child(div().flex().items_center().gap_1().p_1().bg(rgb(theme.bg[1]))
-                .child(toolbar_button(("diff-collapse", index), &format!("{} {name}", if open { "▾" } else { "▸" }), &name, theme)
+                .child(ui::button_shell(("diff-collapse", index), ButtonVariant::Ghost, false, true, theme)
+                    .tooltip(theme::tooltip(name.clone()))
+                    .child(ui::animated_disclosure_icon(open, theme::SP_2 + theme::SP_1_5, theme.fg[1]))
+                    .child(ui::icon(Icon::FileDiff, theme::SP_2 + theme::SP_1_5, theme.fg[1]))
+                    .child(crate::theme::single_line(name.clone()))
                     .justify_start().flex_1().flex_shrink().min_w_0()
                     .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
                         let state = &mut root.project_git;
@@ -499,8 +550,12 @@ impl RootView {
                 .when(untracked, |header| header.child(
                     div().text_size(crate::theme::TEXT_MICRO).text_color(rgb(theme.fg[1])).child("新規")))
                 .when_some(patch.and_then(Result::ok), |header, patch| header
-                    .child(div().text_color(rgb(theme.success)).text_size(crate::theme::TEXT_MICRO).child(format!("+{}", patch.added)))
-                    .child(div().text_color(rgb(theme.danger)).text_size(crate::theme::TEXT_MICRO).child(format!("−{}", patch.removed))))
+                    .when(patch.added > 0, |header| header.child(
+                        div().text_color(rgb(theme.success)).text_size(theme::TEXT_MICRO)
+                            .font_family(theme::font_mono()).child(format!("+{}", patch.added))))
+                    .when(patch.removed > 0, |header| header.child(
+                        div().text_color(rgb(theme.danger)).text_size(theme::TEXT_MICRO)
+                            .font_family(theme::font_mono()).child(format!("−{}", patch.removed)))))
                 .when(!file.deleted && !self.terminal_remote(), |header| header.child(
                     toolbar_button(("diff-view-file", index), "ファイルを開く", "ファイルを開く", theme)
                         .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
@@ -593,7 +648,7 @@ impl RootView {
 
     pub(super) fn open_diff_file(&mut self, path: &Path) -> Result<(), String> {
         let project = self.terminal_project()?;
-        let repo = &self.project_git.branches.as_ref().ok_or("Git リポジトリがない")?.root;
+        let repo = &self.project_git.branches.as_ref().ok_or("Git リポジトリがありません")?.root;
         let repo = ProjectDirectory::new(repo, project.location.clone())?;
         let root = hisyocode_core::project_files::filesystem_root(&repo)?;
         self.load_file_view(&root.join(path))
@@ -615,7 +670,7 @@ impl RootView {
         let (project, path, line) = self.project_git.comment.as_ref()?;
         Some((|| {
             if self.terminal_project().as_ref() != Ok(project) {
-                return Err("作業場所が変わった".into());
+                return Err("作業場所が変わりました".into());
             }
             let path = hisyocode_core::project_files::relative_label(path);
             let (project, line, body) = (project.clone(), *line, body.to_owned());
@@ -631,6 +686,24 @@ impl RootView {
 mod tests {
     use super::*;
     use hisyocode_core::session::TurnStatus;
+
+    #[test]
+    fn returning_untracked_file_starts_closed() {
+        let path = PathBuf::from("new.txt");
+        let file = || FileDiff {
+            path: path.clone(), deleted: false, untracked: true, added: 1, removed: 0,
+            hunks: Vec::new(), summary: Vec::new(),
+        };
+        let mut state = ProjectGit::default();
+        let mut reload = Vec::new();
+        state.set_files(Ok(vec![file()]), &mut reload);
+        state.display.insert((path.clone(), true), FileDisplay { open: true, page: 1 });
+        state.set_files(Ok(vec![file()]), &mut reload);
+        assert!(state.open(&file(), 1));
+        state.set_files(Ok(Vec::new()), &mut reload);
+        state.set_files(Ok(vec![file()]), &mut reload);
+        assert!(!state.open(&file(), 1));
+    }
 
     #[test]
     fn diff_visibility_is_shared_between_projects() {

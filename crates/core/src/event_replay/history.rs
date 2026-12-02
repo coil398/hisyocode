@@ -72,6 +72,7 @@ pub struct History {
     seq: Option<u64>,
     activity: Option<crate::notify::Activity>,
     replay: ReplayState,
+    title_input: crate::titles::Input,
     usage_stamps: Vec<Option<UsageStamp>>,
     body: BodyIndex,
     stubs: BTreeMap<usize, TurnStub>,
@@ -98,6 +99,7 @@ impl History {
             seq: None,
             activity: None,
             replay: ReplayState::new(id, None),
+            title_input: Default::default(),
             usage_stamps: Vec::new(),
             body: BodyIndex::default(),
             stubs: BTreeMap::new(),
@@ -174,6 +176,7 @@ impl History {
         let records_read = events.len();
         if rebuild {
             self.replay = ReplayState::new(&self.id, meta.as_ref());
+            self.title_input = Default::default();
             self.activity = None;
             self.usage_stamps.clear();
             self.body = BodyIndex::default();
@@ -250,6 +253,7 @@ impl History {
         self.offset = offset;
         self.version = Some(version);
         self.meta = meta;
+        self.title_input.observe(&self.replay.session.turns);
         self.evict();
         Ok(changed)
     }
@@ -279,6 +283,7 @@ impl History {
             self.keep = keep;
         } else {
             self.selected = was_selected;
+            self.version = None;
         }
         self.evict();
         result
@@ -364,6 +369,7 @@ impl History {
                             &session.location.clone().unwrap_or_default(),
                             cwd,
                             native,
+                            self.meta.as_ref().and_then(|m| m.account_profile.as_deref()),
                         )
                         .ok()
                     });
@@ -468,6 +474,7 @@ impl History {
             );
             turn.items = Vec::new();
             turn.tool_updates.clear();
+            turn.event_ids.work_items.clear();
         }
     }
 
@@ -485,6 +492,10 @@ impl History {
     }
 
     /// Project the fields needed to list or reconnect a thread.
+    pub fn title_input(&self) -> &crate::titles::Input {
+        &self.title_input
+    }
+
     pub fn summary(&self, supervisor: Option<&crate::agent::Supervisor>) -> Session {
         let mut session = self.replay.header();
         let turns = &self.replay.session.turns;
@@ -501,6 +512,7 @@ impl History {
                     usage: turn.usage.clone(),
                     user_message_sends: Default::default(),
                     tool_updates: Default::default(),
+                    event_ids: Default::default(),
                     reported_usage: Vec::new(),
                     checkpoint: None,
                 }));
@@ -509,6 +521,7 @@ impl History {
             let stub = self.stubs.get(&(self.replay.session.turns.len() - 1));
             let mut items = Vec::new();
             let mut tool_updates = BTreeMap::new();
+            let mut event_ids = TurnEventIds { turn: turn.event_ids.turn, ..Default::default() };
             if stub.is_some_and(|stub| stub.user_message)
                 || turn
                     .items
@@ -545,10 +558,10 @@ impl History {
                 .flatten()
             {
                 if let Some(update) = turn.tool_updates.get(&index) {
-                    tool_updates.insert(items.len(), crate::session::ToolUpdate {
-                        order: update.order, finished: update.finished, operation: update.operation,
-                        outcome: update.outcome, output: None,
-                    });
+                    tool_updates.insert(items.len(), crate::session::ToolUpdate { output: None, ..update.clone() });
+                }
+                if let Some(id) = turn.event_ids.work_items.get(&index) {
+                    event_ids.work_items.insert(items.len(), *id);
                 }
                 items.push(tool_preview(&turn.items[index]));
             }
@@ -574,11 +587,13 @@ impl History {
                 usage: turn.usage.clone(),
                 user_message_sends: Default::default(),
                 tool_updates,
+                event_ids,
                 reported_usage: Vec::new(),
                 checkpoint: None,
             });
         }
         finish_replay(&self.base, &self.id, supervisor, &mut session, self.replay.process_started_seq, 0, |_| false);
+        apply_native_title(&self.base, &self.id, &mut session);
         session
     }
 
@@ -596,6 +611,39 @@ impl History {
             !self.stubs.contains_key(&pos)
         });
         (session, self.stubs.clone())
+    }
+
+    /// Read a page from the existing index without changing the desktop's retained window.
+    pub fn snapshot_page(
+        &self,
+        supervisor: Option<&crate::agent::Supervisor>,
+        before: Option<u64>,
+        limit: usize,
+    ) -> Result<(Session, usize), String> {
+        let turns = &self.replay.session.turns;
+        let end = before.map_or(turns.len(), |before| {
+            turns.partition_point(|turn| u64::from(turn.index) < before)
+        });
+        let page = end.saturating_sub(limit)..end;
+        let legacy_end = self.legacy_prompt_end();
+        if self.replay.session.id.0 != self.id && page.start < legacy_end {
+            let mut session = replay_with_supervisor(&self.base, &self.id, supervisor)?;
+            let total = session.turns.len();
+            session.turns = session.turns.into_iter().skip(page.start).take(page.len()).collect();
+            return Ok((session, total));
+        }
+        let mut session = self.replay.header();
+        let mut file = self.stubs.range(page.clone()).next().map(|_| self.open_indexed()).transpose()?;
+        for pos in page {
+            let turn = if self.stubs.contains_key(&pos) {
+                self.body.restore(pos, file.as_mut().unwrap(), &turns[pos]).map_err(|error| error.to_string())?
+            } else {
+                turns[pos].clone()
+            };
+            session.turns.push(turn);
+        }
+        finish_status(&self.id, supervisor, &mut session, self.replay.process_started_seq);
+        Ok((session, turns.len()))
     }
 
     fn legacy_prompt_end(&self) -> usize {
@@ -632,7 +680,7 @@ fn child_preview(turn: &Turn) -> Option<TurnItem> {
     let item = turn.items.iter().rev().find(|item| {
         !matches!(
             item,
-            TurnItem::Attachment { .. } | TurnItem::ProviderSubagent(_) | TurnItem::Subagent { .. }
+            TurnItem::OutputImages { .. } | TurnItem::Attachment { .. } | TurnItem::ProviderSubagent(_) | TurnItem::Subagent { .. }
                 | TurnItem::Hook(_) | TurnItem::HookContext(_)
         )
     })?;
@@ -911,6 +959,82 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn window_restores_subagent_after_untagged_output_on_evicted_turn() {
+        let (home, path, mut history) = fixture();
+        let error = |message: &str| AgentEvent::Error { message: message.into(), fatal: false };
+        let subagent = |started| AgentEvent::Subagent {
+            id: "child".into(),
+            title: None,
+            status: if started { Status::Running } else { Status::Completed },
+            summary: String::new(),
+            started,
+        };
+        let records: Vec<_> = [
+            AgentEvent::TurnStarted { turn_id: "first".into() },
+            error("one"),
+            error("two"),
+            error("three"),
+            AgentEvent::TurnCompleted { turn_id: "first".into(), outcome: TurnOutcome::Completed },
+            AgentEvent::Item {
+                turn_id: String::new(),
+                item_id: String::new(),
+                phase: ItemPhase::Completed,
+                kind: ItemKind::AgentMessage,
+                text: "late output".into(),
+                exit_code: None,
+                outcome: None,
+            },
+            subagent(true),
+            subagent(false),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, event)| {
+            let seq = index as u64 + 1;
+            ThreadEvent { thread_id: ThreadId(ID.into()), seq, at_ms: seq, event }
+        })
+        .collect();
+
+        append(&path, &records[..5]);
+        history.refresh().unwrap();
+        assert_eq!(history.stubs[&0].items, 3);
+        append(&path, &records[5..]);
+        history.refresh().unwrap();
+        history.set_window(0..1).unwrap();
+
+        let (restored, _) = history.snapshot(None);
+        assert_eq!(restored, replay(home.path(), ID).unwrap());
+        assert!(matches!(&restored.turns[0].items[4], TurnItem::ProviderSubagent(report)
+            if report.status == Status::Completed));
+    }
+
+    #[test]
+    fn window_reports_invalid_update_slots_and_rebuilds_on_next_read() {
+        let (home, path, mut history) = fixture();
+        append(&path, &events());
+        history.refresh().unwrap();
+        let mut file = File::open(path).unwrap();
+        let len = file.metadata().unwrap().len();
+        let records = read_records(&mut file, 0, len).unwrap();
+        let (_, source) = records.events.last().unwrap();
+        let keep = 0..1;
+        let expected = replay(home.path(), ID).unwrap();
+
+        for change in [
+            Change::Subagent(usize::MAX),
+            Change::Hook { slot: usize::MAX, started_at: None },
+            Change::Reject(usize::MAX),
+        ] {
+            history.deselect();
+            assert!(history.stubs.contains_key(&0));
+            history.body.record(0, *source, change);
+            assert_eq!(history.set_window(keep.clone()).unwrap_err(), "event log changed during history read");
+            history.set_window(keep.clone()).unwrap();
+            assert_eq!(history.snapshot(None).0.turns[0], expected.turns[0]);
         }
     }
 

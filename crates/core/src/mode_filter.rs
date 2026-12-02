@@ -12,7 +12,11 @@ pub const ALL: [PermissionMode; 4] = [
 /// ACP の承認方法はセッション設定（auto / accept-edits 等）と承認要求への応答で適用する。
 pub fn declared_for(provider: &str) -> Option<Vec<PermissionMode>> {
     match provider {
-        "codex" | "claude" | "agy" => Some(ALL.to_vec()),
+        "codex" => Some(vec![
+            PermissionMode::Supervised, PermissionMode::AutoEdits, PermissionMode::AutoReview,
+            PermissionMode::Auto, PermissionMode::FullAccess,
+        ]),
+        "claude" | "agy" => Some(ALL.to_vec()),
         "grok" | "cursor" | "devin" | "opencode" => Some(vec![
             PermissionMode::Supervised, PermissionMode::AutoEdits, PermissionMode::FullAccess,
         ]),
@@ -50,7 +54,8 @@ mod tests {
 
     #[test]
     fn bypass_is_available_for_each_provider_that_supports_it() {
-        for provider in ["codex", "claude", "agy"] {
+        assert!(declared_for("codex").unwrap().contains(&PermissionMode::AutoReview));
+        for provider in ["claude", "agy"] {
             assert_eq!(allowed(declared_for(provider).as_deref()), ALL);
         }
         for provider in ["grok", "cursor", "devin", "opencode"] {

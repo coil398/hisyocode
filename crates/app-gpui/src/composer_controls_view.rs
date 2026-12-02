@@ -1,12 +1,17 @@
 //! 入力欄のフッター、選択用ポップオーバー、新規画面。
 
-use gpui::{anchored, deferred, uniform_list, Corner, ListSizingBehavior, Pixels};
+use gpui::{deferred, uniform_list, Corner, ListSizingBehavior, Pixels};
 use hisyocode_core::model_catalog::ModelState;
 use hisyocode_core::workspaces::Workspace;
 
 use super::*;
 
 use crate::composer::{permission_description, permission_label};
+use crate::theme::{
+    CHAT_W, CONTROL_H, CONTROL_SM_H, MENU_W_MAX, MOTION_FAST, R_FULL, SP_1, SP_1_5, SP_2,
+    SP_3, SP_4, TEXT_SM, TEXT_TITLE, WIDE_W,
+};
+use crate::ui::trigger_popover;
 
 fn effort_glyph(effort: &str, levels: &[String], theme: Theme) -> impl IntoElement {
     let special = |level: &str| matches!(level, "max" | "ultra" | "ultracode" | "default");
@@ -34,7 +39,7 @@ fn effort_glyph(effort: &str, levels: &[String], theme: Theme) -> impl IntoEleme
     div()
         .flex()
         .items_end()
-        .gap(px(2.))
+        .gap(crate::theme::SP_HALF)
         .when((2..=7).contains(&count), |glyph| {
             glyph.children((0..count).map(|bar| {
                 div()
@@ -49,23 +54,6 @@ fn effort_glyph(effort: &str, levels: &[String], theme: Theme) -> impl IntoEleme
         })
 }
 
-fn popup_above(corner: Corner, child: impl IntoElement) -> impl IntoElement {
-    let anchor = match corner {
-        Corner::BottomRight | Corner::TopRight => div().absolute().top_0().right_0(),
-        Corner::BottomLeft | Corner::TopLeft => div().absolute().top_0().left_0(),
-    };
-    anchor.child(
-        deferred(
-            anchored()
-                .anchor(corner)
-                .offset(gpui::point(px(0.), px(-6.)))
-                .snap_to_window_with_margin(px(8.))
-                .child(child),
-        )
-        .with_priority(2),
-    )
-}
-
 fn popup_surface(id: &'static str, theme: Theme) -> gpui::Stateful<gpui::Div> {
     crate::ui::popover_surface(theme)
         .id(id)
@@ -73,24 +61,10 @@ fn popup_surface(id: &'static str, theme: Theme) -> gpui::Stateful<gpui::Div> {
         .flex_col()
         .min_w_0()
         .overflow_hidden()
-        .rounded(crate::theme::R_LG)
 }
 
 fn menu_row(id: impl Into<gpui::ElementId>, theme: Theme) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id)
-        .h(crate::theme::CONTROL_H)
-        .flex_shrink_0()
-        .min_w_0()
-        .w_full()
-        .px_2()
-        .gap_2()
-        .flex()
-        .items_center()
-        .rounded(crate::theme::R_SM)
-        .border_1()
-        .border_color(gpui::rgba(0x0000_0000))
-        .hover(|style| style.bg(rgb(theme.bg[2])))
+    crate::ui::menu_row_shell(id, true, theme).flex_shrink_0().min_w_0()
 }
 
 fn subdued(text: impl Into<SharedString>, theme: Theme) -> impl IntoElement {
@@ -98,6 +72,11 @@ fn subdued(text: impl Into<SharedString>, theme: Theme) -> impl IntoElement {
         .text_color(rgb(theme.fg[2]))
         .text_size(crate::theme::TEXT_MICRO)
         .child(text.into())
+}
+
+fn chip_label(label: impl Into<SharedString>) -> impl IntoElement {
+    let label = label.into();
+    crate::ui::surface_motion(label.clone(), crate::theme::single_line(label), MOTION_FAST, px(0.))
 }
 
 fn workspace_folder_details(path: &str, main: bool, location: Option<&str>, theme: Theme) -> impl IntoElement {
@@ -136,7 +115,7 @@ enum PermissionDisplay {
 fn permission_icon(mode: &PermissionMode) -> Icon {
     match mode {
         PermissionMode::Supervised => Icon::Shield,
-        PermissionMode::AutoEdits | PermissionMode::Auto => Icon::ShieldCheck,
+        PermissionMode::AutoEdits | PermissionMode::AutoReview | PermissionMode::Auto => Icon::ShieldCheck,
         PermissionMode::FullAccess => Icon::ShieldAlert,
     }
 }
@@ -172,6 +151,27 @@ fn text_width(label: &str, window: &Window) -> f32 {
 }
 
 impl RootView {
+    fn composer_popover(
+        &self, corner: Corner, panel: gpui::Stateful<gpui::Div>,
+    ) -> impl IntoElement {
+        let top = self.composer.top.clone();
+        let notice = self.shown_error().map(|_| self.composer.notice_top.clone());
+        gpui::canvas(move |anchor, window, cx| {
+            let edge = [top.get(), notice.as_ref().and_then(|top| top.get())]
+                .into_iter().flatten().fold(anchor.top(), Pixels::min);
+            let above = edge - SP_1_5 - SP_2 - window.client_inset().unwrap_or_default();
+            if above <= px(0.) {
+                return;
+            }
+            let mut trigger = div().relative().w(anchor.size.width).h_0()
+                .child(trigger_popover(corner, panel, Some(above))).into_any_element();
+            trigger.prepaint_as_root(
+                gpui::point(anchor.left(), edge), gpui::size(anchor.size.width, px(0.)).into(),
+                window, cx,
+            );
+        }, |_, (), _, _| {}).absolute().inset_0()
+    }
+
     pub(crate) fn render_composer_bar(
         &self,
         width: f32,
@@ -179,7 +179,7 @@ impl RootView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = Theme::current();
-        let has_prompt = !self.composer.draft.trim().is_empty() || !self.composer.attachments.is_empty();
+        let has_prompt = self.composer_has_prompt();
         let pending = self.queue_key().is_some_and(|key| self.thread_send_pending(&key));
         let ready = has_prompt && !pending
             && (!self.new_composer()
@@ -199,21 +199,17 @@ impl RootView {
         let model_label = self.current_model_label()
             .unwrap_or_else(|| "既定".into());
         let compact = width < 620.;
-        let model_trigger = match provider_label {
-            Some(_) if compact => model_label.clone(),
-            Some(provider) => format!("{provider} · {model_label}"),
-            None => "モデルを選ぶ".into(),
-        };
+        let model_trigger = if provider.is_some() { model_label.clone() } else { "モデルを選ぶ".into() };
         let permission = self.current_permission();
         let base_width = if self.composer_remote().is_none() {
             188.
         } else {
             156.
         };
-        let effort = self.current_effort();
-        let model_anchor = self.model_anchor.clone();
+        let effort = self.displayed_effort();
+        let ultracode = self.displayed_ultracode();
         let model_width =
-            (text_width(&model_trigger, window) + 16. + if effort.is_some() { 34. } else { 0. })
+            (text_width(&model_trigger, window) + 16. + if effort.is_some() { 34. } else { 0. } + if ultracode { 56. } else { 0. })
                 .min(if compact { 174. } else { 252. });
         let control_scale = window.rem_size() / crate::theme::text_rem_size(Default::default());
         let label = permission_label(provider.as_ref().map(ProviderId::as_str), &permission);
@@ -221,13 +217,15 @@ impl RootView {
         let permission_display = footer_permission_display(
             (width - model_width) / control_scale - base_width,
             label_width,
-            self.new_composer() || !self.can_change_permission(),
+            !self.can_change_permission(),
         );
         div()
             .id("composer-bar")
             .flex()
             .items_center()
-            .gap_1()
+            .gap(SP_1)
+            .h(CONTROL_H)
+            .px(SP_2)
             .w_full()
             .min_w_0()
             .child(
@@ -249,7 +247,7 @@ impl RootView {
                                 Ok(Ok(Some(paths))) => cx.background_executor().spawn(async move {
                                     Self::check_attachment_paths(paths, images_supported, false)
                                 }).await,
-                                Ok(Err(error)) => AttachmentResult { error: Some(error.to_string()), ..Default::default() },
+                                Ok(Err(error)) => AttachmentResult::picker_error(error),
                                 _ => AttachmentResult::default(),
                             };
                             let _ = this.update(cx, |root, cx| {
@@ -271,43 +269,55 @@ impl RootView {
                         cx.notify();
                     })))
                 .when(self.composer_menu == Some(ComposerMenu::Actions), |trigger| {
-                    use super::command_button;
-                    trigger.child(popup_above(
+                    let actions = [
+                        (ready, "composer.sendAndNew", "送って新規スレッド", Icon::Send, false),
+                        (ready || self.list.selected_session().is_some(),
+                            "composer.commitMessage", "コミットメッセージ候補", Icon::GitBranch, false),
+                        (true, "thread.addToChat", "入力欄に参照を追加", Icon::MessageSquare, false),
+                        (true, "side.sendDraft", "サイドセッションで送る", Icon::MessageCircle, false),
+                        (self.steer_allowed(), "composer.toggleSteer",
+                            if self.fill.prefs.prefer_steer { "キューに戻す" } else { "割り込み送信にする" },
+                            Icon::ListOrdered, false),
+                        (self.claude_auto_compact_available(), "composer.toggleAutoCompact",
+                            "Claude の自動圧縮", Icon::Minimize2, self.fill.prefs.claude_auto_compact),
+                        (true, "composer.toggleWysiwyg", "書式を表示", Icon::Eye, self.fill.prefs.composer_wysiwyg),
+                        (hisyocode_core::voice_input::command().is_some(), "voice.start", "音声入力を開始", Icon::MessageSquare, false),
+                    ];
+                    trigger.child(self.composer_popover(
                         Corner::BottomLeft,
                         popup_surface("composer-actions-menu", theme)
                             .debug_selector(|| "composer-actions-menu".into())
-                            .w(px(260.))
-                            .p_1()
-                            .gap_1()
-                        .when(ready, |menu| menu.child(command_button(cx, "composer.sendAndNew", "送って新規スレッド", theme)))
-                        .when(ready || self.list.selected_session().is_some(), |menu| menu.child(command_button(
-                            cx, "composer.commitMessage", "コミットメッセージ候補", theme)))
-                        .child(command_button(cx, "thread.addToChat", "入力欄に参照を追加", theme))
-                        .when(self.steer_allowed(), |menu| menu.child(command_button(cx, "composer.toggleSteer",
-                            if self.fill.prefs.prefer_steer { "キューに戻す" } else { "割り込み送信にする" }, theme)))
-                        .when(hisyocode_core::voice_input::command().is_some(), |menu| menu.child(
-                            command_button(cx, "voice.start", "音声入力を開始", theme))),
+                            .w(MENU_W_MAX)
+                            .p(SP_1)
+                            .overflow_y_scroll()
+                            .children(actions.into_iter().filter(|(show, ..)| *show)
+                                .map(|(_, command, label, glyph, checked)| {
+                                    crate::ui::menu_row(command, Some(glyph), label, checked, true, theme)
+                                        .flex_shrink_0()
+                                        .debug_selector(move || command.to_owned())
+                                        .on_click(cx.listener(move |root, _: &ClickEvent, window, cx| {
+                                            root.activate_from_button(command, window, cx);
+                                        }))
+                                })),
                     ))
                 }))
             .child(div().flex_1().min_w_0())
             .child(
                 div()
                     .relative()
+                    .flex()
+                    .items_center()
                     .min_w_0()
                     .flex_shrink()
-                    .on_children_prepainted(move |bounds, _, _| {
-                        model_anchor.set(bounds.first().copied());
-                    })
+                    .gap(SP_1)
                     .child(
-                        toolbar_button_shell(
-                            "composer-model",
-                            &model_trigger,
-                            &format!(
-                                "{} · {model_label}",
-                                provider_label.unwrap_or("モデルを選ぶ")
-                            ),
-                            theme,
-                        )
+                        crate::ui::button_shell("composer-model", ButtonVariant::Ghost, false, true, theme)
+                        .h(CONTROL_SM_H).px(SP_2)
+                        .tooltip(crate::theme::tooltip({
+                            let label = provider_label
+                                .map_or_else(|| model_trigger.clone(), |provider| format!("{provider} · {model_label}"));
+                            if ultracode { format!("{label} · ultracode") } else { label }
+                        }))
                         .debug_selector(|| "composer-model".into())
                         .min_w_0()
                         .max_w(px(if compact { 174. } else { 252. }))
@@ -315,13 +325,15 @@ impl RootView {
                         .children(provider.as_ref()
                             .and_then(|id| crate::ui::provider_logo(id.as_str(), px(14.)))
                             .map(|logo| logo.debug_selector(|| "composer-provider-logo".into())))
-                        .child(toolbar_button_label(model_trigger))
+                        .child(crate::theme::single_line(model_trigger))
                         .when_some(effort, |button, effort| {
                             button
                                 .gap_2()
-                                .child(effort_glyph(&effort, self.effort_levels(), theme))
+                                .when(!effort.is_empty(), |button| {
+                                    button.child(effort_glyph(&effort, self.effort_levels(), theme))
+                                })
                                 .when(
-                                    matches!(effort.as_str(), "max" | "ultra" | "ultracode"),
+                                    matches!(effort.as_str(), "max" | "ultra"),
                                     |button| {
                                         button.child(subdued(
                                             effort,
@@ -330,6 +342,7 @@ impl RootView {
                                     },
                                 )
                         })
+                        .when(ultracode, |button| button.child(subdued("ultracode", theme)))
                         .on_click(cx.listener(
                             |this, _: &ClickEvent, _, cx| {
                                 this.toggle_composer_menu(ComposerMenu::Model);
@@ -337,38 +350,33 @@ impl RootView {
                             },
                         )),
                     )
-                    .when(self.composer_menu == Some(ComposerMenu::Model), |trigger| {
-                        let max_height = self.model_anchor.get().map_or(
-                            window.viewport_size().height * 0.45,
-                            |bounds| (bounds.top() - px(16.)).max(px(0.)),
-                        );
-                        // チップの左端はモデル名の長さで動くので、位置の変わらない右端に合わせて開く。
-                        trigger.child(popup_above(
-                            Corner::BottomRight,
-                            self.render_model_picker(
-                                max_height,
-                                window.viewport_size().width - px(16.),
+                    .when(
+                        matches!(
+                            permission_display,
+                            PermissionDisplay::Label | PermissionDisplay::Icon
+                        ),
+                        |group| {
+                            group.child(self.render_permission_trigger(
+                                permission_display == PermissionDisplay::Label,
+                                ComposerMenu::Approval,
                                 cx,
-                            ),
+                            ))
+                        },
+                    )
+                    .when(permission_display == PermissionDisplay::Overflow, |group| {
+                        group.child(self.render_permission_trigger(false, ComposerMenu::Overflow, cx))
+                    })
+                    .when(self.composer_menu == Some(ComposerMenu::Model), |trigger| {
+                        if self.picker.location_open {
+                            return trigger.child(self.composer_popover(Corner::BottomRight, self.location_panel(cx)));
+                        }
+                        // モデル名や承認方法の幅で動かない右端に合わせて開く。
+                        trigger.child(self.composer_popover(
+                            Corner::BottomRight,
+                            self.render_model_picker(window.viewport_size().width - SP_2 * 2., cx),
                         ))
                     }),
             )
-            .when(
-                matches!(
-                    permission_display,
-                    PermissionDisplay::Label | PermissionDisplay::Icon
-                ),
-                |bar| {
-                    bar.child(self.render_permission_trigger(
-                        permission_display == PermissionDisplay::Label,
-                        ComposerMenu::Approval,
-                        cx,
-                    ))
-                },
-            )
-            .when(permission_display == PermissionDisplay::Overflow, |bar| {
-                bar.child(self.render_permission_trigger(false, ComposerMenu::Overflow, cx))
-            })
             .when(self.composer_remote().is_none(), |bar| {
                 let mode = self.composer.send_mode_label();
                 let queue = self.composer.send_mode == "queue";
@@ -420,11 +428,22 @@ impl RootView {
         let (glyph, tooltip, command) = if pending {
             (Icon::LoaderCircle, "送信中".to_owned(), "composer.send")
         } else if interrupt {
-            (Icon::Square, "中断".to_owned(), "thread.interrupt")
+            (Icon::Square, "止める".to_owned(), "thread.interrupt")
         } else {
             (Icon::ArrowUp, format!("送信 · {}", keys::plus("Enter")), "composer.send")
         };
-        icon_button("composer-send", glyph, tooltip, ButtonVariant::Primary, false, ready || interrupt, theme)
+        let enabled = ready || interrupt;
+        let variant = if ready { ButtonVariant::Primary } else { ButtonVariant::Ghost };
+        let color = if ready { theme.on_accent } else if interrupt { theme.fg[0] } else { theme.fg[2] };
+        crate::ui::button_shell("composer-send", variant, false, enabled, theme)
+            .size(CONTROL_SM_H + crate::theme::text_units(f32::from(crate::theme::SP_HALF)))
+            .flex_shrink_0().px_0().rounded(R_FULL)
+            .when(!enabled, |button| button.bg(rgb(theme.bg[2])).opacity(1.))
+            .tooltip(crate::theme::tooltip(tooltip))
+            .child(crate::ui::surface_motion(
+                (if pending { "sending" } else if interrupt { "stop" } else { "send" }, usize::from(ready)),
+                icon(glyph, SP_4, color), MOTION_FAST, px(0.),
+            ))
             .debug_selector(|| "composer-send".into())
             .when(pending, |button| button.debug_selector(|| "composer-send-pending".into()))
             .when(ready || interrupt, |button| {
@@ -460,7 +479,8 @@ impl RootView {
                     ButtonVariant::Ghost, self.composer_menu == Some(menu), true, theme,
                 )
                 .debug_selector(|| "composer-approval".into())
-                .when(show_label, |button| button.w_auto().px_2().child(label))
+                .when(show_label, |button| button.w_auto().min_w_0().px(SP_2)
+                    .child(chip_label(label)))
                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                     this.toggle_composer_menu(menu);
                     this.ensure_focus(cx).focus(window);
@@ -468,11 +488,13 @@ impl RootView {
                 })),
             )
             .when(self.composer_menu == Some(menu), |trigger| {
-                trigger.child(popup_above(
+                trigger.child(self.composer_popover(
                     Corner::BottomRight,
                     popup_surface("composer-permissions-popup", theme)
                         .debug_selector(|| "composer-permissions-popup".into())
-                        .w(px(300.))
+                        .w(MENU_W_MAX)
+                        .p(SP_1)
+                        .overflow_y_scroll()
                         .child(self.render_permission_section(true, cx)),
                 ))
             })
@@ -492,178 +514,63 @@ impl RootView {
         let active_description = permission_description(provider, focused_mode);
         if details {
             return div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .p_2()
-                .child(div().px_2().pb_1().child(subdued("承認方法", theme)))
+                .flex().flex_col().flex_shrink_0()
                 .children(modes.into_iter().enumerate().map(|(index, mode)| {
                     let selected = mode == current;
                     let focused = self.picker.focus == PickerFocus::Permissions
-                        && self.picker.permission_highlight == index;
-                    let label = permission_label(provider, &mode);
-                    let description = permission_description(provider, &mode);
-                    let glyph = permission_icon(&mode);
-                    div()
-                        .id(("permission", index))
+                        && self.picker.permission_highlight == index && !selected;
+                    crate::ui::menu_row(("permission", index), Some(permission_icon(&mode)),
+                        permission_label(provider, &mode), selected, can_change, theme)
                         .debug_selector(move || format!("permission-option-{index}"))
-                        .w_full()
-                        .min_w_0()
-                        .px_2()
-                        .py(px(6.))
-                        .rounded(crate::theme::R_SM)
-                        .border_1()
-                        .border_color(if focused {
-                            rgb(theme.ring)
-                        } else {
-                            gpui::rgba(0x0000_0000)
-                        })
-                        .flex()
-                        .items_start()
-                        .gap_2()
-                        .when(selected, |row| row.bg(rgb(theme.bg[2])))
-                        .when(can_change, |row| {
-                            row.cursor_pointer()
-                                .hover(|style| style.bg(rgb(theme.bg[2])))
-                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                    this.set_composer_permission(mode.clone());
-                                    this.focus_composer();
-                                    cx.notify();
-                                }))
-                        })
-                        .when(!can_change, |row| row.cursor_default())
-                        .child(
-                            div()
-                                .pt(px(2.))
-                                .flex_shrink_0()
-                                .child(crate::ui::icon(
-                                    glyph,
-                                    px(14.),
-                                    if selected { theme.accent } else { theme.fg[1] },
-                                )),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .flex_1()
-                                .min_w_0()
-                                .gap(px(2.))
-                                .child(
-                                    div()
-                                        .text_size(crate::theme::TEXT_XS)
-                                        .text_color(rgb(theme.fg[0]))
-                                        .when(selected, |row| {
-                                            row.font_weight(gpui::FontWeight::SEMIBOLD)
-                                        })
-                                        .child(label),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(crate::theme::TEXT_MICRO)
-                                        .text_color(rgb(theme.fg[2]))
-                                        .child(description),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .w(px(14.))
-                                .pt(px(1.))
-                                .flex_shrink_0()
-                                .flex()
-                                .justify_end()
-                                .text_size(crate::theme::TEXT_XS)
-                                .text_color(rgb(theme.accent))
-                                .children(selected.then_some("✓")),
-                        )
+                        .flex_shrink_0()
+                        .when(focused, |row| row.bg(rgb(theme.bg[2])))
+                        .tooltip(crate::theme::tooltip(permission_description(provider, &mode)))
+                        .when(can_change, |row| row.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.set_composer_permission(mode.clone());
+                            this.focus_composer();
+                            cx.notify();
+                        })))
                 }))
                 .into_any_element();
         }
+        let segments = crate::ui::segment_control("permission-segments", theme);
         div()
             .flex()
             .flex_col()
             .gap_1()
             .p_2()
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .min_w_0()
-                    .child(subdued("承認方法", theme))
-                    .child(
-                        crate::theme::single_line(active_description)
-                            .text_size(crate::theme::TEXT_MICRO)
-                            .text_color(rgb(theme.fg[2])),
-                    ),
-            )
-            .child(
-                div().flex().flex_wrap().w_full().min_w_0().gap_1().children(
+                segments.row(
                     modes.into_iter().enumerate().map(|(index, mode)| {
                         let selected = mode == current;
                         let focused = self.picker.focus == PickerFocus::Permissions
                             && self.picker.permission_highlight == index;
                         let label = permission_label(provider, &mode);
-                        div()
-                            .id(("permission", index))
+                        segments.item(("permission", index), label, selected, can_change)
                             .debug_selector(move || format!("permission-option-{index}"))
-                            .h(px(28.))
                             .flex_grow()
-                            .min_w_0()
-                            .px_2()
-                            .rounded(crate::theme::R_SM)
-                            .border_1()
-                            .border_color(if focused {
-                                rgb(theme.ring)
-                            } else if selected {
-                                rgb(theme.line_strong)
-                            } else {
-                                gpui::rgba(0x0000_0000)
-                            })
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .gap_1()
-                            .when(selected, |row| {
-                                row.bg(rgb(theme.bg[2]))
-                                    .text_color(rgb(theme.fg[0]))
-                                    .child(crate::theme::dot(theme.accent))
-                            })
-                            .when(!selected, |row| {
-                                row.bg(gpui::rgba(0x0000_0000))
-                                    .text_color(rgb(theme.fg[1]))
-                            })
-                            .child(crate::theme::single_line(label.to_owned())
-                                .text_size(crate::theme::TEXT_XS)
-                                .when(selected, |label| label.font_weight(gpui::FontWeight::SEMIBOLD)))
+                            .when(focused, |row| row.border_color(rgb(theme.ring)))
                             .tooltip(crate::theme::tooltip(permission_description(provider, &mode)))
-                            .when(can_change, |row| {
-                                row.cursor_pointer()
-                                    .hover(|style| {
-                                        style.bg(rgb(theme.bg[2])).text_color(rgb(theme.fg[0]))
-                                    })
-                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                        this.set_composer_permission(mode.clone());
-                                        cx.notify();
-                                    }))
-                            })
-                            .when(!can_change, |row| row.cursor_default())
+                            .when(can_change, |row| row.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.set_composer_permission(mode.clone());
+                                cx.notify();
+                            })))
                     }),
-                ),
+                ).w_full().min_w_0(),
             )
+            .child(crate::theme::single_line(active_description)
+                .text_size(crate::theme::TEXT_XS).text_color(rgb(theme.fg[1])))
             .into_any_element()
     }
 
-    fn render_model_picker(&self, max_height: Pixels, max_width: Pixels, cx: &mut Context<Self>) -> gpui::AnyElement {
-        if self.picker.location_open {
-            return self.render_location_picker(cx).into_any_element();
-        }
+    fn render_model_picker(&self, max_width: Pixels, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let theme = Theme::current();
         let tabs = self.composer_provider_tabs();
+        let missing = tabs.iter().any(|entry| entry.missing);
         let rows = self.current_model_rows();
+        let empty = rows.is_empty();
         let effort_column = self.picker_effort_model(&rows)
-            .filter(|(_, row)| !row.model.efforts.is_empty())
+            .filter(|(_, row)| !row.model.efforts.is_empty() || !row.model.service_tiers.is_empty())
             .map(|(index, row)| self.render_effort_column(index, row, rows.clone(), theme, cx));
         let query = &self.picker.query;
         let searching = !query.trim().is_empty();
@@ -675,8 +582,8 @@ impl RootView {
             .and_then(|id| catalog.get(id.as_str(), &location));
         let status = match entry.map(|entry| entry.state) {
             Some(ModelState::Loading) => Some("読み込み中…".to_owned()),
-            Some(ModelState::Unavailable) => Some(entry.and_then(|entry| entry.failure_label())
-                .unwrap_or_else(|| "モデル一覧の取得に失敗".into())),
+            Some(ModelState::Unavailable) if entry.is_some_and(|entry| entry.failure.as_deref() == Some("not_installed")) => None,
+            Some(ModelState::Unavailable) => Some("モデル一覧を取得できません".into()),
             None if catalog.refreshing => Some("読み込み中…".into()),
             _ => None,
         };
@@ -716,22 +623,21 @@ impl RootView {
                     .collect()
             }),
         )
+        .with_sizing_behavior(ListSizingBehavior::Infer)
         .track_scroll(self.picker.scroll.clone())
-        .flex_1()
+        .flex_grow()
         .w_full()
         .min_h_0();
 
-        let popup_w = px(548.).min(max_width);
-        let rail_w = if f32::from(popup_w) < 420. { px(124.) } else { px(156.) };
+        let popup_w = WIDE_W.min(max_width);
+        let rail_w = (crate::theme::MENU_W_MIN - SP_2 - SP_3).min(popup_w / 3.);
         popup_surface("model-picker-popup", theme)
             .debug_selector(|| "model-picker-popup".into())
             .w(popup_w)
-            .max_w(max_width)
-            .max_h(max_height)
             .child(
                 div()
                     .flex()
-                    .h(px(346.))
+                    .max_h(px(346.))
                     .min_h_0()
                     .min_w_0()
                     .when(!searching, |pane| {
@@ -748,9 +654,10 @@ impl RootView {
                                 .p_1()
                                 .gap_1()
                                 .child({
-                                    let label = format!("{} ▾", self.composer_location_label());
+                                    let label = self.composer_location_label();
                                     let hint = if self.new_composer() { "場所を選ぶ" } else { "新規スレッドの場所を選ぶ" };
                                     toolbar_button("model-picker-place", &label, hint, theme)
+                                        .child(crate::ui::icon(Icon::ChevronDown, px(14.), theme.fg[1]))
                                         .debug_selector(|| "model-picker-place".into())
                                         .w_full().min_w_0().flex_shrink_0()
                                         .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
@@ -759,15 +666,59 @@ impl RootView {
                                         }))
                                 })
                                 .child(div().id("picker-provider-scroll").flex().flex_col()
-                                .flex_1().min_h_0().gap_1().overflow_y_scroll()
+                                .flex_grow().min_h_0().gap_1().overflow_y_scroll()
+                                .when(self.picker.account_target.as_ref().is_some_and(|target| target.location == location)
+                                    && (self.new_composer() || self.picker.thread_account.as_ref().is_some_and(|account| Some(&account.provider) == tab.as_ref()))
+                                    && tab.as_ref().is_some_and(|id| hisyocode_core::account_profiles::supported(id.as_str())), |pane| {
+                                    let Some(provider) = tab.as_ref() else { return pane; };
+                                    let Some(names) = self.picker.account_profiles.get(provider.as_str()) else { return pane; };
+                                    let fresh = self.new_composer();
+                                    let selected = if fresh {
+                                        self.new_thread.account_profile.as_deref().filter(|_| self.new_thread.provider.as_ref() == Some(provider))
+                                    } else {
+                                        self.picker.thread_account.as_ref().and_then(|account| account.current.as_deref())
+                                    };
+                                    if names.is_empty() && selected.is_none() { return pane; }
+                                    pane.child(div().px_2().pt_1().text_size(crate::theme::TEXT_XS).text_color(rgb(theme.fg[2])).child("アカウント"))
+                                    .children(std::iter::once(None).chain(names.iter().cloned().map(Some)).enumerate().map(|(index, name)| {
+                                        let is_selected = name.as_deref() == selected;
+                                        let label = self.account_label(provider.as_str(), name.as_deref());
+                                        let provider = provider.clone();
+                                        let selector = format!("{}-profile-{index}", provider.as_str());
+                                        crate::ui::menu_row(("account-profile", index), None, label, is_selected, true, theme)
+                                            .debug_selector(move || selector)
+                                            .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                                                if !fresh {
+                                                    if let Err(error) = root.switch_thread_account(name.clone()) {
+                                                        root.fill.announce(hisyocode_core::announce::error(&error));
+                                                        root.last_error = Some(error);
+                                                    }
+                                                    cx.notify();
+                                                    return;
+                                                }
+                                                if provider.as_str() == "claude" {
+                                                    if let Err(error) = hisyocode_core::account_profiles::remember_claude(
+                                                        &hisyocode_core::sys::home_dir(), &root.composer_location(), name.as_deref(),
+                                                    ) {
+                                                        root.last_error = Some(error);
+                                                        cx.notify();
+                                                        return;
+                                                    }
+                                                }
+                                                if root.composer_provider().as_ref() != Some(&provider) {
+                                                    root.new_thread.provider = Some(provider.clone());
+                                                    root.composer.set_model(None);
+                                                    root.composer.effort = None;
+                                                }
+                                                root.new_thread.provider = Some(provider.clone());
+                                                root.new_thread.account_profile = name.clone();
+                                                root.remember_fresh_choice();
+                                                cx.notify();
+                                            }))
+                                    }))
+                                })
                                 .child(
-                                    menu_row("picker-favorites", theme)
-                                        .text_size(crate::theme::TEXT_XS)
-                                        .cursor_pointer()
-                                        .child("★ お気に入り")
-                                        .when(self.picker.favorites, |row| {
-                                            row.bg(rgb(theme.bg[2])).text_color(rgb(theme.accent))
-                                        })
+                                    crate::ui::menu_row("picker-favorites", Some(Icon::Star), "お気に入り", self.picker.favorites, true, theme)
                                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                             this.browse_provider(None);
                                             this.picker.focus = PickerFocus::Search;
@@ -775,40 +726,25 @@ impl RootView {
                                         })),
                                 )
                                 .child(div().h(px(1.)).flex_shrink_0().bg(rgb(theme.line)))
-                                .children(tabs.into_iter().map(|entry| {
+                                .children(tabs.iter().filter(|entry| !entry.missing).cloned().map(|entry| {
                                     let id = entry.id;
                                     let selected = entry.disabled.is_none()
                                         && !self.picker.favorites && tab.as_ref() == Some(&id);
                                     let label = crate::live::provider_label(id.as_str());
-                                    menu_row(SharedString::from(format!("picker-{}", id.0)), theme)
+                                    crate::ui::menu_row_shell(SharedString::from(format!("picker-{}", id.0)),
+                                        entry.disabled.is_none(), theme).flex_shrink_0().min_w_0()
                                         .debug_selector({
                                             let name = format!("picker-provider-{}", id.0);
                                             move || name.clone()
                                         })
-                                        .h(px(42.))
                                         .justify_between()
-                                        .text_size(crate::theme::TEXT_XS)
+                                        .text_size(TEXT_SM)
                                         .tooltip(crate::theme::tooltip(
                                             entry.disabled.as_deref().unwrap_or(label).to_string(),
                                         ))
-                                        .children(crate::ui::provider_logo(id.as_str(), px(14.)))
-                                        .child(div().flex().flex_col().flex_1().min_w_0()
-                                            .child(crate::theme::single_line(label.to_owned()))
-                                            .when_some(entry.disabled.clone().filter(|_| entry.missing), |col, note| {
-                                                col.child(div().text_color(rgb(theme.fg[2]))
-                                                    .text_size(crate::theme::TEXT_MICRO)
-                                                    .child(crate::theme::single_line(note)))
-                                            }))
-                                        .when(selected, |row| {
-                                            row.bg(rgb(theme.bg[2])).child(
-                                                div()
-                                                    .w(px(3.))
-                                                    .h(px(16.))
-                                                    .flex_shrink_0()
-                                                    .rounded(px(2.))
-                                                    .bg(rgb(theme.accent)),
-                                            )
-                                        })
+                                        .children(crate::ui::provider_logo(id.as_str(), SP_4))
+                                        .child(crate::theme::single_line(label.to_owned()).flex_1().min_w_0())
+                                        .when(selected, |row| row.child(icon(Icon::Check, SP_4, theme.fg[0])))
                                         .when(
                                             selected && self.picker.focus == PickerFocus::Providers,
                                             |row| row.border_color(rgb(theme.ring)),
@@ -823,7 +759,20 @@ impl RootView {
                                                 },
                                             ))
                                         })
-                                }))),
+                                }))
+                                .when(missing, |pane| pane.child(crate::ui::section_heading("未インストール", theme))
+                                    .children(tabs.iter().filter(|entry| entry.missing).map(|entry| {
+                                        let id = &entry.id;
+                                        let label = crate::live::provider_label(id.as_str());
+                                        crate::ui::menu_row_shell(SharedString::from(format!("picker-{}", id.0)), false, theme)
+                                            .debug_selector({
+                                                let name = format!("picker-provider-{}", id.0);
+                                                move || name.clone()
+                                            })
+                                            .flex_shrink_0().min_w_0()
+                                            .children(crate::ui::provider_logo(id.as_str(), SP_4))
+                                            .child(crate::theme::single_line(label.to_owned()).flex_1().min_w_0())
+                                    })))),
                         )
                     })
                     .child(
@@ -847,8 +796,11 @@ impl RootView {
                                 theme,
                                 cx,
                             ))
-                            .child(list)
-                            .when_some(status, |pane, status| pane.child(subdued(status, theme))),
+                            .when(!empty, |pane| pane.child(list))
+                            .when(empty, |pane| pane.child(crate::ui::empty_message(
+                                Some(status.unwrap_or_else(|| if searching { "見つかりません" } else { "選べるモデルがありません" }.into()).into()),
+                                theme,
+                            ))),
                     )
                     .children(effort_column),
             )
@@ -861,7 +813,6 @@ impl RootView {
                         .child(self.render_permission_section(false, cx)),
                 )
             })
-            .into_any_element()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -885,7 +836,7 @@ impl RootView {
             PickerRow::Group(name, expanded, len) => button
                 .cursor_pointer()
                 .text_color(rgb(theme.fg[1]))
-                .child(if *expanded { "▾" } else { "▸" })
+                .child(crate::ui::animated_disclosure_icon(*expanded, px(14.), theme.fg[1]))
                 .child(crate::theme::single_line(name.clone()).flex_1())
                 .child(subdued(len.to_string(), theme))
                 .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
@@ -935,7 +886,7 @@ impl RootView {
                                 row.child(subdued("既定", theme))
                             })
                             .when(current, |row| {
-                                row.child(div().text_color(rgb(theme.accent)).child("✓"))
+                                row.child(div().text_color(rgb(theme.fg[0])).child(crate::ui::icon(Icon::Check, px(14.), theme.fg[0])))
                             })
                             .when(enabled, |row| {
                                 row.child(
@@ -953,7 +904,7 @@ impl RootView {
                                         } else {
                                             "お気に入りに入れる"
                                         }))
-                                        .child(if favorite { "★" } else { "☆" })
+                                        .child(crate::ui::favorite_icon(favorite, px(14.), if favorite { theme.warn } else { theme.fg[2] }))
                                         .on_click(cx.listener(
                                             move |root, _: &ClickEvent, _, cx| {
                                                 cx.stop_propagation();
@@ -1000,6 +951,7 @@ impl RootView {
     ) -> impl IntoElement {
         let chosen = self.chosen_effort();
         let selected = row.model.effort_or_default(chosen.as_deref());
+        let selected_ultracode = self.chosen_ultracode();
         let levels = &row.model.efforts;
         let can_edit = self.new_composer() || self.live_model_options_supported();
         div()
@@ -1012,9 +964,7 @@ impl RootView {
             .flex_col()
             .gap_1()
             .p_2()
-            .border_l_1()
-            .border_color(rgb(theme.line))
-            .bg(Theme::mix(theme.bg[2], theme.card, 42))
+            .bg(rgb(theme.bg[2]))
             .child(
                 crate::theme::single_line(row.model.display_name().to_owned())
                     .font_weight(gpui::FontWeight::SEMIBOLD)
@@ -1031,7 +981,7 @@ impl RootView {
                     .child(effort_glyph(level, levels, theme))
                     .child(div().flex_1().child(row.model.effort_label(level).to_owned()))
                     .when(default, |row| row.child(subdued("既定", theme)))
-                    .when(current, |row| row.text_color(rgb(theme.accent)).child("✓"))
+                    .when(current, |row| row.text_color(rgb(theme.fg[0])).child(crate::ui::icon(Icon::Check, px(14.), theme.fg[0])))
                     .when(
                         self.picker.focus == PickerFocus::Effort
                             && self.picker.effort_highlight == index,
@@ -1054,6 +1004,50 @@ impl RootView {
                         ))
                     })
             }))
+            .when(row.provider.as_str() == "codex" && !row.model.service_tiers.is_empty(), |column| {
+                let selected = self.chosen_speed().filter(|tier| row.model.service_tiers.contains(tier)).unwrap_or(CodexSpeed::Normal);
+                column.child(subdued("速度", theme)).children(
+                    std::iter::once(CodexSpeed::Normal).chain(row.model.service_tiers.iter().copied())
+                        .enumerate().map(|(index, speed)| {
+                            let row = row.clone();
+                            let rows = current_rows.clone();
+                            menu_row(("codex-speed", index), theme)
+                                .child(div().flex_1().child(speed.label()))
+                                .when(selected == speed, |button| button.child(crate::ui::icon(Icon::Check, px(14.), theme.fg[0])))
+                                .when(can_edit, |button| button.cursor_pointer().on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                                    if root.model_rows_current(&rows) {
+                                        root.pick_speed(row_index, &row, speed);
+                                        cx.notify();
+                                    }
+                                })))
+                        })
+                )
+            })
+            .when(supports_ultracode(row.provider.as_str(), &row.model), |column| {
+                let on = selected_ultracode;
+                let row = row.clone();
+                column
+                    .child(div().h(px(1.)).my_1().flex_shrink_0().bg(rgb(theme.line)))
+                    .child(
+                        menu_row("effort-ultracode", theme)
+                            .debug_selector(|| "effort-ultracode".into())
+                            .tooltip(crate::theme::tooltip("xhigh 以上の思考量で、ワークフローを積極的に使う"))
+                            .child(div().flex_1().child("ultracode"))
+                            .child(crate::ui::toggle_switch("effort-ultracode-switch", "ultracode", on, theme))
+                            .when(on, |row| row.text_color(rgb(theme.fg[0])))
+                            .when(!can_edit, |row| row.opacity(0.48))
+                            .when(can_edit, |button| {
+                                button.cursor_pointer().on_click(cx.listener(
+                                    move |root, _: &ClickEvent, _, cx| {
+                                        if root.model_rows_current(&current_rows) {
+                                            root.toggle_model_ultracode(row_index, &row);
+                                            cx.notify();
+                                        }
+                                    },
+                                ))
+                            }),
+                    )
+            })
     }
 
     fn render_picker_field(
@@ -1073,13 +1067,7 @@ impl RootView {
             .px_2()
             .gap_2()
             .child(
-                div()
-                    .text_color(rgb(theme.fg[2]))
-                    .child(if id == "model-picker-search" {
-                        "⌕"
-                    } else {
-                        "›"
-                    }),
+                crate::ui::icon(Icon::Search, px(14.), theme.fg[2]),
             )
             .child(
                 input_field(&self.text_input, if id == "model-picker-search" {
@@ -1088,6 +1076,15 @@ impl RootView {
                     InputField::Folder
                 }, query, placeholder, cx),
             )
+            .when(!query.is_empty(), |field| field.child(
+                crate::ui::icon_close_button("picker-search-clear", "検索をクリア", theme)
+                    .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
+                        root.set_picker_query(String::new());
+                        root.picker.focus = PickerFocus::Search;
+                        root.ensure_focus(cx).focus(window);
+                        cx.notify();
+                    })),
+            ))
             .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
                 root.picker.focus = PickerFocus::Search;
                 cx.notify();
@@ -1139,7 +1136,8 @@ impl RootView {
             .then(|| self.current_workspace()).flatten();
         let height = window.viewport_size().height;
         let (above, below) = self.folder_anchor.get().map_or((height * 0.48, px(0.)), |bounds| {
-            ((bounds.top() - px(8.)).max(px(0.)), (height - bounds.bottom() - px(8.)).max(px(0.)))
+            ((bounds.top() - SP_2 - SP_1_5).max(px(0.)),
+                (height - bounds.bottom() - SP_2 - SP_1_5).max(px(0.)))
         });
         let desired = workspace.map_or(px(640.), |workspace| {
             px(104. + workspace.additional_folders.len() as f32 * 44.)
@@ -1150,8 +1148,8 @@ impl RootView {
             .debug_selector(|| "folder-picker-popup".into())
             .absolute().left_0()
             .w(if workspace.is_some() { px(360.) } else { FOLDER_PICKER_W }).min_w_full()
-            .when(opens_below, |pane| pane.top(gpui::relative(1.)).mt(px(4.)))
-            .when(!opens_below, |pane| pane.bottom(gpui::relative(1.)).mb(px(4.)))
+            .when(opens_below, |pane| pane.top(gpui::relative(1.)).mt(SP_1_5))
+            .when(!opens_below, |pane| pane.bottom(gpui::relative(1.)).mb(SP_1_5))
             .max_h(max_height)
             .when_some(workspace, |pane, workspace| {
                 pane.child(self.render_workspace_folder_picker(workspace, theme, cx))
@@ -1160,7 +1158,9 @@ impl RootView {
                 pane.overflow_y_scroll()
                     .child(self.render_folder_browser("fresh-folder-browser", Some(max_height), theme, cx))
             });
-        deferred(pane).with_priority(2)
+        deferred(crate::ui::surface_motion("folder-picker-motion", pane, crate::theme::MOTION_POP,
+            if opens_below { -crate::theme::MOTION_SHIFT } else { crate::theme::MOTION_SHIFT }))
+            .with_priority(crate::theme::Z_POPOVER)
     }
 
     fn render_workspace_folder_picker(
@@ -1179,7 +1179,7 @@ impl RootView {
                     .when(self.picker.highlight == Some(index), |row| row.border_color(rgb(theme.ring)))
                     .child(workspace_folder_details(path, index == 0, None, theme))
                     .when(selected, |row| row.child(div().flex_shrink_0()
-                        .text_size(crate::theme::TEXT_XS).text_color(rgb(theme.accent)).child("✓")))
+                        .text_size(crate::theme::TEXT_XS).text_color(rgb(theme.fg[0])).child(crate::ui::icon(Icon::Check, px(14.), theme.fg[0]))))
                     .tooltip(crate::theme::tooltip(choice.clone()))
                     .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
                         root.select_browser_folder(choice.clone());
@@ -1307,7 +1307,11 @@ impl RootView {
             })
     }
 
-    pub(in crate::root) fn render_location_picker(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(in crate::root) fn render_location_picker(&self, corner: Corner, cx: &mut Context<Self>) -> impl IntoElement {
+        trigger_popover(corner, self.location_panel(cx), None)
+    }
+
+    fn location_panel(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let theme = Theme::current();
         let mut locations: Vec<_> = self.live.locations.iter().cloned().map(|location| {
             (None, crate::live::location_label(&location), true, location)
@@ -1323,10 +1327,10 @@ impl RootView {
             }
         }
         popup_surface("location-picker-popup", theme)
-            .w(px(280.))
-            .max_h(px(256.))
+            .debug_selector(|| "location-picker-popup".into())
+            .w(MENU_W_MAX)
             .overflow_y_scroll()
-            .p_2()
+            .p(SP_1)
             .children(locations.into_iter().enumerate().map(
                 |(row, (remote, label, connected, location))| {
                     let selected = self.workspace_editor.as_ref().map_or_else(
@@ -1334,12 +1338,9 @@ impl RootView {
                             && self.composer_location() == location,
                         |editor| editor.draft.remote == remote && editor.draft.location == location,
                     );
-                    menu_row(("fresh-location", row), theme)
-                        .child(crate::theme::single_line(label).flex_1())
-                        .when(selected, |row| row.text_color(rgb(theme.accent)).child("✓"))
-                        .when(!connected, |row| {
-                            row.opacity(0.48).child(subdued("切断中", theme))
-                        })
+                    crate::ui::menu_row(("fresh-location", row), None, label, selected, connected, theme)
+                        .flex_shrink_0()
+                        .when(!connected, |row| row.tooltip(crate::theme::tooltip("接続していません")))
                         .when(connected, |row| {
                             row.cursor_pointer().on_click(cx.listener(
                                 move |root, _: &ClickEvent, _, cx| {
@@ -1377,7 +1378,7 @@ impl RootView {
         let workspace = self.current_workspace();
         let heading = || div().id("fresh-heading").debug_selector(|| "fresh-heading".into())
             .font_weight(gpui::FontWeight::SEMIBOLD).mb_4()
-            .text_size(crate::theme::text_units(26.)).child(workspace
+            .text_size(TEXT_TITLE).child(workspace
                 .map_or_else(|| "新規スレッド".into(), |workspace| format!("新規スレッド · {}", workspace.name)));
         div()
             .id("fresh-chat").debug_selector(|| "fresh-chat".into())
@@ -1415,7 +1416,6 @@ impl RootView {
                         .child(super::command_button(cx, "repo.clone", "リポジトリを複製", theme))
                         .child(super::command_button(cx, "repo.init", "リポジトリを新規作成", theme)))),
             ))
-            .when(terminal_open, |chat| chat.child(self.render_project_terminal(window, cx)))
             .when_some(self.repo_message.as_ref(), |hero, message| {
                 hero.child(
                     div()
@@ -1433,19 +1433,19 @@ impl RootView {
                     .px(crate::theme::SP_4)
                     .pb(crate::theme::SP_6)
                     .flex_shrink_0()
-                    .max_w(crate::theme::CHAT_W)
-                    .child(self.render_fresh_git_controls(cx))
-                    .child(self.render_fresh_context(window, cx))
-                    .children(self.render_workspace_folder_notice(theme))
-                    .child(self.render_composer_notices(cx))
-                    .child(div().relative().children(composer_popups).child(composer)),
+                    .child(div().flex().flex_col().w_full().max_w(CHAT_W).mx_auto()
+                        .child(self.render_fresh_context(window, cx))
+                        .children(self.render_workspace_folder_notice(theme))
+                        .child(self.render_composer_notices(px(self.window_widths(window).content), cx))
+                        // 折り返す下書きでも操作の行を入力欄の幅に合わせる。会話画面と同じく flex の列にする。
+                        .child(div().relative().flex().flex_col().children(composer_popups).child(composer))),
             )
     }
 
     pub(in crate::root) fn render_fresh_context(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::current();
         let folder = self.new_thread.cwd.trim();
-        let folder_display = if folder.is_empty() { "フォルダを選ぶ".into() } else { workspaces::folder_name(folder) };
+        let folder_display = if folder.is_empty() { "フォルダを選んでください".into() } else { workspaces::folder_name(folder) };
         let folder_label = format!("fresh-folder-label-{folder_display}");
         let location = self.composer_location_label();
         let folder_anchor = self.folder_anchor.clone();
@@ -1454,7 +1454,8 @@ impl RootView {
         div()
             .flex()
             .items_center()
-            .gap_1()
+            .gap(SP_2)
+            .pl(SP_2)
             .w_full()
             .min_w_0()
             .child(
@@ -1471,18 +1472,14 @@ impl RootView {
                     .id("fresh-folder-anchor")
                     .debug_selector(move || folder_label.clone())
                     .child(
-                        toolbar_button(
-                            "fresh-folder",
-                            &format!("▱  {folder_display}  ▾"),
-                            if folder.is_empty() {
-                                "フォルダを選ぶ"
-                            } else {
-                                folder
-                            },
-                            theme,
-                        )
+                        crate::ui::button_shell("fresh-folder", ButtonVariant::Ghost, false, true, theme)
+                        .h(CONTROL_SM_H).px(SP_2).min_w_0()
+                        .max_w(crate::theme::MENU_W_MIN)
                         .debug_selector(|| "fresh-folder".into())
-                        .min_w_0().w(px(320.)).max_w_full()
+                        .tooltip(crate::theme::tooltip(if folder.is_empty() { "フォルダを選んでください" } else { folder }.to_owned()))
+                        .child(icon(Icon::Folder, SP_4, theme.fg[1]))
+                        .child(chip_label(folder_display))
+                        .child(icon(Icon::ChevronDown, SP_3, theme.fg[1]))
                         .on_click(
                             cx.listener(|root, _: &ClickEvent, _, cx| {
                                 root.open_folder_picker();
@@ -1500,14 +1497,13 @@ impl RootView {
                     .min_w_0()
                     .flex_shrink()
                     .child(
-                        toolbar_button(
-                            "fresh-place",
-                            &format!("{location}  ▾"),
-                            "場所を選ぶ",
-                            theme,
-                        )
-                        .min_w_0()
-                        .max_w(px(144.))
+                        crate::ui::button_shell("fresh-place", ButtonVariant::Ghost, false, true, theme)
+                        .h(CONTROL_SM_H).px(SP_2).min_w_0()
+                        .max_w(crate::theme::MENU_W_MIN)
+                        .tooltip(crate::theme::tooltip("場所を選ぶ"))
+                        .child(icon(Icon::Globe, SP_4, theme.fg[1]))
+                        .child(chip_label(location))
+                        .child(icon(Icon::ChevronDown, SP_3, theme.fg[1]))
                         .on_click(
                             cx.listener(|root, _: &ClickEvent, _, cx| {
                                 root.toggle_composer_menu(ComposerMenu::Location);
@@ -1518,16 +1514,11 @@ impl RootView {
                     .when(
                         self.workspace_editor.is_none() && self.composer_menu == Some(ComposerMenu::Location),
                         |trigger| {
-                            trigger.child(popup_above(Corner::BottomLeft, self.render_location_picker(cx)))
+                            trigger.child(self.composer_popover(Corner::BottomLeft, self.location_panel(cx)))
                         },
                     ),
             )
-            .child(div().flex_1())
-            .child(self.render_permission_trigger(
-                true,
-                ComposerMenu::Approval,
-                cx,
-            ))
+            .child(self.render_fresh_git_controls(cx))
     }
 }
 

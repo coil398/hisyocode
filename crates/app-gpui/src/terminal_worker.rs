@@ -8,7 +8,7 @@ use gpui::SharedString;
 use hisyocode_core::dlog;
 use hisyocode_core::terminal::{
     display_lines, ProjectTerminal, Terminal, TerminalColor, TerminalCursorShape, TerminalFlags,
-    TerminalNamedColor,
+    TerminalMode, TerminalNamedColor,
 };
 
 use super::project_terminal::CitationDestination;
@@ -18,7 +18,7 @@ const LOGIN_TICK: Duration = Duration::from_millis(500);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Target {
-    Project(String, usize),
+    Panel(Option<String>, usize),
     Login(usize),
 }
 
@@ -33,6 +33,7 @@ pub(super) enum Event {
     Frame(Frame),
     Error(String),
     Closed(Result<(), String>),
+    Exited,
     Selection(Option<String>),
     Excerpt((CitationDestination, Result<String, String>)),
 }
@@ -187,6 +188,9 @@ impl Worker {
                 return;
             }
         };
+        let mut watch_account_login = matches!(
+            &started, Some(Started::Login { key, .. }) if key.starts_with("account-login:")
+        );
         if let Some(started) = started {
             self.post(Event::Started(started));
         }
@@ -231,6 +235,7 @@ impl Worker {
             match command {
                 Command::Poll => {
                     let result = backend.poll();
+                    let drained = matches!(result, Ok(false));
                     match result {
                         Ok(changed) => {
                             view.dirty |= changed;
@@ -265,7 +270,24 @@ impl Worker {
                             }
                         }
                     }
-                    next_poll = Some(Instant::now() + interval);
+                    if drained && backend.running() {
+                        match backend.exit_code() {
+                            Ok(Some(_)) => {
+                                if let Err(error) = backend.close() {
+                                    self.post(Event::Error(error));
+                                }
+                                if std::mem::take(&mut watch_account_login) {
+                                    self.post(Event::Exited);
+                                }
+                            }
+                            Err(error) if std::mem::take(&mut watch_account_login) => {
+                                self.post(Event::Error(error));
+                            }
+                            _ => {}
+                        }
+                    }
+                    next_poll = (backend.running() || home.is_some() && save_dirty)
+                        .then(|| Instant::now() + interval);
                 }
                 Command::Draw => drawing = true,
                 Command::Copy => {
@@ -286,7 +308,12 @@ impl Worker {
                     };
                     self.post(Event::Excerpt((destination, excerpt(&text, &fallback))));
                 }
-                Command::Persist(path) => home = Some(path),
+                Command::Persist(path) => {
+                    home = Some(path);
+                    if !backend.running() && save_dirty {
+                        next_poll = Some(Instant::now());
+                    }
+                }
                 command => {
                     let _span = dlog::slow("terminal.worker.input");
                     view.dirty |= matches!(backend, Backend::Project(_));
@@ -309,7 +336,7 @@ pub(super) fn excerpt(text: &str, fallback: &str) -> Result<String, String> {
         text
     };
     if text.trim().is_empty() {
-        return Err("端末の出力がない".into());
+        return Err("端末の出力がありません".into());
     }
     Ok(hisyocode_core::context_chips::terminal_excerpt(text, 240))
 }
@@ -320,6 +347,20 @@ pub(super) enum Backend {
 }
 
 impl Backend {
+    fn running(&self) -> bool {
+        match self {
+            Self::Project(terminal) => terminal.running(),
+            Self::Login(terminal) => terminal.running(),
+        }
+    }
+
+    fn exit_code(&mut self) -> Result<Option<i32>, String> {
+        match self {
+            Self::Project(terminal) => terminal.exit_code(),
+            Self::Login(terminal) => terminal.exit_code(),
+        }
+    }
+
     fn poll(&mut self) -> Result<bool, String> {
         match self {
             Self::Project(terminal) => {
@@ -467,6 +508,7 @@ pub(super) struct Cursor {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct GridStyle {
+    pub mouse: TerminalMode,
     pub cursor: Cursor,
     pub cursor_color: u32,
     pub background: u32,
@@ -497,6 +539,7 @@ impl Grid {
         let content = terminal.content();
         let cursor = content.cursor;
         let style = GridStyle {
+            mouse: content.mode & (TerminalMode::MOUSE_MODE | TerminalMode::SGR_MOUSE | TerminalMode::UTF8_MOUSE),
             cursor: Cursor {
                 row: cursor.point.line.0 + content.display_offset as i32,
                 col: cursor.point.column.0,
@@ -576,6 +619,38 @@ mod tests {
     const WAIT: Duration = Duration::from_secs(5);
 
     #[test]
+    fn exited_project_shell_releases_the_pty_and_keeps_its_last_output() {
+        struct ExitedShell {
+            output: Vec<u8>,
+            closed: Sender<()>,
+        }
+        impl ShellIo for ExitedShell {
+            fn write(&mut self, _: &[u8]) -> Result<(), String> { Ok(()) }
+            fn read(&mut self) -> Result<Vec<u8>, String> { Ok(std::mem::take(&mut self.output)) }
+            fn exit_code(&mut self) -> Result<Option<i32>, String> { Ok(Some(0)) }
+            fn close(&mut self) -> Result<(), String> {
+                self.closed.send(()).unwrap();
+                Ok(())
+            }
+        }
+        let (closed, released) = mpsc::channel();
+        let workers = Workers::default();
+        let mut worker = workers.start(Target::Panel(None, 0), move || {
+            let shell = Box::new(ExitedShell { output: b"finished".to_vec(), closed });
+            Ok((Backend::Project(Box::new(ProjectTerminal::new(shell))), None))
+        }).unwrap();
+        released.recv_timeout(WAIT).unwrap();
+        worker.draw();
+        let message = workers.events.recv_timeout(WAIT).unwrap();
+        let Event::Frame(Frame::Grid(patch)) = message.event else { panic!("missing final grid") };
+        let mut grid = Grid::default();
+        grid.apply(patch);
+        assert_eq!(grid.rows[0].iter().take(8).map(|cell| cell.text).collect::<String>(), "finished");
+        worker.close();
+        assert!(matches!(workers.events.recv_timeout(WAIT).unwrap().event, Event::Closed(Ok(()))));
+    }
+
+    #[test]
     fn resize_pty_replies_keys_and_bracketed_paste_are_ordered() {
         #[derive(Debug, PartialEq, Eq)]
         enum Io {
@@ -617,7 +692,7 @@ mod tests {
         let (start, starting) = mpsc::channel();
         let workers = Workers::default();
         let worker = workers
-            .start(Target::Project("pty".into(), 0), move || {
+            .start(Target::Panel(Some("pty".into()), 0), move || {
                 starting.recv_timeout(WAIT).unwrap();
                 let shell = Spy {
                     ops,
@@ -697,7 +772,7 @@ mod tests {
         let (closed, done) = mpsc::channel();
         let workers = Workers::default();
         let worker = workers
-            .start(Target::Project("pty".into(), 1), move || {
+            .start(Target::Panel(Some("pty".into()), 1), move || {
                 let shell = BlockedShell {
                     entered,
                     release: unblock,

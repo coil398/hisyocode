@@ -192,7 +192,7 @@ pub fn ask(text: String, fleet: String, voice: bool, images: Vec<ShotIn>) -> Res
     .unwrap_or_else(|e| e);
     let parsed = split_tags(&raw);
     let mut spoken = if parsed.spoken.trim().is_empty() {
-        "わかった。".into()
+        "わかりました。".into()
     } else {
         parsed.spoken
     };
@@ -255,18 +255,18 @@ fn clip_say(s: &str) -> String {
 
 pub(crate) fn enqueue_do(cmd: &str) -> Result<(), String> {
     use serde_json::json;
-    let (op, args) = cmd.trim().split_once(':').ok_or("操作タグの型が違う")?;
+    let (op, args) = cmd.trim().split_once(':').ok_or("操作タグの型が違います")?;
     let operation = match op {
         "send" => {
-            let (id, text) = args.split_once(':').ok_or("send の型が違う")?;
+            let (id, text) = args.split_once(':').ok_or("send の型が違います")?;
             json!({"op": op, "id": id.trim(), "text": text})
         }
         "permit" => {
-            let (id, action) = args.split_once(':').ok_or("permit の型が違う")?;
+            let (id, action) = args.split_once(':').ok_or("permit の型が違います")?;
             json!({"op": op, "id": id.trim(), "action": action.trim()})
         }
         "whip" => json!({"op": op, "id": args.trim()}),
-        _ => return Err("知らないコマンド".into()),
+        _ => return Err("知らないコマンドです".into()),
     };
     crate::extra::enqueue_secretary_op(operation)
 }
@@ -392,23 +392,23 @@ fn compact(root: &Path, mode: CompactMode) -> Result<bool, String> {
             let old = &msgs[..split];
             let recent = msgs[split..].to_vec();
             extract_long_term(root, old);
-            archive_chat(root, old)?;
+            archive_chat(root, old, now_ms())?;
             rewrite_chat(
                 root,
                 &recent,
-                "会話を圧縮した。長期記憶は MEMORY / USER に残している。",
+                "会話を圧縮しました。長期記憶は MEMORY / USER に残しています。",
             )?;
             Ok(true)
         }
         CompactMode::ClearCache => {
             if !msgs.is_empty() {
                 extract_long_term(root, &msgs);
-                archive_chat(root, &msgs)?;
+                archive_chat(root, &msgs, now_ms())?;
             }
             rewrite_chat(
                 root,
                 &[],
-                "モデルを切り替えた。会話キャッシュは消した。長期記憶は残している。",
+                "モデルを切り替えました。会話キャッシュは消しました。長期記憶は残しています。",
             )?;
             Ok(true)
         }
@@ -460,18 +460,20 @@ fn extract_long_term(root: &Path, old: &[ChatLine]) {
     }
     let _ = append_bullet(
         &root.join("memories/MEMORY.md"),
-        &format!("会話を圧縮した（{}）", chrono_today()),
+        &format!("会話を圧縮しました（{}）", chrono_today()),
         8000,
     );
 }
 
-fn archive_chat(root: &Path, lines: &[ChatLine]) -> Result<(), String> {
+fn archive_chat(root: &Path, lines: &[ChatLine], at: u64) -> Result<(), String> {
     if lines.is_empty() {
         return Ok(());
     }
     let dir = root.join("sessions");
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let name = format!("chat-{}-{}.jsonl", chrono_today(), clock_now().replace(':', ""));
+    let date = crate::sys::local_date(at);
+    let clock = crate::sys::local_clock(at).replace(':', "");
+    let name = format!("chat-{date}-{clock}-{at}.jsonl");
     let mut body = String::new();
     for m in lines {
         if let Ok(v) = serde_json::to_string(m) {
@@ -479,7 +481,12 @@ fn archive_chat(root: &Path, lines: &[ChatLine]) -> Result<(), String> {
             body.push('\n');
         }
     }
-    fs::write(dir.join(name), body).map_err(|e| e.to_string())
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dir.join(name))
+        .map_err(|e| e.to_string())?;
+    file.write_all(body.as_bytes()).map_err(|e| e.to_string())
 }
 
 fn rewrite_chat(root: &Path, recent: &[ChatLine], note: &str) -> Result<(), String> {
@@ -582,7 +589,7 @@ fn run_llm(prompt: &str) -> Result<String, String> {
         };
         match zsh(&cmd) {
             Ok(s) if !s.trim().is_empty() => return Ok(s.trim().to_string()),
-            Ok(_) => last = format!("{bin} が空を返した"),
+            Ok(_) => last = format!("{bin} が空を返しました"),
             Err(e) => last = e,
         }
     }
@@ -814,14 +821,15 @@ fn append_jsonl(path: &Path, value: &serde_json::Value) -> Result<(), String> {
 }
 
 fn append_journal(root: &Path, text: &str) -> Result<(), String> {
-    let day = chrono_today();
+    let at = now_ms();
+    let day = crate::sys::local_date(at);
     let path = root.join("memories/journal").join(format!("{day}.md"));
     let mut f = fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(path)
         .map_err(|e| e.to_string())?;
-    let clock = clock_now();
+    let clock = crate::sys::local_clock(at);
     writeln!(f, "## {clock}\n{text}\n").map_err(|e| e.to_string())
 }
 
@@ -864,24 +872,7 @@ fn now_ms() -> u64 {
 }
 
 fn chrono_today() -> String {
-    crate::sys::cmd("date")
-        .args(["+%Y-%m-%d"])
-        .output()
-        .ok()
-        .and_then(|o| String::from_utf8(o.stdout).ok())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "today".into())
-}
-
-fn clock_now() -> String {
-    crate::sys::cmd("date")
-        .args(["+%H:%M"])
-        .output()
-        .ok()
-        .and_then(|o| String::from_utf8(o.stdout).ok())
-        .map(|s| s.trim().to_string())
-        .unwrap_or_default()
+    crate::sys::local_date(now_ms())
 }
 
 fn sh_quote(s: &str) -> String {
@@ -891,6 +882,33 @@ fn sh_quote(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn archiving_twice_keeps_the_first_conversation() {
+        let root = tempfile::tempdir().unwrap();
+        let mut line = ChatLine {
+            id: "1".into(),
+            at: 0,
+            role: "user".into(),
+            text: "first".into(),
+            images: vec![],
+        };
+        let at = 951_868_800_000;
+        archive_chat(root.path(), std::slice::from_ref(&line), at).unwrap();
+        line.text = "second".into();
+        assert!(archive_chat(root.path(), std::slice::from_ref(&line), at).is_err());
+        archive_chat(root.path(), &[line], at + 1).unwrap();
+
+        let mut texts: Vec<_> = fs::read_dir(root.path().join("sessions"))
+            .unwrap()
+            .map(|entry| {
+                let body = fs::read(entry.unwrap().path()).unwrap();
+                serde_json::from_slice::<ChatLine>(&body).unwrap().text
+            })
+            .collect();
+        texts.sort();
+        assert_eq!(texts, ["first", "second"]);
+    }
 
     #[test]
     fn strip_data_url() {

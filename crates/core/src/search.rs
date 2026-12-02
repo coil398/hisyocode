@@ -645,7 +645,7 @@ fn searchable_text(item: &TurnItem) -> Option<String> {
         TurnItem::OtherTool { name } => Some(name.clone()),
         TurnItem::Subagent { child } => Some(child.0.clone()),
         TurnItem::ProviderSubagent(_) | TurnItem::Attachment { .. } | TurnItem::Hook(_)
-        | TurnItem::HookContext(_) => None,
+        | TurnItem::HookContext(_) | TurnItem::OutputImages { .. } => None,
     }
 }
 
@@ -667,6 +667,7 @@ mod tests {
             id: SessionId(id.to_string()),
             agent: AgentKind::Codex,
             title: None,
+            title_from_provider: false,
             cwd: None,
             location: None,
             git: None,
@@ -712,6 +713,7 @@ mod tests {
             usage: None,
             user_message_sends: Default::default(),
             tool_updates: Default::default(),
+            event_ids: Default::default(),
             reported_usage: Vec::new(),
             checkpoint: None,
         }

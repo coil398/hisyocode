@@ -28,9 +28,12 @@ pub trait Gh {
     fn run(&self, cwd: &Path, args: &[&str]) -> Result<String, String>;
 }
 
-/// `gh pr view --json number,url,title,state`
-pub fn view(cwd: &Path, gh: &dyn Gh) -> Result<PrLink, String> {
-    parse_view(&gh.run(cwd, &["pr", "view", "--json", "number,url,title,state"])?)
+/// `gh pr view [URL] --json number,url,title,state`
+pub fn view(cwd: &Path, url: Option<&str>, gh: &dyn Gh) -> Result<PrLink, String> {
+    let mut args = vec!["pr", "view"];
+    args.extend(url);
+    args.extend(["--json", "number,url,title,state"]);
+    parse_view(&gh.run(cwd, &args)?)
 }
 
 pub fn parse_view(raw: &str) -> Result<PrLink, String> {
@@ -87,7 +90,7 @@ pub fn refresh(
         }) else {
             continue;
         };
-        let Ok(pr) = view(cwd, gh) else {
+        let Ok(pr) = view(cwd, linked.as_ref().map(|pr| pr.url.as_str()), gh) else {
             continue;
         };
         if linked.as_ref() == Some(&pr) {
@@ -111,9 +114,9 @@ impl Gh for SystemGh {
             .map_err(|err| {
                 let text = err.to_string();
                 if text.contains("not found") || text.contains("os error 2") {
-                    "gh が入っていない".to_string()
+                    "gh が入っていません".to_string()
                 } else {
-                    "gh を実行できない".to_string()
+                    "gh を実行できません".to_string()
                 }
             })?;
         if !out.status.success() {
@@ -122,7 +125,7 @@ impl Gh for SystemGh {
                 return Err("gh にログインして".into());
             }
             if err.contains("no pull requests") || err.contains("no pull request") {
-                return Err("pr がない".into());
+                return Err("pr がありません".into());
             }
             return Err("gh が失敗".into());
         }
@@ -138,11 +141,22 @@ mod tests {
     };
     use std::path::PathBuf;
 
-    struct FakeGh(Result<String, String>);
+    struct FakeGh {
+        branch_pr: u64,
+    }
 
     impl Gh for FakeGh {
-        fn run(&self, _cwd: &Path, _args: &[&str]) -> Result<String, String> {
-            self.0.clone()
+        fn run(&self, _cwd: &Path, args: &[&str]) -> Result<String, String> {
+            let number = match args {
+                ["pr", "view", "--json", _] => self.branch_pr,
+                ["pr", "view", "https://github.com/example-repo/app/pull/1", "--json", _] => 1,
+                _ => return Err("unknown PR".into()),
+            };
+            Ok(serde_json::json!({
+                "number": number,
+                "url": format!("https://github.com/example-repo/app/pull/{number}"),
+                "state": if number == 1 && self.branch_pr == 2 { "MERGED" } else { "OPEN" },
+            }).to_string())
         }
     }
 
@@ -151,6 +165,7 @@ mod tests {
             id: SessionId("s".into()),
             agent: AgentKind::Codex,
             title: Some("fix typo".into()),
+            title_from_provider: false,
             cwd: Some(PathBuf::from("/tmp/example")),
             location: None,
             git: None,
@@ -188,24 +203,20 @@ mod tests {
     }
 
     #[test]
-    fn refresh_does_not_link_when_the_flag_is_off() {
+    fn refresh_links_only_when_enabled_and_follows_the_same_pr_after_branch_switch() {
         let sessions = vec![session()];
         let mut store = MetaStore::default();
-        let gh = FakeGh(Ok(
-            r#"{"number":1,"url":"https://github.com/example-repo/app/pull/1","state":"OPEN"}"#
-                .into(),
-        ));
+        let gh = FakeGh { branch_pr: 1 };
         assert_eq!(refresh(&sessions, &mut store, false, 10, &gh), 0);
         assert!(store.threads.is_empty());
         assert_eq!(refresh(&sessions, &mut store, true, 11, &gh), 1);
         let key = ThreadKey::of(&sessions[0]);
         assert_eq!(store.threads[&key].pr.as_ref().unwrap().number, 1);
         assert_eq!(store.threads[&key].pr.as_ref().unwrap().state, PrState::Open);
-        let gh = FakeGh(Ok(
-            r#"{"number":1,"url":"https://github.com/example-repo/app/pull/1","state":"MERGED"}"#
-                .into(),
-        ));
+        let gh = FakeGh { branch_pr: 2 };
         assert_eq!(refresh(&sessions, &mut store, false, 12, &gh), 1);
-        assert_eq!(store.threads[&key].pr.as_ref().unwrap().state, PrState::Merged);
+        let pr = store.threads[&key].pr.as_ref().unwrap();
+        assert_eq!(pr.number, 1);
+        assert_eq!(pr.state, PrState::Merged);
     }
 }

@@ -108,13 +108,10 @@ impl Runner {
         )
     }
 
-    fn stamp(&self, location: &Location) -> [Option<FileStamp>; 2] {
-        ["state.txt", "done"].map(|name| {
-            let path = self.artifact_path(location, name)?;
-            let file = fs::symlink_metadata(path).ok()?;
-            file.is_file()
-                .then_some((file.len(), file.modified().ok()?))
-        })
+    fn state_stamp(&self, location: &Location) -> Option<FileStamp> {
+        let path = self.artifact_path(location, "state.txt")?;
+        let file = fs::symlink_metadata(path).ok()?;
+        file.is_file().then_some((file.len(), file.modified().ok()?))
     }
 
     fn artifact(&self, location: &Location, name: &str) -> Option<(String, Option<Timestamp>)> {
@@ -137,7 +134,7 @@ impl Runner {
         Some((String::from_utf8_lossy(&bytes).into_owned(), timestamp))
     }
 
-    fn read(&self, location: &Location) -> RunnerState {
+    fn read(&self, location: &Location, done: Option<(i32, Option<Timestamp>)>) -> RunnerState {
         let mut result = RunnerState::default();
         let mut ended = None;
         if let Some((state, _)) = self.artifact(location, "state.txt") {
@@ -159,12 +156,7 @@ impl Runner {
                 }
             }
         }
-        result.done = self
-            .artifact(location, "done")
-            .and_then(|(marker, modified)| {
-                let code = marker.trim().strip_prefix("EXIT=")?.parse().ok()?;
-                Some((code, ended.or(modified)))
-            });
+        result.done = done.map(|(code, modified)| (code, ended.or(modified)));
         result
     }
 }
@@ -352,7 +344,8 @@ struct Claim {
 }
 
 struct CachedRunner {
-    stamp: [Option<FileStamp>; 2],
+    state_stamp: Option<FileStamp>,
+    done: Option<(i32, Option<Timestamp>)>,
     state: RunnerState,
 }
 
@@ -425,20 +418,26 @@ impl Reader {
                     .as_ref()
                     .map(|runner| {
                         let state = runner_states.entry(runner.clone()).or_insert_with(|| {
-                            let stamp = runner.stamp(&location);
+                            let state_stamp = runner.state_stamp(&location);
+                            // Same-size exit markers can share a filesystem timestamp.
+                            let done = runner.artifact(&location, "done").and_then(|(marker, modified)| {
+                                let code = marker.trim().strip_prefix("EXIT=")?.parse().ok()?;
+                                Some((code, modified))
+                            });
                             let key = (environment.clone(), runner.clone());
                             if let Some(cached) = self
                                 .runners
                                 .get(&key)
-                                .filter(|cached| cached.stamp == stamp)
+                                .filter(|cached| cached.state_stamp == state_stamp && cached.done == done)
                             {
                                 return cached.state.clone();
                             }
-                            let state = runner.read(&location);
+                            let state = runner.read(&location, done);
                             self.runners.insert(
                                 key,
                                 CachedRunner {
-                                    stamp,
+                                    state_stamp,
+                                    done,
                                     state: state.clone(),
                                 },
                             );

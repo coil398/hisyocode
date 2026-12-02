@@ -4,7 +4,8 @@ use std::collections::{HashMap, HashSet};
 use std::io::ErrorKind;
 use std::ops::ControlFlow::{self, Break, Continue};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use walkdir::WalkDir;
@@ -78,8 +79,16 @@ impl Drop for ScanWatcher {
 }
 
 pub struct OwnedEventWatcher {
-    _stop: ScanWatcher,
+    wake: SyncSender<()>,
+    stopped: Arc<AtomicBool>,
     root: PathBuf,
+}
+
+impl Drop for OwnedEventWatcher {
+    fn drop(&mut self) {
+        self.stopped.store(true, Ordering::Release);
+        let _ = self.wake.try_send(());
+    }
 }
 
 impl OwnedEventWatcher {
@@ -95,16 +104,18 @@ pub fn start_owned(
 ) -> std::io::Result<OwnedEventWatcher> {
     let root = crate::events::events_dir(&home);
     std::fs::create_dir_all(&root)?;
-    let (tx, rx) = mpsc::channel();
-    let events = tx.clone();
+    let (wake, rx) = mpsc::sync_channel(1);
+    let events = wake.clone();
+    let stopped = Arc::new(AtomicBool::new(false));
+    let worker_stopped = stopped.clone();
     let mut watcher = notify::recommended_watcher(move |result: notify::Result<Event>| match result {
-        Ok(event) if !matches!(event.kind, EventKind::Access(_))
+        Ok(event) if event.need_rescan() || !matches!(event.kind, EventKind::Access(_))
             && event.paths.iter().any(|path| {
                 path.extension().is_some_and(|ext| ext == "jsonl")
                     || path.file_name().is_some_and(|name| name.to_string_lossy().ends_with(".meta.json"))
             }) =>
         {
-            let _ = events.send(Message::Events);
+            let _ = events.try_send(());
         }
         Err(error) => crate::dlog::err("watch.owned.event", &error.to_string()),
         _ => {}
@@ -112,21 +123,24 @@ pub fn start_owned(
     watcher.watch(&root, RecursiveMode::Recursive).map_err(std::io::Error::other)?;
     std::thread::Builder::new().name("hisyocode-watch-owned".into()).spawn(move || {
         let _watcher = watcher;
-        while publish() {
-            if !matches!(rx.recv(), Ok(Message::Events)) {
+        while !worker_stopped.load(Ordering::Acquire) && publish() {
+            if rx.recv().is_err() {
                 break;
             }
             let deadline = Instant::now() + Duration::from_millis(100);
             while Instant::now() < deadline {
+                if worker_stopped.load(Ordering::Acquire) {
+                    return;
+                }
                 match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-                    Ok(Message::Events) => {}
+                    Ok(()) => {}
                     Err(RecvTimeoutError::Timeout) => break,
                     _ => return,
                 }
             }
         }
     })?;
-    Ok(OwnedEventWatcher { _stop: ScanWatcher(tx), root })
+    Ok(OwnedEventWatcher { wake, stopped, root })
 }
 
 pub fn start(
@@ -724,6 +738,8 @@ fn session_file(root: &ScanRoot, path: &Path) -> bool {
 mod tests {
     use super::*;
 
+    static NATIVE_WATCH_TESTS: Mutex<()> = Mutex::new(());
+
     struct TestHome(PathBuf);
 
     impl TestHome {
@@ -758,6 +774,7 @@ mod tests {
 
     #[test]
     fn register_skips_noise_dirs() {
+        let _native_watch = NATIVE_WATCH_TESTS.lock().unwrap();
         let home = TestHome::new();
         for path in [
             "ok/sub",
@@ -785,6 +802,7 @@ mod tests {
 
     #[test]
     fn session_file_events_rescan_once_then_stay_idle() {
+        let _native_watch = NATIVE_WATCH_TESTS.lock().unwrap();
         let home = TestHome::new();
         let codex = home.0.join(".codex/sessions");
         let claude = home.0.join(".claude/projects");
@@ -822,10 +840,43 @@ mod tests {
         );
     }
 
+    #[test]
+    fn owned_event_watcher_publishes_metadata_changes() {
+        let _native_watch = NATIVE_WATCH_TESTS.lock().unwrap();
+        let home = TestHome::new();
+        let base = home.0.clone();
+        let (published, updates) = mpsc::channel();
+        let watcher = start_owned(home.0.clone(), move || {
+            let title = crate::event_replay::load_meta(&base, "owned-meta-thread")
+                .and_then(|meta| meta.title);
+            published.send(title).is_ok()
+        }).unwrap();
+        let events = crate::events::events_dir(&home.0);
+        assert_eq!(watcher.root(), events);
+        assert_eq!(updates.recv_timeout(Duration::from_secs(5)).unwrap(), None);
+
+        crate::event_replay::save_meta(&home.0, &crate::event_replay::ThreadMeta {
+            account_profile: None,
+            thread_id: "owned-meta-thread".into(),
+            agent: "claude".into(),
+            native_session_id: None,
+            parent: None,
+            cwd: None,
+            location: None,
+            title: Some("metadata notification observed".into()),
+            model: None,
+        }).unwrap();
+        assert_eq!(
+            updates.recv_timeout(Duration::from_secs(5)).unwrap().as_deref(),
+            Some("metadata notification observed"),
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn session_watch_rescans_when_a_link_target_changes() {
         use std::os::unix::fs::symlink;
+        let _native_watch = NATIVE_WATCH_TESTS.lock().unwrap();
         let home = TestHome::new();
         let root = home.0.join(".codex/sessions");
         let outside = tempfile::tempdir().unwrap();
@@ -851,6 +902,7 @@ mod tests {
 
     #[test]
     fn opencode_watch_matches_only_the_configured_database_and_its_wal() {
+        let _native_watch = NATIVE_WATCH_TESTS.lock().unwrap();
         let home = TestHome::new();
         let root = ScanRoot {
             path: home.0.join("custom.sqlite"),
@@ -967,6 +1019,7 @@ mod tests {
         use crate::event_replay::{self, ThreadMeta};
         use std::collections::BTreeMap;
 
+        let _native_watch = NATIVE_WATCH_TESTS.lock().unwrap();
         let home = TestHome::new();
         let projects = home.0.join(".claude/projects");
         let events = crate::events::events_dir(&home.0);
@@ -980,6 +1033,7 @@ mod tests {
             ("app-child", "owned-child", Some("provider-parent")),
         ] {
             event_replay::save_meta(&home.0, &ThreadMeta {
+                account_profile: None,
                 thread_id: thread.into(), agent: "claude".into(), native_session_id: Some(native.into()),
                 parent: parent.map(str::to_owned), cwd: None, location: None, title: None, model: None,
             }).unwrap();
@@ -989,31 +1043,30 @@ mod tests {
             }).unwrap();
         }
 
-        let base = home.0.clone();
+        let shared_event = event_replay::meta_path(&home.0, "app-shared").unwrap();
+        let mut routing_monitor = Monitor::new(RecommendedWatcher::new(|_| {}, notify::Config::default()));
+        let routing_roots = routing_monitor.refresh(&home.0, false);
+        let initial_roots: HashSet<_> = routing_roots.iter().map(|root| root.path.clone()).collect();
+        assert_eq!(initial_roots, HashSet::from([projects.clone(), events.clone()]));
         let mut snapshot = ScanSnapshot::default();
         let mut owned = Vec::new();
-        let (tx, rx) = mpsc::channel();
-        let _watcher = spawn(base.clone(), false, move |roots, selected, claude| {
-            let agents = snapshot.collect(roots, selected, usize::MAX, claude);
+        let claude = ClaudeStatuses::new(Instant::now());
+        let mut collect = |selected: &HashSet<PathBuf>| {
+            let agents = snapshot.collect(&routing_roots, selected, usize::MAX, &claude);
             if selected.contains(&events) {
-                owned = event_replay::list_sessions(&base);
+                owned = event_replay::list_sessions(&home.0);
             }
             let scanned = agents.iter().map(crate::session::from_agent).collect();
             let merged = event_replay::merge_sessions(scanned, owned.clone());
-            let rows: Vec<_> = merged.into_iter().map(|session| (session.id.0, session.parent.map(|id| id.0))).collect();
-            if tx.send((selected.clone(), rows)).is_ok() { Continue(None) } else { Break(()) }
-        });
-        let receive = || rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        let events = crate::events::events_dir(&home.0);
-        let (selected, initial) = receive();
-        assert_eq!(selected, HashSet::from([projects.clone(), events.clone()]));
+            merged.into_iter().map(|session| (session.id.0, session.parent.map(|id| id.0))).collect::<Vec<_>>()
+        };
+        let initial = collect(&initial_roots);
         let by_id: BTreeMap<_, _> = initial.iter().cloned().collect();
         assert_eq!(initial.len(), 5, "{initial:?}");
         assert_eq!(by_id.get("owned-child").unwrap().as_deref(), Some("provider-parent"));
         assert!(by_id.iter().any(|(id, parent)| id.contains("provider-child") && parent.as_deref() == Some("owned-parent")));
         assert_eq!(initial.iter().filter(|(id, _)| id == "shared").count(), 1);
 
-        let shared_event = event_replay::meta_path(&home.0, "app-shared").unwrap();
         for _ in 0..2 {
             for (path, root) in [(&shared_event, &events), (&shared_log, &projects)] {
                 use std::io::Write;
@@ -1021,8 +1074,11 @@ mod tests {
                 let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
                 file.write_all(b"\n").unwrap();
                 file.set_modified(modified).unwrap();
-                let (selected, rows) = receive();
+                let event = Event::new(EventKind::Modify(notify::event::ModifyKind::Any)).add_path(path.clone());
+                let mut selected = HashSet::new();
+                assert!(routing_monitor.change(&routing_roots, event, &mut selected));
                 assert_eq!(selected, HashSet::from([root.clone()]));
+                let rows = collect(&selected);
                 assert_eq!(rows, initial);
             }
         }

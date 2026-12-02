@@ -1,0 +1,196 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" media="(prefers-color-scheme: light)" content="__THEME_LIGHT__">
+  <meta name="theme-color" media="(prefers-color-scheme: dark)" content="__THEME_DARK__">
+  <script src="/webapp/startup.js" defer></script>
+  <title>hisyocode</title>
+  <link rel="manifest" href="/webapp/manifest.webmanifest">
+  <link rel="apple-touch-icon" href="/webapp/icon-192.png">
+  <link rel="icon" href="/webapp/icon-192.png">
+  <link rel="stylesheet" href="/webapp/app.css">
+</head>
+<body>
+  <header class="topbar">
+    <a id="back" class="back icon-button" href="/" aria-label="スレッド一覧に戻る" title="スレッド一覧に戻る" hidden>
+      <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-arrow-left"></use></svg>
+    </a>
+    <img id="logo" class="logo" src="/webapp/icon-192.png" width="28" height="28" alt="">
+    <div class="heading">
+      <h1 id="title" tabindex="-1">hisyocode</h1>
+      <div class="heading-meta">
+        <p id="context" class="muted" hidden></p>
+        <span id="thread-status" class="state" hidden></span>
+      </div>
+    </div>
+    <button id="open-settings" type="button" class="icon-button" aria-label="設定" title="設定" hidden>
+      <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-settings"></use></svg>
+    </button>
+    <button id="new-thread" type="button" class="icon-button" aria-label="新規スレッド" title="新規スレッド" hidden>
+      <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-plus"></use></svg>
+    </button>
+    <button id="show-diff" type="button" class="icon-button" aria-label="差分" title="差分" hidden>
+      <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-file-diff"></use></svg>
+    </button>
+    <button id="thread-menu" type="button" class="icon-button" aria-label="スレッドの操作" title="スレッドの操作" hidden>
+      <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-ellipsis"></use></svg>
+    </button>
+  </header>
+  <p id="connection" class="connection connection-waiting" role="status" hidden><span id="connection-label">接続中</span></p>
+  <div id="error" class="error" role="status" hidden></div>
+  <main>
+    <div id="startup-progress" class="startup-progress" role="status">
+      <span class="spinner" aria-hidden="true"></span>
+      <span id="startup-label">接続中</span>
+    </div>
+    <section id="pair" hidden>
+      <form id="pair-form" class="panel form">
+        <h2>PC をつなぐ</h2>
+        <label for="pair-link">共有 URL</label>
+        <input id="pair-link" type="url" placeholder="https://…" required autocomplete="off" autocapitalize="off" spellcheck="false">
+        <button id="pair-submit" type="submit" class="primary" disabled>つなぐ</button>
+      </form>
+    </section>
+    <section id="thread-list" aria-label="スレッド一覧" hidden>
+      <p class="list-title" aria-hidden="true">スレッド</p>
+      <div class="search-bar">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-search"></use></svg>
+        <input id="search" type="search" placeholder="スレッドを検索" aria-label="スレッドを検索">
+      </div>
+      <div id="list"></div>
+      <div id="empty-list" class="empty-page" hidden>
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-message-square"></use></svg>
+        <p>スレッドはまだありません</p>
+        <button id="empty-new-thread" type="button" class="primary" hidden>新規スレッド</button>
+      </div>
+    </section>
+    <section id="conversation" aria-label="会話" hidden>
+      <div id="transcript" class="transcript">
+        <button id="older" type="button" class="quiet" hidden>前の会話を表示</button>
+        <div id="turns"></div>
+        <div id="approvals"></div>
+        <div id="queue"></div>
+        <div id="activity" class="activity" hidden>
+          <span id="activity-label" class="shimmer"></span>
+        </div>
+      </div>
+      <div class="jump"><button id="latest" type="button" hidden><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-arrow-down"></use></svg>最新へ</button></div>
+      <div id="pending" aria-label="返信待ち"></div>
+      <div class="composer-dock">
+        <form id="compose" class="composer" hidden>
+          <div id="prompt" class="prompt-editor" contenteditable="true" role="textbox" aria-multiline="true" aria-label="メッセージ" aria-placeholder="指示を入力" data-empty></div>
+          <div class="composer-actions">
+            <button type="button" id="photo-button" class="icon-button photo-button" aria-label="写真" title="写真" hidden>
+              <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-plus"></use></svg><span class="photo-count"></span>
+            </button>
+            <input type="file" id="photos" accept="image/*" multiple hidden>
+            <span class="spacer"></span>
+            <button type="button" id="choose-model" class="quiet model-control" hidden>モデル</button>
+            <button type="button" id="interrupt" class="icon-button send-button" aria-label="停止" title="停止" hidden>
+              <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-square"></use></svg>
+            </button>
+            <button type="submit" id="send" class="icon-button send-button" aria-label="送信" title="送信">
+              <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-arrow-up"></use></svg>
+            </button>
+          </div>
+        </form>
+      </div>
+    </section>
+  </main>
+  <dialog id="diff" class="sheet" aria-labelledby="diff-title">
+    <div class="dialog-heading"><h2 id="diff-title">差分</h2><button type="button" class="icon-button" aria-label="閉じる" title="閉じる" data-close><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-x"></use></svg></button></div>
+    <div id="diff-files" class="dialog-body"></div>
+  </dialog>
+  <dialog id="model" class="sheet" aria-labelledby="model-title">
+    <div class="dialog-heading">
+      <h2 id="model-title">モデル</h2>
+      <button type="button" class="icon-button model-close" aria-label="閉じる" title="閉じる" data-close>
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-x"></use></svg>
+      </button>
+    </div>
+    <form id="model-form" class="dialog-body form">
+      <p id="model-error" class="error" role="status" hidden></p>
+      <div id="launch-context" hidden>
+        <label id="project-label" class="select-control chip" hidden>
+          <svg class="icon select-leading" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-folder"></use></svg>
+          <select id="project" aria-label="フォルダ"></select>
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-chevron-down"></use></svg>
+        </label>
+        <label id="permission-label" class="select-control chip" hidden>
+          <svg class="icon select-leading" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-shield"></use></svg>
+          <select id="permission" aria-label="承認方法"></select>
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-chevron-down"></use></svg>
+        </label>
+      </div>
+      <div id="model-composer">
+        <div id="initial-prompt" class="prompt-editor" contenteditable="true" role="textbox" aria-multiline="true" aria-label="メッセージ" aria-placeholder="指示を入力" data-empty hidden></div>
+        <div class="model-actions">
+          <button id="initial-photo-button" type="button" class="icon-button photo-button" aria-label="写真" title="写真" hidden>
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-plus"></use></svg><span class="photo-count"></span>
+          </button>
+          <input id="initial-photos" type="file" accept="image/*" multiple hidden>
+          <button id="launch-model-button" type="button" class="quiet model-control" aria-haspopup="dialog" hidden>モデル</button>
+          <div id="model-options" class="model-options">
+            <label id="provider-label" hidden>エージェント<span class="select-control"><select id="provider"></select><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-chevron-down"></use></svg></span></label>
+            <label id="model-label">モデル<span class="select-control"><select id="model-name"></select><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-chevron-down"></use></svg></span></label>
+            <label id="effort-label" hidden>思考量<span class="select-control"><select id="effort"></select><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-chevron-down"></use></svg></span></label>
+            <label id="account-label" hidden>アカウント<span class="select-control"><select id="account"></select><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-chevron-down"></use></svg></span></label>
+          </div>
+          <button type="submit" id="model-submit" class="primary" aria-label="選ぶ" title="選ぶ">
+            <span>選ぶ</span><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-arrow-up"></use></svg>
+          </button>
+        </div>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="launch-model" class="sheet" aria-labelledby="launch-model-title">
+    <div class="dialog-heading">
+      <h2 id="launch-model-title">モデル</h2>
+      <button type="button" class="icon-button" aria-label="閉じる" title="閉じる" data-close>
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-x"></use></svg>
+      </button>
+    </div>
+    <div class="dialog-body form"></div>
+  </dialog>
+  <dialog id="thread-settings" class="sheet" aria-labelledby="thread-settings-title">
+    <div class="dialog-heading"><h2 id="thread-settings-title">スレッドの操作</h2><button type="button" class="icon-button" aria-label="閉じる" title="閉じる" data-close><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-x"></use></svg></button></div>
+    <form id="rename-form" class="dialog-body form">
+      <label>スレッド名<input id="thread-name" required></label>
+      <button type="submit" class="primary">名前を変更</button>
+      <button id="archive" type="button">アーカイブ</button>
+      <p id="thread-error" class="error" role="status" hidden></p>
+    </form>
+  </dialog>
+  <dialog id="settings" aria-labelledby="settings-title">
+    <div class="dialog-heading">
+      <button id="settings-back" type="button" class="icon-button" aria-label="戻る" title="戻る">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-arrow-left"></use></svg>
+      </button>
+      <h2 id="settings-title" tabindex="-1" autofocus>設定</h2>
+    </div>
+    <div class="settings-navigation">
+      <search class="search-bar">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-search"></use></svg>
+        <input id="settings-search" type="search" placeholder="設定を検索" aria-label="設定を検索">
+      </search>
+      <nav id="settings-categories" aria-label="設定のカテゴリ"></nav>
+    </div>
+    <div id="settings-error" class="error" role="status" hidden></div>
+    <div id="settings-content" class="settings-content"></div>
+  </dialog>
+  <dialog id="settings-confirm" aria-labelledby="settings-confirm-title">
+    <form method="dialog" class="dialog-body form">
+      <h2 id="settings-confirm-title"></h2>
+      <div class="settings-confirm-actions">
+        <button type="submit" value="cancel" autofocus>キャンセル</button>
+        <button id="settings-confirm-action" type="submit" value="confirm" class="primary"></button>
+      </div>
+    </form>
+  </dialog>
+  <!-- desktop icons -->
+  <script type="module" src="/webapp/app.js"></script>
+</body>
+</html>

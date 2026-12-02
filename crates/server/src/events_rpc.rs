@@ -21,7 +21,7 @@ pub fn dispatch<B: Backend>(backend: &B, id: String, body: Value) -> RpcResponse
     };
     match backend.events_since(&incoming.thread_id, incoming.since_seq) {
         Ok(window) => json_ok(id, window),
-        Err(_) => fail(id, "events file"),
+        Err(error) => fail(id, error),
     }
 }
 

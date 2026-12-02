@@ -25,12 +25,10 @@ impl ProjectProviders {
     }
 
     pub fn save(&self, base: &Path) -> Result<(), String> {
-        let path = path(base);
-        if let Some(dir) = path.parent() {
-            fs::create_dir_all(dir).map_err(|err| err.to_string())?;
-        }
-        let text = serde_json::to_string_pretty(self).map_err(|err| err.to_string())?;
-        fs::write(&path, text).map_err(|err| err.to_string())
+        let dir = base.join(".hisyocode");
+        crate::events::ensure_dir(&dir).map_err(|error| error.to_string())?;
+        let bytes = serde_json::to_vec_pretty(self).map_err(|error| error.to_string())?;
+        crate::events::save_atomic(&dir, &path(base), &bytes).map_err(|error| error.to_string())
     }
 
     pub fn is_enabled(&self, project: &str, provider: &str) -> bool {

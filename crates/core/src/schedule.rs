@@ -33,7 +33,7 @@ pub fn load(project: &Path) -> JobList {
 
 pub fn save(project: &Path, list: &JobList) -> Result<(), String> {
     if !project.is_dir() {
-        return Err("フォルダがない".into());
+        return Err("フォルダがありません".into());
     }
     if let Some(dir) = path(project).parent() {
         fs::create_dir_all(dir).map_err(|e| e.to_string())?;
@@ -79,7 +79,7 @@ pub fn add(project: &Path, action_id: &str, every_mins: u32, now_ms: u64) -> Res
 pub fn set_next(project: &Path, id: &str, next_ms: u64) -> Result<Job, String> {
     let mut list = load(project);
     let Some(job) = list.jobs.iter_mut().find(|item| item.id == id) else {
-        return Err("予定がない".into());
+        return Err("予定がありません".into());
     };
     job.next_ms = next_ms;
     let out = job.clone();
@@ -92,9 +92,22 @@ pub fn remove(project: &Path, id: &str) -> Result<(), String> {
     let before = list.jobs.len();
     list.jobs.retain(|item| item.id != id);
     if list.jobs.len() == before {
-        return Err("予定がない".into());
+        return Err("予定がありません".into());
     }
     save(project, &list)
+}
+
+pub(crate) fn remove_for_action(project: &Path, actions: &crate::project_actions::ActionList, id: &str) -> Result<(), String> {
+    let raw = match fs::read(path(project)) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.to_string()),
+    };
+    let mut list: JobList = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+    let count = list.jobs.len();
+    list.jobs.retain(|job| crate::project_actions::find(actions, &job.action_id).is_none_or(|action| action.id != id));
+    if list.jobs.len() != count { save(project, &list)?; }
+    Ok(())
 }
 
 pub fn due<'a>(list: &'a JobList, now_ms: u64) -> Vec<&'a Job> {
@@ -104,7 +117,7 @@ pub fn due<'a>(list: &'a JobList, now_ms: u64) -> Vec<&'a Job> {
 pub fn advance(project: &Path, id: &str, now_ms: u64) -> Result<Job, String> {
     let mut list = load(project);
     let Some(job) = list.jobs.iter_mut().find(|item| item.id == id) else {
-        return Err("予定がない".into());
+        return Err("予定がありません".into());
     };
     let step = u64::from(job.every_mins).saturating_mul(60_000);
     let mut next = now_ms.saturating_add(step);

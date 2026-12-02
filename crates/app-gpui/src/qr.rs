@@ -26,9 +26,6 @@ pub fn encode(data: &str) -> Result<Qr, String> {
 }
 
 pub fn encode_bytes(data: &[u8]) -> Result<Qr, String> {
-    if data.len() > BYTE_CAP[1][10] {
-        return Err("QR に収まらない".into());
-    }
     for version in 1..=10 {
         for &level in &[EcLevel::M, EcLevel::L] {
             if data.len() <= byte_capacity(version, level) {
@@ -36,7 +33,7 @@ pub fn encode_bytes(data: &[u8]) -> Result<Qr, String> {
             }
         }
     }
-    Err("QR に収まらない".into())
+    Err("QR に収まりません".into())
 }
 
 fn byte_capacity(version: usize, level: EcLevel) -> usize {
@@ -113,7 +110,7 @@ const ALIGN: [&[u8]; 11] = [
 
 /// バージョン情報（v7–10）。ISO/IEC 18004。
 const VERSION_BITS: [u32; 11] = [
-    0, 0, 0, 0, 0, 0, 0, 0x07C94, 0x08E73, 0x09A4D, 0x0A4D3,
+    0, 0, 0, 0, 0, 0, 0, 0x07C94, 0x085BC, 0x09A99, 0x0A4D3,
 ];
 
 fn encode_version(data: &[u8], version: usize, level: EcLevel) -> Qr {
@@ -367,7 +364,7 @@ fn place_finder(
 }
 
 fn place_separator(size: usize, r0: usize, c0: usize, reserved: &mut [bool]) {
-    for i in 0..8 {
+    for i in 0..=8 {
         // 横
         if let Some(r) = checked_sep_row(r0, -1, size) {
             if let Some(c) = checked_sep_col_h(c0, i as isize, size) {
@@ -731,10 +728,35 @@ mod tests {
     }
 
     #[test]
+    fn finder_separator_corners_are_reserved_before_placing_data() {
+        let size = 33;
+        let mut modules = vec![false; size * size];
+        let mut reserved = vec![false; size * size];
+        place_function(size, 4, &mut modules, &mut reserved);
+        for (row, col) in [(7, 7), (7, size - 8), (size - 8, 7)] {
+            assert!(reserved[idx(size, row, col)]);
+            assert!(!modules[idx(size, row, col)]);
+        }
+    }
+
+    #[test]
     fn short_text_uses_version_one_or_two() {
         let qr = encode("HELLO").expect("qr");
         assert!(qr.size == 21 || qr.size == 25);
         finder_ok(&qr, 0, 0);
+    }
+
+    #[test]
+    fn long_urls_use_the_standard_version_bits() {
+        for (length, version, version_bits) in [(174, 8, 0x085BC), (200, 9, 0x09A99), (265, 10, 0x0A4D3)] {
+            let url = format!("https://{}", "a".repeat(length - 8));
+            let qr = encode(&url).unwrap();
+            assert_eq!(qr.size, 17 + version * 4);
+            let bits = (0..18).fold(0, |bits, i| {
+                bits | (u32::from(qr.module(i / 3, qr.size - 11 + i % 3)) << i)
+            });
+            assert_eq!(bits, version_bits);
+        }
     }
 
     #[test]

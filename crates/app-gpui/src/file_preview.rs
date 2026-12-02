@@ -15,14 +15,14 @@ use hisyocode_core::threads::ThreadKey;
 
 use crate::remote::RemoteThread;
 use crate::theme;
-use crate::ui::{self, ButtonVariant, Icon};
+use crate::ui;
 
 use super::{RootView, SelectableText, TextRegion, Theme};
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum FileTabScope {
     Thread(ThreadKey),
-    Draft(String),
+    Draft { remote: Option<String>, distro: Option<String>, cwd: String },
     Plugin(String),
     Unselected,
 }
@@ -152,13 +152,26 @@ struct LoadedPreview {
     index: LineIndex,
 }
 
-impl LoadedPreview {
+enum PreviewTarget {
+    File(LoadedPreview),
+    Directory(PathBuf),
+}
+
+impl PreviewTarget {
     fn load(path: &Path) -> Result<Self, String> {
         let _span = hisyocode_core::dlog::slow("file_preview.load");
-        let file = file_view::load(path)?;
-        Ok(Self::prepare(file))
+        let path = path.canonicalize().map_err(|err| match err.kind() {
+            std::io::ErrorKind::NotFound => "ファイルがありません",
+            _ => "ファイルを開けません",
+        })?;
+        if path.is_dir() {
+            return Ok(Self::Directory(path));
+        }
+        file_view::load(&path).map(|file| Self::File(LoadedPreview::prepare(file)))
     }
+}
 
+impl LoadedPreview {
     fn prepare(file: file_view::TextFile) -> Self {
         let text = Arc::from(file.text.as_str());
         let index = LineIndex::new(&text, markdown_path(&file.path));
@@ -169,7 +182,15 @@ impl LoadedPreview {
 impl RootView {
     pub(super) fn file_tab_scope(&self) -> FileTabScope {
         if self.new_thread.open {
-            FileTabScope::Draft(self.new_thread.cwd.clone())
+            let distro = match &self.new_thread.location {
+                super::Location::Native => None,
+                super::Location::Wsl { distro } => Some(distro.clone()),
+            };
+            FileTabScope::Draft {
+                remote: self.new_thread.remote.clone(),
+                distro,
+                cwd: self.new_thread.cwd.clone(),
+            }
         } else if let Some(key) = self.displayed_key() {
             FileTabScope::Thread(key)
         } else if let Some(id) = self.plugins.selected.as_ref() {
@@ -212,7 +233,6 @@ impl RootView {
             path, cwd, location, hisyocode_core::agent::location::HostOs::current(),
             Some(&hisyocode_core::sys::home_dir()), std::env::var("WSL_DISTRO_NAME").ok().as_deref(),
         )?;
-        let path = path.canonicalize().map_err(|_| "ファイルがない".to_owned())?;
         self.load_file_view_at(&path, line)
     }
 
@@ -302,32 +322,41 @@ impl RootView {
         self.preview_loading.in_flight_palette = palette;
         self.preview_loading.job = Some(cx.spawn(async move |root, cx| {
             let worker = cx.background_executor().clone();
-            let mut result = worker.spawn(async move {
+            let target = worker.spawn(async move {
                 match source {
-                    PreviewSource::Local(path) => LoadedPreview::load(&path),
+                    PreviewSource::Local(path) => PreviewTarget::load(&path),
                     PreviewSource::Remote(source, path) => {
                         let file = agent.ok_or("つないだ PC が見つからない")?.project_file(&source.thread, &path)?;
-                        Ok(LoadedPreview::prepare(file_view::TextFile {
+                        Ok(PreviewTarget::File(LoadedPreview::prepare(file_view::TextFile {
                             path: file.path,
                             text: file.text,
                             kind: if file.html { Kind::Html } else { Kind::Text },
-                        }))
+                        })))
                     }
                 }
             }).await;
             let current = |root: &RootView| {
                 root.preview_loading.generation == generation && root.file_tab_scope() == scope
             };
-            if result.as_ref().is_ok_and(|preview| preview.file.kind == Kind::Pdf)
-                && root.update(cx, |root, _| current(root) && root.preview_palette_current(palette)).unwrap_or(false)
-            {
-                let mut file = result.expect("PDF preview loaded").file;
-                result = worker.spawn(async move {
-                    let _span = hisyocode_core::dlog::slow("file_preview.pdf");
-                    file.text = file_view::open_external(&file.path)?;
-                    Ok(LoadedPreview::prepare(file))
-                }).await;
-            }
+            let mut still_selected = || root.update(cx, |root, _| {
+                current(root) && root.preview_palette_current(palette)
+            }).unwrap_or(false);
+            let result = match target {
+                Ok(PreviewTarget::Directory(path)) if still_selected() => worker.spawn(async move {
+                    hisyocode_core::sys::open_directory(&path).map(|()| None)
+                }).await,
+                Ok(PreviewTarget::Directory(_)) => Ok(None),
+                Ok(PreviewTarget::File(loaded)) if loaded.file.kind == Kind::Pdf && still_selected() => {
+                    let mut file = loaded.file;
+                    worker.spawn(async move {
+                        let _span = hisyocode_core::dlog::slow("file_preview.pdf");
+                        file.text = file_view::open_external(&file.path)?;
+                        Ok(Some(LoadedPreview::prepare(file)))
+                    }).await
+                }
+                Ok(PreviewTarget::File(loaded)) => Ok(Some(loaded)),
+                Err(error) => Err(error),
+            };
             let _ = root.update(cx, |root, cx| {
                 if current(root) {
                     root.preview_loading.job = None;
@@ -336,7 +365,9 @@ impl RootView {
                         && remote.as_ref().is_none_or(|source| root.panel_remote_thread().as_ref() == Some(source))
                     {
                         root.last_error = result.map(|preview| {
-                            root.apply_file_preview(scope.clone(), preview, line, remote.is_some());
+                            if let Some(preview) = preview {
+                                root.apply_file_preview(scope.clone(), preview, line, remote.is_some());
+                            }
                         }).err();
                         if palette.is_some() && root.last_error.is_none() {
                             root.palette.close();
@@ -423,80 +454,66 @@ impl RootView {
         }
     }
 
-    pub(super) fn render_file_tabs(&self, title: Option<&str>, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn render_file_tabs(&self, title: Option<&str>, cx: &mut Context<Self>) -> Option<gpui::Stateful<gpui::Div>> {
         let theme = Theme::current();
-        let tabs = self.file_tabs.get(&self.file_tab_scope());
-        let active = tabs.and_then(|tabs| tabs.active);
-        div()
-            .id("main-pane-tabs")
-            .flex().items_center().flex_shrink_0().w_full().min_w_0().gap_1().px_2().py_1()
-            .border_b_1().border_color(rgb(theme.line))
-            .child(
-                ui::button_shell("conversation-tab", ButtonVariant::Ghost, active.is_none(), true, theme)
-                    .debug_selector(|| "conversation-tab".into())
-                    .h(theme::CONTROL_SM_H).px_2().text_size(theme::TEXT_XS).flex_shrink_0()
-                    .max_w(gpui::relative(0.5))
-                    .child(ui::icon(Icon::MessageSquare, px(14.), theme.fg[1]))
-                    .child("会話")
-                    .when_some(title, |tab, title| {
-                        tab.tooltip(theme::tooltip(title.to_owned()))
-                            .child(theme::single_line(title.to_owned()).text_color(rgb(theme.fg[2])))
+        let tabs = self.file_tabs.get(&self.file_tab_scope()).filter(|tabs| !tabs.files.is_empty())?;
+        let active = tabs.active;
+        let strip = ui::tabs("main-pane-tabs", theme);
+        let conversation = strip.item("conversation-tab", "会話", active.is_none(), true)
+            .debug_selector(|| "conversation-tab".into())
+            .flex_shrink_0()
+            .when_some(title, |tab, title| tab.tooltip(theme::tooltip(title.to_owned())))
+            .on_click(cx.listener(|root, _, window, cx| {
+                root.show_conversation();
+                root.ensure_focus(cx).focus(window);
+                cx.notify();
+            }));
+        let files = div().id("open-file-tabs").flex().flex_1().min_w_0().gap(theme::SP_1).overflow_x_scroll()
+            .track_scroll(&tabs.scroll)
+            .children(tabs.files.iter().enumerate().map(|(index, preview)| {
+                let path = &preview.file.path;
+                let group: SharedString = format!("file-tab-{index}").into();
+                strip.item(("file-tab", index), file_name(path), active == Some(index), true)
+                    .debug_selector({
+                        let group = group.clone();
+                        move || group.to_string()
                     })
-                    .on_click(cx.listener(|root, _, window, cx| {
-                        root.show_conversation();
+                    .group(group.clone())
+                    .max_w(theme::MENU_W_MIN).flex_shrink_0()
+                    .tooltip(theme::tooltip(path.display().to_string()))
+                    .on_click(cx.listener(move |root, _, window, cx| {
+                        root.cancel_file_preview();
+                        let scope = root.file_tab_scope();
+                        if let Some(tabs) = root.file_tabs.get_mut(&scope) {
+                            tabs.select(Some(index));
+                        }
+                        root.clear_readonly_selection();
+                        root.context_menu = None;
+                        root.focus_composer();
                         root.ensure_focus(cx).focus(window);
                         cx.notify();
-                    })),
-            )
-            .when_some(tabs, |strip, tabs| {
-                strip.child(
-                    div().id("open-file-tabs").flex().flex_1().min_w_0().gap_1().overflow_x_scroll()
-                        .track_scroll(&tabs.scroll)
-                        .children(tabs.files.iter().enumerate().map(|(index, preview)| {
-                            let path = &preview.file.path;
-                            let group: SharedString = format!("file-tab-{index}").into();
-                            ui::button_shell(("file-tab", index), ButtonVariant::Ghost, active == Some(index), true, theme)
-                                .debug_selector({
-                                    let group = group.clone();
-                                    move || group.to_string()
-                                })
-                                .group(group.clone())
-                                .h(theme::CONTROL_SM_H).min_w_0().max_w(px(180.)).px_2()
-                                .text_size(theme::TEXT_XS).flex_shrink_0()
-                                .tooltip(theme::tooltip(path.display().to_string()))
-                                .on_click(cx.listener(move |root, _, window, cx| {
-                                    root.cancel_file_preview();
-                                    let scope = root.file_tab_scope();
-                                    if let Some(tabs) = root.file_tabs.get_mut(&scope) {
-                                        tabs.select(Some(index));
-                                    }
-                                    root.clear_readonly_selection();
-                                    root.context_menu = None;
-                                    root.focus_composer();
-                                    root.ensure_focus(cx).focus(window);
-                                    cx.notify();
-                                }))
-                                .on_mouse_up(MouseButton::Middle, cx.listener(move |root, _, window, cx| {
-                                    root.close_file_tab(index);
-                                    cx.stop_propagation();
-                                    root.ensure_focus(cx).focus(window);
-                                    cx.notify();
-                                }))
-                                .child(ui::icon(Icon::File, px(14.), theme.fg[1]))
-                                .child(theme::single_line(file_name(path)))
-                                .child(ui::icon_close_button(("file-tab-close", index), theme)
-                                    .size(px(20.))
-                                    .invisible().group_hover(group, |style| style.visible())
-                                    .debug_selector(move || format!("file-tab-close-{index}"))
-                                    .on_click(cx.listener(move |root, _: &ClickEvent, window, cx| {
-                                        root.close_file_tab(index);
-                                        cx.stop_propagation();
-                                        root.ensure_focus(cx).focus(window);
-                                        cx.notify();
-                                    })))
-                        })),
-                )
-            })
+                    }))
+                    .on_mouse_up(MouseButton::Middle, cx.listener(move |root, _, window, cx| {
+                        root.close_file_tab(index);
+                        cx.stop_propagation();
+                        root.ensure_focus(cx).focus(window);
+                        cx.notify();
+                    }))
+                    .child(ui::icon_close_button(("file-tab-close", index), "閉じる", theme)
+                        .when(active != Some(index), |close| {
+                            close.invisible().group_hover(group, |style| style.visible())
+                        })
+                        .debug_selector(move || format!("file-tab-close-{index}"))
+                        .on_click(cx.listener(move |root, _: &ClickEvent, window, cx| {
+                            root.close_file_tab(index);
+                            cx.stop_propagation();
+                            root.ensure_focus(cx).focus(window);
+                            cx.notify();
+                        })))
+            }));
+        Some(strip.row([conversation.into_any_element(), files.into_any_element()])
+            .flex_shrink_0().w_full().min_w_0().px(theme::SP_2).py(theme::SP_1)
+            .border_b_1().border_color(rgb(theme.line)))
     }
 
     pub(super) fn render_file_view(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -519,9 +536,10 @@ impl RootView {
         let preview_name = path_selection.with_context_menu(preview_name, None);
         let selection = SelectableText::new(TextRegion::File(file_id), text.clone(), None, cx);
         let content = match file.kind {
-            Kind::Image => img(file.path.clone())
+            Kind::Image => div()
+                .image_cache(crate::ui::file_image_cache(&file.path))
                 .size_full()
-                .object_fit(ObjectFit::Contain)
+                .child(img(file.path.clone()).size_full().object_fit(ObjectFit::Contain))
                 .into_any_element(),
             Kind::Pdf => div().p_4().child(file.text.clone()).into_any_element(),
             Kind::Html | Kind::Text if is_prose(file) => {
@@ -537,7 +555,7 @@ impl RootView {
                     let span = selection.span(range.clone());
                     div().flex().items_start().w_full().min_w_0().gap_3().pr_3()
                         .when(lines.target == Some(index), |row| row
-                            .debug_selector(|| "file-preview-target".into()).bg(Theme::tint(theme.accent)))
+                            .debug_selector(|| "file-preview-target".into()).bg(rgb(theme.bg[2])))
                         .child(div().text_right().text_color(rgb(theme.fg[2]))
                             .w(crate::theme::text_units((digits as f32 + 1.5) * 8.)).flex_shrink_0()
                             .child((index + 1).to_string()))
@@ -582,7 +600,7 @@ impl RootView {
                                         .pr_3()
                                         .h(crate::theme::text_units(19.))
                                         .when(lines.target == Some(index), |row| row
-                                            .debug_selector(|| "file-preview-target".into()).bg(Theme::tint(theme.accent)))
+                                            .debug_selector(|| "file-preview-target".into()).bg(rgb(theme.bg[2])))
                                         .child(
                                             div()
                                                 .text_right()
@@ -632,7 +650,7 @@ impl RootView {
                     .items_center()
                     .gap_2()
                     .px_3()
-                    .h(px(36.))
+                    .h(theme::TOPBAR_H)
                     .flex_shrink_0()
                     .bg(rgb(theme.card))
                     .border_b_1()
@@ -816,7 +834,7 @@ mod tests {
         };
 
         let initial_detail = cx.debug_bounds("detail").unwrap();
-        assert!(cx.debug_bounds("conversation-tab").is_some());
+        assert!(cx.debug_bounds("conversation-tab").is_none());
         assert_eq!(open_tabs(cx), 0);
         click(cx, "project-file-0");
         assert_eq!(active(cx).as_ref(), Some(&first));
@@ -848,6 +866,7 @@ mod tests {
         cx.update(crate::ui_diagnostics::draw_for_bounds);
         assert!(active(cx).is_none());
         assert_eq!(open_tabs(cx), 0);
+        assert_eq!(cx.debug_bounds("detail").unwrap().top(), initial_detail.top());
 
         click(cx, "project-file-0");
         click(cx, "project-file-1");
@@ -923,7 +942,7 @@ mod tests {
         });
         cx.run_until_parked();
         view.update(cx, |root, _| {
-            assert_eq!(root.last_error.as_deref(), Some("ファイルがない"));
+            assert_eq!(root.last_error.as_deref(), Some("ファイルがありません"));
             assert_eq!(root.file_tabs[&root.file_tab_scope()].files.len(), 2);
         });
     }
@@ -946,12 +965,16 @@ mod tests {
             cwd: project.clone(), additional_folders: Vec::new(), model: None,
             permission_mode: hisyocode_core::session::PermissionMode::Supervised, initial_prompt: None,
             resume_native_id: None, fork_from_native_id: None, effort: None, location: Location::Native,
+            account_profile: None, service_tier: None,
         }).unwrap();
         let mut server = Server::bind(
             ([127, 0, 0, 1], 0).into(), OsIssuer, MemoryBackend::with_supervisor(supervisor),
             Arc::new(std::time::SystemTime::now),
         ).unwrap();
-        let (id, token) = links::issue("remote files UI").unwrap();
+        let (id, token) = {
+            let _links = crate::remote::LINK_FIXTURES.lock().unwrap();
+            links::issue("remote files UI").unwrap()
+        };
         let view = cx.new(|_| {
             let mut root = RootView::with_sessions(Vec::new());
             root.set_remotes(vec![Remote {
@@ -973,7 +996,11 @@ mod tests {
         cx.run_until_parked();
         view.update(cx, |root, cx| {
             assert!(root.composer_menu_key("enter"));
-            assert_eq!(Path::new(&root.new_thread.cwd).canonicalize().unwrap(), project.canonicalize().unwrap());
+            assert_eq!(
+                Path::new(&root.new_thread.cwd).canonicalize().ok(),
+                Some(project.canonicalize().unwrap()),
+                "folder picker path={:?}", root.new_thread.cwd,
+            );
             root.select_remote(id.clone(), thread);
             root.show_panel_tab(PanelTab::Files);
             root.sync_project_files(cx);
@@ -1005,7 +1032,49 @@ mod tests {
             assert_eq!(root.file_tabs[&root.file_tab_scope()].files.len(), 1);
         });
         server.shutdown();
+        let _links = crate::remote::LINK_FIXTURES.lock().unwrap();
         links::revoke(&id).unwrap();
+    }
+
+    #[test]
+    fn compare_folder_is_a_directory_target_not_a_failed_file_preview() {
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().join("compare");
+        std::fs::create_dir(&folder).unwrap();
+        let file = folder.join("before-after.jpg");
+        std::fs::write(&file, b"stub image").unwrap();
+        assert!(matches!(PreviewTarget::load(&folder), Ok(PreviewTarget::Directory(path))
+            if path == folder.canonicalize().unwrap()));
+        assert!(matches!(PreviewTarget::load(&file), Ok(PreviewTarget::File(preview))
+            if preview.file.kind == Kind::Image));
+    }
+
+    #[gpui::test]
+    fn draft_preview_resolves_on_load_and_stays_with_its_pc_and_distro(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notes.txt");
+        let view = cx.new(|_| RootView::new());
+        view.update(cx, |root, cx| {
+            root.new_thread.open = true;
+            root.new_thread.cwd = dir.path().to_string_lossy().into_owned();
+            root.open_transcript_file("notes.txt", None, Some(dir.path()), &super::super::Location::Native).unwrap();
+            std::fs::write(&path, "local").unwrap();
+            root.sync_file_preview(cx);
+        });
+        cx.run_until_parked();
+        view.update(cx, |root, _| {
+            assert_eq!(root.file_view().unwrap().text, "local");
+            root.new_thread.remote = Some("other".into());
+            assert!(root.file_view().is_none());
+            root.new_thread.remote = None;
+            root.new_thread.location = super::super::Location::Wsl { distro: "Ubuntu".into() };
+            assert!(root.file_view().is_none());
+            let ubuntu = root.file_tab_scope();
+            root.new_thread.location = super::super::Location::Wsl { distro: "Debian".into() };
+            assert!(root.file_tab_scope() != ubuntu);
+            root.new_thread.location = super::super::Location::Native;
+            assert_eq!(root.file_view().unwrap().path, path.canonicalize().unwrap());
+        });
     }
 
     #[test]

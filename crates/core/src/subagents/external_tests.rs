@@ -99,12 +99,15 @@ fn runner_prefers_state_id_and_rereads_done_marker_without_new_parent_events() {
     assert_eq!(rows[0].model.as_deref(), Some("gpt-5.1"));
     assert_eq!(rows[0].preview.as_deref(), Some("Fixture report"));
     assert!(rows[0].source.read().is_some());
-    fs::write(work.join("codex-task1-done"), "EXIT=0\n").unwrap();
+    let marker = work.join("codex-task1-done");
+    fs::write(&marker, "EXIT=0\n").unwrap();
+    let modified = fs::metadata(&marker).unwrap().modified().unwrap();
     assert_eq!(
         link(&mut reader, home, &parent, &index)[0].status,
         Status::Completed
     );
-    fs::write(work.join("codex-task1-done"), "EXIT=3\n").unwrap();
+    fs::write(&marker, "EXIT=3\n").unwrap();
+    fs::File::options().write(true).open(&marker).unwrap().set_modified(modified).unwrap();
     assert_eq!(
         link(&mut reader, home, &parent, &index)[0].status,
         Status::Attention

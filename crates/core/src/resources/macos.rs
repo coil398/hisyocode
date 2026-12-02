@@ -152,6 +152,7 @@ pub(super) fn sample(
             distro: None,
             at,
             used_memory: used_memory(),
+            total_memory: total_memory(),
             processes,
         },
         guests: Vec::new(),
@@ -255,6 +256,25 @@ fn server_executable(pid: u32) -> bool {
     let mut path = [0; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
     let len = unsafe { libc::proc_pidpath(pid as _, path.as_mut_ptr().cast(), path.len() as _) };
     len > 0 && Path::new(&process_name(&path)).ends_with("hisyocode-server")
+}
+
+#[cfg(target_os = "macos")]
+fn total_memory() -> Option<u64> {
+    static TOTAL: OnceLock<Option<u64>> = OnceLock::new();
+    *TOTAL.get_or_init(|| {
+        let mut capacity = 0u64;
+        let mut size = size_of::<u64>();
+        let result = unsafe {
+            libc::sysctlbyname(
+                c"hw.memsize".as_ptr(),
+                (&mut capacity as *mut u64).cast(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        (result == 0 && size == size_of::<u64>() && capacity > 0).then_some(capacity)
+    })
 }
 
 #[cfg(target_os = "macos")]

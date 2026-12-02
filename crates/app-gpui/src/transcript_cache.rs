@@ -16,6 +16,7 @@ use crate::{
 
 type MessageKey = (u32, usize);
 pub(crate) type SearchText = HashMap<MessageKey, Arc<Message>>;
+const CACHE_ROWS: usize = 256;
 
 pub(crate) struct Message {
     pub source: Arc<str>,
@@ -51,6 +52,7 @@ enum Prepared {
 struct Entry {
     requested: Arc<Input>,
     ready: Option<(u64, Prepared)>,
+    used: u64,
 }
 
 #[derive(Default)]
@@ -58,12 +60,14 @@ pub(crate) struct MarkdownCache {
     thread: Option<ThreadKey>,
     generation: u64,
     version: u64,
+    use_seq: u64,
     entries: HashMap<Key, Entry>,
     models: Arc<SearchText>,
     queued: HashMap<Key, Arc<Input>>,
     scheduled: bool,
     busy: bool,
     mono: OnceCell<SharedString>,
+    pub(crate) copied_code: Option<(crate::root::TextRegion, usize, std::time::Instant)>,
 }
 
 impl MarkdownCache {
@@ -97,10 +101,31 @@ impl MarkdownCache {
         if self.thread.as_ref() != Some(&thread) {
             self.thread = Some(thread);
             self.generation += 1;
-            self.entries.clear();
-            self.queued.clear();
+            self.entries = HashMap::new();
+            self.queued = HashMap::new();
             self.models = Arc::default();
         }
+    }
+
+    pub(crate) fn trim(&mut self, limit: usize) -> usize {
+        let excess = self.entries.len().saturating_sub(limit);
+        if excess == 0 {
+            return 0;
+        }
+        let mut oldest: Vec<_> = self.entries.iter().map(|(&key, entry)| (entry.used, key)).collect();
+        oldest.sort_unstable_by_key(|&(used, _)| used);
+        let models = Arc::make_mut(&mut self.models);
+        for (_, key) in oldest.into_iter().take(excess) {
+            self.entries.remove(&key);
+            self.queued.remove(&key);
+            if let Key::Message(key) = key {
+                models.remove(&key);
+            }
+        }
+        self.entries.shrink_to_fit();
+        self.queued.shrink_to_fit();
+        models.shrink_to_fit();
+        excess
     }
 
     pub(crate) fn retain_turns(&mut self, keep: impl Fn(u32) -> bool) {
@@ -147,6 +172,7 @@ impl MarkdownCache {
     fn request(
         &mut self, key: Key, matches: impl FnOnce(&Input) -> bool, make: impl FnOnce() -> Input,
     ) -> Option<&Prepared> {
+        self.use_seq += 1;
         let entry = match self.entries.entry(key) {
             std::collections::hash_map::Entry::Occupied(mut entry) => {
                 if !matches(&entry.get().requested) {
@@ -159,10 +185,12 @@ impl MarkdownCache {
             std::collections::hash_map::Entry::Vacant(entry) => {
                 let requested = Arc::new(make());
                 self.queued.insert(key, requested.clone());
-                entry.insert(Entry { requested, ready: None })
+                entry.insert(Entry { requested, ready: None, used: self.use_seq })
             }
         };
-        entry.ready.as_ref().map(|(_, prepared)| prepared)
+        entry.used = self.use_seq;
+        self.trim(CACHE_ROWS);
+        self.entries.get(&key)?.ready.as_ref().map(|(_, prepared)| prepared)
     }
 
     pub(crate) fn document(&mut self, key: MessageKey, source: &str, claude_user: bool) -> Option<Arc<Message>> {
@@ -260,13 +288,9 @@ impl MarkdownCache {
                             cache.entries.remove(&key);
                         }
                     }
-                    Vec::new()
+                    false
                 };
-                if !changed.is_empty() {
-                    for key in changed {
-                        let (Key::Message(key) | Key::Attachments(key)) = key;
-                        root.transcript_item_changed(key);
-                    }
+                if changed {
                     if root.find.open {
                         root.refresh_find();
                     }
@@ -287,11 +311,11 @@ impl MarkdownCache {
         self.apply(self.generation, vec![(key, input, Prepared::Message(build(source.into())))]);
     }
 
-    fn apply(&mut self, generation: u64, completed: Vec<(Key, Arc<Input>, Prepared)>) -> Vec<Key> {
+    fn apply(&mut self, generation: u64, completed: Vec<(Key, Arc<Input>, Prepared)>) -> bool {
         if generation != self.generation {
-            return Vec::new();
+            return false;
         }
-        let mut changed = Vec::new();
+        let mut changed = false;
         for (key, requested, prepared) in completed {
             if let Some(entry) = self.entries.get_mut(&key).filter(|entry|
                 Arc::ptr_eq(&entry.requested, &requested))
@@ -301,7 +325,7 @@ impl MarkdownCache {
                     Arc::make_mut(&mut self.models).insert(key, model.clone());
                 }
                 entry.ready = Some((self.version, prepared));
-                changed.push(key);
+                changed = true;
             }
         }
         changed
@@ -354,6 +378,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn evicts_old_rows_and_their_search_models_then_reloads_on_demand() {
+        let mut cache = MarkdownCache::default();
+        let thread = ThreadKey("long-thread".into());
+        cache.begin(thread.clone());
+        for turn in 0..CACHE_ROWS as u32 {
+            cache.prepare_for_test((turn, 0), "message");
+        }
+        assert!(cache.document((0, 0), "message", false).is_some());
+        cache.prepare_for_test((CACHE_ROWS as u32, 0), "message");
+        assert_eq!(cache.entries.len(), CACHE_ROWS);
+        assert_eq!(cache.models.len(), CACHE_ROWS);
+        assert!(cache.display_text(&thread, (0, 0), "message").is_some());
+        assert!(cache.display_text(&thread, (1, 0), "message").is_none());
+        cache.prepare_for_test((1, 0), "message");
+        assert!(cache.display_text(&thread, (1, 0), "message").is_some());
+        cache.begin(ThreadKey("next-thread".into()));
+        assert!(cache.entries.is_empty() && cache.models.is_empty());
+    }
+
+    #[test]
     fn drops_superseded_and_previous_thread_results() {
         let mut cache = MarkdownCache::default();
         let thread = ThreadKey("a".into());
@@ -368,14 +412,14 @@ mod tests {
         let previous = finish(&mut cache, "same length");
         assert!(cache.document(key, "new content", false).is_none());
         let latest = finish(&mut cache, "new content");
-        assert!(!cache.apply(generation, vec![latest]).is_empty());
-        assert!(cache.apply(generation, vec![previous]).is_empty());
+        assert!(cache.apply(generation, vec![latest]));
+        assert!(!cache.apply(generation, vec![previous]));
         assert_eq!(cache.display_text(&thread, key, "new content"), Some("new content\n"));
         assert!(cache.document(key, "third", false).is_some());
         let late = finish(&mut cache, "third");
         cache.begin(ThreadKey("b".into()));
         cache.begin(thread.clone());
-        assert!(cache.apply(generation, vec![late]).is_empty());
+        assert!(!cache.apply(generation, vec![late]));
         assert!(cache.display_text(&thread, key, "third").is_none());
     }
 }

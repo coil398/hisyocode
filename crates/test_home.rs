@@ -7,7 +7,6 @@ use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 static ROOT: OnceLock<PathBuf> = OnceLock::new();
-static ORIGINAL_HOME: OnceLock<Option<PathBuf>> = OnceLock::new();
 
 #[used]
 #[cfg_attr(target_os = "linux", link_section = ".init_array")]
@@ -16,14 +15,14 @@ static ORIGINAL_HOME: OnceLock<Option<PathBuf>> = OnceLock::new();
 static INIT: extern "C" fn() = init;
 
 extern "C" fn init() {
-    ORIGINAL_HOME
-        .set(env::var_os("HOME").filter(|path| !path.is_empty())
-            .or_else(|| env::var_os("USERPROFILE").filter(|path| !path.is_empty()))
-            .map(PathBuf::from))
-        .unwrap();
     let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-    let root = fs::canonicalize(env::temp_dir()).unwrap()
-        .join(format!("hisyocode-test-{}-{stamp}", std::process::id()));
+    let temp = env::temp_dir();
+    #[cfg(not(windows))]
+    let temp = fs::canonicalize(temp).unwrap();
+    #[cfg(windows)]
+    // Keep Windows temp paths absolute without the verbatim prefix that external Git rejects.
+    let temp = std::path::absolute(temp).unwrap();
+    let root = temp.join(format!("hisyocode-test-{}-{stamp}", std::process::id()));
     fs::create_dir(&root).expect("create test sandbox");
     ROOT.set(root).unwrap();
     extern "C" {
@@ -67,11 +66,6 @@ pub(crate) fn isolated(path: &Path) -> bool {
     path.strip_prefix(root_path()).is_ok_and(|relative| {
         relative.components().all(|part| matches!(part, std::path::Component::Normal(_)))
     })
-}
-
-#[allow(dead_code)]
-pub(crate) fn original_home() -> Option<&'static Path> {
-    ORIGINAL_HOME.get().and_then(|home| home.as_deref())
 }
 
 extern "C" fn cleanup() {

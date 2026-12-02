@@ -6,14 +6,14 @@ use std::rc::Rc;
 use gpui::prelude::*;
 use gpui::{div, px, rgb, AnyElement, ClickEvent, ClipboardItem, Context, Pixels, Point, SharedString};
 use hisyocode_core::sidebar_plugins::{
-    self, PluginBookmark, PluginDescriptor, PluginKind, SidebarPluginsConfig, SidebarPosition,
+    self, PluginBookmark, PluginDescriptor, PluginKind, SidebarBlock, SidebarPluginsConfig, SidebarPosition,
 };
 
-use super::{
-    button, disclosure_icon, input_field, plugin_url_field, workspaces, Focus, InputField,
-    RootView, Theme,
-};
 use super::plugin_host::{self, native_plugin, NativeState, NATIVE_PLUGINS};
+use super::sidebar_reorder::{drag_handle, reorder_handle, reorder_target, SidebarItem};
+use super::{
+    button, disclosure_icon, input_field, plugin_url_field, workspaces, InputField, RootView, Theme,
+};
 use crate::settings::{control_button, hint, setting_row, toggle_switch, Page};
 use crate::theme::single_line;
 use crate::ui::{icon, icon_button, icon_close_button, provider_logo, ButtonVariant, Icon};
@@ -24,6 +24,7 @@ pub(crate) struct PluginsPanel {
     pub(crate) descriptors: Vec<PluginDescriptor>,
     pub(crate) native_state: NativeState,
     pub(crate) config: SidebarPluginsConfig,
+    pub(super) saved_config: RefCell<SidebarPluginsConfig>,
     pub(crate) selected: Option<String>,
     pub(crate) url_drafts: BTreeMap<String, String>,
     pub(crate) page_url_draft: String,
@@ -114,6 +115,7 @@ impl RootView {
 
     pub(super) fn apply_plugins(&mut self, home: &Path, descriptors: Vec<PluginDescriptor>, config: SidebarPluginsConfig) {
         self.plugins.descriptors = descriptors;
+        self.plugins.saved_config.replace(config.clone());
         self.plugins.config = config;
         self.plugins
             .webview
@@ -175,9 +177,10 @@ impl RootView {
             return Vec::new();
         }
         self.plugins
-            .descriptors
-            .iter()
-            .filter(|desc| self.is_plugin_enabled(&desc.id) && !self.is_plugin_hidden(&desc.id))
+            .config
+            .ordered_plugins(&self.plugins.descriptors)
+            .into_iter()
+            .filter(|desc| desc.id != "hermes" && self.is_plugin_enabled(&desc.id) && !self.is_plugin_hidden(&desc.id))
             .collect()
     }
 
@@ -185,8 +188,24 @@ impl RootView {
         !self.visible_sidebar_plugins().is_empty()
     }
 
-    pub(crate) fn show_plugins_at(&self, pos: SidebarPosition) -> bool {
-        self.plugins.config.position == pos && self.has_visible_sidebar_plugins()
+    pub(super) fn sidebar_blocks(&self) -> Vec<SidebarBlock> {
+        self.plugins.config.blocks().into_iter().filter(|block| match block {
+            SidebarBlock::Plugins => self.has_visible_sidebar_plugins(),
+            SidebarBlock::Hermes => !self.plugins.config.hidden
+                && self.is_plugin_enabled("hermes") && !self.is_plugin_hidden("hermes"),
+            SidebarBlock::Workspaces => true,
+        }).collect()
+    }
+
+    pub(super) fn render_sidebar_plugin_block(
+        &self, block: SidebarBlock, theme: Theme, cx: &mut Context<Self>,
+    ) -> AnyElement {
+        match block {
+            SidebarBlock::Plugins => self.render_plugins_sidebar_section(cx),
+            SidebarBlock::Hermes => native_plugin("hermes").expect("registered Hermes plugin")
+                .render_sidebar(self, theme, cx),
+            SidebarBlock::Workspaces => unreachable!("workspace block is rendered in the sidebar list"),
+        }
     }
 
     pub(crate) fn web_plugin_obstructed(&self) -> bool {
@@ -267,7 +286,7 @@ impl RootView {
             .plugins
             .descriptor(id)
             .cloned()
-            .ok_or("プラグインがない")?;
+            .ok_or("プラグインがありません")?;
         if !self.is_plugin_enabled(id) {
             return Err(format!("{} は未接続", desc.name));
         }
@@ -326,10 +345,32 @@ impl RootView {
         Ok(())
     }
 
+    pub(super) fn apply_shared_plugin_config(&mut self, config: SidebarPluginsConfig) {
+        if self.plugins.config == config {
+            return;
+        }
+        for desc in &self.plugins.descriptors {
+            if desc.kind == PluginKind::WebPage && self.is_plugin_enabled(&desc.id)
+                && !config.state(&desc.id).is_some_and(|state| state.enabled)
+            {
+                self.plugins.webview.borrow_mut().remove(&desc.id);
+                self.unread.forget_web(&desc.id);
+            }
+        }
+        self.plugins.saved_config.replace(config.clone());
+        self.plugins.config = config;
+        if self.plugins.selected.as_deref().is_some_and(|id| !self.is_plugin_enabled(id)) {
+            self.leave_plugin();
+        }
+    }
+
     pub(super) fn save_plugins_config(&self) -> Result<(), String> {
         let home = self.plugins_home();
         let config = self.plugins.config.clone();
-        self.save_state_file("preferences.plugins.save", move || sidebar_plugins::save_config(&home, &config))
+        let previous = self.plugins.saved_config.replace(config.clone());
+        self.save_state_file("preferences.plugins.save", move || {
+            hisyocode_core::settings_catalog::update(|| sidebar_plugins::save_changes(&home, &previous, config))
+        })
     }
 
     pub(super) fn mark_plugin_visible(&mut self, id: &str) {
@@ -343,7 +384,7 @@ impl RootView {
         self.save_plugins_config()?;
         if self.plugins.config.hidden {
             self.fill
-                .note("プラグインを隠した（設定 → プラグインで再表示）");
+                .note("プラグインを隠しました（設定 → 一般 → 表示で再表示）");
         }
         Ok(())
     }
@@ -354,7 +395,7 @@ impl RootView {
     }
 
     pub(super) fn set_plugins_position(&mut self, pos: SidebarPosition) -> Result<(), String> {
-        self.plugins.config.position = pos;
+        self.plugins.config.place_plugins(pos);
         self.save_plugins_config()
     }
 
@@ -367,19 +408,11 @@ impl RootView {
             return plugin.toggle(self);
         }
         if self.plugins.descriptor(id).is_none() {
-            return Err("プラグインがない".into());
+            return Err("プラグインがありません".into());
         }
         let next = !self.is_plugin_enabled(id);
-        {
-            let state = self.plugins.config.state_mut(id);
-            state.enabled = next;
-            if next {
-                state.hidden = false;
-            }
-        }
-        if next {
-            self.plugins.config.hidden = false;
-        } else {
+        hisyocode_core::settings_catalog::set_plugin_enabled(&mut self.plugins.config, id, next);
+        if !next {
             self.plugins.webview.borrow_mut().remove(id);
             self.unread.forget_web(id);
             if self.plugins.selected.as_deref() == Some(id) {
@@ -391,7 +424,7 @@ impl RootView {
 
     pub(super) fn toggle_plugin_hidden(&mut self, id: &str) -> Result<(), String> {
         if self.plugins.descriptor(id).is_none() {
-            return Err("プラグインがない".into());
+            return Err("プラグインがありません".into());
         }
         let next = !self.is_plugin_hidden(id);
         self.plugins.config.state_mut(id).hidden = next;
@@ -403,7 +436,7 @@ impl RootView {
 
     fn toggle_plugin_row_collapsed(&mut self, id: &str) -> Result<(), String> {
         if self.plugins.descriptor(id).is_none() {
-            return Err("プラグインがない".into());
+            return Err("プラグインがありません".into());
         }
         let state = self.plugins.config.state_mut(id);
         state.collapsed = !state.collapsed;
@@ -415,7 +448,7 @@ impl RootView {
             .plugins
             .descriptor(id)
             .cloned()
-            .ok_or("プラグインがない")?;
+            .ok_or("プラグインがありません")?;
         let url = sidebar_plugins::validate_web_url(raw)?;
         let stored = if desc.default_url.as_deref() == Some(url.as_str()) {
             None
@@ -433,7 +466,7 @@ impl RootView {
             self.plugins.page_editing = None;
         }
         self.plugins.settings_editing = None;
-        self.fill.note("保存した");
+        self.fill.note("保存しました");
         Ok(())
     }
 
@@ -442,7 +475,7 @@ impl RootView {
             .plugins
             .descriptor(id)
             .cloned()
-            .ok_or("プラグインがない")?;
+            .ok_or("プラグインがありません")?;
         self.plugins.config.state_mut(id).url = None;
         self.save_plugins_config()?;
         let default_url = desc.default_url.unwrap_or_default();
@@ -457,7 +490,7 @@ impl RootView {
             self.plugins.page_editing = None;
         }
         self.plugins.settings_editing = None;
-        self.fill.note("既定に戻した");
+        self.fill.note("既定に戻しました");
         Ok(())
     }
 
@@ -467,7 +500,7 @@ impl RootView {
     }
 
     pub(super) fn open_plugin_default_url(&self, id: &str) -> Result<(), String> {
-        let url = self.plugin_url(id).ok_or("URL がない")?;
+        let url = self.plugin_url(id).ok_or("URL がありません")?;
         self.open_plugin_url(&url)
     }
 
@@ -484,7 +517,7 @@ impl RootView {
                 .map(str::to_owned)
                 .or_else(|| self.plugin_url(id))
         }
-        .ok_or("URL がない")?;
+        .ok_or("URL がありません")?;
         self.open_plugin_url(&url)
     }
 
@@ -593,12 +626,12 @@ impl RootView {
                     .descriptor(id)
                     .map(|desc| desc.name.as_str())
                     .unwrap_or("Web");
-                self.fill.note(format!("{plugin_name} の入力欄に追加した"));
+                self.fill.note(format!("{plugin_name} の入力欄に追加しました"));
                 return;
             }
-            WebInsertOutcome::NoInput => ("no_input", "入力欄が見つからないためコピーした"),
-            WebInsertOutcome::TimedOut => ("timeout", "リンクをコピーした"),
-            WebInsertOutcome::Failed => ("failed", "リンクをコピーした"),
+            WebInsertOutcome::NoInput => ("no_input", "入力欄が見つからないためコピーしました"),
+            WebInsertOutcome::TimedOut => ("timeout", "リンクをコピーしました"),
+            WebInsertOutcome::Failed => ("failed", "リンクをコピーしました"),
         };
         hisyocode_core::dlog::kv(
             "webview.insert_fallback",
@@ -609,7 +642,7 @@ impl RootView {
     }
 
     pub(super) fn navigate_plugin_url_draft(&mut self) -> Result<(), String> {
-        let id = self.plugins.selected.clone().ok_or("プラグインを選ぶ")?;
+        let id = self.plugins.selected.clone().ok_or("プラグインを選んでください")?;
         let url = sidebar_plugins::validate_web_url(&self.plugins.page_url_draft)?;
         self.plugins.webview.borrow_mut().navigate(&id, &url);
         self.plugins.page_url_draft = url;
@@ -620,26 +653,26 @@ impl RootView {
     }
 
     fn plugin_go_back(&mut self) -> Result<(), String> {
-        let id = self.plugins.selected.clone().ok_or("プラグインを選ぶ")?;
+        let id = self.plugins.selected.clone().ok_or("プラグインを選んでください")?;
         self.plugins.webview.borrow_mut().go_back(&id);
         Ok(())
     }
 
     fn plugin_go_forward(&mut self) -> Result<(), String> {
-        let id = self.plugins.selected.clone().ok_or("プラグインを選ぶ")?;
+        let id = self.plugins.selected.clone().ok_or("プラグインを選んでください")?;
         self.plugins.webview.borrow_mut().go_forward(&id);
         Ok(())
     }
 
     fn plugin_reload(&mut self) -> Result<(), String> {
-        let id = self.plugins.selected.clone().ok_or("プラグインを選ぶ")?;
+        let id = self.plugins.selected.clone().ok_or("プラグインを選んでください")?;
         self.plugins.webview.borrow_mut().reload(&id);
         Ok(())
     }
 
     fn plugin_go_home(&mut self) -> Result<(), String> {
-        let id = self.plugins.selected.clone().ok_or("プラグインを選ぶ")?;
-        let url = self.plugin_url(&id).ok_or("URL がない")?;
+        let id = self.plugins.selected.clone().ok_or("プラグインを選んでください")?;
+        let url = self.plugin_url(&id).ok_or("URL がありません")?;
         self.plugins.webview.borrow_mut().navigate(&id, &url);
         self.plugins.page_url_draft = url;
         self.plugins.page_editing = None;
@@ -665,7 +698,7 @@ impl RootView {
 
     pub(super) fn add_plugin_bookmark(&mut self) -> Result<(), String> {
         let Some(id) = self.plugins.selected.clone() else {
-            return Err("プラグインを選ぶ".into());
+            return Err("プラグインを選んでください".into());
         };
         let url = sidebar_plugins::validate_web_url(&self.plugins.bookmark_url)?;
         let title = self.plugins.bookmark_title.trim();
@@ -683,7 +716,7 @@ impl RootView {
         self.plugins.bookmark_title.clear();
         self.plugins.bookmark_url.clear();
         self.plugins.page_editing = None;
-        self.fill.note("追加した");
+        self.fill.note("追加しました");
         Ok(())
     }
 
@@ -717,7 +750,7 @@ impl RootView {
                 root.plugins.custom_url.clear();
                 root.plugins.settings_editing = None;
             }
-            root.fill.note("追加した");
+            root.fill.note("追加しました");
             Ok(())
         })
     }
@@ -739,7 +772,7 @@ impl RootView {
             }
             root.plugins.descriptors = descriptors;
             root.save_plugins_config()?;
-            root.fill.note("削除した");
+            root.fill.note("削除しました");
             Ok(())
         })
     }
@@ -893,16 +926,16 @@ impl RootView {
 
     pub(super) fn render_plugins_sidebar_section(
         &self,
-        pos: SidebarPosition,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = Theme::current();
         let visible = self.visible_sidebar_plugins();
         let open = !self.plugins.config.collapsed;
-        let (pos_icon, pos_tip) = match pos {
+        let (pos_icon, pos_tip) = match self.plugins.config.position {
             SidebarPosition::Top => (Icon::ArrowDown, "プラグインを下へ移動"),
             SidebarPosition::Bottom => (Icon::ArrowUp, "プラグインを上へ移動"),
         };
+        let item = SidebarItem::Block(SidebarBlock::Plugins);
         let header = div()
             .id("plugins-group-header")
             .debug_selector(|| "plugins-group-header".into())
@@ -913,9 +946,12 @@ impl RootView {
             .min_w_0()
             .px_1()
             .child(
-                workspaces::disclosure_header("plugins-group-toggle", theme, cx, |root| {
-                    root.toggle_plugins_collapsed()
-                })
+                drag_handle(
+                    workspaces::disclosure_header("plugins-group-toggle", theme, self.keyboard_navigation, cx, |root| {
+                        root.toggle_plugins_collapsed()
+                    }),
+                    item.clone(), "プラグイン", theme,
+                )
                 .debug_selector(|| "plugins-group-toggle".into())
                 .flex()
                 .flex_1()
@@ -932,9 +968,8 @@ impl RootView {
                     if open {
                         self.unread.web_total - visible.iter()
                             .map(|desc| u64::from(self.unread.web_count(&desc.id))).sum::<u64>()
-                            + if visible.iter().any(|desc| desc.id == "hermes") { 0 } else { self.unread.hermes_total }
                     } else {
-                        self.unread.web_total + self.unread.hermes_total
+                        self.unread.web_total
                     }, theme,
                 ))
                 .on_mouse_down(gpui::MouseButton::Right, cx.listener(|root, event: &gpui::MouseDownEvent, _, cx| {
@@ -942,15 +977,11 @@ impl RootView {
                     let web = root.plugins.descriptors.iter()
                         .filter(|desc| desc.kind == PluginKind::WebPage && root.is_plugin_enabled(&desc.id))
                         .map(|desc| desc.id.clone()).collect();
-                    root.open_mark_all_menu(root.hermes.keys().collect(), web, event.position);
+                    root.open_mark_all_menu(Vec::new(), web, event.position);
                     cx.notify();
                 }))
                 .child(
-                    div()
-                        .flex_shrink_0()
-                        .px_1()
-                        .font_family(crate::theme::font_mono())
-                        .child(visible.len().to_string()),
+                    workspaces::sidebar_count(visible.len(), theme),
                 ),
             )
             .child(
@@ -995,7 +1026,7 @@ impl RootView {
             .flex_col()
             .w_full()
             .flex_shrink_0()
-            .child(header);
+            .child(reorder_target(header, item, theme, cx));
 
         if open {
             let children = visible
@@ -1003,30 +1034,8 @@ impl RootView {
                 .map(|desc| match native_plugin(&desc.id) {
                     Some(plugin) => plugin.render_sidebar(self, theme, cx),
                     None => self.render_web_plugin_sidebar_row(desc, theme, cx),
-                })
-                .collect::<Vec<_>>();
-            let body = if pos == SidebarPosition::Bottom {
-                div()
-                    .id("plugins-bottom-body")
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .w_full()
-                    .max_h(px(260.))
-                    .overflow_y_scroll()
-                    .track_scroll(&self.plugins.bottom_scroll)
-                    .children(children)
-                    .into_any_element()
-            } else {
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .w_full()
-                    .children(children)
-                    .into_any_element()
-            };
-            root_box = root_box.child(body);
+                });
+            root_box = root_box.child(div().flex().flex_col().gap_1().w_full().pl(crate::theme::SP_3).children(children));
         }
 
         root_box.into_any_element()
@@ -1164,6 +1173,7 @@ impl RootView {
                 cx.notify();
             }));
 
+        let row = reorder_handle(row, SidebarItem::Plugin(id.clone()), desc.name.clone(), theme, cx);
         let mut container = div().flex().flex_col().w_full().min_w_0().child(row);
         if !bookmarks.is_empty() && open_bookmarks {
             let plugin_id = id;
@@ -1198,9 +1208,14 @@ impl RootView {
         container.into_any_element()
     }
 
-    pub(super) fn render_plugins_rail_items(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    pub(super) fn render_plugins_rail_items(&self, block: SidebarBlock, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let theme = Theme::current();
-        self.visible_sidebar_plugins()
+        let visible = match block {
+            SidebarBlock::Plugins => self.visible_sidebar_plugins(),
+            SidebarBlock::Hermes => self.plugins.descriptor("hermes").into_iter().collect(),
+            SidebarBlock::Workspaces => Vec::new(),
+        };
+        visible
             .into_iter()
             .map(|desc| {
                 if desc.kind == PluginKind::Native {
@@ -1682,7 +1697,7 @@ impl RootView {
             .map_or(&[][..], |state| state.bookmarks.as_slice());
         let plugin_id = id.to_owned();
         let list = if bookmarks.is_empty() {
-            hint("ブックマークはまだない", theme).into_any_element()
+            hint("ブックマークはまだありません", theme).into_any_element()
         } else {
             div()
                 .id("plugin-popover-list")
@@ -1727,8 +1742,7 @@ impl RootView {
                             cx.notify();
                         }))
                         .child(
-                            icon_close_button(("plugin-bm-del", index), theme)
-                                .tooltip(crate::theme::tooltip("削除"))
+                            icon_close_button(("plugin-bm-del", index), "削除", theme)
                                 .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
                                     cx.stop_propagation();
                                     root.last_error =
@@ -1783,7 +1797,7 @@ impl RootView {
                                     .child("ブックマーク"),
                             )
                             .child(
-                                icon_close_button("plugin-bookmarks-close", theme).on_click(
+                                icon_close_button("plugin-bookmarks-close", "閉じる", theme).on_click(
                                     cx.listener(|root, _: &ClickEvent, _, cx| {
                                         root.plugins.bookmarks_open = false;
                                         root.plugins.page_editing = None;
@@ -1897,23 +1911,22 @@ impl RootView {
 
     pub(crate) fn render_plugins_visibility_settings(
         &self,
+        hisyocode_core::settings_catalog::Row(id, label, description): hisyocode_core::settings_catalog::Row,
         theme: Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let visible = !self.plugins.config.hidden;
         div()
-            .id("plugins-visibility")
+            .id(id)
             .debug_selector(|| "settings-row-plugins-visibility".into())
             .flex()
             .flex_col()
             .w_full()
             .min_w_0()
-            .border_b_1()
-            .border_color(rgb(theme.line))
             .child(setting_row(
-                "左サイドバーに表示",
-                "接続中のプラグインを一覧に出す",
-                toggle_switch("plugins-visibility-toggle", "左サイドバーに表示", visible, theme)
+                label,
+                description,
+                toggle_switch("plugins-visibility-toggle", label, visible, theme)
                     .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
                         root.last_error = root.dispatch("plugins.toggleVisible").err();
                         cx.notify();
@@ -1925,49 +1938,45 @@ impl RootView {
 
     pub(crate) fn render_plugins_position_settings(
         &self,
+        hisyocode_core::settings_catalog::Row(id, label, description): hisyocode_core::settings_catalog::Row,
         theme: Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let pos = self.plugins.config.position;
-        let control = div()
-            .flex()
-            .gap_1()
-            .child(
-                control_button(
+        let choices = crate::ui::segment_control("plugin-position", theme);
+        let control = choices.row(
+            [
+                (
+                    SidebarPosition::Top,
                     "plugins-pos-top",
-                    "上",
-                    pos == SidebarPosition::Top,
-                    theme,
-                )
-                .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
-                    root.last_error = root.dispatch("plugins.position.top").err();
-                    cx.notify();
-                })),
-            )
-            .child(
-                control_button(
+                    "plugins.position.top",
+                ),
+                (
+                    SidebarPosition::Bottom,
                     "plugins-pos-bottom",
-                    "下",
-                    pos == SidebarPosition::Bottom,
-                    theme,
-                )
-                .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
-                    root.last_error = root.dispatch("plugins.position.bottom").err();
-                    cx.notify();
-                })),
-            );
+                    "plugins.position.bottom",
+                ),
+            ]
+            .map(|(position, id, command)| {
+                choices
+                    .item(id, position.label(), pos == position, true)
+                    .debug_selector(move || id.into())
+                    .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                        root.last_error = root.dispatch(command).err();
+                        cx.notify();
+                    }))
+            }),
+        );
         div()
-            .id("plugins-position")
+            .id(id)
             .debug_selector(|| "settings-row-plugins-position".into())
             .flex()
             .flex_col()
             .w_full()
             .min_w_0()
-            .border_b_1()
-            .border_color(rgb(theme.line))
             .child(setting_row(
-                "左サイドバーの位置",
-                "ワークスペースの上か下に出す",
+                label,
+                description,
                 control,
                 theme,
             ))
@@ -2019,117 +2028,104 @@ impl RootView {
                     .child(icon(Icon::Globe, px(14.), theme.fg[1]))
             });
 
-        let status = if enabled {
-            format!("接続中 · {}", sidebar_plugins::host_label(&saved_url))
-        } else {
-            "オフ".into()
-        };
-
+        let status = if enabled { "有効" } else { "" };
+        let title = div()
+            .flex()
+            .items_center()
+            .gap(crate::theme::SP_1_5)
+            .child(logo)
+            .child(desc.name.clone());
+        let controls = div()
+            .flex()
+            .items_center()
+            .gap(crate::theme::SP_2)
+            .when(desc.mcp_client.is_some(), |row| {
+                row.child(
+                    control_button(
+                        format!("plugin-mcp-{}", desc.id),
+                        "外部アプリ連携を開く",
+                        false,
+                        theme,
+                    )
+                    .on_click(cx.listener(
+                        move |root, _: &ClickEvent, _, cx| {
+                            root.last_error = root.open_plugin_mcp(&mcp_id).err();
+                            cx.notify();
+                        },
+                    )),
+                )
+            })
+            .when(!desc.builtin, |row| {
+                row.child(
+                    control_button(format!("plugin-remove-{}", desc.id), "削除", false, theme)
+                        .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                            root.last_error = root.remove_custom_plugin(&del_id).err();
+                            cx.notify();
+                        })),
+                )
+            })
+            .child(
+                toggle_switch(switch_id, &desc.name, enabled, theme).on_click(cx.listener(
+                    move |root, _: &ClickEvent, _, cx| {
+                        root.last_error = root.toggle_plugin_enabled(&toggle_id).err();
+                        cx.notify();
+                    },
+                )),
+            );
         div()
             .id(SharedString::from(row_id))
             .debug_selector(move || row_selector.clone())
             .flex()
             .flex_col()
-            .gap_2()
-            .p_3()
-            .my_1()
-            .bg(rgb(theme.card))
-            .rounded(crate::theme::R_MD)
-            .border_1()
-            .border_color(rgb(theme.line))
-            .child(
-                div()
+            .child(setting_row(title, status, controls, theme))
+            .when(enabled, |plugin| {
+                let url = div()
                     .flex()
+                    .w_full()
                     .items_center()
-                    .justify_between()
-                    .gap_2()
+                    .gap(crate::theme::SP_2)
                     .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .child(logo)
-                                    .child(format!("{} をつなぐ", desc.name)),
-                            )
-                            .child(hint(status, theme)),
-                    )
-                    .child(
-                        toggle_switch(
-                            switch_id,
-                            &format!("{} をつなぐ", desc.name),
-                            enabled,
+                        crate::ui::input_shell(
+                            SharedString::from(url_box_id),
+                            editing,
+                            true,
                             theme,
                         )
-                        .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
-                            root.last_error = root.toggle_plugin_enabled(&toggle_id).err();
-                            cx.notify();
-                        })),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .id(SharedString::from(url_box_id))
-                            .debug_selector(move || url_box_selector.clone())
-                            .flex_1()
-                            .min_w_0()
-                            .h(crate::theme::CONTROL_H)
-                            .flex()
-                            .items_center()
-                            .px_2()
-                            .bg(rgb(theme.bg[1]))
-                            .rounded(crate::theme::R_SM)
-                            .border_1()
-                            .cursor_text()
-                            .border_color(rgb(if editing {
-                                theme.ring
-                            } else {
-                                theme.line_strong
-                            }))
-                            .child(div().flex_1().min_w_0().child(plugin_url_field(
-                                &self.text_input,
-                                &desc.id,
-                                draft_url,
-                                "https://...",
-                                cx,
-                            )))
-                            .on_mouse_down(
-                                gpui::MouseButton::Left,
-                                cx.listener(move |root, _, window, cx| {
-                                    root.hermes.editing = None;
-                                    root.settings.search_focused = false;
-                                    root.settings.focused_filter = None;
-                                    root.plugins.settings_editing =
-                                        Some((InputField::PluginSettingsUrl, Some(edit_id.clone())));
-                                    root.focus = Focus::Settings;
-                                    root.ensure_focus(cx).focus(window);
-                                    cx.notify();
-                                }),
-                            ),
+                        .debug_selector(move || url_box_selector.clone())
+                        .flex_1()
+                        .min_w_0()
+                        .h(crate::theme::CONTROL_H)
+                        .flex()
+                        .items_center()
+                        .px(crate::theme::SP_2)
+                        .child(div().flex_1().min_w_0().child(plugin_url_field(
+                            &self.text_input,
+                            &desc.id,
+                            draft_url,
+                            "URL",
+                            cx,
+                        )))
+                        .on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(move |root, _, window, cx| {
+                                root.focus_plugin_settings_input(
+                                    InputField::PluginSettingsUrl,
+                                    Some(&edit_id),
+                                );
+                                root.ensure_focus(cx).focus(window);
+                                cx.notify();
+                            }),
+                        ),
                     )
                     .when(dirty, |row| {
                         row.child(
-                            control_button(
-                                format!("plugin-save-{}", desc.id),
-                                "保存",
-                                true,
-                                theme,
-                            )
-                            .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
-                                let draft = root.plugins.url_draft(&save_id).to_owned();
-                                root.last_error = root.save_plugin_url(&save_id, &draft).err();
-                                cx.notify();
-                            })),
+                            control_button(format!("plugin-save-{}", desc.id), "保存", true, theme)
+                                .h(crate::theme::CONTROL_H)
+                                .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                                    let draft = root.plugins.url_draft(&save_id).to_owned();
+                                    root.last_error = root.save_plugin_url(&save_id, &draft).err();
+                                    cx.notify();
+                                })),
                         )
                     })
                     .when(custom_saved, |row| {
@@ -2140,10 +2136,13 @@ impl RootView {
                                 false,
                                 theme,
                             )
-                            .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
-                                root.last_error = root.reset_plugin_url(&reset_id).err();
-                                cx.notify();
-                            })),
+                            .h(crate::theme::CONTROL_H)
+                            .on_click(cx.listener(
+                                move |root, _: &ClickEvent, _, cx| {
+                                    root.last_error = root.reset_plugin_url(&reset_id).err();
+                                    cx.notify();
+                                },
+                            )),
                         )
                     })
                     .child(
@@ -2153,70 +2152,37 @@ impl RootView {
                             false,
                             theme,
                         )
-                        .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
-                            root.last_error = root.open_plugin_default_url(&open_id).err();
+                        .h(crate::theme::CONTROL_H)
+                        .on_click(cx.listener(
+                            move |root, _: &ClickEvent, _, cx| {
+                                root.last_error = root.open_plugin_default_url(&open_id).err();
+                                cx.notify();
+                            },
+                        )),
+                    );
+                let details = div().pl(crate::theme::SP_6).flex().flex_col().child(url).child(setting_row(
+                    "サイドバーに表示",
+                    "",
+                    toggle_switch(
+                        format!("plugin-hide-{}", desc.id),
+                        "サイドバーに表示",
+                        !hidden,
+                        theme,
+                    )
+                    .on_click(cx.listener(
+                        move |root, _: &ClickEvent, _, cx| {
+                            root.last_error = root.toggle_plugin_hidden(&hide_id).err();
                             cx.notify();
-                        })),
-                    ),
-            )
-            .when(enabled || desc.mcp_client.is_some() || !desc.builtin, |card| {
-                card.child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .gap_2()
-                                .when(enabled, |row| {
-                                    row.child(
-                                        control_button(
-                                            format!("plugin-hide-{}", desc.id),
-                                            if hidden { "サイドバーに出す" } else { "サイドバーから隠す" },
-                                            false,
-                                            theme,
-                                        )
-                                        .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
-                                            root.last_error =
-                                                root.toggle_plugin_hidden(&hide_id).err();
-                                            cx.notify();
-                                        })),
-                                    )
-                                })
-                                .when(desc.mcp_client.is_some(), |row| {
-                                    row.child(
-                                        control_button(
-                                            format!("plugin-mcp-{}", desc.id),
-                                            "MCP 共有",
-                                            false,
-                                            theme,
-                                        )
-                                        .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
-                                            root.last_error = root.open_plugin_mcp(&mcp_id).err();
-                                            cx.notify();
-                                        })),
-                                    )
-                                }),
-                        )
-                        .when(!desc.builtin, |row| {
-                            row.child(
-                                control_button(
-                                    format!("plugin-remove-{}", desc.id),
-                                    "削除",
-                                    false,
-                                    theme,
-                                )
-                                .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
-                                    root.last_error = root.remove_custom_plugin(&del_id).err();
-                                    cx.notify();
-                                })),
-                            )
-                        }),
-                )
+                        },
+                    )),
+                    theme,
+                ));
+                plugin.child(crate::ui::surface_motion(
+                    SharedString::from(format!("plugin-details-{}", desc.id)),
+                    details,
+                    crate::theme::MOTION_BASE,
+                    gpui::Pixels::ZERO,
+                ))
             })
             .into_any_element()
     }
@@ -2245,115 +2211,64 @@ impl RootView {
             .id("settings-row-plugins-custom-add")
             .debug_selector(|| "settings-row-plugins-custom-add".into())
             .flex()
-            .flex_col()
-            .gap_2()
-            .p_3()
-            .my_1()
-            .bg(rgb(theme.card))
-            .rounded(crate::theme::R_MD)
-            .border_1()
-            .border_color(rgb(theme.line))
-            .child(
-                div()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child("Web プラグインを追加"),
+            .items_center()
+            .gap(crate::theme::SP_2)
+            .children(
+                [
+                    (
+                        "custom-plugin-name",
+                        InputField::CustomPluginName,
+                        self.plugins.custom_name.as_str(),
+                        "名前",
+                        editing_name,
+                    ),
+                    (
+                        "custom-plugin-url",
+                        InputField::CustomPluginUrl,
+                        self.plugins.custom_url.as_str(),
+                        "URL",
+                        editing_url,
+                    ),
+                ]
+                .map(|(id, field, value, label, editing)| {
+                    crate::ui::input_shell(id, editing, true, theme)
+                        .debug_selector(move || id.into())
+                        .flex_1()
+                        .min_w_0()
+                        .h(crate::theme::CONTROL_H)
+                        .flex()
+                        .items_center()
+                        .px(crate::theme::SP_2)
+                        .child(div().flex_1().min_w_0().child(input_field(
+                            &self.text_input,
+                            field,
+                            value,
+                            label,
+                            cx,
+                        )))
+                        .on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(move |root, _, window, cx| {
+                                root.focus_plugin_settings_input(field, None);
+                                root.ensure_focus(cx).focus(window);
+                                cx.notify();
+                            }),
+                        )
+                }),
             )
-            .child(hint(
-                "任意の Web ページを ~/.hisyocode/sidebar-plugins に追加して左サイドバーへ出す",
-                theme,
-            ))
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .id("custom-plugin-name")
-                            .debug_selector(|| "custom-plugin-name".into())
-                            .w(px(160.))
-                            .h(crate::theme::CONTROL_H)
-                            .px_2()
-                            .flex()
-                            .items_center()
-                            .rounded(crate::theme::R_SM)
-                            .border_1()
-                            .bg(rgb(theme.bg[1]))
-                            .cursor_text()
-                            .border_color(rgb(if editing_name {
-                                theme.ring
-                            } else {
-                                theme.line_strong
-                            }))
-                            .child(div().flex_1().min_w_0().child(input_field(
-                                &self.text_input,
-                                InputField::CustomPluginName,
-                                &self.plugins.custom_name,
-                                "名前",
-                                cx,
-                            )))
-                            .on_mouse_down(
-                                gpui::MouseButton::Left,
-                                cx.listener(|root, _, window, cx| {
-                                    root.hermes.editing = None;
-                                    root.settings.search_focused = false;
-                                    root.settings.focused_filter = None;
-                                    root.plugins.settings_editing =
-                                        Some((InputField::CustomPluginName, None));
-                                    root.focus = Focus::Settings;
-                                    root.ensure_focus(cx).focus(window);
-                                    cx.notify();
-                                }),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("custom-plugin-url")
-                            .debug_selector(|| "custom-plugin-url".into())
-                            .flex_1()
-                            .min_w_0()
-                            .h(crate::theme::CONTROL_H)
-                            .px_2()
-                            .flex()
-                            .items_center()
-                            .rounded(crate::theme::R_SM)
-                            .border_1()
-                            .bg(rgb(theme.bg[1]))
-                            .cursor_text()
-                            .border_color(rgb(if editing_url {
-                                theme.ring
-                            } else {
-                                theme.line_strong
-                            }))
-                            .child(div().flex_1().min_w_0().child(input_field(
-                                &self.text_input,
-                                InputField::CustomPluginUrl,
-                                &self.plugins.custom_url,
-                                "https://...",
-                                cx,
-                            )))
-                            .on_mouse_down(
-                                gpui::MouseButton::Left,
-                                cx.listener(|root, _, window, cx| {
-                                    root.hermes.editing = None;
-                                    root.settings.search_focused = false;
-                                    root.settings.focused_filter = None;
-                                    root.plugins.settings_editing =
-                                        Some((InputField::CustomPluginUrl, None));
-                                    root.focus = Focus::Settings;
-                                    root.ensure_focus(cx).focus(window);
-                                    cx.notify();
-                                }),
-                            ),
-                    )
-                    .child(button(
-                        cx,
-                        "custom-plugin-add",
-                        "追加",
-                        theme.accent,
-                        theme.on_accent,
-                        "plugin.addCustom",
-                    )),
+                crate::ui::button_shell(
+                    "custom-plugin-add",
+                    crate::ui::ButtonVariant::Primary,
+                    false,
+                    true,
+                    theme,
+                )
+                .debug_selector(|| "custom-plugin-add".into())
+                .child("追加")
+                .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
+                    root.activate_from_button("plugin.addCustom", window, cx);
+                })),
             );
 
         div()
@@ -2414,10 +2329,10 @@ mod tests {
             drop(tx);
 
             let (status, clipboard) = match reply {
-                Some(WebInsertOutcome::Inserted) => ("Muse の入力欄に追加した", "previous"),
-                Some(WebInsertOutcome::NoInput) => ("入力欄が見つからないためコピーした", LINK),
+                Some(WebInsertOutcome::Inserted) => ("Muse の入力欄に追加しました", "previous"),
+                Some(WebInsertOutcome::NoInput) => ("入力欄が見つからないためコピーしました", LINK),
                 Some(WebInsertOutcome::TimedOut | WebInsertOutcome::Failed) | None => {
-                    ("リンクをコピーした", LINK)
+                    ("リンクをコピーしました", LINK)
                 }
             };
             view.read_with(cx, |root, _| {
@@ -2629,7 +2544,7 @@ mod tests {
         draw_webview_frame(cx);
         view.read_with(cx, |root, _| {
             let webview = root.plugins.webview.borrow();
-            assert_eq!(webview.error("muse"), Some("URL が正しくない"));
+            assert_eq!(webview.error("muse"), Some("URL が正しくありません"));
             assert!(!webview.has_view("muse"));
         });
 
@@ -2671,6 +2586,24 @@ mod tests {
         assert!(cx.debug_bounds("plugins-group").is_some());
         assert!(cx.debug_bounds("plugin-row-muse").is_some());
         assert!(cx.debug_bounds("plugin-row-grok-bot").is_some());
+    }
+
+    #[gpui::test]
+    fn sidebar_builtin_plugins_follow_default_order(cx: &mut gpui::TestAppContext) {
+        let (_home, view, cx) = setup_root(cx, Vec::new());
+        view.update(cx, |root, _| {
+            for id in &sidebar_plugins::BUILTIN_PLUGIN_ORDER[..6] {
+                root.plugins.config.state_mut(id).enabled = true;
+            }
+        });
+        view.read_with(cx, |root, _| {
+            let ids: Vec<_> = root
+                .visible_sidebar_plugins()
+                .iter()
+                .map(|desc| desc.id.as_str())
+                .collect();
+            assert_eq!(ids, sidebar_plugins::BUILTIN_PLUGIN_ORDER[..6]);
+        });
     }
 
     #[gpui::test]
@@ -2916,14 +2849,29 @@ mod tests {
         cx.update(crate::ui_diagnostics::draw_for_bounds);
 
         for selector in [
-            "settings-row-plugins-visibility",
-            "settings-row-plugins-position",
             "settings-row-hermes",
+            "settings-row-notion",
             "settings-row-plugin-muse",
             "settings-row-plugin-grok-bot",
+            "settings-row-plugin-chatgpt",
+            "settings-row-plugin-dot",
+            "settings-row-plugin-claude",
+            "settings-row-plugin-gemini",
             "settings-row-plugins-custom",
         ] {
             assert!(cx.debug_bounds(selector).is_some(), "missing {selector}");
+        }
+
+        view.update(cx, |root, cx| {
+            root.settings.select_page(Page::General);
+            cx.notify();
+        });
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        for selector in [
+            "settings-row-plugins-visibility",
+            "settings-row-plugins-position",
+        ] {
+            assert!(cx.debug_bounds(selector).is_some(), "missing {selector} in General");
         }
 
         view.update(cx, |root, cx| {
@@ -3183,7 +3131,9 @@ mod tests {
                     }),
                     updated_at: "2026-11-29T10:00:00Z".into(),
                     url: "https://github.com/acme/demo/issues/42".into(),
+                    state: "OPEN".into(),
                 },
+                cx.background_executor().now(),
             );
             root.dispatch("plugin.toggle:muse").unwrap();
             cx.notify();
@@ -3203,7 +3153,8 @@ mod tests {
         });
 
         let drag_to_plugin = |cx: &mut gpui::VisualTestContext, selector: &'static str| {
-            let start = cx.debug_bounds(selector).expect(selector).center();
+            let link_bounds = cx.debug_bounds(selector).expect(selector);
+            let start = link_bounds.center();
             let mid = gpui::point(start.x - px(6.), start.y);
             let end = cx.debug_bounds("plugin-page-body").unwrap().center();
             cx.simulate_event(MouseDownEvent {
@@ -3218,7 +3169,22 @@ mod tests {
                 ..Default::default()
             });
             draw(cx);
-            assert!(!view.read_with(cx, |root, _| root.plugins.webview.borrow().is_visible()));
+            let drag_active = cx.update(|_, app| app.has_active_drag());
+            let (webview_visible, webview_active, webview_bounds) = view.read_with(cx, |root, _| {
+                let webview = root.plugins.webview.borrow();
+                (
+                    webview.is_visible(),
+                    webview.active_id().map(str::to_owned),
+                    webview.last_bounds("muse"),
+                )
+            });
+            assert!(
+                !webview_visible,
+                "link drag did not hide webview: selector={selector}, bounds={link_bounds:?}, \
+                 start={start:?}, mid={mid:?}, active_drag={drag_active}, \
+                 webview_visible={webview_visible}, active_id={webview_active:?}, \
+                 webview_bounds={webview_bounds:?}"
+            );
             cx.simulate_event(MouseMoveEvent {
                 position: end,
                 pressed_button: Some(MouseButton::Left),
@@ -3244,10 +3210,12 @@ mod tests {
                 Some("https://github.com/acme/demo/issues/42")
             );
             assert!(wv.last_drop_pos("muse").is_some());
-            assert_eq!(root.fill.status.as_deref(), Some("Muse の入力欄に追加した"));
+            assert_eq!(root.fill.status.as_deref(), Some("Muse の入力欄に追加しました"));
         });
 
-        let issue_pos = cx.debug_bounds("github-issue-42").unwrap().center();
+        let issue_bounds = cx.debug_bounds("github-issue-42").unwrap();
+        let issue_pos = issue_bounds.center();
+        let menu_open_before = view.read_with(cx, |root, _| root.context_menu.is_some());
         cx.simulate_event(MouseDownEvent {
             position: issue_pos,
             button: MouseButton::Right,
@@ -3262,7 +3230,16 @@ mod tests {
         });
         draw(cx);
 
-        assert!(cx.debug_bounds("text-context-menu").is_some());
+        let menu_bounds = cx.debug_bounds("text-context-menu");
+        let (menu_open_after, webview_visible) = view.read_with(cx, |root, _| {
+            (root.context_menu.is_some(), root.plugins.webview.borrow().is_visible())
+        });
+        assert!(
+            menu_bounds.is_some(),
+            "right-click context menu missing: issue_bounds={issue_bounds:?}, \
+             issue_pos={issue_pos:?}, menu_open_before={menu_open_before}, \
+             menu_open_after={menu_open_after}, webview_visible={webview_visible}"
+        );
         view.read_with(cx, |root, _| {
             assert!(!root.plugins.webview.borrow().is_visible());
         });
@@ -3281,7 +3258,7 @@ mod tests {
                 Some("https://github.com/acme/demo/issues/42")
             );
             assert!(wv.last_drop_pos("muse").is_none());
-            assert_eq!(root.fill.status.as_deref(), Some("Muse の入力欄に追加した"));
+            assert_eq!(root.fill.status.as_deref(), Some("Muse の入力欄に追加しました"));
         });
 
         view.update(cx, |root, cx| {
@@ -3306,7 +3283,7 @@ mod tests {
         view.read_with(cx, |root, _| {
             assert_eq!(
                 root.fill.status.as_deref(),
-                Some("入力欄が見つからないためコピーした")
+                Some("入力欄が見つからないためコピーしました")
             );
         });
         cx.update(|_, cx| {

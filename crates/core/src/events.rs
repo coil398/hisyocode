@@ -9,7 +9,7 @@
 //! （ファイルは上書きしない）。
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -19,7 +19,27 @@ use crate::agent::{
 };
 use crate::session::Timestamp;
 
-const IO: &str = "events file";
+const FULL: &str = "会話の履歴を保存できません: ディスクの空きが足りません";
+const DENIED: &str = "会話の履歴を読み書きできません: ~/.hisyocode/events の権限がありません";
+const READ_ONLY: &str = "会話の履歴を保存できません: ディスクが読み取り専用になっています";
+const CORRUPT: &str = "会話の履歴を読めません: ファイルに壊れた行があります";
+const NOT_DIR: &str = "会話の履歴を保存できません: ~/.hisyocode/events がフォルダではありません";
+const ENCODE: &str = "会話の履歴を保存できません: イベントを書き出せません";
+const OTHER: &str = "会話の履歴（~/.hisyocode/events）を読み書きできません";
+
+/// OS のエラーを利用者が対処できる言葉にする。元のエラーはデバッグログに残す。
+fn io(err: std::io::Error) -> &'static str {
+    use std::io::ErrorKind;
+    crate::dlog::err("events.io", &err.to_string());
+    match err.kind() {
+        ErrorKind::StorageFull | ErrorKind::QuotaExceeded => FULL,
+        ErrorKind::PermissionDenied => DENIED,
+        ErrorKind::ReadOnlyFilesystem => READ_ONLY,
+        ErrorKind::InvalidData => CORRUPT,
+        ErrorKind::NotADirectory => NOT_DIR,
+        _ => OTHER,
+    }
+}
 const INVALID: &str = "invalid thread id";
 const DAY_MS: u64 = 86_400_000;
 
@@ -42,16 +62,47 @@ impl Default for Retention {
 /// 1 行を追記する。本文は上限で切ってから書く。
 pub fn append(base: &Path, event: &ThreadEvent) -> Result<(), &'static str> {
     let _timer = crate::dlog::slow("events.write");
-    let capped = cap_thread_event(event);
+    let mut capped = cap_thread_event(event);
+    store_output_images(base, &mut capped.event)?;
     let path = log_path(base, &capped.thread_id.0)?;
     if let Some(dir) = path.parent() {
         ensure_dir(dir)?;
     }
-    let line = serde_json::to_string(&capped).map_err(|_| IO)?;
+    let mut line = serde_json::to_vec(&capped).map_err(|_| ENCODE)?;
+    line.push(b'\n');
     let mut file = open_append(&path)?;
-    writeln!(file, "{line}").map_err(|_| IO)?;
-    file.sync_all().map_err(|_| IO)?;
+    file.write_all(&line).map_err(io)?;
+    file.sync_all().map_err(io)?;
     let _ = crate::event_replay::cap_file(base, &capped.thread_id.0);
+    Ok(())
+}
+
+/// Store decoded bytes alongside the journal so image output does not consume the event window.
+fn store_output_images(base: &Path, event: &mut AgentEvent) -> Result<(), &'static str> {
+    use crate::conversation_image::{decode_base64, Format, ImageSource};
+    use sha2::{Digest, Sha256};
+
+    let AgentEvent::OutputImages { images, .. } = event else { return Ok(()) };
+    let dir = base.join(".hisyocode").join("event-images");
+    for image in images {
+        let ImageSource::Base64(data) = &image.source else { continue };
+        let Some((bytes, format)) = decode_base64(data).and_then(|bytes| {
+            let format = Format::detect(&bytes)?;
+            Some((bytes, format))
+        }) else {
+            image.source = ImageSource::Base64("".into());
+            continue;
+        };
+        ensure_dir(&dir)?;
+        let name = format!("{:x}.{}", Sha256::digest(&bytes), format.extension());
+        let path = dir.join(name);
+        if let Ok(file) = OpenOptions::new().write(true).open(&path) {
+            file.set_modified(std::time::SystemTime::now()).map_err(io)?;
+        } else {
+            save_atomic(&dir, &path, &bytes)?;
+        }
+        image.source = ImageSource::Stored(path.to_string_lossy().as_ref().into());
+    }
     Ok(())
 }
 
@@ -60,6 +111,42 @@ pub fn load(base: &Path, thread_id: &str) -> Result<Vec<ThreadEvent>, &'static s
     let _timer = crate::dlog::slow("events.read");
     let path = log_path(base, thread_id)?;
     read_log(&path)
+}
+
+/// 保存済み会話の最後のターン失敗を、イベントログ末尾だけから調べる。
+pub fn last_turn_error(base: &Path, thread_id: &str) -> Option<String> {
+    const TAIL_BYTES: u64 = 256 * 1024;
+    let path = log_path(base, thread_id).ok()?;
+    let mut file = File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let start = len.saturating_sub(TAIL_BYTES);
+    let begins_mid_line = if start > 0 {
+        file.seek(SeekFrom::Start(start - 1)).ok()?;
+        let mut previous = [0];
+        file.read_exact(&mut previous).ok()?;
+        previous[0] != b'\n'
+    } else {
+        false
+    };
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut bytes = Vec::with_capacity((len - start) as usize);
+    file.read_to_end(&mut bytes).ok()?;
+    if begins_mid_line {
+        let newline = bytes.iter().position(|byte| *byte == b'\n')?;
+        bytes.drain(..=newline);
+    }
+
+    let mut outcome = None;
+    for line in bytes.split(|byte| *byte == b'\n').filter(|line| !line.is_empty()) {
+        let Ok(event) = serde_json::from_slice::<ThreadEvent>(line) else { continue };
+        if let AgentEvent::TurnCompleted { outcome: turn, .. } = event.event {
+            outcome = Some(turn);
+        }
+    }
+    match outcome? {
+        crate::agent::TurnOutcome::Failed { message } => Some(message),
+        crate::agent::TurnOutcome::Completed | crate::agent::TurnOutcome::Interrupted => None,
+    }
 }
 
 /// `seq` より新しいイベント。窓を超えた分は切り、`truncated` を立てる。
@@ -86,11 +173,20 @@ pub fn window(records: Vec<ThreadEvent>, seq: u64) -> EventWindow {
 
 /// `now` から見て保持期間より古い行を落とす。消した行数を返す。
 pub fn prune(base: &Path, now: Timestamp, retention: Retention) -> Result<u32, &'static str> {
+    let cutoff = now.saturating_sub(u64::from(retention.days) * DAY_MS);
+    if let Ok(entries) = fs::read_dir(base.join(".hisyocode").join("event-images")) {
+        for entry in entries.flatten() {
+            let modified = entry.metadata().ok().and_then(|metadata| metadata.modified().ok())
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok());
+            if modified.is_some_and(|time| time.as_millis() < u128::from(cutoff)) {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
     let root = events_dir(base);
     if !root.exists() {
         return Ok(0);
     }
-    let cutoff = now.saturating_sub(u64::from(retention.days).saturating_mul(DAY_MS));
     let mut dropped = 0u32;
     for path in list_logs(&root)? {
         dropped += prune_file(&path, cutoff)?;
@@ -216,6 +312,7 @@ fn cap_approval(mut request: ApprovalRequest) -> ApprovalRequest {
                         .collect(),
                     is_secret: q.is_secret,
                     is_other: q.is_other,
+                    multi_select: q.multi_select,
                 })
                 .collect(),
         },
@@ -230,11 +327,11 @@ fn read_log(path: &Path) -> Result<Vec<ThreadEvent>, &'static str> {
     let file = match File::open(path) {
         Ok(file) => file,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(_) => return Err(IO),
+        Err(err) => return Err(io(err)),
     };
     let mut out = Vec::new();
     for line in BufReader::new(file).lines() {
-        let line = line.map_err(|_| IO)?;
+        let line = line.map_err(io)?;
         if line.trim().is_empty() {
             continue;
         }
@@ -262,16 +359,16 @@ fn prune_file(path: &Path, cutoff: Timestamp) -> Result<u32, &'static str> {
         return Ok(0);
     }
     if keep.is_empty() {
-        fs::remove_file(path).map_err(|_| IO)?;
+        fs::remove_file(path).map_err(io)?;
         return Ok(dropped);
     }
     let mut bytes = Vec::new();
     for event in &keep {
-        let line = serde_json::to_string(event).map_err(|_| IO)?;
+        let line = serde_json::to_string(event).map_err(|_| ENCODE)?;
         bytes.extend_from_slice(line.as_bytes());
         bytes.push(b'\n');
     }
-    let dir = path.parent().ok_or(IO)?;
+    let dir = path.parent().ok_or(OTHER)?;
     save_atomic(dir, path, &bytes)?;
     Ok(dropped)
 }
@@ -283,10 +380,10 @@ fn list_logs(root: &Path) -> Result<Vec<PathBuf>, &'static str> {
         let entries = match fs::read_dir(&dir) {
             Ok(entries) => entries,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(_) => return Err(IO),
+            Err(err) => return Err(io(err)),
         };
         for entry in entries {
-            let entry = entry.map_err(|_| IO)?;
+            let entry = entry.map_err(io)?;
             let path = entry.path();
             if path.is_dir() {
                 stack.push(path);
@@ -298,15 +395,15 @@ fn list_logs(root: &Path) -> Result<Vec<PathBuf>, &'static str> {
     Ok(out)
 }
 
-pub(crate) fn ensure_dir(dir: &Path) -> Result<(), &'static str> {
+pub fn ensure_dir(dir: &Path) -> Result<(), &'static str> {
     if dir.exists() && !dir.is_dir() {
-        return Err(IO);
+        return Err(NOT_DIR);
     }
-    fs::create_dir_all(dir).map_err(|_| IO)?;
+    fs::create_dir_all(dir).map_err(io)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(|_| IO)?;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(io)?;
     }
     Ok(())
 }
@@ -319,11 +416,11 @@ fn open_append(path: &Path) -> Result<File, &'static str> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    let file = opts.open(path).map_err(|_| IO)?;
+    let file = opts.open(path).map_err(io)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|_| IO)?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(io)?;
     }
     Ok(file)
 }
@@ -336,31 +433,31 @@ fn open_private(path: &Path) -> Result<File, &'static str> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    let file = opts.open(path).map_err(|_| IO)?;
+    let file = opts.open(path).map_err(io)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|_| IO)?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(io)?;
     }
     Ok(file)
 }
 
 #[cfg(unix)]
 fn publish(tmp: &Path, dest: &Path) -> Result<(), &'static str> {
-    fs::rename(tmp, dest).map_err(|_| IO)
+    fs::rename(tmp, dest).map_err(io)
 }
 
 #[cfg(not(unix))]
 fn publish(tmp: &Path, dest: &Path) -> Result<(), &'static str> {
-    fs::rename(tmp, dest).map_err(|_| IO)
+    fs::rename(tmp, dest).map_err(io)
 }
 
-pub(crate) fn save_atomic(dir: &Path, dest: &Path, bytes: &[u8]) -> Result<(), &'static str> {
+pub fn save_atomic(dir: &Path, dest: &Path, bytes: &[u8]) -> Result<(), &'static str> {
     let tmp = dir.join(tmp_name());
     let result = (|| {
         let mut file = open_private(&tmp)?;
-        file.write_all(bytes).map_err(|_| IO)?;
-        file.sync_all().map_err(|_| IO)?;
+        file.write_all(bytes).map_err(io)?;
+        file.sync_all().map_err(io)?;
         drop(file);
         publish(&tmp, dest)
     })();
@@ -407,6 +504,32 @@ mod tests {
         }
     }
 
+    #[test]
+    fn io_errors_name_the_cause() {
+        use std::io::{Error, ErrorKind};
+        assert_eq!(io(Error::from_raw_os_error(28)), FULL); // ENOSPC
+        assert_eq!(io(Error::from(ErrorKind::PermissionDenied)), DENIED);
+        assert_eq!(io(Error::from(ErrorKind::ReadOnlyFilesystem)), READ_ONLY);
+        assert_eq!(io(Error::from(ErrorKind::Other)), OTHER);
+    }
+
+    #[test]
+    fn invalid_utf8_reports_a_corrupt_file() {
+        let tmp = Tmp::new("utf8");
+        let path = log_path(&tmp.0, "bad").unwrap();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, b"\xff\xfe\n").unwrap();
+        assert_eq!(load(&tmp.0, "bad").unwrap_err(), CORRUPT);
+    }
+
+    #[test]
+    fn a_file_where_the_events_dir_should_be_is_named() {
+        let tmp = Tmp::new("notdir");
+        fs::create_dir_all(tmp.0.join(".hisyocode")).unwrap();
+        fs::write(events_dir(&tmp.0), b"").unwrap();
+        assert_eq!(append(&tmp.0, &ev("x", 1, 1, "a")).unwrap_err(), NOT_DIR);
+    }
+
     fn ev(thread: &str, seq: u64, at: Timestamp, text: &str) -> ThreadEvent {
         ThreadEvent {
             thread_id: ThreadId(thread.to_string()),
@@ -422,6 +545,59 @@ mod tests {
                     outcome: None,
                 },
         }
+    }
+
+    fn turn_event(thread: &str, seq: u64, outcome: crate::agent::TurnOutcome) -> ThreadEvent {
+        ThreadEvent {
+            thread_id: ThreadId(thread.to_string()),
+            seq,
+            at_ms: seq,
+            event: AgentEvent::TurnCompleted { turn_id: seq.to_string(), outcome },
+        }
+    }
+
+    #[test]
+    fn last_turn_error_uses_the_last_turn_outcome() {
+        let tmp = Tmp::new("last-turn-error");
+        append(tmp.0.as_path(), &turn_event("failed", 1, crate::agent::TurnOutcome::Failed { message: "broken".into() })).unwrap();
+        assert_eq!(last_turn_error(&tmp.0, "failed").as_deref(), Some("broken"));
+
+        append(tmp.0.as_path(), &turn_event("failed", 2, crate::agent::TurnOutcome::Completed)).unwrap();
+        assert_eq!(last_turn_error(&tmp.0, "failed"), None);
+    }
+
+    #[test]
+    fn last_turn_error_reads_a_long_log_tail() {
+        let tmp = Tmp::new("last-turn-error-long");
+        let text = "x".repeat(1024);
+        for seq in 0..320 {
+            append(tmp.0.as_path(), &ev("long", seq, seq, &text)).unwrap();
+        }
+        append(tmp.0.as_path(), &turn_event("long", 321, crate::agent::TurnOutcome::Failed { message: "tail failure".into() })).unwrap();
+        let path = log_path(&tmp.0, "long").unwrap();
+        assert!(fs::metadata(path).unwrap().len() > 300 * 1024);
+        assert_eq!(last_turn_error(&tmp.0, "long").as_deref(), Some("tail failure"));
+    }
+
+    #[test]
+    fn concurrent_appends_preserve_every_json_line() {
+        let tmp = Tmp::new("concurrent");
+        let base = tmp.0.as_path();
+        let barrier = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for worker in 0..8 {
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    barrier.wait();
+                    for step in 0..16 {
+                        let seq = step * 8 + worker;
+                        append(base, &ev("shared", seq, seq, "message")).unwrap();
+                    }
+                });
+            }
+        });
+        let ids: Vec<_> = load(base, "shared").unwrap().into_iter().map(|e| e.seq).collect();
+        assert_eq!(ids, (0..128).collect::<Vec<_>>());
     }
 
     #[test]

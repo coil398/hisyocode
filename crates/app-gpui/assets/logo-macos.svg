@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <path id="body" d="M324 100 H700 C770 100 810 100 848 120 C873 133 891 151 904 176 C924 214 924 254 924 324 V700 C924 770 924 810 904 848 C891 873 873 891 848 904 C810 924 770 924 700 924 H324 C254 924 214 924 176 904 C151 891 133 873 120 848 C100 810 100 770 100 700 V324 C100 254 100 214 120 176 C133 151 151 133 176 120 C214 100 254 100 324 100 Z"/>
+    <linearGradient id="surface" x2="0" y2="1" gradientUnits="objectBoundingBox">
+      <stop stop-color="#282A30"/>
+      <stop offset=".66" stop-color="#1B1C20"/>
+      <stop offset="1" stop-color="#16171A"/>
+    </linearGradient>
+    <linearGradient id="rim" x2="0" y2="1" gradientUnits="objectBoundingBox">
+      <stop stop-color="#E8EAEE" stop-opacity=".28"/>
+      <stop offset=".55" stop-color="#E8EAEE" stop-opacity=".06"/>
+      <stop offset="1" stop-color="#E8EAEE" stop-opacity=".09"/>
+    </linearGradient>
+    <filter id="shadow" x="0" y="0" width="1024" height="1024" filterUnits="userSpaceOnUse">
+      <feGaussianBlur stdDeviation="22"/>
+    </filter>
+  </defs>
+  <g filter="url(#shadow)">
+    <use href="#body" transform="translate(0 22)" fill="#131417" opacity=".32"/>
+  </g>
+  <use href="#body" fill="url(#surface)"/>
+  <use href="#body" transform="translate(3 3) scale(.994140625)" fill="none" stroke="url(#rim)" stroke-width="4"/>
+  <path d="M294 266 V751 M294 579 C294 457 371 412 449 412 C526 412 583 457 583 553 V751" fill="none" stroke="#E8EAEE" stroke-width="96" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="652" y="648" width="126" height="126" rx="22" fill="#7FA8DC"/>
+</svg>

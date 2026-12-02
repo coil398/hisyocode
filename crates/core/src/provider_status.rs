@@ -1,7 +1,8 @@
 //! プロバイダーの状態は公式 CLI の出力だけで判定する。
 
+use crate::account_profiles::ProfilePaths;
 use crate::agent::location::{self, HostOs, Location};
-use crate::provider_login::{self, ProviderLogin};
+use crate::provider_login::{self, AccountAction, AccountCommand, ProviderLogin};
 use serde::{Deserialize, Serialize};
 use std::process::Stdio;
 use std::thread;
@@ -127,7 +128,7 @@ fn probe_provider(provider: &ProviderProbe, location: &Location) -> ProviderStat
             installed: None,
             version: None,
             auth: AuthState::Unknown,
-            message: "確認できない".into(),
+            message: "確認できません".into(),
         };
     };
     if !version_result.success {
@@ -154,7 +155,7 @@ fn probe_provider(provider: &ProviderProbe, location: &Location) -> ProviderStat
             installed: Some(true),
             version: version_text,
             auth: AuthState::Unknown,
-            message: "ログイン状態を確認する公式コマンドがない".into(),
+            message: "ログイン状態を確認する公式コマンドがありません".into(),
         };
     };
     let status = run(location, &command.program, auth_args);
@@ -203,13 +204,77 @@ fn parse_agy_models(output: &str, success: bool) -> (AuthState, &'static str) {
     (AuthState::Unknown, "ログイン状態は不明")
 }
 
+fn claude_account_auth(success: bool, stdout: &str) -> AuthState {
+    match serde_json::from_str::<serde_json::Value>(stdout) {
+        Ok(value) if success && value["loggedIn"] == true => {
+            if value["authMethod"] == "claude.ai" && value["apiProvider"] == "firstParty" {
+                AuthState::Authenticated
+            } else {
+                AuthState::Unauthenticated
+            }
+        }
+        Ok(value) if value["loggedIn"] == false => AuthState::Unauthenticated,
+        _ => AuthState::Unknown,
+    }
+}
+
+pub fn account_status(provider: &str, place: &Location, profile: &ProfilePaths) -> AuthState {
+    let started = Instant::now();
+    let auth = provider_login::account_launch(provider, place, profile, AccountAction::Status)
+        .ok().and_then(run_account)
+        .map_or(AuthState::Unknown, |result| match provider {
+            "claude" => claude_account_auth(result.success, &result.stdout),
+            "codex" => {
+                let raw = format!("{}{}", result.stdout, result.stderr);
+                match parse_auth(ProviderLogin::Codex, &raw, result.success) {
+                    AuthState::Authenticated if result.success && raw.to_ascii_lowercase().contains("chatgpt") => AuthState::Authenticated,
+                    AuthState::Authenticated => AuthState::Unauthenticated,
+                    auth => auth,
+                }
+            }
+            _ => AuthState::Unknown,
+        });
+    crate::dlog::kv("provider.account.status", &[
+        ("provider", provider),
+        ("location", &format!("{place:?}")),
+        ("auth", &format!("{auth:?}")),
+        ("elapsed_ms", &started.elapsed().as_millis().to_string()),
+    ]);
+    auth
+}
+
+pub fn account_logout(provider: &str, place: &Location, profile: &ProfilePaths) -> Result<(), String> {
+    let started = Instant::now();
+    let result = provider_login::account_launch(provider, place, profile, AccountAction::Logout)
+        .and_then(|cmd| match run_account(cmd) {
+            Some(result) if result.success => Ok(()),
+            _ => Err("ログアウトできませんでした".into()),
+        });
+    crate::dlog::kv("provider.account.logout", &[
+        ("provider", provider),
+        ("location", &format!("{place:?}")),
+        ("result", if result.is_ok() { "ok" } else { "error" }),
+        ("elapsed_ms", &started.elapsed().as_millis().to_string()),
+    ]);
+    result
+}
+
+fn run_account(cmd: AccountCommand) -> Option<CapturedOutput> {
+    let mut command = crate::sys::cmd(&cmd.launch.program);
+    for key in cmd.remove_env {
+        command.env_remove(key);
+    }
+    location::apply_to_command(&cmd.launch, &mut command);
+    capture(command)
+}
+
 pub(crate) struct CommandOutput {
     pub success: bool,
     pub output: String,
 }
 
 pub(crate) fn run(location: &Location, program: &str, args: &[&str]) -> Option<CommandOutput> {
-    let mut command = match location {
+    let command = match location {
         Location::Native => {
             #[cfg(windows)]
             let resolved = provider_login::native_cli(program)?;
@@ -246,6 +311,20 @@ pub(crate) fn run(location: &Location, program: &str, args: &[&str]) -> Option<C
             cmd
         }
     };
+    let captured = capture(command)?;
+    Some(CommandOutput {
+        success: captured.success,
+        output: captured.stdout + &captured.stderr,
+    })
+}
+
+struct CapturedOutput {
+    success: bool,
+    stdout: String,
+    stderr: String,
+}
+
+fn capture(mut command: std::process::Command) -> Option<CapturedOutput> {
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -267,10 +346,10 @@ pub(crate) fn run(location: &Location, program: &str, args: &[&str]) -> Option<C
             }
         }
     }?;
-    let output = [out.join().ok()?, err.join().ok()?].concat();
-    Some(CommandOutput {
+    Some(CapturedOutput {
         success: status.success(),
-        output,
+        stdout: out.join().ok()?,
+        stderr: err.join().ok()?,
     })
 }
 
@@ -348,6 +427,20 @@ pub fn parse_auth(kind: ProviderLogin, raw: &str, success: bool) -> AuthState {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn claude_account_auth_requires_the_selected_first_party_auth_method() {
+        use super::{AuthState, claude_account_auth};
+        let status = |method, provider, logged_in| {
+            serde_json::json!({"authMethod": method, "apiProvider": provider, "loggedIn": logged_in}).to_string()
+        };
+        let browser = status("claude.ai", "firstParty", true);
+        assert_eq!(claude_account_auth(true, &browser), AuthState::Authenticated);
+        assert_eq!(claude_account_auth(true, &status("oauth_token", "firstParty", true)), AuthState::Unauthenticated);
+        assert_eq!(claude_account_auth(true, &status("claude.ai", "gateway", true)), AuthState::Unauthenticated);
+        assert_eq!(claude_account_auth(true, &status("claude.ai", "firstParty", false)), AuthState::Unauthenticated);
+        assert_eq!(claude_account_auth(false, &browser), AuthState::Unknown);
+    }
+
     use super::*;
 
     #[test]

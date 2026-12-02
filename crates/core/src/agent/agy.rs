@@ -92,12 +92,14 @@ mod tests {
 
     fn params(mode: PermissionMode) -> crate::agent::StartParams {
         crate::agent::StartParams {
+            account_profile: None,
             cwd: PathBuf::from("/tmp/example"),
             additional_folders: Vec::new(),
             model: None,
             permission_mode: mode,
             initial_prompt: None,
             resume_native_id: None,
+            service_tier: None,
             fork_from_native_id: None,
             effort: None,
             location: Default::default(),

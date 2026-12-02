@@ -5,7 +5,7 @@ pub fn thread_selected(title: &str) -> String {
 }
 
 pub fn sent() -> String {
-    "送信した".into()
+    "送信しました".into()
 }
 
 pub fn approval_needed() -> String {
@@ -17,11 +17,11 @@ pub fn error(text: &str) -> String {
 }
 
 pub fn limit_reached() -> String {
-    "上限に達した".into()
+    "上限に達しました".into()
 }
 
 pub fn resumed() -> String {
-    "再開した".into()
+    "再開しました".into()
 }
 
 #[cfg(test)]
@@ -31,10 +31,10 @@ mod tests {
     #[test]
     fn phrases_are_short_and_japanese() {
         assert!(thread_selected("議事").contains("議事"));
-        assert_eq!(sent(), "送信した");
+        assert_eq!(sent(), "送信しました");
         assert_eq!(approval_needed(), "承認待ち");
         assert_eq!(error("ない"), "エラー: ない");
-        assert_eq!(limit_reached(), "上限に達した");
-        assert_eq!(resumed(), "再開した");
+        assert_eq!(limit_reached(), "上限に達しました");
+        assert_eq!(resumed(), "再開しました");
     }
 }

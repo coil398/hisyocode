@@ -42,6 +42,22 @@ pub struct LayerPatch {
     pub auto_settle: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_compact: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_archive: Option<bool>,
+}
+
+impl From<&Features> for LayerPatch {
+    fn from(features: &Features) -> Self {
+        Self {
+            auto_worktree: Some(features.auto_worktree),
+            auto_title: Some(features.auto_title),
+            auto_pr_link: Some(features.auto_pr_link),
+            suggest_prompts: Some(features.suggest_prompts),
+            auto_settle: Some(features.auto_settle),
+            auto_compact: Some(features.auto_compact),
+            auto_archive: Some(features.auto_archive),
+        }
+    }
 }
 
 impl LayerPatch {
@@ -53,6 +69,7 @@ impl LayerPatch {
             "suggest" | "suggest_prompts" => self.suggest_prompts,
             "settle" | "auto_settle" => self.auto_settle,
             "compact" | "auto_compact" => self.auto_compact,
+            "archive" | "auto_archive" => self.auto_archive,
             _ => None,
         }
     }
@@ -65,6 +82,7 @@ impl LayerPatch {
             "suggest" | "suggest_prompts" => self.suggest_prompts = value,
             "settle" | "auto_settle" => self.auto_settle = value,
             "compact" | "auto_compact" => self.auto_compact = value,
+            "archive" | "auto_archive" => self.auto_archive = value,
             _ => return Err("不明な機能".into()),
         }
         Ok(())
@@ -77,6 +95,7 @@ impl LayerPatch {
             && self.suggest_prompts.is_none()
             && self.auto_settle.is_none()
             && self.auto_compact.is_none()
+            && self.auto_archive.is_none()
     }
 }
 
@@ -115,6 +134,7 @@ pub struct Resolved {
     pub suggest_prompts: ResolvedFlag,
     pub auto_settle: ResolvedFlag,
     pub auto_compact: ResolvedFlag,
+    pub auto_archive: ResolvedFlag,
 }
 
 impl Resolved {
@@ -125,6 +145,7 @@ impl Resolved {
         features.suggest_prompts = self.suggest_prompts.value;
         features.auto_settle = self.auto_settle.value;
         features.auto_compact = self.auto_compact.value;
+        features.auto_archive = self.auto_archive.value;
     }
 
     pub fn get(&self, key: &str) -> Option<&ResolvedFlag> {
@@ -135,6 +156,7 @@ impl Resolved {
             "suggest" | "suggest_prompts" => Some(&self.suggest_prompts),
             "settle" | "auto_settle" => Some(&self.auto_settle),
             "compact" | "auto_compact" => Some(&self.auto_compact),
+            "archive" | "auto_archive" => Some(&self.auto_archive),
             _ => None,
         }
     }
@@ -156,7 +178,7 @@ pub fn load_patch(path: &Path) -> LayerPatch {
 }
 
 pub fn save_patch(path: &Path, patch: &LayerPatch) -> Result<(), String> {
-    let dir = path.parent().ok_or_else(|| "設定の保存先がない".to_string())?;
+    let dir = path.parent().ok_or_else(|| "設定の保存先がありません".to_string())?;
     crate::events::ensure_dir(dir).map_err(|e| e.to_string())?;
     if patch.is_empty() {
         let _ = fs::remove_file(path);
@@ -180,6 +202,7 @@ fn user_patch(home: &Path) -> LayerPatch {
             suggest_prompts: feat.get("suggestPrompts").and_then(|item| item.as_bool()),
             auto_settle: feat.get("autoSettle").and_then(|item| item.as_bool()),
             auto_compact: feat.get("autoCompact").and_then(|item| item.as_bool()),
+            auto_archive: feat.get("autoArchive").and_then(|item| item.as_bool()),
         }
     } else {
         LayerPatch::default()
@@ -220,6 +243,10 @@ fn env_var_patch() -> LayerPatch {
             .ok()
             .as_deref()
             .and_then(parse_bool),
+        auto_archive: std::env::var("HISYOCODE_AUTO_ARCHIVE")
+            .ok()
+            .as_deref()
+            .and_then(parse_bool),
     }
 }
 
@@ -231,6 +258,7 @@ fn merge_env(file: LayerPatch, vars: LayerPatch) -> LayerPatch {
         suggest_prompts: vars.suggest_prompts.or(file.suggest_prompts),
         auto_settle: vars.auto_settle.or(file.auto_settle),
         auto_compact: vars.auto_compact.or(file.auto_compact),
+        auto_archive: vars.auto_archive.or(file.auto_archive),
     }
 }
 
@@ -300,6 +328,12 @@ pub fn resolve_in(home: &Path, cwd: Option<&Path>) -> Resolved {
             env.auto_compact,
             project.auto_compact,
         ),
+        auto_archive: resolve_key(
+            defaults.auto_archive,
+            user.auto_archive,
+            env.auto_archive,
+            project.auto_archive,
+        ),
     }
 }
 
@@ -311,18 +345,19 @@ pub fn write_layer(
     value: Option<bool>,
 ) -> Result<(), String> {
     match layer {
-        Layer::Default => Err("既定は書き換えない".into()),
+        Layer::Default => Err("既定は書き換えません".into()),
         Layer::User => {
             let mut features = plugins::load_config(home).features;
             match key {
                 "worktree" | "auto_worktree" => {
                     features.auto_worktree = value.unwrap_or(false);
                 }
-                "title" | "auto_title" => features.auto_title = value.unwrap_or(false),
+                "title" | "auto_title" => features.auto_title = value.unwrap_or(true),
                 "pr" | "auto_pr_link" => features.auto_pr_link = value.unwrap_or(false),
                 "suggest" | "suggest_prompts" => features.suggest_prompts = value.unwrap_or(false),
                 "settle" | "auto_settle" => features.auto_settle = value.unwrap_or(true),
                 "compact" | "auto_compact" => features.auto_compact = value.unwrap_or(false),
+                "archive" | "auto_archive" => features.auto_archive = value.unwrap_or(false),
                 _ => return Err("不明な機能".into()),
             }
             crate::extra::save_in(home, features)?;
@@ -335,9 +370,9 @@ pub fn write_layer(
             save_patch(&path, &patch)
         }
         Layer::Project => {
-            let cwd = cwd.ok_or_else(|| "フォルダがない".to_string())?;
+            let cwd = cwd.ok_or_else(|| "フォルダがありません".to_string())?;
             if !cwd.is_dir() {
-                return Err("フォルダがない".into());
+                return Err("フォルダがありません".into());
             }
             let path = project_path(cwd);
             let mut patch = load_patch(&path);
@@ -363,13 +398,13 @@ pub fn toggle(home: &Path, cwd: Option<&Path>, key: &str) -> Result<Resolved, St
 
 pub fn reset_layer(home: &Path, cwd: Option<&Path>, layer: Layer) -> Result<(), String> {
     match layer {
-        Layer::Default | Layer::User => Err("この層の一括消去はしない".into()),
+        Layer::Default | Layer::User => Err("この層の一括消去はしません".into()),
         Layer::Environment => {
             let _ = fs::remove_file(env_path(home));
             Ok(())
         }
         Layer::Project => {
-            let cwd = cwd.ok_or_else(|| "フォルダがない".to_string())?;
+            let cwd = cwd.ok_or_else(|| "フォルダがありません".to_string())?;
             let _ = fs::remove_file(project_path(cwd));
             Ok(())
         }
@@ -388,7 +423,6 @@ mod tests {
 
     struct TempHome {
         path: PathBuf,
-        prev: Option<std::ffi::OsString>,
     }
 
     impl TempHome {
@@ -402,18 +436,12 @@ mod tests {
                     .unwrap_or(0)
             ));
             fs::create_dir_all(path.join(".hisyocode")).unwrap();
-            let prev = std::env::var_os("HOME");
-            unsafe { std::env::set_var("HOME", &path) };
-            Self { path, prev }
+            Self { path }
         }
     }
 
     impl Drop for TempHome {
         fn drop(&mut self) {
-            match &self.prev {
-                Some(value) => unsafe { std::env::set_var("HOME", value) },
-                None => unsafe { std::env::remove_var("HOME") },
-            }
             let _ = fs::remove_dir_all(&self.path);
         }
     }
@@ -463,11 +491,11 @@ mod tests {
         let cwd = home.path.join("proj");
         fs::create_dir_all(&cwd).unwrap();
         let resolved = toggle(&home.path, Some(&cwd), "title").unwrap();
-        assert!(resolved.auto_title.value);
+        assert!(!resolved.auto_title.value);
         assert_eq!(resolved.auto_title.source, Layer::Project);
-        assert_eq!(load_patch(&project_path(&cwd)).auto_title, Some(true));
+        assert_eq!(load_patch(&project_path(&cwd)).auto_title, Some(false));
         // ユーザー層は既定のまま
-        assert!(!plugins::load_config(&home.path).features.auto_title);
+        assert!(plugins::load_config(&home.path).features.auto_title);
         clear_env();
     }
 
@@ -477,9 +505,9 @@ mod tests {
         let home = TempHome::new();
         clear_env();
         let resolved = toggle(&home.path, None, "title").unwrap();
-        assert!(resolved.auto_title.value);
+        assert!(!resolved.auto_title.value);
         assert_eq!(resolved.auto_title.source, Layer::User);
-        assert!(plugins::load_config(&home.path).features.auto_title);
+        assert!(!plugins::load_config(&home.path).features.auto_title);
         clear_env();
     }
 

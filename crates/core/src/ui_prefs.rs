@@ -13,12 +13,39 @@ pub struct FolderChoice {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NewThreadChoice {
+    #[serde(default, alias = "codex_profile", skip_serializing_if = "Option::is_none")]
+    pub account_profile: Option<String>,
     pub location: crate::agent::location::Location,
     pub remote: Option<String>,
     pub provider: Option<crate::agent::ProviderId>,
     pub model: Option<String>,
     pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<crate::agent::CodexSpeed>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ultracode: bool,
     pub permission: crate::session::PermissionMode,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SideChoice {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<crate::agent::ProviderId>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub providers: BTreeMap<String, SideProviderChoice>,
+    /// 開いているセッションの会話をサイドセッションへ添える。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub watch: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SideProviderChoice {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission: Option<crate::session::PermissionMode>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -37,6 +64,7 @@ pub enum PanelTab {
     Pull,
     Actions,
     Hermes,
+    Mcp,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -78,13 +106,13 @@ impl CacheCompactPrefs {
         self, provider: &str, used: u64, last_activity: u64, now: u64,
     ) -> Option<u64> {
         let minutes = match provider {
-            "claude" => self.claude_minutes,
+            "claude" if self.enabled => self.claude_minutes,
             "codex" if self.codex_enabled => self.codex_minutes,
             "opencode" if self.opencode_enabled => self.opencode_minutes,
             _ => return None,
         };
         let cutoff = now.checked_sub(u64::from(minutes) * 60_000)?;
-        (self.enabled && used > self.min_tokens && last_activity < cutoff).then_some(cutoff)
+        (used > self.min_tokens && last_activity < cutoff).then_some(cutoff)
     }
 }
 
@@ -105,6 +133,34 @@ pub enum TextSize {
     #[default]
     Standard,
     Large,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReducedMotion {
+    #[default]
+    System,
+    On,
+    Off,
+}
+
+impl ReducedMotion {
+    pub fn enabled(self, system: bool) -> bool {
+        match self {
+            Self::System => system,
+            Self::On => true,
+            Self::Off => false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageTab {
+    #[default]
+    Trend,
+    Breakdown,
+    Limits,
 }
 
 impl TextSize {
@@ -144,12 +200,16 @@ pub enum ThreadInfoItem {
 #[serde(default)]
 pub struct ThreadInfoCard {
     pub visible: bool,
+    #[serde(default)]
+    pub collapsed: bool,
+    #[serde(default)]
+    pub expanded: bool,
     pub hidden: BTreeSet<ThreadInfoItem>,
 }
 
 impl Default for ThreadInfoCard {
     fn default() -> Self {
-        Self { visible: true, hidden: BTreeSet::from([ThreadInfoItem::Cost]) }
+        Self { visible: true, collapsed: false, expanded: false, hidden: BTreeSet::from([ThreadInfoItem::Cost]) }
     }
 }
 
@@ -157,6 +217,8 @@ impl Default for ThreadInfoCard {
 pub struct UiPrefs {
     #[serde(default)]
     pub text_size: TextSize,
+    #[serde(default)]
+    pub reduced_motion: ReducedMotion,
     /// 実行中の見出しを出す。
     #[serde(default = "show_working_by_default")]
     pub show_working: bool,
@@ -170,15 +232,31 @@ pub struct UiPrefs {
     pub shift_enter_sends: bool,
     #[serde(default)]
     pub cache_compact: CacheCompactPrefs,
+    /// Claude の自動圧縮。オフなら hisyocode が起動する Claude にだけ止める設定を渡す。
+    #[serde(default = "claude_auto_compact_by_default")]
+    pub claude_auto_compact: bool,
+    #[serde(default = "composer_wysiwyg_by_default")]
+    pub composer_wysiwyg: bool,
     #[serde(default)]
     pub mcp: crate::mcp_selection::Preferences,
     /// 最後に開いた設定のカテゴリ。
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub settings_page: String,
+    #[serde(default)]
+    pub usage_tab: UsageTab,
+    #[serde(default = "storage_cleanup_enabled")]
+    pub storage_auto_cleanup: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_cleanup_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_folder: Option<FolderChoice>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub new_thread: Option<NewThreadChoice>,
+    #[serde(default)]
+    pub side: SideChoice,
+    /// プロバイダーごとに最後に選んだ承認方法。選べる方法がプロバイダーで違うので分ける。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub last_permissions: BTreeMap<String, crate::session::PermissionMode>,
     #[serde(default)]
     pub right_panel: RightPanel,
     #[serde(default)]
@@ -189,24 +267,57 @@ impl Default for UiPrefs {
     fn default() -> Self {
         Self {
             text_size: TextSize::default(),
+            reduced_motion: ReducedMotion::default(),
             show_working: show_working_by_default(),
             show_resources: show_resources_by_default(),
             prefer_steer: false,
             shift_enter_sends: false,
             cache_compact: CacheCompactPrefs::default(),
+            claude_auto_compact: claude_auto_compact_by_default(),
+            composer_wysiwyg: composer_wysiwyg_by_default(),
             mcp: crate::mcp_selection::Preferences::default(),
             settings_page: String::new(),
+            usage_tab: UsageTab::default(),
+            storage_auto_cleanup: true,
+            storage_cleanup_at: None,
             last_folder: None,
             new_thread: None,
+            side: SideChoice::default(),
+            last_permissions: BTreeMap::new(),
             right_panel: RightPanel::default(),
             thread_info: ThreadInfoCard::default(),
         }
     }
 }
 
+impl UiPrefs {
+    /// そのプロバイダーで最後に選んだ承認方法。今は選べないものは返さない。
+    /// プロバイダー別の記録がなければ、前回の新規スレッドで選んだものを使う。
+    pub fn last_permission(&self, provider: &str) -> Option<crate::session::PermissionMode> {
+        let mode = self.last_permissions.get(provider).or_else(|| {
+            self.new_thread.as_ref()
+                .filter(|choice| choice.provider.as_ref().is_some_and(|id| id.as_str() == provider))
+                .map(|choice| &choice.permission)
+        })?;
+        let allowed = crate::mode_filter::allowed(crate::mode_filter::declared_for(provider).as_deref());
+        allowed.contains(mode).then(|| mode.clone())
+    }
+
+    /// 変わったら true。
+    pub fn remember_permission(&mut self, provider: &str, mode: crate::session::PermissionMode) -> bool {
+        self.last_permissions.insert(provider.to_owned(), mode.clone()) != Some(mode)
+    }
+}
+
 fn show_working_by_default() -> bool { true }
 
 fn show_resources_by_default() -> bool { true }
+
+fn claude_auto_compact_by_default() -> bool { true }
+
+fn composer_wysiwyg_by_default() -> bool { true }
+
+fn storage_cleanup_enabled() -> bool { true }
 
 fn path(home: &Path) -> PathBuf {
     home.join(".hisyocode").join("ui-prefs.json")
@@ -222,15 +333,19 @@ pub fn load(home: &Path) -> UiPrefs {
 pub fn save(home: &Path, prefs: &UiPrefs) -> Result<(), String> {
     let _timer = crate::dlog::slow("preferences.write");
     let dest = path(home);
-    let dir = dest.parent().ok_or_else(|| "保存先がない".to_string())?;
+    let dir = dest.parent().ok_or_else(|| "保存先がありません".to_string())?;
     crate::events::ensure_dir(dir).map_err(|e| e.to_string())?;
     let bytes = serde_json::to_vec_pretty(prefs).map_err(|e| e.to_string())?;
     crate::events::save_atomic(dir, &dest, &bytes).map_err(|e| e.to_string())
 }
 
 type Marker = (u64, u64);
+static READS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static PHONE_READ_REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+type PhoneReadMarks = BTreeMap<PathBuf, BTreeMap<crate::threads::ThreadKey, u64>>;
+static PHONE_READ_MARKS: std::sync::Mutex<PhoneReadMarks> = std::sync::Mutex::new(BTreeMap::new());
 
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThreadRead {
     pub observed: Option<Marker>,
     seen: Option<Marker>,
@@ -269,7 +384,56 @@ impl ThreadReads {
         }
     }
 
+    pub fn phone_revision() -> u64 {
+        PHONE_READ_REVISION.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn phone_marks_since(home: &Path, since: u64) -> (u64, Vec<crate::threads::ThreadKey>) {
+        let marks = PHONE_READ_MARKS.lock().unwrap_or_else(|error| error.into_inner());
+        let keys = marks.get(home).into_iter().flatten()
+            .filter(|(_, revision)| **revision > since).map(|(key, _)| key.clone()).collect();
+        (Self::phone_revision(), keys)
+    }
+
+    pub fn mark_from_phone(home: &Path, key: crate::threads::ThreadKey, observed: Option<Marker>) -> Result<(), String> {
+        let _lock = READS_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let mut reads = Self::load(home);
+        let Some(read) = reads.0.get_mut(&key) else { return Ok(()) };
+        if read.observed != observed || !read.unread() {
+            return Ok(());
+        }
+        read.mark(false);
+        reads.save_locked(home)?;
+        let mut marks = PHONE_READ_MARKS.lock().unwrap_or_else(|error| error.into_inner());
+        let revision = PHONE_READ_REVISION.fetch_add(1, std::sync::atomic::Ordering::Release) + 1;
+        marks.entry(home.to_owned()).or_default().insert(key, revision);
+        Ok(())
+    }
+
+    pub fn save_changes(&self, home: &Path, previous: &Self) -> Result<(), String> {
+        let _lock = READS_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let mut reads = Self::load(home);
+        for (key, local) in &self.0 {
+            let before = previous.0.get(key);
+            if before == Some(local) {
+                continue;
+            }
+            let saved = reads.0.entry(key.clone()).or_default();
+            saved.observed = saved.observed.max(local.observed);
+            if before.is_none_or(|before| before.seen != local.seen || before.manual != local.manual) {
+                saved.seen = saved.seen.max(local.seen);
+                saved.manual = local.manual;
+            }
+        }
+        reads.save_locked(home)
+    }
+
     pub fn save(&self, home: &Path) -> Result<(), String> {
+        let _lock = READS_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        self.save_locked(home)
+    }
+
+    fn save_locked(&self, home: &Path) -> Result<(), String> {
         let dir = home.join(".hisyocode");
         let bytes = serde_json::to_vec(self).map_err(|error| error.to_string())?;
         crate::events::ensure_dir(&dir).map_err(|error| error.to_string())?;
@@ -325,6 +489,20 @@ mod tests {
     }
 
     #[test]
+    fn composer_wysiwyg_defaults_on_and_round_trips() {
+        let home = tmp();
+        assert!(load(&home).composer_wysiwyg);
+        fs::create_dir_all(path(&home).parent().unwrap()).unwrap();
+        fs::write(path(&home), "{}").unwrap();
+        let mut prefs = load(&home);
+        assert!(prefs.composer_wysiwyg);
+        prefs.composer_wysiwyg = false;
+        save(&home, &prefs).unwrap();
+        assert!(!load(&home).composer_wysiwyg);
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
     fn running_heading_defaults_on_and_round_trips() {
         let home = tmp();
         assert!(load(&home).show_working);
@@ -333,6 +511,23 @@ mod tests {
         save(&home, &prefs).unwrap();
         assert!(!load(&home).show_working);
         let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn usage_tab_and_storage_cleanup_preferences_round_trip() {
+        let home = tmp();
+        let mut prefs = load(&home);
+        assert_eq!(prefs.usage_tab, UsageTab::Trend);
+        assert!(prefs.storage_auto_cleanup);
+        prefs.usage_tab = UsageTab::Limits;
+        prefs.storage_auto_cleanup = false;
+        prefs.storage_cleanup_at = Some(1234);
+        save(&home, &prefs).unwrap();
+        let loaded = load(&home);
+        assert_eq!(loaded.usage_tab, UsageTab::Limits);
+        assert!(!loaded.storage_auto_cleanup);
+        assert_eq!(loaded.storage_cleanup_at, Some(1234));
+        let _ = fs::remove_dir_all(home);
     }
 
     #[test]
@@ -356,7 +551,7 @@ mod tests {
         assert_eq!(prefs.expired_cache_cutoff("grok", limit + 1, last, last + ttl + 1), None);
         prefs.enabled = false;
         assert_eq!(prefs.expired_cache_cutoff("claude", limit + 1, last, last + ttl + 1), None);
-        assert_eq!(prefs.expired_cache_cutoff("codex", limit + 1, last, last + ttl + 1), None);
+        assert_eq!(prefs.expired_cache_cutoff("codex", limit + 1, last, last + 30 * 60_000 + 1), Some(last + 1));
     }
 
     #[test]
@@ -371,6 +566,80 @@ mod tests {
         prefs.cache_compact.min_tokens = 100_000;
         save(&home, &prefs).unwrap();
         assert_eq!(load(&home), prefs);
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn last_permission_is_kept_per_provider_and_survives_reload() {
+        use crate::session::PermissionMode;
+        let home = tmp();
+        let mut prefs = load(&home);
+        assert_eq!(prefs.last_permission("claude"), None);
+        assert!(prefs.remember_permission("claude", PermissionMode::Auto));
+        assert!(!prefs.remember_permission("claude", PermissionMode::Auto));
+        assert!(prefs.remember_permission("codex", PermissionMode::AutoReview));
+        save(&home, &prefs).unwrap();
+        let loaded = load(&home);
+        assert_eq!(loaded.last_permission("claude"), Some(PermissionMode::Auto));
+        assert_eq!(loaded.last_permission("codex"), Some(PermissionMode::AutoReview));
+        // そのプロバイダーで選べないものは使わない。
+        let mut prefs = loaded;
+        prefs.remember_permission("opencode", PermissionMode::Auto);
+        assert_eq!(prefs.last_permission("opencode"), None);
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn side_choice_is_saved_and_loaded() {
+        let home = tmp();
+        let mut prefs = UiPrefs::default();
+        prefs.side.provider = Some(crate::agent::ProviderId("claude".into()));
+        prefs.side.providers.insert("claude".into(), SideProviderChoice {
+            model: Some("opus".into()),
+            effort: Some("high".into()),
+            permission: Some(crate::session::PermissionMode::Auto),
+        });
+        prefs.side.watch = true;
+        save(&home, &prefs).unwrap();
+        assert_eq!(load(&home).side, prefs.side);
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn last_permission_falls_back_to_previous_new_thread_choice() {
+        use crate::session::PermissionMode;
+        let mut prefs = UiPrefs::default();
+        prefs.new_thread = Some(NewThreadChoice {
+            account_profile: None,
+            location: crate::agent::location::Location::Native,
+            remote: None,
+            provider: Some(crate::agent::ProviderId("claude".into())),
+            model: None,
+            effort: None,
+            permission: PermissionMode::Auto,
+            service_tier: None,
+            ultracode: Default::default(),
+        });
+        assert_eq!(prefs.last_permission("claude"), Some(PermissionMode::Auto));
+        assert_eq!(prefs.last_permission("codex"), None);
+        prefs.remember_permission("claude", PermissionMode::AutoEdits);
+        assert_eq!(prefs.last_permission("claude"), Some(PermissionMode::AutoEdits));
+    }
+
+    #[test]
+    fn thread_info_collapse_defaults_open_and_persists() {
+        let home = tmp();
+        let mut prefs: UiPrefs = serde_json::from_str(r#"{"thread_info":{"visible":true}}"#).unwrap();
+        assert!(!prefs.thread_info.collapsed);
+        prefs.thread_info.collapsed = true;
+        prefs.thread_info.expanded = false;
+        save(&home, &prefs).unwrap();
+        assert!(load(&home).thread_info.collapsed);
+        assert!(!load(&home).thread_info.expanded);
+        prefs.thread_info.collapsed = false;
+        prefs.thread_info.expanded = true;
+        save(&home, &prefs).unwrap();
+        assert!(load(&home).thread_info.expanded);
         let _ = fs::remove_dir_all(&home);
     }
 }

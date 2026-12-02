@@ -1,6 +1,5 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -18,12 +17,9 @@ pub struct DecideReq {
 
 pub fn decide(req: DecideReq) -> Result<String, String> {
     if req.call_id.trim().is_empty() {
-        return Err("承認の対象が特定できない".into());
+        return Err("承認の対象が特定できません".into());
     }
-    let keys = keys_for(&req.runtime, &req.action)?;
-    let hit = find_unique_proc(&req.runtime, &req.session_id, &req.cwd)?;
-    write_tty(&hit.tty, keys)?;
-    Ok(format!("送った · {}", hit.tty))
+    Err("外の端末には承認を送れません".into())
 }
 
 pub fn apply_mode(runtime: &str, mode: &str) -> Result<(), String> {
@@ -47,36 +43,14 @@ pub fn apply_mode_at(
     }
 }
 
-fn keys_for(runtime: &str, action: &str) -> Result<&'static str, String> {
-    Ok(match (runtime, action) {
-        ("codex", "allow") | ("codex", "once") => "y\r",
-        ("codex", "always") => "a\r",
-        ("codex", "deny") => "n\r",
-        ("claude", "allow") | ("claude", "once") => "1\r",
-        ("claude", "always") => "2\r",
-        ("claude", "deny") => "3\r",
-        ("opencode", "allow") | ("opencode", "once") => "y\r",
-        ("opencode", "always") => "a\r",
-        ("opencode", "deny") => "n\r",
-        ("cursor", "allow") | ("cursor", "once") => "y\r",
-        ("cursor", "always") => "a\r",
-        ("cursor", "deny") => "n\r",
-        _ => return Err("この操作は未対応".into()),
-    })
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcHit {
     pub pid: String,
     pub tty: String,
 }
 
-pub fn write_tty_pub(tty: &str, keys: &str) -> Result<(), String> {
-    write_tty(tty, keys)
-}
-
 // Devin はセッションごとの session_locks/<id>.lock が正確な pid を持つ。
-// ps のコマンド名・cwd 推測だと同じディレクトリの別セッション端末に書き込むので、
+// ps のコマンド名・cwd 推測だと同じディレクトリの別セッションを選ぶことがあるので、
 // Devin ではロックの pid だけを使う(ロックが無ければ対象プロセス無し)。
 fn devin_lock_hit(session: &str) -> Option<ProcHit> {
     if session.is_empty() {
@@ -96,7 +70,7 @@ fn devin_lock_hit(session: &str) -> Option<ProcHit> {
         .output()
         .ok()?;
     let tty = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    // tty が無くても pid は正確。kill は pid で効く。stop のキー送信は write_tty が弾く
+    // tty が無くても pid は正確。kill は pid で効く。
     Some(ProcHit {
         pid: pid.to_string(),
         tty,
@@ -110,7 +84,7 @@ pub fn find_proc(runtime: &str, session: &str, cwd: &str) -> Option<ProcHit> {
 pub fn find_unique_proc(runtime: &str, session: &str, cwd: &str) -> Result<ProcHit, String> {
     // Devin はロックの pid だけで一意。他はスコアが並んだら拒否する。
     if runtime == "devin" {
-        return devin_lock_hit(session).ok_or_else(|| "動いているターミナルが見つからない".into());
+        return devin_lock_hit(session).ok_or_else(|| "動いているターミナルが見つかりません".into());
     }
     find_ranked(runtime, session, cwd).and_then(pick_unique)
 }
@@ -180,9 +154,9 @@ pub(crate) fn pick_unique(mut ranked: Vec<(i32, ProcHit)>) -> Result<ProcHit, St
     ranked.retain(|(score, _)| *score >= 4);
     ranked.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.pid.cmp(&b.1.pid)));
     match ranked.as_slice() {
-        [] => Err("動いているターミナルが見つからない".into()),
+        [] => Err("動いているターミナルが見つかりません".into()),
         [(_, hit)] => Ok(hit.clone()),
-        [first, second, ..] if first.0 == second.0 => Err("対象の端末を一意に特定できない".into()),
+        [first, second, ..] if first.0 == second.0 => Err("対象の端末を一意に特定できません".into()),
         [(_, hit), ..] => Ok(hit.clone()),
     }
 }
@@ -201,26 +175,6 @@ fn proc_cwd(pid: &str) -> Option<String> {
         }
     }
     None
-}
-
-fn write_tty(tty: &str, keys: &str) -> Result<(), String> {
-    if tty.is_empty() || tty.contains('?') {
-        return Err("割り込めるターミナルがない".into());
-    }
-    let path = if tty.starts_with('/') {
-        PathBuf::from(tty)
-    } else {
-        PathBuf::from(format!("/dev/{tty}"))
-    };
-    if !path.exists() {
-        return Err(format!("{}: そのような端末はない", path.display()));
-    }
-    let mut f = fs::OpenOptions::new()
-        .write(true)
-        .open(&path)
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-    f.write_all(keys.as_bytes()).map_err(|e| e.to_string())?;
-    Ok(())
 }
 
 fn timed(mut cmd: Command, ms: u64) -> Option<String> {
@@ -330,16 +284,29 @@ mod tests {
     fn pick_unique_refuses_ties_and_weak_scores() {
         assert_eq!(
             pick_unique(vec![(1, hit("1", "pts/1"))]).unwrap_err(),
-            "動いているターミナルが見つからない"
+            "動いているターミナルが見つかりません"
         );
         let one = pick_unique(vec![(8, hit("1", "pts/1")), (3, hit("2", "pts/2"))]).unwrap();
         assert_eq!(one.pid, "1");
         assert_eq!(
             pick_unique(vec![(8, hit("1", "pts/1")), (8, hit("2", "pts/2"))]).unwrap_err(),
-            "対象の端末を一意に特定できない"
+            "対象の端末を一意に特定できません"
         );
         let best = pick_unique(vec![(13, hit("1", "pts/1")), (8, hit("2", "pts/2"))]).unwrap();
         assert_eq!(best.pid, "1");
+    }
+
+    #[test]
+    fn decide_reports_that_an_external_approval_cannot_be_delivered() {
+        let err = decide(DecideReq {
+            runtime: "claude".into(),
+            session_id: "external".into(),
+            cwd: String::new(),
+            action: "allow".into(),
+            call_id: "call-1".into(),
+        })
+        .unwrap_err();
+        assert_eq!(err, "外の端末には承認を送れません");
     }
 
     #[test]
@@ -352,6 +319,6 @@ mod tests {
             call_id: String::new(),
         })
         .unwrap_err();
-        assert_eq!(err, "承認の対象が特定できない");
+        assert_eq!(err, "承認の対象が特定できません");
     }
 }

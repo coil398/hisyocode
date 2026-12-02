@@ -72,11 +72,31 @@ cargo run -p hisyocode
 
 止め方は Ctrl+C。次からは同じディレクトリで `cargo run -p hisyocode` だけ。
 
+macOS で `.app` を作って起動する場合は `brew install librsvg` を実行してから、以下を実行する。
+
+```bash
+bash scripts/dist-mac.sh && open target/dist/hisyocode.app
+```
+
 テスト:
 
 ```
 cargo test --workspace
 ```
+
+macOS のテストと起動確認は一時 HOME と作業フォルダを使う。Cargo と Rustup の保存先は現在の設定を引き継ぐ。
+
+```
+cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+rustup_home="${RUSTUP_HOME:-$HOME/.rustup}"
+test_home="$(mktemp -d)"
+test_repo="$test_home/作業 フォルダ"
+mkdir -p "$test_repo"
+HOME="$test_home" CARGO_HOME="$cargo_home" RUSTUP_HOME="$rustup_home" cargo test --workspace --locked
+HOME="$test_home" CARGO_HOME="$cargo_home" RUSTUP_HOME="$rustup_home" HISYOCODE_RESIDENT_APPLY=0 cargo run -p hisyocode -- --open "$test_repo"
+```
+
+画面で設定、パレット、新規作業フォルダ、戻る操作を確認する。通常シェルで `pwd` と日本語の出力も確認する。配布アプリをFinderから起動した環境では、設定した外部CLIの起動も確認する。Finder起動はターミナルのPATHを引き継がないため、ターミナルからの確認だけで代用しない。
 
 ## 4. ディスプレイが無い Linux
 
@@ -116,3 +136,16 @@ Xvfb 上で画素を取ると黒になる。未解決。
 ## 秘密情報の確認
 
 出す前に `scripts/leaks.sh` を回す。配布用の Linux 版は `scripts/dist-linux.sh` で作る。gitleaks で全ブランチの履歴と未コミットの変更を見る。
+
+### macOS ビルドの署名
+
+`scripts/dist-mac.sh` は `HISYOCODE_CODESIGN_IDENTITY` を指定すると毎回その署名を使う。
+この Mac 用の専用鍵を設定済みの環境では、未指定でも専用鍵を使う。
+鍵がない環境では止まる。仮署名でよいときだけ `HISYOCODE_CODESIGN_IDENTITY=-` を指定する。
+
+macOS のアクセシビリティなどの許可は、許可したときの署名の指定要件（`codesign -d -r-` の `designated =>`）に結び付く。
+仮署名は中身が変わるたびに要件（cdhash）が変わるので、仮署名の版に入れ替えるたびに許可が外れる。
+
+- `/Applications` へは `scripts/install-mac.sh`（既定は `target/dist/hisyocode.app`）で入れる。今入っている版の要件を満たさない .app（仮署名・別の鍵）は入れない。上書きせず隣に置いて rename で入れ替えるので、起動中の版は壊れない。`ditto` や `cp` で直接上書きしない
+- アプリ内の更新も、ダウンロードした .app が今の .app の要件を満たさなければ入れ替えない（`release_update::same_signer`）
+- 入れ替えても、起動中のプロセスは古い版のまま。新しい版になるのは再起動したとき

@@ -51,12 +51,15 @@ fn delegate_with_wait(
     mut wait_for_parent_event: impl FnMut(&mpsc::Receiver<ThreadEvent>) -> bool + Send + 'static,
 ) -> Result<Delegated, String> {
     let parent_info = sup.list().into_iter().find(|t| t.thread_id == req.parent)
-        .ok_or_else(|| "親スレッドが見つからない".to_string())?;
+        .ok_or_else(|| "親スレッドが見つかりません".to_string())?;
     let (cwd, branch) = if let Some(choice) = req.worktree {
         let (cwd, branch) = prepare_worktree(&req.location, &req.cwd, &req.task, choice.branch, None)?;
         (cwd, Some(branch))
     } else { (req.cwd.clone(), None) };
-    let permission_mode = sup.start_meta(&req.parent).map(|(_, p, _)| p.permission_mode).unwrap_or(PermissionMode::Supervised);
+    let parent_params = sup.start_meta(&req.parent);
+    let account_profile = parent_params.as_ref().filter(|(provider, _, _)| *provider == req.provider)
+        .and_then(|(_, params, _)| params.account_profile.clone());
+    let permission_mode = parent_params.map(|(_, params, _)| params.permission_mode).unwrap_or(PermissionMode::Supervised);
     let (tx, rx) = mpsc::channel();
     let observed_parent = req.parent.clone();
     let child_slot: Arc<std::sync::OnceLock<ThreadId>> = Arc::new(std::sync::OnceLock::new());
@@ -71,7 +74,7 @@ fn delegate_with_wait(
             let _ = tx_events.send(event.clone());
         }
     }));
-    let child = sup.start_delegated(&req.provider, StartParams { cwd: cwd.clone(), additional_folders: Vec::new(), model: req.model, permission_mode, initial_prompt: Some(req.task), resume_native_id: None, fork_from_native_id: None, effort: None, location: req.location }, req.parent.clone())
+    let child = sup.start_delegated(&req.provider, StartParams { account_profile, cwd: cwd.clone(), additional_folders: Vec::new(), model: req.model, permission_mode, initial_prompt: Some(req.task), resume_native_id: None, fork_from_native_id: None, service_tier: None, effort: None, location: req.location }, req.parent.clone())
         .map_err(|e| { sup.unsubscribe(sub); e.to_string() })?;
     let _ = child_slot.set(child.clone());
     let child_id = child.clone(); let parent_id = req.parent.clone();
@@ -84,13 +87,13 @@ fn delegate_with_wait(
                 Ok(ev) if ev.thread_id == child_id => match ev.event {
                     AgentEvent::Item { kind: ItemKind::AgentMessage, phase: ItemPhase::Completed, text: body, .. } => text = body,
                     AgentEvent::Delta { stream: DeltaStream::Message, text: chunk, .. } => deltas.push_str(&chunk),
-                    AgentEvent::TurnCompleted { outcome, .. } => { if text.is_empty() { text = std::mem::take(&mut deltas); } result = Some(match outcome { TurnOutcome::Completed => format!("子スレッド（{provider} / {branch_name}）の結果:\n\n{text}"), TurnOutcome::Interrupted => "子スレッドが中断された".into(), TurnOutcome::Failed { message } => format!("子スレッドが失敗: {message}") }); },
+                    AgentEvent::TurnCompleted { outcome, .. } => { if text.is_empty() { text = std::mem::take(&mut deltas); } result = Some(match outcome { TurnOutcome::Completed => format!("子スレッド（{provider} / {branch_name}）の結果:\n\n{text}"), TurnOutcome::Interrupted => "子スレッドが中断されました".into(), TurnOutcome::Failed { message } => format!("子スレッドが失敗: {message}") }); },
                     AgentEvent::Exited { code } if result.is_none() => {
                         if text.is_empty() { text = std::mem::take(&mut deltas); }
                         result = Some(match code {
                             Some(0) if !text.is_empty() => format!("子スレッド（{provider} / {branch_name}）の結果:\n\n{text}"),
-                            Some(code) => format!("子スレッドが終了した（終了コード {code}）"),
-                            None => "子スレッドが終了した".into(),
+                            Some(code) => format!("子スレッドが終了しました（終了コード {code}）"),
+                            None => "子スレッドが終了しました".into(),
                         });
                     }
                     _ => {}
@@ -131,7 +134,7 @@ pub fn prepare_worktree(
             return create_wsl_worktree(distro, cwd, task, branch, base);
         }
         if !std::env::var("WSL_DISTRO_NAME").is_ok_and(|local| local.eq_ignore_ascii_case(distro)) {
-            return Err(format!("この PC から WSL の {distro} を開けない"));
+            return Err(format!("この PC から WSL の {distro} を開けません"));
         }
     }
     let home = crate::sys::home_dir().join(".hisyocode");
@@ -232,7 +235,7 @@ fn remove_child_worktree_in(project: &ProjectDirectory, base: &Path) -> Result<(
 
 fn git_root(path: &Path) -> Result<PathBuf, String> {
     let out = crate::sys::cmd("git").args(["-C", &path.to_string_lossy(), "rev-parse", "--show-toplevel"]).output().map_err(|e| e.to_string())?;
-    if !out.status.success() { return Err("git リポジトリが見つからない".into()); }
+    if !out.status.success() { return Err("git リポジトリが見つかりません".into()); }
     Ok(PathBuf::from(String::from_utf8_lossy(&out.stdout).trim()))
 }
 
@@ -304,7 +307,12 @@ fn create_wsl_worktree(distro: &str, cwd: &Path, task: &str, branch: Option<Stri
     let dest = wsl_worktree_path(&home, Path::new(&root), &branch)?;
     let dest_s = dest.to_string_lossy().to_string();
     let exists = location::capture_wsl(&["-d".into(), distro.into(), "--exec".into(), "test".into(), "-d".into(), dest_s.clone()]).is_ok();
-    if !exists {
+    if exists {
+        check_wsl_worktree(&root, &dest_s, &branch, |args| {
+            let bytes = location::capture_wsl(&wsl_git_argv(distro, args)).map_err(|e| e.to_string())?;
+            Ok(location::decode_wsl_text(&bytes).trim_end().to_owned())
+        })?;
+    } else {
         let parent = dest.parent().ok_or_else(|| "worktree の保存先が不正".to_string())?.to_string_lossy().to_string();
         location::capture_wsl(&["-d".into(), distro.into(), "--exec".into(), "mkdir".into(), "-p".into(), parent]).map_err(|e| e.to_string())?;
         let exists = wsl_branch_exists(distro, &root, &branch);
@@ -315,6 +323,19 @@ fn create_wsl_worktree(distro: &str, cwd: &Path, task: &str, branch: Option<Stri
         location::capture_wsl(&args).map_err(|e| e.to_string())?;
     }
     Ok((dest, branch))
+}
+
+fn check_wsl_worktree(
+    root: &str, dest: &str, branch: &str, git: impl Fn(&[&str]) -> Result<String, String>,
+) -> Result<(), String> {
+    let common = |dir| git(&["-C", dir, "rev-parse", "--path-format=absolute", "--git-common-dir"]);
+    if common(root)? != common(dest)?
+        || !git(&["-C", dest, "rev-parse", "--show-prefix"])?.is_empty()
+        || git(&["-C", dest, "rev-parse", "--abbrev-ref", "HEAD"])? != branch
+    {
+        return Err("同名の worktree が別のリポジトリにあります".into());
+    }
+    Ok(())
 }
 
 fn wsl_branch_exists(distro: &str, repo: &str, branch: &str) -> bool {
@@ -347,7 +368,7 @@ mod tests {
     }
 
     fn start_parent(sup: &Supervisor) -> ThreadId {
-        sup.start(&ProviderId("fake".into()), StartParams { cwd: std::env::temp_dir(), additional_folders: Vec::new(), model: None, permission_mode: PermissionMode::Supervised, initial_prompt: None, resume_native_id: None, fork_from_native_id: None, effort: None, location: Location::Native }).unwrap()
+        sup.start(&ProviderId("fake".into()), StartParams { account_profile: None, cwd: std::env::temp_dir(), additional_folders: Vec::new(), model: None, permission_mode: PermissionMode::Supervised, initial_prompt: None, resume_native_id: None, fork_from_native_id: None, service_tier: None, effort: None, location: Location::Native }).unwrap()
     }
 
     fn wait_send(adapter: &super::super::FakeAdapter, contains: &str) -> String {
@@ -441,6 +462,33 @@ mod tests {
         assert!(git(&["branch", &first]).status.success());
         assert_eq!(unique_branch(&path, &first), format!("{first}-1"));
         std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn wsl_reuse_checks_the_git_directory_and_branch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = ["source", "dest", "other"].map(|name| tmp.path().join(name));
+        let [source, dest, other] = paths.each_ref().map(|path| path.to_str().unwrap());
+        let git = |args: &[&str]| {
+            let output = crate::sys::cmd("git").args(args).output().unwrap();
+            if output.status.success() {
+                Ok(String::from_utf8(output.stdout).unwrap().trim_end().to_string())
+            } else {
+                Err(String::from_utf8_lossy(&output.stderr).into_owned())
+            }
+        };
+        for dir in [source, other] {
+            git(&["init", "-q", "-b", "main", dir]).unwrap();
+            git(&["-C", dir, "-c", "user.name=Test", "-c", "user.email=test@example.org",
+                "-c", "commit.gpgsign=false", "commit", "-qm", "initial", "--allow-empty"]).unwrap();
+        }
+        git(&["-C", source, "worktree", "add", "-b", "task", dest]).unwrap();
+        check_wsl_worktree(source, dest, "task", git).unwrap();
+        assert!(check_wsl_worktree(source, dest, "main", git).is_err());
+        assert!(check_wsl_worktree(other, dest, "task", git).is_err());
+        let subdir = paths[1].join("nested");
+        std::fs::create_dir(&subdir).unwrap();
+        assert!(check_wsl_worktree(source, subdir.to_str().unwrap(), "task", git).is_err());
     }
 
     #[test]

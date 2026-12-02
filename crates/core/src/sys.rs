@@ -55,6 +55,49 @@ pub fn local_utc_offset(at_ms: u64) -> Option<i32> {
     i32::try_from((i128::from(local_ticks) - i128::from(ticks)) / TICKS_PER_SECOND).ok()
 }
 
+fn local_seconds(at_ms: u64) -> i64 {
+    (at_ms / 1_000) as i64 + i64::from(local_utc_offset(at_ms).unwrap_or(0))
+}
+
+fn date_from_seconds(seconds: i64) -> String {
+    // 0000-03-01 起点の400年周期で計算し、1月と2月は前年の末尾に置く。
+    let days = seconds.div_euclid(86_400) + 719_468;
+    let era = days.div_euclid(146_097);
+    let day_of_era = days.rem_euclid(146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let march_month = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * march_month + 2) / 5 + 1;
+    let month = if march_month < 10 { march_month + 3 } else { march_month - 9 };
+    let year = era * 400 + year_of_era + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+fn clock_from_seconds(seconds: i64) -> String {
+    let time = seconds.rem_euclid(86_400);
+    format!("{:02}:{:02}:{:02}", time / 3600, time / 60 % 60, time % 60)
+}
+
+pub fn local_date(at_ms: u64) -> String {
+    date_from_seconds(local_seconds(at_ms))
+}
+
+pub fn local_clock(at_ms: u64) -> String {
+    clock_from_seconds(local_seconds(at_ms))
+}
+
+pub(crate) fn utc_timestamp(at_ms: u64) -> String {
+    let seconds = (at_ms / 1_000) as i64;
+    format!("{}T{}Z", date_from_seconds(seconds), clock_from_seconds(seconds))
+}
+
+#[test]
+fn utc_timestamp_crosses_leap_day_at_midnight() {
+    assert_eq!(utc_timestamp(951_868_799_999), "2000-02-29T23:59:59Z");
+    assert_eq!(utc_timestamp(951_868_800_000), "2000-03-01T00:00:00Z");
+}
+
 /// 子プロセス生成は必ずこれを通す。
 /// Windows の GUI サブシステム exe からコンソール系子プロセスをそのまま spawn すると
 /// 毎回コンソールウィンドウが開いてしまうため CREATE_NO_WINDOW を必ず付ける。
@@ -291,42 +334,29 @@ pub fn open_path(path: &Path) -> Result<(), String> {
     open_impl(path.as_os_str())
 }
 
+/// ディレクトリをファイルマネージャで開く。macOS のバンドルを起動しない。
+pub fn open_directory(path: &Path) -> Result<(), String> {
+    let path = path.canonicalize().map_err(|_| "フォルダがありません".to_string())?;
+    if !path.is_dir() {
+        return Err("フォルダではありません".into());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let status = cmd("open").args(["-a", "Finder"]).arg(&path)
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+            .status().map_err(|_| "フォルダを開けませんでした".to_string())?;
+        if !status.success() {
+            return Err("フォルダを開けませんでした".into());
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    open_path(&path)
+}
+
 /// URL を既定のブラウザで開く。
 pub fn open_url(url: &str) -> Result<(), String> {
     open_impl(OsStr::new(url))
-}
-
-/// Linux などアプリ内埋め込み非対応環境向けに専用ブラウザウィンドウで URL を開く。
-pub fn open_web_app(url: &str, profile_dir: &Path) -> Result<(), String> {
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        for bin in [
-            "chromium",
-            "chromium-browser",
-            "google-chrome",
-            "google-chrome-stable",
-            "microsoft-edge",
-            "brave-browser",
-        ] {
-            if has_bin(bin) {
-                let _ = crate::events::ensure_dir(profile_dir);
-                let app_arg = format!("--app={url}");
-                let profile_arg = format!("--user-data-dir={}", profile_dir.display());
-                if cmd(bin)
-                    .args([app_arg.as_str(), profile_arg.as_str()])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()
-                    .is_ok()
-                {
-                    return Ok(());
-                }
-            }
-        }
-    }
-    let _ = profile_dir;
-    open_url(url)
 }
 
 /// ファイルマネージャで対象を表示する。
@@ -391,7 +421,7 @@ pub fn pick_folder(prompt: &str) -> Result<Option<String>, String> {
         let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
         return Ok(if s.is_empty() { None } else { Some(s) });
     }
-    Err("フォルダ選択はこの環境では使えない".into())
+    Err("フォルダ選択はこの環境では使えません".into())
 }
 
 #[cfg(target_os = "windows")]
@@ -412,7 +442,7 @@ pub fn pick_folder(prompt: &str) -> Result<Option<String>, String> {
     unsafe {
         let hr = CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32);
         if hr < 0 {
-            return Err(format!("フォルダ選択を開けない ({hr:#x})"));
+            return Err(format!("フォルダ選択を開けません ({hr:#x})"));
         }
         let folder = SHBrowseForFolderW(&browse);
         let result = if folder.is_null() {
@@ -421,7 +451,7 @@ pub fn pick_folder(prompt: &str) -> Result<Option<String>, String> {
             let found = SHGetPathFromIDListEx(folder, path.as_mut_ptr(), path.len() as u32, 0);
             CoTaskMemFree(folder.cast());
             if found == 0 {
-                Err("フォルダの場所を取得できない".into())
+                Err("フォルダの場所を取得できません".into())
             } else {
                 let len = path.iter().position(|&unit| unit == 0).unwrap_or(path.len());
                 Ok(Some(String::from_utf16_lossy(&path[..len])))
@@ -456,11 +486,11 @@ return ""
         .output()
         .map_err(|e| e.to_string())?;
     if !out.status.success() {
-        return Err("窓がない".into());
+        return Err("窓がありません".into());
     }
     let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if s.is_empty() || !s.contains(',') {
-        return Err("窓がない".into());
+        return Err("窓がありません".into());
     }
     Ok(s)
 }
@@ -482,7 +512,7 @@ pub fn screenshot() -> Result<Vec<u8>, String> {
         let err = String::from_utf8_lossy(&out.stderr);
         let _ = std::fs::remove_file(&path);
         return Err(if err.trim().is_empty() {
-            "画面が撮れない".into()
+            "画面が撮れません".into()
         } else {
             err.trim().into()
         });
@@ -526,12 +556,12 @@ pub fn screenshot() -> Result<Vec<u8>, String> {
         }
     }
     let _ = std::fs::remove_file(&path);
-    Err("画面が撮れない".into())
+    Err("画面が撮れません".into())
 }
 
 #[cfg(target_os = "windows")]
 pub fn screenshot() -> Result<Vec<u8>, String> {
-    Err("画面が撮れない".into())
+    Err("画面が撮れません".into())
 }
 
 #[cfg(target_os = "macos")]
@@ -757,7 +787,7 @@ pub fn speak(text: &str) -> Result<(), String> {
     cmd.args(["-r", "185", text]);
     let st = cmd.status().map_err(|e| e.to_string())?;
     if !st.success() {
-        return Err("読めない".into());
+        return Err("読めません".into());
     }
     Ok(())
 }
@@ -772,7 +802,7 @@ pub fn speak(text: &str) -> Result<(), String> {
         return if st.success() {
             Ok(())
         } else {
-            Err("読めない".into())
+            Err("読めません".into())
         };
     }
     for bin in ["espeak-ng", "espeak"] {
@@ -784,16 +814,16 @@ pub fn speak(text: &str) -> Result<(), String> {
             return if st.success() {
                 Ok(())
             } else {
-                Err("読めない".into())
+                Err("読めません".into())
             };
         }
     }
-    Err("読み上げコマンドがない".into())
+    Err("読み上げコマンドがありません".into())
 }
 
 #[cfg(target_os = "windows")]
 pub fn speak(_text: &str) -> Result<(), String> {
-    Err("読み上げコマンドがない".into())
+    Err("読み上げコマンドがありません".into())
 }
 
 #[cfg(target_os = "macos")]

@@ -12,12 +12,19 @@ use gpui::{
     Window, WrappedLineLayout,
 };
 
-use super::{Focus, LinkItem, RootView, Theme};
+use super::{ComposerMenu, Focus, LinkItem, RootView, Theme};
 use super::link_menu::MenuTarget;
 use crate::webview::FocusReason;
 use hisyocode_core::threads::ThreadKey;
 
+#[path = "composer_markdown.rs"]
+mod composer_markdown;
+
 const CARET_INTERVAL: Duration = Duration::from_millis(530);
+/// macOS は確定の押下を IME が処理して返すか、同じイベントの中ですぐアプリへ渡す。
+/// あとから届く Enter は送信のための押下なので、ガードはこの間だけ効かせる。
+#[cfg(target_os = "macos")]
+const MAC_IME_KEY_WINDOW: Duration = Duration::from_millis(50);
 const TEXT_HISTORY_LIMIT: usize = 64;
 
 #[cfg(any(windows, test))]
@@ -354,6 +361,7 @@ pub(crate) enum InputField {
     Palette,
     SettingsSearch,
     SettingsFilter,
+    ProviderAccountName,
     HermesHost,
     HermesProfile,
     PluginSettingsUrl,
@@ -370,6 +378,7 @@ pub(crate) enum InputField {
     FileFilter,
     BrowserAddress,
     IssueSearch,
+    Side,
     Terminal,
 }
 
@@ -529,10 +538,9 @@ impl TextRows {
         let mut result = Self { rows: Vec::new(), height: layout.line_height() };
         let mut origin = layout.bounds().origin;
         let mut line_start = 0;
-        for line in text.split('\n') {
-            let Some(shaped) = layout.line_layout_for_index(line_start) else { break };
+        for (line, shaped) in text.split('\n').zip(layout.wrapped_lines().iter()) {
             let line_end = line_start + line.len();
-            result.push_wrapped_line(line_start..line_end, &shaped, &mut origin);
+            result.push_wrapped_line(line_start..line_end, shaped, &mut origin);
             line_start = line_end + 1;
         }
         result
@@ -608,6 +616,7 @@ pub(crate) enum TextRegion {
     ThreadInfo(&'static str),
     File(Arc<std::path::Path>),
     FileName(Arc<std::path::Path>),
+    Panel(Arc<str>),
 }
 
 struct SelectableLayout {
@@ -708,6 +717,8 @@ pub(crate) struct SelectableText {
 }
 
 impl SelectableText {
+    pub(crate) fn region(&self) -> &TextRegion { &self.region }
+
     pub(crate) fn new(region: TextRegion, text: Arc<str>, markdown: Option<Arc<str>>, cx: &Context<RootView>) -> Self {
         Self {
             region,
@@ -937,17 +948,27 @@ struct PaintedInput {
     rows: TextRows,
     style: TextStyle,
     width: Pixels,
+    markdown_theme: Option<Theme>,
     #[cfg(test)]
     caret_bounds: Option<Bounds<Pixels>>,
 }
 
 impl PaintedInput {
-    fn shape_rows(&self, text: &str, window: &Window) -> Option<TextRows> {
-        let text = field_display_text(self.field, text);
+    fn shape_rows(&self, text: &str, input: &TextInput, window: &Window) -> Option<TextRows> {
+        let text: SharedString = field_display_text(self.field, text).into_owned().into();
+        let runs = if let Some(theme) = self.markdown_theme {
+            let composition = input.composition.as_ref().filter(|value| value.field == self.field);
+            let ime = composition.map_or_else(Vec::new, |value| {
+                composition_highlights(value, theme, self.style.color.into())
+            });
+            composer_markdown::text_runs(text.len(), &self.style, theme, &input.markdown_for(&text), &ime)
+        } else {
+            vec![self.style.to_run(text.len())]
+        };
         let lines = window.text_system().shape_text(
-            text.to_string().into(),
+            text,
             self.style.font_size.to_pixels(window.rem_size()),
-            &[self.style.to_run(text.len())],
+            &runs,
             (self.style.white_space == WhiteSpace::Normal).then_some(self.width),
             self.style.line_clamp,
         ).ok()?;
@@ -960,6 +981,23 @@ impl PaintedInput {
             start = end + 1;
         }
         Some(rows)
+    }
+}
+
+#[derive(IntoElement)]
+struct FormattedInput {
+    text: StyledText,
+    len: usize,
+    theme: Theme,
+    markdown: Rc<composer_markdown::MarkdownHighlights>,
+    ime: Vec<(Range<usize>, HighlightStyle)>,
+}
+
+impl gpui::RenderOnce for FormattedInput {
+    fn render(self, window: &mut Window, _: &mut App) -> impl IntoElement {
+        self.text.with_runs(composer_markdown::text_runs(
+            self.len, &window.text_style(), self.theme, &self.markdown, &self.ime,
+        ))
     }
 }
 
@@ -1088,9 +1126,11 @@ pub(crate) struct TextInput {
     #[cfg(windows)]
     composer_ime: ComposerImeState,
     painted: Option<PaintedInput>,
+    markdown: RefCell<Option<(SharedString, Rc<composer_markdown::MarkdownHighlights>)>>,
     readonly: Option<ReadonlySelection>,
     readonly_focus: Option<FocusHandle>,
     selection: Option<InputSelection>,
+    composer_popup_selection: Option<InputSelection>,
     history: HashMap<(InputField, Option<String>), FieldHistory>,
     drag: Option<(InputField, SelectionDrag)>,
     single_scroll: ScrollHandle,
@@ -1103,6 +1143,18 @@ pub(crate) struct TextInput {
 }
 
 impl TextInput {
+    fn markdown_for(&self, text: &SharedString) -> Rc<composer_markdown::MarkdownHighlights> {
+        let mut cache = self.markdown.borrow_mut();
+        if let Some((cached_text, highlights)) = cache.as_ref() {
+            if cached_text == text {
+                return highlights.clone();
+            }
+        }
+        let highlights = Rc::new(composer_markdown::highlights(text));
+        *cache = Some((text.clone(), highlights.clone()));
+        highlights
+    }
+
     fn notify_ime_end(&self, kind: Option<CompositionEndKind>, reason: &str) {
         #[cfg(windows)]
         if let Some(hwnd) = self.ime_window {
@@ -1126,7 +1178,16 @@ pub(crate) fn input_field(
     hint: &str,
     cx: &mut Context<RootView>,
 ) -> Stateful<Div> {
-    input_field_with_id(input, field, None, None, committed, hint, cx)
+    input_field_with_id(input, field, None, None, committed, hint, false, cx)
+}
+
+pub(crate) fn composer_input_field(
+    input: &TextInput,
+    committed: &str,
+    wysiwyg: bool,
+    cx: &mut Context<RootView>,
+) -> Stateful<Div> {
+    input_field_with_id(input, InputField::Composer, None, None, committed, "指示を入力", wysiwyg, cx)
 }
 
 pub(crate) fn terminal_input_field(
@@ -1134,7 +1195,7 @@ pub(crate) fn terminal_input_field(
     slot: &str,
     cx: &mut Context<RootView>,
 ) -> Stateful<Div> {
-    input_field_with_id(input, InputField::Terminal, None, Some(slot), "", "", cx)
+    input_field_with_id(input, InputField::Terminal, None, Some(slot), "", "", false, cx)
 }
 
 pub(crate) fn settings_filter_field(
@@ -1150,6 +1211,7 @@ pub(crate) fn settings_filter_field(
         Some(id),
         committed,
         "モデルを絞り込む",
+        false,
         cx,
     )
 }
@@ -1168,6 +1230,7 @@ pub(crate) fn plugin_url_field(
         Some(id),
         committed,
         hint,
+        false,
         cx,
     )
 }
@@ -1189,6 +1252,7 @@ fn input_field_with_id(
     id_tag: Option<&str>,
     committed: &str,
     hint: &str,
+    wysiwyg: bool,
     cx: &mut Context<RootView>,
 ) -> Stateful<Div> {
     let active = input.target == Some(field) && (filter.is_none() || filter == input.filter.as_deref());
@@ -1201,15 +1265,21 @@ fn input_field_with_id(
     let theme = Theme::current();
     let base_color = rgb(if empty { theme.fg[2] } else { theme.fg[0] });
     let visible = SharedString::from(field_display_text(field, visible).into_owned());
-    let mut text = StyledText::new(if empty {
+    let text = StyledText::new(if empty {
         hint.to_owned().into()
     } else {
         visible.clone()
     });
-    if let Some(value) = composition {
-        text = text.with_highlights(composition_highlights(value, theme, base_color));
-    }
     let layout = text.layout().clone();
+    let ime = composition.map_or_else(Vec::new, |value| composition_highlights(value, theme, base_color));
+    let text = if wysiwyg && !empty {
+        FormattedInput { text, len: visible.len(), theme, markdown: input.markdown_for(&visible), ime }
+            .into_any_element()
+    } else if ime.is_empty() {
+        text.into_any_element()
+    } else {
+        text.with_highlights(ime).into_any_element()
+    };
     let left_layout = layout.clone();
     let right_layout = layout.clone();
     let left_text = visible.clone();
@@ -1217,7 +1287,7 @@ fn input_field_with_id(
     let left_filter = filter.map(str::to_owned);
     let right_filter = left_filter.clone();
     let entity = cx.entity();
-    let single_line = field != InputField::Composer;
+    let single_line = !matches!(field, InputField::Composer | InputField::Side);
     let input_scroll = input.single_scroll.clone();
     let elem_id: SharedString = match filter.or(id_tag) {
         Some(tag) => format!("text-input-{field:?}-{tag}").into(),
@@ -1304,6 +1374,7 @@ fn input_field_with_id(
                         }
                         input.painted = Some(PaintedInput {
                             field, text: visible, layout, rows, style, width: bounds.size.width,
+                            markdown_theme: wysiwyg.then_some(theme),
                             #[cfg(test)]
                             caret_bounds,
                         });
@@ -1326,6 +1397,8 @@ impl RootView {
                 Some(InputField::SettingsFilter)
             } else if self.settings.search_focused {
                 Some(InputField::SettingsSearch)
+            } else if self.settings.account_form.is_some() {
+                Some(InputField::ProviderAccountName)
             } else if let Some((field, _)) = self.plugins.settings_editing {
                 Some(field)
             } else {
@@ -1337,6 +1410,8 @@ impl RootView {
             self.picker_input_field()
         } else if self.workspace_editor.is_some() {
             Some(InputField::WorkspaceName)
+        } else if self.side.open && self.focus == Focus::Side {
+            Some(InputField::Side)
         } else if self.find.open && self.focus == Focus::Find && !self.new_thread.open {
             Some(InputField::Find)
         } else if self.focus == Focus::IssueSearch && self.panel_tab() == Some(super::PanelTab::Issue) {
@@ -1389,11 +1464,19 @@ impl RootView {
             self.text_input.composition_ended = None;
         }
         if self.text_input.target != target || filter_changed {
+            let composer_popup = target == Some(InputField::Palette)
+                || self.composer_menu == Some(ComposerMenu::Actions);
             self.text_input.target = target;
             self.text_input.filter = filter.map(str::to_owned);
             self.text_input.single_scroll.set_offset(Point::default());
             if self.text_input.selection.as_ref().is_some_and(|state| Some(state.field) != target) {
-                self.text_input.selection = None;
+                let previous = self.text_input.selection.take();
+                if composer_popup && previous.as_ref().is_some_and(|state| state.field == InputField::Composer) {
+                    self.text_input.composer_popup_selection = previous;
+                }
+            }
+            if !composer_popup {
+                self.text_input.composer_popup_selection = None;
             }
             if self.context_menu.as_ref().is_some_and(|menu| {
                 matches!(menu.target, MenuTarget::Input(field) if Some(field) != target)
@@ -1464,6 +1547,27 @@ impl RootView {
         }
     }
 
+    /// 送信欄の下書きを差し替えたあと、前の文の選択・変換中の文字・取り消し履歴を持ち越さない。
+    pub(super) fn reset_composer_input(&mut self) {
+        let input = &mut self.text_input;
+        input.composer_popup_selection = None;
+        if input.selection.as_ref().is_some_and(|state| state.field == InputField::Composer) {
+            input.selection = None;
+        }
+        if input.composition.as_ref().is_some_and(|value| value.field == InputField::Composer) {
+            input.end_composition(CompositionEndKind::Cancel, "draft_switched");
+        }
+        input.history.remove(&(InputField::Composer, None));
+        input.composer_scroll.set_offset(Point::default());
+    }
+
+    pub(crate) fn restore_composer_popup_selection(&mut self) {
+        if let Some(selection) = self.text_input.composer_popup_selection.take() {
+            self.text_input.selection = Some(selection);
+            self.text_input.reveal_caret = true;
+        }
+    }
+
     pub(super) fn reset_text_caret(&mut self) {
         self.text_input.caret.reset();
         self.text_input.caret_timer = None;
@@ -1475,7 +1579,7 @@ impl RootView {
 
     pub(super) fn ime_commit_key(&mut self, key: &str, cx: &Context<Self>) -> bool {
         let ended = self.text_input.composition_ended;
-        let swallowed = self.ime_commit_key_inner(key);
+        let swallowed = self.ime_commit_key_inner(key, cx.background_executor().now());
         if key == "enter" && self.input_target() == Some(InputField::Composer) {
             let since = ended.map_or_else(|| "none".to_string(), |end| format!(
                 "{:?}:{}ms", end.kind,
@@ -1489,8 +1593,8 @@ impl RootView {
         swallowed
     }
 
-    fn ime_commit_key_inner(&mut self, key: &str) -> bool {
-        // 確定の Enter は押下が解放よりあとに届くことがある。
+    fn ime_commit_key_inner(&mut self, key: &str, _now: std::time::Instant) -> bool {
+        // Windows では確定の Enter の押下が解放よりあとに届くことがある。
         // 遅延時間にかかわらず、次の非修飾キー押下でガードを使い切る。
         if matches!(key, "shift" | "control" | "alt" | "super" | "meta") {
             return false;
@@ -1498,6 +1602,10 @@ impl RootView {
         let Some(end) = self.text_input.composition_ended.take() else {
             return false;
         };
+        #[cfg(target_os = "macos")]
+        if _now.saturating_duration_since(end.at) > MAC_IME_KEY_WINDOW {
+            return false;
+        }
         if self.input_target() != Some(end.field) || self.focus != end.focus {
             return false;
         }
@@ -1557,6 +1665,7 @@ impl RootView {
             InputField::Palette => &self.palette.query,
             InputField::SettingsSearch => &self.settings.query,
             InputField::SettingsFilter => self.settings.filter_text(),
+            InputField::ProviderAccountName => self.settings.account_form.as_ref().map_or("", |form| &form.name),
             InputField::HermesHost => &self.hermes.host,
             InputField::HermesProfile => &self.hermes.profile,
             InputField::PluginSettingsUrl => self.plugins.editing_url_text(),
@@ -1570,6 +1679,7 @@ impl RootView {
             InputField::Find => &self.find.query,
             InputField::FileFilter => self.project_file_query(),
             InputField::IssueSearch => &self.github.search,
+            InputField::Side => &self.side.draft,
             InputField::BrowserAddress => &self.right_panel.address,
             InputField::Folder | InputField::Model => &self.picker.query,
             InputField::WorkspaceName => self.workspace_editor.as_ref().map_or("", |editor| editor.draft.name.as_str()),
@@ -1787,6 +1897,11 @@ impl RootView {
             }
             InputField::SettingsSearch => self.settings.set_query(text),
             InputField::SettingsFilter => self.settings.set_filter_text(text),
+            InputField::ProviderAccountName => {
+                if let Some(form) = &mut self.settings.account_form {
+                    form.name = text;
+                }
+            }
             InputField::HermesHost => self.hermes.host = text,
             InputField::HermesProfile => self.hermes.profile = text,
             InputField::PluginSettingsUrl => self.plugins.set_editing_url_text(text),
@@ -1804,6 +1919,7 @@ impl RootView {
             InputField::FileFilter => self.set_project_file_query(text),
             InputField::BrowserAddress => self.right_panel.address = text,
             InputField::IssueSearch => self.github.search = text,
+            InputField::Side => self.side.draft = text,
             InputField::Folder | InputField::Model => self.set_picker_query(text),
             InputField::WorkspaceName => {
                 if let Some(editor) = &mut self.workspace_editor {
@@ -1852,11 +1968,17 @@ impl RootView {
             InputField::Find => self.focus = Focus::Find,
             InputField::FileFilter => self.focus_file_filter(),
             InputField::IssueSearch => self.focus = Focus::IssueSearch,
+            InputField::Side => self.focus = Focus::Side,
             InputField::BrowserAddress => self.focus = Focus::BrowserAddress,
             InputField::Model => self.focus_model_search(),
             InputField::PluginPageUrl | InputField::PluginBookmarkTitle | InputField::PluginBookmarkUrl => {
                 self.focus_composer();
                 self.plugins.page_editing = Some(field);
+            }
+            InputField::ProviderAccountName => {
+                self.focus = Focus::Settings;
+                self.settings.search_focused = false;
+                self.settings.focused_filter = None;
             }
             InputField::SettingsSearch | InputField::SettingsFilter => {
                 self.focus = Focus::Settings;
@@ -1900,7 +2022,7 @@ impl RootView {
         } else {
             // A native IME edit can arrive between painting and dispatching this click.
             self.text_input.painted.as_ref().filter(|value| value.field == field)
-                .and_then(|painted| painted.shape_rows(text, window))
+                .and_then(|painted| painted.shape_rows(text, &self.text_input, window))
                 .map_or(previous.head, |rows| rows.hit(event.position, closest))
         };
         hit.byte = text.floor_char_boundary(hit.byte);
@@ -2165,7 +2287,7 @@ impl RootView {
         let painted = self.text_input.painted.as_ref().filter(|value| value.field == field);
         let displayed = field_display_text(field, text);
         let updated_rows = painted.filter(|value| value.text.as_ref() != displayed)
-            .and_then(|value| value.shape_rows(text, window));
+            .and_then(|value| value.shape_rows(text, &self.text_input, window));
         let rows = updated_rows.as_ref().or_else(|| painted.filter(|value| value.text.as_ref() == displayed)
             .map(|value| &value.rows));
         let row_index = rows.and_then(|rows| rows.row_at(selection.head));
@@ -2455,7 +2577,7 @@ impl EntityInputHandler for RootView {
             &painted.rows
         } else {
             // XIM asks for candidate geometry immediately after delivering preedit.
-            updated_rows = painted.shape_rows(text, window)?;
+            updated_rows = painted.shape_rows(text, &self.text_input, window)?;
             &updated_rows
         };
         let position = |byte: usize| {
@@ -3151,6 +3273,7 @@ mod tests {
     #[gpui::test]
     fn multiline_composer_keeps_the_caret_inside_the_viewport(cx: &mut TestAppContext) {
         let (view, cx) = cx.add_window_view(|_, _| RootView::with_sessions(Vec::new()));
+        cx.simulate_resize(gpui::size(px(960.), px(480.)));
         cx.update(|window, _| window.activate_window());
         cx.run_until_parked();
         let check_caret = |cx: &mut gpui::VisualTestContext| {
@@ -3424,6 +3547,100 @@ mod tests {
         assert_eq!(hl[2].1.underline.as_ref().unwrap().thickness, px(1.));
     }
 
+    #[test]
+    fn composer_markdown_keeps_ime_underlines_and_selected_clause_color() {
+        let value = Composition {
+            field: InputField::Composer,
+            text: "`日本語`".into(),
+            marked: 1..10,
+            selection: 4..7,
+        };
+        let theme = Theme::DARK;
+        let markdown = composer_markdown::highlights(&value.text);
+        let ime = composition_highlights(&value, theme, rgb(theme.fg[0]));
+        let runs = composer_markdown::text_runs(
+            value.text.len(), &TextStyle::default(), theme, &markdown, &ime,
+        );
+        assert_eq!(runs.iter().map(|run| run.len).collect::<Vec<_>>(), [1, 3, 3, 3, 1]);
+        for (run, (_, ime)) in runs[1..4].iter().zip(ime) {
+            assert_eq!(run.font.family, crate::theme::font_mono());
+            assert_eq!(run.underline, ime.underline);
+            assert_eq!(run.background_color, ime.background_color.or(Some(rgb(theme.log).into())));
+        }
+        assert_eq!(runs[0].color, rgb(theme.fg[2]).into());
+    }
+
+    #[gpui::test]
+    fn composer_markdown_toggle_preserves_selection_and_sent_source(cx: &mut TestAppContext) {
+        let source = "**太字** と `code`";
+        let clock = cx.executor();
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(Vec::new());
+            root.fill.prefs.composer_wysiwyg = true;
+            root.composer.set_draft(source);
+            root
+        });
+        cx.simulate_resize(size(px(970.), px(560.)));
+        let draw = |cx: &mut gpui::VisualTestContext| cx.update(|window, cx| window.draw(cx).clear());
+        draw(cx);
+        cx.simulate_keystrokes("ctrl-home shift-right shift-right");
+        draw(cx);
+        let selected = view.read_with(cx, |root, _| {
+            let painted = root.text_input.painted.as_ref().unwrap();
+            assert!(painted.markdown_theme.is_some());
+            assert_eq!(painted.text, source);
+            root.current_input(InputField::Composer).1.range()
+        });
+        assert_eq!(selected, 0..2);
+
+        let check_mode = |cx: &mut gpui::VisualTestContext, enabled| {
+            view.read_with(cx, |root, _| {
+                assert_eq!(root.fill.prefs.composer_wysiwyg, enabled);
+                let painted = root.text_input.painted.as_ref().unwrap();
+                assert_eq!(painted.markdown_theme.is_some(), enabled);
+                assert_eq!(painted.text, source);
+                assert_eq!(root.current_input(InputField::Composer).1.range(), selected);
+                assert_eq!(root.composer.message().unwrap(), source);
+                let toast = root.sidebar.visible_toast().unwrap();
+                assert_eq!(toast.message, if enabled {
+                    "入力欄の書式表示をオンにしました"
+                } else {
+                    "入力欄の書式表示をオフにしました"
+                });
+                assert!(!toast.undoable);
+            });
+            assert!(cx.debug_bounds("undo-toast").is_some());
+        };
+        for enabled in [false, true] {
+            let trigger = cx.debug_bounds("composer-actions").unwrap();
+            cx.simulate_click(trigger.center(), gpui::Modifiers::default());
+            draw(cx);
+            let row = cx.debug_bounds("composer.toggleWysiwyg").unwrap();
+            cx.simulate_click(row.center(), gpui::Modifiers::default());
+            draw(cx);
+            check_mode(cx, enabled);
+        }
+        for enabled in [false, true] {
+            view.update(cx, |root, cx| {
+                root.dispatch("palette.open").unwrap();
+                root.palette.edit_query("入力欄の書式表示を切り替え".into());
+                cx.notify();
+            });
+            draw(cx);
+            cx.run_until_parked();
+            clock.advance_clock(Duration::from_millis(40));
+            cx.run_until_parked();
+            view.read_with(cx, |root, _| {
+                assert_eq!(root.palette.selected_item().unwrap().id, "composer.toggleWysiwyg");
+            });
+            cx.simulate_keystrokes("enter");
+            draw(cx);
+            check_mode(cx, enabled);
+        }
+        view.update(cx, |root, _| assert_eq!(root.composer.take_sent().unwrap(), source));
+    }
+
+    #[cfg(not(target_os = "macos"))]
     #[gpui::test]
     fn ime_question_mark_commit_swallows_a_keydown_delayed_past_keyup(cx: &mut TestAppContext) {
         let (view, cx) = cx.add_window_view(|_, _| {
@@ -3465,6 +3682,44 @@ mod tests {
             assert!(root.composer.draft.is_empty());
             assert_eq!(root.queue_items().len(), 1);
             assert_eq!(root.queue_items()[0].text, "？");
+        });
+    }
+
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    fn mac_ime_commit_guards_only_the_keydown_of_the_commit(cx: &mut TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let session = super::super::tests::session("ime-mac", "IME", hisyocode_core::session::TurnStatus::Running);
+            let mut root = RootView::with_sessions(vec![session]);
+            root.list.select(0);
+            root
+        });
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        let mut input = ElementInputHandler::new(Bounds::default(), view.clone());
+        // IME が確定の押下をアプリへ渡す場合は、同じイベントで届く押下だけを止める。
+        cx.update(|window, cx| {
+            window.draw(cx).clear();
+            input.replace_and_mark_text_in_range(None, "にほん", None, window, cx);
+            input.replace_text_in_range(None, "日本", window, cx);
+        });
+        cx.simulate_keystrokes("enter");
+        view.read_with(cx, |root, _| {
+            assert_eq!(root.composer.draft, "日本");
+            assert!(root.queue_items().is_empty());
+        });
+        // 確定の押下を IME が処理した場合、あとから押した Enter はそのまま送る。
+        cx.update(|window, cx| {
+            window.draw(cx).clear();
+            input.replace_and_mark_text_in_range(None, "ご", None, window, cx);
+            input.replace_text_in_range(None, "語", window, cx);
+        });
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.simulate_keystrokes("enter");
+        view.read_with(cx, |root, _| {
+            assert!(root.composer.draft.is_empty());
+            assert_eq!(root.queue_items().len(), 1);
+            assert_eq!(root.queue_items()[0].text, "日本語");
         });
     }
 

@@ -1,22 +1,27 @@
 //! サイドバーの区分とピン・settle・snooze・archive。操作は core の MetaStore。
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 
 use hisyocode_core::pending::{PendingOp, PendingQueue};
 use hisyocode_core::session::Session;
 use hisyocode_core::threads::{
-    self, AutoSettle, AutoSettlePolicy, MetaStore, Sections, ThreadKey, ThreadMeta, Undo,
+    self, AutoArchivePolicy, AutoSettle, AutoSettlePolicy, MetaStore, Sections, ThreadKey, ThreadMeta, Undo,
 };
 
 const DAY_MS: u64 = 86_400_000;
-const TOAST_MS: u64 = 5_000;
+pub(super) const TOAST_MS: u64 = 4_000;
 pub(crate) const ARCHIVE_SECTION: &str = "archive";
+pub(crate) const DONE_SECTION: &str = "done";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Toast {
     pub message: String,
     pub expires_at: u64,
+    pub revision: u64,
+    pub(crate) undoable: bool,
+    paused_at: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,6 +55,8 @@ enum MetadataUpdate {
 #[derive(Debug)]
 pub(crate) struct SidebarWriter {
     sender: Option<mpsc::Sender<(MetadataUpdate, Vec<PendingOp>, u64)>>,
+    /// Updates the worker has finished; compared with `Sidebar::sent`.
+    done: Arc<AtomicU64>,
     worker: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -73,13 +80,22 @@ pub struct Sidebar {
     pub store: MetaStore,
     pub last_undos: Vec<Undo>,
     pub toast: Option<Toast>,
+    toast_revision: u64,
     pub now_ms: u64,
     persist: bool,
+    store_unreadable: bool,
     base: Option<PathBuf>,
     pub pending: PendingQueue,
     writer: Option<Arc<SidebarWriter>>,
+    sent: u64,
+    disk_stamp: Option<std::time::SystemTime>,
     pub auto_settle_enabled: bool,
+    pub auto_archive: AutoArchivePolicy,
     pub collapsed: bool,
+}
+
+fn archive_off() -> AutoArchivePolicy {
+    AutoArchivePolicy { enabled: false, idle_hours: hisyocode_core::extra::archive_after_hours() }
 }
 
 impl Default for Sidebar {
@@ -88,12 +104,17 @@ impl Default for Sidebar {
             store: MetaStore::default(),
             last_undos: Vec::new(),
             toast: None,
+            toast_revision: 0,
             now_ms: 0,
             persist: false,
+            store_unreadable: false,
             base: None,
             pending: PendingQueue::default(),
             writer: None,
+            sent: 0,
+            disk_stamp: None,
             auto_settle_enabled: true,
+            auto_archive: archive_off(),
             collapsed: false,
         }
     }
@@ -109,14 +130,17 @@ impl Sidebar {
     }
 
     pub fn load_from(base: PathBuf) -> Self {
-        let mut store = MetaStore::load(&base).unwrap_or_default();
+        let loaded = MetaStore::load(&base);
+        let store_unreadable = loaded.is_err();
+        let mut store = loaded.unwrap_or_default();
         let now_ms = now_ms();
         let mut pending = PendingQueue::load(&base).unwrap_or_default();
-        if !pending.items.is_empty() {
+        if !store_unreadable && !pending.items.is_empty() {
             let snapshot = pending.clone();
-            let _ = pending.flush(&mut store, now_ms);
+            if let Err(error) = pending.flush(&mut store, now_ms) {
+                hisyocode_core::dlog::err("sidebar.pending.flush", &error);
+            }
             if store.save(&base).is_ok() {
-                pending.items.clear();
                 let _ = pending.save(&base);
             } else {
                 pending = snapshot;
@@ -125,13 +149,24 @@ impl Sidebar {
         Self {
             store,
             last_undos: Vec::new(),
-            toast: None,
+            toast: store_unreadable.then(|| Toast {
+                message: "スレッド情報を読めません".into(),
+                expires_at: now_ms.saturating_add(TOAST_MS),
+                revision: 0,
+                undoable: false,
+                paused_at: None,
+            }),
+            toast_revision: 0,
             now_ms,
+            store_unreadable,
             persist: true,
             base: Some(base),
             pending,
             writer: None,
+            sent: 0,
+            disk_stamp: None,
             auto_settle_enabled: true,
+            auto_archive: archive_off(),
             collapsed: false,
         }
     }
@@ -141,26 +176,35 @@ impl Sidebar {
         let base = self.base();
         let mut pending = std::mem::take(&mut self.pending);
         let mut store = self.store.clone();
+        let writable = !self.store_unreadable;
+        let done = Arc::new(AtomicU64::new(self.sent));
+        let finished = done.clone();
         let worker = std::thread::spawn(move || {
             while let Ok((update, ops, now)) = snapshots.recv() {
                 let _span = hisyocode_core::dlog::slow("sidebar.metadata.save");
-                match update {
-                    MetadataUpdate::Snapshot(snapshot) => store = snapshot,
+                let changes = match update {
+                    MetadataUpdate::Snapshot(snapshot) => {
+                        store = snapshot;
+                        None
+                    }
                     MetadataUpdate::Changes(changes) => {
-                        for (key, meta) in changes {
+                        for (key, meta) in &changes {
                             if let Some(meta) = meta {
-                                store.threads.insert(key, meta);
+                                store.threads.insert(key.clone(), meta.clone());
                             } else {
-                                store.threads.remove(&key);
+                                store.threads.remove(key);
                             }
                         }
+                        Some(changes)
                     }
-                }
-                Self::save_snapshot(&base, &store, &mut pending, ops, now);
+                };
+                Self::save_snapshot(&base, writable.then_some(&store), changes.as_deref(), &mut pending, ops, now);
+                finished.fetch_add(1, Ordering::Release);
             }
         });
         self.writer = Some(Arc::new(SidebarWriter {
             sender: Some(sender),
+            done,
             worker: Some(worker),
         }));
     }
@@ -194,6 +238,17 @@ impl Sidebar {
         self.persist_undos(undos, ops);
     }
 
+    pub fn auto_archive(&mut self, sessions: &[Session]) {
+        let due = threads::due_for_archive(sessions, &self.store, self.auto_archive, self.now_ms);
+        let mut undos = Vec::new();
+        let mut ops = Vec::new();
+        for key in due {
+            ops.push(PendingOp::Archive { key: key.clone() });
+            undos.push(self.store.archive(key, self.now_ms));
+        }
+        self.persist_undos(undos, ops);
+    }
+
     pub fn pin(&mut self, sessions: &[Session], key: &ThreadKey) -> Result<(), String> {
         self.require(sessions, key)?;
         let undo = self.store.pin(key.clone(), self.now_ms);
@@ -222,7 +277,7 @@ impl Sidebar {
         self.require(sessions, key)?;
         let mut list = self.sections(sessions).pinned;
         let Some(index) = list.iter().position(|item| item == key) else {
-            return Err("ピン留めされていない".into());
+            return Err("ピン留めされていません".into());
         };
         let next = index as i32 + delta;
         if next < 0 || (next as usize) >= list.len() {
@@ -267,7 +322,7 @@ impl Sidebar {
     pub fn snooze_until(&mut self, sessions: &[Session], key: &ThreadKey, until: u64) -> Result<(), String> {
         self.require(sessions, key)?;
         if until <= self.now_ms {
-            return Err("リセット時刻がない".into());
+            return Err("リセット時刻がありません".into());
         }
         let undo = self.store.snooze(key.clone(), until, self.now_ms);
         self.commit(undo, PendingOp::Snooze { key: key.clone(), until }, "リセットまでスヌーズ");
@@ -323,7 +378,7 @@ impl Sidebar {
             undos.push(self.store.delete(key.clone(), self.now_ms));
             ops.push(PendingOp::Delete { key: key.clone() });
         }
-        self.commit_all(undos, ops, "一覧から削除した");
+        self.commit_all(undos, ops, "一覧から削除しました");
     }
 
     pub fn settle_range(&mut self, sessions: &[Session], keys: &[ThreadKey]) -> Result<(), String> {
@@ -377,7 +432,7 @@ impl Sidebar {
                 let ops = vec![PendingOp::SetOrders { keys: list.clone() }];
                 (self.store.set_orders(&list, self.now_ms), ops)
             }
-            "settled" => (
+            "settled" | DONE_SECTION => (
                 self.store.settle_many(keys, self.now_ms),
                 keys.iter()
                     .map(|key| PendingOp::Settle { key: key.clone() })
@@ -407,11 +462,11 @@ impl Sidebar {
                     .map(|key| PendingOp::Archive { key: key.clone() })
                     .collect(),
             ),
-            _ => return Err("移動先が見つからない".into()),
+            _ => return Err("移動先が見つかりません".into()),
         };
         let message = match section {
             "pinned" => "ピン留め",
-            "settled" => "完了",
+            "settled" | DONE_SECTION => "完了",
             "snoozed" => "スヌーズ",
             ARCHIVE_SECTION | "archived" => Self::section_label(ARCHIVE_SECTION),
             _ => "並べ替え",
@@ -423,7 +478,30 @@ impl Sidebar {
     pub fn visible_toast(&self) -> Option<&Toast> {
         self.toast
             .as_ref()
-            .filter(|toast| self.now_ms < toast.expires_at)
+            .filter(|toast| toast.paused_at.is_some() || self.now_ms < toast.expires_at)
+    }
+
+    pub(crate) fn show_toast(&mut self, message: &str, undoable: bool) {
+        self.toast_revision = self.toast_revision.wrapping_add(1);
+        self.toast = Some(Toast {
+            message: message.to_owned(),
+            expires_at: self.now_ms.saturating_add(TOAST_MS),
+            revision: self.toast_revision,
+            undoable,
+            paused_at: None,
+        });
+    }
+
+    pub fn set_toast_hovered(&mut self, revision: u64, hovered: bool) {
+        self.sync_clock();
+        let Some(toast) = self.toast.as_mut().filter(|toast| toast.revision == revision) else { return };
+        if hovered {
+            if toast.paused_at.is_none() && self.now_ms < toast.expires_at {
+                toast.paused_at = Some(self.now_ms);
+            }
+        } else if let Some(paused_at) = toast.paused_at.take() {
+            toast.expires_at = toast.expires_at.saturating_add(self.now_ms.saturating_sub(paused_at));
+        }
     }
 
     pub fn dismiss_toast(&mut self) {
@@ -438,7 +516,7 @@ impl Sidebar {
 
     pub fn undo(&mut self) -> Result<(), String> {
         if self.last_undos.is_empty() {
-            return Err("取り消す操作がない".into());
+            return Err("取り消す操作がありません".into());
         }
         let undos = std::mem::take(&mut self.last_undos);
         self.store.restore_all(&undos);
@@ -453,7 +531,8 @@ impl Sidebar {
             "working" => "実行中",
             "active" => "要対応",
             "snoozed" => "スヌーズ",
-            "settled" => "完了",
+            "settled" => "応答済み",
+            DONE_SECTION => "完了",
             ARCHIVE_SECTION => "アーカイブ",
             _ => "",
         }
@@ -463,7 +542,7 @@ impl Sidebar {
         if sessions.iter().any(|session| ThreadKey::of(session) == *key) {
             Ok(())
         } else {
-            Err("スレッドが見つからない".into())
+            Err("スレッドが見つかりません".into())
         }
     }
 
@@ -480,10 +559,7 @@ impl Sidebar {
         }
         self.persist_or_enqueue(Some(&undos), ops);
         self.last_undos = undos;
-        self.toast = Some(Toast {
-            message: message.to_owned(),
-            expires_at: self.now_ms.saturating_add(TOAST_MS),
-        });
+        self.show_toast(message, true);
     }
 
     fn persist_undos(&mut self, undos: Vec<Undo>, ops: Vec<PendingOp>) {
@@ -494,6 +570,10 @@ impl Sidebar {
             return;
         }
         self.persist_or_enqueue(Some(&undos), ops);
+    }
+
+    pub(super) fn persist_title_change(&mut self, undo: Undo) {
+        self.persist_undos(vec![undo], Vec::new());
     }
 
     pub(crate) fn persist_now(&mut self) {
@@ -517,26 +597,56 @@ impl Sidebar {
             );
             if sender.send((update, ops, self.now_ms)).is_err() {
                 hisyocode_core::dlog::err("sidebar.metadata.save", "writer disconnected");
+            } else {
+                self.sent += 1;
             }
         } else {
-            Self::save_snapshot(&self.base(), &self.store, &mut self.pending, ops, self.now_ms);
+            let changes: Option<Vec<_>> = changed.map(|undos| undos.iter().map(|undo| {
+                (undo.key.clone(), self.store.threads.get(&undo.key).cloned())
+            }).collect());
+            Self::save_snapshot(&self.base(), (!self.store_unreadable).then_some(&self.store), changes.as_deref(), &mut self.pending, ops, self.now_ms);
         }
     }
 
-    fn save_snapshot(base: &Path, store: &MetaStore, pending: &mut PendingQueue, ops: Vec<PendingOp>, now: u64) {
-        match store.save(base) {
-            Ok(()) => {
-                if !pending.items.is_empty() {
-                    pending.items.clear();
-                    let _ = pending.save(base);
-                }
-            }
-            Err(_) => {
-                for op in ops {
-                    pending.enqueue(op, now);
-                }
+    /// Picks up what another running hisyocode wrote, so neither app rolls the
+    /// other back. Waits until our own queued writes are on disk.
+    pub(crate) fn absorb_disk(&mut self) -> bool {
+        if !self.persist || self.store_unreadable {
+            return false;
+        }
+        if self.writer.as_ref().is_some_and(|writer| writer.done.load(Ordering::Acquire) != self.sent) {
+            return false;
+        }
+        let base = self.base();
+        let stamp = std::fs::metadata(threads::threads_path(&base)).and_then(|meta| meta.modified()).ok();
+        if stamp.is_none() || stamp == self.disk_stamp {
+            return false;
+        }
+        self.disk_stamp = stamp;
+        match MetaStore::load(&base) {
+            Ok(disk) => self.store.absorb(disk, false),
+            Err(_) => false,
+        }
+    }
+
+    fn save_snapshot(
+        base: &Path, store: Option<&MetaStore>, changes: Option<&[(ThreadKey, Option<ThreadMeta>)]>,
+        pending: &mut PendingQueue, ops: Vec<PendingOp>, now: u64,
+    ) {
+        let saved = store.is_some_and(|store| match changes {
+            Some(changes) => MetaStore::save_changes(base, changes).is_ok(),
+            None => store.save_merged(base).is_ok(),
+        });
+        if saved {
+            if !pending.items.is_empty() {
+                pending.items.clear();
                 let _ = pending.save(base);
             }
+        } else if !ops.is_empty() {
+            for op in ops {
+                pending.enqueue(op, now);
+            }
+            let _ = pending.save(base);
         }
     }
 }
@@ -560,6 +670,7 @@ mod tests {
             id: SessionId(id.to_string()),
             agent: AgentKind::Codex,
             title: Some(title.to_string()),
+            title_from_provider: false,
             cwd: None,
             location: None,
             git: None,
@@ -592,6 +703,7 @@ mod tests {
             usage: None,
             user_message_sends: Default::default(),
             tool_updates: Default::default(),
+            event_ids: Default::default(),
             reported_usage: Vec::new(),
             checkpoint: None,
         });
@@ -630,7 +742,7 @@ mod tests {
     fn unknown_thread_is_rejected() {
         let mut sidebar = Sidebar::empty();
         let err = sidebar.pin(&[], &ThreadKey("codex/missing".into())).unwrap_err();
-        assert_eq!(err, "スレッドが見つからない");
+        assert_eq!(err, "スレッドが見つかりません");
     }
 
     #[test]
@@ -642,10 +754,10 @@ mod tests {
         sidebar.pin(&sessions, &key).unwrap();
         let toast = sidebar.visible_toast().expect("toast");
         assert_eq!(toast.message, "ピン留め");
-        assert_eq!(toast.expires_at, 6_000);
-        sidebar.now_ms = 5_999;
+        assert_eq!(toast.expires_at, 1_000 + TOAST_MS);
+        sidebar.now_ms = 1_000 + TOAST_MS - 1;
         assert!(sidebar.visible_toast().is_some());
-        sidebar.now_ms = 6_000;
+        sidebar.now_ms = 1_000 + TOAST_MS;
         assert!(sidebar.visible_toast().is_none());
     }
 
@@ -702,12 +814,12 @@ mod tests {
                 DropTarget::Section("pinned".into()),
             )
             .unwrap_err();
-        assert_eq!(err, "スレッドが見つからない");
+        assert_eq!(err, "スレッドが見つかりません");
         let key = ThreadKey::of(&sessions[0]);
         let err = sidebar
             .drop_keys(&sessions, &[key], DropTarget::Section("nope".into()))
             .unwrap_err();
-        assert_eq!(err, "移動先が見つからない");
+        assert_eq!(err, "移動先が見つかりません");
     }
 
     #[test]
@@ -730,6 +842,37 @@ mod tests {
         assert_eq!(stored.threads, sidebar.store.threads);
         assert!(stored.threads[&first].pin.is_some());
         assert!(!stored.threads.contains_key(&second));
+    }
+
+    #[test]
+    fn unreadable_store_survives_startup_and_saves_until_repaired() {
+        for background in [false, true] {
+            let home = tempfile::tempdir().unwrap();
+            let base = home.path();
+            let sessions = [session("s", "one", TurnStatus::Completed)];
+            let key = ThreadKey::of(&sessions[0]);
+            let mut pending = PendingQueue::default();
+            pending.enqueue(PendingOp::Pin { key: key.clone() }, 1);
+            pending.save(base).unwrap();
+            let path = threads::threads_path(base);
+            std::fs::write(&path, b"broken").unwrap();
+
+            let mut sidebar = Sidebar::load_from(base.to_owned());
+            assert_eq!(sidebar.visible_toast().unwrap().message, "スレッド情報を読めません");
+            if background {
+                sidebar.start_background_saves();
+            }
+            sidebar.archive(&sessions, &key).unwrap();
+            sidebar.persist_now();
+            drop(sidebar);
+            assert_eq!(std::fs::read(&path).unwrap(), b"broken");
+            assert_eq!(PendingQueue::load(base).unwrap().items.len(), 2);
+
+            MetaStore::default().save(base).unwrap();
+            let reopened = Sidebar::load_from(base.to_owned());
+            assert!(reopened.pending.items.is_empty());
+            assert!(matches!(reopened.store.threads[&key].placement, threads::Placement::Archived { .. }));
+        }
     }
 
     #[test]

@@ -10,7 +10,8 @@ use hisyocode_core::threads::{MetaStore, ThreadKey};
 
 use crate::session_list::{self, display_title, RowStatus};
 use crate::root::{InputField, QueueSendAction, RootView, TextInput, input_field};
-use crate::theme::Theme;
+use crate::theme::{CONTROL_H, CONTROL_SM_H, SP_1, SP_2, SP_3, TEXT_XS, Theme};
+use crate::ui::{self, Icon};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PaletteItem {
@@ -20,7 +21,6 @@ pub struct PaletteItem {
     pub thread_key: Option<ThreadKey>,
     status: Option<RowStatus>,
     group: &'static str,
-    hint: Option<&'static str>,
 }
 
 #[derive(Default)]
@@ -33,6 +33,7 @@ pub struct Palette {
     pub(crate) argument: Option<(&'static str, &'static str)>,
     pub(crate) generation: u64,
     pub(crate) job: Option<gpui::Task<()>>,
+    pub(crate) search_complete: bool,
     pub(crate) shortcut_focus: Option<&'static str>,
     pub(crate) cancelled: Option<Arc<AtomicBool>>,
     pub(crate) queue_send_action: Option<QueueSendAction>,
@@ -73,6 +74,7 @@ impl Palette {
             cancelled.store(true, Ordering::Relaxed);
         }
         self.job = None;
+        self.search_complete = false;
         self.items.clear();
     }
 
@@ -83,9 +85,9 @@ impl Palette {
     }
 
     fn argument_item(&self) -> Option<PaletteItem> {
-        let (id, hint) = self.argument?;
+        let (id, _) = self.argument?;
         let label = commands().iter().find(|(command, _)| *command == id).map_or(id, |(_, label)| *label);
-        Some(command_item(id, label, "接続", Some(hint), format!("{id}:{}", self.query.trim())))
+        Some(command_item(id, label, "接続", format!("{id}:{}", self.query.trim())))
     }
 
     pub(crate) fn apply(&mut self, generation: u64, items: Vec<PaletteItem>) -> bool {
@@ -96,6 +98,7 @@ impl Palette {
             .and_then(|item| items.iter().position(|found| found.id == item.id));
         self.selected = selected.unwrap_or(0);
         self.items = items;
+        self.search_complete = true;
         true
     }
 
@@ -120,13 +123,33 @@ impl Palette {
         scroll: &gpui::ScrollHandle,
         shortcuts: &std::collections::BTreeMap<String, String>,
         max_height: gpui::Pixels,
+        rem: gpui::Pixels,
         error: Option<&str>,
         cx: &mut Context<RootView>,
     ) -> impl IntoElement {
         let theme = Theme::current();
+        let mut end = SP_1;
+        let mut complete = px(0.);
+        for (index, item) in self.items.iter().enumerate() {
+            if index == 0 || self.items[index - 1].group != item.group {
+                end += CONTROL_SM_H.to_pixels(rem);
+            }
+            end += CONTROL_H.to_pixels(rem);
+            if end + SP_1 > max_height {
+                break;
+            }
+            complete = end + SP_1;
+        }
         let mut rows = div().id("palette-items").flex().flex_col()
-            .min_h_0().max_h(max_height).overflow_y_scroll().track_scroll(scroll)
-            .px_2().py_2().text_size(crate::theme::TEXT_XS);
+            .min_h_0().overflow_y_scroll().track_scroll(scroll)
+            .when(!self.items.is_empty(), |rows| {
+                rows.p(SP_1).max_h(if complete > px(0.) { complete } else { max_height })
+            })
+            .when(self.items.is_empty() && self.search_complete, |rows| {
+                rows.child(ui::empty_message(
+                    (!self.query.trim().is_empty()).then(|| "見つかりません".into()), theme,
+                ).pb(SP_3))
+            });
         let generation = self.generation;
         for (index, item) in self.items.iter().enumerate() {
             let group = item.group;
@@ -141,18 +164,14 @@ impl Palette {
             };
             rows = rows.child(div().flex_shrink_0()
                 .when(starts_group, |section| section.child(
-                    div().px_2().pt_1().pb_1().text_size(crate::theme::TEXT_MICRO)
-                        .text_color(rgb(theme.fg[2])).child(group)))
-                .child(div().id(("palette-option", index))
-                    .flex().items_center().justify_between().gap_2()
-                    .min_h(px(30.)).px_2().py_1().rounded(crate::theme::R_SM)
-                    .bg(rgb(if selected { theme.bg[2] } else { theme.card }))
-                    .text_color(rgb(if selected { theme.fg[0] } else { theme.fg[1] }))
-                    .hover(|style| style.bg(rgb(theme.bg[2])).text_color(rgb(theme.fg[0]))).cursor_pointer()
-                    .child(div().flex().flex_col().min_w_0().flex_1()
-                        .child(crate::theme::single_line(label.to_owned()))
-                        .when_some(item.hint.filter(|_| self.argument.is_none()), |row, hint| row.child(
-                            div().text_size(crate::theme::TEXT_MICRO).text_color(rgb(theme.fg[2])).child(hint))))
+                    div().h(CONTROL_SM_H).px(SP_3).pt(SP_2)
+                        .text_size(TEXT_XS).text_color(rgb(theme.fg[1])).child(group)))
+                .child(ui::menu_row_shell(("palette-option", index), true, theme)
+                    .px(SP_3)
+                    .when(selected, |row| row.bg(rgb(theme.bg[2])).text_color(rgb(theme.fg[0])))
+                    .child(ui::icon(if item.thread_key.is_some() { Icon::MessageSquare } else { Icon::Terminal },
+                        crate::theme::SP_4, theme.fg[1]))
+                    .child(crate::theme::single_line(label.to_owned()).min_w_0().flex_1())
                     .when_some(item.status, |row, status| row.child(session_list::status_badge(status, theme)))
                     .when_some(shortcut, |row, shortcut| row.child(crate::ui::kbd_badge(shortcut.clone(), theme)))
                     .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
@@ -164,26 +183,32 @@ impl Palette {
                         }
                     }))));
         }
-        div().id("palette-panel")
+        crate::ui::popover_surface(theme).id("palette-panel")
             .w(crate::theme::PALETTE_W).max_w_full().flex().flex_col().overflow_hidden()
-            .rounded(crate::theme::R_LG).bg(rgb(theme.card))
-            .border_1().border_color(rgb(theme.line_strong)).text_color(rgb(theme.fg[0]))
-            .child(div().id("palette-query").flex().items_center().min_w_0()
-                .h(crate::theme::PALETTE_INPUT_H).px(crate::theme::SP_3)
-                .when(self.argument.is_none(), |input| input.border_b_1().border_color(rgb(theme.line)))
+            .child(ui::input_shell("palette-query", true, false, theme)
+                .flex().items_center().min_w_0().h(CONTROL_H).mx(SP_1).mt(SP_1).px(SP_2).gap(SP_2)
+                .when(self.argument.is_some(), |query| query.mb(SP_1))
+                .when(self.argument.is_none(), |query| {
+                    query.child(ui::icon(Icon::Search, crate::theme::SP_4, theme.fg[1]).flex_shrink_0())
+                })
                 .child(input_field(input, InputField::Palette, &self.query,
                     self.argument.map_or(
                         if self.threads_only { "スレッドを検索" } else { "コマンドやスレッドを検索" },
                         |(_, hint)| hint,
-                    ), cx)))
+                    ), cx))
+                .when(!self.query.is_empty(), |query| query.child(
+                    crate::ui::icon_close_button("palette-query-clear", "検索をクリア", theme)
+                        .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
+                            root.palette.edit_query(String::new());
+                            root.ensure_focus(cx).focus(window);
+                            cx.notify();
+                        })),
+                )))
             .when_some(error.filter(|_| self.argument.is_some()), |panel, error| {
                 panel.child(div().px_3().py_1().text_color(rgb(theme.danger)).child(error.to_owned()))
             })
             .when(self.argument.is_none(), |panel| panel.child(rows))
-            .when_some(self.argument.filter(|_| !self.query.is_empty()), |panel, (_, hint)| {
-                panel.child(div().px_3().pb_2().text_size(crate::theme::TEXT_MICRO)
-                    .text_color(rgb(theme.fg[1])).child(hint))
-            })
+
     }
 
 }
@@ -196,9 +221,11 @@ pub fn commands() -> &'static [(&'static str, &'static str)] {
         ("mcp.sharing", "外部アプリをつなぐ（MCP）"),
         ("palette.searchThreads", "スレッドを検索・移動"),
         ("composer.send", "送信"),
-        ("thread.interrupt", "中断"),
-        ("thread.stop", "停止"),
+        ("thread.interrupt", "止める"),
+        ("thread.stop", "セッションを終了"),
         ("find.open", "スレッド内を検索"),
+        ("side.toggle", "サイドセッション"),
+        ("side.sendDraft", "サイドセッションで送る"),
         ("detail.info", "スレッド情報"),
         ("remote.link", "他の PC をつなぐ"),
         ("remote.unlink", "他の PC を外す"),
@@ -227,6 +254,7 @@ pub fn commands() -> &'static [(&'static str, &'static str)] {
         ("approval.always", "このセッションで許可"),
         ("approval.deny", "拒否"),
         ("terminal.toggle", "ターミナル"),
+        ("terminal.fullscreen", "ターミナルを全画面"),
         ("composer.cyclePermission", "承認方法を切り替え"),
         ("composer.cycleEffort", "思考量を切り替え"),
         ("find.next", "次の一致"),
@@ -300,7 +328,7 @@ pub fn commands() -> &'static [(&'static str, &'static str)] {
         ("pr.threads", "レビュー指摘を見る"),
         ("pr.reply", "レビュー指摘に返信"),
         ("pr.resolve", "レビュー指摘を解決"),
-        ("thread.retitle", "タイトルを再生成"),
+        ("thread.retitle", "タイトルを生成し直す"),
         ("thread.rename", "タイトルを書き換える"),
         ("titles.setInstructions", "タイトルの指示文を編集"),
         ("git.login", "Git ホストへログイン"),
@@ -309,9 +337,9 @@ pub fn commands() -> &'static [(&'static str, &'static str)] {
         ("thread.fork", "会話をフォーク"),
         ("thread.rollback", "会話を巻き戻す"),
         ("thread.compact", "会話を圧縮する"),
-        ("features.toggleAutoCompact", "会話の自動圧縮を切り替え"),
+        ("features.toggleAutoCompact", "コンテキスト使用率で自動圧縮を切り替え"),
         ("features.setCompactThreshold", "圧縮を始める使用率を設定"),
-        ("settings.resetProject", "プロジェクト設定を戻す"),
+        ("settings.resetProject", "このフォルダの上書き設定を戻す"),
         ("thread.mention", "スレッドの参照を入力"),
         ("thread.addToChat", "入力欄に参照を追加"),
         ("thread.pinUp", "ピンを上へ"),
@@ -321,6 +349,8 @@ pub fn commands() -> &'static [(&'static str, &'static str)] {
         ("thread.snoozeFor", "指定時間スヌーズ"),
         ("features.toggleSuggest", "次の入力の提案を切り替え"),
         ("features.toggleAutoSettle", "自動完了を切り替え"),
+        ("features.toggleAutoArchive", "自動アーカイブを切り替え"),
+        ("features.setArchiveAfter", "自動アーカイブまでの時間を設定"),
         ("prompt.use", "次の提案を使う"),
         ("issue.list", "Issue 一覧"),
         ("issue.create", "Issue を作る"),
@@ -352,19 +382,21 @@ pub fn commands() -> &'static [(&'static str, &'static str)] {
         ("preset.apply", "プリセットを適用"),
         ("preset.list", "プリセット一覧"),
         ("folder.recent", "最近のフォルダ"),
-        ("thread.pickFolder", "フォルダを選ぶ"),
+        ("thread.pickFolder", "フォルダを選んでください"),
         ("thread.pickFanout", "送信先のモデルを選ぶ"),
         ("defaults.show", "既定を見る"),
         ("defaults.set", "既定を設定"),
-        ("composer.citeTerminal", "端末抜粋を入れる"),
+        ("composer.citeTerminal", "会話に貼る"),
         ("composer.citePreview", "プレビュー注釈を入れる"),
         ("composer.toggleSteer", "割り込み送信を切り替え"),
+        ("composer.toggleAutoCompact", "Claude の自動圧縮を切り替え"),
+        ("composer.toggleWysiwyg", "入力欄の書式表示を切り替え"),
         ("thread.resumeAtReset", "リセット後に再開"),
         ("diff.turn", "ターンの差分を見る"),
         ("git.compare", "ブランチを比較"),
         ("file.markSeen", "ファイルを既読にする"),
         ("file.unmarkSeen", "既読を外す"),
-        ("review.guide", "レビュー案内を見る"),
+        ("review.guide", "レビューを開く"),
         ("provider.login", "プロバイダーへログイン"),
         ("instance.list", "インスタンス一覧"),
         ("instance.upsert", "インスタンスを保存"),
@@ -395,7 +427,7 @@ pub(crate) fn argument_prompt(id: &str) -> Option<(&'static str, &'static str)> 
         "git.createBranch" => Some(("git.createBranch", "ブランチ名を入力")),
         "diff.comment" => Some(("diff.comment", "ファイル:行 コメントを入力")),
         "diff.deleteComment" => Some(("diff.deleteComment", "差分コメントの ID を入力")),
-        "remote.link" => Some(("remote.link", "接続先の URL を貼って Enter")),
+        "remote.link" => Some(("remote.link", "接続先の URL")),
         "remote.unlink" => Some(("remote.unlink", "外す PC の名前を入力")),
         "keys.bind" => Some(("keys.bind", "キーとコマンド ID を空白で区切って Enter")),
         "keys.unassign" => Some(("keys.unassign", "外すキーを入力して Enter")),
@@ -430,6 +462,7 @@ pub(crate) fn argument_prompt(id: &str) -> Option<(&'static str, &'static str)> 
         "file.unmarkSeen" => Some(("file.unmarkSeen", "既読を外すファイルの相対パスを入力")),
         "file.open" => Some(("file.open", "開くファイルのパスを入力して Enter")),
         "features.setCompactThreshold" => Some(("features.setCompactThreshold", "自動圧縮を始める使用率（%）を数字で入力して Enter")),
+        "features.setArchiveAfter" => Some(("features.setArchiveAfter", "「3日」「12時間」のように入力して Enter（数字だけなら日）")),
         "titles.setInstructions" => Some(("titles.setInstructions", "タイトル生成の指示文を入力")),
         "instance.upsert" => Some(("instance.upsert", "id=... provider=... bin=... の形で入力")),
         "instance.remove" => Some(("instance.remove", "削除するインスタンス ID を入力")),
@@ -444,16 +477,16 @@ pub(crate) fn argument_prompt(id: &str) -> Option<(&'static str, &'static str)> 
     }
 }
 
-fn command_item(id: &str, label: &str, group: &'static str, hint: Option<&'static str>, command: String) -> PaletteItem {
-    PaletteItem { id: id.into(), label: label.into(), command: Some(command), thread_key: None, status: None, group, hint }
+fn command_item(id: &str, label: &str, group: &'static str, command: String) -> PaletteItem {
+    PaletteItem { id: id.into(), label: label.into(), command: Some(command), thread_key: None, status: None, group }
 }
 
 const DEFAULT_GROUPS: &[(&str, &[&str])] = &[
     ("スレッド", &["thread.new", "settings.open", "palette.searchThreads", "thread.pin"]),
-    ("会話", &["composer.send", "thread.interrupt", "thread.stop", "find.open"]),
+    ("会話", &["composer.send", "thread.interrupt", "find.open"]),
     ("表示", &["list.toggleGroup", "workspace.toggleGrouping", "detail.cycleTools"]),
     ("接続", &["mcp.sharing", "remote.link", "remote.unlink"]),
-    ("その他", &["terminal.toggle", "diagnostics.export"]),
+    ("その他", &["terminal.toggle", "terminal.fullscreen", "diagnostics.export"]),
 ];
 
 fn match_rank(haystack: &str, needle: &str) -> Option<u8> {
@@ -481,7 +514,7 @@ pub(crate) fn collect_with(
         for prefix in [command, label] {
             if let Some((head, tail)) = query.trim().split_at_checked(prefix.len()) {
                 if head.eq_ignore_ascii_case(prefix) && tail.starts_with(char::is_whitespace) {
-                    return vec![command_item(command, label, "接続", None, format!("{command}:{}", tail.trim()))];
+                    return vec![command_item(command, label, "接続", format!("{command}:{}", tail.trim()))];
                 }
             }
         }
@@ -493,7 +526,7 @@ pub(crate) fn collect_with(
             if id == "service.install" && hisyocode_core::resident::detect().is_none() {
                 return None;
             }
-            Some((rank, command_item(id, label, "コマンド", argument_prompt(id).map(|(_, hint)| hint), id.into())))
+            Some((rank, command_item(id, label, "コマンド", id.into())))
         }).collect();
         matches.sort_by_key(|(rank, _)| *rank);
         items.extend(matches.into_iter().map(|(_, item)| item));
@@ -506,14 +539,18 @@ pub(crate) fn collect_with(
     let visible = sessions_by_key.keys().cloned().collect();
     let (_, children) = session_list::thread_tree(sessions, &visible);
     let own_status = |key: &ThreadKey| session_list::row_status(sessions_by_key[key]);
+    let title = |key: &ThreadKey| {
+        let session = sessions_by_key[key];
+        let meta = store.and_then(|store| store.threads.get(key));
+        hisyocode_core::titles::preferred(session, meta).unwrap_or_else(|| display_title(session))
+    };
     let thread_item = |status, key: ThreadKey, group| PaletteItem {
         id: format!("thread:{}", key.0),
-        label: display_title(sessions_by_key[&key]).into(),
+        label: title(&key).into(),
         command: Some("thread.select".into()),
         thread_key: Some(key),
         status: Some(status),
         group,
-        hint: None,
     };
     if needle.is_empty() {
         let mut recent: Vec<_> = sessions_by_key.iter().collect();
@@ -525,7 +562,7 @@ pub(crate) fn collect_with(
         for &(group, ids) in DEFAULT_GROUPS {
             items.extend(ids.iter().filter_map(|id| {
                 let &(id, label) = commands().iter().find(|(command, _)| command == id)?;
-                Some(command_item(id, label, group, argument_prompt(id).map(|(_, hint)| hint), id.into()))
+                Some(command_item(id, label, group, id.into()))
             }));
         }
     } else {
@@ -534,7 +571,7 @@ pub(crate) fn collect_with(
         let by_id = sessions_by_key.iter().filter(|(key, session)| {
             match_rank(&key.0, &needle).is_some()
                 || match_rank(&session.id.0, &needle).is_some()
-                || match_rank(display_title(session), &needle).is_some()
+                || match_rank(title(key), &needle).is_some()
         }).map(|(key, _)| key.clone());
         let by_text = results.metadata.iter().chain(&results.messages)
             .map(|hit| ThreadKey::of(&sessions[hit.session]));
@@ -568,6 +605,7 @@ mod tests {
             id: SessionId(id.to_string()),
             agent: AgentKind::Codex,
             title: Some(title.to_string()),
+            title_from_provider: false,
             cwd: None,
             location: None,
             git: None,
@@ -588,6 +626,7 @@ mod tests {
                 usage: None,
                 user_message_sends: Default::default(),
                 tool_updates: Default::default(),
+                event_ids: Default::default(),
                 reported_usage: Vec::new(),
                 checkpoint: None,
             }],
@@ -655,7 +694,9 @@ mod tests {
         assert_eq!(palette.items[0].id, "thread.pin");
         assert_eq!(palette.items[1].id, "project.pin");
         palette.edit_query("typo".into());
+        assert!(!palette.search_complete);
         assert!(palette.apply(palette.generation, collect(&palette.query, &sessions, 10, None)));
+        assert!(palette.search_complete);
         assert!(palette.items.iter().any(|item| item.label == "fix typo"));
         palette.move_down();
         palette.move_down();

@@ -39,16 +39,16 @@ impl Scope {
     pub fn label(self) -> &'static str {
         match self {
             Self::Read => "読み取りのみ",
-            Self::Supervised => "監督",
-            Self::Full => "全権",
+            Self::Supervised => "操作（承認は手動）",
+            Self::Full => "すべて許可",
         }
     }
 
     pub fn description(self) -> &'static str {
         match self {
             Self::Read => "ワークスペースや会話を見る",
-            Self::Supervised => "スレッドの開始・送信・停止。操作の承認はアプリで行う",
-            Self::Full => "許可モードを選んで起動し、操作の承認や質問への回答も行う",
+            Self::Supervised => "スレッドの開始・送信・停止ができる（操作の承認はアプリで手動対応）",
+            Self::Full => "承認方法の指定、操作の承認、質問への回答まで自動で行える",
         }
     }
 

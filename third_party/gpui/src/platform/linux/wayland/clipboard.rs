@@ -179,9 +179,14 @@ impl Clipboard {
         self.self_mime.clone()
     }
 
-    pub fn send(&self, _mime_type: String, fd: OwnedFd) {
-        if let Some(text) = self.contents.as_ref().and_then(|contents| contents.text()) {
-            self.send_internal(fd, text.as_bytes().to_owned());
+    pub fn send(&self, mime_type: String, fd: OwnedFd) {
+        let Some(contents) = &self.contents else { return };
+        if let [ClipboardEntry::Image(image)] = contents.entries() {
+            if mime_type == image.format.mime_type() {
+                self.send_internal(fd, image.bytes.clone());
+            }
+        } else if let Some(text) = contents.text() {
+            self.send_internal(fd, text.into_bytes());
         }
     }
 

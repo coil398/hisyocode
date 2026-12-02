@@ -71,7 +71,7 @@ impl Status {
         if self.applied {
             format!("常駐: 有効（{kind}）")
         } else {
-            format!("常駐: 未有効（{kind}）")
+            format!("常駐: 停止中（{kind}）")
         }
     }
 }
@@ -297,13 +297,13 @@ pub fn status(home: &Path) -> Status {
 
 /// 設定ファイルを書き、`apply_enabled` のときだけホストへ登録する。自動では呼ばない。
 pub fn install(home: &Path, spec: &Spec) -> Result<Status, String> {
-    let kind = detect().ok_or("この環境ではサーバーを常駐できない")?;
+    let kind = detect().ok_or("この環境ではサーバーを常駐できません")?;
     install_kind(home, spec, kind)
 }
 
 pub fn install_kind(home: &Path, spec: &Spec, kind: Kind) -> Result<Status, String> {
     if spec.program.as_os_str().is_empty() {
-        return Err("hisyocode-server が見つからない".into());
+        return Err("hisyocode-server が見つかりません".into());
     }
     if spec.bind.trim().is_empty() {
         return Err("待ち受けが空".into());
@@ -329,22 +329,33 @@ pub fn install_kind(home: &Path, spec: &Spec, kind: Kind) -> Result<Status, Stri
     )?;
     let mut status = status(home);
     if !applied {
-        status.message = format!("{}。ホストへの有効化はしていない", status.label());
+        status.message = format!("{}。ホストへの有効化はしていません", status.label());
     }
     Ok(status)
 }
 
 /// ホスト登録を外し、書いたファイルを消す。
 pub fn remove(home: &Path) -> Result<Status, String> {
+    remove_with(home, apply_enabled(), disable)
+}
+
+fn remove_with(home: &Path, apply: bool, disable: impl FnOnce(Kind, &Path) -> Result<(), String>) -> Result<Status, String> {
     let state = load_state(home);
-    if let (Some(kind), Some(path)) = (state.kind, state.path.clone()) {
-        if apply_enabled() && state.applied {
-            let _ = disable(kind, &path);
+    if let (Some(kind), Some(path)) = (state.kind, state.path) {
+        if apply && state.applied && path.try_exists().map_err(|e| e.to_string())? {
+            disable(kind, &path)?;
         }
-        let _ = fs::remove_file(&path);
+        remove_if_present(&path)?;
     }
-    let _ = fs::remove_file(state_path(home));
+    remove_if_present(&state_path(home))?;
     Ok(Status::unregistered())
+}
+
+fn remove_if_present(path: &Path) -> Result<(), String> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result.map_err(|e| e.to_string()),
+    }
 }
 
 fn enable(kind: Kind, path: &Path) -> Result<(), String> {
@@ -372,7 +383,7 @@ fn run(program: &str, args: &[&str]) -> Result<(), String> {
         .output()
         .map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
-                format!("{program} がない")
+                format!("{program} がありません")
             } else {
                 e.to_string()
             }
@@ -382,7 +393,7 @@ fn run(program: &str, args: &[&str]) -> Result<(), String> {
     } else {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
         Err(if err.is_empty() {
-            format!("{program} に失敗した")
+            format!("{program} に失敗しました")
         } else {
             err
         })
@@ -505,6 +516,24 @@ mod tests {
     }
 
     #[test]
+    fn failed_disable_preserves_registration_and_missing_unit_allows_removal() {
+        let home = tempfile::tempdir().unwrap();
+        let unit = home.path().join(SERVICE_NAME);
+        fs::write(&unit, "unit").unwrap();
+        save_state(home.path(), &State {
+            kind: Some(Kind::WslSystemd), path: Some(unit.clone()), applied: true,
+        }).unwrap();
+        let result = remove_with(home.path(), true, |_, _| Err("bus unavailable".into()));
+        assert_eq!(result.unwrap_err(), "bus unavailable");
+        assert!(status(home.path()).registered);
+        assert!(unit.is_file());
+        fs::remove_file(&unit).unwrap();
+        let result = remove_with(home.path(), true, |_, _| panic!("unit is absent"));
+        assert!(!result.unwrap().registered);
+        assert!(!state_path(home.path()).exists());
+    }
+
+    #[test]
     fn install_writes_files_without_applying_and_remove_clears() {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -519,7 +548,7 @@ mod tests {
         let path = unit_path(&home, Kind::SystemdUser);
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.contains("ExecStart=/opt/hisyocode/hisyocode-server"));
-        assert!(status(&home).label().contains("未有効"));
+        assert!(status(&home).label().contains("停止中"));
         let cleared = remove(&home).unwrap();
         assert!(!cleared.registered);
         assert!(!path.exists());

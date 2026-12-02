@@ -94,7 +94,7 @@ pub fn login_cmd(host: &GitHost) -> Result<LoginCmd, String> {
             args: vec!["auth".into(), "login".into()],
             label: "glab auth login".into(),
         }),
-        other => Err(format!("{} に公式のログイン手順がない", host_label(other))),
+        other => Err(format!("{} に公式のログイン手順がありません", host_label(other))),
     }
 }
 
@@ -191,8 +191,8 @@ mod tests {
         assert!(gh.label.contains("gh auth login"));
         let gl = login_cmd(&GitHost::GitLab).unwrap();
         assert_eq!(gl.args, ["auth", "login"]);
-        assert!(login_cmd(&GitHost::Bitbucket).unwrap_err().contains("公式のログイン手順がない"));
-        assert!(login_cmd(&GitHost::Gitea).unwrap_err().contains("公式のログイン手順がない"));
+        assert!(login_cmd(&GitHost::Bitbucket).unwrap_err().contains("公式のログイン手順がありません"));
+        assert!(login_cmd(&GitHost::Gitea).unwrap_err().contains("公式のログイン手順がありません"));
         assert_eq!(host_from_name("gh"), Some(GitHost::GitHub));
         assert_eq!(host_from_name("gitlab"), Some(GitHost::GitLab));
         assert_eq!(host_from_name("bitbucket"), Some(GitHost::Bitbucket));

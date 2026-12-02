@@ -12,7 +12,7 @@ pub struct UpdateResult {
 }
 
 pub fn check() -> Result<UpdateResult, String> {
-    let root = find_repo().ok_or("リポジトリが見つからない")?;
+    let root = find_repo().ok_or("リポジトリが見つかりません")?;
     remember(&root);
     let local_sha = git(&root, &["rev-parse", "HEAD"])?;
     let remote_sha = remote_sha(&root)?;
@@ -37,7 +37,7 @@ pub fn check() -> Result<UpdateResult, String> {
 
 pub fn install() -> Result<UpdateResult, String> {
     let Some(root) = find_repo() else {
-        return Err("リポジトリが見つからない".into());
+        return Err("リポジトリが見つかりません".into());
     };
     remember(&root);
     let dirty = git(&root, &["status", "--porcelain", "-uno"]).unwrap_or_default();
@@ -65,7 +65,7 @@ pub fn install() -> Result<UpdateResult, String> {
         pulled,
         local: short_sha(&now),
         remote: short_sha(&now),
-        message: if pulled { "更新した".into() } else { "すでに最新".into() },
+        message: if pulled { "更新しました".into() } else { "すでに最新".into() },
     })
 }
 
@@ -79,7 +79,7 @@ fn remote_sha(root: &Path) -> Result<String, String> {
             }
         }
     }
-    Err("ソースの更新を確認できない".into())
+    Err("ソースの更新を確認できません".into())
 }
 
 fn same_sha(a: &str, b: &str) -> bool {
@@ -104,54 +104,27 @@ pub fn repo_dir() -> Option<PathBuf> {
 }
 
 fn find_repo() -> Option<PathBuf> {
-    let home = Some(crate::sys::home_dir());
-    if let Some(home) = &home {
-        let cfg = crate::plugins::load_config(home);
-        if let Some(p) = cfg.clone_path {
-            let pb = PathBuf::from(p);
-            if is_repo(&pb) {
-                return Some(pb);
-            }
-        }
+    find_repo_from(std::env::current_exe().ok().as_deref(), &crate::sys::home_dir())
+}
+
+fn find_repo_from(exe: Option<&Path>, home: &Path) -> Option<PathBuf> {
+    if let Some(root) = exe.and_then(Path::parent)
+        .and_then(|dir| dir.ancestors().find(|p| is_repo(p)))
+    {
+        return Some(root.to_path_buf());
     }
-    let mut cands: Vec<PathBuf> = Vec::new();
-    if let Ok(c) = std::env::current_dir() {
-        cands.push(c);
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(p) = exe.parent() {
-            cands.push(p.to_path_buf());
-        }
-    }
-    if let Some(home) = &home {
-        for rel in [
-            "hisyocode",
-            "src/hisyocode",
-            "code/hisyocode",
-            "dev/hisyocode",
-            "git/hisyocode",
-            "Projects/hisyocode",
-            "projects/hisyocode",
-        ] {
-            cands.push(home.join(rel));
-        }
-    }
-    for c in cands {
-        let mut p = c;
-        for _ in 0..8 {
-            if is_repo(&p) {
-                return Some(p);
-            }
-            if !p.pop() {
-                break;
-            }
-        }
-    }
-    None
+    let saved = crate::plugins::load_config(home).clone_path.map(PathBuf::from);
+    saved.into_iter().chain([
+        "hisyocode", "src/hisyocode", "code/hisyocode", "dev/hisyocode",
+        "git/hisyocode", "Projects/hisyocode", "projects/hisyocode",
+    ].into_iter().map(|rel| home.join(rel))).find(|p| is_repo(p))
 }
 
 fn is_repo(p: &Path) -> bool {
-    p.join(".git").exists() && p.join("crates").join("core").exists()
+    p.join(".git").exists() && std::fs::read_to_string(p.join("crates/core/Cargo.toml"))
+        .ok().and_then(|text| text.parse::<toml::Table>().ok())
+        .is_some_and(|manifest| manifest.get("package").and_then(|pkg| pkg.get("name"))
+            .and_then(toml::Value::as_str) == Some("hisyocode-core"))
 }
 
 fn remember(root: &Path) {
@@ -218,4 +191,31 @@ fn git_timeout(root: &Path, args: &[&str], ms: u64) -> Result<String, String> {
         return Err(stderr_text.trim().to_string());
     }
     Ok(stdout_text.trim().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn update_prefers_its_own_checkout_and_rejects_an_unrelated_saved_repo() {
+        let home = tempfile::tempdir().unwrap();
+        let source = home.path().join("build");
+        let saved = home.path().join("saved");
+        let default = home.path().join("src/hisyocode");
+        for path in [&source, &saved, &default] {
+            std::fs::create_dir_all(path.join("crates/core")).unwrap();
+            std::fs::write(path.join(".git"), "gitdir: elsewhere").unwrap();
+            std::fs::write(path.join("crates/core/Cargo.toml"), "[package]\nname = 'hisyocode-core'").unwrap();
+        }
+        let cfg = crate::plugins::Config {
+            clone_path: Some(saved.to_str().unwrap().into()), ..Default::default()
+        };
+        crate::plugins::save_config(home.path(), &cfg).unwrap();
+        let exe = source.join("target/debug/hisyocode");
+        assert_eq!(find_repo_from(Some(&exe), home.path()), Some(source));
+        assert_eq!(find_repo_from(None, home.path()), Some(saved.clone()));
+        std::fs::write(saved.join("crates/core/Cargo.toml"), "[package]\nname = 'unrelated'").unwrap();
+        assert_eq!(find_repo_from(None, home.path()), Some(default));
+    }
 }

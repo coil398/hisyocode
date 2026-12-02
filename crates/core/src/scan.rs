@@ -164,6 +164,8 @@ impl TokenUse {
 pub struct Agent {
     pub id: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub title_from_provider: bool,
     pub slug: String,
     pub status: String,
     pub runtime: String,
@@ -1562,7 +1564,7 @@ fn wal_note(db: &Path) {
     const WAL_WARN: u64 = 512 * 1024 * 1024;
     if m.len() > WAL_WARN {
         warn_push(format!(
-            "{}: WAL が {:.1}GB。DB 側のチェックポイントが滞っている可能性",
+            "{}: WAL が {:.1}GB あります。DB 側のチェックポイントが滞っている可能性があります",
             db.display(),
             m.len() as f64 / 1_073_741_824.0
         ));
@@ -1647,6 +1649,12 @@ pub(crate) fn skip_dir(name: &str) -> bool {
 // Windows: WSL distro のホーム UNC (\\wsl.localhost\<distro>\home\<user>) を列挙
 #[cfg(windows)]
 fn wsl_homes() -> (Vec<String>, Vec<PathBuf>) {
+    type Homes = (Vec<String>, Vec<PathBuf>);
+    static CACHE: Mutex<Option<(Instant, Homes)>> = Mutex::new(None);
+    let mut cached = CACHE.lock().unwrap();
+    if let Some((_, homes)) = cached.as_ref().filter(|(at, _)| at.elapsed() < Duration::from_secs(120)) {
+        return homes.clone();
+    }
     let mut distros = Vec::new();
     for base in [r"\\wsl.localhost", r"\\wsl$"] {
         if let Ok(rd) = fs::read_dir(base) {
@@ -1663,13 +1671,11 @@ fn wsl_homes() -> (Vec<String>, Vec<PathBuf>) {
     }
     // 9P サーバによってはルート列挙が空を返すので wsl.exe -l -q にフォールバック
     if distros.is_empty() {
-        let query = crate::agent::location::quiet_distro_query();
-        if let Ok(out) = crate::sys::cmd(&query.program).args(&query.args).output() {
-            if out.status.success() {
-                for name in crate::agent::location::parse_quiet_distros(&out.stdout) {
-                    if crate::agent::location::is_user_distro(&name) {
-                        distros.push(name);
-                    }
+        use crate::agent::location::{capture_wsl, is_user_distro, parse_quiet_distros, quiet_distro_query};
+        if let Ok(out) = capture_wsl(&quiet_distro_query().args) {
+            for name in parse_quiet_distros(&out) {
+                if is_user_distro(&name) {
+                    distros.push(name);
                 }
             }
         }
@@ -1699,7 +1705,9 @@ fn wsl_homes() -> (Vec<String>, Vec<PathBuf>) {
             ("homes", &out.len().to_string()),
         ],
     );
-    (distros, out)
+    let homes = (distros, out);
+    *cached = Some((Instant::now(), homes.clone()));
+    homes
 }
 
 /// sai の run.json 探索。<dir>/.sai/runs/<id>/run.json を探す。
@@ -2096,6 +2104,7 @@ fn parse_sai_run(path: &Path, modified: u128, now: u128) -> Option<Agent> {
     Some(Agent {
         id: format!("sai:{rid}"),
         name,
+        title_from_provider: false,
         slug,
         status: status.into(),
         runtime: "sai".into(),
@@ -3027,6 +3036,7 @@ fn scan_cursor_store(path: &Path, runtime: &str, modified: u128, now: u128) -> O
             }
         }
     }
+    let title_from_provider = crate::provider_titles::usable(&title).is_some();
     if title.is_empty() {
         title = path
             .parent()
@@ -3053,6 +3063,7 @@ fn scan_cursor_store(path: &Path, runtime: &str, modified: u128, now: u128) -> O
     Some(Agent {
         id: format!("{runtime}:{}", hash(&path.to_string_lossy())),
         name,
+        title_from_provider,
         slug: project,
         status: "idle".into(),
         runtime: runtime.into(),
@@ -3120,7 +3131,7 @@ pub(crate) fn open_scan_db(path: &Path) -> rusqlite::Result<ScanDb> {
         Some(copy_scan_db(path).map_err(|error| {
             rusqlite::Error::SqliteFailure(
                 rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CANTOPEN),
-                Some(format!("SQLite の一時コピーを作れない: {error}")),
+                Some(format!("SQLite の一時コピーを作れません: {error}")),
             )
         })?)
     } else {
@@ -3201,7 +3212,7 @@ fn copy_scan_db(path: &Path) -> std::io::Result<ScanDbSnapshot> {
             return Ok(snapshot);
         }
     }
-    Err(Error::new(ErrorKind::WouldBlock, "コピー中に SQLite が更新された"))
+    Err(Error::new(ErrorKind::WouldBlock, "コピー中に SQLite が更新されました"))
 }
 
 fn scan_opencode_db(path: &Path, now: u128) -> Result<Vec<Agent>, rusqlite::Error> {
@@ -3297,7 +3308,9 @@ fn agent_from_sql_row(row: &rusqlite::Row<'_>, cols: &[String], now: u128) -> Op
         return None;
     }
     let cwd = sql_str(row, cols, &["directory", "cwd", "project", "path"]).unwrap_or_default();
-    let title = sql_str(row, cols, &["title", "name", "summary"]).unwrap_or_else(|| {
+    let stored_title = sql_str(row, cols, &["title", "name", "summary"]);
+    let title_from_provider = stored_title.as_deref().and_then(crate::provider_titles::opencode_title).is_some();
+    let title = stored_title.unwrap_or_else(|| {
         Path::new(&cwd)
             .file_name()
             .map(|s| s.to_string_lossy().into())
@@ -3323,6 +3336,7 @@ fn agent_from_sql_row(row: &rusqlite::Row<'_>, cols: &[String], now: u128) -> Op
     Some(Agent {
         id: format!("opencode:{id}"),
         name: title.clone(),
+        title_from_provider,
         slug: Path::new(&cwd)
             .file_name()
             .map(|s| s.to_string_lossy().into())
@@ -3739,6 +3753,7 @@ fn devin_build_agents(
         token_stats.fill();
         out.push(Agent {
             id: format!("devin:{}", r.id),
+            title_from_provider: agent_kind.is_empty() && crate::provider_titles::usable(&r.title).is_some(),
             name,
             slug,
             status: status.into(),
@@ -4856,6 +4871,7 @@ struct CodexBuild {
     current: Option<usize>,
     commands: HashMap<String, usize>,
     pending: Vec<PendingPatch>,
+    image_calls: std::collections::HashSet<String>,
 }
 
 struct PendingPatch {
@@ -4891,6 +4907,7 @@ impl CodexBuild {
     fn note_event(&mut self, payload: &Value, at: u64) {
         let kind = payload.get("type").and_then(|x| x.as_str()).unwrap_or("");
         match kind {
+            "view_image_tool_call" | "image_generation_end" | "mcp_tool_call_end" => self.note_images(payload, at),
             "task_started" => {
                 self.trace.markers.push(CodexMarker {
                     at,
@@ -4942,7 +4959,7 @@ impl CodexBuild {
                             crate::session_prompts::codex_hook_contexts(item)
                                 .map(|context| (at, TurnItem::HookContext(context)))
                         ),
-                        _ => {}
+                        _ => self.note_images(item, at),
                     }
                 }
             }
@@ -4959,7 +4976,20 @@ impl CodexBuild {
             "function_call" if name == "shell" || name == "exec_command" => self.note_shell(payload, at),
             "function_call" if name == "update_plan" => self.note_plan(payload, at),
             "function_call" | "custom_tool_call" if name == "apply_patch" => self.note_apply_patch(payload, at),
-            _ => {}
+            _ => self.note_images(payload, at),
+        }
+    }
+
+    fn note_images(&mut self, item: &Value, at: u64) {
+        let mut images = crate::conversation_image::codex_images(item);
+        if images.is_empty() && matches!(item["type"].as_str(), Some("function_call_output" | "custom_tool_call_output")) {
+            images = crate::conversation_image::content_images(&item["output"]);
+        }
+        if !images.is_empty() {
+            let call_id = item["call_id"].as_str().or(item["id"].as_str());
+            if call_id.is_none_or(|id| id.is_empty() || self.image_calls.insert(id.into())) {
+                self.trace.extras.push((at, TurnItem::OutputImages { images, tool: true }));
+            }
         }
     }
 
@@ -5178,7 +5208,7 @@ fn effort_raw(payload: &Value) -> Option<&str> {
         .filter(|raw| !raw.is_empty())
 }
 
-fn parse_effort(raw: &str) -> ReasoningEffort {
+pub(crate) fn parse_effort(raw: &str) -> ReasoningEffort {
     match raw.trim().to_ascii_lowercase().as_str() {
         "minimal" => ReasoningEffort::Minimal,
         "low" => ReasoningEffort::Low,
@@ -5292,6 +5322,12 @@ impl ClaudeBuild {
             let exit = claude_result_exit(v);
             for block in blocks {
                 self.note_bash_result(block, exit);
+                if block["type"] == "tool_result" {
+                    let images = crate::conversation_image::content_images(&block["content"]);
+                    if !images.is_empty() {
+                        self.push_item(block, at, TurnItem::OutputImages { images, tool: true });
+                    }
+                }
             }
         }
     }
@@ -6022,6 +6058,7 @@ fn parse_jsonl(path: &Path, runtime: &str, modified: u128, now: u128, full: bool
     let mut child_failed = false;
     let mut cwd = String::new();
     let mut title: Option<String> = None;
+    let mut claude_title = crate::provider_titles::ClaudeTitle::default();
     let mut model = String::new();
     let mut last_text = String::new();
     let mut first_human = String::new();
@@ -6130,6 +6167,8 @@ fn parse_jsonl(path: &Path, runtime: &str, modified: u128, now: u128, full: bool
                     "/payload/title",
                     "/payload/name",
                     "/payload/thread_title",
+                    "/payload/thread_name",
+                    "/payload/threadName",
                     "/payload/custom_title",
                 ] {
                     if let Some(t) = v.pointer(key).and_then(|x| x.as_str()).map(str::trim).filter(|s| usable_name(s) && !looks_like_nudge(s) && !looks_like_identity(s)) {
@@ -6193,19 +6232,12 @@ fn parse_jsonl(path: &Path, runtime: &str, modified: u128, now: u128, full: bool
                 session_id = id.to_string();
             }
         }
-        if v.get("type").and_then(|x| x.as_str()) == Some("summary") {
+        if runtime == "claude" {
+            claude_title.observe(&v);
+        }
+        if runtime != "claude" && v.get("type").and_then(|x| x.as_str()) == Some("summary") {
             if let Some(t) = v
                 .get("summary")
-                .and_then(|x| x.as_str())
-                .map(str::trim)
-                .filter(|s| usable_name(s) && !looks_like_nudge(s) && !looks_like_identity(s))
-            {
-                title = Some(t.to_string());
-            }
-        }
-        if v.get("type").and_then(|x| x.as_str()) == Some("custom-title") {
-            if let Some(t) = v
-                .get("title")
                 .and_then(|x| x.as_str())
                 .map(str::trim)
                 .filter(|s| usable_name(s) && !looks_like_nudge(s) && !looks_like_identity(s))
@@ -6535,6 +6567,13 @@ fn parse_jsonl(path: &Path, runtime: &str, modified: u128, now: u128, full: bool
         cwd = infer_cwd(path);
     }
     let mut finished = false;
+    if runtime == "claude" {
+        title = claude_title.title().map(str::to_owned).or(title);
+    } else if runtime == "codex" {
+        title = crate::provider_titles::codex_index_dir(path)
+            .and_then(|dir| crate::provider_titles::codex_title(dir, &session_id))
+            .or(title);
+    }
     let name = if let Some(parent) = claude_parent {
         parent_id = parent.to_owned();
         // Claude writes the parent's sessionId into every sidechain row.
@@ -6567,7 +6606,7 @@ fn parse_jsonl(path: &Path, runtime: &str, modified: u128, now: u128, full: bool
             parent_id.clear();
             agent_kind.clear();
         }
-        display_name(title, &goal, &first_human, &cwd, path)
+        display_name(title.clone(), &goal, &first_human, &cwd, path)
     };
     let slug = basename(&cwd)
         .filter(|b| usable_name(b) && !looks_like_year(b))
@@ -6627,6 +6666,7 @@ fn parse_jsonl(path: &Path, runtime: &str, modified: u128, now: u128, full: bool
         id: format!("{runtime}:{}", hash(&path.to_string_lossy())),
         slug,
         name,
+        title_from_provider: title.is_some(),
         status: status.into(),
         runtime: runtime.into(),
         model,
@@ -7378,6 +7418,7 @@ fn parse_hisyocode(raw: &str, path: &Path, now: u128) -> Option<Agent> {
             .map(|s| s.to_string())
             .or_else(|| v.get("cwd").and_then(|x| x.as_str()).and_then(basename))
             .unwrap_or_else(|| name.clone()),
+        title_from_provider: false,
         name,
         status: status.into(),
         runtime: runtime.into(),
@@ -7442,12 +7483,13 @@ fn parse_loose_json(raw: &str, path: &Path, runtime: &str, modified: u128, now: 
         .or(v.get("cwd"))
         .and_then(|x| x.as_str())
         .unwrap_or("");
-    let title = v
-        .get("title")
-        .or(v.get("name"))
-        .or(v.get("summary"))
-        .and_then(|x| x.as_str())
-        .map(|s| s.to_string())
+    let stored_title = v.get("title").or(v.get("name")).or(v.get("summary")).and_then(Value::as_str);
+    let title_from_provider = if runtime == "opencode" {
+        stored_title.and_then(crate::provider_titles::opencode_title).is_some()
+    } else {
+        stored_title.and_then(crate::provider_titles::usable).is_some()
+    };
+    let title = stored_title.map(str::to_owned)
         .or_else(|| basename(cwd))
         .or_else(|| basename(&path.to_string_lossy()))?;
     let last = v
@@ -7464,6 +7506,7 @@ fn parse_loose_json(raw: &str, path: &Path, runtime: &str, modified: u128, now: 
         ),
         slug: basename(cwd).unwrap_or_else(|| title.clone()),
         name: title,
+        title_from_provider,
         status: if now.saturating_sub(modified) < RUNNING_MS {
             "running".into()
         } else {
@@ -7824,16 +7867,9 @@ fn apply_grok_sidecars(path: &Path, agent: &mut Agent, full: bool) {
     };
     if let Ok(raw) = fs::read_to_string(dir.join("summary.json")) {
         if let Ok(v) = serde_json::from_str::<Value>(&raw) {
-            if let Some(t) = v
-                .pointer("/session_summary")
-                .or(v.pointer("/info/title"))
-                .or(v.get("title"))
-                .or(v.get("summary"))
-                .and_then(|x| x.as_str())
-                .map(str::trim)
-                .filter(|s| usable_name(s) && !looks_like_identity(s) && !looks_like_nudge(s))
-            {
-                agent.name = clip(t, 48);
+            if let Some(title) = crate::provider_titles::grok_summary_title(&v) {
+                agent.name = clip(title, 48);
+                agent.title_from_provider = true;
             }
             if let Some(id) = v.pointer("/info/id").or(v.get("id")).and_then(|x| x.as_str()) {
                 if !id.is_empty() && id != "updates" {
@@ -8344,6 +8380,7 @@ mod tests {
         parent: &str,
     ) -> Agent {
         Agent {
+            title_from_provider: false,
             id: id.into(),
             name: id.into(),
             slug: id.into(),
@@ -8636,23 +8673,6 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    // スキャンの共有キャッシュを使う実データの確認を直列化する。
-    static REAL_HOME: Mutex<()> = Mutex::new(());
-
-    fn collect_real_logs(home: &Path) -> Vec<Agent> {
-        // 実ホームからはログだけを読む。SQLite の WAL や SHM には触れない。
-        let roots = [
-            ("claude", ".claude/projects"),
-            ("codex", ".codex/sessions"),
-        ].map(|(runtime, path)| ScanRoot {
-            path: home.join(path),
-            runtime: runtime.into(),
-            kind: "jsonl".into(),
-        });
-        let changed = roots.iter().map(|root| root.path.clone()).collect();
-        ScanSnapshot::default().collect(&roots, &changed, FIRST_PARSE, &ClaudeStatuses::new(Instant::now()))
-    }
-
     #[test]
     fn watcher_subset_waits_for_the_shared_scan_cache() {
         let dir = std::env::temp_dir().join(format!("hisyocode-scan-contention-{}", std::process::id()));
@@ -8750,10 +8770,98 @@ mod tests {
     }
 
     #[test]
-    fn collect_real_home_is_sane() {
-        let _g = REAL_HOME.lock().unwrap();
-        let Some(home) = crate::test_home::original_home() else { return };
-        let agents = collect_real_logs(home);
+    fn collect_fixture_home_warns_and_retains_old_agents() {
+        // Collection uses only files created inside the process temporary HOME.
+        // keep=0 is the isolated test configuration default: old idle sessions remain visible.
+        assert_eq!(keep_ms(), 0);
+        let fixture = tempfile::tempdir().unwrap();
+        let home = fixture.path();
+        let projects = home.join(".claude/projects/fixture-project");
+        fs::create_dir_all(&projects).unwrap();
+        let old_at = now_ms().saturating_sub(48 * 60 * 60 * 1000) as u64;
+        let log = serde_json::json!({
+            "type": "user",
+            "sessionId": "fixture-old-session",
+            "uuid": "fixture-old-event",
+            "timestamp": old_at,
+            "cwd": "/fixture/project",
+            "message": {"role": "user", "content": "fixture prompt"}
+        });
+        let old_path = projects.join("fixture-old-session.jsonl");
+        fs::write(&old_path, format!("{log}\n")).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&old_path)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_millis(old_at))
+            .unwrap();
+        let newer_log = serde_json::json!({
+            "type": "user",
+            "sessionId": "fixture-newer-session",
+            "uuid": "fixture-newer-event",
+            "timestamp": old_at + 5_000,
+            "cwd": "/fixture/project",
+            "message": {"role": "user", "content": "newer fixture prompt"}
+        });
+        let newer_path = projects.join("fixture-newer-session.jsonl");
+        fs::write(&newer_path, format!("{newer_log}\n")).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&newer_path)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_millis(old_at + 5_000))
+            .unwrap();
+
+        // An invalid fixture DB exercises scan_devin's pre-open WAL check. The sparse WAL
+        // crosses the warning threshold without allocating that amount of disk space.
+        let devin_dir = home.join(".local/share/devin/cli");
+        fs::create_dir_all(&devin_dir).unwrap();
+        let db = devin_dir.join("sessions.db");
+        fs::write(&db, b"fixture database").unwrap();
+        fs::File::create(wal_path(&db))
+            .unwrap()
+            .set_len(512 * 1024 * 1024 + 1)
+            .unwrap();
+
+        let roots = [
+            ScanRoot {
+                path: home.join(".claude/projects"),
+                runtime: "claude".into(),
+                kind: "jsonl".into(),
+            },
+            ScanRoot {
+                path: devin_dir,
+                runtime: "devin".into(),
+                kind: "devin-db".into(),
+            },
+        ];
+        let changed = roots.iter().map(|root| root.path.clone()).collect();
+        // Hold the same lock as the public collection path through the warning assertion,
+        // so another test cannot clear the shared warning state in between.
+        let _scan = SCANNING.lock().unwrap_or_else(|error| error.into_inner());
+        let agents = ScanSnapshot::default().collect_locked(
+            &roots,
+            &changed,
+            FIRST_PARSE,
+            &ClaudeStatuses::new(Instant::now()),
+            false,
+        );
+        assert_eq!(agents.len(), 2, "both isolated session fixtures should be collected");
+        let old = agents
+            .iter()
+            .find(|agent| agent.session_id == "fixture-old-session")
+            .unwrap();
+        let newer = agents
+            .iter()
+            .find(|agent| agent.session_id == "fixture-newer-session")
+            .unwrap();
+        assert!(now_ms().saturating_sub(old.last_beat_at as u128) > 86_400_000);
+        assert!(newer.last_beat_at > old.last_beat_at);
+        assert!(agents.windows(2).any(|w| w[0].last_beat_at > w[1].last_beat_at));
+        assert!(
+            warnings().iter().any(|warning| warning.contains("WAL")),
+            "oversized fixture WAL did not produce a scan warning"
+        );
         for w in agents.windows(2) {
             let (a, b) = (&w[0], &w[1]);
             assert!(
@@ -8767,9 +8875,9 @@ mod tests {
                 b.last_beat_at
             );
         }
-        for a in &agents {
-            assert!(!a.id.is_empty());
-            assert!(a.chain.len() <= 8, "runaway chain on {}", a.id);
+        for agent in &agents {
+            assert!(!agent.id.is_empty());
+            assert!(agent.chain.len() <= 8, "runaway chain on {}", agent.id);
         }
     }
 
@@ -9080,67 +9188,79 @@ mod tests {
     }
 
     #[test]
-    fn opencode_detail_reads_real_db() {
-        let Some(db) = copy_real_db(".local/share/opencode/opencode.db", "opencode.db") else { return };
-        let Ok(conn) =
-            rusqlite::Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-        else {
-            return;
-        };
-        let Ok(sid) = conn.query_row(
-            "SELECT session_id FROM part GROUP BY session_id ORDER BY MAX(time_created) DESC LIMIT 1",
-            [],
-            |r| r.get::<_, String>(0),
-        ) else {
-            return;
-        };
-        let mut a = stub("opencode:x", &sid, "/proj", 1000, "opencode", "");
-        a.path = db.to_string_lossy().into();
-        opencode_detail(&mut a);
-        assert!(!a.turns.is_empty(), "opencode session {sid} has no turns");
-        // 空バブルは出さない。reasoning だけの turn は「考え中」表示なので許容
-        assert!(a.turns.iter().all(|t| !t.text.is_empty() || !t.reasoning.trim().is_empty()));
-        assert!(!a.logs.is_empty(), "no logs");
+    fn opencode_detail_reads_fixture_db() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("opencode.db");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT);
+             CREATE TABLE part (
+               id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, time_created INTEGER, data TEXT
+             );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO message VALUES ('message-1','fixture-session',?1,'{\"role\":\"user\"}')",
+            [now_ms() as i64],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO part VALUES (
+               'part-1','message-1','fixture-session',?1,
+               '{\"type\":\"text\",\"text\":\"fixture transcript\"}'
+             )",
+            [now_ms() as i64],
+        ).unwrap();
+        drop(conn);
+
+        let mut agent = stub(
+            "opencode:fixture",
+            "fixture-session",
+            "/proj",
+            1000,
+            "opencode",
+            "",
+        );
+        agent.path = db.to_string_lossy().into_owned();
+        opencode_detail(&mut agent);
+        assert!(!agent.turns.is_empty());
+        assert!(agent
+            .turns
+            .iter()
+            .all(|turn| !turn.text.is_empty() || !turn.reasoning.trim().is_empty()));
+        assert!(!agent.logs.is_empty());
     }
 
     #[test]
-    fn devin_detail_reads_real_db() {
-        let Some(db) = copy_real_db(".local/share/devin/cli/sessions.db", "sessions.db") else { return };
-        let Ok(conn) =
-            rusqlite::Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-        else {
-            return;
-        };
-        let Ok(sid) = conn.query_row(
-            "SELECT id FROM sessions ORDER BY last_activity_at DESC LIMIT 1",
-            [],
-            |r| r.get::<_, String>(0),
-        ) else {
-            return;
-        };
-        let mut a = stub("devin:x", &sid, "/proj", 1000, "devin", "");
-        a.path = db.to_string_lossy().into();
-        devin_detail(&mut a);
-        assert!(!a.turns.is_empty(), "devin session {sid} has no turns");
-        assert!(a.turns.iter().any(|t| t.role == "assistant"), "no assistant turn");
-        assert!(a.turns.iter().all(|t| !t.id.is_empty() && !t.text.is_empty()));
-        assert!(a.turns.iter().any(|t| t.at > 0), "no timestamps");
-    }
+    fn devin_detail_reads_fixture_db() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("sessions.db");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE message_nodes (row_id INTEGER PRIMARY KEY, session_id TEXT, chat_message TEXT);
+             INSERT INTO message_nodes VALUES
+               (1,'fixture-session','{\"role\":\"user\",\"content\":\"fixture question\"}'),
+               (2,'fixture-session','{\"role\":\"assistant\",\"content\":\"fixture answer\",\"metadata\":{\"created_at\":\"2026-11-29T10:00:00Z\"}}');",
+        )
+        .unwrap();
+        drop(conn);
 
-    fn copy_real_db(relative: &str, basename: &str) -> Option<PathBuf> {
-        let src = crate::test_home::original_home()?.join(relative);
-        if !src.is_file() {
-            return None;
-        }
-        // SQLite can write a SHM file even for a read-only connection.
-        let dst = std::env::temp_dir().join(basename);
-        fs::copy(&src, &dst).expect("copy real database into test sandbox");
-        match fs::copy(src.with_extension("db-wal"), dst.with_extension("db-wal")) {
-            Ok(_) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => panic!("copy database WAL into test sandbox: {err}"),
-        }
-        Some(dst)
+        let mut agent = stub(
+            "devin:fixture",
+            "fixture-session",
+            "/proj",
+            1000,
+            "devin",
+            "",
+        );
+        agent.path = db.to_string_lossy().into_owned();
+        devin_detail(&mut agent);
+        assert!(!agent.turns.is_empty());
+        assert!(agent.turns.iter().any(|turn| turn.role == "assistant"));
+        assert!(agent
+            .turns
+            .iter()
+            .all(|turn| !turn.id.is_empty() && !turn.text.is_empty()));
+        assert!(agent.turns.iter().any(|turn| turn.at > 0));
     }
 
     #[test]
@@ -9476,34 +9596,6 @@ mod tests {
         assert!(cands.iter().all(|c| c.path.extension().and_then(|e| e.to_str()) == Some("jsonl")));
         let _ = fs::remove_dir_all(&dir);
         Ok(())
-    }
-
-    #[test]
-    fn collect_real_home_warns_and_ages() {
-        // 実機: WAL が閾値超なら警告が出ること、keep=0 なら24h超のエージェントが残ること
-        let _g = REAL_HOME.lock().unwrap();
-        let Some(home) = crate::test_home::original_home() else { return };
-        let agents = collect_real_logs(home);
-        let db = home.join(".local/share/devin/cli/sessions.db");
-        wal_note(&db);
-        if let Ok(m) = fs::metadata(db.with_extension("db-wal")) {
-            if m.len() > 512 * 1024 * 1024 {
-                let w = warnings();
-                assert!(
-                    w.iter().any(|x| x.contains("WAL")),
-                    "WAL が {}B なのに警告なし",
-                    m.len()
-                );
-            }
-        }
-        if keep_ms() == 0 {
-            let now = now_ms() as u64;
-            let old = agents
-                .iter()
-                .filter(|a| a.last_beat_at > 0 && now - a.last_beat_at > 86_400_000)
-                .count();
-            assert!(old > 0, "keep=0 なのに24h超のエージェントが0件");
-        }
     }
 
     #[test]

@@ -6,6 +6,8 @@
 mod test_home;
 
 fn main() {
+    #[cfg(target_os = "macos")]
+    restore_macos_cli_path();
     hisyocode_core::dlog::install_panic_hook();
     #[cfg(windows)]
     if std::env::var_os("GPUI_DISABLE_DIRECT_COMPOSITION").is_none() {
@@ -20,9 +22,62 @@ fn main() {
     gpui::Application::new()
         .with_assets(hisyocode::ui::IconAssets)
         .run(|cx| {
+            #[cfg(target_os = "macos")]
+            {
+                set_application_icon();
+                hisyocode::app_menu::install(cx);
+            }
             hisyocode::root::open(cx);
             cx.activate(true);
         });
+}
+
+#[cfg(target_os = "macos")]
+fn restore_macos_cli_path() {
+    use std::path::PathBuf;
+    let inherited = std::env::var_os("PATH");
+    let mut dirs: Vec<PathBuf> = inherited
+        .as_deref()
+        .into_iter()
+        .flat_map(std::env::split_paths)
+        .collect();
+    let home_bin = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|home| home.is_absolute())
+        .map(|home| home.join(".local/bin"));
+    for dir in home_bin.into_iter().chain(
+        ["/opt/homebrew/bin", "/usr/local/bin"].into_iter().map(PathBuf::from),
+    ) {
+        if dir.is_dir() && !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    if let Ok(path) = std::env::join_paths(dirs) {
+        // Set the app-only PATH before GPUI or provider probes spawn threads.
+        unsafe { std::env::set_var("PATH", path) };
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn set_application_icon() {
+    use objc2::{AnyThread, MainThreadMarker};
+    use objc2_app_kit::{NSApplication, NSImage};
+    use objc2_foundation::{NSData, NSString};
+
+    let Some(main) = MainThreadMarker::new() else {
+        return;
+    };
+    let icon = NSImage::imageNamed(&NSString::from_str("hisyocode.icns")).or_else(|| {
+        // The embedded PNG is the 512 px render of logo-macos.svg.
+        let data = NSData::with_bytes(include_bytes!("../assets/logo-macos.png"));
+        NSImage::initWithData(NSImage::alloc(), &data)
+    });
+    if let Some(icon) = icon {
+        // SAFETY: AppKit is called on the main thread with a non-null image.
+        unsafe { NSApplication::sharedApplication(main).setApplicationIconImage(Some(&icon)) };
+    } else {
+        hisyocode_core::dlog::err("app.icon", "failed to load the macOS app icon");
+    }
 }
 
 fn open_cwd_from_args<I, S>(args: I) -> Option<String>

@@ -116,13 +116,13 @@ fn spawn_from_keeper(command: Command) -> std::io::Result<std::process::Child> {
     let (reply_tx, reply_rx) = mpsc::channel();
     keeper.lock().unwrap_or_else(|err| err.into_inner())
         .send((command, reply_tx))
-        .map_err(|_| io::Error::other("起動処理が停止した"))?;
-    reply_rx.recv().map_err(|_| io::Error::other("起動処理が停止した"))?
+        .map_err(|_| io::Error::other("起動処理が停止しました"))?;
+    reply_rx.recv().map_err(|_| io::Error::other("起動処理が停止しました"))?
 }
 
 impl ChildProc {
     pub fn spawn(spec: &LaunchSpec) -> Result<Self, AgentError> {
-        Self::spawn_inner(spec, None, None)
+        Self::spawn_inner(spec, None, None, &[])
     }
 
     pub(super) fn spawn_for(spec: &LaunchSpec, provider: &str, params: &StartParams) -> Result<Self, AgentError> {
@@ -130,15 +130,16 @@ impl ChildProc {
             .filter(|_| params.fork_from_native_id.is_none())
             .map(|id| SessionLease::acquire(provider, &params.location, id, true)).transpose()?;
         let owner = (provider.to_owned(), params.location.clone());
-        Self::spawn_inner(spec, Some(owner), lease)
+        let remove = if provider == "claude" && params.account_profile.is_some() { super::claude::PROFILE_ENV_REMOVE } else { &[] };
+        Self::spawn_inner(spec, Some(owner), lease, remove)
     }
 
     fn spawn_inner(
-        spec: &LaunchSpec, session_owner: Option<(String, location::Location)>, lease: Option<SessionLease>,
+        spec: &LaunchSpec, session_owner: Option<(String, location::Location)>, lease: Option<SessionLease>, remove: &[&str],
     ) -> Result<Self, AgentError> {
         let wsl = spec.program.eq_ignore_ascii_case("wsl.exe");
         #[cfg(unix)]
-        let mut child = spawn_from_keeper(managed_command(spec)).map_err(io_agent)?;
+        let mut child = spawn_from_keeper(managed_command(spec, remove)).map_err(io_agent)?;
         #[cfg(windows)]
         let mut child = {
             let wrapped;
@@ -149,7 +150,7 @@ impl ChildProc {
             } else {
                 spec
             };
-            let mut child = super::windows_job::spawn(spec).map_err(io_agent)?;
+            let mut child = super::windows_job::spawn(spec, remove).map_err(io_agent)?;
             if wsl {
                 child.start().map_err(io_agent)?;
             }
@@ -163,15 +164,15 @@ impl ChildProc {
         let stdin = child
             .stdin
             .take()
-            .ok_or_else(|| AgentError::Io { message: "標準入力を開けない".into() })?;
+            .ok_or_else(|| AgentError::Io { message: "標準入力を開けません".into() })?;
         let stdout = child
             .stdout
             .take()
-            .ok_or_else(|| AgentError::Io { message: "標準出力を開けない".into() })?;
+            .ok_or_else(|| AgentError::Io { message: "標準出力を開けません".into() })?;
         let stderr = child
             .stderr
             .take()
-            .ok_or_else(|| AgentError::Io { message: "標準エラー出力を開けない".into() })?;
+            .ok_or_else(|| AgentError::Io { message: "標準エラー出力を開けません".into() })?;
         let monitored = cfg!(unix) || wsl;
         let shared = Arc::new(ProcShared {
             pid,
@@ -278,14 +279,14 @@ impl ChildProc {
     /// 1 行を書いて flush する。`\n` を含む文字列は書かず `Protocol` を返す。
     pub fn write_line(&self, line: &str) -> Result<(), AgentError> {
         if line.contains('\n') {
-            return Err(AgentError::Protocol { message: "入力行に改行がある".into() });
+            return Err(AgentError::Protocol { message: "入力行に改行があります".into() });
         }
         let mut payload = Vec::with_capacity(line.len() + 1);
         payload.extend_from_slice(line.as_bytes());
         payload.push(b'\n');
         let mut stdin = lock(&self.shared.stdin);
         let Some(pipe) = stdin.as_mut() else {
-            return Err(AgentError::Io { message: "標準入力が閉じた".into() });
+            return Err(AgentError::Io { message: "標準入力が閉じました".into() });
         };
         pipe.write_all(&payload).map_err(io_agent)?;
         pipe.flush().map_err(io_agent)?;
@@ -303,7 +304,7 @@ impl ChildProc {
                     while matches!(*life, Life::Stopping) {
                         let now = Instant::now();
                         if now >= deadline {
-                            return Err(io_agent(io::Error::new(io::ErrorKind::TimedOut, "エージェントを停止できない")));
+                            return Err(io_agent(io::Error::new(io::ErrorKind::TimedOut, "エージェントを停止できません")));
                         }
                         let (next, _) = self
                             .shared
@@ -337,7 +338,7 @@ impl ChildProc {
             *life = if stopped { Life::Stopped } else { Life::Running };
         }
         self.shared.life_cv.notify_all();
-        if stopped { Ok(()) } else { Err(io_agent(io::Error::new(io::ErrorKind::TimedOut, "エージェントを停止できない"))) }
+        if stopped { Ok(()) } else { Err(io_agent(io::Error::new(io::ErrorKind::TimedOut, "エージェントを停止できません"))) }
     }
 }
 
@@ -416,7 +417,7 @@ fn exit_code(status: ExitStatus) -> Option<i32> {
 }
 
 #[cfg(unix)]
-fn managed_command(spec: &LaunchSpec) -> Command {
+fn managed_command(spec: &LaunchSpec, remove: &[&str]) -> Command {
     use std::os::unix::process::CommandExt;
     let owner = std::process::id();
     // Linux has a kernel parent-death signal. macOS needs the monitor's parent check.
@@ -424,6 +425,7 @@ fn managed_command(spec: &LaunchSpec) -> Command {
     let mut command = crate::sys::cmd("/bin/bash");
     // Privileged mode skips BASH_ENV for the monitor without changing the agent's environment.
     command.args(["-p", "-c", WATCH_AGENT, "hisyocode-agent", &watch_parent.to_string(), platform, &spec.program]);
+    for key in remove { command.env_remove(key); }
     command.args(&spec.args).envs(spec.env.iter().cloned());
     if let Some(cwd) = &spec.cwd {
         command.current_dir(cwd);
@@ -464,7 +466,7 @@ fn monitor_ready(rx: &std::sync::mpsc::Receiver<ProcLine>, proc: &ChildProc) -> 
     }
     let detail = proc.stderr_tail();
     Err(AgentError::Io {
-        message: if detail.is_empty() { "エージェントの監視を開始できない".into() } else { detail },
+        message: if detail.is_empty() { "エージェントの監視を開始できません".into() } else { detail },
     })
 }
 
@@ -827,17 +829,19 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn resume_guard_refuses_to_spawn_a_duplicate_for_a_discovered_session() {
+    fn resume_still_starts_when_another_owner_holds_the_session() {
         let dir = tempfile::tempdir().unwrap();
         let starts = dir.path().join("starts");
         let id = uuid::Uuid::new_v4().to_string();
         let params = StartParams {
+            account_profile: None,
             cwd: dir.path().into(),
             additional_folders: Vec::new(),
             model: None,
             permission_mode: crate::session::PermissionMode::Supervised,
             initial_prompt: None,
             resume_native_id: None,
+            service_tier: None,
             fork_from_native_id: None,
             effort: None,
             location: location::Location::Native,
@@ -849,16 +853,20 @@ mod tests {
             ProcLine::Line("ready".into()));
         first.bind_session(&id).unwrap();
         let resume = StartParams { resume_native_id: Some(id), ..params };
-        let duplicate = ChildProc::spawn_for(&spec, "lease-test", &resume);
-        assert!(matches!(duplicate, Err(AgentError::Rejected { .. })));
+        // 送信は止めない。先に持っていた側のプロセスにも触らない。
+        let second = ChildProc::spawn_for(&spec, "lease-test", &resume).unwrap();
+        assert_eq!(second.take_lines().unwrap().recv_timeout(Duration::from_secs(5)).unwrap(),
+            ProcLine::Line("ready".into()));
         assert!(first.is_alive());
-        assert_eq!(std::fs::read_to_string(&starts).unwrap(), "started\n");
+        assert_eq!(std::fs::read_to_string(&starts).unwrap(), "started\nstarted\n");
 
+        // 両方が抜けたら、次の起動はふつうに持ち主になる。
         first.stop(Duration::ZERO).unwrap();
+        drop(second);
         let next = ChildProc::spawn_for(&spec, "lease-test", &resume).unwrap();
         assert_eq!(next.take_lines().unwrap().recv_timeout(Duration::from_secs(5)).unwrap(),
             ProcLine::Line("ready".into()));
-        assert_eq!(std::fs::read_to_string(starts).unwrap(), "started\nstarted\n");
+        assert_eq!(std::fs::read_to_string(starts).unwrap(), "started\nstarted\nstarted\n");
     }
 
     #[cfg(unix)]

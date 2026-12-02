@@ -36,6 +36,14 @@ impl SidebarPosition {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum SidebarBlock {
+    Plugins,
+    Hermes,
+    Workspaces,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum PluginKind {
     Native,
     WebPage,
@@ -68,6 +76,17 @@ pub struct PluginDescriptor {
     pub builtin: bool,
 }
 
+pub const BUILTIN_PLUGIN_ORDER: [&str; 8] = [
+    "chatgpt", "claude", "gemini", "grok-bot", "dot", "muse", "hermes", "notion",
+];
+
+pub fn builtin_plugin_order(id: &str) -> usize {
+    BUILTIN_PLUGIN_ORDER
+        .iter()
+        .position(|builtin| *builtin == id)
+        .unwrap_or(BUILTIN_PLUGIN_ORDER.len())
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PluginState {
@@ -87,9 +106,46 @@ pub struct SidebarPluginsConfig {
     pub collapsed: bool,
     pub hidden: bool,
     pub plugins: BTreeMap<String, PluginState>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub block_order: Vec<SidebarBlock>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub plugin_order: Vec<String>,
 }
 
 impl SidebarPluginsConfig {
+    pub fn blocks(&self) -> Vec<SidebarBlock> {
+        use SidebarBlock::*;
+        let defaults = match self.position {
+            SidebarPosition::Top => [Plugins, Hermes, Workspaces],
+            SidebarPosition::Bottom => [Workspaces, Plugins, Hermes],
+        };
+        let mut order = Vec::with_capacity(defaults.len());
+        for block in self.block_order.iter().copied().chain(defaults) {
+            if !order.contains(&block) {
+                order.push(block);
+            }
+        }
+        order
+    }
+
+    pub fn place_plugins(&mut self, position: SidebarPosition) {
+        if !self.block_order.is_empty() {
+            let mut order = self.blocks();
+            order.retain(|block| *block != SidebarBlock::Plugins);
+            let to = if position == SidebarPosition::Top { 0 } else { order.len() };
+            order.insert(to, SidebarBlock::Plugins);
+            self.block_order = order;
+        }
+        self.position = position;
+    }
+
+    pub fn ordered_plugins<'a>(&self, descriptors: &'a [PluginDescriptor]) -> Vec<&'a PluginDescriptor> {
+        let mut ordered: Vec<_> = descriptors.iter().collect();
+        ordered.sort_by_key(|desc| self.plugin_order.iter().position(|id| id == &desc.id)
+            .unwrap_or(usize::MAX));
+        ordered
+    }
+
     pub fn state(&self, id: &str) -> Option<&PluginState> {
         self.plugins.get(id)
     }
@@ -100,7 +156,27 @@ impl SidebarPluginsConfig {
 }
 
 pub fn builtins() -> Vec<PluginDescriptor> {
-    vec![
+    let mut descriptors = vec![
+        PluginDescriptor {
+            id: "chatgpt".into(),
+            name: "ChatGPT".into(),
+            description: "ChatGPT のブラウザページへ接続".into(),
+            kind: PluginKind::WebPage,
+            default_url: Some("https://chatgpt.com".into()),
+            icon: Some("openai".into()),
+            mcp_client: None,
+            builtin: true,
+        },
+        PluginDescriptor {
+            id: "dot".into(),
+            name: "Dot".into(),
+            description: "OpenAI Dot のブラウザページへ接続".into(),
+            kind: PluginKind::WebPage,
+            default_url: Some("https://chatgpt.com/dots".into()),
+            icon: Some("openai".into()),
+            mcp_client: None,
+            builtin: true,
+        },
         PluginDescriptor {
             id: "muse".into(),
             name: "Muse".into(),
@@ -121,7 +197,29 @@ pub fn builtins() -> Vec<PluginDescriptor> {
             mcp_client: Some("grok".into()),
             builtin: true,
         },
-    ]
+        PluginDescriptor {
+            id: "claude".into(),
+            name: "Claude".into(),
+            description: "Claude のブラウザページへ接続".into(),
+            kind: PluginKind::WebPage,
+            default_url: Some("https://claude.ai".into()),
+            icon: Some("claude".into()),
+            mcp_client: None,
+            builtin: true,
+        },
+        PluginDescriptor {
+            id: "gemini".into(),
+            name: "Gemini".into(),
+            description: "Gemini のブラウザページへ接続".into(),
+            kind: PluginKind::WebPage,
+            default_url: Some("https://gemini.google.com".into()),
+            icon: Some("gemini".into()),
+            mcp_client: None,
+            builtin: true,
+        },
+    ];
+    descriptors.sort_by_key(|desc| builtin_plugin_order(&desc.id));
+    descriptors
 }
 
 pub fn validate_plugin_id(id: &str) -> Result<(), String> {
@@ -158,10 +256,33 @@ pub fn load_config(home: &Path) -> SidebarPluginsConfig {
 
 pub fn save_config(home: &Path, cfg: &SidebarPluginsConfig) -> Result<(), String> {
     let dest = config_path(home);
-    let dir = dest.parent().ok_or_else(|| "保存先がない".to_string())?;
+    let dir = dest.parent().ok_or_else(|| "保存先がありません".to_string())?;
     ensure_dir(dir).map_err(|e| e.to_string())?;
     let bytes = serde_json::to_vec_pretty(cfg).map_err(|e| e.to_string())?;
     save_atomic(dir, &dest, &bytes).map_err(|e| e.to_string())
+}
+
+// Only apply this desktop edit to the latest copy, which may include a phone edit.
+pub fn save_changes(home: &Path, previous: &SidebarPluginsConfig, next: SidebarPluginsConfig) -> Result<(), String> {
+    let mut current = load_config(home);
+    if previous.position != next.position { current.position = next.position; }
+    if previous.block_order != next.block_order { current.block_order = next.block_order; }
+    if previous.plugin_order != next.plugin_order { current.plugin_order = next.plugin_order; }
+    if previous.collapsed != next.collapsed { current.collapsed = next.collapsed; }
+    if previous.hidden != next.hidden { current.hidden = next.hidden; }
+    current.plugins.retain(|id, _| !previous.plugins.contains_key(id) || next.plugins.contains_key(id));
+    let empty = PluginState::default();
+    for (id, state) in next.plugins {
+        let before = previous.state(&id).unwrap_or(&empty);
+        if before == &state { continue; }
+        let after = current.state_mut(&id);
+        if before.enabled != state.enabled { after.enabled = state.enabled; }
+        if before.url != state.url { after.url = state.url; }
+        if before.collapsed != state.collapsed { after.collapsed = state.collapsed; }
+        if before.hidden != state.hidden { after.hidden = state.hidden; }
+        if before.bookmarks != state.bookmarks { after.bookmarks = state.bookmarks; }
+    }
+    save_config(home, &current)
 }
 
 pub fn load_descriptors(home: &Path, builtins: &[PluginDescriptor]) -> Vec<PluginDescriptor> {
@@ -299,7 +420,7 @@ pub fn remove_custom_manifest(
 ) -> Result<(), String> {
     validate_plugin_id(id)?;
     if builtins.iter().any(|d| d.id == id) {
-        return Err("組み込みプラグインは削除できない".into());
+        return Err("組み込みプラグインは削除できません".into());
     }
     let dir = custom_dir(home);
     let direct = dir.join(format!("{id}.json"));
@@ -361,13 +482,13 @@ pub fn probe_url(url: &str) -> Result<u16, String> {
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(5))
         .build()
-        .map_err(|_| "接続を確認できない".to_string())?;
+        .map_err(|_| "接続を確認できません".to_string())?;
     let resp = match client.head(&valid).send() {
         Ok(resp) if matches!(resp.status().as_u16(), 405 | 501) => {
-            client.get(&valid).send().map_err(|e| format!("接続できない: {e}"))?
+            client.get(&valid).send().map_err(|e| format!("接続できません: {e}"))?
         }
         Ok(resp) => resp,
-        Err(_) => client.get(&valid).send().map_err(|e| format!("接続できない: {e}"))?,
+        Err(_) => client.get(&valid).send().map_err(|e| format!("接続できません: {e}"))?,
     };
     Ok(resp.status().as_u16())
 }
@@ -399,13 +520,49 @@ mod tests {
     }
 
     #[test]
-    fn builtins_include_muse_and_grok_bot() {
+    fn builtins_include_web_pages() {
         let list = builtins();
         let ids: Vec<&str> = list.iter().map(|d| d.id.as_str()).collect();
-        assert_eq!(ids, ["muse", "grok-bot"]);
+        assert_eq!(ids, ["chatgpt", "claude", "gemini", "grok-bot", "dot", "muse"]);
         assert!(list.iter().all(|desc| desc.kind == PluginKind::WebPage));
-        assert_eq!(list[0].default_url.as_deref(), Some("https://muse.ai"));
-        assert_eq!(list[1].default_url.as_deref(), Some("https://grok.com"));
+        assert_eq!(list[0].default_url.as_deref(), Some("https://chatgpt.com"));
+        assert_eq!(list[1].default_url.as_deref(), Some("https://claude.ai"));
+        assert_eq!(list[2].default_url.as_deref(), Some("https://gemini.google.com"));
+        assert_eq!(list[3].default_url.as_deref(), Some("https://grok.com"));
+        assert_eq!(list[4].default_url.as_deref(), Some("https://chatgpt.com/dots"));
+        assert_eq!(list[5].default_url.as_deref(), Some("https://muse.ai"));
+        assert!(list
+            .iter()
+            .filter(|desc| !["grok-bot", "muse"].contains(&desc.id.as_str()))
+            .all(|desc| desc.mcp_client.is_none()));
+    }
+
+    #[test]
+    fn sidebar_order_round_trips_and_unrelated_settings_keep_it() {
+        use SidebarBlock::*;
+
+        let home = Tmp::new("order");
+        fs::create_dir_all(config_path(&home.0).parent().unwrap()).unwrap();
+        fs::write(config_path(&home.0), r#"{"position":"bottom"}"#).unwrap();
+        let starting_config = load_config(&home.0);
+        assert_eq!(starting_config.blocks(), [Workspaces, Plugins, Hermes]);
+        let mut config = starting_config.clone();
+        config.block_order = vec![Hermes, Workspaces, Plugins];
+        config.plugin_order = vec!["muse".into(), "gemini".into()];
+        save_config(&home.0, &config).unwrap();
+
+        let mut unrelated_edit = starting_config.clone();
+        unrelated_edit.collapsed = true;
+        save_changes(&home.0, &starting_config, unrelated_edit).unwrap();
+        let mut restored = load_config(&home.0);
+        assert!(restored.collapsed);
+        assert_eq!(restored.blocks(), config.block_order);
+        let descriptors = builtins();
+        let ids = restored.ordered_plugins(&descriptors).into_iter()
+            .map(|desc| desc.id.as_str()).collect::<Vec<_>>();
+        assert_eq!(ids, ["muse", "gemini", "chatgpt", "claude", "grok-bot", "dot"]);
+        restored.place_plugins(SidebarPosition::Top);
+        assert_eq!(restored.blocks(), [Plugins, Hermes, Workspaces]);
     }
 
     #[test]
@@ -417,7 +574,7 @@ mod tests {
             position: SidebarPosition::Bottom,
             collapsed: true,
             hidden: true,
-            plugins: BTreeMap::new(),
+            ..SidebarPluginsConfig::default()
         };
         cfg.plugins.insert(
             "muse".into(),
@@ -496,14 +653,39 @@ mod tests {
         let descs = load_descriptors(&home.0, &builtins);
         assert_eq!(descs[0].kind, PluginKind::Native);
         let ids: Vec<&str> = descs.iter().map(|d| d.id.as_str()).collect();
-        assert_eq!(ids, ["native-demo", "muse", "grok-bot", "my-tool", "my-tool-2"]);
+        assert_eq!(
+            ids,
+            [
+                "native-demo",
+                "chatgpt",
+                "claude",
+                "gemini",
+                "grok-bot",
+                "dot",
+                "muse",
+                "my-tool",
+                "my-tool-2"
+            ]
+        );
         let muse = descs.iter().find(|d| d.id == "muse").unwrap();
         assert_eq!(muse.default_url.as_deref(), Some("https://muse.ai"));
 
         assert!(remove_custom_manifest(&home.0, "native-demo", &builtins).is_err());
         remove_custom_manifest(&home.0, "my-tool", &builtins).unwrap();
         let after: Vec<String> = load_descriptors(&home.0, &builtins).into_iter().map(|d| d.id).collect();
-        assert_eq!(after, ["native-demo", "muse", "grok-bot", "my-tool-2"]);
+        assert_eq!(
+            after,
+            [
+                "native-demo",
+                "chatgpt",
+                "claude",
+                "gemini",
+                "grok-bot",
+                "dot",
+                "muse",
+                "my-tool-2"
+            ]
+        );
     }
 
     #[test]
@@ -526,4 +708,37 @@ mod tests {
             "grok.com"
         );
     }
+}
+
+pub fn hermes_descriptor() -> PluginDescriptor {
+        PluginDescriptor {
+            id: "hermes".into(),
+            name: "Hermes".into(),
+            description: "SSH 経由で Hermes Gateway に接続し、会話・送信・承認を操作".into(),
+            kind: PluginKind::Native,
+            default_url: None,
+            icon: Some("hermes".into()),
+            mcp_client: Some("hermes".into()),
+            builtin: true,
+        }
+}
+
+pub fn notion_descriptor() -> PluginDescriptor {
+        PluginDescriptor {
+            id: "notion".into(),
+            name: "Notion".into(),
+            description: "Notion のページとタスクを表示".into(),
+            kind: PluginKind::Native,
+            default_url: None,
+            icon: Some("notion".into()),
+            mcp_client: None,
+            builtin: true,
+        }
+}
+
+pub fn all_builtins() -> Vec<PluginDescriptor> {
+    let mut descriptors = builtins();
+    descriptors.extend([hermes_descriptor(), notion_descriptor()]);
+    descriptors.sort_by_key(|desc| builtin_plugin_order(&desc.id));
+    descriptors
 }

@@ -6,7 +6,14 @@ use std::fs;
 #[cfg(unix)]
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use subtle::ConstantTimeEq;
+
+static REVISION: AtomicU64 = AtomicU64::new(0);
+
+pub fn revision() -> u64 {
+    REVISION.load(Ordering::Acquire)
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Link {
@@ -37,7 +44,7 @@ fn read_rows<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Vec<T>, String
 }
 
 fn write_rows<T: Serialize>(path: &Path, rows: &[T]) -> Result<(), String> {
-    let parent = path.parent().ok_or("保存先がない")?;
+    let parent = path.parent().ok_or("保存先がありません")?;
     crate::events::ensure_dir(parent).map_err(|e| e.to_string())?;
     let bytes = serde_json::to_vec_pretty(rows).map_err(|e| e.to_string())?;
     crate::events::save_atomic(parent, path, &bytes).map_err(|e| e.to_string())
@@ -58,11 +65,11 @@ fn token() -> Result<String, String> {
             fn SystemFunction036(buf: *mut u8, len: u32) -> u8;
         }
         if unsafe { SystemFunction036(bytes.as_mut_ptr(), bytes.len() as u32) } == 0 {
-            return Err("乱数を取得できない".into());
+            return Err("乱数を取得できません".into());
         }
     }
     #[cfg(not(any(unix, windows)))]
-    return Err("乱数を取得できない".into());
+    return Err("乱数を取得できません".into());
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
@@ -82,7 +89,9 @@ fn now_ms() -> u64 {
 }
 
 pub fn issue(name: &str) -> Result<(String, String), String> {
-    issue_at(&home_path("links.json"), name)
+    let registration = issue_at(&home_path("links.json"), name)?;
+    REVISION.fetch_add(1, Ordering::Release);
+    Ok(registration)
 }
 pub fn issue_at(path: &Path, name: &str) -> Result<(String, String), String> {
     let name = name.trim();
@@ -116,7 +125,9 @@ pub fn list() -> Result<Vec<Link>, String> {
     read_rows(&home_path("links.json"))
 }
 pub fn revoke(id: &str) -> Result<(), String> {
-    revoke_at(&home_path("links.json"), id)
+    revoke_at(&home_path("links.json"), id)?;
+    REVISION.fetch_add(1, Ordering::Release);
+    Ok(())
 }
 pub fn revoke_at(path: &Path, id: &str) -> Result<(), String> {
     let mut rows: Vec<Link> = read_rows(path)?;

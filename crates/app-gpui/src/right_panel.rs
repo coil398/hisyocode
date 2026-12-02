@@ -9,7 +9,7 @@ use std::sync::{Arc, Weak};
 use gpui::prelude::*;
 use gpui::{
     div, img, px, rgb, AnyElement, ClickEvent, ClipboardItem, Context, CursorStyle, MouseButton,
-    MouseDownEvent,
+    MouseDownEvent, Window,
 };
 use hisyocode_core::{
     agent::location::Location,
@@ -26,15 +26,17 @@ use hisyocode_core::{
 use super::link_menu::{with_link_actions, LinkItem};
 use crate::remote::{RemoteAgent, RemoteThread};
 use super::{
-    input_field, toolbar_button, toolbar_button_label, toolbar_button_shell, Focus, InputField,
+    input_field, toolbar_button, Focus, InputField,
     RootView, Theme,
 };
-use crate::{session_list, theme::single_line};
-use crate::ui::{icon_button, ButtonVariant, Icon};
+use crate::{session_list, theme::{self, single_line}, ui::{self, icon_button, ButtonVariant, Icon}};
 
 #[path = "hook_panel.rs"]
 mod hooks;
 use hooks::{Disclosure, HookRow};
+
+#[path = "mcp_panel.rs"]
+mod mcp;
 
 #[path = "shell_subagents.rs"]
 mod shell_subagents;
@@ -42,22 +44,28 @@ use shell_subagents::ShellSubagents;
 
 pub(super) use hisyocode_core::ui_prefs::PanelTab;
 
-const TABS: [(PanelTab, &str); 10] = [
+const TABS: [(PanelTab, &str); 11] = [
     (PanelTab::Files, "ファイル"),
     (PanelTab::Diff, "差分"),
     (PanelTab::Browser, "ブラウザ"),
-    (PanelTab::Artifacts, "アーティファクト"),
+    (PanelTab::Artifacts, "成果物"),
     (PanelTab::Subagents, "サブエージェント"),
     (PanelTab::Issue, "Issue"),
     (PanelTab::Pull, "PR"),
     (PanelTab::Actions, "Actions"),
     (PanelTab::Hooks, "フック"),
     (PanelTab::Prompts, "プロンプト"),
+    (PanelTab::Mcp, "MCP"),
 ];
 
 #[derive(Default)]
 pub(super) struct RightPanel {
     pub(super) address: String,
+    pub(super) overflow_open: bool,
+    visible_tab: Option<PanelTab>,
+    reveal: f32,
+    reveal_motion: Option<PanelReveal>,
+    reveal_initialized: bool,
     port_project: Option<PanelSource<ProjectDirectory>>,
     port_read_at: Option<Instant>,
     ports: Option<Result<BTreeMap<u16, String>, String>>,
@@ -67,8 +75,23 @@ pub(super) struct RightPanel {
     shell: ShellSubagents,
     filesystems: session_hooks::Filesystems,
     hooks: HookPanel,
+    mcp: mcp::McpPanel,
     prompts: PromptPanel,
     artifacts: Artifacts,
+}
+
+struct PanelReveal {
+    from: f32,
+    to: f32,
+    started: Instant,
+}
+
+impl PanelReveal {
+    fn fraction(&self, now: Instant) -> f32 {
+        let progress = (now.saturating_duration_since(self.started).as_secs_f32()
+            / theme::MOTION_BASE.as_secs_f32()).min(1.);
+        self.from + (self.to - self.from) * theme::ease_out(progress)
+    }
 }
 
 #[derive(Default)]
@@ -100,7 +123,7 @@ struct ArtifactRow {
     index: usize,
     label: String,
     detail: String,
-    kind: &'static str,
+    glyph: Icon,
     path: Option<PathBuf>,
     thumb: Option<PathBuf>,
     git: bool,
@@ -159,6 +182,49 @@ struct AgySubagents {
     error: Option<io::Error>,
 }
 
+fn panel_tab_selector(tab: PanelTab, index: usize) -> String {
+    match tab {
+        PanelTab::Worker => "right-panel-tab-worker".into(),
+        PanelTab::Hermes => "right-panel-tab-hermes".into(),
+        _ => format!("right-panel-tab-{index}"),
+    }
+}
+
+fn panel_tab_layout(
+    choices: &[(PanelTab, &str)],
+    sizes: &[gpui::Pixels],
+    active: PanelTab,
+    available: gpui::Pixels,
+    control: gpui::Pixels,
+) -> (Vec<usize>, Vec<usize>) {
+    let used = |index: usize| sizes[index] + theme::SP_1;
+    if (0..choices.len()).map(used).fold(px(0.), |sum, size| sum + size) - theme::SP_1 <= available {
+        return ((0..choices.len()).collect(), Vec::new());
+    }
+
+    let capacity = available - control;
+    let mut left = capacity;
+    let mut visible: Vec<_> = (0..choices.len()).take_while(|&index| {
+        let fits = left >= used(index);
+        if fits {
+            left -= used(index);
+        }
+        fits
+    }).collect();
+    if let Some(active) = choices.iter().position(|(tab, _)| *tab == active)
+        .filter(|index| !visible.contains(index))
+    {
+        // Keep the current tab in the strip even when it came from the menu.
+        while left < used(active) {
+            let Some(last) = visible.pop() else { break };
+            left += used(last);
+        }
+        visible.push(active);
+    }
+    let overflow = (0..choices.len()).filter(|index| !visible.contains(index)).collect();
+    (visible, overflow)
+}
+
 fn load_artifacts(
     session: Option<&Session>, location: Option<Location>, remote: bool,
     git: Option<(ProjectDirectory, Vec<(PathBuf, bool)>)>,
@@ -186,13 +252,13 @@ fn load_artifacts(
             } else {
                 project_files::relative_label(&path)
             };
-            let kind = match source {
-                ArtifactSource::Change if !file_view::is_image(&path) => "ファイル",
-                ArtifactSource::Change | ArtifactSource::Image => "画像",
-                ArtifactSource::Attachment => "添付",
+            let glyph = match source {
+                ArtifactSource::Change if !file_view::is_image(&path) => Icon::File,
+                ArtifactSource::Change | ArtifactSource::Image => Icon::Image,
+                ArtifactSource::Attachment => Icon::Download,
             };
             let thumb = full.as_ref().filter(|path| file_view::is_image(path) && path.is_file()).cloned();
-            rows.push(ArtifactRow { index, label, detail, kind, path: full, thumb, git: false });
+            rows.push(ArtifactRow { index, label, detail, glyph, path: full, thumb, git: false });
         }
     }
     if let Some((project, files)) = git {
@@ -204,7 +270,7 @@ fn load_artifacts(
                 let label = project_files::relative_label(&path);
                 rows.push(ArtifactRow {
                     index, detail: label.clone(), label,
-                    kind: if deleted { "削除" } else { "Git" },
+                    glyph: if deleted { Icon::X } else { Icon::FileDiff },
                     path: (!deleted).then_some(path), thumb: None, git: true,
                 });
             }
@@ -214,6 +280,72 @@ fn load_artifacts(
 }
 
 impl RootView {
+    pub(super) fn sync_right_panel_reveal(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let tab = self.panel_tab();
+        let visible = !self.settings.open && !self.usage_page.open;
+        let animate = visible && window.is_window_active() && !theme::reduce_motion(cx);
+        let now = cx.background_executor().now();
+        let state = &mut self.right_panel;
+        let target = if tab.is_some() { 1. } else { 0. };
+        if !state.reveal_initialized || !animate {
+            state.reveal_initialized = true;
+            state.reveal = target;
+            state.reveal_motion = None;
+        } else {
+            if let Some(motion) = &state.reveal_motion {
+                state.reveal = motion.fraction(now);
+            }
+            if state.reveal == target {
+                state.reveal_motion = None;
+            } else {
+                if state.reveal_motion.as_ref().is_none_or(|motion| motion.to != target) {
+                    state.reveal_motion = Some(PanelReveal { from: state.reveal, to: target, started: now });
+                }
+                window.request_animation_frame();
+            }
+        }
+        if tab.is_some() || state.reveal_motion.is_none() {
+            state.visible_tab = tab;
+        }
+        if tab.is_none() || !visible {
+            state.overflow_open = false;
+        }
+    }
+
+    pub(super) fn sync_right_panel_content(&mut self, window: &Window, cx: &mut Context<Self>) {
+        // Keep the current tab's data until the clip reaches zero on close.
+        if self.panel_tab().is_none() && self.right_panel.visible_tab.is_some() {
+            return;
+        }
+        self.sync_project_files(cx);
+        self.sync_artifacts(cx);
+        self.sync_session_hooks(cx);
+        self.sync_session_prompts(cx);
+        self.sync_session_mcp(cx);
+        if !self.desktop_services || window.is_window_active() {
+            if !self.settings.open && !self.usage_page.open {
+                self.sync_browser_ports(cx);
+                self.sync_agy_subagents(cx);
+                self.sync_shell_subagents(cx);
+            }
+            self.sync_github(cx);
+        }
+    }
+
+    pub(super) fn rendered_right_panel_tab(&self) -> Option<PanelTab> {
+        self.panel_tab().or(self.right_panel.visible_tab)
+    }
+
+    pub(super) fn right_panel_fraction(&self) -> f32 {
+        if self.right_panel.reveal_initialized {
+            self.right_panel.reveal
+        } else if self.panel_tab().is_some() {
+            1.
+        } else {
+            0.
+        }
+    }
+
     pub(super) fn render_right_panel_toggle(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::current();
         let open = self.panel_tab().is_some();
@@ -236,78 +368,74 @@ impl RootView {
         &self,
         tab: PanelTab,
         width: f32,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = Theme::current();
-        let mut tabs = TABS
-            .into_iter()
-            .enumerate()
-            .map(|(index, (item, label))| {
-                toolbar_button_shell(("right-panel-tab", index), label, label, theme)
-                    .debug_selector(move || format!("right-panel-tab-{index}"))
-                    .min_w_0()
-                    .px_1()
-                    .when(item == tab, |button| {
-                        button.bg(rgb(theme.bg[2]))
-                            .text_color(rgb(theme.fg[0]))
-                    })
-                    .child(toolbar_button_label(label).when(item == tab, |label| {
-                        label.font_weight(gpui::FontWeight::SEMIBOLD)
-                    }))
-                    .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
-                        if root.panel_tab() != Some(item) {
-                            root.show_panel_tab(item);
-                        }
-                        cx.notify();
-                    }))
-            })
-            .collect::<Vec<_>>();
+        let mut choices = TABS.to_vec();
         if self.is_agy_panel_session() {
-            tabs.push(
-                toolbar_button_shell(
-                    "right-panel-tab-worker",
-                    "ワーカー",
-                    "Antigravity ワーカーの様子",
-                    theme,
-                )
-                .debug_selector(|| "right-panel-tab-worker".into())
-                .min_w_0()
-                .px_1()
-                .when(tab == PanelTab::Worker, |button| {
-                    button.bg(rgb(theme.bg[2])).text_color(rgb(theme.fg[0]))
-                })
-                .child(toolbar_button_label("ワーカー").when(
-                    tab == PanelTab::Worker,
-                    |label| label.font_weight(gpui::FontWeight::SEMIBOLD),
-                ))
-                .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
-                    if root.panel_tab() != Some(PanelTab::Worker) {
-                        root.show_panel_tab(PanelTab::Worker);
-                    }
-                    cx.notify();
-                })),
-            );
+            choices.push((PanelTab::Worker, "ワーカー"));
         }
         if self.hermes.enabled() || self.displaying_hermes() || tab == PanelTab::Hermes {
-            tabs.push(
-                toolbar_button_shell("right-panel-tab-hermes", "Hermes", "Hermes メニュー", theme)
-                    .debug_selector(|| "right-panel-tab-hermes".into())
-                    .min_w_0()
-                    .px_1()
-                    .when(tab == PanelTab::Hermes, |button| {
-                        button
-                            .bg(rgb(theme.bg[2]))
-                            .text_color(rgb(theme.fg[0]))
-                    })
-                    .child(toolbar_button_label("Hermes").when(tab == PanelTab::Hermes, |label| {
-                        label.font_weight(gpui::FontWeight::SEMIBOLD)
-                    }))
-                    .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
-                        root.open_hermes_panel();
-                        cx.notify();
-                    })),
-            );
+            choices.push((PanelTab::Hermes, "Hermes"));
         }
+
+        let rem = window.rem_size();
+        let mut text = window.text_style();
+        text.font_weight = gpui::FontWeight::MEDIUM;
+        let sizes: Vec<_> = choices.iter().map(|(_, label)| {
+            let run = text.to_run(label.len());
+            window.text_system()
+                .shape_line((*label).into(), theme::TEXT_SM.to_pixels(rem), &[run], None)
+                .width.ceil() + theme::SP_2 * 2. + theme::SP_HALF
+        }).collect();
+        let control = theme::CONTROL_SM_H.to_pixels(rem);
+        let available = px(width) - theme::SP_2 * 2. - control - theme::SP_1 - px(1.);
+        let (visible, overflow) = panel_tab_layout(&choices, &sizes, tab, available, control);
+        let strip = ui::tabs("right-panel-tabs", theme);
+        let tabs = visible.into_iter().map(|index| {
+            let (item, label) = choices[index];
+            let selector = panel_tab_selector(item, index);
+            strip.item(("right-panel-tab", index), label, item == tab, true)
+                .w(sizes[index]).flex_shrink_0()
+                .debug_selector(move || selector.clone())
+                .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                    root.select_right_panel_tab(item);
+                    cx.notify();
+                }))
+        });
+        let tabs = strip.row(tabs).flex_1().min_w_0();
+        let other = (!overflow.is_empty()).then(|| {
+            let open = self.right_panel.overflow_open;
+            icon_button("right-panel-more", Icon::Ellipsis, "その他", ButtonVariant::Ghost, open, true, theme)
+                .debug_selector(|| "right-panel-more".into())
+                .relative()
+                .tab_index(0)
+                .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
+                    root.right_panel.overflow_open = !root.right_panel.overflow_open;
+                    cx.notify();
+                }))
+                .when(open, |trigger| trigger.child(ui::trigger_popover(
+                    gpui::Corner::TopRight,
+                    ui::popover_surface(theme).id("right-panel-more-menu")
+                        .w(theme::MENU_W_MIN).p(theme::SP_1)
+                        .flex().flex_col().overflow_y_scroll()
+                        .children(overflow.into_iter().map(|index| {
+                            let (item, label) = choices[index];
+                            let selector = panel_tab_selector(item, index);
+                            ui::menu_row(("right-panel-more-item", index), None, label, item == tab, true, theme)
+                                .tab_index(0)
+                                .debug_selector(move || selector.clone())
+                                .on_click(cx.listener(move |root, _: &ClickEvent, window, cx| {
+                                    cx.stop_propagation();
+                                    root.select_right_panel_tab(item);
+                                    root.ensure_focus(cx).focus(window);
+                                    cx.notify();
+                                }))
+                        })),
+                    None,
+                )))
+        });
         let body = match tab {
             PanelTab::Files => self.render_project_files(cx),
             PanelTab::Diff => self.render_diff_panel(cx),
@@ -316,6 +444,7 @@ impl RootView {
             PanelTab::Subagents => self.render_subagents_tab(theme, cx),
             PanelTab::Hooks => self.render_hooks_tab(theme, cx),
             PanelTab::Prompts => self.render_prompts_tab(theme, cx),
+            PanelTab::Mcp => self.render_mcp_tab(theme, cx),
             PanelTab::Worker => self.render_agy_worker_tab(theme, cx),
             PanelTab::Issue | PanelTab::Pull | PanelTab::Actions => self.render_github_tab(tab, theme, cx),
             PanelTab::Hermes => self.render_hermes_right_panel(theme, cx),
@@ -331,44 +460,38 @@ impl RootView {
             .flex_col()
             .flex_shrink_0()
             .bg(rgb(theme.bg[0]))
-            .border_l_1()
-            .border_color(rgb(theme.line))
+            .child(div().absolute().left_0().top_0().bottom_0().w(px(1.)).bg(rgb(theme.line)))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
                     .flex_shrink_0()
-                    .min_h(crate::theme::TOPBAR_H)
-                    .gap_1()
-                    .pl_2()
-                    .pr_2()
-                    .py_1()
+                    .h(theme::TOPBAR_H)
+                    .gap(theme::SP_1)
+                    .px(theme::SP_2)
                     .border_b_1()
                     .border_color(rgb(theme.line))
+                    .child(tabs)
+                    .children(other)
                     .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .flex_1()
-                            .min_w_0()
-                            .items_center()
-                            .gap_1()
-                            .children(tabs),
-                    )
-                    .child(
-                        crate::ui::icon_close_button("right-panel-close", theme)
+                        crate::ui::icon_close_button("right-panel-close", "パネルを閉じる", theme)
                             .debug_selector(|| "right-panel-close".into())
-                            .tooltip(crate::theme::tooltip("パネルを閉じる"))
-                            .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
+                            .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
                                 if let Some(tab) = root.panel_tab() {
                                     let _ = root.toggle_panel_tab(tab);
+                                    root.ensure_focus(cx).focus(window);
                                     cx.notify();
                                 }
                             })),
                     ),
             )
-            .child(body)
+            .child(ui::surface_motion(
+                ("right-panel-body", tab as usize),
+                div().flex().flex_col().flex_1().min_w_0().min_h_0().child(body),
+                theme::MOTION_FAST,
+                px(0.),
+            ))
             .child(
                 div()
                     .id("right-panel-resize")
@@ -377,7 +500,7 @@ impl RootView {
                     .top_0()
                     .bottom_0()
                     .left_0()
-                    .w(px(5.))
+                    .w(theme::SP_1)
                     .cursor(CursorStyle::ResizeLeftRight)
                     .hover(|edge| edge.bg(rgb(theme.line_strong)))
                     .on_mouse_down(
@@ -388,6 +511,15 @@ impl RootView {
                     ),
             )
             .into_any_element()
+    }
+
+    fn select_right_panel_tab(&mut self, tab: PanelTab) {
+        self.right_panel.overflow_open = false;
+        if tab == PanelTab::Hermes {
+            self.open_hermes_panel();
+        } else if self.panel_tab() != Some(tab) {
+            self.show_panel_tab(tab);
+        }
     }
 
     fn panel_key(&self) -> Option<ThreadKey> {
@@ -624,11 +756,14 @@ impl RootView {
     }
 
     fn render_prompts_tab(&self, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
-        let mut body = panel_scroll("session-prompts").gap_1();
-        let Some(thread) = self.panel_key() else { return body.into_any_element() };
+        let empty = || ui::empty_message(Some("プロンプトはまだありません".into()), theme).into_any_element();
+        let mut body = panel_scroll("session-prompts").gap(theme::SP_1);
+        let Some(thread) = self.panel_key() else {
+            return empty();
+        };
         let state = &self.right_panel.prompts;
         if state.error {
-            body = body.child(panel_message("指示文を読めない", theme));
+            body = body.child(panel_message("指示文を読めません", theme));
         }
         let data = &state.data;
         if !data.instructions.is_empty() {
@@ -662,12 +797,15 @@ impl RootView {
                 }
             }
         }
-        if turns.is_empty() {
-            if !state.error && state.checked_at.is_some() && data.instructions.is_empty() {
-                body = body.child(panel_message("記録なし", theme)
-                    .debug_selector(|| "prompt-no-records".into()));
-            }
-        } else {
+        if turns.is_empty() && data.instructions.is_empty() && !state.error {
+            return if self.right_panel.prompts.reading {
+                ui::empty_message(Some("読み込み中".into()), theme).into_any_element()
+            } else {
+                ui::empty_message(Some("プロンプトはまだありません".into()), theme)
+                    .debug_selector(|| "prompt-no-records".into()).into_any_element()
+            };
+        }
+        if !turns.is_empty() {
             body = body.child(prompt_heading("prompt-turns", "ターンごとの追加プロンプト", theme));
             for (number, (timestamp, prompts)) in turns {
                 let key = (thread.clone(), format!("prompt-turn:{number}"));
@@ -944,7 +1082,7 @@ impl RootView {
             .map(thread_details::thread_urls)
             .unwrap_or_default();
         let mut rows = panel_scroll("browser-links")
-            .child(panel_heading("会話のリンク", theme))
+            .when(!urls.is_empty(), |rows| rows.child(panel_heading("会話のリンク", theme)))
             .children(
                 urls.into_iter()
                     .enumerate()
@@ -959,19 +1097,16 @@ impl RootView {
                         )
                     })
                     .collect::<Vec<_>>(),
-            )
-            .when(!self.terminal_remote() || self.right_panel.port_project.is_some(), |rows| {
-                rows.child(panel_heading("開発サーバー", theme))
-            });
+            );
         if self.right_panel.port_project.is_some() {
             match &self.right_panel.ports {
                 None if self.right_panel.port_reading => {
-                    rows = rows.child(panel_message("確認中…", theme));
+                    rows = rows.child(panel_message("開発サーバーを確認中", theme));
                 }
                 None => {}
-                Some(Err(_)) => rows = rows.child(panel_message("ポートを確認できない", theme)),
-                Some(Ok(ports)) => {
-                    rows = rows.children(
+                Some(Err(_)) => rows = rows.child(panel_message("ポートを確認できません", theme)),
+                Some(Ok(ports)) if !ports.is_empty() => {
+                    rows = rows.child(panel_heading("開発サーバー", theme)).children(
                         ports
                             .iter()
                             .map(|(port, url)| {
@@ -992,6 +1127,7 @@ impl RootView {
                             .collect::<Vec<_>>(),
                     )
                 }
+                Some(Ok(_)) => {}
             }
         }
         div()
@@ -1004,32 +1140,19 @@ impl RootView {
                 div()
                     .flex()
                     .items_center()
-                    .gap_1()
-                    .mx_2()
-                    .mb_2()
+                    .gap(theme::SP_2)
+                    .mx(theme::SP_3)
+                    .my(theme::SP_2)
                     .flex_shrink_0()
                     .child(
-                        div()
-                            .id("browser-address")
-                            .min_w_0()
-                            .flex_1()
-                            .px_2()
-                            .py_1()
-                            .rounded(crate::theme::R_SM)
-                            .border_1()
-                            .cursor_text()
-                            .bg(rgb(theme.card))
-                            .border_color(rgb(if self.focus == Focus::BrowserAddress {
-                                theme.ring
-                            } else {
-                                theme.line_strong
-                            }))
-                            .cursor_text()
+                        ui::input_shell("browser-address", self.focus == Focus::BrowserAddress, false, theme)
+                            .min_w_0().flex_1().h(theme::CONTROL_H)
+                            .px(theme::SP_2).flex().items_center()
                             .child(input_field(
                                 &self.text_input,
                                 InputField::BrowserAddress,
                                 &self.right_panel.address,
-                                "ブラウザで開く URL",
+                                "URL",
                                 cx,
                             ))
                             .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
@@ -1039,7 +1162,8 @@ impl RootView {
                             })),
                     )
                     .child(
-                        toolbar_button("browser-open-address", "開く", "URL を開く", theme)
+                        ui::compact_button("browser-open-address", "開く", ButtonVariant::Secondary, false, true, theme)
+                            .tooltip(theme::tooltip("URL を開く"))
                             .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
                                 root.last_error = root.open_browser_address().err();
                                 cx.notify();
@@ -1132,17 +1256,18 @@ impl RootView {
         for row in &artifacts.rows {
             if section != Some(row.git) {
                 section = Some(row.git);
-                let label = if row.git { "作業ツリーの変更" } else { "スレッドの成果物" };
+                let label = if row.git { "作業ツリーの変更" } else { "成果物" };
                 list = list.child(panel_heading(label, theme));
             }
             let id = if row.git { "git-artifact" } else { "thread-artifact" };
-            let mut item = artifact_row((id, row.index), row.label.clone(), row.detail.clone(), row.kind, theme)
+            let mut item = artifact_row((id, row.index), row.label.clone(), row.detail.clone(), row.glyph, row.path.is_some(), theme)
                 .when_some(row.thumb.clone(), |row, path| {
-                    row.child(img(path).w_full().h(px(96.)).object_fit(gpui::ObjectFit::Contain))
+                    row.child(div().image_cache(crate::ui::file_image_cache(&path)).w_full().h(theme::SP_12 * 2.)
+                        .child(img(path).size_full().object_fit(gpui::ObjectFit::Contain)))
                 });
             if let Some(path) = row.path.clone() {
                 let git = row.git;
-                item = item.cursor_pointer().hover(|row| row.bg(rgb(theme.bg[2])))
+                item = item
                     .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
                         if !root.current_artifact_rows(generation) {
                             return;
@@ -1225,7 +1350,7 @@ impl RootView {
             let message = if agy.reading && agy.checked_at.is_none() {
                 Some("読み込み中…")
             } else if agy.error.is_some() {
-                Some("サブエージェントを読み込めない")
+                Some("サブエージェントを読み込めません")
             } else {
                 None
             };
@@ -1236,9 +1361,9 @@ impl RootView {
 
         let elapsed = |status: RowStatus, start: Option<Timestamp>, end: Option<Timestamp>| {
             if let Some(start) = start.filter(|_| status == RowStatus::Running) {
-                self.elapsed_label(start, super::live_duration::Format::Japanese)
+                Some(self.elapsed_label(start, super::live_duration::Format::Japanese))
             } else {
-                div().flex_shrink_0().child(elapsed_time(start, end))
+                elapsed_time(start, end).map(|time| div().flex_shrink_0().child(time))
             }
         };
         let mut children: Vec<_> = children.into_values().collect();
@@ -1281,7 +1406,7 @@ impl RootView {
             let status = provider_status(report.status);
             let key = (parent_key.clone(), report.id.clone());
             let expanded = self.right_panel.expanded.contains(&key);
-            let title = report.title.as_deref().unwrap_or(&report.id);
+            let title = report.title.as_deref().filter(|title| !title.is_empty()).unwrap_or("サブエージェント");
             let row = subagent_row(
                     ("provider-child", index),
                     title,
@@ -1311,8 +1436,8 @@ impl RootView {
         for child in agy_children {
             let status = provider_status(child.status(self.sidebar.now_ms, parent_running));
             let transcript = &child.transcript;
-            let title = [&child.role, &child.type_name, &child.id].into_iter()
-                .map(|label| label.trim()).find(|label| !label.is_empty()).unwrap_or(&child.id);
+            let title = [&child.role, &child.type_name].into_iter()
+                .map(|label| label.trim()).find(|label| !label.is_empty()).unwrap_or("サブエージェント");
             let model = transcript.model.as_deref().unwrap_or("Antigravity");
             let activity = transcript.items.last().and_then(session_list::item_text).unwrap_or_default();
             let key = (parent_key.clone(), child.id.clone());
@@ -1336,7 +1461,7 @@ impl RootView {
                 _ => status.label(),
             };
             let duration = child.started_at.filter(|_| status == RowStatus::Running || child.finished_at.is_some())
-                .map(|start| elapsed(status, Some(start), child.finished_at));
+                .and_then(|start| elapsed(status, Some(start), child.finished_at));
             let mut row = subagent_row(
                 ("shell-child", index), &child.title,
                 (provider, child.model.as_deref().unwrap_or_else(|| crate::live::provider_label(provider))),
@@ -1377,9 +1502,9 @@ impl RootView {
             let message = if agy.reading && agy.checked_at.is_none() {
                 "読み込み中…"
             } else if agy.error.is_some() {
-                "ワーカーの記録を読めない"
+                "ワーカーの記録を読めません"
             } else {
-                "まだ記録がない"
+                "まだ記録がありません"
             };
             return rows.child(panel_message(message, theme)).into_any_element();
         };
@@ -1404,7 +1529,7 @@ impl RootView {
         let parent_key = self.panel_key().unwrap_or_else(|| ThreadKey::of(parent));
 
         if agy.error.is_some() {
-            rows = rows.child(panel_message("ワーカーの記録を更新できない", theme));
+            rows = rows.child(panel_message("ワーカーの記録を更新できません", theme));
         }
         rows = rows.child(worker_summary_card(
             worker,
@@ -1490,7 +1615,7 @@ impl RootView {
                                     "{} · {} ステップ · {}",
                                     run.model,
                                     run.steps,
-                                    elapsed_time(run.started_at, run.updated_at),
+                                    elapsed_time(run.started_at, run.updated_at).unwrap_or_default(),
                                 ))
                                 .flex_1()
                                 .text_size(crate::theme::TEXT_XS)
@@ -1539,7 +1664,7 @@ fn worker_summary_card(
     if let Some(model) = &worker.current_model {
         step_summary = format!("{model} · {step_summary}");
     }
-    let updated = worker.updated_at.map(|at| format!("更新 {}前", elapsed_time(Some(at), Some(now))));
+    let updated = elapsed_time(worker.updated_at, Some(now)).map(|time| format!("更新 {time}前"));
     let switches = worker.orchestrator.then(|| format!("引き継ぎ {} · 差し戻し {}", worker.handoffs, worker.handbacks));
     let meta = updated.into_iter().chain(switches).collect::<Vec<_>>().join(" · ");
     div()
@@ -1608,11 +1733,11 @@ fn worker_steps_card(steps: &[agy::WorkStep], theme: Theme) -> gpui::Stateful<gp
         )
         .children(steps.iter().enumerate().map(|(index, step)| {
             let (mark, mark_color, text_color) = match step.status {
-                agy::StepStatus::Done => ("✓", theme.success, theme.fg[1]),
-                agy::StepStatus::InProgress => ("●", theme.accent, theme.fg[0]),
-                agy::StepStatus::Failed => ("×", theme.danger, theme.danger),
-                agy::StepStatus::Skipped => ("−", theme.fg[2], theme.fg[2]),
-                agy::StepStatus::Pending => ("○", theme.fg[2], theme.fg[1]),
+                agy::StepStatus::Done => (Some(Icon::Check), theme.success, theme.fg[1]),
+                agy::StepStatus::InProgress => (Some(Icon::LoaderCircle), theme.info, theme.fg[0]),
+                agy::StepStatus::Failed => (Some(Icon::X), theme.danger, theme.danger),
+                agy::StepStatus::Skipped => (Some(Icon::Minus), theme.fg[2], theme.fg[2]),
+                agy::StepStatus::Pending => (None, theme.fg[2], theme.fg[1]),
             };
             div()
                 .id(("agy-worker-step", index))
@@ -1620,7 +1745,9 @@ fn worker_steps_card(steps: &[agy::WorkStep], theme: Theme) -> gpui::Stateful<gp
                 .items_start()
                 .gap_2()
                 .text_size(crate::theme::TEXT_XS)
-                .child(div().flex_shrink_0().text_color(rgb(mark_color)).child(mark))
+                .child(div().size(px(14.)).flex_shrink_0().flex().items_center().justify_center()
+                    .when_some(mark, |slot, mark| slot.child(crate::ui::icon(mark, px(14.), mark_color)))
+                    .when(mark.is_none(), |slot| slot.child(crate::theme::dot(mark_color))))
                 .child(
                     div()
                         .flex_1()
@@ -1715,7 +1842,9 @@ fn worker_handoff_card(
     let step = handoff.step_index.saturating_add(1);
     let mut meta = format!("ステップ {step}");
     if let Some(at) = handoff.at {
-        meta.push_str(&format!(" · {}前", elapsed_time(Some(at), Some(now))));
+        if let Some(time) = elapsed_time(Some(at), Some(now)) {
+            meta.push_str(&format!(" · {time}前"));
+        }
     }
     div()
         .id(id)
@@ -1813,10 +1942,8 @@ fn format_compact_tokens(count: u64) -> String {
 }
 
 fn prompt_heading(id: &'static str, title: impl Into<gpui::SharedString>, theme: Theme) -> gpui::Div {
-    div().debug_selector(move || id.into())
-        .flex_shrink_0().mt_2().text_size(crate::theme::TEXT_XS)
-        .font_weight(gpui::FontWeight::SEMIBOLD).text_color(rgb(theme.fg[1]))
-        .child(title.into())
+    ui::section_heading(title, theme).debug_selector(move || id.into())
+        .flex_shrink_0().mt(theme::SP_2)
 }
 
 fn prompt_row<'a>(
@@ -1829,7 +1956,6 @@ fn prompt_row<'a>(
     cx: &mut Context<RootView>,
 ) -> gpui::Div {
     let open = root.right_panel.expanded.contains(&key);
-    let icon = if open { Icon::ChevronDown } else { Icon::ChevronRight };
     let mut blocks = 0;
     let tokens = text.clone().map(|(_, block)| {
         blocks += 1;
@@ -1838,14 +1964,15 @@ fn prompt_row<'a>(
     let header = crate::ui::button_shell(gpui::SharedString::from(key.1.clone()), ButtonVariant::Ghost, false, true, theme)
         .debug_selector(move || selector.into())
         .w_full().min_w_0().justify_start().gap_1()
-        .child(crate::ui::icon(icon, px(12.), theme.fg[1]).flex_shrink_0())
+        .child(ui::animated_disclosure_icon(open, theme::SP_2 + theme::SP_1_5, theme.fg[1]))
         .child(single_line(title.clone()).min_w_0().flex_1().text_size(crate::theme::TEXT_XS))
         .when(blocks > 0, |header| header.child(prompt_token_label(tokens, theme)))
         .tooltip(crate::theme::tooltip(title));
+    let motion_id = gpui::SharedString::from(format!("prompt-content-{}", key.1));
     div().flex().flex_col().flex_shrink_0().min_w_0()
         .child(expandable_panel_row(header, key, cx))
-        .when(open, |row| row.child(
-            panel_row_text(format!("{selector}-text"), theme)
+        .when(open, |row| row.child(ui::surface_motion(
+            motion_id, panel_row_text(format!("{selector}-text"), theme)
                 .children(text.map(|(event, part)| {
                     div().flex().flex_col().min_w_0()
                         .when_some(event, |row, event| row.child(
@@ -1856,7 +1983,8 @@ fn prompt_row<'a>(
                         .when(blocks > 1, |block| block.child(prompt_token_label(approximate_prompt_tokens(part), theme)))
                         .child(div().min_w_0().child(part.to_owned()))
                 })),
-        ))
+            theme::MOTION_BASE, px(0.),
+        )))
 }
 
 fn approximate_prompt_tokens(text: &str) -> u64 {
@@ -1899,9 +2027,10 @@ fn expandable_panel_row(
 
 fn agy_subagent_detail(child: &agy::Child, now: Timestamp, theme: Theme) -> gpui::Div {
     let transcript = &child.transcript;
-    let activity = transcript.updated_at.map_or_else(|| "最終更新 不明".into(), |at| {
-        format!("最終更新 {}前", elapsed_time(Some(at), Some(now)))
-    });
+    let activity = elapsed_time(transcript.updated_at, Some(now)).map(|time| format!("更新 {time}前"));
+    let steps = (transcript.steps > 0).then(|| format!("{} ステップ", transcript.steps));
+    let meta = Some(child.type_name.as_str()).filter(|kind| !kind.is_empty()).into_iter()
+        .chain(steps.as_deref()).chain(activity.as_deref()).collect::<Vec<_>>().join(" · ");
     let id = child.id.clone();
     div()
         .debug_selector(move || format!("agy-child-detail-{id}"))
@@ -1910,7 +2039,7 @@ fn agy_subagent_detail(child: &agy::Child, now: Timestamp, theme: Theme) -> gpui
         .gap_1()
         .min_w_0()
         .text_color(rgb(theme.fg[1]))
-        .child(format!("{} · {} ステップ · {activity}", child.type_name, transcript.steps))
+        .when(!meta.is_empty(), |detail| detail.child(meta))
         .when(!transcript.task.is_empty(), |detail| detail.child(transcript.task.clone()))
         .children(transcript.items.iter().filter_map(|item| match item {
             TurnItem::OtherTool { name } => Some(format!("ツール · {name}")),
@@ -1927,21 +2056,16 @@ pub(super) fn panel_scroll(id: &'static str) -> gpui::Stateful<gpui::Div> {
         .min_h_0()
         .min_w_0()
         .overflow_y_scroll()
-        .px_2()
-        .pb_2()
+        .px(theme::SP_3)
+        .pb(theme::SP_2)
 }
 
 fn panel_message(text: &'static str, theme: Theme) -> gpui::Div {
-    div()
-        .px_2()
-        .py_2()
-        .text_size(crate::theme::TEXT_XS)
-        .text_color(rgb(theme.fg[1]))
-        .child(text)
+    div().py(theme::SP_2).text_size(theme::TEXT_SM).text_color(rgb(theme.fg[2])).child(text)
 }
 
 fn panel_heading(text: &'static str, theme: Theme) -> gpui::Div {
-    panel_message(text, theme).font_weight(gpui::FontWeight::SEMIBOLD)
+    ui::section_heading(text, theme).pt(theme::SP_2).pb(theme::SP_1)
 }
 
 fn browser_link(
@@ -1955,27 +2079,19 @@ fn browser_link(
     let open = url.clone();
     let copy = url.clone();
     let item = LinkItem::web(url.clone(), url.clone());
-    let row = div()
-        .id(id)
+    let row = div().id(id)
         .debug_selector(move || selector.clone())
-        .w_full()
-        .flex()
-        .items_center()
-        .gap_1()
-        .px_2()
-        .py_1()
-        .rounded(crate::theme::R_SM)
-        .cursor_pointer()
-        .hover(|style| style.bg(rgb(theme.bg[2])))
+        .w_full().h(theme::CONTROL_H).flex().items_center().gap(theme::SP_1)
         .child(
             single_line(label)
                 .flex_1()
-                .text_color(rgb(theme.accent))
+                .text_color(rgb(theme.fg[0]))
                 .id("browser-link-url")
                 .tooltip(crate::theme::tooltip(url)),
         )
         .child(
-            toolbar_button("browser-open", "開く", "システムブラウザで開く", theme).on_click(
+            ui::compact_button("browser-open", "開く", ButtonVariant::Secondary, false, true, theme)
+                .tooltip(theme::tooltip("システムブラウザで開く")).on_click(
                 cx.listener(move |root, _: &ClickEvent, _, cx| {
                     root.last_error = hisyocode_core::sys::open_url(&open).err();
                     cx.notify();
@@ -1986,7 +2102,7 @@ fn browser_link(
             toolbar_button("browser-copy", "コピー", "URL をコピー", theme).on_click(
                 cx.listener(move |root, _: &ClickEvent, _, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
-                    root.fill.note("URL をコピーした");
+                    root.fill.note("URL をコピーしました");
                     cx.notify();
                 }),
             ),
@@ -1998,32 +2114,18 @@ fn artifact_row(
     id: impl Into<gpui::ElementId>,
     label: String,
     detail: String,
-    kind: &'static str,
+    glyph: Icon,
+    enabled: bool,
     theme: Theme,
 ) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id)
-        .w_full()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .px_2()
-        .py_1()
-        .rounded(crate::theme::R_SM)
-        .tooltip(crate::theme::tooltip(detail))
+    ui::menu_row_shell(id, enabled, theme)
+        .h_auto().min_h(theme::CONTROL_H)
+        .flex_col().items_start()
+        .tooltip(theme::tooltip(detail))
         .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(single_line(label).flex_1())
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .text_size(crate::theme::TEXT_XS)
-                        .text_color(rgb(theme.fg[1]))
-                        .child(kind),
-                ),
+            div().h(theme::CONTROL_H).flex().items_center().gap(theme::SP_2)
+                .child(ui::icon(glyph, theme::SP_2 + theme::SP_1_5, theme.fg[1]))
+                .child(single_line(label).flex_1().min_w_0().text_color(rgb(theme.fg[0]))),
         )
 }
 
@@ -2032,38 +2134,32 @@ fn subagent_row(
     title: &str,
     (provider_id, provider_label): (&str, &str),
     badge: gpui::Stateful<gpui::Div>,
-    elapsed: impl Into<Option<gpui::Div>>,
+    elapsed: Option<gpui::Div>,
     activity: &str,
     theme: Theme,
 ) -> gpui::Stateful<gpui::Div> {
     let activity = activity
         .lines()
         .find(|line| !line.trim().is_empty());
-    div()
-        .id(id)
-        .w_full()
-        .min_w_0()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .px_2()
-        .py_2()
-        .rounded(crate::theme::R_SM)
-        .hover(|row| row.bg(rgb(theme.bg[2])))
-        .child(single_line(title.to_owned()).font_weight(gpui::FontWeight::SEMIBOLD))
+    ui::menu_row_shell(id, true, theme)
+        .h_auto().min_h(theme::CONTROL_H).min_w_0()
+        .flex_col().items_start().justify_center().gap(theme::SP_1)
+        .px(theme::SP_2).py(theme::SP_2)
+        .child(single_line(title.to_owned()).w_full().text_color(rgb(theme.fg[0])))
         .child(
             div()
                 .flex()
+                .w_full()
                 .items_center()
-                .gap_2()
-                .children(crate::ui::provider_logo(provider_id, px(14.)))
+                .gap(theme::SP_1_5)
+                .children(ui::provider_logo(provider_id, theme::SP_2 + theme::SP_1_5))
                 .child(
-                    div().flex().items_center().min_w_0().gap_1()
+                    div().flex().items_center().min_w_0().whitespace_nowrap()
                         .flex_1()
                         .text_size(crate::theme::TEXT_XS)
                         .text_color(rgb(theme.fg[1]))
                         .child(single_line(provider_label.to_owned()))
-                        .when_some(elapsed.into(), |label, elapsed| label.child("·").child(elapsed)),
+                        .when_some(elapsed, |label, elapsed| label.child(" · ").child(elapsed)),
                 )
                 .child(badge),
         )
@@ -2074,19 +2170,22 @@ fn subagent_row(
         ))
 }
 
-fn elapsed_time(start: Option<Timestamp>, end: Option<Timestamp>) -> String {
-    let Some(seconds) = start
-        .zip(end)
-        .map(|(start, end)| end.saturating_sub(start) / 1000)
-    else {
-        return "経過不明".into();
-    };
-    if seconds < 60 {
-        format!("{seconds}秒")
+fn elapsed_time(start: Option<Timestamp>, end: Option<Timestamp>) -> Option<String> {
+    let seconds = end?.saturating_sub(start?) / 1000;
+    if seconds == 0 {
+        None
+    } else if seconds < 60 {
+        Some(format!("{seconds}秒"))
     } else if seconds < 3600 {
-        format!("{}分{}秒", seconds / 60, seconds % 60)
+        let remainder = seconds % 60;
+        Some(if remainder == 0 { format!("{}分", seconds / 60) } else {
+            format!("{}分{remainder}秒", seconds / 60)
+        })
     } else {
-        format!("{}時間{}分", seconds / 3600, (seconds / 60) % 60)
+        let remainder = (seconds / 60) % 60;
+        Some(if remainder == 0 { format!("{}時間", seconds / 3600) } else {
+            format!("{}時間{remainder}分", seconds / 3600)
+        })
     }
 }
 
@@ -2110,6 +2209,35 @@ mod tests {
             path: format!(r"\\wsl.localhost\Ubuntu\home\fixture\.claude\projects\fixture\{id}.jsonl"),
             ..Default::default()
         })
+    }
+
+    #[gpui::test]
+    fn mcp_tab_lists_servers_the_selected_session_loads(cx: &mut gpui::TestAppContext) {
+        let project = tempfile::tempdir().unwrap();
+        fs::write(
+            project.path().join(".mcp.json"),
+            r#"{"mcpServers":{"fixture-server":{"command":"fixture-mcp","args":["--stdio"],"env":{"SECRET":"hidden"}}}}"#,
+        ).unwrap();
+        let cwd = project.path().to_owned();
+        let (view, cx) = cx.add_window_view(move |_, _| {
+            let mut claude = session("claude", "Claude", TurnStatus::Completed);
+            claude.agent = AgentKind::Claude;
+            claude.cwd = Some(cwd);
+            let mut root = RootView::with_sessions(vec![claude]);
+            root.list.select(0);
+            root.show_panel_tab(PanelTab::Mcp);
+            root
+        });
+        cx.simulate_resize(gpui::size(px(1200.), px(720.)));
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        cx.run_until_parked();
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        view.read_with(cx, |root, _| {
+            let rows = root.right_panel.mcp.rows();
+            let row = rows.iter().find(|row| row.server.name == "fixture-server").unwrap();
+            assert_eq!(row.target.as_deref(), Some("fixture-mcp --stdio"));
+        });
+        assert!(cx.debug_bounds("mcp-server").is_some());
     }
 
     #[gpui::test]
@@ -2388,6 +2516,7 @@ mod tests {
 
         let home = temp_home("agy-subagents");
         event_replay::save_meta(&home, &event_replay::ThreadMeta {
+            account_profile: None,
             thread_id: "h-parent".into(),
             agent: "agy".into(),
             cwd: None,
@@ -2470,6 +2599,7 @@ mod tests {
         event_replay::save_meta(
             &home,
             &event_replay::ThreadMeta {
+                account_profile: None,
                 thread_id: "h-agy-worker".into(),
                 agent: "agy".into(),
                 cwd: None,
@@ -2527,9 +2657,13 @@ mod tests {
             root.show_panel_tab(PanelTab::Subagents);
             root.sync_agy_subagents(cx);
         });
+        draw(cx);
+        let more = cx.debug_bounds("right-panel-more").unwrap().center();
+        cx.simulate_click(more, gpui::Modifiers::default());
+        draw(cx);
         let worker_tab = cx
             .debug_bounds("right-panel-tab-worker")
-            .expect("worker tab visible for agy")
+            .expect("worker tab in the overflow menu for agy")
             .center();
         cx.simulate_click(worker_tab, gpui::Modifiers::default());
         draw(cx);

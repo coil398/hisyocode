@@ -10,8 +10,10 @@ path = "src/main.rs"
 
 [dependencies]
 base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["bmp", "png"] }
 gpui.workspace = true
 hisyocode-core.workspace = true
+dirs.workspace = true
 hisyocode-server = { path = "../server" }
 pulldown-cmark = { version = "0.13", default-features = false }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
@@ -22,16 +24,16 @@ serde_json.workspace = true
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
-image = { version = "0.25", default-features = false, features = ["bmp", "png"] }
 gpui = { workspace = true, features = ["test-support"] }
 tempfile = "3"
+raw-window-handle = "0.6"
 
 # macOS では Metal シェーダーを実行時に組む。ビルドに Xcode 本体（metal コンパイラ）を要らなくする。
 [target.'cfg(target_os = "macos")'.dependencies]
 gpui = { workspace = true, features = ["runtime_shaders"] }
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["NSApplication", "NSDockTile", "NSView", "NSWindow"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["NSString"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSAccessibility", "NSApplication", "NSDockTile", "NSImage", "NSResponder", "NSWorkspace", "NSView", "NSWindow"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["NSData", "NSString"] }
 
 [build-dependencies]
 embed-resource = "3.0.12"
@@ -46,7 +48,6 @@ wry = { version = "0.53", default-features = false, features = ["os-webview"] }
 gtk = "0.18"
 
 [target.'cfg(windows)'.dependencies]
-image = { version = "0.25", default-features = false, features = ["bmp", "png"] }
 windows-sys = { version = "0.61", features = [
     "Win32_System_DataExchange",
     "Win32_System_Memory",

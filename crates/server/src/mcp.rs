@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use hisyocode_core::{
     agent::{
         location::Location, AgentEvent, ApprovalDecision, ApprovalKind, ApprovalRequest,
-        ProviderId, SessionStatus, StartParams, Supervisor, ThreadId, ThreadInfo,
+        ProviderId, SessionStatus, StartParams, Supervisor, ThreadId, ThreadInfo, TurnOutcome,
     },
     event_replay::{self, ThreadMeta},
     session::{PermissionMode, Session},
@@ -72,7 +72,7 @@ const TOOLS: [Tool; 9] = [
     },
     Tool {
         name: "approval_respond",
-        description: "承認リクエストへの判断、または質問への回答を送る。全権が必要。",
+        description: "承認リクエストへの判断、または質問への回答を送る。「すべて許可」権限が必要。",
         scope: Scope::Full,
     },
     Tool {
@@ -111,7 +111,9 @@ fn schema(name: &str) -> Value {
                     {"type":"object","properties":{"type":{"const":"wsl"},"distro":{"type":"string"}},"required":["type","distro"]}
                 ]},
                 "provider":{"type":"string"}, "model":{"type":"string"}, "effort":{"type":"string"},
-                "permission_mode":{"enum":["supervised","auto_edits","auto","full_access"]},
+                "account":{"type":"string","description":"アカウント名。空文字で既定アカウント。省略時は親スレッド、なければ同じプロバイダーで前回使ったアカウント、なければ設定の既定"},
+                "parent_thread_id":{"type":"string","description":"このスレッドと同じアカウントで起動する。account を指定したときはそちらを使う"},
+                "permission_mode":{"enum":["supervised","auto_edits","auto_review","auto","full_access"],"description":"auto_review は Codex 専用"},
                 "prompt":{"type":"string","minLength":1}
             }),
             &["provider", "prompt"][..],
@@ -237,7 +239,7 @@ pub(crate) fn rpc(
                 return Some((200, rpc_error(id, -32602, "Unknown tool")));
             };
             if modern && scope < tool.scope {
-                let mut error = rpc_error(id, -32000, "権限がない");
+                let mut error = rpc_error(id, -32000, "権限がありません");
                 error["error"]["data"] = json!({"requiredScope":tool.scope.as_str()});
                 return Some((403, error));
             }
@@ -247,13 +249,13 @@ pub(crate) fn rpc(
                 .unwrap_or_else(|| json!({}));
             let started = Instant::now();
             let output = if scope < tool.scope || !active() {
-                Err("権限がない".into())
+                Err("権限がありません".into())
             } else if !args.is_object() {
                 Err("引数を確認".into())
             } else if let Some(supervisor) = supervisor {
                 call_external(supervisor, home, scope, tool.name, args, remotes, active)
             } else {
-                Err("スレッドに接続できない".into())
+                Err("スレッドに接続できません".into())
             };
             hisyocode_core::dlog::kv(
                 "mcp.tool",
@@ -324,6 +326,10 @@ struct Launch {
     folder: Option<PathBuf>,
     location: Option<Location>,
     provider: String,
+    #[serde(default)]
+    account: Option<String>,
+    #[serde(default)]
+    parent_thread_id: Option<String>,
     model: Option<String>,
     effort: Option<String>,
     permission_mode: Option<LaunchPermission>,
@@ -337,6 +343,7 @@ struct Launch {
 enum LaunchPermission {
     Supervised,
     AutoEdits,
+    AutoReview,
     Auto,
     FullAccess,
 }
@@ -391,9 +398,9 @@ pub(crate) fn call_linked(
     let tool = TOOLS
         .iter()
         .find(|tool| tool.name == request.tool)
-        .ok_or("ツールが見つからない")?;
+        .ok_or("ツールが見つかりません")?;
     if request.scope < tool.scope || !active() {
-        return Err("権限がない".into());
+        return Err("権限がありません".into());
     }
     call(
         supervisor,
@@ -446,7 +453,7 @@ fn call_external(
         .or_else(|| remote_workspace.as_ref().and_then(|w| w.remote.as_deref()))
         .or(explicit_remote.as_deref());
     if let Some(remote_id) = remote {
-        let forward = remotes.ok_or("つないだ PC が見つからない")?;
+        let forward = remotes.ok_or("つないだ PC が見つかりません")?;
         if let Some((_, id)) = &remote_thread {
             args["thread_id"] = json!(id);
         }
@@ -531,14 +538,15 @@ fn call(
                 let provider = event_replay::load_meta(home, &thread_id.0)
                     .map(|meta| ProviderId(meta.agent))
                     .or_else(|| meta.as_ref().map(|(provider, _, _)| provider.clone()))
-                    .ok_or("プロバイダーが見つからない")?;
+                    .ok_or("プロバイダーが見つかりません")?;
                 require_approvals(supervisor, &provider)?;
-                ensure_visible(home, &saved)?;
+                let saved_mode = visible_thread_permission(home, &saved, Some(&thread_id))?;
+                let permission = resumed_permission(scope, saved_mode);
                 let (params, seq) = event_replay::owned_start_params(
                     home,
                     &thread_id,
                     &saved,
-                    PermissionMode::Supervised,
+                    permission,
                     &Default::default(),
                     true,
                 )?;
@@ -549,7 +557,7 @@ fn call(
                 if scope == Scope::Supervised {
                     require_approvals(supervisor, &provider)?;
                     if params.permission_mode != PermissionMode::Supervised {
-                        return Err("監督権限では承認ありのスレッドにしか送れない".into());
+                        return Err("「操作（承認は手動）」権限では承認ありのスレッドにしか送れません".into());
                     }
                 }
             }
@@ -596,17 +604,30 @@ fn call(
             #[cfg(not(test))]
             model_catalog::request_refresh(false);
             let catalog = model_catalog::snapshot(None).unwrap_or_default();
-            Ok(json!({"providers":supervisor.providers(),
+            let providers = supervisor.providers().into_iter().map(|provider| {
+                let id = provider.id.0.clone();
+                json!({
+                    "id":provider.id,
+                    "capabilities":provider.capabilities,
+                    "availability":provider.availability,
+                    "accounts":hisyocode_core::account_profiles::names(home, &id),
+                    "default_account":hisyocode_core::account_profiles::launch_choice(
+                        home, &id, &hisyocode_core::agent::location::Location::Native,
+                    ),
+                })
+            }).collect::<Vec<_>>();
+            Ok(json!({"providers":providers,
                 "locations":list_location_choices(HostOs::current()), "models":catalog.entries,
                 "refreshing":catalog.refreshing}))
         }
-        _ => Err("ツールが見つからない".into()),
+        _ => Err("ツールが見つかりません".into()),
     }
 }
 
 fn live_meta(supervisor: &Supervisor, info: &ThreadInfo) -> Option<ThreadMeta> {
     let (provider, params, _) = supervisor.start_meta(&info.thread_id)?;
     Some(ThreadMeta {
+        account_profile: params.account_profile,
         thread_id: info.thread_id.0.clone(),
         agent: provider.0,
         cwd: Some(params.cwd.to_string_lossy().into_owned()),
@@ -631,7 +652,7 @@ fn session(
 ) -> Result<ThreadHistory, String> {
     let live = info.and_then(|info| live_meta(supervisor, info));
     if live.is_none() && !event_replay::list_thread_ids(home).contains(&id.0) {
-        return Err("スレッドが見つからない".into());
+        return Err("スレッドが見つかりません".into());
     }
     let saved_meta = event_replay::load_meta(home, &id.0);
     let mut events = hisyocode_core::events::load(home, &id.0).map_err(str::to_owned)?;
@@ -696,8 +717,8 @@ fn list(supervisor: &Supervisor, home: &Path, args: List) -> Result<Value, Strin
     live.sort_by_key(|info| std::cmp::Reverse(info.started_at_ms));
     let mut rows = Vec::new();
     let limit = args.limit.unwrap_or(50).clamp(1, 200);
-    let mut append = |meta: ThreadMeta, status: SessionStatus| {
-        let state = State::from_status(status);
+    let mut append = |meta: ThreadMeta, status: SessionStatus, last_error: Option<String>| {
+        let state = state_with_error(status, last_error.is_some());
         let key = event_replay::session_from_events(&meta.thread_id, Some(&meta), &[]);
         if hisyocode_core::threads::is_deleted(store.threads.get(&ThreadKey::of(&key))) {
             return false;
@@ -716,25 +737,30 @@ fn list(supervisor: &Supervisor, home: &Path, args: List) -> Result<Value, Strin
         {
             rows.push(json!({
                 "thread_id":meta.thread_id,"provider":meta.agent,"title":meta.title,"folder":meta.cwd,
-                "location":meta.location,"workspace":workspace,"state":state,"status":status
+                "location":meta.location,"workspace":workspace,"state":state,"status":status,
+                "last_error":last_error
             }));
         }
         rows.len() >= limit
     };
-    for (meta, status) in live
+    for (meta, status, status_info) in live
         .iter()
-        .filter_map(|info| live_meta(supervisor, info).map(|meta| (meta, display_status(info))))
+        .filter_map(|info| live_meta(supervisor, info).map(|meta| (meta, display_status(info), Some(info))))
         .chain(
             event_replay::list_thread_ids(home)
                 .into_iter()
                 .filter(|id| !live.iter().any(|i| &i.thread_id.0 == id))
                 .filter_map(|id| {
                     event_replay::load_meta(home, &id)
-                        .map(|meta| (meta, SessionStatus::Exited { code: None }))
+                        .map(|meta| (meta, SessionStatus::Exited { code: None }, None))
                 }),
         )
     {
-        if append(meta, status) {
+        let last_error = match status_info {
+            Some(info) => last_error(supervisor, home, &meta.thread_id, Some(info)),
+            None => hisyocode_core::events::last_turn_error(home, &meta.thread_id),
+        };
+        if append(meta, status, last_error) {
             break;
         }
     }
@@ -756,11 +782,35 @@ fn read(supervisor: &Supervisor, home: &Path, args: Read) -> Result<Value, Strin
     let status = info
         .as_ref()
         .map_or(SessionStatus::Exited { code: None }, display_status);
+    let last_error = last_error(supervisor, home, &id.0, info.as_ref());
     Ok(json!({
         "thread_id":id,"title":session.title,"folder":session.cwd,"model":session.model,
-        "status":status,"state":State::from_status(status),"pending_approvals":pending,
+        "status":status,"state":state_with_error(status, last_error.is_some()),"last_error":last_error,"pending_approvals":pending,
         "turns":&session.turns[offset..end],"offset":offset,"total":total,"next_offset":(end < total).then_some(end)
     }))
+}
+
+fn state_with_error(status: SessionStatus, has_error: bool) -> State {
+    if has_error && matches!(status, SessionStatus::Idle | SessionStatus::Exited { .. }) {
+        State::Action
+    } else {
+        State::from_status(status)
+    }
+}
+
+fn last_error(supervisor: &Supervisor, home: &Path, id: &str, info: Option<&ThreadInfo>) -> Option<String> {
+    let Some(info) = info else {
+        return hisyocode_core::events::last_turn_error(home, id);
+    };
+    let events = supervisor.events_since(&info.thread_id, 0).ok()?.events;
+    let outcome = events.iter().rev().find_map(|entry| match &entry.event {
+        AgentEvent::TurnCompleted { outcome, .. } => Some(outcome),
+        _ => None,
+    })?;
+    match outcome {
+        TurnOutcome::Failed { message } => Some(message.clone()),
+        TurnOutcome::Completed | TurnOutcome::Interrupted => None,
+    }
 }
 
 fn launch(
@@ -772,16 +822,17 @@ fn launch(
     let permission = match args.permission_mode.unwrap_or(LaunchPermission::Supervised) {
         LaunchPermission::Supervised => PermissionMode::Supervised,
         LaunchPermission::AutoEdits => PermissionMode::AutoEdits,
+        LaunchPermission::AutoReview => PermissionMode::AutoReview,
         LaunchPermission::Auto => PermissionMode::Auto,
         LaunchPermission::FullAccess => PermissionMode::FullAccess,
     };
     if scope < Scope::Full && permission != PermissionMode::Supervised {
-        return Err("この承認方法には全権が必要".into());
+        return Err("この承認方法には「すべて許可」権限が必要です".into());
     }
     let (cwd, location, additional_folders) = match (args.workspace, args.folder) {
         (Some(id), None) => {
             let workspaces = Workspaces::load(home)?;
-            let ws = workspaces.get(id).ok_or("ワークスペースが見つからない")?;
+            let ws = workspaces.get(id).ok_or("ワークスペースが見つかりません")?;
             if ws.remote.is_some() {
                 return Err("そのワークスペースがある PC の MCP に接続が必要".into());
             }
@@ -812,10 +863,24 @@ fn launch(
         Vec::new()
     };
     let supervised = permission == PermissionMode::Supervised;
+    let account_profile = if let Some(name) = args.account {
+        (!name.trim().is_empty()).then_some(name)
+    } else if let Some(parent_thread_id) = args.parent_thread_id.as_deref() {
+        let meta = event_replay::load_meta(home, parent_thread_id)
+            .ok_or("親スレッドが見つかりません")?;
+        if meta.agent != provider.0 {
+            return Err("親スレッドとプロバイダーが違います".into());
+        }
+        meta.account_profile
+    } else {
+        hisyocode_core::account_profiles::launch_choice(home, &provider.0, &location)
+    };
+    let location_used = location.clone();
     let id = supervisor
         .start(
             &provider,
             StartParams {
+                account_profile: account_profile.clone(),
                 cwd,
                 location,
                 additional_folders,
@@ -824,19 +889,47 @@ fn launch(
                 permission_mode: permission,
                 initial_prompt: (!supervised).then(|| args.prompt.clone()),
                 resume_native_id: None,
+                service_tier: None,
                 fork_from_native_id: None,
             },
         )
         .map_err(|e| e.to_string())?;
     if supervised {
-        if let Err(error) = send_prompt(supervisor, &id, Scope::Supervised, &args.prompt) {
+        // 起動したばかりの会話は承認ありで始めているので、承認方法を送り直さず本文だけを渡す。
+        // Claude は SessionStart フックが終わるまで制御要求に答えず、先に送ると待ち切れずに本文が届かない。
+        // 既存の会話への送信（thread_send）は、これまでどおり承認ありを強制する。
+        if let Err(error) = supervisor.send(&id, &args.prompt).map_err(|error| error.to_string()) {
             if supervisor.stop(&id).is_err() {
                 hisyocode_core::dlog::kv("mcp.launch_cleanup", &[("status", "stop_failed")]);
             }
+            hide_if_empty(supervisor, home, &id);
             return Err(error);
         }
     }
-    Ok(json!({"thread_id":id,"after_seq":0}))
+    hisyocode_core::account_profiles::remember_launch(
+        home, &provider.0, &location_used, account_profile.as_deref(),
+    );
+    Ok(json!({"thread_id":id,"after_seq":0,"account":account_profile}))
+}
+
+#[cfg(test)]
+pub(crate) fn thread_session(supervisor: &Supervisor, home: &Path, id: &ThreadId, info: Option<&ThreadInfo>) -> Result<Session, String> {
+    session(supervisor, home, id, info).map(|history| history.session)
+}
+
+/// 最初の送信に失敗した起動で、本文が1つも入っていないスレッドを一覧から隠す。
+/// 本文が入った会話は残す。イベントファイルとエージェントのログは消さない。
+pub(crate) fn hide_if_empty(supervisor: &Supervisor, home: &Path, id: &ThreadId) {
+    let info = live_thread(supervisor, id);
+    let Ok(history) = session(supervisor, home, id, info.as_ref()) else { return };
+    if history.session.turns.iter().flat_map(|turn| &turn.items).any(|item| matches!(
+        item,
+        hisyocode_core::session::TurnItem::UserMessage { .. }
+            | hisyocode_core::session::TurnItem::Attachment { .. }
+    )) {
+        return;
+    }
+    event_replay::hide_if_no_prompt(home, &id.0);
 }
 
 fn send_prompt(
@@ -875,12 +968,65 @@ fn require_approvals(supervisor: &Supervisor, provider: &ProviderId) -> Result<(
     }
 }
 
-fn ensure_visible(home: &Path, session: &Session) -> Result<(), String> {
+fn visible_thread_permission(
+    home: &Path, session: &Session, owned_thread: Option<&ThreadId>,
+) -> Result<Option<PermissionMode>, String> {
     let store = hisyocode_core::threads::MetaStore::load(home).map_err(str::to_owned)?;
-    if hisyocode_core::threads::is_deleted(store.threads.get(&ThreadKey::of(session))) {
-        return Err("スレッドが見つからない".into());
+    let native = store.threads.get(&ThreadKey::of(session));
+    let owned = owned_thread.and_then(|thread| {
+        // The desktop stores the selection under its owned ID, not Claude's resume ID.
+        store.threads.get(&ThreadKey::with_id(session, &thread.0))
+    });
+    if hisyocode_core::threads::is_deleted(owned) || hisyocode_core::threads::is_deleted(native) {
+        return Err("スレッドが見つかりません".into());
     }
-    Ok(())
+    Ok(owned.and_then(|meta| meta.permission_mode.clone())
+        .or_else(|| native.and_then(|meta| meta.permission_mode.clone())))
+}
+
+fn ensure_visible(home: &Path, session: &Session) -> Result<(), String> {
+    visible_thread_permission(home, session, None).map(|_| ())
+}
+
+fn resumed_permission(scope: Scope, saved: Option<PermissionMode>) -> PermissionMode {
+    match (scope, saved) {
+        (Scope::Full, Some(mode @ (PermissionMode::Auto | PermissionMode::AutoReview))) => mode,
+        _ => PermissionMode::Supervised,
+    }
+}
+
+#[cfg(test)]
+mod resume_permissions_tests {
+    use super::*;
+
+    #[test]
+    fn auto_review_launch_requires_full_scope_and_persists_the_codex_selection() {
+        use hisyocode_core::agent::{FakeAdapter, FakeScript};
+        let home = tempfile::tempdir().unwrap();
+        let mut script = FakeScript::new("native");
+        script.provider_id = Some("codex".into());
+        let supervisor = Supervisor::new(vec![Arc::new(FakeAdapter::new(script))]);
+        event_replay::persist_supervised(home.path().to_owned(), &supervisor);
+        let args = json!({"folder": home.path(), "provider": "codex", "permission_mode": "auto_review", "prompt": "hello"});
+        assert!(launch(&supervisor, home.path(), Scope::Supervised, parse(args.clone()).unwrap()).is_err());
+        let started = launch(&supervisor, home.path(), Scope::Full, parse(args).unwrap()).unwrap();
+        let id = started["thread_id"].as_str().unwrap();
+        let store = hisyocode_core::threads::MetaStore::load(home.path()).unwrap();
+        assert_eq!(store.threads[&ThreadKey(format!("codex/{id}"))].permission_mode, Some(PermissionMode::AutoReview));
+    }
+
+    #[test]
+    fn full_connector_resumes_saved_auto_without_promoting_other_modes() {
+        assert_eq!(resumed_permission(Scope::Full, Some(PermissionMode::Auto)), PermissionMode::Auto);
+        assert_eq!(resumed_permission(Scope::Full, Some(PermissionMode::AutoReview)), PermissionMode::AutoReview);
+        for scope in [Scope::Read, Scope::Supervised] {
+            assert_eq!(resumed_permission(scope, Some(PermissionMode::AutoReview)), PermissionMode::Supervised);
+            assert_eq!(resumed_permission(scope, Some(PermissionMode::Auto)), PermissionMode::Supervised);
+        }
+        for saved in [None, Some(PermissionMode::Supervised), Some(PermissionMode::FullAccess)] {
+            assert_eq!(resumed_permission(Scope::Full, saved), PermissionMode::Supervised);
+        }
+    }
 }
 
 fn wait(
@@ -943,8 +1089,17 @@ fn wait(
         };
         if let Some(reason) = reason {
             let page = &events[..events.len().min(200)];
+            let outcome = page.iter().rev().find_map(|event| match &event.event {
+                AgentEvent::TurnCompleted { outcome, .. } => Some(outcome),
+                _ => None,
+            });
+            let last_error = outcome.and_then(|outcome| match outcome {
+                TurnOutcome::Failed { message } => Some(message.clone()),
+                TurnOutcome::Completed | TurnOutcome::Interrupted => None,
+            });
             return Ok(
                 json!({"reason":reason, "status":display_status(&info), "events":page,
+                "last_error":last_error,
                 "next_seq":page.last().map_or(after, |event| event.seq),
                 "has_more":page.len() < events.len(), "truncated":window.truncated}),
             );

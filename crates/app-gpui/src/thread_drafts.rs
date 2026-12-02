@@ -1,0 +1,277 @@
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+
+use hisyocode_core::threads::ThreadKey;
+use serde::{Deserialize, Serialize};
+
+use super::{Attachment, PromptStash, RootView};
+
+/// 送信欄の下書きの持ち主。新規スレッドの送信欄も一つの持ち主として扱う。
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum DraftSlot {
+    Fresh,
+    Thread(ThreadKey),
+}
+
+impl DraftSlot {
+    fn file_key(&self) -> String {
+        match self {
+            Self::Fresh => "fresh".into(),
+            Self::Thread(key) => format!("thread:{}", key.0),
+        }
+    }
+
+    fn from_file_key(raw: &str) -> Option<Self> {
+        if raw == "fresh" {
+            return Some(Self::Fresh);
+        }
+        raw.strip_prefix("thread:").map(|key| Self::Thread(ThreadKey(key.to_owned())))
+    }
+}
+
+/// ディスクに置く下書き 1 件。添付はパスだけ持ち、読み戻すときに大きさを取り直す。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct SavedDraft {
+    #[serde(default)]
+    text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    attachments: Vec<PathBuf>,
+}
+
+type DraftFile = BTreeMap<String, SavedDraft>;
+
+fn drafts_path(home: &Path) -> PathBuf {
+    home.join(".hisyocode").join("drafts.json")
+}
+
+fn load_drafts(home: &Path) -> DraftFile {
+    std::fs::read_to_string(drafts_path(home))
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn save_drafts(home: &Path, drafts: &DraftFile) -> Result<(), String> {
+    let dest = drafts_path(home);
+    let dir = dest.parent().ok_or_else(|| "保存先がありません".to_string())?;
+    hisyocode_core::events::ensure_dir(dir).map_err(str::to_owned)?;
+    let bytes = serde_json::to_vec_pretty(drafts).map_err(|e| e.to_string())?;
+    hisyocode_core::events::save_atomic(dir, &dest, &bytes).map_err(str::to_owned)
+}
+
+fn saved_draft(stash: &PromptStash) -> Option<SavedDraft> {
+    if stash.draft.is_empty() && stash.attachments.is_empty() {
+        return None;
+    }
+    Some(SavedDraft {
+        text: stash.draft.clone(),
+        attachments: stash.attachments.iter().map(|item| item.path.clone()).collect(),
+    })
+}
+
+fn prompt_stash(saved: SavedDraft) -> PromptStash {
+    let attachments = saved
+        .attachments
+        .into_iter()
+        .filter_map(|path| {
+            let bytes = std::fs::metadata(&path).ok()?.len();
+            Some(Attachment { path, bytes })
+        })
+        .collect();
+    PromptStash { draft: saved.text, attachments }
+}
+
+/// 下書きを書き出す専用スレッド。打鍵ごとに最新だけを書く。
+struct DraftWriter {
+    sender: Option<mpsc::Sender<DraftFile>>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl DraftWriter {
+    fn start(home: PathBuf) -> Self {
+        let (sender, receiver) = mpsc::channel::<DraftFile>();
+        let worker = std::thread::Builder::new()
+            .name("draft-writer".into())
+            .spawn(move || {
+                while let Ok(mut drafts) = receiver.recv() {
+                    while let Ok(newer) = receiver.try_recv() {
+                        drafts = newer;
+                    }
+                    if let Err(error) = save_drafts(&home, &drafts) {
+                        hisyocode_core::dlog::err("drafts.save", &error);
+                    }
+                }
+            })
+            .ok();
+        Self { sender: Some(sender), worker }
+    }
+}
+
+impl Drop for DraftWriter {
+    fn drop(&mut self) {
+        drop(self.sender.take());
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+/// スレッドごとの下書き。送信欄に出ていない持ち主の分だけを持つ。
+#[derive(Default)]
+pub(crate) struct ThreadDrafts {
+    owner: Option<DraftSlot>,
+    saved: BTreeMap<DraftSlot, PromptStash>,
+    writer: Option<DraftWriter>,
+    written: DraftFile,
+}
+
+/// アプリを閉じるときに書き残しを待つための持ち手。
+pub(crate) struct DraftFlush(#[allow(dead_code)] Option<DraftWriter>);
+
+impl RootView {
+    fn displayed_draft_slot(&self) -> Option<DraftSlot> {
+        if self.new_composer() {
+            return Some(DraftSlot::Fresh);
+        }
+        self.displayed_key().map(DraftSlot::Thread)
+    }
+
+    /// 前回の下書きを読み戻し、以後は変わるたびにディスクへ書く。
+    pub(super) fn start_draft_store(&mut self, home: &Path) {
+        let file = load_drafts(home);
+        for (raw, saved) in file.clone() {
+            let Some(slot) = DraftSlot::from_file_key(&raw) else { continue };
+            self.thread_drafts.saved.entry(slot).or_insert_with(|| prompt_stash(saved));
+        }
+        self.thread_drafts.written = file;
+        self.thread_drafts.writer = Some(DraftWriter::start(home.to_path_buf()));
+        if self.thread_drafts.owner.is_none() {
+            if let Some(slot) = self.displayed_draft_slot() {
+                self.take_first_owner(slot);
+            }
+        }
+    }
+
+    pub(super) fn take_draft_flush(&mut self) -> DraftFlush {
+        self.persist_thread_drafts();
+        DraftFlush(self.thread_drafts.writer.take())
+    }
+
+    /// いまの下書き一式が前回書いたものと違えば書き出しに回す。
+    pub(super) fn persist_thread_drafts(&mut self) {
+        let Some(writer) = &self.thread_drafts.writer else { return };
+        let mut file: DraftFile = self
+            .thread_drafts
+            .saved
+            .iter()
+            .filter_map(|(slot, stash)| Some((slot.file_key(), saved_draft(stash)?)))
+            .collect();
+        let current = self.thread_drafts.owner.clone().or_else(|| self.displayed_draft_slot());
+        if let Some(slot) = current {
+            let stash = PromptStash { draft: self.composer.draft.clone(), attachments: self.composer.attachments.clone() };
+            match saved_draft(&stash) {
+                Some(saved) => {
+                    file.insert(slot.file_key(), saved);
+                }
+                None => {
+                    file.remove(&slot.file_key());
+                }
+            }
+        }
+        if file == self.thread_drafts.written {
+            return;
+        }
+        if let Some(sender) = &writer.sender {
+            let _ = sender.send(file.clone());
+        }
+        self.thread_drafts.written = file;
+    }
+
+    /// 持ち主が決まっていない送信欄を初めて持たせる。空なら保存してあった下書きを出す。
+    fn take_first_owner(&mut self, slot: DraftSlot) {
+        if self.composer.draft.is_empty() && self.composer.attachments.is_empty() {
+            if let Some(saved) = self.thread_drafts.saved.remove(&slot) {
+                self.composer.swap_draft(saved);
+                self.reset_composer_input();
+            }
+        } else {
+            self.thread_drafts.saved.remove(&slot);
+        }
+        self.thread_drafts.owner = Some(slot);
+    }
+
+    /// 選択を変える前に、いまの送信欄がどのスレッドのものかを決めておく。
+    pub(super) fn claim_thread_draft(&mut self) {
+        if self.thread_drafts.owner.is_none() {
+            if let Some(slot) = self.displayed_draft_slot() {
+                self.take_first_owner(slot);
+            }
+        }
+    }
+
+    /// 表示中のスレッドが変わったら、送信欄の下書きをそのスレッドのものに入れ替える。
+    pub(super) fn sync_thread_draft(&mut self) {
+        let Some(next) = self.displayed_draft_slot() else { return };
+        let Some(owner) = self.thread_drafts.owner.clone() else {
+            self.take_first_owner(next);
+            return;
+        };
+        if owner == next {
+            return;
+        }
+        if self.queue_editing.is_some() {
+            self.cancel_queue_edit();
+        }
+        let incoming = self.thread_drafts.saved.remove(&next).unwrap_or_default();
+        let outgoing = self.composer.swap_draft(incoming);
+        if !outgoing.draft.is_empty() || !outgoing.attachments.is_empty() {
+            self.thread_drafts.saved.insert(owner, outgoing);
+        }
+        self.thread_drafts.owner = Some(next);
+        self.reset_composer_input();
+    }
+
+    /// いまの送信欄の中身を、そのまま指定のスレッドのものにする。
+    pub(super) fn adopt_thread_draft(&mut self, key: ThreadKey) {
+        self.thread_drafts.owner = Some(DraftSlot::Thread(key));
+    }
+
+    /// 送った文が新規スレッドの下書きに残っていたら消す。
+    pub(super) fn discard_sent_fresh_draft(&mut self, sent: &PromptStash) {
+        if self.thread_drafts.saved.get(&DraftSlot::Fresh) == Some(sent) {
+            self.thread_drafts.saved.remove(&DraftSlot::Fresh);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drafts_survive_a_restart() {
+        let home = tempfile::tempdir().unwrap();
+        let mut root = RootView::with_sessions(Vec::new());
+        root.start_draft_store(home.path());
+        root.composer.set_draft("書きかけ");
+        root.thread_drafts.saved.insert(
+            DraftSlot::Thread(ThreadKey("claude/abc".into())),
+            PromptStash { draft: "別スレッド".into(), attachments: Vec::new() },
+        );
+        root.persist_thread_drafts();
+        drop(root.take_draft_flush());
+
+        let mut restored = RootView::with_sessions(Vec::new());
+        restored.start_draft_store(home.path());
+        assert_eq!(restored.composer.draft, "書きかけ");
+        assert_eq!(
+            restored.thread_drafts.saved.get(&DraftSlot::Thread(ThreadKey("claude/abc".into()))).map(|s| s.draft.as_str()),
+            Some("別スレッド"),
+        );
+
+        restored.composer.set_draft("");
+        drop(restored.take_draft_flush());
+        assert!(!load_drafts(home.path()).contains_key("fresh"));
+    }
+}

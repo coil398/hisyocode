@@ -2,10 +2,11 @@ use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use tungstenite::http::header::AUTHORIZATION;
@@ -14,12 +15,21 @@ use tungstenite::{accept_hdr, Message, WebSocket};
 
 use crate::backend::Backend;
 use crate::http::{self, HttpRequest};
-use crate::pairing::{Issuer, Pairing, PairingCode, RedeemError, Ticket, TokenScope};
+use crate::pairing::{Issuer, OsIssuer, Pairing, PairingCode, RedeemError, Ticket, TokenScope};
+use crate::phone_auth::DeviceKind;
+use crate::phone_rpc::Phone;
 use crate::{Loopback, RpcRequest, RpcResponse};
 
 const TICKET_TTL: Duration = Duration::from_secs(30);
+const PHONE_INVITE_TTL: Duration = Duration::from_secs(120);
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
 const ACCEPT_WAIT: Duration = Duration::from_millis(200);
+const PHONE_LIST_WAIT: Duration = Duration::from_millis(250);
+const PHONE_READ_WAIT: Duration = Duration::from_secs(3);
+const PHONE_WRITE_WAIT: Duration = Duration::from_secs(8);
+const PHONE_LIST_LOADING: &str = "スレッド一覧を読み込み中";
+const BACKEND_BUSY: &str = "PC が処理中です";
+const BACKEND_UNAVAILABLE: &str = "PC に接続できません";
 const UNAUTHORIZED: &str = "unauthorized";
 const BAD_REQUEST: &str = "bad request";
 const TOO_MANY: &str = "too many attempts";
@@ -93,11 +103,77 @@ impl PairFails {
 }
 
 struct Shared<I, B> {
-    pairing: Pairing<I>,
-    loopback: Loopback<B>,
+    pair: Mutex<PairState<I>>,
+    rpc: mpsc::SyncSender<Job<B>>,
+    phone_list: Arc<(Mutex<PhoneList>, Condvar)>,
+    phone_sidebar: Option<crate::phone_sidebar::PhoneSidebar>,
+    phone_home: Option<PathBuf>,
+    phone_images: crate::phone_images::PhoneImages,
+    supervisor: Option<hisyocode_core::agent::Supervisor>,
+    remotes: Option<crate::mcp::RemoteCall>,
     clock: Arc<dyn Fn() -> SystemTime + Send + Sync>,
-    pair_fails: PairFails,
     mcp_auth: crate::mcp_auth::Authorization,
+    phone_invite: PhoneInviteSlot,
+}
+
+struct PairState<I> {
+    pairing: Pairing<I>,
+    pair_fails: PairFails,
+}
+
+// The worker owns the backend and all mutable phone state. Session walks, git
+// and provider calls run here without a lock around the backend.
+type Job<B> = Box<dyn FnOnce(&mut Loopback<B>, &mut Phone) + Send>;
+
+#[derive(Default)]
+struct PhoneList {
+    response: Option<Arc<RpcResponse>>,
+    refreshing: bool,
+}
+
+impl<I, B> Shared<I, B> {
+    fn call<R: Send + 'static>(
+        &self,
+        work: impl FnOnce(&mut Loopback<B>, &mut Phone) -> R + Send + 'static,
+    ) -> Option<R> {
+        let (reply, result) = mpsc::channel();
+        self.rpc.send(Box::new(move |backend, phone| {
+            let _ = reply.send(work(backend, phone));
+        })).ok()?;
+        result.recv().ok()
+    }
+}
+
+type PhoneInviteSlot = Arc<Mutex<Option<PhoneInvite>>>;
+
+#[derive(Default, PartialEq, Eq)]
+enum InviteStatus {
+    #[default]
+    Open,
+    Enrolling,
+    Paired,
+}
+
+#[derive(Clone)]
+pub struct PhoneInvite {
+    code: PairingCode,
+    expires: Instant,
+    status: Arc<Mutex<InviteStatus>>,
+}
+
+impl PhoneInvite {
+    pub fn url(&self, origin: &str) -> String {
+        let code = std::str::from_utf8(self.code.as_bytes()).expect("OS pairing code");
+        format!("{origin}/#k={code}")
+    }
+
+    pub fn expired(&self, now: std::time::Instant) -> bool {
+        now >= self.expires
+    }
+
+    pub fn paired(&self) -> bool {
+        *lock(&self.status) == InviteStatus::Paired
+    }
 }
 
 /// Loopback or LAN WebSocket transport. The upgrade ticket is the
@@ -106,9 +182,11 @@ struct Shared<I, B> {
 pub struct Server<I, B> {
     local_addr: SocketAddr,
     stop: Arc<AtomicBool>,
-    shared: Arc<Mutex<Shared<I, B>>>,
+    shared: Arc<Shared<I, B>>,
     conns: Arc<Mutex<Vec<JoinHandle<()>>>>,
-    accept: Option<JoinHandle<()>>,
+    listeners: Vec<(SocketAddr, JoinHandle<()>)>,
+    worker: Option<JoinHandle<()>>,
+    phone_invite: PhoneInviteSlot,
 }
 
 impl<I, B> Server<I, B> {
@@ -117,19 +195,25 @@ impl<I, B> Server<I, B> {
     }
 
     #[cfg(test)]
-    pub(crate) fn with_backend<R>(&self, f: impl FnOnce(&mut B) -> R) -> R {
-        f(lock(&self.shared).loopback.backend_mut())
+    pub(crate) fn with_backend<R: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut B) -> R + Send + 'static,
+    ) -> R {
+        self.shared.call(|loopback, _| f(loopback.backend_mut())).unwrap()
     }
 
     pub fn shutdown(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
-        let _ = TcpStream::connect_timeout(&self.local_addr, ACCEPT_WAIT);
-        if let Some(handle) = self.accept.take() {
+        for (addr, handle) in self.listeners.drain(..) {
+            let _ = TcpStream::connect_timeout(&addr, ACCEPT_WAIT);
             let _ = handle.join();
         }
         let handles = lock(&self.conns).drain(..).collect::<Vec<_>>();
         for handle in handles {
             let _ = handle.join();
+        }
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
         }
     }
 }
@@ -167,78 +251,137 @@ where
             Err(_) => return Err(BIND_FAILED),
         };
         let stop = Arc::new(AtomicBool::new(false));
-        let shared = Arc::new(Mutex::new(Shared {
-            pairing: Pairing::new(issuer, TICKET_TTL),
-            loopback: Loopback::new(backend),
+        let phone_invite = PhoneInviteSlot::default();
+        let (rpc, jobs) = mpsc::sync_channel::<Job<B>>(1);
+        let shared = Arc::new(Shared {
+            pair: Mutex::new(PairState {
+                pairing: Pairing::new(issuer, TICKET_TTL),
+                pair_fails: PairFails::default(),
+            }),
+            rpc,
+            phone_list: Arc::default(),
+            phone_sidebar: backend.phone_sidebar(),
+            phone_home: backend.phone_home(),
+            phone_images: crate::phone_images::PhoneImages::default(),
+            supervisor: backend.supervisor().map(|supervisor| supervisor.handle()),
+            remotes: backend.mcp_remotes(),
             clock,
-            pair_fails: PairFails::default(),
             mcp_auth,
-        }));
-        let conns = Arc::new(Mutex::new(Vec::new()));
-        let accept = thread::spawn({
-            let stop = Arc::clone(&stop);
-            let shared = Arc::clone(&shared);
-            let conns = Arc::clone(&conns);
-            move || accept_loop(listener, stop, shared, conns)
+            phone_invite: phone_invite.clone(),
         });
-        Ok(Self {
+        let worker = thread::spawn({
+            let stop = stop.clone();
+            let images = shared.phone_images.clone();
+            move || {
+                let mut phone = Phone::load(backend.phone_home().as_deref());
+                phone.images = images;
+                let mut loopback = Loopback::new(backend);
+                while !stop.load(Ordering::Relaxed) {
+                    match jobs.recv_timeout(ACCEPT_WAIT) {
+                        Ok(job) => job(&mut loopback, &mut phone),
+                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+            }
+        });
+        let mut server = Self {
             local_addr,
             stop,
             shared,
-            conns,
-            accept: Some(accept),
-        })
+            conns: Arc::default(),
+            listeners: Vec::new(),
+            worker: Some(worker),
+            phone_invite,
+        };
+        server.listen(listener, local_addr);
+        Ok(server)
+    }
+
+    fn listen(&mut self, listener: TcpListener, addr: SocketAddr) {
+        let stop = self.stop.clone();
+        let shared = self.shared.clone();
+        let conns = self.conns.clone();
+        let accept = thread::spawn(move || accept_loop(listener, stop, shared, conns));
+        self.listeners.push((addr, accept));
+    }
+
+    pub(crate) fn listen_on_loopback(&mut self) -> std::io::Result<()> {
+        let addr = SocketAddr::from(([127, 0, 0, 1], self.local_addr.port()));
+        if self.local_addr != addr {
+            self.listen(TcpListener::bind(addr)?, addr);
+        }
+        Ok(())
+    }
+
+    pub fn has_v4_loopback(&self) -> bool {
+        self.listeners.iter().any(|(addr, _)| addr.ip() == IpAddr::V4(Ipv4Addr::LOCALHOST))
     }
 
     pub fn issue_code(&self, ttl: Duration) -> PairingCode {
-        let mut shared = lock(&self.shared);
-        let now = (shared.clock)();
-        shared.pairing.issue(now, ttl)
+        lock(&self.shared.pair).pairing.issue((self.shared.clock)(), ttl)
     }
 
     pub fn redeem(&self, code: &PairingCode) -> Result<Ticket, RedeemError> {
-        let mut shared = lock(&self.shared);
-        let now = (shared.clock)();
-        shared.pairing.redeem(code, now)
+        lock(&self.shared.pair).pairing.redeem(code, (self.shared.clock)())
     }
 
     /// relay の初回ペア用。`/pair` と同じコード表を使用済みにする。
     pub fn claim_relay_code(&self, code: &PairingCode) -> Result<(), RedeemError> {
-        let mut shared = lock(&self.shared);
-        let now = (shared.clock)();
-        shared.pairing.claim_for_relay(code, now)
+        self.relay_claimer().claim(code)
+    }
+
+    pub(crate) fn phone_tick(&self) -> Vec<crate::phone_push::Notice> {
+        self.shared.call(|loopback, phone| phone.tick(&mut loopback.backend)).unwrap_or_default()
     }
 
     pub fn relay_claimer(&self) -> RelayClaimer<I, B> {
         RelayClaimer {
             shared: Arc::clone(&self.shared),
+            phone_invite: self.phone_invite.clone(),
         }
     }
 }
 
 pub struct RelayClaimer<I, B> {
-    shared: Arc<Mutex<Shared<I, B>>>,
+    shared: Arc<Shared<I, B>>,
+    phone_invite: PhoneInviteSlot,
 }
 
 impl<I, B> Clone for RelayClaimer<I, B> {
     fn clone(&self) -> Self {
         Self {
             shared: Arc::clone(&self.shared),
+            phone_invite: self.phone_invite.clone(),
         }
     }
 }
 
 impl<I: Issuer, B> RelayClaimer<I, B> {
+    pub fn issue_phone_invite(&self) -> PhoneInvite {
+        let invite = PhoneInvite {
+            code: OsIssuer.code(),
+            expires: Instant::now() + PHONE_INVITE_TTL,
+            status: Arc::default(),
+        };
+        *lock(&self.phone_invite) = Some(invite.clone());
+        invite
+    }
+
+    pub fn issue_share_ticket(&self) -> String {
+        let mut pair = lock(&self.shared.pair);
+        let now = (self.shared.clock)();
+        let code = pair.pairing.issue(now, TICKET_TTL);
+        pair.pairing.redeem_access(&code, now, TokenScope::Write, ACCESS_TTL)
+            .expect("new code").as_wire().to_owned()
+    }
+
     pub fn check_open(&self, code: &PairingCode) -> Result<(), RedeemError> {
-        let shared = lock(&self.shared);
-        let now = (shared.clock)();
-        shared.pairing.check_open(code, now)
+        lock(&self.shared.pair).pairing.check_open(code, (self.shared.clock)())
     }
 
     pub fn claim(&self, code: &PairingCode) -> Result<(), RedeemError> {
-        let mut shared = lock(&self.shared);
-        let now = (shared.clock)();
-        shared.pairing.claim_for_relay(code, now)
+        lock(&self.shared.pair).pairing.claim_for_relay(code, (self.shared.clock)())
     }
 }
 
@@ -273,7 +416,7 @@ fn is_tailnet(ip: Ipv4Addr) -> bool {
 fn accept_loop<I, B>(
     listener: TcpListener,
     stop: Arc<AtomicBool>,
-    shared: Arc<Mutex<Shared<I, B>>>,
+    shared: Arc<Shared<I, B>>,
     conns: Arc<Mutex<Vec<JoinHandle<()>>>>,
 ) where
     I: Issuer + Send + 'static,
@@ -309,10 +452,10 @@ fn accept_loop<I, B>(
     }
 }
 
-fn session<I, B>(stream: TcpStream, peer: IpAddr, shared: Arc<Mutex<Shared<I, B>>>, stop: &AtomicBool)
+fn session<I, B>(stream: TcpStream, peer: IpAddr, shared: Arc<Shared<I, B>>, stop: &AtomicBool)
 where
     I: Issuer,
-    B: Backend,
+    B: Backend + 'static,
 {
     let mut stream = stream;
     let request = match http::read_request(&mut stream) {
@@ -320,14 +463,8 @@ where
         Err(_) => return,
     };
     if crate::mcp_http::handles(&request.path) {
-        let (auth, supervisor, remotes, clock) = {
-            let shared = lock(&shared);
-            (shared.mcp_auth.clone(),
-                shared.loopback.backend.supervisor().map(|supervisor| supervisor.handle()),
-                shared.loopback.backend.mcp_remotes(), Arc::clone(&shared.clock))
-        };
-        crate::mcp_http::serve(&mut stream, &request, peer, &auth,
-            supervisor.as_ref(), remotes.as_ref(), || clock(), || !stop.load(Ordering::Relaxed));
+        crate::mcp_http::serve(&mut stream, &request, peer, &shared.mcp_auth,
+            shared.supervisor.as_ref(), shared.remotes.as_ref(), || (shared.clock)(), || !stop.load(Ordering::Relaxed));
         return;
     }
     if !request.is_websocket_upgrade() {
@@ -345,11 +482,28 @@ where
     let shared_for_auth = Arc::clone(&shared);
     let handed = RefCell::new(None);
     let token_scope = RefCell::new(None);
+    let phone_token = RefCell::new(None);
     let replay = ReplayStream::new(request.raw, stream);
     let mut socket = match accept_hdr(
         replay,
         |request: &Request, response: Response| -> Result<Response, ErrorResponse> {
-            authorize(&shared_for_auth, peer, &handed, &token_scope, request, response)
+            if request.uri().path() == "/phone" {
+                if request.uri().query().is_some() {
+                    return Err(reject(StatusCode::BAD_REQUEST, BAD_REQUEST));
+                }
+                let header = |name: &str| request.headers().get(name).and_then(|value| value.to_str().ok());
+                let token = bearer(request).map(|token| (token, DeviceKind::App)).or_else(|| {
+                    crate::phone_web::secure_origin(header("origin"), header("host"), header("sec-fetch-site"))?;
+                    Some((crate::phone_web::token(header("cookie")?)?, DeviceKind::Web))
+                }).ok_or_else(|| reject(StatusCode::UNAUTHORIZED, UNAUTHORIZED))?;
+                if phone_device(shared_for_auth.phone_home.as_deref(), token.0, token.1).is_none() {
+                    return Err(reject(StatusCode::UNAUTHORIZED, UNAUTHORIZED));
+                }
+                *phone_token.borrow_mut() = Some((token.0.to_owned(), token.1));
+                Ok(response)
+            } else {
+                authorize(&shared_for_auth, peer, &handed, &token_scope, request, response)
+            }
         },
     ) {
         Ok(socket) => socket,
@@ -359,6 +513,7 @@ where
         finish_pair(&mut socket, &ticket);
         return;
     }
+    let phone_token = phone_token.into_inner();
     loop {
         if stop.load(Ordering::Relaxed) {
             break;
@@ -366,7 +521,11 @@ where
         match socket.read() {
             Ok(Message::Text(text)) => {
                 let scope = token_scope.borrow().unwrap_or(TokenScope::Read);
-                if !send_response(&mut socket, &on_text(text.as_str(), &shared, scope)) {
+                let response = match &phone_token {
+                    Some((token, kind)) => phone_response(&shared, token, text.as_bytes(), *kind, false),
+                    None => on_text(text.as_str(), &shared, scope),
+                };
+                if !send_response(&mut socket, &response) || response.error.as_deref() == Some(UNAUTHORIZED) {
                     break;
                 }
             }
@@ -417,7 +576,7 @@ fn handle_terminal(mut stream: TcpStream, request: HttpRequest, stop: &AtomicBoo
 }
 
 fn handle_dev_port<I, B: Backend>(
-    mut stream: TcpStream, shared: &Mutex<Shared<I, B>>, request: HttpRequest, stop: &AtomicBool,
+    mut stream: TcpStream, shared: &Shared<I, B>, request: HttpRequest, stop: &AtomicBool,
 ) {
     use crate::port_tunnel;
     use hisyocode_core::{agent::ThreadId, terminal::ProjectDirectory};
@@ -433,7 +592,7 @@ fn handle_dev_port<I, B: Backend>(
         let _ = http::write_response(&mut stream, 400, BAD_REQUEST, JSON, br#"{"error":"bad request"}"#);
         return;
     };
-    let meta = lock(shared).loopback.backend.supervisor()
+    let meta = shared.supervisor.as_ref()
         .and_then(|sup| sup.start_meta(&ThreadId(thread.into())));
     let dial = || {
         let (_, params, _) = meta.ok_or("スレッドが見つからない")?;
@@ -496,23 +655,195 @@ impl Write for ReplayStream {
     }
 }
 
+fn phone_device(home: Option<&Path>, token: &str, kind: DeviceKind) -> Option<String> {
+    crate::phone_auth::authenticate(home?, token, kind)
+}
+
+fn phone_response<I, B: Backend + 'static>(
+    shared: &Shared<I, B>,
+    token: &str,
+    bytes: &[u8],
+    kind: DeviceKind,
+    secure_web: bool,
+) -> RpcResponse {
+    let Ok(request) = serde_json::from_slice::<RpcRequest>(bytes) else {
+        return crate::invalid_request();
+    };
+    let Some(home) = shared.phone_home.as_deref() else {
+        return crate::fail(request.id, UNAUTHORIZED);
+    };
+    let Some(device_id) = phone_device(Some(home), token, kind) else {
+        return crate::fail(request.id, UNAUTHORIZED);
+    };
+    let result = match request.method.as_str() {
+        "phone.status" => Ok(crate::phone_rpc::status(home)),
+        "phone.webPushStatus" if secure_web => crate::web_push::status(home, &device_id),
+        "phone.webPush" if secure_web => crate::web_push::register(home, &device_id, &request.body),
+        "phone.webPushStatus" | "phone.webPush" => return crate::fail(request.id, UNAUTHORIZED),
+        "phone.list" => {
+            if let (DeviceKind::Web, Some(sidebar)) = (kind, &shared.phone_sidebar) {
+                return match sidebar.snapshot() {
+                    Some(snapshot) => {
+                        let now = (shared.clock)().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default();
+                        crate::json_ok(request.id, snapshot.response(now.as_millis() as u64))
+                    }
+                    None => crate::fail(request.id, PHONE_LIST_LOADING),
+                };
+            }
+            return phone_list(shared, home.to_owned(), device_id, request);
+        }
+        _ => {
+            let id = request.id.clone();
+            let home = home.to_owned();
+            let budget = if write_method(&request.method) { PHONE_WRITE_WAIT } else { PHONE_READ_WAIT };
+            let deadline = Instant::now() + budget;
+            let (reply, result) = mpsc::channel();
+            let job: Job<B> = Box::new(move |loopback, phone| {
+                if Instant::now() < deadline {
+                    let _ = reply.send(phone.call_for_device(loopback, &home, &device_id, request, kind));
+                }
+            });
+            return match shared.rpc.try_send(job) {
+                Ok(()) => match result.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                    Ok(reply) => reply,
+                    Err(mpsc::RecvTimeoutError::Timeout) => crate::fail(id, "PC の応答待ちがタイムアウトしました"),
+                    Err(mpsc::RecvTimeoutError::Disconnected) if Instant::now() >= deadline => crate::fail(id, BACKEND_BUSY),
+                    Err(mpsc::RecvTimeoutError::Disconnected) => crate::fail(id, BACKEND_UNAVAILABLE),
+                },
+                Err(mpsc::TrySendError::Full(_)) => crate::fail(id, BACKEND_BUSY),
+                Err(mpsc::TrySendError::Disconnected(_)) => crate::fail(id, BACKEND_UNAVAILABLE),
+            };
+        }
+    };
+    match result {
+        Ok(value) => crate::json_ok(request.id, value),
+        Err(error) => crate::fail(request.id, error),
+    }
+}
+
+fn phone_list<I, B: Backend + 'static>(
+    shared: &Shared<I, B>, home: PathBuf, device_id: String, request: RpcRequest,
+) -> RpcResponse {
+    let (cache, ready) = &*shared.phone_list;
+    let mut list = lock(cache);
+    let id = request.id.clone();
+    if !list.refreshing {
+        let shared_cache = Arc::clone(&shared.phone_list);
+        let job: Job<B> = Box::new(move |loopback, phone| {
+            let started = Instant::now();
+            let response = phone.call(loopback, &home, &device_id, request);
+            let elapsed = started.elapsed().as_millis().to_string();
+            let (cache, ready) = &*shared_cache;
+            if let Some(error) = &response.error {
+                hisyocode_core::dlog::err("phone.list", error);
+            } else if started.elapsed() >= PHONE_LIST_WAIT {
+                let count = response.body.as_ref().and_then(serde_json::Value::as_array).map_or(0, Vec::len);
+                hisyocode_core::dlog::kv("phone.list", &[("projects", &count.to_string()), ("elapsed_ms", &elapsed)]);
+            }
+            let mut list = lock(cache);
+            if response.error.is_none() || list.response.as_ref().is_none_or(|cached| cached.body.is_none()) {
+                list.response = Some(Arc::new(response));
+            }
+            list.refreshing = false;
+            ready.notify_all();
+        });
+        match shared.rpc.try_send(job) {
+            Ok(()) => list.refreshing = true,
+            Err(mpsc::TrySendError::Full(_)) => {}
+            Err(mpsc::TrySendError::Disconnected(_)) => return crate::fail(id, BACKEND_UNAVAILABLE),
+        }
+    }
+    let (list, _) = ready.wait_timeout_while(list, PHONE_LIST_WAIT, |list| list.refreshing)
+        .unwrap_or_else(|poison| poison.into_inner());
+    let response = list.response.clone();
+    drop(list);
+    match response {
+        Some(response) => RpcResponse { id, body: response.body.clone(), error: response.error.clone() },
+        None => crate::fail(id, PHONE_LIST_LOADING),
+    }
+}
+
+fn web_origin(request: &HttpRequest) -> Option<bool> {
+    crate::phone_web::secure_origin(
+        request.header("origin"), request.header("host"), request.header("sec-fetch-site"),
+    )
+}
+
 fn handle_plain_http<I, B>(
     stream: &mut TcpStream,
     peer: IpAddr,
-    shared: &Mutex<Shared<I, B>>,
+    shared: &Shared<I, B>,
     request: &HttpRequest,
     stop: &AtomicBool,
 ) where
     I: Issuer,
-    B: Backend,
+    B: Backend + 'static,
 {
     if request.has_query {
         let _ = http::write_response(stream, 400, BAD_REQUEST, JSON, br#"{"error":"bad request"}"#);
         return;
     }
     match (request.method.as_str(), request.path.as_str()) {
+        ("POST", "/phone") => {
+            let browser = web_origin(request).and_then(|secure| {
+                Some((crate::phone_web::token(request.header("cookie")?)?, DeviceKind::Web, secure))
+            });
+            let (token, kind, secure_web) = request.header("authorization")
+                .and_then(|value| value.strip_prefix("Bearer "))
+                .map(|token| (token, DeviceKind::App, false))
+                .or(browser)
+                .unwrap_or(("", DeviceKind::App, false));
+            let response = phone_response(shared, token, &request.body, kind, secure_web);
+            let status = if response.error.as_deref() == Some(UNAUTHORIZED) { 401 } else { 200 };
+            if let Ok(body) = serde_json::to_vec(&response) {
+                let mut headers = vec![("Cache-Control", "no-store"), ("X-Content-Type-Options", "nosniff")];
+                if kind == DeviceKind::Web && response.body.is_some()
+                    && serde_json::from_slice::<RpcRequest>(&request.body).is_ok_and(|rpc| rpc.method == "phone.revoke")
+                {
+                    headers.push(("Set-Cookie", if secure_web {
+                        "hisyocode_web=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0; Secure"
+                    } else {
+                        "hisyocode_web=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0"
+                    }));
+                }
+                let _ = http::write_response_headers(stream, status, if status == 401 { UNAUTHORIZED } else { "ok" }, JSON,
+                    &headers, &body);
+            }
+        }
         ("POST", "/rpc") => handle_http_rpc(stream, shared, request, stop),
-        ("GET", PAIR_PATH) => handle_http_pair(stream, peer, shared, request),
+        ("GET", PAIR_PATH) => handle_http_pair(stream, peer, shared, request, None),
+        ("POST", PAIR_PATH) if request.header(SCOPE_HEADER) == Some("phone") => {
+            if let Some(secure) = web_origin(request) {
+                handle_http_pair(stream, peer, shared, request, Some(secure));
+            } else {
+                let _ = http::write_response(stream, 401, UNAUTHORIZED, JSON, br#"{"error":"unauthorized"}"#);
+            }
+        }
+        ("GET", path) if path.starts_with("/phone/image/") || path.starts_with("/phone/thumbnail/") => {
+            let allowed = request.header("cookie").and_then(crate::phone_web::token)
+                .and_then(|token| phone_device(shared.phone_home.as_deref(), token, DeviceKind::Web))
+                .is_some();
+            let headers = [
+                ("Cache-Control", "private, no-store"),
+                ("X-Content-Type-Options", "nosniff"),
+                ("Cross-Origin-Resource-Policy", "same-origin"),
+            ];
+            if !allowed {
+                let _ = http::write_response_headers(stream, 401, UNAUTHORIZED, JSON, &headers, br#"{"error":"unauthorized"}"#);
+            } else {
+                let thumbnail = path.starts_with("/phone/thumbnail/");
+                let id = path.rsplit('/').next().unwrap_or("");
+                let prefix = if thumbnail { "/phone/thumbnail/" } else { "/phone/image/" };
+                if let Some((format, bytes)) = path.strip_prefix(prefix).filter(|rest| *rest == id)
+                    .and_then(|id| shared.phone_images.load(id, thumbnail))
+                {
+                    let _ = http::write_response_headers(stream, 200, "ok", format.mime(), &headers, &bytes);
+                } else {
+                    let _ = http::write_response_headers(stream, 404, "not found", JSON, &headers, br#"{"error":"not found"}"#);
+                }
+            }
+        }
+        ("GET", path) if crate::phone_web::serve(stream, path) => {}
         _ => {
             let _ = http::write_response(stream, 404, "not found", JSON, br#"{"error":"not found"}"#);
         }
@@ -522,15 +853,14 @@ fn handle_plain_http<I, B>(
 fn handle_http_pair<I, B>(
     stream: &mut TcpStream,
     peer: IpAddr,
-    shared: &Mutex<Shared<I, B>>,
+    shared: &Shared<I, B>,
     request: &HttpRequest,
-) where
-    I: Issuer,
-    B: Backend,
-{
+    browser_secure: Option<bool>,
+) where I: Issuer {
     let requested_scope = request.header(SCOPE_HEADER).unwrap_or("");
     let linking = requested_scope == "link";
-    let scope = if linking { Some(TokenScope::Write) } else { TokenScope::parse(requested_scope) };
+    let phone = requested_scope == "phone";
+    let scope = if linking || phone { Some(TokenScope::Write) } else { TokenScope::parse(requested_scope) };
     let Some(scope) = scope else {
         let _ = http::write_response(stream, 400, BAD_REQUEST, JSON, br#"{"error":"bad request"}"#);
         return;
@@ -541,69 +871,136 @@ fn handle_http_pair<I, B>(
             None => { let _ = http::write_response(stream, 400, BAD_REQUEST, JSON, br#"{"error":"bad request"}"#); return; }
         }
     } else { None };
-    let mut shared = lock(shared);
-    let now = (shared.clock)();
-    if shared.pair_fails.is_blocked(peer, now) {
-        let _ = http::write_response(stream, 429, TOO_MANY, JSON, br#"{"error":"too many attempts"}"#);
-        return;
-    }
-    let Some(code) = request
-        .header(PAIR_HEADER)
-        .and_then(PairingCode::parse)
-    else {
-        let _ = http::write_response(stream, 401, UNAUTHORIZED, JSON, br#"{"error":"unauthorized"}"#);
-        return;
+    let code = request.header(PAIR_HEADER).and_then(PairingCode::parse);
+    let name = if phone {
+        request.header("x-hisyocode-device-name")
+            .and_then(|name| url::form_urlencoded::parse(name.as_bytes()).next())
+            .map(|(name, _)| name.into_owned())
+            .filter(|name| !name.trim().is_empty() && name.chars().count() <= 64 && !name.chars().any(char::is_control))
+    } else { link_name };
+    let (now, action) = {
+        let mut state = lock(&shared.pair);
+        let now = (shared.clock)();
+        let action = if state.pair_fails.is_blocked(peer, now) {
+            Err(StatusCode::TOO_MANY_REQUESTS)
+        } else if let Some(code) = code {
+            let action = if phone {
+                match (shared.phone_home.as_deref(), name) {
+                    (Some(home), Some(name)) => claim_phone(&mut state.pairing, &shared.phone_invite, &code, now)
+                        .map(|invite| PairAction::Phone(home, name, invite)),
+                    _ => Err(StatusCode::BAD_REQUEST),
+                }
+            } else if let Some(name) = name {
+                let presented = std::str::from_utf8(code.as_bytes()).unwrap_or("");
+                if state.pairing.redeem(&code, now).is_ok()
+                    || state.pairing.inspect_ticket(presented, now) == Ok(TokenScope::Write)
+                {
+                    Ok(PairAction::Link(name))
+                } else {
+                    Err(StatusCode::UNAUTHORIZED)
+                }
+            } else {
+                state.pairing.redeem_access(&code, now, scope, ACCESS_TTL).map(PairAction::Access)
+                    .map_err(|_| StatusCode::UNAUTHORIZED)
+            };
+            if matches!(action, Err(StatusCode::UNAUTHORIZED)) {
+                state.pair_fails.record(peer, now);
+            }
+            action
+        } else {
+            Err(StatusCode::UNAUTHORIZED)
+        };
+        (now, action)
     };
-    if let Some(name) = link_name.as_deref() {
-        let presented = std::str::from_utf8(code.as_bytes()).unwrap_or("");
-        let paired = shared.pairing.redeem(&code, now).is_ok()
-            || shared.pairing.inspect_ticket(presented, now) == Ok(TokenScope::Write);
-        if !paired {
-            shared.pair_fails.record(peer, now);
-            let _ = http::write_response(stream, 401, UNAUTHORIZED, JSON, br#"{"error":"unauthorized"}"#);
-            return;
+    match action {
+        Ok(PairAction::Phone(home, name, invite)) => {
+            let kind = if browser_secure.is_some() { DeviceKind::Web } else { DeviceKind::App };
+            let paired = crate::phone_auth::issue(home, name, hisyocode_core::sys::host_name(), kind);
+            if let Some(invite) = invite {
+                *lock(&invite.status) = if paired.is_ok() { InviteStatus::Paired } else { InviteStatus::Open };
+            }
+            match paired {
+                Ok(paired) => {
+                    if let Some(secure) = browser_secure {
+                        let cookie = crate::phone_web::cookie(&paired.token, secure);
+                        let body = serde_json::json!({
+                            "deviceId": paired.device_id, "computerName": paired.computer_name,
+                        });
+                        let _ = http::write_response_headers(stream, 200, "ok", JSON,
+                            &[("Cache-Control", "no-store"), ("Set-Cookie", &cookie)], body.to_string().as_bytes());
+                    } else if let Ok(body) = serde_json::to_vec(&paired) {
+                        let _ = http::write_response_headers(stream, 200, "ok", JSON,
+                            &[("Cache-Control", "no-store")], &body);
+                    }
+                }
+                Err(error) => {
+                    hisyocode_core::dlog::err("phone.pair", &error);
+                    let _ = http::write_response(stream, 500, "internal server error", JSON, br#"{"error":"pairing unavailable"}"#);
+                }
+            }
         }
-        match hisyocode_core::links::issue(name) {
+        Ok(PairAction::Link(name)) => match hisyocode_core::links::issue(&name) {
             Ok((_id, token)) => {
                 let body = serde_json::json!({"ticket":token,"scope":"link"});
                 if let Ok(body) = serde_json::to_vec(&body) { let _ = http::write_response(stream, 200, "ok", JSON, &body); }
             }
             Err(_) => { let _ = http::write_response(stream, 500, "internal server error", JSON, br#"{"error":"link unavailable"}"#); }
-        }
-        return;
-    }
-    match shared.pairing.redeem_access(&code, now, scope, ACCESS_TTL) {
-        Ok(ticket) => {
+        },
+        Ok(PairAction::Access(ticket)) => {
             let expires_at_ms = now
                 .checked_add(ACCESS_TTL)
                 .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
                 .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
                 .unwrap_or(0);
-            let body = match serde_json::to_vec(&serde_json::json!({
+            let body = serde_json::json!({
                 "ticket": ticket.as_wire(),
                 "scope": scope.as_str(),
                 "expiresAtMs": expires_at_ms,
-            })) {
-                Ok(body) => body,
-                Err(_) => {
-                    let _ = http::write_response(stream, 400, BAD_REQUEST, JSON, br#"{"error":"bad request"}"#);
-                    return;
-                }
+            });
+            let _ = http::write_response(stream, 200, "ok", JSON, body.to_string().as_bytes());
+        }
+        Err(status) => {
+            let reason = match status {
+                StatusCode::TOO_MANY_REQUESTS => TOO_MANY,
+                StatusCode::BAD_REQUEST => BAD_REQUEST,
+                _ => UNAUTHORIZED,
             };
-            let _ = http::write_response(stream, 200, "ok", JSON, &body);
+            let body = serde_json::json!({ "error": reason });
+            let _ = http::write_response(stream, status.as_u16(), reason, JSON, body.to_string().as_bytes());
         }
-        Err(_) => {
-            shared.pair_fails.record(peer, now);
-            let _ = http::write_response(stream, 401, UNAUTHORIZED, JSON, br#"{"error":"unauthorized"}"#);
+    }
+}
+
+enum PairAction<'a> {
+    Phone(&'a Path, String, Option<PhoneInvite>),
+    Link(String),
+    Access(Ticket),
+}
+
+fn claim_phone<I: Issuer>(
+    pairing: &mut Pairing<I>,
+    slot: &PhoneInviteSlot,
+    code: &PairingCode,
+    now: SystemTime,
+) -> Result<Option<PhoneInvite>, StatusCode> {
+    let slot = lock(slot);
+    if let Some(invite) = slot.as_ref().filter(|invite| &invite.code == code) {
+        let mut status = lock(&invite.status);
+        if *status != InviteStatus::Open || invite.expired(Instant::now()) {
+            return Err(StatusCode::UNAUTHORIZED);
         }
+        *status = InviteStatus::Enrolling;
+        Ok(Some(invite.clone()))
+    } else {
+        pairing.claim_for_phone(code, now).map(|()| None).map_err(|_| StatusCode::UNAUTHORIZED)
     }
 }
 
 
 
 /// The paired-PC transport uses its own credential and RPC endpoint.
-fn handle_http_rpc<I: Issuer, B: Backend>(
-    stream: &mut TcpStream, shared: &Mutex<Shared<I, B>>, request: &HttpRequest, stop: &AtomicBool,
+fn handle_http_rpc<I, B: Backend + 'static>(
+    stream: &mut TcpStream, shared: &Shared<I, B>, request: &HttpRequest, stop: &AtomicBool,
 ) {
     let Some(token) = linked_token(request) else {
         let _ = http::write_response(stream, 401, UNAUTHORIZED, JSON, br#"{"error":"unauthorized"}"#);
@@ -614,21 +1011,19 @@ fn handle_http_rpc<I: Issuer, B: Backend>(
         return;
     };
     let response = if request.method == "mcp.call" {
-        let supervisor = lock(shared).loopback.backend.supervisor().map(|supervisor| supervisor.handle());
-        let output = match supervisor.as_ref() {
+        let output = match shared.supervisor.as_ref() {
             Some(supervisor) => crate::mcp::call_linked(supervisor, &hisyocode_core::sys::home_dir(), request.body,
                 || !stop.load(Ordering::Relaxed) && hisyocode_core::links::verify(token).ok().flatten().is_some()),
-            None => Err("スレッドに接続できない".into()),
+            None => Err("スレッドに接続できません".into()),
         };
         match output {
             Ok(body) => crate::json_ok(request.id, body),
             Err(error) => crate::fail(request.id, error),
         }
     } else if request.method == "agent.projectGit" {
-        let supervisor = lock(shared).loopback.backend.supervisor().map(|supervisor| supervisor.handle());
-        crate::agent_rpc::linked_git(supervisor.as_ref(), request)
+        crate::agent_rpc::linked_git(shared.supervisor.as_ref(), request)
     } else {
-        lock(shared).loopback.call(request)
+        call_loopback(shared, request)
     };
     if let Ok(body) = serde_json::to_vec(&response) {
         let _ = http::write_response(stream, 200, "OK", JSON, &body);
@@ -636,7 +1031,7 @@ fn handle_http_rpc<I: Issuer, B: Backend>(
 }
 
 fn authorize<'req, I: Issuer, B>(
-    shared: &Mutex<Shared<I, B>>,
+    shared: &Shared<I, B>,
     peer: IpAddr,
     handed: &RefCell<Option<Ticket>>,
     token_scope: &RefCell<Option<TokenScope>>,
@@ -653,9 +1048,9 @@ fn authorize<'req, I: Issuer, B>(
         Some(presented) => presented,
         None => return Err(reject(StatusCode::UNAUTHORIZED, UNAUTHORIZED)),
     };
-    let mut shared = lock(shared);
+    let mut pair = lock(&shared.pair);
     let now = (shared.clock)();
-    match shared.pairing.consume_ticket(presented, now) {
+    match pair.pairing.consume_ticket(presented, now) {
         Ok(scope) => {
             *token_scope.borrow_mut() = Some(scope);
             Ok(response)
@@ -665,27 +1060,27 @@ fn authorize<'req, I: Issuer, B>(
 }
 
 fn authorize_pair<I: Issuer, B>(
-    shared: &Mutex<Shared<I, B>>,
+    shared: &Shared<I, B>,
     peer: IpAddr,
     handed: &RefCell<Option<Ticket>>,
     request: &Request,
     response: Response,
 ) -> Result<Response, ErrorResponse> {
-    let mut shared = lock(shared);
+    let mut pair = lock(&shared.pair);
     let now = (shared.clock)();
-    if shared.pair_fails.is_blocked(peer, now) {
+    if pair.pair_fails.is_blocked(peer, now) {
         return Err(reject(StatusCode::TOO_MANY_REQUESTS, TOO_MANY));
     }
     let Some(code) = pairing_code_header(request) else {
         return Err(reject(StatusCode::UNAUTHORIZED, UNAUTHORIZED));
     };
-    match shared.pairing.redeem(&code, now) {
+    match pair.pairing.redeem(&code, now) {
         Ok(ticket) => {
             *handed.borrow_mut() = Some(ticket);
             Ok(response)
         }
         Err(_) => {
-            shared.pair_fails.record(peer, now);
+            pair.pair_fails.record(peer, now);
             Err(reject(StatusCode::UNAUTHORIZED, UNAUTHORIZED))
         }
     }
@@ -746,6 +1141,7 @@ fn write_method(method: &str) -> bool {
             | "agent.setPermissionMode"
             | "agent.answerInput"
             | "agent.setGoal"
+            | "agent.compactAfterCacheExpiry"
             | "agent.compact"
             | "agent.revert"
             | "agent.setName"
@@ -767,12 +1163,12 @@ fn write_method(method: &str) -> bool {
             | "workspace.worktree"
             | "workspace.scratch"
             | "workspace.remove"
-    )
+    ) || crate::phone_rpc::PHONE_WRITES.contains(&method)
 }
 
-fn on_text<I, B: Backend>(
+fn on_text<I, B: Backend + 'static>(
     text: &str,
-    shared: &Mutex<Shared<I, B>>,
+    shared: &Shared<I, B>,
     scope: TokenScope,
 ) -> RpcResponse {
     let request = match serde_json::from_str::<RpcRequest>(text) {
@@ -786,7 +1182,12 @@ fn on_text<I, B: Backend>(
             error: Some("read only".into()),
         };
     }
-    lock(shared).loopback.call(request)
+    call_loopback(shared, request)
+}
+
+fn call_loopback<I, B: Backend + 'static>(shared: &Shared<I, B>, request: RpcRequest) -> RpcResponse {
+    let id = request.id.clone();
+    shared.call(|loopback, _| loopback.call(request)).unwrap_or_else(|| crate::fail(id, BACKEND_UNAVAILABLE))
 }
 
 fn send_response<S: Read + Write>(socket: &mut WebSocket<S>, response: &RpcResponse) -> bool {
@@ -819,9 +1220,7 @@ mod tests {
         started_with(MemoryBackend::new())
     }
 
-    fn started_with(
-        backend: MemoryBackend,
-    ) -> (Server<OsIssuer, MemoryBackend>, Arc<AtomicU64>) {
+    fn started_with<B: Backend + 'static>(backend: B) -> (Server<OsIssuer, B>, Arc<AtomicU64>) {
         let secs = Arc::new(AtomicU64::new(1_700_000_000));
         let clock_secs = Arc::clone(&secs);
         let clock: Arc<dyn Fn() -> SystemTime + Send + Sync> = Arc::new(move || {
@@ -848,9 +1247,8 @@ mod tests {
     }
 
     fn read_ticket_for(server: &Server<OsIssuer, MemoryBackend>) -> Ticket {
-        let mut shared = lock(&server.shared);
-        let now = (shared.clock)();
-        shared.pairing.one_shot_ticket_for_test(now, TokenScope::Read)
+        let now = (server.shared.clock)();
+        lock(&server.shared.pair).pairing.one_shot_ticket_for_test(now, TokenScope::Read)
     }
 
     fn bearer_header(ticket: &Ticket) -> HeaderValue {
@@ -1276,7 +1674,7 @@ mod tests {
         assert_eq!(bad_decide.id, "decide-bad");
         assert_eq!(bad_decide.body, None);
         assert_eq!(bad_decide.error.as_deref(), Some("invalid decide"));
-        server.with_backend(|backend| {
+        server.with_backend(move |backend| {
             assert_eq!(backend.recorded_sends().len(), sends_before);
             assert_eq!(backend.recorded_decides().len(), decides_before);
         });
@@ -1621,6 +2019,895 @@ mod tests {
         (status, value)
     }
 
+    struct BlockedScan {
+        home: std::path::PathBuf,
+        entered: std::sync::mpsc::Sender<()>,
+        release: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl Backend for BlockedScan {
+        fn sessions(&self) -> Vec<Session> {
+            self.entered.send(()).unwrap();
+            let _ = lock(&self.release).recv();
+            vec![fixture_session("scanned", "Scanned thread", AgentKind::Codex)]
+        }
+
+        fn phone_home(&self) -> Option<std::path::PathBuf> {
+            Some(self.home.clone())
+        }
+
+        fn send(&mut self, _: SendReq) -> Result<String, String> {
+            unreachable!()
+        }
+
+        fn decide(&mut self, _: DecideReq) -> Result<String, String> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn phone_posts_respond_while_session_scan_is_blocked() {
+        let home = tempfile::tempdir().unwrap();
+        let paired = crate::phone_auth::issue(home.path(), "Safari".into(), "PC".into(), DeviceKind::Web).unwrap();
+        let (entered, scanning) = std::sync::mpsc::channel();
+        let (release, blocked) = std::sync::mpsc::channel();
+        let (server, _) = started_with(BlockedScan {
+            home: home.path().to_owned(),
+            entered,
+            release: Mutex::new(blocked),
+        });
+        let addr = server.local_addr();
+        let origin = format!("http://{addr}");
+        let invite = server.relay_claimer().issue_phone_invite();
+        let client = reqwest::blocking::Client::builder().timeout(IO_TIMEOUT).build().unwrap();
+        let rpc = |body: String| client.post(format!("{origin}/phone"))
+            .header("origin", &origin)
+            .header("content-type", JSON)
+            .header("cookie", format!("hisyocode_web={}", paired.token))
+            .body(body).send();
+        let list = || rpc(frame("list", "phone.list", serde_json::json!({})));
+        let pair = || client.post(format!("{origin}/pair"))
+            .header("origin", &origin)
+            .header("content-length", "0")
+            .header(SCOPE_HEADER, "phone")
+            .header(PAIR_HEADER, code_text(&invite.code))
+            .header("x-hisyocode-device-name", "iPhone").send();
+        let (get, pairs, invalid, status, parallel_list, first_list, release) = thread::scope(|scope| {
+            let first_list = scope.spawn(list);
+            let release = release;
+            scanning.recv_timeout(IO_TIMEOUT).expect("session scan started");
+            let get = scope.spawn(|| client.get(&origin).send());
+            let pairs = [scope.spawn(pair), scope.spawn(pair)];
+            let invalid = scope.spawn(|| rpc("{}".into()));
+            let status = scope.spawn(|| rpc(frame("status", "phone.status", serde_json::json!({}))));
+            let parallel_list = scope.spawn(list);
+            (
+                get.join().unwrap(), pairs.map(|pair| pair.join().unwrap()),
+                invalid.join().unwrap(), status.join().unwrap(),
+                parallel_list.join().unwrap(), first_list.join().unwrap(), release,
+            )
+        });
+        release.send(()).unwrap();
+        let observed = |response: &Result<reqwest::blocking::Response, reqwest::Error>| {
+            response.as_ref().map(|response| response.status().as_u16())
+                .unwrap_or_else(|error| if error.is_timeout() { 0 } else { panic!("{error}") })
+        };
+        assert_eq!(
+            [observed(&get), observed(&invalid), observed(&status), observed(&parallel_list), observed(&first_list)],
+            [200; 5], "GET / and four POST /phone responses (0 = timeout)",
+        );
+        let mut pair_statuses = pairs.each_ref().map(observed);
+        pair_statuses.sort_unstable();
+        assert_eq!(pair_statuses, [200, 401], "concurrent POST /pair (0 = timeout)");
+        assert!(invite.paired());
+        assert_eq!(crate::phone_auth::list(home.path()).unwrap().len(), 2);
+        for response in [first_list, parallel_list] {
+            let reply: RpcResponse = serde_json::from_str(&response.unwrap().text().unwrap()).unwrap();
+            assert_eq!(reply.error.as_deref(), Some(PHONE_LIST_LOADING));
+        }
+        server.shared.call(|_, _| ()).unwrap();
+
+        // An approval forces another scan. Keep that scan blocked while reading
+        // the earlier snapshot from a new POST.
+        let cached = thread::scope(|scope| {
+            let slow = scope.spawn(|| rpc(frame("approval", "phone.approve", serde_json::json!({}))));
+            let release = release;
+            scanning.recv_timeout(IO_TIMEOUT).expect("approval scan started");
+            let cached = rpc(frame("cached", "phone.list", serde_json::json!({})));
+            release.send(()).unwrap();
+            slow.join().unwrap().unwrap();
+            cached
+        });
+        let reply: RpcResponse = serde_json::from_str(&cached.unwrap().text().unwrap()).unwrap();
+        assert_eq!(reply.id, "cached");
+        assert!(reply.body.unwrap().to_string().contains("Scanned thread"));
+    }
+
+    #[test]
+    fn phone_settings_requires_pairing_and_only_exposes_shared_settings() {
+        use hisyocode_core::{defaults, extra, project_meta, settings_layers, sidebar_plugins, ui_prefs};
+        use serde_json::json;
+
+        let home = tempfile::tempdir().unwrap();
+        let project = home.path().join("shared-project");
+        std::fs::create_dir(&project).unwrap();
+        project_meta::set_name(home.path(), &project, "共有プロジェクト").unwrap();
+        let project_id = hisyocode_core::terminal::ProjectDirectory::new(&project, Default::default()).unwrap().key();
+        let mut config = hisyocode_core::plugins::Config::default();
+        config.cursor_api_key = Some("private-marker".into());
+        hisyocode_core::plugins::save_config(home.path(), &config).unwrap();
+        let mut backend = MemoryBackend::new();
+        backend.phone_home = Some(home.path().to_owned());
+        let (server, _) = started_with(backend);
+        let origin = format!("http://{}", server.local_addr());
+        let client = reqwest::blocking::Client::builder().no_proxy().build().unwrap();
+        let paired = crate::phone_auth::issue(home.path(), "Safari".into(), "PC".into(), DeviceKind::Web).unwrap();
+        let cookie = format!("hisyocode_web={}", paired.token);
+        let request = |method, body, token: Option<&str>, site| {
+            let request = client.post(format!("{origin}/phone"))
+                .header("origin", &origin)
+                .header("sec-fetch-site", site)
+                .body(frame("web", method, body));
+            if let Some(token) = token { request.header("cookie", token) } else { request }.send().unwrap()
+        };
+        for method in ["phone.settings", "phone.setSetting"] {
+            assert_eq!(request(method, json!({}), None, "same-origin").status(), 401);
+            assert_eq!(request(method, json!({}), Some(&cookie), "cross-site").status(), 401);
+        }
+        let rpc = |method, body| {
+            let response = request(method, body, Some(&cookie), "same-origin");
+            assert_eq!(response.status(), 200);
+            serde_json::from_str::<RpcResponse>(&response.text().unwrap()).unwrap()
+        };
+        let read = || rpc("phone.settings", json!({ "project": project_id })).body.unwrap();
+        let write = |id, value| rpc("phone.setSetting", json!({ "id": id, "value": value, "project": project_id }));
+        let field = |snapshot: &serde_json::Value, id: &str| {
+            snapshot["categories"].as_array().unwrap().iter()
+                .flat_map(|c| c["groups"].as_array().unwrap())
+                .flat_map(|group| group["rows"].as_array().unwrap())
+                .find(|field| field["id"] == id).cloned()
+        };
+        let before = read();
+        assert_eq!(before["projects"][0]["name"], "共有プロジェクト");
+        assert!(!before.to_string().contains("private-marker"));
+        let group = |page, name| {
+            before["categories"].as_array().unwrap().iter()
+                .find(|category| category["id"] == page).unwrap()["groups"].as_array().unwrap().iter()
+                .find(|group| group["name"] == name).unwrap()["rows"].as_array().unwrap()
+                .iter().map(|row| row["id"].as_str().unwrap()).collect::<Vec<_>>()
+        };
+        assert_eq!(group("plugins", "サイドバー"), ["plugins-visibility", "plugins-position"]);
+        assert!(group("general", "新規スレッドと入力").contains(&"default-permission"));
+        assert_eq!(group("plugins", "組み込み"), [
+            "plugin.chatgpt", "plugin.claude", "plugin.gemini", "plugin.grok-bot",
+            "plugin.dot", "plugin.muse", "plugin.hermes",
+        ]);
+        assert!(group("project", "").contains(&"project-providers.codex"));
+        for id in ["theme", "text-size", "features.toggleSendKey", "server", "connection-autostart", "phone-apns",
+            "cursor_api_key", "plugin.notion", "provider-status", "provider-versions", "project-actions"] {
+            assert!(field(&before, id).is_none(), "{id}");
+            assert!(write(id, json!(true)).error.is_some(), "{id}");
+        }
+        let title = field(&before, "features.toggleAutoTitle").unwrap();
+        assert_eq!(title["name"], "タイトルを自動で付ける");
+        assert_eq!(title["kind"], "toggle");
+        assert_eq!(title["default"], true);
+        assert_eq!(title["storage"], ".hisyocode/settings.json");
+
+        let set = |id, value| {
+            let response = write(id, value);
+            assert!(response.error.is_none(), "{:?}", response.error);
+        };
+        assert!(write("features.toggleAutoTitle", json!("false")).error.is_some());
+        assert!(rpc("phone.setSetting", json!({
+            "project": home.path(), "id": "features.toggleAutoTitle", "value": false,
+        })).error.is_some());
+        set("features.toggleAutoTitle", json!(false));
+        assert_eq!(settings_layers::load_patch(&settings_layers::project_path(&project)).auto_title, Some(false));
+        assert!(extra::get_in(home.path()).auto_title);
+        let override_path = settings_layers::env_path(home.path());
+        settings_layers::save_patch(&override_path, &settings_layers::LayerPatch { auto_title: Some(true), ..Default::default() }).unwrap();
+        let title = field(&read(), "features.toggleAutoTitle").unwrap();
+        assert_eq!(title["value"], false);
+        assert_eq!(title["layer"], "プロジェクト");
+        assert_eq!(title["conflict"], true);
+        assert_eq!(title["description"], hisyocode_core::settings_catalog::PROJECT_ONLY);
+
+        set("features.toggleWorking", json!(false));
+        assert!(!ui_prefs::load(home.path()).show_working);
+        set("default-permission", json!("AutoEdits"));
+        assert_eq!(defaults::load(home.path()).permission_mode(), hisyocode_core::session::PermissionMode::AutoEdits);
+        set("plugin.chatgpt", json!(true));
+        assert!(sidebar_plugins::load_config(home.path()).state("chatgpt").unwrap().enabled);
+        set("plugins-visibility", json!(false));
+        set("plugins-position", json!("bottom"));
+        assert!(write("plugins-position", json!("left")).error.is_some());
+        let plugins = sidebar_plugins::load_config(home.path());
+        assert!(plugins.hidden);
+        assert_eq!(plugins.position, sidebar_plugins::SidebarPosition::Bottom);
+        assert!(plugins.state("chatgpt").unwrap().enabled);
+        set("project.identity.name", json!("変更した名前"));
+        assert_eq!(project_meta::get(&project_meta::load(home.path()), &project).unwrap().name.as_deref(), Some("変更した名前"));
+        set("project-providers.codex", json!(false));
+        assert!(!hisyocode_core::project_providers::ProjectProviders::load(home.path()).is_enabled("shared-project", "codex"));
+        std::fs::create_dir_all(home.path().join(".hisyocode/codex-profiles/work")).unwrap();
+        set("provider-defaults.codex.account", json!("work"));
+        assert_eq!(defaults::load(home.path()).providers["codex"].account.as_deref(), Some("work"));
+        assert!(write("provider-defaults.codex.account", json!("../../private")).error.is_some());
+        set("settings.resetProject", json!(null));
+        assert!(!settings_layers::project_path(&project).exists());
+        assert_eq!(field(&read(), "features.toggleAutoTitle").unwrap()["value"], true);
+        assert_eq!(hisyocode_core::plugins::load_config(home.path()).cursor_api_key.as_deref(), Some("private-marker"));
+
+        let goodbye = request("phone.revoke", json!({}), Some(&cookie), "same-origin");
+        assert!(goodbye.headers()["set-cookie"].to_str().unwrap().contains("Max-Age=0"));
+        assert_eq!(request("phone.settings", json!({}), Some(&cookie), "same-origin").status(), 401);
+    }
+
+    #[test]
+    #[ignore = "requires Node.js and Playwright WebKit"]
+    fn phone_settings_webkit() {
+        let home = tempfile::tempdir().unwrap();
+        let project = home.path().join("shared-project");
+        std::fs::create_dir(&project).unwrap();
+        hisyocode_core::project_meta::set_name(home.path(), &project, "共有プロジェクト").unwrap();
+        let mut backend = MemoryBackend::new();
+        backend.phone_home = Some(home.path().to_owned());
+        backend.insert_session(fixture_session("web", "Web thread", AgentKind::Codex));
+        let (server, _) = started_with(backend);
+        let origin = format!("http://{}", server.local_addr());
+        let qr = server.relay_claimer().issue_phone_invite().url(&origin);
+        let status = std::process::Command::new("node")
+            .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/webkit-settings.cjs"))
+            .arg(qr)
+            .arg(home.path())
+            .arg(env!("CARGO_PKG_VERSION"))
+            .status()
+            .unwrap();
+        assert!(status.success(), "WebKit settings failed");
+        assert_eq!(hisyocode_core::defaults::load(home.path()).permission_mode(), hisyocode_core::session::PermissionMode::AutoEdits);
+        assert!(crate::phone_auth::list(home.path()).unwrap().is_empty());
+    }
+
+    #[test]
+    #[ignore = "requires Node.js and Playwright WebKit"]
+    fn phone_queue_retry_webkit() {
+        let home = tempfile::tempdir().unwrap();
+        let mut row = fixture_session("web", "送信の確認", AgentKind::Codex);
+        row.cwd = Some(home.path().into());
+        let dir = home.path().join(".hisyocode");
+        std::fs::create_dir(&dir).unwrap();
+        let queue = serde_json::json!([{
+            "id": "queued", "key": "codex/web", "parts": [{"type": "text", "text": "写真を確認して"}],
+            "options": {}, "error": "送信できませんでした"
+        }]);
+        std::fs::write(dir.join("phone-queue.json"), queue.to_string()).unwrap();
+        let mut backend = MemoryBackend::new();
+        backend.phone_home = Some(home.path().into());
+        backend.insert_session(row);
+        let (server, _) = started_with(backend);
+        let origin = format!("http://{}", server.local_addr());
+        let qr = server.relay_claimer().issue_phone_invite().url(&origin);
+        let script = r##"
+            const { devices, webkit } = require("playwright");
+            const assert = require("node:assert/strict");
+            async function run() {
+                const shot = process.env.HISYOCODE_QUEUE_SCREENSHOT;
+                const browser = await webkit.launch({ headless: !shot });
+                try {
+                    const page = await browser.newPage({
+                        ...devices["iPhone 13"], viewport: { width: 390, height: 844 },
+                        serviceWorkers: "block", colorScheme: "dark"
+                    });
+                    page.setDefaultTimeout(8000);
+                    await page.routeWebSocket("**/phone", socket => socket.close());
+                    let busy = true;
+                    const sends = [];
+                    await page.route("**/phone", async route => {
+                        const { method, id, body } = route.request().postDataJSON();
+                        if (method === "phone.detail" && busy) {
+                            const reply = await (await route.fetch()).json();
+                            reply.body.thread.status = "running";
+                            return route.fulfill({ json: reply });
+                        }
+                        if (method === "phone.send") {
+                            sends.push(body.sendId);
+                            if (sends.length === 1) {
+                                const reply = await (await route.fetch()).json();
+                                assert.equal(reply.body.queued, false);
+                                return route.fulfill({ json: { id, error: "応答待ちがタイムアウト" } });
+                            }
+                        }
+                        return route.continue();
+                    });
+                    await page.goto(process.argv[1]);
+                    await page.getByText("送信の確認", { exact: true }).click();
+                    const queue = page.locator("#queue");
+                    const retry = queue.getByRole("button", { name: "今すぐ送る" });
+                    await queue.getByText("送信できませんでした").waitFor();
+                    assert.equal(await retry.count(), 0);
+                    busy = false;
+                    await retry.waitFor();
+                    if (shot) await page.screenshot({ path: shot, scale: "css" });
+                    await retry.click();
+                    await queue.getByText("順番待ち").waitFor({ state: "detached" });
+
+                    const prompt = page.locator("#prompt");
+                    const send = page.locator("#send");
+                    await prompt.fill("もう一件");
+                    await send.click();
+                    await page.getByText("応答待ちがタイムアウト").waitFor();
+                    assert.equal(await prompt.innerText(), "もう一件");
+                    await send.click();
+                    await page.waitForFunction(() => !document.querySelector("#prompt").innerText);
+                    await prompt.fill("もう一件");
+                    await send.click();
+                    await page.waitForFunction(() => !document.querySelector("#prompt").innerText);
+                    assert.equal(sends.length, 3);
+                    assert.ok(sends[0]);
+                    assert.equal(sends[0], sends[1]);
+                    assert.notEqual(sends[1], sends[2]);
+                } finally { await browser.close(); }
+            }
+            run().catch(error => { console.error(error); process.exitCode = 1; });
+        "##;
+        let result = std::process::Command::new("node").args(["-e", script, &qr]).status().unwrap();
+        assert!(result.success(), "WebKit queue retry failed");
+    }
+
+    fn image_session(home: &Path) -> Session {
+        use hisyocode_core::{agent::{AgentEvent, ItemKind, ItemPhase, ThreadEvent, ThreadId, TurnOutcome},
+            conversation_image::ConversationImage};
+        use image::{Rgb, RgbImage};
+
+        for (index, name, accent) in [
+            (0, "blue.png", [65, 154, 232]),
+            (1, "green.png", [57, 182, 134]),
+            (2, "orange.png", [232, 142, 65]),
+        ] {
+            RgbImage::from_fn(720, 350, |x, y| {
+                let bar = (x / 96).saturating_sub(1);
+                if x >= 80 && x < 666 && x % 96 < 56 && y > 234 - (bar * 23 + index * 13) && y < 272 {
+                    Rgb(accent)
+                } else if (80..666).contains(&x) && (y + 20) % 55 == 0 {
+                    Rgb([59, 68, 88])
+                } else {
+                    Rgb([29, 40, 61])
+                }
+            }).save(home.join(name)).unwrap();
+        }
+        std::fs::write(home.join("unsafe.svg"), b"<svg xmlns='http://www.w3.org/2000/svg'/>").unwrap();
+        let id = ThreadId("images-test".into());
+        let item = |id: &str, kind, text: &str| AgentEvent::Item {
+            turn_id: "turn".into(), item_id: id.into(), phase: ItemPhase::Completed, kind,
+            text: text.into(), exit_code: None, outcome: None,
+        };
+        let events = [
+            AgentEvent::TurnStarted { turn_id: "turn".into() },
+            item("user", ItemKind::UserMessage, "結果を画像で見せて"),
+            item("assistant", ItemKind::AgentMessage, "比較結果です。\n\n![青いグラフ](blue.png) ![緑のグラフ][green]\n\n[green]: green.png"),
+            item("tool", ItemKind::ToolCall, "スクリーンショット"),
+            AgentEvent::OutputImages { turn_id: "turn".into(), item_id: "tool".into(),
+                images: vec![ConversationImage::reference("orange.png", "ツール結果")], tool: true },
+            item("last", ItemKind::AgentMessage, "ツールは上の画像を返しました。"),
+            AgentEvent::TurnCompleted { turn_id: "turn".into(), outcome: TurnOutcome::Completed },
+        ].into_iter().enumerate().map(|(i, event)| ThreadEvent {
+            thread_id: id.clone(), seq: i as u64 + 1, at_ms: i as u64 + 1, event,
+        }).collect::<Vec<_>>();
+        let mut session = fixture_session(&id.0, "画像の確認", AgentKind::Codex);
+        session.cwd = Some(home.into());
+        session.turns = hisyocode_core::event_replay::session_from_events(&id.0, None, &events).turns;
+        session
+    }
+
+    #[test]
+    fn phone_images_require_a_web_device_and_an_image_from_the_thread() {
+        use hisyocode_core::{conversation_image::ConversationImage, session::TurnItem, threads::ThreadKey};
+        let home = tempfile::tempdir().unwrap();
+        let mut row = image_session(home.path());
+        row.turns[0].items.push(TurnItem::OutputImages {
+            images: vec![ConversationImage::reference("unsafe.svg", "")], tool: true,
+        });
+        let key = ThreadKey::of(&row).0;
+        let mut backend = MemoryBackend::new();
+        backend.phone_home = Some(home.path().to_path_buf());
+        backend.insert_session(row);
+        let (server, _) = started_with(backend);
+        let origin = format!("http://{}", server.local_addr());
+        let web = crate::phone_auth::issue(home.path(), "Safari".into(), "PC".into(), DeviceKind::Web).unwrap();
+        let cookie = format!("hisyocode_web={}", web.token);
+        let client = reqwest::blocking::Client::new();
+        let reply = client.post(format!("{origin}/phone"))
+            .header("origin", &origin).header("cookie", &cookie)
+            .body(frame("detail", "phone.detail", serde_json::json!({"key": key})))
+            .send().unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&reply.bytes().unwrap()).unwrap();
+        let items = json.pointer("/body/turns/0/items").unwrap().as_array().unwrap();
+        let assistant = items.iter().find(|item| item["kind"] == "assistant").unwrap();
+        let text = assistant["text"].as_str().unwrap();
+        assert!(!text.contains("blue.png") && !text.contains("green.png") && !text.contains("[green]:"));
+        let image_id = assistant["images"][0]["id"].as_str().unwrap();
+        let svg = items.last().unwrap()["images"][0]["id"].as_str().unwrap();
+        let get = |path: &str, authenticated: bool| {
+            let request = client.get(format!("{origin}{path}"));
+            if authenticated { request.header("cookie", &cookie).send().unwrap() }
+            else { request.send().unwrap() }
+        };
+        let original = format!("/phone/image/{image_id}");
+        assert_eq!(get(&original, false).status(), 401);
+        let image = get(&original, true);
+        assert_eq!(image.status(), 200);
+        assert_eq!(image.headers()["content-type"], "image/png");
+        assert_eq!(image.headers()["cache-control"], "private, no-store");
+        assert_eq!(image.bytes().unwrap().as_ref(), std::fs::read(home.path().join("blue.png")).unwrap());
+        assert_eq!(get(&format!("/phone/thumbnail/{image_id}"), true).status(), 200);
+        assert_eq!(get(&format!("/phone/image/{svg}"), true).status(), 404);
+        assert_eq!(get("/phone/image/other/blue.png", true).status(), 404);
+        assert_eq!(get(&format!("/phone/image/{}", "1".repeat(64)), true).status(), 404);
+        crate::phone_auth::revoke(home.path(), &web.device_id).unwrap();
+        assert_eq!(get(&original, true).status(), 401);
+    }
+
+    #[test]
+    #[ignore = "requires Node.js and Playwright WebKit"]
+    fn phone_webkit_conversation_images() {
+        let home = tempfile::tempdir().unwrap();
+        let mut backend = MemoryBackend::new();
+        backend.phone_home = Some(home.path().to_owned());
+        backend.insert_session(image_session(home.path()));
+        let (server, _) = started_with(backend);
+        let origin = format!("http://{}", server.local_addr());
+        let invite = server.relay_claimer().issue_phone_invite().url(&origin);
+        let status = std::process::Command::new("node")
+            .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/webkit-images.cjs"))
+            .arg(invite).status().unwrap();
+        assert!(status.success(), "WebKit conversation images failed");
+    }
+
+    #[test]
+    #[ignore = "requires Node.js and Playwright WebKit"]
+    fn phone_tool_labels_webkit() {
+        use hisyocode_core::session::{CommandEnd, Turn, TurnItem, TurnStatus};
+
+        let home = tempfile::tempdir().unwrap();
+        let mut backend = MemoryBackend::new();
+        backend.phone_home = Some(home.path().to_owned());
+        let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_millis() as u64;
+        for (id, title, complete) in [
+            ("tools-running", "進行中のツール", false),
+            ("tools-done", "完了したツール", true),
+        ] {
+            let mut session = fixture_session(id, title, AgentKind::Codex);
+            session.updated_at = Some(now);
+            session.turns.push(Turn {
+                index: 0,
+                status: if complete { TurnStatus::Completed } else { TurnStatus::Running },
+                started_at: Some(now - 26_000),
+                completed_at: complete.then_some(now),
+                items: vec![
+                    TurnItem::UserMessage { text: "テストの結果を見てください".into() },
+                    TurnItem::OtherTool { name: r#"Monitor {"description":"テストの完了","timeout_ms":1800000}"#.into() },
+                    TurnItem::Command {
+                        command: r#"R=/home/operator/runs; cd "$R"; cargo test --workspace && cat result"#.into(),
+                        context: Default::default(),
+                        exit_code: complete.then_some(0),
+                        output: None,
+                        end: if complete { CommandEnd::Succeeded } else { CommandEnd::Unspecified },
+                    },
+                ],
+                user_message_sends: Default::default(),
+                tool_updates: Default::default(),
+                event_ids: Default::default(),
+                usage: None,
+                reported_usage: Vec::new(),
+                checkpoint: None,
+            });
+            backend.insert_session(session);
+        }
+        let (server, _) = started_with(backend);
+        let qr = server.relay_claimer().issue_phone_invite().url(&format!("http://{}", server.local_addr()));
+        let status = std::process::Command::new("node")
+            .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/webkit-tools.cjs"))
+            .arg(qr)
+            .status()
+            .unwrap();
+        assert!(status.success(), "WebKit tool labels failed");
+    }
+
+    #[test]
+    #[ignore = "requires Node.js and Playwright WebKit"]
+    fn phone_webkit_smoke() {
+        let home = tempfile::tempdir().unwrap();
+        let slow_home = tempfile::tempdir().unwrap();
+        let ip = std::env::var("HISYOCODE_WEBKIT_BIND")
+            .unwrap_or_else(|_| "127.0.0.1".into())
+            .parse::<IpAddr>()
+            .unwrap();
+        let addr = SocketAddr::new(ip, 0);
+        let mut backend = MemoryBackend::new();
+        backend.phone_home = Some(home.path().to_owned());
+        backend.insert_session(fixture_session("web", "Web thread", AgentKind::Codex));
+        let server = Server::bind(addr, OsIssuer, backend, Arc::new(SystemTime::now)).unwrap();
+        let (entered, mut scanning) = mpsc::channel();
+        let (release, blocked) = mpsc::channel();
+        let slow = Server::bind(
+            addr,
+            OsIssuer,
+            BlockedScan { home: slow_home.path().to_owned(), entered, release: Mutex::new(blocked) },
+            Arc::new(SystemTime::now),
+        ).unwrap();
+        let qr = |addr: SocketAddr, invite: PhoneInvite| invite.url(&format!("http://{addr}"));
+        std::thread::scope(|scope| {
+            let scanning = &mut scanning;
+            scope.spawn(move || {
+                if scanning.recv_timeout(Duration::from_secs(15)).is_ok() {
+                    thread::sleep(Duration::from_secs(2));
+                    release.send(()).unwrap();
+                }
+                drop(release);
+            });
+            let status = std::process::Command::new("node")
+                .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/webkit-smoke.cjs"))
+                .arg(qr(server.local_addr(), server.relay_claimer().issue_phone_invite()))
+                .arg(qr(slow.local_addr(), slow.relay_claimer().issue_phone_invite()))
+                .status()
+                .unwrap();
+            assert!(status.success(), "WebKit smoke failed");
+        });
+    }
+
+    #[test]
+    fn phone_qr_expires_and_can_only_enroll_one_device() {
+        let home = tempfile::tempdir().unwrap();
+        let mut backend = MemoryBackend::new();
+        backend.phone_home = Some(home.path().to_owned());
+        let (server, _) = started_with(backend);
+        let port = server.local_addr().port();
+        let codes = server.relay_claimer();
+        let enroll = |code: &PairingCode| {
+            let request = format!(
+                "GET /pair HTTP/1.1\r\nHost: 127.0.0.1\r\n{PAIR_HEADER}: {}\r\n{SCOPE_HEADER}: phone\r\nx-hisyocode-device-name: iPhone\r\n\r\n",
+                code_text(code),
+            );
+            http_exchange(port, &request).0
+        };
+        let expired = codes.issue_phone_invite();
+        lock(&server.phone_invite).as_mut().unwrap().expires = std::time::Instant::now();
+        assert_eq!(enroll(&expired.code), 401);
+        assert!(!expired.paired());
+
+        let invite = codes.issue_phone_invite();
+        assert_eq!(http_pair(port, &invite.code, "write").0, 401);
+        assert_eq!(enroll(&invite.code), 200);
+        assert!(invite.paired());
+        assert_eq!(enroll(&invite.code), 401);
+        let devices = crate::phone_auth::list(home.path()).unwrap();
+        assert_eq!(devices.len(), 1);
+        assert!(devices[0].kind == Some(DeviceKind::App));
+        assert!(devices[0].last_seen.is_some());
+    }
+
+    #[test]
+    fn phone_pairing_survives_server_restart_and_revoke_applies_to_open_socket() {
+        let home = tempfile::tempdir().unwrap();
+        let configured_backend = || {
+            let mut backend = MemoryBackend::new();
+            backend.phone_home = Some(home.path().to_path_buf());
+            backend.insert_session(fixture_session("s1", "Review", AgentKind::Codex));
+            backend
+        };
+        let (mut server, _) = started_with(configured_backend());
+        let port = server.local_addr().port();
+        let share = server.relay_claimer().issue_share_ticket();
+        let raw = format!(
+            "GET /pair HTTP/1.1\r\nHost: 127.0.0.1\r\n{PAIR_HEADER}: {share}\r\n{SCOPE_HEADER}: phone\r\nx-hisyocode-device-name: %E7%A7%98%E6%9B%B8\r\n\r\n"
+        );
+        let (status, bytes) = http_exchange(port, &raw);
+        assert_eq!(status, 200);
+        let paired: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let token = paired["token"].as_str().unwrap();
+        let id = paired["deviceId"].as_str().unwrap();
+        assert_eq!(crate::phone_auth::list(home.path()).unwrap()[0].name, "秘書");
+        let devices = std::fs::read_to_string(home.path().join(".hisyocode/phone-devices.json")).unwrap();
+        assert!(!devices.contains(token));
+        assert_eq!(http_exchange(port, &raw).0, 401);
+        let status_reply = frame("list", "phone.list", serde_json::json!({}));
+        let http_list = |port: u16, token: &str| http_exchange(port, &format!(
+            "POST /phone HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\n\r\n{status_reply}",
+            status_reply.len()
+        ));
+        assert_eq!(http_list(port, &share).0, 401);
+        let headers = || Some(header_value(&format!("Bearer {token}")));
+        assert!(dial(port, "/", headers()).is_err());
+        let legacy = ticket_for(&server);
+        let mut browser = dial(port, "/", Some(bearer_header(&legacy))).unwrap();
+        send_text(&mut browser, &frame("list", "sessions.list", serde_json::json!({})));
+        assert!(read_response(&mut browser).error.is_none());
+        drop(browser);
+        server.shutdown();
+
+        let (server, _) = started_with(configured_backend());
+        let port = server.local_addr().port();
+        assert_eq!(http_list(port, token).0, 200);
+        let mut socket = dial(port, "/phone", headers()).unwrap();
+        send_text(&mut socket, &status_reply);
+        assert_eq!(read_response(&mut socket).body.unwrap()[0]["threads"][0]["key"], "codex/s1");
+        send_text(&mut socket, &frame("write", "agent.start", serde_json::json!({})));
+        assert_eq!(read_response(&mut socket).error.as_deref(), Some("unknown method"));
+        crate::phone_auth::revoke(home.path(), id).unwrap();
+        send_text(&mut socket, &status_reply);
+        assert_eq!(read_response(&mut socket).error.as_deref(), Some("unauthorized"));
+        assert_eq!(http_list(port, token).0, 401);
+        assert!(matches!(dial(port, "/phone", headers()),
+            Err(tungstenite::Error::Http(response)) if response.status() == StatusCode::UNAUTHORIZED));
+    }
+
+    #[test]
+    fn webapp_serves_anonymous_shell_and_requires_device_auth_for_rpc() {
+        let (server, _) = started();
+        let origin = format!("http://{}", server.local_addr());
+        let client = reqwest::blocking::Client::new();
+        for (path, mime, prefix) in [
+            ("/", "text/html", &b"<!doctype html>"[..]),
+            ("/webapp/app.js", "text/javascript", &b"const "[..]),
+            (
+                "/webapp/markdown.js",
+                "text/javascript",
+                &b"function node("[..],
+            ),
+            ("/webapp/app.css", "text/css", &b":root"[..]),
+            ("/webapp/manifest.webmanifest", "application/manifest+json", &b"{"[..]),
+            ("/webapp/icon-192.png", "image/png", &b"\x89PNG"[..]),
+            ("/webapp/icon-512.png", "image/png", &b"\x89PNG"[..]),
+            ("/webapp/sw.js", "text/javascript", &b"const CACHE = \"hisyocode-shell-"[..]),
+        ] {
+            let reply = client.get(format!("{origin}{path}")).send().unwrap();
+            assert_eq!(reply.status(), 200, "{path}");
+            assert!(reply.headers()["content-type"].to_str().unwrap().starts_with(mime));
+            assert!(!reply.headers().contains_key("access-control-allow-origin"));
+            if path == "/webapp/sw.js" {
+                assert_eq!(reply.headers()["service-worker-allowed"], "/");
+            }
+            assert!(reply.bytes().unwrap().starts_with(prefix), "{path}");
+        }
+        for method in [
+            "phone.list",
+            "phone.options",
+            "phone.rename",
+            "phone.archive",
+            "phone.turnDiff",
+        ] {
+            let body = frame("web", method, serde_json::json!({}));
+            let reply = client
+                .post(format!("{origin}/phone"))
+                .body(body)
+                .send()
+                .unwrap();
+            assert_eq!(reply.status(), 401, "{method}");
+            assert_eq!(reply.headers()["cache-control"], "no-store");
+        }
+        assert!(dial(server.local_addr().port(), "/phone", None).is_err());
+    }
+
+    #[test]
+    fn webapp_pairs_with_a_cookie_and_checks_origin_and_revocation() {
+        let home = tempfile::tempdir().unwrap();
+        let mut backend = MemoryBackend::new();
+        backend.phone_home = Some(home.path().to_path_buf());
+        backend.insert_session(fixture_session("web", "Web thread", AgentKind::Codex));
+        let (server, _) = started_with(backend);
+        let addr = server.local_addr();
+        let base = format!("http://{addr}");
+        let https_origin = "https://pc.example.ts.net";
+        let client = reqwest::blocking::Client::new();
+        let ticket = server.relay_claimer().issue_share_ticket();
+        let pair = |origin, site| client.post(format!("{base}/pair"))
+            .header("origin", origin)
+            .header("sec-fetch-site", site)
+            .header(PAIR_HEADER, &ticket)
+            .header(SCOPE_HEADER, "phone")
+            .header("x-hisyocode-device-name", "Safari")
+            .send().unwrap();
+        assert_eq!(pair("https://other.test", "cross-site").status(), 401);
+        let paired = pair(https_origin, "same-origin");
+        assert_eq!(paired.status(), 200);
+        let cookie = paired.headers()["set-cookie"].to_str().unwrap();
+        assert!(cookie.contains("HttpOnly; SameSite=Strict"));
+        assert!(cookie.ends_with("; Secure"));
+        let token = cookie.split(';').next().unwrap().to_owned();
+        let data: serde_json::Value = serde_json::from_str(&paired.text().unwrap()).unwrap();
+        assert!(data.get("token").is_none());
+        assert_eq!(pair(https_origin, "same-origin").status(), 401);
+        let rpc = |origin: &str, site, method| client.post(format!("{base}/phone"))
+            .header("origin", origin)
+            .header("sec-fetch-site", site)
+            .header("cookie", &token)
+            .body(frame("web", method, serde_json::json!({})))
+            .send().unwrap();
+        assert_eq!(rpc("https://other.test", "cross-site", "phone.list").status(), 401);
+        assert_eq!(rpc("https://other.pc.example.ts.net", "same-site", "phone.list").status(), 401);
+        assert_eq!(rpc(&base, "same-origin", "phone.webPushStatus").status(), 401);
+        assert_eq!(rpc(https_origin, "same-origin", "phone.webPushStatus").status(), 200);
+        assert!(rpc(&base, "same-origin", "phone.list").text().unwrap().contains("Web thread"));
+        let open = |origin: &str, site: &str| {
+            let mut request = format!("ws://{addr}/phone").into_client_request().unwrap();
+            request.headers_mut().insert("origin", header_value(origin));
+            request.headers_mut().insert("cookie", header_value(&token));
+            request.headers_mut().insert("sec-fetch-site", header_value(site));
+            tungstenite::connect(request)
+        };
+        assert!(open("https://other.test", "cross-site").is_err());
+        let (mut socket, _) = open(&base, "same-origin").unwrap();
+        let list = frame("web", "phone.list", serde_json::json!({}));
+        socket.send(Message::text(list.clone())).unwrap();
+        assert!(socket.read().unwrap().to_text().unwrap().contains("Web thread"));
+        crate::phone_auth::revoke(home.path(), data["deviceId"].as_str().unwrap()).unwrap();
+        socket.send(Message::text(list)).unwrap();
+        assert!(socket.read().unwrap().to_text().unwrap().contains(UNAUTHORIZED));
+        assert_eq!(rpc(&base, "same-origin", "phone.list").status(), 401);
+    }
+
+    #[test]
+    fn webapp_cookie_requests_restore_missing_device_metadata() {
+        let home = tempfile::tempdir().unwrap();
+        let mut backend = MemoryBackend::new();
+        backend.phone_home = Some(home.path().to_path_buf());
+        let (server, _) = started_with(backend);
+        let origin = format!("http://{}", server.local_addr());
+        let client = reqwest::blocking::Client::builder().no_proxy().build().unwrap();
+        let invite = server.relay_claimer().issue_share_ticket();
+        let pair = client.post(format!("{origin}/pair"))
+            .header("origin", &origin)
+            .header(PAIR_HEADER, invite)
+            .header(SCOPE_HEADER, "phone")
+            .header("x-hisyocode-device-name", "iPhone%20%C2%B7%20%E3%82%A6%E3%82%A7%E3%83%96%E3%82%A2%E3%83%97%E3%83%AA")
+            .send().unwrap();
+        assert_eq!(pair.status(), 200);
+        let cookie = pair.headers()["set-cookie"].to_str().unwrap().split(';').next().unwrap();
+        let devices = crate::phone_auth::list(home.path()).unwrap();
+        assert_eq!(devices[0].name, "iPhone · ウェブアプリ");
+        assert!(devices[0].kind == Some(DeviceKind::Web) && devices[0].last_seen.is_some());
+
+        let path = home.path().join(".hisyocode/phone-devices.json");
+        let mut persisted: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let legacy = persisted[0].as_object_mut().unwrap();
+        legacy.remove("kind");
+        legacy.remove("lastSeen");
+        std::fs::write(&path, persisted.to_string()).unwrap();
+
+        let response = client.post(format!("{origin}/phone"))
+            .header("origin", &origin)
+            .header("cookie", cookie)
+            .body(frame("web", "phone.status", serde_json::json!({})))
+            .send().unwrap();
+        assert_eq!(response.status(), 200);
+        let devices = crate::phone_auth::list(home.path()).unwrap();
+        assert!(devices[0].kind == Some(DeviceKind::Web) && devices[0].last_seen.unwrap() > 0);
+    }
+
+    #[test]
+    fn webapp_push_registration_persists_and_can_be_removed() {
+        let home = tempfile::tempdir().unwrap();
+        let start = || {
+            let mut backend = MemoryBackend::new();
+            backend.phone_home = Some(home.path().to_path_buf());
+            started_with(backend).0
+        };
+        let paired = crate::phone_auth::issue(home.path(), "Safari".into(), "PC".into(), crate::phone_auth::DeviceKind::Web).unwrap();
+        let client = reqwest::blocking::Client::new();
+        let rpc = |server: &Server<OsIssuer, MemoryBackend>, method, value: serde_json::Value| {
+            let base = format!("http://{}", server.local_addr());
+            let response = client.post(format!("{base}/phone"))
+                .header("origin", "https://pc.example.ts.net")
+                .header("sec-fetch-site", "same-origin")
+                .header("cookie", format!("hisyocode_web={}", paired.token))
+                .body(frame("web", method, value))
+                .send().unwrap();
+            let status = response.status().as_u16();
+            let json: serde_json::Value = serde_json::from_str(&response.text().unwrap()).unwrap();
+            (status, json)
+        };
+        let mut server = start();
+        let initial = rpc(&server, "phone.webPushStatus", serde_json::json!({}));
+        assert_eq!(initial.0, 200);
+        assert_eq!(initial.1["body"]["registered"], false);
+        let subscription = crate::web_push::test_subscription();
+        let registered = rpc(&server, "phone.webPush", serde_json::json!({ "subscription": subscription }));
+        assert_eq!(registered.1["body"]["ok"], true);
+        let mut unrelated = subscription.clone();
+        unrelated["endpoint"] = "https://web.push.apple.com.example.net/private".into();
+        let denied = rpc(&server, "phone.webPush", serde_json::json!({ "subscription": unrelated }));
+        assert_eq!(denied.1["error"], "通知の登録に失敗");
+        server.shutdown();
+
+        let server = start();
+        let current = rpc(&server, "phone.webPushStatus", serde_json::json!({}));
+        assert_eq!(current.1["body"]["publicKey"], initial.1["body"]["publicKey"]);
+        assert_eq!(current.1["body"]["registered"], true);
+        let removed = rpc(&server, "phone.webPush", serde_json::json!({ "subscription": null }));
+        assert_eq!(removed.1["body"]["ok"], true);
+        assert!(crate::phone_auth::list(home.path()).unwrap()[0].web_push.is_none());
+        let current = rpc(&server, "phone.webPushStatus", serde_json::json!({}));
+        assert_eq!(current.1["body"]["registered"], false);
+    }
+
+    #[test]
+    fn webapp_can_send_and_decide_approvals_over_lan_http() {
+        use hisyocode_core::session::{ApprovalKind, ApprovalRequest};
+        let home = tempfile::tempdir().unwrap();
+        let paired = crate::phone_auth::issue(home.path(), "Safari".into(), "PC".into(), crate::phone_auth::DeviceKind::Web).unwrap();
+        let mut backend = MemoryBackend::new();
+        backend.phone_home = Some(home.path().to_owned());
+        let mut composer = fixture_session("send", "送信する会話", AgentKind::Codex);
+        composer.cwd = Some("project".into());
+        backend.insert_session(composer);
+        let mut pending = fixture_session("review", "承認する会話", AgentKind::Codex);
+        pending.cwd = Some("project".into());
+        for id in ["safe-a", "safe-b"] {
+            pending.pending_approvals.push(ApprovalRequest {
+                kind: ApprovalKind::Command,
+                detail: "テストの承認".into(),
+                requested_at: None,
+                call_id: id.into(),
+            });
+        }
+        backend.insert_session(pending);
+        let (server, _) = started_with(backend);
+        let origin = format!("http://{}", server.local_addr());
+        let client = reqwest::blocking::Client::new();
+        let rpc = |method, payload| {
+            let response = client.post(format!("{origin}/phone"))
+                .header("origin", &origin)
+                .header("cookie", format!("hisyocode_web={}", paired.token))
+                .body(frame("web", method, payload))
+                .send().unwrap();
+            assert_eq!(response.status(), 200);
+            let reply: serde_json::Value = serde_json::from_str(&response.text().unwrap()).unwrap();
+            assert!(reply["error"].is_null(), "{reply}");
+            reply
+        };
+        let detail = rpc("phone.detail", serde_json::json!({ "key": "codex/review" }));
+        assert_eq!(detail["body"]["approvals"].as_array().unwrap().len(), 2);
+        for (id, allow) in [("safe-a", true), ("safe-b", false)] {
+            rpc("phone.approve", serde_json::json!({ "key": "codex/review", "id": id, "allow": allow }));
+        }
+        let sent = rpc("phone.send", serde_json::json!({
+            "key": "codex/send", "parts": [{ "type": "text", "text": "テスト送信" }], "options": {},
+        }));
+        assert_eq!(sent["body"]["queued"], false);
+        rpc(
+            "phone.rename",
+            serde_json::json!({ "key": "codex/send", "title": "確認メモ" }),
+        );
+        let named = rpc("phone.detail", serde_json::json!({ "key": "codex/send" }));
+        assert_eq!(named["body"]["thread"]["title"], "確認メモ");
+        rpc("phone.archive", serde_json::json!({ "key": "codex/send" }));
+        let listed = rpc("phone.list", serde_json::json!({}));
+        assert_eq!(listed["body"][0]["threads"].as_array().unwrap().len(), 1);
+        server.with_backend(|backend| {
+            assert_eq!(backend.recorded_sends()[0].text, "テスト送信");
+            let decisions = backend.recorded_decides().iter().map(|item| item.action.as_str()).collect::<Vec<_>>();
+            assert_eq!(decisions, ["allow", "deny"]);
+            let key = hisyocode_core::threads::ThreadKey("codex/send".into());
+            assert!(matches!(
+                backend.threads().threads[&key].placement,
+                hisyocode_core::threads::Placement::Archived { .. }
+            ));
+        });
+    }
+
+    #[test]
+    fn phone_writes_are_classified_and_read_ticket_cannot_call_them() {
+        let (server, _) = started();
+        let ticket = read_ticket_for(&server);
+        let mut socket = dial(server.local_addr().port(), "/", Some(bearer_header(&ticket))).unwrap();
+        for method in crate::phone_rpc::PHONE_WRITES {
+            assert!(write_method(method));
+            send_text(&mut socket, &frame("write", method, serde_json::json!({})));
+            assert_eq!(read_response(&mut socket).error.as_deref(), Some("read only"));
+        }
+    }
+
     fn http_mcp(port: u16, ticket: &str, rpc: &str) -> (u16, serde_json::Value) {
         let raw = format!(
             "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {ticket}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{rpc}",
@@ -1656,9 +2943,8 @@ mod tests {
         use crate::mcp_auth::Scope;
         let (server, _) = started();
         let port = server.local_addr().port();
-        let shared = lock(&server.shared);
+        let shared = &server.shared;
         let ticket = shared.mcp_auth.issue_bearer("test", Scope::Read, (shared.clock)()).unwrap();
-        drop(shared);
         let (status, listed) = http_mcp(port, &ticket, r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#);
         assert_eq!(status, 200);
         assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 5);
@@ -1696,9 +2982,8 @@ mod tests {
     fn http_mcp_rejects_query_and_get() {
         let (server, _) = started();
         let port = server.local_addr().port();
-        let shared = lock(&server.shared);
+        let shared = &server.shared;
         let token = shared.mcp_auth.issue_bearer("test", crate::mcp_auth::Scope::Read, (shared.clock)()).unwrap();
-        drop(shared);
         let get = |path| http_exchange(port, &format!(
             "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n\r\n"
         )).0;

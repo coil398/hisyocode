@@ -11,7 +11,6 @@ use crate::ui::ProviderAsset;
 
 pub(crate) trait NativePlugin: Sync {
     fn id(&self) -> &'static str;
-    fn descriptor(&self) -> PluginDescriptor;
     fn logo(&self) -> Option<&'static ProviderAsset> {
         None
     }
@@ -60,13 +59,7 @@ pub(crate) fn native_plugin(id: &str) -> Option<&'static dyn NativePlugin> {
 }
 
 pub(crate) fn builtins() -> &'static [PluginDescriptor] {
-    static BUILTINS: LazyLock<Vec<PluginDescriptor>> = LazyLock::new(|| {
-        NATIVE_PLUGINS
-            .iter()
-            .map(|plugin| plugin.descriptor())
-            .chain(sidebar_plugins::builtins())
-            .collect()
-    });
+    static BUILTINS: LazyLock<Vec<PluginDescriptor>> = LazyLock::new(sidebar_plugins::all_builtins);
     &BUILTINS
 }
 

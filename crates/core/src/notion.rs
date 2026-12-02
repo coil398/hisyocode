@@ -62,7 +62,7 @@ pub fn clear_token() -> Result<(), String> {
 
 pub fn save_client(id: &str, secret: &str) -> Result<(), String> {
     if id.trim().is_empty() || secret.trim().is_empty() {
-        return Err("公開インテグレーションのクライアントIDとシークレットが要る".into());
+        return Err("公開インテグレーションのクライアントIDとシークレットが必要です".into());
     }
     oauth::save_notion_oauth(id, secret)
 }
@@ -80,7 +80,7 @@ pub fn set_token(raw: &str) -> Result<(), String> {
 /// Call `oauth::reset_listen` before scheduling the job so it can be canceled immediately.
 pub fn login() -> Result<String, String> {
     if oauth::listen_canceled() {
-        return Err("やめた".into());
+        return Err("やめました".into());
     }
     let (id, secret) = oauth::notion_client();
     if id.is_empty() || secret.is_empty() {
@@ -89,7 +89,7 @@ pub fn login() -> Result<String, String> {
             return Err("NEED_NOTION_OAUTH".into());
         }
         save_token(&token, "")?;
-        return Ok("つながった".into());
+        return Ok("つながりました".into());
     }
     let state = oauth::random_state();
     let redirect = oauth::NOTION_REDIRECT;

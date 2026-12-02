@@ -26,7 +26,7 @@ impl ProjectDirectory {
     pub fn new(cwd: &Path, location: Location) -> Result<Self, String> {
         let raw = cwd.to_string_lossy();
         if raw.is_empty() {
-            return Err("フォルダを選ぶ".into());
+            return Err("フォルダを選んでください".into());
         }
         let location = match location {
             Location::Native => {
@@ -59,15 +59,15 @@ impl ProjectDirectory {
                 return list_shells_on(host, std::slice::from_ref(distro))
                     .into_iter()
                     .find(|choice| choice.location == self.location)
-                    .ok_or_else(|| "WSL のシェルがない".into());
+                    .ok_or_else(|| "WSL のシェルがありません".into());
             }
             let local = std::env::var("WSL_DISTRO_NAME").unwrap_or_default();
             if !local.eq_ignore_ascii_case(distro) {
-                return Err(format!("この PC から WSL の {distro} を開けない"));
+                return Err(format!("この PC から WSL の {distro} を開けません"));
             }
         }
         let choices = list_shells_on(host, &[]);
-        choices.into_iter().next().ok_or_else(|| "シェルがない".into())
+        choices.into_iter().next().ok_or_else(|| "シェルがありません".into())
     }
 }
 
@@ -275,6 +275,14 @@ impl ProjectTerminal {
 
     pub fn close(&mut self) -> Result<(), String> {
         self.io.take().map_or(Ok(()), |mut io| io.close())
+    }
+
+    pub fn running(&self) -> bool {
+        self.io.is_some()
+    }
+
+    pub fn exit_code(&mut self) -> Result<Option<i32>, String> {
+        self.io.as_mut().map_or(Ok(None), |io| io.exit_code())
     }
 }
 

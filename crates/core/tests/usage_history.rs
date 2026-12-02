@@ -6,12 +6,48 @@ use hisyocode_core::session::TokenUsage;
 use hisyocode_core::threads::ThreadKey;
 use hisyocode_core::usage::{quote_usage, PriceSource};
 use hisyocode_core::usage_history::{
-    day_label, from_events, inherited_prefix, limit_display, merge_limit, AgyCache, ModelSummary,
+    day_label, from_events, inherited_prefix, limit_display, merge_limit, AgyCache, LimitCache, ModelSummary,
     Project, ThreadUsage, UsageReport, UsageThread,
 };
 use serde_json::Value;
 
 const NOW: u64 = 1_795_953_600_000;
+
+#[test]
+fn limit_cache_loads_rows_without_an_account_as_default() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join(".hisyocode");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("usage-limits.json"), r#"{
+        "local": [{
+            "location": {"type": "native"},
+            "provider": "claude",
+            "state": {
+                "type": "known",
+                "snapshot": {"windows": [{"label": "5h", "usedPercent": 20, "windowMinutes": 300}]},
+                "at_ms": 123
+            }
+        }],
+        "remotes": {}
+    }"#).unwrap();
+
+    let mut cache = LimitCache::load(home.path());
+    assert_eq!(cache.local.len(), 1);
+    assert_eq!(cache.local[0].account, None);
+    assert!(matches!(cache.local[0].state, UsageState::Known { at_ms: 123, .. }));
+    let mut work = cache.local[0].state.clone();
+    let UsageState::Known { snapshot, at_ms } = &mut work else { unreachable!() };
+    snapshot.windows[0].used_percent = 71.;
+    *at_ms = 124;
+    assert!(cache.merge(None, &Location::Native, "claude", Some("work"), &work));
+    cache.save(home.path()).unwrap();
+
+    let cache = LimitCache::load(home.path());
+    assert_eq!(cache.local.len(), 2);
+    assert!(matches!(cache.local[0].state, UsageState::Known { at_ms: 123, .. }));
+    assert_eq!(cache.local[1].account.as_deref(), Some("work"));
+    assert_eq!(cache.local[1].state, work);
+}
 
 #[test]
 fn antigravity_parent_and_subagent_count_by_thread_day_and_model() {

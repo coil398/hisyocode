@@ -1,5 +1,7 @@
 //! プロジェクトに置いたユーザー定義コマンド。シェルは通さない。
 
+use crate::agent::location::{self, CommandSpec, HostOs, Location};
+use crate::terminal::ProjectDirectory;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -46,7 +48,7 @@ pub fn load(project: &Path) -> ActionList {
 
 pub fn save(project: &Path, list: &ActionList) -> Result<(), String> {
     if !project.is_dir() {
-        return Err("フォルダがない".into());
+        return Err("フォルダがありません".into());
     }
     if let Some(dir) = path(project).parent() {
         fs::create_dir_all(dir).map_err(|e| e.to_string())?;
@@ -100,7 +102,7 @@ pub fn add(project: &Path, label: &str, program: &str, args: Vec<String>) -> Res
 pub fn set_when(project: &Path, id: &str, when: Option<&str>) -> Result<ProjectAction, String> {
     let mut list = load(project);
     let Some(action) = list.actions.iter_mut().find(|item| item.id == id || item.label == id) else {
-        return Err("アクションがない".into());
+        return Err("アクションがありません".into());
     };
     let value = when.map(str::trim).filter(|s| !s.is_empty()).map(|s| s.to_string());
     if let Some(raw) = &value {
@@ -124,11 +126,10 @@ pub fn for_when(list: &ActionList, when: &str) -> Vec<ProjectAction> {
 
 pub fn remove(project: &Path, id: &str) -> Result<(), String> {
     let mut list = load(project);
-    let before = list.actions.len();
-    list.actions.retain(|item| item.id != id && item.label != id);
-    if list.actions.len() == before {
-        return Err("アクションがない".into());
-    }
+    let action = find(&list, id).ok_or("アクションがありません")?;
+    crate::schedule::remove_for_action(project, &list, &action.id)?;
+    let id = action.id.clone();
+    list.actions.retain(|item| item.id != id);
     save(project, &list)
 }
 
@@ -143,20 +144,69 @@ fn truncate(text: &str) -> String {
     if text.len() <= MAX {
         text.to_string()
     } else {
-        format!("{}…", &text[..MAX])
+        format!("{}…", &text[..text.floor_char_boundary(MAX)])
     }
 }
 
-pub fn run(project: &Path, id_or_label: &str) -> Result<ActionOutput, String> {
-    let list = load(project);
-    let action = find(&list, id_or_label).ok_or_else(|| "アクションがない".to_string())?;
-    let mut cmd = crate::sys::cmd(&action.program);
-    cmd.args(&action.args)
-        .current_dir(project)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let out = cmd.output().map_err(|e| format!("起動できない: {e}"))?;
+pub fn config_root(project: &ProjectDirectory) -> Result<PathBuf, String> {
+    if let (HostOs::Windows, Location::Wsl { distro }) = (HostOs::current(), &project.location) {
+        return location::windows_view(&project.cwd.to_string_lossy(), distro)
+            .map(PathBuf::from).map_err(|err| err.to_string());
+    }
+    crate::project_files::filesystem_root(project)
+}
+
+// A separate record per folder keeps independent decisions from overwriting each other.
+// A declined folder leaves only an opaque dismissal marker, never an allow entry.
+fn decision_path(home: &Path, project: &ProjectDirectory) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    let key = match project.location {
+        Location::Native => format!("native:{}", crate::diff_comments::project_key(&project.cwd)),
+        Location::Wsl { .. } => project.key(),
+    };
+    let digest = Sha256::digest(key.as_bytes());
+    home.join(".hisyocode/project-action-permissions").join(format!("{digest:x}"))
+}
+
+pub fn permission(home: &Path, project: &ProjectDirectory) -> Result<Option<bool>, String> {
+    match fs::read(decision_path(home, project)) {
+        Ok(value) if value == b"allow" => Ok(Some(true)),
+        Ok(value) if value == b"dismiss" => Ok(Some(false)),
+        Ok(_) => Err("フォルダの許可を読めません".into()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err.to_string()),
+    }
+}
+
+pub fn set_permission(home: &Path, project: &ProjectDirectory, allow: bool) -> Result<(), String> {
+    let path = decision_path(home, project);
+    let dir = path.parent().unwrap();
+    fs::create_dir_all(dir).map_err(|err| err.to_string())?;
+    crate::events::save_atomic(dir, &path, if allow { b"allow" } else { b"dismiss" })
+        .map_err(str::to_owned)
+}
+
+fn launch_spec(project: &ProjectDirectory, action: &ProjectAction, host: HostOs) -> Result<location::LaunchSpec, String> {
+    let location = if host == HostOs::Windows { &project.location } else { &Location::Native };
+    location::build_launch(location, &CommandSpec {
+        program: action.program.clone(), args: action.args.clone(),
+        cwd: Some(project.cwd.to_string_lossy().into_owned()), env: Vec::new(),
+    }, host).map_err(|err| err.to_string())
+}
+
+fn command(project: &ProjectDirectory, action: &ProjectAction) -> Result<std::process::Command, String> {
+    let spec = launch_spec(project, action, HostOs::current())?;
+    let mut cmd = crate::sys::cmd(&spec.program);
+    location::apply_to_command(&spec, &mut cmd);
+    cmd.stdin(Stdio::null());
+    Ok(cmd)
+}
+
+pub fn run(project: &ProjectDirectory, id_or_label: &str) -> Result<ActionOutput, String> {
+    let list = load(&config_root(project)?);
+    let action = find(&list, id_or_label).ok_or("アクションがありません")?;
+    let mut cmd = command(project, action)?;
+    let out = cmd.output().map_err(|e| format!("起動できません: {e}"))?;
     Ok(ActionOutput {
         id: action.id.clone(),
         status: out.status.code().unwrap_or(-1),
@@ -166,20 +216,15 @@ pub fn run(project: &Path, id_or_label: &str) -> Result<ActionOutput, String> {
 }
 
 /// 長時間走らせる用。呼び出し側が Child を保持して止める。
-pub fn spawn(project: &Path, id_or_label: &str) -> Result<(String, std::process::Child), String> {
-    let list = load(project);
-    let action = find(&list, id_or_label).ok_or_else(|| "アクションがない".to_string())?;
-    let child = crate::sys::cmd(&action.program)
-        .args(&action.args)
-        .current_dir(project)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+pub fn spawn(project: &ProjectDirectory, action: &ProjectAction) -> Result<std::process::Child, String> {
+    let child = command(project, action)?
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .spawn()
-        .map_err(|e| format!("起動できない: {e}"))?;
+        .map_err(|e| format!("起動できません: {e}"))?;
     #[cfg(windows)]
-    crate::project_ports::remember_action(project, &child);
-    Ok((action.id.clone(), child))
+    crate::project_ports::remember_action(&project.cwd, &child);
+    Ok(child)
 }
 
 #[cfg(test)]
@@ -204,7 +249,7 @@ mod tests {
         let project = temp();
         let added = add(&project, "hello", "echo", vec!["ok-action".into()]).unwrap();
         assert_eq!(added.id, "a1");
-        let out = run(&project, "hello").unwrap();
+        let out = run(&ProjectDirectory::new(&project, Location::Native).unwrap(), "hello").unwrap();
         assert_eq!(out.status, 0);
         assert!(out.stdout.contains("ok-action"), "{}", out.stdout);
         remove(&project, "a1").unwrap();
@@ -213,9 +258,61 @@ mod tests {
     }
 
     #[test]
+    fn long_japanese_output_ends_on_a_character_boundary() {
+        assert_eq!(truncate(&"字".repeat(1334)), format!("{}…", "字".repeat(1333)));
+    }
+
+    #[test]
+    fn removing_an_action_drops_its_schedules_before_reusing_its_id() {
+        let project = temp();
+        let action = add(&project, "古い予定", "echo", vec![]).unwrap();
+        for name in [&action.id, &action.label] { crate::schedule::add(&project, name, 1, 0).unwrap(); }
+        crate::schedule::add(&project, "other", 1, 0).unwrap();
+        remove(&project, &action.label).unwrap();
+        assert_eq!(add(&project, "新しい予定", "echo", vec![]).unwrap().id, action.id);
+        let jobs = crate::schedule::load(&project).jobs;
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].action_id, "other");
+        fs::remove_dir_all(project).unwrap();
+    }
+
+    #[test]
+    fn removing_a_duplicate_label_keeps_jobs_for_the_original_action() {
+        let project = temp();
+        let first = add(&project, "確認", "echo", vec![]).unwrap();
+        let second = add(&project, "確認", "echo", vec![]).unwrap();
+        crate::schedule::add(&project, &first.label, 1, 0).unwrap();
+        remove(&project, &second.id).unwrap();
+        assert_eq!(crate::schedule::load(&project).jobs[0].action_id, first.label);
+        fs::remove_dir_all(project).unwrap();
+    }
+
+    #[test]
+    fn resident_action_has_no_unread_output_pipes() {
+        let project = temp();
+        let action = add(&project, "ログ", "echo", vec![]).unwrap();
+        let mut child = spawn(&ProjectDirectory::new(&project, Location::Native).unwrap(), &action).unwrap();
+        assert!(child.stdout.is_none() && child.stderr.is_none());
+        assert!(child.wait().unwrap().success());
+        fs::remove_dir_all(project).unwrap();
+    }
+
+    #[test]
+    fn wsl_action_uses_the_projects_distribution_and_linux_directory() {
+        let project = ProjectDirectory::new(Path::new("/home/user/work"), Location::Wsl { distro: "Debian".into() }).unwrap();
+        let action = ProjectAction { id: "a1".into(), label: "check".into(), program: "make".into(),
+            args: vec!["one target".into()], when: None };
+        let spec = launch_spec(&project, &action, HostOs::Windows).unwrap();
+        assert_eq!(spec.program, "wsl.exe");
+        assert_eq!(spec.cwd, None);
+        assert_eq!(&spec.args[..4], ["-d", "Debian", "--cd", "/home/user/work"]);
+        assert!(spec.args.ends_with(&["make".into(), "one target".into()]));
+    }
+
+    #[test]
     fn run_missing_is_refused() {
         let project = temp();
-        assert_eq!(run(&project, "nope").unwrap_err(), "アクションがない");
+        assert_eq!(run(&ProjectDirectory::new(&project, Location::Native).unwrap(), "nope").unwrap_err(), "アクションがありません");
         let _ = fs::remove_dir_all(&project);
     }
 }

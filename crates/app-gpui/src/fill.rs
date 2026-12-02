@@ -2,7 +2,9 @@
 
 use std::path::{Path, PathBuf};
 
-use hisyocode_core::agent::{ProviderId, UsageState};
+use hisyocode_core::agent::{ProviderId, RateLimitSnapshot};
+#[cfg(test)]
+use hisyocode_core::agent::UsageState;
 use hisyocode_core::session::{PlanStep, Session};
 use hisyocode_core::threads::ThreadKey;
 
@@ -72,6 +74,8 @@ pub fn until_label(until_ms: u64, now_ms: u64) -> String {
     let minutes = until_ms.saturating_sub(now_ms).div_ceil(60_000);
     if minutes < 60 {
         format!("あと {minutes} 分")
+    } else if minutes < 24 * 60 && minutes % 60 == 0 {
+        format!("あと {} 時間", minutes / 60)
     } else if minutes < 24 * 60 {
         format!("あと {} 時間 {} 分", minutes / 60, minutes % 60)
     } else {
@@ -149,6 +153,8 @@ impl RootView {
             "composer.citeTerminal" => self.cite_terminal(),
             "composer.citePreview" => self.cite_preview(),
             "composer.toggleSteer" => self.toggle_steer(),
+            "composer.toggleAutoCompact" => self.toggle_claude_auto_compact(),
+            "composer.toggleWysiwyg" => self.toggle_composer_wysiwyg(),
             "thread.resumeAtReset" => self.resume_at_reset(),
             "diff.turn" => self.show_turn_diff(),
             "git.compare" => self.show_branch_compare(),
@@ -181,18 +187,18 @@ impl RootView {
         Some(result)
     }
 
+    fn selected_limit_snapshots(&self) -> impl Iterator<Item = &RateLimitSnapshot> {
+        self.list.selected_session()
+            .and_then(|session| self.local_thread_limit(session))
+            .map(|limit| limit.snapshot)
+            .into_iter()
+    }
+
     fn snooze_until_reset(&mut self) -> Result<(), String> {
         let now = self.sidebar.now_ms;
-        let mut until = None;
-        for (_, state) in &self.live.usage {
-            if let UsageState::Known { snapshot, .. } = state {
-                if let Ok(ms) = hisyocode_core::limit_actions::snooze_until_reset(&snapshot.windows, now)
-                {
-                    until = Some(until.map_or(ms, |cur: u64| cur.min(ms)));
-                }
-            }
-        }
-        let until = until.ok_or("リセット時刻がない")?;
+        let until = self.selected_limit_snapshots()
+            .filter_map(|snapshot| hisyocode_core::limit_actions::snooze_until_reset(&snapshot.windows, now).ok())
+            .min().ok_or("リセット時刻がありません")?;
         let key = self.selected_key().ok_or("未選択")?;
         self.sidebar.snooze_until(&self.list.sessions, &key, until)?;
         self.fill.note(format!("リセットまでスヌーズ（{}）", until_label(until, now)));
@@ -212,7 +218,15 @@ impl RootView {
 
     fn toggle_working(&mut self) -> Result<(), String> {
         self.fill.prefs.show_working = !self.fill.prefs.show_working;
-        self.save_ui_preferences()?;
+        let value = self.fill.prefs.show_working;
+        self.save_state_file("preferences.working.save", move || {
+            hisyocode_core::settings_catalog::update(|| {
+                let home = home();
+                let mut prefs = hisyocode_core::ui_prefs::load(&home);
+                prefs.show_working = value;
+                hisyocode_core::ui_prefs::save(&home, &prefs)
+            })
+        })?;
         self.fill.note(if self.fill.prefs.show_working {
             "実行中の見出しを表示"
         } else {
@@ -255,7 +269,7 @@ impl RootView {
         } else {
             self.fill.detail_cards = Some(lines.join("\n"));
             self.fill.cards_for = self.displayed_key().map(|key| key.0);
-            self.fill.note("詳細カードを出した");
+            self.fill.note("詳細カードを出しました");
         }
         Ok(())
     }
@@ -273,7 +287,7 @@ impl RootView {
             let name = preset.name.clone();
             hisyocode_core::presets::upsert(&home(), preset)?;
             Ok(name)
-        }, |root, name| { root.fill.note(format!("プリセットを保存した: {name}")); Ok(()) })
+        }, |root, name| { root.fill.note(format!("プリセットを保存しました: {name}")); Ok(()) })
     }
 
     fn apply_preset(&mut self) -> Result<(), String> {
@@ -281,7 +295,7 @@ impl RootView {
         let preset = hisyocode_core::presets::list(&home())
             .into_iter()
             .find(|row| row.name == name.trim())
-            .ok_or("プリセットがない")?;
+            .ok_or("プリセットがありません")?;
         self.open_new_thread()?;
         if !preset.cwd.is_empty() {
             let _ = hisyocode_core::presets::touch_folder(&home(), &preset.cwd);
@@ -291,7 +305,7 @@ impl RootView {
             self.composer.set_model(Some(preset.model));
             self.composer.effort = None;
         }
-        self.fill.note(format!("プリセットを適用した: {}", preset.name));
+        self.fill.note(format!("プリセットを適用しました: {}", preset.name));
         Ok(())
     }
 
@@ -326,23 +340,23 @@ impl RootView {
             hisyocode_core::presets::recent_folders(&home())
                 .into_iter()
                 .next()
-                .ok_or("フォルダがない")?
+                .ok_or("フォルダがありません")?
         } else {
             raw.trim().to_string()
         };
         if !Path::new(&path).is_dir() {
-            return Err("フォルダがない".into());
+            return Err("フォルダがありません".into());
         }
         self.open_folder_path(Path::new(&path))?;
         hisyocode_core::presets::touch_folder(&home(), &path)?;
-        self.fill.note(format!("フォルダを選んだ: {path}"));
+        self.fill.note(format!("フォルダを選びました: {path}"));
         Ok(())
     }
 
     fn pick_fanout(&mut self) -> Result<(), String> {
         let raw = query(self);
         if raw.trim().is_empty() {
-            return Err("モデルがない".into());
+            return Err("モデルがありません".into());
         }
         self.fanout_models = raw
             .split(|ch: char| ch == ',' || ch.is_whitespace())
@@ -373,7 +387,7 @@ impl RootView {
 
     fn set_defaults(&mut self) -> Result<(), String> {
         let raw = query(self);
-        self.manual_command("preferences.defaults.edit", move || {
+        self.manual_command("preferences.defaults.edit", move || hisyocode_core::settings_catalog::update(|| {
             let mut defaults = hisyocode_core::defaults::load(&home());
             // `model=opus tier=flex effort=high permission=supervised`
             for part in raw.split_whitespace() {
@@ -389,7 +403,7 @@ impl RootView {
             }
             hisyocode_core::defaults::save(&home(), &defaults)?;
             Ok(defaults)
-        }, Self::report_defaults)
+        }), Self::report_defaults)
     }
 
     fn cite_terminal(&mut self) -> Result<(), String> {
@@ -402,7 +416,7 @@ impl RootView {
         }
         self.composer.draft.push_str(&chip);
         self.focus_composer();
-        self.fill.note("端末抜粋を入れた");
+        self.fill.note("端末抜粋を入れました");
     }
 
     fn cite_preview(&mut self) -> Result<(), String> {
@@ -417,14 +431,14 @@ impl RootView {
         };
         let chip = hisyocode_core::context_chips::preview_note(&path, note);
         if chip.is_empty() {
-            return Err("プレビューがない".into());
+            return Err("プレビューがありません".into());
         }
         if !self.composer.draft.is_empty() {
             self.composer.draft.push('\n');
         }
         self.composer.draft.push_str(&chip);
         self.focus_composer();
-        self.fill.note("プレビュー注釈を入れた");
+        self.fill.note("プレビュー注釈を入れました");
         Ok(())
     }
 
@@ -436,12 +450,43 @@ impl RootView {
         self.save_ui_preferences()?;
         if self.fill.prefs.prefer_steer {
             self.composer.send_mode = "steer".into();
-            self.fill.note("割り込み送信に切り替えた");
+            self.fill.note("割り込み送信に切り替えました");
         } else {
             self.composer.send_mode = "queue".into();
-            self.fill.note("キューに戻した");
+            self.fill.note("キューに戻しました");
         }
         Ok(())
+    }
+
+    fn toggle_claude_auto_compact(&mut self) -> Result<(), String> {
+        self.fill.prefs.claude_auto_compact = !self.fill.prefs.claude_auto_compact;
+        self.save_ui_preferences()?;
+        self.fill.note(if self.fill.prefs.claude_auto_compact {
+            "Claude の自動圧縮をオンにしました。次の送信から反映されます"
+        } else {
+            "Claude の自動圧縮をオフにしました。次の送信から反映されます"
+        });
+        Ok(())
+    }
+
+    fn toggle_composer_wysiwyg(&mut self) -> Result<(), String> {
+        self.fill.prefs.composer_wysiwyg = !self.fill.prefs.composer_wysiwyg;
+        self.restore_composer_popup_selection();
+        self.save_ui_preferences()?;
+        let message = if self.fill.prefs.composer_wysiwyg {
+            "入力欄の書式表示をオンにしました"
+        } else {
+            "入力欄の書式表示をオフにしました"
+        };
+        self.sidebar.sync_clock();
+        self.sidebar.show_toast(message, false);
+        Ok(())
+    }
+
+    /// 手元の Claude を選んでいるときだけ、入力欄から自動圧縮を切り替えられる。
+    pub(super) fn claude_auto_compact_available(&self) -> bool {
+        self.composer_remote().is_none()
+            && self.composer_provider().is_some_and(|provider| provider.as_str() == "claude")
     }
 
     pub(super) fn steer_allowed(&self) -> bool {
@@ -461,21 +506,18 @@ impl RootView {
         let mut ready = false;
         let mut missing = true;
         let mut next: Option<u64> = None;
-        for (_, state) in &self.live.usage {
-            if let UsageState::Known { snapshot, .. } = state {
-                missing = false;
-                if let Some(reset) = hisyocode_core::limit_actions::earliest_reset_ms(&snapshot.windows, 0)
-                {
-                    if hisyocode_core::limit_actions::resume_at_reset_ready(reset, now) {
-                        ready = true;
-                    } else {
-                        next = Some(next.map_or(reset, |cur| cur.min(reset)));
-                    }
+        for snapshot in self.selected_limit_snapshots() {
+            missing = false;
+            if let Some(reset) = hisyocode_core::limit_actions::earliest_reset_ms(&snapshot.windows, 0) {
+                if hisyocode_core::limit_actions::resume_at_reset_ready(reset, now) {
+                    ready = true;
+                } else {
+                    next = Some(next.map_or(reset, |cur| cur.min(reset)));
                 }
             }
         }
         if missing {
-            return Err("リセット時刻がない".into());
+            return Err("リセット時刻がありません".into());
         }
         if !ready {
             return Err(match next {
@@ -491,6 +533,12 @@ impl RootView {
 
     /// 番号があればその送信、無ければ直近の送信のレシートを出す。
     fn show_turn_diff(&mut self) -> Result<(), String> {
+        let summary = self.turn_diff_summary()?;
+        self.fill.note(summary);
+        Ok(())
+    }
+
+    pub(crate) fn turn_diff_summary(&mut self) -> Result<String, String> {
         let _ = self.require_cwd()?;
         let session = self.list.selected_session().ok_or("未選択")?;
         // 直近のターンが記録した変更ファイル（追加・削除の数）を先に出す。
@@ -526,15 +574,20 @@ impl RootView {
             lines.push(hisyocode_core::turn_diff::format_working(&git.changes));
         }
         if lines.is_empty() {
-            return Err("差分がない".into());
+            return Err("差分がありません".into());
         }
-        self.fill.note(lines.join("\n"));
-        Ok(())
+        Ok(lines.join("\n"))
     }
 
     fn show_branch_compare(&mut self) -> Result<(), String> {
+        let summary = self.branch_compare_summary()?;
+        self.fill.note(summary);
+        Ok(())
+    }
+
+    pub(crate) fn branch_compare_summary(&mut self) -> Result<String, String> {
         self.refresh_git_status_pub();
-        let git = self.git_status.as_ref().ok_or("リポジトリがない")?;
+        let git = self.git_status.as_ref().ok_or("リポジトリがありません")?;
         let mut lines = vec![hisyocode_core::turn_diff::format_ahead_behind(git.ahead_behind)];
         lines.push(hisyocode_core::turn_diff::format_working(&git.changes));
         if let Some(cwd) = self.active_cwd().filter(|_| {
@@ -548,8 +601,7 @@ impl RootView {
                 }
             }
         }
-        self.fill.note(lines.join("\n"));
-        Ok(())
+        Ok(lines.join("\n"))
     }
 
     fn mark_seen(&mut self) -> Result<(), String> {
@@ -557,10 +609,10 @@ impl RootView {
         let rel = query(self);
         let rel = rel.trim();
         if rel.is_empty() {
-            return Err("パスがない".into());
+            return Err("パスがありません".into());
         }
         hisyocode_core::file_seen::mark(&home(), &cwd.display().to_string(), rel)?;
-        self.fill.note(format!("既読にした: {rel}"));
+        self.fill.note(format!("既読にしました: {rel}"));
         Ok(())
     }
 
@@ -568,7 +620,7 @@ impl RootView {
         let cwd = self.require_cwd()?;
         let rel = query(self);
         hisyocode_core::file_seen::unmark(&home(), &cwd.display().to_string(), rel.trim())?;
-        self.fill.note(format!("既読を外した: {}", rel.trim()));
+        self.fill.note(format!("既読を外しました: {}", rel.trim()));
         Ok(())
     }
 
@@ -597,7 +649,7 @@ impl RootView {
                         _ => None,
                     })
             })
-            .ok_or("対象のプロバイダーがない")?;
+            .ok_or("対象のプロバイダーがありません")?;
         let location = match parts.next() {
             Some(value) if value.starts_with("wsl:") => hisyocode_core::agent::location::Location::Wsl { distro: value[4..].to_string() },
             _ => hisyocode_core::agent::location::Location::Native,
@@ -694,10 +746,10 @@ impl RootView {
         self.manual_command("preferences.instance.remove", move || {
             let mut store = hisyocode_core::instances::InstanceStore::load(&home()).unwrap_or_default();
             if !store.remove(id.trim()) {
-                return Err("インスタンスがない".into());
+                return Err("インスタンスがありません".into());
             }
             store.save(&home()).map_err(|e| e.to_string())
-        }, |root, ()| { root.fill.note("インスタンスを消した"); Ok(()) })
+        }, |root, ()| { root.fill.note("インスタンスを消しました"); Ok(()) })
     }
 
     fn open_in_editor(&mut self) -> Result<(), String> {
@@ -708,7 +760,7 @@ impl RootView {
             }
             self.file_view()
                 .map(|file| file.path.clone())
-                .ok_or("ファイルがない")?
+                .ok_or("ファイルがありません")?
         } else {
             PathBuf::from(raw.trim())
         };
@@ -720,12 +772,12 @@ impl RootView {
     fn add_job(&mut self) -> Result<(), String> {
         let raw = query(self);
         if raw.trim().is_empty() {
-            return Err("タイトルがない".into());
+            return Err("タイトルがありません".into());
         }
         self.manual_command("work.add", move || {
             let (title, body) = raw.split_once(' ').unwrap_or((raw.as_str(), ""));
             Ok(hisyocode_core::work::add(title.trim(), body).id)
-        }, |root, id| { root.fill.note(format!("ジョブを作った: {id}")); Ok(()) })
+        }, |root, id| { root.fill.note(format!("ジョブを作りました: {id}")); Ok(()) })
     }
 
     fn assign_job(&mut self) -> Result<(), String> {
@@ -733,13 +785,13 @@ impl RootView {
         self.manual_command("work.assign", move || {
             let (job_id, agent_id) = raw.split_once(' ').ok_or("形式は job agent")?;
             hisyocode_core::work::assign(job_id.trim(), agent_id.trim()).map(|_| ())
-        }, |root, ()| { root.fill.note("ジョブを割り当てた"); Ok(()) })
+        }, |root, ()| { root.fill.note("ジョブを割り当てました"); Ok(()) })
     }
 
     fn done_job(&mut self) -> Result<(), String> {
         let id = query(self);
         self.manual_command("work.done", move || hisyocode_core::work::done(id.trim()).map(|_| ()),
-            |root, ()| { root.fill.note("ジョブを完了にした"); Ok(()) })
+            |root, ()| { root.fill.note("ジョブを完了にしました"); Ok(()) })
     }
 
     fn list_jobs(&mut self) -> Result<(), String> {
@@ -806,12 +858,12 @@ impl RootView {
     fn start_pin_drag(&mut self) -> Result<(), String> {
         let key = self.selected_key().ok_or("未選択")?;
         self.fill.pin_drag = Some(key.0);
-        self.fill.note("ピンのドラッグを開始した");
+        self.fill.note("ピンのドラッグを開始しました");
         Ok(())
     }
 
     fn drop_pin(&mut self) -> Result<(), String> {
-        let source = self.fill.pin_drag.clone().ok_or("ドラッグしていない")?;
+        let source = self.fill.pin_drag.clone().ok_or("ドラッグしていません")?;
         let target = self.selected_key().ok_or("未選択")?;
         let sessions = self.list.sessions.clone();
         self.sidebar.drop_keys(
@@ -824,7 +876,7 @@ impl RootView {
         )?;
         let _ = target;
         self.fill.pin_drag = None;
-        self.fill.note("ピンをドロップした");
+        self.fill.note("ピンをドロップしました");
         Ok(())
     }
 
@@ -837,9 +889,9 @@ impl RootView {
         }
         let child = hisyocode_core::sys::cmd(&cmd.program)
             .spawn()
-            .map_err(|e| format!("起動できない: {e}"))?;
+            .map_err(|e| format!("起動できません: {e}"))?;
         self.running_actions.insert((None, "voice-input".into()), child);
-        self.fill.note("音声入力を起動した");
+        self.fill.note("音声入力を起動しました");
         Ok(())
     }
 
@@ -910,4 +962,40 @@ pub(crate) fn selected_plan_steps(session: &Session) -> Vec<PlanStep> {
             })
         })
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hisyocode_core::agent::RateWindow;
+    use hisyocode_core::session::AgentKind;
+    use hisyocode_core::threads::Placement;
+
+    #[test]
+    fn reset_commands_only_use_the_selected_provider() {
+        let mut session = hisyocode_core::event_replay::session_from_events("thread", None, &[]);
+        session.agent = AgentKind::Claude;
+        let key = ThreadKey::of(&session);
+        let mut root = RootView::with_sessions(vec![session]);
+        root.list.select(0);
+        root.sidebar.now_ms = 100;
+        let usage = |id: &str, reset| (ProviderId(id.into()), None, UsageState::Known {
+            snapshot: RateLimitSnapshot {
+                windows: vec![RateWindow {
+                    label: "5h".into(), used_percent: 100.0, window_minutes: Some(300),
+                    resets_at_ms: Some(reset),
+                }],
+                plan: None,
+            },
+            at_ms: 1,
+        });
+        root.live.usage = vec![usage("codex", 110), usage("claude", 150)];
+        root.snooze_until_reset().unwrap();
+        assert_eq!(root.sidebar.store.threads[&key].placement, Placement::Snoozed { until: 150 });
+        root.sidebar.now_ms = 120;
+        assert!(root.resume_at_reset().unwrap_err().starts_with("まだリセット前"));
+        root.live.usage.pop();
+        assert_eq!(root.snooze_until_reset().unwrap_err(), "リセット時刻がありません");
+        assert_eq!(root.resume_at_reset().unwrap_err(), "リセット時刻がありません");
+    }
 }

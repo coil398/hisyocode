@@ -828,12 +828,22 @@ impl LinuxClient for WaylandClient {
             return;
         };
         if state.mouse_focused_window.is_some() || state.keyboard_focused_window.is_some() {
+            let image_type = match item.entries() {
+                [crate::ClipboardEntry::Image(image)] => Some(image.format.mime_type()),
+                _ => None,
+            };
             state.clipboard.set(item);
-            let serial = state.serial_tracker.get(SerialKind::KeyPress);
+            let key = state.serial_tracker.get(SerialKind::KeyPress);
             let data_source = data_device_manager.create_data_source(&state.globals.qh, ());
-            for mime_type in TEXT_MIME_TYPES {
+            let serial = if let Some(mime_type) = image_type {
                 data_source.offer(mime_type.to_string());
-            }
+                key.max(state.serial_tracker.get(SerialKind::MousePress))
+            } else {
+                for mime_type in TEXT_MIME_TYPES {
+                    data_source.offer(mime_type.to_string());
+                }
+                key
+            };
             data_source.offer(state.clipboard.self_mime());
             data_device.set_selection(Some(&data_source), serial);
         }

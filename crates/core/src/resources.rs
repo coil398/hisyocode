@@ -75,12 +75,21 @@ pub struct Domain {
     pub distro: Option<String>,
     pub at: Instant,
     pub used_memory: Option<u64>,
+    pub total_memory: Option<u64>,
     pub processes: Vec<Process>,
 }
 
 pub struct Sample {
     pub host: Domain,
     pub guests: Vec<std::sync::Arc<Domain>>,
+}
+
+/// Return free glibc heap pages after releasing rebuildable caches.
+pub fn release_unused_heap() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        libc::malloc_trim(0);
+    }
 }
 
 #[derive(Default)]
@@ -123,6 +132,7 @@ impl Sampler {
                     distro: None,
                     at,
                     used_memory: None,
+                    total_memory: None,
                     processes: Vec::new(),
                 },
                 guests: Vec::new(),
