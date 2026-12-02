@@ -5359,7 +5359,7 @@ impl RootView {
         let title = self.palette_query();
         let draft = self.composer.draft.clone();
         self.manual_command("gh.pr.create",
-            move || hisyocode_core::pr_open::create_in(&project, &title, &draft), Self::report_pr)
+            move || hisyocode_core::pr_open::create_in(&project, &title, &draft, &Default::default()), Self::report_pr)
     }
 
     fn list_pr_stack(&mut self) -> Result<(), String> {

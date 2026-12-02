@@ -218,6 +218,20 @@ impl TitleCli {
         account: Option<&str>,
         prompt: &str,
     ) -> Result<String, &'static str> {
+        self.complete(home, agent, location, account, prompt, 30, 4096)
+    }
+
+    /// 履歴を残さない一回きりの生成。`secs` 秒で打ち切り、出力は `limit` バイトまで読む。
+    pub fn complete(
+        &self,
+        home: &Path,
+        agent: &AgentKind,
+        location: &Location,
+        account: Option<&str>,
+        prompt: &str,
+        secs: u64,
+        limit: u64,
+    ) -> Result<String, &'static str> {
         let provider = match agent {
             AgentKind::Claude => "claude",
             AgentKind::Codex => "codex",
@@ -321,7 +335,7 @@ impl TitleCli {
                 .map_err(|_| "location")?;
                 CommandSpec {
                     program: "timeout".into(),
-                    args: ["--kill-after=2s", "27s", program]
+                    args: ["--kill-after=2s", &format!("{}s", secs.saturating_sub(3)), program]
                         .into_iter()
                         .chain(args.iter().copied())
                         .map(str::to_owned)
@@ -355,7 +369,7 @@ impl TitleCli {
             .stderr(Stdio::null())
             .spawn()
             .map_err(|_| "spawn")?;
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = Instant::now() + Duration::from_secs(secs);
         loop {
             match child.try_wait() {
                 Ok(Some(status)) if status.success() => break,
@@ -374,7 +388,7 @@ impl TitleCli {
         stdout.rewind().map_err(|_| "output")?;
         let mut output = String::new();
         stdout
-            .take(4096)
+            .take(limit)
             .read_to_string(&mut output)
             .map_err(|_| "output")?;
         Ok(output)

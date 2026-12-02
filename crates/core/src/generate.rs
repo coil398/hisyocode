@@ -15,6 +15,41 @@ pub fn pr_body(input: &str) -> Option<String> {
     excerpt(input, BODY_MAX)
 }
 
+/// PR の件名と本文を書かせる指示。1 行目が件名、空行のあとが本文。
+pub fn pr_draft_prompt(context: &crate::pr_open::DraftContext) -> String {
+    let mut prompt = format!(
+        "次の変更から Pull Request の件名と本文を日本語で書いてください。\n\
+         1 行目に件名だけ（60 字以内、句点なし）、2 行目は空行、3 行目以降に本文を書く。前置きや説明は書かない。\n\
+         ブランチ: {} → {}\n",
+        context.branch, context.base
+    );
+    if let Some(template) = &context.template {
+        prompt.push_str("本文は次のテンプレートの見出しに合わせて埋める。\n--- テンプレート ---\n");
+        prompt.push_str(template.trim());
+        prompt.push('\n');
+    }
+    prompt.push_str("--- コミット ---\n");
+    prompt.push_str(context.log.trim());
+    prompt.push_str("\n--- 差分 ---\n");
+    prompt.push_str(&context.diff);
+    prompt
+}
+
+/// `pr_draft_prompt` の返答を件名と本文に分ける。
+pub fn parse_pr_draft(output: &str) -> Option<(String, String)> {
+    let output = output.trim();
+    let output = output
+        .strip_prefix("```")
+        .and_then(|rest| rest.split_once('\n'))
+        .map_or(output, |(_, rest)| rest.trim_end_matches("```").trim());
+    let (title, body) = output.split_once('\n').unwrap_or((output, ""));
+    let title = title.trim().trim_start_matches('#').trim().trim_matches(|c| c == '"' || c == '「' || c == '」');
+    if title.is_empty() {
+        return None;
+    }
+    Some((title.to_owned(), body.trim().to_owned()))
+}
+
 /// 英数字とハイフンだけのブランチ名。空なら None。
 pub fn branch_name(input: &str) -> Option<String> {
     let excerpt = excerpt(input, 80)?;
@@ -92,5 +127,13 @@ mod tests {
         assert!(long_name.chars().count() <= BRANCH_MAX);
         assert!(!long_name.ends_with('-'));
         assert!(!long_name.contains("--"));
+    }
+
+    #[test]
+    fn splits_generated_pr_text_into_title_and_body() {
+        let (title, body) = parse_pr_draft("# 差分を左右に並べる\n\n## 概要\n中身").unwrap();
+        assert_eq!(title, "差分を左右に並べる");
+        assert_eq!(body, "## 概要\n中身");
+        assert!(parse_pr_draft("  \n").is_none());
     }
 }

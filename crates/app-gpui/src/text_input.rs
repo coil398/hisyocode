@@ -1288,7 +1288,7 @@ fn input_field_with_id(
     let left_filter = filter.map(str::to_owned);
     let right_filter = left_filter.clone();
     let entity = cx.entity();
-    let single_line = !matches!(field, InputField::Composer | InputField::Side | InputField::GithubDraft("body"));
+    let single_line = !matches!(field, InputField::Composer | InputField::Side | InputField::GithubDraft("pr-body" | "review-body"));
     let input_scroll = input.single_scroll.clone();
     let elem_id: SharedString = match filter.or(id_tag) {
         Some(tag) => format!("text-input-{field:?}-{tag}").into(),

@@ -112,6 +112,8 @@ pub(super) struct GithubPanel {
     compose: Option<Compose>,
     submit: bool,
     busy: usize,
+    pr_form: bool,
+    pr_draft: bool,
 }
 
 /// 詳細画面の入力欄が何を送るか。
@@ -505,8 +507,9 @@ impl RootView {
             return None;
         }
         match key {
-            "enter" if self.github.editing == Some("body") => self.type_text("\n"),
-            "enter" => self.github.submit = true,
+            "enter" if matches!(self.github.editing, Some("pr-body" | "review-body")) => self.type_text("\n"),
+            "enter" if self.github.editing == Some("compose") => self.github.submit = true,
+            "enter" => {}
             "escape" => self.focus_composer(),
             _ => return None,
         }
@@ -536,6 +539,151 @@ impl RootView {
             });
         })
         .detach();
+    }
+
+    fn open_pr_form(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) {
+        self.github.pr_form = true;
+        if self.github.draft("pr-base").is_empty() {
+            if let Some(project) = self.github.repo().map(|repo| repo.project.clone()) {
+                self.run_github(
+                    move || Ok(hisyocode_core::pr_open::default_base(&project)),
+                    |root, base| {
+                        if root.github.draft("pr-base").is_empty() {
+                            root.github.set_draft("pr-base", base);
+                        }
+                    },
+                    cx,
+                );
+            }
+        }
+        self.focus_github_draft("pr-title");
+        self.ensure_focus(cx).focus(window);
+        cx.notify();
+    }
+
+    fn generate_pr_draft(&mut self, cx: &mut Context<Self>) {
+        let Some(home) = self.term_base.clone() else { return };
+        let Some(project) = self.github.repo().map(|repo| repo.project.clone()) else { return };
+        let base = self.github.draft("pr-base").trim().to_owned();
+        let session = self.list.selected_session();
+        let agent = session
+            .map(|session| session.agent.clone())
+            .filter(hisyocode_core::titles::supported)
+            .unwrap_or(hisyocode_core::session::AgentKind::Claude);
+        let native_id = session.map(|session| session.id.0.clone());
+        let location = project.location.clone();
+        self.run_github(
+            move || {
+                let context = hisyocode_core::pr_open::draft_context(&project, &base)?;
+                let account = native_id
+                    .and_then(|id| hisyocode_core::event_replay::load_meta(&home, &id))
+                    .and_then(|meta| meta.account_profile);
+                let prompt = hisyocode_core::generate::pr_draft_prompt(&context);
+                let output = hisyocode_core::titles::TitleCli
+                    .complete(&home, &agent, &location, account.as_deref(), &prompt, 90, 16 * 1024)
+                    .map_err(|_| "文案を生成できませんでした".to_owned())?;
+                hisyocode_core::generate::parse_pr_draft(&output).ok_or_else(|| "文案を生成できませんでした".to_owned())
+            },
+            |root, (title, body)| {
+                root.github.set_draft("pr-title", title);
+                root.github.set_draft("pr-body", body);
+            },
+            cx,
+        );
+    }
+
+    fn submit_pr_form(&mut self, cx: &mut Context<Self>) {
+        let Some(project) = self.github.repo().map(|repo| repo.project.clone()) else { return };
+        let title = self.github.draft("pr-title").to_owned();
+        let body = self.github.draft("pr-body").to_owned();
+        let options = hisyocode_core::pr_open::CreateOptions {
+            base: Some(self.github.draft("pr-base").to_owned()),
+            draft: self.github.pr_draft,
+        };
+        self.run_github(
+            move || hisyocode_core::pr_open::create_in(&project, &title, &body, &options),
+            |root, text| {
+                for key in ["pr-title", "pr-body"] {
+                    root.github.drafts.remove(key);
+                }
+                root.github.pr_form = false;
+                root.github.refresh_now = true;
+                root.focus_composer();
+                root.fill.note(text.clone());
+                root.last_pr = Some(text);
+            },
+            cx,
+        );
+    }
+
+    fn draft_field(
+        &self,
+        id: &'static str,
+        key: &'static str,
+        hint: &'static str,
+        theme: Theme,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<Div> {
+        let focused = self.focus == Focus::GithubDraft && self.github.editing == Some(key);
+        let multiline = matches!(key, "pr-body" | "review-body");
+        ui::input_shell(id, focused, false, theme)
+            .flex()
+            .items_center()
+            .w_full()
+            .min_w_0()
+            .when(multiline, |field| field.items_start().min_h(px(96.)).max_h(px(220.)).overflow_y_scroll().py(theme::SP_1_5))
+            .when(!multiline, |field| field.h(theme::CONTROL_H))
+            .px(theme::SP_2)
+            .child(input_field(&self.text_input, InputField::GithubDraft(key), self.github.draft(key), hint, cx).flex_1().min_w_0())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |root, _: &MouseDownEvent, window, cx| {
+                    root.focus_github_draft(key);
+                    root.ensure_focus(cx).focus(window);
+                    cx.notify();
+                }),
+            )
+    }
+
+    fn render_pr_form(&self, theme: Theme, cx: &mut Context<Self>) -> Div {
+        let bar = div().flex().flex_col().gap(theme::SP_2).px(theme::SP_3).py(theme::SP_2).flex_shrink_0().border_b_1().border_color(rgb(theme.line));
+        if !self.github.pr_form {
+            return bar.child(actions().child(
+                ui::compact_button("github-pr-new", "PR を作る", ButtonVariant::Secondary, false, true, theme)
+                    .on_click(cx.listener(|root, _: &ClickEvent, window, cx| root.open_pr_form(window, cx))),
+            ));
+        }
+        let idle = self.github.busy == 0;
+        let draft = self.github.pr_draft;
+        bar.child(self.draft_field("github-pr-title-field", "pr-title", "件名", theme, cx))
+            .child(self.draft_field("github-pr-body-field", "pr-body", "本文", theme, cx))
+            .child(self.draft_field("github-pr-base-field", "pr-base", "宛先ブランチ", theme, cx))
+            .child(
+                actions()
+                    .child(
+                        ui::compact_button("github-pr-draft", "ドラフト", ButtonVariant::Secondary, draft, true, theme)
+                            .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
+                                root.github.pr_draft = !root.github.pr_draft;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        ui::compact_button("github-pr-generate", "文案を生成", ButtonVariant::Secondary, false, idle, theme)
+                            .on_click(cx.listener(|root, _: &ClickEvent, _, cx| root.generate_pr_draft(cx))),
+                    )
+                    .child(
+                        ui::compact_button("github-pr-submit", "作成", ButtonVariant::Primary, false, idle, theme)
+                            .on_click(cx.listener(|root, _: &ClickEvent, _, cx| root.submit_pr_form(cx))),
+                    )
+                    .child(
+                        ui::compact_button("github-pr-cancel", "閉じる", ButtonVariant::Ghost, false, true, theme)
+                            .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
+                                root.github.pr_form = false;
+                                root.focus_composer();
+                                cx.notify();
+                            })),
+                    ),
+            )
     }
 
     fn begin_compose(&mut self, compose: Compose, window: &mut gpui::Window, cx: &mut Context<Self>) {
@@ -863,6 +1011,9 @@ impl RootView {
         if detail.is_none() {
             match tab {
                 PanelTab::Issue => panel = panel.child(self.render_issue_filters(theme, cx)),
+                PanelTab::Pull if repo.host == GitHost::GitHub && repo.branch.is_some() => {
+                    panel = panel.child(self.render_pr_form(theme, cx))
+                }
                 PanelTab::Actions if repo.branch.is_some() => {
                     panel = panel.child(self.render_run_filters(theme, cx))
                 }
@@ -3543,6 +3694,7 @@ mod tests {
                         author: None,
                         updated_at: "2026-11-29T10:00:00Z".into(),
                         labels: vec![github::Label { name: "bug".into() }, github::Label { name: "ui".into() }],
+                        assignees: Vec::new(),
                     })),
                     error: None,
                     used: None,
