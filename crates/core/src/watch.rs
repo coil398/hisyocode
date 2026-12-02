@@ -4,7 +4,8 @@ use std::collections::{HashMap, HashSet};
 use std::io::ErrorKind;
 use std::ops::ControlFlow::{self, Break, Continue};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use walkdir::WalkDir;
@@ -78,8 +79,16 @@ impl Drop for ScanWatcher {
 }
 
 pub struct OwnedEventWatcher {
-    _stop: ScanWatcher,
+    wake: SyncSender<()>,
+    stopped: Arc<AtomicBool>,
     root: PathBuf,
+}
+
+impl Drop for OwnedEventWatcher {
+    fn drop(&mut self) {
+        self.stopped.store(true, Ordering::Release);
+        let _ = self.wake.try_send(());
+    }
 }
 
 impl OwnedEventWatcher {
@@ -95,16 +104,18 @@ pub fn start_owned(
 ) -> std::io::Result<OwnedEventWatcher> {
     let root = crate::events::events_dir(&home);
     std::fs::create_dir_all(&root)?;
-    let (tx, rx) = mpsc::channel();
-    let events = tx.clone();
+    let (wake, rx) = mpsc::sync_channel(1);
+    let events = wake.clone();
+    let stopped = Arc::new(AtomicBool::new(false));
+    let worker_stopped = stopped.clone();
     let mut watcher = notify::recommended_watcher(move |result: notify::Result<Event>| match result {
-        Ok(event) if !matches!(event.kind, EventKind::Access(_))
+        Ok(event) if event.need_rescan() || !matches!(event.kind, EventKind::Access(_))
             && event.paths.iter().any(|path| {
                 path.extension().is_some_and(|ext| ext == "jsonl")
                     || path.file_name().is_some_and(|name| name.to_string_lossy().ends_with(".meta.json"))
             }) =>
         {
-            let _ = events.send(Message::Events);
+            let _ = events.try_send(());
         }
         Err(error) => crate::dlog::err("watch.owned.event", &error.to_string()),
         _ => {}
@@ -112,21 +123,24 @@ pub fn start_owned(
     watcher.watch(&root, RecursiveMode::Recursive).map_err(std::io::Error::other)?;
     std::thread::Builder::new().name("hisyocode-watch-owned".into()).spawn(move || {
         let _watcher = watcher;
-        while publish() {
-            if !matches!(rx.recv(), Ok(Message::Events)) {
+        while !worker_stopped.load(Ordering::Acquire) && publish() {
+            if rx.recv().is_err() {
                 break;
             }
             let deadline = Instant::now() + Duration::from_millis(100);
             while Instant::now() < deadline {
+                if worker_stopped.load(Ordering::Acquire) {
+                    return;
+                }
                 match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-                    Ok(Message::Events) => {}
+                    Ok(()) => {}
                     Err(RecvTimeoutError::Timeout) => break,
                     _ => return,
                 }
             }
         }
     })?;
-    Ok(OwnedEventWatcher { _stop: ScanWatcher(tx), root })
+    Ok(OwnedEventWatcher { wake, stopped, root })
 }
 
 pub fn start(
@@ -1068,14 +1082,6 @@ mod tests {
                 assert_eq!(rows, initial);
             }
         }
-
-        let event = Event::new(EventKind::Modify(notify::event::ModifyKind::Any))
-            .add_path(shared_event)
-            .add_path(shared_log);
-        let mut selected = HashSet::new();
-        assert!(routing_monitor.change(&routing_roots, event, &mut selected));
-        assert_eq!(selected, initial_roots);
-        assert_eq!(collect(&selected), initial);
     }
 
     #[test]

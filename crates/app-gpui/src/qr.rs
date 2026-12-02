@@ -33,7 +33,7 @@ pub fn encode_bytes(data: &[u8]) -> Result<Qr, String> {
             }
         }
     }
-    Err("QR に収まらない".into())
+    Err("QR に収まりません".into())
 }
 
 fn byte_capacity(version: usize, level: EcLevel) -> usize {

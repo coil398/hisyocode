@@ -86,7 +86,7 @@ impl SessionRow {
             .last()
             .map(|item| {
                 let (operation, target) = tool_operation(item);
-                crate::tool_view::Activity { operation, target: target.into(), running: true }.label(true)
+                crate::tool_view::Activity::new(operation, target, true).text
             });
     }
 
@@ -801,8 +801,12 @@ impl Detail {
                     let index = live.turn.items.len();
                     live.tools.insert(tool_id, index);
                     live.turn.items.push(TurnItem::Command { command: target.into(), output, end, exit_code: None, context: Default::default() });
+                    let arguments = (operation != ToolOperation::Command)
+                        .then(|| payload.get("args"))
+                        .flatten()
+                        .map(|value| crate::agent::bound(&value.to_string(), crate::agent::ITEM_TEXT_MAX_BYTES));
                     live.turn.tool_updates.insert(index, ToolUpdate {
-                        order: live.tool_order, finished, operation: Some(operation), outcome: None,
+                        order: live.tool_order, finished, operation: Some(operation), arguments, outcome: None,
                     });
                     live.reasoning_streamed = false;
                     index
@@ -841,10 +845,9 @@ fn tool_operation(payload: &Value) -> (ToolOperation, &str) {
     match name {
         "terminal" => (ToolOperation::Command, args["command"].as_str().unwrap_or(name)),
         "read_file" => (ToolOperation::Read, args["path"].as_str().unwrap_or(name)),
-        "write_file" | "patch" if args["path"].is_string() => {
-            (ToolOperation::Edit, args["path"].as_str().unwrap_or_default())
-        }
-        _ => (ToolOperation::Tool, payload["context"].as_str().filter(|s| !s.is_empty()).unwrap_or(name)),
+        "write_file" if args["path"].is_string() => (ToolOperation::Write, args["path"].as_str().unwrap_or_default()),
+        "patch" if args["path"].is_string() => (ToolOperation::Edit, args["path"].as_str().unwrap_or_default()),
+        _ => (ToolOperation::Tool, name),
     }
 }
 
@@ -963,11 +966,11 @@ mod tests {
             TurnItem::Reasoning { text: last },
         ] if first == "まず確認する。" && command == "git status" && last == "次の操作を考える。"));
         assert_eq!(activity_counts(turn), (0, 1));
-        assert_eq!(current_activity(turn, 0..4).unwrap().label(false), "実行中: git status");
+        assert_eq!(current_activity(turn, 0..4).unwrap().text, "git status を実行中");
 
         detail.event("tool.complete", &json!({"tool_id":"tool-1","name":"terminal"}));
         let done = detail.session(None);
-        assert_eq!(current_activity(&done.turns[0], 0..4).unwrap().label(false), "実行した: git status");
+        assert_eq!(current_activity(&done.turns[0], 0..4).unwrap().text, "git status");
         detail.event("message.complete", &json!({"text":"終わり"}));
         detail.history(&json!({"rows":[
             {"role":"user","content":"調べて"},

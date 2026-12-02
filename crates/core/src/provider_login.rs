@@ -98,7 +98,7 @@ pub fn account_launch(
     action: AccountAction,
 ) -> Result<AccountCommand, String> {
     let kind = from_name(provider).filter(|_| account_profiles::supported(provider))
-        .ok_or("このプロバイダーではアカウントを選べない")?;
+        .ok_or("このプロバイダーではアカウントを選べません")?;
     let cli = login_cmd(kind);
     let args: &[&str] = match (kind, action) {
         (ProviderLogin::Codex, AccountAction::Login) => &["-c", account_profiles::CODEX_FILE_AUTH, "login"],
@@ -121,7 +121,7 @@ pub fn account_launch(
     #[cfg(windows)]
     if *place == Location::Native {
         let (program, mut args) = native_cli(&spec.program)
-            .ok_or_else(|| format!("{} がない", cli.official_name))?;
+            .ok_or_else(|| format!("{} がありません", cli.official_name))?;
         args.append(&mut spec.args);
         spec.program = program.to_string_lossy().into_owned();
         spec.args = args;

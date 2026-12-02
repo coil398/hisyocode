@@ -235,6 +235,7 @@ impl Worker {
             match command {
                 Command::Poll => {
                     let result = backend.poll();
+                    let drained = matches!(result, Ok(false));
                     match result {
                         Ok(changed) => {
                             view.dirty |= changed;
@@ -269,22 +270,24 @@ impl Worker {
                             }
                         }
                     }
-                    if watch_account_login {
-                        if let Backend::Login(terminal) = &mut backend {
-                            match terminal.exit_code() {
-                                Ok(Some(_)) => {
-                                    watch_account_login = false;
-                                    self.post(Event::Exited);
-                                }
-                                Err(error) => {
-                                    watch_account_login = false;
+                    if drained && backend.running() {
+                        match backend.exit_code() {
+                            Ok(Some(_)) => {
+                                if let Err(error) = backend.close() {
                                     self.post(Event::Error(error));
                                 }
-                                Ok(None) => {}
+                                if std::mem::take(&mut watch_account_login) {
+                                    self.post(Event::Exited);
+                                }
                             }
+                            Err(error) if std::mem::take(&mut watch_account_login) => {
+                                self.post(Event::Error(error));
+                            }
+                            _ => {}
                         }
                     }
-                    next_poll = Some(Instant::now() + interval);
+                    next_poll = (backend.running() || home.is_some() && save_dirty)
+                        .then(|| Instant::now() + interval);
                 }
                 Command::Draw => drawing = true,
                 Command::Copy => {
@@ -305,7 +308,12 @@ impl Worker {
                     };
                     self.post(Event::Excerpt((destination, excerpt(&text, &fallback))));
                 }
-                Command::Persist(path) => home = Some(path),
+                Command::Persist(path) => {
+                    home = Some(path);
+                    if !backend.running() && save_dirty {
+                        next_poll = Some(Instant::now());
+                    }
+                }
                 command => {
                     let _span = dlog::slow("terminal.worker.input");
                     view.dirty |= matches!(backend, Backend::Project(_));
@@ -328,7 +336,7 @@ pub(super) fn excerpt(text: &str, fallback: &str) -> Result<String, String> {
         text
     };
     if text.trim().is_empty() {
-        return Err("端末の出力がない".into());
+        return Err("端末の出力がありません".into());
     }
     Ok(hisyocode_core::context_chips::terminal_excerpt(text, 240))
 }
@@ -339,6 +347,20 @@ pub(super) enum Backend {
 }
 
 impl Backend {
+    fn running(&self) -> bool {
+        match self {
+            Self::Project(terminal) => terminal.running(),
+            Self::Login(terminal) => terminal.running(),
+        }
+    }
+
+    fn exit_code(&mut self) -> Result<Option<i32>, String> {
+        match self {
+            Self::Project(terminal) => terminal.exit_code(),
+            Self::Login(terminal) => terminal.exit_code(),
+        }
+    }
+
     fn poll(&mut self) -> Result<bool, String> {
         match self {
             Self::Project(terminal) => {
@@ -595,6 +617,38 @@ mod tests {
     use hisyocode_core::terminal::{MemoryShell, ShellIo, MAX_LINES};
 
     const WAIT: Duration = Duration::from_secs(5);
+
+    #[test]
+    fn exited_project_shell_releases_the_pty_and_keeps_its_last_output() {
+        struct ExitedShell {
+            output: Vec<u8>,
+            closed: Sender<()>,
+        }
+        impl ShellIo for ExitedShell {
+            fn write(&mut self, _: &[u8]) -> Result<(), String> { Ok(()) }
+            fn read(&mut self) -> Result<Vec<u8>, String> { Ok(std::mem::take(&mut self.output)) }
+            fn exit_code(&mut self) -> Result<Option<i32>, String> { Ok(Some(0)) }
+            fn close(&mut self) -> Result<(), String> {
+                self.closed.send(()).unwrap();
+                Ok(())
+            }
+        }
+        let (closed, released) = mpsc::channel();
+        let workers = Workers::default();
+        let mut worker = workers.start(Target::Panel(None, 0), move || {
+            let shell = Box::new(ExitedShell { output: b"finished".to_vec(), closed });
+            Ok((Backend::Project(Box::new(ProjectTerminal::new(shell))), None))
+        }).unwrap();
+        released.recv_timeout(WAIT).unwrap();
+        worker.draw();
+        let message = workers.events.recv_timeout(WAIT).unwrap();
+        let Event::Frame(Frame::Grid(patch)) = message.event else { panic!("missing final grid") };
+        let mut grid = Grid::default();
+        grid.apply(patch);
+        assert_eq!(grid.rows[0].iter().take(8).map(|cell| cell.text).collect::<String>(), "finished");
+        worker.close();
+        assert!(matches!(workers.events.recv_timeout(WAIT).unwrap().event, Event::Closed(Ok(()))));
+    }
 
     #[test]
     fn resize_pty_replies_keys_and_bracketed_paste_are_ordered() {

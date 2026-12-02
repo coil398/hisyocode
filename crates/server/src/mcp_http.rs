@@ -49,6 +49,24 @@ pub(crate) fn serve(
         .and_then(|addr| origin(request, addr, peer, https.as_deref()))
     {
         Some(origin) => route(request, &origin, auth, supervisor, remotes, clock, running),
+        None if matches!(
+            request.path.as_str(),
+            "/oauth/authorize" | "/oauth/consent" | "/oauth/continue"
+        ) =>
+        {
+            Reply {
+                status: 403,
+                content_type: "text/html; charset=utf-8",
+                body: concat!(
+                    r#"<!doctype html><html lang="ja"><meta charset="utf-8">"#,
+                    "<title>接続を許可できません</title>",
+                    "<p>このページからは許可できません。hisyocode から開き直してください</p></html>"
+                )
+                .as_bytes()
+                .to_vec(),
+                headers: Vec::new(),
+            }
+        }
         None => Reply::json(403, json!({"error":"invalid_origin"})),
     };
     response.write(stream);
@@ -256,7 +274,7 @@ fn oauth(
                     page(
                         "hisyocode で承認",
                         "<meta http-equiv=\"refresh\" content=\"3\">",
-                        &format!("<h1>hisyocode で承認</h1><p>hisyocode の画面で {name} の接続を承認する。</p><p>確認コード <strong>{code}</strong>（hisyocode に出るコードと照合）</p>"),
+                        &format!("<h1>hisyocode で承認</h1><p>hisyocode の画面で {name} の接続を承認してください。</p><p>確認コード <strong>{code}</strong>（hisyocode に出るコードと照合）</p>"),
                     )
                 }
                 Handoff::Redirect(location) => Reply::empty(302).header("Location", location),
@@ -317,7 +335,7 @@ fn consent_page(info: AuthPage) -> Reply {
             r#"
         <h1>hisyocode への接続</h1>
         <p><strong>{name}</strong> から接続の依頼。</p>
-        <p class="detail">戻り先 <code>{redirect}</code></p>
+        <p class="detail">リダイレクト先 <code>{redirect}</code></p>
         <form action="/oauth/consent" method="post">
           <input type="hidden" name="request" value="{}">
           <fieldset><legend>許可する範囲</legend>{choices}</fieldset>
@@ -492,9 +510,10 @@ mod tests {
     use crate::{backend::MemoryBackend, pairing::OsIssuer, ws::Server};
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
     use hisyocode_core::agent::{
-        AgentEvent, ApprovalKind, ApprovalRequest, FakeAdapter, FakeRule, FakeScript, RunStatus,
-        TurnOutcome,
+        AgentEvent, ApprovalKind, ApprovalRequest, FakeAdapter, FakeRule, FakeScript, ProviderId,
+        RunStatus, StartParams, Supervisor, ThreadId, TurnOutcome,
     };
+    use hisyocode_core::session::PermissionMode;
     use sha2::{Digest, Sha256};
     use std::{
         io::{Read, Write},
@@ -770,7 +789,12 @@ mod tests {
                     )
                 };
                 for origin in ["https://foreign.example", "null"] {
-                    assert_eq!(post(origin).ok(403).json()["error"], "invalid_origin");
+                    let response = post(origin);
+                    response.ok(403);
+                    assert_eq!(response.headers["content-type"], "text/html; charset=utf-8");
+                    assert!(response
+                        .body
+                        .contains("このページからは許可できません。hisyocode から開き直してください"));
                 }
                 // A form navigation under no-referrer sends an opaque Origin.
                 let policy = page.headers["referrer-policy"].as_str();
@@ -1201,6 +1225,18 @@ mod tests {
                 },
             ],
         });
+        script.rules.push(FakeRule {
+            text: "failed".into(),
+            events: vec![
+                AgentEvent::Status { status: RunStatus::Running },
+                AgentEvent::TurnStarted { turn_id: "3".into() },
+                AgentEvent::TurnCompleted {
+                    turn_id: "3".into(),
+                    outcome: TurnOutcome::Failed { message: "x".into() },
+                },
+                AgentEvent::Status { status: RunStatus::Idle },
+            ],
+        });
         let client = Client::start(Authorization::memory(), script);
         let mut workspaces = hisyocode_core::workspaces::Workspaces::default();
         workspaces.put(hisyocode_core::workspaces::Workspace {
@@ -1244,6 +1280,10 @@ mod tests {
             client.call(&supervised, "thread_launch", bypass)["isError"],
             true
         );
+        let review = json!({"folder":home,"provider":"codex","prompt":"begin","permission_mode":"auto_review"});
+        assert_eq!(client.call(&supervised, "thread_launch", review)["isError"], true);
+        let wrong_provider = json!({"folder":home,"provider":"fake","prompt":"begin","permission_mode":"auto_review"});
+        assert_eq!(client.call(&full, "thread_launch", wrong_provider)["isError"], true);
         let launched = ok(&supervised, "thread_launch", args);
         let id = launched["thread_id"].as_str().unwrap();
         let waiting = ok(
@@ -1298,6 +1338,46 @@ mod tests {
             )["reason"],
             "timeout"
         );
+        let failed = ok(&supervised, "thread_launch", json!({"workspace":1,"provider":"fake","prompt":"failed"}));
+        let failed_id = failed["thread_id"].as_str().unwrap();
+        let failed_wait = ok(&read, "thread_wait", json!({"thread_id":failed_id,"after_seq":0,"timeout_ms":2000}));
+        assert_eq!(failed_wait["reason"], "turn_end");
+        assert_eq!(failed_wait["last_error"], "x");
+        let failed_list = ok(&read, "thread_list", json!({"workspace":1,"state":"要対応","limit":10}));
+        let failed_row = failed_list["threads"].as_array().unwrap().iter().find(|row| row["thread_id"] == failed_id).unwrap();
+        assert_eq!(failed_row["state"], "要対応");
+        assert_eq!(failed_row["last_error"], "x");
+        let failed_read = ok(&read, "thread_read", json!({"thread_id":failed_id}));
+        assert_eq!(failed_read["state"], "要対応");
+        assert_eq!(failed_read["last_error"], "x");
+        let saved_id = ThreadId(failed_id.into());
+        hisyocode_core::event_replay::persist(
+            &home,
+            &hisyocode_core::agent::ThreadEvent {
+                thread_id: saved_id,
+                seq: 1,
+                at_ms: 1,
+                event: AgentEvent::TurnCompleted {
+                    turn_id: "3".into(),
+                    outcome: TurnOutcome::Failed { message: "x".into() },
+                },
+            },
+            Some(&hisyocode_core::event_replay::MetaHint {
+                agent: "fake".into(),
+                cwd: Some(home.to_string_lossy().into_owned()),
+                location: Some(hisyocode_core::agent::location::Location::Native),
+                title: Some("failed".into()),
+                ..Default::default()
+            }),
+        ).unwrap();
+        assert_eq!(ok(&supervised, "thread_stop", json!({"thread_id":failed_id}))["ok"], true);
+        let restarted = Client::start(Authorization::memory(), FakeScript::new("restarted"));
+        let restarted_read = restarted.auth.issue_bearer("reader", Scope::Read, restarted.now()).unwrap();
+        let after_restart = restarted.call(&restarted_read, "thread_list", json!({"workspace":1,"limit":10}));
+        let rows = &after_restart["structuredContent"]["threads"];
+        let saved = rows.as_array().unwrap().iter().find(|row| row["thread_id"] == failed_id).unwrap_or_else(|| panic!("{after_restart}"));
+        assert_eq!(saved["state"], "要対応");
+        assert_eq!(saved["last_error"], "x");
         assert_eq!(
             client.call(&read, "thread_stop", json!({"thread_id":id}))["isError"],
             true
@@ -1306,6 +1386,202 @@ mod tests {
             ok(&supervised, "thread_stop", json!({"thread_id":id}))["ok"],
             true
         );
+    }
+
+    /// 新しい Claude スレッドの最初の本文は、承認方法を送り直さずに渡す。
+    /// 既存スレッドへの thread_send は、これまでどおり承認ありを指定して送る。
+    #[test]
+    fn mcp_launch_hands_the_first_claude_prompt_over_without_resending_the_permission_mode() {
+        let _isolation = crate::backend::IsolatedHome::new();
+        let home = hisyocode_core::sys::home_dir();
+        let mut script = FakeScript::new("claude-native");
+        // 実物の Claude と同じ名前で動かす。台本アダプタは送信時の承認方法の指定を受け付けないので、
+        // 起動直後に承認方法を送ると、修正前と同じく起動が失敗する。
+        script.provider_id = Some("claude".into());
+        script.rules.push(FakeRule {
+            text: "hello".into(),
+            events: vec![
+                AgentEvent::Status { status: RunStatus::Running },
+                AgentEvent::TurnStarted { turn_id: "1".into() },
+                AgentEvent::TurnCompleted { turn_id: "1".into(), outcome: TurnOutcome::Completed },
+                AgentEvent::Status { status: RunStatus::Idle },
+            ],
+        });
+        let client = Client::start(Authorization::memory(), script);
+        let mut workspaces = hisyocode_core::workspaces::Workspaces::default();
+        workspaces.put(hisyocode_core::workspaces::Workspace {
+            folder: home.to_string_lossy().into_owned(),
+            name: "qa".into(),
+            ..Default::default()
+        });
+        workspaces.save(&home).unwrap();
+        let read = client.auth.issue_bearer("reader", Scope::Read, client.now()).unwrap();
+        let supervised = client.auth.issue_bearer("supervised", Scope::Supervised, client.now()).unwrap();
+        let launched = client.call(
+            &supervised,
+            "thread_launch",
+            json!({"workspace":1,"provider":"claude","model":"opus","effort":"high","prompt":"hello"}),
+        );
+        assert_eq!(launched["isError"], false, "{launched}");
+        let id = launched["structuredContent"]["thread_id"].as_str().unwrap().to_owned();
+        let done = client.call(&read, "thread_wait", json!({"thread_id":id,"after_seq":0,"timeout_ms":2000}));
+        assert_eq!(done["structuredContent"]["reason"], "turn_end", "{done}");
+        let history = client.call(&read, "thread_read", json!({"thread_id":id,"offset":0,"limit":5}));
+        let turns = history["structuredContent"]["turns"].as_array().unwrap();
+        assert!(turns.iter().any(|turn| turn["items"].as_array().unwrap().iter()
+            .any(|item| item["UserMessage"]["text"] == "hello")), "{history}");
+        // 既存スレッドへの送信は承認ありを指定するので、台本アダプタでは断られる（強制は残っている）。
+        let sent = client.call(&supervised, "thread_send", json!({"thread_id":id,"prompt":"hello"}));
+        assert_eq!(sent["isError"], true, "{sent}");
+    }
+
+    #[test]
+    fn mcp_launch_uses_saved_account_unless_account_is_explicit() {
+        let _isolation = crate::backend::IsolatedHome::new();
+        let home = hisyocode_core::sys::home_dir();
+        for name in ["new-claude", "work"] {
+            std::fs::create_dir_all(home.join(".hisyocode/claude-profiles").join(name)).unwrap();
+        }
+        hisyocode_core::account_profiles::remember_claude(
+            &home, &hisyocode_core::agent::location::Location::Native, Some("new-claude"),
+        ).unwrap();
+        let mut script = FakeScript::new("claude-native");
+        script.provider_id = Some("claude".into());
+        let client = Client::start(Authorization::memory(), script);
+        let mut workspaces = hisyocode_core::workspaces::Workspaces::default();
+        workspaces.put(hisyocode_core::workspaces::Workspace {
+            folder: home.to_string_lossy().into_owned(),
+            name: "qa".into(),
+            ..Default::default()
+        });
+        workspaces.save(&home).unwrap();
+        let full = client.auth.issue_bearer("full", Scope::Full, client.now()).unwrap();
+
+        let launch = |account: Option<&str>| {
+            let mut args = json!({
+                "workspace":1,"provider":"claude","permission_mode":"auto","prompt":"hello"
+            });
+            if let Some(account) = account {
+                args["account"] = json!(account);
+            }
+            client.call(&full, "thread_launch", args)
+        };
+        let named = launch(Some("work"));
+        assert_eq!(named["isError"], false, "{named}");
+        assert_eq!(named["structuredContent"]["account"], "work", "{named}");
+        let remembered = launch(None);
+        assert_eq!(remembered["isError"], false, "{remembered}");
+        assert_eq!(remembered["structuredContent"]["account"], "new-claude", "{remembered}");
+
+        let parent_id = named["structuredContent"]["thread_id"].as_str().unwrap();
+        hisyocode_core::event_replay::save_meta(&home, &hisyocode_core::event_replay::ThreadMeta {
+            account_profile: Some("work".into()), thread_id: parent_id.into(), agent: "claude".into(),
+            cwd: Some(home.to_string_lossy().into_owned()),
+            location: Some(hisyocode_core::agent::location::Location::Native),
+            title: None, native_session_id: None, model: None, parent: None,
+        }).unwrap();
+        let inherited = client.call(&full, "thread_launch", json!({
+            "workspace":1,"provider":"claude","permission_mode":"auto","prompt":"hello",
+            "parent_thread_id":parent_id
+        }));
+        assert_eq!(inherited["isError"], false, "{inherited}");
+        assert_eq!(inherited["structuredContent"]["account"], "work", "{inherited}");
+        let explicit_wins = client.call(&full, "thread_launch", json!({
+            "workspace":1,"provider":"claude","permission_mode":"auto","prompt":"hello",
+            "parent_thread_id":parent_id,"account":""
+        }));
+        assert_eq!(explicit_wins["isError"], false, "{explicit_wins}");
+        assert_eq!(explicit_wins["structuredContent"]["account"], Value::Null, "{explicit_wins}");
+
+        hisyocode_core::event_replay::save_meta(&home, &hisyocode_core::event_replay::ThreadMeta {
+            account_profile: Some("work".into()), thread_id: parent_id.into(), agent: "codex".into(),
+            cwd: Some(home.to_string_lossy().into_owned()),
+            location: Some(hisyocode_core::agent::location::Location::Native),
+            title: None, native_session_id: None, model: None, parent: None,
+        }).unwrap();
+        let wrong_provider = client.call(&full, "thread_launch", json!({
+            "workspace":1,"provider":"claude","permission_mode":"auto","prompt":"hello",
+            "parent_thread_id":parent_id
+        }));
+        assert_eq!(wrong_provider["isError"], true, "{wrong_provider}");
+        assert_eq!(wrong_provider["content"][0]["text"], "親スレッドとプロバイダーが違います");
+
+        let default = launch(Some(""));
+        assert_eq!(default["isError"], false, "{default}");
+        assert_eq!(default["structuredContent"]["account"], Value::Null, "{default}");
+        let remembered_default = launch(None);
+        assert_eq!(remembered_default["isError"], false, "{remembered_default}");
+        assert_eq!(remembered_default["structuredContent"]["account"], "new-claude", "{remembered_default}");
+
+        let missing_parent = client.call(&full, "thread_launch", json!({
+            "workspace":1,"provider":"claude","permission_mode":"auto","prompt":"hello",
+            "parent_thread_id":"missing-thread"
+        }));
+        assert_eq!(missing_parent["isError"], true, "{missing_parent}");
+        assert_eq!(missing_parent["content"][0]["text"], "親スレッドが見つかりません");
+    }
+
+    /// 最初の送信に失敗した起動では、本文のないスレッドだけを一覧から隠す。
+    #[test]
+    fn failed_launch_hides_only_threads_without_a_prompt() {
+        let _isolation = crate::backend::IsolatedHome::new();
+        let home = hisyocode_core::sys::home_dir();
+        // 会話ごとに別の native ID にして、一覧のキーが重ならないようにする。
+        let supervisor_for = |native: &str| {
+            let mut script = FakeScript::new(native);
+            script.rules.push(FakeRule {
+                text: "hello".into(),
+                events: vec![
+                    AgentEvent::Status { status: RunStatus::Running },
+                    AgentEvent::TurnStarted { turn_id: "1".into() },
+                    AgentEvent::TurnCompleted { turn_id: "1".into(), outcome: TurnOutcome::Completed },
+                    AgentEvent::Status { status: RunStatus::Idle },
+                ],
+            });
+            let supervisor = Supervisor::new(vec![Arc::new(FakeAdapter::new(script))]);
+            hisyocode_core::event_replay::persist_supervised(home.clone(), &supervisor);
+            supervisor
+        };
+        let start = |supervisor: &Supervisor| supervisor.start(&ProviderId("fake".into()), StartParams {
+            account_profile: None,
+            cwd: home.clone(),
+            location: Default::default(),
+            additional_folders: Vec::new(),
+            model: None,
+            effort: None,
+            permission_mode: PermissionMode::Supervised,
+            initial_prompt: None,
+            resume_native_id: None,
+            service_tier: None,
+            fork_from_native_id: None,
+        }).unwrap();
+        let hidden = |supervisor: &Supervisor, id: &ThreadId| {
+            let info = supervisor.list().into_iter().find(|info| info.thread_id == *id);
+            let session = crate::mcp::thread_session(supervisor, &home, id, info.as_ref()).unwrap();
+            let store = hisyocode_core::threads::MetaStore::load(&home).unwrap();
+            hisyocode_core::threads::is_deleted(store.threads.get(&hisyocode_core::threads::ThreadKey::of(&session)))
+        };
+
+        let with_prompt = supervisor_for("native-sent");
+        let sent = start(&with_prompt);
+        with_prompt.send(&sent, "hello").unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while with_prompt.events_since(&sent, 0).unwrap().events.iter()
+            .all(|event| !matches!(event.event, AgentEvent::TurnCompleted { .. }))
+        {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        with_prompt.stop(&sent).unwrap();
+        crate::mcp::hide_if_empty(&with_prompt, &home, &sent);
+        assert!(!hidden(&with_prompt, &sent));
+
+        let without_prompt = supervisor_for("native-empty");
+        let empty = start(&without_prompt);
+        without_prompt.stop(&empty).unwrap();
+        crate::mcp::hide_if_empty(&without_prompt, &home, &empty);
+        assert!(hidden(&without_prompt, &empty));
+        assert!(!hidden(&with_prompt, &sent));
     }
 
     #[test]

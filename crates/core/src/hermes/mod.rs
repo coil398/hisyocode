@@ -53,13 +53,13 @@ impl Config {
     pub fn save(&self, home: &Path) -> Result<(), String> {
         self.validate()?;
         let dir = home.join(".hisyocode");
-        std::fs::create_dir_all(&dir).map_err(|_| "Hermes の設定を保存できない")?;
+        std::fs::create_dir_all(&dir).map_err(|_| "Hermes の設定を保存できません")?;
         let mut file =
-            tempfile::NamedTempFile::new_in(&dir).map_err(|_| "Hermes の設定を保存できない")?;
+            tempfile::NamedTempFile::new_in(&dir).map_err(|_| "Hermes の設定を保存できません")?;
         serde_json::to_writer_pretty(file.as_file_mut(), self)
-            .map_err(|_| "Hermes の設定を保存できない")?;
+            .map_err(|_| "Hermes の設定を保存できません")?;
         file.persist(dir.join("hermes.json"))
-            .map_err(|_| "Hermes の設定を保存できない")?;
+            .map_err(|_| "Hermes の設定を保存できません")?;
         Ok(())
     }
 
@@ -224,7 +224,7 @@ impl<T: Send + 'static> Client<T> {
     pub fn send(&self, action: Action) -> Result<(), String> {
         self.actions
             .send(action)
-            .map_err(|_| "Hermes との接続が切れた".into())
+            .map_err(|_| "Hermes との接続が切れました".into())
     }
 
     pub fn updates(&self) -> impl Iterator<Item = Update<T>> + '_ {
@@ -414,9 +414,9 @@ impl<'a, T> Peer<'a, T> {
             .call("runtime.describe", json!({}))
             .map_err(|error| match error {
                 Error::Rpc(-32601) => {
-                    Error::Connection("Hermes が古いため接続できない")
+                    Error::Connection("Hermes が古いため接続できません")
                 }
-                Error::Rpc(_) => Error::Connection("Hermes のプロファイルに接続できない"),
+                Error::Rpc(_) => Error::Connection("Hermes のプロファイルに接続できません"),
                 connection => connection,
             })?;
         self.profile = string(&describe["profile_id"]).unwrap_or_default();
@@ -527,7 +527,7 @@ impl<'a, T> Peer<'a, T> {
     fn receive(&mut self, until: Instant) -> Result<Option<Frame>, Error> {
         if self.stop.load(Ordering::Relaxed) || Instant::now() >= until {
             return Err(Error::Connection(
-                "Hermes のゲートウェイから応答がない",
+                "Hermes のゲートウェイから応答がありません",
             ));
         }
         let Some(frame) = self.rpc.read()? else {

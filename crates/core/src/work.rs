@@ -57,13 +57,13 @@ pub fn add(title: &str, body: &str) -> Job {
 pub(crate) fn find(job_id: &str) -> Result<Job, String> {
     list().into_iter()
         .find(|j| j.id == job_id || j.title == job_id)
-        .ok_or_else(|| "仕事がない".into())
+        .ok_or_else(|| "仕事がありません".into())
 }
 
 pub(crate) fn mark_assigned(job_id: &str, agent_id: &str) -> Result<Job, String> {
     let mut rows = list();
     let Some(job) = rows.iter_mut().find(|j| j.id == job_id) else {
-        return Err("仕事がない".into());
+        return Err("仕事がありません".into());
     };
     job.status = "assigned".into();
     job.agent_id = agent_id.into();
@@ -79,7 +79,7 @@ pub fn assign(job_id: &str, agent_id: &str) -> Result<Job, String> {
         .iter()
         .find(|s| s.id == agent_id || s.name == agent_id || s.session_id == agent_id)
     else {
-        return Err("エージェントがない".into());
+        return Err("エージェントがありません".into());
     };
     crate::send::send(crate::send::SendReq {
         runtime: s.runtime.clone(),
@@ -105,7 +105,7 @@ pub(crate) fn prompt(job: &Job) -> String {
 pub fn done(job_id: &str) -> Result<Job, String> {
     let mut rows = list();
     let Some(job) = rows.iter_mut().find(|j| j.id == job_id || j.title == job_id) else {
-        return Err("仕事がない".into());
+        return Err("仕事がありません".into());
     };
     job.status = "done".into();
     let job = job.clone();

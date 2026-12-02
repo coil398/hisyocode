@@ -192,7 +192,7 @@ pub fn ask(text: String, fleet: String, voice: bool, images: Vec<ShotIn>) -> Res
     .unwrap_or_else(|e| e);
     let parsed = split_tags(&raw);
     let mut spoken = if parsed.spoken.trim().is_empty() {
-        "わかった。".into()
+        "わかりました。".into()
     } else {
         parsed.spoken
     };
@@ -255,18 +255,18 @@ fn clip_say(s: &str) -> String {
 
 pub(crate) fn enqueue_do(cmd: &str) -> Result<(), String> {
     use serde_json::json;
-    let (op, args) = cmd.trim().split_once(':').ok_or("操作タグの型が違う")?;
+    let (op, args) = cmd.trim().split_once(':').ok_or("操作タグの型が違います")?;
     let operation = match op {
         "send" => {
-            let (id, text) = args.split_once(':').ok_or("send の型が違う")?;
+            let (id, text) = args.split_once(':').ok_or("send の型が違います")?;
             json!({"op": op, "id": id.trim(), "text": text})
         }
         "permit" => {
-            let (id, action) = args.split_once(':').ok_or("permit の型が違う")?;
+            let (id, action) = args.split_once(':').ok_or("permit の型が違います")?;
             json!({"op": op, "id": id.trim(), "action": action.trim()})
         }
         "whip" => json!({"op": op, "id": args.trim()}),
-        _ => return Err("知らないコマンド".into()),
+        _ => return Err("知らないコマンドです".into()),
     };
     crate::extra::enqueue_secretary_op(operation)
 }
@@ -396,7 +396,7 @@ fn compact(root: &Path, mode: CompactMode) -> Result<bool, String> {
             rewrite_chat(
                 root,
                 &recent,
-                "会話を圧縮した。長期記憶は MEMORY / USER に残している。",
+                "会話を圧縮しました。長期記憶は MEMORY / USER に残しています。",
             )?;
             Ok(true)
         }
@@ -408,7 +408,7 @@ fn compact(root: &Path, mode: CompactMode) -> Result<bool, String> {
             rewrite_chat(
                 root,
                 &[],
-                "モデルを切り替えた。会話キャッシュは消した。長期記憶は残している。",
+                "モデルを切り替えました。会話キャッシュは消しました。長期記憶は残しています。",
             )?;
             Ok(true)
         }
@@ -460,7 +460,7 @@ fn extract_long_term(root: &Path, old: &[ChatLine]) {
     }
     let _ = append_bullet(
         &root.join("memories/MEMORY.md"),
-        &format!("会話を圧縮した（{}）", chrono_today()),
+        &format!("会話を圧縮しました（{}）", chrono_today()),
         8000,
     );
 }
@@ -589,7 +589,7 @@ fn run_llm(prompt: &str) -> Result<String, String> {
         };
         match zsh(&cmd) {
             Ok(s) if !s.trim().is_empty() => return Ok(s.trim().to_string()),
-            Ok(_) => last = format!("{bin} が空を返した"),
+            Ok(_) => last = format!("{bin} が空を返しました"),
             Err(e) => last = e,
         }
     }

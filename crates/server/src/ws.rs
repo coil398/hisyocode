@@ -108,6 +108,7 @@ struct Shared<I, B> {
     phone_list: Arc<(Mutex<PhoneList>, Condvar)>,
     phone_sidebar: Option<crate::phone_sidebar::PhoneSidebar>,
     phone_home: Option<PathBuf>,
+    phone_images: crate::phone_images::PhoneImages,
     supervisor: Option<hisyocode_core::agent::Supervisor>,
     remotes: Option<crate::mcp::RemoteCall>,
     clock: Arc<dyn Fn() -> SystemTime + Send + Sync>,
@@ -261,6 +262,7 @@ where
             phone_list: Arc::default(),
             phone_sidebar: backend.phone_sidebar(),
             phone_home: backend.phone_home(),
+            phone_images: crate::phone_images::PhoneImages::default(),
             supervisor: backend.supervisor().map(|supervisor| supervisor.handle()),
             remotes: backend.mcp_remotes(),
             clock,
@@ -269,8 +271,10 @@ where
         });
         let worker = thread::spawn({
             let stop = stop.clone();
+            let images = shared.phone_images.clone();
             move || {
                 let mut phone = Phone::load(backend.phone_home().as_deref());
+                phone.images = images;
                 let mut loopback = Loopback::new(backend);
                 while !stop.load(Ordering::Relaxed) {
                     match jobs.recv_timeout(ACCEPT_WAIT) {
@@ -739,6 +743,30 @@ fn handle_plain_http<I, B>(
                 let _ = http::write_response(stream, 401, UNAUTHORIZED, JSON, br#"{"error":"unauthorized"}"#);
             }
         }
+        ("GET", path) if path.starts_with("/phone/image/") || path.starts_with("/phone/thumbnail/") => {
+            let allowed = request.header("cookie").and_then(crate::phone_web::token)
+                .and_then(|token| phone_device(shared.phone_home.as_deref(), token, DeviceKind::Web))
+                .is_some();
+            let headers = [
+                ("Cache-Control", "private, no-store"),
+                ("X-Content-Type-Options", "nosniff"),
+                ("Cross-Origin-Resource-Policy", "same-origin"),
+            ];
+            if !allowed {
+                let _ = http::write_response_headers(stream, 401, UNAUTHORIZED, JSON, &headers, br#"{"error":"unauthorized"}"#);
+            } else {
+                let thumbnail = path.starts_with("/phone/thumbnail/");
+                let id = path.rsplit('/').next().unwrap_or("");
+                let prefix = if thumbnail { "/phone/thumbnail/" } else { "/phone/image/" };
+                if let Some((format, bytes)) = path.strip_prefix(prefix).filter(|rest| *rest == id)
+                    .and_then(|id| shared.phone_images.load(id, thumbnail))
+                {
+                    let _ = http::write_response_headers(stream, 200, "ok", format.mime(), &headers, &bytes);
+                } else {
+                    let _ = http::write_response_headers(stream, 404, "not found", JSON, &headers, br#"{"error":"not found"}"#);
+                }
+            }
+        }
         ("GET", path) if crate::phone_web::serve(stream, path) => {}
         _ => {
             let _ = http::write_response(stream, 404, "not found", JSON, br#"{"error":"not found"}"#);
@@ -914,7 +942,7 @@ fn handle_http_rpc<I, B: Backend + 'static>(
         let output = match shared.supervisor.as_ref() {
             Some(supervisor) => crate::mcp::call_linked(supervisor, &hisyocode_core::sys::home_dir(), request.body,
                 || !stop.load(Ordering::Relaxed) && hisyocode_core::links::verify(token).ok().flatten().is_some()),
-            None => Err("スレッドに接続できない".into()),
+            None => Err("スレッドに接続できません".into()),
         };
         match output {
             Ok(body) => crate::json_ok(request.id, body),
@@ -2074,7 +2102,8 @@ mod tests {
                 .find(|group| group["name"] == name).unwrap()["rows"].as_array().unwrap()
                 .iter().map(|row| row["id"].as_str().unwrap()).collect::<Vec<_>>()
         };
-        assert_eq!(group("general", "表示"), ["plugins-visibility", "plugins-position"]);
+        assert_eq!(group("plugins", "サイドバー"), ["plugins-visibility", "plugins-position"]);
+        assert!(group("general", "新規スレッドと入力").contains(&"default-permission"));
         assert_eq!(group("plugins", "組み込み"), [
             "plugin.chatgpt", "plugin.claude", "plugin.gemini", "plugin.grok-bot",
             "plugin.dot", "plugin.muse", "plugin.hermes",
@@ -2108,7 +2137,7 @@ mod tests {
         assert_eq!(title["value"], false);
         assert_eq!(title["layer"], "プロジェクト");
         assert_eq!(title["conflict"], true);
-        assert!(title["description"].as_str().unwrap().contains("設定が競合"));
+        assert_eq!(title["description"], hisyocode_core::settings_catalog::PROJECT_ONLY);
 
         set("features.toggleWorking", json!(false));
         assert!(!ui_prefs::load(home.path()).show_working);
@@ -2234,12 +2263,12 @@ mod tests {
                     await prompt.fill("もう一件");
                     await send.click();
                     await page.getByText("応答待ちがタイムアウト").waitFor();
-                    assert.equal(await prompt.inputValue(), "もう一件");
+                    assert.equal(await prompt.innerText(), "もう一件");
                     await send.click();
-                    await page.waitForFunction(() => !document.querySelector("#prompt").value);
+                    await page.waitForFunction(() => !document.querySelector("#prompt").innerText);
                     await prompt.fill("もう一件");
                     await send.click();
-                    await page.waitForFunction(() => !document.querySelector("#prompt").value);
+                    await page.waitForFunction(() => !document.querySelector("#prompt").innerText);
                     assert.equal(sends.length, 3);
                     assert.ok(sends[0]);
                     assert.equal(sends[0], sends[1]);
@@ -2250,6 +2279,165 @@ mod tests {
         "##;
         let result = std::process::Command::new("node").args(["-e", script, &qr]).status().unwrap();
         assert!(result.success(), "WebKit queue retry failed");
+    }
+
+    fn image_session(home: &Path) -> Session {
+        use hisyocode_core::{agent::{AgentEvent, ItemKind, ItemPhase, ThreadEvent, ThreadId, TurnOutcome},
+            conversation_image::ConversationImage};
+        use image::{Rgb, RgbImage};
+
+        for (index, name, accent) in [
+            (0, "blue.png", [65, 154, 232]),
+            (1, "green.png", [57, 182, 134]),
+            (2, "orange.png", [232, 142, 65]),
+        ] {
+            RgbImage::from_fn(720, 350, |x, y| {
+                let bar = (x / 96).saturating_sub(1);
+                if x >= 80 && x < 666 && x % 96 < 56 && y > 234 - (bar * 23 + index * 13) && y < 272 {
+                    Rgb(accent)
+                } else if (80..666).contains(&x) && (y + 20) % 55 == 0 {
+                    Rgb([59, 68, 88])
+                } else {
+                    Rgb([29, 40, 61])
+                }
+            }).save(home.join(name)).unwrap();
+        }
+        std::fs::write(home.join("unsafe.svg"), b"<svg xmlns='http://www.w3.org/2000/svg'/>").unwrap();
+        let id = ThreadId("images-test".into());
+        let item = |id: &str, kind, text: &str| AgentEvent::Item {
+            turn_id: "turn".into(), item_id: id.into(), phase: ItemPhase::Completed, kind,
+            text: text.into(), exit_code: None, outcome: None,
+        };
+        let events = [
+            AgentEvent::TurnStarted { turn_id: "turn".into() },
+            item("user", ItemKind::UserMessage, "結果を画像で見せて"),
+            item("assistant", ItemKind::AgentMessage, "比較結果です。\n\n![青いグラフ](blue.png) ![緑のグラフ][green]\n\n[green]: green.png"),
+            item("tool", ItemKind::ToolCall, "スクリーンショット"),
+            AgentEvent::OutputImages { turn_id: "turn".into(), item_id: "tool".into(),
+                images: vec![ConversationImage::reference("orange.png", "ツール結果")], tool: true },
+            item("last", ItemKind::AgentMessage, "ツールは上の画像を返しました。"),
+            AgentEvent::TurnCompleted { turn_id: "turn".into(), outcome: TurnOutcome::Completed },
+        ].into_iter().enumerate().map(|(i, event)| ThreadEvent {
+            thread_id: id.clone(), seq: i as u64 + 1, at_ms: i as u64 + 1, event,
+        }).collect::<Vec<_>>();
+        let mut session = fixture_session(&id.0, "画像の確認", AgentKind::Codex);
+        session.cwd = Some(home.into());
+        session.turns = hisyocode_core::event_replay::session_from_events(&id.0, None, &events).turns;
+        session
+    }
+
+    #[test]
+    fn phone_images_require_a_web_device_and_an_image_from_the_thread() {
+        use hisyocode_core::{conversation_image::ConversationImage, session::TurnItem, threads::ThreadKey};
+        let home = tempfile::tempdir().unwrap();
+        let mut row = image_session(home.path());
+        row.turns[0].items.push(TurnItem::OutputImages {
+            images: vec![ConversationImage::reference("unsafe.svg", "")], tool: true,
+        });
+        let key = ThreadKey::of(&row).0;
+        let mut backend = MemoryBackend::new();
+        backend.phone_home = Some(home.path().to_path_buf());
+        backend.insert_session(row);
+        let (server, _) = started_with(backend);
+        let origin = format!("http://{}", server.local_addr());
+        let web = crate::phone_auth::issue(home.path(), "Safari".into(), "PC".into(), DeviceKind::Web).unwrap();
+        let cookie = format!("hisyocode_web={}", web.token);
+        let client = reqwest::blocking::Client::new();
+        let reply = client.post(format!("{origin}/phone"))
+            .header("origin", &origin).header("cookie", &cookie)
+            .body(frame("detail", "phone.detail", serde_json::json!({"key": key})))
+            .send().unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&reply.bytes().unwrap()).unwrap();
+        let items = json.pointer("/body/turns/0/items").unwrap().as_array().unwrap();
+        let assistant = items.iter().find(|item| item["kind"] == "assistant").unwrap();
+        let text = assistant["text"].as_str().unwrap();
+        assert!(!text.contains("blue.png") && !text.contains("green.png") && !text.contains("[green]:"));
+        let image_id = assistant["images"][0]["id"].as_str().unwrap();
+        let svg = items.last().unwrap()["images"][0]["id"].as_str().unwrap();
+        let get = |path: &str, authenticated: bool| {
+            let request = client.get(format!("{origin}{path}"));
+            if authenticated { request.header("cookie", &cookie).send().unwrap() }
+            else { request.send().unwrap() }
+        };
+        let original = format!("/phone/image/{image_id}");
+        assert_eq!(get(&original, false).status(), 401);
+        let image = get(&original, true);
+        assert_eq!(image.status(), 200);
+        assert_eq!(image.headers()["content-type"], "image/png");
+        assert_eq!(image.headers()["cache-control"], "private, no-store");
+        assert_eq!(image.bytes().unwrap().as_ref(), std::fs::read(home.path().join("blue.png")).unwrap());
+        assert_eq!(get(&format!("/phone/thumbnail/{image_id}"), true).status(), 200);
+        assert_eq!(get(&format!("/phone/image/{svg}"), true).status(), 404);
+        assert_eq!(get("/phone/image/other/blue.png", true).status(), 404);
+        assert_eq!(get(&format!("/phone/image/{}", "1".repeat(64)), true).status(), 404);
+        crate::phone_auth::revoke(home.path(), &web.device_id).unwrap();
+        assert_eq!(get(&original, true).status(), 401);
+    }
+
+    #[test]
+    #[ignore = "requires Node.js and Playwright WebKit"]
+    fn phone_webkit_conversation_images() {
+        let home = tempfile::tempdir().unwrap();
+        let mut backend = MemoryBackend::new();
+        backend.phone_home = Some(home.path().to_owned());
+        backend.insert_session(image_session(home.path()));
+        let (server, _) = started_with(backend);
+        let origin = format!("http://{}", server.local_addr());
+        let invite = server.relay_claimer().issue_phone_invite().url(&origin);
+        let status = std::process::Command::new("node")
+            .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/webkit-images.cjs"))
+            .arg(invite).status().unwrap();
+        assert!(status.success(), "WebKit conversation images failed");
+    }
+
+    #[test]
+    #[ignore = "requires Node.js and Playwright WebKit"]
+    fn phone_tool_labels_webkit() {
+        use hisyocode_core::session::{CommandEnd, Turn, TurnItem, TurnStatus};
+
+        let home = tempfile::tempdir().unwrap();
+        let mut backend = MemoryBackend::new();
+        backend.phone_home = Some(home.path().to_owned());
+        let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_millis() as u64;
+        for (id, title, complete) in [
+            ("tools-running", "進行中のツール", false),
+            ("tools-done", "完了したツール", true),
+        ] {
+            let mut session = fixture_session(id, title, AgentKind::Codex);
+            session.updated_at = Some(now);
+            session.turns.push(Turn {
+                index: 0,
+                status: if complete { TurnStatus::Completed } else { TurnStatus::Running },
+                started_at: Some(now - 26_000),
+                completed_at: complete.then_some(now),
+                items: vec![
+                    TurnItem::UserMessage { text: "テストの結果を見てください".into() },
+                    TurnItem::OtherTool { name: r#"Monitor {"description":"テストの完了","timeout_ms":1800000}"#.into() },
+                    TurnItem::Command {
+                        command: r#"R=/home/operator/runs; cd "$R"; cargo test --workspace && cat result"#.into(),
+                        context: Default::default(),
+                        exit_code: complete.then_some(0),
+                        output: None,
+                        end: if complete { CommandEnd::Succeeded } else { CommandEnd::Unspecified },
+                    },
+                ],
+                user_message_sends: Default::default(),
+                tool_updates: Default::default(),
+                event_ids: Default::default(),
+                usage: None,
+                reported_usage: Vec::new(),
+                checkpoint: None,
+            });
+            backend.insert_session(session);
+        }
+        let (server, _) = started_with(backend);
+        let qr = server.relay_claimer().issue_phone_invite().url(&format!("http://{}", server.local_addr()));
+        let status = std::process::Command::new("node")
+            .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/webkit-tools.cjs"))
+            .arg(qr)
+            .status()
+            .unwrap();
+        assert!(status.success(), "WebKit tool labels failed");
     }
 
     #[test]

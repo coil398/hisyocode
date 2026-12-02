@@ -645,7 +645,7 @@ fn searchable_text(item: &TurnItem) -> Option<String> {
         TurnItem::OtherTool { name } => Some(name.clone()),
         TurnItem::Subagent { child } => Some(child.0.clone()),
         TurnItem::ProviderSubagent(_) | TurnItem::Attachment { .. } | TurnItem::Hook(_)
-        | TurnItem::HookContext(_) => None,
+        | TurnItem::HookContext(_) | TurnItem::OutputImages { .. } => None,
     }
 }
 

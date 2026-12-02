@@ -116,8 +116,8 @@ fn spawn_from_keeper(command: Command) -> std::io::Result<std::process::Child> {
     let (reply_tx, reply_rx) = mpsc::channel();
     keeper.lock().unwrap_or_else(|err| err.into_inner())
         .send((command, reply_tx))
-        .map_err(|_| io::Error::other("起動処理が停止した"))?;
-    reply_rx.recv().map_err(|_| io::Error::other("起動処理が停止した"))?
+        .map_err(|_| io::Error::other("起動処理が停止しました"))?;
+    reply_rx.recv().map_err(|_| io::Error::other("起動処理が停止しました"))?
 }
 
 impl ChildProc {
@@ -164,15 +164,15 @@ impl ChildProc {
         let stdin = child
             .stdin
             .take()
-            .ok_or_else(|| AgentError::Io { message: "標準入力を開けない".into() })?;
+            .ok_or_else(|| AgentError::Io { message: "標準入力を開けません".into() })?;
         let stdout = child
             .stdout
             .take()
-            .ok_or_else(|| AgentError::Io { message: "標準出力を開けない".into() })?;
+            .ok_or_else(|| AgentError::Io { message: "標準出力を開けません".into() })?;
         let stderr = child
             .stderr
             .take()
-            .ok_or_else(|| AgentError::Io { message: "標準エラー出力を開けない".into() })?;
+            .ok_or_else(|| AgentError::Io { message: "標準エラー出力を開けません".into() })?;
         let monitored = cfg!(unix) || wsl;
         let shared = Arc::new(ProcShared {
             pid,
@@ -279,14 +279,14 @@ impl ChildProc {
     /// 1 行を書いて flush する。`\n` を含む文字列は書かず `Protocol` を返す。
     pub fn write_line(&self, line: &str) -> Result<(), AgentError> {
         if line.contains('\n') {
-            return Err(AgentError::Protocol { message: "入力行に改行がある".into() });
+            return Err(AgentError::Protocol { message: "入力行に改行があります".into() });
         }
         let mut payload = Vec::with_capacity(line.len() + 1);
         payload.extend_from_slice(line.as_bytes());
         payload.push(b'\n');
         let mut stdin = lock(&self.shared.stdin);
         let Some(pipe) = stdin.as_mut() else {
-            return Err(AgentError::Io { message: "標準入力が閉じた".into() });
+            return Err(AgentError::Io { message: "標準入力が閉じました".into() });
         };
         pipe.write_all(&payload).map_err(io_agent)?;
         pipe.flush().map_err(io_agent)?;
@@ -304,7 +304,7 @@ impl ChildProc {
                     while matches!(*life, Life::Stopping) {
                         let now = Instant::now();
                         if now >= deadline {
-                            return Err(io_agent(io::Error::new(io::ErrorKind::TimedOut, "エージェントを停止できない")));
+                            return Err(io_agent(io::Error::new(io::ErrorKind::TimedOut, "エージェントを停止できません")));
                         }
                         let (next, _) = self
                             .shared
@@ -338,7 +338,7 @@ impl ChildProc {
             *life = if stopped { Life::Stopped } else { Life::Running };
         }
         self.shared.life_cv.notify_all();
-        if stopped { Ok(()) } else { Err(io_agent(io::Error::new(io::ErrorKind::TimedOut, "エージェントを停止できない"))) }
+        if stopped { Ok(()) } else { Err(io_agent(io::Error::new(io::ErrorKind::TimedOut, "エージェントを停止できません"))) }
     }
 }
 
@@ -466,7 +466,7 @@ fn monitor_ready(rx: &std::sync::mpsc::Receiver<ProcLine>, proc: &ChildProc) -> 
     }
     let detail = proc.stderr_tail();
     Err(AgentError::Io {
-        message: if detail.is_empty() { "エージェントの監視を開始できない".into() } else { detail },
+        message: if detail.is_empty() { "エージェントの監視を開始できません".into() } else { detail },
     })
 }
 
@@ -829,7 +829,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn resume_guard_refuses_to_spawn_a_duplicate_for_a_discovered_session() {
+    fn resume_still_starts_when_another_owner_holds_the_session() {
         let dir = tempfile::tempdir().unwrap();
         let starts = dir.path().join("starts");
         let id = uuid::Uuid::new_v4().to_string();
@@ -841,6 +841,7 @@ mod tests {
             permission_mode: crate::session::PermissionMode::Supervised,
             initial_prompt: None,
             resume_native_id: None,
+            service_tier: None,
             fork_from_native_id: None,
             effort: None,
             location: location::Location::Native,
@@ -852,16 +853,20 @@ mod tests {
             ProcLine::Line("ready".into()));
         first.bind_session(&id).unwrap();
         let resume = StartParams { resume_native_id: Some(id), ..params };
-        let duplicate = ChildProc::spawn_for(&spec, "lease-test", &resume);
-        assert!(matches!(duplicate, Err(AgentError::Rejected { .. })));
+        // 送信は止めない。先に持っていた側のプロセスにも触らない。
+        let second = ChildProc::spawn_for(&spec, "lease-test", &resume).unwrap();
+        assert_eq!(second.take_lines().unwrap().recv_timeout(Duration::from_secs(5)).unwrap(),
+            ProcLine::Line("ready".into()));
         assert!(first.is_alive());
-        assert_eq!(std::fs::read_to_string(&starts).unwrap(), "started\n");
+        assert_eq!(std::fs::read_to_string(&starts).unwrap(), "started\nstarted\n");
 
+        // 両方が抜けたら、次の起動はふつうに持ち主になる。
         first.stop(Duration::ZERO).unwrap();
+        drop(second);
         let next = ChildProc::spawn_for(&spec, "lease-test", &resume).unwrap();
         assert_eq!(next.take_lines().unwrap().recv_timeout(Duration::from_secs(5)).unwrap(),
             ProcLine::Line("ready".into()));
-        assert_eq!(std::fs::read_to_string(starts).unwrap(), "started\nstarted\n");
+        assert_eq!(std::fs::read_to_string(starts).unwrap(), "started\nstarted\nstarted\n");
     }
 
     #[cfg(unix)]

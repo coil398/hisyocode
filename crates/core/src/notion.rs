@@ -30,7 +30,7 @@ pub fn clear_token() -> Result<(), String> {
 
 pub fn save_client(id: &str, secret: &str) -> Result<(), String> {
     if id.trim().is_empty() || secret.trim().is_empty() {
-        return Err("公開インテグレーションのクライアントIDとシークレットが要る".into());
+        return Err("公開インテグレーションのクライアントIDとシークレットが必要です".into());
     }
     oauth::save_notion_oauth(id, secret)
 }
@@ -48,7 +48,7 @@ pub fn set_token(raw: &str) -> Result<(), String> {
 /// Call `oauth::reset_listen` before scheduling the job so it can be canceled immediately.
 pub fn login() -> Result<String, String> {
     if oauth::listen_canceled() {
-        return Err("やめた".into());
+        return Err("やめました".into());
     }
     let (id, secret) = oauth::notion_client();
     if id.is_empty() || secret.is_empty() {
@@ -57,7 +57,7 @@ pub fn login() -> Result<String, String> {
             return Err("NEED_NOTION_OAUTH".into());
         }
         save_token(&token, "")?;
-        return Ok("つながった".into());
+        return Ok("つながりました".into());
     }
     let state = oauth::random_state();
     let redirect = oauth::NOTION_REDIRECT;
@@ -90,14 +90,14 @@ pub fn login() -> Result<String, String> {
         return Err(response["error_description"]
             .as_str()
             .or_else(|| response["error"].as_str())
-            .unwrap_or("Notion のトークンが取れない")
+            .unwrap_or("Notion のトークンが取れません")
             .into());
     }
     save_token(
         access,
         response["refresh_token"].as_str().unwrap_or_default(),
     )?;
-    Ok("つながった".into())
+    Ok("つながりました".into())
 }
 
 pub fn request(method: &str, path: &str, body: Option<&Value>) -> Result<Value, String> {
@@ -222,12 +222,12 @@ fn search_pages(
             .filter(|cursor| !cursor.is_empty())
         else {
             if response["has_more"] == true {
-                return Err("Notion の検索結果を最後まで取得できない".into());
+                return Err("Notion の検索結果を最後まで取得できません".into());
             }
             break;
         };
         if !cursors.insert(cursor.to_owned()) {
-            return Err("Notion の検索結果を最後まで取得できない".into());
+            return Err("Notion の検索結果を最後まで取得できません".into());
         }
         body["start_cursor"] = json!(cursor);
     }

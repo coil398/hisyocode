@@ -10,7 +10,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Features {
     #[serde(default = "on")]
@@ -68,6 +68,12 @@ pub struct Features {
     /// 使用量が上限の何パーセントか。既定 80。
     #[serde(default = "compact_threshold")]
     pub auto_compact_threshold: u8,
+    /// 既定オフ。しばらく動きのないスレッドをアーカイブする。
+    #[serde(default)]
+    pub auto_archive: bool,
+    /// 何時間動きがなければアーカイブするか。既定 14 日。
+    #[serde(default = "archive_after_hours")]
+    pub auto_archive_hours: u32,
 }
 
 fn on() -> bool {
@@ -82,6 +88,51 @@ pub fn compact_threshold() -> u8 {
 
 pub fn clamp_compact_threshold(value: u8) -> u8 {
     value.clamp(1, 100)
+}
+
+pub fn archive_after_hours() -> u32 {
+    14 * 24
+}
+
+pub const ARCHIVE_AFTER_MAX_HOURS: u32 = 365 * 24;
+
+pub fn clamp_archive_hours(hours: u32) -> u32 {
+    hours.clamp(1, ARCHIVE_AFTER_MAX_HOURS)
+}
+
+/// 1 日未満は 1 時間ずつ、それより上は 1 日ずつ動かす。
+pub fn step_archive_hours(hours: u32, up: bool) -> u32 {
+    let hours = clamp_archive_hours(hours);
+    let next = match (up, hours) {
+        (true, hours) if hours < 24 => hours + 1,
+        (true, hours) => (hours / 24 + 1) * 24,
+        (false, hours) if hours <= 24 => hours.saturating_sub(1),
+        (false, hours) if hours % 24 != 0 => hours / 24 * 24,
+        (false, hours) => hours - 24,
+    };
+    clamp_archive_hours(next)
+}
+
+pub fn archive_after_label(hours: u32) -> String {
+    match (hours / 24, hours % 24) {
+        (0, hours) => format!("{hours} 時間"),
+        (days, 0) => format!("{days} 日"),
+        (days, hours) => format!("{days} 日 {hours} 時間"),
+    }
+}
+
+/// 「3」「3日」「3d」は日、「12時間」「12h」は時間。
+pub fn parse_archive_after(raw: &str) -> Option<u32> {
+    let text = raw.trim().to_lowercase().replace(' ', "");
+    let (number, per) = if let Some(number) = text.strip_suffix("時間").or_else(|| text.strip_suffix('h')) {
+        (number, 1)
+    } else if let Some(number) = text.strip_suffix('日').or_else(|| text.strip_suffix('d')) {
+        (number, 24)
+    } else {
+        (text.as_str(), 24)
+    };
+    let hours = number.parse::<u32>().ok()?.checked_mul(per)?;
+    (1..=ARCHIVE_AFTER_MAX_HOURS).contains(&hours).then_some(hours)
 }
 
 
@@ -113,6 +164,34 @@ mod tests {
         assert!(f.auto_settle);
         assert!(!f.auto_compact);
         assert_eq!(f.auto_compact_threshold, 80);
+        assert!(!f.auto_archive);
+        assert_eq!(f.auto_archive_hours, 14 * 24);
+    }
+
+    #[test]
+    fn archive_after_reads_days_and_hours() {
+        assert_eq!(parse_archive_after("3"), Some(72));
+        assert_eq!(parse_archive_after("3日"), Some(72));
+        assert_eq!(parse_archive_after(" 2 d "), Some(48));
+        assert_eq!(parse_archive_after("12時間"), Some(12));
+        assert_eq!(parse_archive_after("36h"), Some(36));
+        assert_eq!(parse_archive_after("0"), None);
+        assert_eq!(parse_archive_after("abc"), None);
+        assert_eq!(parse_archive_after("1000日"), None);
+        assert_eq!(archive_after_label(12), "12 時間");
+        assert_eq!(archive_after_label(72), "3 日");
+        assert_eq!(archive_after_label(36), "1 日 12 時間");
+    }
+
+    #[test]
+    fn archive_after_steps_by_hour_then_day() {
+        assert_eq!(step_archive_hours(23, true), 24);
+        assert_eq!(step_archive_hours(24, true), 48);
+        assert_eq!(step_archive_hours(24, false), 23);
+        assert_eq!(step_archive_hours(1, false), 1);
+        assert_eq!(step_archive_hours(36, false), 24);
+        assert_eq!(step_archive_hours(36, true), 48);
+        assert_eq!(step_archive_hours(48, false), 24);
     }
 
     #[test]
@@ -121,7 +200,7 @@ mod tests {
         let target = "missing-assignment-target";
         assert_eq!(
             crate::work::assign(&job.title, target).err().as_deref(),
-            Some("エージェントがない")
+            Some("エージェントがありません")
         );
         let saved = crate::work::find(&job.id).unwrap();
         assert_eq!(saved.status, "open");
@@ -149,7 +228,7 @@ mod tests {
     #[test]
     fn halt_reports_that_an_external_turn_cannot_be_interrupted() {
         let result = halt("claude".into(), "external".into(), String::new(), "stop".into());
-        assert_eq!(result.unwrap_err(), "外の端末には割り込みを送れない");
+        assert_eq!(result.unwrap_err(), "外の端末には割り込みを送れません");
     }
 
     #[test]
@@ -189,6 +268,8 @@ impl Default for Features {
             auto_settle: true,
             auto_compact: false,
             auto_compact_threshold: 80,
+            auto_archive: false,
+            auto_archive_hours: archive_after_hours(),
         })
     }
 }
@@ -261,18 +342,18 @@ pub fn set_closed_many(ids: Vec<String>, on: bool) -> Result<Vec<String>, String
 
 pub fn halt(runtime: String, session_id: String, cwd: String, action: String) -> Result<String, String> {
     if action != "kill" {
-        return Err("外の端末には割り込みを送れない".into());
+        return Err("外の端末には割り込みを送れません".into());
     }
-    let hit = crate::permit::find_proc(&runtime, &session_id, &cwd).ok_or("プロセスがない")?;
+    let hit = crate::permit::find_proc(&runtime, &session_id, &cwd).ok_or("プロセスがありません")?;
     let st = crate::sys::cmd("kill")
         .args(["-TERM", &hit.pid])
         .status()
         .map_err(|e| e.to_string())?;
     if !st.success() {
-        return Err("kill できない".into());
+        return Err("kill できません".into());
     }
     audit("kill", &format!("{} {}", runtime, session_id));
-    Ok("止めた".into())
+    Ok("止めました".into())
 }
 
 #[derive(Serialize)]
@@ -351,7 +432,7 @@ pub fn briefing() -> Result<String, String> {
 pub fn import_github(url: String) -> Result<Vec<crate::skills::Skill>, String> {
     let url = url.trim();
     if url.is_empty() {
-        return Err("URLがない".into());
+        return Err("URLがありません".into());
     }
     let dest = crate::skills::root();
     fs::create_dir_all(&dest).map_err(|e| e.to_string())?;
@@ -363,14 +444,14 @@ pub fn import_github(url: String) -> Result<Vec<crate::skills::Skill>, String> {
         .trim_end_matches(".git");
     let dir = dest.join(name);
     if dir.exists() {
-        return Err("もうある".into());
+        return Err("すでにあります".into());
     }
     let st = crate::sys::cmd("git")
         .args(["clone", "--depth", "1", url, &dir.to_string_lossy()])
         .status()
         .map_err(|e| e.to_string())?;
     if !st.success() {
-        return Err("clone できない".into());
+        return Err("clone できません".into());
     }
     audit("skill-github", url);
     crate::skills::list()
@@ -401,14 +482,16 @@ pub fn audit(kind: &str, text: &str) {
     }
     let path = home().join(".hisyocode/audit.jsonl");
     let _ = fs::create_dir_all(home().join(".hisyocode"));
-    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(path) {
-        let _ = writeln!(
-            f,
-            r#"{{"at":{},"kind":{},"text":{}}}"#,
-            now(),
-            json_str(kind),
-            json_str(text)
-        );
+    const AUDIT_MAX_BYTES: u64 = 4 * 1024 * 1024;
+    let mut line = format!(r#"{{"at":{},"kind":{},"text":{}}}"#, now(), json_str(kind), json_str(&text.chars().take(2_000).collect::<String>()));
+    line.push('\n');
+    if fs::metadata(&path).is_ok_and(|meta| meta.len().saturating_add(line.len() as u64) > AUDIT_MAX_BYTES) {
+        let rotated = path.with_file_name("audit.previous.jsonl");
+        let _ = fs::remove_file(&rotated);
+        let _ = fs::rename(&path, rotated);
+    }
+    if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = file.write_all(line.as_bytes());
     }
 }
 
@@ -694,7 +777,7 @@ fn drain_secretary_ops(
             ("send" | "permit" | "whip" | "assign", _, Some(agent)) => {
                 run_terminal_op(agent, op, id, text, action)
             }
-            ("send" | "permit" | "whip" | "assign", _, _) => Err("エージェントがない".into()),
+            ("send" | "permit" | "whip" | "assign", _, _) => Err("エージェントがありません".into()),
             ("note", _, _) => crate::secretary::note(id.into(), text.into()).map(|()| "ok".into()),
             ("job-add", _, _) => {
                 crate::work::add(if id.is_empty() { text } else { id }, text);
@@ -803,7 +886,7 @@ fn run_owned_op(
         "permit" => {
             let pending = supervisor.pending_requests(thread_id);
             let [request] = pending.as_slice() else {
-                return Err("承認の対象が一つに決まらない".into());
+                return Err("承認の対象が一つに決まりません".into());
             };
             if matches!(request.kind, ApprovalKind::UserInput { .. }) {
                 return Err("入力待ち".into());
@@ -846,7 +929,7 @@ fn resume_secretary_thread(
     let store = MetaStore::load(base)?;
     let meta = store.threads.get(&ThreadKey::of(&session));
     if crate::threads::is_deleted(meta) {
-        return Err("このスレッドは削除されている".into());
+        return Err("このスレッドは削除されています".into());
     }
     let provider = session.agent.runtime_name();
     let declared = crate::mode_filter::declared_for(provider);
@@ -961,7 +1044,7 @@ pub(crate) fn b64_decode(s: &str) -> Result<Vec<u8>, String> {
         .iter()
         .all(|&c| c.is_ascii_alphanumeric() || c == b'+' || c == b'/' || c == b'=')
     {
-        return Err("base64 でない".into());
+        return Err("base64 ではありません".into());
     }
     let mut i = 0;
     while i + 3 < bytes.len() + 1 && i < bytes.len() {

@@ -115,8 +115,7 @@ impl RootView {
         };
         if let Some((draft, error)) = self.failed_send_drafts.remove(&key) {
             self.restore_sent_draft(draft);
-            self.fill.announce(hisyocode_core::announce::error(&error));
-            self.last_error = Some(error);
+            let _ = self.thread_failed(Some(key), error);
         }
     }
 
@@ -313,7 +312,7 @@ mod tests {
             account_profile: None,
             cwd: home.path().to_owned(), initial_prompt: None, resume_native_id: Some(native_id.into()),
             permission_mode: PermissionMode::Supervised, additional_folders: Vec::new(),
-            model: None, effort: None, fork_from_native_id: None, location: Default::default(),
+            model: None, effort: None, fork_from_native_id: None, service_tier: None, location: Default::default(),
         };
         supervisor.resume_owned(&ProviderId("claude".into()), params, id.clone(), 824).unwrap();
         let resuming = history.snapshot(Some(&supervisor)).0;
@@ -370,6 +369,32 @@ mod tests {
         let tagged = event_replay::replay(home.path(), &id.0).unwrap();
         assert_order(&tagged, &project(&tagged, &mut tracked), false);
         assert!(tracked.pending_prompts[&key].is_empty());
+    }
+
+    /// 「すぐ送る」で作業中の Claude に送った文は、Claude が取り込んだ所の項目で置き換わり、
+    /// 返信の下に送信中の行として残らない。
+    #[test]
+    fn a_follow_up_taken_into_the_running_claude_turn_replaces_its_pending_row_in_place() {
+        let mut session = super::super::test_session("follow", "follow", TurnStatus::Running);
+        session.agent = hisyocode_core::session::AgentKind::Claude;
+        session.turns[0].items = vec![
+            TurnItem::UserMessage { text: "first".into() },
+            TurnItem::AssistantMessage { text: "working".into() },
+        ];
+        let key = ThreadKey::of(&session);
+        let mut root = RootView::with_sessions(vec![session.clone()]);
+        let pending = root.show_pending_prompt(&key, "follow-up", &[], false);
+        let send_id = root.track_pending_send(&key, pending).expect("Claude send id");
+        session.turns[0].items.push(TurnItem::UserMessage { text: "follow-up".into() });
+        session.turns[0].user_message_sends.insert(2, send_id);
+        session.turns[0].items.push(TurnItem::AssistantMessage { text: "answer".into() });
+        let prompts = root.pending_prompts.get_mut(&key).unwrap();
+        let mut rows = crate::session_list::transcript_rows(&session, false, None, None);
+        reconcile_prompts(&session, prompts, &mut rows);
+        assert!(prompts.is_empty());
+        assert!(!rows.iter().any(|row| matches!(row, TranscriptRow::Pending(_))), "{rows:?}");
+        let at = |item| rows.iter().position(|row| *row == TranscriptRow::Item(0, item)).unwrap();
+        assert!(at(2) < at(3), "{rows:?}");
     }
 
     #[test]

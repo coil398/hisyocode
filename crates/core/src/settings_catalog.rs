@@ -7,7 +7,6 @@ pub enum Page {
     Providers,
     Plugins,
     Mcp,
-    Permissions,
     Keys,
     Connection,
     Sharing,
@@ -18,18 +17,17 @@ pub enum Page {
 }
 
 impl Page {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 11] = [
         Self::General,
-        Self::Providers,
-        Self::Plugins,
-        Self::Permissions,
+        Self::Project,
         Self::Keys,
+        Self::Providers,
+        Self::Mcp,
+        Self::Plugins,
         Self::Connection,
         Self::Sharing,
-        Self::Mcp,
         Self::Data,
         Self::Resources,
-        Self::Project,
         Self::About,
     ];
 
@@ -40,7 +38,6 @@ impl Page {
             Self::Providers => "providers",
             Self::Plugins => "plugins",
             Self::Mcp => "agent-mcp",
-            Self::Permissions => "permissions",
             Self::Keys => "keys",
             Self::Connection => "connection",
             Self::Sharing => "sharing",
@@ -50,20 +47,44 @@ impl Page {
         }
     }
 
+    pub fn nav_group(self) -> &'static str {
+        match self {
+            Self::General | Self::Project | Self::Keys => "基本",
+            Self::Providers | Self::Mcp | Self::Plugins => "AI と拡張",
+            Self::Connection | Self::Sharing => "端末と外部連携",
+            Self::Data | Self::Resources | Self::About => "管理",
+        }
+    }
+
     pub fn title(self) -> &'static str {
         match self {
             Self::General => "一般",
-            Self::Resources => "リソース",
+            Self::Resources => "CPU・メモリ",
             Self::Providers => "プロバイダー",
             Self::Plugins => "プラグイン",
-            Self::Mcp => "MCP",
-            Self::Permissions => "権限",
-            Self::Keys => "キー",
-            Self::Connection => "接続",
-            Self::Sharing => "共有とアクセス",
-            Self::Data => "データ",
+            Self::Mcp => "AI が使う MCP",
+            Self::Keys => "ショートカット",
+            Self::Connection => "スマホ・別 PC",
+            Self::Sharing => "外部アプリ連携",
+            Self::Data => "データと容量",
             Self::Project => "プロジェクト",
-            Self::About => "情報",
+            Self::About => "アプリ情報",
+        }
+    }
+
+    pub fn summary(self) -> &'static str {
+        match self {
+            Self::General => "見た目・入力・スレッドの自動処理・会話の圧縮",
+            Self::Project => "開いているフォルダにだけ適用される設定",
+            Self::Keys => "キーボードショートカットの確認と変更（キーを押して編集）",
+            Self::Providers => "各 AI CLI の導入・ログイン・更新と、既定モデル・価格",
+            Self::Mcp => "Claude Code・Codex が起動時に読み込む MCP サーバー",
+            Self::Plugins => "サイドバーに並べる組み込み機能と Web プラグイン",
+            Self::Connection => "この PC の待ち受け設定と、スマホ・ほかの PC との接続",
+            Self::Sharing => "外部アプリから hisyocode を MCP サーバーとして操作するための設定",
+            Self::Data => "会話履歴の整理・書き出し、トークン使用量、保存領域の管理",
+            Self::Resources => "この PC の CPU・メモリ・GPU の使用状況と直近 5 分の推移",
+            Self::About => "バージョン確認・アプリの更新・ログと診断情報の書き出し",
         }
     }
 
@@ -80,63 +101,114 @@ impl Page {
                         Row("theme", "テーマ", ""),
                         Row("color-theme", "カラーセット", ""),
                         Row("text-size", "文字の大きさ", ""),
+                        Row("reduced-motion", "アニメーションを減らす", ""),
                         Row("language", "言語", ""),
                         Row(
-                            "plugins-visibility",
-                            "サイドバーにプラグインを出す",
-                            "接続中のプラグインを一覧に出す",
+                            "settings.toggleResources",
+                            "左下に CPU 使用量を表示",
+                            "サイドバーの左下に使用率を表示",
                         ),
                         Row(
-                            "plugins-position",
-                            "プラグインの位置",
-                            "ワークスペースの上か下に出す",
+                            "workspace.toggleGrouping",
+                            "サイドバーをワークスペースでまとめる",
+                            "スレッド一覧を登録したワークスペースごとに分類",
                         ),
-                        Row("settings.toggleResources", "リソース使用量を表示", ""),
-                        Row("workspace.toggleGrouping", "ワークスペースでまとめる", ""),
                     ],
                 ),
                 Group::Settings(
-                    "動き",
+                    "新規スレッドと入力",
                     &[
+                        Row(
+                            "default-permission",
+                            "既定の承認方法",
+                            "新規スレッドで最初に選ばれる承認方法",
+                        ),
                         Row(
                             "features.toggleAutoWorktree",
                             "worktree を自動で作る",
-                            "新規スレッドを別の worktree で開始",
+                            "新規スレッドを別の Git worktree で開始",
                         ),
-                        Row("features.toggleAutoTitle", "タイトルを自動で付ける", ""),
-                        Row("titles.setInstructions", "タイトルの指示文", ""),
-                        Row("features.toggleWorking", "実行中の見出し", ""),
                         Row(
                             "features.toggleSendKey",
                             "Shift+Enter で送信",
                             "オフなら Enter で送信、Shift+Enter で改行",
                         ),
-                        Row("features.toggleAutoPrLink", "PR を自動でひも付ける", ""),
-                        Row("features.toggleSuggest", "次の入力を提案", ""),
                         Row(
-                            "features.toggleAutoSettle",
-                            "自動完了",
-                            "応答後に自動で完了",
+                            "features.toggleSuggest",
+                            "次に送る文を提案",
+                            "返答のあとに入力候補を表示",
                         ),
-                        Row("features.toggleAutoCompact", "会話を自動で圧縮", ""),
-                        Row("compact-threshold", "圧縮を始める使用率", ""),
                     ],
                 ),
                 Group::Settings(
-                    "送信前の圧縮",
+                    "スレッドの自動処理",
+                    &[
+                        Row("features.toggleAutoTitle", "タイトルを自動で付ける", ""),
+                        Row(
+                            "titles.setInstructions",
+                            "タイトルの付け方",
+                            "自動生成するときのルールを編集",
+                        ),
+                        Row(
+                            "features.toggleWorking",
+                            "作業内容を一覧に出す",
+                            "実行中の操作をサイドバーとタブに表示",
+                        ),
+                        Row(
+                            "features.toggleAutoPrLink",
+                            "PR を自動でひも付ける",
+                            "ブランチに対応する GitHub PR をスレッドに結び付ける",
+                        ),
+                        Row(
+                            "features.toggleAutoSettle",
+                            "応答が終わったら「完了」へ移す",
+                            "返答が終わったスレッドをサイドバーの完了欄へ移動",
+                        ),
+                    ],
+                ),
+                Group::Settings(
+                    "自動アーカイブ",
                     &[
                         Row(
+                            "features.toggleAutoArchive",
+                            "放置したスレッドを自動でアーカイブ",
+                            "ピン留め・スヌーズ中・実行中のスレッドは対象外",
+                        ),
+                        Row(
+                            "auto-archive-after",
+                            "アーカイブするまでの時間",
+                            "最後のやり取りからの経過時間",
+                        ),
+                    ],
+                ),
+                Group::Settings(
+                    "会話の圧縮",
+                    &[
+                        Row(
+                            "composer.toggleAutoCompact",
+                            "Claude 本体の自動圧縮",
+                            "オフにすると hisyocode から起動する Claude だけ本体の自動圧縮を停止（ほかの AI には影響しません）",
+                        ),
+                        Row(
                             "features.toggleCacheCompact",
-                            "キャッシュ切れ後は圧縮してから送る",
+                            "時間が空いた長い会話を先に圧縮（Claude）",
+                            "キャッシュ期限切れ後に送るとき、長い会話を先に圧縮して消費を抑える",
+                        ),
+                        Row("compaction-details", "詳細設定（しきい値・ほかの AI）", ""),
+                        Row(
+                            "cache-compact-claude-ttl",
+                            "Claude のキャッシュ期限",
+                            "API キーの 5 分キャッシュを使う場合は 5 分に変更",
+                        ),
+                        Row(
+                            "features.toggleCodexCacheCompact",
+                            "Codex でも時間が空いたら先に圧縮",
                             "",
                         ),
-                        Row("cache-compact-tokens", "圧縮を始めるトークン数", ""),
-                        Row("cache-compact-claude-ttl", "Claude のキャッシュ期限", ""),
-                        Row("features.toggleCodexCacheCompact", "Codex でも圧縮", ""),
                         Row("cache-compact-codex-ttl", "Codex のキャッシュ期限", ""),
                         Row(
                             "features.toggleOpenCodeCacheCompact",
-                            "OpenCode でも圧縮",
+                            "OpenCode でも時間が空いたら先に圧縮",
                             "",
                         ),
                         Row(
@@ -144,46 +216,84 @@ impl Page {
                             "OpenCode のキャッシュ期限",
                             "",
                         ),
+                        Row(
+                            "cache-compact-tokens",
+                            "先に圧縮する会話の長さ",
+                            "標準は 200k トークン超の長い会話だけを対象",
+                        ),
+                        Row(
+                            "features.toggleAutoCompact",
+                            "コンテキスト使用率で自動圧縮",
+                            "AI 本体の自動圧縮とは別に、待機中に指定の使用率へ達したら圧縮",
+                        ),
+                        Row("compact-threshold", "圧縮を始める使用率", ""),
                     ],
                 ),
             ],
             Self::Providers => &[
                 Group::Settings(
-                    "この PC と WSL",
+                    "インストールとログイン",
                     &[
-                        Row("provider-status", "導入・ログイン状態", ""),
-                        Row("provider-versions", "プロバイダーのバージョン", ""),
+                        Row("provider-status", "プロバイダーの状態・ログイン", ""),
+                        Row(
+                            "provider-versions",
+                            "取得したバージョン情報",
+                            "アイコンにカーソルを置くと検出結果を表示",
+                        ),
                     ],
                 ),
                 Group::Settings(
-                    "モデル",
+                    "モデルと価格",
                     &[
                         Row(
                             "provider-defaults",
-                            "既定のモデル",
-                            "モデル・思考量・アカウント",
+                            "既定のモデル・思考量",
+                            "新規スレッドで最初に選ばれるモデル・思考量・アカウント",
                         ),
-                        Row("model-visibility", "モデルの表示・非表示", ""),
-                        Row("model-prices", "モデルの価格", ""),
+                        Row(
+                            "model-visibility",
+                            "一覧に出すモデル",
+                            "プロバイダーを開いてモデルの表示・非表示を切り替え",
+                        ),
+                        Row(
+                            "model-prices",
+                            "モデルの独自価格",
+                            "公開料金表の代わりに使う単価を設定",
+                        ),
                     ],
                 ),
             ],
             Self::Plugins => &[
+                Group::Settings(
+                    "サイドバー",
+                    &[
+                        Row(
+                            "plugins-visibility",
+                            "サイドバーに表示",
+                            "組み込み機能と Web プラグインをサイドバーへ表示",
+                        ),
+                        Row(
+                            "plugins-position",
+                            "サイドバーでの位置",
+                            "一覧の上と下のどちらに置くかを選択",
+                        ),
+                    ],
+                ),
                 Group::BuiltinPlugins,
                 Group::Settings(
                     "Web プラグイン",
-                    &[Row("plugins-custom", "カスタムプラグイン", "")],
+                    &[Row(
+                        "plugins-custom",
+                        "カスタム Web プラグイン",
+                        "任意の URL をサイドバーに追加",
+                    )],
                 ),
             ],
-            Self::Permissions => &[Group::Settings(
-                "新規スレッド",
-                &[Row("default-permission", "既定の承認方法", "")],
-            )],
             Self::Keys => &[Group::Settings(
-                "ショートカット",
+                "",
                 &[
-                    Row("keys.reset", "キー割り当ての初期化", ""),
                     Row("keys.list", "キー割り当て", ""),
+                    Row("keys.reset", "すべて初期値に戻す", ""),
                 ],
             )],
             Self::Connection => &[
@@ -192,88 +302,133 @@ impl Page {
                     &[
                         Row(
                             "listen-scope",
-                            "他の端末からつなぐ",
-                            "スマホや他の PC からこの PC を使えるようにする",
+                            "ほかの端末からの接続を受け付ける",
+                            "オフにするとこの PC 内だけで待ち受け",
                         ),
                         Row(
                             "connection-autostart",
-                            "起動時につなぐ",
-                            "hisyocode を開いたら自動でつなげる状態にする",
+                            "アプリ起動時に自動で待ち受ける",
+                            "オフにすると次回から手動で起動するまで接続を受け付けない",
                         ),
-                        Row("connection-details", "詳細", ""),
+                        Row("connection-details", "詳細設定", ""),
+                        Row("server", "接続サーバー", "今すぐ待ち受けを開始・停止"),
                         Row(
-                            "server",
-                            "接続サーバー",
-                            "今すぐ接続サーバーを起動・停止する",
+                            "listen-address",
+                            "待ち受けるアドレス",
+                            "スマホや別 PC から接続する IP アドレス",
                         ),
-                        Row("listen-address", "接続先アドレス", ""),
                         Row(
                             "login-startup",
-                            "ログオン時に起動",
-                            "PC にログオンしたら接続サーバーを起動する",
+                            "PC 起動時にバックグラウンド起動",
+                            "アプリを開いていなくても接続サーバーを常駐",
                         ),
-                        Row("phone-apns", "プッシュ通知", ""),
+                        Row(
+                            "phone-apns",
+                            "プッシュ通知 (APNs)",
+                            "iOS アプリへ通知を送るための設定ファイルを読み込む",
+                        ),
                     ],
                 ),
                 Group::Settings(
-                    "スマホ",
+                    "ほかの端末",
                     &[
-                        Row("phone-pair", "スマホをつなぐ", ""),
-                        Row("phone-devices", "つないだ端末", ""),
-                    ],
-                ),
-                Group::Settings(
-                    "他の PC",
-                    &[
-                        Row("link-url", "他の PC とつなぐ", ""),
+                        Row("phone-pair", "スマホをつなぐ", "QR コードを読み取ってスマホから操作"),
+                        Row("phone-devices", "つないだスマホ", ""),
+                        Row(
+                            "link-url",
+                            "ほかの PC をつなぐ",
+                            "接続用 URL を発行するか、相手の URL を入力して連携",
+                        ),
                         Row("linked-pcs", "つないだ PC", ""),
                     ],
                 ),
             ],
-            Self::Mcp => &[Group::Settings("", &[Row("agent-mcp", "MCP", "")])],
-            Self::Sharing => &[Group::Settings("", &[Row("mcp", "外部アプリの接続", "")])],
+            Self::Mcp => &[Group::Settings("", &[Row("agent-mcp", "AI が使う MCP", "")])],
+            Self::Sharing => &[Group::Settings(
+                "",
+                &[Row("mcp", "外部アプリ連携 (MCP)", "")],
+            )],
             Self::Data => &[
                 Group::Settings(
                     "会話履歴",
                     &[
-                        Row("history", "会話の記録", ""),
+                        Row(
+                            "history",
+                            "会話の記録",
+                            "保存している件数の確認と古い記録の削除",
+                        ),
                         Row(
                             "thread.export",
-                            "会話の書き出し",
-                            "選択中の会話を Markdown で保存",
+                            "選択中の会話を書き出す",
+                            "開いている会話を Markdown ファイルで保存",
                         ),
                     ],
                 ),
-                Group::Settings("", &[Row("usage", "使用量", "")]),
+                Group::Settings(
+                    "使用量",
+                    &[Row(
+                        "usage",
+                        "トークン・費用の合計",
+                        "全スレッドの累計使用量を確認",
+                    )],
+                ),
+                Group::Settings(
+                    "保存領域",
+                    &[Row(
+                        "storage.organize",
+                        "ストレージ",
+                        "キャッシュやログの使用量確認と不要データの整理",
+                    )],
+                ),
             ],
             Self::About => &[Group::Settings(
                 "hisyocode",
                 &[
-                    Row("version", "バージョン", ""),
-                    Row("log-path", "ログの場所", ""),
+                    Row("version", "バージョンと更新", ""),
+                    Row("log-path", "ログの場所", "デバッグログの保存先を開く"),
                     Row(
                         "diagnostics.export",
-                        "診断の書き出し",
-                        "調査用ログをまとめて保存",
+                        "診断ログを書き出す",
+                        "不具合調査用のログをまとめて保存",
                     ),
                 ],
             )],
             Self::Project => &[Group::Settings(
                 "",
                 &[
-                    Row("project.identity", "プロジェクト", ""),
+                    Row(
+                        "project.identity",
+                        "名前と表示",
+                        "サイドバーでの表示名・アイコン・ピン留め・アーカイブ",
+                    ),
                     Row(
                         "project-providers",
-                        "このプロジェクトで使うプロバイダー",
-                        "使う AI を切り替える",
+                        "使うプロバイダー",
+                        "このプロジェクトで有効にする AI プロバイダー",
                     ),
-                    Row("repository", "リポジトリ", ""),
-                    Row("diff-comments", "差分コメント", ""),
-                    Row("project-actions", "アクション", ""),
-                    Row("running-servers", "起動中のサーバー", ""),
-                    Row("schedule", "予定", "アクションの定期実行"),
-                    Row("issues", "Issue", ""),
-                    Row("settings.resetProject", "プロジェクト設定を戻す", ""),
+                    Row(
+                        "repository",
+                        "リポジトリ",
+                        "このプロジェクトにひも付ける Git リポジトリ",
+                    ),
+                    Row("diff-comments", "差分コメント", "差分パネルで付けたメモ一覧"),
+                    Row(
+                        "project-actions",
+                        "アクション",
+                        "このフォルダで実行するコマンドや開発サーバーの登録",
+                    ),
+                    Row(
+                        "running-servers",
+                        "起動中のサーバー",
+                        "アクションから起動したサーバーを停止",
+                    ),
+                    Row("schedule", "定期実行", "アクションを決まったタイミングで自動実行"),
+                    Row("issues", "Issue", "リポジトリの Issue を取得・作成"),
+                    Row(
+                        "settings.resetProject",
+                        "このフォルダの上書き設定を戻す",
+                        ".hisyocode/settings.json を消して全体設定に戻す",
+                    ),
                 ],
             )],
         }
@@ -345,21 +500,19 @@ impl Row {
             "features.toggleSuggest" => Some("suggest"),
             "features.toggleAutoSettle" => Some("settle"),
             "features.toggleAutoCompact" => Some("compact"),
+            "features.toggleAutoArchive" => Some("archive"),
             _ => None,
         }
     }
 }
 
+pub const PROJECT_ONLY: &str = "開いているフォルダだけに保存";
+
 pub fn layer_description(description: &str, flag: &settings_layers::ResolvedFlag) -> String {
-    let layer = match (flag.mixed, flag.source) {
-        (true, source) => format!("設定が競合 · {}", source.label()),
-        (false, Layer::Default) => return description.into(),
-        (false, source) => source.label().into(),
-    };
-    if description.is_empty() {
-        layer
-    } else {
-        format!("{description} · {layer}")
+    match (flag.source, description) {
+        (Layer::Project, "") => PROJECT_ONLY.into(),
+        (Layer::Project, text) => format!("{text} · {PROJECT_ONLY}"),
+        _ => description.into(),
     }
 }
 
@@ -450,18 +603,36 @@ pub fn provider_label(id: &str) -> &str {
     }
 }
 
+pub fn provider_permission_text(provider: Option<&str>, mode: &crate::session::PermissionMode) -> (&'static str, &'static str) {
+    use crate::session::PermissionMode::*;
+
+    match (provider, mode) {
+        (Some("claude" | "agy"), Supervised) => ("Default", "承認が必要な操作を確認"),
+        (Some("claude" | "agy"), AutoEdits) => ("Accept edits", "ファイル編集は自動で許可、ほかは都度確認"),
+        (Some("claude" | "agy"), Auto) => ("Auto", "危険な操作だけ確認"),
+        (Some("claude"), FullAccess) => ("Bypass permissions", "操作を確認なしで実行"),
+        (Some("agy"), FullAccess) => ("Bypass", "許可できる操作を自動で承認"),
+        (Some("codex"), Supervised) => ("Read Only", "読み取りのみ、編集と通信は確認"),
+        (Some("codex"), AutoEdits) => ("Ask for approval", "フォルダ内で編集・実行、範囲外の編集と通信は確認"),
+        (Some("codex"), Auto) => ("Workspace (never)", "フォルダ内で編集・実行、範囲外の編集と通信は制限"),
+        (Some("codex"), FullAccess) => ("Full Access", "サンドボックスと承認確認なしで実行"),
+        _ => permission_text(mode),
+    }
+}
+
 pub fn permission_text(mode: &crate::session::PermissionMode) -> (&'static str, &'static str) {
     use crate::session::PermissionMode::*;
     match mode {
         Supervised => ("毎回確認", "編集もコマンドも毎回確認"),
         AutoEdits => ("編集のみ自動", "ファイルの編集は自動、コマンドは確認"),
+        AutoReview => ("Auto Review", "承認が必要な操作は Codex が審査して許可または拒否"),
         Auto => ("自動判定", "危険な操作だけ確認"),
         FullAccess => ("確認なし", "すべての操作を確認なしで実行"),
     }
 }
 
 pub fn plugin_name(desc: &sidebar_plugins::PluginDescriptor) -> String {
-    format!("{} をつなぐ", desc.name)
+    desc.name.clone()
 }
 
 pub const PROJECT_NAME: &str = "名前を編集";
@@ -509,7 +680,7 @@ pub fn provider_fields(
         choices.push(Choice::new(chosen_model, chosen_model));
     }
     let model = Field::new(row, "select", chosen_model, "", DEFAULTS)
-        .child(provider, format!("{label} · {}", row.1))
+        .child(provider, format!("{label} · モデル"))
         .select(choices);
     let mut efforts = vec![Choice::new("", "既定")];
     for entry in models
@@ -597,7 +768,7 @@ impl Snapshot<'_> {
         for page in Page::ALL {
             if !matches!(
                 page,
-                Page::General | Page::Providers | Page::Plugins | Page::Permissions | Page::Project
+                Page::General | Page::Providers | Page::Plugins | Page::Project
             ) {
                 continue;
             }
@@ -670,6 +841,13 @@ impl Snapshot<'_> {
                                     "percent",
                                     config.features.auto_compact_threshold,
                                     extra::compact_threshold(),
+                                    CONFIG,
+                                )],
+                                "auto-archive-after" => vec![Field::new(
+                                    row,
+                                    "text",
+                                    extra::archive_after_label(config.features.auto_archive_hours),
+                                    extra::archive_after_label(extra::archive_after_hours()),
                                     CONFIG,
                                 )],
                                 "provider-defaults" => self
@@ -831,7 +1009,7 @@ impl Snapshot<'_> {
                 .flat_map(|category| category.groups)
                 .flat_map(|group| group.rows)
                 .find(|field| field.id == id)
-                .ok_or("設定がない")?;
+                .ok_or("設定がありません")?;
             let invalid = "設定値を確認";
             let flag = || value.as_bool().ok_or(invalid.to_owned());
             let text = || value.as_str().ok_or(invalid.to_owned());
@@ -877,24 +1055,35 @@ impl Snapshot<'_> {
                     features.auto_compact_threshold = threshold;
                     extra::save_in(self.home, features).map(|_| ())
                 }
+                "auto-archive-after" => {
+                    let hours = value
+                        .as_u64()
+                        .and_then(|hours| u32::try_from(hours).ok())
+                        .filter(|hours| (1..=extra::ARCHIVE_AFTER_MAX_HOURS).contains(hours))
+                        .or_else(|| value.as_str().and_then(extra::parse_archive_after))
+                        .ok_or(invalid)?;
+                    let mut features = extra::get_in(self.home);
+                    features.auto_archive_hours = hours;
+                    extra::save_in(self.home, features).map(|_| ())
+                }
                 "default-permission" => {
                     let mode = serde_json::from_value(value).map_err(|_| invalid)?;
                     set_permission(self.home, mode)
                 }
                 "project.identity.name" => {
-                    project_meta::set_name(self.home, cwd.ok_or("フォルダがない")?, text()?)
+                    project_meta::set_name(self.home, cwd.ok_or("フォルダがありません")?, text()?)
                         .map(|_| ())
                 }
                 "project.identity.icon" => {
-                    project_meta::set_icon(self.home, cwd.ok_or("フォルダがない")?, text()?)
+                    project_meta::set_icon(self.home, cwd.ok_or("フォルダがありません")?, text()?)
                         .map(|_| ())
                 }
                 "project.identity.pin" => {
-                    project_meta::set_pin(self.home, cwd.ok_or("フォルダがない")?, flag()?)
+                    project_meta::set_pin(self.home, cwd.ok_or("フォルダがありません")?, flag()?)
                         .map(|_| ())
                 }
                 "project.identity.archive" => {
-                    project_meta::set_archived(self.home, cwd.ok_or("フォルダがない")?, flag()?)
+                    project_meta::set_archived(self.home, cwd.ok_or("フォルダがありません")?, flag()?)
                         .map(|_| ())
                 }
                 "settings.resetProject" if value.is_null() => {
@@ -913,7 +1102,7 @@ impl Snapshot<'_> {
                     } else if let Some(id) = id.strip_prefix("project-providers.") {
                         set_project_provider(
                             self.home,
-                            self.project.as_ref().ok_or("フォルダがない")?.key,
+                            self.project.as_ref().ok_or("フォルダがありません")?.key,
                             id,
                             flag()?,
                         )
@@ -943,6 +1132,9 @@ impl Row {
 }
 
 pub fn set_permission(home: &Path, mode: crate::session::PermissionMode) -> Result<(), String> {
+    if !crate::mode_filter::ALL.contains(&mode) {
+        return Err("この承認方法は共通の既定に設定できません".into());
+    }
     let mut defaults = defaults::load(home);
     defaults.set_permission_mode(mode);
     defaults::save(home, &defaults)
@@ -966,7 +1158,7 @@ pub fn set_provider_default(
         }
         "effort" => choice.effort = Some(value.into()),
         "account" => choice.account = Some(value.into()),
-        _ => return Err("設定がない".into()),
+        _ => return Err("設定がありません".into()),
     }
     defaults.providers.insert(provider.into(), choice);
     defaults::save(home, &defaults)

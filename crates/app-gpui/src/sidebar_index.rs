@@ -20,6 +20,7 @@ pub(super) struct SidebarIndex {
 struct PhoneView {
     unread: u64,
     models: u64,
+    defaults: hisyocode_core::defaults::Defaults,
     rail: bool,
     show_working: bool,
     open_children: BTreeMap<ThreadKey, bool>,
@@ -236,6 +237,8 @@ impl SidebarIndex {
     ) -> Self {
         let _span = hisyocode_core::dlog::slow("sidebar.classify");
         let local = threads::sections(sessions, &request.meta, now);
+        let settled = local.settled;
+        let settled_keys: BTreeSet<_> = settled.iter().cloned().collect();
         let mut sections = if request.mode == ListMode::Project {
             project_sections(sessions, &request.meta, &request.projects)
         } else {
@@ -243,13 +246,15 @@ impl SidebarIndex {
                 ("pinned", local.pinned),
                 ("active", local.active),
                 ("working", local.working),
-                ("settled", local.settled),
                 ("snoozed", local.snoozed),
             ]
             .into_iter()
             .map(|(id, keys)| (id.to_owned(), Sidebar::section_label(id).to_owned(), keys))
             .collect()
         };
+        for (_, _, keys) in &mut sections {
+            keys.retain(|key| !settled_keys.contains(key));
+        }
         let visible: BTreeSet<_> = sections
             .iter()
             .flat_map(|(_, _, keys)| keys.iter().cloned())
@@ -302,7 +307,7 @@ impl SidebarIndex {
         }
         let insert_at = sections
             .iter()
-            .position(|(name, _, _)| name == "settled")
+            .position(|(name, _, _)| name == "snoozed")
             .unwrap_or(sections.len());
         sections.splice(
             insert_at..insert_at,
@@ -392,6 +397,11 @@ impl SidebarIndex {
         for keys in children.values_mut() {
             keys.sort_by_key(|key| statuses.get(key).priority());
         }
+        sections.push((
+            DONE_SECTION.into(),
+            Sidebar::section_label(DONE_SECTION).into(),
+            settled,
+        ));
         sections.push((
             ARCHIVE_SECTION.into(),
             Sidebar::section_label(ARCHIVE_SECTION).into(),
@@ -512,7 +522,7 @@ impl RootView {
         use hisyocode_server::phone_sidebar::Edit;
         self.settings.phone_sidebar.apply_edits(|key, edit| {
             if self.list.index_of(&key).is_none() || threads::is_deleted(self.sidebar.store.threads.get(&key)) {
-                return Err("スレッドが見つからない".into());
+                return Err("スレッドが見つかりません".into());
             }
             match edit {
                 Edit::Rename(title) => {
@@ -553,7 +563,8 @@ impl RootView {
                 });
                 continue;
             }
-            if name != ARCHIVE_SECTION && !keys.iter().any(|key| local(key) && !parents.contains_key(key)) {
+            if name != ARCHIVE_SECTION && name != DONE_SECTION
+                && !keys.iter().any(|key| local(key) && !parents.contains_key(key)) {
                 continue;
             }
             let threads = self.section_rows(name, keys, parents, children, &index.statuses)
@@ -565,18 +576,20 @@ impl RootView {
                         title: self.presented_title(session).to_owned(),
                         provider: session_list::runtime_name(&session.agent).to_owned(),
                         agent: session_list::agent_label(&session.agent),
-                        subtitle: self.sidebar_thread_subtitle(&key, Some(session), name.starts_with("workspace:"), depth),
+                        subtitle: self.sidebar_thread_subtitle(&key, Some(session), status),
                         status: match status {
                             RowStatus::Running => "running",
                             RowStatus::Completed => "completed",
                             RowStatus::Attention(AttentionReason::Pending { .. }) => "waitingApproval",
-                            RowStatus::Attention(AttentionReason::Failure) => "failed",
+                            RowStatus::Attention(AttentionReason::Failure | AttentionReason::Disconnected) => "failed",
                             RowStatus::Attention(_) => "attention",
                         },
                         status_label: status.label(), status_hint: status.reason(),
                         unread: self.unread.thread(&key),
                         started_at: (status == RowStatus::Running).then(|| session_list::active_turn_start(session)).flatten(),
+                        completed_at: (status == RowStatus::Completed).then(|| session_list::sidebar_completed_at(session)).flatten(),
                         elapsed: None,
+                        completed_ago: None,
                         depth, key,
                     })
                 }).collect();
@@ -620,6 +633,7 @@ impl RootView {
         let mut last = index.phone_view.borrow_mut();
         if last.as_ref().is_some_and(|view| {
             view.unread == self.unread.revision && view.models == self.models.revision
+                && view.defaults == self.frame_data().defaults
                 && view.rail == self.sidebar.collapsed && view.show_working == self.fill.prefs.show_working
                 && view.open_children == self.open_children
         }) {
@@ -631,7 +645,8 @@ impl RootView {
         let _span = hisyocode_core::dlog::slow("phone.sidebar.publish");
         self.settings.phone_sidebar.publish(self.phone_sidebar_snapshot(index));
         *last = Some(PhoneView {
-            unread: self.unread.revision, models: self.models.revision, rail: self.sidebar.collapsed,
+            unread: self.unread.revision, models: self.models.revision,
+            defaults: self.frame_data().defaults.clone(), rail: self.sidebar.collapsed,
             show_working: self.fill.prefs.show_working, open_children: self.open_children.clone(),
         });
     }
@@ -719,6 +734,30 @@ mod tests {
             );
         });
     }
+
+    #[test]
+    fn settled_threads_are_only_in_the_done_section_before_archive() {
+        let mut root = RootView::with_sessions(vec![crate::root::tests::session(
+            "completed",
+            "Completed",
+            TurnStatus::Completed,
+        )]);
+        let key = ThreadKey::of(&root.list.sessions[0]);
+        root.sidebar.store.settle(key.clone(), 11);
+
+        for mode in [ListMode::Status, ListMode::Project] {
+            root.list_mode = mode;
+            let sections = root.sidebar_sections();
+            let done_index = sections.iter().position(|(id, _, _)| id == DONE_SECTION).unwrap();
+            let archive_index = sections.iter().position(|(id, _, _)| id == ARCHIVE_SECTION).unwrap();
+            assert_eq!(archive_index, done_index + 1);
+            assert_eq!(sections[done_index].1, "完了");
+            assert_eq!(sections[done_index].2, [key.clone()]);
+            assert!(sections.iter().enumerate().all(|(index, (_, _, keys))| {
+                index == done_index || !keys.contains(&key)
+            }));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -739,6 +778,7 @@ mod phone_tests {
     struct TestBackend {
         home: PathBuf,
         sidebar: PhoneSidebar,
+        supervisor: hisyocode_core::agent::Supervisor,
     }
 
     impl Backend for TestBackend {
@@ -760,6 +800,10 @@ mod phone_tests {
 
         fn phone_sidebar(&self) -> Option<PhoneSidebar> {
             Some(self.sidebar.clone())
+        }
+
+        fn supervisor(&self) -> Option<&hisyocode_core::agent::Supervisor> {
+            Some(&self.supervisor)
         }
 
         fn load_threads(&self) -> Result<threads::MetaStore, &'static str> {
@@ -828,7 +872,7 @@ mod phone_tests {
         meta.set_title(ThreadKey("claude/h-running".into()), "ビルドを確認", NOW);
         meta.set_title(ThreadKey("codex/h-approval".into()), "公開前の確認", NOW);
         meta.set_title(ThreadKey("claude/h-pinned-first".into()), "運用メモ", NOW);
-        meta.set_title(ThreadKey("codex/h-pinned-second".into()), "更新履歴", NOW);
+        meta.set_title(ThreadKey("codex/h-pinned-second".into()), "更新履歴とリリース前のチェック項目をまとめて、次の作業で見直す", NOW);
         meta.set_pins(&[ThreadKey("claude/h-pinned-first".into()), ThreadKey("codex/h-pinned-second".into())], NOW);
         meta.archive(ThreadKey("codex/h-archive".into()), NOW);
         meta.delete(ThreadKey("codex/h-deleted".into()), NOW);
@@ -837,6 +881,9 @@ mod phone_tests {
         let running = root.list.index_of(&ThreadKey("claude/h-running".into())).unwrap();
         root.list.sessions[running].turns[0].status = TurnStatus::Running;
         root.list.sessions[running].turns[0].started_at = Some(NOW - 12_000);
+        root.list.sessions[running].turns[0].items.push(hisyocode_core::session::TurnItem::FileChange {
+            path: "README.md".into(), additions: None, deletions: None,
+        });
         let approval = root.list.index_of(&ThreadKey("codex/h-approval".into())).unwrap();
         root.list.sessions[approval].turns[0].status = TurnStatus::WaitingApproval;
         root
@@ -860,8 +907,13 @@ mod phone_tests {
 
     fn server(root: &RootView, home: &Path) -> Server<OsIssuer, TestBackend> {
         root.publish_phone_sidebar(&root.compute_sidebar_index());
+        let mut script = hisyocode_core::agent::FakeScript::new("webkit-spawn");
+        script.provider_id = Some("codex".into());
         Server::bind("127.0.0.1:0".parse().unwrap(), OsIssuer, TestBackend {
             home: home.to_owned(), sidebar: root.settings.phone_sidebar.clone(),
+            supervisor: hisyocode_core::agent::Supervisor::new(vec![Arc::new(
+                hisyocode_core::agent::FakeAdapter::new(script),
+            )]),
         }, Arc::new(|| SystemTime::UNIX_EPOCH + Duration::from_millis(NOW))).unwrap()
     }
 
@@ -921,7 +973,7 @@ mod phone_tests {
         root.publish_phone_sidebar(&root.compute_sidebar_index());
         assert_eq!(groups(&rpc("phone.list", json!({}))), order);
         for hidden in ["codex/h-archive", "codex/h-deleted", "codex/h-hidden-project", "claude/external"] {
-            assert_eq!(rpc("phone.detail", json!({"key": hidden}))["error"], "スレッドが見つからない");
+            assert_eq!(rpc("phone.detail", json!({"key": hidden}))["error"], "スレッドが見つかりません");
         }
         let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let mut snapshot = root.phone_sidebar_snapshot(&root.compute_sidebar_index());

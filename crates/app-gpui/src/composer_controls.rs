@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{ScrollHandle, ScrollStrategy, UniformListScrollHandle};
-use hisyocode_core::agent::{Availability, StartParams};
+use hisyocode_core::agent::{Availability, CodexSpeed, StartParams};
 use hisyocode_core::model_catalog::Model;
 use hisyocode_core::model_prefs::FavoriteModel;
 use hisyocode_core::session::PermissionMode;
@@ -20,6 +20,10 @@ mod view;
 mod folder_browser;
 
 use folder_browser::FolderBrowser;
+
+pub(super) fn live_model_options(provider: &str) -> bool {
+    matches!(provider, "codex" | "claude" | "opencode" | "agy" | "grok" | "cursor" | "devin")
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ComposerMenu {
@@ -35,6 +39,7 @@ pub(super) enum ComposerMenu {
 #[derive(Default)]
 pub(super) struct FreshThread {
     pub(super) account_profile: Option<String>,
+    provider_accounts: BTreeMap<String, Option<String>>,
     pub(super) open: bool,
     pub(super) cwd: String,
     pub(super) workspace: Option<u64>,
@@ -43,7 +48,7 @@ pub(super) struct FreshThread {
     pub(super) remote: Option<String>,
     previous_composer: Option<Composer>,
     empty_initialized: bool,
-    waiting_default_permission: bool,
+    pub(super) waiting_default_permission: bool,
     pub(super) worktree: Option<bool>,
     pub(super) worktree_base: Option<String>,
     pub(super) worktree_branch: Option<String>,
@@ -116,8 +121,11 @@ enum PickerFocus {
 #[derive(Default)]
 pub(super) struct Picker {
     account_profiles: BTreeMap<String, Vec<String>>,
-    account_location: Option<Location>,
+    account_target: Option<AccountTarget>,
+    /// Display names per provider, keyed by folder name ("" is the default account).
+    account_labels: BTreeMap<String, BTreeMap<String, String>>,
     account_job: Option<gpui::Task<()>>,
+    thread_account: Option<ThreadAccount>,
     tab: Option<ProviderId>,
     favorites: bool,
     location_open: bool,
@@ -138,6 +146,24 @@ pub(super) struct Picker {
     model_job: Option<gpui::Task<()>>,
     rows: Arc<Vec<PickerRow>>,
     model_catalog: Option<(Option<String>, u64, Arc<ModelCatalog>)>,
+}
+
+/// Where the picker lists accounts. `session` is set for an existing local thread.
+#[derive(Clone, PartialEq, Eq)]
+struct AccountTarget {
+    location: Location,
+    session: Option<String>,
+}
+
+/// The saved account of the selected thread, read off the UI thread.
+#[derive(Clone)]
+struct ThreadAccount {
+    thread: ThreadId,
+    provider: ProviderId,
+    location: Location,
+    cwd: PathBuf,
+    native_id: String,
+    current: Option<String>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -247,7 +273,7 @@ fn provider_disabled(
     } else if !enabled {
         Some("このフォルダでは無効")
     } else if !available {
-        Some("利用できない")
+        Some("利用できません")
     } else {
         None
     }
@@ -386,6 +412,12 @@ struct AttachmentResult {
     clear_error: bool,
     #[cfg(windows)]
     fallback: Option<(String, String)>,
+}
+
+impl AttachmentResult {
+    fn picker_error(error: impl std::fmt::Display) -> Self {
+        Self { error: Some(format!("ファイルを選べなかった\n{error}")), ..Self::default() }
+    }
 }
 
 impl AttachmentJobs {
@@ -561,6 +593,9 @@ impl RootView {
             if let Some(permission) = &self.frame_data().default_permission {
                 self.composer.permission = permission.clone();
                 self.new_thread.waiting_default_permission = false;
+                if self.frame_data().defaults.permission.is_empty() {
+                    self.restore_last_permission();
+                }
             }
         }
     }
@@ -586,7 +621,7 @@ impl RootView {
             .map(|remote| remote.remote.id.as_str())
     }
 
-    fn thread_provider_location(&self) -> Option<(ProviderId, Location)> {
+    pub(crate) fn thread_provider_location(&self) -> Option<(ProviderId, Location)> {
         if let Some((remote, id)) = self.selected_remote() {
             return remote
                 .panel
@@ -685,9 +720,7 @@ impl RootView {
                 ProviderTab { id, disabled, missing }
             })
             .collect();
-        if lock.is_some() {
-            tabs.sort_by_key(|tab| tab.disabled.is_some());
-        }
+        tabs.sort_by_key(|tab| (tab.missing, tab.disabled.is_some()));
         tabs
     }
 
@@ -746,12 +779,7 @@ impl RootView {
     }
 
     fn live_model_options_supported(&self) -> bool {
-        self.thread_provider_location().is_some_and(|(id, _)| {
-            matches!(
-                id.as_str(),
-                "codex" | "claude" | "opencode" | "agy" | "grok" | "cursor" | "devin"
-            )
-        })
+        self.thread_provider_location().is_some_and(|(id, _)| live_model_options(id.as_str()))
     }
 
     pub(super) fn composer_turn_options(&self) -> TurnOptions {
@@ -762,8 +790,28 @@ impl RootView {
     /// スレッドに送るときのオプション。承認方法はスレッドに保存した値を使う。
     pub(super) fn thread_turn_options(&self, key: &ThreadKey) -> TurnOptions {
         let mut options = self.turn_options.get(key).cloned().unwrap_or_default();
+        if let Some(meta) = self.sidebar.store.threads.get(key) {
+            if !self.turn_options.contains_key(key) {
+                options.model = meta.model_override.clone();
+                options.effort = meta.effort.clone();
+            }
+            if self.sidebar_session(key).is_some_and(|s| s.agent.runtime_name() == "codex") {
+                options.service_tier = meta.service_tier;
+            }
+            options.ultracode = options.ultracode.or(meta.ultracode);
+        }
         if let Some(mode) = self.saved_thread_permission(key) {
             options.permission_mode = Some(mode);
+        } else if options.permission_mode.is_none() {
+            if self.list.index_of(key).and_then(|index| self.list.sessions.get(index))
+                .is_some_and(|session| self.session_permission(session) == PermissionMode::Auto)
+            {
+                options.permission_mode = Some(PermissionMode::Auto);
+            }
+        }
+        // 手元の Claude だけ。接続先の PC はその PC の設定で起動する。
+        if key.0.starts_with("claude/") {
+            options.auto_compact = Some(self.fill.prefs.claude_auto_compact);
         }
         options
     }
@@ -809,7 +857,7 @@ impl RootView {
         self.current_model().map_or(&[], |model| model.efforts.as_slice())
     }
 
-    fn chosen_effort(&self) -> Option<String> {
+    pub(crate) fn chosen_effort(&self) -> Option<String> {
         if self.new_composer() {
             return self.composer.effort.as_ref().map(reasoning_effort_id);
         }
@@ -842,23 +890,106 @@ impl RootView {
         model.effort_or_default(self.chosen_effort().as_deref()).map(str::to_owned)
     }
 
+    /// 送信欄のモデルで ultracode を切り替えられるか。
+    pub(super) fn ultracode_available(&self) -> bool {
+        self.composer_provider()
+            .zip(self.current_model())
+            .is_some_and(|(provider, model)| supports_ultracode(provider.as_str(), model))
+    }
+
+    pub(crate) fn chosen_ultracode(&self) -> bool {
+        if self.new_composer() {
+            return self.composer.ultracode;
+        }
+        self.composer_turn_options().ultracode.unwrap_or(false)
+    }
+
+    /// 送信欄に出す ultracode。切り替えられないモデルでは出さない。
+    pub(super) fn displayed_ultracode(&self) -> bool {
+        self.ultracode_available() && self.chosen_ultracode()
+    }
+
+    pub(super) fn chosen_speed(&self) -> Option<CodexSpeed> {
+        if self.new_composer() {
+            self.composer.service_tier.or_else(|| {
+                self.new_thread.remote.is_none().then(|| CodexSpeed::from_tier_id(&self.frame_data().defaults.service_tier)).flatten()
+            })
+        } else {
+            self.composer_turn_options().service_tier
+        }
+    }
+
+    fn fresh_speed(&self) -> Option<CodexSpeed> {
+        if self.composer_provider()?.as_str() != "codex" { return None }
+        let model = self.current_model()?;
+        if model.service_tiers.is_empty() { return None }
+        Some(self.chosen_speed().filter(|speed| model.service_tiers.contains(speed)).unwrap_or(CodexSpeed::Normal))
+    }
+
+    fn save_thread_speed(&mut self, key: ThreadKey, speed: CodexSpeed) {
+        let meta = self.sidebar.store.threads.entry(key).or_default();
+        if meta.service_tier != Some(speed) {
+            meta.service_tier = Some(speed);
+            self.sidebar.persist_now();
+        }
+    }
+
+    fn pick_speed(&mut self, index: usize, row: &ModelRow, speed: CodexSpeed) {
+        if row.provider.as_str() != "codex" || row.model.service_tiers.is_empty()
+            || (speed != CodexSpeed::Normal && !row.model.service_tiers.contains(&speed)) {
+            return;
+        }
+        if self.activate_model_row(index, PickerRow::Model(row.clone())) {
+            if self.new_composer() {
+                self.composer.service_tier = Some(speed);
+                self.remember_fresh_choice();
+            } else if let Some(key) = self.displayed_key() {
+                self.save_thread_speed(key, speed);
+            }
+        }
+    }
+
+    fn set_ultracode(&mut self, on: bool) {
+        if self.new_composer() {
+            self.composer.ultracode = on;
+            self.remember_fresh_choice();
+        } else if self.live_model_options_supported() {
+            if let Some(key) = self.displayed_key() {
+                self.save_thread_ultracode(key, on);
+            }
+        }
+    }
+
+    fn save_thread_ultracode(&mut self, key: ThreadKey, on: bool) {
+        let meta = self.sidebar.store.threads.entry(key).or_default();
+        if meta.ultracode != Some(on) {
+            meta.ultracode = Some(on);
+            self.sidebar.persist_now();
+        }
+    }
+
+    /// 新しいスレッドの最初の送信で付ける ultracode。
+    fn fresh_ultracode(&self) -> Option<bool> {
+        (self.composer.ultracode && self.ultracode_available()).then_some(true)
+    }
+
+    /// 送信欄に出す思考量。未指定でプロバイダーの既定が不明なら空文字（段を出さない）。
+    pub(super) fn displayed_effort(&self) -> Option<String> {
+        self.current_effort().or_else(|| (!self.effort_levels().is_empty()).then(String::new))
+    }
+
     pub fn current_permission(&self) -> PermissionMode {
         if self.new_composer() || self.displayed_key().is_none() {
             return self.composer.permission.clone();
         }
-        self.composer_turn_options()
-            .permission_mode
-            .or_else(|| {
-                if self.remote_selected.is_some() {
-                    return None;
-                }
-                let id = ThreadId(self.list.selected_session()?.id.0.clone());
-                self.live
-                    .supervisor_handle()
-                    .and_then(|supervisor| supervisor.start_meta(&id))
-                    .map(|(_, params, _)| params.permission_mode)
-            })
-            .unwrap_or(PermissionMode::Supervised)
+        if self.remote_selected.is_none() {
+            if let Some(session) = self.list.selected_session()
+                .filter(|session| self.displayed_key().as_ref() == Some(&ThreadKey::of(session)))
+            {
+                return self.session_permission(session);
+            }
+        }
+        self.composer_turn_options().permission_mode.unwrap_or(PermissionMode::Supervised)
     }
 
     pub(crate) fn composer_permissions(&self) -> Vec<PermissionMode> {
@@ -877,6 +1008,7 @@ impl RootView {
 
     pub(crate) fn set_composer_permission(&mut self, mode: PermissionMode) {
         if self.new_composer() {
+            self.remember_permission(self.fresh_permission_provider(), &mode);
             self.composer.permission = mode;
             self.new_thread.waiting_default_permission = false;
             self.remember_fresh_choice();
@@ -886,6 +1018,7 @@ impl RootView {
             return;
         }
         let Some(key) = self.displayed_key() else { return; };
+        let provider = self.composer_provider();
         let active = if let Some((remote, id)) = self.selected_remote() {
             remote.panel.thread_info(id.as_str())
                 .filter(|thread| !thread.status.is_exited())
@@ -895,16 +1028,39 @@ impl RootView {
                 .filter(|thread| !thread.status.is_exited())
                 .map(|thread| (self.live.client(), thread.thread_id.clone()))
         };
+        // Save the user's choice even if the current connection drops before it applies.
+        self.remember_permission(provider, &mode);
+        self.save_thread_permission(key.clone(), mode.clone());
         if let Some((agent, thread)) = active {
-            self.last_error = self.queue_remote(move || {
+            let owner = Some(key);
+            if let Err(error) = self.queue_thread_remote(owner.clone(), move || {
                 agent.set_permission_mode(&thread, &mode)?;
-                Ok(Box::new(move |root| {
-                    root.save_thread_permission(key, mode);
-                    Ok(())
-                }))
-            }).err();
-        } else {
-            self.save_thread_permission(key, mode);
+                Ok(Box::new(|_| Ok(())))
+            }) {
+                let _ = self.thread_failed(owner, error);
+            }
+        }
+    }
+
+    fn fresh_permission_provider(&self) -> Option<ProviderId> {
+        self.composer_provider().or_else(|| self.new_thread.provider.clone())
+    }
+
+    /// 選んだ承認方法を、そのプロバイダーの新規スレッドの初期値として覚える。
+    fn remember_permission(&mut self, provider: Option<ProviderId>, mode: &PermissionMode) {
+        let Some(provider) = provider else { return; };
+        if self.fill.prefs.remember_permission(provider.as_str(), mode.clone()) && self.desktop_services {
+            if let Err(error) = self.save_ui_preferences() {
+                self.last_error = Some(error);
+            }
+        }
+    }
+
+    /// 新規スレッドは、そのプロバイダーで最後に選んだ承認方法から始める。
+    fn restore_last_permission(&mut self) {
+        let provider = self.fresh_permission_provider();
+        if let Some(mode) = provider.and_then(|provider| self.fill.prefs.last_permission(provider.as_str())) {
+            self.composer.permission = mode;
         }
     }
 
@@ -912,10 +1068,21 @@ impl RootView {
         self.sidebar.store.threads.get(key)?.permission_mode.clone()
     }
 
-    fn save_thread_permission(&mut self, key: ThreadKey, mode: PermissionMode) {
-        let saved = &mut self.sidebar.store.threads.entry(key).or_default().permission_mode;
-        if saved.as_ref() != Some(&mode) {
-            *saved = Some(mode);
+    pub(super) fn save_thread_permission(&mut self, key: ThreadKey, mode: PermissionMode) {
+        let now = self.sidebar.now_ms;
+        let meta = self.sidebar.store.threads.entry(key).or_default();
+        if meta.permission_mode.as_ref() != Some(&mode) {
+            meta.permission_mode = Some(mode);
+            meta.changed_at = now;
+            self.sidebar.persist_now();
+        }
+    }
+
+    pub(super) fn save_thread_model_effort(&mut self, key: ThreadKey, model: Option<String>, effort: Option<String>) {
+        let meta = self.sidebar.store.threads.entry(key).or_default();
+        if meta.model_override != model || meta.effort != effort {
+            meta.model_override = model;
+            meta.effort = effort;
             self.sidebar.persist_now();
         }
     }
@@ -928,7 +1095,11 @@ impl RootView {
             self.composer.effort = Some(parse_reasoning_effort(effort));
             self.remember_fresh_choice();
         } else if let Some(key) = self.displayed_key() {
-            self.turn_options.entry(key).or_default().effort = Some(effort);
+            let model = self.thread_turn_options(&key).model;
+            self.save_thread_model_effort(key.clone(), model.clone(), Some(effort.clone()));
+            let options = self.turn_options.entry(key).or_default();
+            options.model = model;
+            options.effort = Some(effort);
         }
     }
 
@@ -1001,38 +1172,150 @@ impl RootView {
         }
     }
 
+    fn account_target(&self) -> Option<AccountTarget> {
+        if self.composer_menu != Some(ComposerMenu::Model) {
+            return None;
+        }
+        if self.new_composer() {
+            return self.new_thread.remote.is_none()
+                .then(|| AccountTarget { location: self.composer_location(), session: None });
+        }
+        if self.remote_selected.is_some() || self.displaying_hermes() || self.displaying_web_plugin() {
+            return None;
+        }
+        let session = self.list.selected_session()?;
+        self.composer_provider().filter(|id| hisyocode_core::account_profiles::supported(id.as_str()))?;
+        Some(AccountTarget { location: self.composer_location(), session: Some(session.id.0.clone()) })
+    }
+
     pub(super) fn refresh_picker_accounts(&mut self, cx: &mut Context<Self>) {
-        let local = self.composer_menu == Some(ComposerMenu::Model)
-            && self.new_composer() && self.new_thread.remote.is_none();
-        let location = local.then(|| self.composer_location());
-        if self.picker.account_location == location {
+        let target = self.account_target();
+        if self.picker.account_target == target {
             return;
         }
         self.picker.account_job = None;
         self.picker.account_profiles.clear();
-        self.picker.account_location = location.clone();
-        let Some(location) = location else { return; };
-        let place = location.clone();
+        self.picker.account_labels.clear();
+        self.picker.thread_account = None;
+        self.picker.account_target = target.clone();
+        let Some(target) = target else { return; };
+        let place = target.clone();
+        let base = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
+        let provider = self.composer_provider();
+        let session_cwd = self.list.selected_session().and_then(|session| session.cwd.clone());
+        let supervisor = self.live.supervisor_handle();
         let worker = cx.background_executor().spawn(async move {
             use hisyocode_core::account_profiles::{AccountHome, PROVIDERS};
-            let home = AccountHome::for_location(&hisyocode_core::sys::home_dir(), &place)?;
-            PROVIDERS.into_iter().map(|provider| {
+            let home = AccountHome::for_location(&hisyocode_core::sys::home_dir(), &place.location)?;
+            let profiles = PROVIDERS.into_iter().map(|provider| {
                 home.names(provider).map(|names| (provider.to_owned(), names))
-            }).collect::<Result<BTreeMap<_, _>, _>>()
+            }).collect::<Result<BTreeMap<_, _>, _>>()?;
+            let labels = PROVIDERS.into_iter().map(|provider| (provider.to_owned(), home.labels(provider))).collect();
+            // Only threads this app saved can switch: their next resume reads the saved account.
+            let thread = place.session.as_deref().zip(provider).and_then(|(session, provider)| {
+                use hisyocode_core::event_replay::{load_meta, thread_id_for};
+                let (thread, meta) = match load_meta(&base, session) {
+                    Some(meta) => (ThreadId(session.to_owned()), meta),
+                    None => {
+                        let thread = thread_id_for(&base, session)?;
+                        let meta = load_meta(&base, &thread)?;
+                        (ThreadId(thread), meta)
+                    }
+                };
+                let started = supervisor.as_ref().and_then(|supervisor| supervisor.start_meta(&thread));
+                let native_id = started.as_ref().and_then(|(_, _, native)| native.clone())
+                    .or(meta.native_session_id)?;
+                let current = match started {
+                    Some((_, params, _)) => params.account_profile,
+                    None => meta.account_profile,
+                };
+                let cwd = meta.cwd.map(PathBuf::from).or(session_cwd)?;
+                Some(ThreadAccount { thread, provider, location: place.location.clone(), cwd, native_id, current })
+            });
+            Ok::<_, String>((profiles, labels, thread))
         });
         self.picker.account_job = Some(cx.spawn(async move |this, cx| {
             let result = worker.await;
             let _ = this.update(cx, |root, cx| {
-                if root.picker.account_location.as_ref() == Some(&location) {
+                if root.picker.account_target.as_ref() == Some(&target) {
                     root.picker.account_job = None;
                     match result {
-                        Ok(profiles) => root.picker.account_profiles = profiles,
+                        Ok((profiles, labels, thread)) => {
+                            root.picker.account_profiles = profiles;
+                            root.picker.account_labels = labels;
+                            root.picker.thread_account = thread;
+                        }
                         Err(error) => hisyocode_core::dlog::err("provider.accounts.picker", &error),
                     }
                     cx.notify();
                 }
             });
         }));
+    }
+
+    /// Carry the conversation into another account. The next send resumes it there.
+    pub(super) fn switch_thread_account(&mut self, name: Option<String>) -> Result<(), String> {
+        let account = self.picker.thread_account.clone().ok_or("このスレッドはアカウントを替えられません")?;
+        if account.current == name {
+            if account.provider.as_str() == "claude" {
+                hisyocode_core::account_profiles::remember_claude(
+                    &hisyocode_core::sys::home_dir(), &account.location, name.as_deref(),
+                )?;
+            }
+            return Ok(());
+        }
+        let base = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
+        let client = self.live.client();
+        let target = name.clone();
+        let label = self.account_label(account.provider.as_str(), name.as_deref());
+        let key = self.selected_key();
+        self.serial_command("thread.account", move || {
+            let supervisor = client.supervisor_handle().ok_or("このスレッドはアプリから操作できません")?;
+            supervisor.switch_account(&account.thread, target.clone(), || {
+                let conversation = hisyocode_core::account_transfer::Conversation {
+                    provider: account.provider.as_str(), location: &account.location,
+                    cwd: &account.cwd, native_id: &account.native_id,
+                };
+                hisyocode_core::account_transfer::copy_conversation(
+                    &hisyocode_core::sys::home_dir(), &conversation, account.current.as_deref(), target.as_deref(),
+                )?;
+                let mut meta = hisyocode_core::event_replay::load_meta(&base, &account.thread.0)
+                    .ok_or("会話の履歴を読めません")?;
+                meta.account_profile = target.clone();
+                hisyocode_core::event_replay::save_meta(&base, &meta)
+            })?;
+            let remembered = if account.provider.as_str() == "claude" {
+                hisyocode_core::account_profiles::remember_claude(
+                    &hisyocode_core::sys::home_dir(), &account.location, target.as_deref(),
+                )
+            } else {
+                Ok(())
+            };
+            Ok((account.thread, remembered))
+        }, move |root, result| {
+            let (thread, remembered) = result?;
+            root.live.update_thread_account(&thread, name.clone());
+            if let Some(key) = key {
+                root.thread_accounts.insert(key, name.clone());
+            }
+            if let Some(account) = root.picker.thread_account.as_mut().filter(|account| account.thread == thread) {
+                account.current = name.clone();
+            }
+            remembered?;
+            root.fill.note(format!("「{label}」で続ける"));
+            Ok(())
+        })
+    }
+
+    /// Reloads the picker's accounts the next time it is shown.
+    pub(super) fn picker_accounts_changed(&mut self) {
+        self.picker.account_target = None;
+    }
+
+    pub(super) fn account_label(&self, provider: &str, name: Option<&str>) -> String {
+        static EMPTY: std::sync::LazyLock<BTreeMap<String, String>> = std::sync::LazyLock::new(BTreeMap::new);
+        let labels = self.picker.account_labels.get(provider).unwrap_or(&EMPTY);
+        hisyocode_core::account_profiles::display_name(labels, name)
     }
 
     pub(super) fn sync_model_picker(&mut self, cx: &mut Context<Self>) {
@@ -1191,9 +1474,32 @@ impl RootView {
                 let model_id = row.model.id;
                 if self.new_composer() {
                     if self.new_thread.provider.as_ref() != Some(&row.provider) {
-                        self.new_thread.account_profile = (self.new_thread.remote.is_none() && self.composer_location() == Location::Native)
-                            .then(|| self.frame_data().defaults.provider(row.provider.as_str(), &self.models).account)
-                            .flatten().filter(|account| !account.is_empty());
+                        if let Some(provider) = self.new_thread.provider.as_ref() {
+                            self.new_thread.provider_accounts.insert(
+                                provider.0.clone(),
+                                self.new_thread.account_profile.clone(),
+                            );
+                        }
+                        let location = self.composer_location();
+                        self.new_thread.account_profile = if let Some(account) =
+                            self.new_thread.provider_accounts.get(row.provider.as_str())
+                        {
+                            account.clone()
+                        } else if row.provider.as_str() == "claude" {
+                            self.fresh_claude_account()
+                        } else if self.new_thread.remote.is_none()
+                            && location == Location::Native
+                        {
+                            hisyocode_core::account_profiles::launch_choice_from(
+                                &self.frame_data().defaults.clone(),
+                                &self.fill.prefs,
+                                &hisyocode_core::account_profiles::last_launches(&hisyocode_core::sys::home_dir()),
+                                row.provider.as_str(),
+                                &location,
+                            )
+                        } else {
+                            None
+                        };
                     }
                     self.new_thread.provider = Some(row.provider.clone());
                     self.composer.set_model(Some(model_id));
@@ -1202,7 +1508,8 @@ impl RootView {
                     }
                     let permissions = self.composer_permissions();
                     if !permissions.contains(&self.composer.permission) {
-                        self.composer.permission = permissions.first().cloned()
+                        self.composer.permission = self.fill.prefs.last_permission(row.provider.as_str())
+                            .or_else(|| permissions.first().cloned())
                             .unwrap_or(PermissionMode::Supervised);
                     }
                     self.remember_fresh_choice();
@@ -1211,6 +1518,7 @@ impl RootView {
                         return false;
                     }
                     if let Some(key) = self.displayed_key() {
+                        self.save_thread_model_effort(key.clone(), Some(model_id.clone()), effort.clone());
                         let options = self.turn_options.entry(key).or_default();
                         options.model = Some(model_id);
                         options.effort = effort;
@@ -1263,6 +1571,15 @@ impl RootView {
             self.set_effort(effort.clone());
             self.picker.focus = PickerFocus::Effort;
             self.picker.effort_highlight = effort_index;
+        }
+    }
+
+    pub(super) fn toggle_model_ultracode(&mut self, row_index: usize, row: &ModelRow) {
+        if !self.new_composer() && !self.live_model_options_supported() {
+            return;
+        }
+        if self.activate_model_row(row_index, PickerRow::Model(row.clone())) {
+            self.set_ultracode(!self.chosen_ultracode());
         }
     }
 
@@ -1480,6 +1797,7 @@ impl RootView {
     }
 
     pub(crate) fn open_new_thread(&mut self) -> Result<(), String> {
+        self.claim_thread_draft();
         self.usage_page.open = false;
         // 開始中はその画面のまま待つ。エラーではない。
         if self.fresh_starting {
@@ -1504,6 +1822,7 @@ impl RootView {
         } else {
             self.prepare_fresh_context(true);
         }
+        self.sync_thread_draft();
         self.repo_message = None;
         self.focus_composer();
         Ok(())
@@ -1551,12 +1870,15 @@ impl RootView {
             (old_model, old_effort, default_permission.unwrap_or(PermissionMode::Supervised))
         };
         let account_profile = saved.filter(|_| use_saved_model).and_then(|choice| choice.account_profile.clone());
-        if open {
-            self.composer.set_draft("");
-            self.composer.attachments.clear();
+        let speed = saved.filter(|_| use_saved_model).and_then(|choice| choice.service_tier);
+        let mut provider_accounts = BTreeMap::new();
+        if let Some(provider) = provider.as_ref() {
+            provider_accounts.insert(provider.0.clone(), account_profile.clone());
         }
+        let ultracode = saved.filter(|_| use_saved_model).map_or(self.composer.ultracode, |choice| choice.ultracode);
         self.new_thread = FreshThread {
             account_profile,
+            provider_accounts,
             open, cwd, provider: provider.clone(), location, remote: remote_id,
             previous_composer: open.then_some(previous_composer), empty_initialized: !open,
             waiting_default_permission,
@@ -1564,15 +1886,26 @@ impl RootView {
         };
         self.composer.set_model(model);
         self.composer.effort = effort.map(parse_reasoning_effort);
+        self.composer.service_tier = speed;
+        self.composer.ultracode = ultracode;
         self.composer.permission = permission;
         self.apply_fresh_defaults();
     }
 
+    fn fresh_claude_account(&self) -> Option<String> {
+        self.new_thread.remote.is_none().then(|| hisyocode_core::account_profiles::last_claude(
+            &hisyocode_core::sys::home_dir(), &self.composer_location(),
+        )).flatten()
+    }
+
     fn apply_fresh_defaults(&mut self) {
+        // 設定で既定の承認方法を決めていればそちらを優先する。
+        self.restore_last_permission();
         if self.new_thread.remote.is_some() { return; }
-        let defaults = &self.frame_data().defaults;
+        let defaults = self.frame_data().defaults.clone();
         let permission = (!defaults.permission.is_empty()).then(|| defaults.permission_mode());
-        let choice = self.composer_provider().map(|provider| defaults.provider(provider.as_str(), &self.models));
+        let provider = self.composer_provider();
+        let choice = provider.as_ref().map(|provider| defaults.provider(provider.as_str(), &self.models));
         if let Some(permission) = permission {
             self.composer.permission = permission;
         }
@@ -1583,16 +1916,24 @@ impl RootView {
             if let Some(effort) = choice.effort {
                 self.composer.effort = (!effort.is_empty()).then(|| parse_reasoning_effort(effort));
             }
-            if let Some(account) = choice.account.filter(|_| self.composer_location() == Location::Native) {
-                self.new_thread.account_profile = (!account.is_empty()).then_some(account);
+            if self.composer_provider().is_some_and(|id| id.as_str() == "claude") {
+                self.new_thread.account_profile = self.fresh_claude_account();
+            } else if self.new_thread.remote.is_none() && self.composer_location() == Location::Native {
+                if let Some(provider) = provider {
+                    self.new_thread.account_profile = hisyocode_core::account_profiles::launch_choice_from(
+                        &defaults, &self.fill.prefs,
+                        &hisyocode_core::account_profiles::last_launches(&hisyocode_core::sys::home_dir()),
+                        provider.as_str(), &self.composer_location(),
+                    );
+                }
             }
         }
     }
 
     pub(super) fn open_workspace_thread(&mut self, id: u64) -> Result<(), String> {
-        let workspace = self.workspaces.get(id).cloned().ok_or("ワークスペースが見つからない")?;
+        let workspace = self.workspaces.get(id).cloned().ok_or("ワークスペースが見つかりません")?;
         if workspace.remote.as_ref().is_some_and(|id| !self.remotes.iter().any(|remote| &remote.remote.id == id)) {
-            return Err("つないだ PC が見つからない".into());
+            return Err("つないだ PC が見つかりません".into());
         }
         self.open_new_thread()?;
         let saved = self.fill.prefs.new_thread.clone();
@@ -1608,6 +1949,8 @@ impl RootView {
                 self.new_thread.provider = saved.provider;
                 self.composer.set_model(saved.model.filter(|id| self.current_model_exists(id)));
                 self.composer.effort = saved.effort.map(parse_reasoning_effort);
+                self.composer.service_tier = saved.service_tier;
+                self.composer.ultracode = saved.ultracode;
                 self.composer.permission = saved.permission;
             }
         }
@@ -1618,15 +1961,20 @@ impl RootView {
     }
 
     pub(crate) fn close_new_thread(&mut self) {
+        self.claim_thread_draft();
         self.attachment_jobs.reset();
         if self.new_thread.open {
             self.selection_revision += 1;
         }
-        if let Some(previous) = self.new_thread.previous_composer.take() {
+        if let Some(mut previous) = self.new_thread.previous_composer.take() {
+            // 下書きはスレッドごとに入れ替えるので、ここでは設定だけを戻す。
+            previous.set_draft(std::mem::take(&mut self.composer.draft));
+            previous.attachments = std::mem::take(&mut self.composer.attachments);
             self.composer = previous;
         }
         self.new_thread.open = false;
         self.new_thread.waiting_default_permission = false;
+        self.sync_thread_draft();
         if let Some(key) = self.displayed_key() {
             self.restore_failed_fresh_draft(&key);
         }
@@ -1648,6 +1996,11 @@ impl RootView {
         self.new_thread.cwd = folder;
         self.remember_fresh_folder();
         if self.composer_provider() != previous {
+            self.new_thread.account_profile = if self.composer_provider().is_some_and(|id| id.as_str() == "claude") {
+                self.fresh_claude_account()
+            } else {
+                None
+            };
             self.composer.set_model(None);
             self.composer.effort = None;
         }
@@ -1707,6 +2060,8 @@ impl RootView {
             provider: self.composer_provider().or_else(|| self.new_thread.provider.clone()),
             model: self.composer.model.clone(),
             effort: self.composer.effort.as_ref().map(reasoning_effort_id),
+            service_tier: self.composer.service_tier,
+            ultracode: self.composer.ultracode,
             permission: self.composer.permission.clone(),
         };
         if self.fill.prefs.new_thread.as_ref() == Some(&choice) { return; }
@@ -1726,10 +2081,14 @@ impl RootView {
             let provider = self.composer_provider().or_else(|| self.new_thread.provider.clone());
             self.new_thread.workspace = None;
             self.new_thread.account_profile = None;
+            self.new_thread.provider_accounts.clear();
             self.new_thread.remote = remote;
             self.new_thread.location = location;
             self.new_thread.provider = provider;
             let target = self.composer_location();
+            if self.composer_provider().is_some_and(|id| id.as_str() == "claude") {
+                self.new_thread.account_profile = self.fresh_claude_account();
+            }
             let recent = self.fill.prefs.last_folder.as_ref()
                 .filter(|last| last.remote == self.new_thread.remote && last.location == target);
             self.new_thread.cwd = recent.map(|last| last.cwd.clone()).unwrap_or_default();
@@ -1762,31 +2121,42 @@ impl RootView {
     fn fresh_start_params(&self) -> Result<(ProviderId, StartParams), String> {
         let cwd = self.new_thread.cwd.trim();
         if cwd.is_empty() {
-            return Err("フォルダを選ぶ".into());
+            return Err("フォルダを選んでください".into());
         }
         if self.new_thread.remote.is_some()
             && !self.fresh_remote().is_some_and(RemotePanel::connected)
         {
-            return Err("つながらない".into());
+            return Err("つながりません".into());
         }
         let provider = self
             .composer_provider()
-            .ok_or("選べるプロバイダーがない")?;
+            .ok_or("選べるプロバイダーがありません")?;
         let permission = self
             .composer_permissions()
             .into_iter()
             .find(|mode| *mode == self.composer.permission)
             .unwrap_or(PermissionMode::Supervised);
+        let speed = self.fresh_speed();
+        let mut model = self.composer.model.clone().filter(|id| self.current_model_exists(id));
+        if model.is_none() && speed.and_then(CodexSpeed::tier_id).is_some() {
+            model = self.current_model().map(|model| model.id.clone());
+        }
         let params = StartParams {
-            account_profile: self.new_thread.account_profile.clone().filter(|_| {
-                hisyocode_core::account_profiles::supported(provider.as_str()) && self.new_thread.remote.is_none()
-            }),
+            account_profile: if provider.as_str() == "claude" {
+                self.fresh_claude_account()
+            } else {
+                self.new_thread.account_profile.clone().filter(|_| {
+                    self.new_thread.provider.as_ref() == Some(&provider) && self.new_thread.remote.is_none()
+                        && hisyocode_core::account_profiles::supported(provider.as_str())
+                })
+            },
             cwd: PathBuf::from(cwd),
             additional_folders: self.composer_additional_folders(&provider, cwd),
-            model: self.composer.model.clone().filter(|id| self.current_model_exists(id)),
+            model,
             permission_mode: permission,
             initial_prompt: None,
             resume_native_id: None,
+            service_tier: speed,
             fork_from_native_id: None,
             effort: self.chosen_effort().filter(|effort| {
                 self.current_model().is_some_and(|model| {
@@ -1815,19 +2185,28 @@ impl RootView {
         let attachments = self.composer.attachments.clone();
         let images = self.composer_images()?;
         if parse_slash(&draft).is_some() {
-            return Err("起動中のスレッドで使える".into());
+            return Err("起動中のスレッドで使えます".into());
         }
+        let ultracode = self.fresh_ultracode();
         if let Some(remote) = self.fresh_remote() {
             let agent = remote.agent();
             let remote_id = remote.remote.id.clone();
             self.queue_remote(move || {
                 let thread = agent.start(&provider, params.clone())?;
-                let sent = LivePanel::send_input(&agent, &thread, &text, &images);
+                let options = TurnOptions { ultracode, service_tier: params.service_tier, ..TurnOptions::default() };
+                let sent = LivePanel::send_input_with_options(&agent, &thread, &text, &images, &options);
                 Ok(Box::new(move |root| {
                     root.fresh_starting = false;
                     let key = ThreadKey(format!("@{remote_id}:{}", thread.0));
                     root.save_thread_permission(key.clone(), params.permission_mode);
-                    let workspace_result = root.record_workspace(workspace, key);
+                    if let Some(effort) = params.effort.as_ref() {
+                        root.save_thread_model_effort(key.clone(), None, Some(effort.clone()));
+                    }
+                    if let Some(speed) = params.service_tier { root.save_thread_speed(key.clone(), speed); }
+                    if let Some(on) = ultracode {
+                        root.save_thread_ultracode(key.clone(), on);
+                    }
+                    let workspace_result = root.record_workspace(workspace, key.clone());
                     if let Some(effort) = params.effort {
                         root.launched_efforts.insert(thread.0.clone(), effort);
                     }
@@ -1835,6 +2214,7 @@ impl RootView {
                         let same_draft = root.composer.draft == draft
                             && root.composer.attachments == attachments;
                         root.finish_fresh_thread();
+                        root.adopt_thread_draft(key);
                         root.select_remote(remote_id, thread);
                         if sent.is_ok() && same_draft {
                             root.composer.take_sent()?;
@@ -1842,6 +2222,8 @@ impl RootView {
                                 root.open_new_thread()?;
                             }
                         }
+                    } else if sent.is_ok() {
+                        root.discard_sent_fresh_draft(&PromptStash { draft, attachments });
                     }
                     sent.and(workspace_result)
                 }))
@@ -1858,12 +2240,16 @@ impl RootView {
         } else {
             None
         };
-        let supervisor = self.live.supervisor_handle().ok_or("スレッドを開始できない")?;
+        let supervisor = self.live.supervisor_handle().ok_or("スレッドを開始できません")?;
         let id = supervisor.reserve_thread_id();
         let meta = Self::fresh_thread_meta(&id, &provider, &params);
         let mut preview = hisyocode_core::event_replay::session_from_events(&id.0, Some(&meta), &[]);
         preview.started_at = Some(self.sidebar.now_ms);
         let key = ThreadKey::of(&preview);
+        if let Some(speed) = params.service_tier { self.save_thread_speed(key.clone(), speed); }
+        if let Some(on) = ultracode {
+            self.save_thread_ultracode(key.clone(), on);
+        }
         self.fresh_launches.insert(key.clone(), FreshLaunch { preview, workspace, state: FreshLaunchState::Starting });
         self.remember_fresh_folder();
         self.finish_fresh_thread();
@@ -1877,11 +2263,11 @@ impl RootView {
             return Err("ブランチを切り替え中".into());
         }
         if parse_slash(&self.composer.draft).is_some() {
-            return Err("起動中のスレッドで使える".into());
+            return Err("起動中のスレッドで使えます".into());
         }
         let FreshLaunchState::Failed { request, .. } = &self.fresh_launches[&key].state else { return Ok(()) };
         let request = *request.clone();
-        let supervisor = self.live.supervisor_handle().ok_or("スレッドを開始できない")?;
+        let supervisor = self.live.supervisor_handle().ok_or("スレッドを開始できません")?;
         let text = self.composer.prompt_text();
         let images = self.composer_images()?;
         self.submit_local_fresh(key, supervisor, request, text, images, open_new)
@@ -1900,7 +2286,12 @@ impl RootView {
         self.list.upsert_provisional(&key, launch.preview.clone());
         self.select_key(&key);
         let pending = self.show_pending_prompt(&key, &text, &images, false);
-        let options = TurnOptions { send_id: self.track_pending_send(&key, pending), ..TurnOptions::default() };
+        let options = TurnOptions {
+            send_id: self.track_pending_send(&key, pending),
+            service_tier: request.params.service_tier,
+            ultracode: self.thread_turn_options(&key).ultracode,
+            ..TurnOptions::default()
+        };
         let client = self.live.client();
         let job = move || -> Result<RemoteCompletion, String> {
             let result = (|| {
@@ -1936,6 +2327,14 @@ impl RootView {
                 }
                 launch.state = FreshLaunchState::Sent;
                 let workspace = launch.workspace;
+                if root.desktop_services && request.params.location == Location::Native {
+                    hisyocode_core::account_profiles::remember_launch(
+                        &hisyocode_core::sys::home_dir(),
+                        &request.provider.0,
+                        &request.params.location,
+                        request.params.account_profile.as_deref(),
+                    );
+                }
                 let workspace_result = root.record_local_fresh_launch(&id, key, request.provider, request.params, workspace);
                 if !root.desktop_services {
                     root.live.refresh();
@@ -1989,7 +2388,7 @@ impl RootView {
         }
     }
 
-    fn fresh_thread_meta(
+    pub(super) fn fresh_thread_meta(
         id: &ThreadId, provider: &ProviderId, params: &StartParams,
     ) -> hisyocode_core::event_replay::ThreadMeta {
         hisyocode_core::event_replay::ThreadMeta {
@@ -2026,6 +2425,9 @@ impl RootView {
         }
         let meta = Self::fresh_thread_meta(id, &provider, &params);
         self.save_thread_permission(key.clone(), params.permission_mode);
+        if let Some(effort) = params.effort {
+            self.save_thread_model_effort(key.clone(), None, Some(effort));
+        }
         self.provisional_owned.insert(id.0.clone(), meta);
         self.record_workspace(workspace, key)
     }
@@ -2119,7 +2521,7 @@ fn reasoning_effort_id(effort: &hisyocode_core::session::ReasoningEffort) -> Str
     .to_string()
 }
 
-fn parse_reasoning_effort(effort: String) -> hisyocode_core::session::ReasoningEffort {
+pub(crate) fn parse_reasoning_effort(effort: String) -> hisyocode_core::session::ReasoningEffort {
     use hisyocode_core::session::ReasoningEffort::*;
     match effort.as_str() {
         "minimal" => Minimal,
@@ -2131,9 +2533,17 @@ fn parse_reasoning_effort(effort: String) -> hisyocode_core::session::ReasoningE
     }
 }
 
+/// Claude CLI の ultracode は xhigh + ワークフローなので、xhigh を使えるモデルだけで切り替えられる。
+pub(super) fn supports_ultracode(provider: &str, model: &Model) -> bool {
+    provider == "claude" && model.efforts.iter().any(|level| level == "xhigh")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 前回の Claude アカウントはテスト間で共有するホームに保存されるので、選び直すテストは順に流す。
+    static CLAUDE_ACCOUNT_CHOICE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     use hisyocode_core::agent::FakeScript;
     use hisyocode_core::model_catalog::{ModelList, ModelState};
 
@@ -2265,6 +2675,35 @@ mod tests {
     }
 
     #[test]
+    fn reopened_claude_session_restores_effort_and_keeps_explicit_permission() {
+        use hisyocode_core::{session::{AgentKind, SessionId}, ui_prefs::NewThreadChoice};
+        let mut session = hisyocode_core::event_replay::session_from_events("h-claude", None, &[]);
+        session.id = SessionId("h-claude".into());
+        session.agent = AgentKind::Claude;
+        let key = ThreadKey::of(&session);
+        let mut before = RootView::with_sessions(vec![session.clone()]);
+        before.save_thread_model_effort(key.clone(), Some("opus".into()), Some("high".into()));
+        before.save_thread_permission(key.clone(), PermissionMode::Supervised);
+        let saved = serde_json::to_string(&before.sidebar.store).unwrap();
+
+        let mut after = RootView::with_sessions(vec![session]);
+        after.list.select(0);
+        after.fill.prefs.new_thread = Some(NewThreadChoice {
+            account_profile: None, location: Location::Native, remote: None,
+            provider: Some(ProviderId("claude".into())), model: None, effort: None, service_tier: None, ultracode: false,
+            permission: PermissionMode::Auto,
+        });
+        assert_eq!(after.current_permission(), PermissionMode::Auto);
+        assert_eq!(after.thread_turn_options(&key).permission_mode, Some(PermissionMode::Auto));
+
+        after.sidebar.store = serde_json::from_str(&saved).unwrap();
+        assert_eq!(after.current_permission(), PermissionMode::Supervised);
+        assert_eq!(after.current_model_id().as_deref(), Some("opus"));
+        assert_eq!(after.chosen_effort().as_deref(), Some("high"));
+        assert_eq!(after.thread_turn_options(&key).effort.as_deref(), Some("high"));
+    }
+
+    #[test]
     fn reopened_wsl_model_uses_the_catalog_display_name() {
         use hisyocode_core::session::{AgentKind, SessionId};
         let location = Location::Wsl { distro: "Ubuntu".into() };
@@ -2328,6 +2767,7 @@ mod tests {
 
     #[gpui::test]
     fn account_profile_picker_sets_launch_and_saved_thread(cx: &mut gpui::TestAppContext) {
+        let _choice = CLAUDE_ACCOUNT_CHOICE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         for (provider_name, selector) in [("codex", "codex-profile-2"), ("claude", "claude-profile-2")] {
             let home = hisyocode_core::sys::home_dir();
             let profiles = home.join(".hisyocode").join(format!("{provider_name}-profiles"));
@@ -2366,7 +2806,164 @@ mod tests {
                 ).unwrap();
                 assert_eq!(restored.account_profile, params.account_profile);
             });
+            if provider_name == "claude" {
+                assert_eq!(hisyocode_core::account_profiles::last_claude(&home, &Location::Native).as_deref(), Some("work"));
+                let normal = cx.debug_bounds("claude-profile-0").unwrap();
+                cx.simulate_click(normal.center(), gpui::Modifiers::default());
+                assert_eq!(hisyocode_core::defaults::load(&home).providers["claude"].account.as_deref(), Some(""));
+                assert_eq!(hisyocode_core::event_replay::load_meta(&home, "h-profile-claude").unwrap().account_profile.as_deref(), Some("work"));
+            }
         }
+    }
+
+    #[test]
+    fn provider_switch_restores_saved_account_for_the_selected_provider() {
+        use hisyocode_core::ui_prefs::NewThreadChoice;
+
+        let home = hisyocode_core::sys::home_dir();
+        let mut root = RootView::with_sessions(vec![]);
+        root.live = fake_live();
+        root.live.providers.push(hisyocode_core::agent::ProviderInfo {
+            id: ProviderId("claude".into()),
+            ..root.live.providers[0].clone()
+        });
+        root.fill.prefs.new_thread = Some(NewThreadChoice {
+            service_tier: None,
+            account_profile: Some("work".into()),
+            location: Location::Native,
+            remote: None,
+            provider: Some(ProviderId("codex".into())),
+            model: Some("gpt".into()),
+            effort: Some("medium".into()),
+            ultracode: false,
+            permission: PermissionMode::Auto,
+        });
+        root.refresh.frame.defaults.providers.insert("codex".into(), hisyocode_core::defaults::ProviderDefaults {
+            account: Some("other".into()),
+            ..Default::default()
+        });
+        root.open_new_thread().unwrap();
+        root.new_thread.cwd = home.display().to_string();
+        catalog(&mut root, "claude", Location::Native, vec![model("opus", "Opus", true)]);
+        catalog(&mut root, "codex", Location::Native, vec![model("gpt", "GPT", true)]);
+        root.open_model_picker();
+
+        root.activate_model_row(0, PickerRow::Model(ModelRow {
+            provider: ProviderId("claude".into()),
+            model: model("opus", "Opus", true),
+            favorite: false,
+        }));
+        assert_eq!(root.new_thread.account_profile, None);
+        root.activate_model_row(0, PickerRow::Model(ModelRow {
+            provider: ProviderId("codex".into()),
+            model: model("gpt", "GPT", true),
+            favorite: false,
+        }));
+        assert_eq!(root.new_thread.account_profile.as_deref(), Some("work"));
+    }
+
+    #[gpui::test]
+    fn account_picker_moves_an_existing_conversation_to_another_account(cx: &mut gpui::TestAppContext) {
+        let _choice = CLAUDE_ACCOUNT_CHOICE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        use hisyocode_core::session::AgentKind;
+        let home = hisyocode_core::sys::home_dir();
+        let profiles = home.join(".hisyocode/claude-profiles");
+        for name in ["personal", "work"] { std::fs::create_dir_all(profiles.join(name)).unwrap(); }
+        hisyocode_core::account_profiles::AccountHome::for_location(&home, &Location::Native).unwrap()
+            .set_label("claude", Some("work"), "仕事用").unwrap();
+        let native = "7d1c2f4e-5a6b-4c8d-9e0f-1a2b3c4d5e6f";
+        let cwd = home.join("switch-account-project");
+        let project: String = cwd.to_string_lossy().chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+        let claude = hisyocode_core::provider_paths::ProviderPaths::native(&home).claude().to_owned();
+        let transcript = claude.join("projects").join(&project).join(format!("{native}.jsonl"));
+        std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        std::fs::write(&transcript, "{\"type\":\"user\"}\n").unwrap();
+        let thread = ThreadId("h-switch-account".into());
+        let meta = hisyocode_core::event_replay::ThreadMeta {
+            account_profile: None, thread_id: thread.0.clone(), agent: "claude".into(),
+            cwd: Some(cwd.to_string_lossy().into_owned()), location: Some(Location::Native), title: None,
+            native_session_id: Some(native.into()), model: None, parent: None,
+        };
+        hisyocode_core::event_replay::save_meta(&home, &meta).unwrap();
+        let mut session = hisyocode_core::event_replay::session_from_events(&thread.0, Some(&meta), &[]);
+        session.id.0 = thread.0.clone();
+        session.agent = AgentKind::Claude;
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(vec![session.clone()]);
+            let mut script = FakeScript::new(native);
+            script.provider_id = Some("claude".into());
+            root.live = LivePanel::fake(script);
+            root.list.select(0);
+            catalog(&mut root, "claude", Location::Native, vec![model("ready", "Ready", true)]);
+            root.open_model_picker();
+            root
+        });
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.update(crate::ui_diagnostics::draw_for_bounds);
+            cx.run_until_parked();
+            cx.update(crate::ui_diagnostics::draw_for_bounds);
+        };
+        draw(cx);
+        view.read_with(cx, |root, _| assert_eq!(root.account_label("claude", Some("work")), "仕事用"));
+        let work = cx.debug_bounds("claude-profile-2").expect("accounts in an existing thread");
+        cx.simulate_click(work.center(), gpui::Modifiers::default());
+        let saved = hisyocode_core::event_replay::load_meta(&home, &thread.0).unwrap();
+        assert_eq!(saved.account_profile.as_deref(), Some("work"));
+        let copied = profiles.join("work/projects").join(&project).join(format!("{native}.jsonl"));
+        assert_eq!(std::fs::read(&copied).unwrap(), std::fs::read(&transcript).unwrap());
+        let (params, _) = hisyocode_core::event_replay::owned_start_params(
+            &home, &thread, &session, PermissionMode::Supervised, &Default::default(), true,
+        ).unwrap();
+        assert_eq!(params.account_profile.as_deref(), Some("work"));
+        assert_eq!(params.resume_native_id.as_deref(), Some(native));
+
+        // The next send resumes with the new account. Switching back stops that process first.
+        view.update(cx, |root, _| {
+            let client = root.live.client();
+            LivePanel::resume_session_in(client.as_ref(), &home, &session, &Default::default(), PermissionMode::Supervised).unwrap();
+            let supervisor = root.live.supervisor_handle().unwrap();
+            assert_eq!(supervisor.start_meta(&thread).unwrap().1.account_profile.as_deref(), Some("work"));
+            assert_eq!(root.picker.thread_account.as_ref().unwrap().current.as_deref(), Some("work"));
+        });
+        draw(cx);
+        let default = cx.debug_bounds("claude-profile-0").unwrap();
+        cx.simulate_click(default.center(), gpui::Modifiers::default());
+        view.read_with(cx, |root, _| {
+            let supervisor = root.live.supervisor_handle().unwrap();
+            assert!(supervisor.status(&thread).unwrap().is_exited());
+            assert!(supervisor.start_meta(&thread).unwrap().1.account_profile.is_none());
+            assert!(root.last_error.is_none());
+        });
+        assert!(hisyocode_core::event_replay::load_meta(&home, &thread.0).unwrap().account_profile.is_none());
+
+        // A missing record keeps the account.
+        std::fs::remove_file(&transcript).unwrap();
+        std::fs::remove_file(&copied).unwrap();
+        let work = cx.debug_bounds("claude-profile-2").unwrap();
+        cx.simulate_click(work.center(), gpui::Modifiers::default());
+        view.read_with(cx, |root, _| {
+            assert_eq!(root.last_error.as_deref(), Some("Claude の会話ファイルが見つかりません"));
+        });
+        assert!(hisyocode_core::event_replay::load_meta(&home, &thread.0).unwrap().account_profile.is_none());
+    }
+
+    #[test]
+    fn effort_is_blank_when_the_model_reports_no_default() {
+        let mut root = RootView::with_sessions(vec![]);
+        root.open_new_thread().unwrap();
+        root.new_thread.provider = Some(ProviderId("claude".into()));
+        // Claude はモデルの既定の思考量を返さない。
+        catalog(&mut root, "claude", Location::Native, vec![model("opus", "Opus 5.5", true)]);
+        assert_eq!(root.current_effort(), None);
+        assert_eq!(root.displayed_effort().as_deref(), Some(""));
+        root.composer.effort = Some(parse_reasoning_effort("high".into()));
+        assert_eq!(root.displayed_effort().as_deref(), Some("high"));
+        let mut root = RootView::with_sessions(vec![]);
+        root.open_new_thread().unwrap();
+        root.new_thread.provider = Some(ProviderId("claude".into()));
+        catalog(&mut root, "claude", Location::Native, vec![Model { efforts: Vec::new(), ..model("haiku", "Haiku", true) }]);
+        assert_eq!(root.displayed_effort(), None);
     }
 
     #[test]
@@ -2436,13 +3033,16 @@ mod tests {
         for (light, width) in [(false, 1024.), (true, 520.)] {
             cx.simulate_resize(gpui::size(px(width), px(720.)));
             view.update(cx, |root, _| root.settings.light = light);
-            cx.update(|window, cx| window.draw(cx).clear());
+            let control_height = cx.update(|window, cx| {
+                window.draw(cx).clear();
+                crate::theme::CONTROL_H.to_pixels(window.rem_size())
+            });
             let place = cx.debug_bounds("model-picker-place").unwrap();
             let mut rows = ["picker-provider-agy", "picker-provider-claude", "picker-provider-codex"]
                 .map(|id| cx.debug_bounds(id).unwrap());
             rows.sort_by(|a, b| a.top().partial_cmp(&b.top()).unwrap());
             for row in rows {
-                assert_eq!(row.size.height, px(42.));
+                assert_eq!(row.size.height, control_height);
                 assert!(row.top() >= place.bottom());
             }
             assert!(rows.windows(2).all(|pair| pair[0].bottom() <= pair[1].top()));
@@ -2493,7 +3093,7 @@ mod tests {
             },
             ProviderTab {
                 id: devin,
-                disabled: Some("利用できない".into()),
+                disabled: Some("利用できません".into()),
                 missing: false,
             },
             ProviderTab {
@@ -2650,6 +3250,133 @@ mod tests {
     }
 
     #[test]
+    fn codex_speed_is_restored_for_the_addressed_thread() {
+        let mut codex = hisyocode_core::event_replay::session_from_events("c", None, &[]);
+        codex.agent = AgentKind::Codex;
+        let mut claude = codex.clone();
+        claude.agent = AgentKind::Claude;
+        let codex_key = ThreadKey::of(&codex);
+        let claude_key = ThreadKey::of(&claude);
+        let sessions = vec![codex, claude];
+        let mut root = RootView::with_sessions(sessions.clone());
+        root.save_thread_speed(codex_key.clone(), CodexSpeed::Priority);
+        let saved = serde_json::to_vec(&root.sidebar.store).unwrap();
+        let mut reopened = RootView::with_sessions(sessions);
+        reopened.sidebar.store = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(reopened.thread_turn_options(&codex_key).service_tier, Some(CodexSpeed::Priority));
+        assert_eq!(reopened.thread_turn_options(&claude_key).service_tier, None);
+    }
+
+    #[test]
+    fn codex_speed_picker_is_independent_and_provider_scoped() {
+        let mut root = RootView::with_sessions(vec![]);
+        root.live = fake_live();
+        root.live.providers.push(hisyocode_core::agent::ProviderInfo {
+            id: ProviderId("claude".into()), ..root.live.providers[0].clone()
+        });
+        root.open_new_thread().unwrap();
+        root.new_thread.cwd = "/tmp".into();
+        let supported = Model {
+            efforts: vec!["high".into()], default_effort: Some("high".into()),
+            service_tiers: vec![CodexSpeed::Priority, CodexSpeed::Ultrafast],
+            ..model("supported", "Supported", true)
+        };
+        catalog(&mut root, "codex", Location::Native, vec![supported.clone(), model("plain", "Plain", false)]);
+        catalog(&mut root, "claude", Location::Native, vec![supported.clone()]);
+        root.open_model_picker();
+        for (provider, id) in [("codex", "supported"), ("codex", "plain"), ("claude", "supported")] {
+            root.browse_provider(Some(ProviderId(provider.into())));
+            complete_model_picker_fixture(&mut root, ModelPrefs::default());
+            let rows = root.picker_rows(&root.composer_provider_tabs(), &ModelPrefs::default());
+            let (index, row) = rows.iter().enumerate().find_map(|(index, row)| match row {
+                PickerRow::Model(row) if row.model.id == id => Some((index, row.clone())),
+                _ => None,
+            }).unwrap();
+            assert!(root.activate_model_row(index, PickerRow::Model(row.clone())));
+            if provider == "codex" && id == "supported" { root.pick_model_effort(index, &row, 0); }
+            for speed in [CodexSpeed::Normal, CodexSpeed::Priority, CodexSpeed::Ultrafast] {
+                root.pick_speed(index, &row, speed);
+                let (_, params) = root.fresh_start_params().unwrap();
+                assert_eq!(params.model.as_deref(), Some(id));
+                if provider == "codex" && id == "supported" {
+                    assert_eq!(params.service_tier, Some(speed));
+                    assert_eq!(params.effort.as_deref(), Some("high"));
+                    assert_eq!(root.fill.prefs.new_thread.as_ref().unwrap().service_tier, Some(speed));
+                } else {
+                    assert_eq!(params.service_tier, None);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ultracode_is_a_toggle_kept_across_effort_changes_on_claude_xhigh_models() {
+        let mut root = RootView::with_sessions(vec![]);
+        root.live = fake_live();
+        let claude = ProviderId("claude".into());
+        root.live.providers.push(hisyocode_core::agent::ProviderInfo {
+            id: claude.clone(),
+            ..root.live.providers[0].clone()
+        });
+        root.open_new_thread().unwrap();
+        let fixture = |id, levels: &[&str]| Model {
+            efforts: levels.iter().map(|level| (*level).into()).collect(),
+            default_effort: Some("high".into()),
+            ..model(id, id, false)
+        };
+        catalog(&mut root, "claude", Location::Native, vec![
+            fixture("opus", &["low", "medium", "high", "xhigh", "max"]),
+            fixture("sonnet", &["low", "medium", "high", "max"]),
+        ]);
+        root.open_model_picker();
+        root.browse_provider(Some(claude));
+        complete_model_picker_fixture(&mut root, ModelPrefs::default());
+        let rows = root.picker_rows(&root.composer_provider_tabs(), &ModelPrefs::default());
+        let (index, row) = rows.iter().enumerate().find_map(|(index, row)| match row {
+            PickerRow::Model(row) if row.model.id == "opus" => Some((index, row.clone())),
+            _ => None,
+        }).unwrap();
+        assert!(!row.model.efforts.contains(&"ultracode".into()));
+
+        root.toggle_model_ultracode(index, &row);
+        assert_eq!(root.current_model_id().as_deref(), Some("opus"));
+        assert!(root.displayed_ultracode());
+        root.pick_model_effort(index, &row, 4);
+        assert_eq!(root.chosen_effort().as_deref(), Some("max"));
+        assert!(root.displayed_ultracode(), "思考量を変えても ultracode は保つ");
+        assert_eq!(root.fresh_ultracode(), Some(true));
+        assert_eq!(root.fill.prefs.new_thread.as_ref().map(|choice| choice.ultracode), Some(true));
+
+        let sonnet = rows.iter().enumerate().find_map(|(index, row)| match row {
+            PickerRow::Model(row) if row.model.id == "sonnet" => Some((index, row.clone())),
+            _ => None,
+        }).unwrap();
+        root.activate_model_row(sonnet.0, PickerRow::Model(sonnet.1));
+        assert!(!root.ultracode_available());
+        assert!(!root.displayed_ultracode());
+        assert_eq!(root.fresh_ultracode(), None);
+
+        root.activate_model_row(index, PickerRow::Model(row.clone()));
+        root.toggle_model_ultracode(index, &row);
+        assert!(!root.displayed_ultracode());
+    }
+
+    #[test]
+    fn thread_ultracode_is_saved_and_sent_with_every_turn() {
+        let mut root = RootView::with_sessions(vec![]);
+        let key = ThreadKey("t".into());
+        root.save_thread_ultracode(key.clone(), true);
+        assert_eq!(root.thread_turn_options(&key).ultracode, Some(true));
+        root.turn_options.insert(key.clone(), TurnOptions { effort: Some("low".into()), ..TurnOptions::default() });
+        assert_eq!(root.thread_turn_options(&key).ultracode, Some(true), "思考量を変えても保つ");
+        assert_eq!(root.thread_turn_options(&key).effort.as_deref(), Some("low"));
+        let saved = serde_json::to_string(&root.sidebar.store).unwrap();
+        let mut after = RootView::with_sessions(vec![]);
+        after.sidebar.store = serde_json::from_str(&saved).unwrap();
+        assert_eq!(after.thread_turn_options(&key).ultracode, Some(true));
+    }
+
+    #[test]
     fn favorite_models_stay_in_their_environment_and_are_first_in_their_provider() {
         let mut root = RootView::with_sessions(vec![]);
         root.live = fake_live();
@@ -2744,6 +3471,39 @@ mod tests {
     }
 
     #[test]
+    fn new_thread_starts_with_the_last_picked_permission_after_restart() {
+        let home = hisyocode_core::sys::home_dir().join(format!("last-permission-{}", std::process::id()));
+        let thread = super::super::tests::session("picked", "既存", hisyocode_core::session::TurnStatus::Completed);
+        let mut root = RootView::with_sessions(vec![thread.clone()]);
+        root.list.select(0);
+        assert_eq!(root.current_permission(), PermissionMode::Supervised);
+        assert!(root.composer_permissions().contains(&PermissionMode::AutoReview));
+        // 既存スレッドで選んでも、新規スレッドの初期値として覚える。
+        root.set_composer_permission(PermissionMode::AutoReview);
+        assert_eq!(root.fill.prefs.last_permission("codex"), Some(PermissionMode::AutoReview));
+        root.open_new_thread().unwrap();
+        assert_eq!(root.current_permission(), PermissionMode::AutoReview);
+        root.set_composer_permission(PermissionMode::FullAccess);
+        root.close_new_thread();
+        // 既存スレッドは自分の権限のまま。
+        assert_eq!(root.current_permission(), PermissionMode::AutoReview);
+        hisyocode_core::ui_prefs::save(&home, &root.fill.prefs).unwrap();
+
+        let mut reopened = RootView::with_sessions(vec![thread]);
+        reopened.fill.prefs = hisyocode_core::ui_prefs::load(&home);
+        reopened.list.select(0);
+        reopened.open_new_thread().unwrap();
+        assert_eq!(reopened.current_permission(), PermissionMode::FullAccess);
+        reopened.close_new_thread();
+
+        // 設定で既定を決めていればそちらが勝つ。
+        reopened.refresh.frame.defaults.set_permission_mode(PermissionMode::AutoEdits);
+        reopened.open_new_thread().unwrap();
+        assert_eq!(reopened.current_permission(), PermissionMode::AutoEdits);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
     fn cancelling_a_fresh_thread_restores_the_selected_chat_and_its_draft() {
         let session = super::super::tests::session("previous", "前のスレッド", hisyocode_core::session::TurnStatus::Completed);
         let mut root = RootView::with_sessions(vec![session]);
@@ -2757,6 +3517,46 @@ mod tests {
         root.handle_key("escape").unwrap();
         assert_eq!(root.displayed_key(), previous);
         assert_eq!(root.composer.draft, "前の下書き");
+    }
+
+    #[test]
+    fn composer_draft_stays_with_each_thread() {
+        use hisyocode_core::session::TurnStatus;
+        let mut root = RootView::with_sessions(vec![
+            super::super::tests::session("a", "A", TurnStatus::Completed),
+            super::super::tests::session("b", "B", TurnStatus::Completed),
+        ]);
+        let a = ThreadKey::of(&root.list.sessions[0]);
+        let b = ThreadKey::of(&root.list.sessions[1]);
+        let image = Attachment { path: PathBuf::from("/tmp/a.png"), bytes: 1 };
+        root.select_key(&a);
+        root.type_text("Aの下書き");
+        root.composer.attachments.push(image.clone());
+
+        root.select_key(&b);
+        assert_eq!(root.displayed_key(), Some(b.clone()));
+        assert!(root.composer.draft.is_empty());
+        assert!(root.composer.attachments.is_empty());
+        root.type_text("Bの下書き");
+
+        root.select_key(&a);
+        assert_eq!(root.composer.draft, "Aの下書き");
+        assert_eq!(root.composer.attachments, vec![image]);
+
+        root.handle_key("ctrl-n").unwrap();
+        assert!(root.composer.draft.is_empty());
+        assert!(root.composer.attachments.is_empty());
+        root.type_text("新規の下書き");
+        root.select_key(&b);
+        assert_eq!(root.composer.draft, "Bの下書き");
+        root.composer.take_sent().unwrap();
+
+        root.handle_key("ctrl-n").unwrap();
+        assert_eq!(root.composer.draft, "新規の下書き");
+        root.select_key(&b);
+        assert!(root.composer.draft.is_empty());
+        root.select_key(&a);
+        assert_eq!(root.composer.draft, "Aの下書き");
     }
 
     #[test]
@@ -2975,7 +3775,11 @@ mod tests {
             vec![model("gpt-6", "GPT 6", true)],
         );
         root.handle_key("ctrl-n").unwrap();
-        assert_eq!(root.handle_key("enter"), Err("空".into()));
+        // 空の入力欄で Enter を押しても、エラーを出さずに何もしない。
+        assert_eq!(root.handle_key("enter"), Ok(()));
+        assert_eq!(root.handle_key("ctrl-shift-enter"), Ok(()));
+        assert!(root.last_error.is_none());
+        assert!(root.new_thread.open);
         let folder = std::env::temp_dir();
         root.open_folder_picker();
         root.select_browser_folder(folder.to_str().unwrap().to_owned());

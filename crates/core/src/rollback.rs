@@ -22,11 +22,11 @@ pub fn conversation(caps: Capabilities, provider: &str) -> Result<(), String> {
     }
     if !caps.rollback {
         return Err(format!(
-            "{provider} は会話の巻き戻しに対応していない"
+            "{provider} は会話の巻き戻しに対応していません"
         ));
     }
     Err(format!(
-        "{provider} に公式の巻き戻し手順がない"
+        "{provider} に公式の巻き戻し手順がありません"
     ))
 }
 
@@ -37,13 +37,13 @@ mod tests {
     #[test]
     fn refuses_when_the_provider_does_not_declare_rollback() {
         let err = conversation(Capabilities::none(), "opencode").unwrap_err();
-        assert_eq!(err, "opencode は会話の巻き戻しに対応していない");
+        assert_eq!(err, "opencode は会話の巻き戻しに対応していません");
     }
 
     #[test]
     fn refuses_when_declared_but_no_protocol_is_wired() {
         let err = conversation(Capabilities::all(), "fake").unwrap_err();
-        assert_eq!(err, "fake に公式の巻き戻し手順がない");
+        assert_eq!(err, "fake に公式の巻き戻し手順がありません");
     }
 
     #[test]

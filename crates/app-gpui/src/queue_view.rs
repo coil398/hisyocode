@@ -21,6 +21,10 @@ impl RootView {
             return div().into_any_element();
         };
         let items = self.queue_items();
+        let sending = self.refresh.queue_sending_id();
+        if sending.is_none_or(|sending| !items.iter().any(|item| item.id == sending)) {
+            self.clear_shimmer_label("queue-send");
+        }
         let held = self.queue_is_held();
         if items.is_empty() && !held {
             return div().into_any_element();
@@ -55,20 +59,18 @@ impl RootView {
                     .px_2()
                     .py_1()
                     .child(
-                        div()
-                            .id("queue-toggle")
+                        ui::button_shell("queue-toggle", ui::ButtonVariant::Ghost, false, true, theme)
                             .debug_selector(|| "queue-toggle".into())
-                            .flex()
                             .flex_1()
                             .min_w_0()
-                            .items_center()
-                            .gap_2()
-                            .cursor_pointer()
-                            .px_1()
-                            .text_color(rgb(theme.fg[1]))
-                            .hover(|row| row.text_color(rgb(theme.fg[0])))
-                            .child(if collapsed { "▸" } else { "▾" })
-                            .child(format!("キュー {count} 件"))
+                            .justify_start()
+                            .gap(theme::SP_2)
+                            .px(theme::SP_1)
+                            .h(theme::CONTROL_SM_H)
+                            .child(ui::animated_disclosure_icon(!collapsed, theme::SP_4, theme.fg[1]))
+                            .child("キュー")
+                            .when(count > 0, |header| header.child(div().text_size(theme::TEXT_MICRO)
+                                .text_color(rgb(theme.fg[2])).child(format!("{count} 件"))))
                             .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
                                 root.toggle_queue(&toggle_key);
                                 cx.notify();
@@ -76,7 +78,8 @@ impl RootView {
                     )
                     .when(editing.is_some(), |header| {
                         header.child(
-                            queue_button("queue-apply", "反映", "編集を反映", true, theme)
+                            ui::compact_button("queue-apply", "反映", ui::ButtonVariant::Secondary,
+                                false, true, theme)
                                 .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
                                     let _ = root.dispatch("queue.applyEdit");
                                     cx.notify();
@@ -84,18 +87,14 @@ impl RootView {
                         )
                     })
                     .child(
-                        queue_button(
+                        ui::compact_button(
                             "queue-hold",
                             if held { "再開" } else { "保留" },
-                            if held {
-                                "キューを再開"
-                            } else {
-                                "キューを保留"
-                            },
+                            ui::ButtonVariant::Secondary,
+                            false,
                             true,
                             theme,
                         )
-                        .when(held, |button| button.text_color(rgb(theme.accent)))
                         .on_click(cx.listener(
                             move |root, _: &ClickEvent, _, cx| {
                                 let _ =
@@ -105,11 +104,13 @@ impl RootView {
                         )),
                     ),
             )
-            .when(!collapsed, |panel| {
-                panel.children(items.into_iter().enumerate().map(|(index, item)| {
+            .when(!collapsed && !items.is_empty(), |panel| panel.child(ui::surface_motion(
+                SharedString::from(format!("queue-items-{}", key.0)),
+                div().flex().flex_col().children(items.into_iter().enumerate().map(|(index, item)| {
                     self.queue_row(&key, item, index, count, editing, theme, cx)
-                }))
-            })
+                })),
+                theme::MOTION_BASE, px(0.),
+            )))
             .into_any_element()
     }
 
@@ -160,7 +161,7 @@ impl RootView {
                     .find(|item| item.id == id.as_ref())
                 {
                     cx.write_to_clipboard(ClipboardItem::new_string(item.text.clone()));
-                    root.fill.note("コピーした");
+                    root.fill.note("コピーしました");
                     cx.notify();
                     cx.stop_propagation();
                 }
@@ -174,7 +175,7 @@ impl RootView {
             .flex()
             .items_center()
             .min_w_0()
-            .h(px(29.))
+            .h(theme::CONTROL_H)
             .gap_2()
             .px_3()
             .border_t_1()
@@ -183,10 +184,7 @@ impl RootView {
             .hover(|row| row.bg(rgb(theme.bg[2])))
             .when(item.front, |row| {
                 row.child(
-                    div()
-                        .flex_shrink_0()
-                        .text_color(rgb(theme.accent))
-                        .child("›"),
+                    ui::icon(ui::Icon::ChevronRight, theme::SP_4, theme.fg[1]).flex_shrink_0(),
                 )
             })
             .child(
@@ -205,7 +203,7 @@ impl RootView {
                 )
             });
         selection.with_context_menu(row, None)
-            .when(sending, |row| row.child("送信中…"))
+            .when(sending, |row| row.child(self.shimmer_label("queue-send", "送信中", theme)))
             .child(
                 div()
                     .flex()
@@ -218,17 +216,17 @@ impl RootView {
                     .when(!sending, |actions| {
                         actions.children(
                             [
-                                ("queue-send", "➤", "今すぐ送る", "queue.sendNow", true),
-                                ("queue-edit", "✎", "編集", "queue.edit", true),
-                                ("queue-up", "↑", "上へ", "queue.moveUp", index > 0),
+                                ("queue-send", crate::ui::Icon::Send, "今すぐ送る", "queue.sendNow", true),
+                                ("queue-edit", crate::ui::Icon::Pencil, "編集", "queue.edit", true),
+                                ("queue-up", crate::ui::Icon::ArrowUp, "上へ", "queue.moveUp", index > 0),
                                 (
                                     "queue-down",
-                                    "↓",
+                                    crate::ui::Icon::ArrowDown,
                                     "下へ",
                                     "queue.moveDown",
                                     index + 1 < count,
                                 ),
-                                ("queue-remove", "×", "削除", "queue.remove", true),
+                                ("queue-remove", crate::ui::Icon::X, "削除", "queue.remove", true),
                             ]
                             .into_iter()
                             .map(
@@ -236,7 +234,7 @@ impl RootView {
                                     let id = id.clone();
                                     let key = row_key.clone();
                                     let elem_id: SharedString = format!("{button}-{id}").into();
-                                    queue_button(elem_id, icon, description, enabled, theme)
+                                    crate::ui::icon_button(elem_id, icon, description, crate::ui::ButtonVariant::Ghost, false, enabled, theme)
                                         .debug_selector({
                                             let id = id.clone();
                                             move || format!("{command}-{id}").into()
@@ -269,32 +267,6 @@ impl RootView {
                     }),
             )
     }
-}
-
-fn queue_button(
-    id: impl Into<gpui::ElementId>,
-    label: &'static str,
-    description: &'static str,
-    enabled: bool,
-    theme: Theme,
-) -> Stateful<Div> {
-    div()
-        .id(id)
-        .flex()
-        .items_center()
-        .justify_center()
-        .h(px(22.))
-        .min_w(px(22.))
-        .px_1()
-        .rounded(theme::R_SM)
-        .text_color(rgb(if enabled { theme.fg[1] } else { theme.fg[2] }))
-        .when(enabled, |button| {
-            button
-                .cursor_pointer()
-                .tooltip(theme::tooltip(description))
-                .hover(|style| style.bg(rgb(theme.card)).text_color(rgb(theme.fg[0])))
-        })
-        .child(label)
 }
 
 #[cfg(test)]
@@ -388,7 +360,7 @@ mod tests {
             );
         });
         view.read_with(cx, |root, _| {
-            assert_eq!(root.fill.status.as_deref(), Some("コピーした"));
+            assert_eq!(root.fill.status.as_deref(), Some("コピーしました"));
         });
     }
 

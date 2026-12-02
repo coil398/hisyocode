@@ -48,7 +48,7 @@ pub fn load(project: &Path) -> ActionList {
 
 pub fn save(project: &Path, list: &ActionList) -> Result<(), String> {
     if !project.is_dir() {
-        return Err("フォルダがない".into());
+        return Err("フォルダがありません".into());
     }
     if let Some(dir) = path(project).parent() {
         fs::create_dir_all(dir).map_err(|e| e.to_string())?;
@@ -102,7 +102,7 @@ pub fn add(project: &Path, label: &str, program: &str, args: Vec<String>) -> Res
 pub fn set_when(project: &Path, id: &str, when: Option<&str>) -> Result<ProjectAction, String> {
     let mut list = load(project);
     let Some(action) = list.actions.iter_mut().find(|item| item.id == id || item.label == id) else {
-        return Err("アクションがない".into());
+        return Err("アクションがありません".into());
     };
     let value = when.map(str::trim).filter(|s| !s.is_empty()).map(|s| s.to_string());
     if let Some(raw) = &value {
@@ -126,7 +126,7 @@ pub fn for_when(list: &ActionList, when: &str) -> Vec<ProjectAction> {
 
 pub fn remove(project: &Path, id: &str) -> Result<(), String> {
     let mut list = load(project);
-    let action = find(&list, id).ok_or("アクションがない")?;
+    let action = find(&list, id).ok_or("アクションがありません")?;
     crate::schedule::remove_for_action(project, &list, &action.id)?;
     let id = action.id.clone();
     list.actions.retain(|item| item.id != id);
@@ -172,7 +172,7 @@ pub fn permission(home: &Path, project: &ProjectDirectory) -> Result<Option<bool
     match fs::read(decision_path(home, project)) {
         Ok(value) if value == b"allow" => Ok(Some(true)),
         Ok(value) if value == b"dismiss" => Ok(Some(false)),
-        Ok(_) => Err("フォルダの許可を読めない".into()),
+        Ok(_) => Err("フォルダの許可を読めません".into()),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(err.to_string()),
     }
@@ -204,9 +204,9 @@ fn command(project: &ProjectDirectory, action: &ProjectAction) -> Result<std::pr
 
 pub fn run(project: &ProjectDirectory, id_or_label: &str) -> Result<ActionOutput, String> {
     let list = load(&config_root(project)?);
-    let action = find(&list, id_or_label).ok_or("アクションがない")?;
+    let action = find(&list, id_or_label).ok_or("アクションがありません")?;
     let mut cmd = command(project, action)?;
-    let out = cmd.output().map_err(|e| format!("起動できない: {e}"))?;
+    let out = cmd.output().map_err(|e| format!("起動できません: {e}"))?;
     Ok(ActionOutput {
         id: action.id.clone(),
         status: out.status.code().unwrap_or(-1),
@@ -221,7 +221,7 @@ pub fn spawn(project: &ProjectDirectory, action: &ProjectAction) -> Result<std::
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|e| format!("起動できない: {e}"))
+        .map_err(|e| format!("起動できません: {e}"))
 }
 
 #[cfg(test)]
@@ -309,7 +309,7 @@ mod tests {
     #[test]
     fn run_missing_is_refused() {
         let project = temp();
-        assert_eq!(run(&ProjectDirectory::new(&project, Location::Native).unwrap(), "nope").unwrap_err(), "アクションがない");
+        assert_eq!(run(&ProjectDirectory::new(&project, Location::Native).unwrap(), "nope").unwrap_err(), "アクションがありません");
         let _ = fs::remove_dir_all(&project);
     }
 }

@@ -136,7 +136,7 @@ pub fn capable(id: &str) -> bool {
 
 pub fn run(append: &str, user: &str, model: &str, provider: &str) -> Result<String, String> {
     if !available() {
-        return Err("pi がない。npm i -g @mariozechner/pi-coding-agent".into());
+        return Err("pi がありません。npm i -g @mariozechner/pi-coding-agent で入れてください".into());
     }
     let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     ensure()?;
@@ -176,7 +176,7 @@ pub fn run(append: &str, user: &str, model: &str, provider: &str) -> Result<Stri
     args.push(user.into());
     let raw = spawn(&home, &path, &args)?;
     if raw.trim().is_empty() {
-        return Err("pi が空を返した".into());
+        return Err("pi が空を返しました".into());
     }
     let _ = fs::write(home.join(".pi/session"), "1");
     Ok(extract(&raw))
@@ -212,7 +212,7 @@ fn run_pi(cmd: &mut std::process::Command, timeout: Duration) -> Result<String, 
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Ok(status),
-            Ok(None) if start.elapsed() >= timeout => break Err("pi が長い".into()),
+            Ok(None) if start.elapsed() >= timeout => break Err("pi の応答が時間内に終わりません".into()),
             Ok(None) => std::thread::sleep(Duration::from_millis(50)),
             Err(error) => break Err(error.to_string()),
         }
@@ -228,7 +228,7 @@ fn run_pi(cmd: &mut std::process::Command, timeout: Duration) -> Result<String, 
     if !stdout.trim().is_empty() {
         Ok(stdout.trim().to_owned())
     } else if status.success() {
-        Err("pi が空を返した".into())
+        Err("pi が空を返しました".into())
     } else {
         Err(stderr.map_err(|e| e.to_string())?.trim().to_owned())
     }

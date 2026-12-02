@@ -139,7 +139,7 @@ fn normalize_windows_prefix(path: String, host: HostOs) -> Result<(String, bool)
         if drive_path(path) {
             Ok((path.to_owned(), true))
         } else {
-            Err("ファイルの場所を特定できない".into())
+            Err("ファイルの場所を特定できません".into())
         }
     } else {
         Ok((path, false))
@@ -154,8 +154,10 @@ fn looks_like_path(path: &str, line: Option<usize>) -> bool {
     let has_extension = filename.rsplit_once('.').is_some_and(|(stem, ext)| {
         !stem.is_empty() && !ext.is_empty() && ext.chars().all(|ch| ch.is_ascii_alphanumeric())
     });
+    // `/compact` is a slash command, not a root-level file.
+    let slash_command = path.starts_with('/') && !path[1..].contains('/') && !has_extension;
     drive_path(path)
-        || ["/", "~/", "./", "../", "\\\\"]
+        || !slash_command && ["/", "~/", "./", "../", "\\\\"]
             .iter()
             .any(|prefix| path.starts_with(prefix))
         || has_extension && (line.is_some() || path.contains(['/', '\\']))
@@ -184,7 +186,7 @@ pub(crate) fn resolve_file(
     home: Option<&Path>,
     unix_wsl: Option<&str>,
 ) -> Result<PathBuf, String> {
-    let error = || "ファイルの場所を特定できない".to_owned();
+    let error = || "ファイルの場所を特定できません".to_owned();
     if host == HostOs::Unix
         && !drive_path(path)
         && !path.starts_with(r"\\")
@@ -285,6 +287,8 @@ mod tests {
             );
             assert_eq!(target.tooltip(), with_line(path, Some(line)));
         }
+        assert!(Target::parse("/compact", false).is_none());
+        assert!(Target::parse("/tmp/a", false).is_some());
         assert!(Target::parse("javascript:alert(1)", true).is_none());
         assert!(Target::parse("file://another-host/a.rs", true).is_none());
         assert!(Target::parse("file:///tmp/%00", true).is_none());

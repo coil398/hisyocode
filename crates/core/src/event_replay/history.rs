@@ -558,7 +558,7 @@ impl History {
                 .flatten()
             {
                 if let Some(update) = turn.tool_updates.get(&index) {
-                    tool_updates.insert(items.len(), *update);
+                    tool_updates.insert(items.len(), update.clone());
                 }
                 if let Some(id) = turn.event_ids.work_items.get(&index) {
                     event_ids.work_items.insert(items.len(), *id);
@@ -680,7 +680,7 @@ fn child_preview(turn: &Turn) -> Option<TurnItem> {
     let item = turn.items.iter().rev().find(|item| {
         !matches!(
             item,
-            TurnItem::Attachment { .. } | TurnItem::ProviderSubagent(_) | TurnItem::Subagent { .. }
+            TurnItem::OutputImages { .. } | TurnItem::Attachment { .. } | TurnItem::ProviderSubagent(_) | TurnItem::Subagent { .. }
                 | TurnItem::Hook(_) | TurnItem::HookContext(_)
         )
     })?;

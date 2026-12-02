@@ -7,6 +7,7 @@ use hisyocode_core::agent::{
 };
 use hisyocode_core::session::{Session, SessionId, TurnItem, TurnStatus};
 use hisyocode_core::terminal::ProjectDirectory;
+use hisyocode_core::tool_view;
 use hisyocode_core::threads::{MetaStore, Placement, ThreadKey};
 use hisyocode_core::ui_prefs::ThreadReads;
 use hisyocode_core::{
@@ -43,6 +44,7 @@ pub(crate) fn status(home: &Path) -> Value {
 
 #[derive(Default)]
 pub(crate) struct Phone {
+    pub(crate) images: crate::phone_images::PhoneImages,
     sessions: Vec<Session>,
     scanned: Option<Instant>,
     titles: GeneratedTitles,
@@ -104,6 +106,7 @@ struct Summary {
     location: Location,
     parent: Option<String>,
     status: &'static str,
+    status_label: &'static str,
     unread: bool,
     approval_count: usize,
     notice: Option<String>,
@@ -137,6 +140,8 @@ struct Detail {
     can_interrupt: bool,
     can_send: bool,
     model: Option<String>,
+    effort: Option<String>,
+    permission_mode: hisyocode_core::session::PermissionMode,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     archived: bool,
 }
@@ -147,6 +152,14 @@ struct PhoneTurn {
     items: Vec<Item>,
     #[serde(rename = "startedAt", skip_serializing_if = "Option::is_none")]
     started_at: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    activity: Option<tool_view::Activity>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    elapsed: Option<String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    work_logs: BTreeMap<usize, String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    commands: Option<usize>,
 }
 
 #[derive(Serialize)]
@@ -154,6 +167,19 @@ struct Item {
     kind: &'static str,
     text: String,
     detail: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool: Option<tool_view::Activity>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    arguments: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    images: Vec<PhoneImage>,
+}
+
+#[derive(Serialize)]
+struct PhoneImage {
+    id: String,
+    label: String,
+    name: String,
 }
 
 #[derive(Serialize)]
@@ -212,7 +238,7 @@ impl Phone {
 
     fn save_queue(&self, home: &Path) -> Result<(), String> {
         use hisyocode_core::events::{ensure_dir, save_atomic};
-        let error = "キューを保存できない";
+        let error = "キューを保存できません";
         if self.queue_load_failed {
             return Err(error.into());
         }
@@ -411,7 +437,7 @@ impl Phone {
                 if web.is_none() {
                     self.refresh(backend);
                 }
-                self.thread_call(backend, home, &method, body, sidebar.as_deref(), web.is_some())
+                self.thread_call(backend, home, &method, body, sidebar.as_deref(), kind == DeviceKind::Web, web.is_some())
             }
             _ => Err("unknown method".into()),
         };
@@ -446,7 +472,7 @@ impl Phone {
         let selected = query.project.as_deref();
         let project = selected.and_then(|id| projects.get(id));
         if selected.is_some() && project.is_none() && change.is_some() {
-            return Err("プロジェクトが見つからない".into());
+            return Err("プロジェクトが見つかりません".into());
         }
         model_catalog::request_refresh(false);
         let models = model_catalog::snapshot(None).unwrap_or_default();
@@ -564,14 +590,24 @@ impl Phone {
     fn start(
         &mut self, backend: &impl Backend, home: &Path, body: Value, sidebar: Option<&SidebarSnapshot>,
     ) -> Result<Value, String> {
+        let account_given = body.get("accountProfile").is_some();
         let parts: Vec<AgentPromptPart> = body
             .get("parts")
             .cloned()
             .map(decode)
             .transpose()?
             .unwrap_or_default();
-        let incoming: AgentStartBody = decode(body)?;
-        let supervisor = backend.supervisor().ok_or("起動できない")?;
+        let remember = body.get("rememberAccount").and_then(Value::as_bool) == Some(true);
+        let mut incoming: AgentStartBody = decode(body)?;
+        let claude = incoming.provider == "claude";
+        if claude {
+            if !remember && incoming.account_profile.is_none() {
+                incoming.account_profile = account_profiles::last_claude(home, &incoming.location);
+            }
+        } else if !account_given {
+            incoming.account_profile = account_profiles::launch_choice(home, &incoming.provider, &incoming.location);
+        }
+        let supervisor = backend.supervisor().ok_or("起動できません")?;
         if sidebar.is_none() {
             self.refresh(backend);
         }
@@ -584,17 +620,17 @@ impl Phone {
             sidebar.projects.iter().any(|project| project.cwd == incoming.cwd && project.location == incoming.location)
         });
         if !known || project_meta::get(&projects, &incoming.cwd).is_some_and(|meta| meta.archived) {
-            return Err("プロジェクトが見つからない".into());
+            return Err("プロジェクトが見つかりません".into());
         }
         if sidebar.is_some() && incoming.cwd.file_name().and_then(|name| name.to_str()).is_some_and(|key| {
             !hisyocode_core::project_providers::ProjectProviders::load(home).is_enabled(key, &incoming.provider)
         }) {
-            return Err("このプロジェクトでは使えないプロバイダー".into());
+            return Err("このプロジェクトでは使えないプロバイダーです".into());
         }
         if !mode_filter::allowed(mode_filter::declared_for(&incoming.provider).as_deref())
             .contains(&incoming.permission_mode)
         {
-            return Err("このエージェントでは選べない許可方法".into());
+            return Err("このエージェントでは選べない許可方法です".into());
         }
         let caps = supervisor.provider_capabilities(&hisyocode_core::agent::ProviderId(
             incoming.provider.clone(),
@@ -604,8 +640,11 @@ impl Phone {
             .any(|part| matches!(part, AgentPromptPart::Image { .. }))
             && !caps.is_some_and(|caps| caps.images)
         {
-            return Err("このエージェントに写真を送れない".into());
+            return Err("このエージェントに写真を送れません".into());
         }
+        let launch_provider = incoming.provider.clone();
+        let launch_location = incoming.location.clone();
+        let launch_account = incoming.account_profile.clone();
         let response = crate::agent_rpc::dispatch(
             Some(supervisor),
             String::new(),
@@ -620,7 +659,16 @@ impl Phone {
         self.scanned = None;
         let mut started = response
             .body
-            .ok_or_else(|| response.error.unwrap_or_else(|| "起動できない".into()))?;
+            .ok_or_else(|| response.error.unwrap_or_else(|| "起動できません".into()))?;
+        if claude && remember {
+            // The thread already exists; a preference error must not invite a duplicate launch.
+            if let Err(error) = account_profiles::remember_claude(home, &incoming.location, incoming.account_profile.as_deref()) {
+                hisyocode_core::dlog::err("phone.account.remember", &error);
+            }
+        }
+        account_profiles::remember_launch(
+            home, &launch_provider, &launch_location, launch_account.as_deref(),
+        );
         if sidebar.is_some() {
             let id: String = decode(started["threadId"].clone())?;
             self.web_started.insert(id);
@@ -653,6 +701,7 @@ impl Phone {
         method: &str,
         body: Value,
         sidebar: Option<&SidebarSnapshot>,
+        web_device: bool,
         mirrored: bool,
     ) -> Result<Value, String> {
         let target: Target = decode(body.clone())?;
@@ -666,7 +715,7 @@ impl Phone {
         let row = sidebar.filter(|_| mirrored).and_then(|sidebar| sidebar.thread(&target.key, target.thread_id.as_deref()));
         let starting = target.thread_id.as_ref().filter(|id| self.web_started.contains(*id));
         if mirrored && row.is_none() && starting.is_none() {
-            return Err("スレッドが見つからない".into());
+            return Err("スレッドが見つかりません".into());
         }
         let mut session = if mirrored {
             sidebar.and_then(|sidebar| sidebar.sessions.iter().find(|session| {
@@ -737,13 +786,13 @@ impl Phone {
                 }
             }
         }
-        let session = session.ok_or("スレッドが見つからない")?;
+        let session = session.ok_or("スレッドが見つかりません")?;
         let key = ThreadKey::of(&session);
         if hidden(&meta, &key)
             && !(row.is_some() && !hisyocode_core::threads::is_deleted(meta.threads.get(&key))
                 && matches!(method, "phone.detail" | "phone.read" | "phone.diff" | "phone.turnDiff"))
         {
-            return Err("スレッドが見つからない".into());
+            return Err("スレッドが見つかりません".into());
         }
         let live = owned(&session, &live);
         let thread_id = live.map(|row| row.thread_id.clone());
@@ -752,13 +801,15 @@ impl Phone {
                 let reads = ThreadReads::load(home);
                 let archived = mirrored && hisyocode_core::threads::is_archived(meta.threads.get(&key));
                 let before = body.get("before").and_then(Value::as_u64);
+                let web = web_device || body.get("web").and_then(Value::as_bool) == Some(true);
+                let image_context = hisyocode_core::conversation_image::ImageContext::from(&session);
                 let turns = session
                     .turns
                     .iter()
                     .rev()
                     .filter(|turn| before.is_none_or(|before| u64::from(turn.index) < before))
                     .take(25)
-                    .map(|row| turn(row, body.get("web").and_then(Value::as_bool) == Some(true)))
+                    .map(|row| turn(row, web, &key.0, &image_context, &self.images))
                     .collect::<Vec<_>>()
                     .into_iter()
                     .rev()
@@ -787,7 +838,7 @@ impl Phone {
                         && live.is_some_and(|row| row.status == SessionStatus::Running),
                     can_send_now: caps
                         .as_ref()
-                        .is_some_and(|caps| caps.steer || caps.interrupt)
+                        .is_some_and(|caps| caps.steer || caps.mid_turn_prompt || caps.interrupt)
                         && live.is_some_and(|row| row.status == SessionStatus::Running),
                     can_interrupt: caps.as_ref().is_some_and(|caps| caps.interrupt)
                         && live.is_some_and(|row| busy(row.status)),
@@ -805,6 +856,17 @@ impl Phone {
                             "codex" | "claude" | "opencode" | "grok" | "cursor" | "devin"
                         )),
                     model: session.model.model,
+                    effort: session.model.effort.as_ref().map(|effort| match effort {
+                        hisyocode_core::session::ReasoningEffort::Minimal => "minimal".into(),
+                        hisyocode_core::session::ReasoningEffort::Low => "low".into(),
+                        hisyocode_core::session::ReasoningEffort::Medium => "medium".into(),
+                        hisyocode_core::session::ReasoningEffort::High => "high".into(),
+                        hisyocode_core::session::ReasoningEffort::XHigh => "xhigh".into(),
+                        hisyocode_core::session::ReasoningEffort::Other(value) => value.clone(),
+                    }),
+                    permission_mode: meta.threads.get(&key)
+                        .and_then(|thread| thread.permission_mode.clone())
+                        .unwrap_or(hisyocode_core::session::PermissionMode::Supervised),
                     archived,
                 };
                 Ok(json!(detail))
@@ -846,10 +908,10 @@ impl Phone {
             "phone.send" => self.send(backend, home, &session, live, body),
             "phone.approve" => approve(backend, &session, live, &body),
             "phone.interrupt" => {
-                let id = thread_id.ok_or("停止できない")?;
+                let id = thread_id.ok_or("停止できません")?;
                 backend
                     .supervisor()
-                    .ok_or("停止できない")?
+                    .ok_or("停止できません")?
                     .interrupt(&id)
                     .map_err(|error| error.to_string())?;
                 Ok(ok())
@@ -893,7 +955,7 @@ impl Phone {
             .any(|part| matches!(part, AgentPromptPart::Image { .. }))
             && !supports_images(backend, session, live)
         {
-            return Err("このスレッドに写真を送れない".into());
+            return Err("このスレッドに写真を送れません".into());
         }
         let key = ThreadKey::of(session).0;
         let item = Queued {
@@ -906,14 +968,15 @@ impl Phone {
         };
         let running = current_status(session, live);
         if steer && running != "running" {
-            return Err("実行中のターンがない".into());
+            return Err("実行中のターンがありません".into());
         }
         let waiting = matches!(running, "running" | "waitingApproval");
         let earlier = self
             .queue
             .iter()
             .any(|queued| matches_target(queued, &item.key, live.map(|row| &row.thread_id)));
-        let reply = if (steer && !prepare_send_now(backend, live)?) || (!steer && (waiting || earlier)) {
+        let now = if steer { Some(prepare_send_now(backend, live)?) } else { None };
+        let reply = if now == Some(SendNow::Interrupted) || (!steer && (waiting || earlier)) {
             let id = item.id.clone();
             let pos = if steer { 0 } else { self.queue.len() };
             self.queue.insert(pos, item);
@@ -924,7 +987,7 @@ impl Phone {
             json!({ "queued": true, "id": id })
         } else {
             let snapshot = self.snapshot_for_delivery(backend, session, live, steer);
-            let result = deliver(backend, session, live, item, steer);
+            let result = deliver(backend, session, live, item, now == Some(SendNow::Steer));
             self.record_snapshot(session.id.clone(), snapshot, result.is_ok());
             result.map_err(|error| error.message)?;
             self.scanned = None;
@@ -954,7 +1017,7 @@ impl Phone {
             .queue
             .iter()
             .position(|item| item.id == id)
-            .ok_or("キュー項目が見つからない")?;
+            .ok_or("キュー項目が見つかりません")?;
         if method == "phone.queueRemove" {
             let item = self.queue.remove(pos).expect("queue position");
             if let Err(error) = self.save_queue(home) {
@@ -970,17 +1033,18 @@ impl Phone {
             key: item.key.clone(),
             thread_id: item.thread_id.clone(),
         };
-        let session = find(&self.sessions, &target, &live).ok_or("スレッドが見つからない")?;
+        let session = find(&self.sessions, &target, &live).ok_or("スレッドが見つかりません")?;
         let info = owned(session, &live);
         let meta = backend.load_threads().map_err(str::to_owned)?;
         if hidden(&meta, &ThreadKey::of(session)) {
-            return Err("スレッドが見つからない".into());
+            return Err("スレッドが見つかりません".into());
         }
         let status = current_status(session, info);
         if status == "waitingApproval" {
             return Err("承認待ち".into());
         }
-        if status == "running" && !prepare_send_now(backend, info)? {
+        let now = if status == "running" { Some(prepare_send_now(backend, info)?) } else { None };
+        if now == Some(SendNow::Interrupted) {
             let mut item = self.queue.remove(pos).expect("queue position");
             let old_error = item.error.take();
             self.queue.push_front(item);
@@ -995,7 +1059,7 @@ impl Phone {
         let item = self.queue.remove(pos).expect("queue position");
         let snapshot = self.snapshot_for_delivery(backend, session, info, status == "running");
         let id = session.id.clone();
-        let result = deliver(backend, session, info, item, status == "running");
+        let result = deliver(backend, session, info, item, now == Some(SendNow::Steer));
         self.record_snapshot(id, snapshot, result.is_ok());
         self.finish_delivery(home, pos, result)
     }
@@ -1178,7 +1242,7 @@ fn snapshot_repo(cwd: &Path, location: &Location) -> Option<PathBuf> {
 }
 
 fn phone_options(backend: &impl Backend, home: &Path, body: &Value) -> Result<Value, String> {
-    let supervisor = backend.supervisor().ok_or("起動できない")?;
+    let supervisor = backend.supervisor().ok_or("起動できません")?;
     let launch = body.get("cwd").and_then(Value::as_str).map(|cwd| {
         (
             Path::new(cwd).file_name().and_then(|name| name.to_str()),
@@ -1187,6 +1251,8 @@ fn phone_options(backend: &impl Backend, home: &Path, body: &Value) -> Result<Va
             hisyocode_core::project_providers::ProjectProviders::load(home),
         )
     });
+    let location: Location = decode(body.get("location").cloned().unwrap_or_else(|| json!(Location::Native)))?;
+    let accounts = account_profiles::AccountHome::for_location(home, &location).ok();
     Ok(json!(supervisor
         .providers()
         .into_iter()
@@ -1198,14 +1264,26 @@ fn phone_options(backend: &impl Backend, home: &Path, body: &Value) -> Result<Va
             project.is_none_or(|project| providers.is_enabled(project, &row.id.0))
         }))
         .map(|row| {
+            let permissions = mode_filter::allowed(mode_filter::declared_for(&row.id.0).as_deref());
+            let permission_labels: BTreeMap<_, _> = permissions.iter().map(|mode| {
+                (mode, hisyocode_core::settings_catalog::provider_permission_text(Some(&row.id.0), mode).0)
+            }).collect();
             let mut option = json!({
                 "id": row.id,
                 "images": row.capabilities.images,
-                "accounts": account_profiles::names(home, &row.id.0),
-                "permissions": mode_filter::allowed(mode_filter::declared_for(&row.id.0).as_deref()),
+                "accounts": accounts.as_ref().and_then(|accounts| accounts.names(&row.id.0).ok()).unwrap_or_default(),
+                "permissions": permissions,
+                "permissionLabels": permission_labels,
             });
             if let Some((_, defaults, models, _)) = &launch {
                 option["defaults"] = json!(defaults.provider(&row.id.0, models));
+                if row.id.as_str() == "claude" {
+                    option["lastAccount"] = json!(account_profiles::last_claude(home, &location));
+                } else {
+                    option["defaults"]["account"] = json!(account_profiles::launch_choice(
+                        home, &row.id.0, &Location::Native,
+                    ));
+                }
                 option["defaultPermission"] = json!(defaults.permission_mode());
             }
             option
@@ -1368,6 +1446,7 @@ fn summary(
         location: session.location.clone().unwrap_or_default(),
         parent: session.parent.as_ref().map(|parent| parent.0.clone()),
         status,
+        status_label: hisyocode_core::session::thread_status_label(status),
         approval_count: live.map_or(session.pending_approvals.len(), |info| {
             info.pending_approvals_count
         }),
@@ -1377,69 +1456,127 @@ fn summary(
     }
 }
 
-fn turn(turn: &hisyocode_core::session::Turn, web: bool) -> PhoneTurn {
+fn turn(
+    turn: &hisyocode_core::session::Turn,
+    web: bool,
+    thread: &str,
+    context: &hisyocode_core::conversation_image::ImageContext,
+    registry: &crate::phone_images::PhoneImages,
+) -> PhoneTurn {
+    let register = |image: hisyocode_core::conversation_image::ConversationImage| {
+        let label = image.label.clone();
+        let name = image.filename();
+        PhoneImage { id: registry.register(thread, context, image), label, name }
+    };
+    let items: Vec<_> = turn.items.iter().enumerate().filter_map(|(index, item)| {
+        let mut images = Vec::new();
+        let (kind, text, detail) = match item {
+            TurnItem::UserMessage { text } => ("user", text.clone(), None),
+            TurnItem::AssistantMessage { text } => {
+                let text = if web {
+                    hisyocode_core::markdown::replace_images(text, |image| {
+                        let image = register(image);
+                        let marker = format!("![](/phone/image/{})", image.id);
+                        images.push(image);
+                        marker
+                    })
+                } else {
+                    text.clone()
+                };
+                ("assistant", text, None)
+            }
+            TurnItem::OutputImages { images: output, tool } => {
+                if !web { return None; }
+                images = output.iter().cloned().map(&register).collect();
+                (if *tool { "toolImages" } else { "images" }, String::new(), None)
+            }
+            TurnItem::Notice { text } if web && text == "送信前に圧縮" => {
+                let label = if turn.status.is_active() { "" } else { "圧縮しました" };
+                ("notice", label.into(), None)
+            }
+            TurnItem::Notice { text } => ("notice", text.clone(), None),
+            TurnItem::Error { message, .. } => ("error", message.clone(), None),
+            TurnItem::Reasoning { text }
+            | TurnItem::HookContext(hisyocode_core::session::HookContext {
+                text, ..
+            }) => ("work", text.clone(), None),
+            TurnItem::Command {
+                command, output, ..
+            } => ("command", command.clone(), output.clone()),
+            TurnItem::FileChange {
+                path,
+                additions,
+                deletions,
+            } => (
+                "file",
+                path.display().to_string(),
+                additions
+                    .zip(*deletions)
+                    .map(|(added, removed)| format!("+{added} −{removed}")),
+            ),
+            TurnItem::Attachment { path } => (
+                "attachment",
+                path.file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned(),
+                None,
+            ),
+            TurnItem::McpCall { server, tool } => {
+                ("work", format!("{server} · {tool}"), None)
+            }
+            TurnItem::OtherTool { name } => ("work", name.clone(), None),
+            TurnItem::Hook(hook) => ("work", hook.heading(), Some(hook.output.clone())),
+            TurnItem::Subagent { child } => ("work", child.0.clone(), None),
+            TurnItem::ProviderSubagent(report) => (
+                "work",
+                report.title.clone().unwrap_or_else(|| report.id.clone()),
+                Some(report.summary.clone()),
+            ),
+            TurnItem::Plan { steps } => (
+                "work",
+                steps
+                    .iter()
+                    .map(|step| step.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                None,
+            ),
+        };
+        let tool = web.then(|| tool_view::tool_activity(turn, index)).flatten();
+        let (text, arguments) = if tool.is_some() {
+            (String::new(), tool_view::tool_arguments(turn, index))
+        } else {
+            (text, None)
+        };
+        Some(Item { kind, text, detail, tool, arguments, images })
+    }).collect();
+    let mut work_logs = BTreeMap::new();
+    if web {
+        let boundaries = items.iter().enumerate().filter_map(|(index, item)| {
+            matches!(item.kind, "user" | "assistant" | "notice" | "error" | "images").then_some(index)
+        });
+        let mut start = 0;
+        for end in boundaries.chain(std::iter::once(items.len())) {
+            let group = &items[start..end];
+            let tools = group.iter().filter(|item| item.tool.is_some()).count();
+            let thoughts = group.iter().filter(|item| item.kind == "work" && !item.text.trim().is_empty()).count();
+            if tools > 0 || thoughts > 0 || group.iter().any(|item| !item.text.is_empty() || item.detail.is_some()) {
+                work_logs.insert(start, tool_view::work_log_label(tools, thoughts));
+            }
+            start = end + 1;
+        }
+    }
+    let active = web && turn.status.is_active();
     PhoneTurn {
         index: turn.index,
         started_at: turn.started_at.filter(|_| web),
-        items: turn
-            .items
-            .iter()
-            .map(|item| {
-                let (kind, text, detail) = match item {
-                    TurnItem::UserMessage { text } => ("user", text.clone(), None),
-                    TurnItem::AssistantMessage { text } => ("assistant", text.clone(), None),
-                    TurnItem::Notice { text } => ("notice", text.clone(), None),
-                    TurnItem::Error { message, .. } => ("error", message.clone(), None),
-                    TurnItem::Reasoning { text }
-                    | TurnItem::HookContext(hisyocode_core::session::HookContext {
-                        text, ..
-                    }) => ("work", text.clone(), None),
-                    TurnItem::Command {
-                        command, output, ..
-                    } => ("command", command.clone(), output.clone()),
-                    TurnItem::FileChange {
-                        path,
-                        additions,
-                        deletions,
-                    } => (
-                        "file",
-                        path.display().to_string(),
-                        additions
-                            .zip(*deletions)
-                            .map(|(added, removed)| format!("+{added} −{removed}")),
-                    ),
-                    TurnItem::Attachment { path } => (
-                        "attachment",
-                        path.file_name()
-                            .unwrap_or_default()
-                            .to_string_lossy()
-                            .into_owned(),
-                        None,
-                    ),
-                    TurnItem::McpCall { server, tool } => {
-                        ("work", format!("{server} · {tool}"), None)
-                    }
-                    TurnItem::OtherTool { name } => ("work", name.clone(), None),
-                    TurnItem::Hook(hook) => ("work", hook.heading(), Some(hook.output.clone())),
-                    TurnItem::Subagent { child } => ("work", child.0.clone(), None),
-                    TurnItem::ProviderSubagent(report) => (
-                        "work",
-                        report.title.clone().unwrap_or_else(|| report.id.clone()),
-                        Some(report.summary.clone()),
-                    ),
-                    TurnItem::Plan { steps } => (
-                        "work",
-                        steps
-                            .iter()
-                            .map(|step| step.text.as_str())
-                            .collect::<Vec<_>>()
-                            .join("\n"),
-                        None,
-                    ),
-                };
-                Item { kind, text, detail }
-            })
-            .collect(),
+        activity: active.then(|| tool_view::turn_activity(turn)),
+        elapsed: turn.started_at.zip(turn.completed_at).filter(|_| web)
+            .map(|(start, end)| tool_view::elapsed_text(start, end)),
+        work_logs,
+        commands: active.then(|| tool_view::activity_counts(turn).1).filter(|&count| count > 0),
+        items,
     }
 }
 
@@ -1522,7 +1659,7 @@ fn approve(
     let request = approvals(session, supervisor, live)
         .into_iter()
         .find(|request| request.id == id)
-        .ok_or("承認が見つからない")?;
+        .ok_or("承認が見つかりません")?;
     if let (Some(info), Some(supervisor)) = (live.filter(|row| !row.status.is_exited()), supervisor)
     {
         if request.kind == "input" {
@@ -1534,7 +1671,7 @@ fn approve(
         }
     }
     if !request.buttons {
-        return Err("承認できない".into());
+        return Err("承認できません".into());
     }
     let allow = body
         .get("allow")
@@ -1632,19 +1769,19 @@ fn deliver_parts(
         );
     }
     if steer {
-        return Err("今すぐ送れない".into());
+        return Err("今すぐ送れません".into());
     }
     let text = queue_row(item).text;
-    let cwd = session.cwd.as_ref().ok_or("作業フォルダが見つからない")?;
+    let cwd = session.cwd.as_ref().ok_or("作業フォルダが見つかりません")?;
     let provider = provider(session);
     if let (Some(supervisor), Some(home)) = (backend.supervisor(), backend.phone_home()) {
         if let Some(meta) = hisyocode_core::event_replay::load_meta(&home, &session.id.0) {
             let native_id = hisyocode_core::event_replay::native_session_id(&home, &session.id.0)
-                .ok_or("会話を再開できない")?;
+                .ok_or("会話を再開できません")?;
             let provider = hisyocode_core::agent::ProviderId(meta.agent);
             let thread = ThreadId(session.id.0.clone());
             let seq = hisyocode_core::events::load(&home, &thread.0)
-                .map_err(|_| "会話を読めない")?
+                .map_err(|_| "会話を読めません")?
                 .last()
                 .map_or(0, |event| event.seq);
             let mode = backend
@@ -1666,6 +1803,7 @@ fn deliver_parts(
                 permission_mode: mode,
                 initial_prompt: None,
                 resume_native_id: Some(native_id),
+                service_tier: item.options.service_tier,
                 fork_from_native_id: None,
                 effort: item.options.effort.clone(),
                 location: session.location.clone().unwrap_or_default(),
@@ -1689,7 +1827,7 @@ fn deliver_parts(
         .iter()
         .any(|part| matches!(part, AgentPromptPart::Image { .. }))
     {
-        return Err("このスレッドに写真を送れない".into());
+        return Err("このスレッドに写真を送れません".into());
     }
     backend
         .send(hisyocode_core::send::SendReq {
@@ -1711,7 +1849,7 @@ fn diff(session: &Session, selected: Option<&str>) -> Result<Value, String> {
     let Some(refresh) = project_git::refresh(&project, true, &[])? else {
         return Ok(json!([]));
     };
-    let diff = refresh.diff.transpose()?.ok_or("差分を読めない")?;
+    let diff = refresh.diff.transpose()?.ok_or("差分を読めません")?;
     let repo = ProjectDirectory::new(&refresh.branches.root, project.location)?;
     let mut rows = Vec::new();
     for file in diff.files {
@@ -1738,7 +1876,7 @@ fn turn_diff(session: &Session, body: &Value) -> Result<Value, String> {
         .turns
         .iter()
         .find(|turn| turn.index == index)
-        .ok_or("ターンが見つからない")?;
+        .ok_or("ターンが見つかりません")?;
     let selected = body.get("path").and_then(Value::as_str).map(Path::new);
     if let Some((started_at, repo)) = turn.started_at.zip(
         session
@@ -1818,23 +1956,34 @@ fn diff_file(file: project_git::FileDiff, contents: bool) -> DiffFile {
     }
 }
 
-// Providers without steer can interrupt before draining the front of the queue.
-fn prepare_send_now(backend: &impl Backend, info: Option<&ThreadInfo>) -> Result<bool, String> {
-    let info = info.ok_or("今すぐ送れない")?;
-    let supervisor = backend.supervisor().ok_or("今すぐ送れない")?;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SendNow {
+    Steer,
+    /// 作業中に送った文をアダプタが預かり、止めずに同じターンへ取り込む。
+    Plain,
+    Interrupted,
+}
+
+// Providers without steer or mid-turn prompts can interrupt before draining the front of the queue.
+fn prepare_send_now(backend: &impl Backend, info: Option<&ThreadInfo>) -> Result<SendNow, String> {
+    let info = info.ok_or("今すぐ送れません")?;
+    let supervisor = backend.supervisor().ok_or("今すぐ送れません")?;
     let caps = supervisor
         .provider_capabilities(&info.provider)
-        .ok_or("今すぐ送れない")?;
+        .ok_or("今すぐ送れません")?;
     if caps.steer {
-        return Ok(true);
+        return Ok(SendNow::Steer);
+    }
+    if caps.mid_turn_prompt {
+        return Ok(SendNow::Plain);
     }
     if !caps.interrupt {
-        return Err("今すぐ送れない".into());
+        return Err("今すぐ送れません".into());
     }
     supervisor
         .interrupt(&info.thread_id)
         .map_err(|error| error.to_string())?;
-    Ok(false)
+    Ok(SendNow::Interrupted)
 }
 
 fn push(home: &Path, device: &str, body: &Value) -> Result<Value, String> {
@@ -2055,7 +2204,8 @@ mod tests {
         assert_eq!(
             options.body.unwrap(),
             json!([
-                { "id": "fake", "images": false, "accounts": [], "permissions": ["Supervised"] }
+                { "id": "fake", "images": false, "accounts": [], "permissions": ["Supervised"],
+                  "permissionLabels": {"Supervised": "毎回確認"} }
             ])
         );
         let launch = call(&mut phone, &mut backend, home.path(), "phone.options", json!({ "cwd": folder.path() }));
@@ -2064,7 +2214,8 @@ mod tests {
             "provider": "fake", "cwd": folder.path(), "model": "selected-model", "effort": "high",
             "parts": [{ "type": "text", "text": "最初のメッセージ" }],
         });
-        let started = call(&mut phone, &mut backend, home.path(), "phone.start", body);
+        assert!(!account_profiles::supported("fake"));
+        let started = call(&mut phone, &mut backend, home.path(), "phone.start", body.clone());
         assert!(started.error.is_none(), "{:?}", started.error);
         let started = started.body.unwrap();
         assert!(started.get("sendError").is_none());
@@ -2076,6 +2227,138 @@ mod tests {
             supervisor.list()[0].prompt_title.as_deref(),
             Some("最初のメッセージ")
         );
+
+        let started = call(
+            &mut phone,
+            &mut backend,
+            home.path(),
+            "phone.start",
+            json!({
+                "provider": "fake", "cwd": folder.path(), "parts": [], "accountProfile": null
+            }),
+        );
+        assert!(started.error.is_none(), "{:?}", started.error);
+        let id = ThreadId(started.body.unwrap()["threadId"].as_str().unwrap().into());
+        let (_, params, _) = supervisor.start_meta(&id).unwrap();
+        assert_eq!(params.account_profile, None);
+    }
+
+    #[test]
+    fn phone_send_now_sends_mid_turn_without_interrupting_when_the_provider_takes_prompts() {
+        use hisyocode_core::agent::{
+            AgentEvent, Capabilities, FakeAdapter, FakeRule, FakeScript, SessionStatus, StartParams,
+            TurnOutcome,
+        };
+        use std::sync::{mpsc, Arc};
+        use std::time::{Duration, Instant};
+
+        let home = tempfile::tempdir().unwrap();
+        let mut script = FakeScript::new("phone-mid-turn");
+        script.capabilities = Capabilities { steer: false, mid_turn_prompt: true, ..Capabilities::all() };
+        script.rules.push(FakeRule {
+            text: "working".into(),
+            events: vec![AgentEvent::TurnStarted { turn_id: "original".into() }],
+        });
+        let supervisor = Supervisor::new(vec![Arc::new(FakeAdapter::new(script))]);
+        let (tx, events) = mpsc::channel();
+        supervisor.handle().subscribe(Arc::new(move |record| {
+            let _ = tx.send(record.event.clone());
+        }));
+        let thread = supervisor.handle().start(&hisyocode_core::agent::ProviderId("fake".into()), StartParams {
+            service_tier: None,
+            account_profile: None,
+            cwd: std::env::temp_dir(),
+            additional_folders: Vec::new(),
+            model: None,
+            permission_mode: hisyocode_core::session::PermissionMode::Supervised,
+            initial_prompt: None,
+            resume_native_id: None,
+            fork_from_native_id: None,
+            effort: None,
+            location: hisyocode_core::agent::location::Location::Native,
+        }).unwrap();
+        supervisor.handle().send(&thread, "working").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !matches!(events.recv_timeout(deadline.saturating_duration_since(Instant::now())).unwrap(), AgentEvent::TurnStarted { .. }) {}
+        assert_eq!(supervisor.handle().status(&thread), Some(SessionStatus::Running));
+
+        let mut row = session();
+        row.id = hisyocode_core::session::SessionId(thread.0.clone());
+        row.pending_approvals.clear();
+        row.turns[0].status = TurnStatus::Running;
+        let key = ThreadKey::of(&row).0;
+        let mut backend = MemoryBackend::with_supervisor(supervisor.handle());
+        backend.phone_home = Some(home.path().to_path_buf());
+        backend.insert_session(row);
+        let mut backend = Loopback::new(backend);
+        let mut phone = Phone::default();
+        let result = call(
+            &mut phone,
+            &mut backend,
+            home.path(),
+            "phone.send",
+            json!({
+                "key": key, "threadId": thread.0, "now": true,
+                "parts": [{"type": "text", "text": "方向を変えて"}]
+            }),
+        );
+        assert!(result.error.is_none(), "{:?}", result.error);
+        assert_eq!(result.body.unwrap()["queued"], false);
+        assert!(phone.queue.is_empty());
+        loop {
+            let event = events.recv_timeout(deadline.saturating_duration_since(Instant::now())).unwrap();
+            assert!(!matches!(event, AgentEvent::TurnCompleted { outcome: TurnOutcome::Interrupted, .. }));
+            if matches!(&event, AgentEvent::Item { text, .. } if text == "方向を変えて") {
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn claude_phone_and_mcp_share_only_explicit_new_account_choices() {
+        use hisyocode_core::agent::{FakeAdapter, FakeScript};
+        use std::sync::Arc;
+
+        let home = tempfile::tempdir().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let location = Location::Native;
+        let profiles = account_profiles::AccountHome::for_location(home.path(), &location).unwrap();
+        profiles.create("claude", "work").unwrap();
+        let mut script = FakeScript::new("account-test");
+        script.provider_id = Some("claude".into());
+        let supervisor = Supervisor::new(vec![Arc::new(FakeAdapter::new(script))]);
+        let mut backend = MemoryBackend::with_supervisor(supervisor.handle());
+        let mut row = session();
+        row.cwd = Some(folder.path().to_owned());
+        backend.insert_session(row);
+        let mut backend = Loopback::new(backend);
+        let mut phone = Phone::default();
+        let mut start = |name: Option<&str>, remember: bool| {
+            let mut body = json!({"provider":"claude", "cwd":folder.path()});
+            if remember || name.is_some() {
+                body["accountProfile"] = json!(name);
+                body["rememberAccount"] = json!(remember);
+            }
+            let response = call(&mut phone, &mut backend, home.path(), "phone.start", body);
+            ThreadId(response.body.expect("phone start")["threadId"].as_str().unwrap().into())
+        };
+        let account = |id: &ThreadId| supervisor.start_meta(id).unwrap().1.account_profile;
+        let mcp = || {
+            let request = json!({"scope":"full", "tool":"thread_launch", "arguments":{
+                "provider":"claude", "folder":folder.path(), "prompt":"hello", "permission_mode":"auto"
+            }});
+            let result = crate::mcp::call_linked(&supervisor, home.path(), request, || true).unwrap();
+            ThreadId(result["thread_id"].as_str().unwrap().into())
+        };
+        assert_eq!(account(&mcp()), None);
+        let original = start(Some("work"), true);
+        assert_eq!(account(&mcp()).as_deref(), Some("work"));
+        assert_eq!(account(&start(None, false)).as_deref(), Some("work"));
+        assert_eq!(account(&start(None, true)), None);
+        assert_eq!(hisyocode_core::defaults::load(home.path()).providers["claude"].account.as_deref(), Some(""));
+        assert_eq!(account(&start(Some("work"), false)).as_deref(), Some("work"));
+        assert_eq!(account(&mcp()), None);
+        assert_eq!(account(&original).as_deref(), Some("work"));
     }
 
     #[test]
@@ -2170,6 +2453,7 @@ mod tests {
             resolved_id: None,
             efforts,
             default_effort: None,
+            service_tiers: Vec::new(),
             effort_labels: BTreeMap::new(),
         };
         let models = json_ok(
@@ -2307,6 +2591,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let mut backend = MemoryBackend::new();
         let live = ThreadInfo {
+            account_profile: None,
             thread_id: ThreadId("thread-1".into()),
             provider: hisyocode_core::agent::ProviderId("codex".into()),
             native_session_id: None,
@@ -2350,7 +2635,7 @@ mod tests {
         let row = session();
         let body = json!({"parts": [{"type": "text", "text": "次のタスク"}]});
         let mut phone = Phone::default();
-        assert_eq!(phone.send(&mut backend, home.path(), &row, None, body.clone()).unwrap_err(), "キューを保存できない");
+        assert_eq!(phone.send(&mut backend, home.path(), &row, None, body.clone()).unwrap_err(), "キューを保存できません");
         assert!(phone.queue.is_empty());
 
         std::fs::remove_file(&dir).unwrap();

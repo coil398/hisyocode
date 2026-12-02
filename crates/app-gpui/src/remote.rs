@@ -73,7 +73,7 @@ fn connect_resolved(addrs: impl Iterator<Item = SocketAddr>) -> Result<TcpStream
             Err(error) => last_error = Some(error),
         }
     }
-    Err(last_error.map_or_else(|| "接続先が見つからない".into(), |error| error.to_string()))
+    Err(last_error.map_or_else(|| "接続先が見つかりません".into(), |error| error.to_string()))
 }
 
 fn connect(origin: &str, timeout: Duration) -> Result<(&str, Box<dyn ReadWrite>), String> {
@@ -88,7 +88,7 @@ fn connect(origin: &str, timeout: Duration) -> Result<(&str, Box<dyn ReadWrite>)
     let mut roots = rustls::RootCertStore::empty();
     roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
     if roots.is_empty() {
-        return Err("証明書を読めない".into());
+        return Err("証明書を読めません".into());
     }
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let config = rustls::ClientConfig::builder_with_provider(provider)
@@ -116,14 +116,14 @@ fn read_response(stream: &mut dyn ReadWrite, status_error: &str) -> Result<Value
     loop {
         line.clear();
         if reader.read_line(&mut line).map_err(|e| e.to_string())? == 0 {
-            return Err("応答を読めない".into());
+            return Err("応答を読めません".into());
         }
         if line == "\r\n" {
             break;
         }
         if let Some((name, value)) = line.split_once(':') {
             if name.eq_ignore_ascii_case("content-length") {
-                length = Some(value.trim().parse::<u64>().map_err(|_| "応答を読めない")?);
+                length = Some(value.trim().parse::<u64>().map_err(|_| "応答を読めません")?);
             } else if name.eq_ignore_ascii_case("transfer-encoding") {
                 chunked = value.trim().eq_ignore_ascii_case("chunked");
             }
@@ -136,7 +136,7 @@ fn read_response(stream: &mut dyn ReadWrite, status_error: &str) -> Result<Value
             line.clear();
             reader.read_line(&mut line).map_err(|e| e.to_string())?;
             let size = line.trim_end().split(';').next().unwrap_or("");
-            let size = u64::from_str_radix(size, 16).map_err(|_| "応答を読めない")?;
+            let size = u64::from_str_radix(size, 16).map_err(|_| "応答を読めません")?;
             if size == 0 {
                 break;
             }
@@ -144,13 +144,13 @@ fn read_response(stream: &mut dyn ReadWrite, status_error: &str) -> Result<Value
                 .map_err(|e| e.to_string())?;
             let mut ending = [0; 2];
             if bytes as u64 != size || reader.read_exact(&mut ending).is_err() || ending != *b"\r\n" {
-                return Err("応答を読めない".into());
+                return Err("応答を読めません".into());
             }
         }
     } else if let Some(length) = length {
         let bytes = reader.take(length).read_to_end(&mut body).map_err(|e| e.to_string())?;
         if bytes as u64 != length {
-            return Err("応答を読めない".into());
+            return Err("応答を読めません".into());
         }
     } else {
         reader.read_to_end(&mut body).map_err(|e| e.to_string())?;
@@ -192,6 +192,7 @@ mod tests {
     ) -> (ThreadInfo, EventWindow) {
         let thread_id = ThreadId(id.into());
         let info = ThreadInfo {
+            account_profile: None,
             thread_id: thread_id.clone(),
             provider: ProviderId("codex".into()),
             native_session_id: None,
@@ -435,7 +436,7 @@ impl RemoteAgent {
             .map_err(|e| e.to_string())?;
         write!(stream, "POST /rpc HTTP/1.1\r\nHost: {authority}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", self.token, body.len())
             .and_then(|_| stream.write_all(&body)).map_err(|e| e.to_string())?;
-        let payload = read_response(stream.as_mut(), "接続先が要求を受け付けない")?;
+        let payload = read_response(stream.as_mut(), "接続先が要求を受け付けません")?;
         let response: hisyocode_server::RpcResponse = serde_json::from_value(payload).map_err(|e| e.to_string())?;
         if let Some(error) = response.error {
             return Err(if error == "invalid request" { "要求が無効".into() } else { error });
@@ -445,7 +446,7 @@ impl RemoteAgent {
 
     pub(crate) fn mcp_call(id: &str, scope: hisyocode_server::mcp_auth::Scope, tool: &str, args: Value) -> Result<Value, String> {
         let remote = hisyocode_core::links::remotes()?.into_iter().find(|remote| remote.id == id)
-            .ok_or("つないだ PC が見つからない")?;
+            .ok_or("つないだ PC が見つかりません")?;
         let agent = Self::new(remote.origin, remote.token);
         agent.call_with_timeout("mcp.call", json!({"scope":scope,"tool":tool,"arguments":args}), Duration::from_secs(45))
     }
@@ -470,13 +471,13 @@ impl RemoteAgent {
         write!(stream, "GET /pair HTTP/1.1\r\nHost: {authority}\r\nX-Hisyocode-Pairing-Code: {code}\r\nX-Hisyocode-Token-Scope: link\r\nX-Hisyocode-Link-Name: {name}\r\nConnection: close\r\n\r\n").map_err(|e| e.to_string())?;
         let value = read_response(
             stream.as_mut(),
-            "リンクを発行できない（コードを確認）",
+            "リンクを発行できません（コードを確認）",
         )?;
         value
             .get("ticket")
             .and_then(Value::as_str)
             .map(str::to_string)
-            .ok_or("リンクを発行できない".into())
+            .ok_or("リンクを発行できません".into())
     }
 }
 
@@ -488,7 +489,7 @@ impl AgentClient for RemoteAgent {
         Ok(self.host_and_locations()?.1)
     }
     fn start(&self, provider: &ProviderId, params: StartParams) -> Result<ThreadId, String> {
-        let args = json!({
+        let mut args = json!({
             "provider": provider.0,
             "cwd": params.cwd,
             "additionalFolders": params.additional_folders,
@@ -501,6 +502,13 @@ impl AgentClient for RemoteAgent {
             "effort": params.effort,
             "location": params.location,
         });
+        if provider.as_str() == "claude" && params.account_profile.is_none()
+            && params.resume_native_id.is_none() && params.fork_from_native_id.is_none() {
+            args.as_object_mut().unwrap().remove("accountProfile");
+        }
+        if let Some(speed) = params.service_tier.filter(|_| provider.as_str() == "codex") {
+            args["serviceTier"] = json!(speed);
+        }
         self.call("agent.start", args).and_then(|v: Value| {
             serde_json::from_value(v.get("threadId").cloned().unwrap_or(Value::Null))
                 .map_err(|e| e.to_string())
@@ -549,11 +557,11 @@ impl AgentClient for RemoteAgent {
             match part {
                 PromptPart::Text(text) => encoded.push(json!({"type":"text","text":text})),
                 PromptPart::LocalImage { path } => {
-                    let name = path.file_name().ok_or("画像名を読めない")?;
+                    let name = path.file_name().ok_or("画像名を読めません")?;
                     let mut data = Vec::new();
                     std::fs::File::open(path)
                         .and_then(|file| file.take(MAX_REMOTE_IMAGE + 1).read_to_end(&mut data))
-                        .map_err(|_| "画像を読めない")?;
+                        .map_err(|_| "画像を読めません")?;
                     if data.len() as u64 > MAX_REMOTE_IMAGE {
                         return Err("画像は 10MB まで".into());
                     }
@@ -648,12 +656,13 @@ impl AgentClient for RemoteAgent {
     fn list(&self) -> Result<Vec<ThreadInfo>, String> {
         self.call("agent.list", json!({}))
     }
-    fn usage(&self) -> Result<Vec<(ProviderId, UsageState)>, String> {
+    fn usage(&self) -> Result<Vec<(ProviderId, Option<String>, UsageState)>, String> {
         let rows: Vec<Value> = self.call("agent.usage", json!({}))?;
         rows.into_iter()
             .map(|row| {
                 Ok((
                     serde_json::from_value(row["provider"].clone()).map_err(|e| e.to_string())?,
+                    serde_json::from_value(row["account"].clone()).map_err(|e| e.to_string())?,
                     serde_json::from_value(row["state"].clone()).map_err(|e| e.to_string())?,
                 ))
             })
@@ -773,7 +782,7 @@ impl RemoteHistory {
         let _span = hisyocode_core::dlog::slow("remote.history.replay");
         let id = &info.thread_id.0;
         let meta = ThreadMeta {
-            account_profile: None,
+            account_profile: info.account_profile.clone(),
             thread_id: id.clone(),
             agent: info.provider.0.clone(),
             cwd: None,
@@ -823,7 +832,7 @@ pub(crate) struct RemoteSnapshot {
     catalog: Option<(Vec<ProviderInfo>, Vec<Location>)>,
     models: Option<Result<Option<ModelCatalog>, String>>,
     history: RemoteHistoryDiff,
-    usage: Option<Vec<(ProviderId, UsageState)>>,
+    usage: Option<Vec<(ProviderId, Option<String>, UsageState)>>,
 }
 
 impl RemotePoll {
@@ -886,7 +895,11 @@ impl RemotePanel {
     }
 
     pub fn connection_label(&self) -> &'static str {
-        if self.connected() { "つながっている" } else { "切断 · 再接続中" }
+        if self.connected() {
+            "接続中"
+        } else {
+            "再接続中"
+        }
     }
 
     pub fn location_label(&self, location: &hisyocode_core::agent::location::Location) -> String {

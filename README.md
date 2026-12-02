@@ -30,7 +30,7 @@ cargo workspace。
 
 `hisyocode` がデスクトップ。窓のタイトルは hisyocode。標準サイズは 960×720、最小は 720×480。左にスレッド一覧、右に詳細と会話、下に入力欄。上の ＋ で新規スレッド、検索または Ctrl+K でコマンドパレット。設定または Ctrl+, で設定を開き、左のカテゴリや検索から各項目を選ぶ。
 
-設定の「プラグイン」で Dot を有効にすると、左サイドバーから「ChatGPTで開く」を選んで ChatGPT の Dot 一覧へ移動できます。
+設定の「プラグイン」で Dot を有効にすると、左サイドバーから「ChatGPTで開く」を選んで ChatGPT の Dot 一覧を開ける。
 
 シェルは会話上部の `>_` で開き、ログインはアプリ内の端末欄で行う。詳しい操作は [使い方](./crates/core/secretary-agent/skills/guide/docs/usage.md)。
 

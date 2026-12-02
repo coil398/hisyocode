@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
-    anchored, div, px, rgb, uniform_list, AnyElement, ClickEvent, ClipboardItem, Context, Corner,
+    div, px, rgb, uniform_list, AnyElement, ClickEvent, ClipboardItem, Context, Corner,
     MouseButton, MouseMoveEvent, Pixels, ScrollStrategy,
     UniformListScrollHandle, Window,
 };
@@ -15,9 +15,10 @@ use hisyocode_core::project_files::{self, Entry, GitFiles, GitStatus, SearchInde
 use hisyocode_core::watch::ProjectWatcher;
 
 use super::{input_field, right_panel::PanelTab, Focus, InputField, RootView, Theme};
+use crate::{theme, ui::{self, ButtonVariant, Icon}};
 
 const REMOTE: &str = "つないだ PC のファイルは未対応";
-pub(super) const MIN_WIDTH: f32 = 248.;
+pub(super) const MIN_WIDTH: f32 = crate::theme::RIGHT_PANEL_W_MIN_PX;
 
 #[derive(Default)]
 pub(super) struct ProjectFiles {
@@ -166,12 +167,11 @@ impl RootView {
     }
 
     pub(super) fn right_panel_width(&self, chat_width: f32) -> f32 {
-        let prefs = &self.fill.prefs.right_panel;
-        if prefs.open {
-            (prefs.width as f32).clamp(MIN_WIDTH, max_width(chat_width))
-        } else {
-            0.
-        }
+        self.right_panel_full_width(chat_width) * self.right_panel_fraction()
+    }
+
+    pub(super) fn right_panel_full_width(&self, chat_width: f32) -> f32 {
+        (self.fill.prefs.right_panel.width as f32).clamp(MIN_WIDTH, max_width(chat_width))
     }
 
     fn save_right_panel(&mut self) {
@@ -317,7 +317,7 @@ impl RootView {
                                     "project_files.list",
                                     &format!("{}: {err}", root.join(&directory).display()),
                                 );
-                                "フォルダが読めない".to_string()
+                                "フォルダが読めません".to_string()
                             });
                             (directory, rows)
                         })
@@ -617,6 +617,7 @@ impl RootView {
     }
 
     pub(super) fn begin_right_panel_drag(&mut self, position: Pixels, width: f32) {
+        self.right_panel.overflow_open = false;
         self.project_files.drag = Some((position, width));
     }
 
@@ -645,7 +646,7 @@ impl RootView {
         let theme = Theme::current();
         let mut contents = div().flex().flex_col().flex_1().min_w_0().min_h_0();
         if self.terminal_remote() {
-            contents = contents.child(div().p_3().text_color(rgb(theme.fg[1])).child(REMOTE));
+            contents = contents.child(ui::empty_message(Some(REMOTE.into()), theme));
         } else if let Some(tree) = &self.project_files.active {
             let rows = tree.rows.clone();
             let id = tree.id;
@@ -669,23 +670,12 @@ impl RootView {
                 .or_else(|| (rows.is_empty() && (tree.busy || tree.rank_dirty || tree.rank_job.is_some())).then_some("読み込み中…"));
             contents = contents
                 .child(
-                    div()
-                        .id("project-files-filter")
-                        .m_2()
-                        .px_2()
-                        .h(px(30.))
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .rounded(crate::theme::R_SM)
-                        .border_1()
-                        .cursor_text()
-                        .border_color(rgb(if self.focus == Focus::FileFilter {
-                            theme.ring
-                        } else {
-                            theme.line_strong
-                        }))
-                        .bg(rgb(theme.card))
+                    ui::input_shell("project-files-filter", self.focus == Focus::FileFilter, false, theme)
+                        .debug_selector(|| "project-files-filter".into())
+                        .mx(theme::SP_3).my(theme::SP_2).px(theme::SP_2)
+                        .h(theme::CONTROL_H).flex_shrink_0().flex().items_center()
+                        .child(ui::icon(Icon::Search, theme::SP_2 + theme::SP_1_5, theme.fg[1]))
+                        .gap(theme::SP_1_5)
                         .child(
                             input_field(
                                 &self.text_input,
@@ -694,10 +684,10 @@ impl RootView {
                                 "ファイルを絞り込む",
                                 cx,
                             )
-                            .w_full(),
+                            .flex_1().min_w_0(),
                         )
                         .when(!tree.query.is_empty(), |field| field.child(
-                            crate::ui::icon_close_button("project-files-filter-clear", theme)
+                            crate::ui::icon_close_button("project-files-filter-clear", "検索をクリア", theme)
                                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                     this.set_project_file_query(String::new());
                                     this.focus_file_filter();
@@ -712,13 +702,7 @@ impl RootView {
                         })),
                 )
                 .when_some(message, |contents, message| {
-                    contents.child(
-                        div()
-                            .px_3()
-                            .py_2()
-                            .text_color(rgb(theme.fg[2]))
-                            .child(message.to_owned()),
-                    )
+                    contents.child(ui::empty_message(Some(message.to_owned().into()), theme))
                 })
                 .child(
                     uniform_list(
@@ -749,7 +733,7 @@ impl RootView {
                                 .px_3()
                                 .py_1()
                                 .text_color(rgb(theme.fg[2]))
-                                .child("探索の上限は2万件"),
+                                .child("探索の上限は 2 万件"),
                         )
                     },
                 );
@@ -780,15 +764,9 @@ impl RootView {
         } else {
             path.components().count().saturating_sub(1)
         };
-        let arrow = if entry.directory {
-            if tree.expanded.contains(&path) {
-                "▾"
-            } else {
-                "▸"
-            }
-        } else {
-            ""
-        };
+        let arrow = entry.directory.then(|| {
+            crate::ui::animated_disclosure_icon(tree.expanded.contains(&path), px(14.), theme.fg[1])
+        });
         let status = match tree.git.statuses.get(&path) {
             Some(GitStatus::Modified) => Some(("M", theme.warn)),
             Some(GitStatus::Added) => Some(("A", theme.success)),
@@ -796,46 +774,39 @@ impl RootView {
             None => None,
         };
         let entry = entry.clone();
-        div()
-            .id(("project-file", index))
+        let menu_open = tree.menu.as_ref() == Some(&path);
+        let group = gpui::SharedString::from(format!("project-file-{index}"));
+        ui::button_shell(("project-file", index), ButtonVariant::Ghost, false, true, theme)
             .debug_selector(move || format!("project-file-{index}"))
+            .group(group.clone())
             .relative()
-            .flex()
-            .items_center()
-            .gap_1()
+            .justify_start()
+            .gap(theme::SP_1_5)
             .w_full()
-            .h(crate::theme::CONTROL_SM_H)
-            .pl(px(5. + depth.min(12) as f32 * 14.))
-            .pr_2()
-            .cursor_pointer()
-            .when(selected && self.focus == Focus::Files, |row| {
-                row.bg(rgb(theme.bg[2]))
-            })
-            .hover(|row| row.bg(rgb(theme.bg[2])))
+            .h(theme::CONTROL_H)
+            .pl(theme::SP_3 + theme::SP_3 * depth.min(12) as f32)
+            .pr(theme::SP_3)
+            .when(selected, |row| row.bg(rgb(theme.bg[2])))
+            .child(div().w(theme::SP_2 + theme::SP_1_5).flex_shrink_0().children(arrow))
+            .child(ui::icon(if entry.directory { Icon::Folder } else { Icon::File },
+                theme::SP_2 + theme::SP_1_5, theme.fg[1]))
             .child(
-                div()
-                    .w(px(12.))
-                    .flex_shrink_0()
-                    .text_color(rgb(theme.fg[2]))
-                    .child(arrow),
-            )
-            .child(
-                crate::theme::single_line(label)
-                    .flex_1()
-                    .min_w_0()
-                    .text_color(rgb(status.map_or(theme.fg[0], |(_, color)| color))),
+                theme::single_line(label)
+                    .flex_1().min_w_0()
+                    .font_weight(if selected { gpui::FontWeight::MEDIUM } else { gpui::FontWeight::NORMAL })
+                    .text_color(rgb(theme.fg[0])),
             )
             .when_some(status, |row, (marker, color)| {
                 row.child(div().flex_shrink_0().text_color(rgb(color)).child(marker))
             })
             .child(
-                div()
-                    .id("project-file-menu")
-                    .flex_shrink_0()
-                    .px_1()
-                    .text_color(rgb(theme.fg[2]))
-                    .hover(|item| item.text_color(rgb(theme.fg[0])))
-                    .child("…")
+                ui::icon_button("project-file-menu", Icon::Ellipsis, "ファイルの操作",
+                    ButtonVariant::Ghost, menu_open, true, theme)
+                    .debug_selector(move || format!("project-file-menu-{index}"))
+                    .relative()
+                    .when(!selected && !menu_open, |button| {
+                        button.invisible().group_hover(group, |style| style.visible())
+                    })
                     .on_click(cx.listener({
                         let path = path.clone();
                         move |this, _: &ClickEvent, window, cx| {
@@ -847,17 +818,11 @@ impl RootView {
                             this.ensure_focus(cx).focus(window);
                             cx.notify();
                         }
-                    })),
+                    }))
+                    .when(menu_open, |button| button.child(ui::trigger_popover(
+                        Corner::TopRight, self.render_project_file_menu(&path, cx), None,
+                    ))),
             )
-            .when(tree.menu.as_ref() == Some(&path), |row| {
-                row.child(
-                    div()
-                        .absolute()
-                        .right_2()
-                        .top(px(24.))
-                        .child(self.render_project_file_menu(&path, cx)),
-                )
-            })
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, _, window, cx| {
@@ -880,7 +845,7 @@ impl RootView {
             }))
     }
 
-    fn render_project_file_menu(&self, path: &Path, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_project_file_menu(&self, path: &Path, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let theme = Theme::current();
         let rel = project_files::relative_label(path);
         let mark = self.active_cwd().is_some_and(|cwd| {
@@ -889,87 +854,61 @@ impl RootView {
         let directory = self.project_files.active.as_ref().is_some_and(|tree| {
             tree.rows.iter().any(|row| row.path == path && row.directory)
         });
-        gpui::deferred(
-            anchored()
-                .anchor(Corner::TopRight)
-                .snap_to_window_with_margin(px(4.))
-                .child(
-                    div()
-                        .occlude()
-                        .w(px(168.))
-                        .p_1()
-                        .bg(rgb(theme.card))
-                        .border_1()
-                        .border_color(rgb(theme.line_strong))
-                        .rounded(crate::theme::R_SM)
-                        .when(!directory, |menu| menu.child(
-                            super::toolbar_button("project-file-seen", if mark { "既読にする" } else { "既読を外す" }, "ファイルの既読", theme)
-                                .justify_start().on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
-                                    cx.stop_propagation();
-                                    let command = if mark { "file.markSeen" } else { "file.unmarkSeen" };
-                                    root.last_error = root.command_with_value(command, &rel).err();
-                                    if let Some(tree) = &mut root.project_files.active {
-                                        tree.menu = None;
-                                    }
-                                    cx.notify();
-                                }))))
-                        .children(
-                            ["パスをコピー", "相対パスをコピー", "入力欄に追加"]
-                                .into_iter()
-                                .enumerate()
-                                .map(|(index, label)| {
-                                    let path = path.to_owned();
-                                    div()
-                                        .id(("project-file-action", index))
-                                        .px_2()
-                                        .py_1()
-                                        .cursor_pointer()
-                                        .hover(|row| row.bg(rgb(theme.bg[2])))
-                                        .child(label)
-                                        .on_click(cx.listener(
-                                            move |this, _: &ClickEvent, _, cx| {
-                                                cx.stop_propagation();
-                                                if let Some(tree) = &mut this.project_files.active {
-                                                    tree.menu = None;
-                                                    let copied = match index {
-                                                        0 => tree.root.as_ref().ok().map(|root| {
-                                                            root.join(&path).display().to_string()
-                                                        }),
-                                                        1 => Some(project_files::relative_label(
-                                                            &path,
-                                                        )),
-                                                        _ => {
-                                                            if this.displaying_web_plugin() {
-                                                                if let Some(id) =
-                                                                    this.plugins.selected.clone()
-                                                                {
-                                                                    this.insert_link_to_web_plugin(
-                                                                        &id,
-                                                                        &project_files::relative_label(&path),
-                                                                        None,
-                                                                        cx,
-                                                                    );
-                                                                }
-                                                            } else {
-                                                                this.insert_project_file(&path);
-                                                            }
-                                                            None
-                                                        }
-                                                    };
-                                                    if let Some(copied) = copied {
-                                                        cx.write_to_clipboard(
-                                                            ClipboardItem::new_string(copied),
-                                                        );
-                                                    }
+        ui::popover_surface(theme)
+            .id("project-file-actions")
+            .w(theme::MENU_W_MIN)
+            .p(theme::SP_1)
+            .flex().flex_col().overflow_y_scroll()
+            .when(!directory, |menu| menu.child(
+                ui::menu_row("project-file-seen", Some(if mark { Icon::Eye } else { Icon::EyeOff }),
+                    if mark { "既読にする" } else { "既読を外す" }, false, true, theme)
+                    .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                        let command = if mark { "file.markSeen" } else { "file.unmarkSeen" };
+                        root.last_error = root.command_with_value(command, &rel).err();
+                        if let Some(tree) = &mut root.project_files.active {
+                            tree.menu = None;
+                        }
+                        cx.notify();
+                    })),
+            ))
+            .children(
+                ["パスをコピー", "相対パスをコピー", "入力欄に追加"]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, label)| {
+                        let path = path.to_owned();
+                        ui::menu_row(("project-file-action", index), None, label, false, true, theme)
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                cx.stop_propagation();
+                                if let Some(tree) = &mut this.project_files.active {
+                                    tree.menu = None;
+                                    let copied = match index {
+                                        0 => tree.root.as_ref().ok().map(|root| {
+                                            root.join(&path).display().to_string()
+                                        }),
+                                        1 => Some(project_files::relative_label(&path)),
+                                        _ => {
+                                            if this.displaying_web_plugin() {
+                                                if let Some(id) = this.plugins.selected.clone() {
+                                                    this.insert_link_to_web_plugin(
+                                                        &id, &project_files::relative_label(&path), None, cx,
+                                                    );
                                                 }
-                                                cx.notify();
-                                            },
-                                        ))
-                                }),
-                        ),
-                ),
-        )
-        .with_priority(2)
+                                            } else {
+                                                this.insert_project_file(&path);
+                                            }
+                                            None
+                                        }
+                                    };
+                                    if let Some(copied) = copied {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(copied));
+                                    }
+                                }
+                                cx.notify();
+                            }))
+                    }),
+            )
     }
 }
 

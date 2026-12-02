@@ -17,9 +17,9 @@ pub struct DecideReq {
 
 pub fn decide(req: DecideReq) -> Result<String, String> {
     if req.call_id.trim().is_empty() {
-        return Err("承認の対象が特定できない".into());
+        return Err("承認の対象が特定できません".into());
     }
-    Err("外の端末には承認を送れない".into())
+    Err("外の端末には承認を送れません".into())
 }
 
 pub fn apply_mode(runtime: &str, mode: &str) -> Result<(), String> {
@@ -84,7 +84,7 @@ pub fn find_proc(runtime: &str, session: &str, cwd: &str) -> Option<ProcHit> {
 pub fn find_unique_proc(runtime: &str, session: &str, cwd: &str) -> Result<ProcHit, String> {
     // Devin はロックの pid だけで一意。他はスコアが並んだら拒否する。
     if runtime == "devin" {
-        return devin_lock_hit(session).ok_or_else(|| "動いているターミナルが見つからない".into());
+        return devin_lock_hit(session).ok_or_else(|| "動いているターミナルが見つかりません".into());
     }
     find_ranked(runtime, session, cwd).and_then(pick_unique)
 }
@@ -154,9 +154,9 @@ pub(crate) fn pick_unique(mut ranked: Vec<(i32, ProcHit)>) -> Result<ProcHit, St
     ranked.retain(|(score, _)| *score >= 4);
     ranked.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.pid.cmp(&b.1.pid)));
     match ranked.as_slice() {
-        [] => Err("動いているターミナルが見つからない".into()),
+        [] => Err("動いているターミナルが見つかりません".into()),
         [(_, hit)] => Ok(hit.clone()),
-        [first, second, ..] if first.0 == second.0 => Err("対象の端末を一意に特定できない".into()),
+        [first, second, ..] if first.0 == second.0 => Err("対象の端末を一意に特定できません".into()),
         [(_, hit), ..] => Ok(hit.clone()),
     }
 }
@@ -284,13 +284,13 @@ mod tests {
     fn pick_unique_refuses_ties_and_weak_scores() {
         assert_eq!(
             pick_unique(vec![(1, hit("1", "pts/1"))]).unwrap_err(),
-            "動いているターミナルが見つからない"
+            "動いているターミナルが見つかりません"
         );
         let one = pick_unique(vec![(8, hit("1", "pts/1")), (3, hit("2", "pts/2"))]).unwrap();
         assert_eq!(one.pid, "1");
         assert_eq!(
             pick_unique(vec![(8, hit("1", "pts/1")), (8, hit("2", "pts/2"))]).unwrap_err(),
-            "対象の端末を一意に特定できない"
+            "対象の端末を一意に特定できません"
         );
         let best = pick_unique(vec![(13, hit("1", "pts/1")), (8, hit("2", "pts/2"))]).unwrap();
         assert_eq!(best.pid, "1");
@@ -306,7 +306,7 @@ mod tests {
             call_id: "call-1".into(),
         })
         .unwrap_err();
-        assert_eq!(err, "外の端末には承認を送れない");
+        assert_eq!(err, "外の端末には承認を送れません");
     }
 
     #[test]
@@ -319,6 +319,6 @@ mod tests {
             call_id: String::new(),
         })
         .unwrap_err();
-        assert_eq!(err, "承認の対象が特定できない");
+        assert_eq!(err, "承認の対象が特定できません");
     }
 }

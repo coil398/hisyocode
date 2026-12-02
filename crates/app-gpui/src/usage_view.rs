@@ -5,21 +5,21 @@ use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{
-    div, point, px, relative, rgb, size, App, AvailableSpace, Bounds, ClickEvent, Context, Div,
+    div, point, px, relative, rgb, size, AnimationExt, App, AvailableSpace, Bounds, ClickEvent, Context, Div,
     FontWeight, Pixels, Point, ScrollHandle, SharedString, Size, Window,
 };
 use hisyocode_core::agent::{
-    location::Location, probe_limit_at, Availability, LimitEvent, LocatedLimit, ProviderId,
+    location::Location, probe_limit_at, Availability, LimitEvent, LimitEvents, LocatedLimit, ProviderId,
     RateLimitSnapshot, RateWindow, UsageState,
 };
-use hisyocode_core::session::{AgentKind, Session, TokenUsage};
+use hisyocode_core::session::{AgentKind, ModelSelection, Session, TokenUsage};
 use hisyocode_core::threads::ThreadKey;
 use hisyocode_core::usage::{format_exact_tokens, format_usage_tokens, format_usage_usd, quote_usage};
 use hisyocode_core::usage_history::{
     self, day_label, AgyCache, Day, LimitCache, ModelSummary, Project, ThreadUsage, Totals,
     UsageReport, UsageThread,
 };
-use hisyocode_core::{dlog, event_replay, events, model_prefs, sys};
+use hisyocode_core::{account_profiles, dlog, event_replay, events, model_prefs, sys, workspaces::Workspaces};
 
 use super::{Focus, RootView};
 use crate::live::{location_label, provider_label, LivePanel};
@@ -31,9 +31,10 @@ pub(super) struct UsagePage {
     pub open: bool,
     return_focus: Option<Focus>,
     long_range: bool,
-    tab: Tab,
+    pub(super) tab: Tab,
     metric: Metric,
     breakdown: Breakdown,
+    chart_animation_revision: u64,
     hovered: Option<UsageHover>,
     scroll: ScrollHandle,
     data: Option<PageData>,
@@ -46,9 +47,14 @@ pub(super) struct UsagePage {
     limit_cache_loading: bool,
     limit_cache_dirty: bool,
     limit_cache_saving: bool,
-    limit_events: Option<mpsc::Receiver<LimitEvent>>,
+    limit_events: Option<LimitEvents>,
     limit_providers: Vec<ProviderId>,
     limit_probes: Vec<LimitProbe>,
+    limit_accounts: Vec<(Location, ProviderId, AccountNames)>,
+}
+
+impl UsagePage {
+    pub(super) fn with_tab(tab: Tab) -> Self { Self { tab, ..Default::default() } }
 }
 
 const LIMIT_VISIBLE_INTERVAL: Duration = Duration::from_secs(60);
@@ -57,6 +63,12 @@ const LIMIT_TURN_INTERVAL: Duration = Duration::from_secs(30);
 const LIMIT_ERROR_DURATION: Duration = Duration::from_secs(15);
 
 type LimitResult = Result<Option<UsageState>, &'static str>;
+
+#[derive(PartialEq)]
+struct AccountNames {
+    labels: BTreeMap<String, String>,
+    has_profiles: bool,
+}
 
 struct LimitProbe {
     location: Location,
@@ -72,8 +84,8 @@ impl LimitProbe {
         Self { location, provider, last_started: None, result: None, failed_at: None, turn_pending: false }
     }
 
-    fn matches(&self, location: &Location, provider: &ProviderId) -> bool {
-        self.provider == *provider && same_limit_location(&self.location, location)
+    fn matches(&self, location: &Location, provider: &ProviderId, account: Option<&str>) -> bool {
+        account.is_none() && self.provider == *provider && same_limit_location(&self.location, location)
     }
 
     fn start(
@@ -118,8 +130,8 @@ impl LimitProbe {
     }
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum Tab {
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum Tab {
     #[default]
     Trend,
     Breakdown,
@@ -157,6 +169,34 @@ struct PageData {
     summary: ModelSummary,
     local: Arc<LocalUsage>,
     revision: u64,
+    inputs: Option<Arc<ReportInputs>>,
+}
+
+#[derive(PartialEq)]
+struct ReportInputs {
+    workspaces: Workspaces,
+    opencode: BTreeMap<ThreadKey, (TokenUsage, ModelSelection)>,
+    remote: Vec<Source>,
+    prefs: model_prefs::ModelPrefs,
+    rates: Option<Arc<serde_json::Value>>,
+    day: Option<i64>,
+    // The day stays the same while a future-dated receipt becomes reportable.
+    at_ms: u64,
+    next_record: Option<u64>,
+}
+
+impl ReportInputs {
+    fn matches(&self, next: &Self) -> bool {
+        self.day.is_some()
+            && self.day == next.day
+            && self.at_ms <= next.at_ms
+            && self.next_record.is_none_or(|at| at > next.at_ms)
+            && self.workspaces == next.workspaces
+            && self.opencode == next.opencode
+            && self.remote == next.remote
+            && self.prefs == next.prefs
+            && self.rates == next.rates
+    }
 }
 
 #[derive(Clone, Default)]
@@ -165,7 +205,7 @@ struct LocalUsage {
     skipped: usize,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct Source {
     key: ThreadKey,
     title: String,
@@ -174,12 +214,13 @@ struct Source {
     cwd: Option<std::path::PathBuf>,
     location: Location,
     remote: Option<String>,
+    account: Option<String>,
     usage: Arc<ThreadUsage>,
     agy_id: Option<String>,
 }
 
 impl Source {
-    fn from_session(session: &Session, key: ThreadKey, usage: Arc<ThreadUsage>) -> Self {
+    fn from_session(session: &Session, key: ThreadKey, usage: Arc<ThreadUsage>, account: Option<String>) -> Self {
         Self {
             key,
             title: display_title(session).to_owned(),
@@ -188,6 +229,7 @@ impl Source {
             cwd: session.cwd.clone(),
             location: session.location.clone().unwrap_or_default(),
             remote: None,
+            account,
             usage,
             agy_id: None,
         }
@@ -216,7 +258,7 @@ impl Source {
                     .next()
             })
             .filter(|name| !name.is_empty())
-            .unwrap_or("不明");
+            .unwrap_or("ワークスペースなし");
         Project {
             key: format!("{:?}:{:?}:{path:?}", self.remote, self.location),
             name: name.to_owned(),
@@ -236,7 +278,7 @@ impl Source {
     }
 }
 
-pub(super) fn load_thread_usage(home: &Path, id: &str) -> Result<(Session, ThreadUsage), String> {
+pub(super) fn load_thread_usage(home: &Path, id: &str) -> Result<(Session, ThreadUsage, Option<String>), String> {
     let records = events::load(home, id).map_err(|error| error.to_string())?;
     let meta = event_replay::load_meta(home, id);
     let inherited = meta
@@ -245,13 +287,14 @@ pub(super) fn load_thread_usage(home: &Path, id: &str) -> Result<(Session, Threa
         .filter(|parent| *parent != id)
         .and_then(|parent| events::load(home, parent).ok())
         .map_or(0, |parent| usage_history::inherited_prefix(&records, &parent));
-    Ok(usage_history::from_events(id, meta.as_ref(), &records, inherited))
+    let (session, usage) = usage_history::from_events(id, meta.as_ref(), &records, inherited);
+    Ok((session, usage, meta.and_then(|meta| meta.account_profile)))
 }
 
 fn load_local(home: &Path) -> LocalUsage {
     let mut local = LocalUsage::default();
     for id in event_replay::list_thread_ids(home) {
-        let (mut session, usage) = match load_thread_usage(home, &id) {
+        let (mut session, usage, account) = match load_thread_usage(home, &id) {
             Ok(thread) => thread,
             Err(error) => {
                 dlog::err("app.usage.history", &format!("thread={id} {error}"));
@@ -269,6 +312,7 @@ fn load_local(home: &Path) -> LocalUsage {
             &session,
             ThreadKey::of(&session),
             Arc::new(usage),
+            account,
         );
         source.agy_id = agy_id;
         local.threads.push(source);
@@ -305,13 +349,14 @@ impl RootView {
         self.focus = self.usage_page.return_focus.take().unwrap_or(Focus::List);
     }
 
+    pub(super) fn refresh_usage_on_render(&mut self, active: bool, cx: &mut Context<Self>) {
+        if active || self.usage_page.next_refresh.is_none() {
+            self.refresh_usage(cx);
+        }
+    }
+
     pub(super) fn refresh_usage(&mut self, cx: &mut Context<Self>) {
-        let needed = if self.settings.open {
-            self.desktop_services && self.settings.page() == crate::settings::Page::Data
-        } else {
-            self.usage_page.open || self.show_thread_info_cost()
-        };
-        if !needed {
+        if !self.usage_visible() {
             return;
         }
         let home = self.term_base.clone().filter(|_| self.desktop_services);
@@ -321,19 +366,39 @@ impl RootView {
                 return;
             }
         }
+        self.refresh_usage_report(home, cx);
+    }
+
+    fn usage_visible(&self) -> bool {
+        if self.fullscreen_terminal() {
+            return false;
+        }
+        if self.settings.open {
+            self.desktop_services && self.settings.page() == crate::settings::Page::Data
+        } else {
+            self.usage_page.open || self.show_thread_info_cost()
+        }
+    }
+
+    pub(super) fn trim_usage_report(&mut self) -> bool {
+        !self.usage_visible() && self.usage_page.data.take().is_some()
+    }
+
+    fn refresh_usage_report(&mut self, home: Option<std::path::PathBuf>, cx: &mut Context<Self>) {
         let page = &mut self.usage_page;
         if page.busy {
             return;
         }
         let revision = self.refresh.revision;
-        let cached_local = page
+        let previous = page
             .data
             .as_ref()
-            .filter(|data| data.revision == revision)
-            .map(|data| data.local.clone());
-        if cached_local.is_some() && page.next_refresh.is_some_and(|at| Instant::now() < at) {
+            .filter(|data| data.revision == revision);
+        if previous.is_some() && page.next_refresh.is_some_and(|at| Instant::now() < at) {
             return;
         }
+        let cached_local = previous.map(|data| data.local.clone());
+        let previous_inputs = previous.and_then(|data| data.inputs.clone());
         page.busy = true;
         let agy = page.agy.clone();
         let now = self.sidebar.now_ms;
@@ -350,7 +415,7 @@ impl RootView {
                     let session = remote.session(&thread.thread_id)?;
                     let usage = remote.usage_history(&thread.thread_id)?;
                     let mut source =
-                        Source::from_session(session, remote.key(&thread.thread_id), usage);
+                        Source::from_session(session, remote.key(&thread.thread_id), usage, thread.account_profile.clone());
                     source.provider.clone_from(&thread.provider.0);
                     source.remote = Some(remote.remote.id.clone());
                     Some(source)
@@ -360,23 +425,37 @@ impl RootView {
         for host in &self.remotes {
             for limit in remote_limit_probes(&host.panel) {
                 page.limit_cache_dirty |= page.limits.merge(
-                    Some(&host.remote.id), &limit.location, limit.provider.as_str(), &limit.state,
+                    Some(&host.remote.id), &limit.location, limit.provider.as_str(), limit.account.as_deref(), &limit.state,
                 );
             }
         }
         page.merge_history_limits(&remote);
+        let mut account_locations: Vec<_> = self.live.locations.clone();
+        for limit in &page.limits.local {
+            if !account_locations.iter().any(|location| same_limit_location(location, &limit.location)) {
+                account_locations.push(limit.location.clone());
+            }
+        }
         cx.spawn(async move |root, cx| {
-            let data = cx
+            let (data, accounts) = cx
                 .background_executor()
                 .spawn(async move {
                     let started = Instant::now();
+                    let reused_local = cached_local.is_some();
                     let mut local = cached_local.unwrap_or_else(|| {
                         Arc::new(home.as_deref().map(load_local).unwrap_or_default())
                     });
+                    let mut agy_changed = false;
                     if let Some(home) = home.as_deref() {
-                        for source in &mut Arc::make_mut(&mut local).threads {
+                        for index in 0..local.threads.len() {
+                            let source = &local.threads[index];
                             if let Some(native_id) = source.agy_id.as_deref() {
                                 let records = agy.lock().unwrap().read(home, &source.location, native_id);
+                                if records == source.usage.records {
+                                    continue;
+                                }
+                                agy_changed = true;
+                                let source = &mut Arc::make_mut(&mut local).threads[index];
                                 source.usage = Arc::new(ThreadUsage {
                                     records,
                                     limits: source.usage.limits.clone(),
@@ -384,29 +463,65 @@ impl RootView {
                             }
                         }
                     }
+                    for source in &local.threads {
+                        if !account_locations.iter().any(|location| same_limit_location(location, &source.location)) {
+                            account_locations.push(source.location.clone());
+                        }
+                    }
+                    let accounts = account_locations.into_iter().filter_map(|location| {
+                        let accounts = account_profiles::AccountHome::for_location(home.as_deref()?, &location).ok()?;
+                        Some((location, accounts))
+                    }).flat_map(|(location, accounts)| {
+                        account_profiles::PROVIDERS.into_iter().map(move |provider| {
+                            let names = AccountNames {
+                                labels: accounts.labels(provider),
+                                has_profiles: accounts.names(provider).is_ok_and(|names| !names.is_empty()),
+                            };
+                            (location.clone(), ProviderId(provider.into()), names)
+                        })
+                    }).collect();
                     let prefs = home
                         .as_deref()
                         .map(model_prefs::load_from)
                         .unwrap_or_default();
                     let rates = crate::usage_pricing::rates();
+                    let mut inputs = ReportInputs {
+                        workspaces,
+                        opencode: opencode_usage,
+                        remote,
+                        prefs,
+                        rates,
+                        day: usage_history::local_day(now, sys::local_utc_offset(now)),
+                        at_ms: now,
+                        next_record: None,
+                    };
+                    if reused_local && !agy_changed
+                        && previous_inputs.as_ref().is_some_and(|previous| previous.matches(&inputs))
+                    {
+                        return (None, accounts);
+                    }
                     let sources: Vec<_> = local
                         .threads
                         .iter()
-                        .chain(&remote)
-                        .map(|source| (source, source.project(&workspaces)))
+                        .chain(&inputs.remote)
+                        .map(|source| (source, source.project(&inputs.workspaces)))
                         .collect();
+                    inputs.next_record = sources.iter()
+                        .filter_map(|(source, _)| source.usage.next_record_after(now)).min();
+                    let prefs = &inputs.prefs;
+                    let rates = inputs.rates.as_deref();
                     let mut summary = ModelSummary::collect(
                         sources.iter().map(|(source, project)| source.thread(project)),
-                        &prefs,
-                        rates.as_deref(),
+                        prefs,
+                        rates,
                     );
                     // 設定では、OpenCode のネイティブ履歴から一覧に補われた使用量も集計する。
                     for source in &local.threads {
-                        let Some((usage, model)) = opencode_usage.get(&source.key) else { continue };
+                        let Some((usage, model)) = inputs.opencode.get(&source.key) else { continue };
                         let extra = usage.saturating_sub(&source.usage.tokens());
                         if extra != TokenUsage::default() {
                             let quote = model.model.as_deref().and_then(|id| {
-                                quote_usage(rates.as_deref(), id, &extra, model.service_tier.as_deref(), &prefs, None)
+                                quote_usage(rates, id, &extra, model.service_tier.as_deref(), prefs, None)
                             });
                             summary.add(model.model.as_deref(), &extra, quote);
                         }
@@ -419,8 +534,8 @@ impl RootView {
                             days,
                             now,
                             sys::local_utc_offset,
-                            &prefs,
-                            rates.as_deref(),
+                            prefs,
+                            rates,
                         )
                         .inspect_err(|at_ms| {
                             dlog::kv("app.usage.local_time_error", &[("at_ms", &at_ms.to_string())]);
@@ -431,28 +546,35 @@ impl RootView {
                         "app.usage.aggregate",
                         &[
                             ("local", &local.threads.len().to_string()),
-                            ("remote", &remote.len().to_string()),
+                            ("remote", &inputs.remote.len().to_string()),
                             ("skipped", &local.skipped.to_string()),
                             ("priced_table", if rates.is_some() { "yes" } else { "no" }),
                             ("ms", &started.elapsed().as_millis().to_string()),
                         ],
                     );
-                    PageData {
+                    (Some(PageData {
                         reports,
                         summary,
                         local,
                         revision,
-                    }
+                        inputs: Some(Arc::new(inputs)),
+                    }), accounts)
                 })
                 .await;
             let _ = root.update(cx, |root, cx| {
                 let page = &mut root.usage_page;
-                page.merge_history_limits(&data.local.threads);
                 page.busy = false;
-                page.data = Some(data);
-                page.data_revision += 1;
+                if page.limit_accounts != accounts {
+                    page.limit_accounts = accounts;
+                    cx.notify();
+                }
                 page.next_refresh = Some(Instant::now() + Duration::from_secs(10));
-                cx.notify();
+                if let Some(data) = data.filter(|_| root.refresh.revision == revision) {
+                    page.merge_history_limits(&data.local.threads);
+                    page.data = Some(data);
+                    page.data_revision += 1;
+                    cx.notify();
+                }
             });
         })
         .detach();
@@ -521,37 +643,41 @@ impl RootView {
         }
     }
 
-    pub(super) fn refresh_limits(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn refresh_limits(&mut self, active: bool, cx: &mut Context<Self>) {
         let Some(home) = self.term_base.clone().filter(|_| self.desktop_services) else {
             return;
         };
         self.refresh_limit_cache(home, cx);
-        let show_thread_info = self.thread_info_open || self.show_thread_info_card(true);
+        let show_thread_info = self.thread_limits_can_appear();
+        let selected = (self.remote_selected.is_none() && show_thread_info)
+            .then(|| self.list.selected_session()).flatten()
+            .filter(|session| self.thread_account_profile(session).is_none())
+            .map(|session| (runtime_name(&session.agent), self.live.session_location(session)));
         let page = &mut self.usage_page;
         if !page.limit_cache_loaded {
             return;
         }
         for location in &self.live.locations {
             for provider in &page.limit_providers {
-                if !page.limit_probes.iter().any(|probe| probe.matches(location, provider)) {
+                if !page.limit_probes.iter().any(|probe| probe.matches(location, provider, None)) {
                     page.limit_probes.push(LimitProbe::new(location.clone(), provider.clone()));
                 }
             }
         }
         let mut cache_changed = false;
         let mut fetching_changed = false;
-        for event in page.limit_events.iter().flat_map(mpsc::Receiver::try_iter) {
+        for event in page.limit_events.iter().flat_map(|events| events.try_iter()) {
             match event {
                 LimitEvent::Observed(limit) => {
                     cache_changed |= page.limits.merge(
-                        None, &limit.location, limit.provider.as_str(), &limit.state,
+                        None, &limit.location, limit.provider.as_str(), limit.account.as_deref(), &limit.state,
                     );
                 }
-                LimitEvent::TurnCompleted { location, provider } => {
-                    if !page.limit_providers.contains(&provider) {
+                LimitEvent::TurnCompleted { location, provider, account } => {
+                    if account.is_some() || !page.limit_providers.contains(&provider) {
                         continue;
                     }
-                    if let Some(probe) = page.limit_probes.iter_mut().find(|probe| probe.matches(&location, &provider)) {
+                    if let Some(probe) = page.limit_probes.iter_mut().find(|probe| probe.matches(&location, &provider, account.as_deref())) {
                         probe.turn_pending = true;
                     } else {
                         let mut probe = LimitProbe::new(location, provider);
@@ -568,81 +694,113 @@ impl RootView {
             let fetching = probe.result.is_some();
             if let Some(state) = probe.finish(now) {
                 cache_changed |= page.limits.merge(
-                    None, &probe.location, probe.provider.as_str(), &state,
+                    None, &probe.location, probe.provider.as_str(), None, &state,
                 );
             }
             fetching_changed |= fetching && probe.result.is_none();
+            if probe.failed_at.is_some() && !probe.failed(now) {
+                probe.failed_at = None;
+                fetching_changed = true;
+            }
         }
         page.limit_cache_dirty |= cache_changed;
-        start_stale_limit_probes(
-            &mut page.limit_probes,
-            &page.limits.local,
-            now,
-            self.sidebar.now_ms,
-            interval,
-            |location, provider| {
-                fetching_changed = true;
-                let (tx, rx) = mpsc::channel();
-                let (location, provider) = (location.clone(), provider.clone());
-                std::thread::spawn(move || {
-                    let _ = tx.send(probe_limit_at(&location, &provider));
-                });
-                rx
-            },
-        );
-        if cache_changed || show_thread_info && (fetching_changed || page.limit_probes.iter().any(|probe| probe.result.is_some())) {
+        if active {
+            start_stale_limit_probes(
+                page.limit_probes.iter_mut().filter(|probe| {
+                    visible || probe.turn_pending || selected.as_ref().is_some_and(|(provider, location)|
+                        probe.provider.as_str() == *provider && same_limit_location(&probe.location, location))
+                }),
+                &page.limits.local,
+                now,
+                self.sidebar.now_ms,
+                interval,
+                |location, provider| {
+                    fetching_changed = true;
+                    let (tx, rx) = mpsc::channel();
+                    let (location, provider) = (location.clone(), provider.clone());
+                    std::thread::spawn(move || {
+                        let _ = tx.send(probe_limit_at(&location, &provider));
+                    });
+                    rx
+                },
+            );
+        }
+        if active && (cache_changed || (visible || show_thread_info) && fetching_changed) {
             cx.notify();
         }
     }
 
-    pub(super) fn usage_footer(
+    pub(super) fn sidebar_footer(
         &self,
         collapsed: bool,
+        width: f32,
         theme: Theme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let settings_tip = if collapsed {
-            "設定".to_owned()
-        } else {
-            format!("設定 · {}", crate::keys::plus(","))
+        let navigation = |cx: &mut Context<Self>, command: &'static str, glyph, label: &'static str, tooltip: String, active| {
+            let button = if collapsed {
+                crate::ui::icon_button(command, glyph, tooltip,
+                    crate::ui::ButtonVariant::Ghost, active, true, theme)
+            } else {
+                crate::ui::compact_button(command, label, crate::ui::ButtonVariant::Ghost,
+                    active, true, theme).tooltip(theme::tooltip(tooltip))
+            };
+            button.debug_selector(move || command.into()).flex_shrink_0().on_click(cx.listener(move |root, _: &ClickEvent, window, cx| {
+                root.activate_from_button(command, window, cx);
+            }))
         };
-        let settings = super::command_button_with_tooltip(
-            cx,
-            "settings.open",
-            if collapsed { "⚙" } else { "設定" },
-            &settings_tip,
-            theme,
-        );
-        let usage = super::command_button_with_tooltip(
-            cx,
-            "usage.open",
-            if collapsed { "▥" } else { "使用量" },
-            if collapsed { "使用量" } else { "" },
+        let settings = navigation(cx, "settings.open", crate::ui::Icon::Settings, "設定",
+            format!("設定 · {}", crate::keys::plus(",")), self.settings.open);
+        let usage = navigation(cx, "usage.open", crate::ui::Icon::Activity, "使用量",
+            "使用量".into(), self.usage_page.open);
+        let update = self.sidebar_update(theme, cx).map(IntoElement::into_any_element);
+        let inline_update = !collapsed && width >= f32::from(theme::SIDEBAR_FOOTER_INLINE_W);
+        let terminal = crate::ui::icon_button(
+            "sidebar-terminal",
+            crate::ui::Icon::Terminal,
+            format!("ターミナル（全画面）  {}", crate::keys::plus_shift("T")),
+            crate::ui::ButtonVariant::Ghost,
+            self.fullscreen_terminal(),
+            true,
             theme,
         )
-        .when(self.usage_page.open, |button| {
-            button
-                .bg(Theme::tint(theme.accent))
-                .text_color(rgb(theme.accent))
-        });
-        div()
+        .debug_selector(|| "sidebar-terminal".into())
+        .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
+            let _ = root.dispatch("terminal.fullscreen");
+            root.ensure_focus(cx).focus(window);
+            cx.notify();
+        }));
+        let (inline, above) = if inline_update { (update, None) } else { (None, update) };
+        let controls = div()
             .id("sidebar-footer")
             .debug_selector(|| "sidebar-footer".into())
             .flex()
             .flex_shrink_0()
             .w_full()
             .gap_1()
-            .p_2()
+            .px(theme::SP_2)
+            .py(theme::SP_2)
+            .when(!collapsed, |row| row.h(theme::TOPBAR_H).py_0())
             .items_center()
             .border_t_1()
             .border_color(rgb(theme.line))
             .when(collapsed, |row| row.flex_col())
-            .when(!collapsed, |row| row.flex_wrap())
-            .child(settings)
-            .child(usage)
-            .when(self.fill.prefs.show_resources && hisyocode_core::resources::Sampler::SUPPORTED, |row| {
-                row.child(self.resource_footer(collapsed, theme, cx))
-            })
+            .children(inline)
+            .child(
+                div().flex().items_center().gap_1()
+                    .when(collapsed, |controls| controls.flex_col())
+                    .when(!collapsed, |controls| controls.flex_1().min_w_0())
+                    .child(settings)
+                    .child(usage)
+                    .when(self.fill.prefs.show_resources && hisyocode_core::resources::Sampler::SUPPORTED, |controls| {
+                        controls.child(self.resource_footer(collapsed, theme, cx))
+                    }),
+            )
+            .child(terminal);
+        div().flex().flex_col().flex_shrink_0()
+            .when_some(above.filter(|_| !collapsed), |footer, update| footer.child(
+                div().flex().px(theme::SP_2).pb(theme::SP_1).child(update)))
+            .child(controls)
     }
 
     pub(super) fn render_usage(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -653,7 +811,8 @@ impl RootView {
             .data
             .as_ref()
             .and_then(|data| data.reports[usize::from(page.long_range)].as_ref());
-        let tabs = div().flex().gap_1().children(
+        let strip = crate::ui::tabs("usage-tabs", theme);
+        let tabs = strip.row(
             [
                 (Tab::Trend, "推移"),
                 (Tab::Breakdown, "内訳"),
@@ -661,19 +820,23 @@ impl RootView {
             ]
             .into_iter()
             .map(|(tab, label)| {
-                choice(cx, "usage-tab", label, page.tab == tab, theme, move |page| {
-                    page.tab = tab;
-                    page.scroll.set_offset(gpui::point(px(0.), px(0.)));
+                choice(cx, Some(&strip), "usage-tab", label, page.tab == tab, theme, move |root| {
+                    root.usage_page.tab = tab;
+                    root.usage_page.scroll.set_offset(gpui::point(px(0.), px(0.)));
                 })
             })
             .collect::<Vec<_>>(),
         );
-        let range = div().flex().gap_1().children(
+        let segments = crate::ui::segment_control("usage-range", theme);
+        let range = segments.row(
             [(false, "7日"), (true, "30日")]
                 .into_iter()
                 .map(|(long, label)| {
-                    choice(cx, "usage-range", label, page.long_range == long, theme, move |page| {
-                        page.long_range = long
+                    choice(cx, Some(&segments), "usage-range", label, page.long_range == long, theme, move |root| {
+                        if root.usage_page.long_range != long {
+                            root.usage_page.long_range = long;
+                            root.usage_page.chart_animation_revision = root.usage_page.chart_animation_revision.wrapping_add(1);
+                        }
                     })
                 })
                 .collect::<Vec<_>>(),
@@ -682,7 +845,7 @@ impl RootView {
             (Tab::Limits, _) => self.render_limits(theme, cx.background_executor().now()).into_any_element(),
             (_, None) => {
                 let status = if page.data.is_some() {
-                    Some("日付を変換できない")
+                    Some("日付を変換できません")
                 } else if page.busy {
                     Some("読み込み中…")
                 } else {
@@ -692,7 +855,7 @@ impl RootView {
                     .into_any_element()
             }
             (Tab::Trend, Some(report)) => {
-                trend(report, page.metric, page.hovered, theme, cx).into_any_element()
+                trend(report, page.metric, page.hovered, page.chart_animation_revision, theme, cx).into_any_element()
             }
             (Tab::Breakdown, Some(report)) => {
                 breakdown(report, page.breakdown, page.hovered, theme, cx).into_any_element()
@@ -720,9 +883,8 @@ impl RootView {
                     .border_color(rgb(theme.line))
                     .child(div().font_weight(FontWeight::SEMIBOLD).child("使用量"))
                     .child(
-                        crate::ui::icon_close_button("usage-close", theme)
+                        crate::ui::icon_close_button("usage-close", "閉じる · Esc", theme)
                             .debug_selector(|| "usage-close".into())
-                            .tooltip(crate::theme::tooltip("閉じる · Esc"))
                             .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
                                 let _ = root.dispatch("usage.close");
                                 cx.notify();
@@ -743,7 +905,7 @@ impl RootView {
                             .mx_auto()
                             .w_full()
                             .max_w(px(1160.))
-                            .p_6()
+                            .p(theme::SP_8)
                             .gap_4()
                             .child(
                                 div()
@@ -764,7 +926,7 @@ impl RootView {
                                     content.child(
                                         div()
                                             .text_color(rgb(theme.warn))
-                                            .child("一部の履歴を読めない"),
+                                            .child("一部の履歴を読めません"),
                                     )
                                 },
                             )
@@ -775,12 +937,19 @@ impl RootView {
 }
 
 impl UsagePage {
+    pub(super) fn showing_limits(&self) -> bool {
+        self.open && self.tab == Tab::Limits
+    }
+}
+
+impl UsagePage {
     pub(super) fn thread_limit<'a>(
         &'a self,
         host: Option<&str>,
         live: &'a LivePanel,
         location: &Location,
         provider: &str,
+        account: Option<&str>,
     ) -> Option<ThreadLimit<'a>> {
         let provider = if usage_history::is_agy(provider) { "agy" } else { provider };
         let cached = match host {
@@ -788,18 +957,21 @@ impl UsagePage {
             None => &self.limits.local,
         };
         let cached = cached.iter().find(|limit| {
-            limit.provider.as_str() == provider && same_limit_location(&limit.location, location)
+            limit.provider.as_str() == provider && limit.account.as_deref() == account
+                && same_limit_location(&limit.location, location)
         }).map(|limit| &limit.state);
         // The live aggregate has no location.
         let latest = (location == &Location::Native && native_limits_only(live)).then(|| {
-            live.usage.iter().find(|(id, _)| provider_label(id.as_str()) == provider_label(provider))
-                .map(|(_, state)| state)
+            live.usage.iter().find(|(id, profile, _)| {
+                (id.as_str() == provider || provider == "agy" && usage_history::is_agy(id.as_str()))
+                    && profile.as_deref() == account
+            }).map(|(_, _, state)| state)
         }).flatten();
         let (snapshot, at_ms) = cached.into_iter().chain(latest).filter_map(|state| match state {
             UsageState::Known { snapshot, at_ms } if !snapshot.windows.is_empty() => Some((snapshot, *at_ms)),
             _ => None,
         }).max_by_key(|(_, at_ms)| *at_ms)?;
-        let fetching = host.is_none() && self.limit_probes.iter().any(|probe| {
+        let fetching = account.is_none() && host.is_none() && self.limit_probes.iter().any(|probe| {
             probe.result.is_some() && probe.provider.as_str() == provider && same_limit_location(&probe.location, location)
         });
         Some(ThreadLimit { snapshot, at_ms, fetching })
@@ -809,7 +981,7 @@ impl UsagePage {
         for source in sources {
             if let Some(state) = source.usage.limits.as_ref() {
                 self.limit_cache_dirty |= self.limits.merge(
-                    source.remote.as_deref(), &source.location, &source.provider, state,
+                    source.remote.as_deref(), &source.location, &source.provider, source.account.as_deref(), state,
                 );
             }
         }
@@ -818,33 +990,34 @@ impl UsagePage {
 
 fn choice(
     cx: &mut Context<RootView>,
+    strip: Option<&crate::ui::TabStrip>,
     group: &'static str,
     label: &'static str,
     selected: bool,
     theme: Theme,
-    change: impl Fn(&mut UsagePage) + 'static,
+    change: impl Fn(&mut RootView) + 'static,
 ) -> gpui::Stateful<Div> {
-    div()
-        .id(SharedString::from(format!("{group}:{label}")))
+    let id = SharedString::from(format!("{group}:{label}"));
+    strip.map_or_else(
+        || crate::ui::compact_button(id.clone(), label, crate::ui::ButtonVariant::Ghost, selected, true, theme),
+        |strip| strip.item(id.clone(), label, selected, true),
+    )
+        .debug_selector(move || id.to_string())
         .flex_shrink_0()
-        .px_3()
-        .py_1()
-        .rounded(theme::R_SM)
-        .cursor_pointer()
-        .text_size(theme::TEXT_XS)
-        .text_color(rgb(if selected { theme.accent } else { theme.fg[1] }))
-        .bg(if selected {
-            Theme::tint(theme.accent)
-        } else {
-            rgb(theme.bg[2]).into()
-        })
-        .hover(|button| button.text_color(rgb(theme.fg[0])).text_size(theme::TEXT_XS))
-        .child(label)
-        .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+        .on_click(cx.listener(move |root, _: &ClickEvent, window, cx| {
             root.usage_page.hovered = None;
-            change(&mut root.usage_page);
+            let previous_tab = root.usage_page.tab;
+            change(root);
+            if previous_tab != root.usage_page.tab {
+                root.fill.prefs.usage_tab = match root.usage_page.tab {
+                    Tab::Trend => hisyocode_core::ui_prefs::UsageTab::Trend,
+                    Tab::Breakdown => hisyocode_core::ui_prefs::UsageTab::Breakdown,
+                    Tab::Limits => hisyocode_core::ui_prefs::UsageTab::Limits,
+                };
+                root.last_error = root.save_ui_preferences().err();
+            }
             if root.usage_page.tab == Tab::Limits {
-                root.refresh_limits(cx);
+                root.refresh_limits(window.is_window_active() || !root.desktop_services, cx);
             }
             cx.notify();
         }))
@@ -859,29 +1032,18 @@ fn card(theme: Theme) -> Div {
 }
 
 pub(super) fn amount(totals: &Totals, exact: bool) -> String {
-    let Some(cost) = totals.cost else {
-        return if totals.unpriced { "不明" } else { "—" }.into();
-    };
+    let Some(cost) = totals.cost else { return "—".into() };
+    let approximate = totals.estimated || totals.unpriced;
     if exact {
         let precision = format!("{cost:.10}");
-        format!("${}", precision.trim_end_matches('0').trim_end_matches('.'))
+        format!("{}${}", if approximate { "約 " } else { "" }, precision.trim_end_matches('0').trim_end_matches('.'))
     } else {
-        format_usage_usd(cost)
-    }
-}
-
-fn cost_note(totals: &Totals) -> Option<&'static str> {
-    match (totals.estimated, totals.unpriced && totals.cost.is_some()) {
-        (true, true) => Some("概算 · 一部不明"),
-        (true, false) => Some("概算"),
-        (false, true) => Some("一部不明"),
-        (false, false) => None,
+        format!("{}{}", if approximate { "約 " } else { "" }, format_usage_usd(cost))
     }
 }
 
 fn exact_cost(totals: &Totals) -> String {
-    let value = amount(totals, true);
-    cost_note(totals).map_or_else(|| value.clone(), |note| format!("{value}（{note}）"))
+    amount(totals, true)
 }
 
 fn exact(totals: &Totals, show_cost: bool) -> String {
@@ -1039,13 +1201,14 @@ fn defer_hover_tip<T: IntoElement>(
         area.size.width = max_width;
     }
     let origin = hover_tip_origin(anchor, area, measured, plot.is_some(), mouse);
-    window.defer_draw(panel, origin, 0);
+    window.defer_draw(panel, origin, crate::theme::Z_INLINE);
 }
 
 fn trend(
     report: &UsageReport,
     metric: Metric,
     hovered: Option<UsageHover>,
+    animation_revision: u64,
     theme: Theme,
     cx: &mut Context<RootView>,
 ) -> Div {
@@ -1100,22 +1263,15 @@ fn trend(
                         .gap_1()
                         .child(
                             theme::single_line(value)
-                                .text_size(theme::text_units(17.))
+                                .text_size(theme::TEXT_LG)
+                                .font_family(theme::font_mono())
+                                .text_right()
                                 .font_weight(FontWeight::SEMIBOLD),
                         )
-                        .when_some(
-                            (label == "コスト").then(|| cost_note(total)).flatten(),
-                            |line, note| {
-                                line.child(
-                                    theme::single_line(note)
-                                        .text_size(theme::TEXT_MICRO)
-                                        .text_color(rgb(theme.fg[1])),
-                                )
-                            },
-                        ),
                 ),
         );
     }
+    let segments = crate::ui::segment_control("usage-metric", theme);
     let controls: Vec<_> = [
         (Metric::Total, "合計"),
         (Metric::Input, "入力"),
@@ -1124,24 +1280,19 @@ fn trend(
         (Metric::Cost, "コスト"),
     ]
     .into_iter()
-    .map(|(item, label)| {
-        choice(cx, "usage-metric", label, metric == item, theme, move |page| {
-            page.metric = item
-        })
+    .enumerate()
+    .map(|(index, (item, label))| {
+        segments.item(("usage-metric", index as u64), label, metric == item, true)
+            .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                root.usage_page.hovered = None;
+                if root.usage_page.metric != item {
+                    root.usage_page.metric = item;
+                    root.usage_page.chart_animation_revision = root.usage_page.chart_animation_revision.wrapping_add(1);
+                }
+                cx.notify();
+            }))
     })
     .collect();
-    let period =
-        report
-            .days
-            .first()
-            .zip(report.days.last())
-            .map_or_else(String::new, |(first, last)| {
-                format!(
-                    "{} – {}",
-                    day_label(first.index),
-                    day_label(last.index)
-                )
-            });
     div().flex().flex_col().gap_4().child(cards).child(
         card(theme)
             .flex()
@@ -1160,15 +1311,9 @@ fn trend(
                             .font_weight(FontWeight::SEMIBOLD)
                             .child("日別の使用量"),
                     )
-                    .child(div().flex().gap_1().flex_wrap().children(controls)),
+                    .child(segments.row(controls)),
             )
-            .child(
-                div()
-                    .text_size(theme::TEXT_XS)
-                    .text_color(rgb(theme.fg[1]))
-                    .child(period),
-            )
-            .child(chart(report, metric, hovered, theme, cx))
+            .child(chart(report, metric, hovered, animation_revision, theme, cx))
             .child(
                 div()
                     .flex()
@@ -1181,7 +1326,6 @@ fn trend(
                             .flex()
                             .items_center()
                             .gap_1()
-                            .child(theme::dot(provider_color(provider, theme)))
                             .children(crate::ui::provider_logo(provider, px(14.)))
                             .child(provider_label(provider).to_owned())
                     })),
@@ -1193,6 +1337,7 @@ fn chart(
     report: &UsageReport,
     metric: Metric,
     hovered: Option<UsageHover>,
+    animation_revision: u64,
     theme: Theme,
     cx: &Context<RootView>,
 ) -> Div {
@@ -1207,11 +1352,7 @@ fn chart(
                 .sum::<f64>()
         })
         .fold(0., f64::max);
-    let axis = if metric == Metric::Cost {
-        peak
-    } else {
-        (peak / 4.).ceil() * 4.
-    };
+    let axis = nice_tick(peak / 4.) * 4.;
     let grid = div().absolute().inset_0().children((0..=4).map(|step| {
         div()
             .absolute()
@@ -1257,6 +1398,7 @@ fn chart(
                 },
             )
         }));
+    let animate = !theme::reduce_motion(cx);
     let mut plot = div()
         .debug_selector(|| "usage-chart-plot".into())
         .relative()
@@ -1281,7 +1423,7 @@ fn chart(
                 );
             });
         }
-        plot = plot.child(day_bar(day, metric, axis, theme).on_hover(track_hover(cx, target)));
+        plot = plot.child(day_bar(day, metric, axis, animation_revision, animate, theme).on_hover(track_hover(cx, target)));
     }
     div().flex().gap_1().child(axis_labels).child(
         div()
@@ -1292,6 +1434,13 @@ fn chart(
             .child(plot)
             .child(dates),
     )
+}
+
+fn nice_tick(value: f64) -> f64 {
+    if !value.is_finite() || value <= 0. { return 1. }
+    let magnitude = 10_f64.powf(value.log10().floor());
+    let fraction = value / magnitude;
+    magnitude * if fraction <= 1. { 1. } else if fraction <= 2. { 2. } else if fraction <= 5. { 5. } else { 10. }
 }
 
 fn day_tip(day: &Day, row_height: Pixels, theme: Theme) -> Div {
@@ -1403,7 +1552,7 @@ fn day_tip_column(
         }))
 }
 
-fn day_bar(day: &Day, metric: Metric, axis: f64, theme: Theme) -> gpui::Stateful<Div> {
+fn day_bar(day: &Day, metric: Metric, axis: f64, animation_revision: u64, animate: bool, theme: Theme) -> gpui::Stateful<Div> {
     div()
         .id(("usage-day", day.index as u64))
         .debug_selector(|| format!("usage-day-{}", day.index))
@@ -1411,19 +1560,31 @@ fn day_bar(day: &Day, metric: Metric, axis: f64, theme: Theme) -> gpui::Stateful
         .h_full()
         .flex_1()
         .min_w_0()
-        .px(px(1.5))
+        .px(theme::SP_HALF)
         .flex()
         .flex_col()
+        .items_center()
         .justify_end()
         .hover(|column| column.bg(Theme::tint(theme.fg[1])))
         .children(day.providers.iter().filter_map(|(provider, totals)| {
             let value = metric.value(totals);
             (axis > 0. && value > 0.).then(|| {
-                div()
+                let bar = div()
+                    .id(SharedString::from(format!("usage-bar:{}:{provider}:{animation_revision}:{}", day.index, metric as u8)))
                     .w_full()
+                    .max_w(theme::SP_6)
                     .flex_shrink_0()
-                    .h(relative((value / axis) as f32))
-                    .bg(rgb(provider_color(provider, theme)))
+                    .bg(rgb(theme.fg[1]));
+                let bar: gpui::AnyElement = if animate {
+                    bar.with_animation(
+                        SharedString::from(format!("usage-bar-height:{}:{provider}:{animation_revision}:{}", day.index, metric as u8)),
+                        gpui::Animation::new(theme::MOTION_BASE).with_easing(theme::ease_out),
+                        move |bar, progress| bar.h(relative((value / axis) as f32 * progress)),
+                    ).into_any_element()
+                } else {
+                    bar.h(relative((value / axis) as f32)).into_any_element()
+                };
+                bar
             })
         }))
         .when(metric == Metric::Cost && day.total.unpriced, |column| {
@@ -1510,6 +1671,7 @@ fn breakdown(
         rows.retain(|row| row.totals.cost.is_some());
         rows.truncate(10);
     }
+    let segments = crate::ui::segment_control("usage-breakdown", theme);
     let controls: Vec<_> = [
         (Breakdown::Provider, "プロバイダー"),
         (Breakdown::Model, "モデル"),
@@ -1517,10 +1679,13 @@ fn breakdown(
         (Breakdown::Thread, "スレッド"),
     ]
     .into_iter()
-    .map(|(item, label)| {
-        choice(cx, "usage-breakdown", label, group == item, theme, move |page| {
-            page.breakdown = item
-        })
+    .enumerate()
+    .map(|(index, (item, label))| {
+        segments.item(("usage-breakdown", index as u64), label, group == item, true)
+            .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                root.usage_page.breakdown = item;
+                cx.notify();
+            }))
     })
     .collect();
     let title = match group {
@@ -1583,20 +1748,14 @@ fn breakdown(
                     .max_w(px(116.))
                     .flex_shrink_0()
                     .text_right()
+                    .font_family(theme::font_mono())
                     .child(
                         div()
                             .whitespace_nowrap()
                             .overflow_hidden()
                             .child(if show_cost { amount(totals, false) } else { String::new() }),
                     )
-                    .when_some(cost_note(totals), |value, note| {
-                        value.child(
-                            div()
-                                .text_size(theme::TEXT_MICRO)
-                                .text_color(rgb(theme.fg[1]))
-                                .child(note),
-                        )
-                    }),
+                    .text_size(theme::TEXT_XS),
             );
         if let Some(key) = row.thread.cloned() {
             line = line
@@ -1613,7 +1772,7 @@ fn breakdown(
         .flex()
         .flex_col()
         .gap_4()
-        .child(div().flex().flex_wrap().gap_1().children(controls))
+        .child(segments.row(controls))
         .child(table)
 }
 
@@ -1621,6 +1780,22 @@ fn breakdown(
 mod tests {
     use super::*;
     use hisyocode_core::session::TokenUsage;
+
+    #[test]
+    fn unpriced_cost_uses_a_dash_and_estimates_say_about() {
+        let missing = Totals { unpriced: true, ..Totals::default() };
+        assert_eq!(amount(&missing, false), "—");
+
+        let estimated = Totals { cost: Some(0.12), estimated: true, ..Totals::default() };
+        assert_eq!(amount(&estimated, false), "約 $0.12");
+    }
+
+    #[test]
+    fn chart_axis_uses_round_tick_sizes() {
+        assert_eq!(nice_tick(85.), 100.);
+        assert_eq!(nice_tick(11.), 20.);
+        assert_eq!(nice_tick(0.), 1.);
+    }
 
     #[gpui::test]
     fn chart_hover_shows_provider_rows_and_flips_at_the_right_edge(cx: &mut gpui::TestAppContext) {
@@ -1675,6 +1850,7 @@ mod tests {
                 summary: ModelSummary::default(),
                 local: Arc::default(),
                 revision: 0,
+                inputs: None,
             });
             root
         });
@@ -1775,28 +1951,48 @@ impl RootView {
         );
         let mut cards = Vec::new();
         for (host, limits) in hosts {
-            let mut limits: Vec<_> = limits.iter().collect();
-            limits.sort_by_key(|limit| {
+            let mut sorted: Vec<_> = limits.iter().collect();
+            sorted.sort_by_key(|limit| {
                 let distro = match &limit.location {
                     Location::Native => None,
-                    Location::Wsl { distro } => Some(distro.as_str()),
+                    Location::Wsl { distro } => Some(distro.to_ascii_lowercase()),
                 };
-                (distro, limit.provider.as_str())
+                (distro, limit.provider.as_str(), limit.account.as_deref())
             });
 
-            for limit in limits {
+            for limit in sorted {
                 let place = limit_place(host, &limit.location);
                 let probe = host.is_none().then(|| {
-                    page.limit_probes.iter().find(|probe| probe.matches(&limit.location, &limit.provider))
+                    page.limit_probes.iter().find(|probe| probe.matches(&limit.location, &limit.provider, limit.account.as_deref()))
                 }).flatten();
-                if let Some(card) = limit_card(place, limit, self.sidebar.now_ms, probe, now, theme) {
-                    cards.push(card.id(("usage-limit-card", cards.len()))
-                        .debug_selector(|| format!("usage-limit-card:{}", limit.provider.as_str())));
+                let accounts = host.is_none().then(|| page.limit_accounts.iter().find(|(location, provider, _)| {
+                    *provider == limit.provider && same_limit_location(location, &limit.location)
+                })).flatten().map(|(_, _, names)| names);
+                let multiple = accounts.is_some_and(|names| names.has_profiles) || limits.iter().any(|other| {
+                    other.provider == limit.provider && other.account != limit.account
+                        && same_limit_location(&other.location, &limit.location)
+                });
+                let provider = limit.provider.as_str();
+                let mut heading = provider_label(provider).to_owned();
+                if multiple || limit.account.is_some() {
+                    let empty = BTreeMap::new();
+                    let labels = accounts.map_or(&empty, |names| &names.labels);
+                    let account = account_profiles::display_name(labels, limit.account.as_deref());
+                    heading.push_str(&format!(" · {account}"));
+                }
+                if let Some(card) = limit_card(place, heading, limit, self.sidebar.now_ms, probe, now, theme) {
+                    let selector = match limit.account.as_deref() {
+                        Some(account) => format!("usage-limit-card:{provider}:{account}"),
+                        None => format!("usage-limit-card:{provider}"),
+                    };
+                    cards.push(card.id(("usage-limit-card", cards.len())).debug_selector(move || selector.clone()));
                 }
             }
         }
         div().id("usage-limits").debug_selector(|| "usage-limits".into())
-            .flex().flex_wrap().gap_2().items_start().children(cards)
+            .flex().flex_wrap().gap_2().items_start()
+            .when(cards.is_empty(), |list| list.child(crate::ui::empty_message(Some("リミットの情報はまだありません".into()), theme)))
+            .children(cards)
     }
 }
 
@@ -1810,25 +2006,31 @@ fn limit_place(host: Option<&str>, location: &Location) -> String {
 
 fn remote_limit_probes(live: &LivePanel) -> Vec<LocatedLimit> {
     let native_only = native_limits_only(live);
-    live.providers
-        .iter()
-        .filter_map(|provider| {
-            let location = match &provider.availability {
-                Availability::Ready { version } => version.strip_prefix("wsl:")
-                    .map_or(Location::Native, |distro| Location::Wsl { distro: distro.to_owned() }),
-                Availability::Broken { .. } => Location::Native,
-                Availability::Missing => return None,
-            };
-            // The remote aggregate has no location; only use it when its origin is unambiguous.
-            let state = if native_only && location == Location::Native {
-                live.usage.iter().find(|(id, _)| *id == provider.id)
-                    .map_or(UsageState::Unknown, |(_, state)| state.clone())
+    let mut limits: Vec<_> = live.providers.iter().filter_map(|provider| {
+        let location = match &provider.availability {
+            Availability::Ready { version } => version.strip_prefix("wsl:")
+                .map_or(Location::Native, |distro| Location::Wsl { distro: distro.to_owned() }),
+            Availability::Broken { .. } => Location::Native,
+            Availability::Missing => return None,
+        };
+        Some(LocatedLimit { location, provider: provider.id.clone(), account: None, state: UsageState::Unknown })
+    }).collect();
+    // The remote aggregate has no location; only use it when its origin is unambiguous.
+    if native_only {
+        for (provider, account, state) in &live.usage {
+            let Some(default) = limits.iter_mut().find(|limit| {
+                limit.account.is_none() && limit.location == Location::Native && limit.provider == *provider
+            }) else { continue };
+            if account.is_none() {
+                default.state = state.clone();
             } else {
-                UsageState::Unknown
-            };
-            Some(LocatedLimit { location, provider: provider.id.clone(), state })
-        })
-        .collect()
+                limits.push(LocatedLimit {
+                    location: Location::Native, provider: provider.clone(), account: account.clone(), state: state.clone(),
+                });
+            }
+        }
+    }
+    limits
 }
 
 fn native_limits_only(live: &LivePanel) -> bool {
@@ -1843,7 +2045,7 @@ fn same_limit_location(left: &Location, right: &Location) -> bool {
     }
 }
 
-pub(super) struct ThreadLimit<'a> {
+pub(crate) struct ThreadLimit<'a> {
     pub snapshot: &'a RateLimitSnapshot,
     at_ms: u64,
     fetching: bool,
@@ -1867,6 +2069,7 @@ impl ThreadLimit<'_> {
 
 fn limit_card(
     place: String,
+    heading: String,
     limit: &LocatedLimit,
     now_ms: u64,
     probe: Option<&LimitProbe>,
@@ -1900,7 +2103,7 @@ fn limit_card(
                             .children(crate::ui::provider_logo(provider, px(14.)))
                             .child(
                                 div().text_size(theme::TEXT_SM).font_weight(FontWeight::SEMIBOLD)
-                                    .child(provider_label(provider).to_owned()),
+                                    .child(heading),
                             ),
                     )
                     .child(limit_timestamp(*at_ms, now_ms, probe.is_some_and(|probe| probe.result.is_some()), theme)),
@@ -1949,8 +2152,8 @@ fn limit_refresh_due(state: Option<&UsageState>, now_ms: u64, interval: Duration
     }
 }
 
-fn start_stale_limit_probes(
-    probes: &mut [LimitProbe],
+fn start_stale_limit_probes<'a>(
+    probes: impl IntoIterator<Item = &'a mut LimitProbe>,
     limits: &[LocatedLimit],
     now: Instant,
     now_ms: u64,
@@ -1960,7 +2163,7 @@ fn start_stale_limit_probes(
     for probe in probes {
         let state = limits
             .iter()
-            .find(|limit| probe.matches(&limit.location, &limit.provider))
+            .find(|limit| probe.matches(&limit.location, &limit.provider, limit.account.as_deref()))
             .map(|limit| &limit.state);
         if probe.turn_pending || limit_refresh_due(state, now_ms, interval) {
             probe.start(now, interval, |location, provider| run(location, provider));
@@ -1968,16 +2171,20 @@ fn start_stale_limit_probes(
     }
 }
 
-fn limit_window(index: usize, window: &RateWindow, now: u64, theme: Theme) -> Div {
-    let display = usage_history::limit_display(window, now);
-    let label = match (window.window_minutes, window.label.as_str()) {
+pub(super) fn limit_window_label(window: &RateWindow) -> &str {
+    match (window.window_minutes, window.label.as_str()) {
         (Some(300), "Session" | "5h") => "5時間",
-        (Some(10_080), "Weekly" | "7d") => "週間",
-        (Some(43_200), "Monthly") => "月間",
+        (_, "Session") => "セッション",
+        (_, "Weekly" | "weekly" | "7d") => "週間",
+        (_, "Monthly") => "月間",
         (_, "7d-overage") => "週間（超過込み）",
         (_, other) => other,
     }
-    .to_owned();
+}
+
+fn limit_window(index: usize, window: &RateWindow, now: u64, theme: Theme) -> Div {
+    let display = usage_history::limit_display(window, now);
+    let label = limit_window_label(window).to_owned();
     let fill = if display.used_percent >= 90. {
         theme.danger
     } else if display.used_percent >= 80. {
@@ -2034,6 +2241,107 @@ mod limit_tests {
     use hisyocode_core::agent::{RateLimitSnapshot, ThreadEvent};
     use hisyocode_core::event_replay::ThreadMeta;
 
+    #[test]
+    fn claude_thread_limits_use_the_account_that_emitted_each_event() {
+        use crate::live::LocalAgent;
+        use hisyocode_core::agent::{AgentEvent, FakeAdapter, FakeRule, FakeScript, StartParams, ThreadId};
+        use hisyocode_core::session::{PermissionMode, TurnStatus};
+
+        let home = super::super::tests::temp_home("thread-limit-accounts");
+        let mut script = FakeScript::new("account-limits");
+        script.provider_id = Some("claude".into());
+        for (text, percent) in [("default", 23.), ("work", 84.)] {
+            let UsageState::Known { snapshot, .. } = known_limit(1, percent) else { unreachable!() };
+            script.rules.push(FakeRule {
+                text: text.into(), events: vec![AgentEvent::RateLimits { snapshot }],
+            });
+        }
+        let mut root = RootView::new();
+        root.term_base = Some(home.clone());
+        root.live = LivePanel::new(Box::new(LocalAgent::new(vec![Arc::new(FakeAdapter::new(script))])));
+        let supervisor = root.live.supervisor_handle().unwrap();
+        let feed = supervisor.limit_events();
+        let provider = ProviderId("claude".into());
+        let mut threads = Vec::new();
+        for (text, account) in [("default", None), ("work", Some("work"))] {
+            let id = supervisor.start(&provider, StartParams {
+                account_profile: account.map(str::to_owned), cwd: home.clone(),
+                additional_folders: Vec::new(), model: None, permission_mode: PermissionMode::Supervised,
+                initial_prompt: None, resume_native_id: None, service_tier: None,
+                fork_from_native_id: None, effort: None, location: Location::Native,
+            }).unwrap();
+            supervisor.send(&id, text).unwrap();
+            let LimitEvent::Observed(limit) = feed.recv_timeout(Duration::from_secs(2)).unwrap() else {
+                panic!("expected rate limits");
+            };
+            root.usage_page.limits.merge(None, &limit.location, "claude", limit.account.as_deref(), &limit.state);
+            let mut session = super::super::tests::session(&id.0, text, TurnStatus::Completed);
+            session.agent = AgentKind::Claude;
+            threads.push(session);
+        }
+        root.list = RootView::with_sessions(threads).list;
+        root.live.refresh();
+        for (index, expected) in [(0, 23.), (1, 84.)] {
+            root.list.select(index);
+            let header = root.thread_header_data();
+            assert_eq!(header.limits.unwrap().snapshot.windows[0].used_percent, expected);
+            assert!(header.usage.unwrap().lines.iter().any(|line| line.contains(&format!("残り {}%", 100. - expected))));
+        }
+
+        // The saved thread must resolve the same account without a live ThreadInfo.
+        let work = root.list.sessions.iter().find(|session| display_title(session) == "work").unwrap();
+        let key = ThreadKey::of(work);
+        let work_id = ThreadId(work.id.0.clone());
+        event_replay::save_meta(&home, &ThreadMeta {
+            account_profile: Some("work".into()), thread_id: work_id.0,
+            agent: "claude".into(), cwd: None, location: Some(Location::Native),
+            title: None, native_session_id: None, model: None, parent: None,
+        }).unwrap();
+        root.live.threads.clear();
+        root.select_key(&key);
+        assert_eq!(root.thread_header_data().limits.unwrap().snapshot.windows[0].used_percent, 84.);
+        root.usage_page.limits.local.retain(|limit| limit.account.is_none());
+        root.live.usage.retain(|(_, account, _)| account.is_none());
+        assert!(root.thread_header_data().limits.is_none());
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[gpui::test]
+    fn limits_tab_renders_one_card_for_each_claude_account(cx: &mut gpui::TestAppContext) {
+        use hisyocode_core::agent::{AgentEvent, ThreadId};
+        let home = super::super::tests::temp_home("usage-limit-accounts");
+        for (id, account, percent) in [("h-work", Some("work"), 84.), ("h-default", None, 23.)] {
+            let UsageState::Known { snapshot, .. } = known_limit(123, percent) else { unreachable!() };
+            let meta = ThreadMeta {
+                account_profile: account.map(str::to_owned), thread_id: id.into(),
+                agent: "claude".into(), cwd: None, location: Some(Location::Native),
+                title: None, native_session_id: None, model: None, parent: None,
+            };
+            event_replay::persist(&home, &ThreadEvent {
+                thread_id: ThreadId(id.into()), seq: 1, at_ms: 123,
+                event: AgentEvent::RateLimits { snapshot },
+            }, None).unwrap();
+            event_replay::save_meta(&home, &meta).unwrap();
+        }
+        let local = load_local(&home);
+        let (_, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::new();
+            root.usage_page.open = true;
+            root.usage_page.tab = Tab::Limits;
+            root.usage_page.busy = true;
+            root.usage_page.merge_history_limits(&local.threads);
+            root
+        });
+        cx.simulate_resize(size(px(1400.), px(720.)));
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        let default = cx.debug_bounds("usage-limit-card:claude").unwrap();
+        let work = cx.debug_bounds("usage-limit-card:claude:work").unwrap();
+        assert!(default.right() <= work.left());
+        assert!(default.contains(&cx.debug_bounds("limit-window-週間-23.0%").unwrap().center()));
+        assert!(work.contains(&cx.debug_bounds("limit-window-週間-84.0%").unwrap().center()));
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
     #[gpui::test]
     fn thread_info_usage_uses_the_selected_provider_and_location(cx: &mut gpui::TestAppContext) {
         use hisyocode_core::session::TurnStatus;
@@ -2049,7 +2357,7 @@ mod limit_tests {
             root.fill.prefs.thread_info.visible = false;
             let now = 1_800_000_000_000;
             root.sidebar.now_ms = now;
-            root.usage_page.limits.merge(None, &Location::Native, "claude", &known_limit(now, 98.));
+            root.usage_page.limits.merge(None, &Location::Native, "claude", None, &known_limit(now, 98.));
             let mut probe = LimitProbe::new(location, ProviderId("claude".into()));
             probe.result = Some(rx);
             root.usage_page.limit_probes.push(probe);
@@ -2061,7 +2369,7 @@ mod limit_tests {
             cx.simulate_click(point, gpui::Modifiers::default());
             draw(cx);
         };
-        cx.simulate_resize(size(px(1380.), px(760.)));
+        cx.simulate_resize(size(px(1800.), px(760.)));
         draw(cx);
         click(cx, "thread-info");
         assert!(cx.debug_bounds("thread-info-popover").is_some());
@@ -2087,7 +2395,7 @@ mod limit_tests {
                 at_ms: now - 4 * 60_000,
             };
             let location = Location::Wsl { distro: "ubuntu".into() };
-            root.usage_page.limits.merge(None, &location, "claude", &cached);
+            root.usage_page.limits.merge(None, &location, "claude", None, &cached);
             cx.notify();
         });
         draw(cx);
@@ -2101,13 +2409,13 @@ mod limit_tests {
         click(cx, "thread-info-toggle-visible");
         cx.simulate_keystrokes("escape");
         draw(cx);
-        let float = cx.debug_bounds("thread-info-card").unwrap();
+        let float = cx.debug_bounds("thread-info-float-card").unwrap();
         assert!(float.contains(&cx.debug_bounds("thread-info-usage").unwrap().center()));
 
         click(cx, "thread-info");
         click(cx, "thread-info-items");
         click(cx, "thread-info-toggle-usage");
-        assert!(cx.debug_bounds("thread-info-card").unwrap().size.height < float.size.height);
+        assert!(cx.debug_bounds("thread-info-float-card").unwrap().size.height < float.size.height);
         view.read_with(cx, |root, _| {
             assert!(root.fill.prefs.thread_info.hidden.contains(&super::super::ThreadInfoItem::Usage));
         });
@@ -2193,15 +2501,15 @@ mod limit_tests {
                 }
             }
             let (session, usage) = usage_history::from_events(id, Some(&meta), &records, 0);
-            local.threads.push(Source::from_session(&session, ThreadKey(id.into()), Arc::new(usage)));
+            local.threads.push(Source::from_session(&session, ThreadKey(id.into()), Arc::new(usage), None));
         }
         let cached = known_limit(4, 31.);
-        page.limits.merge(None, &ubuntu, "codex", &cached);
-        page.limits.merge(None, &debian, "claude", &UsageState::Unknown);
-        page.limits.merge(Some("remote"), &Location::Native, "codex", &cached);
+        page.limits.merge(None, &ubuntu, "codex", None, &cached);
+        page.limits.merge(None, &debian, "claude", None, &UsageState::Unknown);
+        page.limits.merge(Some("remote"), &Location::Native, "codex", None, &cached);
         page.merge_history_limits(&local.threads);
         // A failed live probe retains the latest known limit.
-        page.limits.merge(None, &ubuntu, "codex", &UsageState::Unknown);
+        page.limits.merge(None, &ubuntu, "codex", None, &UsageState::Unknown);
         let rows: Vec<_> = page.limits.local.iter().map(|limit| {
             let measured = match &limit.state {
                 UsageState::Known { snapshot, at_ms } => Some((*at_ms, snapshot.windows[0].used_percent)),
@@ -2216,7 +2524,7 @@ mod limit_tests {
         ]);
         assert_eq!(page.limits.remotes["remote"][0].state, cached);
         let probed = known_limit(10, 72.);
-        assert!(page.limits.merge(None, &ubuntu, "codex", &probed));
+        assert!(page.limits.merge(None, &ubuntu, "codex", None, &probed));
         assert_eq!(page.limits.local[0].state, probed);
     }
 
@@ -2244,7 +2552,7 @@ mod limit_tests {
         let (wsl_tx, wsl_rx) = mpsc::channel();
         native.start(start, LIMIT_BACKGROUND_INTERVAL, |_, _| native_rx);
         wsl.start(start, LIMIT_BACKGROUND_INTERVAL, |_, _| wsl_rx);
-        assert!(wsl.matches(&Location::Wsl { distro: "ubuntu".into() }, &ProviderId("agy".into())));
+        assert!(wsl.matches(&Location::Wsl { distro: "ubuntu".into() }, &ProviderId("agy".into()), None));
         let value = known_limit(9, 35.);
         native_tx.send(Ok(Some(value.clone()))).unwrap();
         assert_eq!(native.finish(start + Duration::from_secs(1)), Some(value));
@@ -2312,11 +2620,92 @@ mod limit_tests {
     }
 
     #[gpui::test]
+    fn unfocused_usage_page_leaves_limit_probes_stopped(cx: &mut gpui::TestAppContext) {
+        let home = tempfile::tempdir().unwrap();
+        let view = cx.new(|_| {
+            let mut root = RootView::new();
+            root.term_base = Some(home.path().to_path_buf());
+            root.desktop_services = true;
+            root.live.locations = vec![Location::Native];
+            root.usage_page.open = true;
+            root.usage_page.tab = Tab::Limits;
+            root.usage_page.limit_cache_loaded = true;
+            root.usage_page.limit_providers = vec![ProviderId("codex".into())];
+            root
+        });
+        view.update(cx, |root, cx| {
+            root.refresh_limits(false, cx);
+            let probe = root.usage_page.limit_probes.first().unwrap();
+            assert!(probe.last_started.is_none() && probe.result.is_none());
+        });
+    }
+
+    #[test]
+    fn usage_report_is_reused_until_the_day_or_report_inputs_change() {
+        let inputs = |day, at_ms| ReportInputs {
+            workspaces: Workspaces::default(),
+            opencode: BTreeMap::new(),
+            remote: Vec::new(),
+            prefs: model_prefs::ModelPrefs::default(),
+            rates: None,
+            day: Some(day),
+            at_ms,
+            next_record: None,
+        };
+        let mut previous = inputs(20_000, 10);
+        previous.next_record = Some(20);
+        assert!(previous.matches(&inputs(20_000, 19)));
+        assert!(!previous.matches(&inputs(20_000, 20)));
+        assert!(!previous.matches(&inputs(20_000, 9)));
+        assert!(!previous.matches(&inputs(20_001, 11)));
+        let mut changed = inputs(20_000, 19);
+        changed.rates = Some(Arc::new(serde_json::json!({"model": 1})));
+        assert!(!previous.matches(&changed));
+    }
+
+    #[gpui::test]
+    fn usage_tab_selection_is_saved_and_restored(cx: &mut gpui::TestAppContext) {
+        let home = super::super::tests::temp_home("usage-tab-prefs");
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::new();
+            root.term_base = Some(home.clone());
+            root.fill.prefs = hisyocode_core::ui_prefs::load(&home);
+            root.start_state_writer(home.clone());
+            root.usage_page.open = true;
+            root.usage_page.busy = true;
+            root
+        });
+        cx.simulate_resize(size(px(900.), px(640.)));
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        let button = cx.debug_bounds("usage-tab:内訳").unwrap().center();
+        cx.simulate_click(button, gpui::Modifiers::default());
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        cx.run_until_parked();
+        assert_eq!(view.read_with(cx, |root, _| root.usage_page.tab), Tab::Breakdown);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while hisyocode_core::ui_prefs::load(&home).usage_tab != hisyocode_core::ui_prefs::UsageTab::Breakdown {
+            assert!(Instant::now() < deadline, "使用量タブの設定が保存されない");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(hisyocode_core::ui_prefs::load(&home).usage_tab, hisyocode_core::ui_prefs::UsageTab::Breakdown);
+
+        view.update(cx, |root, _| root.usage_page.open = false);
+        let mut reopened = RootView::new();
+        reopened.fill.prefs = hisyocode_core::ui_prefs::load(&home);
+        reopened.usage_page = UsagePage::with_tab(match reopened.fill.prefs.usage_tab {
+            hisyocode_core::ui_prefs::UsageTab::Trend => Tab::Trend,
+            hisyocode_core::ui_prefs::UsageTab::Breakdown => Tab::Breakdown,
+            hisyocode_core::ui_prefs::UsageTab::Limits => Tab::Limits,
+        });
+        assert_eq!(reopened.usage_page.tab, Tab::Breakdown);
+    }
+
+    #[gpui::test]
     fn limits_tab_renders_saved_data_without_filler(cx: &mut gpui::TestAppContext) {
         let home = super::super::tests::temp_home("usage-limit");
         let mut limits = LimitCache::default();
         let cached = known_limit(1_000, 32.);
-        limits.merge(None, &Location::Native, "codex", &cached);
+        limits.merge(None, &Location::Native, "codex", None, &cached);
         limits.save(&home).unwrap();
 
         let clock = cx.executor().now();
@@ -2337,7 +2726,7 @@ mod limit_tests {
             assert_eq!(page.limits.local[0].state, cached);
             let now_ms = 1_800_000_000_000;
             let fresh = known_limit(now_ms - 30_000, 22.);
-            page.limits.merge(None, &Location::Native, "agy", &fresh);
+            page.limits.merge(None, &Location::Native, "agy", None, &fresh);
             page.limit_probes = vec![
                 LimitProbe::new(Location::Native, ProviderId("codex".into())),
                 LimitProbe::new(Location::Native, ProviderId("agy".into())),
@@ -2356,7 +2745,7 @@ mod limit_tests {
             );
             assert!(page.limit_probes[0].result.is_some());
             assert!(page.limit_probes[1].result.is_none());
-            page.limits.merge(None, &Location::Native, "claude", &UsageState::Unknown);
+            page.limits.merge(None, &Location::Native, "claude", None, &UsageState::Unknown);
             cx.notify();
         });
         cx.update(|window, cx| window.draw(cx).clear());
@@ -2409,6 +2798,7 @@ mod limit_tests {
                 summary: ModelSummary::default(),
                 local: Arc::default(),
                 revision: 0,
+                inputs: None,
             });
             root
         });

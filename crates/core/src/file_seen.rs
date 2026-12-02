@@ -45,7 +45,7 @@ pub fn list(home: &Path, repo: &str) -> Vec<String> {
 
 pub fn mark(home: &Path, repo: &str, rel: &str) -> Result<Vec<String>, String> {
     if repo.trim().is_empty() || rel.trim().is_empty() {
-        return Err("パスがない".into());
+        return Err("パスがありません".into());
     }
     let mut store = load(home);
     let entry = store.seen.entry(repo.to_string()).or_default();

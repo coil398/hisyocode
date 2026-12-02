@@ -2,10 +2,11 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::rc::Rc;
+use std::time::Instant;
 
 use gpui::prelude::*;
 use gpui::{
-    canvas, div, fill, outline, point, px, rgb, size, App, Bounds, ClickEvent, Context, CursorStyle,
+    canvas, div, fill, outline, point, px, rgb, size, Animation, AnimationExt, App, Bounds, ClickEvent, Context, CursorStyle,
     FontFeatures, FontStyle, FontWeight, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels,
     Point, ScrollWheelEvent, StrikethroughStyle, TextRun, UnderlineStyle, Window,
 };
@@ -22,8 +23,7 @@ use crate::theme::{CONTROL_H, TEXT_XS, Theme, text_units};
 const REMOTE_MESSAGE: &str = "つないだ PC の端末は未対応";
 const MIN_HEIGHT: f32 = 112.;
 const ROW_HEIGHT: gpui::Rems = text_units(18.);
-const RESIZE_HANDLE_HEIGHT: f32 = 6.;
-const OUTPUT_PADDING: f32 = 8.;
+const RESIZE_HANDLE_HEIGHT: f32 = 4.;
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
 struct PanelPrefs {
@@ -59,6 +59,8 @@ struct Fullscreen {
 #[derive(Default)]
 struct Panel {
     open: bool,
+    motion_revision: u64,
+    closed_at: Option<Instant>,
     prefs: PanelPrefs,
     tabs: Vec<Tab>,
     active: usize,
@@ -84,6 +86,9 @@ struct TabStart {
 
 impl Panel {
     fn push(&mut self, id: usize, worker: Handle, title: String, starting: Option<TabStart>) {
+        if !self.open {
+            self.motion_revision = self.motion_revision.wrapping_add(1);
+        }
         self.tabs.push(Tab {
             id,
             title,
@@ -97,6 +102,7 @@ impl Panel {
         });
         self.active = self.tabs.len() - 1;
         self.open = true;
+        self.closed_at = None;
     }
 
     fn remove(&mut self, index: usize) -> Tab {
@@ -220,7 +226,7 @@ impl RootView {
                 .selected_session()
                 .and_then(|session| session.cwd.as_deref())
         }
-        .ok_or("フォルダを選ぶ")?;
+        .ok_or("フォルダを選んでください")?;
         Self::local_project(cwd, self.composer_location())
     }
 
@@ -353,6 +359,10 @@ impl RootView {
 
     pub(super) fn leave_fullscreen_terminal(&mut self) {
         if let Some(full) = self.project_terminals.fullscreen.take() {
+            let key = full.project.as_ref().map(ProjectDirectory::key);
+            if let Some(panel) = self.project_terminals.panel_mut(key.as_deref()) {
+                panel.motion_revision = panel.motion_revision.wrapping_add(1);
+            }
             self.focus = full.focus;
             self.settings.open = full.settings;
             self.usage_page.open = full.usage;
@@ -374,6 +384,10 @@ impl RootView {
             }
             None
         };
+        let key = project.as_ref().map(ProjectDirectory::key);
+        if let Some(panel) = self.project_terminals.panel_mut(key.as_deref()) {
+            panel.motion_revision = panel.motion_revision.wrapping_add(1);
+        }
         if self.palette.open || self.focus == Focus::Palette {
             self.palette.close();
             self.focus = if self.settings.open { Focus::Settings } else { self.settings.return_focus };
@@ -395,12 +409,16 @@ impl RootView {
         let panel = self.project_terminals.projects.entry(project.key()).or_default();
         if panel.open {
             panel.open = false;
+            panel.closed_at = Some(Instant::now());
+            panel.motion_revision = panel.motion_revision.wrapping_add(1);
             self.focus_composer();
         } else {
             if panel.tabs.is_empty() {
                 self.spawn_shell_tab(Some(project))?;
             } else {
                 panel.open = true;
+                panel.closed_at = None;
+                panel.motion_revision = panel.motion_revision.wrapping_add(1);
             }
             self.focus = Focus::Terminal;
         }
@@ -479,7 +497,9 @@ impl RootView {
         let changed = self.drain_terminal_updates(|text| {
             cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
         });
-        self.request_terminal_frames();
+        if !self.desktop_services || self.unread.focused {
+            self.request_terminal_frames();
+        }
         changed
     }
 
@@ -492,8 +512,10 @@ impl RootView {
     }
 
     fn request_terminal_frames(&mut self) {
-        if let Some(tab) = self.visible_project_tab_mut() {
-            tab.worker.draw();
+        if !self.settings.open && !self.usage_page.open {
+            if let Some(tab) = self.visible_project_tab_mut() {
+                tab.worker.draw();
+            }
         }
         if let Some(terminal) = self.active_login_terminal_mut() {
             terminal.worker.draw();
@@ -674,12 +696,12 @@ impl RootView {
         let theme = Theme::current();
         let colors = (theme.fg[0], theme.log);
         let rem = window.rem_size();
-        let width = px(chat_width - 2. * OUTPUT_PADDING);
+        let width = px(chat_width) - crate::theme::SP_3 * 2.;
         let height = if fullscreen {
             window.viewport_size().height
         } else {
             px(panel.prefs.height.clamp(MIN_HEIGHT, max_height(window)) - RESIZE_HANDLE_HEIGHT)
-        } - CONTROL_H.to_pixels(rem);
+        } - CONTROL_H.to_pixels(rem) - crate::theme::SP_2;
         let layout = (size(width, height), rem);
         let new_size = (width > px(0.) && tab.size != Some(layout)).then(|| {
             let cell = cell_size(window);
@@ -747,22 +769,40 @@ impl RootView {
         }
     }
 
+    fn closing_project_terminal(&self) -> Option<(&Panel, &Tab)> {
+        let key = self.terminal_project().ok()?.key();
+        let panel = self.project_terminals.projects.get(&key)?;
+        (!panel.open && panel.closed_at.is_some_and(|closed| closed.elapsed() < crate::theme::MOTION_FAST))
+            .then(|| panel.tabs.get(panel.active).map(|tab| (panel, tab))).flatten()
+    }
+
+    pub(super) fn project_terminal_drawing(&self, window: &Window, cx: &gpui::App) -> bool {
+        self.project_terminal_open() || window.is_window_active() && !crate::theme::reduce_motion(cx)
+            && self.closing_project_terminal().is_some()
+    }
+
     pub(super) fn render_project_terminal(
         &self,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        let Some((panel, tab)) = self.visible_project_terminal() else {
+        let visible = self.visible_project_terminal();
+        let Some((panel, tab)) = visible.or_else(|| self.closing_project_terminal()) else {
             return div().into_any_element();
         };
         let theme = Theme::current();
         let fullscreen = self.fullscreen_terminal();
+        let viewport_height = window.viewport_size().height;
+        let widths = self.window_widths(window);
+        let drawer_width = px(widths.conversation + widths.panel);
         let key = self.terminal_tab_project().expect("visible terminal").map(|project| project.key());
         let drag_key = key.clone();
         let height = panel.prefs.height.clamp(MIN_HEIGHT, max_height(window));
+        let drawer_height = px(height);
+        let motion_revision = panel.motion_revision;
+        let closing = visible.is_none();
 
-
-        div()
+        let body = div()
             .id("project-terminal")
             .debug_selector(|| "project-terminal".into())
             .flex()
@@ -770,18 +810,19 @@ impl RootView {
             .flex_shrink_0()
             .min_w_0()
             .w_full()
-            .when(fullscreen, |body| body.flex_1().h_full())
-            .when(!fullscreen, |body| body.h(px(height)))
+            .overflow_hidden()
+            .when(fullscreen, |body| body.flex_shrink_0().h(viewport_height).w(drawer_width))
+            .when(!fullscreen, |body| body.h(drawer_height).w(drawer_width))
             .bg(rgb(theme.log))
             .when_some(drag_key.filter(|_| !fullscreen), |body, drag_key| body.child(
                 div()
                     .id("terminal-resize")
-                    .h(px(RESIZE_HANDLE_HEIGHT))
+                    .h(crate::theme::SP_1)
                     .flex_shrink_0()
                     .border_t_1()
                     .border_color(rgb(theme.line_strong))
                     .cursor(CursorStyle::ResizeUpDown)
-                    .hover(|bar| bar.bg(rgb(theme.accent)))
+                    .hover(|bar| bar.bg(rgb(theme.bg[2])))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, event: &MouseDownEvent, _, _| {
@@ -797,39 +838,30 @@ impl RootView {
                     .h(CONTROL_H)
                     .flex_shrink_0()
                     .gap_1()
-                    .px_2()
-                    .pb_1()
-                    .child(
-                        div()
-                            .id("terminal-tabs")
-                            .flex()
-                            .items_center()
-                            .min_w_0()
-                            .overflow_x_scroll()
-                            .gap_1()
-                            .children(panel.tabs.iter().enumerate().map(|(index, tab)| {
+                    .px(crate::theme::SP_3)
+                    .border_b_1()
+                    .border_color(rgb(theme.line))
+                    .child({
+                        let tabs = crate::ui::tabs("terminal-tabs", theme);
+                        tabs.row(panel.tabs.iter().enumerate().map(|(index, tab)| {
                                 let key = key.clone();
                                 let close_key = key.clone();
                                 let tab_id = tab.id;
-                                div()
+                                let tab_width = crate::theme::TEXT_SM.to_pixels(window.rem_size())
+                                    * tab.title.chars().count() as f32
+                                    + crate::theme::CONTROL_SM_H.to_pixels(window.rem_size())
+                                    + crate::theme::SP_4;
+                                let tab = div()
                                     .id(("terminal-tab", tab.id))
                                     .flex()
                                     .items_center()
                                     .flex_shrink_0()
-                                    .rounded(crate::theme::R_SM)
-                                    .bg(rgb(if panel.active == index {
-                                        theme.bg[2]
-                                    } else {
-                                        theme.log
-                                    }))
-                                    .child(
-                                        div()
-                                            .id(("terminal-select", tab.id))
-                                            .px_2()
-                                            .py_1()
-                                            .cursor_pointer()
-                                            .text_size(crate::theme::TEXT_XS)
-                                            .child(tab.title.clone())
+                                    .child(tabs.item(
+                                        ("terminal-select", tab.id),
+                                        tab.title.clone(),
+                                        panel.active == index,
+                                        true,
+                                    )
                                             .on_click(cx.listener(
                                                 move |this, _: &ClickEvent, window, cx| {
                                                     if let Some(panel) = this
@@ -848,15 +880,8 @@ impl RootView {
                                                         }
                                                     }
                                                 },
-                                            )),
-                                    )
-                                    .child(
-                                        super::toolbar_button(
-                                            ("terminal-close", tab.id),
-                                            "×",
-                                            "タブを閉じる",
-                                            theme,
-                                        )
+                                            )))
+                                    .child(crate::ui::icon_close_button(("terminal-close", tab.id), "タブを閉じる", theme)
                                         .on_click(
                                             cx.listener(move |this, _: &ClickEvent, _, cx| {
                                                 if let Some(panel) = this
@@ -884,12 +909,22 @@ impl RootView {
                                                     }
                                                 }
                                             }),
-                                        ),
-                                    )
-                            })),
-                    )
+                                        ));
+                                if crate::theme::reduce_motion(cx) {
+                                    tab.into_any_element()
+                                } else {
+                                    tab.with_animation(("terminal-tab-entry", tab_id), Animation::new(crate::theme::MOTION_FAST)
+                                        .with_easing(crate::theme::ease_out), move |tab, progress| {
+                                            tab.max_w(tab_width * progress).opacity(progress).overflow_hidden()
+                                        }).into_any_element()
+                                }
+                            }))
+                            .min_w_0()
+                            .overflow_x_scroll()
+                    })
                     .child(
-                        super::toolbar_button("terminal-add", "+", "タブを追加", theme).on_click(
+                        crate::ui::icon_button("terminal-add", crate::ui::Icon::Plus, "タブを追加",
+                            crate::ui::ButtonVariant::Ghost, false, true, theme).on_click(
                             cx.listener(|this, _: &ClickEvent, window, cx| {
                                 let _ = this.dispatch("terminal.add");
                                 this.ensure_focus(cx).focus(window);
@@ -898,9 +933,15 @@ impl RootView {
                         ),
                     )
                     .child(div().flex_1())
-                    .when(!fullscreen, |bar| bar.child(super::command_button(cx, "composer.citeTerminal", "端末抜粋を入れる", theme)))
+                    .when(!fullscreen, |bar| bar.child(crate::ui::icon_button(
+                        "terminal-cite", crate::ui::Icon::Copy, "会話に貼る",
+                        crate::ui::ButtonVariant::Ghost, false, true, theme,
+                    ).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        let _ = this.dispatch("composer.citeTerminal");
+                        cx.notify();
+                    }))))
                     .child(crate::ui::icon_button(
-                        "terminal-maximize", crate::ui::Icon::Square,
+                        "terminal-maximize", if fullscreen { crate::ui::Icon::Minimize2 } else { crate::ui::Icon::Maximize2 },
                         if fullscreen { "元の表示に戻す" } else { "全画面" },
                         crate::ui::ButtonVariant::Ghost, fullscreen, true, theme,
                     ).on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
@@ -909,15 +950,45 @@ impl RootView {
                         cx.notify();
                     })))
                     .when(!fullscreen, |bar| bar.child(
-                        super::toolbar_button("terminal-hide", "—", "ターミナルを隠す", theme)
+                        crate::ui::icon_close_button("terminal-hide", "閉じる", theme)
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 let _ = this.dispatch("terminal.toggle");
                                 cx.notify();
                             })),
                     )),
             )
-            .child(self.render_terminal_grid(tab, window, cx))
-            .into_any_element()
+            .child(self.render_terminal_grid(tab, window, cx));
+        if crate::theme::reduce_motion(cx) || !window.is_window_active() {
+            body.into_any_element()
+        } else {
+            div()
+                .id(("project-terminal-motion-mask", motion_revision))
+                .flex()
+                .flex_col()
+                .flex_shrink_0()
+                .min_w_0()
+                .overflow_hidden()
+                .when(fullscreen, |mask| mask.flex_1().min_w_0())
+                .when(!fullscreen, |mask| mask.w(drawer_width))
+                .h(if fullscreen || closing { drawer_height } else { px(0.) })
+                .mt(if fullscreen { viewport_height - drawer_height } else { px(0.) })
+                .child(body)
+                .when(closing, |mask| mask.child(div().absolute().inset_0().occlude()))
+                .with_animation(("project-terminal-drawer", motion_revision),
+                    Animation::new(if closing { crate::theme::MOTION_FAST } else { crate::theme::MOTION_BASE })
+                        .with_easing(if closing { crate::theme::ease_exit } else { crate::theme::ease_out }),
+                    move |body, progress| {
+                    let height = if closing {
+                        drawer_height * (1. - progress)
+                    } else if fullscreen {
+                        drawer_height + (viewport_height - drawer_height) * progress
+                    } else {
+                        drawer_height * progress
+                    };
+                    let offset = if fullscreen { viewport_height * (1. - progress) } else { px(0.) };
+                    body.mt(offset).h(height).opacity(if closing { 1. - progress } else { progress })
+                }).into_any_element()
+        }
     }
 
     fn render_terminal_grid(&self, tab: &Tab, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -940,7 +1011,8 @@ impl RootView {
             .flex_1()
             .min_h_0()
             .min_w_0()
-            .mx(px(OUTPUT_PADDING))
+            .mx(crate::theme::SP_3)
+            .mt(crate::theme::SP_2)
             .relative()
             .overflow_hidden()
             .id(("terminal-grid", tab.id))

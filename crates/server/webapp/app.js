@@ -1,28 +1,35 @@
 const $ = id => document.getElementById(id);
+import { closeImage, gallery, installMarkdownImages, observeGalleries } from "./images.js";
 import { markdownMessage } from "./markdown.js";
 
-const show = (id, visible) => { $(id).hidden = !visible; };
-const labels = {
-  starting: "起動中", running: "実行中", waitingApproval: "承認待ち",
-  completed: "完了", failed: "失敗", interrupted: "停止", exited: "終了",
+const show = (id, visible) => {
+  const node = $(id);
+  if (node.hidden === Boolean(visible)) node.hidden = !visible;
 };
+const threadStatusName = thread => thread.statusLabel || "";
 const providers = {
   codex: "Codex", claude: "Claude", opencode: "OpenCode",
   cursor: "Cursor", grok: "Grok", devin: "Devin", agy: "Antigravity",
 };
 const providerName = id => providers[id] || id;
 const revoked = new Error("接続が解除されました");
-const unreachable = new Error("PC に接続できません");
+const pairingFailed = "PC につながりません。共有 URL と PC の接続サーバーを確認してください";
+const unreachable = new Error(pairingFailed);
 const invalidReply = new Error("PC の応答を読めません");
 const listLoading = new Error("スレッド一覧を読み込み中");
 const target = thread => ({ key: thread.key, threadId: thread.threadId });
 const state = {
   connected: false, sidebar: null, detail: null, earlier: [], route: "", target: null,
   marked: null, timer: null, revision: 0, drafts: new Map(), pendingSends: new Map(), collapsed: new Set(),
-  online: false, following: true, activitySince: null, renderedQuery: null,
-  connectionTimer: null, connectionSince: 0, connectionNotice: 0,
+  online: false, following: true, renderedQuery: null,
+  visibleTimes: new Set(), elapsedTimer: null,
+  connectionTimer: null, connectionSince: 0, connectionNotice: 0, connectionNoticeRemaining: 0,
+  connectionNoticeUntil: 0,
 };
 const cacheKey = "hisyocode-phone-sidebar";
+const launchKey = "hisyocode-phone-launch";
+const touchPrimary = matchMedia("(hover: none) and (pointer: coarse)").matches;
+const connectionNoticeDuration = 4000;
 const cache = { sidebar: null, details: [] };
 let nextId = 0;
 let socket;
@@ -55,8 +62,51 @@ function icon(name) {
 }
 
 function errorMessage(error, id = "error") {
-  $(id).textContent = error?.message || "";
+  if (error) {
+    const close = button(null, () => errorMessage(null, id), "icon-button");
+    close.title = "閉じる";
+    close.setAttribute("aria-label", close.title);
+    close.append(icon("x"));
+    $(id).replaceChildren(icon("circle-alert"), element("span", error.message), close);
+  }
   show(id, Boolean(error));
+}
+
+function savedLaunch() {
+  try { return JSON.parse(localStorage.getItem(launchKey)) || {}; } catch { return {}; }
+}
+
+function savedLaunchOptions(provider) {
+  return savedLaunch().agents?.[provider];
+}
+
+function rememberLaunch(fields) {
+  try {
+    const saved = savedLaunch();
+    saved.provider = fields.provider;
+    saved.agents ||= {};
+    saved.agents[fields.provider] = {
+      model: fields.model || "", effort: fields.effort || "", permissionMode: fields.permissionMode || "",
+    };
+    localStorage.setItem(launchKey, JSON.stringify(saved));
+  } catch { /* Storage may be disabled. */ }
+}
+
+function statusLabel(node, text, active) {
+  if (node.textContent !== text) node.textContent = text;
+  node.classList.toggle("shimmer", active);
+}
+
+function setThreadStatus(node, status, text) {
+  let label = node.querySelector(".state-text");
+  if (!label) {
+    const dot = element("span", null, "state-dot");
+    dot.setAttribute("aria-hidden", "true");
+    label = element("span", null, "state-text");
+    node.append(dot, label);
+  }
+  if (label.textContent !== text) label.textContent = text;
+  if (node.dataset.status !== status) node.dataset.status = status;
 }
 
 function setOnline(online) {
@@ -67,11 +117,12 @@ function setOnline(online) {
     $("connection").classList.remove("connection-waiting");
     if (!wasOnline) {
       const notice = $("connection");
-      notice.textContent = "接続しました";
+      statusLabel($("connection-label"), "接続した", false);
       notice.classList.add("connection-success");
       show("connection", true);
       clearTimeout(state.connectionNotice);
-      state.connectionNotice = setTimeout(() => show("connection", false), 1800);
+      state.connectionNoticeRemaining = connectionNoticeDuration;
+      startConnectionNotice();
     } else if (!$("connection").classList.contains("connection-success")) {
       show("connection", false);
     }
@@ -82,18 +133,70 @@ function setOnline(online) {
     if (!state.connectionSince) state.connectionSince = Date.now();
     const updateConnectionLabel = () => {
       const waiting = Date.now() - state.connectionSince < 4000;
-      $("connection").textContent = waiting ? "接続中…" : "PC と切断中";
+      statusLabel($("connection-label"), waiting ? "接続中" : "PC と切断中", waiting);
       $("connection").classList.toggle("connection-waiting", waiting);
       show("connection", true);
       if (waiting) state.connectionTimer = setTimeout(updateConnectionLabel, 4000 - (Date.now() - state.connectionSince));
     };
     updateConnectionLabel();
   }
-  for (const id of ["new-thread", "thread-menu", "show-diff"]) $(id).disabled = !online;
+  for (const id of ["new-thread", "empty-new-thread", "thread-menu", "show-diff"]) $(id).disabled = !online;
   $("compose").inert = !online;
   $("pending").inert = !online;
   for (const id of ["approvals", "queue"]) $(id).inert = !online;
 }
+
+function startConnectionNotice() {
+  state.connectionNoticeUntil = performance.now() + state.connectionNoticeRemaining;
+  state.connectionNotice = setTimeout(() => show("connection", false), state.connectionNoticeRemaining);
+}
+
+const notice = $("connection");
+notice.addEventListener("mouseenter", () => {
+  if (!notice.classList.contains("connection-success") || notice.hidden) return;
+  clearTimeout(state.connectionNotice);
+  state.connectionNoticeRemaining = Math.max(0, state.connectionNoticeUntil - performance.now());
+});
+notice.addEventListener("mouseleave", () => {
+  if (notice.classList.contains("connection-success") && !notice.hidden) startConnectionNotice();
+});
+
+let viewing = !document.hidden;
+const visibleMotion = new IntersectionObserver(entries => {
+  for (const { target, isIntersecting } of entries) {
+    target.toggleAttribute("data-in-view", isIntersecting);
+    if (target.matches("time[data-started]")) {
+      if (isIntersecting) state.visibleTimes.add(target);
+      else state.visibleTimes.delete(target);
+    }
+  }
+  updateElapsed();
+});
+const motionTargets = ".spinner, .shimmer, .state, #connection-label, time[data-started]";
+function observeMotion(node, observe) {
+  if (node.nodeType !== Node.ELEMENT_NODE) return;
+  const candidates = [...node.querySelectorAll(motionTargets)];
+  if (node.matches(motionTargets)) candidates.unshift(node);
+  for (const candidate of candidates) {
+    if (observe) visibleMotion.observe(candidate);
+    else if (!candidate.isConnected) {
+      visibleMotion.unobserve(candidate);
+      state.visibleTimes.delete(candidate);
+    }
+  }
+}
+
+document.addEventListener("pointerdown", () => delete document.documentElement.dataset.keyboardNav, true);
+document.addEventListener("keydown", () => { document.documentElement.dataset.keyboardNav = ""; }, true);
+document.addEventListener("visibilitychange", () => {
+  viewing = !document.hidden;
+  document.documentElement.toggleAttribute("data-background", !viewing);
+  updateElapsed();
+});
+document.addEventListener("toggle", event => {
+  if (event.target instanceof HTMLDialogElement) updateElapsed();
+}, true);
+document.documentElement.toggleAttribute("data-background", !viewing);
 
 function saveCache() {
   try { localStorage.setItem(cacheKey, JSON.stringify(cache)); }
@@ -206,10 +309,11 @@ function threadHash(thread) {
 }
 
 function heading(title, subtitle = "") {
-  $("title").textContent = title;
-  $("context").textContent = subtitle;
+  if ($("title").textContent !== title) $("title").textContent = title;
+  if ($("context").textContent !== subtitle) $("context").textContent = subtitle;
   show("context", Boolean(subtitle));
-  document.title = title === "hisyocode" ? title : title + " · hisyocode";
+  const windowTitle = title === "hisyocode" ? title : title + " · hisyocode";
+  if (document.title !== windowTitle) document.title = windowTitle;
 }
 
 function showPair() {
@@ -229,13 +333,15 @@ function showPair() {
   cache.details = [];
   try { localStorage.removeItem(cacheKey); } catch { /* Storage may be disabled. */ }
   setOnline(false);
+  clearTimeout(state.connectionTimer);
+  show("connection", false);
   clearTimeout(state.timer);
   socket?.close();
   socket = null;
   for (const id of ["turns", "approvals", "pending", "queue", "list", "diff-files"]) $(id).replaceChildren();
   if (history.state?.settings) history.replaceState(null, "", "/");
   for (const dialog of document.querySelectorAll("dialog[open]")) dialog.close();
-  $("prompt").value = "";
+  setPromptText($("prompt"), "");
   $("photos").value = "";
   heading("hisyocode");
   for (const id of ["back", "thread-list", "thread-status", "conversation", "open-settings", "show-diff", "thread-menu", "new-thread"]) show(id, false);
@@ -246,10 +352,12 @@ function showPair() {
 }
 
 async function pair(code) {
-  if (!/^[A-Za-z0-9_-]{16,256}$/.test(code)) throw new Error("共有 URL を確認");
+  if (!/^[A-Za-z0-9_-]{16,256}$/.test(code)) throw unreachable;
   const name = /iPhone|iPod/.test(navigator.userAgent) ? "iPhone" : "ブラウザー";
   errorMessage(null);
-  $("startup-label").textContent = "PC に接続中";
+  state.connectionSince = Date.now();
+  setOnline(false);
+  statusLabel($("startup-label"), "接続中", false);
   show("startup-progress", true);
   const { status, data } = await request("/pair", {
     headers: {
@@ -269,7 +377,7 @@ async function connect() {
   errorMessage(null);
   state.connectionSince = Date.now();
   setOnline(false);
-  $("startup-label").textContent = "PC に接続中";
+  statusLabel($("startup-label"), "接続中", false);
   show("startup-progress", true);
   show("pair", false);
   for (;;) {
@@ -285,7 +393,7 @@ async function connect() {
     } catch (error) {
       if (error !== listLoading) throw error;
     }
-    $("startup-label").textContent = listLoading.message;
+    statusLabel($("startup-label"), listLoading.message, false);
     await new Promise(resolve => setTimeout(resolve, 200));
   }
 }
@@ -313,7 +421,7 @@ function updateSidebar(sidebar, persist = true) {
   if (Array.isArray(sidebar)) {
     sidebar = {
       sections: sidebar.map(project => ({ ...project, threads: project.threads.map(thread => ({
-        ...thread, agent: providerName(thread.provider), statusLabel: labels[thread.status] || "",
+        ...thread, agent: providerName(thread.provider),
         subtitle: "", depth: 0,
       })) })),
       projects: sidebar.filter(project => project.cwd).map(({ id, name, cwd, location }) => ({ id, name, cwd, location })),
@@ -323,18 +431,47 @@ function updateSidebar(sidebar, persist = true) {
   state.sidebar = sidebar;
   const query = $("search").value.trim().toLocaleLowerCase();
   const serialized = JSON.stringify(sidebar);
-  badge(sidebar.sections.flatMap(section => section.threads).filter(thread => thread.unread).length);
+  badge(new Set(sidebar.sections.flatMap(section => section.threads).filter(thread => thread.unread).map(thread => thread.key)).size);
   if (persist && JSON.stringify(cache.sidebar) !== serialized) {
     cache.sidebar = sidebar;
     saveCache();
   }
-  show("new-thread", !state.target && sidebar.projects.length > 0);
+  updateListActions();
   if (JSON.stringify(previous) === serialized && query === state.renderedQuery) return;
   state.renderedQuery = query;
   drawSidebar(sidebar.sections, query);
 }
 
+function updateListActions() {
+  const hasThreads = state.sidebar.sections.some(section => section.threads.length);
+  const canLaunch = state.sidebar.projects.length > 0;
+  show("empty-list", !hasThreads);
+  show("empty-new-thread", canLaunch);
+  show("search", hasThreads);
+  show("new-thread", !state.target && canLaunch && hasThreads);
+}
+
 function drawSidebar(sections, query) {
+  const list = $("list");
+  const animate = matchMedia("(prefers-reduced-motion: no-preference)").matches && !document.hidden;
+  const oldPositions = new Map();
+  if (animate) {
+    const viewport = $("thread-list").getBoundingClientRect();
+    for (const link of list.querySelectorAll(".thread")) {
+      const rect = link.getBoundingClientRect();
+      if (rect.top < viewport.bottom && rect.bottom > viewport.top) oldPositions.set(link.dataset.thread, rect.top);
+    }
+  }
+  const runningKeys = new Set(sections.find(section => section.id === "working")?.threads.map(thread => thread.key));
+  const workspaces = new Set(sections.map(section => section.group).filter(Boolean));
+  const parent = sections.find(section => workspaces.has(section.id) && section.name === "ワークスペース");
+  const loneWorkspace = workspaces.size === 1 ? parent?.id : null;
+  sections = sections.filter(section => section.id !== loneWorkspace || section.threads.length)
+    .map(section => section.group ? {
+      ...section,
+      group: section.group === loneWorkspace ? null : section.group,
+      threads: section.threads.filter(thread => !runningKeys.has(thread.key)),
+    } : section);
   const matches = text => text.toLocaleLowerCase().includes(query);
   const groupMatches = new Set(sections.filter(section => matches(section.name)).map(section => section.id));
   const filtered = sections.map(section => ({
@@ -347,18 +484,18 @@ function drawSidebar(sections, query) {
   const visible = filtered.filter(section => !query || section.threads.length || groupMatches.has(section.id) ||
     groupMatches.has(section.group) || groupsWithMatches.has(section.id));
   const groupIds = new Set(visible.map(section => section.group).filter(Boolean));
-  const list = $("list");
   const old = new Map(Array.from(list.children, node => [node.dataset.section, node]));
   let cursor = list.firstElementChild;
   for (const section of visible) {
     const hasChildren = groupIds.has(section.id);
     const hidden = Boolean(section.group && !query && state.collapsed.has(section.group));
     const expanded = Boolean(query) || !state.collapsed.has(section.id);
-    const signature = JSON.stringify([section, hasChildren, hidden, expanded]);
+    const signature = JSON.stringify([section, hasChildren]);
     let node = old.get(section.id);
     if (node?.dataset.content !== signature) {
-      const replacement = sidebarSection(section, hasChildren, expanded);
-      replacement.hidden = hidden;
+      const previousRows = new Map(Array.from(node?.querySelectorAll(".thread") || [],
+        item => [item.dataset.thread, item]));
+      const replacement = sidebarSection(section, hasChildren, previousRows);
       replacement.dataset.content = signature;
       if (node === cursor) {
         node.replaceWith(replacement);
@@ -368,17 +505,34 @@ function drawSidebar(sections, query) {
       }
       node = replacement;
     }
+    node.hidden = hidden;
+    node.querySelector(".project-toggle")?.setAttribute("aria-expanded", String(expanded));
+    const group = node.querySelector(".thread-group-shell");
+    if (group) { group.hidden = !expanded; group.inert = !expanded; }
+    const unread = node.querySelector(".unread-count");
+    if (unread) unread.hidden = expanded;
     if (node !== cursor) list.insertBefore(node, cursor);
     cursor = node.nextElementSibling;
     old.delete(section.id);
   }
   for (const node of old.values()) node.remove();
+  if (animate && oldPositions.size) {
+    const shifts = Array.from(list.querySelectorAll(".thread"), link => {
+      const from = oldPositions.get(link.dataset.thread);
+      return [link, from === undefined ? 0 : from - link.getBoundingClientRect().top];
+    }).filter(([link, shift]) => shift && !link.closest("[hidden]"));
+    for (const [link, shift] of shifts) {
+      link.style.setProperty("--row-shift", `${shift}px`);
+      link.setAttribute("data-moved", "");
+    }
+  }
 }
 
-function sidebarSection(section, hasChildren, expanded) {
+function sidebarSection(section, hasChildren, previousRows) {
   const node = element("section", null, section.group ? "project project-section" : "project");
   node.dataset.section = section.id;
   if (section.group) node.dataset.group = section.group;
+  if (hasChildren) node.classList.add("workspace");
   const group = element("ul", null, "thread-group");
   group.setAttribute("role", "list");
   if (section.name) {
@@ -389,23 +543,28 @@ function sidebarSection(section, hasChildren, expanded) {
         if (state.collapsed.has(section.id)) state.collapsed.delete(section.id);
         else state.collapsed.add(section.id);
         drawSidebar(state.sidebar.sections, state.renderedQuery);
-        $("list").querySelector(`[data-section="${CSS.escape(section.id)}"] button`)?.focus({ preventScroll: true });
       }, "project-toggle quiet");
       const chevron = icon("chevron-right");
       chevron.classList.add("chevron");
-      toggle.setAttribute("aria-expanded", String(expanded));
       toggle.append(chevron, element("span", section.name, "section-name"));
-      if (!expanded && section.unreadCount) toggle.append(element("span", section.unreadCount, "unread-count"));
+      if (section.unreadCount) toggle.append(element("span", section.unreadCount, "unread-count"));
       heading.append(toggle);
     } else heading.textContent = section.name;
-    if (!hasChildren) header.dataset.count = section.threads.filter(thread => !thread.depth).length;
-    header.append(heading);
+    const total = section.threads.filter(thread => !thread.depth).length;
+    if (!hasChildren && total) {
+      const count = element("span", total, "project-count");
+      count.setAttribute("aria-hidden", "true");
+      header.append(count);
+    }
+    header.prepend(heading);
     node.append(header);
   }
   if (section.threads.length) {
-    group.hidden = !expanded;
     for (const thread of section.threads) {
-      const item = element("li");
+      const previous = previousRows.get(thread.key);
+      const item = element("li", null, "thread-entry");
+      item.toggleAttribute("data-enter", !previous);
+      const row = element("div", null, "thread-entry-content");
       const link = element("a", null, thread.unread ? "thread unread" : "thread");
       link.dataset.thread = thread.key;
       link.style.setProperty("--depth", Math.min(thread.depth, 3));
@@ -415,31 +574,39 @@ function sidebarSection(section, hasChildren, expanded) {
         event.preventDefault();
         openThread(link.hash);
       });
-      const title = element("div", null, "thread-heading");
-      if (thread.unread) {
-        const dot = element("span", null, "unread-badge");
-        dot.append(element("span", "未読", "sr-only"));
-        title.append(dot);
+      const dot = element("span", null, "unread-badge");
+      if (thread.unread) dot.append(element("span", "未読", "sr-only"));
+      link.append(dot);
+      const mark = element("span", null, "provider-mark");
+      if (Object.hasOwn(providers, thread.provider)) {
+        mark.title = providerName(thread.provider);
+        mark.append(icon("provider-" + thread.provider));
       }
-      title.append(element("span", thread.title, "thread-title"));
-      const meta = element("div", null, "thread-meta");
-      if (Object.hasOwn(providers, thread.provider)) meta.append(icon("provider-" + thread.provider));
-      const subtitle = thread.subtitle || thread.agent;
-      const description = element("span", subtitle, "thread-subtitle");
-      description.title = subtitle;
-      meta.append(description);
-      if (thread.elapsed) meta.append(element("span", thread.elapsed, "elapsed"));
-      if (thread.statusHint) meta.append(element("span", thread.statusHint, "status-hint"));
-      if (thread.statusLabel) {
-        const status = element("span", thread.statusLabel, "state");
-        status.dataset.status = thread.status;
-        meta.append(status);
+      link.append(mark);
+      link.append(element("span", thread.title, "thread-title"));
+      if (thread.status === "running") {
+        const label = element("span", thread.elapsed || threadStatusName(thread), "thread-trailing elapsed shimmer");
+        if (thread.elapsed) label.setAttribute("aria-label", `${threadStatusName(thread)} ${thread.elapsed}`);
+        link.append(label);
+      } else if (thread.status === "completed") {
+        if (thread.completedAgo) link.append(element("span", thread.completedAgo, "thread-trailing"));
+      } else if (threadStatusName(thread)) {
+        const status = previous?.querySelector(".state") || element("span", null, "state");
+        status.classList.add("thread-trailing");
+        setThreadStatus(status, thread.status, threadStatusName(thread));
+        status.title = [threadStatusName(thread), thread.statusHint].filter(Boolean).join(" · ");
+        link.append(status);
       }
-      link.append(title, meta);
-      item.append(link);
+      if (thread.subtitle) link.append(element("span", thread.subtitle, "thread-subtitle"));
+      row.append(link);
+      item.append(row);
       group.append(item);
     }
-    node.append(group);
+    const shell = element("div", null, "thread-group-shell");
+    const clip = element("div", null, "disclosure-content");
+    clip.append(group);
+    shell.append(clip);
+    node.append(shell);
   }
   return node;
 }
@@ -450,8 +617,10 @@ function openThread(hash) {
 }
 
 function routeToLocation() {
+  closeImage();
   if (!state.connected) return;
-  if (state.target && state.route) state.drafts.set(state.route, $("prompt").value);
+  const fromConversation = Boolean(state.target);
+  if (state.target && state.route) state.drafts.set(state.route, promptText($("prompt")));
   const params = new URLSearchParams(location.hash.slice(1));
   const key = params.get("thread");
   const threadId = params.get("id");
@@ -463,16 +632,16 @@ function routeToLocation() {
   state.earlier = [];
   state.marked = null;
   state.following = true;
-  state.activitySince = null;
-  $("prompt").value = state.drafts.get(state.route) || "";
+  setPromptText($("prompt"), state.drafts.get(state.route) || "");
   $("photos").value = "";
   photosChanged();
-  resizePrompt();
+  followTranscript();
   for (const id of ["turns", "approvals", "pending", "queue"]) {
     $(id).replaceChildren();
     delete $(id).dataset.content;
   }
   for (const dialog of document.querySelectorAll("dialog[open]")) dialog.close();
+  $("thread-list").classList.toggle("returning", fromConversation && !state.target);
   show("thread-list", !state.target);
   show("conversation", Boolean(state.target));
   show("back", Boolean(state.target));
@@ -486,7 +655,7 @@ function routeToLocation() {
   show("older", false);
   show("open-settings", true);
   syncSettings();
-  show("new-thread", !state.target && state.sidebar.projects.length > 0);
+  updateListActions();
   heading(state.target ? thread?.title || "会話" : "スレッド", thread?.agent || "");
   $("title").focus({ preventScroll: true });
   errorMessage(null);
@@ -523,7 +692,7 @@ async function refresh() {
       setOnline(true);
       updateSidebar(sidebar);
     }
-    if ($("error").textContent === unreachable.message) errorMessage(null);
+    if (!$("error").hidden && $("error").textContent === unreachable.message) errorMessage(null);
   } catch (error) {
     if (revision === state.revision) {
       if (error === unreachable) setOnline(false);
@@ -558,9 +727,11 @@ function applyDetail(detail, fresh = true) {
   heading(detail.thread.title, [providerName(detail.thread.provider), !detail.canSend && detail.model]
     .filter(Boolean).join(" · "));
   const status = $("thread-status");
-  status.textContent = detail.thread.status === "waitingApproval" ? "要対応" : labels[detail.thread.status] || "";
-  status.dataset.status = detail.thread.status;
-  show("thread-status", Boolean(status.textContent));
+  const mirror = state.sidebar.sections.flatMap(section => section.threads)
+    .find(row => row.key === detail.thread.key && row.status === detail.thread.status);
+  const statusText = threadStatusName(mirror || detail.thread);
+  setThreadStatus(status, detail.thread.status, statusText);
+  show("thread-status", Boolean(statusText));
   show("show-diff", true);
   show("thread-menu", !detail.archived);
   show("compose", !detail.archived && (detail.canSend || detail.canInterrupt));
@@ -568,14 +739,9 @@ function applyDetail(detail, fresh = true) {
   show("photo-button", detail.supportsImages);
   show("choose-model", detail.canSend);
   updateComposer();
-  resizePrompt();
-  const active = ["starting", "running"].includes(detail.thread.status);
-  if (active) state.activitySince = detail.turns.at(-1)?.startedAt ?? state.activitySince ?? Date.now();
-  else state.activitySince = null;
-  show("activity", active);
-  $("activity-label").textContent = labels[detail.thread.status] || "実行中";
-  updateElapsed();
   drawTurns();
+  drawActivity(detail);
+  updateElapsed();
   renderValue("approvals", detail.approvals, drawApprovals);
   renderValue("pending", detail.approvals, container => drawApprovals(container, true));
   renderValue("queue", [detail.queue, detail.canSendNow, detail.thread.status], drawQueue);
@@ -600,10 +766,31 @@ function applyDetail(detail, fresh = true) {
 
 const isActive = status => ["starting", "running", "waitingApproval"].includes(status);
 
+function drawActivity(detail) {
+  const active = ["starting", "running"].includes(detail.thread.status) && !$("turns").querySelector(".work.is-running");
+  const activity = detail.thread.status === "running" ? detail.turns.at(-1)?.activity : null;
+  const label = $("activity-label");
+  const text = activity?.text || (detail.thread.status === "starting" ? threadStatusName(detail.thread) : "考え中");
+  statusLabel(label, active ? text : "", active);
+  show("activity", active);
+}
+
+function clock(start) {
+  const seconds = Math.max(0, Math.floor((Date.now() - start) / 1000));
+  const hours = Math.floor(seconds / 3600);
+  const minutes = Math.floor(seconds / 60) % 60;
+  const remainder = String(seconds % 60).padStart(2, "0");
+  return hours ? `${hours}:${String(minutes).padStart(2, "0")}:${remainder}` : `${minutes}:${remainder}`;
+}
+
 function updateElapsed() {
-  if (state.activitySince == null) return;
-  const seconds = Math.max(0, Math.floor((Date.now() - state.activitySince) / 1000));
-  $("elapsed").textContent = Math.floor(seconds / 60) + ":" + String(seconds % 60).padStart(2, "0");
+  clearTimeout(state.elapsedTimer);
+  if (!viewing || !state.visibleTimes.size || document.querySelector("dialog[open]")) return;
+  for (const time of state.visibleTimes) {
+    const text = clock(Number(time.dataset.started));
+    if (time.textContent !== text) time.textContent = text;
+  }
+  state.elapsedTimer = setTimeout(updateElapsed, 1000);
 }
 
 function followTranscript() {
@@ -615,12 +802,10 @@ function followTranscript() {
 function updateComposer() {
   const detail = state.detail;
   if (!detail) return;
-  const hasDraft = Boolean($("prompt").value.trim() || $("photos").files.length);
+  const hasDraft = Boolean(promptText($("prompt")).trim() || $("photos").files.length);
   $("compose").classList.toggle("has-draft", hasDraft);
-  show("send", detail.canSend && !detail.canInterrupt);
-  show("interrupt", detail.canInterrupt);
-  show("queue-send", detail.canSend && detail.canInterrupt && hasDraft);
-  show("send-now", detail.canSend && detail.canSendNow && hasDraft);
+  show("send", detail.canSend && (hasDraft || !detail.canInterrupt));
+  show("interrupt", !hasDraft && detail.canInterrupt);
   const provider = detail.thread.provider;
   const options = turnOptions.get(state.route);
   const model = options?.label || detail.model;
@@ -629,16 +814,40 @@ function updateComposer() {
   if (control.title !== label) {
     const description = element("span", label);
     control.replaceChildren(...(Object.hasOwn(providers, provider) ? [icon("provider-" + provider)] : []),
-      description, icon("chevron-right"));
+      description, icon("chevron-down"));
     control.title = label;
   }
 }
 
-function resizePrompt() {
-  const prompt = $("prompt");
-  prompt.style.height = "0px";
-  prompt.style.height = `${prompt.scrollHeight + 2}px`;
-  followTranscript();
+function promptText(prompt) {
+  // Native editing uses block elements for lines and an extra break for the caret.
+  // Read the DOM so saving a draft still works when the composer is hidden.
+  let text = "";
+  let previousBlock = false;
+  for (const node of prompt.childNodes) {
+    const block = node.nodeName === "DIV" || node.nodeName === "P";
+    const previous = node.previousSibling;
+    if (previousBlock || (block && previous && previous.nodeName !== "BR")) text += "\n";
+    if (node.nodeName === "BR") {
+      if (node.nextSibling) text += "\n";
+    } else if (node.nodeType === Node.ELEMENT_NODE) {
+      text += promptText(node);
+    } else if (node.nodeType === Node.TEXT_NODE) {
+      if (node.data !== "\n" || node.nextSibling || !previous) text += node.data;
+    }
+    previousBlock = block;
+  }
+  return text;
+}
+
+function setPromptText(prompt, text) {
+  prompt.textContent = text;
+  prompt.toggleAttribute("data-empty", !text);
+}
+
+function focusPromptEnd(prompt) {
+  prompt.focus();
+  getSelection().collapse(prompt, prompt.childNodes.length);
 }
 
 function drawTurns() {
@@ -650,7 +859,11 @@ function drawTurns() {
   for (const turn of turns) {
     const index = String(turn.index);
     const canDiff = turn !== turns.at(-1) || !isActive(state.detail.thread.status) || turn.items.some(item => item.kind === "file");
-    const serialized = JSON.stringify([turn.items, canDiff]);
+    const running = turn === turns.at(-1) && state.detail.thread.status === "running";
+    const runningSince = running && !turn.elapsed ? turn.startedAt : undefined;
+    const finalMessage = turn === turns.at(-1) && state.detail.thread.status === "interrupted"
+      ? turn.items.findLastIndex(item => (item.kind === "assistant" || item.kind === "user") && item.text) : -1;
+    const serialized = JSON.stringify([turn.items, turn.work_logs, turn.elapsed, running, runningSince, turn.activity, canDiff, finalMessage]);
     const prior = old.get(index);
     if (prior?.dataset.content === serialized) {
       result.push(prior);
@@ -659,46 +872,114 @@ function drawTurns() {
     const block = element("div", null, "turn");
     block.dataset.index = index;
     block.dataset.content = serialized;
-    const opened = Array.from(prior?.querySelectorAll(".work") || [], work => work.open);
+    block.toggleAttribute("data-enter", !prior && turn === turns.at(-1) && old.size > 0);
+    const opened = new Set(Array.from(prior?.querySelectorAll("details[data-work][open]") || [],
+      entry => entry.dataset.work));
     let group;
-    let tools = 0;
-    let thoughts = 0;
-    let number = 0;
-    for (const item of turn.items) {
-      if (!item.text && !item.detail) continue;
-      if (["user", "assistant", "notice", "error"].includes(item.kind)) group = null;
+    let workDetails;
+    let groupStart = 0;
+    let toolImages = [];
+    const finishWork = () => {
+      const images = gallery(toolImages);
+      if (images) block.append(images);
+      toolImages = [];
+      group = null;
+    };
+    for (const [itemIndex, item] of turn.items.entries()) {
+      if (item.kind === "toolImages") {
+        toolImages.push(...(item.images || []));
+        continue;
+      }
+      if (["user", "assistant", "notice", "error", "images"].includes(item.kind)) {
+        finishWork();
+        groupStart = itemIndex + 1;
+      }
+      if (!item.text && !item.detail && !item.tool && !item.images?.length) continue;
       if (item.kind === "user") {
         const message = element("div", null, "message user");
-        message.append(element("div", "あなた", "speaker"), element("p", item.text));
+        message.append(element("p", item.text));
+        if (itemIndex === finalMessage) message.append(element("span", "中断", "message-state"));
+        message.append(messageActions(item.text));
         block.append(message);
       } else if (item.kind === "assistant") {
-        const message = markdownMessage(item.text);
-        message.prepend(element("div", "アシスタント", "speaker"));
+        const message = markdownMessage(item.text, icon);
+        installMarkdownImages(message, item.images);
+        if (itemIndex === finalMessage) message.append(element("span", "中断", "message-state"));
+        message.append(messageActions(item.text));
         block.append(message);
+      } else if (item.kind === "images") {
+        const images = gallery(item.images || []);
+        if (images) block.append(images);
       } else if (item.kind === "notice" || item.kind === "error") {
         block.append(element("p", item.text, item.kind === "error" ? "message status-error" : "message muted"));
       } else {
         if (!group) {
           group = element("details", null, "work");
-          group.append(element("summary"));
-          group.open = opened[number++] || false;
-          tools = thoughts = 0;
+          group.dataset.work = `group-${groupStart}`;
+          const header = element("summary");
+          const chevron = icon("chevron-right");
+          chevron.classList.add("chevron");
+          const label = element("span", turn.work_logs?.[groupStart] || "作業", "work-label");
+          header.append(chevron, label);
+          if (turn.elapsed) header.append(element("time", turn.elapsed));
+          workDetails = element("div", null, "work-content");
+          const clip = element("div", null, "disclosure-content");
+          clip.append(workDetails);
+          group.append(header, clip);
+          group.open = opened.has(group.dataset.work);
           block.append(group);
         }
-        if (item.kind === "work") thoughts++;
-        else tools++;
-        group.firstChild.textContent = ["作業", tools && `ツール ${tools} 件`, thoughts && `思考 ${thoughts} 件`]
-          .filter(Boolean).join(" · ");
-        const entry = element("div", null, "work-entry");
-        const title = { command: "コマンド", file: "変更ファイル", attachment: "添付" }[item.kind];
-        if (title) entry.append(element("strong", title));
-        if (item.text) entry.append(element("pre", item.text));
-        if (item.detail) entry.append(element("pre", item.detail, "work-output"));
-        group.append(entry);
+        const step = {
+          command: ["terminal", "コマンドを実行"], thought: ["ellipsis", "思考"],
+          file: ["file-diff", "ファイルを編集"], search: ["search", "検索"],
+          web: ["globe", "ウェブを表示"], attachment: ["image", "添付"],
+        }[item.kind] || ["terminal", "操作"];
+        const label = item.tool?.text || step[1];
+        const hasOutput = item.arguments || item.detail || (!item.tool && item.text);
+        const entry = element(hasOutput ? "details" : "div", null, "work-entry");
+        const header = element(hasOutput ? "summary" : "div", null, "work-step");
+        header.append(icon(step[0]), element("span", label, "work-label"));
+        if (hasOutput) {
+          entry.dataset.work = `tool-${itemIndex}`;
+          entry.open = opened.has(entry.dataset.work);
+          const chevron = icon("chevron-right");
+          chevron.classList.add("chevron");
+          header.append(chevron);
+        }
+        entry.append(header);
+        if (hasOutput) {
+          const output = element("div", null, "work-output");
+          const command = item.arguments || (!item.tool && item.text);
+          if (command) output.append(element("pre", command));
+          if (item.detail) output.append(element("pre", item.detail));
+          const clip = element("div", null, "disclosure-content");
+          clip.append(output);
+          entry.append(clip);
+        }
+        workDetails.append(entry);
       }
     }
+    if (running && group) {
+      group.classList.add("is-running");
+      const summary = group.firstElementChild;
+      const activity = turn.activity?.text;
+      if (activity) {
+        summary.querySelector(".work-label").after(element("span", activity, "work-label work-current shimmer"));
+        for (const label of workDetails.querySelectorAll(".work-step .work-label")) {
+          if (label.textContent === activity) label.classList.add("shimmer");
+        }
+      } else summary.querySelector(".work-label").classList.add("shimmer");
+      if (runningSince != null) {
+        const time = element("time", clock(runningSince));
+        time.dataset.started = String(runningSince);
+        group.firstElementChild.append(time);
+      }
+    }
+    finishWork();
     if (canDiff && turn.items.some(item => ["user", "file", "command"].includes(item.kind))) {
-      block.append(button("このターンの差分", () => showDiff(turn.index), "quiet"));
+      const diff = button(null, () => showDiff(turn.index), "quiet turn-diff");
+      diff.append(icon("file-diff"), "このターンの差分");
+      block.append(diff);
     }
     if (prior) prior.replaceWith(block);
     result.push(block);
@@ -713,14 +994,54 @@ function drawTurns() {
   }
 }
 
+function messageActions(text) {
+  const actions = element("details", null, "message-actions");
+  const menu = element("summary", "⋯");
+  menu.setAttribute("aria-label", "メッセージの操作");
+  const quote = button("引用", () => {
+    const prompt = $("prompt");
+    const quoteText = text.split("\n").map(line => `> ${line}`).join("\n");
+    const draft = promptText(prompt);
+    setPromptText(prompt, draft ? `${draft}\n\n${quoteText}` : quoteText);
+    prompt.dispatchEvent(new Event("input", { bubbles: true }));
+    focusPromptEnd(prompt);
+    actions.open = false;
+  }, "quiet");
+  const spawn = button("新しいスレッド", async () => {
+    const source = state.detail && {
+      thread: state.detail.thread,
+      model: state.detail.model,
+      effort: state.detail.effort,
+      permissionMode: state.detail.permissionMode,
+    };
+    actions.open = false;
+    await openModel(true, source, text.split("\n").map(line => `> ${line}`).join("\n"));
+  }, "quiet");
+  actions.append(menu, quote, spawn);
+  return actions;
+}
+
 function drawApprovals(container, docked = false) {
   const fields = state.target;
   const rows = state.detail.approvals;
-  container.replaceChildren(...(docked ? rows.slice(0, 1) : rows.slice(1)).map(approval => {
+  const shown = docked ? rows.slice(0, 1) : rows.slice(1);
+  if (!shown.length) {
+    for (const slot of container.children) {
+      if (slot.hidden) continue;
+      slot.inert = true;
+      slot.hidden = true;
+      Promise.allSettled(slot.getAnimations().map(animation => animation.finished)).then(() => slot.remove());
+    }
+    return;
+  }
+  container.replaceChildren(...shown.map(approval => {
+    const slot = element("div", null, "approval-slot");
     const card = element("div", null, "approval");
     card.dataset.approval = approval.id;
     const label = approval.kind === "input" ? "質問" : "承認";
-    card.append(element("strong", docked && rows.length > 1 ? `${label} · あと ${rows.length - 1} 件` : label, "approval-title"));
+    const title = element("strong", null, "approval-title");
+    title.append(icon("shield-alert"), docked && rows.length > 1 ? `${label} · あと ${rows.length - 1} 件` : label);
+    card.append(title);
     if (approval.detail) card.append(element("pre", approval.detail, "approval-detail"));
     const approvalFields = { ...fields, id: approval.id };
     if (approval.buttons) {
@@ -769,7 +1090,10 @@ function drawApprovals(container, docked = false) {
       });
       card.append(form);
     }
-    return card;
+    const clip = element("div", null, "disclosure-content");
+    clip.append(card);
+    slot.append(clip);
+    return slot;
   }));
 }
 
@@ -890,16 +1214,19 @@ async function promptParts(text, files) {
 const turnOptions = new Map();
 let picker = null;
 
-async function send(now) {
+async function send() {
   if (!state.online || !state.detail?.canSend || $("send").disabled) return;
-  const text = $("prompt").value;
+  const text = promptText($("prompt"));
   const files = Array.from($("photos").files);
   if (!text.trim() && files.length === 0) return;
+  const now = state.detail.canInterrupt && state.detail.canSendNow;
   const fields = state.target;
   const route = state.route;
   const { model, effort } = turnOptions.get(route) || {};
   const options = { model, effort };
-  $("send").disabled = $("send-now").disabled = $("queue-send").disabled = true;
+  $("send").disabled = true;
+  show("activity", true);
+  statusLabel($("activity-label"), "送信中", true);
   try {
     const parts = await promptParts(text, files);
     let attempt = state.pendingSends.get(route);
@@ -913,13 +1240,12 @@ async function send(now) {
     await rpc("phone.send", { ...fields, parts, options, now, sendId: attempt.id });
     state.pendingSends.delete(route);
     if (state.route === route) {
-      if ($("prompt").value === text) $("prompt").value = "";
+      if (promptText($("prompt")) === text) setPromptText($("prompt"), "");
       if (files.every((file, index) => $("photos").files[index] === file) &&
           $("photos").files.length === files.length) {
         $("photos").value = "";
         photosChanged();
       }
-      resizePrompt();
       updateComposer();
       state.following = true;
       followTranscript();
@@ -931,7 +1257,9 @@ async function send(now) {
   } catch (error) {
     handleError(error);
   } finally {
-    $("send").disabled = $("send-now").disabled = $("queue-send").disabled = false;
+    $("send").disabled = false;
+    if (state.detail) drawActivity(state.detail);
+    else show("activity", false);
   }
 }
 
@@ -982,8 +1310,8 @@ async function showDiff(turn) {
       const counts = element("span", null, "muted");
       if (change.added != null) counts.append(element("span", "+" + change.added, "added"), " ");
       if (change.removed != null) counts.append(element("span", "−" + change.removed, "removed"));
-      const name = element("summary", change.path + " ");
-      name.append(counts);
+      const name = element("summary");
+      name.append(icon("file-diff"), element("span", change.path, "diff-path"), counts, icon("chevron-right"));
       const patch = element("pre", null, "patch");
       file.append(name, patch);
       let loading = false;
@@ -991,6 +1319,7 @@ async function showDiff(turn) {
         if (!file.open || patch.dataset.loaded || loading) return;
         loading = true;
         patch.textContent = "読み込み中";
+        patch.classList.add("shimmer");
         try {
           const response = await rpc(method, { ...fields, path: change.path });
           const [row] = turn == null ? response : response.files;
@@ -1002,6 +1331,7 @@ async function showDiff(turn) {
           else patch.textContent = error.message;
         } finally {
           loading = false;
+          patch.classList.remove("shimmer");
         }
       });
       return file;
@@ -1022,25 +1352,61 @@ function fillEfforts(effort = "") {
     new Option(model.effortLabels?.[value] || value, value)));
   if (values.includes(effort)) $("effort").value = effort;
   show("effort-label", values.length > 0);
+  updateLaunchModel();
 }
 
-const permissionLabels = { Supervised: "監督", AutoEdits: "編集を許可", Auto: "自動", FullAccess: "フルアクセス" };
+function updateLaunchModel() {
+  if (!picker.project) return;
+  const provider = $("provider").value;
+  const model = picker.models.find(row => row.id === $("model-name").value) ||
+    picker.models.find(row => row.isDefault);
+  const effort = $("effort").value || model?.defaultEffort;
+  const label = model?.name || model?.id || providers[provider] || "モデル";
+  const control = $("launch-model-button");
+  control.replaceChildren(...(Object.hasOwn(providers, provider) ? [icon("provider-" + provider)] : []),
+    element("span", label));
+  const level = model?.efforts?.indexOf(effort) ?? -1;
+  if (level >= 0) {
+    const bars = element("span", null, "effort-bars");
+    bars.setAttribute("aria-hidden", "true");
+    for (const [index] of model.efforts.entries()) {
+      const bar = element("i");
+      bar.toggleAttribute("data-filled", index <= level);
+      bar.style.setProperty("--bar-step", String(index + 1));
+      bars.append(bar);
+    }
+    control.append(bars);
+  }
+  control.append(icon("chevron-down"));
+  control.title = [label === "モデル" ? label : `モデル · ${label}`, effort && (model?.effortLabels?.[effort] || effort)]
+    .filter(Boolean).join(" · ");
+  control.setAttribute("aria-label", control.title);
+}
 
 function fillLaunchOptions() {
   const agent = picker.agents.find(row => row.id === $("provider").value);
+  const saved = picker.source ? null : savedLaunchOptions(agent?.id);
   const accounts = agent?.accounts || [];
   $("account").replaceChildren(new Option("既定", ""), ...accounts.map(name => new Option(name, name)));
-  if (accounts.includes(agent?.defaults?.account)) $("account").value = agent.defaults.account;
+  if (agent?.id === "claude") {
+    const label = agent.lastAccount || "既定";
+    $("account").prepend(new Option("前回の選択（" + label + "）", "@last"));
+    $("account").value = "@last";
+  } else if (accounts.includes(agent?.defaults?.account)) $("account").value = agent.defaults.account;
   show("account-label", accounts.length > 0);
   const modes = agent?.permissions || [];
-  $("permission").replaceChildren(...modes.map(mode => new Option(permissionLabels[mode], mode)));
-  if (modes.includes(agent?.defaultPermission)) $("permission").value = agent.defaultPermission;
-  show("permission-label", modes.length > 1);
+  $("permission").replaceChildren(...modes.map(mode =>
+    new Option(agent?.permissionLabels?.[mode] || mode, mode)));
+  const permissionMode = saved && modes.includes(saved.permissionMode)
+    ? saved.permissionMode : agent?.defaultPermission;
+  if (modes.includes(permissionMode)) $("permission").value = permissionMode;
+  show("permission-label", modes.length > 0);
   show("initial-photo-button", Boolean(agent?.images));
   if (!agent?.images) {
     $("initial-photos").value = "";
     photosChanged("initial-photos", "initial-photo-button");
   }
+  updateLaunchModel();
 }
 
 function fillModels(model, effort) {
@@ -1049,7 +1415,13 @@ function fillModels(model, effort) {
   picker.models = picker.catalog?.entries.find(row =>
     row.provider.toLowerCase() === provider.toLowerCase() && row.location.type === location.type &&
     row.location.distro === location.distro)?.models || [];
+  if (model && !picker.models.some(row => row.id === model)) {
+    picker.models = [...picker.models, { id: model, name: model, efforts: effort ? [effort] : [] }];
+  }
   const defaults = picker.project && picker.agents.find(row => row.id === provider)?.defaults;
+  const saved = picker.project && !picker.source ? savedLaunchOptions(provider) : null;
+  if (model === undefined && saved && Object.hasOwn(saved, "model")) model = saved.model;
+  if (effort === undefined && saved && Object.hasOwn(saved, "effort")) effort = saved.effort;
   model ??= defaults?.model;
   effort ??= defaults?.effort;
   $("model-name").replaceChildren(new Option("既定", ""), ...picker.models.map(row =>
@@ -1058,23 +1430,30 @@ function fillModels(model, effort) {
   fillEfforts(effort);
 }
 
-async function openModel(fresh) {
+async function openModel(fresh, source = null, spawnQuote = null) {
   if (!state.online || $("model").open) return;
   const projects = fresh ? state.sidebar.projects : [];
-  const project = projects[0];
+  const project = source ? projects.find(row => row.cwd === source.thread.cwd &&
+    JSON.stringify(row.location) === JSON.stringify(source.thread.location)) : projects[0];
   if (fresh && !project) return;
   const next = {
     project, thread: state.detail?.thread, current: project ? "" : state.detail?.model,
     catalog: null, models: [], route: state.route, projects, agents: [], starting: false,
+    source, spawnQuote, modelEdited: Boolean(source),
   };
   picker = next;
   $("model").classList.toggle("new-thread", Boolean(project));
+  if (project) $("launch-model").querySelector(".dialog-body").append($("model-options"));
+  else $("model-submit").before($("model-options"));
+  show("launch-model-button", Boolean(project));
   $("model-title").textContent = project ? "新規スレッド" : "モデル";
-  const action = project ? "送信" : "選ぶ";
+  const action = source ? "開く" : project ? "送信" : "選ぶ";
   $("model-submit").setAttribute("aria-label", action);
   $("model-submit").title = action;
+  $("model-submit").querySelector("span").textContent = action;
   $("model-submit").disabled = true;
-  $("initial-prompt").value = "";
+  setPromptText($("initial-prompt"), spawnQuote || "");
+  updateLaunchDraft();
   $("initial-photos").value = "";
   photosChanged("initial-photos", "initial-photo-button");
   show("initial-photo-button", false);
@@ -1095,7 +1474,7 @@ async function openModel(fresh) {
       $("project").disabled = true;
       let installed;
       try {
-        installed = await rpc("phone.options", { cwd: project.cwd });
+        installed = await rpc("phone.options", { cwd: project.cwd, location: project.location });
       } finally {
         if (isOpen()) $("project").disabled = false;
       }
@@ -1103,14 +1482,23 @@ async function openModel(fresh) {
       next.agents = installed;
       $("provider").replaceChildren(...installed.map(row => new Option(providerName(row.id), row.id)));
       if (!installed.length) throw new Error("使えるエージェントがありません");
+      const rememberedProvider = !source && savedLaunch().provider;
+      if (installed.some(row => row.id === rememberedProvider)) $("provider").value = rememberedProvider;
       fillLaunchOptions();
+      if (source && installed.some(row => row.id === source.thread.provider)) {
+        $("provider").value = source.thread.provider;
+        fillLaunchOptions();
+        if (source.permissionMode && installed.find(row => row.id === source.thread.provider)?.permissions.includes(source.permissionMode)) {
+          $("permission").value = source.permissionMode;
+        }
+      }
     }
     // Discovery may answer while provider model lists are still loading.
     for (let attempt = 0; attempt < 12 && isOpen(); attempt++) {
       const catalog = await rpc("agent.models", next.catalog ? { after: next.catalog.revision } : {});
       if (!isOpen()) return;
       if (!next.starting && (catalog || !next.catalog)) {
-        const options = next.project && !next.modelEdited ? undefined :
+        const options = next.source ? next.source : next.project && !next.modelEdited ? undefined :
           attempt === 0 && !next.project ? turnOptions.get(next.route) : {
             model: $("model-name").value, effort: $("effort").value,
           };
@@ -1141,20 +1529,32 @@ $("model-form").addEventListener("submit", async event => {
     $("model").close();
     return;
   }
-  const text = $("initial-prompt").value;
+  const text = promptText($("initial-prompt"));
   const photos = $("initial-photos").files;
-  if (!text.trim() && !photos.length) return;
+  if (!current.spawnQuote && !text.trim() && !photos.length) return;
   const fields = { ...options, provider: $("provider").value, cwd: project.cwd, location: project.location,
     permissionMode: $("permission").value || "Supervised", accountProfile: $("account").value || null };
+  if (fields.provider === "claude") {
+    if (fields.accountProfile === "@last") delete fields.accountProfile;
+    else fields.rememberAccount = true;
+  }
   current.starting = true;
   $("model-submit").disabled = true;
   try {
-    const parts = await promptParts(text, Array.from(photos));
+    const parts = current.spawnQuote ? [] : await promptParts(text, Array.from(photos));
     const started = await rpc("phone.start", { ...fields, parts });
+    rememberLaunch({ ...fields, permissionMode: $("permission").value });
     if (state.route !== route) return;
     openThread(threadHash({ key: "", threadId: started.threadId }));
+    if (current.spawnQuote) {
+      state.drafts.set(location.hash, text + "\n\n");
+      setPromptText($("prompt"), text + "\n\n");
+      followTranscript();
+      updateComposer();
+      focusPromptEnd($("prompt"));
+    }
     if (started.sendError) {
-      $("prompt").value = text;
+      setPromptText($("prompt"), text);
       $("photos").files = photos;
       photosChanged();
       errorMessage(new Error(started.sendError));
@@ -1218,7 +1618,7 @@ let settingsView;
 function syncSettings() {
   if (!settingsView && (!history.state?.settings || $("open-settings").hidden)) return;
   settingsView ??= import("./settings.js").then(({ installSettings }) => installSettings({
-    rpc, element, button, canPush, loadPush, togglePush, disconnect: showPair,
+    rpc, element, button, icon, canPush, loadPush, togglePush, disconnect: showPair,
     error(problem, id) {
       if (problem === revoked) handleError(problem);
       else errorMessage(problem, id);
@@ -1249,33 +1649,86 @@ $("pair-form").addEventListener("submit", async event => {
   try {
     const url = new URL($("pair-link").value.trim());
     if (url.origin !== location.origin || url.pathname !== "/" || url.search || url.username || url.password) {
-      throw new Error("共有 URL を確認");
+      throw unreachable;
     }
     await pair(new URLSearchParams(url.hash.slice(1)).get("k"));
   } catch (error) {
     showPair();
-    errorMessage(error instanceof TypeError ? new Error("共有 URL を確認") : error);
+    errorMessage(error instanceof TypeError ? unreachable : error);
   } finally {
     submit.disabled = false;
   }
 });
 for (const [input, submit] of [["prompt", "send"], ["initial-prompt", "model-submit"]]) {
-  $(input).addEventListener("keydown", event => {
+  const prompt = $(input);
+  prompt.addEventListener("keydown", event => {
+    if (touchPrimary) return;
     if (event.key !== "Enter" || event.isComposing || event.keyCode === 229 ||
         event.shiftKey !== appearance.get("shiftEnter") || event.altKey || event.ctrlKey || event.metaKey) return;
     event.preventDefault();
     $(submit).click();
   });
+  prompt.addEventListener("input", () => prompt.toggleAttribute("data-empty", !promptText(prompt)));
+  prompt.addEventListener("beforeinput", event => {
+    if (event.inputType.startsWith("format")) event.preventDefault();
+  });
+  prompt.addEventListener("drop", event => event.preventDefault());
 }
-$("compose").addEventListener("submit", event => { event.preventDefault(); send(false); });
-$("send-now").addEventListener("click", () => send(true));
-$("queue-send").addEventListener("click", () => send(false));
+for (const [input, photos, buttonId, errorId, launch] of [
+  ["prompt", "photos", "photo-button", "error", false],
+  ["initial-prompt", "initial-photos", "initial-photo-button", "model-error", true],
+]) {
+  const prompt = $(input);
+  prompt.addEventListener("paste", event => {
+    event.preventDefault();
+    const clipboard = event.clipboardData;
+    if (!clipboard) return;
+    const text = clipboard.getData("text/plain");
+    if (text) {
+      if (document.activeElement !== prompt) focusPromptEnd(prompt);
+      document.execCommand("insertText", false, text);
+    }
+    let images = Array.from(clipboard.files || []).filter(file => file.type.startsWith("image/"));
+    if (!images.length) {
+      images = Array.from(clipboard.items || [])
+        .filter(item => item.kind === "file" && item.type.startsWith("image/"))
+        .map(item => item.getAsFile()).filter(Boolean);
+    }
+    if (!images.length) return;
+    if ($(buttonId).hidden) {
+      errorMessage(new Error("写真は送れません"), errorId);
+      return;
+    }
+    const inputNode = $(photos);
+    const existing = Array.from(inputNode.files);
+    if (existing.length + images.length > 4) {
+      errorMessage(new Error("写真は 4 枚まで"), errorId);
+    }
+    const transfer = new DataTransfer();
+    for (const file of existing) transfer.items.add(file);
+    for (const file of images.slice(0, Math.max(0, 4 - existing.length))) transfer.items.add(file);
+    inputNode.files = transfer.files;
+    photosChanged(photos, buttonId);
+    if (launch) updateLaunchDraft();
+  });
+}
+$("compose").addEventListener("submit", event => { event.preventDefault(); send(); });
 $("photo-button").addEventListener("click", () => $("photos").click());
 $("photos").addEventListener("change", () => photosChanged());
 $("initial-photo-button").addEventListener("click", () => $("initial-photos").click());
-$("initial-photos").addEventListener("change", () => photosChanged("initial-photos", "initial-photo-button"));
+function updateLaunchDraft() {
+  $("model").classList.toggle("has-draft", Boolean(promptText($("initial-prompt")).trim() || $("initial-photos").files.length));
+}
+$("initial-prompt").addEventListener("input", updateLaunchDraft);
+$("initial-photos").addEventListener("change", () => {
+  photosChanged("initial-photos", "initial-photo-button");
+  updateLaunchDraft();
+});
 $("choose-model").addEventListener("click", () => openModel(false));
 $("new-thread").addEventListener("click", () => openModel(true));
+$("empty-new-thread").addEventListener("click", () => openModel(true));
+$("launch-model-button").addEventListener("click", () => $("launch-model").showModal());
+$("model").addEventListener("close", () => { if (!$("model").open) $("launch-model").close(); });
 $("project").addEventListener("change", async () => {
   const current = picker;
   const project = current.projects.find(row => row.id === $("project").value);
@@ -1284,7 +1737,7 @@ $("project").addEventListener("change", async () => {
   current.loadingOptions = true;
   $("model-submit").disabled = true;
   try {
-    const agents = await rpc("phone.options", { cwd: project.cwd });
+    const agents = await rpc("phone.options", { cwd: project.cwd, location: project.location });
     if (picker !== current || picker.project !== project || !$("model").open) return;
     const provider = $("provider").value;
     current.agents = agents;
@@ -1308,21 +1761,25 @@ $("model-name").addEventListener("change", () => {
   picker.modelEdited = true;
   fillEfforts();
 });
-$("effort").addEventListener("change", () => { picker.modelEdited = true; });
+$("effort").addEventListener("change", () => { picker.modelEdited = true; updateLaunchModel(); });
 $("older").addEventListener("click", olderTurns);
 $("show-diff").addEventListener("click", () => showDiff());
 $("interrupt").addEventListener("click", event => act(event.currentTarget, "phone.interrupt", state.target));
 $("search").addEventListener("input", () => {
   if (state.sidebar) updateSidebar(state.sidebar, false);
 });
-$("prompt").addEventListener("input", () => { resizePrompt(); updateComposer(); });
+$("list").addEventListener("animationend", event => {
+  if (event.animationName !== "row-moved") return;
+  event.target.removeAttribute("data-moved");
+  event.target.style.removeProperty("--row-shift");
+});
+$("prompt").addEventListener("input", () => { followTranscript(); updateComposer(); });
 $("transcript").addEventListener("scroll", () => {
   const scroll = $("transcript");
   state.following = scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop <= 24;
   show("latest", !state.following);
 });
 $("latest").addEventListener("click", () => { state.following = true; followTranscript(); });
-setInterval(updateElapsed, 1000);
 
 function backToList() {
   if (history.state?.fromList) history.back();
@@ -1407,11 +1864,17 @@ window.addEventListener("online", () => {
 });
 window.addEventListener("offline", () => setOnline(false));
 
+const compactTitleThreshold = parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--sp-12"));
+$("thread-list").addEventListener("scroll", event => {
+  document.body.classList.toggle("compact-list-title", event.currentTarget.scrollTop >= compactTitleThreshold);
+}, { passive: true });
+
 if (window.visualViewport) {
   const viewport = window.visualViewport;
   const fitViewport = () => {
     if (viewport.scale !== 1) return;
     const style = document.documentElement.style;
+    document.body.toggleAttribute("data-keyboard", viewport.height > 0 && window.innerHeight - viewport.height > 100);
     if (viewport.height > 0) {
       style.setProperty("--viewport-height", `${viewport.height}px`);
       style.setProperty("--viewport-top", `${viewport.offsetTop}px`);
@@ -1427,6 +1890,15 @@ if (window.visualViewport) {
 }
 
 export async function start() {
+  observeGalleries($("turns"));
+  observeMotion(document.body, true);
+  new MutationObserver(records => {
+    for (const record of records) {
+      for (const node of record.removedNodes) observeMotion(node, false);
+      for (const node of record.addedNodes) observeMotion(node, true);
+    }
+    if (!state.visibleTimes.size) clearTimeout(state.elapsedTimer);
+  }).observe(document.body, { childList: true, subtree: true });
   state.connectionSince = Date.now();
   setOnline(false);
   const code = new URLSearchParams(location.hash.slice(1)).get("k");
@@ -1442,3 +1914,10 @@ export async function start() {
     if (code || error !== revoked) errorMessage(error);
   }
 }
+
+// The entry module can still show a recovery message if the startup script failed to load.
+window.addEventListener("DOMContentLoaded", () => {
+  if (typeof appearance !== "undefined") return;
+  showPair();
+  errorMessage(new Error("ウェブアプリを開けません。ページを開き直してください"));
+}, { once: true });

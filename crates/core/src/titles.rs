@@ -165,13 +165,12 @@ pub fn next_stage(session: &Session, input: &Input, meta: Option<&ThreadMeta>) -
     }
     let cache = meta.map(|meta| &meta.generated_title);
     let stage = input.stage();
+    let generated = cache.is_some_and(|cache| cache.title.is_some());
     match cache.and_then(|cache| cache.attempted) {
         None => Some(stage),
-        Some(Stage::Initial)
-            if stage == Stage::Refined && cache.is_some_and(|cache| cache.title.is_some()) =>
-        {
-            Some(stage)
-        }
+        // A failed attempt leaves no title; the caller backs off before trying again.
+        Some(_) if !generated => Some(stage),
+        Some(Stage::Initial) if stage == Stage::Refined => Some(stage),
         _ => None,
     }
 }
@@ -196,24 +195,36 @@ pub fn supported(agent: &AgentKind) -> bool {
 pub struct TitleCli;
 
 impl TitleCli {
+    /// `account` is the thread's named CLI home; without it the CLI's default login is used.
     pub fn generate(
         &self,
+        home: &Path,
         agent: &AgentKind,
         location: &Location,
+        account: Option<&str>,
         input: &Input,
         instructions: &str,
     ) -> Result<String, &'static str> {
         generate_with(input, instructions, |prompt| {
-            self.run(agent, location, prompt)
+            self.run(home, agent, location, account, prompt)
         })
     }
 
     fn run(
         &self,
+        home: &Path,
         agent: &AgentKind,
         location: &Location,
+        account: Option<&str>,
         prompt: &str,
     ) -> Result<String, &'static str> {
+        let provider = match agent {
+            AgentKind::Claude => "claude",
+            AgentKind::Codex => "codex",
+            _ => return Err("unsupported"),
+        };
+        let profile = crate::account_profiles::selected(home, location, provider, account)
+            .map_err(|_| "account")?;
         let (program, args): (_, &[_]) = match agent {
             AgentKind::Claude => (
                 "claude",
@@ -267,13 +278,25 @@ impl TitleCli {
             ),
             _ => return Err("unsupported"),
         };
+        let mut args: Vec<&str> = args.to_vec();
+        if profile.is_some() && *agent == AgentKind::Codex {
+            // Same overrides as a profiled app-server; the prompt marker stays last.
+            let stdin_marker = args.pop();
+            args.extend([
+                "-c",
+                crate::account_profiles::CODEX_FILE_AUTH,
+                "-c",
+                r#"model_provider="openai""#,
+            ]);
+            args.extend(stdin_marker);
+        }
         let scratch = tempfile::tempdir().map_err(|_| "scratch")?;
         let mut stdin = tempfile::tempfile().map_err(|_| "input")?;
         stdin.write_all(prompt.as_bytes()).map_err(|_| "input")?;
         stdin.rewind().map_err(|_| "input")?;
         let mut stdout = tempfile::tempfile().map_err(|_| "output")?;
 
-        let spec = match location {
+        let mut spec = match location {
             Location::Native => {
                 let args = args.iter().map(|arg| (*arg).to_owned()).collect();
                 let (program, args) = if *agent == AgentKind::Claude {
@@ -310,10 +333,18 @@ impl TitleCli {
                 }
             }
         };
+        if let Some(profile) = &profile {
+            profile.configure(provider, location, &mut spec);
+        }
         let launch =
             location::build_launch(location, &spec, HostOs::current()).map_err(|_| "location")?;
         let mut command = crate::sys::cmd(&launch.program);
         location::apply_to_command(&launch, &mut command);
+        if profile.is_some() {
+            for key in crate::account_profiles::native_env_remove(provider) {
+                command.env_remove(key);
+            }
+        }
         let mut child = command
             .env_remove("CLAUDECODE")
             .env_remove("CLAUDE_CODE_ENTRYPOINT")
@@ -494,7 +525,6 @@ mod tests {
         let stage = next_stage(&sess, &input, None).unwrap();
         assert_eq!(stage, Stage::Initial);
         store.begin_title(key.clone(), stage, 1);
-        assert_eq!(next_stage(&sess, &input, store.threads.get(&key)), None);
         let title = generate_with(&input, "日本語で短く", |prompt| {
             assert!(prompt.contains("最初の入力"));
             assert!(prompt.contains("日本語で短く"));
@@ -533,7 +563,7 @@ mod tests {
     }
 
     #[test]
-    fn failures_and_timeouts_keep_the_first_prompt() {
+    fn failures_keep_the_first_prompt_and_stay_retryable() {
         use crate::threads::{MetaStore, ThreadKey};
         let sess = sample(Some("first prompt"), "first prompt");
         let mut input = Input::default();
@@ -547,7 +577,10 @@ mod tests {
                 preferred(&sess, store.threads.get(&key)),
                 Some("first prompt")
             );
-            assert_eq!(next_stage(&sess, &input, store.threads.get(&key)), None);
+            assert_eq!(
+                next_stage(&sess, &input, store.threads.get(&key)),
+                Some(Stage::Initial)
+            );
         }
     }
 

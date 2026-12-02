@@ -1,5 +1,5 @@
 use gpui::prelude::*;
-use gpui::{div, px, ClickEvent, Context, SharedString};
+use gpui::{div, ClickEvent, Context, SharedString};
 use hisyocode_core::account_profiles::{self, AccountHome};
 use hisyocode_core::provider_login::{self, AccountAction};
 use hisyocode_core::provider_status::{self, AuthState};
@@ -37,11 +37,15 @@ impl AccountId {
 pub(crate) struct AccountForm {
     target: Target,
     pub(crate) name: String,
+    /// Renaming this account (`Some(None)` is the default one) instead of adding.
+    rename: Option<Option<String>>,
 }
 
 pub(crate) struct AccountList {
     target: Target,
     entries: Vec<(String, AuthState)>,
+    /// Display names, keyed by folder name; the empty key is the default account.
+    labels: std::collections::BTreeMap<String, String>,
     loading: bool,
     refresh: bool,
     working: bool,
@@ -64,6 +68,7 @@ impl Settings {
             None => self.accounts.push(AccountList {
                 target,
                 entries: Vec::new(),
+                labels: Default::default(),
                 loading: false,
                 refresh: true,
                 working: false,
@@ -122,7 +127,7 @@ impl RootView {
                             (name, auth)
                         })
                         .collect::<Vec<_>>();
-                    Ok::<_, String>(entries)
+                    Ok::<_, String>((entries, home.labels(&worker.provider)))
                 })();
                 dlog::kv(
                     "provider.accounts.list",
@@ -130,7 +135,7 @@ impl RootView {
                         ("provider", &worker.provider),
                         ("location", &format!("{:?}", worker.location)),
                         ("result", if result.is_ok() { "ok" } else { "error" }),
-                        ("count", &result.as_ref().map_or(0, Vec::len).to_string()),
+                        ("count", &result.as_ref().map_or(0, |(entries, _)| entries.len()).to_string()),
                         ("elapsed_ms", &started.elapsed().as_millis().to_string()),
                     ],
                 );
@@ -142,8 +147,9 @@ impl RootView {
                     let row = root.settings.accounts_mut(&target);
                     row.loading = false;
                     match result {
-                        Ok(entries) => {
+                        Ok((entries, labels)) => {
                             row.entries = entries;
+                            row.labels = labels;
                             row.list_error = None;
                         }
                         Err(error) => row.list_error = Some(error),
@@ -155,11 +161,18 @@ impl RootView {
         }
     }
 
-    fn start_account_form(&mut self, target: Target) {
-        self.settings.accounts_mut(&target).error = None;
+    fn start_account_form(&mut self, target: Target, rename: Option<Option<String>>) {
+        let row = self.settings.accounts_mut(&target);
+        row.error = None;
+        let name = rename.as_ref().map_or_else(String::new, |name| {
+            row.labels.get(name.as_deref().unwrap_or_default()).cloned()
+                .or_else(|| name.clone())
+                .unwrap_or_default()
+        });
         self.settings.account_form = Some(AccountForm {
             target,
-            name: String::new(),
+            name,
+            rename,
         });
         self.settings.focused_filter = None;
         self.settings.search_focused = false;
@@ -175,9 +188,35 @@ impl RootView {
             .account_form
             .as_ref()
             .ok_or("アカウント名を入れてください")?;
+        let label = form.name.trim().to_owned();
+        if let Some(name) = form.rename.clone() {
+            let account = AccountId {
+                target: form.target.clone(),
+                name: name.clone().unwrap_or_default(),
+            };
+            let target = form.target.clone();
+            return self.change_accounts(
+                account,
+                "provider.account.rename",
+                move |home, account| {
+                    // The folder name itself needs no label.
+                    let label = if name.as_deref() == Some(label.as_str()) { "" } else { label.as_str() };
+                    home.set_label(&account.target.provider, name.as_deref(), label)
+                },
+                move |root| {
+                    if root.settings.account_form.as_ref().is_some_and(|form| form.target == target) {
+                        root.settings.account_form = None;
+                    }
+                    root.picker_accounts_changed();
+                    Ok(())
+                },
+            );
+        }
+        let folder = AccountHome::for_location(&sys::home_dir(), &form.target.location)?
+            .folder_for(&form.target.provider, &label);
         let account = AccountId {
             target: form.target.clone(),
-            name: form.name.trim().to_owned(),
+            name: folder,
         };
         let task = account.clone();
         self.change_accounts(
@@ -185,9 +224,13 @@ impl RootView {
             "provider.account.create",
             move |home, account| {
                 home.create(&account.target.provider, &account.name)?;
+                if label != account.name {
+                    home.set_label(&account.target.provider, Some(&account.name), &label)?;
+                }
                 Ok(())
             },
             move |root| {
+                root.picker_accounts_changed();
                 if root
                     .settings
                     .account_form
@@ -251,9 +294,11 @@ impl RootView {
         let place = crate::live::location_label(&account.target.location);
         self.pending_confirm = Some(PendingConfirm {
             command: "provider.account.delete".into(),
-            title: format!("「{}」を削除", account.name),
+            title: format!("「{}」を削除", self.settings.accounts.iter()
+                .find(|row| row.target == account.target)
+                .map_or_else(|| account.name.clone(), |row| account_profiles::display_name(&row.labels, Some(&account.name)))),
             detail: format!(
-                "{place} のアカウント用フォルダーと、その中の CLI の会話履歴・設定を削除します。"
+                "{place} のアカウント用フォルダと、その中の CLI の会話履歴・設定を削除します"
             ),
             thread_keys: Vec::new(),
         });
@@ -265,7 +310,7 @@ impl RootView {
             .settings
             .account_delete
             .take()
-            .ok_or("削除するアカウントがない")?;
+            .ok_or("削除するアカウントがありません")?;
         let AccountId { target, name } = account.clone();
         self.change_accounts(
             account,
@@ -311,6 +356,7 @@ impl RootView {
                 {
                     root.new_thread.account_profile = None;
                 }
+                root.picker_accounts_changed();
                 Ok(())
             },
         )
@@ -391,36 +437,28 @@ impl RootView {
                 "{}-accounts",
                 super::provider_updates::terminal_key(name, location)
             )))
-            .pl(crate::theme::SP_4)
-            .pr(crate::theme::SP_2)
-            .py(crate::theme::SP_2)
+            .pl(crate::theme::SP_6)
             .flex()
             .flex_col()
-            .gap_1()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(div().text_size(crate::theme::TEXT_SM).child("アカウント"))
-                    .when(form.is_none(), |header| {
-                        header.child(
-                            control_button(
-                                format!("{name}-account-add"),
-                                "アカウントを追加",
-                                false,
-                                theme,
-                            )
-                            .on_click(cx.listener(
-                                move |root, _: &ClickEvent, _, cx| {
-                                    root.start_account_form(target.clone());
-                                    cx.notify();
-                                },
-                            )),
-                        )
-                    }),
-            )
+            .when(form.is_none(), |accounts| {
+                accounts.child(crate::settings::setting_row(
+                    "アカウント",
+                    "",
+                    control_button(
+                        format!("{name}-account-add"),
+                        "アカウントを追加",
+                        false,
+                        theme,
+                    )
+                    .on_click(cx.listener(
+                        move |root, _: &ClickEvent, _, cx| {
+                            root.start_account_form(target.clone(), None);
+                            cx.notify();
+                        },
+                    )),
+                    theme,
+                ))
+            })
             .when(row.loading && row.entries.is_empty(), |accounts| {
                 accounts.child(
                     div()
@@ -429,12 +467,32 @@ impl RootView {
                         .child("確認中…"),
                 )
             })
+            .when(!row.entries.is_empty(), |accounts| {
+                let target = row.target.clone();
+                accounts.child(crate::settings::setting_row(
+                    account_profiles::display_name(&row.labels, None),
+                    "CLI で標準として使っているアカウント",
+                    control_button("account-default-rename", "名前を変更", false, theme)
+                        .when(available, |button| {
+                            button.on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                                root.start_account_form(target.clone(), Some(None));
+                                cx.notify();
+                            }))
+                        }),
+                    theme,
+                ))
+            })
             .children(row.entries.iter().map(|(name, auth)| {
+                let shown = account_profiles::display_name(&row.labels, Some(name));
+                let folder = if shown == *name { String::new() } else { format!("フォルダ: {name}") };
+                let rename_target = row.target.clone();
+                let rename_name = name.clone();
                 let account = AccountId {
                     target: row.target.clone(),
                     name: name.clone(),
                 };
                 let key = account.terminal_key();
+                let account_key = key.clone();
                 let logging_in = self
                     .settings
                     .account_logins
@@ -446,99 +504,94 @@ impl RootView {
                     _ if logging_in => "ログイン手続き中…",
                     AuthState::Authenticated => "ログイン中",
                     AuthState::Unauthenticated => "未ログイン",
-                    AuthState::Unknown => "状態不明",
+                    AuthState::Unknown => "",
                 };
-                div()
-                    .id(SharedString::from(key.clone()))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(div().min_w_0().truncate().child(name.clone()))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .justify_end()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_size(crate::theme::TEXT_XS)
-                                    .text_color(gpui::rgb(theme.fg[1]))
-                                    .child(label),
-                            )
-                            .when(
-                                logging_in && self.login_terminals.contains_key(&key),
-                                |actions| {
-                                    actions.child(
-                                        control_button("account-terminal", "端末", false, theme)
-                                            .on_click(cx.listener(
+                crate::settings::setting_row(
+                    shown,
+                    &folder,
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .justify_end()
+                        .items_center()
+                        .gap_2()
+                        .when(!label.is_empty(), |row| {
+                            row.child(crate::settings::hint(label, theme))
+                        })
+                        .when(
+                            logging_in && self.login_terminals.contains_key(&key),
+                            |actions| {
+                                actions.child(
+                                    control_button("account-terminal", "ログイン画面", false, theme)
+                                        .on_click(cx.listener(
+                                            move |root, _: &ClickEvent, _, cx| {
+                                                root.active_login_terminal = Some(key.clone());
+                                                root.focus = Focus::LoginTerminal;
+                                                cx.notify();
+                                            },
+                                        )),
+                                )
+                            },
+                        )
+                        .when(
+                            !logging_in && *auth != AuthState::Authenticated,
+                            |actions| {
+                                actions.child(
+                                    control_button("account-login", "ログイン", false, theme).when(
+                                        available,
+                                        |button| {
+                                            button.on_click(cx.listener(
                                                 move |root, _: &ClickEvent, _, cx| {
-                                                    root.active_login_terminal = Some(key.clone());
-                                                    root.focus = Focus::LoginTerminal;
+                                                    root.last_error = root
+                                                        .start_account_login(login.clone())
+                                                        .err();
                                                     cx.notify();
                                                 },
-                                            )),
-                                    )
-                                },
-                            )
-                            .when(
-                                !logging_in && *auth != AuthState::Authenticated,
-                                |actions| {
-                                    actions.child(
-                                        control_button("account-login", "ログイン", false, theme)
-                                            .when(available, |button| {
-                                                button.on_click(cx.listener(
-                                                    move |root, _: &ClickEvent, _, cx| {
-                                                        root.last_error = root
-                                                            .start_account_login(login.clone())
-                                                            .err();
-                                                        cx.notify();
-                                                    },
-                                                ))
-                                            }),
-                                    )
-                                },
-                            )
-                            .when(
-                                !logging_in && *auth == AuthState::Authenticated,
-                                |actions| {
-                                    actions.child(
-                                        control_button(
-                                            "account-logout",
-                                            "ログアウト",
-                                            false,
-                                            theme,
-                                        )
-                                        .when(
-                                            available,
-                                            |button| {
-                                                button.on_click(cx.listener(
-                                                    move |root, _: &ClickEvent, _, cx| {
-                                                        root.last_error = root
-                                                            .logout_provider_account(logout.clone())
-                                                            .err();
-                                                        cx.notify();
-                                                    },
-                                                ))
-                                            },
-                                        ),
-                                    )
-                                },
-                            )
-                            .child(control_button("account-delete", "削除", false, theme).when(
-                                available && !logging_in,
-                                |button| {
-                                    button.on_click(cx.listener(
-                                        move |root, _: &ClickEvent, _, cx| {
-                                            root.request_account_delete(account.clone());
-                                            cx.notify();
+                                            ))
                                         },
-                                    ))
-                                },
-                            )),
-                    )
+                                    ),
+                                )
+                            },
+                        )
+                        .when(
+                            !logging_in && *auth == AuthState::Authenticated,
+                            |actions| {
+                                actions.child(
+                                    control_button("account-logout", "ログアウト", false, theme)
+                                        .when(available, |button| {
+                                            button.on_click(cx.listener(
+                                                move |root, _: &ClickEvent, _, cx| {
+                                                    root.last_error = root
+                                                        .logout_provider_account(logout.clone())
+                                                        .err();
+                                                    cx.notify();
+                                                },
+                                            ))
+                                        }),
+                                )
+                            },
+                        )
+                        .child(control_button("account-rename", "名前を変更", false, theme).when(
+                            available,
+                            |button| {
+                                button.on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                                    root.start_account_form(rename_target.clone(), Some(Some(rename_name.clone())));
+                                    cx.notify();
+                                }))
+                            },
+                        ))
+                        .child(control_button("account-delete", "削除", false, theme).when(
+                            available && !logging_in,
+                            |button| {
+                                button.on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                                    root.request_account_delete(account.clone());
+                                    cx.notify();
+                                }))
+                            },
+                        )),
+                    theme,
+                )
+                .id(SharedString::from(account_key))
             }))
             .when_some(form, |accounts, form| {
                 accounts.child(
@@ -554,27 +607,31 @@ impl RootView {
                                 theme,
                             )
                             .flex_1()
-                            .h(px(30.))
+                            .h(crate::theme::CONTROL_H)
+                            .flex()
+                            .items_center()
                             .px(crate::theme::SP_2)
                             .child(super::input_field(
                                 &self.text_input,
                                 InputField::ProviderAccountName,
                                 &form.name,
-                                "アカウント名",
+                                "名前（例: 仕事用、個人）",
                                 cx,
                             )),
                         )
                         .child(
                             control_button(
                                 "provider-account-save",
-                                if row.working {
-                                    "追加中…"
-                                } else {
-                                    "追加してログイン"
+                                match (row.working, form.rename.is_some()) {
+                                    (true, false) => "追加中…",
+                                    (true, true) => "保存中…",
+                                    (false, false) => "追加してログイン",
+                                    (false, true) => "名前を保存",
                                 },
                                 false,
                                 theme,
                             )
+                            .h(crate::theme::CONTROL_H)
                             .when(
                                 available && !form.name.trim().is_empty(),
                                 |button| {
@@ -587,6 +644,7 @@ impl RootView {
                         )
                         .child(
                             control_button("provider-account-cancel", "キャンセル", false, theme)
+                                .h(crate::theme::CONTROL_H)
                                 .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
                                     root.settings.account_form = None;
                                     cx.notify();

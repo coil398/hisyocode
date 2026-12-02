@@ -282,13 +282,13 @@ fn empty_composer_requires_a_folder_before_starting_a_thread(cx: &mut TestAppCon
     let (view, cx) = cx.add_window_view(|_, _| hisyocode::root::RootView::new());
     view.update(cx, |model, _| {
         model.composer.set_draft("hello from hisyocode");
-        assert_eq!(model.dispatch("composer.send"), Err("フォルダを選ぶ".into()));
+        assert_eq!(model.dispatch("composer.send"), Err("フォルダを選んでください".into()));
         assert_eq!(model.composer.draft, "hello from hisyocode");
     });
 }
 
 #[gpui::test]
-fn composer_rejects_an_empty_message(cx: &mut TestAppContext) {
+fn composer_ignores_an_empty_message(cx: &mut TestAppContext) {
     let sessions = vec![fixture_session(
         "h-codex", AgentKind::Codex, "fix typo", TurnStatus::Completed,
     )];
@@ -296,7 +296,9 @@ fn composer_rejects_an_empty_message(cx: &mut TestAppContext) {
         cx.add_window_view(|_, _| hisyocode::root::RootView::with_sessions(sessions));
     view.update(cx, |model, _| {
         model.list.select(0);
-        assert!(model.dispatch("composer.send").is_err());
+        // 空のまま送っても何も起きず、エラーも出さない。
+        assert_eq!(model.dispatch("composer.send"), Ok(()));
+        assert!(model.last_error.is_none());
         assert!(model.live.threads.is_empty());
     });
 }

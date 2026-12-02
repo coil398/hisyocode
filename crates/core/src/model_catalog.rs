@@ -20,6 +20,7 @@ use crate::{dlog, provider_status, sys};
 const TIMEOUT: Duration = Duration::from_secs(20);
 const CACHE: &str = "model-catalog.json";
 const CLI_CACHE: &str = "models-cache.json";
+const CACHE_MAX_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -33,6 +34,8 @@ pub struct Model {
     pub resolved_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub efforts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub service_tiers: Vec<crate::agent::CodexSpeed>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_effort: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -86,15 +89,15 @@ impl ModelList {
                 Location::Native => "この PC には未導入".into(),
                 Location::Wsl { distro } => format!("{distro} には未導入"),
             },
-            "spawn" => "CLI を起動できない",
-            "location" => "実行場所に接続できない",
+            "spawn" => "CLI を起動できません",
+            "location" => "実行場所に接続できません",
             "timeout" => "応答がタイムアウト",
             "initialize" => "CLI の初期化に失敗",
             "model_list_response" => "モデル一覧の形式が不明",
             "empty_catalog" => "モデル一覧が空",
             "auth_required" => "CLI にログインが必要",
             "cli_exit" => "CLI が異常終了",
-            "stdout" => "CLI の出力を読めない",
+            "stdout" => "CLI の出力を読めません",
             _ => "モデル一覧の取得に失敗",
         }.into())
     }
@@ -327,6 +330,12 @@ fn save_cache(home: &Path, entries: &[ModelList]) -> io::Result<()> {
     fs::create_dir_all(&dir)?;
     let tmp = dir.join(format!("{CACHE}.{}-{}.tmp", std::process::id(), epoch_ms()));
     let bytes = serde_json::to_vec(&cached).map_err(io::Error::other)?;
+    if bytes.len() > CACHE_MAX_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "model catalog cache exceeds size limit",
+        ));
+    }
     let result = fs::write(&tmp, bytes).and_then(|()| fs::rename(&tmp, dir.join(CACHE)));
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
@@ -413,7 +422,10 @@ fn fetch_non_acp(kind: ProviderLogin, location: &Location) -> ProbeResult<Vec<Mo
             (cli.official_name.into(), location::wsl_home(distro).ok())
         }
     };
-    let args: Vec<String> = args.iter().map(|arg| (*arg).into()).collect();
+    let mut args: Vec<String> = args.iter().map(|arg| (*arg).into()).collect();
+    if matches!(kind, Codex) {
+        args.extend(crate::agent::codex::SPEED_FEATURE_ARGS.iter().map(|arg| (*arg).to_owned()));
+    }
     #[cfg(windows)]
     let (program, args) = if matches!(location, Location::Native) {
         let (path, mut prefix) = provider_login::native_cli(&program).ok_or("spawn")?;
@@ -434,7 +446,7 @@ fn fetch_non_acp(kind: ProviderLogin, location: &Location) -> ProbeResult<Vec<Mo
 
     match kind {
         Codex => codex_models(&launch),
-        Claude => claude_models(&launch),
+        Claude => claude_models(&launch, &claude_settings(location)),
         _ => unreachable!("ACP catalogs use the ACP adapter"),
     }
 }
@@ -496,8 +508,12 @@ fn normalize_claude_names(entries: &mut [ModelList]) {
 
 fn codex_models(launch: &LaunchSpec) -> ProbeResult<Vec<Model>> {
     let rpc = RpcClient::spawn(launch, WireStyle::Lite).map_err(|_| "spawn")?;
-    let deadline = Instant::now() + TIMEOUT;
     crate::agent::codex::handshake(&rpc).map_err(|_| "initialize")?;
+    codex_model_list(&rpc)
+}
+
+pub(crate) fn codex_model_list(rpc: &RpcClient) -> ProbeResult<Vec<Model>> {
+    let deadline = Instant::now() + TIMEOUT;
     let mut models = Vec::new();
     let mut params = json!({});
     loop {
@@ -535,6 +551,7 @@ fn parse_codex_models(response: Value) -> ProbeResult<(Vec<Model>, Option<String
                 .into_iter()
                 .map(|choice| choice.reasoning_effort)
                 .collect(),
+            service_tiers: row.service_tiers.iter().filter_map(|tier| crate::agent::CodexSpeed::from_tier_id(&tier.id)).collect(),
             default_effort: row.default_reasoning_effort,
             ..Model::default()
         })
@@ -557,7 +574,15 @@ struct CodexModel {
     is_default: bool,
     #[serde(default)]
     supported_reasoning_efforts: Vec<CodexEffort>,
+    #[serde(default)]
+    service_tiers: Vec<CodexServiceTier>,
     default_reasoning_effort: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CodexServiceTier {
+    id: String,
 }
 
 #[derive(Deserialize)]
@@ -566,7 +591,26 @@ struct CodexEffort {
     reasoning_effort: String,
 }
 
-fn claude_models(launch: &LaunchSpec) -> ProbeResult<Vec<Model>> {
+/// Claude CLI は既定の思考量を返さない。CLI と同じく利用者の settings.json から読む。
+fn claude_settings(location: &Location) -> Value {
+    crate::provider_paths::ProviderPaths::resolve(&sys::home_dir(), location)
+        .ok()
+        .and_then(|paths| std::fs::read(paths.claude().join("settings.json")).ok())
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or(Value::Null)
+}
+
+/// モデル別の `modelSettings.<id>.effortLevel`、全体の `effortLevel`、どちらも無ければ API の既定 high。
+fn claude_default_effort(settings: &Value, resolved: &str, efforts: &[String]) -> Option<String> {
+    [&settings["modelSettings"][resolved]["effortLevel"], &settings["effortLevel"]]
+        .into_iter()
+        .filter_map(Value::as_str)
+        .chain(["high"])
+        .map(str::to_ascii_lowercase)
+        .find(|level| efforts.contains(level))
+}
+
+fn claude_models(launch: &LaunchSpec, settings: &Value) -> ProbeResult<Vec<Model>> {
     let child = ChildProc::spawn(launch).map_err(|_| "spawn")?;
     let lines = child.take_lines().ok_or("stdout")?;
     child
@@ -590,12 +634,12 @@ fn claude_models(launch: &LaunchSpec) -> ProbeResult<Vec<Model>> {
         if message["type"] == "control_response"
             && message["response"]["request_id"] == "model-catalog"
         {
-            return parse_claude_models(message);
+            return parse_claude_models(message, settings);
         }
     }
 }
 
-fn parse_claude_models(message: Value) -> ProbeResult<Vec<Model>> {
+fn parse_claude_models(message: Value, settings: &Value) -> ProbeResult<Vec<Model>> {
     let response = &message["response"];
     if response["subtype"] != "success" {
         return Err("initialize");
@@ -612,7 +656,14 @@ fn parse_claude_models(message: Value) -> ProbeResult<Vec<Model>> {
         .map(|row| {
             let resolved = row.resolved_model.as_deref().unwrap_or(&row.value);
             let name = row.display_name.as_str();
+            let efforts = if row.supports_effort {
+                row.supported_effort_levels
+            } else {
+                Vec::new()
+            };
             Model {
+                default_effort: claude_default_effort(settings, resolved, &efforts),
+                efforts,
                 is_default: default.as_deref() == Some(resolved),
                 name: if name.trim().is_empty() {
                     claude_display_name(&row.value, &row.value, row.resolved_model.as_deref())
@@ -621,12 +672,6 @@ fn parse_claude_models(message: Value) -> ProbeResult<Vec<Model>> {
                 },
                 id: row.value,
                 resolved_id: row.resolved_model,
-                efforts: if row.supports_effort {
-                    row.supported_effort_levels
-                } else {
-                    Vec::new()
-                },
-                default_effort: None,
                 ..Model::default()
             }
         })
@@ -679,15 +724,23 @@ mod tests {
 
     #[test]
     fn claude_keeps_cli_routes_and_names_the_resolved_models() {
-        let data =
+        let data: Value =
             serde_json::from_str(include_str!("../tests/fixtures/models/claude.json")).unwrap();
-        let models = parse_claude_models(data).unwrap();
+        let settings = json!({
+            "effortLevel": "medium",
+            "modelSettings": {"claude-fable-5-2": {"effortLevel": "max"}},
+        });
+        let models = parse_claude_models(data.clone(), &settings).unwrap();
+        assert_eq!(models[0].default_effort.as_deref(), Some("medium"));
+        assert_eq!(models[1].default_effort.as_deref(), Some("max"));
+        let plain = parse_claude_models(data, &Value::Null).unwrap();
+        assert_eq!(plain[0].default_effort.as_deref(), Some("high"));
         assert_eq!(models.len(), 3);
         assert_eq!(models[0].id, "opus");
         assert_eq!(models[0].name, "Opus 5.5");
         assert!(models[0].is_default);
         assert!(models[0].efforts.contains(&"xhigh".into()));
-        assert_eq!(models[0].effort_or_default(Some("ultra")), None);
+        assert_eq!(models[0].effort_or_default(Some("ultra")), Some("medium"));
         assert_eq!(models[1].id, "claude-fable-5-2[1m]");
         assert_eq!(models[1].name, "Fable 5.2 (1M)");
         assert!(!models[1].is_default);
@@ -741,6 +794,29 @@ mod tests {
         let loaded = load_cache(home.path()).unwrap();
         assert_eq!(loaded[0].models[0].name, "Opus 5.5");
         assert_eq!(loaded[0].models[0].id, "opus");
+    }
+
+    #[test]
+    fn oversized_catalog_does_not_replace_the_existing_cache() {
+        let home = tempfile::tempdir().unwrap();
+        save_cache(home.path(), &[]).unwrap();
+        let cache = home.path().join(".hisyocode").join(CACHE);
+        let previous = fs::read(&cache).unwrap();
+        let oversized = vec![ModelList {
+            provider: "Claude".into(),
+            location: Location::Native,
+            state: ModelState::Ready,
+            failure: None,
+            fetched_at_ms: Some(1),
+            models: vec![Model {
+                id: "x".repeat(CACHE_MAX_BYTES + 1),
+                ..Model::default()
+            }],
+        }];
+
+        let error = save_cache(home.path(), &oversized).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(fs::read(cache).unwrap(), previous);
     }
 
     #[test]

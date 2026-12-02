@@ -5,16 +5,24 @@ function node(tag, text) {
 }
 
 function inline(parent, text) {
-  const pattern = /`([^`\n]+)`|\*\*([^*\n]+)\*\*|\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g;
+  const pattern = /!\[\]\(\/phone\/image\/([0-9a-f]{64})\)|`([^`\n]+)`|\*\*([^*\n]+)\*\*|\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g;
   let offset = 0;
   for (const match of text.matchAll(pattern)) {
     parent.append(text.slice(offset, match.index));
-    if (match[1]) parent.append(node("code", match[1]));
-    else if (match[2]) parent.append(node("strong", match[2]));
+    if (match[1]) {
+      const image = node("span");
+      image.dataset.imageId = match[1];
+      parent.append(image);
+    } else if (match[2]) parent.append(node("code", match[2]));
+    else if (match[3]) {
+      const strong = node("strong");
+      inline(strong, match[3]);
+      parent.append(strong);
+    }
     else {
-      const url = parseUrl(match[4]);
+      const url = parseUrl(match[5]);
       if (url && ["http:", "https:"].includes(url.protocol)) {
-        const link = node("a", match[3]);
+        const link = node("a", match[4]);
         link.href = url.href;
         link.target = "_blank";
         link.rel = "noopener noreferrer";
@@ -41,19 +49,21 @@ function copyFallback(text) {
   finally { field.remove(); }
 }
 
-function codeBlock(text, language) {
+function codeBlock(text, language, icon) {
   const block = node("div");
   block.className = "code-block";
   const bar = node("div");
   bar.className = "code-bar";
-  const copy = node("button", "コピー");
+  const copy = node("button");
+  const copyLabel = node("span", "コピー");
+  copy.append(icon("copy"), copyLabel);
   copy.type = "button";
   const status = node("span");
   status.className = "sr-only";
   status.setAttribute("role", "status");
   copy.addEventListener("click", async () => {
     const report = success => {
-      copy.textContent = status.textContent = success ? "コピー済み" : "コピーできません";
+      copyLabel.textContent = status.textContent = success ? "コピーした" : "コピーできません";
     };
     try {
       if (navigator.clipboard) {
@@ -66,6 +76,7 @@ function codeBlock(text, language) {
   });
   bar.append(node("span", language), copy, status);
   const pre = node("pre");
+  pre.tabIndex = 0;
   pre.append(node("code", text));
   block.append(bar, pre);
   return block;
@@ -107,7 +118,7 @@ function readList(lines, start) {
   return [list, i];
 }
 
-export function markdownMessage(text) {
+export function markdownMessage(text, icon) {
   const body = node("div");
   body.className = "message assistant";
   const lines = text.replace(/\r\n?/g, "\n").split("\n");
@@ -125,7 +136,7 @@ export function markdownMessage(text) {
         if (closing?.[1].startsWith(opening[1]) && !closing[2].trim()) break;
         i += 1;
       }
-      body.append(codeBlock(lines.slice(start, i).join("\n"), opening[2].trim().split(/\s/)[0]));
+      body.append(codeBlock(lines.slice(start, i).join("\n"), opening[2].trim().split(/\s/)[0], icon));
       i += 1;
     } else if (title) {
       const label = node("h" + Math.min(6, title[1].length + 1));
@@ -136,6 +147,9 @@ export function markdownMessage(text) {
       const headers = cells(line);
       const wrapper = node("div");
       wrapper.className = "table-scroll";
+      wrapper.tabIndex = 0;
+      wrapper.setAttribute("role", "region");
+      wrapper.setAttribute("aria-label", headers.join("、"));
       const table = node("table");
       const head = table.createTHead().insertRow();
       for (const label of headers) {

@@ -3353,9 +3353,10 @@ dependencies = [
 
 [[package]]
 name = "hisyocode"
-version = "0.9.9"
+version = "0.9.58"
 dependencies = [
  "base64",
+ "dirs 6.0.0",
  "embed-resource",
  "gpui",
  "hisyocode-core",
@@ -3379,16 +3380,19 @@ dependencies = [
 
 [[package]]
 name = "hisyocode-core"
-version = "0.9.9"
+version = "0.9.58"
 dependencies = [
  "alacritty_terminal",
  "async-std",
  "async_zip",
+ "base64",
  "dirs 6.0.0",
  "flate2",
  "futures-lite 2.6.1",
+ "image",
  "libc",
  "notify",
+ "percent-encoding",
  "pulldown-cmark",
  "regex",
  "rusqlite",
@@ -3401,6 +3405,7 @@ dependencies = [
  "tempfile",
  "toml 0.8.23",
  "tungstenite",
+ "url",
  "uuid",
  "walkdir",
  "windows-sys 0.61.2",
@@ -3411,7 +3416,7 @@ dependencies = [
 
 [[package]]
 name = "hisyocode-relay"
-version = "0.9.9"
+version = "0.9.58"
 dependencies = [
  "sha2 0.10.9",
  "subtle",
@@ -3420,13 +3425,14 @@ dependencies = [
 
 [[package]]
 name = "hisyocode-server"
-version = "0.9.9"
+version = "0.9.58"
 dependencies = [
  "base64",
  "chacha20poly1305",
  "hisyocode-core",
  "hisyocode-relay",
  "hkdf 0.12.4",
+ "image",
  "ring",
  "rusqlite",
  "serde",

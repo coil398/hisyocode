@@ -30,6 +30,19 @@ fn main() {
     let mut css = String::from(":root {\n");
     variables(&mut css, &colors["light"]);
     variables(&mut css, &tokens["radii"]);
+    for group in ["motion", "spacing", "layout"] {
+        variables(&mut css, &tokens[group]);
+    }
+    for (name, value) in tokens["z"].as_object().unwrap() {
+        let name = name.to_ascii_lowercase().replace('_', "-");
+        writeln!(css, "  --{name}: {value};").unwrap();
+    }
+    let shadow = &tokens["shadow"]["floating"];
+    css.push_str("  --floating-shadow:");
+    for part in ["offset_x", "offset_y", "blur", "spread", "color"] {
+        write!(css, " {}", shadow[part].as_str().unwrap()).unwrap();
+    }
+    css.push_str(";\n");
     variables(&mut css, &tokens["typography"]["web"]);
     variables(&mut css, &system["typography"]["scale"]);
     variables(&mut css, &system["spacing_and_radii"]["control_heights"]);
@@ -38,6 +51,21 @@ fn main() {
     css.push_str("}\n@media (prefers-color-scheme: dark) {\n:root:not([data-theme=light]) {\n");
     variables(&mut css, &colors["dark"]);
     css.push_str("}\n}\n");
+    css.push_str(".image-dialog {\n");
+    for (name, token) in [
+        ("overlay", "bg_canvas"),
+        ("control", "bg_elevated"),
+        ("text", "fg_primary"),
+        ("border", "line_strong"),
+    ] {
+        writeln!(
+            css,
+            "  --image-{name}: {};",
+            colors["dark"][token].as_str().unwrap()
+        )
+        .unwrap();
+    }
+    css.push_str("}\n");
     css.push_str(&source("webapp/app.css"));
     fs::write(out.join("app.css"), css).unwrap();
 
@@ -48,15 +76,31 @@ fn main() {
 
     let mut sprite = String::from("<svg class=\"icon-sprite\" aria-hidden=\"true\">\n");
     for name in [
+        "arrow-down",
         "arrow-left",
         "arrow-up",
+        "check",
+        "chevron-down",
         "chevron-right",
+        "circle-alert",
+        "copy",
+        "download",
         "ellipsis",
         "file-diff",
+        "folder",
+        "globe",
+        "grip-vertical",
+        "image",
+        "message-square",
         "plus",
         "search",
         "settings",
+        "shield",
+        "shield-alert",
         "square",
+        "star",
+        "terminal",
+        "x",
     ] {
         symbol(&mut sprite, name, &format!("icons/{name}"));
     }
@@ -94,6 +138,11 @@ fn symbol(sprite: &mut String, id: &str, asset: &str) {
         .replace("width=\"1em\"", "")
         .replace("height=\"1em\"", "")
         .replace("style=\"flex:none;line-height:1\"", "");
+    let attributes = if asset.starts_with("icons/") {
+        attributes.replace("stroke-width=\"2\"", "stroke-width=\"1.5\"")
+    } else {
+        attributes
+    };
     let content = content.trim_end().strip_suffix("</svg>").unwrap();
     writeln!(
         sprite,

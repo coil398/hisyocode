@@ -10,58 +10,320 @@ pub fn is_tool(item: &TurnItem) -> bool {
         | TurnItem::McpCall { .. } | TurnItem::OtherTool { .. })
 }
 
-pub struct Activity<'a> {
-    pub(crate) operation: Operation,
-    pub(crate) target: std::borrow::Cow<'a, str>,
-    pub(crate) running: bool,
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct Activity {
+    pub text: String,
+    pub monospace: bool,
 }
 
-impl Activity<'_> {
-    pub fn label(&self, short: bool) -> String {
-        let action = match (self.operation, self.running) {
-            (Operation::Command, true) => "実行中",
-            (Operation::Command, false) => "実行した",
-            (Operation::Edit, true) => "編集中",
-            (Operation::Edit, false) => "編集した",
-            (Operation::Read, true) => "読み込み中",
-            (Operation::Read, false) => "読んだ",
-            (Operation::Tool, true) => "使用中",
-            (Operation::Tool, false) => "使った",
+impl Activity {
+    pub(crate) fn new(operation: Operation, target: &str, running: bool) -> Self {
+        let text = match operation {
+            Operation::Command => {
+                let command = command_preview(target);
+                match (command.is_empty(), running) {
+                    (true, true) => "コマンドを実行中".to_owned(),
+                    (true, false) => "コマンド".to_owned(),
+                    (false, true) => format!("{command} を実行中"),
+                    (false, false) => command,
+                }
+            }
+            Operation::Read | Operation::Edit | Operation::Write => {
+                let file = truncate_text(file_name(target.lines().next().unwrap_or("")), 48);
+                let (active, done) = match operation {
+                    Operation::Read => ("を読んでいる", "を読んだ"),
+                    Operation::Edit => ("を編集中", "を編集"),
+                    _ => ("に書き込み中", "に書き込み"),
+                };
+                let subject = if file.is_empty() { "ファイル" } else { &file };
+                let action = if running { active } else { done };
+                format!("{subject} {action}")
+            }
+            Operation::Tool => compact(target, 48),
         };
-        let target = self.target.lines().next().unwrap_or("").trim();
-        let target = if short && matches!(self.operation, Operation::Edit | Operation::Read) {
-            target.rsplit(['/', '\\']).next().unwrap_or(target)
-        } else {
-            target
-        };
-        if target.is_empty() {
-            action.to_owned()
-        } else if short {
-            format!("{action} {target}")
-        } else {
-            format!("{action}: {target}")
-        }
+        Self { text, monospace: operation == Operation::Command }
     }
 }
 
-/// Prefer a tool still in flight, then the last completed one, by update order.
-pub fn current_activity(turn: &Turn, range: Range<usize>) -> Option<Activity<'_>> {
-    let (index, running) = latest_activity_item(turn, range)?;
+fn compact(text: &str, limit: usize) -> String {
+    truncate_text(&text.split_whitespace().collect::<Vec<_>>().join(" "), limit)
+}
+
+fn truncate_text(text: &str, limit: usize) -> String {
+    match text.char_indices().nth(limit) {
+        Some((end, _)) => format!("{}…", text[..end].trim_end()),
+        None => text.to_owned(),
+    }
+}
+
+fn file_name(path: &str) -> &str {
+    path.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or(path)
+}
+
+fn assignment(word: &str) -> bool {
+    word.split_once('=').is_some_and(|(key, _)| {
+        !key.is_empty() && key.as_bytes().iter().enumerate().all(|(i, byte)| {
+            byte.is_ascii_alphabetic() || *byte == b'_' || (i > 0 && byte.is_ascii_digit())
+        })
+    })
+}
+
+fn shell_words(command: &str) -> Option<Vec<String>> {
+    let mut quote = None;
+    let mut escaped = false;
+    command.split(|ch| {
+        if escaped {
+            escaped = false;
+        } else if ch == '\\' && quote != Some('\'') {
+            escaped = true;
+        } else if quote == Some(ch) {
+            quote = None;
+        } else if quote.is_none() {
+            if matches!(ch, '\'' | '"' | '`') {
+                quote = Some(ch);
+            } else {
+                return matches!(ch, ';' | '|' | '&' | '\n');
+            }
+        }
+        false
+    }).find_map(|segment| {
+        let mut words = shlex::Shlex::new(segment).peekable();
+        while words.next_if(|word| assignment(word)
+            || matches!(word.as_str(), "{" | "(" | "do" | "then" | "else" | "if")).is_some() {}
+        if words.next_if(|word| word == "env").is_some() {
+            while let Some(option) = words.next_if(|word| word.starts_with('-') || assignment(word)) {
+                if matches!(option.as_str(), "-u" | "--unset" | "-C" | "--chdir") {
+                    words.next();
+                }
+            }
+        }
+        let program = words.next()?;
+        if matches!(program.as_str(), "cd" | "export" | "set" | "for" | "done" | "fi" | "}") {
+            return None;
+        }
+        Some(std::iter::once(program).chain(words).collect())
+    })
+}
+
+fn command_preview(command: &str) -> String {
+    let Some(mut words) = shell_words(command) else { return String::new() };
+    if matches!(file_name(&words[0]), "bash" | "sh" | "zsh") {
+        if let Some(inner) = words.windows(2).find(|pair| {
+            pair[0].starts_with('-') && pair[0].ends_with('c')
+        }).and_then(|pair| shell_words(&pair[1])) {
+            words = inner;
+        }
+    }
+    let home = dirs::home_dir();
+    let home = home.as_deref().and_then(std::path::Path::to_str);
+    let words: Vec<_> = words.iter().enumerate().map(|(index, word)| {
+        let (prefix, value) = word.split_once('=').filter(|(key, _)| key.starts_with('-'))
+            .map_or(("", word.as_str()), |(key, value)| (&word[..key.len() + 1], value));
+        let absolute = value.starts_with('/')
+            || value.as_bytes().get(1..3).is_some_and(|p| matches!(p, b":\\" | b":/"));
+        let relative_to_home = home.and_then(|home| value.strip_prefix(home))
+            .filter(|rest| rest.is_empty() || rest.starts_with(['/', '\\']));
+        let value = if index == 0 && absolute {
+            file_name(value).to_owned()
+        } else if let Some(rest) = relative_to_home {
+            if rest.chars().count() > 34 { format!("~/…/{}", file_name(rest)) } else { format!("~{rest}") }
+        } else if absolute && value.chars().count() > 34 {
+            format!("…/{}", file_name(value))
+        } else {
+            value.to_owned()
+        };
+        let word = format!("{prefix}{value}");
+        if word.contains(char::is_whitespace) { format!("'{word}'") } else { word }
+    }).collect();
+    truncate_text(&words.join(" "), 68)
+}
+
+fn tool_parts(text: &str) -> (&str, Option<&str>) {
+    let text = text.trim();
+    let end = text.find(|ch: char| ch.is_whitespace() || matches!(ch, '{' | '['))
+        .unwrap_or(text.len());
+    let (name, args) = text.split_at(end);
+    let args = args.trim_start();
+    (name, (!args.is_empty()).then_some(args))
+}
+
+fn pretty_arguments(text: &str) -> String {
+    serde_json::from_str::<serde_json::Value>(text).ok()
+        .and_then(|value| serde_json::to_string_pretty(&value).ok())
+        .unwrap_or_else(|| text.to_owned())
+}
+
+fn named_tool(name: &str, arguments: Option<&str>, running: bool) -> Activity {
+    let input = arguments.and_then(|args| serde_json::from_str::<serde_json::Value>(args).ok());
+    let field = |keys: &[&str]| keys.iter().find_map(|key| {
+        let value = input.as_ref()?.get(key)?.as_str()?.trim();
+        (!value.is_empty()).then_some(value)
+    });
+    let short = |target: &str| compact(target, 48);
+    let file = || field(&["file_path", "path", "notebook_path"]);
+    let action = |target: String, live: &str, done: &str| {
+        let verb = if running { live } else { done };
+        format!("{target}{verb}")
+    };
+    let lower = name.to_ascii_lowercase();
+    let operation = match lower.as_str() {
+        "bash" | "bashtool" | "terminal" | "exec_command" => field(&["command", "cmd"]).map(|cmd| (Operation::Command, cmd)),
+        "read" | "read_file" => file().map(|path| (Operation::Read, path)),
+        "edit" | "multiedit" | "notebookedit" | "strreplace" | "apply_patch" => file().map(|path| (Operation::Edit, path)),
+        "write" | "write_file" => file().map(|path| (Operation::Write, path)),
+        _ => None,
+    };
+    if let Some((operation, target)) = operation {
+        return Activity::new(operation, target, running);
+    }
+    let text = match lower.as_str() {
+        "toolsearch" => Some(if running { "ツールを準備中" } else { "ツールを準備" }.to_owned()),
+        "grep" | "glob" | "search" | "websearch" | "web_search" =>
+            field(&["pattern", "query", "q"]).map(|query| action(format!("\"{}\"", short(query)), " を検索中", " を検索")),
+        "webfetch" | "web_fetch" | "fetch" | "open_url" => field(&["url"])
+            .and_then(|url| reqwest::Url::parse(url).ok())
+            .and_then(|url| url.host_str().map(short))
+            .map(|host| action(host, " を開いている", " を開いた")),
+        "monitor" | "wait" | "wait_agent" | "wait_for" => Some(action(
+            field(&["description"]).map_or_else(|| "結果".to_owned(), short), "を待っている", "を待った",
+        )),
+        "task" | "agent" | "spawn_agent" | "followup_task" => Some(action(
+            field(&["description", "task_name", "title", "message"]).map_or_else(|| "作業".to_owned(), short),
+            "を任せている", "を任せた",
+        )),
+        _ => None,
+    };
+    let display_name = name.strip_prefix("mcp__").and_then(|name| name.split_once("__"))
+        .map_or_else(|| if name.is_empty() { "ツール".to_owned() } else { short(name) },
+            |(server, tool)| short(&format!("{server} / {tool}")));
+    Activity { text: text.unwrap_or(display_name), monospace: false }
+}
+
+fn is_running(turn: &Turn, index: usize) -> bool {
+    turn.status.is_active() && !is_finished(turn, index)
+}
+
+fn is_finished(turn: &Turn, index: usize) -> bool {
+    turn.tool_updates.get(&index).map_or_else(|| {
+        !matches!(&turn.items[index], TurnItem::Command { exit_code, end, .. }
+            if command_status(*exit_code, *end) == CommandStatus::Running)
+    }, |update| update.finished)
+}
+
+pub fn tool_activity(turn: &Turn, index: usize) -> Option<Activity> {
+    let running = is_running(turn, index);
     let item = &turn.items[index];
-    let operation_override = turn.tool_updates.get(&index).and_then(|update| update.operation);
+    let operation = turn.tool_updates.get(&index).and_then(|update| update.operation);
     let (operation, target) = match item {
-        TurnItem::Command { command, .. } => (Operation::Command, command.as_str().into()),
-        TurnItem::FileChange { path, .. } => (Operation::Edit, path.to_string_lossy()),
-        TurnItem::McpCall { server, tool } => (Operation::Tool, format!("{server} / {tool}").into()),
+        TurnItem::Command { command, .. } => (operation.unwrap_or(Operation::Command), command.as_str().into()),
+        TurnItem::FileChange { path, additions, deletions } => {
+            let default = if additions.is_some() && deletions.is_none() { Operation::Write } else { Operation::Edit };
+            (operation.unwrap_or(default), path.to_string_lossy())
+        }
+        TurnItem::McpCall { server, tool } => {
+            let (name, _) = tool_parts(tool);
+            return Some(Activity::new(Operation::Tool, &format!("{server} / {name}"), running));
+        }
         TurnItem::OtherTool { name } => {
             // Older ACP logs stored the read location as an untyped tool title.
             let is_path = name.starts_with(['/', '\\']) || name.starts_with("<home>/")
-                || name.as_bytes().get(1..3).is_some_and(|prefix| matches!(prefix, b":\\" | b":/"));
-            (if is_path { Operation::Read } else { Operation::Tool }, name.as_str().into())
+                || name.as_bytes().get(1..3).is_some_and(|p| matches!(p, b":\\" | b":/"));
+            let operation = operation.or(is_path.then_some(Operation::Read));
+            if let Some(operation) = operation.filter(|op| *op != Operation::Tool) {
+                (operation, name.as_str().into())
+            } else {
+                let (name, arguments) = tool_parts(name);
+                return Some(named_tool(name, arguments, running));
+            }
         }
         _ => return None,
     };
-    Some(Activity { operation: operation_override.unwrap_or(operation), target, running })
+    Some(Activity::new(operation, &target, running))
+}
+
+/// Short summaries for the transcript. The raw command is available when the row is opened.
+pub fn work_log_activity(turn: &Turn, index: usize, cwd: Option<&std::path::Path>) -> Option<Activity> {
+    let activity = tool_activity(turn, index)?;
+    let running = is_running(turn, index);
+    if activity.monospace {
+        let mut words = activity.text.split_whitespace();
+        let operation = match (words.next(), words.next()) {
+            (Some("git"), Some("status" | "diff" | "log" | "show")) => "Git の状態を確認",
+            (Some("cargo" | "npm" | "go" | "pnpm" | "yarn"), Some("test"))
+            | (Some("pytest" | "vitest"), _) => "テストを実行",
+            _ => "コマンドを実行",
+        };
+        let text = if running { format!("{operation}中") } else { operation.to_owned() };
+        return Some(Activity { text, monospace: false });
+    }
+    if let TurnItem::FileChange { path, .. } = &turn.items[index] {
+        if let Some(relative) = cwd.and_then(|cwd| path.strip_prefix(cwd).ok())
+            .or_else(|| (!path.is_absolute()).then_some(path.as_path()))
+        {
+            let file = file_name(&path.to_string_lossy()).to_owned();
+            let text = activity.text.replacen(&truncate_text(&file, 48),
+                &truncate_text(&relative.to_string_lossy(), 48), 1);
+            return Some(Activity { text, monospace: false });
+        }
+    }
+    Some(activity)
+}
+
+pub fn tool_arguments(turn: &Turn, index: usize) -> Option<String> {
+    if let Some(args) = turn.tool_updates.get(&index).and_then(|update| update.arguments.as_deref()) {
+        return Some(pretty_arguments(args));
+    }
+    match &turn.items[index] {
+        TurnItem::Command { command, .. } => (!command.is_empty()).then(|| command.clone()),
+        TurnItem::FileChange { path, .. } => Some(path.display().to_string()),
+        TurnItem::McpCall { tool, .. } => tool_parts(tool).1.map(pretty_arguments),
+        TurnItem::OtherTool { name } => {
+            let (tool, arguments) = tool_parts(name);
+            if arguments.is_some_and(|args| args.starts_with(['{', '['])) {
+                arguments.map(pretty_arguments)
+            } else {
+                (arguments.is_some() || tool.contains(['/', '\\'])
+                    || turn.tool_updates.get(&index).is_some_and(|update| update.operation == Some(Operation::Read)))
+                    .then(|| name.clone())
+            }
+        }
+        _ => None,
+    }
+}
+
+pub fn work_log_label(tools: usize, thoughts: usize) -> String {
+    if tools > 0 {
+        format!("ツール {tools} 件")
+    } else if thoughts > 0 {
+        format!("思考 {thoughts} 件")
+    } else {
+        "作業".to_owned()
+    }
+}
+
+pub fn turn_activity_status(turn: &Turn) -> Option<&'static str> {
+    if !turn.status.is_active() {
+        return None;
+    }
+    match turn.items.last() {
+        Some(TurnItem::Notice { text }) if text == "送信前に圧縮" => Some("圧縮中…"),
+        Some(TurnItem::Reasoning { .. }) => Some("考え中…"),
+        _ => None,
+    }
+}
+
+pub fn turn_activity(turn: &Turn) -> Activity {
+    if let Some(text) = turn_activity_status(turn) {
+        return Activity::new(Operation::Tool, text, true);
+    }
+    current_activity(turn, 0..turn.items.len())
+        .unwrap_or_else(|| Activity::new(Operation::Tool, "作業中", true))
+}
+
+/// Prefer a tool still in flight, then the last completed one, by update order.
+pub fn current_activity(turn: &Turn, range: Range<usize>) -> Option<Activity> {
+    let (index, _) = latest_activity_item(turn, range)?;
+    tool_activity(turn, index)
 }
 
 pub(crate) fn latest_activity_item(turn: &Turn, range: Range<usize>) -> Option<(usize, bool)> {
@@ -72,10 +334,7 @@ pub(crate) fn latest_activity_item(turn: &Turn, range: Range<usize>) -> Option<(
             continue;
         }
         let update = turn.tool_updates.get(&index);
-        let finished = update.map_or_else(|| {
-            !matches!(item, TurnItem::Command { exit_code, end, .. }
-                if command_status(*exit_code, *end) == CommandStatus::Running)
-        }, |update| update.finished);
+        let finished = is_finished(turn, index);
         let running = !finished && turn.status.is_active();
         if !running && !finished {
             continue;
@@ -99,7 +358,7 @@ pub fn activity_counts(turn: &Turn) -> (usize, usize) {
                 paths.insert(path.as_path());
             }
             TurnItem::Command { command, .. } => match update.and_then(|update| update.operation) {
-                Some(Operation::Edit) if edited && !command.is_empty() => {
+                Some(Operation::Edit | Operation::Write) if edited && !command.is_empty() => {
                     paths.insert(std::path::Path::new(command));
                 }
                 None | Some(Operation::Command) => commands += 1,
@@ -280,15 +539,93 @@ mod tests {
             tool(4, "cmd", ItemKind::Command, ItemPhase::Completed, "git status"),
             tool(5, "edit", ItemKind::FileChange, ItemPhase::Completed, "crates/app/src/live.rs"),
         ];
-        let label = |end, short| {
+        let label = |end| {
             let session = crate::event_replay::session_from_events("h-1", None, &events[..end]);
             let turn = &session.turns[0];
-            current_activity(turn, 0..turn.items.len()).unwrap().label(short)
+            current_activity(turn, 0..turn.items.len()).unwrap().text
         };
-        assert_eq!(label(2, false), "実行中: git status");
-        assert_eq!(label(3, false), "編集中: crates/app/src/live.rs");
-        assert_eq!(label(4, true), "編集中 live.rs");
-        assert_eq!(label(5, false), "編集した: crates/app/src/live.rs");
+        assert_eq!(label(2), "git status を実行中");
+        assert_eq!(label(3), "live.rs を編集中");
+        assert_eq!(label(4), "live.rs を編集中");
+        assert_eq!(label(5), "live.rs を編集");
+    }
+
+    #[test]
+    fn tool_labels_cover_running_and_finished_calls() {
+        for (name, args, live, done) in [
+            ("Bash", r#"{"command":"git status"}"#, "git status を実行中", "git status"),
+            ("Read", r#"{"file_path":"/tmp/src/main.rs"}"#, "main.rs を読んでいる", "main.rs を読んだ"),
+            ("Edit", r#"{"file_path":"C:\\src\\main.rs"}"#, "main.rs を編集中", "main.rs を編集"),
+            ("Write", r#"{"file_path":"/tmp/docs/README.md"}"#, "README.md に書き込み中", "README.md に書き込み"),
+            ("Grep", r#"{"pattern":"tool_activity","path":"/tmp/src"}"#, "\"tool_activity\" を検索中", "\"tool_activity\" を検索"),
+            ("Glob", r#"{"pattern":"**/*.rs"}"#, "\"**/*.rs\" を検索中", "\"**/*.rs\" を検索"),
+            ("WebFetch", r#"{"url":"https://example.org/docs?q=hello","prompt":"読む"}"#, "example.org を開いている", "example.org を開いた"),
+            ("ToolSearch", r#"{"query":"select:Monitor"}"#, "ツールを準備中", "ツールを準備"),
+            ("Monitor", r#"{"description":"テストの完了","command":"R=/home/long; wait"}"#, "テストの完了を待っている", "テストの完了を待った"),
+            ("Task", r#"{"description":"ログの確認","prompt":"詳細"}"#, "ログの確認を任せている", "ログの確認を任せた"),
+            ("Agent", r#"{"description":"翻訳"}"#, "翻訳を任せている", "翻訳を任せた"),
+            ("mcp__notion__search", r#"{"query":"docs"}"#, "notion / search", "notion / search"),
+            ("Unknown", r#"{"command":"never shown"}"#, "Unknown", "Unknown"),
+        ] {
+            let active = named_tool(name, Some(args), true);
+            assert_eq!(active.text, live, "{name}");
+            assert_eq!(active.monospace, name == "Bash", "{name}");
+            assert_eq!(named_tool(name, Some(args), false).text, done, "{name}");
+        }
+    }
+
+    #[test]
+    fn command_previews_skip_setup_and_keep_only_the_first_command() {
+        for (command, preview) in [
+            ("git status && git diff", "git status"),
+            ("R=/home/operator/long/path; cd \"$R\"; rg -n 'hello; world' src | head", "rg -n 'hello; world' src"),
+            ("FOO=1 BAR='a b' cargo test --workspace\ncat result", "cargo test --workspace"),
+            ("env -i -u TOKEN HOME=/tmp /usr/bin/git log | head", "git log"),
+            ("/bin/bash -lc 'cd /tmp && npm test && npm run build'", "npm test"),
+            ("cd /tmp\n# check status\ngit status", "git status"),
+            ("cat /var/lib/a-very-long-directory-name/src/output.log", "cat …/output.log"),
+            ("cd /tmp; VAR=1", ""),
+            (r#"R=/tmp; cd "$R"; P='a; b'; { echo "$P"; cat scope.md; }"#, "echo $P"),
+            (r#"for f in a b; do cargo test "$f"; done"#, "cargo test $f"),
+        ] {
+            assert_eq!(command_preview(command), preview, "{command}");
+        }
+        if let Some(home) = dirs::home_dir() {
+            assert_eq!(command_preview(&format!("ls '{}'/src", home.display())), "ls ~/src");
+        }
+        assert_eq!(command_preview(&format!("echo {}", "あ".repeat(100))), format!("echo {}…", "あ".repeat(63)));
+    }
+
+    #[test]
+    fn work_log_labels_only_show_counts() {
+        assert_eq!(work_log_label(5, 2), "ツール 5 件");
+        assert_eq!(work_log_label(0, 2), "思考 2 件");
+        assert_eq!(work_log_label(0, 0), "作業");
+    }
+
+    #[test]
+    fn file_tool_replay_preserves_the_action_and_args_after_completion() {
+        use crate::agent::{AgentEvent, FileToolAction, ItemKind, ItemPhase, ThreadEvent, ThreadId};
+        let args = r#"{"file_path":"/tmp/report.md","content":"report"}"#;
+        let event = |seq, kind, phase, text: &str| ThreadEvent {
+            seq, at_ms: 1000 + seq, thread_id: ThreadId("h-1".into()),
+            event: AgentEvent::Item {
+                turn_id: "t".into(), item_id: "write".into(), phase, kind, text: text.into(), exit_code: None, outcome: None,
+            },
+        };
+        let events = [
+            event(1, ItemKind::FileTool { action: FileToolAction::Write, arguments: args.into() },
+                ItemPhase::Started, "/tmp/report.md"),
+            event(2, ItemKind::Other { name: "tool_result".into() }, ItemPhase::Completed, "OK"),
+        ];
+        let session = crate::event_replay::session_from_events("h-1", None, &events);
+        let turn = &session.turns[0];
+        assert_eq!(tool_activity(turn, 0).unwrap().text, "report.md に書き込み");
+        let arguments = tool_arguments(turn, 0).unwrap();
+        assert!(arguments.starts_with("{\n  ") && arguments.ends_with("\n}"));
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&arguments).unwrap(),
+            serde_json::from_str::<serde_json::Value>(args).unwrap());
+        assert_eq!(activity_counts(turn), (1, 0));
     }
 
     #[test]

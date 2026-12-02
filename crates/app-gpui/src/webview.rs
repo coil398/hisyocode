@@ -501,7 +501,7 @@ impl WebViews {
             }
             if let Err(error) = view.set_visible(false) {
                 host.borrow_mut()
-                    .report_error(id, "hide", &error, "ブラウザを閉じられない");
+                    .report_error(id, "hide", &error, "ブラウザを閉じられません");
                 return false;
             }
             true
@@ -526,7 +526,7 @@ impl WebViews {
             if let Err(error) = view.command(&id, command, &nav_updates) {
                 self.views.remove(&id);
                 host.borrow_mut()
-                    .report_error(&id, "navigation", &error, "ページを開けない");
+                    .report_error(&id, "navigation", &error, "ページを開けません");
             }
         }
 
@@ -578,7 +578,7 @@ impl WebViews {
             if let Err((operation, error)) = result {
                 self.views.remove(id);
                 host.borrow_mut()
-                    .report_error(id, operation, &error, "ブラウザを表示できない");
+                    .report_error(id, operation, &error, "ブラウザを表示できません");
             }
         }
     }
@@ -592,20 +592,20 @@ impl WebViews {
         nav_updates: Arc<Mutex<BTreeMap<String, String>>>,
     ) -> Result<PluginWebView, (&'static str, String, &'static str)> {
         let url = sidebar_plugins::validate_web_url(url)
-            .map_err(|message| ("url", message, "URL が正しくない"))?;
+            .map_err(|message| ("url", message, "URL が正しくありません"))?;
         let unread = Arc::new(Mutex::new(Vec::new()));
         #[cfg(all(any(target_os = "macos", target_os = "windows"), not(test)))]
         {
             let handle = parent
                 .as_ref()
-                .map_err(|error| ("parent", error.to_string(), "ブラウザを表示できない"))?;
+                .map_err(|error| ("parent", error.to_string(), "ブラウザを表示できません"))?;
             #[cfg(windows)]
             ensure_clip_children(handle, &mut self.clipped_hwnd)
-                .map_err(|error| ("parent.style", error, "ブラウザを表示できない"))?;
+                .map_err(|error| ("parent.style", error, "ブラウザを表示できません"))?;
 
             if self.context.is_none() && !data_dir.as_os_str().is_empty() {
                 std::fs::create_dir_all(&data_dir).map_err(|error| {
-                    ("profile", error.to_string(), "ブラウザの保存先を開けない")
+                    ("profile", error.to_string(), "ブラウザの保存先を開けません")
                 })?;
             }
             let context = self.context.get_or_insert_with(|| {
@@ -639,14 +639,14 @@ impl WebViews {
                     }
                 })
                 .build_as_child(handle)
-                .map_err(|error| ("build", error.to_string(), "ブラウザを起動できない"))?;
+                .map_err(|error| ("build", error.to_string(), "ブラウザを起動できません"))?;
             #[cfg(windows)]
             let container = {
                 let mut hwnd = Default::default();
                 // wry builds WebView2 inside its own child HWND. Keep it input-disabled while hidden.
                 unsafe {
                     wry::WebViewExtWindows::controller(&native).ParentWindow(&mut hwnd)
-                        .map_err(|error| ("parent", error.to_string(), "ブラウザを起動できない"))?;
+                        .map_err(|error| ("parent", error.to_string(), "ブラウザを起動できません"))?;
                     windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow(hwnd.0, 0);
                 }
                 hwnd.0

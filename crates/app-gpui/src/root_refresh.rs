@@ -7,6 +7,66 @@ use hisyocode_core::event_replay::{History, TurnStub};
 use hisyocode_core::{diff_comments, extra, project_meta, settings_layers, titles};
 use hisyocode_core::usage_history::ThreadBreakdown;
 
+fn history_viewport_window(
+    requested: Range<usize>, previous: &Range<usize>, end: usize, follow_tail: bool,
+) -> Range<usize> {
+    let window = if requested.start >= end || requested.is_empty() {
+        0..0
+    } else {
+        requested.start..requested.end.min(end)
+    };
+    if !follow_tail || previous.is_empty() || previous.end != end {
+        return window;
+    }
+    // At the live edge, hydrating an old turn can push its own top out of view.
+    // Evicting it immediately makes the shorter placeholder visible again.
+    // Hold the measured tail until the reader scrolls away or a new turn advances it.
+    let start = if window.is_empty() { previous.start } else { window.start.min(previous.start) };
+    start..end
+}
+
+#[test]
+fn following_history_tail_does_not_evict_rows_when_they_grow() {
+    let end = 100;
+    let mut kept = history_viewport_window(92..104, &(0..0), end, true);
+    for measured in [97..104, 100..104, 95..104, 0..0] {
+        kept = history_viewport_window(measured, &kept, end, true);
+        assert_eq!(kept, 92..100);
+    }
+    assert_eq!(history_viewport_window(98..104, &(19..24), end, true), 98..100);
+    assert_eq!(history_viewport_window(19..24, &kept, end, false), 19..24);
+    assert_eq!(history_viewport_window(99..105, &kept, end + 1, true), 99..101);
+}
+
+#[test]
+fn history_window_reload_keeps_usage_for_the_current_thread_only() {
+    let key = ThreadKey("current".into());
+    let another = ThreadKey("another".into());
+    let breakdown = Arc::new(ThreadBreakdown::default());
+    let mut refresh = RefreshState {
+        detail: Some((key.clone(), 1)),
+        usage_display: Some(ThreadUsageDisplay {
+            key: key.clone(),
+            breakdown: Some(breakdown.clone()),
+            compact_threshold: Some(200_000),
+        }),
+        ..RefreshState::default()
+    };
+
+    // A viewport change invalidates transcript detail while it loads.
+    refresh.detail.take();
+    assert!(Arc::ptr_eq(refresh.usage_for(&key).unwrap(), &breakdown));
+    assert_eq!(refresh.compact_threshold_for(&key), Some(200_000));
+    assert!(refresh.usage_for(&another).is_none());
+    assert!(refresh.compact_threshold_for(&another).is_none());
+}
+
+struct ThreadUsageDisplay {
+    key: ThreadKey,
+    breakdown: Option<Arc<ThreadBreakdown>>,
+    compact_threshold: Option<u64>,
+}
+
 #[derive(Default)]
 pub(super) struct RefreshState {
     owned_watcher: Option<OwnedWatcher>,
@@ -21,22 +81,24 @@ pub(super) struct RefreshState {
     detail_has_rates: bool,
     history: Option<WindowedHistory>,
     window: Range<usize>,
+    window_follows_tail: bool,
     history_selected: bool,
     palette_history: Option<(u64, u64)>,
     prices: Arc<Mutex<crate::usage_pricing::PriceMemo>>,
     remote_prices: Arc<Mutex<crate::usage_pricing::PriceMemo>>,
     remote_price_busy: bool,
     pub remote_usage: Option<(ThreadKey, Arc<ThreadBreakdown>)>,
-    pub usage: Option<Arc<ThreadBreakdown>>,
+    usage_display: Option<ThreadUsageDisplay>,
     agy_usage_checked: Option<std::time::Instant>,
-    pub compact_threshold: Option<u64>,
     thresholds: Arc<Mutex<Thresholds>>,
     frame_busy: bool,
+    frame_started: Option<Instant>,
     pub frame: FrameData,
     project_revision: u64,
     live_busy: bool,
     title_job: Option<TitleJob>,
     title_requests: BTreeSet<ThreadKey>,
+    title_retry: BTreeMap<(String, Option<String>), Instant>,
     pub(super) live_select: Option<ThreadId>,
     schedule_busy: bool,
     git_busy: bool,
@@ -75,7 +137,7 @@ impl<T: Send + 'static> ThreadJob<T> {
         match self.0.try_recv() {
             Ok(result) => Some(result),
             Err(mpsc::TryRecvError::Empty) => None,
-            Err(mpsc::TryRecvError::Disconnected) => Some(Err("処理結果を受け取れない".into())),
+            Err(mpsc::TryRecvError::Disconnected) => Some(Err("処理結果を受け取れません".into())),
         }
     }
 }
@@ -147,17 +209,48 @@ struct OwnedHistories {
     selected: Option<String>,
 }
 
+const OWNED_HISTORY_CACHE: usize = 48;
+
+impl OwnedHistories {
+    fn trim(&mut self, limit: usize) -> usize {
+        let mut retained: Vec<_> = self.entries.iter_mut()
+            .filter(|(id, entry)| entry.history.is_some() && self.selected.as_ref() != Some(*id))
+            .map(|(_, entry)| entry)
+            .collect();
+        let excess = retained.len().saturating_sub(limit);
+        if excess != 0 {
+            retained.select_nth_unstable_by_key(excess - 1, |entry| entry.used);
+            for entry in retained.into_iter().take(excess) {
+                entry.history = None;
+            }
+        }
+        excess
+    }
+}
+
 struct OwnedEntry {
-    history: History,
+    history: Option<History>,
     stamp: HistoryStamp,
     summary: Session,
     reconnectable: bool,
+    activity: Option<hisyocode_core::notify::Activity>,
+    title_input: hisyocode_core::titles::Input,
+    used: Instant,
 }
 
 struct TitleJob {
     key: ThreadKey,
     explicit: bool,
+    provider_location: (String, Option<String>),
     job: ThreadJob<String>,
+}
+
+fn title_provider_location(session: &Session) -> (String, Option<String>) {
+    let distro = match session.location.as_ref() {
+        Some(Location::Wsl { distro }) => Some(distro.to_ascii_lowercase()),
+        _ => None,
+    };
+    (session_list::runtime_name(&session.agent).to_owned(), distro)
 }
 
 struct WindowedHistory {
@@ -217,13 +310,11 @@ impl OwnedWatcher {
                 if old.as_ref().is_some_and(|entry| entry.stamp == stamp) {
                     continue;
                 }
-                let mut entry = old.map_or_else(|| History::new(&home, &id), |old| {
-                    std::mem::replace(&mut old.history, History::new(&home, &id))
-                });
+                let mut entry = old.and_then(|old| old.history.take()).unwrap_or_else(|| History::new(&home, &id));
                 if let Err(error) = entry.refresh() {
                     hisyocode_core::dlog::err("app.owned.read", &error);
                     if let Some(old) = cache.entries.get_mut(&id) {
-                        old.history = entry;
+                        old.history = Some(entry);
                     }
                     continue;
                 }
@@ -233,8 +324,20 @@ impl OwnedWatcher {
                 if summary.turns.len() > 1 {
                     summary.turns = summary.turns.pop().into_iter().collect();
                 }
-                cache.entries.insert(id, OwnedEntry { history: entry, stamp, summary, reconnectable });
+                cache.entries.insert(id, OwnedEntry {
+                    activity: entry.activity(),
+                    title_input: entry.title_input().clone(),
+                    history: Some(entry),
+                    stamp,
+                    summary,
+                    reconnectable,
+                    used: started,
+                });
+                if replayed % OWNED_HISTORY_CACHE == 0 {
+                    cache.trim(OWNED_HISTORY_CACHE);
+                }
             }
+            cache.trim(OWNED_HISTORY_CACHE);
             let changed = std::mem::take(&mut first) || replayed != 0 || previous != cache.entries.len();
             if !changed {
                 return true;
@@ -246,11 +349,11 @@ impl OwnedWatcher {
                 }
                 list.unread_activity.push((
                     ThreadKey::of(&entry.summary),
-                    entry.history.activity(),
+                    entry.activity,
                     session_list::display_title(&entry.summary).to_owned(),
                 ));
-                if titles::supported(&entry.summary.agent) && entry.history.title_input().available() {
-                    list.title_inputs.insert(ThreadKey::of(&entry.summary), entry.history.title_input().clone());
+                if titles::supported(&entry.summary.agent) && entry.title_input.available() {
+                    list.title_inputs.insert(ThreadKey::of(&entry.summary), entry.title_input.clone());
                 }
                 list.push(entry.summary.clone());
             }
@@ -268,7 +371,7 @@ impl OwnedWatcher {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, PartialEq)]
 pub(crate) struct FrameData {
     pub features: extra::Features,
     pub resolved: Option<settings_layers::Resolved>,
@@ -286,6 +389,7 @@ pub(crate) struct FrameData {
     shared_settings: Option<SharedSettings>,
 }
 
+#[derive(PartialEq)]
 struct SharedSettings {
     show_working: bool,
     plugins: hisyocode_core::sidebar_plugins::SidebarPluginsConfig,
@@ -297,6 +401,11 @@ impl RootView {
     pub(super) fn initial_list_pending(&self) -> bool {
         self.refresh.revision == 0
             && (self.refresh.owned_watcher.is_some() || self.refresh.owned_start.is_some())
+    }
+
+    pub(super) fn trim_history_cache(&self) -> impl FnOnce() -> usize + Send + 'static {
+        let histories = self.refresh.owned_watcher.as_ref().map(|watcher| watcher.histories.clone());
+        move || histories.map_or(0, |histories| histories.lock().unwrap().trim(4))
     }
 
     pub(super) fn start_owned_list(&mut self, home: PathBuf, started: std::time::Instant) {
@@ -339,7 +448,7 @@ impl RootView {
                 Ok(Err(list)) => {
                     self.list = list;
                     self.refresh.revision += 1;
-                    self.last_error = Some("一覧の変更を見張れない".into());
+                    self.last_error = Some("一覧の変更を見張れません".into());
                     cx.notify();
                     return;
                 }
@@ -358,7 +467,7 @@ impl RootView {
             Err(mpsc::TryRecvError::Empty) => return,
             Err(mpsc::TryRecvError::Disconnected) => {
                 self.refresh.owned_watcher = None;
-                self.last_error = Some("一覧を読み直せない".into());
+                self.last_error = Some("一覧を読み直せません".into());
                 cx.notify();
                 return;
             }
@@ -441,15 +550,16 @@ impl RootView {
         if supervisor.pending_ids(&id).is_some() {
             return;
         }
-        // アプリを起動し直すと前回の起動情報が無いので、スレッドに保存した承認方法で再開する。
+        // アプリを起動し直しても、スレッドに保存した設定で再開する。
         let permission = self.session_permission(&session);
+        let options = self.thread_turn_options(key);
         let job = ThreadJob::spawn("agent.acp.reconnect", move || {
             let started = std::time::Instant::now();
             let provider = ProviderId(session_list::runtime_name(&session.agent).into());
             let previous = supervisor.start_meta(&id);
             let result = (|| {
                 let (mut params, seq) = hisyocode_core::event_replay::owned_start_params(
-                    &home, &id, &session, permission, &TurnOptions::default(), true,
+                    &home, &id, &session, permission, &options, true,
                 )?;
                 if let Some((_, previous, _)) = previous {
                     params.additional_folders = previous.additional_folders;
@@ -465,7 +575,7 @@ impl RootView {
         });
         match job {
             Ok(job) => { self.refresh.reconnecting.insert(key.clone(), job); }
-            Err(error) if self.selected_key().as_ref() == Some(key) => self.last_error = Some(error),
+            Err(error) if self.selected_key().as_ref() == Some(key) => { self.thread_errors.insert(key.clone(), error); }
             Err(_) => {}
         }
         cx.notify();
@@ -510,11 +620,24 @@ impl RootView {
     }
 
     pub(super) fn request_history_window(&mut self, window: Range<usize>, cx: &mut Context<Self>) {
+        self.request_history_viewport(window, false, cx);
+    }
+
+    pub(super) fn request_tail_history_window(&mut self, window: Range<usize>, cx: &mut Context<Self>) {
+        self.request_history_viewport(window, true, cx);
+    }
+
+    fn request_history_viewport(&mut self, window: Range<usize>, follow_tail: bool, cx: &mut Context<Self>) {
         let end = self.list.selected_session().map_or(0, |session| {
             session.turns.len().saturating_sub(hisyocode_core::event_replay::RECENT_TURNS)
         });
-        let window = if window.start >= end { 0..0 } else { window.start..window.end.min(end) };
-        if self.refresh.detail_busy || self.refresh.window == window {
+        if self.refresh.detail_busy {
+            return;
+        }
+        let preserve_tail = follow_tail && self.refresh.window_follows_tail;
+        let window = history_viewport_window(window, &self.refresh.window, end, preserve_tail);
+        self.refresh.window_follows_tail = follow_tail;
+        if self.refresh.window == window {
             return;
         }
         self.refresh.window = window;
@@ -529,6 +652,7 @@ impl RootView {
         self.refresh.history = None;
         self.refresh.detail = None;
         self.refresh.window = 0..0;
+        self.refresh.window_follows_tail = false;
         self.list.take_detail();
         self.markdown_cache.borrow_mut().retain_turns(|_| false);
         if let Some(watcher) = &self.refresh.owned_watcher {
@@ -537,8 +661,10 @@ impl RootView {
             cx.spawn(async move |this, cx| {
                 cx.background_executor().spawn(async move {
                     let mut cache = histories.lock().unwrap();
-                    if let Some(entry) = cache.selected.take().and_then(|id| cache.entries.get_mut(&id)) {
-                        entry.history.deselect();
+                    if let Some(history) = cache.selected.take().and_then(|id| cache.entries.get_mut(&id))
+                        .and_then(|entry| entry.history.as_mut())
+                    {
+                        history.deselect();
                     }
                 }).await;
                 let _ = this.update(cx, |root, cx| {
@@ -571,14 +697,23 @@ impl RootView {
         self.refresh.home.as_deref()
     }
 
+    pub(super) fn refresh_home(&self) -> PathBuf {
+        self.refresh.home.clone().unwrap_or_else(hisyocode_core::sys::home_dir)
+    }
+
     pub(super) fn phone_history(&self) -> Option<hisyocode_server::phone_sidebar::ReadHistory> {
         let histories = self.refresh.owned_watcher.as_ref()?.histories.clone();
+        let home = self.refresh.home.clone()?;
         let supervisor = self.live.supervisor_handle();
         Some(Arc::new(move |id, before| {
             let cache = histories.try_lock().ok()?;
-            let history = &cache.entries.get(id)?.history;
-            // Serve the index already held by the desktop. Its watcher applies later appends.
-            let result = history.snapshot_page(supervisor.as_ref(), before, 25);
+            let result = if let Some(history) = cache.entries.get(id)?.history.as_ref() {
+                history.snapshot_page(supervisor.as_ref(), before, 25)
+            } else {
+                drop(cache);
+                let mut history = History::new(&home, id);
+                history.refresh().and_then(|_| history.snapshot_page(supervisor.as_ref(), before, 25))
+            };
             hisyocode_core::dlog::ok_err("phone.history.page", &result);
             result.ok()
         }))
@@ -586,8 +721,9 @@ impl RootView {
 
     #[cfg(test)]
     pub(super) fn load_phone_test_home(&mut self, home: PathBuf) {
-        let watcher = OwnedWatcher::start(home, None).unwrap();
+        let watcher = OwnedWatcher::start(home.clone(), None).unwrap();
         self.list = watcher.results.recv_timeout(Duration::from_secs(5)).unwrap();
+        self.refresh.home = Some(home);
         self.refresh.owned_watcher = Some(watcher);
     }
 
@@ -633,6 +769,7 @@ impl RootView {
             }).await;
             let applied = this.update(cx, |root, cx| {
                 if root.refresh.revision == revision && root.palette.apply(generation, items) {
+                    root.palette.search_complete = !archived;
                     if let Some(shortcuts) = shortcuts {
                         root.palette_shortcuts = shortcuts;
                         root.palette.shortcut_focus = None;
@@ -737,22 +874,24 @@ impl RootView {
                         let mut cache = histories.lock().unwrap();
                         if cache.selected.as_deref() != Some(&thread) {
                             if let Some(old) = cache.selected.replace(thread.clone()) {
-                                if let Some(entry) = cache.entries.get_mut(&old) {
-                                    entry.history.deselect();
+                                if let Some(history) = cache.entries.get_mut(&old).and_then(|entry| entry.history.as_mut()) {
+                                    history.deselect();
                                 }
                             }
                         }
                         let entry = cache.entries.get_mut(&thread)?;
+                        entry.used = Instant::now();
+                        let history = entry.history.get_or_insert_with(|| History::new(&home, &thread));
                         // Windows runs this task inside a WinRT callback that cannot unwind.
                         let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            entry.history.refresh()?;
-                            entry.history.set_window(window)?;
+                            history.refresh()?;
+                            history.set_window(window)?;
                             let query = hisyocode_core::search::Query::parse(&find_query);
-                            let archived_hits = entry.history.search_archived(query).unwrap_or_else(|error| {
+                            let archived_hits = history.search_archived(query).unwrap_or_else(|error| {
                                 hisyocode_core::dlog::err("app.owned.find", &error);
                                 Vec::new()
                             });
-                            Ok::<_, String>((entry.history.snapshot(supervisor.as_ref()), archived_hits))
+                            Ok::<_, String>((history.snapshot(supervisor.as_ref()), archived_hits))
                         }));
                         let ((session, stubs), archived_hits) = match read {
                             Ok(Ok(loaded)) => loaded,
@@ -761,14 +900,14 @@ impl RootView {
                                 return None;
                             }
                             Err(_) => {
-                                entry.history = History::new(&home, &thread);
+                                entry.history = None;
                                 hisyocode_core::dlog::err("app.owned.window", &format!("thread={thread} history read panicked"));
                                 return None;
                             }
                         };
                         let (session, _) = session_list::finish_owned_thread(&home, &thread, session);
                         let usage = (!is_agy && session.parent.is_none())
-                            .then(|| entry.history.thread_usage());
+                            .then(|| history.thread_usage());
                         let progress = session.turns.last().filter(|turn| turn.status.is_active())
                             .map(TurnProgress::from_turn);
                         let plan = session_list::TranscriptPlan::prepare(&session, Some(&stubs));
@@ -776,9 +915,10 @@ impl RootView {
                         let source = Arc::downgrade(&session);
                         let history = WindowedHistory {
                             key: background_key, stubs, plan, source, progress, find_query,
-                            shell_calls: entry.history.shell_calls().into(),
+                            shell_calls: history.shell_calls().into(),
                             archived_hits: archived_hits.into(),
                         };
+                        cache.trim(OWNED_HISTORY_CACHE);
                         Some(((session, history), usage))
                     });
                     let (detail, replay_usage) = loaded.map_or((None, None), |(detail, usage)| (Some(detail), usage));
@@ -805,8 +945,8 @@ impl RootView {
                     // timestamps and model stamps maintained by the incremental replay.
                     let history = if session.parent.is_some() {
                         usage_view::load_thread_usage(&home, &session.id.0).ok()
-                            .filter(|(replayed, _)| session.usage == replayed.usage)
-                            .map(|(_, history)| history)
+                            .filter(|(replayed, _, _)| session.usage == replayed.usage)
+                            .map(|(_, history, _)| history)
                     } else {
                         replay_usage
                     };
@@ -841,9 +981,12 @@ impl RootView {
                 if root.refresh.revision == revision && root.selected_key().as_ref() == Some(&key)
                     && root.remote_selected.is_none() && !root.displaying_hermes() && !root.displaying_web_plugin()
                 {
+                    // The history window can invalidate detail without invalidating its usage.
+                    root.refresh.usage_display = Some(ThreadUsageDisplay {
+                        key: key.clone(), breakdown: usage, compact_threshold: threshold,
+                    });
                     root.refresh.detail = Some((key, revision));
                     root.refresh.detail_has_rates = has_rates;
-                    root.refresh.usage = usage;
                     root.refresh.agy_usage_checked = is_agy.then(std::time::Instant::now);
                     if let Some((session, history)) = detail {
                         root.refresh.window = window_after;
@@ -853,7 +996,6 @@ impl RootView {
                         root.refresh.history = Some(history);
                         root.refresh_find();
                     }
-                    root.refresh.compact_threshold = threshold;
                     root.refresh_suggestions();
                 }
                 cx.notify();
@@ -941,11 +1083,24 @@ impl RootView {
         }
     }
 
+    pub(super) fn refresh_frame_periodically(&mut self, active: bool, cx: &mut Context<Self>) {
+        let interval = match (active, self.settings.open) {
+            (true, true) => Duration::from_secs(2),
+            (true, false) => Duration::from_secs(30),
+            (false, _) => Duration::from_secs(60),
+        };
+        let now = cx.background_executor().now();
+        if self.refresh.frame_started.is_none_or(|started| now - started >= interval) {
+            self.refresh_frame(cx);
+        }
+    }
+
     pub(crate) fn refresh_frame(&mut self, cx: &mut Context<Self>) {
         if self.refresh.frame_busy {
             return;
         }
         self.refresh.frame_busy = true;
+        self.refresh.frame_started = Some(cx.background_executor().now());
         let home = self
             .refresh
             .home
@@ -1050,28 +1205,43 @@ impl RootView {
                 if frame.settings.request != root.settings_request() {
                     frame.settings = std::mem::take(&mut root.refresh.frame.settings);
                 }
+                let mut shared_changed = false;
                 if let Some(shared) = frame.shared_settings.take() {
+                    shared_changed = root.fill.prefs.show_working != shared.show_working
+                        || root.plugins.config != shared.plugins
+                        || root.providers != shared.providers;
                     root.fill.prefs.show_working = shared.show_working;
                     root.apply_shared_plugin_config(shared.plugins);
-                    root.reload_hermes(shared.hermes);
+                    shared_changed |= root.reload_hermes(shared.hermes);
                     root.providers = shared.providers;
                 }
-                let previous = &mut root.refresh.frame;
+                let previous = &root.refresh.frame;
                 if prefs_generation != root.settings.data_generation {
-                    frame.default_permission = previous.default_permission.take();
+                    frame.default_permission = previous.default_permission.clone();
                 }
                 if frame.model_prefs.as_ref().is_none_or(|(generation, prefs)| {
                     *generation != root.settings.data_generation
                         || previous.model_prefs.as_ref().is_some_and(|(old, value)| old == generation && value == prefs)
                 }) {
-                    frame.model_prefs = previous.model_prefs.take();
+                    frame.model_prefs = previous.model_prefs.clone();
                 }
+                let changed = shared_changed || *previous != frame;
                 root.refresh.frame = frame;
                 let features = &root.refresh.frame.features;
                 root.sidebar.auto_settle_enabled = features.auto_settle;
-                root.refresh_suggestions();
+                root.sidebar.auto_archive = hisyocode_core::threads::AutoArchivePolicy {
+                    enabled: features.auto_archive,
+                    idle_hours: features.auto_archive_hours,
+                };
+                if features.auto_archive {
+                    root.sidebar.sync_clock();
+                    root.sidebar.auto_archive(&root.list.sessions);
+                }
                 root.auto_compact_background(cx);
-                cx.notify();
+                if changed {
+                    root.refresh_suggestions();
+                    cx.notify();
+                }
             });
         })
         .detach();
@@ -1228,7 +1398,7 @@ impl RootView {
         if self.refresh.git_busy
             || (self.git_status_cwd.as_ref() == Some(&cwd)
                 && self.git_status.is_some()
-                && self.sidebar.now_ms.saturating_sub(self.git_status_at) < 3_000)
+                && self.sidebar.now_ms.saturating_sub(self.git_status_at) < 5_000)
         {
             return;
         }
@@ -1249,10 +1419,14 @@ impl RootView {
                     .and_then(|session| session.cwd.as_ref())
                     == Some(&cwd)
                 {
+                    let changed = root.git_status_cwd.as_ref() != Some(&cwd)
+                        || root.git_status.as_ref() != Some(&status);
                     root.git_status_cwd = Some(cwd);
                     root.git_status = Some(status);
                     root.git_status_at = root.sidebar.now_ms;
-                    cx.notify();
+                    if changed {
+                        cx.notify();
+                    }
                 }
             });
         })
@@ -1319,17 +1493,11 @@ impl RefreshState {
     }
 
     pub fn usage_for(&self, key: &ThreadKey) -> Option<&Arc<ThreadBreakdown>> {
-        self.detail
-            .as_ref()
-            .filter(|(loaded, _)| loaded == key)
-            .and(self.usage.as_ref())
+        self.usage_display.as_ref().filter(|usage| &usage.key == key)?.breakdown.as_ref()
     }
 
     pub fn compact_threshold_for(&self, key: &ThreadKey) -> Option<u64> {
-        self.detail
-            .as_ref()
-            .filter(|(loaded, _)| loaded == key)
-            .and(self.compact_threshold)
+        self.usage_display.as_ref().filter(|usage| &usage.key == key)?.compact_threshold
     }
 }
 
@@ -1395,7 +1563,7 @@ impl RootView {
             }
             Err(error) => {
                 hisyocode_core::dlog::err("queue.load", error);
-                self.last_error = Some("キューを読めない".into());
+                self.last_error = Some("キューを読めません".into());
                 false
             }
         };
@@ -1450,8 +1618,8 @@ impl RootView {
 
     pub(crate) fn save_state_file(&self, name: &'static str, save: impl FnOnce() -> Result<(), String> + Send + 'static) -> Result<(), String> {
         if let Some(writer) = self.state_writer.as_ref() {
-            let sender = writer.sender.as_ref().ok_or("設定を保存できない")?;
-            sender.send(StateSave::File(name, Box::new(save))).map_err(|_| "設定を保存できない")?;
+            let sender = writer.sender.as_ref().ok_or("設定を保存できません")?;
+            sender.send(StateSave::File(name, Box::new(save))).map_err(|_| "設定を保存できません")?;
             writer.file_revision.set(writer.file_revision() + 1);
             Ok(())
         } else {
@@ -1464,7 +1632,7 @@ impl RootView {
     ) -> Result<(), String> {
         if let Some(writer) = self.state_writer.as_ref().and_then(|writer| writer.sender.as_ref()) {
             writer.send(StateSave::File("unread.save", Box::new(save)))
-                .map_err(|_| "未読を保存できない".into())
+                .map_err(|_| "未読を保存できません".into())
         } else {
             save()
         }
@@ -1474,7 +1642,7 @@ impl RootView {
         let layout = &self.fill.sidebar;
         if let Some(sender) = self.state_writer.as_ref().and_then(|writer| writer.sender.as_ref()) {
             sender.send(StateSave::SidebarDimensions(layout.width, layout.collapsed))
-                .map_err(|_| "サイドバーを保存できない".into())
+                .map_err(|_| "サイドバーを保存できません".into())
         } else {
             let base = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
             hisyocode_core::sidebar_layout::save_dimensions(&base, layout.width, layout.collapsed)
@@ -1496,9 +1664,9 @@ impl RootView {
             sender.send(StateSave::Preferences {
                 prefs: Box::new(self.fill.prefs.clone()),
                 saved: wait.then_some(saved),
-            }).map_err(|_| "設定を保存できない".to_string())?;
+            }).map_err(|_| "設定を保存できません".to_string())?;
             if wait {
-                return result.recv().map_err(|_| "設定を保存できない".to_string())?;
+                return result.recv().map_err(|_| "設定を保存できません".to_string())?;
             }
             Ok(())
         } else {
@@ -1516,6 +1684,7 @@ impl RootView {
     pub(super) fn start_desktop_services(&mut self, live: LivePanel, cx: &mut Context<Self>) {
         self.live = live;
         self.start_limit_refresh();
+        self.start_storage_maintenance(cx);
         let client = self.live.client();
         let supervisor = client.supervisor_handle();
         cx.spawn(async move |this, cx| {
@@ -1553,20 +1722,44 @@ impl RootView {
         .detach();
     }
 
+    fn start_storage_maintenance(&self, cx: &mut Context<Self>) {
+        let home = hisyocode_core::sys::home_dir();
+        cx.spawn(async move |this, cx| loop {
+            let state = this.update(cx, |root, _| {
+                (root.fill.prefs.storage_auto_cleanup, root.fill.prefs.storage_cleanup_at)
+            });
+            let Ok((enabled, last)) = state else { break };
+            let now = hisyocode_core::storage::now_ms();
+            if enabled && hisyocode_core::storage::cleanup_due(last, now) {
+                let target_home = home.clone();
+                let _ = cx.background_executor().spawn(async move {
+                    if let Err(err) = hisyocode_core::storage::cleanup_local(&target_home, now) {
+                        hisyocode_core::dlog::err("storage.cleanup", &err);
+                    }
+                }).await;
+                if this.update(cx, |root, _| {
+                    root.fill.prefs.storage_cleanup_at = Some(now);
+                    root.save_ui_preferences()
+                }).is_err() { break; }
+            }
+            cx.background_executor().timer(Duration::from_secs(60 * 60)).await;
+        }).detach();
+    }
+
     pub(super) fn request_thread_title(&mut self, key: &ThreadKey) -> Result<(), String> {
         let session = self.list.index_of(key).and_then(|index| self.list.sessions.get(index))
-            .ok_or_else(|| "スレッドが見つからない".to_owned())?;
+            .ok_or_else(|| "スレッドが見つかりません".to_owned())?;
         if !titles::supported(&session.agent) {
-            return Err("このプロバイダーではタイトルを生成できない".into());
+            return Err("このプロバイダーではタイトルを生成できません".into());
         }
         if self.sidebar.store.threads.get(key).is_some_and(|meta| meta.title.is_some()) {
-            return Err("手動で付けたタイトルがある".into());
+            return Err("手動で付けたタイトルがあります".into());
         }
         if session.title_from_provider {
-            return Err("プロバイダーでタイトルが付いている".into());
+            return Err("プロバイダーでタイトルが付いています".into());
         }
         if self.list.title_inputs.get(key).is_none_or(|input| !input.available()) {
-            return Err("会話がまだない".into());
+            return Err("会話がまだありません".into());
         }
         if self.refresh.title_job.as_ref().is_some_and(|job| &job.key == key && job.explicit) {
             return Ok(());
@@ -1585,17 +1778,32 @@ impl RootView {
     }
 
     pub(super) fn drive_thread_titles(&mut self, cx: &mut Context<Self>) {
+        let now = cx.background_executor().now();
+        self.refresh.title_retry.retain(|_, until| now < *until);
         if let Some(job) = &self.refresh.title_job {
             let Some(result) = job.job.poll() else { return };
             let job = self.refresh.title_job.take().expect("polled title job");
-            if let Ok(title) = result {
-                let undo = self.sidebar.store.finish_title(job.key, title, job.explicit, self.sidebar.now_ms);
-                self.sidebar.persist_title_change(undo);
-                self.palette.invalidate_search();
-                cx.notify();
-            } else if job.explicit {
-                self.last_error = Some("タイトルを生成できなかった".into());
-                cx.notify();
+            match result {
+                Ok(title) => {
+                    let undo = self.sidebar.store.finish_title(job.key, title, job.explicit, self.sidebar.now_ms);
+                    self.sidebar.persist_title_change(undo);
+                    self.palette.invalidate_search();
+                    cx.notify();
+                }
+                Err(error) => {
+                    // Failed threads stay eligible, so every failure needs a pause.
+                    let retry = match error.as_str() {
+                        "timeout" => Duration::from_secs(60),
+                        "spawn" | "location" => Duration::from_secs(5 * 60),
+                        "cli_exit" | "account" => Duration::from_secs(10 * 60),
+                        _ => Duration::from_secs(2 * 60),
+                    };
+                    self.refresh.title_retry.insert(job.provider_location, now + retry);
+                    if job.explicit {
+                        self.last_error = Some("タイトルを生成できませんでした".into());
+                        cx.notify();
+                    }
+                }
             }
         }
 
@@ -1604,7 +1812,9 @@ impl RootView {
         let key = explicit_key.clone().or_else(|| {
             let selected = self.selected_key();
             self.title_candidates()
-                .filter(|(session, _)| self.refresh.frame.title_enabled.get(&session.cwd) == Some(&true))
+                .filter(|(session, _)| self.refresh.frame.title_enabled.get(&session.cwd) == Some(&true)
+                    && (self.refresh.title_retry.is_empty()
+                        || !self.refresh.title_retry.contains_key(&title_provider_location(session))))
                 .max_by_key(|(session, key)| (selected.as_ref() == Some(key), session.updated_at))
                 .map(|(_, key)| key)
         });
@@ -1617,6 +1827,7 @@ impl RootView {
             return;
         }
         let stage = (!explicit).then(|| titles::next_stage(session, &input, meta)).flatten();
+        let provider_location = title_provider_location(session);
         let agent = session.agent.clone();
         let location = session.location.clone().unwrap_or_default();
         if let Some(stage) = stage {
@@ -1624,10 +1835,14 @@ impl RootView {
             self.sidebar.persist_title_change(undo);
         }
         let id = key.0.clone();
+        let native_id = session.id.0.clone();
         match ThreadJob::spawn("thread.title", move || {
             let started = std::time::Instant::now();
             let instructions = titles::load_instructions(&home);
-            let result = titles::TitleCli.generate(&agent, &location, &input, &instructions);
+            // Use the account the thread runs on, not whatever login the CLI defaults to.
+            let account = hisyocode_core::event_replay::load_meta(&home, &native_id)
+                .and_then(|meta| meta.account_profile);
+            let result = titles::TitleCli.generate(&home, &agent, &location, account.as_deref(), &input, &instructions);
             hisyocode_core::dlog::kv("thread.title.generate", &[
                 ("thread", &id),
                 ("provider", session_list::runtime_name(&agent)),
@@ -1637,7 +1852,7 @@ impl RootView {
             ]);
             result.map_err(str::to_owned)
         }) {
-            Ok(job) => self.refresh.title_job = Some(TitleJob { key, explicit, job }),
+            Ok(job) => self.refresh.title_job = Some(TitleJob { key, explicit, provider_location, job }),
             Err(error) => hisyocode_core::dlog::err("thread.title.spawn", &error),
         }
     }
@@ -1651,7 +1866,7 @@ impl RootView {
         let sessions = self.list.sessions.clone();
         let cwd = self.active_cwd();
         cx.spawn(async move |this, cx| {
-            let (before, after, auto_settle) = cx
+            let (before, after, features) = cx
                 .background_executor()
                 .spawn(async move {
                     let features = settings_layers::resolve_in(&home, cwd.as_deref());
@@ -1668,7 +1883,9 @@ impl RootView {
                         now,
                         hisyocode_core::events::Retention::default(),
                     );
-                    (before, after, features.auto_settle.value)
+                    let mut resolved = hisyocode_core::extra::get_in(&home);
+                    features.apply_to(&mut resolved);
+                    (before, after, resolved)
                 })
                 .await;
             let _ = this.update(cx, |root, cx| {
@@ -1684,8 +1901,13 @@ impl RootView {
                 if changed {
                     root.sidebar.persist_now();
                 }
-                root.sidebar.auto_settle_enabled = auto_settle;
+                root.sidebar.auto_settle_enabled = features.auto_settle;
                 root.sidebar.auto_settle(&root.list.sessions);
+                root.sidebar.auto_archive = hisyocode_core::threads::AutoArchivePolicy {
+                    enabled: features.auto_archive,
+                    idle_hours: features.auto_archive_hours,
+                };
+                root.sidebar.auto_archive(&root.list.sessions);
                 cx.notify();
             });
         })
@@ -1801,7 +2023,7 @@ impl RootView {
             let Some(result) = job.poll() else { return true };
             if selected.as_ref() == Some(key) {
                 if let Err(error) = result {
-                    self.last_error = Some(error);
+                    self.thread_errors.insert(key.clone(), error);
                 }
             }
             changed = true;
@@ -1894,7 +2116,7 @@ impl RootView {
         };
 
         let (job, pending) = match target {
-            QueueTarget::Running(thread) => {
+            QueueTarget::Running(thread) if !queue_mid_turn_prompt(&supervisor, &thread) => {
                 let Some(item) = self.next_queued_prompt(key, ThreadState::Busy) else { return Ok(false) };
                 let steer = supervisor.list().iter().find(|info| info.thread_id == thread)
                     .and_then(|info| supervisor.provider_capabilities(&info.provider))
@@ -1902,7 +2124,17 @@ impl RootView {
                 let pending = steer.then(|| self.show_pending_prompt(key, &item.text, &item.images, item.front)).flatten();
                 (ThreadJob::spawn("queue.force", move || force_queued_prompt(&supervisor, &thread, &item)), pending)
             }
-            QueueTarget::Idle(thread) => {
+            target @ (QueueTarget::Running(_) | QueueTarget::Idle(_)) => {
+                let (thread, running) = match target {
+                    QueueTarget::Running(thread) => (Some(thread), true),
+                    QueueTarget::Idle(thread) => (thread, false),
+                };
+                let item = if running {
+                    let Some(item) = self.next_queued_prompt(key, ThreadState::Busy) else { return Ok(false) };
+                    item
+                } else {
+                    item.clone()
+                };
                 let target = match thread {
                     Some(thread) => Ok(LocalSendTarget::Active(thread)),
                     None => self.local_send_target(&item.text),
@@ -1917,7 +2149,7 @@ impl RootView {
                     } else {
                         self.list.index_of(key).and_then(|index| self.list.sessions.get(index))
                     };
-                    let cutoff = self.cache_compact_cutoff(session, &item.text);
+                    let cutoff = if running { None } else { self.cache_compact_cutoff(session, &item.text) };
                     let (text, images) = (item.text.clone(), item.images.clone());
                     ThreadJob::spawn("queue.send", move || {
                         target.send(client.as_ref(), &text, &images, options, cutoff, "queue_send")
@@ -1999,12 +2231,18 @@ mod queue_tests {
     const MESSAGE: &str = "queued message";
 
     fn queued_root(status: TurnStatus) -> (RootView, ThreadKey, mpsc::Receiver<AgentEvent>) {
+        queued_root_with(status, false)
+    }
+
+    fn queued_root_with(status: TurnStatus, mid_turn_prompt: bool) -> (RootView, ThreadKey, mpsc::Receiver<AgentEvent>) {
         let mut row = super::super::test_session(THREAD, "queue", status);
-        row.agent = AgentKind::Other("agy".into());
+        // send ids are only issued for Claude rows.
+        row.agent = if mid_turn_prompt { AgentKind::Claude } else { AgentKind::Other("agy".into()) };
         let key = ThreadKey::of(&row);
         let mut script = FakeScript::new("native-agy");
         script.provider_id = Some("agy".into());
         script.capabilities.steer = false;
+        script.capabilities.mid_turn_prompt = mid_turn_prompt;
         script.rules.push(FakeRule {
             text: MESSAGE.into(),
             events: vec![AgentEvent::TurnCompleted {
@@ -2026,6 +2264,10 @@ mod queue_tests {
                 AgentEvent::TurnCompleted { turn_id: "working".into(), outcome: TurnOutcome::Completed },
             ],
         });
+        if mid_turn_prompt {
+            // The fake worker parks on an approval; a mid-turn prompt provider keeps taking input instead.
+            script.rules[1].events.truncate(1);
+        }
         let mut root = RootView::with_sessions(vec![row]);
         root.live = LivePanel::fake(script);
         root.list.select(0);
@@ -2047,6 +2289,7 @@ mod queue_tests {
             permission_mode: hisyocode_core::session::PermissionMode::Supervised,
             initial_prompt: None,
             resume_native_id: Some("native-agy".into()),
+            service_tier: None,
             fork_from_native_id: None,
             effort: None,
             location: Location::Native,
@@ -2244,6 +2487,28 @@ mod queue_tests {
         expect_prompt(&events);
     }
 
+    #[test]
+    fn queue_send_now_sends_mid_turn_without_interrupting_when_the_provider_takes_prompts() {
+        let (mut root, key, events) = queued_root_with(TurnStatus::Running, true);
+        let thread = resume(&root);
+        let supervisor = root.live.supervisor_handle().unwrap();
+        supervisor.send(&thread, "working").unwrap();
+        expect_event(&events, |event| matches!(event, AgentEvent::TurnStarted { .. }));
+        root.live.refresh();
+        let item = root.queue.enqueue(key.clone(), MESSAGE, 1).unwrap();
+        root.queue_selected = Some(item.id);
+        root.dispatch("queue.sendNow").unwrap();
+        assert!(root.refresh.queue_sending.is_some());
+        expect_event(&events, |event| {
+            assert!(!matches!(event, AgentEvent::TurnCompleted { outcome: TurnOutcome::Interrupted, .. }));
+            matches!(event, AgentEvent::Item { kind: ItemKind::UserMessage, item_id, text, .. }
+                if text == MESSAGE && item_id.starts_with("hisyocode-send:"))
+        });
+        wait_agent_jobs(&mut root);
+        assert!(root.queue.list(&key).is_empty());
+        assert!(root.queue_send_now_held.is_empty());
+    }
+
     #[cfg(unix)]
     #[gpui::test]
     fn ignored_acp_cancel_restarts_the_process_and_flushes_the_queue(cx: &mut gpui::TestAppContext) {
@@ -2278,7 +2543,7 @@ mod queue_tests {
             account_profile: None,
             cwd: home.clone(), additional_folders: Vec::new(), model: None, effort: None,
             permission_mode: hisyocode_core::session::PermissionMode::Supervised,
-            initial_prompt: None, resume_native_id: None, fork_from_native_id: None,
+            initial_prompt: None, resume_native_id: None, fork_from_native_id: None, service_tier: None,
             location: Location::Native,
         }, thread.clone()).unwrap();
         root.composer.set_draft("ignore cancel");
@@ -2425,7 +2690,7 @@ mod queue_tests {
         wait_agent_jobs(&mut root);
         assert!(!root.thread_send_pending(&key));
         assert!(!root.refresh.reconnecting.contains_key(&key));
-        assert_eq!(root.last_error.as_deref(), Some("処理結果を受け取れない"));
+        assert_eq!(root.shown_error().map(String::as_str), Some("処理結果を受け取れません"));
         root.composer.set_draft(MESSAGE);
         root.dispatch("composer.send").unwrap();
         wait_agent_jobs(&mut root);
@@ -2539,14 +2804,14 @@ mod queue_tests {
         root.composer.set_draft("/goal");
         root.dispatch("composer.send").unwrap();
         wait_agent_jobs(&mut root);
-        assert!(root.last_error.is_some());
+        assert!(root.shown_error().is_some());
         assert_eq!(root.composer.draft, "/goal");
         assert!(!root.thread_send_pending(&key));
 
         root.queue_selected = Some(item.id.clone());
         root.dispatch("queue.sendNow").unwrap();
         wait_agent_jobs(&mut root);
-        assert!(root.last_error.is_some());
+        assert!(root.shown_error().is_some());
         assert!(!root.thread_send_pending(&key));
         assert_eq!(root.queue.list(&key), [item]);
         assert!(root.queue.threads[&key].held);
@@ -2578,13 +2843,92 @@ mod queue_tests {
             assert_eq!(root.composer.draft, MESSAGE);
             assert_eq!(root.composer.attachments[0].path, attachment);
             assert!(!root.pending_prompts.contains_key(&key));
-            assert_eq!(root.last_error.as_deref(), Some("この操作に未対応"));
+            assert_eq!(root.shown_error().map(String::as_str), Some("この操作に未対応"));
             assert!(!root.poll_agent_jobs());
             cx.notify();
         });
         cx.update(crate::ui_diagnostics::draw_for_bounds);
         assert!(cx.debug_bounds("conversation-error-close").is_some());
         std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn send_errors_stay_on_their_thread_until_a_send_succeeds() {
+        let (mut root, key, _) = queued_root(TurnStatus::Completed);
+        let other = super::super::test_session("h-other", "other", TurnStatus::Completed);
+        let other_key = ThreadKey::of(&other);
+        root.list.push(other);
+        resume(&root);
+        // The fake live session rejects non-default turn options.
+        root.turn_options.insert(key.clone(), TurnOptions { effort: Some("high".into()), ..Default::default() });
+        root.composer.set_draft(MESSAGE);
+        root.dispatch("composer.send").unwrap();
+        wait_agent_jobs(&mut root);
+        assert_eq!(root.shown_error().map(String::as_str), Some("この操作に未対応"));
+        assert!(root.last_error.is_none());
+
+        root.select_key(&other_key);
+        assert!(root.shown_error().is_none());
+        root.select_key(&key);
+        assert_eq!(root.shown_error().map(String::as_str), Some("この操作に未対応"));
+
+        // A send that fails before reaching the agent belongs to the thread too.
+        root.project_git.switching = true;
+        root.composer.set_draft(MESSAGE);
+        assert_eq!(root.dispatch("composer.send").unwrap_err(), "ブランチを切り替え中");
+        assert_eq!(root.shown_error().map(String::as_str), Some("ブランチを切り替え中"));
+        root.select_key(&other_key);
+        assert!(root.shown_error().is_none());
+        root.select_key(&key);
+        root.project_git.switching = false;
+
+        // A send that succeeds later clears the thread's earlier failure.
+        root.turn_options.remove(&key);
+        root.composer.set_draft(MESSAGE);
+        root.dispatch("composer.send").unwrap();
+        root.thread_errors.insert(key.clone(), "前の失敗".into());
+        wait_agent_jobs(&mut root);
+        assert!(root.shown_error().is_none());
+        assert!(root.thread_errors.is_empty());
+    }
+
+    #[test]
+    fn switching_threads_dismisses_old_banners_and_ignores_background_announcements() {
+        let (mut root, key, _) = queued_root(TurnStatus::Completed);
+        let other = super::super::test_session("h-other", "other", TurnStatus::Completed);
+        let other_key = ThreadKey::of(&other);
+        root.list.push(other);
+        root.last_error = Some("ファイルではありません".into());
+        root.expanded_error = root.last_error.clone();
+        root.fill.note("前の操作結果");
+        root.fill.announce(hisyocode_core::announce::sent());
+
+        root.select_key(&key);
+        assert!(root.shown_error().is_some());
+        assert!(root.fill.status.is_some());
+        root.select_key(&other_key);
+        assert!(root.shown_error().is_none());
+        assert!(root.expanded_error.is_none());
+        assert!(root.fill.status.is_none());
+        assert!(root.fill.announcement.is_none());
+
+        root.thread_failed(Some(key.clone()), "前のスレッドで失敗".into()).unwrap();
+        assert!(root.shown_error().is_none());
+        assert!(root.fill.announcement.is_none());
+        root.select_key(&key);
+        assert_eq!(root.shown_error().map(String::as_str), Some("前のスレッドで失敗"));
+    }
+
+    #[test]
+    fn closing_the_banner_dismisses_the_thread_error_first() {
+        let (mut root, key, _) = queued_root(TurnStatus::Completed);
+        root.last_error = Some("全体のエラー".into());
+        root.thread_errors.insert(key.clone(), "スレッドのエラー".into());
+        assert_eq!(root.shown_error().map(String::as_str), Some("スレッドのエラー"));
+        root.dismiss_shown_error();
+        assert_eq!(root.shown_error().map(String::as_str), Some("全体のエラー"));
+        root.dismiss_shown_error();
+        assert!(root.shown_error().is_none());
     }
 }
 
@@ -2644,7 +2988,7 @@ mod owned_watch_tests {
             account_profile: None,
             cwd: home.clone(), additional_folders: Vec::new(), model: None,
             permission_mode: hisyocode_core::session::PermissionMode::Supervised,
-            initial_prompt: None, resume_native_id: None, fork_from_native_id: None,
+            initial_prompt: None, resume_native_id: None, fork_from_native_id: None, service_tier: None,
             effort: None, location: Location::Native,
         }).unwrap();
         root.start_owned_list(home.clone(), Instant::now());
@@ -2830,6 +3174,91 @@ mod owned_watch_tests {
             assert!(std::time::Instant::now() < deadline, "appended event did not invalidate the transcript");
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    #[gpui::test]
+    fn owned_history_loads_old_turns_visible_above_short_recent_turns(cx: &mut gpui::TestAppContext) {
+        use hisyocode_core::agent::TurnOutcome;
+        let clock = cx.executor();
+        let home = tempfile::tempdir().unwrap();
+        let id = ThreadId("h-short-tail".into());
+        // Background turns have no prompt, so their placeholders have no title.
+        let mut seq = 0;
+        for turn in 0..12 {
+            let turn_id = format!("turn-{turn}");
+            let events = [
+                AgentEvent::TurnStarted { turn_id: turn_id.clone() },
+                AgentEvent::Item {
+                    turn_id: turn_id.clone(), item_id: "reply".into(), phase: ItemPhase::Completed,
+                    kind: ItemKind::AgentMessage, text: format!("short-reply-{turn}"),
+                    exit_code: None, outcome: None,
+                },
+                AgentEvent::TurnCompleted { turn_id, outcome: TurnOutcome::Completed },
+            ];
+            for event in events {
+                seq += 1;
+                event_replay::append(home.path(), &ThreadEvent {
+                    thread_id: id.clone(), seq, at_ms: seq, event,
+                }).unwrap();
+            }
+        }
+        let watcher = OwnedWatcher::start(home.path().to_owned(), None).unwrap();
+        let list = watcher.results.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(list.sessions);
+            root.list.select(0);
+            root.desktop_services = true;
+            root.refresh.home = Some(home.path().to_owned());
+            root.refresh.owned_watcher = Some(watcher);
+            root
+        });
+        cx.simulate_resize(gpui::size(px(960.), px(900.)));
+        for _ in 0..8 {
+            cx.update(|window, cx| window.draw(cx).clear());
+            cx.run_until_parked();
+            clock.advance_clock(Duration::from_millis(40));
+            cx.run_until_parked();
+        }
+        view.read_with(cx, |root, _| {
+            assert_eq!(root.detail_list.logical_scroll_top().item_ix, root.detail_list.item_count());
+            let recent = 12 - event_replay::RECENT_TURNS;
+            let session = root.list.selected_session().unwrap();
+            assert!(!session.turns[recent - 1].items.is_empty(), "visible placeholder stayed blank");
+            assert!(root.detail_rows.contains(&session_list::TranscriptRow::Item(recent - 1, 0)));
+        });
+    }
+
+    #[test]
+    fn phone_reloads_evicted_history_without_removing_sidebar_rows() {
+        let home = super::super::tests::temp_home("owned-history-cap");
+        for index in 0..OWNED_HISTORY_CACHE + 2 {
+            let id = format!("h-cache-{index:03}");
+            let event = ThreadEvent {
+                thread_id: ThreadId(id.clone()),
+                seq: 1,
+                at_ms: 1,
+                event: AgentEvent::Item {
+                    turn_id: "turn".into(), item_id: "prompt".into(), phase: ItemPhase::Completed,
+                    kind: ItemKind::UserMessage, text: id, exit_code: None, outcome: None,
+                },
+            };
+            hisyocode_core::events::append(&home, &event).unwrap();
+        }
+        let mut root = RootView::new();
+        root.load_phone_test_home(home);
+        assert_eq!(root.list.sessions.len(), OWNED_HISTORY_CACHE + 2);
+        let watcher = root.refresh.owned_watcher.as_ref().unwrap();
+        let cache = watcher.histories.lock().unwrap();
+        let retained = cache.entries.values().filter(|entry| entry.history.is_some()).count();
+        assert_eq!(retained, OWNED_HISTORY_CACHE);
+        let (id, _) = cache.entries.iter().find(|(_, entry)| entry.history.is_none()).unwrap();
+        let id = id.clone();
+        drop(cache);
+        let (session, count) = root.phone_history().unwrap()(&id, None).unwrap();
+        assert_eq!(count, 1);
+        assert!(session.turns[0].items.iter().any(|item| matches!(
+            item, TurnItem::UserMessage { text } if text == &id
+        )));
     }
 
     #[test]

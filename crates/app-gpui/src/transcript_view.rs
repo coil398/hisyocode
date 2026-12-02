@@ -26,6 +26,9 @@ pub(crate) struct MarkdownView<'a> {
     cwd: Option<std::path::PathBuf>,
     location: Location,
     mono: SharedString,
+    image_context: Arc<hisyocode_core::conversation_image::ImageContext>,
+    local: bool,
+    copied: Option<(TextRegion, usize)>,
 }
 
 fn transcript_link_item(
@@ -54,6 +57,8 @@ impl<'a> MarkdownView<'a> {
         theme: Theme,
         find_query: Option<&'a str>,
         mono: SharedString,
+        local: bool,
+        copied: Option<(TextRegion, usize)>,
         cx: &Context<RootView>,
     ) -> Self {
         let entity = cx.entity().downgrade();
@@ -95,6 +100,9 @@ impl<'a> MarkdownView<'a> {
             cwd,
             location,
             mono,
+            image_context: Arc::new(session.into()),
+            local,
+            copied,
         }
     }
 
@@ -122,13 +130,23 @@ impl<'a> MarkdownView<'a> {
             )
     }
 
+    pub(crate) fn images(&self, images: &[hisyocode_core::conversation_image::ConversationImage], id: &str) -> Div {
+        if self.local {
+            crate::transcript_image::Gallery::new(images, self.image_context.clone(), self.thread.clone())
+                .thumbnails(self.entity.clone(), self.theme, id)
+        } else {
+            div().flex().flex_col().children(images.iter().map(|image| div()
+                .text_color(rgb(self.theme.fg[1])).child(image.label.clone())))
+        }
+    }
+
     fn blocks(&self, blocks: &[Block], selection: &SelectableText, next: &mut usize) -> Div {
         div()
             .flex()
             .flex_col()
             .w_full()
             .min_w_0()
-            .gap(theme::SP_2)
+            .gap(theme::SP_3)
             .children(blocks.iter().map(|block| self.block(block, selection, next)))
     }
 
@@ -175,7 +193,9 @@ impl<'a> MarkdownView<'a> {
                 align,
                 rows,
                 widths,
-            } => self.table(align, rows, widths, selection),
+                numeric,
+            } => self.table(align, rows, widths, numeric, selection),
+            Block::Images(images) => self.images(images, &format!("markdown-{id}")),
             Block::Rule => div().my_2().h(px(1.)).bg(rgb(theme.line)),
         };
         div()
@@ -261,34 +281,30 @@ impl<'a> MarkdownView<'a> {
         selection: &SelectableText,
     ) -> Div {
         let theme = self.theme;
-        let copied = text.clone();
         let entity = self.entity.clone();
+        let region = selection.region().clone();
+        let checked = self.copied.as_ref().is_some_and(|(copied, index)| *copied == region && *index == id);
+        let copied = text.clone();
         let toolbar = div()
             .flex()
             .items_center()
             .justify_between()
-            .px_3()
-            .py_1()
+            .px(theme::SP_3)
+            .h(theme::CODE_HEADER_H)
             .border_b_1()
             .border_color(rgb(theme.line))
-            .text_size(theme::TEXT_MICRO)
+            .text_size(theme::TEXT_XS)
             .text_color(rgb(theme.fg[2]))
             .child(language.unwrap_or("コード").to_owned())
-            .child(
-                div()
-                    .id(("copy-code", id))
-                    .px_2()
-                    .rounded(theme::R_SM)
-                    .cursor_pointer()
-                    .hover(move |style| style.bg(rgb(theme.bg[2])).text_color(rgb(theme.fg[0])))
-                    .child("コピー")
-                    .on_click(move |_: &ClickEvent, _, cx| {
-                        let _ = entity.update(cx, |root, cx| {
-                            root.copy_transcript_code(&copied, cx);
-                            cx.notify();
-                        });
-                    }),
-            );
+            .child(crate::ui::button_shell(("copy-code", id), crate::ui::ButtonVariant::Ghost, false, true, theme)
+                .debug_selector(|| "transcript-copy-code".into())
+                .h(theme::CONTROL_SM_H).px(theme::SP_2).gap(theme::SP_1)
+                .text_size(theme::TEXT_XS)
+                .child(crate::ui::icon(if checked { crate::ui::Icon::Check } else { crate::ui::Icon::Copy }, theme::SP_3, theme.fg[1]))
+                .child(if checked { "コピーしました" } else { "コピー" })
+                .on_click(move |_: &ClickEvent, _, cx| {
+                    let _ = entity.update(cx, |root, cx| root.copy_markdown_block(region.clone(), id, &copied, cx));
+                }));
         let mut scroll = div()
             .id(("code-scroll", id))
             .debug_selector(|| "transcript-code".into())
@@ -337,6 +353,7 @@ impl<'a> MarkdownView<'a> {
         align: &[Alignment],
         rows: &[Vec<Arc<Line>>],
         widths: &[f32],
+        numeric: &[bool],
         selection: &SelectableText,
     ) -> Div {
         let theme = self.theme;
@@ -364,7 +381,7 @@ impl<'a> MarkdownView<'a> {
                         div()
                             .flex()
                             .when(i == 0, |header| {
-                                header.bg(rgb(theme.bg[2])).font_weight(FontWeight::BOLD)
+                                header.bg(rgb(theme.bg[2])).font_weight(FontWeight::SEMIBOLD)
                             })
                             .when(i > 0, |row| row.border_t_1().border_color(rgb(theme.line)))
                             .children(row.iter().zip(align.iter().zip(widths)).enumerate().map(
@@ -379,10 +396,9 @@ impl<'a> MarkdownView<'a> {
                                         .when(j > 0, |cell| {
                                             cell.border_l_1().border_color(rgb(theme.line))
                                         })
-                                        .when(*alignment == Alignment::Right, |cell| {
-                                            cell.justify_end()
-                                        })
-                                        .when(*alignment == Alignment::Center, |cell| {
+                                        .when(numeric[j] || *alignment == Alignment::Right, |cell| cell.justify_end())
+                                        .when(numeric[j] && i > 0, |cell| cell.font_family(self.mono.clone()))
+                                        .when(!numeric[j] && *alignment == Alignment::Center, |cell| {
                                             cell.justify_center()
                                         })
                                         .child(self.line(i * align.len() + j, cell, selection, None))

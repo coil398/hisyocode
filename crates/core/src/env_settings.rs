@@ -25,11 +25,11 @@ pub fn load(home: &Path) -> EnvSettings {
 
 pub fn save(home: &Path, settings: &EnvSettings) -> Result<(), String> {
     if looks_secret_key(&settings.env_name) {
-        return Err("機密情報の変数名は保存できない".into());
+        return Err("機密情報の変数名は保存できません".into());
     }
     for key in settings.values.keys() {
         if looks_secret_key(key) {
-            return Err("機密情報の変数名は保存できない".into());
+            return Err("機密情報の変数名は保存できません".into());
         }
     }
     let dest = path(home);
@@ -45,7 +45,7 @@ pub fn save(home: &Path, settings: &EnvSettings) -> Result<(), String> {
 
 pub fn set(home: &Path, key: &str, value: &str) -> Result<EnvSettings, String> {
     if looks_secret_key(key) {
-        return Err("機密情報の変数名は保存できない".into());
+        return Err("機密情報の変数名は保存できません".into());
     }
     let mut settings = load(home);
     if value.trim().is_empty() {

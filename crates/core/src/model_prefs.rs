@@ -86,7 +86,7 @@ pub fn load_from(home: &Path) -> ModelPrefs {
 
 pub fn save_to(home: &Path, prefs: &ModelPrefs) -> Result<(), String> {
     let dest = path(home);
-    let dir = dest.parent().ok_or_else(|| "保存先がない".to_string())?;
+    let dir = dest.parent().ok_or_else(|| "保存先がありません".to_string())?;
     crate::events::ensure_dir(dir).map_err(|e| e.to_string())?;
     let bytes = serde_json::to_vec_pretty(prefs).map_err(|e| e.to_string())?;
     crate::events::save_atomic(dir, &dest, &bytes).map_err(|e| e.to_string())
@@ -107,9 +107,9 @@ fn parse_amount(raw: &str) -> Result<String, String> {
     if trimmed.is_empty() {
         return Err("金額が空".into());
     }
-    let value: f64 = trimmed.parse().map_err(|_| "金額が数字でない".to_string())?;
+    let value: f64 = trimmed.parse().map_err(|_| "金額が数字ではありません".to_string())?;
     if !value.is_finite() || value < 0.0 {
-        return Err("金額が数字でない".into());
+        return Err("金額が数字ではありません".into());
     }
     Ok(trimmed.to_string())
 }

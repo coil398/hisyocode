@@ -27,7 +27,7 @@ pub fn user_text(session: &Session, turn: u32) -> Result<(u32, String), String> 
             }
         }
     }
-    last.ok_or_else(|| "このターンまでにユーザー発話がない".into())
+    last.ok_or_else(|| "このターンまでにユーザー発話がありません".into())
 }
 
 /// 編集する発言と巻き戻しの可否を返す。
@@ -152,7 +152,7 @@ mod tests {
         assert_eq!(got.turn, 0);
         assert_eq!(
             got.conversation.unwrap_err(),
-            "claude は会話の巻き戻しに対応していない"
+            "claude は会話の巻き戻しに対応していません"
         );
         assert_eq!(session.turns.len(), 2);
 
@@ -162,7 +162,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(
             err,
-            "fake に公式の巻き戻し手順がない"
+            "fake に公式の巻き戻し手順がありません"
         );
         assert_eq!(user_text(&session, 5).unwrap().1, "fix typo in the recap");
         assert!(user_text(&session_with(""), 0).is_err());

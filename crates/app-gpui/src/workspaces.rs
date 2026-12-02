@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 #[cfg(test)]
 use std::path::Path;
 
-use gpui::{div, prelude::*, px, rgb, ClickEvent, Context, IntoElement, SharedString, Window};
+use gpui::{div, prelude::*, px, rgb, ClickEvent, Context, Div, IntoElement, SharedString, Window};
 use hisyocode_core::{
     agent::{location::Location, ThreadId},
     sidebar_plugins::SidebarBlock,
@@ -11,7 +11,7 @@ use hisyocode_core::{
 };
 
 use super::{disclosure_icon, ComposerMenu, Focus, PendingConfirm, RootView, RowStatus, SidebarContext};
-use super::sidebar_reorder::{reorder_handle, SidebarItem};
+use super::sidebar_reorder::{drag_handle, reorder_handle, reorder_target, SidebarItem};
 use crate::{
     root::text_input::{input_field, InputField},
     root::toolbar_button,
@@ -55,6 +55,7 @@ fn workspace_button(
 pub(super) fn disclosure_header(
     id: impl Into<gpui::ElementId>,
     theme: Theme,
+    keyboard_navigation: bool,
     cx: &mut Context<RootView>,
     toggle: impl Fn(&mut RootView) -> Result<(), String> + Clone + 'static,
 ) -> gpui::Stateful<gpui::Div> {
@@ -66,7 +67,10 @@ pub(super) fn disclosure_header(
         .border_1()
         .border_color(gpui::transparent_black())
         .hover(move |style| style.bg(rgb(theme.bg[2])))
-        .focus(move |style| style.border_color(rgb(theme.ring)))
+        .when(keyboard_navigation, |header| header.focus(move |style| style.border_color(rgb(theme.ring))))
+        .min_h(crate::theme::CONTROL_SM_H)
+        .transition_colors(crate::theme::MOTION_FAST, crate::theme::ease_out,
+            |cx| !crate::theme::reduce_motion(cx))
         .on_mouse_down(gpui::MouseButton::Left, cx.listener(|root, _, _, _| {
             root.focus = Focus::List;
         }))
@@ -88,6 +92,13 @@ pub(super) fn disclosure_header(
                 cx.stop_propagation();
             }
         }))
+}
+
+pub(super) fn sidebar_count(count: usize, theme: Theme) -> Div {
+    div().flex_shrink_0().pr(crate::theme::SP_2)
+        .font_family(crate::theme::font_mono())
+        .text_size(crate::theme::TEXT_MICRO).text_color(rgb(theme.fg[2]))
+        .child(count.to_string())
 }
 
 pub(super) fn attention_dot(section: &str, theme: Theme) -> gpui::Div {
@@ -254,7 +265,8 @@ impl RootView {
                 if matches!(status, "pinned" | "snoozed") {
                     keys.sort_by_key(|key| statuses.get(key).priority());
                 }
-                result.push((format!("{group}/{status}"), crate::sidebar::Sidebar::section_label(status).into(), keys));
+                let label = if status == "settled" { "応答済み" } else { crate::sidebar::Sidebar::section_label(status) };
+                result.push((format!("{group}/{status}"), label.into(), keys));
             }
         }
         result.extend(empty_remotes);
@@ -319,19 +331,22 @@ impl RootView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let heading = if let Some((count, attention)) = summary {
-            disclosure_header("workspace-heading", theme, cx, Self::toggle_all_workspaces)
+            disclosure_header("workspace-heading", theme, self.keyboard_navigation, cx, Self::toggle_all_workspaces)
                 .debug_selector(|| "workspace-heading".into())
                 .flex().flex_1().items_center().gap_1()
+                .child(disclosure_icon(!self.workspaces.all_collapsed, theme))
                 .child(div().flex_1().child("ワークスペース"))
                 .when(attention, |heading| heading.child(attention_dot("workspaces", theme)))
-                .child(div().flex_shrink_0().px_2().child(count.to_string()))
+                .when(count > 0, |heading| heading.child(sidebar_count(count, theme)))
         } else {
             div().id("workspace-heading")
                 .debug_selector(|| "workspace-heading".into())
                 .flex_1().child("ワークスペース")
         };
-        let heading = reorder_handle(heading, SidebarItem::Block(SidebarBlock::Workspaces), theme, cx);
-        div().id("workspace-read-menu")
+        let item = SidebarItem::Block(SidebarBlock::Workspaces);
+        let heading = drag_handle(heading, item.clone(), "ワークスペース", theme);
+        let header = div().id("workspace-read-menu")
+            .debug_selector(|| "workspace-read-menu".into())
             .flex()
             .justify_between()
             .items_center()
@@ -339,7 +354,7 @@ impl RootView {
             .px_2()
             .py(crate::theme::SP_HALF)
             .flex_shrink_0()
-            .text_size(crate::theme::TEXT_MICRO)
+            .text_size(crate::theme::TEXT_XS)
             .text_color(rgb(theme.fg[1]))
             .child(heading)
             .when(self.workspaces.all_collapsed, |row| row.children(crate::ui::unread_badge(unread, theme)))
@@ -369,7 +384,8 @@ impl RootView {
                         root.ensure_focus(cx).focus(window);
                         cx.notify();
                     })),
-            )
+            );
+        reorder_target(header, item, theme, cx)
     }
 
     pub(super) fn sidebar_group_header(
@@ -388,7 +404,7 @@ impl RootView {
         let selector = format!("section-{group}");
         let toggle_group = group.clone();
         let menu_group = group.clone();
-        let heading = disclosure_header("sidebar-group-name", theme, cx, move |root| match id {
+        let heading = disclosure_header("sidebar-group-name", theme, self.keyboard_navigation, cx, move |root| match id {
                     Some(id) => root.toggle_workspace(id),
                     None => root.toggle_sidebar_section(&toggle_group),
                 })
@@ -401,7 +417,9 @@ impl RootView {
                     .px_1()
                     .py(crate::theme::SP_HALF)
                     .child(disclosure_icon(open, theme))
-                    .child(crate::theme::single_line(name))
+                    .text_size(crate::theme::TEXT_XS)
+                    .text_color(rgb(theme.fg[1]))
+                    .child(crate::theme::single_line(name.clone()).flex_1())
                     .when(attention, |heading| heading.child(attention_dot(&group, theme)))
                     .when(!open, |heading| heading.children(crate::ui::unread_badge(unread, theme)))
                     .on_mouse_down(gpui::MouseButton::Right, cx.listener(move |root, event: &gpui::MouseDownEvent, _, cx| {
@@ -413,7 +431,7 @@ impl RootView {
                         }
                         cx.notify();
                     }));
-        let heading = reorder_handle(heading, SidebarItem::Project { id: group.clone(), pinned }, theme, cx);
+        let heading = reorder_handle(heading, SidebarItem::Project { id: group.clone(), pinned }, name, theme, cx);
         div()
             .id(hover_group.clone())
             .group(hover_group.clone())
@@ -494,9 +512,9 @@ impl RootView {
             sections.iter().find(|(_, _, keys)| keys.contains(&key))
                 .and_then(|(section, _, _)| sidebar_group(section))
         }).filter(|group| group.starts_with("folder:"))
-            .ok_or("フォルダのスレッドを選ぶ")?;
+            .ok_or("フォルダのスレッドを選んでください")?;
         let (_, name, _) = sections.iter().find(|(section, _, _)| section == group)
-            .ok_or("フォルダが見つからない")?;
+            .ok_or("フォルダが見つかりません")?;
         let thread_keys: Vec<_> = sections.iter()
             .filter(|(section, _, _)| sidebar_group(section) == Some(group))
             .flat_map(|(_, _, keys)| keys.iter().cloned())
@@ -510,7 +528,7 @@ impl RootView {
         Ok(())
     }
 
-    fn edit_workspace(&mut self, id: Option<u64>) {
+    pub(super) fn edit_workspace(&mut self, id: Option<u64>) {
         self.close_overlays();
         let draft = id
             .and_then(|id| self.workspaces.get(id))
@@ -530,7 +548,7 @@ impl RootView {
         };
         let mut draft = editor.draft.clone();
         if draft.folder.is_empty() {
-            return Err("フォルダを選ぶ".into());
+            return Err("フォルダを選んでください".into());
         }
         draft.name = draft.name.trim().to_owned();
         if draft.name.is_empty() {
@@ -672,17 +690,17 @@ impl RootView {
         let viewport = window.viewport_size();
         let dialog_height = (viewport.height * 0.92).max(px(400.)).min(viewport.height * 0.96);
         div().id("workspace-editor").absolute().inset_0().occlude()
-            .flex().justify_center().items_center().bg(gpui::rgba((theme.bg[1] << 8) | 0xB3))
+            .flex().justify_center().items_center()
+            .child(crate::ui::scrim("workspace-scrim-motion", theme).absolute().inset_0())
             .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
                 if root.composer_menu.is_some() { root.focus_composer(); }
                 else { root.workspace_editor = None; }
                 cx.notify();
             }))
-            .child(div().id("workspace-editor-panel").debug_selector(|| "workspace-editor-panel".into()).occlude()
-                .flex().flex_col().gap_3().w(px(480.)).max_w(viewport.width * 0.94)
+            .child(crate::ui::surface_motion("workspace-editor-motion", crate::ui::modal_surface(theme).id("workspace-editor-panel").debug_selector(|| "workspace-editor-panel".into()).occlude()
+                .flex().flex_col().gap_3().w(crate::theme::SHEET_W).max_w(viewport.width * 0.94)
                 .max_h(dialog_height).overflow_y_scroll().p_4()
                 .when(browsing, |panel| panel.h(dialog_height).gap_1().py_2())
-                .rounded(crate::theme::R_MD).border_1().border_color(rgb(theme.line_strong)).bg(rgb(theme.card))
                 .on_click(|_, _, cx| cx.stop_propagation())
                 .child(div().flex_shrink_0().font_weight(gpui::FontWeight::SEMIBOLD)
                     .child(if id == 0 { "ワークスペースを追加" } else { "ワークスペースを編集" }))
@@ -703,7 +721,7 @@ impl RootView {
                         .child(input_field(&self.text_input, InputField::WorkspaceName, &draft.name, "名前", cx)),
                 )
                 .child(div().relative().flex_shrink_0()
-                    .child(toolbar_button("workspace-location", &format!("{location} ▾"), "場所を選ぶ", theme)
+                    .child(toolbar_button("workspace-location", &location, "場所を選ぶ", theme).child(crate::ui::icon(Icon::ChevronDown, px(14.), theme.fg[1]))
                         .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
                             root.toggle_composer_menu(ComposerMenu::Location);
                             cx.notify();
@@ -713,7 +731,7 @@ impl RootView {
                     }))
                 .child(div().min_w_0()
                     .when(!picking_main, |field| field.flex_shrink_0())
-                    .child(toolbar_button("workspace-folder", if draft.folder.is_empty() { "フォルダを選ぶ" } else { &draft.folder },
+                    .child(toolbar_button("workspace-folder", if draft.folder.is_empty() { "フォルダを選んでください" } else { &draft.folder },
                         "メインフォルダを選ぶ", theme).max_w_full()
                         .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
                             root.pick_workspace_folder(false);
@@ -727,7 +745,7 @@ impl RootView {
                     .children(draft.additional_folders.iter().enumerate().map(|(index, path)| {
                         div().flex().items_center().gap_2()
                             .child(crate::theme::single_line(path.clone()).flex_1())
-                            .child(toolbar_button(("workspace-extra-remove", index), "×", "追加フォルダを外す", theme)
+                            .child(crate::ui::icon_close_button(("workspace-extra-remove", index), "追加フォルダを外す", theme)
                                 .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
                                     if let Some(editor) = &mut root.workspace_editor {
                                         editor.draft.additional_folders.remove(index);
@@ -766,7 +784,7 @@ impl RootView {
                                 if let Some(editor) = &mut root.workspace_editor { editor.error = Some(error); }
                             }
                             cx.notify();
-                        })))))
+                        })))), crate::theme::MOTION_BASE, crate::theme::MOTION_SHIFT))
             .into_any_element()
     }
 }

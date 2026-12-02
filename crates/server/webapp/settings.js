@@ -1,9 +1,14 @@
 const $ = id => document.getElementById(id);
 
-export function installSettings({ rpc, element, button, error, canPush, loadPush, togglePush, disconnect, activeProject }) {
+export function installSettings({ rpc, element, button, icon, error, canPush, loadPush, togglePush, disconnect, activeProject }) {
   const dialog = $("settings");
   const content = $("settings-content");
   const query = $("settings-search");
+  const nav = $("settings-categories");
+  const underline = element("span", null, "tab-underline");
+  underline.setAttribute("aria-hidden", "true");
+  let tabs;
+  new ResizeObserver(positionUnderline).observe(nav);
   let page = "general";
   let project = "";
   let snapshot;
@@ -29,9 +34,10 @@ export function installSettings({ rpc, element, button, error, canPush, loadPush
           select("textSize", "文字の大きさ", [["small", "小さめ"], ["standard", "標準"], ["large", "大きめ"]]),
         ] },
         { name: "動き", rows: [
-          { id: "shiftEnter", name: "Shift+Enter で送信", description: "オフなら Enter で送信、Shift+Enter で改行",
-            kind: "toggle", value: appearance.get("shiftEnter") },
-          { id: "notifications", name: "通知", description: location.protocol !== "https:" ? "HTTPS 接続で使用できます" :
+          ...(matchMedia("(hover: none) and (pointer: coarse)").matches ? [] : [
+            { id: "shiftEnter", name: "Shift+Enter で送信", kind: "toggle", value: appearance.get("shiftEnter") },
+          ]),
+          { id: "notifications", name: "通知", description: location.protocol !== "https:" ? "HTTPS のときだけ使える" :
             !canPush ? "通知に対応するブラウザーで使えます" : pushProblem?.message || "", kind: "toggle", value: pushEnabled, disabled: !canPush || !loadedPush },
         ] },
       ] },
@@ -178,6 +184,10 @@ export function installSettings({ rpc, element, button, error, canPush, loadPush
         const hit = element("label", null, "settings-switch");
         hit.append(input);
         box.append(hit);
+      } else if (row.kind === "select") {
+        const control = element("span", null, "select-control");
+        control.append(input, icon("chevron-down"));
+        box.append(control);
       } else box.append(input);
     }
     return box;
@@ -188,9 +198,26 @@ export function installSettings({ rpc, element, button, error, canPush, loadPush
     query.value = "";
     render();
     content.scrollTop = 0;
-    const focus = row ? document.getElementById("setting-" + row) : content.querySelector("h3");
+    const tab = nav.querySelector("[aria-current=true]");
+    if (tab) {
+      const padding = parseFloat(getComputedStyle(nav).paddingInlineStart);
+      const start = tab.offsetLeft - padding;
+      const end = tab.offsetLeft + tab.offsetWidth + padding - nav.clientWidth;
+      nav.scrollLeft = Math.min(start, Math.max(end, nav.scrollLeft));
+    }
+    const focus = row ? document.getElementById("setting-" + row) : tab;
     if (row) focus?.scrollIntoView({ block: "nearest" });
     focus?.focus({ preventScroll: true });
+  }
+
+  function positionUnderline() {
+    if (!dialog.open || nav.hidden) return;
+    const tab = nav.querySelector("[aria-current=true]");
+    underline.hidden = !tab;
+    if (tab) {
+      underline.style.setProperty("--tab-start", `${tab.offsetLeft}px`);
+      underline.style.setProperty("--tab-width", `${tab.offsetWidth}px`);
+    }
   }
 
   function projectPicker(projects) {
@@ -205,7 +232,9 @@ export function installSettings({ rpc, element, button, error, canPush, loadPush
       refresh();
     });
     const section = element("div", null, "settings-project");
-    section.append(select);
+    const control = element("span", null, "select-control");
+    control.append(select, icon("chevron-down"));
+    section.append(control);
     const path = projects.find(row => row.id === project)?.path;
     if (path && page === "project") section.append(element("p", path, "settings-description"));
     return section;
@@ -216,34 +245,42 @@ export function installSettings({ rpc, element, button, error, canPush, loadPush
     const search = query.value.trim().toLowerCase();
     const category = categories.find(row => row.id === page);
     const matchProject = page === "project" || page === "general";
-    const data = JSON.stringify([categories.map(({ id, name }) => [id, name]), category, search,
+    const labels = JSON.stringify(categories.map(({ id, name }) => [id, name]));
+    const data = JSON.stringify([labels, category, search,
       search && categories, page, matchProject && [project, snapshot?.projects]]);
     if (data === displayed) return;
     displayed = data;
     const focused = document.activeElement?.id;
-    const nav = $("settings-categories");
     nav.hidden = Boolean(search);
-    nav.replaceChildren(...categories.map(category => {
-      const tab = button(category.name, () => selectPage(category.id), "quiet");
-      tab.setAttribute("aria-current", String(page === category.id));
-      return tab;
-    }));
+    if (labels !== tabs) {
+      tabs = labels;
+      nav.replaceChildren(...categories.map(category => {
+        const tab = button(category.name, () => selectPage(category.id), "quiet");
+        tab.dataset.category = category.id;
+        return tab;
+      }), underline);
+    }
+    for (const tab of nav.querySelectorAll("button")) {
+      tab.setAttribute("aria-current", String(page === tab.dataset.category));
+    }
+    positionUnderline();
     if (search) {
       const results = element("div", null, "settings-results");
       for (const category of categories) for (const group of category.groups) for (const row of group.rows) {
         if (![row.name, row.description, group.name, category.name].some(text => text?.toLowerCase().includes(search))) continue;
         const result = button(null, () => selectPage(category.id, row.id), "quiet");
-        result.append(element("span", row.name), element("span", category.name, "settings-description"));
+        result.append(element("span", row.name), element("span", category.name, "settings-description"), icon("chevron-right"));
         results.append(result);
       }
       content.replaceChildren(results);
     } else {
       const view = element("div", null, "settings-page");
-      const heading = element("h3", category?.name || "");
-      heading.tabIndex = -1;
-      if (category) view.append(heading);
+      view.toggleAttribute("data-enter", dialog.dataset.page !== page);
       if (!snapshot && page === "general") {
-        const loading = element("p", "設定を読み込み中…", "settings-description");
+        const loading = element("p", null, "settings-loading");
+        const spinner = element("span", null, "spinner");
+        spinner.setAttribute("aria-hidden", "true");
+        loading.append(spinner, element("span", "設定を読み込み中", "shimmer"));
         loading.setAttribute("role", "status");
         view.append(loading);
       }
@@ -253,8 +290,10 @@ export function installSettings({ rpc, element, button, error, canPush, loadPush
       if (category) {
         for (const group of category.groups) {
           const section = element("section", null, "settings-group");
-          if (group.name) section.append(element("h4", group.name));
-          section.append(...group.rows.map(rowElement));
+          if (group.name) section.append(element("h3", group.name));
+          const rows = element("div", null, "settings-rows");
+          rows.append(...group.rows.map(rowElement));
+          section.append(rows);
           view.append(section);
         }
       }
@@ -263,6 +302,7 @@ export function installSettings({ rpc, element, button, error, canPush, loadPush
     if (focused?.startsWith("setting-")) {
       document.getElementById(focused)?.focus({ preventScroll: true });
     }
+    dialog.dataset.page = page;
   }
 
   let reading;
@@ -312,6 +352,7 @@ export function installSettings({ rpc, element, button, error, canPush, loadPush
       failedRead = false;
       report(null);
       dialog.showModal();
+      if (document.documentElement.hasAttribute("data-keyboard-nav")) $("settings-back").focus({ preventScroll: true });
       render();
       content.scrollTop = 0;
       refresh();

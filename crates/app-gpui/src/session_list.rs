@@ -259,7 +259,7 @@ pub(crate) fn session_detail(
     let rows = windowed_rows(session, expand_all, find_hit, work_logs, None, plan);
     session_detail_header(session, sessions, cx).child(render_rows(
         session, &rows, true, expand_all, find_hit, find_query, expanded, expanded_reasoning,
-        markdown_cache, &[], live_durations, plan, cx,
+        markdown_cache, &[], live_durations, plan, None, cx,
     ))
 }
 
@@ -270,9 +270,12 @@ pub(crate) enum TranscriptRow {
     Attachments { turn: usize, range: Range<usize> },
     WorkLog { key: WorkLogKey, turn: usize, range: Range<usize>, open: bool },
     WorkMore { key: WorkLogKey, turn: usize, hidden: usize },
+    WorkImages { key: WorkLogKey, turn: usize, range: Range<usize> },
     WorkItem(usize, usize, WorkLogKey),
     History(usize),
 }
+
+pub(crate) type TranscriptAppearance = (usize, usize, bool);
 
 impl TranscriptRow {
     pub(crate) fn same_slot(&self, other: &Self) -> bool {
@@ -281,6 +284,7 @@ impl TranscriptRow {
                 turn == other_turn && range.start == other_range.start,
             (Self::WorkLog { key, .. }, Self::WorkLog { key: other_key, .. })
             | (Self::WorkMore { key, .. }, Self::WorkMore { key: other_key, .. })
+            | (Self::WorkImages { key, .. }, Self::WorkImages { key: other_key, .. })
             | (Self::WorkItem(_, _, key), Self::WorkItem(_, _, other_key)) => key == other_key,
             _ => self == other,
         }
@@ -290,7 +294,7 @@ impl TranscriptRow {
         match self {
             Self::Item(turn, _) | Self::WorkItem(turn, _, _) | Self::History(turn)
             | Self::Attachments { turn, .. } | Self::WorkLog { turn, .. }
-            | Self::WorkMore { turn, .. } => *turn,
+            | Self::WorkMore { turn, .. } | Self::WorkImages { turn, .. } => *turn,
             Self::Pending(_) => usize::MAX,
         }
     }
@@ -303,10 +307,22 @@ impl TranscriptRow {
         }
     }
 
-    pub(crate) fn gap_before(&self) -> gpui::Pixels {
+    pub(crate) fn gap_before(&self, previous: Option<&Self>) -> gpui::Pixels {
         match self {
-            Self::WorkMore { .. } | Self::WorkItem(..) => crate::theme::SP_1,
-            _ => crate::theme::SP_4,
+            Self::WorkMore { .. } | Self::WorkImages { .. } | Self::WorkItem(..) => crate::theme::SP_1,
+            Self::Pending(_) => crate::theme::SP_6,
+            _ if previous.is_some_and(|previous| previous.turn_pos() != self.turn_pos()) => crate::theme::SP_6,
+            _ => crate::theme::SP_3,
+        }
+    }
+
+    pub(crate) fn appearance_key(&self) -> Option<TranscriptAppearance> {
+        match self {
+            Self::Item(turn, item) => Some((*turn, *item, false)),
+            Self::WorkItem(turn, item, _) => Some((*turn, *item, true)),
+            Self::Pending(item) => Some((usize::MAX, *item, false)),
+            Self::Attachments { turn, range } => Some((*turn, range.start, false)),
+            _ => None,
         }
     }
 }
@@ -341,10 +357,10 @@ impl TranscriptPlan {
         let mut work_items = HashMap::new();
         let mut active_work_logs = BTreeSet::new();
         transcript_parts(session, stubs, |part| {
-            if let TranscriptPart::Work { key, turn, range, entries } = &part {
+            if let TranscriptPart::Work { key, turn, entries, .. } = &part {
                 let turn_data = &session.turns[*turn];
-                work_logs.insert(*key, WorkLogPresentation::from_turn(turn_data, range.clone(), entries.iter().map(|&(item, _)| item)));
-                work_items.extend(entries.iter().map(|&(item, _)| ((*turn, item), WorkPresentation::new(turn_data, item))));
+                work_logs.insert(*key, WorkLogPresentation::from_turn(turn_data, entries.iter().map(|&(item, _)| item)));
+                work_items.extend(entries.iter().map(|&(item, _)| ((*turn, item), WorkPresentation::new(turn_data, item, session.cwd.as_deref()))));
                 if turn_data.status.is_active() {
                     active_work_logs.insert(*key);
                 }
@@ -382,7 +398,9 @@ pub(super) fn windowed_rows(
                 t == session.turns[*turn].index && entries.binary_search_by_key(&i, |&(item, _)| item).is_ok()
             });
             let open = hit || state.open.unwrap_or(auto_open || expand_all);
-            rows.push(TranscriptRow::WorkLog { key: *key, turn: *turn, range: range.clone(), open });
+            if !entries.is_empty() {
+                rows.push(TranscriptRow::WorkLog { key: *key, turn: *turn, range: range.clone(), open });
+            }
             if open {
                 let hidden = if auto_open && !hit && !expand_all && !state.show_all {
                     entries.len().saturating_sub(RECENT_WORK_ENTRIES)
@@ -391,6 +409,9 @@ pub(super) fn windowed_rows(
                     rows.push(TranscriptRow::WorkMore { key: *key, turn: *turn, hidden });
                 }
                 rows.extend(entries[hidden..].iter().map(|&(item, key)| TranscriptRow::WorkItem(*turn, item, key)));
+            }
+            if session.turns[*turn].items[range.clone()].iter().any(is_tool_image) {
+                rows.push(TranscriptRow::WorkImages { key: *key, turn: *turn, range: range.clone() });
             }
         }
     };
@@ -448,11 +469,13 @@ pub(crate) fn render_rows(
     pending: &[crate::root::PendingPrompt],
     live_durations: Option<&LiveDurations>,
     plan: Option<&TranscriptPlan>,
+    entrances: Option<(&BTreeMap<TranscriptAppearance, std::time::Instant>, bool)>,
     cx: &mut Context<crate::root::RootView>,
 ) -> gpui::Div {
     let theme = crate::theme::Theme::current();
     let mono = markdown_cache.borrow().monospace(cx);
-    let markdown = crate::transcript_view::MarkdownView::new(session, theme, find_query, mono, cx);
+    let copied = markdown_cache.borrow().copied_code.as_ref().map(|(region, id, _)| (region.clone(), *id));
+    let markdown = crate::transcript_view::MarkdownView::new(session, theme, find_query, mono, local, copied, cx);
     markdown_cache.borrow_mut().begin(ThreadKey::of(session));
     let mut body = div().debug_selector(|| "transcript-rows".into()).flex().flex_col().flex_shrink_0().w_full().min_w_0();
     for (position, row) in rows.iter().enumerate() {
@@ -479,7 +502,7 @@ pub(crate) fn render_rows(
                 };
                 append_turn_item(div(), turn.index, index, item, attachments.as_deref().unwrap_or_default(),
                     theme, find_hit == Some(key), find_query, expanded, interrupted_message_index(turn) == Some(index),
-                    session, &markdown, document.as_deref(), false, cx)
+                    session, &markdown, document.as_deref(), false, turn.status.is_active(), cx)
             }
             TranscriptRow::Pending(id) => {
                 let prompt = pending.iter().find(|prompt| prompt.id == *id).expect("pending transcript row");
@@ -493,7 +516,7 @@ pub(crate) fn render_rows(
                     }).collect());
                 div().debug_selector(|| "pending-user-message".into()).child(append_turn_item(
                     div(), u32::MAX, *id, &prompt.item, &attachments, theme, false, None,
-                    expanded, false, session, &markdown, document.as_deref(), true, cx,
+                    expanded, false, session, &markdown, document.as_deref(), true, false, cx,
                 ))
             }
             TranscriptRow::Attachments { turn, range } => {
@@ -512,7 +535,8 @@ pub(crate) fn render_rows(
                 div().child(message_bubble(
                     true,
                     attachments.len() <= 1,
-                    speaker_row("あなた", None, turn_obj.index, range.start, false, theme, cx),
+                    format!("transcript-message-{}-{}", turn_obj.index, range.start),
+                    message_footer(None, None, turn_obj.index, range.start, false, false, theme, cx),
                     render_attachments(turn_obj.index, range.start, attachments, theme, cx),
                     theme,
                     false,
@@ -525,15 +549,22 @@ pub(crate) fn render_rows(
                 } else {
                     let turn = &session.turns[*turn];
                     let entries = range.clone().filter(|&index| shows_in_detail(&turn.items[index]));
-                    on_demand = WorkLogPresentation::from_turn(turn, range.clone(), entries);
+                    on_demand = WorkLogPresentation::from_turn(turn, entries);
                     &on_demand
                 };
                 div().child(work_log_header(*key, presentation, *open, theme, live_durations, cx))
             }
+            TranscriptRow::WorkImages { key, turn, range } => {
+                let images = session.turns[*turn].items[range.clone()].iter().flat_map(|item| match item {
+                    TurnItem::OutputImages { images, tool: true } => images.as_slice(),
+                    _ => &[],
+                }).cloned().collect::<Vec<_>>();
+                markdown.images(&images, &format!("work-{}", key.element_id()))
+            }
             TranscriptRow::WorkMore { key, hidden, .. } => {
                 let key = *key;
-                div().pl_3().child(disclosure(
-                    format!("work-log-more-{}", key.element_id()), false, "",
+                div().pl(crate::theme::SP_4).child(disclosure(
+                    format!("work-log-more-{}", key.element_id()), false, None,
                     format!("さらに {hidden} 件"), String::new(), theme.fg[1], theme, cx,
                     move |root| root.show_all_work_log_entries(key),
                 ))
@@ -545,13 +576,13 @@ pub(crate) fn render_rows(
                 let presentation = if let Some(presentation) = plan.and_then(|plan| plan.work_items.get(&(*turn_index, *index))) {
                     presentation
                 } else {
-                    on_demand = WorkPresentation::new(turn, *index);
+                    on_demand = WorkPresentation::new(turn, *index, session.cwd.as_deref());
                     &on_demand
                 };
                 let index = *index;
                 let key = (turn.index, index);
                 let hit = find_hit == Some(key);
-                div().pl_3().child(match presentation {
+                div().pl(crate::theme::SP_4).child(match presentation {
                     WorkPresentation::Reasoning { closed_title } => reasoning_block(turn, index, closed_title, hit,
                         find_query, expand_all, expanded_reasoning, theme, cx),
                     WorkPresentation::Tool(tool) => {
@@ -561,7 +592,16 @@ pub(crate) fn render_rows(
                 })
             }
         };
-        body = body.child(content.w_full().min_w_0().when(position > 0, |content| content.pt(row.gap_before())));
+        let content = content.w_full().min_w_0()
+            .when(position > 0, |content| content.pt(row.gap_before(rows.get(position - 1))));
+        if let Some((started, virtualized)) = entrances.and_then(|(entrances, virtualized)|
+            entrances.get(&row.appearance_key()?).map(|started| (*started, virtualized)))
+        {
+            let shift = if virtualized { px(0.) } else { crate::theme::MOTION_SHIFT };
+            body = body.child(crate::ui::timed_appearance(content, started, crate::theme::MOTION_BASE, shift));
+        } else {
+            body = body.child(content);
+        }
     }
     crate::transcript_cache::MarkdownCache::finish(markdown_cache, cx);
     body
@@ -590,6 +630,7 @@ fn append_turn_item<E: ParentElement>(
     markdown: &crate::transcript_view::MarkdownView<'_>,
     message: Option<&crate::transcript_cache::Message>,
     pending: bool,
+    turn_active: bool,
     cx: &mut Context<crate::root::RootView>,
 ) -> E {
     match item {
@@ -599,17 +640,11 @@ fn append_turn_item<E: ParentElement>(
             if let Some((summary, decoded)) = message.and_then(|model| model.system_note.as_ref()) {
                 let expanded = hit || expanded.contains(&key);
                 return body.child(div().w_full().min_w_0()
-                    .child(disclosure(format!("system-note-{turn}-{item_index}"), expanded, "", summary.clone(),
+                    .child(disclosure(format!("system-note-{turn}-{item_index}"), expanded, None, summary.clone(),
                         String::new(), theme.fg[2], theme, cx, move |root| root.toggle_tool(turn, item_index)))
                     .when(expanded, |note| note.child(div().pl_4().text_color(rgb(theme.fg[1]))
                         .child(stacked_text(decoded, theme, find_query)))));
             }
-            let speaker = match (mine, interrupted) {
-                (true, true) => "あなた · 中断",
-                (true, false) => "あなた",
-                (false, true) => "アシスタント · 中断",
-                (false, false) => "アシスタント",
-            };
             let preview = message.is_none().then(|| crate::transcript_cache::plain_preview(text)).flatten();
             let message = message.or(preview.as_ref());
             let short = attachments.len() <= 1 && message.is_some_and(|message| message.short);
@@ -640,24 +675,56 @@ fn append_turn_item<E: ParentElement>(
             let bubble = message_bubble(
                 mine,
                 short,
-                speaker_row(speaker, message.map(|m| m.source.clone()), turn, item_index, editable, theme, cx),
+                format!("transcript-message-{turn}-{item_index}"),
+                message_footer(Some(Arc::<str>::from(text.as_str())), message.map(|m| m.source.clone()), turn, item_index, editable, interrupted, theme, cx),
                 mark_hit(content, hit, theme),
                 theme,
                 pending,
             );
             body.child(selection.with_context_menu(bubble, None))
         }
+        TurnItem::Notice { text } if text == "送信前に圧縮" => {
+            if turn_active {
+                body
+            } else {
+                body.child(div().w_full().min_w(px(0.))
+                    .text_size(crate::theme::TEXT_XS).text_color(rgb(theme.fg[1]))
+                    .child("圧縮しました"))
+            }
+        }
+        TurnItem::Error { class, message } => {
+            let key = (turn, item_index);
+            let open = hit || expanded.contains(&key);
+            let title = match class {
+                ErrorClass::UsageLimit => "利用上限に達しました。リセット後に再試行してください",
+                ErrorClass::Transport => "接続が切れました。接続先を確認してください",
+                ErrorClass::Permission => "操作を許可できません。権限を確認してください",
+                _ => "応答が止まりました。詳細を確認して再試行してください",
+            };
+            let banner = crate::ui::error_banner_shell(theme)
+                .id(("transcript-error", item_index))
+                .debug_selector(|| "transcript-error".into())
+                .child(div().flex_1().min_w_0().child(title))
+                .when(!message.is_empty(), |banner| banner.child(
+                    crate::ui::compact_button(("transcript-error-details", item_index), "詳細",
+                        crate::ui::ButtonVariant::Ghost, open, true, theme)
+                        .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                            root.toggle_tool(turn, item_index);
+                            cx.notify();
+                        }))));
+            body.child(div().when(hit, |row| row.debug_selector(|| "error-search-hit".into()))
+                .child(banner)
+                .when(open && !message.is_empty(), |row| row.child(
+                    crate::ui::error_banner_details(message.clone(), theme))))
+        }
+        TurnItem::OutputImages { images, .. } => body.child(markdown.images(images, &format!("output-{turn}-{item_index}"))),
         other => match item_text(other) {
             Some(text) => body.child(mark_hit(
                 div()
                     .w_full()
                     .min_w(px(0.))
                     .text_size(crate::theme::TEXT_XS)
-                    .text_color(rgb(if matches!(other, TurnItem::Error { .. }) {
-                        theme.danger
-                    } else {
-                        theme.fg[1]
-                    }))
+                    .text_color(rgb(theme.fg[1]))
                     .child(stacked_text(&text, theme, find_query)),
                 hit,
                 theme,
@@ -684,7 +751,8 @@ pub(crate) fn is_short_message(text: &str) -> bool {
 fn message_bubble(
     mine: bool,
     short: bool,
-    header: gpui::Div,
+    group: String,
+    footer: gpui::Div,
     content: gpui::Div,
     theme: crate::theme::Theme,
     pending: bool,
@@ -693,16 +761,15 @@ fn message_bubble(
         .flex()
         .flex_col()
         .gap(crate::theme::SP_1)
-        .max_w(gpui::relative(if mine { 0.88 } else { 1. }))
+        .max_w(gpui::relative(if mine { 0.8 } else { 1. }))
         .min_w(px(0.))
         // 長い発言は幅を決めてから折り返す（縮む箱のままだと高さを狭い幅で測ってしまう）。
-        .when(!short || !mine, |bubble| bubble.w(gpui::relative(if mine { 0.88 } else { 1. })))
+        .when(!short || !mine, |bubble| bubble.w(gpui::relative(if mine { 0.8 } else { 1. })))
         .px(crate::theme::SP_3)
         .py(crate::theme::SP_2)
-        .rounded(crate::theme::R_MD)
+        .rounded(crate::theme::R_LG)
         .text_size(crate::theme::TEXT_BASE)
-        .line_height(gpui::relative(1.55))
-        .child(header)
+        .line_height(gpui::relative(1.6))
         .child(content);
     // 相手の発言は囲まずに本文として置く（カードを重ねない）。自分の発言だけ控えめな面に載せる。
     let bubble = if mine {
@@ -714,14 +781,22 @@ fn message_bubble(
             .border_color(rgb(theme.line))
             .debug_selector(|| "user-message-bubble".into())
     } else {
-        bubble.px(px(0.))
+        bubble.px(px(0.)).py_0().debug_selector(|| "assistant-message".into())
     };
+    // 操作は吹き出しの下に確保した行へ出す（吹き出しの中に重ねると最後の行を隠す）。
     div()
         .flex()
+        .flex_col()
         .w_full()
         .min_w(px(0.))
-        .when(mine, |row| row.justify_end())
-        .child(bubble)
+        .group(group)
+        .child(div()
+            .flex()
+            .w_full()
+            .min_w(px(0.))
+            .when(mine, |row| row.justify_end())
+            .child(bubble))
+        .child(footer)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -731,8 +806,12 @@ enum TimelineSegment {
     Work(Range<usize>),
 }
 
+fn is_tool_image(item: &TurnItem) -> bool {
+    matches!(item, TurnItem::OutputImages { tool: true, .. })
+}
+
 fn is_work(item: &TurnItem) -> bool {
-    tool_view::is_tool(item) || matches!(item, TurnItem::Reasoning { .. })
+    tool_view::is_tool(item) || matches!(item, TurnItem::Reasoning { .. }) || is_tool_image(item)
 }
 
 fn is_attachment(item: &TurnItem) -> bool {
@@ -767,10 +846,10 @@ fn timeline_segments(items: &[TurnItem]) -> impl Iterator<Item = TimelineSegment
         }
         prev_user = false;
         let mut last = first;
-        let mut visible = shows_in_detail(item);
+        let mut visible = shows_in_detail(item) || is_tool_image(item);
         while let Some((index, item)) = items.next_if(|(_, item)| is_work(item)) {
             last = index;
-            visible |= shows_in_detail(item);
+            visible |= shows_in_detail(item) || is_tool_image(item);
         }
         if visible {
             return Some(TimelineSegment::Work(first..last + 1));
@@ -913,6 +992,7 @@ fn render_attachments(
         if *is_image {
             if let Some(file_path) = resolved.clone() {
                 let thumb = div()
+                    .image_cache(crate::ui::file_image_cache(&file_path))
                     .id(SharedString::from(format!("transcript-attachment-{turn}-{item_index}-{index}")))
                     .debug_selector(|| "transcript-attachment-thumb".into())
                     .flex_shrink_0()
@@ -1057,63 +1137,27 @@ pub(super) fn unobserved_work_logs(
 
 const RECENT_WORK_ENTRIES: usize = 4;
 
-fn work_log_header_label(tools: usize, thoughts: usize) -> String {
-    let mut parts = vec!["作業".to_owned()];
-    if tools > 0 {
-        parts.push(format!("ツール {tools} 件"));
-    }
-    if thoughts > 0 {
-        parts.push(format!("思考 {thoughts} 件"));
-    }
-    parts.join(" · ")
-}
-
 struct WorkLogPresentation {
     title: String,
-    summary: String,
-    failed: bool,
+    elapsed: String,
     running_since: Option<u64>,
 }
 
 impl WorkLogPresentation {
-    fn from_turn(turn: &Turn, range: Range<usize>, entries: impl IntoIterator<Item = usize>) -> Self {
-        let active = turn.status.is_active();
-        let mut tools = 0;
-        let mut failed = 0;
-        let mut thoughts = 0;
-        let mut last = None;
+    fn from_turn(turn: &Turn, entries: impl IntoIterator<Item = usize>) -> Self {
+        let (mut tools, mut thoughts) = (0, 0);
         for index in entries {
-            last = Some(index);
             if tool_view::is_tool(&turn.items[index]) {
                 tools += 1;
-                failed += usize::from(matches!(tool_status_in_turn(turn, index),
-                    Some(CommandStatus::Failed(_) | CommandStatus::Rejected)));
             } else {
                 thoughts += 1;
             }
         }
-        let mut title = work_log_header_label(tools, thoughts);
-        if active {
-            let activity = match &turn.items[last.expect("visible work entry")] {
-                TurnItem::Reasoning { .. } => Some("考え中".to_owned()),
-                _ => tool_view::current_activity(turn, range).map(|activity| activity.label(true)),
-            };
-            if let Some(activity) = activity {
-                title.push_str(" · ");
-                title.push_str(&activity);
-            }
-        }
-        let mut summary = Vec::new();
-        if failed > 0 {
-            summary.push(format!("失敗 {failed} 件"));
-        }
-        if let Some((start, end)) = turn.started_at.zip(turn.completed_at) {
-            summary.push(tool_view::elapsed_text(start, end));
-        }
-        Self {
-            title, summary: summary.join(" · "), failed: failed > 0,
-            running_since: turn.started_at.filter(|_| active && turn.completed_at.is_none()),
-        }
+        let title = tool_view::work_log_label(tools, thoughts);
+        let elapsed = turn.started_at.zip(turn.completed_at)
+            .map_or_else(String::new, |(start, end)| tool_view::elapsed_text(start, end));
+        let running_since = turn.started_at.filter(|_| turn.status.is_active() && turn.completed_at.is_none());
+        Self { title, elapsed, running_since }
     }
 }
 
@@ -1125,18 +1169,16 @@ fn work_log_header(
     live_durations: Option<&LiveDurations>,
     cx: &mut Context<crate::root::RootView>,
 ) -> gpui::Stateful<gpui::Div> {
-    let color = if presentation.failed { theme.danger } else { theme.fg[1] };
     disclosure(
-        format!("work-log-{}", key.element_id()), open, "", presentation.title.clone(), presentation.summary.clone(),
-        color, theme, cx,
-        move |root| root.toggle_work_log(key, open),
+        format!("work-log-{}", key.element_id()), open, None, presentation.title.clone(),
+        presentation.elapsed.clone(), theme.fg[1], theme, cx, move |root| root.toggle_work_log(key, open),
     )
     .when_some(presentation.running_since, |row, start| {
-        row.child(div().flex().items_center().gap_1().flex_shrink_0().text_color(rgb(color))
-            .when(presentation.failed, |summary| summary.child("·"))
+        row.child(div().flex_shrink_0().font_family(crate::theme::font_mono())
             .child(live_duration::label(live_durations, start, live_duration::Format::Clock)))
     })
 }
+
 
 fn reasoning_block_heading(active: bool) -> &'static str {
     if active { "考え中" } else { "思考" }
@@ -1160,7 +1202,7 @@ fn reasoning_block(
     let title = if open { reasoning_block_heading(active) } else { closed_title }.to_owned();
     div().w_full().min_w_0()
         .child(disclosure(
-            format!("reasoning-{}-{index}", turn.index), open, "", title, String::new(),
+            format!("reasoning-{}-{index}", turn.index), open, None, title, String::new(),
             theme.fg[1], theme, cx, move |root| root.toggle_reasoning(key),
         ))
         .when(open, |block| block.child(
@@ -1177,7 +1219,7 @@ fn reasoning_block(
         ))
 }
 
-pub(crate) fn session_activity(session: &Session) -> Option<tool_view::Activity<'_>> {
+pub(crate) fn session_activity(session: &Session) -> Option<tool_view::Activity> {
     let turn = session.turns.last().filter(|turn| turn.status.is_active())?;
     tool_view::current_activity(turn, 0..turn.items.len())
 }
@@ -1186,12 +1228,17 @@ pub(crate) fn active_turn_start(session: &Session) -> Option<u64> {
     session.turns.last().filter(|turn| turn.status.is_active())?.started_at
 }
 
-fn tool_kind(item: &TurnItem) -> Option<(&'static str, &'static str)> {
+pub(crate) fn sidebar_completed_at(session: &Session) -> Option<u64> {
+    session.turns.last().and_then(|turn| turn.completed_at).or(session.updated_at)
+}
+
+fn tool_icon(item: &TurnItem) -> Option<crate::ui::Icon> {
+    use crate::ui::Icon;
     match item {
-        TurnItem::Command { .. } => Some((">_", "コマンド")),
-        TurnItem::FileChange { .. } => Some(("±", "ファイル")),
-        TurnItem::McpCall { .. } => Some(("◇", "MCP")),
-        TurnItem::OtherTool { .. } => Some(("·", "ツール")),
+        TurnItem::Command { .. } => Some(Icon::Terminal),
+        TurnItem::FileChange { .. } => Some(Icon::FileDiff),
+        TurnItem::McpCall { .. } => Some(Icon::Settings),
+        TurnItem::OtherTool { .. } => Some(Icon::Activity),
         _ => None,
     }
 }
@@ -1221,50 +1268,44 @@ enum WorkPresentation {
 }
 
 impl WorkPresentation {
-    fn new(turn: &Turn, index: usize) -> Self {
+    fn new(turn: &Turn, index: usize, cwd: Option<&Path>) -> Self {
         if let TurnItem::Reasoning { text } = &turn.items[index] {
             let heading = reasoning_block_heading(turn.status.is_active());
             Self::Reasoning { closed_title: format!("{heading} · {}", tool_view::reasoning_preview(text)) }
         } else {
-            Self::Tool(ToolPresentation::new(turn, index))
+            Self::Tool(ToolPresentation::new(turn, index, cwd))
         }
     }
 }
 
 struct ToolPresentation {
-    icon: &'static str,
-    title: String,
-    preview: String,
+    icon: crate::ui::Icon,
+    activity: tool_view::Activity,
     summary: String,
     tone: crate::theme::StatusTone,
 }
 
 impl ToolPresentation {
-    fn new(turn: &Turn, index: usize) -> Self {
+    fn new(turn: &Turn, index: usize, cwd: Option<&Path>) -> Self {
         use crate::theme::StatusTone;
         let item = &turn.items[index];
         let status = tool_status_in_turn(turn, index);
-        let (icon, kind) = tool_kind(item).expect("tool row");
+        let icon = tool_icon(item).expect("tool row");
+        let activity = tool_view::work_log_activity(turn, index, cwd).expect("tool activity");
         let (label, tone) = match status.as_ref() {
-            Some(CommandStatus::Running) => ("実行中".into(), StatusTone::Running),
+            Some(CommandStatus::Running) => (String::new(), StatusTone::Running),
             Some(CommandStatus::Exited(_) | CommandStatus::Succeeded) => ("成功".into(), StatusTone::Idle),
             Some(CommandStatus::Failed(Some(code))) => (format!("失敗（{code}）"), StatusTone::Error),
             Some(CommandStatus::Failed(None)) => ("失敗".into(), StatusTone::Error),
             Some(CommandStatus::Rejected) => ("拒否".into(), StatusTone::Error),
             Some(CommandStatus::Unknown) | None => (String::new(), StatusTone::Idle),
         };
-        let title = match item {
-            TurnItem::Command { command, .. } => command.clone(),
-            _ => item_text(item).unwrap_or_default(),
-        };
         let summary = match tool_output(item) {
             Some(text) if label.is_empty() => format!("{} 行", text.lines().count()),
             Some(text) => format!("{label} · {} 行", text.lines().count()),
             None => label,
         };
-        let first_line = title.lines().next().filter(|line| !line.is_empty()).unwrap_or(kind);
-        let preview = if title.lines().nth(1).is_some() { format!("{first_line}…") } else { first_line.to_owned() };
-        Self { icon, title, preview, summary, tone }
+        Self { icon, activity, summary, tone }
     }
 }
 
@@ -1286,22 +1327,23 @@ fn tool_row(
 ) -> gpui::Div {
     use crate::theme::StatusTone;
     let item = &turn.items[index];
-    let turn = turn.index;
+    let turn_index = turn.index;
     let color = match tool.tone {
         StatusTone::Running => theme.info,
         StatusTone::Error => theme.danger,
         _ => theme.fg[1],
     };
-    let mut row = div().flex().flex_col().gap_1().w_full().min_w_0().rounded(crate::theme::R_SM)
-        .bg(rgb(theme.log))
+    let mut row = div().flex().flex_col().gap(crate::theme::SP_1).w_full().min_w_0()
         .child(disclosure(
-            format!("tool-toggle-{turn}-{index}"), open, tool.icon, tool.preview.clone(), tool.summary.clone(), color, theme, cx,
-            move |root| root.toggle_tool(turn, index),
-        ));
+            format!("tool-toggle-{turn_index}-{index}"), open, Some(tool.icon), tool.activity.text.clone(),
+            tool.summary.clone(), color, theme, cx, move |root| root.toggle_tool(turn_index, index),
+        ).when(tool.activity.monospace, |label| label.font_family(crate::theme::font_mono())));
     if open {
-        row = row.child(code_block(format!("tool-command-{turn}-{index}"), None, &tool.title, theme, find_query));
+        if let Some(arguments) = tool_view::tool_arguments(turn, index) {
+            row = row.child(code_block(format!("tool-command-{turn_index}-{index}"), None, &arguments, theme, find_query));
+        }
         if let Some(output) = tool_output(item).filter(|output| !output.is_empty()) {
-            row = row.child(code_block(format!("tool-output-{turn}-{index}"), None, output, theme, find_query));
+            row = row.child(code_block(format!("tool-output-{turn_index}-{index}"), None, output, theme, find_query));
         }
     }
     mark_hit(row, hit, theme)
@@ -1310,7 +1352,7 @@ fn tool_row(
 fn disclosure(
     id: String,
     open: bool,
-    icon: &'static str,
+    icon: Option<crate::ui::Icon>,
     title: String,
     summary: String,
     color: u32,
@@ -1321,25 +1363,27 @@ fn disclosure(
     let selector = if id.starts_with("work-log-more-") { "work-log-more" }
         else if id.starts_with("work-log-") { "work-log" }
         else if id.starts_with("reasoning-") { "reasoning-block" }
-        else if icon.is_empty() { "system-note" } else { "tool-row" };
+        else if icon.is_none() { "system-note" } else { "tool-row" };
     div().id(SharedString::from(id))
         .debug_selector(move || selector.into())
         .key_context("tool-disclosure")
         .tab_index(0)
         .cursor_pointer()
         .flex().items_center().gap_2().w_full().min_w_0()
-        .px(crate::theme::SP_2_5).py(crate::theme::SP_1)
+        .px(crate::theme::SP_2_5).py(crate::theme::SP_1).h(crate::theme::CONTROL_SM_H)
         .rounded(crate::theme::R_SM)
         .text_size(crate::theme::TEXT_XS)
         .text_color(rgb(theme.fg[1]))
+        .border_1().border_color(gpui::transparent_black())
         .hover(move |style| style.bg(rgb(theme.bg[2])))
-        .focus(move |style| {
-            style.bg(rgb(theme.bg[2])).text_color(rgb(theme.accent)).text_size(crate::theme::TEXT_XS)
-        })
-        .child(div().flex_shrink_0().child(if open { "▾" } else { "▸" }))
-        .when(!icon.is_empty(), |row| row.child(div().flex_shrink_0().child(icon)))
+        .focus_visible(move |style| style.border_color(rgb(theme.ring)))
+        .transition_colors(crate::theme::MOTION_FAST, crate::theme::ease_out,
+            |cx| !crate::theme::reduce_motion(cx))
+        .child(crate::ui::animated_disclosure_icon(open, px(14.), theme.fg[1]))
+        .children(icon.map(|icon| crate::ui::icon(icon, px(14.), theme.fg[1])))
         .child(crate::theme::single_line(title).flex_1())
         .when(!summary.is_empty(), |row| row.child(div().flex_shrink_0().whitespace_nowrap()
+            .when(selector == "work-log", |value| value.font_family(crate::theme::font_mono()))
             .text_color(rgb(color)).child(SharedString::from(summary))))
         .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
             toggle(root);
@@ -1354,44 +1398,75 @@ fn disclosure(
         }))
 }
 
-fn speaker_row(
-    label: &str,
+fn message_footer(
+    message_text: Option<std::sync::Arc<str>>,
     cited: Option<std::sync::Arc<str>>,
     turn: u32,
     item_index: usize,
     editable: bool,
+    interrupted: bool,
     theme: crate::theme::Theme,
     cx: &mut Context<crate::root::RootView>,
 ) -> gpui::Div {
-    div()
-        .flex()
-        .items_center()
-        .gap_2()
-        .w_full()
-        .min_w(px(0.))
-        .text_size(crate::theme::TEXT_MICRO)
-        .child(speaker_label(label, theme))
-        .when(editable, |row| row.child(div().id(SharedString::from(format!("edit-from-{turn}-{item_index}")))
-            .flex_shrink_0().cursor_pointer().text_color(rgb(theme.fg[2]))
-            .hover(|style| style.text_color(rgb(theme.fg[0])))
-            .child("ここから編集")
+    let group = format!("transcript-message-{turn}-{item_index}");
+    let has_actions = editable || cited.is_some() || message_text.is_some();
+    let spawn_id = SharedString::from(format!("new-thread-from-{turn}-{item_index}"));
+    let button = |label, id: SharedString, glyph| crate::ui::icon_button(
+        id, glyph, label, crate::ui::ButtonVariant::Ghost, false, true, theme,
+    );
+    let actions = div().flex().items_center().justify_end().gap(crate::theme::SP_1)
+        .when(editable, |row| row.child(button("ここから編集", format!("edit-from-{turn}-{item_index}").into(), crate::ui::Icon::Pencil)
+            .debug_selector(|| "transcript-edit-from".into())
             .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
                 root.last_error = root.edit_from_turn(turn).err();
                 cx.notify();
             }))))
-        .when_some(cited, |row, cited| row.child(
-            div()
-                .id(SharedString::from(format!("cite-{turn}-{item_index}")))
-                .flex_shrink_0()
-                .whitespace_nowrap()
-                .text_color(rgb(theme.fg[2]))
-                .hover(|style| style.text_color(rgb(theme.fg[0])))
-                .child(SharedString::from("引用"))
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    this.composer.cite(&hisyocode_core::scan::decode_message_entities(&cited));
-                    this.focus = crate::root::Focus::Composer;
+        .when_some(cited, |row, cited| row.child(button("引用", format!("cite-{turn}-{item_index}").into(), crate::ui::Icon::MessageSquare)
+            .debug_selector(|| "transcript-cite".into())
+            .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                root.composer.cite(&hisyocode_core::scan::decode_message_entities(&cited));
+                root.focus = crate::root::Focus::Composer;
+                cx.notify();
+            }))))
+        .when_some(message_text, |row, text| {
+            let copied = text.clone();
+            row.child(button("コピー", format!("copy-message-{turn}-{item_index}").into(), crate::ui::Icon::Copy)
+                .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                        hisyocode_core::scan::decode_message_entities(&copied).into_owned(),
+                    ));
+                    root.fill.note("コピーしました");
                     cx.notify();
-                })),
+                })))
+                .child(button("サイドセッションに渡す", format!("side-from-{turn}-{item_index}").into(), crate::ui::Icon::MessageCircle)
+                    .debug_selector(|| "transcript-pass-to-side".into())
+                    .on_click({
+                        let text = text.clone();
+                        cx.listener(move |root, _: &ClickEvent, window, cx| {
+                            root.pass_to_side_session(&text);
+                            root.ensure_focus(cx).focus(window);
+                            cx.notify();
+                        })
+                    }))
+                .child(button("新しいスレッド", spawn_id, crate::ui::Icon::Plus)
+                    .debug_selector(|| "transcript-new-thread".into())
+                    .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                        root.last_error = root.open_new_thread_from_message(&text).err();
+                        cx.notify();
+                    })))
+        });
+    div().flex().w_full().min_w(px(0.)).items_center().justify_end().gap_2()
+        .when(has_actions, |row| row.h(crate::theme::CONTROL_SM_H))
+        .when(interrupted, |row| row.child(div().text_size(crate::theme::TEXT_MICRO)
+            .text_color(rgb(theme.fg[2])).child("中断")
+            .debug_selector(|| "transcript-message-interrupted".into())))
+        .when(has_actions, |row| row.child(
+            div().invisible()
+                .group_hover(group.clone(), |style| style.visible())
+                .child(crate::ui::surface_motion(
+                    SharedString::from(group), actions,
+                    crate::theme::MOTION_FAST, px(0.),
+                )),
         ))
 }
 
@@ -1410,15 +1485,6 @@ fn mark_hit(block: gpui::Div, hit: bool, theme: crate::theme::Theme) -> gpui::Di
     }
 }
 
-
-fn speaker_label(label: &str, theme: crate::theme::Theme) -> gpui::Div {
-    div()
-        .flex_1()
-        .min_w(px(0.))
-        .whitespace_nowrap()
-        .text_color(rgb(theme.fg[2]))
-        .child(SharedString::from(label.to_string()))
-}
 
 fn wrapped_line(text: String) -> gpui::Div {
     stacked_text(&text, crate::theme::Theme::current(), None)
@@ -1499,6 +1565,7 @@ fn code_block(
 pub fn shows_in_detail(item: &TurnItem) -> bool {
     match item {
         TurnItem::Reasoning { text } => !text.trim().is_empty(),
+        TurnItem::OutputImages { tool, .. } => !tool,
         TurnItem::Plan { .. } | TurnItem::Subagent { .. } | TurnItem::ProviderSubagent(_)
         | TurnItem::Attachment { .. } | TurnItem::Hook(_) | TurnItem::HookContext(_) => false,
         _ => true,
@@ -1529,7 +1596,7 @@ pub fn item_text(item: &TurnItem) -> Option<String> {
         TurnItem::McpCall { server, tool } => Some(format!("{server} / {tool}")),
         TurnItem::OtherTool { name } => Some(name.clone()),
         TurnItem::Subagent { .. } | TurnItem::ProviderSubagent(_) | TurnItem::Attachment { .. }
-        | TurnItem::Hook(_) | TurnItem::HookContext(_) => None,
+        | TurnItem::Hook(_) | TurnItem::HookContext(_) | TurnItem::OutputImages { .. } => None,
     }
 }
 
@@ -1735,6 +1802,21 @@ pub fn agent_label(kind: &AgentKind) -> String {
     }
 }
 
+pub(crate) fn join_meta(parts: impl IntoIterator<Item = impl AsRef<str>>) -> String {
+    let mut text = String::new();
+    for part in parts {
+        let part = part.as_ref();
+        if part.is_empty() {
+            continue;
+        }
+        if !text.is_empty() {
+            text.push_str(" · ");
+        }
+        text.push_str(part);
+    }
+    text
+}
+
 pub fn repo_label(session: &Session) -> String {
     session
         .cwd
@@ -1769,9 +1851,9 @@ impl RowStatus {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Attention(_) => "要対応",
-            Self::Running => "実行中",
-            Self::Completed => "完了",
+            Self::Attention(_) => hisyocode_core::session::thread_status_label("attention"),
+            Self::Running => hisyocode_core::session::thread_status_label("running"),
+            Self::Completed => hisyocode_core::session::thread_status_label("completed"),
         }
     }
 
@@ -1873,8 +1955,6 @@ pub(crate) fn rollup_status(
         .unwrap_or(own)
 }
 
-pub(crate) const STATUS_SLOT: gpui::Rems = crate::theme::text_units(54.);
-
 pub(crate) fn status_badge(status: RowStatus, theme: crate::theme::Theme) -> gpui::Stateful<gpui::Div> {
     status_badge_label(status, status.label(), theme)
 }
@@ -1893,6 +1973,20 @@ pub(crate) fn status_badge_label(status: RowStatus, label: &'static str, theme: 
         .child(crate::theme::single_line(label).id("status-label")
             .debug_selector(|| "status-label".into()))
         .when_some(status.reason(), |badge, reason| badge.tooltip(crate::theme::tooltip(reason)))
+}
+
+pub(super) fn sidebar_attention(status: RowStatus, theme: crate::theme::Theme) -> gpui::Stateful<gpui::Div> {
+    let color = theme.status_bar(status.tone());
+    div().id("status-badge").flex().items_center().justify_end().flex_shrink_0()
+        .debug_selector(|| "status-badge".into())
+        .gap(crate::theme::SP_1).text_size(crate::theme::TEXT_MICRO)
+        .text_color(rgb(theme.fg[1]))
+        .child(crate::theme::dot(color).id("status-dot")
+            .transition_colors(crate::theme::MOTION_DELIBERATE, crate::theme::ease_out,
+                |cx| !crate::theme::reduce_motion(cx)))
+        .child(crate::theme::single_line(status.label()).id("status-label")
+            .debug_selector(|| "status-label".into()))
+        .tooltip(crate::theme::tooltip(status.text()))
 }
 
 pub fn display_title(session: &Session) -> &str {
@@ -1956,7 +2050,7 @@ pub(crate) fn token_usage_text(usage: &hisyocode_core::session::TokenUsage) -> S
     if usage.reasoning != 0 {
         parts.push(format!("推論 {}", format_exact_tokens(usage.reasoning)));
     }
-    parts.join("・")
+    join_meta(parts)
 }
 
 pub fn context_text(session: &Session) -> String {
@@ -2011,7 +2105,7 @@ impl Render for SessionList {
                     .child(div().truncate().child(display_title(session).to_owned()))
                     .child(div().truncate().text_size(crate::theme::TEXT_MICRO)
                         .text_color(rgb(theme.fg[1]))
-                        .child(format!("{} · {}", repo_label(session), agent_label(&session.agent)))))
+                        .child(join_meta([repo_label(session), agent_label(&session.agent)]))))
                 .child(status_badge(status, theme))
         }))
     }
@@ -2321,11 +2415,31 @@ mod tool_filter_tests {
     }
 
     #[test]
-    fn work_log_header_and_reasoning_heading_omit_zero_counts() {
-        assert_eq!(work_log_header_label(2, 0), "作業 · ツール 2 件");
-        assert_eq!(work_log_header_label(0, 3), "作業 · 思考 3 件");
-        assert_eq!(work_log_header_label(2, 3), "作業 · ツール 2 件 · 思考 3 件");
-        assert_eq!(work_log_header_label(0, 0), "作業");
+    fn work_log_header_has_only_count_and_time_when_running_or_done() {
+        let mut turn = crate::root::test_session("tools", "ツール", TurnStatus::Running).turns.remove(0);
+        turn.items = vec![
+            TurnItem::Reasoning { text: "考えている".into() },
+            TurnItem::OtherTool { name: r#"Monitor {"description":"テスト"}"#.into() },
+            TurnItem::Command {
+                command: "cargo test --workspace".into(),
+                context: Default::default(), exit_code: None, output: None, end: Default::default(),
+            },
+        ];
+        turn.started_at = Some(1000);
+        let active = WorkLogPresentation::from_turn(&turn, 0..3);
+        assert_eq!(active.title, "ツール 2 件");
+        assert_eq!(active.running_since, Some(1000));
+        assert_eq!(tool_view::turn_activity(&turn).text, "cargo test --workspace を実行中");
+        turn.status = TurnStatus::Completed;
+        turn.completed_at = Some(27000);
+        let done = WorkLogPresentation::from_turn(&turn, 0..3);
+        assert_eq!(done.title, "ツール 2 件");
+        assert_eq!(done.elapsed, "0:26");
+        assert_eq!(done.running_since, None);
+    }
+
+    #[test]
+    fn reasoning_heading_uses_the_turn_status() {
         assert_eq!(reasoning_block_heading(true), "考え中");
         assert_eq!(reasoning_block_heading(false), "思考");
     }

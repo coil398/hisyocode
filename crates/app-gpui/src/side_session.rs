@@ -1,0 +1,1035 @@
+//! 右下のサイドセッション。好きな AI で本物のスレッドを立て、小窓のまま話す。
+
+use hisyocode_core::agent::{Availability, StartParams};
+use hisyocode_core::model_catalog::{Model, ModelState};
+use std::path::PathBuf;
+
+use gpui::Pixels;
+use hisyocode_core::session::PermissionMode;
+
+use super::*;
+
+const PANEL_W: f32 = 420.;
+const PANEL_MAX_H: f32 = 600.;
+const LAUNCHER: f32 = 44.;
+/// 一度に添える会話の上限。新しい発言から数える。
+const WATCH_BUDGET: usize = 24 * 1024;
+const CONTEXT_OPEN: &str = "<hisyocode-session-context";
+const CONTEXT_CLOSE: &str = "</hisyocode-session-context>";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SideMenu {
+    Model,
+    Effort,
+    Permission,
+}
+
+struct SideValues {
+    model_id: Option<String>,
+    model: Option<Model>,
+    effort: Option<String>,
+    permission: PermissionMode,
+}
+
+#[derive(Default)]
+pub(crate) struct SideSession {
+    pub(crate) open: bool,
+    pub(crate) provider: Option<ProviderId>,
+    pub(crate) draft: String,
+    thread: Option<ThreadId>,
+    key: Option<ThreadKey>,
+    meta: Option<hisyocode_core::event_replay::ThreadMeta>,
+    session: Option<Session>,
+    events: usize,
+    starting: bool,
+    error: Option<String>,
+    scroll: gpui::ScrollHandle,
+    menu: Option<SideMenu>,
+    /// このサイドスレッドへ添え終えた会話。(会話, 終わったターンの発言数)
+    shared: Option<(ThreadKey, usize)>,
+}
+
+impl SideSession {
+    pub(crate) fn key(&self) -> Option<ThreadKey> {
+        self.key.clone()
+    }
+
+    fn busy(&self) -> bool {
+        self.starting || self.session.as_ref().and_then(|session| session.turns.last())
+            .is_some_and(|turn| turn.status == TurnStatus::Running)
+    }
+
+    fn waiting_approval(&self) -> bool {
+        self.session.as_ref().and_then(|session| session.turns.last())
+            .is_some_and(|turn| turn.status == TurnStatus::WaitingApproval)
+    }
+
+    fn reset(&mut self) {
+        self.thread = None;
+        self.key = None;
+        self.meta = None;
+        self.session = None;
+        self.events = 0;
+        self.starting = false;
+        self.error = None;
+        self.menu = None;
+        self.shared = None;
+    }
+}
+
+/// 添えた会話を表示から外し、どの会話を添えたかだけ返す。
+fn split_context(text: &str) -> (Option<String>, &str) {
+    let Some(rest) = text.strip_prefix(CONTEXT_OPEN) else { return (None, text) };
+    let Some(end) = rest.find(CONTEXT_CLOSE) else { return (None, text) };
+    let title = rest.split_once('>').map(|(attrs, _)| attrs)
+        .and_then(|attrs| attrs.split_once("title=\"")).and_then(|(_, tail)| tail.split_once('"'))
+        .map(|(title, _)| title.replace("&quot;", "\""))
+        .unwrap_or_default();
+    (Some(title), rest[end + CONTEXT_CLOSE.len()..].trim_start())
+}
+
+/// 発言だけを古い順に並べる。2 つ目は終わったターンに入っている発言の数。
+fn session_messages(session: &Session) -> (Vec<(&'static str, String)>, usize) {
+    let mut messages = Vec::new();
+    let mut settled = 0;
+    for turn in &session.turns {
+        for item in &turn.items {
+            match item {
+                TurnItem::UserMessage { text } if !text.trim().is_empty() => messages.push(("ユーザー", text.clone())),
+                TurnItem::AssistantMessage { text } if !text.trim().is_empty() => messages.push(("エージェント", text.clone())),
+                _ => {}
+            }
+        }
+        if !matches!(turn.status, TurnStatus::Running | TurnStatus::WaitingApproval) {
+            settled = messages.len();
+        }
+    }
+    (messages, settled)
+}
+
+/// まだ添えていない発言を、新しい方から予算に収まるだけ選んで文にする。
+fn context_block(title: &str, cwd: Option<&std::path::Path>, messages: &[(&'static str, String)], continued: bool) -> String {
+    let mut picked = Vec::new();
+    let mut bytes = 0;
+    for (role, text) in messages.iter().rev() {
+        let size = role.len() + text.len() + 4;
+        if bytes + size > WATCH_BUDGET && !picked.is_empty() { break; }
+        let text = if size > WATCH_BUDGET {
+            let mut start = text.len().saturating_sub(WATCH_BUDGET - role.len() - 8);
+            while !text.is_char_boundary(start) { start += 1; }
+            format!("…{}", &text[start..])
+        } else { text.clone() };
+        bytes += size.min(WATCH_BUDGET);
+        picked.push((role, text));
+    }
+    let skipped = picked.len() < messages.len();
+    picked.reverse();
+    let mut out = format!("{CONTEXT_OPEN} title=\"{}\">\n", title.replace('"', "&quot;"));
+    out.push_str(if continued {
+        "ユーザーが今開いているセッションの続きです。前に渡した会話のあとに増えた発言だけを載せています。\n"
+    } else {
+        "ユーザーが今開いているセッションの会話です。質問はこの会話を前提にしています。あなたはこのセッションの当事者ではなく、横から見ている立場で答えてください。\n"
+    });
+    out.push_str(&format!("セッション名: {title}\n"));
+    if let Some(cwd) = cwd { out.push_str(&format!("作業フォルダ: {}\n", cwd.display())); }
+    if skipped { out.push_str("（長いので古い発言は省いています）\n"); }
+    for (role, text) in picked {
+        out.push_str(&format!("\n{role}:\n{text}\n"));
+    }
+    out.push_str(CONTEXT_CLOSE);
+    out.push_str("\n\n");
+    out
+}
+
+fn quoted(text: &str) -> String {
+    text.lines().map(|line| format!("> {line}")).collect::<Vec<_>>().join("\n")
+}
+
+impl RootView {
+    pub(crate) fn side_providers(&self) -> Vec<ProviderId> {
+        self.live.providers.iter()
+            .filter(|provider| matches!(provider.availability, Availability::Ready { .. }))
+            .map(|provider| provider.id.clone())
+            .collect()
+    }
+
+    fn side_default_provider(&self) -> Option<ProviderId> {
+        let providers = self.side_providers();
+        let main = self.thread_provider_location().map(|(provider, _)| provider);
+        // 別の AI に聞くための窓なので、今のスレッドと違う AI を先に選ぶ。
+        providers.iter().find(|id| Some(*id) != main.as_ref()).or(providers.first()).cloned()
+    }
+
+    pub(crate) fn open_side_session(&mut self) {
+        self.side.open = true;
+        if self.side.provider.as_ref().is_none_or(|id| !self.side_providers().contains(id)) {
+            self.side.provider = self.fill.prefs.side.provider.as_ref()
+                .filter(|id| self.side_providers().contains(id)).cloned()
+                .or_else(|| self.side_default_provider());
+        }
+        self.focus = Focus::Side;
+    }
+
+    pub(crate) fn close_side_session(&mut self) {
+        self.side.open = false;
+        self.side.menu = None;
+        if self.focus == Focus::Side {
+            self.focus_composer();
+        }
+    }
+
+    pub(crate) fn toggle_side_session(&mut self) {
+        if self.side.open { self.close_side_session() } else { self.open_side_session() }
+    }
+
+    pub(crate) fn choose_side_provider(&mut self, provider: ProviderId) {
+        if self.side.provider.as_ref() != Some(&provider) {
+            self.side.provider = Some(provider);
+            self.side.reset();
+        }
+        self.fill.prefs.side.provider = self.side.provider.clone();
+        self.save_side_prefs();
+        self.focus = Focus::Side;
+    }
+
+    pub(crate) fn toggle_side_watch(&mut self) {
+        self.fill.prefs.side.watch = !self.fill.prefs.side.watch;
+        self.save_side_prefs();
+        self.focus = Focus::Side;
+    }
+
+    /// サイドに見せる、メインで開いている会話。サイド自身のスレッドは除く。
+    fn side_watched_key(&self) -> Option<ThreadKey> {
+        let key = self.displayed_key()?;
+        (self.side.key.as_ref() != Some(&key) && self.sidebar_session(&key).is_some()).then_some(key)
+    }
+
+    /// 送る文の頭に添える会話。添えた分は返り値の 2 つ目で覚える。
+    fn side_watch_context(&self) -> Option<(String, (ThreadKey, usize))> {
+        if !self.fill.prefs.side.watch { return None; }
+        let key = self.side_watched_key()?;
+        let summary = self.sidebar_session(&key)?;
+        let full = self.owned_history_for(summary);
+        let session = full.as_ref().unwrap_or(summary);
+        let (messages, settled) = session_messages(session);
+        let already = self.side.shared.as_ref().filter(|(shared, _)| shared == &key).map(|(_, count)| *count);
+        let fresh = &messages[already.unwrap_or(0).min(messages.len())..];
+        if fresh.is_empty() { return None; }
+        let block = context_block(self.presented_title(session), session.cwd.as_deref(), fresh, already.is_some());
+        Some((block, (key, settled)))
+    }
+
+    pub(crate) fn new_side_session(&mut self) {
+        self.side.reset();
+        self.focus = Focus::Side;
+    }
+
+    /// メインの発言をサイドセッションの入力欄へ引用で渡す。
+    pub(crate) fn pass_to_side_session(&mut self, text: &str) {
+        self.open_side_session();
+        let quote = quoted(&hisyocode_core::scan::decode_message_entities(text));
+        if quote.is_empty() { return; }
+        let draft = &mut self.side.draft;
+        if !draft.is_empty() && !draft.ends_with('\n') { draft.push('\n'); }
+        draft.push_str(&quote);
+        draft.push_str("\n\n");
+    }
+
+    /// メインの入力欄の文をサイドセッションで送る。
+    pub(crate) fn send_draft_to_side_session(&mut self) -> Result<(), String> {
+        let text = self.composer.prompt_text();
+        if text.trim().is_empty() {
+            self.open_side_session();
+            return Ok(());
+        }
+        self.open_side_session();
+        self.side.draft = text;
+        self.send_side_session()?;
+        self.composer.set_draft("");
+        self.composer.attachments.clear();
+        Ok(())
+    }
+
+    pub(crate) fn maximize_side_session(&mut self) -> Result<(), String> {
+        let key = self.side.key().ok_or("まだ始まっていません")?;
+        self.refresh_provisional_owned();
+        self.side.open = false;
+        self.select_key(&key);
+        self.focus_composer();
+        Ok(())
+    }
+
+    fn side_start_params(&self) -> Result<(ProviderId, StartParams), String> {
+        let provider = self.side.provider.clone().ok_or("使える AI がありません")?;
+        let (cwd, location) = self.side_place();
+        let values = self.side_values(&provider, &location);
+        let defaults = self.frame_data().defaults.provider(provider.as_str(), &self.models);
+        let params = StartParams {
+            account_profile: if provider.as_str() == "claude" {
+                hisyocode_core::account_profiles::last_claude(&hisyocode_core::sys::home_dir(), &location)
+            } else {
+                defaults.account.filter(|account| {
+                    !account.is_empty() && location == Location::Native
+                        && hisyocode_core::account_profiles::supported(provider.as_str())
+                })
+            },
+            cwd,
+            additional_folders: Vec::new(),
+            model: values.model_id,
+            permission_mode: values.permission,
+            initial_prompt: None,
+            resume_native_id: None,
+            service_tier: None,
+            fork_from_native_id: None,
+            effort: values.effort,
+            location,
+        };
+        Ok((provider, params))
+    }
+
+    fn side_place(&self) -> (PathBuf, Location) {
+        let selected = self.list.selected_session().filter(|_| self.remote_selected.is_none());
+        match selected.and_then(|session| Some((session.cwd.clone()?, self.live.session_location(session)))) {
+            Some(place) => place,
+            None => match self.fill.prefs.last_folder.as_ref().filter(|last| last.remote.is_none() && !last.cwd.trim().is_empty()) {
+                Some(last) => (PathBuf::from(&last.cwd), last.location.clone()),
+                None => (hisyocode_core::sys::home_dir(), Location::Native),
+            },
+        }
+    }
+
+    fn side_values(&self, provider: &ProviderId, location: &Location) -> SideValues {
+        let saved = self.fill.prefs.side.providers.get(provider.as_str());
+        let defaults = self.frame_data().defaults.provider(provider.as_str(), &self.models);
+        let list = self.models.get(provider.as_str(), location);
+        let saved_id = saved.and_then(|choice| choice.model.clone());
+        let model_id = match (list, saved_id.as_ref()) {
+            (Some(list), Some(id)) if list.models.iter().any(|model| model.matches_id(id)) => Some(id.clone()),
+            (Some(list), _) if list.state != ModelState::Loading => None,
+            _ => saved_id,
+        }.or_else(|| defaults.model.filter(|id| !id.is_empty()));
+        let model = list.and_then(|list| match model_id.as_deref() {
+            Some(id) => list.models.iter().find(|model| model.matches_id(id)),
+            None => list.models.iter().find(|model| model.is_default),
+        }).cloned();
+        let base_effort = saved.and_then(|choice| choice.effort.clone())
+            .or_else(|| defaults.effort.filter(|v| !v.is_empty()));
+        let effort = model.as_ref()
+            .and_then(|model| model.effort_or_default(base_effort.as_deref()).map(str::to_owned))
+            .or(base_effort);
+        let allowed = hisyocode_core::mode_filter::allowed(
+            hisyocode_core::mode_filter::declared_for(provider.as_str()).as_deref(),
+        );
+        let permission = saved.and_then(|choice| choice.permission.clone())
+            .filter(|mode| allowed.contains(mode))
+            .or_else(|| self.fill.prefs.last_permission(provider.as_str()))
+            .or_else(|| self.frame_data().default_permission.clone().filter(|mode| allowed.contains(mode)))
+            .or_else(|| allowed.first().cloned())
+            .unwrap_or(PermissionMode::Supervised);
+        SideValues { model_id, model, effort, permission }
+    }
+
+    fn save_side_prefs(&mut self) {
+        if self.desktop_services {
+            if let Err(error) = self.save_ui_preferences() {
+                self.last_error = Some(error);
+            }
+        }
+    }
+
+    fn update_side_choice(&mut self, update: impl FnOnce(&mut hisyocode_core::ui_prefs::SideProviderChoice)) {
+        let Some(provider) = self.side.provider.as_ref() else { return; };
+        update(self.fill.prefs.side.providers.entry(provider.as_str().to_owned()).or_default());
+        self.save_side_prefs();
+    }
+
+    fn set_side_model(&mut self, model: Option<String>) {
+        let Some(provider) = self.side.provider.clone() else { return; };
+        let (_, location) = self.side_place();
+        let current_effort = self.side_values(&provider, &location).effort;
+        let model_info = self.models.get(provider.as_str(), &location)
+            .and_then(|list| match model.as_deref() {
+                Some(id) => list.models.iter().find(|item| item.matches_id(id)),
+                None => list.models.iter().find(|item| item.is_default),
+            }).cloned();
+        let effort = model_info.as_ref()
+            .and_then(|info| info.effort_or_default(current_effort.as_deref()).map(str::to_owned))
+            .or(current_effort);
+        self.update_side_choice(|choice| {
+            choice.model = model.clone();
+            choice.effort = effort.clone();
+        });
+        if let Some(key) = self.side.key.clone() {
+            if composer_controls::live_model_options(provider.as_str()) {
+                self.save_thread_model_effort(key.clone(), model.clone(), effort.clone());
+                let options = self.turn_options.entry(key).or_default();
+                options.model = model;
+                options.effort = effort;
+            }
+        }
+    }
+
+    fn set_side_effort(&mut self, effort: String) {
+        self.update_side_choice(|choice| choice.effort = Some(effort.clone()));
+        if let Some(key) = self.side.key.clone() {
+            if self.side.provider.as_ref().is_some_and(|provider| composer_controls::live_model_options(provider.as_str())) {
+                let model = self.thread_turn_options(&key).model;
+                self.save_thread_model_effort(key.clone(), model.clone(), Some(effort.clone()));
+                let options = self.turn_options.entry(key).or_default();
+                options.model = model;
+                options.effort = Some(effort);
+            }
+        }
+    }
+
+    fn set_side_permission(&mut self, mode: PermissionMode) {
+        self.update_side_choice(|choice| choice.permission = Some(mode.clone()));
+        if let Some(key) = self.side.key.clone() {
+            self.save_thread_permission(key, mode);
+        }
+    }
+
+    pub(crate) fn send_side_session(&mut self) -> Result<(), String> {
+        let text = self.side.draft.trim().to_string();
+        if text.is_empty() {
+            return Ok(());
+        }
+        let context = self.side_watch_context();
+        let typed = text.clone();
+        let text = match &context {
+            Some((block, _)) => format!("{block}{text}"),
+            None => text,
+        };
+        if let Some((_, shared)) = context { self.side.shared = Some(shared); }
+        let client = self.live.client();
+        if let Some(thread) = self.side.thread.clone() {
+            let options = self.side.key.as_ref().map(|key| self.thread_turn_options(key)).unwrap_or_default();
+            self.side.draft.clear();
+            self.side.error = None;
+            let job = move || -> Result<RemoteCompletion, String> {
+                let sent = LivePanel::send_input_with_options(client.as_ref(), &thread, &text, &[], &options);
+                Ok(Box::new(move |root| {
+                    if let Err(error) = sent {
+                        root.side.shared = None;
+                        if root.side.draft.is_empty() { root.side.draft = typed; }
+                        root.side.error = Some(error);
+                    }
+                    Ok(())
+                }))
+            };
+            return self.run_side_job(job);
+        }
+        let (provider, params) = self.side_start_params()?;
+        self.side.draft.clear();
+        self.side.error = None;
+        self.side.starting = true;
+        let pending = typed;
+        let job = move || -> Result<RemoteCompletion, String> {
+            let started = client.start(&provider, params.clone()).and_then(|thread| {
+                LivePanel::send_input(client.as_ref(), &thread, &text, &[]).map(|()| thread)
+            });
+            Ok(Box::new(move |root| {
+                root.side.starting = false;
+                match started {
+                    Ok(thread) => {
+                        let meta = Self::fresh_thread_meta(&thread, &provider, &params);
+                        let preview = hisyocode_core::event_replay::session_from_events(&thread.0, Some(&meta), &[]);
+                        let key = ThreadKey::of(&preview);
+                        root.save_thread_permission(key.clone(), params.permission_mode);
+                        root.side.key = Some(key);
+                        root.provisional_owned.insert(thread.0.clone(), meta.clone());
+                        root.side.meta = Some(meta);
+                        root.side.thread = Some(thread);
+                        root.drive_side_session();
+                        root.refresh_provisional_owned();
+                    }
+                    Err(error) => {
+                        root.side.shared = None;
+                        if root.side.draft.is_empty() { root.side.draft = pending; }
+                        root.side.error = Some(error);
+                    }
+                }
+                Ok(())
+            }))
+        };
+        self.run_side_job(job)
+    }
+
+    fn run_side_job(&mut self, job: impl FnOnce() -> Result<RemoteCompletion, String> + Send + 'static) -> Result<(), String> {
+        if self.desktop_services {
+            self.local_jobs.push(("side.send", Box::new(job)));
+            Ok(())
+        } else {
+            job()?(self)
+        }
+    }
+
+    /// サイドのスレッドのイベントを読み直す。増えたときだけ true。
+    pub(crate) fn drive_side_session(&mut self) -> bool {
+        let (Some(thread), Some(meta)) = (self.side.thread.clone(), self.side.meta.clone()) else { return false };
+        let Ok(window) = self.live.events_since(&thread, 0) else { return false };
+        if window.events.len() == self.side.events && self.side.session.is_some() {
+            return false;
+        }
+        self.side.events = window.events.len();
+        let mut session = hisyocode_core::event_replay::session_from_events(&thread.0, Some(&meta), &window.events);
+        session.id.0 = thread.0.clone();
+        self.side.session = Some(session);
+        self.side.scroll.scroll_to_bottom();
+        true
+    }
+
+    pub(super) fn side_session_key(&mut self, key: &str) -> Option<Result<(), String>> {
+        if !self.side.open || self.focus != Focus::Side || self.palette.open || self.pending_confirm.is_some() {
+            return None;
+        }
+        match key {
+            "escape" if self.side.menu.is_some() => {
+                self.side.menu = None;
+                Some(Ok(()))
+            }
+            "enter" | "cmd-enter" | "ctrl-enter" if self.side.menu.is_some() => Some(Ok(())),
+            "enter" | "cmd-enter" | "ctrl-enter" => Some(self.send_side_session()),
+            "shift-enter" => {
+                self.type_text("\n");
+                Some(Ok(()))
+            }
+            "escape" => {
+                self.close_side_session();
+                Some(Ok(()))
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn render_side_session(&self, viewport: gpui::Size<Pixels>, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
+        let theme = Theme::current();
+        if self.settings.open || self.usage_page.open {
+            return Vec::new();
+        }
+        let launcher = crate::ui::floating_surface(div()).id("side-session-launcher")
+            .debug_selector(|| "side-session-launcher".into())
+            .absolute().right(crate::theme::SP_4).bottom(crate::theme::SP_4)
+            .size(px(LAUNCHER)).rounded_full().occlude().cursor_pointer()
+            .flex().items_center().justify_center()
+            .bg(rgb(theme.accent))
+            .hover(move |style| style.opacity(0.9))
+            .tooltip(crate::theme::tooltip(if self.side.open { "サイドセッションをしまう" } else { "サイドセッション" }))
+            .child(icon(if self.side.open { Icon::X } else { Icon::MessageCircle }, px(20.), theme.on_accent))
+            .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
+                root.toggle_side_session();
+                root.ensure_focus(cx).focus(window);
+                cx.notify();
+            }));
+        let mut layers = Vec::new();
+        if self.side.open {
+            let height = (viewport.height - px(LAUNCHER + 48.)).min(px(PANEL_MAX_H)).max(px(240.));
+            let width = (viewport.width - px(32.)).min(px(PANEL_W));
+            layers.push(div().absolute().right(crate::theme::SP_4).bottom(px(LAUNCHER + 24.))
+                .child(crate::ui::surface_motion("side-session-motion",
+                    self.render_side_panel(width, height, theme, cx), crate::theme::MOTION_BASE, crate::theme::MOTION_SHIFT))
+                .into_any_element());
+        }
+        layers.push(launcher.into_any_element());
+        layers
+    }
+
+    fn render_side_panel(&self, width: Pixels, height: Pixels, theme: Theme, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let has_thread = self.side.thread.is_some();
+        let place = self.side_place().0;
+        let folder = place.file_name().and_then(|part| part.to_str()).unwrap_or_default().to_owned();
+        let header = div().flex().items_center().gap(crate::theme::SP_1).px(crate::theme::SP_3).py(crate::theme::SP_2)
+            .border_b_1().border_color(rgb(theme.line))
+            .child(crate::theme::single_line("サイドセッション").flex_1().min_w_0()
+                .text_size(crate::theme::TEXT_SM).font_weight(gpui::FontWeight::MEDIUM))
+            .child(crate::theme::single_line(folder).id("side-session-folder")
+                .text_size(crate::theme::TEXT_XS).text_color(rgb(theme.fg[1]))
+                .tooltip(crate::theme::tooltip(place.display().to_string())))
+            .child(icon_button("side-session-new", Icon::Plus, "新しいスレッド", ButtonVariant::Ghost, false, has_thread, theme)
+                .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
+                    root.new_side_session();
+                    root.ensure_focus(cx).focus(window);
+                    cx.notify();
+                })))
+            .child(icon_button("side-session-maximize", Icon::Maximize2, "最大化", ButtonVariant::Ghost, false, has_thread, theme)
+                .debug_selector(|| "side-session-maximize".into())
+                .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
+                    root.last_error = root.maximize_side_session().err();
+                    root.ensure_focus(cx).focus(window);
+                    cx.notify();
+                })))
+            .child(icon_button("side-session-close", Icon::Minus, "しまう", ButtonVariant::Ghost, false, true, theme)
+                .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
+                    root.close_side_session();
+                    root.ensure_focus(cx).focus(window);
+                    cx.notify();
+                })));
+        let providers = self.side_providers();
+        let chips = div().id("side-session-providers").flex().flex_wrap().gap(crate::theme::SP_1)
+            .px(crate::theme::SP_3).py(crate::theme::SP_2)
+            .when(providers.is_empty(), |row| row.child(div().text_size(crate::theme::TEXT_XS)
+                .text_color(rgb(theme.fg[1])).child("使える AI がありません")))
+            .children(providers.into_iter().map(|provider| {
+                let selected = self.side.provider.as_ref() == Some(&provider);
+                let id = provider.0.clone();
+                crate::ui::button_shell(SharedString::from(format!("side-provider-{id}")), ButtonVariant::Secondary, selected, true, theme)
+                    .h(crate::theme::CONTROL_SM_H).px(crate::theme::SP_2).text_size(crate::theme::TEXT_XS)
+                    .children(crate::ui::provider_logo(&id, px(14.)))
+                    .child(crate::theme::single_line(crate::live::provider_label(&id).to_owned()).text_size(crate::theme::TEXT_XS))
+                    .on_click(cx.listener(move |root, _: &ClickEvent, window, cx| {
+                        root.choose_side_provider(provider.clone());
+                        root.ensure_focus(cx).focus(window);
+                        cx.notify();
+                    }))
+            }));
+        let focused = self.focus == Focus::Side;
+        let controls = self.render_side_controls(theme, cx);
+        let input = div().p(crate::theme::SP_2).border_t_1().border_color(rgb(theme.line)).child(
+            crate::ui::input_shell("side-session-field", focused, false, theme)
+                .flex().items_end().gap(crate::theme::SP_1).px(crate::theme::SP_2).py(crate::theme::SP_1_5)
+                .child(div().flex_1().min_w_0().max_h(px(120.)).overflow_hidden()
+                    .child(input_field(&self.text_input, InputField::Side,
+                        &self.side.draft, "指示を入力", cx)))
+                .child(icon_button("side-session-send", Icon::Send, "送信", ButtonVariant::Primary, false,
+                    !self.side.draft.trim().is_empty() && self.side.provider.is_some(), theme)
+                    .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
+                        root.last_error = root.send_side_session().err();
+                        root.ensure_focus(cx).focus(window);
+                        cx.notify();
+                    })))
+                .on_mouse_down(gpui::MouseButton::Left, cx.listener(|root, _: &gpui::MouseDownEvent, window, cx| {
+                    root.focus = Focus::Side;
+                    root.ensure_focus(cx).focus(window);
+                    cx.notify();
+                })),
+        );
+        crate::ui::popover_surface(theme).w(width).h(height).flex().flex_col().overflow_hidden()
+            .id("side-session-panel").debug_selector(|| "side-session-panel".into())
+            .child(header)
+            .child(chips)
+            .child(controls)
+            .child(self.render_side_watch(theme, cx))
+            .child(div().id("side-session-body").flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.side.scroll)
+                .px(crate::theme::SP_3).py(crate::theme::SP_2)
+                .child(self.render_side_transcript(theme, cx)))
+            .child(input)
+    }
+
+    fn render_side_watch(&self, theme: Theme, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let on = self.fill.prefs.side.watch;
+        let title = self.side_watched_key().and_then(|key| self.sidebar_session(&key))
+            .map(|session| self.presented_title(session).to_owned());
+        let detail = match (&title, on) {
+            (Some(title), _) => title.clone(),
+            (None, true) => "開いているセッションがありません".into(),
+            (None, false) => String::new(),
+        };
+        div().id("side-session-watch").debug_selector(|| "side-session-watch".into())
+            .flex().items_center().gap(crate::theme::SP_2).px(crate::theme::SP_3).pb(crate::theme::SP_2)
+            .cursor_pointer()
+            .child(crate::ui::toggle_switch("side-watch-switch", "開いているセッションを見る", on, theme))
+            .child(crate::theme::single_line("開いているセッションを見る").flex_shrink_0().text_size(crate::theme::TEXT_XS))
+            .child(crate::theme::single_line(detail).flex_1().min_w_0()
+                .text_size(crate::theme::TEXT_XS).text_color(rgb(theme.fg[1])))
+            .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
+                root.toggle_side_watch();
+                root.ensure_focus(cx).focus(window);
+                cx.notify();
+            }))
+    }
+
+    fn render_side_controls(&self, theme: Theme, cx: &mut Context<Self>) -> gpui::Div {
+        let Some(provider) = self.side.provider.as_ref() else { return div(); };
+        let (_, location) = self.side_place();
+        let values = self.side_values(provider, &location);
+        let catalog = self.models.get(provider.as_str(), &location);
+        let mut row = div().flex().gap(crate::theme::SP_1).px(crate::theme::SP_3).pb(crate::theme::SP_1);
+
+        let model_label = values.model.as_ref().map(|model| model.display_name().to_owned())
+            .or_else(|| values.model_id.clone()).unwrap_or_else(|| "モデル".into());
+        let model_menu = if let Some(list) = catalog {
+            if list.state == ModelState::Loading {
+                vec![crate::ui::menu_row("side-model-loading", None, "読み込み中", false, false, theme)]
+            } else if list.models.is_empty() {
+                vec![crate::ui::menu_row("side-model-failure", None,
+                    list.failure_label().unwrap_or_else(|| "モデル一覧が空".into()), false, false, theme)]
+            } else {
+                list.models.iter().enumerate().map(|(index, model)| {
+                    let id = model.id.clone();
+                    crate::ui::menu_row(("side-model", index), None, model.display_name().to_owned(),
+                        values.model_id.as_deref().is_some_and(|current| model.matches_id(current)), true, theme)
+                        .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                            root.set_side_model(Some(id.clone()));
+                            root.side.menu = None;
+                            cx.notify();
+                        }))
+                }).collect()
+            }
+        } else {
+            vec![crate::ui::menu_row("side-model-loading", None, "読み込み中", false, false, theme)]
+        };
+        row = row.child(
+            crate::ui::compact_button("side-model-button", &model_label, ButtonVariant::Secondary,
+                self.side.menu == Some(SideMenu::Model), true, theme)
+                .relative().child(icon(Icon::ChevronDown, px(14.), theme.fg[1]))
+                .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
+                    root.side.menu = if root.side.menu == Some(SideMenu::Model) { None } else { Some(SideMenu::Model) };
+                    cx.notify();
+                }))
+                .when(self.side.menu == Some(SideMenu::Model), |button| {
+                    button.child(crate::ui::trigger_popover(
+                        gpui::Corner::BottomLeft,
+                        crate::ui::popover_surface(theme).id("side-model-menu").w(crate::theme::MENU_W_MIN)
+                            .p(crate::theme::SP_1).flex().flex_col().overflow_y_scroll()
+                            .on_mouse_down_out(cx.listener(|root, _: &gpui::MouseDownEvent, _, cx| {
+                                root.side.menu = None;
+                                cx.notify();
+                            }))
+                            .children(model_menu),
+                        None,
+                    ))
+                }),
+        );
+
+        if let Some(model) = values.model.as_ref().filter(|model| !model.efforts.is_empty()) {
+            let effort_id = values.effort.clone().unwrap_or_default();
+            let effort_label = if effort_id.is_empty() { "思考量".into() } else { model.effort_label(&effort_id).to_owned() };
+            let effort_rows = model.efforts.iter().enumerate().map(|(index, effort)| {
+                let effort = effort.clone();
+                let label = model.effort_label(&effort).to_owned();
+                crate::ui::menu_row(("side-effort", index), None, label, effort == effort_id, true, theme)
+                    .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                        root.set_side_effort(effort.clone());
+                        root.side.menu = None;
+                        cx.notify();
+                    }))
+            }).collect::<Vec<_>>();
+            row = row.child(
+                crate::ui::compact_button("side-effort-button", &effort_label, ButtonVariant::Secondary,
+                    self.side.menu == Some(SideMenu::Effort), true, theme)
+                    .relative().child(icon(Icon::ChevronDown, px(14.), theme.fg[1]))
+                    .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
+                        root.side.menu = if root.side.menu == Some(SideMenu::Effort) { None } else { Some(SideMenu::Effort) };
+                        cx.notify();
+                    }))
+                    .when(self.side.menu == Some(SideMenu::Effort), |button| {
+                        button.child(crate::ui::trigger_popover(
+                            gpui::Corner::BottomLeft,
+                            crate::ui::popover_surface(theme).id("side-effort-menu").w(crate::theme::MENU_W_MIN)
+                                .p(crate::theme::SP_1).flex().flex_col()
+                                .on_mouse_down_out(cx.listener(|root, _: &gpui::MouseDownEvent, _, cx| {
+                                    root.side.menu = None;
+                                    cx.notify();
+                                }))
+                                .children(effort_rows),
+                            None,
+                        ))
+                    }),
+            );
+        }
+
+        let allowed = hisyocode_core::mode_filter::allowed(
+            hisyocode_core::mode_filter::declared_for(provider.as_str()).as_deref(),
+        );
+        let permission_label = crate::composer::permission_label(Some(provider.as_str()), &values.permission);
+        let permission_rows = allowed.iter().enumerate().map(|(index, mode)| {
+            let mode = mode.clone();
+            let label = crate::composer::permission_label(Some(provider.as_str()), &mode);
+            crate::ui::menu_row(("side-permission", index), None, label, mode == values.permission, true, theme)
+                .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                    root.set_side_permission(mode.clone());
+                    root.side.menu = None;
+                    cx.notify();
+                }))
+        }).collect::<Vec<_>>();
+        row.child(
+            crate::ui::compact_button("side-permission-button", permission_label, ButtonVariant::Secondary,
+                self.side.menu == Some(SideMenu::Permission), true, theme)
+                .relative().child(icon(Icon::ChevronDown, px(14.), theme.fg[1]))
+                .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
+                    root.side.menu = if root.side.menu == Some(SideMenu::Permission) { None } else { Some(SideMenu::Permission) };
+                    cx.notify();
+                }))
+                .when(self.side.menu == Some(SideMenu::Permission), |button| {
+                    button.child(crate::ui::trigger_popover(
+                        gpui::Corner::BottomLeft,
+                        crate::ui::popover_surface(theme).id("side-permission-menu").w(crate::theme::MENU_W_MIN)
+                            .p(crate::theme::SP_1).flex().flex_col()
+                            .on_mouse_down_out(cx.listener(|root, _: &gpui::MouseDownEvent, _, cx| {
+                                root.side.menu = None;
+                                cx.notify();
+                            }))
+                            .children(permission_rows),
+                        None,
+                    ))
+                }),
+        )
+    }
+
+    fn render_side_transcript(&self, theme: Theme, cx: &mut Context<Self>) -> gpui::Div {
+        let column = div().flex().flex_col().gap(crate::theme::SP_2).text_size(crate::theme::TEXT_SM);
+        let note = |text: String| div().text_size(crate::theme::TEXT_XS).text_color(rgb(theme.fg[1])).child(text);
+        let Some(session) = &self.side.session else {
+            let mut column = column;
+            if self.side.starting {
+                column = column.child(note("起動中…".into()));
+            }
+            return column.children(self.side.error.clone().map(|error| div().text_size(crate::theme::TEXT_XS)
+                .text_color(rgb(theme.danger)).child(error)));
+        };
+        let mut column = column;
+        for turn in &session.turns {
+            let mut tools = 0;
+            for item in &turn.items {
+                match item {
+                    TurnItem::UserMessage { text } => {
+                        let (watched, text) = split_context(text);
+                        if let Some(title) = watched {
+                            let label = if title.is_empty() { "開いているセッションを添えました".to_owned() }
+                                else { format!("「{title}」を添えました") };
+                            column = column.child(div().flex().justify_end().child(note(label)));
+                        }
+                        column = column.child(div().flex().justify_end().child(
+                            div().max_w(px(PANEL_W * 0.8)).px(crate::theme::SP_2_5).py(crate::theme::SP_1_5)
+                                .rounded(crate::theme::R_MD).bg(rgb(theme.bg[2])).child(text.to_owned())));
+                    }
+                    TurnItem::AssistantMessage { text } => {
+                        if tools > 0 {
+                            column = column.child(note(format!("ツール {tools} 件")));
+                            tools = 0;
+                        }
+                        column = column.child(div().child(text.clone()));
+                    }
+                    TurnItem::Error { message, .. } => {
+                        column = column.child(div().text_size(crate::theme::TEXT_XS).text_color(rgb(theme.danger)).child(message.clone()));
+                    }
+                    TurnItem::Command { .. } | TurnItem::FileChange { .. } | TurnItem::McpCall { .. }
+                    | TurnItem::OtherTool { .. } => tools += 1,
+                    _ => {}
+                }
+            }
+            if tools > 0 {
+                column = column.child(note(format!("ツール {tools} 件")));
+            }
+        }
+        if self.side.waiting_approval() {
+            column = column.child(div().flex().items_center().gap(crate::theme::SP_2)
+                .child(note("許可を待っています".into()))
+                .child(crate::ui::compact_button("side-session-approve", "最大化して答える", ButtonVariant::Secondary, false, true, theme)
+                    .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
+                        root.last_error = root.maximize_side_session().err();
+                        root.ensure_focus(cx).focus(window);
+                        cx.notify();
+                    }))));
+        } else if self.side.busy() {
+            column = column.child(note("考え中…".into()));
+        }
+        column.children(self.side.error.clone().map(|error| div().text_size(crate::theme::TEXT_XS)
+            .text_color(rgb(theme.danger)).child(error)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fake_root() -> RootView {
+        let mut root = RootView::new();
+        root.live = LivePanel::fake(hisyocode_core::agent::FakeScript::new("side-native"));
+        root.live.refresh();
+        root
+    }
+
+    #[test]
+    fn side_session_starts_a_real_thread_and_maximizes_into_it() {
+        let mut root = fake_root();
+        root.dispatch("side.toggle").unwrap();
+        assert!(root.side.open);
+        assert_eq!(root.focus, Focus::Side);
+        assert_eq!(root.input_target(), Some(InputField::Side));
+        assert!(root.side.provider.is_some());
+
+        root.type_text("調べて");
+        assert_eq!(root.side.draft, "調べて");
+        root.handle_key("enter").unwrap();
+        assert!(root.side.draft.is_empty());
+        let key = root.side.key().expect("thread started");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !root.side.session.as_ref().is_some_and(|session| session.turns.iter()
+            .flat_map(|turn| &turn.items)
+            .any(|item| matches!(item, TurnItem::UserMessage { text } if text == "調べて")))
+        {
+            assert!(std::time::Instant::now() < deadline, "side transcript never showed the prompt");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            root.drive_side_session();
+        }
+
+        root.maximize_side_session().unwrap();
+        assert!(!root.side.open);
+        assert_eq!(root.selected_key(), Some(key));
+    }
+
+    #[test]
+    fn main_messages_and_drafts_flow_into_the_side_session() {
+        let mut root = fake_root();
+        root.pass_to_side_session("ここを設定してください\n手順は2つ");
+        assert!(root.side.open);
+        assert_eq!(root.side.draft, "> ここを設定してください\n> 手順は2つ\n\n");
+
+        root.close_side_session();
+        root.composer.set_draft("別の AI でやって");
+        root.dispatch("side.sendDraft").unwrap();
+        assert!(root.side.open);
+        assert!(root.composer.draft.is_empty());
+        assert!(root.side.key().is_some());
+    }
+
+    #[test]
+    fn escape_closes_the_side_session_and_returns_to_the_composer() {
+        let mut root = fake_root();
+        root.open_side_session();
+        root.handle_key("escape").unwrap();
+        assert!(!root.side.open);
+        assert_eq!(root.focus, Focus::Composer);
+    }
+
+    #[test]
+    fn escape_in_the_side_session_keeps_the_new_thread_open() {
+        let mut root = fake_root();
+        root.open_new_thread().unwrap();
+        root.open_side_session();
+        root.handle_key("escape").unwrap();
+        assert!(!root.side.open);
+        assert!(root.new_thread.open);
+    }
+
+    #[test]
+    fn side_choices_flow_into_start_params() {
+        let mut root = fake_root();
+        let provider = root.side_providers()[0].clone();
+        root.choose_side_provider(provider.clone());
+        root.new_side_session();
+        let permission = hisyocode_core::mode_filter::allowed(
+            hisyocode_core::mode_filter::declared_for(provider.as_str()).as_deref(),
+        )[0].clone();
+        root.fill.prefs.side.providers.insert(provider.as_str().into(), hisyocode_core::ui_prefs::SideProviderChoice {
+            model: Some("side-model-choice".into()),
+            effort: Some("high".into()),
+            permission: Some(permission.clone()),
+        });
+        let (_, params) = root.side_start_params().unwrap();
+        assert_eq!(params.model.as_deref(), Some("side-model-choice"));
+        assert_eq!(params.effort.as_deref(), Some("high"));
+        assert_eq!(params.permission_mode, permission);
+    }
+
+    #[test]
+    fn side_permission_changes_are_saved_for_the_started_thread() {
+        let mut root = fake_root();
+        root.open_side_session();
+        let provider = root.side.provider.clone().unwrap();
+        root.side.draft = "start".into();
+        root.send_side_session().unwrap();
+        let key = root.side.key().expect("thread started");
+        let permission = hisyocode_core::mode_filter::allowed(
+            hisyocode_core::mode_filter::declared_for(provider.as_str()).as_deref(),
+        )[0].clone();
+        root.set_side_permission(permission.clone());
+        assert_eq!(root.thread_turn_options(&key).permission_mode, Some(permission));
+    }
+
+    #[test]
+    fn escape_closes_an_open_side_menu_without_closing_the_panel() {
+        let mut root = fake_root();
+        root.open_side_session();
+        root.side.menu = Some(SideMenu::Model);
+        root.handle_key("escape").unwrap();
+        assert_eq!(root.side.menu, None);
+        assert!(root.side.open);
+    }
+
+    #[test]
+    fn saved_side_provider_is_selected_when_reopening() {
+        let mut root = fake_root();
+        let provider = root.side_providers()[0].clone();
+        root.fill.prefs.side.provider = Some(provider.clone());
+        root.side.provider = None;
+        root.open_side_session();
+        assert_eq!(root.side.provider, Some(provider));
+    }
+
+    fn last_side_prompt(root: &mut RootView, needle: &str) -> String {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            root.drive_side_session();
+            let found = root.side.session.as_ref().and_then(|session| session.turns.iter()
+                .flat_map(|turn| &turn.items)
+                .filter_map(|item| match item { TurnItem::UserMessage { text } if text.contains(needle) => Some(text.clone()), _ => None })
+                .last());
+            if let Some(text) = found { return text; }
+            assert!(std::time::Instant::now() < deadline, "side prompt never arrived: {needle}");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn watching_attaches_the_open_session_once_and_then_only_new_messages() {
+        let mut row = super::super::tests::session("watched", "設定の相談", TurnStatus::Completed);
+        row.turns[0].items = vec![
+            TurnItem::UserMessage { text: "ポートを変えたい".into() },
+            TurnItem::AssistantMessage { text: "config.toml の port を 8080 にしてください".into() },
+        ];
+        let mut root = RootView::with_sessions(vec![row]);
+        root.live = LivePanel::fake(hisyocode_core::agent::FakeScript::new("side-native"));
+        root.live.refresh();
+        root.list.select(0);
+        root.open_side_session();
+        root.toggle_side_watch();
+        assert!(root.fill.prefs.side.watch);
+
+        root.side.draft = "これあってる？".into();
+        root.send_side_session().unwrap();
+        let first = last_side_prompt(&mut root, "これあってる？");
+        assert!(first.contains("port を 8080"), "{first}");
+        assert!(first.contains("設定の相談"), "{first}");
+        let (title, shown) = split_context(&first);
+        assert_eq!(title.as_deref(), Some("設定の相談"));
+        assert_eq!(shown, "これあってる？");
+
+        assert!(root.side_watch_context().is_none(), "nothing new to attach");
+
+        let key = root.displayed_key().unwrap();
+        let index = root.list.index_of(&key).unwrap();
+        root.list.sessions[index].turns[0].items.push(TurnItem::AssistantMessage { text: "再起動も必要です".into() });
+        let (block, _) = root.side_watch_context().expect("new message attached");
+        assert!(block.contains("再起動も必要です"), "{block}");
+        assert!(!block.contains("port を 8080"), "{block}");
+        assert!(block.contains("増えた発言だけ"), "{block}");
+    }
+
+    #[test]
+    fn context_block_keeps_the_newest_messages_within_budget() {
+        let big = "あ".repeat(WATCH_BUDGET);
+        let messages = vec![("ユーザー", "最初の質問".to_owned()), ("エージェント", big), ("ユーザー", "最新".to_owned())];
+        let block = context_block("t", None, &messages, false);
+        assert!(block.contains("最新"));
+        assert!(!block.contains("最初の質問"));
+        assert!(block.contains("古い発言は省いています"));
+    }
+
+    #[gpui::test]
+    fn launcher_opens_the_floating_panel(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| fake_root());
+        cx.simulate_resize(gpui::size(px(1200.), px(800.)));
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        let launcher = cx.debug_bounds("side-session-launcher").expect("launcher drawn");
+        assert!(launcher.origin.x > px(1100.) && launcher.origin.y > px(700.), "{launcher:?}");
+        assert!(cx.debug_bounds("side-session-panel").is_none());
+        cx.simulate_click(launcher.center(), gpui::Modifiers::none());
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        assert!(view.read_with(cx, |root, _| root.side.open));
+        let panel = cx.debug_bounds("side-session-panel").expect("panel drawn");
+        assert!(panel.right() <= px(1200.) && panel.bottom() < launcher.top(), "{panel:?}");
+    }
+}

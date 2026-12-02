@@ -10,6 +10,16 @@ use crate::scan::{
 /// ミリ秒。scan の `started_at` / `Turn.at` と同じ。
 pub type Timestamp = u64;
 
+pub fn relative_time(at: Timestamp, now: Timestamp) -> String {
+    let age = now.saturating_sub(at) / 1000;
+    match age {
+        0..60 => "たった今".into(),
+        60..3600 => format!("{} 分前", age / 60),
+        3600..86400 => format!("{} 時間前", age / 3600),
+        _ => format!("{} 日前", age / 86400),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct SessionId(pub String);
@@ -125,12 +135,14 @@ impl TurnEventIds {
 }
 
 /// The last lifecycle event per tool, indexed by its position in `Turn::items`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolUpdate {
     pub(crate) order: usize,
     pub(crate) finished: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) operation: Option<ToolOperation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) arguments: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outcome: Option<crate::agent::ItemOutcome>,
 }
@@ -140,6 +152,7 @@ pub(crate) enum ToolOperation {
     Command,
     Edit,
     Read,
+    Write,
     Tool,
 }
 
@@ -162,6 +175,18 @@ pub enum TurnStatus {
     Failed(ErrorClass),
     WaitingApproval,
     Unknown,
+}
+
+pub fn thread_status_label(status: &str) -> &'static str {
+    match status {
+        "starting" => "起動中",
+        "running" => "実行中",
+        "waitingApproval" | "attention" => "要対応",
+        "completed" => "完了",
+        "failed" => "失敗",
+        "interrupted" | "exited" => "停止",
+        _ => "",
+    }
 }
 
 impl TurnStatus {
@@ -199,6 +224,7 @@ pub enum TurnItem {
     Subagent { child: SessionId },
     ProviderSubagent(crate::subagents::Report),
     Attachment { path: PathBuf },
+    OutputImages { images: Vec<crate::conversation_image::ConversationImage>, tool: bool },
     Error { class: ErrorClass, message: String },
 }
 
@@ -293,10 +319,11 @@ pub enum ApprovalKind {
 }
 
 /// 送信と設定側。ログからは読まない。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum PermissionMode {
     Supervised,
     AutoEdits,
+    AutoReview,
     Auto,
     FullAccess,
 }

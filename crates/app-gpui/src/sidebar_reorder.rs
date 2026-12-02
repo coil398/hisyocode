@@ -1,6 +1,6 @@
 use std::{path::Path, sync::mpsc};
 
-use gpui::{div, prelude::*, rgb, Context, Div, Stateful};
+use gpui::{div, prelude::*, rgb, Context, Div, SharedString, Stateful};
 use hisyocode_core::{
     settings_catalog,
     sidebar_layout::{self, move_relative},
@@ -30,6 +30,28 @@ impl SidebarItem {
 pub(super) fn reorder_handle(
     handle: Stateful<Div>,
     item: SidebarItem,
+    label: impl Into<SharedString>,
+    theme: Theme,
+    cx: &mut Context<RootView>,
+) -> Stateful<Div> {
+    reorder_target(drag_handle(handle, item.clone(), label, theme), item, theme, cx)
+}
+
+pub(super) fn drag_handle(
+    handle: Stateful<Div>, item: SidebarItem, label: impl Into<SharedString>, theme: Theme,
+) -> Stateful<Div> {
+    let label = label.into();
+    handle
+        .drag_threshold(crate::theme::SP_1)
+        .on_drag(item, move |_, _, _, cx| {
+            cx.new(|_| DragPreview { label: label.clone(), theme })
+        })
+        .cursor(gpui::CursorStyle::OpenHand)
+}
+
+pub(super) fn reorder_target(
+    row: Stateful<Div>,
+    item: SidebarItem,
     theme: Theme,
     cx: &mut Context<RootView>,
 ) -> Stateful<Div> {
@@ -38,8 +60,8 @@ pub(super) fn reorder_handle(
         let target = item.clone();
         div()
             .absolute()
-            .left_0()
-            .right_0()
+            .left(crate::theme::SP_2)
+            .right(crate::theme::SP_2)
             .h(gpui::relative(0.5))
             .border_color(gpui::transparent_black())
             .when(after, |edge| edge.bottom_0().border_b_2())
@@ -49,7 +71,7 @@ pub(super) fn reorder_handle(
                     .downcast_ref::<SidebarItem>()
                     .is_some_and(|source| accepts.accepts(source))
             })
-            .drag_over::<SidebarItem>(move |style, _, _, _| style.border_color(rgb(theme.accent)))
+            .drag_over::<SidebarItem>(move |style, _, _, _| style.border_color(rgb(theme.ring)))
             .on_drop(cx.listener(move |root, source: &SidebarItem, _, cx| {
                 if let Err(error) = root.reorder_sidebar(source, &target, after, cx) {
                     root.last_error = Some(error);
@@ -57,21 +79,26 @@ pub(super) fn reorder_handle(
                 cx.notify();
             }))
     };
-    let before = target(false);
-    let after = target(true);
-    handle
-        .relative()
-        .on_drag(item, |_, _, _, cx| cx.new(|_| DragPreview))
-        .cursor(gpui::CursorStyle::OpenHand)
-        .child(before)
-        .child(after)
+    row.relative().child(target(false)).child(target(true))
 }
 
-struct DragPreview;
+struct DragPreview {
+    label: SharedString,
+    theme: Theme,
+}
 
 impl Render for DragPreview {
     fn render(&mut self, _: &mut gpui::Window, _: &mut Context<Self>) -> impl IntoElement {
-        gpui::Empty
+        crate::ui::surface_motion(
+            "sidebar-drag-preview",
+            div().h(crate::theme::CONTROL_H).px(crate::theme::SP_2)
+                .flex().items_center().rounded(crate::theme::R_SM)
+                .border_1().border_color(rgb(self.theme.line_strong))
+                .bg(rgb(self.theme.card)).opacity(0.95)
+                .text_size(crate::theme::TEXT_SM).text_color(rgb(self.theme.fg[0]))
+                .child(crate::theme::single_line(self.label.clone())),
+            crate::theme::MOTION_FAST, crate::theme::MOTION_SHIFT,
+        )
     }
 }
 
@@ -178,7 +205,7 @@ impl RootView {
             let message = order
                 .save(&home)
                 .map(|()| order)
-                .map_err(|error| format!("並び順を保存できない: {error}"));
+                .map_err(|error| format!("並び順を保存できません: {error}"));
             let _ = saved.send(message);
             Ok(())
         })?;
@@ -189,7 +216,7 @@ impl RootView {
                 .spawn(async move {
                     result
                         .recv()
-                        .unwrap_or_else(|_| Err("並び順を保存できない".into()))
+                        .unwrap_or_else(|_| Err("並び順を保存できません".into()))
                 })
                 .await;
             let _ = root.update(cx, |root, cx| {
@@ -238,6 +265,11 @@ mod tests {
                 bounds.top() + px(3.)
             },
         );
+        start_drag(cx, start, end);
+        end
+    }
+
+    fn start_drag(cx: &mut VisualTestContext, start: Point<Pixels>, end: Point<Pixels>) {
         let modifiers = Modifiers::default();
         cx.simulate_mouse_move(start, None, modifiers);
         cx.simulate_mouse_down(start, MouseButton::Left, modifiers);
@@ -249,13 +281,94 @@ mod tests {
         draw(cx);
         cx.simulate_mouse_move(end, MouseButton::Left, modifiers);
         draw(cx);
-        end
     }
 
     fn release(cx: &mut VisualTestContext, end: Point<Pixels>) {
         cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
         cx.run_until_parked();
         draw(cx);
+    }
+
+    #[gpui::test]
+    fn connected_hermes_and_other_blocks_reorder_across_full_headers(cx: &mut gpui::TestAppContext) {
+        use SidebarBlock::{Hermes, Plugins, Workspaces};
+
+        let home = tempfile::tempdir().unwrap();
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(Vec::new());
+            root.term_base = Some(home.path().into());
+            root.start_plugins(home.path());
+            root.list_mode = ListMode::Project;
+            root.workspaces.put(Workspace {
+                name: "Workspace".into(),
+                folder: home.path().display().to_string(),
+                ..Workspace::default()
+            });
+            root.connect_collapsed_hermes_for_sidebar_test();
+            for id in ["gemini", "grok-bot", "muse"] {
+                root.plugins.config.state_mut(id).enabled = true;
+            }
+            root.save_plugins_config().unwrap();
+            root
+        });
+        cx.simulate_resize(size(px(1100.), px(880.)));
+        draw(cx);
+        assert_above(cx, "plugins-group-header", "hermes-group-header");
+        assert_above(cx, "hermes-group-header", "workspace-read-menu");
+        assert!(cx.debug_bounds("unread-count-1").is_some());
+        assert!(cx.debug_bounds("hermes-row-1").is_none());
+
+        let heading = |block| match block {
+            Plugins => ("plugins-group-toggle", "plugins-group-header"),
+            Hermes => ("hermes-group-name", "hermes-group-header"),
+            Workspaces => ("workspace-heading", "workspace-read-menu"),
+        };
+        for (source, target, after, expected) in [
+            (Hermes, Plugins, false, [Hermes, Plugins, Workspaces]),
+            (Workspaces, Hermes, false, [Workspaces, Hermes, Plugins]),
+            (Plugins, Hermes, false, [Workspaces, Plugins, Hermes]),
+            (Plugins, Hermes, true, [Workspaces, Hermes, Plugins]),
+            (Plugins, Workspaces, false, [Plugins, Workspaces, Hermes]),
+            (Plugins, Workspaces, true, [Workspaces, Plugins, Hermes]),
+            (Hermes, Workspaces, false, [Hermes, Workspaces, Plugins]),
+            (Hermes, Workspaces, true, [Workspaces, Hermes, Plugins]),
+            (Hermes, Plugins, true, [Workspaces, Plugins, Hermes]),
+            (Workspaces, Plugins, true, [Plugins, Workspaces, Hermes]),
+            (Workspaces, Plugins, false, [Workspaces, Plugins, Hermes]),
+            (Workspaces, Hermes, true, [Plugins, Hermes, Workspaces]),
+        ] {
+            let handle = cx.debug_bounds(heading(source).0).unwrap();
+            let start = point(handle.left() + px(40.), handle.center().y);
+            let bounds = cx.debug_bounds(heading(target).1).unwrap();
+            let end = point(bounds.right() - px(10.), if after {
+                bounds.bottom() - px(3.)
+            } else {
+                bounds.top() + px(3.)
+            });
+            start_drag(cx, start, end);
+            assert!(cx.update(|_, app| app.has_active_drag()), "{source:?}");
+            release(cx, end);
+            assert_eq!(sidebar_plugins::load_config(home.path()).blocks(), expected,
+                "{source:?} relative to {target:?}, after={after}");
+            for pair in expected.windows(2) {
+                assert_above(cx, heading(pair[0]).1, heading(pair[1]).1);
+            }
+        }
+
+        let bounds = cx.debug_bounds("plugins-group-header").unwrap();
+        let end = point(bounds.right() - px(10.), bounds.top() + px(3.));
+        for selector in ["hermes-new", "hermes-open-panel", "hermes-count"] {
+            let start = cx.debug_bounds(selector).unwrap().center();
+            start_drag(cx, start, end);
+            assert!(!cx.update(|_, app| app.has_active_drag()), "{selector}");
+            release(cx, end);
+        }
+        assert_eq!(sidebar_plugins::load_config(home.path()).blocks(), [Plugins, Hermes, Workspaces]);
+        assert!(cx.debug_bounds("hermes-row-1").is_none());
+
+        let panel = cx.debug_bounds("hermes-open-panel").unwrap().center();
+        cx.simulate_click(panel, Modifiers::default());
+        view.read_with(cx, |root, _| assert_eq!(root.panel_tab(), Some(crate::root::PanelTab::Hermes)));
     }
 
     fn assert_above(cx: &mut VisualTestContext, top: &'static str, bottom: &'static str) {
@@ -430,7 +543,7 @@ mod tests {
             assert!(root
                 .last_error
                 .as_deref()
-                .is_some_and(|error| error.contains("並び順を保存できない")));
+                .is_some_and(|error| error.contains("並び順を保存できません")));
             assert!(root.plugins.config.plugin_order.is_empty());
         });
     }

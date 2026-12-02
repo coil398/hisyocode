@@ -211,7 +211,7 @@ fn run_update(
         }
         let output = command
             .output()
-            .map_err(|error| format!("更新コマンドを起動できない（{error}）"))?;
+            .map_err(|error| format!("更新コマンドを起動できません（{error}）"))?;
         let mut console = Terminal::new(&job.key, None);
         console.feed(&output.stdout);
         if !output.stdout.is_empty() && !output.stderr.is_empty() && !output.stdout.ends_with(b"\n")
@@ -236,9 +236,9 @@ fn run_update(
         registry,
     );
     let error = result.err().or_else(|| match status.version.as_deref() {
-        None => Some("更新後のバージョンを確認できない".into()),
+        None => Some("更新後のバージョンを確認できません".into()),
         Some(installed) if provider_update::same_version(&job.version, installed) => {
-            Some("更新できない（バージョンが変わらない）".into())
+            Some("更新できません（バージョンが変わりません）".into())
         }
         Some(installed)
             if latest
@@ -599,7 +599,7 @@ esac
         assert_eq!(grok.latest.as_deref(), Some("2.0.0"));
         assert_eq!(
             grok.error.as_deref(),
-            Some("更新できない（バージョンが変わらない）")
+            Some("更新できません（バージョンが変わりません）")
         );
         root.show_update_terminal(&key);
         root.wait_for_terminal_test(|root| root.login_terminals[&key]

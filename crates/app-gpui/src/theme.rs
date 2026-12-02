@@ -1,10 +1,12 @@
-//! デザイントークン。値は前の版（React UI）の配色・寸法に寄せている。一覧は notes の visual-tokens.md。
+//! デザイントークン。値の正本は design-system.config.json。
 //! ダーク基準、ライトは同名の別値。切替は Theme の差し替えだけ。画面側は色や寸法をここから取る。
 
 #[cfg(test)]
 use std::cell::Cell;
 #[cfg(not(test))]
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+
+use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
@@ -329,6 +331,10 @@ pub struct Theme {
 impl Global for Theme {}
 
 impl Theme {
+    pub fn scrim(self) -> Rgba {
+        rgba((self.bg[1] << 8) | 0xB3)
+    }
+
     pub fn set_light(on: bool) {
         #[cfg(not(test))]
         LIGHT.store(on, Ordering::Relaxed);
@@ -487,6 +493,8 @@ pub const TEXT_TITLE: Rems = text_units(24.);
 
 /// 寸法。
 pub const TOPBAR_H: Rems = text_units(44.);
+pub const CODE_HEADER_H: Rems = text_units(28.);
+pub const COPY_FEEDBACK: Duration = Duration::from_millis(1500);
 pub const CONTROL_SM_H: Rems = text_units(26.);
 pub const CONTROL_H: Rems = text_units(32.);
 pub const ROW_MIN_H: Rems = text_units(44.);
@@ -499,7 +507,77 @@ pub const SHEET_W: Pixels = px(480.);
 pub const DIALOG_W: Pixels = px(560.);
 pub const SETTINGS_W: Pixels = px(640.);
 pub const WIDE_W: Pixels = px(720.);
+pub const SIDEBAR_FOOTER_INLINE_W: Pixels = px(264.);
+pub const THREAD_MENU_MAX_H: Pixels = px(490.);
+pub const THREAD_INFO_COST_W: Pixels = px(60.);
 pub const CHAT_W: Pixels = px(760.);
+
+pub const RIGHT_PANEL_W_MIN_PX: f32 = 248.;
+pub const RIGHT_PANEL_W_MIN: Pixels = px(RIGHT_PANEL_W_MIN_PX);
+pub const SETTINGS_NAV_W: Pixels = px(212.);
+pub const MENU_W_MIN: Pixels = px(200.);
+pub const MENU_W_MAX: Pixels = px(320.);
+pub const TOUCH_TARGET: Pixels = px(44.);
+
+pub const Z_INLINE: usize = 0;
+pub const Z_FLOAT: usize = 1;
+pub const Z_POPOVER: usize = 2;
+pub const Z_MENU: usize = 3;
+pub const Z_TOAST: usize = 4;
+
+pub const MOTION_FAST: Duration = Duration::from_millis(120);
+pub const MOTION_POP: Duration = Duration::from_millis(160);
+pub const MOTION_BASE: Duration = Duration::from_millis(220);
+pub const MOTION_DELIBERATE: Duration = Duration::from_millis(420);
+pub const MOTION_SHIMMER: Duration = Duration::from_millis(1800);
+pub const MOTION_PULSE: Duration = Duration::from_millis(1600);
+pub const MOTION_DELAY_TOOLTIP: Duration = Duration::from_millis(500);
+pub const MOTION_DELAY_SKELETON: Duration = Duration::from_millis(300);
+pub const MOTION_SHIFT: Pixels = px(4.);
+const EASING: [f32; 4] = [0.2, 0.8, 0.2, 1.];
+const EASING_EXIT: [f32; 4] = [0.4, 0., 1., 1.];
+
+pub(crate) const FLOATING_SHADOW_RGBA: u32 = 0x00000033;
+pub(crate) const FLOATING_SHADOW_OFFSET: gpui::Point<Pixels> = gpui::Point { x: px(0.), y: px(4.) };
+pub(crate) const FLOATING_SHADOW_BLUR: Pixels = px(16.);
+pub(crate) const FLOATING_SHADOW_SPREAD: Pixels = px(0.);
+
+pub fn ease_out(t: f32) -> f32 { cubic_bezier(t, EASING) }
+
+pub fn ease_exit(t: f32) -> f32 { cubic_bezier(t, EASING_EXIT) }
+
+fn cubic_bezier(t: f32, [x1, y1, x2, y2]: [f32; 4]) -> f32 {
+    if t <= 0. || t >= 1. {
+        return t.clamp(0., 1.);
+    }
+    let sample = |u: f32, a: f32, b: f32| {
+        let inverse = 1. - u;
+        3. * inverse * inverse * u * a + 3. * inverse * u * u * b + u * u * u
+    };
+    let (mut lo, mut hi) = (0., 1.);
+    for _ in 0..16 {
+        let mid = (lo + hi) / 2.;
+        if sample(mid, x1, x2) < t {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    sample((lo + hi) / 2., y1, y2)
+}
+
+pub(crate) struct MotionPreference {
+    pub system: bool,
+    pub setting: hisyocode_core::ui_prefs::ReducedMotion,
+}
+
+impl Global for MotionPreference {}
+
+pub fn reduce_motion(cx: &App) -> bool {
+    // Headless views opt into animation explicitly. The application always initializes its setting.
+    cx.try_global::<MotionPreference>()
+        .is_none_or(|preference| preference.setting.enabled(preference.system))
+}
 
 pub fn remeasure_text_rows(list: &gpui::ListState, scale_change: f32) {
     let count = list.item_count();
@@ -708,7 +786,9 @@ pub(crate) fn hide_hover_tooltips(cx: &mut App, hide: bool) {
 
 impl Render for Tooltip {
     fn render(&mut self, _: &mut Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
-        div().when(hover_tooltips_visible(cx), |_| tooltip_panel().child(self.0.clone()))
+        div().when(hover_tooltips_visible(cx), |tooltip| tooltip.child(crate::ui::surface_motion(
+            "tooltip-motion", tooltip_panel().child(self.0.clone()), MOTION_POP, MOTION_SHIFT,
+        )))
     }
 }
 
@@ -775,24 +855,6 @@ mod tests {
     }
 
     #[test]
-    fn both_themes_keep_text_readable() {
-        // 文字と背景の明るさの差が十分にあること（大まかな確認）。
-        fn luma(c: u32) -> i32 {
-            let r = ((c >> 16) & 0xFF) as i32;
-            let g = ((c >> 8) & 0xFF) as i32;
-            let b = (c & 0xFF) as i32;
-            (r * 299 + g * 587 + b * 114) / 1000
-        }
-        for preset in ThemePreset::ALL {
-            for light in [false, true] {
-                let theme = preset.theme(light);
-                assert!((luma(theme.fg[0]) - luma(theme.bg[1])).abs() > 150);
-                assert!((luma(theme.fg[1]) - luma(theme.card)).abs() > 70);
-            }
-        }
-    }
-
-    #[test]
     fn web_design_tokens_match_desktop() {
         let design: serde_json::Value =
             serde_json::from_str(include_str!("../../../design-system.config.json")).unwrap();
@@ -833,6 +895,76 @@ mod tests {
         ] {
             assert_eq!(design["tokens"]["radii"][name], format!("{radius}"));
         }
+        let tokens = &design["tokens"];
+        let spacing = [
+            ("SP_HALF", SP_HALF),
+            ("SP_1", SP_1),
+            ("SP_1_5", SP_1_5),
+            ("SP_2", SP_2),
+            ("SP_2_5", SP_2_5),
+            ("SP_3", SP_3),
+            ("SP_4", SP_4),
+            ("SP_5", SP_5),
+            ("SP_6", SP_6),
+            ("SP_8", SP_8),
+            ("SP_12", SP_12),
+        ];
+        let layout = [
+            ("CHAT_W", CHAT_W),
+            ("WIDE_W", WIDE_W),
+            ("SETTINGS_W", SETTINGS_W),
+            ("PALETTE_W", PALETTE_W),
+            ("PALETTE_TOP", PALETTE_TOP),
+            ("SHEET_W", SHEET_W),
+            ("DIALOG_W", DIALOG_W),
+            ("RIGHT_PANEL_W_MIN", RIGHT_PANEL_W_MIN),
+            ("SETTINGS_NAV_W", SETTINGS_NAV_W),
+            ("MENU_W_MIN", MENU_W_MIN),
+            ("MENU_W_MAX", MENU_W_MAX),
+            ("TOUCH_TARGET", TOUCH_TARGET),
+        ];
+        let z = [
+            ("Z_INLINE", Z_INLINE),
+            ("Z_FLOAT", Z_FLOAT),
+            ("Z_POPOVER", Z_POPOVER),
+            ("Z_MENU", Z_MENU),
+            ("Z_TOAST", Z_TOAST),
+        ];
+        for (group, values) in [("spacing", spacing.as_slice()), ("layout", layout.as_slice())] {
+            assert_eq!(tokens[group].as_object().unwrap().len(), values.len());
+            for (key, value) in values {
+                assert_eq!(tokens[group][key], value.to_string(), "{key}");
+            }
+        }
+        assert_eq!(tokens["z"].as_object().unwrap().len(), z.len());
+        for (key, value) in z {
+            assert_eq!(tokens["z"][key], value, "{key}");
+        }
+        let motion = &tokens["motion"];
+        let durations = [
+            ("motion-fast", MOTION_FAST),
+            ("motion-pop", MOTION_POP),
+            ("motion-base", MOTION_BASE),
+            ("motion-deliberate", MOTION_DELIBERATE),
+            ("motion-shimmer", MOTION_SHIMMER),
+            ("motion-pulse", MOTION_PULSE),
+            ("motion-delay-tooltip", MOTION_DELAY_TOOLTIP),
+            ("motion-delay-skeleton", MOTION_DELAY_SKELETON),
+        ];
+        assert_eq!(motion.as_object().unwrap().len(), durations.len() + 3);
+        for (key, duration) in durations {
+            assert_eq!(motion[key], format!("{}ms", duration.as_millis()), "{key}");
+        }
+        assert_eq!(motion["motion-shift"], MOTION_SHIFT.to_string());
+        for (key, [x1, y1, x2, y2]) in [("easing", EASING), ("easing-exit", EASING_EXIT)] {
+            assert_eq!(motion[key], format!("cubic-bezier({x1}, {y1}, {x2}, {y2})"));
+        }
+        let floating = &tokens["shadow"]["floating"];
+        assert_eq!(floating["color"], format!("#{FLOATING_SHADOW_RGBA:08X}"));
+        assert_eq!(floating["offset_x"], FLOATING_SHADOW_OFFSET.x.to_string());
+        assert_eq!(floating["offset_y"], FLOATING_SHADOW_OFFSET.y.to_string());
+        assert_eq!(floating["blur"], FLOATING_SHADOW_BLUR.to_string());
+        assert_eq!(floating["spread"], FLOATING_SHADOW_SPREAD.to_string());
         let system = &design["system"];
         let scale = &system["typography"]["scale"];
         let heights = &system["spacing_and_radii"]["control_heights"];

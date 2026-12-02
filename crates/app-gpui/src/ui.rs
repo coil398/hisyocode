@@ -1,15 +1,21 @@
 //! 共通 UI プリミティブ。色・角丸・文字サイズは `theme` に準拠する。
 
-use std::borrow::Cow;
+use std::{borrow::Cow, cell::Cell, rc::Rc, time::{Duration, Instant}};
 
 use gpui::{
-    div, img, prelude::*, px, rgb, svg, AssetSource, Div, ElementId, FontWeight, Pixels, SharedString,
-    Stateful, Svg,
+    div, img, prelude::*, px, rgb, svg, AnyElement, App, AssetSource, Bounds, Div, Element,
+    ElementId, FontWeight, GlobalElementId, InspectorElementId, LayoutId, Pixels,
+    SharedString, Stateful, Svg, Window,
 };
 
 use crate::theme::{
     self, CONTROL_H, CONTROL_SM_H, R_LG, R_MD, R_SM, R_XS, TEXT_MICRO, TEXT_SM, TEXT_XS, Theme,
 };
+
+/// Keep decoded file images for the lifetime of their element and file path.
+pub(crate) fn file_image_cache(path: &std::path::Path) -> gpui::RetainAllImageCacheProvider {
+    gpui::retain_all(std::sync::Arc::<std::path::Path>::from(path))
+}
 
 /// ボタンの役割。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,10 +54,13 @@ lucide_icons! {
     ArrowRight => "arrow-right",
     ArrowUp => "arrow-up",
     Bookmark => "bookmark",
+    Check => "check",
     ChevronDown => "chevron-down",
     ChevronRight => "chevron-right",
+    CircleAlert => "circle-alert",
     CircleStop => "circle-stop",
     Copy => "copy",
+    Download => "download",
     Ellipsis => "ellipsis",
     ExternalLink => "external-link",
     Eye => "eye",
@@ -61,10 +70,17 @@ lucide_icons! {
     Folder => "folder",
     GitBranch => "git-branch",
     Globe => "globe",
+    GripVertical => "grip-vertical",
+    Image => "image",
     Info => "info",
     ListOrdered => "list-ordered",
     LoaderCircle => "loader-circle",
+    MessageCircle => "message-circle",
     MessageSquare => "message-square",
+    Maximize2 => "maximize-2",
+    Minimize2 => "minimize-2",
+    Minus => "minus",
+    Pencil => "pencil",
     PanelRight => "panel-right",
     Plus => "plus",
     RefreshCw => "refresh-cw",
@@ -75,7 +91,10 @@ lucide_icons! {
     ShieldAlert => "shield-alert",
     ShieldCheck => "shield-check",
     Square => "square",
+    Star => "star",
+    StarFilled => "star-filled",
     Terminal => "terminal",
+    X => "x",
 }
 
 pub struct IconAssets;
@@ -122,6 +141,7 @@ fn provider_assets() -> impl Iterator<Item = &'static ProviderAsset> {
 impl IconAssets {
     fn entries() -> impl Iterator<Item = (&'static str, &'static [u8])> {
         ICON_ASSETS.iter().map(|(icon, bytes)| (icon.path(), *bytes))
+            .chain(std::iter::once(("licenses/lucide", include_bytes!("../assets/icons/LICENSE-lucide").as_slice())))
             .chain(provider_assets().map(|asset| (asset.path, asset.bytes)))
     }
 }
@@ -206,7 +226,6 @@ pub fn icon_button(
         _ if selected => theme.fg[0],
         _ => theme.fg[1],
     };
-    let pressed_base = if variant == ButtonVariant::Primary { theme.accent } else { theme.bg[2] };
     button_shell(id, variant, selected, enabled, theme)
         .size(CONTROL_SM_H)
         .px_0()
@@ -217,11 +236,7 @@ pub fn icon_button(
         .when(variant == ButtonVariant::Primary, |button| button.rounded_full())
         .tooltip(theme::tooltip(tooltip.into()))
         .child(icon(glyph, px(16.), color))
-        .when(enabled, |button| {
-            button.focusable()
-                .focus(move |style| style.border_color(rgb(theme.ring)))
-                .active(move |style| style.bg(Theme::mix(color, pressed_base, 20)))
-        })
+
 }
 
 fn mix_u32(fg: u32, bg: u32, pct: u32) -> u32 {
@@ -326,8 +341,16 @@ pub fn button_shell(
         .whitespace_nowrap();
 
     if enabled {
-        base.cursor_pointer()
-            .hover(move |style| style.bg(hover_bg).border_color(hover_border))
+        let pressed = gpui::Hsla::from(hover_bg).blend(gpui::Hsla { a: 0.10, ..rgb(text_color).into() });
+        let hover_text = if variant == ButtonVariant::Ghost { theme.fg[0] } else { text_color };
+        transition_colors(
+            base.cursor_pointer()
+                .focusable()
+                .focus_visible(move |style| style.border_color(rgb(theme.ring)))
+                .hover(move |style| style.bg(hover_bg).border_color(hover_border)
+                    .text_color(rgb(hover_text)).font_weight(FontWeight::MEDIUM).text_size(TEXT_SM))
+                .active(move |style| style.bg(pressed)),
+        )
     } else {
         base.opacity(0.65)
     }
@@ -346,7 +369,7 @@ pub fn compact_button(
         .h(CONTROL_SM_H)
         .px_2()
         .text_size(TEXT_XS)
-        .child(label.into())
+        .child(theme::single_line(label).text_size(TEXT_XS))
 }
 
 pub(crate) const PAIRING_QR_SIDE: f32 = 205.;
@@ -374,42 +397,29 @@ pub(crate) fn toggle_switch(
     let id = id.into();
     let knob = format!("{id}-knob");
     let state = if on { "オン" } else { "オフ" };
-    div().id(id.clone()).debug_selector(move || id.to_string())
+    transition_colors(div().id(id.clone()).debug_selector(move || id.to_string())
         .w(px(36.)).h(px(20.)).px(px(3.))
         .flex().items_center().flex_shrink_0()
         .when(on, |track| track.justify_end())
         .tab_index(1).cursor_pointer()
         .rounded(px(10.)).border_1().border_color(rgb(if on { theme.accent } else { theme.line_strong }))
-        .focus(move |style| style.border_color(rgb(theme.ring)))
+        .focus_visible(move |style| style.border_color(rgb(theme.ring)))
         .bg(rgb(if on { theme.accent } else { theme.bg[2] }))
         .tooltip(theme::tooltip(format!("{label} · {state}")))
-        .child(div().id(SharedString::from(knob.clone())).debug_selector(move || knob.clone())
-            .size(px(12.)).rounded(px(6.)).bg(rgb(if on { theme.on_accent } else { theme.fg[1] })))
+        .child(MoveControl {
+            id: "switch-motion".into(),
+            value: if on { 1. } else { 0. },
+            motion: ControlMotion::Translate {
+                child: div().id(SharedString::from(knob.clone())).debug_selector(move || knob.clone())
+                    .size(px(12.)).rounded_full().bg(rgb(if on { theme.on_accent } else { theme.fg[1] })).into_any_element(),
+                distance: px(16.),
+            },
+        }))
 }
 
-/// 検索欄・バナー・パネル用の統一閉じるボタン（×）。
-pub fn icon_close_button(id: impl Into<ElementId>, theme: Theme) -> Stateful<Div> {
-    div()
-        .id(id)
-        .w(CONTROL_SM_H)
-        .h(CONTROL_SM_H)
-        .flex_shrink_0()
-        .rounded(R_SM)
-        .border_1()
-        .border_color(gpui::rgba(0x0000_0000))
-        .bg(gpui::rgba(0x0000_0000))
-        .hover(|style| {
-            style
-                .bg(rgb(theme.bg[2]))
-                .border_color(rgb(theme.line))
-                .text_color(rgb(theme.fg[0]))
-        })
-        .flex()
-        .items_center()
-        .justify_center()
-        .cursor_pointer()
-        .text_color(rgb(theme.fg[1]))
-        .child(div().text_size(TEXT_SM).font_weight(FontWeight::MEDIUM).child("×"))
+/// 検索欄・バナー・パネル用の閉じるボタン。
+pub fn icon_close_button(id: impl Into<ElementId>, tooltip: impl Into<SharedString>, theme: Theme) -> Stateful<Div> {
+    icon_button(id, Icon::X, tooltip, ButtonVariant::Ghost, false, true, theme)
 }
 
 /// 統一テキスト入力枠。フォーカス中は `theme.ring`、通常時は `theme.line_strong` で境界を示す。
@@ -434,15 +444,35 @@ pub fn input_shell(
         .cursor_text()
 }
 
-/// ポップオーバー・ドロップダウン面。画面ルールに従い影を使わず強境界線＋occludeで構成する。
+pub(crate) fn floating_surface(element: Div) -> Div {
+    element.shadow(vec![gpui::BoxShadow {
+        color: gpui::rgba(theme::FLOATING_SHADOW_RGBA).into(),
+        offset: theme::FLOATING_SHADOW_OFFSET,
+        blur_radius: theme::FLOATING_SHADOW_BLUR,
+        spread_radius: theme::FLOATING_SHADOW_SPREAD,
+    }])
+}
+
+/// ポップオーバー・ドロップダウン面。
 pub fn popover_surface(theme: Theme) -> Div {
-    div()
+    floating_surface(div()
         .rounded(R_LG)
         .border_1()
         .border_color(rgb(theme.line_strong))
         .bg(rgb(theme.card))
         .text_color(rgb(theme.fg[0]))
-        .occlude()
+        .occlude())
+}
+
+/// 会話上のフロートに使う半透明の面。
+pub fn thread_info_float_surface(theme: Theme) -> Div {
+    floating_surface(div()
+        .rounded(R_LG)
+        .border_1()
+        .border_color(rgb(theme.line_strong))
+        .bg(gpui::rgba((theme.card << 8) | 0xD9))
+        .text_color(rgb(theme.fg[0]))
+    )
 }
 
 /// ボタンと同じ大きさのアンカーに、メニューを独立してレイアウトする。
@@ -456,13 +486,20 @@ pub fn trigger_popover(
     gpui::canvas(move |anchor, window, cx| {
         let viewport = window.viewport_size();
         let margin = theme::SP_2 + window.client_inset().unwrap_or_default();
-        let gap = px(6.);
+        let gap = theme::SP_1_5;
         let width = (viewport.width - margin * 2.).max(px(0.));
         let above = (anchor.top() - gap - margin).max(px(0.));
         let below = (viewport.height - anchor.bottom() - gap - margin).max(px(0.));
         let available = above.max(below);
         let height = max_height.map_or(available, |limit| limit.min(available));
-        let mut panel = surface.max_w(width).max_h(height).into_any_element();
+        let shift = Rc::new(Cell::new(point(px(0.), theme::MOTION_SHIFT)));
+        let mut panel = SurfaceMotion {
+            id: "trigger-surface".into(),
+            child: surface.max_w(width).max_h(height).into_any_element(),
+            duration: theme::MOTION_POP,
+            shift: shift.clone(),
+            started: None,
+        }.into_any_element();
         let measured = panel.layout_as_root(
             size(AvailableSpace::Definite(width), AvailableSpace::MaxContent), window, cx,
         );
@@ -480,7 +517,8 @@ pub fn trigger_popover(
             Corner::BottomLeft | Corner::TopLeft => anchor.left(),
         };
         let x = x.min(viewport.width - margin - measured.width).max(margin);
-        window.defer_draw(panel, point(x, y), 2);
+        shift.set(point(px(0.), if prefer_above == use_preferred { theme::MOTION_SHIFT } else { -theme::MOTION_SHIFT }));
+        window.defer_draw(panel, point(x, y), theme::Z_POPOVER);
     }, |_, (), _, _| {}).absolute().inset_0()
 }
 
@@ -576,7 +614,7 @@ pub(crate) fn unread_badge(count: u64, theme: Theme) -> Option<Div> {
 
 /// エラーバナー枠。危険色の淡い背景と明瞭な枠線を持つ。
 pub fn error_banner_shell(theme: Theme) -> Div {
-    let tint = mix_u32(theme.danger, theme.card, 14);
+    let tint = mix_u32(theme.danger, theme.card, 8);
     div()
         .w_full()
         .px_3()
@@ -587,10 +625,25 @@ pub fn error_banner_shell(theme: Theme) -> Div {
         .bg(rgb(tint))
         .flex()
         .items_center()
-        .justify_between()
         .gap_2()
         .text_size(TEXT_SM)
         .text_color(rgb(theme.fg[0]))
+        .child(div().flex_shrink_0().child(icon(Icon::CircleAlert, px(16.), theme.danger)))
+}
+
+pub fn error_banner_details(detail: String, theme: Theme) -> Stateful<Div> {
+    div().id("error-details").flex().flex_col().items_end().gap(theme::SP_1).p(theme::SP_2)
+        .bg(rgb(theme.log)).rounded(R_MD)
+        .child(div().w_full().max_h(px(148.)).id("error-detail-text").overflow_y_scroll()
+            .font_family(theme::font_mono()).text_size(TEXT_XS).text_color(rgb(theme.fg[0]))
+            .whitespace_normal().child(detail.clone()))
+        .child(compact_button("copy-error-detail", "コピー", ButtonVariant::Secondary, false, true, theme)
+            .on_click(move |_, _, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(detail.clone()))))
+}
+
+pub(crate) fn scrim(id: &'static str, theme: Theme) -> Div {
+    div().child(surface_motion(id, div().absolute().inset_0().bg(theme.scrim()),
+        theme::MOTION_BASE, px(0.)))
 }
 
 /// セクション見出し。
@@ -602,33 +655,575 @@ pub fn section_heading(title: impl Into<SharedString>, theme: Theme) -> Div {
         .child(title.into())
 }
 
-/// 空状態案内。
-pub fn empty_message(
-    title: impl Into<SharedString>,
-    detail: impl Into<SharedString>,
+/// 一覧内に置く一行。文言がない場合は高さを取らない。
+pub fn empty_message(message: Option<SharedString>, theme: Theme) -> Div {
+    match message {
+        Some(message) => div().px(theme::SP_3).pt(theme::SP_4)
+            .text_size(TEXT_SM).text_color(rgb(theme.fg[2])).child(message),
+        None => div().hidden(),
+    }
+}
+
+/// ページ全体が空のときの案内。
+pub fn empty_page(glyph: Icon, title: impl Into<SharedString>, theme: Theme) -> Div {
+    div().flex_1().w_full().flex().flex_col().items_center().justify_center()
+        .gap(theme::SP_3).text_size(theme::TEXT_BASE).text_color(rgb(theme.fg[0]))
+        .child(icon(glyph, px(20.), theme.fg[1])).child(title.into())
+}
+
+/// ステータスを短く知らせる面。操作を含む場合は child で追加する。
+pub fn toast(id: impl Into<ElementId>, theme: Theme) -> Stateful<Div> {
+    floating_surface(div().rounded(theme::R_FULL).border_1().border_color(rgb(theme.line_strong))
+        .bg(rgb(theme.card)).text_color(rgb(theme.fg[0])).text_size(TEXT_SM).occlude())
+        .id(id).min_h(CONTROL_H).px(theme::SP_3).flex().items_center().gap(theme::SP_2)
+}
+
+pub fn menu_row(
+    id: impl Into<ElementId>, glyph: Option<Icon>, label: impl Into<SharedString>,
+    selected: bool, enabled: bool, theme: Theme,
+) -> Stateful<Div> {
+    let color = if enabled { theme.fg[0] } else { theme.fg[2] };
+    menu_row_shell(id, enabled, theme)
+        .children(glyph.map(|glyph| icon(glyph, px(16.), theme.fg[1])))
+        .child(theme::single_line(label).flex_1().min_w_0().text_color(rgb(color)))
+        .children(selected.then(|| icon(Icon::Check, px(16.), color)))
+}
+
+/// 説明付きのメニューの行。質問の選択肢に使う。説明は折り返す。
+pub fn choice_row(
+    id: impl Into<ElementId>, label: impl Into<SharedString>, description: impl Into<SharedString>,
+    selected: bool, theme: Theme,
+) -> Stateful<Div> {
+    let description = description.into();
+    menu_row_shell(id, true, theme)
+        .h_auto().min_h(CONTROL_H).py(theme::SP_1)
+        .child(div().flex().flex_col().flex_1().min_w_0()
+            .child(theme::single_line(label).min_w_0().text_color(rgb(theme.fg[0])))
+            .when(!description.is_empty(), |text| text.child(
+                div().min_w_0().whitespace_normal().text_size(TEXT_XS).font_weight(FontWeight::NORMAL)
+                    .text_color(rgb(theme.fg[1])).child(description))))
+        .children(selected.then(|| icon(Icon::Check, px(16.), theme.fg[0])))
+}
+
+pub(crate) fn menu_row_shell(
+    id: impl Into<ElementId>, enabled: bool, theme: Theme,
+) -> Stateful<Div> {
+    button_shell(id, ButtonVariant::Ghost, false, enabled, theme)
+        .w_full().px(theme::SP_2).justify_start().gap(theme::SP_2)
+}
+
+pub fn favorite_icon(selected: bool, size: Pixels, color: u32) -> Svg {
+    icon(if selected { Icon::StarFilled } else { Icon::Star }, size, color)
+}
+
+pub fn animated_disclosure_icon(open: bool, size: Pixels, color: u32) -> impl IntoElement {
+    let glyph = MoveControl {
+        id: "disclosure-glyph".into(),
+        value: if open { 1. } else { 0. },
+        motion: ControlMotion::Rotate { size, color },
+    };
+    div().size(size).flex_shrink_0().child(glyph)
+}
+
+enum ControlMotion {
+    Rotate { size: Pixels, color: u32 },
+    Translate { child: AnyElement, distance: Pixels },
+}
+
+struct MoveControl {
+    id: ElementId,
+    value: f32,
+    motion: ControlMotion,
+}
+
+impl IntoElement for MoveControl {
+    type Element = Self;
+
+    fn into_element(self) -> Self { self }
+}
+
+impl Element for MoveControl {
+    type RequestLayoutState = ();
+    type PrepaintState = (Option<AnyElement>, Option<(gpui::PaintTiming, gpui::PaintTransition)>);
+
+    fn id(&self) -> Option<ElementId> { Some(self.id.clone()) }
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> { None }
+
+    fn request_layout(
+        &mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>,
+        window: &mut Window, cx: &mut App,
+    ) -> (LayoutId, ()) {
+        let layout = match &mut self.motion {
+            ControlMotion::Translate { child, .. } => child.request_layout(window, cx),
+            ControlMotion::Rotate { .. } => window.request_layout(gpui::Style::default(), None, cx),
+        };
+        (layout, ())
+    }
+
+    fn prepaint(
+        &mut self, id: Option<&GlobalElementId>, _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>, _: &mut (), window: &mut Window, cx: &mut App,
+    ) -> Self::PrepaintState {
+        let now = cx.background_executor().now();
+        let target = self.value;
+        let animate = can_animate(bounds, window, cx);
+        let motion = window.with_element_state(id.unwrap(), |state: Option<Tween<f32>>, _| {
+            let mut tween = state.unwrap_or(Tween { from: target, to: target, start: now });
+            let moving = tween.retarget(target, now, theme::MOTION_FAST, theme::ease_out, animate,
+                |a, b, t| a + (b - a) * t).1;
+            (moving.then_some((tween.start, tween.from - target)), tween)
+        });
+        let (glyph, transition) = match &mut self.motion {
+            ControlMotion::Rotate { size, color } => {
+                let mut glyph = icon(Icon::ChevronRight, *size, *color)
+                    .with_transformation(gpui::Transformation::rotate(gpui::percentage(target * 0.25)))
+                    .into_any_element();
+                glyph.prepaint_as_root(bounds.origin, gpui::size(*size, *size).into(), window, cx);
+                (Some(glyph), motion.map(|(_, d)| gpui::PaintTransition::SvgRotation {
+                    turns: d * 0.25, center: bounds.center(),
+                }))
+            }
+            ControlMotion::Translate { child, distance } => {
+                child.prepaint(window, cx);
+                (None, motion.map(|(_, d)| gpui::PaintTransition::Offset(gpui::point(*distance * d, px(0.)))))
+            }
+        };
+        (glyph, motion.zip(transition).map(|((started, _), effect)| (
+            gpui::PaintTiming { started, duration: theme::MOTION_FAST, easing: theme::ease_out }, effect,
+        )))
+    }
+
+    fn paint(
+        &mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>, _: &mut (), (glyph, motion): &mut Self::PrepaintState, window: &mut Window, cx: &mut App,
+    ) {
+        let mut paint = |window: &mut Window| match &mut self.motion {
+            ControlMotion::Rotate { .. } => glyph.as_mut().unwrap().paint(window, cx),
+            ControlMotion::Translate { child, .. } => child.paint(window, cx),
+        };
+        if let Some((timing, transition)) = *motion {
+            window.paint_with_transition(timing, transition, paint);
+        } else {
+            paint(window);
+        }
+    }
+}
+
+fn transition_colors(element: Stateful<Div>) -> Stateful<Div> {
+    element.transition_colors(theme::MOTION_FAST, theme::ease_out, |cx| !theme::reduce_motion(cx))
+}
+
+/// One selection mark shared by every item. Its bounds follow the selected
+/// item's measured position, including when labels have different widths.
+pub struct TabStrip {
+    id: ElementId,
+    selection: Rc<Cell<Option<Bounds<Pixels>>>>,
+    segment: bool,
     theme: Theme,
-) -> Div {
-    div()
-        .w_full()
-        .p_4()
-        .rounded(R_MD)
-        .border_1()
-        .border_color(rgb(theme.line))
-        .bg(rgb(theme.bg[0]))
-        .flex()
-        .flex_col()
-        .gap_1()
-        .child(
-            div()
-                .text_size(TEXT_SM)
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(theme.fg[0]))
-                .child(title.into()),
-        )
-        .child(
-            div()
-                .text_size(TEXT_XS)
-                .text_color(rgb(theme.fg[2]))
-                .child(detail.into()),
-        )
+}
+
+pub fn tabs(id: impl Into<ElementId>, theme: Theme) -> TabStrip {
+    TabStrip { id: id.into(), selection: Rc::default(), segment: false, theme }
+}
+
+pub fn segment_control(id: impl Into<ElementId>, theme: Theme) -> TabStrip {
+    TabStrip { segment: true, ..tabs(id, theme) }
+}
+
+impl TabStrip {
+    pub fn item(
+        &self, id: impl Into<ElementId>, label: impl Into<SharedString>,
+        selected: bool, enabled: bool,
+    ) -> Stateful<Div> {
+        let theme = self.theme;
+        let selection = self.selection.clone();
+        let color = if !enabled { theme.fg[2] } else if selected { theme.fg[0] } else { theme.fg[1] };
+        button_shell(id, ButtonVariant::Ghost, false, enabled, theme)
+            .relative().h(CONTROL_SM_H).px(theme::SP_2).min_w_0().text_color(rgb(color))
+            .when(enabled, |tab| tab.tab_index(0))
+            .child(theme::single_line(label).text_size(TEXT_SM)
+                .when(selected, |label| label.font_weight(FontWeight::MEDIUM)))
+            .when(selected, |item| item.child(gpui::canvas(
+                move |bounds, _, _| selection.set(Some(bounds)), |_, (), _, _| {},
+            ).absolute().inset_0()))
+    }
+
+    pub fn row<E: IntoElement>(&self, items: impl IntoIterator<Item = E>) -> Stateful<Div> {
+        let mark = div().absolute().inset_0().child(SelectionMark {
+            selection: self.selection.clone(), segment: self.segment, theme: self.theme,
+        });
+        let row = div().id(self.id.clone()).relative().flex().items_center();
+        if self.segment {
+            row.rounded(R_SM).border_1().border_color(rgb(self.theme.line)).child(mark).children(items)
+        } else {
+            row.gap(theme::SP_1).children(items).child(mark)
+        }
+    }
+}
+
+struct Tween<T> {
+    from: T,
+    to: T,
+    start: Instant,
+}
+
+impl<T: Copy + PartialEq> Tween<T> {
+    fn retarget(
+        &mut self,
+        target: T,
+        now: Instant,
+        duration: Duration,
+        ease: fn(f32) -> f32,
+        animate: bool,
+        lerp: impl Fn(T, T, f32) -> T,
+    ) -> (T, bool) {
+        let sample = |tween: &Self| {
+            let elapsed = now.saturating_duration_since(tween.start);
+            if elapsed < duration && tween.from != tween.to {
+                (lerp(tween.from, tween.to, ease(elapsed.as_secs_f32() / duration.as_secs_f32())), true)
+            } else {
+                (tween.to, false)
+            }
+        };
+        if !animate {
+            *self = Self { from: target, to: target, start: now };
+        } else if self.to != target {
+            *self = Self { from: sample(self).0, to: target, start: now };
+        }
+        sample(self)
+    }
+}
+
+struct SelectionMark {
+    selection: Rc<Cell<Option<Bounds<Pixels>>>>,
+    segment: bool,
+    theme: Theme,
+}
+
+impl IntoElement for SelectionMark {
+    type Element = Self;
+
+    fn into_element(self) -> Self { self }
+}
+
+impl Element for SelectionMark {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> { Some("selection-mark".into()) }
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> { None }
+
+    fn request_layout(
+        &mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>,
+        window: &mut Window, cx: &mut App,
+    ) -> (LayoutId, ()) {
+        (window.request_layout(gpui::Style::default(), None, cx), ())
+    }
+
+    fn prepaint(
+        &mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>, _: &mut (), _: &mut Window, _: &mut App,
+    ) {}
+
+    fn paint(
+        &mut self, id: Option<&GlobalElementId>, _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>, _: &mut (), _: &mut (), window: &mut Window, cx: &mut App,
+    ) {
+        let Some(bounds) = self.selection.get() else { return };
+        let target = if self.segment {
+            bounds
+        } else {
+            Bounds::new(gpui::point(bounds.left(), bounds.bottom() - px(2.)),
+                gpui::size(bounds.size.width, px(2.)))
+        };
+        let now = cx.background_executor().now();
+        let animate = can_animate(bounds, window, cx);
+        let motion = window.with_element_state(id.unwrap(), |state: Option<Tween<Bounds<Pixels>>>, _| {
+            let mut tween = state.unwrap_or(Tween { from: target, to: target, start: now });
+            let lerp = |a: Pixels, b: Pixels, t: f32| a + (b - a) * t;
+            let moving = tween.retarget(target, now, theme::MOTION_BASE, theme::ease_out, animate,
+                |a, b, t| Bounds::new(
+                    gpui::point(lerp(a.left(), b.left(), t), lerp(a.top(), b.top(), t)),
+                    gpui::size(lerp(a.size.width, b.size.width, t), lerp(a.size.height, b.size.height, t)),
+                )).1;
+            (moving.then_some((tween.start, tween.from)), tween)
+        });
+        let quad = if self.segment {
+            gpui::quad(target, R_SM, rgb(self.theme.bg[2]),
+                gpui::Edges::default(), gpui::transparent_black(), gpui::BorderStyle::default())
+        } else {
+            gpui::fill(target, rgb(self.theme.fg[0]))
+        };
+        if let Some((started, from)) = motion {
+            let timing = gpui::PaintTiming { started, duration: theme::MOTION_BASE, easing: theme::ease_out };
+            window.paint_with_transition(timing, gpui::PaintTransition::QuadBounds(from), |window| window.paint_quad(quad));
+        } else {
+            window.paint_quad(quad);
+        }
+    }
+}
+
+fn can_animate(bounds: Bounds<Pixels>, window: &Window, cx: &App) -> bool {
+    !theme::reduce_motion(cx) && bounds.intersects(&window.content_mask().bounds)
+}
+
+pub(crate) fn animated_height(
+    id: &'static str, width: Pixels, child: impl IntoElement, duration: Duration,
+) -> impl IntoElement {
+    AnimatedHeight { id: id.into(), width, child: child.into_any_element(), duration }
+}
+
+struct AnimatedHeight {
+    id: ElementId,
+    width: Pixels,
+    child: AnyElement,
+    duration: Duration,
+}
+
+impl IntoElement for AnimatedHeight {
+    type Element = Self;
+    fn into_element(self) -> Self { self }
+}
+
+impl Element for AnimatedHeight {
+    type RequestLayoutState = Option<(Pixels, bool)>;
+    type PrepaintState = Option<gpui::ContentMask<Pixels>>;
+
+    fn id(&self) -> Option<ElementId> { Some(self.id.clone()) }
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> { None }
+
+    fn request_layout(
+        &mut self, id: Option<&GlobalElementId>, _: Option<&InspectorElementId>,
+        window: &mut Window, cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        if theme::reduce_motion(cx) || !window.is_window_active() {
+            return (self.child.request_layout(window, cx), None);
+        }
+
+        // Measure the content at its final width. Only the outside box changes height.
+        let available = gpui::size(gpui::AvailableSpace::Definite(self.width), gpui::AvailableSpace::MinContent);
+        let natural = self.child.layout_as_root(available, window, cx);
+        let now = cx.background_executor().now();
+        let (height, moving) = window.with_element_state(id.unwrap(), |state: Option<Tween<Pixels>>, _| {
+            let mut tween = state.unwrap_or(Tween { from: natural.height, to: natural.height, start: now });
+            let shrinking = natural.height < tween.from || natural.height < tween.to;
+            let (duration, easing) = if shrinking {
+                (theme::MOTION_FAST, theme::ease_exit as fn(f32) -> f32)
+            } else {
+                (self.duration, theme::ease_out as fn(f32) -> f32)
+            };
+            let value = tween.retarget(natural.height, now, duration, easing, true,
+                |from, to, t| from + (to - from) * t);
+            (value, tween)
+        });
+        let mut style = gpui::Style::default();
+        style.size = gpui::size(self.width.into(), height.into());
+        style.flex_shrink = 0.;
+        (window.request_layout(style, None, cx), Some((natural.height, moving)))
+    }
+
+    fn prepaint(
+        &mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>, state: &mut Self::RequestLayoutState, window: &mut Window, cx: &mut App,
+    ) -> Self::PrepaintState {
+        let Some((natural, moving)) = *state else {
+            self.child.prepaint(window, cx);
+            return None;
+        };
+        let mask = moving.then_some(gpui::ContentMask { bounds });
+        if moving && Bounds::new(bounds.origin, gpui::size(bounds.size.width, natural.max(bounds.size.height)))
+            .intersects(&window.content_mask().bounds)
+        {
+            window.request_animation_frame();
+        }
+        window.with_content_mask(mask.clone(), |window| self.child.prepaint_at(bounds.origin, window, cx));
+        mask
+    }
+
+    fn paint(
+        &mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>, _: &mut Self::RequestLayoutState, mask: &mut Self::PrepaintState, window: &mut Window, cx: &mut App,
+    ) {
+        window.with_content_mask(mask.clone(), |window| self.child.paint(window, cx));
+    }
+}
+
+pub fn surface_motion(
+    id: impl Into<ElementId>, child: impl IntoElement, duration: Duration, shift: Pixels,
+) -> impl IntoElement {
+    offset_surface_motion(id, child, duration, gpui::point(px(0.), shift))
+}
+
+pub(crate) fn offset_surface_motion(
+    id: impl Into<ElementId>, child: impl IntoElement, duration: Duration, shift: gpui::Point<Pixels>,
+) -> impl IntoElement {
+    SurfaceMotion { id: id.into(), child: child.into_any_element(), duration, shift: Rc::new(Cell::new(shift)), started: None }
+}
+
+pub(crate) fn timed_appearance(
+    child: impl IntoElement, started: std::time::Instant, duration: Duration, shift: Pixels,
+) -> impl IntoElement {
+    SurfaceMotion { id: "appearance".into(), child: child.into_any_element(), duration, shift: Rc::new(Cell::new(gpui::point(px(0.), shift))), started: Some(started) }
+}
+
+struct SurfaceMotion {
+    id: ElementId,
+    child: AnyElement,
+    duration: Duration,
+    shift: Rc<Cell<gpui::Point<Pixels>>>,
+    started: Option<std::time::Instant>,
+}
+
+impl IntoElement for SurfaceMotion {
+    type Element = Self;
+
+    fn into_element(self) -> Self { self }
+}
+
+impl Element for SurfaceMotion {
+    type RequestLayoutState = ();
+    type PrepaintState = bool;
+
+    fn id(&self) -> Option<ElementId> { Some(self.id.clone()) }
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> { None }
+
+    fn request_layout(
+        &mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>,
+        window: &mut Window, cx: &mut App,
+    ) -> (LayoutId, ()) {
+        (self.child.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>, _: &mut (), window: &mut Window, cx: &mut App,
+    ) -> bool {
+        self.child.prepaint(window, cx);
+        bounds.intersects(&window.content_mask().bounds)
+    }
+
+    fn paint(
+        &mut self, id: Option<&GlobalElementId>, _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>, _: &mut (), visible: &mut bool, window: &mut Window, cx: &mut App,
+    ) {
+        if *visible && !theme::reduce_motion(cx) {
+            let now = cx.background_executor().now();
+            if let Some(started) = self.started {
+                if window.is_window_active() && now.saturating_duration_since(started) < self.duration {
+                    let timing = gpui::PaintTiming { started, duration: self.duration, easing: theme::ease_out };
+                    window.paint_with_transition(timing, gpui::PaintTransition::Appear(self.shift.get()),
+                        |window| self.child.paint(window, cx));
+                    return;
+                }
+            } else {
+                window.paint_fading_surface(id.unwrap(), now, self.duration, theme::MOTION_FAST,
+                    theme::ease_out, theme::ease_exit, self.shift.get(), |window| self.child.paint(window, cx));
+                return;
+            }
+        }
+        self.child.paint(window, cx);
+    }
+}
+
+#[cfg(test)]
+mod motion_tests {
+    use super::*;
+    use gpui::{ClickEvent, Context, Render};
+    use hisyocode_core::ui_prefs::ReducedMotion;
+
+    struct Controls {
+        selected: usize,
+        open: bool,
+        offscreen: bool,
+        renders: Rc<Cell<usize>>,
+    }
+
+    impl Render for Controls {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            window.set_paint_motion_enabled(!theme::reduce_motion(cx));
+            self.renders.set(self.renders.get() + 1);
+            let theme = Theme::current();
+            let strip = tabs("test-tabs", theme);
+            div().size_full().child(strip.row(["短い", "長いラベル", "無効"].into_iter().enumerate().map(|(index, label)| {
+                strip.item(("test-tab", index), label, self.selected == index, index != 2)
+                    .debug_selector(move || format!("test-tab-{index}"))
+                    .when(index != 2, |item| {
+                        item.on_click(cx.listener(move |view, _: &ClickEvent, _, cx| {
+                            view.selected = index;
+                            cx.notify();
+                        }))
+                    })
+            })))
+                .when(self.open, |root| {
+                    root.child(div().absolute().left_4().top(if self.offscreen { px(900.) } else { px(100.) })
+                        .child(surface_motion("test-surface", popover_surface(theme).w(px(180.)).h(px(80.)),
+                            theme::MOTION_POP, theme::MOTION_SHIFT)))
+                })
+        }
+    }
+
+    #[gpui::test]
+    fn transitions_present_without_rendering_the_view_and_stop_at_rest(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| cx.set_global(theme::MotionPreference { system: false, setting: ReducedMotion::System }));
+        let clock = cx.executor();
+        let renders = Rc::new(Cell::new(0));
+        let (view, cx) = cx.add_window_view(|_, _| Controls {
+            selected: 0, open: false, offscreen: false, renders: renders.clone(),
+        });
+        cx.simulate_resize(gpui::size(px(450.), px(300.)));
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+
+        let click = |cx: &mut gpui::VisualTestContext, index| {
+            let bounds = cx.debug_bounds(["test-tab-0", "test-tab-1", "test-tab-2"][index]).unwrap();
+            cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+        };
+        let motion = |cx: &mut gpui::VisualTestContext| cx.update(|window, cx| window.sample_paint_motion(cx));
+        assert!(!motion(cx));
+        click(cx, 2);
+        assert_eq!(view.read_with(cx, |view, _| view.selected), 0);
+        click(cx, 1);
+        assert_eq!(view.read_with(cx, |view, _| view.selected), 1);
+        assert!(motion(cx), "selection is moving");
+        let after_click = renders.get();
+        clock.advance_clock(theme::MOTION_BASE / 2);
+        assert!(motion(cx));
+        assert_eq!(renders.get(), after_click);
+        clock.advance_clock(theme::MOTION_BASE);
+        assert!(!motion(cx), "the selection mark stops presenting frames");
+        assert_eq!(renders.get(), after_click);
+
+        view.update(cx, |view, cx| { view.open = true; cx.notify(); });
+        assert!(motion(cx), "surface enters");
+        clock.advance_clock(theme::MOTION_POP);
+        assert!(!motion(cx));
+        view.update(cx, |view, cx| { view.open = false; cx.notify(); });
+        let after_dismiss = renders.get();
+        assert!(motion(cx), "the dismissed surface retains paint only");
+        clock.advance_clock(theme::MOTION_FAST);
+        assert!(!motion(cx));
+        assert_eq!(renders.get(), after_dismiss);
+
+        view.update(cx, |view, cx| { view.offscreen = true; view.open = true; cx.notify(); });
+        assert!(!motion(cx), "an offscreen surface has no presentation frames");
+    }
+
+    #[gpui::test]
+    fn reduced_motion_applies_the_final_state_immediately(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| cx.set_global(theme::MotionPreference { system: false, setting: ReducedMotion::On }));
+        let (view, cx) = cx.add_window_view(|_, _| Controls {
+            selected: 0, open: false, offscreen: false, renders: Rc::default(),
+        });
+        cx.simulate_resize(gpui::size(px(450.), px(300.)));
+        view.update(cx, |view, cx| {
+            view.selected = 1;
+            view.open = true;
+            assert!(theme::reduce_motion(cx));
+            cx.notify();
+        });
+        assert!(!cx.update(|window, cx| window.sample_paint_motion(cx)));
+        cx.update(|_, cx| cx.set_global(theme::MotionPreference { system: true, setting: ReducedMotion::Off }));
+        view.update(cx, |_, cx| assert!(!theme::reduce_motion(cx)));
+        cx.update(|_, cx| cx.set_global(theme::MotionPreference { system: true, setting: ReducedMotion::System }));
+        view.update(cx, |_, cx| assert!(theme::reduce_motion(cx)));
+    }
 }

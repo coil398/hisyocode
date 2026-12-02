@@ -40,6 +40,7 @@ pub struct AgentStartBody {
     pub fork_from_native_id: Option<String>,
     #[serde(default)]
     pub effort: Option<String>,
+    pub service_tier: Option<hisyocode_core::agent::CodexSpeed>,
     #[serde(default)]
     pub location: Location,
 }
@@ -60,6 +61,7 @@ pub struct AgentResumeBody {
     pub initial_prompt: Option<String>,
     #[serde(default)]
     pub effort: Option<String>,
+    pub service_tier: Option<hisyocode_core::agent::CodexSpeed>,
     #[serde(default)]
     pub location: Location,
 }
@@ -264,7 +266,7 @@ fn decode_image(name: &str, data: &str) -> Result<(String, Vec<u8>), &'static st
     if data.len() > MAX_REMOTE_IMAGE.div_ceil(3) * 4 {
         return Err("画像は 10MB まで");
     }
-    let bytes = STANDARD.decode(data).map_err(|_| "画像データを読めない")?;
+    let bytes = STANDARD.decode(data).map_err(|_| "画像データを読めません")?;
     if bytes.len() > MAX_REMOTE_IMAGE {
         return Err("画像は 10MB まで");
     }
@@ -307,7 +309,7 @@ pub(crate) fn deliver_prompt(supervisor: &Supervisor, incoming: AgentPromptBody,
             return Err(agent_error(&AgentError::NotFound { what: thread_id.0 }));
         }
         if std::fs::create_dir_all(&dir).is_err() {
-            return Err("画像を保存できない".into());
+            return Err("画像を保存できません".into());
         }
         let saved = images.iter().try_for_each(|(path, bytes)| {
             let mut file = std::fs::File::create_new(path)?;
@@ -318,7 +320,7 @@ pub(crate) fn deliver_prompt(supervisor: &Supervisor, incoming: AgentPromptBody,
             for path in created {
                 let _ = std::fs::remove_file(path);
             }
-            return Err("画像を保存できない".into());
+            return Err("画像を保存できません".into());
         }
     }
     let result = if steer {
@@ -406,7 +408,7 @@ struct AgentDelegateBody {
 fn delegate(supervisor: &Supervisor, id: String, body: serde_json::Value) -> RpcResponse {
     let Ok(req) = serde_json::from_value::<AgentDelegateBody>(body) else { return fail(id, "invalid request"); };
     let parent = ThreadId(req.parent_thread_id);
-    let Some((_, parent_params, _)) = supervisor.start_meta(&parent) else { return fail(id, "親スレッドが見つからない"); };
+    let Some((_, parent_params, _)) = supervisor.start_meta(&parent) else { return fail(id, "親スレッドが見つかりません"); };
     let cwd = req.cwd.unwrap_or(parent_params.cwd);
     match hisyocode_core::agent::delegate::delegate(supervisor, hisyocode_core::agent::delegate::DelegateRequest {
         parent, provider: ProviderId(req.provider), task: req.task, model: req.model,
@@ -434,12 +436,21 @@ fn locations(id: String) -> RpcResponse {
 }
 
 fn start(supervisor: &Supervisor, id: String, body: serde_json::Value, resume_only: bool) -> RpcResponse {
-    let params = match serde_json::from_value::<AgentStartBody>(body) {
+    let has_account = body.get("accountProfile").is_some() || body.get("codexProfile").is_some();
+    let mut params = match serde_json::from_value::<AgentStartBody>(body) {
         Ok(params) => params,
         Err(_) => return fail(id, "invalid request"),
     };
     if resume_only && params.resume_native_id.as_ref().map(|s| s.is_empty()).unwrap_or(true) {
         return fail(id, "invalid request");
+    }
+    if params.provider == "claude" && params.account_profile.is_none()
+        && params.resume_native_id.is_none() && params.fork_from_native_id.is_none()
+        && !has_account
+    {
+        params.account_profile = hisyocode_core::account_profiles::last_claude(
+            &hisyocode_core::sys::home_dir(), &params.location,
+        );
     }
     launch(supervisor, id, params)
 }
@@ -464,6 +475,7 @@ fn resume(supervisor: &Supervisor, id: String, body: serde_json::Value) -> RpcRe
             permission_mode: incoming.permission_mode,
             initial_prompt: incoming.initial_prompt,
             resume_native_id: Some(incoming.resume_native_id),
+            service_tier: incoming.service_tier,
             fork_from_native_id: None,
             effort: incoming.effort,
             location: incoming.location,
@@ -486,6 +498,7 @@ fn launch(supervisor: &Supervisor, id: String, body: AgentStartBody) -> RpcRespo
         resume_native_id: body.resume_native_id,
         fork_from_native_id: body.fork_from_native_id,
         effort: body.effort,
+        service_tier: body.service_tier,
         location: body.location,
     };
     if let Some(native_id) = params.resume_native_id.as_ref().or(params.fork_from_native_id.as_ref()) {
@@ -571,16 +584,18 @@ fn usage(supervisor: &Supervisor, id: String) -> RpcResponse {
     json_ok(id, usage_body(supervisor.usage()))
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct UsageRow {
     provider: ProviderId,
+    #[serde(default)]
+    account: Option<String>,
     state: UsageState,
 }
 
-fn usage_body(rows: Vec<(ProviderId, UsageState)>) -> Vec<UsageRow> {
+fn usage_body(rows: Vec<(ProviderId, Option<String>, UsageState)>) -> Vec<UsageRow> {
     rows.into_iter()
-        .map(|(provider, state)| UsageRow { provider, state })
+        .map(|(provider, account, state)| UsageRow { provider, account, state })
         .collect()
 }
 
@@ -764,7 +779,7 @@ mod tests {
         let response = super::dispatch(Some(&supervisor), "d".into(), "agent.delegate", json!({
             "parentThreadId": "h-missing", "provider": "fake", "task": "確認"
         }));
-        assert_eq!(response.error.as_deref(), Some("親スレッドが見つからない"));
+        assert_eq!(response.error.as_deref(), Some("親スレッドが見つかりません"));
     }
 
     #[test]
@@ -850,6 +865,37 @@ mod tests {
     }
 
     #[test]
+    fn claude_remote_fresh_start_inherits_but_resume_and_fork_keep_their_account() {
+        use hisyocode_core::{account_profiles, agent::{location::Location, ThreadId}};
+        let _isolation = crate::backend::IsolatedHome::new();
+        let home = hisyocode_core::sys::home_dir();
+        let accounts = account_profiles::AccountHome::for_location(&home, &Location::Native).unwrap();
+        accounts.create("claude", "work").unwrap();
+        account_profiles::remember_claude(&home, &Location::Native, Some("work")).unwrap();
+        let mut claude = script();
+        claude.provider_id = Some("claude".into());
+        let supervisor = Supervisor::new(vec![
+            Arc::new(FakeAdapter::new(claude)), Arc::new(FakeAdapter::new(script())),
+        ]);
+        let mut backend = Loopback::new(MemoryBackend::with_supervisor(supervisor.handle()));
+        for (method, provider, extra, expected) in [
+            ("agent.start", "claude", json!({}), Some("work")),
+            ("agent.start", "fake", json!({}), None),
+            ("agent.resume", "claude", json!({"resumeNativeId":"original"}), None),
+            ("agent.start", "claude", json!({"forkFromNativeId":"original"}), None),
+            ("agent.start", "claude", json!({"accountProfile": null}), None),
+            ("agent.start", "claude", json!({}), Some("work")),
+        ] {
+            let mut body = json!({"provider":provider, "cwd":home});
+            body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            let response = backend.call(request("test", method, body));
+            assert!(response.error.is_none(), "{response:?}");
+            let id = ThreadId(response.body.unwrap()["threadId"].as_str().unwrap().into());
+            assert_eq!(supervisor.start_meta(&id).unwrap().1.account_profile.as_deref(), expected);
+        }
+    }
+
+    #[test]
     fn resume_without_id_is_invalid() {
         let mut loopback = loopback();
         let response = loopback.call(request(
@@ -879,7 +925,7 @@ mod tests {
             assert_eq!(row["location"], json!({ "type": "wsl", "distro": "Ubuntu" }));
         } else {
             let error = response.error.as_deref().unwrap_or("");
-            assert!(error.starts_with("WSL が起動していない（WSL2 Ubuntu）"), "{response:?}");
+            assert!(error.starts_with("WSL が起動していません（WSL2 Ubuntu）"), "{response:?}");
         }
     }
 

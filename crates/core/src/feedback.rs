@@ -314,7 +314,7 @@ pub fn capture_front() -> Result<FeedbackImage, String> {
     let bytes = crate::sys::screenshot()?;
     let b64 = crate::oauth::b64_bytes(&bytes);
     if b64.is_empty() {
-        return Err("画面の変換ができない".into());
+        return Err("画面の変換ができません".into());
     }
     Ok(FeedbackImage {
         name: "screen.png".into(),
@@ -359,7 +359,7 @@ fn run_gh(command: &mut Command, input: Option<&str>) -> Result<String, String> 
         .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()
         .map_err(|error| match error.kind() {
-            std::io::ErrorKind::NotFound => "gh が入っていない".into(),
+            std::io::ErrorKind::NotFound => "gh が入っていません".into(),
             _ => error.to_string(),
         })?;
     let (out, written) = std::thread::scope(|scope| {

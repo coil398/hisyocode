@@ -3,7 +3,8 @@ use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{
-    div, px, rgb, AnyElement, ClickEvent, Context, Div, FontWeight, MouseButton, MouseDownEvent,
+    div, px, rgb, AnyElement, ClickEvent, Context, Div, FontWeight, InteractiveText, MouseButton,
+    MouseDownEvent,
 };
 use hisyocode_core::agent::location::Location;
 use hisyocode_core::github::{self, Comment, Data, IssueFilter, Pull, Query, Repository, Run};
@@ -13,10 +14,16 @@ use hisyocode_core::terminal::ProjectDirectory;
 use super::link_menu::{with_link_actions, LinkItem};
 use super::right_panel::{panel_scroll, PanelTab};
 use super::{input_field, toolbar_button, Focus, InputField, PendingConfirm, RootView, Theme};
-use crate::{session_list, theme::single_line};
+use crate::{
+    session_list,
+    theme::{self, single_line},
+    ui::{self, ButtonVariant, Icon},
+};
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(60);
-const REPOSITORY_INTERVAL: Duration = Duration::from_secs(3);
+const HEADER_REFRESH_INTERVAL: Duration = Duration::from_secs(120);
+const REPOSITORY_INTERVAL: Duration = Duration::from_secs(15);
+const CACHE_ENTRIES: usize = 64;
 
 #[derive(Default)]
 struct Refresh {
@@ -45,6 +52,7 @@ struct Cached {
     refresh: Refresh,
     data: Option<Data>,
     error: Option<String>,
+    used: Option<Instant>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -85,6 +93,34 @@ pub(super) struct GithubPanel {
 }
 
 impl GithubPanel {
+    pub(super) fn trim_cache(&mut self, limit: usize) -> usize {
+        let count = self.cache.values().map(HashMap::len).sum::<usize>();
+        let excess = count.saturating_sub(limit);
+        if excess == 0 {
+            return 0;
+        }
+        let mut oldest: Vec<_> = self
+            .cache
+            .iter()
+            .flat_map(|(repo, queries)| {
+                queries
+                    .iter()
+                    .filter(|(_, entry)| !entry.refresh.busy)
+                    .map(|(query, entry)| (entry.used, repo.clone(), query.clone()))
+            })
+            .collect();
+        oldest.sort_unstable_by_key(|(used, _, _)| *used);
+        let removed = excess.min(oldest.len());
+        for (_, repo, query) in oldest.into_iter().take(removed) {
+            let queries = self.cache.get_mut(&repo).unwrap();
+            queries.remove(&query);
+            if queries.is_empty() {
+                self.cache.remove(&repo);
+            }
+        }
+        removed
+    }
+
     fn repo(&self) -> Option<&Repository> {
         self.repository.as_ref()?.as_ref().ok()
     }
@@ -150,6 +186,11 @@ impl RootView {
     }
 
     pub(super) fn sync_github(&mut self, cx: &mut Context<Self>) {
+        if self.settings.open || self.usage_page.open || self.fullscreen_terminal() {
+            self.github.tab = None;
+            self.github.shown = None;
+            return;
+        }
         let tab = self
             .panel_tab()
             .filter(|tab| matches!(tab, PanelTab::Issue | PanelTab::Pull | PanelTab::Actions));
@@ -263,6 +304,23 @@ impl RootView {
         cx: &mut Context<Self>,
     ) {
         let key = RepoKey::from(repo);
+        if !self
+            .github
+            .cache
+            .get(&key)
+            .is_some_and(|queries| queries.contains_key(&query))
+        {
+            self.github.trim_cache(CACHE_ENTRIES - 1);
+            if self.github.cache.values().map(HashMap::len).sum::<usize>() >= CACHE_ENTRIES {
+                return;
+            }
+        }
+        let interval =
+            if matches!(query, Query::BranchPull(_)) && self.github.tab != Some(PanelTab::Pull) {
+                HEADER_REFRESH_INTERVAL
+            } else {
+                REFRESH_INTERVAL
+            };
         let cached = self
             .github
             .cache
@@ -270,10 +328,11 @@ impl RootView {
             .or_default()
             .entry(query.clone())
             .or_default();
-        if !cached.refresh.begin(now, REFRESH_INTERVAL, force) {
+        cached.used = Some(now);
+        if !cached.refresh.begin(now, interval, force) {
             return;
         }
-        cached.error = None;
+        let previous_error = cached.error.take();
         let target = repo.clone();
         let request = query.clone();
         cx.spawn(async move |view, cx| {
@@ -282,19 +341,36 @@ impl RootView {
                 .spawn(async move { github::read(&target, &request) })
                 .await;
             let _ = view.update(cx, |root, cx| {
-                let cached = root
+                let visible = root
+                    .github
+                    .repo()
+                    .is_some_and(|repo| RepoKey::from(repo) == key)
+                    && (root.github.shown.as_ref() == Some(&query)
+                        || root.github.detail.as_ref() == Some(&query));
+                let Some(cached) = root
                     .github
                     .cache
-                    .entry(key)
-                    .or_default()
-                    .entry(query)
-                    .or_default();
+                    .get_mut(&key)
+                    .and_then(|queries| queries.get_mut(&query))
+                else {
+                    return;
+                };
                 cached.refresh.busy = false;
-                match result {
-                    Ok(data) => cached.data = Some(data),
-                    Err(error) => cached.error = Some(error),
+                let changed = match result {
+                    Ok(data) => {
+                        let changed =
+                            previous_error.is_some() || cached.data.as_ref() != Some(&data);
+                        cached.data = Some(data);
+                        changed
+                    }
+                    Err(error) => {
+                        cached.error = Some(error);
+                        true
+                    }
+                };
+                if changed || visible {
+                    cx.notify();
                 }
-                cx.notify();
             });
         })
         .detach();
@@ -340,7 +416,7 @@ impl RootView {
         if self.new_thread.open
             && (!self.composer.draft.is_empty() || !self.composer.attachments.is_empty())
         {
-            return Err("新規スレッドに下書きがある".into());
+            return Err("新規スレッドに下書きがあります".into());
         }
         let location = self
             .live
@@ -357,7 +433,7 @@ impl RootView {
                     })
                     .flatten()
             })
-            .ok_or("この作業場所が見つからない")?;
+            .ok_or("この作業場所が見つかりません")?;
         let workspace = self
             .current_workspace()
             .filter(|workspace| {
@@ -389,7 +465,7 @@ impl RootView {
             .github
             .rerun
             .take()
-            .ok_or("再実行する Actions がない")?;
+            .ok_or("再実行する Actions がありません")?;
         self.queue_remote(move || {
             github::rerun(&repo, id)?;
             Ok(Box::new(move |root| {
@@ -400,7 +476,7 @@ impl RootView {
                         }
                     }
                 }
-                root.fill.note("Actions の再実行を依頼した");
+                root.fill.note("Actions の再実行を依頼しました");
                 Ok(())
             }))
         })
@@ -419,14 +495,21 @@ impl RootView {
             .map_or_else(|| pr.url.clone(), |repo| pull_url(repo, pr));
         let item = LinkItem::github("PR", number, &pr.title, url);
         let (symbol, color, _) = check_style(pr.checks_state(), theme);
+        let summary = check_counts_summary(pr.check_counts());
+        let tooltip = if summary.is_empty() {
+            format!("PR #{number}")
+        } else {
+            summary
+        };
         let chip = toolbar_button(
             "github-thread-pr",
-            &format!("PR #{number} {symbol}"),
-            &pr.checks_summary(),
+            &format!("PR #{number}"),
+            &tooltip,
             theme,
         )
         .debug_selector(|| "github-thread-pr".into())
         .text_color(rgb(color))
+        .child(check_glyph(symbol, color))
         .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
             root.close_thread_info();
             root.show_panel_tab(PanelTab::Pull);
@@ -442,13 +525,29 @@ impl RootView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let state = &self.github;
+        let Some(repo) = state.repo() else {
+            let status = match &state.repository {
+                Some(Err(error)) if error == github::NOT_GITHUB => Some(github::NOT_GITHUB),
+                Some(Err(_)) => Some("リポジトリを確認できません"),
+                _ if state.discovery.busy => Some("リポジトリを確認中"),
+                _ => None,
+            };
+            let message = ui::empty_message(status.map(Into::into), theme);
+            return match &state.repository {
+                Some(Err(error)) if error != github::NOT_GITHUB => message
+                    .id("github-repository-error")
+                    .tooltip(theme::tooltip(error.clone()))
+                    .into_any_element(),
+                _ => message.into_any_element(),
+            };
+        };
         let mut panel = div()
             .flex()
             .flex_col()
             .flex_1()
             .min_h_0()
             .min_w_0()
-            .text_size(crate::theme::TEXT_XS);
+            .text_size(crate::theme::TEXT_SM);
         let detail = state.visible_detail(tab);
         let list = state.list_query(tab);
         let key = detail.unwrap_or(&list);
@@ -459,38 +558,65 @@ impl RootView {
                 .flex()
                 .items_center()
                 .justify_between()
-                .gap_1()
-                .px_2()
-                .py_1()
+                .gap(theme::SP_1)
+                .px(theme::SP_3)
+                .py(theme::SP_1_5)
                 .flex_shrink_0()
                 .border_b_1()
                 .border_color(rgb(theme.line))
                 .when(detail.is_some(), |bar| {
                     bar.child(
-                        toolbar_button("github-back", "← 一覧", "一覧に戻る", theme).on_click(
-                            cx.listener(|root, _: &ClickEvent, _, cx| {
+                        ui::icon_button(
+                            "github-back",
+                            Icon::ArrowLeft,
+                            "一覧に戻る",
+                            ButtonVariant::Ghost,
+                            false,
+                            true,
+                            theme,
+                        )
+                        .on_click(cx.listener(
+                            |root, _: &ClickEvent, _, cx| {
                                 root.github.detail = None;
                                 cx.notify();
-                            }),
-                        ),
-                    )
-                })
-                .when_some(state.repo(), |bar, repo| {
-                    let slug = repo
-                        .slug
-                        .split_once('/')
-                        .map_or(repo.slug.as_str(), |(_, slug)| slug);
-                    bar.child(
-                        single_line(slug.to_owned())
-                            .flex_1()
-                            .text_color(rgb(theme.fg[1])),
+                            },
+                        )),
                     )
                 })
                 .child(
-                    toolbar_button(
+                    single_line(
+                        repo.slug
+                            .rsplit('/')
+                            .next()
+                            .unwrap_or(&repo.slug)
+                            .to_owned(),
+                    )
+                    .flex_1()
+                    .text_size(theme::TEXT_SM)
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(theme.fg[0]))
+                    .id("github-repo-slug")
+                    .tooltip(theme::tooltip(repo.slug.clone())),
+                )
+                .when(detail.is_none(), |bar| {
+                    let count = cached_item_count(state.cached(&list));
+                    bar.when(count > 0, |bar| {
+                        bar.child(
+                            div()
+                                .text_size(theme::TEXT_MICRO)
+                                .font_family(theme::font_mono())
+                                .text_color(rgb(theme.fg[2]))
+                                .child(format!("{count} 件")),
+                        )
+                    })
+                })
+                .child(
+                    icon_label_button(
                         "github-refresh",
-                        if busy { "更新中…" } else { "更新" },
-                        "GitHub を更新",
+                        if busy { "更新中" } else { "更新" },
+                        Icon::RefreshCw,
+                        ButtonVariant::Ghost,
+                        None,
                         theme,
                     )
                     .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
@@ -499,16 +625,6 @@ impl RootView {
                     })),
                 ),
         );
-        let Some(repo) = state.repo() else {
-            let status = match &state.repository {
-                Some(Err(error)) => Some(error.as_str()),
-                _ if state.discovery.busy => Some("リポジトリを確認中…"),
-                _ => None,
-            };
-            return panel
-                .when_some(status, |panel, status| panel.child(message(status, theme)))
-                .into_any_element();
-        };
         if detail.is_none() {
             match tab {
                 PanelTab::Issue => panel = panel.child(self.render_issue_filters(theme, cx)),
@@ -524,9 +640,14 @@ impl RootView {
         } else {
             "github-list"
         };
-        let mut scroll = panel_scroll(scroll_id);
+        let mut scroll = panel_scroll(scroll_id).pt(theme::SP_3).pb(theme::SP_4);
         if let Some(error) = cached.and_then(|cached| cached.error.as_deref()) {
-            scroll = scroll.child(message(error, theme).text_color(rgb(theme.danger)));
+            scroll = scroll.child(
+                ui::error_banner_shell(theme)
+                    .id("github-error")
+                    .tooltip(theme::tooltip(error.to_owned()))
+                    .child("GitHub を読み込めません。接続を確認してください"),
+            );
         }
         if let Some(data) = cached.and_then(|cached| cached.data.as_ref()) {
             scroll = scroll.child(
@@ -542,67 +663,89 @@ impl RootView {
     fn render_issue_filters(&self, theme: Theme, cx: &mut Context<Self>) -> Div {
         let selected = self.github.issue_filter;
         let focused = self.focus == Focus::IssueSearch;
+        let filters = ui::segment_control("github-issue-filters", theme);
         div()
             .flex()
-            .flex_col()
-            .gap_1()
-            .px_2()
-            .py_2()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(theme::SP_2)
+            .px(theme::SP_3)
+            .py(theme::SP_2)
             .flex_shrink_0()
+            .border_b_1()
+            .border_color(rgb(theme.line))
             .child(
-                div().flex().flex_wrap().gap_1().children(
-                    [
-                        (IssueFilter::Open, "Open"),
-                        (IssueFilter::Closed, "Closed"),
-                        (IssueFilter::Assigned, "自分に割り当て"),
-                    ]
-                    .into_iter()
-                    .map(|(filter, label)| {
-                        toolbar_button(label, label, label, theme)
-                            .when(filter == selected, |b| {
-                                b.bg(rgb(theme.bg[2])).text_color(rgb(theme.accent))
-                            })
-                            .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
-                                root.github.issue_filter = filter;
-                                root.submit_issue_search();
-                                cx.notify();
-                            }))
-                    }),
-                ),
+                filters
+                    .row(
+                        [
+                            (IssueFilter::Open, "オープン"),
+                            (IssueFilter::Closed, "クローズ"),
+                            (IssueFilter::Assigned, "自分に割り当て"),
+                        ]
+                        .map(|(filter, label)| {
+                            filters
+                                .item(label, label, selected == filter, true)
+                                .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                                    root.github.issue_filter = filter;
+                                    root.submit_issue_search();
+                                    cx.notify();
+                                }))
+                        }),
+                    )
+                    .max_w_full(),
             )
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap_1()
+                    .gap(theme::SP_1_5)
+                    .flex_1()
+                    .min_w(px(200.))
+                    .max_w(px(420.))
                     .child(
-                        div()
+                        ui::input_shell("github-issue-search-field", focused, false, theme)
+                            .flex()
+                            .items_center()
                             .flex_1()
                             .min_w_0()
-                            .px_2()
-                            .py_1()
-                            .rounded(crate::theme::R_SM)
-                            .cursor_text()
-                            .bg(rgb(theme.card))
-                            .border_1()
-                            .border_color(rgb(if focused { theme.ring } else { theme.line_strong }))
-                            .child(input_field(
-                                &self.text_input,
-                                InputField::IssueSearch,
-                                &self.github.search,
-                                "Issue を検索",
-                                cx,
+                            .h(theme::CONTROL_H)
+                            .px(theme::SP_2)
+                            .gap(theme::SP_1_5)
+                            .child(ui::icon(
+                                Icon::Search,
+                                theme::SP_2 + theme::SP_1_5,
+                                theme.fg[1],
                             ))
-                            .when(!self.github.search.is_empty(), |field| field.child(
-                                crate::ui::icon_close_button("github-issue-search-clear", theme)
-                                    .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
-                                        root.github.search.clear();
-                                        root.github.submitted_search.clear();
-                                        root.focus = Focus::IssueSearch;
-                                        root.ensure_focus(cx).focus(window);
-                                        cx.notify();
-                                    })),
-                            ))
+                            .child(
+                                input_field(
+                                    &self.text_input,
+                                    InputField::IssueSearch,
+                                    &self.github.search,
+                                    "Issue を検索",
+                                    cx,
+                                )
+                                .flex_1()
+                                .min_w_0(),
+                            )
+                            .when(!self.github.search.is_empty(), |field| {
+                                field.child(
+                                    crate::ui::icon_close_button(
+                                        "github-issue-search-clear",
+                                        "検索をクリア",
+                                        theme,
+                                    )
+                                    .on_click(cx.listener(
+                                        |root, _: &ClickEvent, window, cx| {
+                                            root.github.search.clear();
+                                            root.github.submitted_search.clear();
+                                            root.focus = Focus::IssueSearch;
+                                            root.ensure_focus(cx).focus(window);
+                                            cx.notify();
+                                        },
+                                    )),
+                                )
+                            })
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|root, _: &MouseDownEvent, window, cx| {
@@ -613,35 +756,46 @@ impl RootView {
                             ),
                     )
                     .child(
-                        toolbar_button("github-issue-search", "検索", "Issue を検索", theme)
-                            .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
+                        ui::compact_button(
+                            "github-issue-search",
+                            "検索",
+                            ButtonVariant::Secondary,
+                            false,
+                            true,
+                            theme,
+                        )
+                        .on_click(cx.listener(
+                            |root, _: &ClickEvent, _, cx| {
                                 root.submit_issue_search();
                                 cx.notify();
-                            })),
+                            },
+                        )),
                     ),
             )
     }
 
     fn render_run_filters(&self, theme: Theme, cx: &mut Context<Self>) -> Div {
+        let filters = ui::segment_control("github-run-filters", theme);
         div()
-            .flex()
-            .flex_wrap()
-            .gap_1()
-            .px_2()
-            .py_2()
+            .px(theme::SP_3)
+            .py(theme::SP_2)
             .flex_shrink_0()
-            .children([(false, "すべてのブランチ"), (true, "現在のブランチ")].map(
-                |(current, label)| {
-                    toolbar_button(label, label, label, theme)
-                        .when(self.github.runs_on_branch == current, |b| {
-                            b.bg(rgb(theme.bg[2])).text_color(rgb(theme.accent))
-                        })
-                        .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
-                            root.github.runs_on_branch = current;
-                            cx.notify();
-                        }))
-                },
-            ))
+            .border_b_1()
+            .border_color(rgb(theme.line))
+            .child(
+                filters
+                    .row([(false, "すべてのブランチ"), (true, "現在のブランチ")].map(
+                        |(current, label)| {
+                            filters
+                                .item(label, label, self.github.runs_on_branch == current, true)
+                                .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                                    root.github.runs_on_branch = current;
+                                    cx.notify();
+                                }))
+                        },
+                    ))
+                    .max_w_full(),
+            )
     }
 
     fn render_github_data(
@@ -652,82 +806,51 @@ impl RootView {
         cx: &mut Context<Self>,
     ) -> Div {
         match data {
-            Data::Issues(issues) => div()
-                .children(issues.iter().map(|issue| {
-                    let labels = issue
-                        .labels
-                        .iter()
-                        .map(|label| label.name.as_str())
-                        .collect::<Vec<_>>()
-                        .join(" · ");
-                    let meta = format!(
-                        "{} · {}",
-                        user(issue.author.as_ref()),
-                        time(&issue.updated_at)
-                    );
-                    let item = LinkItem::github(
-                        "Issue",
-                        issue.number,
-                        &issue.title,
-                        issue_url(repo, issue),
-                    );
-                    with_link_actions(
-                        row(
-                            Query::Issue(issue.number),
-                            format!("#{} {}", issue.number, issue.title),
-                            meta,
-                            theme,
-                            cx,
-                        ),
-                        item,
-                        false,
-                        cx,
-                    )
-                    .when(!labels.is_empty(), |row| {
-                        row.child(
-                            session_list::prose_line(&labels, theme, None)
-                                .text_color(rgb(theme.accent)),
-                        )
+            Data::Issues(issues) => list_surface(
+                issues
+                    .iter()
+                    .enumerate()
+                    .map(|(index, issue)| {
+                        issue_row(repo, issue, index, self.sidebar.now_ms, theme, cx)
                     })
-                })),
+                    .collect(),
+                theme,
+            ),
             Data::Pulls(pulls) => {
                 let pinned = self.github.branch_pr().or_else(|| {
                     let branch = repo.branch.as_deref()?;
                     pulls.iter().find(|pr| pr.is_branch(branch))
                 });
-                div()
-                    .children(pinned.into_iter().map(|pr| pull_row(repo, pr, true, theme, cx)))
-                    .children(
-                        pulls
-                            .iter()
-                            .filter(|pr| pinned.is_none_or(|current| current.number != pr.number))
-                            .map(|pr| pull_row(repo, pr, false, theme, cx))
-                            .collect::<Vec<_>>(),
-                    )
-            }
-            Data::Runs(runs) => div()
-                .children(runs.iter().map(|run| {
-                    let meta = format!(
-                        "{} · {} · {}",
-                        run.head_branch,
-                        run.event,
-                        time(&run.created_at)
-                    );
-                    let item = LinkItem::github_run(&run.workflow_name, run_url(repo, run));
-                    with_link_actions(
-                        row(
-                            Query::Run(run.database_id),
-                            run.workflow_name.clone(),
-                            meta,
-                            theme,
-                            cx,
-                        ),
-                        item,
+                let mut rows = Vec::new();
+                if let Some(pr) = pinned {
+                    rows.push(pull_row(repo, pr, true, 0, self.sidebar.now_ms, theme, cx));
+                }
+                for (index, pr) in pulls
+                    .iter()
+                    .filter(|pr| pinned.is_none_or(|current| current.number != pr.number))
+                    .enumerate()
+                {
+                    rows.push(pull_row(
+                        repo,
+                        pr,
                         false,
+                        index + usize::from(pinned.is_some()),
+                        self.sidebar.now_ms,
+                        theme,
                         cx,
-                    )
-                    .child(run_summary(run, self, theme))
-                })),
+                    ));
+                }
+                list_surface(rows, theme)
+            }
+            Data::Runs(runs) => list_surface(
+                runs.iter()
+                    .enumerate()
+                    .map(|(index, run)| {
+                        run_row(repo, run, self, index, self.sidebar.now_ms, theme, cx)
+                    })
+                    .collect(),
+                theme,
+            ),
             Data::Issue(issue) => {
                 let target = repo.clone();
                 let draft = format!("# {}\n\n{}", issue.title, issue.body);
@@ -735,39 +858,108 @@ impl RootView {
                     format!("https://{}/issues/{}", repo.slug, issue.number)
                 });
                 let issue_item = LinkItem::github("Issue", issue.number, &issue.title, url);
+                let state_label = if issue.state.eq_ignore_ascii_case("CLOSED") {
+                    "クローズ"
+                } else {
+                    "オープン"
+                };
+                let updated = relative_time_label(&issue.updated_at, self.sidebar.now_ms);
                 div()
+                    .w_full()
+                    .max_w(theme::CHAT_W)
                     .flex()
                     .flex_col()
-                    .gap_2()
-                    .px_1()
-                    .pt_2()
+                    .gap(theme::SP_4)
+                    .pt(theme::SP_1)
+                    .pb(theme::SP_4)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(theme::SP_2)
+                            .child(state_badge(
+                                state_label,
+                                if state_label == "クローズ" {
+                                    theme.done
+                                } else {
+                                    theme.success
+                                },
+                                theme,
+                            ))
+                            .child(
+                                div()
+                                    .font_family(theme::font_mono())
+                                    .text_size(theme::TEXT_XS)
+                                    .text_color(rgb(theme.fg[2]))
+                                    .child(format!("#{}", issue.number)),
+                            )
+                            .when_some(user(issue.author.as_ref()), |row, author| {
+                                row.child(
+                                    div()
+                                        .text_size(theme::TEXT_XS)
+                                        .text_color(rgb(theme.fg[1]))
+                                        .child(author.to_owned()),
+                                )
+                            })
+                            .when_some(updated.clone(), |row, (label, tip)| {
+                                row.child(
+                                    div()
+                                        .id(("github-issue-detail-time", issue.number))
+                                        .text_size(theme::TEXT_MICRO)
+                                        .font_family(theme::font_mono())
+                                        .text_color(rgb(theme.fg[2]))
+                                        .tooltip(theme::tooltip(tip))
+                                        .child(label),
+                                )
+                            }),
+                    )
                     .child(detail_link_heading(
                         ("github-issue-detail", issue.number),
                         format!("github-issue-detail-{}", issue.number),
-                        format!("#{} {}", issue.number, issue.title),
+                        issue.title.clone(),
                         issue_item.clone(),
                         theme,
                         cx,
                     ))
+                    .when(!issue.labels.is_empty(), |panel| {
+                        panel.child(
+                            div().flex().flex_wrap().gap(theme::SP_2).children(
+                                issue
+                                    .labels
+                                    .iter()
+                                    .map(|label| quiet_pill(&label.name, theme)),
+                            ),
+                        )
+                    })
                     .child(
-                        actions().child(browser(issue_item, theme, cx)).child(
-                            toolbar_button(
-                                "github-issue-thread",
-                                "この Issue で新規スレッド",
-                                "Issue を下書きに入れる",
-                                theme,
+                        actions()
+                            .child(
+                                icon_label_button(
+                                    "github-issue-thread",
+                                    "この Issue で新規スレッド",
+                                    Icon::MessageSquare,
+                                    ButtonVariant::Secondary,
+                                    None,
+                                    theme,
+                                )
+                                .on_click(cx.listener(
+                                    move |root, _: &ClickEvent, _, cx| {
+                                        root.last_error =
+                                            root.github_draft(&target, draft.clone()).err();
+                                        cx.notify();
+                                    },
+                                )),
                             )
-                            .on_click(cx.listener(
-                                move |root, _: &ClickEvent, _, cx| {
-                                    root.last_error =
-                                        root.github_draft(&target, draft.clone()).err();
-                                    cx.notify();
-                                },
-                            )),
-                        ),
+                            .child(browser(issue_item, theme, cx)),
                     )
-                    .children(body(&issue.body, theme))
-                    .child(comments("コメント", &issue.comments, theme))
+                    .children(body(&issue.body, theme, "github-issue-body"))
+                    .child(comments(
+                        "コメント",
+                        &issue.comments,
+                        self.sidebar.now_ms,
+                        theme,
+                    ))
             }
             Data::Pull(detail) => {
                 let pr = &detail.pull;
@@ -797,34 +989,42 @@ impl RootView {
                 let branch = pr.head_ref_name.clone();
                 let number = pr.number;
                 let fork = pr.is_cross_repository;
-                let mut meta = pr.head_ref_name.clone();
-                if let Some(state) = review_state(pr) {
-                    meta.push_str(&format!(" · {state}"));
-                }
-                meta.push_str(&format!(" · 変更 {} ファイル", detail.changed_files));
+                let updated = relative_time_label(&pr.updated_at, self.sidebar.now_ms);
                 div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .px_1()
-                    .pt_2()
+                    .w_full().max_w(theme::CHAT_W).flex().flex_col().gap(theme::SP_4).pt(theme::SP_1).pb(theme::SP_4)
+                    .child(div().flex().flex_wrap().items_center().gap(theme::SP_2)
+                    .child(pull_state_badge(pr, theme))
+                        .when_some(review_badge(pr, theme), |row, badge| row.child(badge))
+                        .child(div().font_family(theme::font_mono()).text_size(theme::TEXT_XS).text_color(rgb(theme.fg[2])).child(format!("#{}", pr.number)))
+                        .when_some(user(pr.author.as_ref()), |row, author| row.child(div().text_size(theme::TEXT_XS).text_color(rgb(theme.fg[1])).child(author.to_owned())))
+                        .when_some(updated, |row, (label, tip)| row.child(div().id(("github-pr-detail-time", pr.number)).text_size(theme::TEXT_MICRO)
+                            .font_family(theme::font_mono()).text_color(rgb(theme.fg[2])).tooltip(theme::tooltip(tip)).child(label))))
                     .child(detail_link_heading(
                         ("github-pr-detail", pr.number),
                         format!("github-pr-detail-{}", pr.number),
-                        format!("#{} {}", pr.number, pr.title),
+                        pr.title.clone(),
                         pr_item.clone(),
                         theme,
                         cx,
                     ))
-                    .child(message(&meta, theme))
+                    .child(div().flex().flex_wrap().items_center().gap(theme::SP_2)
+                        .when(!pr.head_ref_name.is_empty(), |row| row.child(branch_chip(&pr.head_ref_name, theme)))
+                        .when(!pr.base_ref_name.is_empty(), |row| row.child(div().flex().items_center().gap(theme::SP_1).text_size(theme::TEXT_XS).text_color(rgb(theme.fg[1]))
+                            .child(ui::icon(Icon::ArrowRight, px(14.), theme.fg[2])).child(branch_chip(&pr.base_ref_name, theme))))
+                        .when(pr.changed_files > 0, |row| row.child(div().text_size(theme::TEXT_XS)
+                            .text_color(rgb(theme.fg[1])).child(format!("変更 {} ファイル", pr.changed_files))))
+                        .when(pr.additions > 0 || pr.deletions > 0, |row| row.child(div().flex().items_center().gap(theme::SP_2).font_family(theme::font_mono()).text_size(theme::TEXT_XS)
+                            .child(div().text_color(rgb(theme.success)).child(format!("+{}", pr.additions)))
+                            .child(div().text_color(rgb(theme.danger)).child(format!("−{}", pr.deletions))))))
                     .child(
                         actions()
-                            .child(browser(pr_item, theme, cx))
                             .child(
-                                toolbar_button(
+                                icon_label_button(
                                     "github-pr-branch",
                                     "このブランチに切り替え",
-                                    "PR のブランチに切り替え",
+                                    Icon::GitBranch,
+                                    ButtonVariant::Secondary,
+                                    None,
                                     theme,
                                 )
                                 .on_click(cx.listener(
@@ -847,10 +1047,12 @@ impl RootView {
                                 )),
                             )
                             .child(
-                                toolbar_button(
+                                icon_label_button(
                                     "github-pr-review",
                                     "レビューをスレッドに",
-                                    "PR のレビューを下書きに入れる",
+                                    Icon::MessageSquare,
+                                    ButtonVariant::Secondary,
+                                    None,
                                     theme,
                                 )
                                 .on_click(cx.listener(
@@ -860,20 +1062,29 @@ impl RootView {
                                         cx.notify();
                                     },
                                 )),
-                            ),
+                            )
+                            .child(browser(pr_item, theme, cx)),
                     )
-                    .children(body(&detail.body, theme))
-                    .child(heading("チェック".into()))
-                    .children(pr.checks.iter().map(|check| {
+                    .children(body(&detail.body, theme, "github-pr-body"))
+                    .when(!pr.checks.is_empty(), |panel| panel.child(div().flex().flex_col().gap(theme::SP_2)
+                        .child(div().flex().items_center().justify_between().child(ui::section_heading("チェック", theme))
+                            .child(check_counts_badge(("github-pr-detail-checks", pr.number), pr.check_counts(), theme)))
+                        .child(div().rounded(theme::R_MD).border_1().border_color(rgb(theme.line)).bg(rgb(theme.card)).overflow_hidden()
+                            .children(sorted_checks(&pr.checks).into_iter().enumerate().map(|(index, check)| {
                         let (symbol, color, label) = check_style(check.state, theme);
-                        div()
-                            .text_color(rgb(color))
-                            .child(format!("{symbol} {} · {label}", check.name))
-                    }))
-                    .child(comments("コメント", &detail.comments, theme))
-                    .child(comments("レビュー", &detail.reviews, theme))
+                        let row = div().flex().items_center().justify_between().gap(theme::SP_2).px(theme::SP_3).py(theme::SP_2)
+                            .when(index > 0, |row| row.border_t_1().border_color(rgb(theme.line)))
+                            .child(div().flex().items_center().gap(theme::SP_2).min_w_0().child(check_glyph(symbol, color))
+                                .child(div().min_w_0().text_size(theme::TEXT_XS).text_color(rgb(theme.fg[0])).child(check.name.clone())))
+                            .child(div().text_size(theme::TEXT_MICRO).text_color(rgb(color)).flex_shrink_0().child(label));
+                        let url = check.url.clone();
+                        row.id(("github-check", index)).when(url.is_some(), |row| row.cursor_pointer().hover(|row| row.bg(rgb(theme.bg[2]))))
+                            .on_click(move |_, _, _| { if let Some(url) = url.as_deref().and_then(hisyocode_core::thread_details::browser_url) { let _ = hisyocode_core::sys::open_url(&url); } })
+                    })))))
+                    .child(comments("コメント", &detail.comments, self.sidebar.now_ms, theme))
+                    .child(comments("レビュー", &detail.reviews, self.sidebar.now_ms, theme))
                     .when_some(detail.inline.as_ref(), |panel, result| match result {
-                        Ok(inline) => panel.child(comments("差分へのコメント", inline, theme)),
+                        Ok(inline) => panel.child(comments("差分へのコメント", inline, self.sidebar.now_ms, theme)),
                         Err(error) => {
                             panel.child(message(error, theme).text_color(rgb(theme.danger)))
                         }
@@ -885,12 +1096,15 @@ impl RootView {
                 let target = repo.clone();
                 let name = run.workflow_name.clone();
                 let id = run.database_id;
+                let updated = relative_time_label(&run.created_at, self.sidebar.now_ms);
                 div()
+                    .w_full()
+                    .max_w(theme::CHAT_W)
                     .flex()
                     .flex_col()
-                    .gap_2()
-                    .px_1()
-                    .pt_2()
+                    .gap(theme::SP_4)
+                    .pt(theme::SP_1)
+                    .pb(theme::SP_4)
                     .child(detail_link_heading(
                         ("github-run-detail", id),
                         format!("github-run-detail-{id}"),
@@ -899,25 +1113,44 @@ impl RootView {
                         theme,
                         cx,
                     ))
-                    .child(message(
-                        &format!(
-                            "{} · {} · {}",
-                            run.head_branch,
-                            run.event,
-                            time(&run.created_at)
-                        ),
-                        theme,
-                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(theme::SP_2)
+                            .when(!run.head_branch.is_empty(), |row| {
+                                row.child(branch_chip(&run.head_branch, theme))
+                            })
+                            .child(
+                                div()
+                                    .text_size(theme::TEXT_XS)
+                                    .text_color(rgb(theme.fg[1]))
+                                    .child(run.event.clone()),
+                            )
+                            .when_some(updated, |row, (label, tip)| {
+                                row.child(
+                                    div()
+                                        .id(("github-run-detail-time", id))
+                                        .text_size(theme::TEXT_MICRO)
+                                        .font_family(theme::font_mono())
+                                        .text_color(rgb(theme.fg[2]))
+                                        .tooltip(theme::tooltip(tip))
+                                        .child(label),
+                                )
+                            }),
+                    )
                     .child(run_summary(run, self, theme))
                     .child(
                         actions()
-                            .child(browser(run_item, theme, cx))
                             .when(run.failed(), |a| {
                                 a.child(
-                                    toolbar_button(
+                                    icon_label_button(
                                         "github-rerun",
                                         "再実行",
-                                        "失敗したジョブを再実行",
+                                        Icon::RefreshCw,
+                                        ButtonVariant::Secondary,
+                                        None,
                                         theme,
                                     )
                                     .on_click(cx.listener(
@@ -927,21 +1160,54 @@ impl RootView {
                                         },
                                     )),
                                 )
-                            }),
+                            })
+                            .child(browser(run_item, theme, cx)),
                     )
-                    .child(heading("ジョブ".into()))
+                    .when(!detail.jobs.is_empty(), |panel| {
+                        panel.child(ui::section_heading("ジョブ", theme))
+                    })
                     .children(detail.jobs.iter().map(|job| {
+                        let (label, state) = run_state(&job.status, &job.conclusion);
+                        let (glyph, color, _) = check_style(state, theme);
                         div()
                             .flex()
                             .flex_col()
-                            .p_2()
-                            .rounded(crate::theme::R_SM)
-                            .bg(rgb(theme.bg[0]))
-                            .child(heading(format!(
-                                "{} · {}",
-                                job.name,
-                                run_state(&job.status, &job.conclusion).0
-                            )))
+                            .gap(theme::SP_2)
+                            .p(theme::SP_3)
+                            .rounded(theme::R_MD)
+                            .border_1()
+                            .border_color(rgb(theme.line))
+                            .bg(rgb(theme.card))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(theme::SP_2)
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(theme::SP_2)
+                                            .min_w_0()
+                                            .child(check_glyph(glyph, color))
+                                            .child(
+                                                div()
+                                                    .text_size(theme::TEXT_SM)
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(rgb(theme.fg[0]))
+                                                    .min_w_0()
+                                                    .child(job.name.clone()),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(theme::TEXT_MICRO)
+                                            .text_color(rgb(color))
+                                            .flex_shrink_0()
+                                            .child(label),
+                                    ),
+                            )
                             .children(
                                 job.steps
                                     .iter()
@@ -962,50 +1228,301 @@ impl RootView {
                             )
                     }))
                     .when_some(log.as_ref(), |p, log| {
-                        p.child(heading("失敗したステップのログ末尾".into()))
-                            .when_some(log.as_ref().ok().filter(|log| !log.is_empty()), |p, log| {
-                                p.child(session_list::stacked_text(log, theme, None)
-                                    .font_family("monospace"))
-                            })
-                            .when_some(log.as_ref().err(), |p, error| {
-                                p.child(message(error, theme).text_color(rgb(theme.danger)))
-                            })
+                        p.when_some(log.as_ref().ok().filter(|log| !log.is_empty()), |p, log| {
+                            p.child(
+                                div().child(ui::section_heading(
+                                    "失敗したステップのログ末尾",
+                                    theme,
+                                )),
+                            )
+                            .child(
+                                div()
+                                    .rounded(theme::R_MD)
+                                    .border_1()
+                                    .border_color(rgb(theme.line))
+                                    .bg(rgb(theme.log))
+                                    .p(theme::SP_3)
+                                    .font_family(theme::font_mono())
+                                    .text_size(theme::TEXT_XS)
+                                    .whitespace_normal()
+                                    .child(log.clone()),
+                            )
+                        })
+                        .when_some(log.as_ref().err(), |p, error| {
+                            p.child(message(error, theme).text_color(rgb(theme.danger)))
+                        })
                     })
             }
         }
     }
 }
 
-fn row(
-    query: Query,
-    title: String,
-    meta: String,
-    theme: Theme,
-    cx: &mut Context<RootView>,
-) -> gpui::Stateful<Div> {
-    let id = match query {
-        Query::Issue(n) => ("github-issue", n),
-        Query::Pull(n) => ("github-pr", n),
-        Query::Run(n) => ("github-run", n),
-        _ => unreachable!("GitHub detail"),
-    };
+fn list_surface(rows: Vec<AnyElement>, theme: Theme) -> Div {
     div()
-        .id(id)
-        .debug_selector(move || format!("{}-{}", id.0, id.1))
+        .w_full()
+        .max_w(px(960.))
         .flex()
         .flex_col()
-        .gap_1()
-        .p_2()
-        .my_1()
-        .rounded(crate::theme::R_SM)
-        .bg(rgb(theme.bg[0]))
-        .hover(|row| row.bg(rgb(theme.bg[2])))
+        .when(!rows.is_empty(), |list| {
+            list.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .rounded(theme::R_MD)
+                    .border_1()
+                    .border_color(rgb(theme.line))
+                    .bg(rgb(theme.card))
+                    .overflow_hidden()
+                    .children(rows),
+            )
+        })
+}
+
+fn cached_item_count(cached: Option<&Cached>) -> usize {
+    match cached.and_then(|entry| entry.data.as_ref()) {
+        Some(Data::Issues(items)) => items.len(),
+        Some(Data::Pulls(items)) => items.len(),
+        Some(Data::Runs(items)) => items.len(),
+        _ => 0,
+    }
+}
+
+fn issue_row(
+    repo: &Repository,
+    issue: &github::Issue,
+    index: usize,
+    now_ms: u64,
+    theme: Theme,
+    cx: &mut Context<RootView>,
+) -> AnyElement {
+    let number = issue.number;
+    let selector = format!("github-issue-{}", issue.number);
+    let closed = issue.state.eq_ignore_ascii_case("CLOSED");
+    let at = relative_time_label(&issue.updated_at, now_ms);
+    let mut meta = div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap_x(theme::SP_2)
+        .gap_y(theme::SP_1)
+        .child(
+            div()
+                .font_family(theme::font_mono())
+                .text_size(theme::TEXT_XS)
+                .text_color(rgb(theme.fg[2]))
+                .child(format!("#{}", issue.number)),
+        );
+    if let Some(author) = user(issue.author.as_ref()) {
+        meta = meta.child(
+            div()
+                .text_size(theme::TEXT_XS)
+                .text_color(rgb(theme.fg[1]))
+                .child(author.to_owned()),
+        );
+    }
+    for label in &issue.labels {
+        meta = meta.child(quiet_pill(&label.name, theme));
+    }
+    let item = LinkItem::github("Issue", issue.number, &issue.title, issue_url(repo, issue));
+    let row = div()
+        .id(("github-issue", issue.number))
+        .debug_selector(move || selector.clone())
+        .flex()
+        .items_start()
+        .gap(theme::SP_2_5)
+        .px(theme::SP_3)
+        .py(theme::SP_2_5)
+        .when(index > 0, |row| {
+            row.border_t_1().border_color(rgb(theme.line))
+        })
         .cursor_pointer()
-        .child(heading(title))
-        .child(session_list::prose_line(&meta, theme, None).text_color(rgb(theme.fg[1])))
+        .hover(|row| row.bg(rgb(theme.bg[2])))
+        .child(
+            div()
+                .w(px(14.))
+                .h(px(14.))
+                .mt(theme::SP_HALF)
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(if closed {
+                    ui::icon(Icon::Check, px(14.), theme.done).into_any_element()
+                } else {
+                    theme::dot(theme.success).into_any_element()
+                }),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(theme::SP_1_5)
+                .child(
+                    div()
+                        .flex()
+                        .items_baseline()
+                        .justify_between()
+                        .gap(theme::SP_3)
+                        .child(
+                            div()
+                                .text_size(theme::TEXT_SM)
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(theme.fg[0]))
+                                .whitespace_normal()
+                                .line_height(gpui::relative(1.4))
+                                .flex_1()
+                                .min_w_0()
+                                .child(issue.title.clone()),
+                        )
+                        .when_some(at.clone(), |line, (label, tip)| {
+                            line.child(
+                                div()
+                                    .id(("github-issue-time", issue.number))
+                                    .text_size(theme::TEXT_MICRO)
+                                    .font_family(theme::font_mono())
+                                    .text_color(rgb(theme.fg[2]))
+                                    .whitespace_nowrap()
+                                    .flex_shrink_0()
+                                    .tooltip(theme::tooltip(tip))
+                                    .child(label),
+                            )
+                        }),
+                )
+                .child(meta),
+        )
         .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
-            root.show_github_detail(query.clone(), cx);
-        }))
+            root.show_github_detail(Query::Issue(number), cx)
+        }));
+    with_link_actions(row, item, false, cx).into_any_element()
+}
+
+fn run_row(
+    repo: &Repository,
+    run: &Run,
+    root: &RootView,
+    index: usize,
+    now_ms: u64,
+    theme: Theme,
+    cx: &mut Context<RootView>,
+) -> AnyElement {
+    let selector = format!("github-run-{}", run.database_id);
+    let at = relative_time_label(&run.created_at, now_ms);
+    let item = LinkItem::github_run(&run.workflow_name, run_url(repo, run));
+    let (_, state) = run_state(&run.status, &run.conclusion);
+    let id = run.database_id;
+    let (glyph, color, _) = check_style(state, theme);
+    let mut meta = div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap_x(theme::SP_2)
+        .gap_y(theme::SP_1);
+    if !run.head_branch.is_empty() {
+        meta = meta.child(branch_chip(&run.head_branch, theme));
+    }
+    if !run.event.is_empty() {
+        meta = meta.child(
+            div()
+                .text_size(theme::TEXT_XS)
+                .text_color(rgb(theme.fg[1]))
+                .child(run.event.clone()),
+        );
+    }
+    let row = div()
+        .id(("github-run", run.database_id))
+        .debug_selector(move || selector.clone())
+        .flex()
+        .items_start()
+        .gap(theme::SP_2_5)
+        .px(theme::SP_3)
+        .py(theme::SP_2_5)
+        .when(index > 0, |row| {
+            row.border_t_1().border_color(rgb(theme.line))
+        })
+        .cursor_pointer()
+        .hover(|row| row.bg(rgb(theme.bg[2])))
+        .child(
+            div()
+                .w(px(14.))
+                .h(px(14.))
+                .mt(theme::SP_HALF)
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(check_glyph(glyph, color)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(theme::SP_1_5)
+                .child(
+                    div()
+                        .flex()
+                        .items_baseline()
+                        .justify_between()
+                        .gap(theme::SP_3)
+                        .child(
+                            div()
+                                .text_size(theme::TEXT_SM)
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(theme.fg[0]))
+                                .whitespace_normal()
+                                .line_height(gpui::relative(1.4))
+                                .flex_1()
+                                .min_w_0()
+                                .child(run.workflow_name.clone()),
+                        )
+                        .when_some(at.clone(), |line, (label, tip)| {
+                            line.child(
+                                div()
+                                    .id(("github-run-time", run.database_id))
+                                    .text_size(theme::TEXT_MICRO)
+                                    .font_family(theme::font_mono())
+                                    .text_color(rgb(theme.fg[2]))
+                                    .whitespace_nowrap()
+                                    .tooltip(theme::tooltip(tip))
+                                    .child(label),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_x(theme::SP_2)
+                        .gap_y(theme::SP_1)
+                        .child(meta)
+                        .child(run_summary(run, root, theme)),
+                ),
+        )
+        .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+            root.show_github_detail(Query::Run(id), cx)
+        }));
+    with_link_actions(row, item, false, cx).into_any_element()
+}
+
+fn branch_chip(branch: &str, theme: Theme) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(theme::SP_1)
+        .px(theme::SP_1_5)
+        .py(theme::SP_HALF)
+        .rounded(theme::R_XS)
+        .bg(rgb(theme.log))
+        .border_1()
+        .border_color(rgb(theme.line))
+        .font_family(theme::font_mono())
+        .text_size(theme::TEXT_MICRO)
+        .text_color(rgb(theme.fg[1]))
+        .child(ui::icon(Icon::GitBranch, px(14.), theme.fg[2]))
+        .child(branch.to_owned())
 }
 
 fn github_web_url(url: &str, fallback: impl FnOnce() -> String) -> String {
@@ -1017,11 +1534,15 @@ fn github_web_url(url: &str, fallback: impl FnOnce() -> String) -> String {
 }
 
 fn issue_url(repo: &Repository, issue: &github::Issue) -> String {
-    github_web_url(&issue.url, || format!("https://{}/issues/{}", repo.slug, issue.number))
+    github_web_url(&issue.url, || {
+        format!("https://{}/issues/{}", repo.slug, issue.number)
+    })
 }
 
 fn pull_url(repo: &Repository, pr: &Pull) -> String {
-    github_web_url(&pr.url, || format!("https://{}/pull/{}", repo.slug, pr.number))
+    github_web_url(&pr.url, || {
+        format!("https://{}/pull/{}", repo.slug, pr.number)
+    })
 }
 
 fn run_url(repo: &Repository, run: &Run) -> String {
@@ -1045,11 +1566,19 @@ fn detail_link_heading(
             .debug_selector(move || selector.clone())
             .rounded(crate::theme::R_SM)
             .px_1()
-            .py(px(2.))
+            .py(theme::SP_HALF)
             .cursor_pointer()
             .hover(|row| row.bg(rgb(theme.bg[2])))
             .tooltip(crate::theme::tooltip(tip))
-            .child(heading(title)),
+            .child(
+                div()
+                    .text_size(theme::TEXT_BASE)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(theme.fg[0]))
+                    .whitespace_normal()
+                    .line_height(gpui::relative(1.4))
+                    .child(title),
+            ),
         item,
         false,
         cx,
@@ -1060,60 +1589,372 @@ fn pull_row(
     repo: &Repository,
     pr: &Pull,
     pinned: bool,
+    index: usize,
+    now_ms: u64,
     theme: Theme,
     cx: &mut Context<RootView>,
-) -> gpui::Stateful<Div> {
-    let mut meta = format!("{} · {}", pr.head_ref_name, user(pr.author.as_ref()));
-    if let Some(state) = review_state(pr) {
-        meta.push_str(&format!(" · {state}"));
-    }
-    let (_, color, _) = check_style(pr.checks_state(), theme);
+) -> AnyElement {
+    let counts = pr.check_counts();
+    let number = pr.number;
+    let at = relative_time_label(&pr.updated_at, now_ms);
     let item = LinkItem::github("PR", pr.number, &pr.title, pull_url(repo, pr));
-    with_link_actions(
-        row(
-            Query::Pull(pr.number),
-            format!("#{} {}", pr.number, pr.title),
-            meta,
-            theme,
-            cx,
-        ),
-        item,
-        false,
-        cx,
-    )
-    .when(pinned, |row| row.border_1().border_color(rgb(theme.accent)))
-    .child(
-        div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .child(div().text_color(rgb(color)).child(pr.checks_summary()))
-            .when(pinned, |row| {
-                row.child(div().text_color(rgb(theme.accent)).child("現在のブランチ"))
-            }),
-    )
+    let selector = format!("github-pr-{}", pr.number);
+    let mut title = div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap_x(theme::SP_2)
+        .gap_y(theme::SP_1)
+        .flex_1()
+        .min_w_0()
+        .child(
+            div()
+                .text_size(theme::TEXT_SM)
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(theme.fg[0]))
+                .whitespace_normal()
+                .line_height(gpui::relative(1.4))
+                .child(pr.title.clone()),
+        );
+    if pr.is_draft {
+        title = title.child(quiet_pill("ドラフト", theme));
+    }
+    if pinned {
+        title = title.child(quiet_pill("現在のブランチ", theme));
+    }
+    let mut meta = div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap_x(theme::SP_2)
+        .gap_y(theme::SP_1)
+        .child(
+            div()
+                .font_family(theme::font_mono())
+                .text_size(theme::TEXT_XS)
+                .text_color(rgb(theme.fg[2]))
+                .child(format!("#{}", pr.number)),
+        );
+    if !pr.head_ref_name.is_empty() {
+        meta = meta.child(branch_chip(&pr.head_ref_name, theme));
+    }
+    if let Some(author) = user(pr.author.as_ref()) {
+        meta = meta.child(
+            div()
+                .text_size(theme::TEXT_XS)
+                .text_color(rgb(theme.fg[1]))
+                .child(author.to_owned()),
+        );
+    }
+    if pr.additions > 0 || pr.deletions > 0 {
+        meta = meta.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(theme::SP_1)
+                .font_family(theme::font_mono())
+                .text_size(theme::TEXT_MICRO)
+                .child(
+                    div()
+                        .text_color(rgb(theme.success))
+                        .child(format!("+{}", pr.additions)),
+                )
+                .child(
+                    div()
+                        .text_color(rgb(theme.danger))
+                        .child(format!("−{}", pr.deletions)),
+                ),
+        );
+    }
+    if let Some(badge) = review_badge(pr, theme) {
+        meta = meta.child(badge);
+    }
+    let row = div()
+        .id(("github-pr", pr.number))
+        .debug_selector(move || selector.clone())
+        .flex()
+        .items_start()
+        .gap(theme::SP_2_5)
+        .px(theme::SP_3)
+        .py(theme::SP_2_5)
+        .when(index > 0, |row| {
+            row.border_t_1().border_color(rgb(theme.line))
+        })
+        .cursor_pointer()
+        .hover(|row| row.bg(rgb(theme.bg[2])))
+        .child(
+            div()
+                .w(px(14.))
+                .h(px(14.))
+                .mt(theme::SP_HALF)
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(theme::dot(if pr.is_draft {
+                    theme.idle
+                } else {
+                    theme.success
+                })),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(theme::SP_1_5)
+                .child(
+                    div()
+                        .flex()
+                        .items_start()
+                        .justify_between()
+                        .gap(theme::SP_3)
+                        .child(title)
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(theme::SP_2)
+                                .flex_shrink_0()
+                                .when(counts.total() > 0, |right| {
+                                    right.child(check_counts_badge(
+                                        ("github-pr-checks", pr.number),
+                                        counts,
+                                        theme,
+                                    ))
+                                })
+                                .when_some(at.clone(), |right, (label, tip)| {
+                                    right.child(
+                                        div()
+                                            .id(("github-pr-time", pr.number))
+                                            .text_size(theme::TEXT_MICRO)
+                                            .font_family(theme::font_mono())
+                                            .text_color(rgb(theme.fg[2]))
+                                            .whitespace_nowrap()
+                                            .tooltip(theme::tooltip(tip))
+                                            .child(label),
+                                    )
+                                }),
+                        ),
+                )
+                .child(meta),
+        )
+        .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+            root.show_github_detail(Query::Pull(number), cx)
+        }));
+    with_link_actions(row, item, false, cx).into_any_element()
 }
 
-fn check_style(state: CheckState, theme: Theme) -> (&'static str, u32, &'static str) {
-    match state {
-        CheckState::Passed => ("✓", theme.success, "成功"),
-        CheckState::Failed => ("✗", theme.danger, "失敗"),
-        CheckState::Pending => ("•", theme.warn, "待機中"),
-        CheckState::Skipped => ("•", theme.fg[2], "スキップ"),
+fn check_counts_badge(
+    id: impl Into<gpui::ElementId>,
+    counts: github::CheckCounts,
+    theme: Theme,
+) -> gpui::Stateful<Div> {
+    let text = check_counts_summary(counts);
+    let (bg, border) = if counts.failed > 0 {
+        (Theme::mix(theme.danger, theme.card, 10), theme.danger)
+    } else if counts.pending > 0 {
+        (Theme::mix(theme.warn, theme.card, 10), theme.warn)
+    } else {
+        (rgb(theme.log), theme.line)
+    };
+    let mut badge = div()
+        .id(id)
+        .rounded(theme::R_SM)
+        .border_1()
+        .border_color(rgb(border))
+        .bg(bg)
+        .px(theme::SP_1_5)
+        .py(theme::SP_HALF)
+        .flex()
+        .items_center()
+        .gap(theme::SP_1_5)
+        .font_family(theme::font_mono())
+        .text_size(theme::TEXT_MICRO)
+        .when(!text.is_empty(), |badge| {
+            badge.tooltip(theme::tooltip(text))
+        });
+    for (count, icon, color) in [
+        (counts.passed, Some(Icon::Check), theme.success),
+        (counts.failed, Some(Icon::X), theme.danger),
+        (counts.pending, None, theme.warn),
+        (
+            if counts.passed + counts.failed + counts.pending == 0 {
+                counts.skipped
+            } else {
+                0
+            },
+            None,
+            theme.fg[2],
+        ),
+    ] {
+        if count > 0 {
+            badge = badge.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(theme::SP_1)
+                    .text_color(rgb(color))
+                    .when_some(icon, |part, icon| {
+                        part.child(ui::icon(icon, px(14.), color))
+                    })
+                    .when(icon.is_none(), |part| part.child(theme::dot(color)))
+                    .child(count.to_string()),
+            );
+        }
     }
+    badge
+}
+
+fn check_counts_summary(counts: github::CheckCounts) -> String {
+    [
+        (counts.passed, "成功"),
+        (counts.failed, "失敗"),
+        (counts.pending, "待機中"),
+        (counts.skipped, "スキップ"),
+    ]
+    .into_iter()
+    .filter(|(count, _)| *count > 0)
+    .map(|(count, label)| format!("{label} {count}"))
+    .collect::<Vec<_>>()
+    .join(" · ")
+}
+
+fn pull_state_badge(pr: &Pull, theme: Theme) -> Div {
+    let (label, color) = if pr.state == "MERGED" {
+        ("マージ", theme.done)
+    } else if pr.state == "CLOSED" {
+        ("クローズ", theme.danger)
+    } else if pr.is_draft {
+        ("ドラフト", theme.idle)
+    } else {
+        ("オープン", theme.success)
+    };
+    state_badge(label, color, theme)
+}
+
+fn check_style(state: CheckState, theme: Theme) -> (Option<Icon>, u32, &'static str) {
+    match state {
+        CheckState::Passed => (Some(Icon::Check), theme.success, "成功"),
+        CheckState::Failed => (Some(Icon::X), theme.danger, "失敗"),
+        CheckState::Pending => (None, theme.warn, "待機中"),
+        CheckState::Skipped => (None, theme.fg[2], "スキップ"),
+    }
+}
+
+fn sorted_checks(
+    checks: &[hisyocode_core::pr_open::Check],
+) -> Vec<&hisyocode_core::pr_open::Check> {
+    let mut checks = checks.iter().collect::<Vec<_>>();
+    checks.sort_by_key(|check| match check.state {
+        CheckState::Failed => 0,
+        CheckState::Pending => 1,
+        CheckState::Passed => 2,
+        CheckState::Skipped => 3,
+    });
+    checks
+}
+
+fn state_badge(label: &str, color: u32, theme: Theme) -> Div {
+    div()
+        .px(theme::SP_1_5)
+        .py(theme::SP_HALF)
+        .rounded(theme::R_FULL)
+        .bg(Theme::mix(color, theme.card, 12))
+        .border_1()
+        .border_color(rgb(color))
+        .text_size(theme::TEXT_MICRO)
+        .text_color(rgb(theme.fg[0]))
+        .child(label.to_owned())
+}
+
+fn quiet_pill(label: &str, theme: Theme) -> Div {
+    div()
+        .px(theme::SP_1_5)
+        .py(theme::SP_HALF)
+        .rounded(theme::R_FULL)
+        .bg(rgb(theme.bg[2]))
+        .border_1()
+        .border_color(rgb(theme.line))
+        .text_size(theme::TEXT_MICRO)
+        .text_color(rgb(theme.fg[1]))
+        .whitespace_nowrap()
+        .child(label.to_owned())
+}
+
+fn icon_label_button(
+    id: &'static str,
+    label: &str,
+    icon: Icon,
+    variant: ButtonVariant,
+    tooltip: Option<&str>,
+    theme: Theme,
+) -> gpui::Stateful<Div> {
+    ui::button_shell(id, variant, false, true, theme)
+        .h(theme::CONTROL_SM_H)
+        .px(theme::SP_2)
+        .flex()
+        .items_center()
+        .gap(theme::SP_1_5)
+        .child(ui::icon(icon, px(14.), theme.fg[1]))
+        .child(single_line(label.to_owned()).text_size(theme::TEXT_XS))
+        .when_some(tooltip, |button, tip| {
+            button.tooltip(theme::tooltip(tip.to_owned()))
+        })
+}
+
+fn check_glyph(glyph: Option<Icon>, color: u32) -> Div {
+    div()
+        .size(px(14.))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(glyph.map_or_else(
+            || crate::theme::dot(color),
+            |glyph| div().child(crate::ui::icon(glyph, px(14.), color)),
+        ))
 }
 
 fn review_state(pr: &Pull) -> Option<&str> {
     match pr.review_decision.as_deref()? {
         "APPROVED" => Some("承認"),
         "CHANGES_REQUESTED" => Some("修正依頼"),
-        "REVIEW_REQUIRED" => Some("レビュー待ち"),
-        "" => None,
-        other => Some(other),
+        "REVIEW_REQUIRED" => Some("レビュー依頼"),
+        _ => None,
     }
 }
 
-fn run_state<'a>(status: &'a str, conclusion: &'a str) -> (&'a str, CheckState) {
+fn review_badge(pr: &Pull, theme: Theme) -> Option<Div> {
+    let label = review_state(pr)?;
+    let (icon, color) = match pr.review_decision.as_deref()? {
+        "APPROVED" => (Some(Icon::Check), theme.success),
+        "CHANGES_REQUESTED" => (Some(Icon::CircleAlert), theme.danger),
+        "REVIEW_REQUIRED" => (None, theme.warn),
+        _ => return None,
+    };
+    Some(
+        div()
+            .flex()
+            .items_center()
+            .gap(theme::SP_1)
+            .px(theme::SP_1_5)
+            .py(theme::SP_HALF)
+            .rounded(theme::R_FULL)
+            .bg(Theme::mix(color, theme.card, 12))
+            .border_1()
+            .border_color(rgb(color))
+            .text_size(theme::TEXT_MICRO)
+            .text_color(rgb(theme.fg[0]))
+            .when_some(icon, |badge, icon| {
+                badge.child(ui::icon(icon, px(14.), color))
+            })
+            .when(icon.is_none(), |badge| badge.child(theme::dot(color)))
+            .child(label.to_owned()),
+    )
+}
+
+fn run_state(status: &str, conclusion: &str) -> (&'static str, CheckState) {
     match status {
         "completed" => match conclusion {
             "success" => ("成功", CheckState::Passed),
@@ -1123,11 +1964,11 @@ fn run_state<'a>(status: &'a str, conclusion: &'a str) -> (&'a str, CheckState) 
             "skipped" => ("スキップ", CheckState::Skipped),
             "neutral" => ("判定なし", CheckState::Skipped),
             "" => ("完了", CheckState::Skipped),
-            other => (other, CheckState::Skipped),
+            _ => ("完了", CheckState::Skipped),
         },
         "in_progress" => ("実行中", CheckState::Pending),
         "queued" | "pending" | "waiting" | "requested" => ("待機中", CheckState::Pending),
-        other => (other, CheckState::Pending),
+        _ => ("", CheckState::Pending),
     }
 }
 
@@ -1135,20 +1976,47 @@ fn run_summary(run: &Run, root: &RootView, theme: Theme) -> Div {
     let (label, state) = run_state(&run.status, &run.conclusion);
     let (symbol, color, _) = check_style(state, theme);
     if let Some(start) = run.started_at_ms().filter(|_| run.status == "in_progress") {
-        return div().flex().items_center().gap_1().text_color(rgb(color))
-            .child(format!("{symbol} {label} ·"))
-            .child(root.elapsed_label(start, super::live_duration::Format::Minutes));
+        return div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .text_color(rgb(color))
+            .child(check_glyph(symbol, color))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .child(format!("{label} · "))
+                    .child(root.elapsed_label(start, super::live_duration::Format::Minutes)),
+            );
     }
     let elapsed = run
         .elapsed_seconds(root.sidebar.now_ms)
-        .map_or("—".into(), |s| format!("{}分{:02}秒", s / 60, s % 60));
+        .filter(|&seconds| seconds > 0)
+        .map(|seconds| match (seconds / 60, seconds % 60) {
+            (0, seconds) => format!("{seconds}秒"),
+            (minutes, 0) => format!("{minutes}分"),
+            (minutes, seconds) => format!("{minutes}分{seconds}秒"),
+        });
+    let summary = Some(label)
+        .filter(|label| !label.is_empty())
+        .into_iter()
+        .chain(elapsed.as_deref())
+        .collect::<Vec<_>>()
+        .join(" · ");
     div()
+        .flex()
+        .items_center()
+        .gap(theme::SP_1)
         .text_color(rgb(color))
-        .child(format!("{symbol} {label} · {elapsed}"))
+        .child(check_glyph(symbol, color))
+        .when(!summary.is_empty(), |row| row.child(summary))
 }
 
-fn user(author: Option<&github::User>) -> &str {
-    author.map_or("不明", |user| user.login.as_str())
+fn user(author: Option<&github::User>) -> Option<&str> {
+    author
+        .map(|user| user.login.as_str())
+        .filter(|login| !login.is_empty())
 }
 
 fn time(iso: &str) -> String {
@@ -1158,8 +2026,25 @@ fn time(iso: &str) -> String {
     )
 }
 
-fn heading(text: String) -> Div {
-    div().font_weight(FontWeight::SEMIBOLD).child(text)
+fn relative_time_label(iso: &str, now_ms: u64) -> Option<(String, String)> {
+    if iso.trim().is_empty() {
+        return None;
+    }
+    let tooltip = time(iso);
+    let label = github::timestamp_ms(iso).map_or_else(
+        || tooltip.clone(),
+        |ms| {
+            hisyocode_core::session::relative_time(
+                ms,
+                if now_ms == 0 {
+                    crate::sidebar::now_ms()
+                } else {
+                    now_ms
+                },
+            )
+        },
+    );
+    Some((label, tooltip))
 }
 
 fn message(text: &str, theme: Theme) -> Div {
@@ -1179,30 +2064,65 @@ fn browser(item: LinkItem, theme: Theme, cx: &mut Context<RootView>) -> gpui::St
         super::link_menu::LinkKind::Web { url } => url.clone(),
         super::link_menu::LinkKind::File { .. } => String::new(),
     };
-    let tip = if url.is_empty() {
-        "ブラウザで開く".to_owned()
-    } else {
-        url.clone()
-    };
-    let button = toolbar_button("github-browser", "ブラウザで開く", &tip, theme).on_click(
-        cx.listener(move |root, _: &ClickEvent, _, cx| {
-            root.last_error = if let Some(url) = hisyocode_core::thread_details::browser_url(&url) {
-                hisyocode_core::sys::open_url(&url).err()
-            } else {
-                Some("GitHub の URL がない".into())
-            };
-            cx.notify();
-        }),
-    );
+    let button = icon_label_button(
+        "github-browser",
+        "ブラウザで開く",
+        Icon::ExternalLink,
+        ButtonVariant::Ghost,
+        (!url.is_empty()).then_some(url.as_str()),
+        theme,
+    )
+    .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+        root.last_error = if let Some(url) = hisyocode_core::thread_details::browser_url(&url) {
+            hisyocode_core::sys::open_url(&url).err()
+        } else {
+            Some("GitHub の URL がありません".into())
+        };
+        cx.notify();
+    }));
     with_link_actions(button, item, false, cx)
 }
 
-fn body(text: &str, theme: Theme) -> Option<Div> {
-    let visible = visible_markdown(text);
-    (!visible.trim().is_empty()).then(|| session_list::stacked_text(&visible, theme, None))
+fn body(text: &str, theme: Theme, id_prefix: &str) -> Option<Div> {
+    markdown_body(text, theme, id_prefix).map(|content| {
+        div()
+            .w_full()
+            .min_w_0()
+            .rounded(theme::R_MD)
+            .border_1()
+            .border_color(rgb(theme.line))
+            .bg(rgb(theme.card))
+            .p(theme::SP_4)
+            .child(content)
+    })
 }
 
+fn markdown_body(text: &str, theme: Theme, id_prefix: &str) -> Option<Div> {
+    let visible = strip_html_comments(text);
+    if session_list::markdown_visible_text(&visible)
+        .trim()
+        .is_empty()
+    {
+        return None;
+    }
+    let doc = crate::transcript_markdown::parse(&visible);
+    Some(
+        div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(theme::SP_2)
+            .children(render_markdown_blocks(&doc.blocks, theme, id_prefix)),
+    )
+}
+
+#[cfg(test)]
 fn visible_markdown(text: &str) -> String {
+    session_list::markdown_visible_text(&strip_html_comments(text))
+}
+
+fn strip_html_comments(text: &str) -> String {
     // GitHub templates can include instructions hidden inside HTML comments.
     let mut visible = String::new();
     let mut in_comment = false;
@@ -1235,53 +2155,530 @@ fn visible_markdown(text: &str) -> String {
             }
         }
     }
-    session_list::markdown_visible_text(&visible)
+    visible
+}
+
+fn line_highlights(
+    line: &crate::transcript_markdown::Line,
+    theme: Theme,
+) -> Vec<(std::ops::Range<usize>, gpui::HighlightStyle)> {
+    let boundary = |mut offset: usize| {
+        offset = offset.min(line.text.len());
+        while !line.text.is_char_boundary(offset) {
+            offset -= 1;
+        }
+        offset
+    };
+    let mut boundaries = vec![0, line.text.len()];
+    for (range, _) in &line.styles {
+        boundaries.extend([boundary(range.start), boundary(range.end)]);
+    }
+    for (range, _) in &line.links {
+        boundaries.extend([boundary(range.start), boundary(range.end)]);
+    }
+    boundaries.sort_unstable();
+    boundaries.dedup();
+    boundaries
+        .windows(2)
+        .filter_map(|pair| {
+            let (start, end) = (pair[0], pair[1]);
+            if start == end {
+                return None;
+            }
+            let mut highlight = gpui::HighlightStyle::default();
+            for (range, style) in &line.styles {
+                if boundary(range.start) <= start && boundary(range.end) >= end {
+                    if style.bold {
+                        highlight.font_weight = Some(FontWeight::BOLD);
+                    }
+                    if style.italic {
+                        highlight.font_style = Some(gpui::FontStyle::Italic);
+                    }
+                    if style.strike {
+                        highlight.strikethrough = Some(gpui::StrikethroughStyle::default());
+                    }
+                    if style.code {
+                        highlight.background_color = Some(rgb(theme.log).into());
+                    }
+                }
+            }
+            if line.links.iter().any(|(range, target)| {
+                matches!(target, crate::transcript_link::Target::Web(url)
+                    if hisyocode_core::thread_details::browser_url(url).is_some())
+                    && boundary(range.start) <= start
+                    && boundary(range.end) >= end
+            }) {
+                highlight.color = Some(rgb(theme.accent).into());
+                highlight.underline = Some(gpui::UnderlineStyle { thickness: px(1.), ..Default::default() });
+            }
+            let styled = highlight.font_weight.is_some()
+                || highlight.font_style.is_some()
+                || highlight.strikethrough.is_some()
+                || highlight.background_color.is_some()
+                || highlight.color.is_some()
+                || highlight.underline.is_some();
+            styled.then_some((start..end, highlight))
+        })
+        .collect()
+}
+
+fn render_markdown_line(
+    id: String,
+    line: &crate::transcript_markdown::Line,
+    theme: Theme,
+) -> AnyElement {
+    let clickable = line
+        .links
+        .iter()
+        .filter_map(|(range, target)| match target {
+            crate::transcript_link::Target::Web(url) => {
+                hisyocode_core::thread_details::browser_url(url).map(|url| (range.clone(), url))
+            }
+            crate::transcript_link::Target::File { .. } => None,
+        })
+        .collect::<Vec<_>>();
+    let text = gpui::StyledText::new(if line.text.is_empty() {
+        " ".into()
+    } else {
+        line.text.clone()
+    })
+    .with_highlights(line_highlights(line, theme));
+    if clickable.is_empty() {
+        text.into_any_element()
+    } else {
+        let ranges = clickable.iter().map(|(range, _)| range.clone()).collect();
+        let urls = clickable
+            .into_iter()
+            .map(|(_, url)| url)
+            .collect::<Vec<_>>();
+        InteractiveText::new(gpui::SharedString::from(id), text)
+            .on_click(ranges, move |clicked, _, _| {
+                if let Some(url) = urls.get(clicked) {
+                    let _ = hisyocode_core::sys::open_url(url);
+                }
+            })
+            .into_any_element()
+    }
+}
+
+fn render_markdown_blocks(
+    blocks: &[crate::transcript_markdown::Block],
+    theme: Theme,
+    prefix: &str,
+) -> Vec<AnyElement> {
+    use crate::transcript_markdown::Block;
+    blocks
+        .iter()
+        .enumerate()
+        .map(|(index, block)| {
+            let id = format!("{prefix}-{index}");
+            match block {
+                Block::Text { heading, lines } => {
+                    let (size, weight, color, margin) = match heading {
+                        1 => (
+                            theme::TEXT_LG,
+                            FontWeight::SEMIBOLD,
+                            theme.fg[0],
+                            theme::SP_2,
+                        ),
+                        2 => (
+                            theme::TEXT_BASE,
+                            FontWeight::SEMIBOLD,
+                            theme.fg[0],
+                            theme::SP_2,
+                        ),
+                        3.. => (
+                            theme::TEXT_SM,
+                            FontWeight::SEMIBOLD,
+                            theme.fg[0],
+                            theme::SP_1,
+                        ),
+                        _ => (theme::TEXT_SM, FontWeight::NORMAL, theme.fg[0], theme::SP_1),
+                    };
+                    div()
+                        .id(gpui::SharedString::from(id.clone()))
+                        .flex()
+                        .flex_col()
+                        .gap(theme::SP_1)
+                        .mt(margin)
+                        .text_size(size)
+                        .font_weight(weight)
+                        .text_color(rgb(color))
+                        .children(lines.iter().enumerate().map(|(line_index, line)| {
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .whitespace_normal()
+                                .line_height(gpui::relative(1.55))
+                                .child(render_markdown_line(
+                                    format!("{id}-line-{line_index}"),
+                                    line,
+                                    theme,
+                                ))
+                        }))
+                        .into_any_element()
+                }
+                Block::Quote(quote) => div()
+                    .id(gpui::SharedString::from(id.clone()))
+                    .rounded(theme::R_SM)
+                    .bg(rgb(theme.log))
+                    .px(theme::SP_3)
+                    .py(theme::SP_2)
+                    .text_color(rgb(theme.fg[1]))
+                    .flex()
+                    .flex_col()
+                    .gap(theme::SP_1)
+                    .children(render_markdown_blocks(
+                        quote,
+                        theme,
+                        &format!("{prefix}-quote-{index}"),
+                    ))
+                    .into_any_element(),
+                Block::List(items) => div()
+                    .id(gpui::SharedString::from(id.clone()))
+                    .flex()
+                    .flex_col()
+                    .gap(theme::SP_1)
+                    .children(items.iter().enumerate().map(|(item_index, item)| {
+                        let marker: AnyElement = match item.checked {
+                            Some(true) => {
+                                ui::icon(Icon::Check, px(14.), theme.success).into_any_element()
+                            }
+                            Some(false) => div()
+                                .size(px(12.))
+                                .rounded(theme::R_XS)
+                                .border_1()
+                                .border_color(rgb(theme.line))
+                                .into_any_element(),
+                            None if item
+                                .marker
+                                .chars()
+                                .all(|ch| ch.is_ascii_digit() || ch == '.') =>
+                            {
+                                div()
+                                    .text_size(theme::TEXT_XS)
+                                    .text_color(rgb(theme.fg[2]))
+                                    .child(item.marker.clone())
+                                    .into_any_element()
+                            }
+                            None => theme::dot(theme.fg[2]).into_any_element(),
+                        };
+                        div()
+                            .id(gpui::SharedString::from(format!("{id}-item-{item_index}")))
+                            .flex()
+                            .items_start()
+                            .gap(theme::SP_2)
+                            .child(div().mt(theme::SP_1).child(marker))
+                            .child(div().flex_1().min_w_0().flex().flex_col().children(
+                                render_markdown_blocks(
+                                    &item.blocks,
+                                    theme,
+                                    &format!("{id}-item-{item_index}"),
+                                ),
+                            ))
+                    }))
+                    .into_any_element(),
+                Block::Code {
+                    language, lines, ..
+                } => div()
+                    .id(gpui::SharedString::from(id.clone()))
+                    .rounded(theme::R_MD)
+                    .border_1()
+                    .border_color(rgb(theme.line))
+                    .bg(rgb(theme.log))
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .when_some(
+                        language.as_ref().filter(|language| !language.is_empty()),
+                        |code, language| {
+                            code.child(
+                                div()
+                                    .h(theme::CODE_HEADER_H)
+                                    .px(theme::SP_3)
+                                    .border_b_1()
+                                    .border_color(rgb(theme.line))
+                                    .text_size(theme::TEXT_XS)
+                                    .text_color(rgb(theme.fg[2]))
+                                    .flex()
+                                    .items_center()
+                                    .child(language.clone()),
+                            )
+                        },
+                    )
+                    .child({
+                        let mut scroll = div()
+                            .id(gpui::SharedString::from(format!("{id}-scroll")))
+                            .flex()
+                            .w_full()
+                            .min_w_0()
+                            .overflow_x_scroll()
+                            .whitespace_nowrap()
+                            .font_family(theme::font_mono())
+                            .text_size(theme::TEXT_XS)
+                            .px(theme::SP_3)
+                            .py(theme::SP_2);
+                        scroll.style().restrict_scroll_to_axis = Some(true);
+                        scroll.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .flex_shrink_0()
+                                .min_w(gpui::relative(1.))
+                                .children(lines.iter().map(|line| {
+                                    div().child(if line.text.is_empty() {
+                                        " ".into()
+                                    } else {
+                                        line.text.clone()
+                                    })
+                                })),
+                        )
+                    })
+                    .into_any_element(),
+                Block::Table {
+                    align,
+                    rows,
+                    widths,
+                    numeric,
+                } => div()
+                    .id(gpui::SharedString::from(id.clone()))
+                    .w_full()
+                    .min_w_0()
+                    .child({
+                        let mut scroll = div()
+                            .id(gpui::SharedString::from(format!("{id}-scroll")))
+                            .debug_selector(|| "github-markdown-table-scroll".into())
+                            .flex()
+                            .w_full()
+                            .min_w_0()
+                            .overflow_x_scroll();
+                        scroll.style().restrict_scroll_to_axis = Some(true);
+                        scroll.child(
+                            div()
+                                .debug_selector(|| "github-markdown-table-grid".into())
+                                .flex()
+                                .flex_col()
+                                .flex_shrink_0()
+                                .rounded(theme::R_MD)
+                                .overflow_hidden()
+                                .border_1()
+                                .border_color(rgb(theme.line))
+                                .children(
+                            rows.iter().enumerate().map(|(row_index, row)| {
+                                div()
+                                    .flex()
+                                    .when(row_index == 0, |header| {
+                                        header
+                                            .bg(rgb(theme.bg[2]))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                    })
+                                    .when(row_index > 0, |body| {
+                                        body.border_t_1().border_color(rgb(theme.line))
+                                    })
+                                    .children(row.iter().enumerate().map(|(column, cell)| {
+                                        let width = widths.get(column).copied().unwrap_or(80.);
+                                        let selector = format!("{id}-cell-{row_index}-{column}");
+                                        div()
+                                            .debug_selector(move || selector.clone())
+                                            .w(px(width))
+                                            .flex_shrink_0()
+                                            .px(theme::SP_3)
+                                            .py(theme::SP_1)
+                                            .flex()
+                                            .items_center()
+                                            .when(column + 1 < row.len(), |cell| {
+                                                cell.border_r_1().border_color(rgb(theme.line))
+                                            })
+                                            .when(
+                                                numeric.get(column).copied().unwrap_or(false)
+                                                    || align.get(column)
+                                                        == Some(&pulldown_cmark::Alignment::Right),
+                                                |cell| cell.justify_end(),
+                                            )
+                                            .when(
+                                                !numeric.get(column).copied().unwrap_or(false)
+                                                    && align.get(column)
+                                                        == Some(&pulldown_cmark::Alignment::Center),
+                                                |cell| cell.justify_center(),
+                                            )
+                                            .when(
+                                                numeric.get(column).copied().unwrap_or(false)
+                                                    && row_index > 0,
+                                                |cell| cell.font_family(theme::font_mono()),
+                                            )
+                                            .child(div().min_w_0().child(render_markdown_line(
+                                                format!("{id}-cell-{row_index}-{column}"),
+                                                cell,
+                                                theme,
+                                            )))
+                                    }))
+                            }),
+                        ),
+                        )
+                    })
+                    .into_any_element(),
+                Block::Rule => div()
+                    .id(gpui::SharedString::from(id.clone()))
+                    .my(theme::SP_2)
+                    .h(px(1.))
+                    .bg(rgb(theme.line))
+                    .into_any_element(),
+                Block::Math { text, .. } => {
+                    session_list::display_math(text, theme).into_any_element()
+                }
+                Block::Images(images) => div()
+                    .id(gpui::SharedString::from(id.clone()))
+                    .flex()
+                    .flex_wrap()
+                    .gap(theme::SP_2)
+                    .children(images.iter().map(|image| {
+                        div()
+                            .text_size(theme::TEXT_XS)
+                            .text_color(rgb(theme.fg[1]))
+                            .child(image.label.clone())
+                    }))
+                    .into_any_element(),
+            }
+        })
+        .collect()
 }
 
 fn comment_heading(comment: &Comment) -> String {
-    let mut label = user(comment.author.as_ref()).to_owned();
-    if let Some(path) = &comment.path {
-        label.push_str(" · ");
-        label.push_str(path);
-        if let Some(line) = comment.line {
-            label.push_str(&format!(":{line}"));
-        }
-    }
-    if let Some(at) = &comment.created_at {
-        label.push_str(" · ");
-        label.push_str(&time(at));
-    }
-    label
+    let path = comment.path.as_ref().map(|path| {
+        comment
+            .line
+            .map_or_else(|| path.clone(), |line| format!("{path}:{line}"))
+    });
+    let at = comment
+        .created_at
+        .as_deref()
+        .filter(|at| !at.is_empty())
+        .map(time);
+    user(comment.author.as_ref())
+        .into_iter()
+        .chain(path.as_deref())
+        .chain(at.as_deref())
+        .collect::<Vec<_>>()
+        .join(" · ")
 }
 
-fn comments(label: &str, comments: &[Comment], theme: Theme) -> Div {
+fn comments(section: &str, comments: &[Comment], now_ms: u64, theme: Theme) -> Div {
+    if comments.is_empty() {
+        return crate::ui::empty_message(None, theme);
+    }
     div()
         .flex()
         .flex_col()
-        .gap_1()
-        .pt_2()
-        .child(heading(label.into()))
-        .children(comments.iter().map(|comment| {
+        .gap(theme::SP_2)
+        .pt(theme::SP_2)
+        .child(
             div()
                 .flex()
+                .items_center()
+                .gap(theme::SP_2)
+                .child(ui::section_heading(section.to_owned(), theme))
+                .child(
+                    div()
+                        .text_size(theme::TEXT_MICRO)
+                        .font_family(theme::font_mono())
+                        .text_color(rgb(theme.fg[2]))
+                        .child(format!("{} 件", comments.len())),
+                ),
+        )
+        .children(comments.iter().enumerate().map(|(index, comment)| {
+            let author = user(comment.author.as_ref());
+            let at = comment
+                .created_at
+                .as_deref()
+                .and_then(|at| relative_time_label(at, now_ms));
+            let path = comment.path.as_ref().map(|path| {
+                comment
+                    .line
+                    .map_or_else(|| path.clone(), |line| format!("{path}:{line}"))
+            });
+            let has_header = author.is_some() || path.is_some() || at.is_some();
+            let mut header = div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(theme::SP_2)
+                .px(theme::SP_3)
+                .py(theme::SP_2)
+                .bg(rgb(theme.log))
+                .when(!comment.body.trim().is_empty(), |header| {
+                    header.border_b_1().border_color(rgb(theme.line))
+                });
+            let mut left = div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(theme::SP_2)
+                .min_w_0();
+            if let Some(author) = author {
+                left = left.child(
+                    div()
+                        .text_size(theme::TEXT_XS)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(theme.fg[0]))
+                        .child(author.to_owned()),
+                );
+            }
+            if let Some(path) = path {
+                left = left.child(
+                    div()
+                        .rounded(theme::R_XS)
+                        .bg(rgb(theme.log))
+                        .border_1()
+                        .border_color(rgb(theme.line))
+                        .px(theme::SP_1)
+                        .text_size(theme::TEXT_MICRO)
+                        .font_family(theme::font_mono())
+                        .text_color(rgb(theme.fg[1]))
+                        .whitespace_nowrap()
+                        .child(path),
+                );
+            }
+            header = header
+                .child(left)
+                .when_some(at, |header, (time_label, tip)| {
+                    header.child(
+                        div()
+                            .id(gpui::SharedString::from(format!(
+                                "github-comment-time-{section}-{index}"
+                            )))
+                            .text_size(theme::TEXT_MICRO)
+                            .font_family(theme::font_mono())
+                            .text_color(rgb(theme.fg[2]))
+                            .whitespace_nowrap()
+                            .tooltip(theme::tooltip(tip))
+                            .child(time_label),
+                    )
+                });
+            div()
+                .id(gpui::SharedString::from(format!(
+                    "github-comment-{section}-{index}"
+                )))
+                .flex()
                 .flex_col()
-                .gap_1()
-                .p_2()
-                .rounded(crate::theme::R_SM)
-                .bg(rgb(theme.bg[0]))
-                .child(heading(comment_heading(comment)))
-                .children(body(&comment.body, theme))
+                .rounded(theme::R_MD)
+                .border_1()
+                .border_color(rgb(theme.line))
+                .bg(rgb(theme.card))
+                .overflow_hidden()
+                .when(has_header, |card| card.child(header))
+                .when(!comment.body.trim().is_empty(), |card| {
+                    card.child(div().p(theme::SP_3).children(markdown_body(
+                        &comment.body,
+                        theme,
+                        &format!("github-comment-body-{section}-{index}"),
+                    )))
+                })
         }))
 }
 
 #[cfg(test)]
 impl RootView {
-    pub(crate) fn seed_test_issue(
-        &mut self,
-        slug: &str,
-        issue: github::Issue,
-        now: Instant,
-    ) {
+    pub(crate) fn seed_test_issue(&mut self, slug: &str, issue: github::Issue, now: Instant) {
         let project = self.github_project().unwrap();
         let repo = Repository {
             project: project.clone(),
@@ -1305,6 +2702,7 @@ impl RootView {
                 },
                 data: Some(Data::Issues(vec![issue])),
                 error: None,
+                used: None,
             },
         );
         self.show_panel_tab(PanelTab::Issue);
@@ -1344,6 +2742,60 @@ mod tests {
     }
 
     #[test]
+    fn line_highlights_are_ordered_disjoint_and_on_character_boundaries() {
+        let doc = crate::transcript_markdown::parse("**[`foo`](https://example.com)**");
+        let crate::transcript_markdown::Block::Text { lines, .. } = &doc.blocks[0] else {
+            panic!("expected text block");
+        };
+        let line = &lines[0];
+        let highlights = line_highlights(line, Theme::DARK);
+        assert!(!highlights.is_empty());
+        for (index, (range, _)) in highlights.iter().enumerate() {
+            assert!(line.text.is_char_boundary(range.start));
+            assert!(line.text.is_char_boundary(range.end));
+            if index > 0 {
+                assert!(highlights[index - 1].0.end <= range.start);
+            }
+        }
+    }
+
+    #[test]
+    fn relative_times_have_a_readable_label_and_full_tooltip() {
+        let now = github::timestamp_ms("2026-11-30T08:30:00Z").unwrap();
+        let (label, tip) = relative_time_label("2026-11-30T07:30:57Z", now).unwrap();
+        assert_eq!(label, "59 分前");
+        assert_eq!(tip, "2026-11-30 07:30:57 UTC");
+        assert_eq!(
+            relative_time_label("2026-11-30T07:29:57Z", now).unwrap().0,
+            "1 時間前"
+        );
+        assert!(relative_time_label(" ", now).is_none());
+        assert_eq!(
+            relative_time_label("unparseable", now).unwrap(),
+            ("unparseable".into(), "unparseable".into())
+        );
+    }
+
+    #[test]
+    fn github_panel_uses_theme_tokens_and_has_no_decorative_border_or_text_glyphs() {
+        let source = include_str!("github_panel.rs");
+        for banned in [
+            [".", "border_l", "("].concat(),
+            [".", "border_l_1", "("].concat(),
+            [".", "border_l_2", "("].concat(),
+            [".", "border_l_4", "("].concat(),
+            ["linear_", "gradient"].concat(),
+            [".", "shadow", "_"].concat(),
+            ["rgb(", "0x"].concat(),
+            "\u{2713}".to_owned(),
+            "\u{2717}".to_owned(),
+            "\u{2022}".to_owned(),
+        ] {
+            assert!(!source.contains(&banned), "unexpected {banned}");
+        }
+    }
+
+    #[test]
     fn refresh_runs_immediately_on_open_then_on_sixty_second_boundary() {
         let start = Instant::now();
         let mut clock = start;
@@ -1360,8 +2812,37 @@ mod tests {
         assert!(refresh.begin(clock, REFRESH_INTERVAL, true));
     }
 
+    #[test]
+    fn cache_evicts_oldest_completed_queries_and_preserves_running_requests() {
+        let now = Instant::now();
+        let mut panel = GithubPanel::default();
+        let key = RepoKey {
+            slug: "github.com/test/project".into(),
+            distro: None,
+        };
+        for i in 0..=CACHE_ENTRIES {
+            panel.cache.entry(key.clone()).or_default().insert(
+                Query::Issue(i as u64),
+                Cached {
+                    refresh: Refresh {
+                        busy: i == 0,
+                        ..Refresh::default()
+                    },
+                    used: Some(now + Duration::from_secs(i as u64)),
+                    ..Cached::default()
+                },
+            );
+        }
+        assert_eq!(panel.trim_cache(CACHE_ENTRIES), 1);
+        let queries = &panel.cache[&key];
+        assert_eq!(queries.len(), CACHE_ENTRIES);
+        assert!(queries.contains_key(&Query::Issue(0)));
+        assert!(!queries.contains_key(&Query::Issue(1)));
+        assert!(queries.contains_key(&Query::Issue(CACHE_ENTRIES as u64)));
+    }
+
     #[gpui::test]
-    fn github_issue_and_pr_rows_support_right_click_menu_and_drag_to_composer(
+    fn github_list_and_detail_views_render_cleanly_at_narrow_and_wide_widths(
         cx: &mut gpui::TestAppContext,
     ) {
         use crate::sidebar::now_ms;
@@ -1372,18 +2853,54 @@ mod tests {
                 number: 18,
                 title: "右クリック対応".into(),
                 head_ref_name: "main".into(),
-                author: Some(github::User { login: "bob".into() }),
-                review_decision: None,
-                checks: Vec::new(),
+                author: Some(github::User {
+                    login: "bob".into(),
+                }),
+                review_decision: Some("CHANGES_REQUESTED".into()),
+                checks: vec![
+                    hisyocode_core::pr_open::Check {
+                        name: "success".into(),
+                        state: CheckState::Passed,
+                        url: None,
+                        run_id: None,
+                    },
+                    hisyocode_core::pr_open::Check {
+                        name: "failure".into(),
+                        state: CheckState::Failed,
+                        url: None,
+                        run_id: None,
+                    },
+                ],
                 url: "https://github.com/coil398/hisyocode/pull/18".into(),
                 is_cross_repository: false,
+                is_draft: true,
+                updated_at: "2026-11-29T10:00:00Z".into(),
+                additions: 12,
+                deletions: 4,
+                changed_files: 2,
+                base_ref_name: "main".into(),
+                state: "OPEN".into(),
+            }
+        }
+
+        fn sample_comment(body: &str, path: Option<&str>) -> Comment {
+            Comment {
+                author: Some(github::User {
+                    login: "reviewer".into(),
+                }),
+                body: body.into(),
+                created_at: Some("2026-11-29T10:00:00Z".into()),
+                path: path.map(str::to_owned),
+                line: path.map(|_| 18),
             }
         }
 
         let dir = std::env::temp_dir().join("hisyocode-gh-link-test");
-        let draw = |cx: &mut gpui::VisualTestContext| cx.update(crate::ui_diagnostics::draw_for_bounds);
+        let draw =
+            |cx: &mut gpui::VisualTestContext| cx.update(crate::ui_diagnostics::draw_for_bounds);
         let (view, cx) = cx.add_window_view(|_, _| {
-            let mut session = crate::root::tests::session("gh-1", "GitHub 連携", TurnStatus::Completed);
+            let mut session =
+                crate::root::tests::session("gh-1", "GitHub 連携", TurnStatus::Completed);
             session.cwd = Some(dir.clone());
             let mut root = RootView::with_sessions(vec![session]);
             root.list.select(0);
@@ -1405,40 +2922,58 @@ mod tests {
             cache.insert(
                 Query::Issues(IssueFilter::Open, String::new()),
                 Cached {
-                    refresh: Refresh { busy: true, ..Refresh::default() },
+                    refresh: Refresh {
+                        busy: true,
+                        ..Refresh::default()
+                    },
                     data: Some(Data::Issues(vec![github::Issue {
                         number: 42,
                         title: "リンクをドラッグする".into(),
-                        labels: Vec::new(),
-                        author: Some(github::User { login: "alice".into() }),
+                        labels: vec![github::Label { name: "bug".into() }],
+                        author: Some(github::User {
+                            login: "alice".into(),
+                        }),
                         updated_at: "2026-11-29T10:00:00Z".into(),
                         url: "https://github.com/coil398/hisyocode/issues/42".into(),
+                        state: "OPEN".into(),
                     }])),
                     error: None,
+                    used: None,
                 },
             );
             cache.insert(
                 Query::Pulls,
                 Cached {
-                    refresh: Refresh { busy: true, ..Refresh::default() },
+                    refresh: Refresh {
+                        busy: true,
+                        ..Refresh::default()
+                    },
                     data: Some(Data::Pulls(vec![sample_pr()])),
                     error: None,
+                    used: None,
                 },
             );
             cache.insert(
                 Query::BranchPull("main".into()),
                 Cached {
-                    refresh: Refresh { busy: true, ..Refresh::default() },
+                    refresh: Refresh {
+                        busy: true,
+                        ..Refresh::default()
+                    },
                     data: Some(Data::Pulls(vec![sample_pr()])),
                     error: None,
+                    used: None,
                 },
             );
             root.sidebar.now_ms = now_ms();
             root.show_panel_tab(PanelTab::Issue);
             root
         });
-        cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(760.)));
-        draw(cx);
+        for width in [360., 1400.] {
+            cx.simulate_resize(gpui::size(gpui::px(width), gpui::px(760.)));
+            draw(cx);
+            assert!(cx.debug_bounds("github-issue-42").is_some());
+        }
 
         let right_click = |cx: &mut gpui::VisualTestContext, selector: &'static str| {
             let pos = cx.debug_bounds(selector).expect(selector).center();
@@ -1473,7 +3008,9 @@ mod tests {
         draw(cx);
         cx.update(|_, cx| {
             assert_eq!(
-                cx.read_from_clipboard().and_then(|item| item.text()).as_deref(),
+                cx.read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .as_deref(),
                 Some("#42")
             );
         });
@@ -1484,7 +3021,9 @@ mod tests {
         draw(cx);
         cx.update(|_, cx| {
             assert_eq!(
-                cx.read_from_clipboard().and_then(|item| item.text()).as_deref(),
+                cx.read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .as_deref(),
                 Some("https://github.com/coil398/hisyocode/issues/42")
             );
         });
@@ -1499,7 +3038,10 @@ mod tests {
         cx.simulate_click(insert_btn, gpui::Modifiers::default());
         draw(cx);
         view.read_with(cx, |root, _| {
-            assert_eq!(root.composer.draft, "https://github.com/coil398/hisyocode/issues/42");
+            assert_eq!(
+                root.composer.draft,
+                "https://github.com/coil398/hisyocode/issues/42"
+            );
             assert_eq!(root.focus, Focus::Composer);
         });
 
@@ -1535,9 +3077,26 @@ mod tests {
         };
 
         view.update(cx, |root, cx| {
+            if let Some(Ok(repo)) = root.github.repository.as_mut() {
+                repo.branch = Some("no-matching-pull".into());
+            }
             root.show_panel_tab(PanelTab::Pull);
             root.github.tab = Some(PanelTab::Pull);
             root.github.shown = Some(Query::Pulls);
+            cx.notify();
+        });
+        draw(cx);
+        assert!(cx.debug_bounds("github-pr-18").is_some());
+        cx.simulate_resize(gpui::size(gpui::px(360.), gpui::px(760.)));
+        draw(cx);
+        assert!(cx.debug_bounds("github-pr-18").is_some());
+        cx.simulate_resize(gpui::size(gpui::px(1400.), gpui::px(760.)));
+        draw(cx);
+        assert!(cx.debug_bounds("github-pr-18").is_some());
+        view.update(cx, |root, cx| {
+            if let Some(Ok(repo)) = root.github.repository.as_mut() {
+                repo.branch = Some("main".into());
+            }
             cx.notify();
         });
         draw(cx);
@@ -1550,9 +3109,155 @@ mod tests {
             assert_eq!(root.focus, Focus::Composer);
         });
 
+        view.update(cx, |root, cx| {
+            let key = RepoKey::from(root.github.repo().unwrap());
+            let run = || Run {
+                database_id: 7,
+                workflow_name: "CI".into(),
+                status: "completed".into(),
+                conclusion: "success".into(),
+                head_branch: "main".into(),
+                event: "push".into(),
+                created_at: "2026-11-29T10:00:00Z".into(),
+                started_at: "2026-11-29T10:00:00Z".into(),
+                updated_at: "2026-11-29T10:01:00Z".into(),
+                url: "https://github.com/coil398/hisyocode/actions/runs/7".into(),
+            };
+            root.github.cache.entry(key.clone()).or_default().insert(
+                Query::Runs(None),
+                Cached {
+                    refresh: Refresh {
+                        busy: true,
+                        ..Refresh::default()
+                    },
+                    data: Some(Data::Runs(vec![run()])),
+                    ..Cached::default()
+                },
+            );
+            root.github.cache.entry(key).or_default().insert(
+                Query::Run(7),
+                Cached {
+                    refresh: Refresh {
+                        busy: true,
+                        ..Refresh::default()
+                    },
+                    data: Some(Data::Run(
+                        github::RunDetail {
+                            run: run(),
+                            jobs: Vec::new(),
+                        },
+                        None,
+                    )),
+                    ..Cached::default()
+                },
+            );
+            root.show_panel_tab(PanelTab::Actions);
+            root.github.tab = Some(PanelTab::Actions);
+            root.github.shown = Some(Query::Runs(None));
+            cx.notify();
+        });
+        for width in [360., 1400.] {
+            cx.simulate_resize(gpui::size(gpui::px(width), gpui::px(760.)));
+            draw(cx);
+            assert!(cx.debug_bounds("github-run-7").is_some());
+        }
+        view.update(cx, |root, cx| {
+            root.github.detail = Some(Query::Run(7));
+            cx.notify();
+        });
+        for width in [360., 1400.] {
+            cx.simulate_resize(gpui::size(gpui::px(width), gpui::px(760.)));
+            draw(cx);
+            assert!(cx.debug_bounds("github-run-detail-7").is_some());
+        }
+
+        view.update(cx, |root, cx| {
+            let key = RepoKey::from(root.github.repo().unwrap());
+            root.github.cache.entry(key).or_default().insert(
+                Query::Issue(42),
+                Cached {
+                    refresh: Refresh { busy: true, ..Refresh::default() },
+                    data: Some(Data::Issue(github::IssueDetail {
+                        number: 42,
+                        title: "Markdown 詳細".into(),
+                        url: "https://github.com/coil398/hisyocode/issues/42".into(),
+                        body: "## 見出し\n\n```rust\nlet x = 1;\n```\n\n> 引用\n\n| 数 | 説明長めの列 | 列3 | 列4 | 列5 | 列6 | 列7 | 列8 | 列9 | 列10 |\n| ---: | :--- | --- | --- | --- | --- | --- | --- | --- | --- |\n| 12 | **[`foo`](https://example.com)** | alpha | bravo | charlie | delta | echo | foxtrot | golf | hotel |".into(),
+                        comments: vec![sample_comment("コメント本文", None)],
+                        state: "OPEN".into(),
+                        author: None,
+                        updated_at: "2026-11-29T10:00:00Z".into(),
+                        labels: vec![github::Label { name: "bug".into() }, github::Label { name: "ui".into() }],
+                    })),
+                    error: None,
+                    used: None,
+                },
+            );
+            root.show_panel_tab(PanelTab::Issue);
+            root.github.tab = Some(PanelTab::Issue);
+            root.github.detail = Some(Query::Issue(42));
+            cx.notify();
+        });
+        for width in [360., 1400.] {
+            cx.simulate_resize(gpui::size(gpui::px(width), gpui::px(760.)));
+            draw(cx);
+            assert!(cx.debug_bounds("github-issue-detail-42").is_some());
+            if width == 360. {
+                let scroll = cx.debug_bounds("github-markdown-table-scroll").unwrap();
+                let grid = cx.debug_bounds("github-markdown-table-grid").unwrap();
+                assert!(grid.size.width > scroll.size.width);
+            }
+        }
+        let first_row_second_cell = cx
+            .debug_bounds("github-issue-body-3-cell-0-1")
+            .expect("table header second cell");
+        let second_row_second_cell = cx
+            .debug_bounds("github-issue-body-3-cell-1-1")
+            .expect("table body second cell");
+        assert_eq!(first_row_second_cell.left(), second_row_second_cell.left());
+
+        view.update(cx, |root, cx| {
+            let key = RepoKey::from(root.github.repo().unwrap());
+            root.github.cache.entry(key).or_default().insert(
+                Query::Pull(18),
+                Cached {
+                    refresh: Refresh {
+                        busy: true,
+                        ..Refresh::default()
+                    },
+                    data: Some(Data::Pull(github::PullDetail {
+                        pull: sample_pr(),
+                        body: "## PR 本文\n\n**[`foo`](https://example.com)**".into(),
+                        comments: vec![sample_comment("コメント", None)],
+                        reviews: vec![sample_comment("レビュー", None)],
+                        inline: Some(Ok(vec![sample_comment(
+                            "差分コメント",
+                            Some("src/main.rs"),
+                        )])),
+                    })),
+                    error: None,
+                    used: None,
+                },
+            );
+            root.show_panel_tab(PanelTab::Pull);
+            root.github.tab = Some(PanelTab::Pull);
+            root.github.detail = Some(Query::Pull(18));
+            cx.notify();
+        });
+        for width in [360., 1400.] {
+            cx.simulate_resize(gpui::size(gpui::px(width), gpui::px(760.)));
+            draw(cx);
+            assert!(cx.debug_bounds("github-pr-detail-18").is_some());
+        }
+
         let info_chip = cx.debug_bounds("thread-info-chip").unwrap().center();
         cx.simulate_click(info_chip, gpui::Modifiers::default());
         draw(cx);
+        if let Some(pill) = cx.debug_bounds("thread-info-pill") {
+            cx.simulate_click(pill.center(), gpui::Modifiers::default());
+            draw(cx);
+            std::thread::sleep(std::time::Duration::from_millis(240));
+            draw(cx);
+        }
         drag_to_composer(cx, "github-thread-pr");
         view.read_with(cx, |root, _| {
             assert!(root.thread_info_chip_open);

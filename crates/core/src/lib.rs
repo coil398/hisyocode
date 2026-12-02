@@ -52,6 +52,7 @@ pub mod project_meta;
 pub mod provider_probe;
 pub mod provider_paths;
 pub mod account_profiles;
+pub mod account_transfer;
 pub mod prompt_suggest;
 pub mod providers;
 pub mod queue;
@@ -100,6 +101,7 @@ pub mod usage_dash;
 pub mod usage_history;
 pub mod defaults;
 pub mod context_chips;
+pub mod conversation_image;
 pub mod mode_filter;
 pub mod plan_card;
 pub mod ui_prefs;
@@ -111,6 +113,7 @@ pub mod turn_diff;
 pub mod receipt;
 pub mod links;
 pub mod usage;
+pub mod storage;
 
 pub fn app_name() -> &'static str {
     "hisyocode"

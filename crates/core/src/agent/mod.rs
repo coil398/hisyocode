@@ -31,7 +31,7 @@ pub use grok::GrokAdapter;
 pub(crate) use fake::FakeOp;
 pub use fake::{FakeAdapter, FakeRule, FakeScript};
 pub use prompt::{mime_of, parse_slash, PromptPart, SlashOp, IMAGE_UNSUPPORTED};
-pub use supervisor::{probe_limit_at, EventWindow, LimitEvent, LocatedLimit, ProviderInfo, SubscriptionId, Supervisor, ThreadInfo};
+pub use supervisor::{probe_limit_at, EventWindow, LimitEvent, LimitEvents, LocatedLimit, ProviderInfo, SubscriptionId, Supervisor, ThreadInfo};
 
 use std::sync::mpsc::Sender;
 
@@ -84,6 +84,9 @@ pub struct Capabilities {
     pub models: bool,
     #[serde(default)]
     pub images: bool,
+    /// 作業中に送った文をアダプタが預かり、止めずに作業中のターンへ取り込む。
+    #[serde(default)]
+    pub mid_turn_prompt: bool,
 }
 
 impl Capabilities {
@@ -99,6 +102,7 @@ impl Capabilities {
             rate_limits: true,
             models: true,
             images: true,
+            mid_turn_prompt: true,
         }
     }
 
@@ -114,6 +118,7 @@ impl Capabilities {
             rate_limits: false,
             models: false,
             images: false,
+            mid_turn_prompt: false,
         }
     }
 }
@@ -140,6 +145,8 @@ pub struct StartParams {
     pub resume_native_id: Option<String>,
     pub fork_from_native_id: Option<String>,
     pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<CodexSpeed>,
     /// 子プロセスの場所。JSON から省いたときは `Native`。
     /// `cwd` はその場所自身のパス形式で表す。WSL なら Linux の絶対パス。
     #[serde(default)]
@@ -154,13 +161,56 @@ pub enum RunStatus {
     WaitingApproval,
 }
 
+/// Codex の速度。通常を明示した場合は app-server の serviceTier を null にする。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CodexSpeed {
+    Normal,
+    Priority,
+    Ultrafast,
+}
+
+impl CodexSpeed {
+    pub fn tier_id(self) -> Option<&'static str> {
+        match self {
+            Self::Normal => None,
+            Self::Priority => Some("priority"),
+            Self::Ultrafast => Some("ultrafast"),
+        }
+    }
+
+    pub fn from_tier_id(id: &str) -> Option<Self> {
+        match id {
+            "priority" => Some(Self::Priority),
+            "ultrafast" => Some(Self::Ultrafast),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Normal => "通常",
+            Self::Priority => "Fast",
+            Self::Ultrafast => "Ultrafast",
+        }
+    }
+}
+
 /// ターン単位の上書き。指定が無い項目はセッションの設定を使う。
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TurnOptions {
     pub model: Option<String>,
     pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<CodexSpeed>,
+    /// Claude の ultracode。思考量とは別のオン・オフで、指定が無ければ今の状態を保つ。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ultracode: Option<bool>,
     pub permission_mode: Option<PermissionMode>,
+    /// CLI の自動圧縮。`Some(false)` で止める。対応しないプロバイダーは無視する。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_compact: Option<bool>,
     #[serde(skip)]
     pub send_id: Option<String>,
 }
@@ -209,6 +259,7 @@ pub enum ItemKind {
     CommandIn { cwd: std::path::PathBuf },
     FileChange,
     FileRead,
+    FileTool { action: FileToolAction, arguments: String },
     ToolCall,
     Hook {
         event: String,
@@ -222,6 +273,14 @@ pub enum ItemKind {
     HookContext { event: String },
     Plan,
     Other { name: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileToolAction {
+    Read,
+    Edit,
+    Write,
 }
 
 impl ItemKind {
@@ -307,6 +366,9 @@ pub struct InputQuestion {
     pub is_secret: bool,
     #[serde(default)]
     pub is_other: bool,
+    /// 複数の選択肢を選べる質問。
+    #[serde(default)]
+    pub multi_select: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -411,6 +473,12 @@ pub enum AgentEvent {
         summary: String,
         started: bool,
     },
+    OutputImages {
+        turn_id: String,
+        item_id: String,
+        images: Vec<crate::conversation_image::ConversationImage>,
+        tool: bool,
+    },
     Attachment {
         path: std::path::PathBuf,
     },
@@ -494,7 +562,7 @@ impl std::fmt::Display for AgentError {
         match self {
             Self::Unsupported { op } if op == "image" => f.write_str(IMAGE_UNSUPPORTED),
             Self::Unsupported { .. } => f.write_str("この操作に未対応"),
-            Self::NotFound { what } => write!(f, "見つからない（{what}）"),
+            Self::NotFound { what } => write!(f, "見つかりません（{what}）"),
             Self::NotRunning => f.write_str("エージェントが停止中"),
             Self::Io { message } => f.write_str(message),
             Self::Launch { message, detail } => write!(f, "{message}\n{detail}"),
@@ -524,17 +592,17 @@ impl AgentError {
             || raw.contains("wsl_e_") || raw.contains("hcs_e_") || raw.contains("wsl.exe timed out")
             || raw.contains("wsl location needs a windows host") || raw.contains("os error 2)"))
         {
-            format!("WSL が起動していない（{place}）")
+            format!("WSL が起動していません（{place}）")
         } else if raw.contains("os error 267)") || raw.contains("not a directory")
             || (missing && (raw.contains("chdir") || (!wsl && !params.cwd.is_dir())))
         {
-            format!("フォルダが見つからない: {cwd}（{place}）")
+            format!("フォルダが見つかりません: {cwd}（{place}）")
         } else if matches!(self, Self::NotFound { .. }) || missing || raw.contains("command not found")
             || raw.contains("not installed") || (wsl && raw.lines().any(|line| line.trim_end().ends_with(": not found")))
         {
-            format!("プロバイダーが入っていない: {}（{place}）", provider.0)
+            format!("プロバイダーが入っていません: {}（{place}）", provider.0)
         } else if matches!(self, Self::Io { .. } | Self::NotRunning | Self::Protocol { .. }) {
-            format!("{} を起動できない: {cwd}（{place}）", provider.0)
+            format!("{} を起動できません: {cwd}（{place}）", provider.0)
         } else {
             return self;
         };

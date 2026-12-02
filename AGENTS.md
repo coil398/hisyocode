@@ -11,6 +11,7 @@ Claude / Codex / OpenCode / Cursor / Grok / Devin のエージェントを一覧
 3. **同じターンでバージョンを上げる**。普通は `npm run ver patch`。まとまった機能だけ `npm run ver minor`。CHANGELOG の `-` を中身に書き換える。ファイル4つを手でずらさない
 4. デモデータは出さない。本物のセッションを読む
 5. 関係ないリファクタをしない
+6. ユーザーの操作（送信・起動・再開）を止める制約を勝手に足さない。ロック、「すでに起動している」のような拒否、二重起動防止など。万一の事故を防ぐより操作を通す。どうしても要りそうなら実装する前に聞く
 
 ## 説明書（必須）
 
@@ -38,7 +39,7 @@ Claude / Codex / OpenCode / Cursor / Grok / Devin のエージェントを一覧
 
 ## 日本語
 
-話し言葉。体言止め多め。「済み」「許可待ち」みたいな翻訳調にしない。エラーも短く。
+話し言葉。ボタンや見出しは体言止め。通知やエラーは「圧縮しました」「送信できませんでした」のように「〜しました」で終える。「圧縮した」のような常体の過去形にしない。「済み」「許可待ち」みたいな翻訳調にしない。エラーも短く。
 
 ## エージェント
 
@@ -60,7 +61,7 @@ Claude / Codex / OpenCode / Cursor / Grok / Devin のエージェントを一覧
 
 ## デザインシステム
 
-正本は [design-system.config.json](design-system.config.json)、トークンは `crates/app-gpui/src/theme.rs`、共通 UI プリミティブは `crates/app-gpui/src/ui.rs`。
+見た目と操作の正本は [DESIGN.md](DESIGN.md)、値の正本は [design-system.config.json](design-system.config.json)。トークンは `crates/app-gpui/src/theme.rs`、共通 UI プリミティブは `crates/app-gpui/src/ui.rs`。
 
 - 色・文字サイズ・角丸は `theme.rs` の定義を使い、画面側へ生の `rgb(...)` や `.shadow_*` / `linear_gradient` / `.border_l*` を書かない
 - ボタン・入力枠・ポップオーバー・確認ダイアログ・エラーバナー・キーバッジは `ui.rs` を使う

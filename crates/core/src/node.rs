@@ -87,7 +87,7 @@ pub fn hello_local() -> Hello {
 pub fn add(raw: &str) -> Result<Vec<Node>, String> {
     let (url, token) = parse_target(raw)?;
     if url.is_empty() {
-        return Err("URL がない".into());
+        return Err("URL がありません".into());
     }
     let mut c = load();
     if let Err(msg) = forbid_downgrade(&c.nodes, &url, &token) {
@@ -264,7 +264,7 @@ fn node_by_url(host_url: &str) -> Result<Node, String> {
         .nodes
         .into_iter()
         .find(|n| n.url == u || n.id == host_url || host_url.starts_with(&n.url))
-        .ok_or_else(|| "その PC が見つからない".into())
+        .ok_or_else(|| "その PC が見つかりません".into())
 }
 
 fn post_ok(n: &Node, path: &str, body: Value) -> Result<String, String> {
@@ -294,7 +294,7 @@ fn fetch_fleet(n: &Node) -> Result<Vec<Agent>, String> {
     serde_json::from_str(&raw).map_err(|e| e.to_string())
 }
 
-const HTTP_DOWNGRADE: &str = "https でペアした接続を http では使えない";
+const HTTP_DOWNGRADE: &str = "https でペアした接続を http では使えません";
 
 fn scheme_https(url: &str) -> bool {
     starts_with_ignore(url, "https://")
@@ -468,7 +468,7 @@ fn curl(method: &str, url: &str, token: &str, body: Option<&str>) -> Result<Stri
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
         return Err(if err.trim().is_empty() {
-            "つながらない".into()
+            "つながりません".into()
         } else {
             err.trim().chars().take(80).collect()
         });
@@ -624,7 +624,7 @@ mod tests {
         let mut rewritten = https;
         rewritten.url = "http://box.example.ts.net".into();
         assert_eq!(saved_base(&rewritten), Err(HTTP_DOWNGRADE));
-        assert_eq!(HTTP_DOWNGRADE, "https でペアした接続を http では使えない");
+        assert_eq!(HTTP_DOWNGRADE, "https でペアした接続を http では使えません");
     }
 
     fn argv_has(args: &[String], needle: &str) -> bool {

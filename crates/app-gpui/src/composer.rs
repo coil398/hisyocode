@@ -22,13 +22,13 @@ impl Attachment {
         if !images_supported && is_image(path) {
             return Err(hisyocode_core::agent::IMAGE_UNSUPPORTED.into());
         }
-        let meta = std::fs::metadata(path).map_err(|_| "添付ファイルがない".to_string())?;
+        let meta = std::fs::metadata(path).map_err(|_| "添付ファイルがありません".to_string())?;
         if !meta.is_file() {
             return Err("添付はファイルのみ".into());
         }
         let bytes = meta.len();
         if bytes > ATTACH_MAX_BYTES {
-            return Err("添付が大きすぎる".into());
+            return Err("添付が大きすぎます".into());
         }
         Ok(Self { path: path.to_path_buf(), bytes })
     }
@@ -48,7 +48,7 @@ impl Attachment {
             return Err("画像が空".into());
         }
         if bytes.len() as u64 > ATTACH_MAX_BYTES {
-            return Err("画像が大きすぎる".into());
+            return Err("画像が大きすぎます".into());
         }
         let dir = home.join(".hisyocode").join("attachments");
         let clock = std::time::SystemTime::now()
@@ -63,7 +63,7 @@ impl Attachment {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PromptStash {
     pub draft: String,
     pub attachments: Vec<Attachment>,
@@ -75,6 +75,9 @@ pub struct Composer {
     pub attachments: Vec<Attachment>,
     pub model: Option<String>,
     pub effort: Option<ReasoningEffort>,
+    pub service_tier: Option<hisyocode_core::agent::CodexSpeed>,
+    /// Claude の ultracode。思考量とは別のオン・オフ。
+    pub ultracode: bool,
     pub permission: PermissionMode,
     pub send_mode: String,
     history: Vec<String>,
@@ -82,6 +85,8 @@ pub struct Composer {
     stash: Option<String>,
     prompt_stash: Option<PromptStash>,
     pub(crate) attachment_epoch: u64,
+    pub(super) top: std::rc::Rc<std::cell::Cell<Option<gpui::Pixels>>>,
+    pub(super) notice_top: std::rc::Rc<std::cell::Cell<Option<gpui::Pixels>>>,
 }
 
 impl Default for Composer {
@@ -91,6 +96,8 @@ impl Default for Composer {
             attachments: Vec::new(),
             model: None,
             effort: None,
+            service_tier: None,
+            ultracode: false,
             permission: PermissionMode::Supervised,
             send_mode: "queue".into(),
             history: Vec::new(),
@@ -98,6 +105,8 @@ impl Default for Composer {
             stash: None,
             prompt_stash: None,
             attachment_epoch: 0,
+            top: Default::default(),
+            notice_top: Default::default(),
         }
     }
 }
@@ -144,7 +153,7 @@ impl Composer {
     pub fn cycle_permission(&mut self) {
         self.permission = match self.permission {
             PermissionMode::Supervised => PermissionMode::AutoEdits,
-            PermissionMode::AutoEdits => PermissionMode::Auto,
+            PermissionMode::AutoEdits | PermissionMode::AutoReview => PermissionMode::Auto,
             PermissionMode::Auto => PermissionMode::FullAccess,
             PermissionMode::FullAccess => PermissionMode::Supervised,
         };
@@ -350,9 +359,21 @@ impl Composer {
         Ok(())
     }
 
+    /// 下書きと添付を入れ替え、前の分を返す。スレッドを切り替えるときに使う。
+    pub fn swap_draft(&mut self, next: PromptStash) -> PromptStash {
+        let previous = PromptStash {
+            draft: std::mem::take(&mut self.draft),
+            attachments: std::mem::take(&mut self.attachments),
+        };
+        self.set_draft(next.draft);
+        self.attachments = next.attachments;
+        self.attachment_epoch += 1;
+        previous
+    }
+
     pub fn restore_stash(&mut self) -> Result<(), String> {
         let Some(stashed) = self.prompt_stash.take() else {
-            return Err("退避した入力がない".into());
+            return Err("退避した入力がありません".into());
         };
         if !self.draft.trim().is_empty() || !self.attachments.is_empty() {
             self.prompt_stash = Some(PromptStash {
@@ -393,32 +414,33 @@ impl Composer {
         &self,
         input: &crate::root::TextInput,
         toolbar: impl IntoElement,
+        width: gpui::Pixels,
         focused: bool,
         images_supported: bool,
+        wysiwyg: bool,
+        window: &gpui::Window,
         cx: &mut gpui::Context<crate::root::RootView>,
     ) -> impl IntoElement {
         let theme = Theme::current();
+        let top = self.top.clone();
+        let input_height = window.viewport_size().height * 0.4;
         div()
             .id("composer")
             .debug_selector(|| "composer".into())
             .flex()
             .flex_col()
             .flex_shrink_0()
-            .gap_2()
+            .gap(crate::theme::SP_2)
             .w_full()
             .min_w(px(0.))
-            .px(crate::theme::SP_3)
-            .py(crate::theme::SP_3)
+            .pb(crate::theme::SP_2)
             .rounded(crate::theme::R_LG)
             .bg(rgb(theme.card))
             .border_1()
-            .border_color(rgb(if focused { theme.ring } else { theme.line }))
-            .when(!focused, |composer| {
-                composer.hover(|style| style.border_color(rgb(theme.line_strong)))
-            })
+            .border_color(rgb(if focused { theme.line_strong } else { theme.line }))
             .text_color(rgb(theme.fg[0]))
             .drag_over::<crate::root::DragLink>(move |style, _, _, _| {
-                style.border_color(rgb(theme.accent))
+                style.border_color(rgb(theme.ring))
             })
             .can_drop(move |value, _, _| {
                 value.downcast_ref::<crate::root::DragLink>().is_some()
@@ -438,35 +460,45 @@ impl Composer {
                 root.focus_composer();
                 cx.notify();
             }))
+            .child(gpui::canvas(move |bounds, _, _| top.set(Some(bounds.top())),
+                |_, (), _, _| {}).absolute().inset_0())
             .when(!self.attachments.is_empty(), |composer| composer.child(
                 div().id("composer-attachments").flex().flex_wrap().gap_1()
+                    .mx(crate::theme::SP_3).mt(crate::theme::SP_3)
                     .max_h(px(82.)).overflow_y_scroll()
                     .children(self.attachments.iter().enumerate().map(|(index, item)| {
                         let path = item.path.clone();
                         let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned();
-                        div().id(("composer-attachment", index)).flex().items_center().gap_1()
+                        let image = is_image(&path);
+                        div().when(image, |chip| chip.image_cache(crate::ui::file_image_cache(&path)))
+                            .id(("composer-attachment", index)).flex().items_center().gap_1()
                             .h(px(36.)).max_w(px(200.)).px_1().rounded(crate::theme::R_SM)
                             .bg(rgb(theme.bg[2])).text_size(crate::theme::TEXT_MICRO)
-                            .when(is_image(&path), |chip| chip.child(
+                            .when(image, |chip| chip.child(
                                 gpui::img(path.clone()).size(px(28.)).flex_shrink_0()
                                     .object_fit(gpui::ObjectFit::Contain)))
                             .child(crate::theme::single_line(name))
-                            .child(crate::root::toolbar_button(("remove-attachment", index), "×", "添付を外す", theme)
+                            .child(crate::ui::icon_close_button(("remove-attachment", index), "添付を外す", theme)
                                 .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
                                     root.composer.detach(&path);
                                     cx.notify();
                                 })))
                     })),
             ))
-            .child(
+            .child(crate::ui::animated_height(
+                "composer-input-height", (width - px(2.)).max(px(0.)),
                 div()
                     .id("composer-input")
                     .cursor_text()
                     .w_full()
                     .min_w(px(0.))
+                    .px(crate::theme::SP_3)
+                    .when(self.attachments.is_empty(), |field| field.pt(crate::theme::SP_3))
                     .whitespace_normal()
-                    .child(crate::root::input_field(input, crate::root::InputField::Composer, &self.draft, "入力…", cx)),
-            )
+                    .child(crate::root::composer_input_field(input, &self.draft, wysiwyg, cx)
+                        .max_h(input_height)),
+                crate::theme::MOTION_FAST,
+            ))
             .child(toolbar)
     }
 }
@@ -501,22 +533,7 @@ pub fn permission_label(provider: Option<&str>, mode: &PermissionMode) -> &'stat
     permission_text(provider, mode).0
 }
 
-fn permission_text(provider: Option<&str>, mode: &PermissionMode) -> (&'static str, &'static str) {
-    use PermissionMode::*;
-
-    match (provider, mode) {
-        (Some("claude" | "agy"), Supervised) => ("Default", "承認が必要な操作を確認"),
-        (Some("claude" | "agy"), AutoEdits) => ("Accept edits", "ファイル編集は自動で許可、ほかは都度確認"),
-        (Some("claude" | "agy"), Auto) => ("Auto", "危険な操作だけ確認"),
-        (Some("claude"), FullAccess) => ("Bypass permissions", "操作を確認なしで実行"),
-        (Some("agy"), FullAccess) => ("Bypass", "許可できる操作を自動で承認"),
-        (Some("codex"), Supervised) => ("Read Only", "読み取りのみ、編集と通信は確認"),
-        (Some("codex"), AutoEdits) => ("Ask for approval", "フォルダ内で編集・実行、範囲外の編集と通信は確認"),
-        (Some("codex"), Auto) => ("Workspace (never)", "フォルダ内で編集・実行、範囲外の編集と通信は制限"),
-        (Some("codex"), FullAccess) => ("Full Access", "サンドボックスと承認確認なしで実行"),
-        _ => hisyocode_core::settings_catalog::permission_text(mode),
-    }
-}
+use hisyocode_core::settings_catalog::provider_permission_text as permission_text;
 
 pub fn effort_label(effort: &ReasoningEffort) -> String {
     match effort {
@@ -575,7 +592,7 @@ mod tests {
         let mut composer = Composer::new();
         assert_eq!(
             composer.attach("/tmp/example-missing-hisyocode-attach"),
-            Err("添付ファイルがない".into())
+            Err("添付ファイルがありません".into())
         );
         assert_eq!(composer.attach(std::env::temp_dir()), Err("添付はファイルのみ".into()));
     }
@@ -711,7 +728,7 @@ mod tests {
     #[test]
     fn stash_prompt_saves_and_restores() {
         let mut composer = Composer::new();
-        assert_eq!(composer.stash_prompt(), Err("退避した入力がない".into()));
+        assert_eq!(composer.stash_prompt(), Err("退避した入力がありません".into()));
         composer.set_draft("下書き");
         composer.stash_prompt().unwrap();
         assert_eq!(composer.draft, "");

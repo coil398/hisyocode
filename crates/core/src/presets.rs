@@ -50,7 +50,7 @@ pub fn list(home: &Path) -> Vec<Preset> {
 pub fn upsert(home: &Path, preset: Preset) -> Result<Vec<Preset>, String> {
     let name = preset.name.trim();
     if name.is_empty() {
-        return Err("名前がない".into());
+        return Err("名前がありません".into());
     }
     let mut store = load(home);
     if let Some(existing) = store.presets.iter_mut().find(|row| row.name == name) {
@@ -86,7 +86,7 @@ pub fn recent_folders(home: &Path) -> Vec<String> {
 pub fn touch_folder(home: &Path, cwd: &str) -> Result<Vec<String>, String> {
     let cwd = cwd.trim();
     if cwd.is_empty() {
-        return Err("フォルダがない".into());
+        return Err("フォルダがありません".into());
     }
     let mut store = load(home);
     store.recent_folders.retain(|row| row != cwd);

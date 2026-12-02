@@ -114,9 +114,9 @@ impl Gh for SystemGh {
             .map_err(|err| {
                 let text = err.to_string();
                 if text.contains("not found") || text.contains("os error 2") {
-                    "gh が入っていない".to_string()
+                    "gh が入っていません".to_string()
                 } else {
-                    "gh を実行できない".to_string()
+                    "gh を実行できません".to_string()
                 }
             })?;
         if !out.status.success() {
@@ -125,7 +125,7 @@ impl Gh for SystemGh {
                 return Err("gh にログインして".into());
             }
             if err.contains("no pull requests") || err.contains("no pull request") {
-                return Err("pr がない".into());
+                return Err("pr がありません".into());
             }
             return Err("gh が失敗".into());
         }

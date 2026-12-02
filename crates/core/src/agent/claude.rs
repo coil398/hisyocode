@@ -21,6 +21,15 @@
 //!
 //! 承認の受け口は `--permission-prompt-tool stdio`。
 //!
+//! ## 自動圧縮
+//!
+//! オフは `--settings '{"autoCompactEnabled":false}'` で起動し、実行中は
+//! `apply_flag_settings` で切り替える。どちらも flag settings の層なので、
+//! 利用者の `settings.json` や `~/.claude.json` は書き換えない。
+//! オンに戻すときは `null` で層から消し、利用者の設定に任せる。
+//! 起動時に渡した `--settings` は `null` では消えないので、その場合だけ `true` を送る
+//! （Claude Code 2.1.331 の `get_settings` で確認）。
+//!
 //! ## steer
 //!
 //! `steer` は未対応（`Unsupported`）。init の capabilities に
@@ -51,7 +60,7 @@ use super::SlashCommand;
 use super::location::{build_launch, CommandSpec, HostOs, Location};
 use super::proc::{ChildProc, ProcLine};
 use super::{
-    bound, Adapter, AgentError, AgentEvent, ApprovalDecision, ApprovalKind, ApprovalRequest,
+    bound, Adapter, AgentError, AgentEvent, ApprovalDecision, ApprovalKind, ApprovalRequest, InputOption, InputQuestion,
     Availability, Capabilities, DeltaStream, DETAIL_MAX_BYTES, HookStatus, ItemKind, ItemPhase,
     ITEM_TEXT_MAX_BYTES, Live, ProviderId, RateLimitSnapshot, RateWindow, RunStatus, StartParams,
     TurnOutcome,
@@ -96,6 +105,7 @@ impl Adapter for ClaudeAdapter {
             rate_limits: true,
             models: true,
             images: true,
+            mid_turn_prompt: true,
         }
     }
 
@@ -131,6 +141,9 @@ impl Adapter for ClaudeAdapter {
 }
 
 struct LiveState {
+    account_label: String,
+    account_is_default: bool,
+    auth_failed: bool,
     native_id: Option<String>,
     pending: HashMap<String, PendingApproval>,
     control_replies: HashMap<String, Sender<Result<(), AgentError>>>,
@@ -154,30 +167,44 @@ struct LiveState {
     stream_messages: HashMap<Option<String>, String>,
     task_ids: HashMap<String, String>,
     agent_tools: HashMap<String, bool>,
+    /// The mode hisyocode asked for, spelled as Claude's wire value.
+    permission: &'static str,
+    /// Set after putting the mode back once; cleared by the next submit or mode change.
+    permission_restored: bool,
+    /// Claude reported `command_lifecycle` for our prompts, so it says when each one is taken in.
+    lifecycle: bool,
 }
 
 struct SubmittedTurn {
     id: String,
     text: String,
     send_id: Option<String>,
+    /// The `uuid` sent with the prompt. Claude echoes it in `command_lifecycle`.
+    uuid: String,
+}
+
+impl SubmittedTurn {
+    fn user_item(&self, turn_id: &str) -> AgentEvent {
+        AgentEvent::Item {
+            turn_id: turn_id.to_owned(),
+            item_id: self.send_id.as_ref().map_or_else(
+                || format!("{}-user", self.id),
+                |send_id| format!("{}{send_id}", super::SEND_ITEM_PREFIX),
+            ),
+            phase: ItemPhase::Completed,
+            kind: ItemKind::UserMessage,
+            text: bound(&self.text, ITEM_TEXT_MAX_BYTES),
+            exit_code: None,
+            outcome: None,
+        }
+    }
 }
 
 impl LiveState {
     fn publish_turn(&self, events: &Sender<AgentEvent>) {
-        if let Some(SubmittedTurn { id, text, send_id }) = &self.turn {
-            let _ = events.send(AgentEvent::TurnStarted { turn_id: id.clone() });
-            let _ = events.send(AgentEvent::Item {
-                turn_id: id.clone(),
-                item_id: send_id.as_ref().map_or_else(
-                    || format!("{id}-user"),
-                    |send_id| format!("{}{send_id}", super::SEND_ITEM_PREFIX),
-                ),
-                phase: ItemPhase::Completed,
-                kind: ItemKind::UserMessage,
-                text: bound(text, ITEM_TEXT_MAX_BYTES),
-                exit_code: None,
-                outcome: None,
-            });
+        if let Some(turn) = &self.turn {
+            let _ = events.send(AgentEvent::TurnStarted { turn_id: turn.id.clone() });
+            let _ = events.send(turn.user_item(&turn.id));
         }
     }
 }
@@ -185,6 +212,7 @@ impl LiveState {
 #[derive(Default)]
 struct ClaudeContext {
     settings: ClaudeCompactSettings,
+    auto_compact_off: bool,
     model: String,
     reported_max: Option<u64>,
     used: Option<u64>,
@@ -196,7 +224,9 @@ impl ClaudeContext {
     fn publish(&mut self, used: u64, events: &Sender<AgentEvent>) {
         self.used = Some(used);
         let max = self.reported_max.or_else(|| context_window_max(&self.model));
-        let threshold = self.settings.window(&self.model).and_then(|window| claude_threshold(window, max));
+        let threshold = (!self.auto_compact_off)
+            .then(|| self.settings.window(&self.model)).flatten()
+            .and_then(|window| claude_threshold(window, max));
         let _ = events.send(AgentEvent::ContextWindow {
             context: ContextWindow { used, max, auto_compact_threshold: Some(threshold.unwrap_or(0)) },
         });
@@ -223,14 +253,61 @@ struct PendingApproval {
     input: Value,
     suggestions: Option<Value>,
     _tool_use_id: Option<String>,
+    /// `AskUserQuestion` の質問文（切り詰め前）。`InputQuestion.id` の番号で引く。
+    questions: Option<Vec<String>>,
 }
 
 struct ClaudeLive {
     proc: Arc<ChildProc>,
     state: Arc<Mutex<LiveState>>,
     prompt_gate: Mutex<()>,
+    /// 最後に CLI に送った ultracode。思考量だけ変えると CLI は ultracode を外すので、毎回これも送る。
+    ultracode: Mutex<bool>,
     events: Sender<AgentEvent>,
+    auto_compact: Mutex<AutoCompact>,
     _mcp_config: Option<tempfile::TempPath>,
+}
+
+/// 自動圧縮の今の状態と、起動時に止めたか。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AutoCompact {
+    on: bool,
+    launched_off: bool,
+}
+
+impl AutoCompact {
+    fn launched(on: bool) -> Self {
+        Self { on, launched_off: !on }
+    }
+}
+
+/// 自動圧縮を切り替える `apply_flag_settings`。
+fn auto_compact_request(on: bool, launched_off: bool) -> Value {
+    let value = match (on, launched_off) {
+        (false, _) => json!(false),
+        (true, true) => json!(true),
+        (true, false) => Value::Null,
+    };
+    json!({"subtype": "apply_flag_settings", "settings": {"autoCompactEnabled": value}})
+}
+
+/// 自動圧縮を止める起動引数。既にある `--settings` には混ぜる（後の `--settings` が前を消すため）。
+fn add_auto_compact_arg(args: &mut Vec<String>, on: bool) {
+    if on {
+        return;
+    }
+    let existing = args.windows(2).position(|pair| pair[0] == "--settings")
+        .and_then(|index| {
+            let value = serde_json::from_str::<Value>(&args[index + 1]).ok()?;
+            value.is_object().then_some((index, value))
+        });
+    match existing {
+        Some((index, mut settings)) => {
+            settings["autoCompactEnabled"] = json!(false);
+            args[index + 1] = settings.to_string();
+        }
+        None => args.extend(["--settings".into(), json!({"autoCompactEnabled": false}).to_string()]),
+    }
 }
 
 impl ClaudeLive {
@@ -239,13 +316,23 @@ impl ClaudeLive {
         if state.stopped {
             return Err(AgentError::NotRunning);
         }
+        // Claude reports `command_lifecycle` for prompts with a uuid: when a prompt sent during a
+        // turn is taken into that turn, and when it waits for the next one.
+        let uuid = send_id.as_deref()
+            .and_then(|id| uuid::Uuid::parse_str(id).ok())
+            .unwrap_or_else(uuid::Uuid::new_v4)
+            .to_string();
+        let mut message = message;
+        message["uuid"] = json!(uuid);
         // UserPromptSubmit can arrive before the session init or the first model output.
         write_json(&self.proc, &message)?;
+        state.permission_restored = false;
         let sequence = NEXT_TURN.fetch_add(1, Ordering::Relaxed);
         let turn = SubmittedTurn {
             id: format!("claude-{}-{sequence}", crate::agent::supervisor::now_ms()),
             text: text.into(),
             send_id,
+            uuid,
         };
         if state.turn.is_some() {
             state.queued_turns.push_back(turn);
@@ -266,11 +353,36 @@ impl ClaudeLive {
         let command = json!({"type": "control_request", "request_id": id, "request": request});
         let result = write_json(&self.proc, &command).and_then(|()| {
             result.recv_timeout(Duration::from_secs(3)).map_err(|error| AgentError::Io {
-                message: format!("Claude の設定変更に応答がない ({error})"),
+                message: format!("Claude の設定変更に応答がありません ({error})"),
             })?
         });
         lock(&self.state).control_replies.remove(&id);
         result
+    }
+
+    fn apply_permission(&self, mode: &PermissionMode) -> Result<(), AgentError> {
+        let wire = permission_wire(mode);
+        self.apply_control(json!({"subtype": "set_permission_mode", "mode": wire}))?;
+        let mut state = lock(&self.state);
+        state.permission = wire;
+        state.permission_restored = false;
+        Ok(())
+    }
+
+    /// 次の送信の前に自動圧縮を合わせる。失敗しても送信は止めない。
+    fn sync_auto_compact(&self, want: Option<bool>) {
+        let Some(want) = want else { return };
+        let current = *lock(&self.auto_compact);
+        if current.on == want {
+            return;
+        }
+        match self.apply_control(auto_compact_request(want, current.launched_off)) {
+            Ok(()) => {
+                lock(&self.auto_compact).on = want;
+                lock(&self.state).context.auto_compact_off = !want;
+            }
+            Err(error) => crate::dlog::err("claude.auto_compact", &error.to_string()),
+        }
     }
 
     fn has_slash(&self, name: &str) -> bool {
@@ -278,6 +390,18 @@ impl ClaudeLive {
             .slash_commands
             .iter()
             .any(|item| item.name == name)
+    }
+
+    fn resolved(&self, approval_id: &str, decision: ApprovalDecision) {
+        let _ = self.events.send(AgentEvent::ApprovalResolved {
+            approval_id: approval_id.to_string(),
+            decision: Some(decision),
+        });
+        if lock(&self.state).pending.is_empty() {
+            let _ = self.events.send(AgentEvent::Status {
+                status: RunStatus::Running,
+            });
+        }
     }
 }
 
@@ -303,21 +427,29 @@ impl Live for ClaudeLive {
 
     fn set_permission_mode(&self, mode: &PermissionMode) -> Result<(), AgentError> {
         let _guard = lock(&self.prompt_gate);
-        self.apply_control(json!({"subtype": "set_permission_mode", "mode": permission_flag(mode).unwrap_or("default")}))
+        self.apply_permission(mode)
     }
 
     fn send_prompt_with_options(&self, parts: &[super::PromptPart], options: &super::TurnOptions) -> Result<(), AgentError> {
         let (message, text) = user_prompt(parts)?;
         let _guard = lock(&self.prompt_gate);
         if let Some(mode) = &options.permission_mode {
-            self.apply_control(json!({"subtype": "set_permission_mode", "mode": permission_flag(mode).unwrap_or("default")}))?;
+            self.apply_permission(mode)?;
         }
         if let Some(model) = &options.model {
             self.apply_control(json!({"subtype": "set_model", "model": model}))?;
         }
-        if let Some(effort) = &options.effort {
-            self.apply_control(json!({"subtype": "apply_flag_settings", "settings": {"effortLevel": effort}}))?;
+        if options.effort.is_some() || options.ultracode.is_some() {
+            let mut ultracode = lock(&self.ultracode);
+            let next = options.ultracode.unwrap_or(*ultracode);
+            let mut settings = json!({"ultracode": next});
+            if let Some(effort) = &options.effort {
+                settings["effortLevel"] = json!(effort);
+            }
+            self.apply_control(json!({"subtype": "apply_flag_settings", "settings": settings}))?;
+            *ultracode = next;
         }
+        self.sync_auto_compact(options.auto_compact);
         self.submit(message, &text, options.send_id.clone())
     }
 
@@ -354,9 +486,14 @@ impl Live for ClaudeLive {
                 return Err(AgentError::NotRunning);
             }
         }
-        write_json(&self.proc, &interrupt_request(&id))?;
         let mut state = lock(&self.state);
-        state.queued_turns.clear();
+        // With lifecycle reports, prompts waiting behind this turn stay queued and run next
+        // (interrupt, then send). Without them we cannot tell what Claude kept, so cancel them.
+        let keep_queued = state.lifecycle;
+        write_json(&self.proc, &interrupt_request(&id, !keep_queued))?;
+        if !keep_queued {
+            state.queued_turns.clear();
+        }
         state.interrupt_requested = true;
         Ok(())
     }
@@ -372,15 +509,33 @@ impl Live for ClaudeLive {
                 })?
         };
         write_json(&self.proc, &control_response(&pending, decision))?;
-        let _ = self.events.send(AgentEvent::ApprovalResolved {
-            approval_id: approval_id.to_string(),
-            decision: Some(decision),
-        });
-        if lock(&self.state).pending.is_empty() {
-            let _ = self.events.send(AgentEvent::Status {
-                status: RunStatus::Running,
-            });
-        }
+        self.resolved(approval_id, decision);
+        Ok(())
+    }
+
+    fn answer_input(
+        &self,
+        approval_id: &str,
+        answers: &std::collections::BTreeMap<String, Vec<String>>,
+    ) -> Result<(), AgentError> {
+        let pending = {
+            let mut state = lock(&self.state);
+            let pending = state
+                .pending
+                .remove(approval_id)
+                .ok_or_else(|| AgentError::NotFound {
+                    what: approval_id.to_string(),
+                })?;
+            if pending.questions.is_none() {
+                state.pending.insert(approval_id.to_string(), pending);
+                return Err(AgentError::Rejected {
+                    message: "not a user input request".into(),
+                });
+            }
+            pending
+        };
+        write_json(&self.proc, &answers_response(&pending, answers))?;
+        self.resolved(approval_id, ApprovalDecision::Accept);
         Ok(())
     }
 
@@ -424,19 +579,25 @@ pub(super) fn start_claude(
 ) -> Result<Box<dyn Live>, AgentError> {
     let home = crate::sys::home_dir();
     let profile = crate::account_profiles::selected(&home, &params.location, "claude", params.account_profile.as_deref())?;
-    let mcp = crate::mcp_selection::claude_launch(
+    let mut mcp = crate::mcp_selection::claude_launch(
         &home, &params.location, &params.cwd, profile.as_ref().map(|profile| profile.host.as_path()),
     )?;
+    let auto_compact = crate::ui_prefs::load(&home).claude_auto_compact;
+    add_auto_compact_arg(&mut mcp.args, auto_compact);
     let spec = launch_spec(&params, resume_at, &mcp, profile.as_ref(), HostOs::current())?;
     if let Some(profile) = &profile {
         use crate::provider_status::{account_status, AuthState};
-        if account_status("claude", &params.location, profile) != AuthState::Authenticated {
-            return Err(AgentError::Rejected { message: "選んだ Claude アカウントでログインしてください".into() });
+        // 状態確認がタイムアウトしただけ (Unknown) なら起動を止めない。
+        if account_status("claude", &params.location, profile) == AuthState::Unauthenticated {
+            let name = params.account_profile.as_deref().expect("選択中のアカウント名");
+            return Err(AgentError::Rejected {
+                message: format!("Claude のアカウント「{name}」にログインしていません。設定の「アカウント」で「{name}」にログインしてから、もう一度送ってください。"),
+            });
         }
     }
     let title = branch_title.or_else(|| params.fork_from_native_id.as_ref().map(|_| "分岐"));
     let proc = ChildProc::spawn_for(&spec, "claude", &params)?;
-    start_live(proc, params, events, title, mcp.config)
+    start_live(proc, params, events, title, mcp.config, auto_compact)
 }
 
 pub(crate) struct NativeTurn {
@@ -454,8 +615,20 @@ pub(crate) fn native_turns(
 ) -> Result<Vec<NativeTurn>, String> {
     use std::io::BufReader;
 
+    let path = native_transcript(home, location, cwd, native_id, profile)?;
+    let file = std::fs::File::open(path).map_err(|err| format!("Claude の会話を読めない ({err})"))?;
+    read_native_turns(BufReader::new(file))
+}
+
+fn native_transcript(
+    home: &std::path::Path,
+    location: &Location,
+    cwd: &std::path::Path,
+    native_id: &str,
+    profile: Option<&str>,
+) -> Result<PathBuf, String> {
     if native_id.len() != 36 || !native_id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
-        return Err("Claude の会話 ID を確認できない".into());
+        return Err("Claude の会話 ID を確認できません".into());
     }
     let projects = match crate::account_profiles::selected(home, location, "claude", profile).map_err(|err| err.to_string())? {
         Some(profile) => profile.host.join("projects"),
@@ -464,10 +637,63 @@ pub(crate) fn native_turns(
     };
     let normalized = super::location::location_cwd(&cwd.to_string_lossy(), location, HostOs::current())
         .map_err(|err| err.to_string())?;
-    let path = transcript_path(&projects, Some(&normalized), native_id)
-        .ok_or_else(|| "Claude の会話ファイルが見つからない".to_owned())?;
-    let file = std::fs::File::open(path).map_err(|err| format!("Claude の会話を読めない ({err})"))?;
-    read_native_turns(BufReader::new(file))
+    transcript_path(&projects, Some(&normalized), native_id)
+        .ok_or_else(|| "Claude の会話ファイルが見つかりません".to_owned())
+}
+
+/// Claude はストリームに思考量を出さず、会話ファイルの返信ごとに記録する。
+/// 既定のまま起動した会話でも、実際に使われた思考量はここから分かる。
+pub(crate) fn native_effort(
+    home: &std::path::Path,
+    location: &Location,
+    cwd: &std::path::Path,
+    native_id: &str,
+    profile: Option<&str>,
+) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let mut file = std::fs::File::open(native_transcript(home, location, cwd, native_id, profile).ok()?).ok()?;
+    let len = file.metadata().ok()?.len();
+    let mut tail = Vec::new();
+    // 返信の行は数十 KB に収まる。末尾だけ読み、最後の返信から取る。
+    let mut window = 256 * 1024;
+    loop {
+        let start = len.saturating_sub(window);
+        file.seek(SeekFrom::Start(start)).ok()?;
+        tail.clear();
+        file.by_ref().take(window).read_to_end(&mut tail).ok()?;
+        if let Some(effort) = last_effort(&tail, start > 0) {
+            return Some(effort);
+        }
+        if start == 0 || window >= 8 * 1024 * 1024 {
+            return None;
+        }
+        window *= 4;
+    }
+}
+
+fn last_effort(bytes: &[u8], partial_head: bool) -> Option<String> {
+    // 途中から読んだときは、先頭の欠けた行を捨てる。
+    let bytes = if partial_head {
+        bytes.iter().position(|&b| b == b'\n').map_or(&[][..], |at| &bytes[at + 1..])
+    } else {
+        bytes
+    };
+    for line in bytes.split(|&b| b == b'\n').rev() {
+        if !line.windows(6).any(|w| w == b"ffort\"") {
+            continue;
+        }
+        let Ok(record) = serde_json::from_slice::<Value>(line) else { continue };
+        if record["type"] != "assistant" || record["isSidechain"] == true {
+            continue;
+        }
+        let effort = ["perTurnEffort", "effort"].iter()
+            .find_map(|key| record[key].as_str().map(str::trim).filter(|value| !value.is_empty()));
+        if let Some(effort) = effort {
+            return Some(effort.to_ascii_lowercase());
+        }
+    }
+    None
 }
 
 pub(crate) fn transcript_path(projects: &std::path::Path, cwd: Option<&str>, id: &str) -> Option<PathBuf> {
@@ -530,10 +756,10 @@ pub(super) fn rewind_claude(
     let reject = |message: String| AgentError::Rejected { message };
     let turns = native_turns(&crate::sys::home_dir(), &params.location, &params.cwd, native_id, params.account_profile.as_deref())
         .map_err(reject)?;
-    let last = turns.last().ok_or_else(|| reject("Claude に巻き戻すターンがない".into()))?;
+    let last = turns.last().ok_or_else(|| reject("Claude に巻き戻すターンがありません".into()))?;
     let resume_at = if turns.len() > 1 {
         Some(last.previous_assistant.as_deref()
-            .ok_or_else(|| reject("Claude の巻き戻し位置が見つからない".into()))?)
+            .ok_or_else(|| reject("Claude の巻き戻し位置が見つかりません".into()))?)
     } else {
         None
     };
@@ -592,9 +818,11 @@ fn start_live(
     events: Sender<AgentEvent>,
     branch_title: Option<&str>,
     mcp_config: Option<tempfile::TempPath>,
+    auto_compact: bool,
 ) -> Result<Box<dyn Live>, AgentError> {
     let context = ClaudeContext {
         settings: ClaudeCompactSettings::load(Some(&params.cwd)),
+        auto_compact_off: !auto_compact,
         model: params.model.clone().unwrap_or_default(),
         ..ClaudeContext::default()
     };
@@ -609,6 +837,9 @@ fn start_live(
         }
     };
     let state = Arc::new(Mutex::new(LiveState {
+        account_label: params.account_profile.clone().unwrap_or_else(|| "既定のアカウント".into()),
+        account_is_default: params.account_profile.is_none(),
+        auth_failed: false,
         native_id: None,
         pending: HashMap::new(),
         control_replies: HashMap::new(),
@@ -635,6 +866,9 @@ fn start_live(
         stream_messages: HashMap::new(),
         task_ids: HashMap::new(),
         agent_tools: HashMap::new(),
+        permission: permission_wire(&params.permission_mode),
+        permission_restored: false,
+        lifecycle: false,
     }));
     if let Some(title) = branch_title {
         match materialize_branch(&proc, &incoming, title, &state, &events) {
@@ -655,7 +889,10 @@ fn start_live(
         .name("claude-pump".into())
         .spawn(move || pump(incoming, pump_proc, pump_state, pump_events));
 
-    let live = ClaudeLive { proc, state, prompt_gate: Mutex::new(()), events, _mcp_config: mcp_config };
+    let live = ClaudeLive {
+        proc, state, prompt_gate: Mutex::new(()), ultracode: Mutex::new(false), events,
+        auto_compact: Mutex::new(AutoCompact::launched(auto_compact)), _mcp_config: mcp_config,
+    };
     if let Some(prompt) = params.initial_prompt.as_deref() {
         if let Err(err) = live.send(prompt) {
             let _ = live.stop();
@@ -714,7 +951,6 @@ fn launch_spec(
     };
     let mut spec = CommandSpec { program, args, cwd: Some(cwd), env };
     if let Some(profile) = profile {
-        spec.args.extend(["--setting-sources".into(), "user".into()]);
         profile.configure("claude", &params.location, &mut spec);
     }
     build_launch(&params.location, &spec, host)
@@ -727,10 +963,41 @@ pub(crate) fn native_claude_command(args: Vec<String>) -> (String, Vec<String>) 
         prefix.extend(args);
         return (path.to_string_lossy().into_owned(), prefix);
     }
+    #[cfg(target_os = "macos")]
+    if let Some(path) = mac_claude_executable(
+        std::env::var_os("PATH").as_deref(),
+        std::env::var_os("HOME").as_deref().map(std::path::Path::new),
+    ) {
+        return (path.to_string_lossy().into_owned(), args);
+    }
     ("claude".into(), args)
 }
 
-/// Supervised はフラグを付けない（`--help` に `default` が無い）。
+#[cfg(any(target_os = "macos", all(unix, test)))]
+fn mac_claude_executable(
+    path: Option<&std::ffi::OsStr>,
+    home: Option<&std::path::Path>,
+) -> Option<std::path::PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let is_executable = |p: &std::path::Path| {
+        p.metadata()
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    };
+    let found = path
+        .into_iter()
+        .flat_map(std::env::split_paths)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join("claude"))
+        .find(|p| is_executable(p));
+    found.or_else(|| {
+        let installed = home.filter(|p| p.is_absolute())?.join(".local/bin/claude");
+        is_executable(&installed).then_some(installed)
+    })
+}
+
+/// 承認方法は起動時に必ず渡す。Supervised も `--permission-mode default` を付ける
+/// （`--help` の一覧には無いが受け付ける）。付けないと settings.json の `defaultMode`
+/// （auto など）で始まり、起動直後の制御要求は SessionStart フックが終わるまで返らない。
 pub fn cli_args(params: &StartParams) -> Vec<String> {
     let mut args = vec![
         "-p".into(),
@@ -743,12 +1010,22 @@ pub fn cli_args(params: &StartParams) -> Vec<String> {
         "--include-hook-events".into(),
         "--permission-prompt-tool".into(),
         "stdio".into(),
+        // 起動後に bypassPermissions へ切り替えられるようにしておく（既定のモードは変えない）。
+        "--allow-dangerously-skip-permissions".into(),
     ];
     args.extend(params.additional_folders.iter().flat_map(|dir| ["--add-dir".into(), dir.clone()]));
-    if let Some(mode) = permission_flag(&params.permission_mode) {
-        args.push("--permission-mode".into());
-        args.push(mode.into());
+    #[cfg(target_os = "macos")]
+    if matches!(params.location, Location::Native) {
+        // macOS can attribute a shell tool or a delegated worker's filesystem reads to hisyocode.
+        args.extend(["--append-system-prompt".into(), concat!(
+            "Start file searches in the current workspace and explicitly selected folders. ",
+            "Do not recursively search the home directory, the entire disk, or other broad roots to find a file. ",
+            "If the user asks you to work with a file outside the workspace, use its exact path or the smallest relevant folder. ",
+            "Pass the same search scope to delegated Codex workers and other subagents."
+        ).into()]);
     }
+    args.push("--permission-mode".into());
+    args.push(permission_wire(&params.permission_mode).into());
     if let Some(model) = &params.model {
         args.push("--model".into());
         args.push(model.clone());
@@ -779,9 +1056,33 @@ fn branch_args(params: &StartParams, resume_at: Option<&str>) -> Vec<String> {
     args
 }
 
+fn permission_wire(mode: &PermissionMode) -> &'static str {
+    permission_flag(mode).unwrap_or("default")
+}
+
+/// Claude can leave auto mode by itself mid-turn and only says so in a
+/// status line. Put the chosen mode back once so the thread keeps the
+/// mode the user picked; a second drop in the same turn is left alone.
+fn restore_permission(value: &Value, proc: &ChildProc, state: &Arc<Mutex<LiveState>>) {
+    if value["subtype"] != "status" || value["permissionMode"] != "default" {
+        return;
+    }
+    let request = {
+        let mut st = lock(state);
+        if st.permission == "default" || st.permission_restored || st.stopped {
+            return;
+        }
+        st.permission_restored = true;
+        let id = format!("hisyocode-{}", st.next_control.fetch_add(1, Ordering::Relaxed));
+        json!({"type": "control_request", "request_id": id,
+            "request": {"subtype": "set_permission_mode", "mode": st.permission}})
+    };
+    let _ = write_json(proc, &request);
+}
+
 pub fn permission_flag(mode: &PermissionMode) -> Option<&'static str> {
     match mode {
-        PermissionMode::Supervised => None,
+        PermissionMode::Supervised | PermissionMode::AutoReview => None,
         PermissionMode::AutoEdits => Some("acceptEdits"),
         PermissionMode::Auto => Some("auto"),
         PermissionMode::FullAccess => Some("bypassPermissions"),
@@ -827,12 +1128,42 @@ fn user_prompt(parts: &[super::PromptPart]) -> Result<(Value, String), AgentErro
     Ok((message, text))
 }
 
-fn interrupt_request(request_id: &str) -> Value {
+fn interrupt_request(request_id: &str, cancel_queued: bool) -> Value {
     json!({
         "type": "control_request",
         "request_id": request_id,
-        "request": {"subtype": "interrupt", "cancel_queued": true}
+        "request": {"subtype": "interrupt", "cancel_queued": cancel_queued}
     })
+}
+
+/// A prompt sent while Claude works waits in Claude's queue. When Claude takes it in during the
+/// running turn (after a tool result), it reports `started` before that turn's result: show the
+/// prompt there, in order, instead of holding it until a result that answers it too.
+/// When it starts after the result, `handle_result` has already made it the current turn.
+fn handle_command_lifecycle(value: &Value, state: &Arc<Mutex<LiveState>>, events: &Sender<AgentEvent>) {
+    let (Some(uuid), Some(phase)) = (value["command_uuid"].as_str(), value["state"].as_str()) else {
+        return;
+    };
+    let mut st = lock(state);
+    st.lifecycle = true;
+    if phase != "started" || st.turn.as_ref().is_some_and(|turn| turn.uuid == uuid) {
+        return;
+    }
+    let Some(position) = st.queued_turns.iter().position(|turn| turn.uuid == uuid) else {
+        return;
+    };
+    let Some(taken) = st.queued_turns.remove(position) else { return };
+    match &st.turn {
+        Some(current) if st.started => {
+            let _ = events.send(taken.user_item(&current.id));
+        }
+        _ => {
+            st.turn = Some(taken);
+            if st.started {
+                st.publish_turn(events);
+            }
+        }
+    }
 }
 
 fn write_json(proc: &ChildProc, value: &Value) -> Result<(), AgentError> {
@@ -882,18 +1213,39 @@ fn pump(
                 lock(&state).unknown.fetch_add(1, Ordering::Relaxed);
             }
             ProcLine::Closed { code } => {
-                let (unexpected, fatal_seen) = {
+                let (unexpected, fatal_seen, message) = {
                     let mut st = lock(&state);
                     st.control_replies.clear();
-                    (!st.stopped, st.fatal_seen)
+                    let unexpected = !st.stopped;
+                    let fatal_seen = st.fatal_seen;
+                    let message = if unexpected {
+                        let tail = proc.stderr_tail();
+                        let raw = if tail.is_empty() { "詳細はありません" } else { &tail };
+                        if st.auth_failed {
+                            auth_failure_message(&st, raw)
+                        } else {
+                            let detail = bound(raw, ITEM_TEXT_MAX_BYTES);
+                            if st.account_is_default {
+                                format!("Claude（既定のアカウント）が途中で終了しました（{detail}）。もう一度送ってください。続く場合は設定の「アカウント」でログインを確認してください。")
+                            } else {
+                                format!("Claude（アカウント「{}」）が途中で終了しました（{detail}）。もう一度送ってください。続く場合は設定の「アカウント」で「{}」のログインを確認してください。", st.account_label, st.account_label)
+                            }
+                        }
+                    } else { String::new() };
+                    if unexpected {
+                        if let Some(turn_id) = st.turn.as_ref().map(|turn| turn.id.clone()) {
+                            if !st.started { st.publish_turn(&events); }
+                            let _ = events.send(AgentEvent::TurnCompleted {
+                                turn_id, outcome: TurnOutcome::Failed { message: message.clone() },
+                            });
+                            st.turn = None;
+                        }
+                        finish_queued_turns(&mut st, &events);
+                        st.auth_failed = false;
+                    }
+                    (unexpected, fatal_seen, message)
                 };
                 if unexpected && !fatal_seen {
-                    let tail = proc.stderr_tail();
-                    let message = if tail.is_empty() {
-                        "claude exited".into()
-                    } else {
-                        bound(&tail, ITEM_TEXT_MAX_BYTES)
-                    };
                     let _ = events.send(AgentEvent::Error {
                         message,
                         fatal: true,
@@ -914,13 +1266,17 @@ fn handle_line(
 ) {
     let typ = value.get("type").and_then(Value::as_str).unwrap_or("");
     match typ {
-        "system" => handle_system(value, state, events),
+        "system" => {
+            restore_permission(value, proc, state);
+            handle_system(value, state, events)
+        }
         "attachment" => emit_hook_contexts(value, &lock(state), events),
         "assistant" => handle_assistant(value, state, events),
         "user" => emit_mapped(map_user_tool_result(value, state), state, events),
         "stream_event" => handle_stream(value, state, events),
         "result" => handle_result(value, state, events),
         "rate_limit_event" => emit_mapped(map_rate_limits(value), state, events),
+        "command_lifecycle" => handle_command_lifecycle(value, state, events),
         "control_request" => handle_control_request(value, proc, state, events),
         "control_cancel_request" => {
             if let Some(id) = control_cancel_id(value) {
@@ -940,7 +1296,7 @@ fn handle_line(
                         Ok(())
                     } else {
                         Err(AgentError::Rejected { message: bound(
-                            response["error"].as_str().unwrap_or("Claude の設定を変更できない"),
+                            response["error"].as_str().unwrap_or("Claude の設定を変更できません"),
                             DETAIL_MAX_BYTES,
                         ) })
                     };
@@ -1224,11 +1580,22 @@ fn handle_result(value: &Value, state: &Arc<Mutex<LiveState>>, events: &Sender<A
     let subtype = value.get("subtype").and_then(Value::as_str).unwrap_or("");
     let message = result_message(value);
     if !started && is_error {
-        lock(state).fatal_seen = true;
+        let mut state = lock(state);
+        state.fatal_seen = true;
+        let failed_message = if state.auth_failed { auth_failure_message(&state, &message) } else { bound(&message, ITEM_TEXT_MAX_BYTES) };
         let _ = events.send(AgentEvent::Error {
-            message: bound(&message, ITEM_TEXT_MAX_BYTES),
+            message: failed_message.clone(),
             fatal: true,
         });
+        let had_open_turn = state.turn.is_some() || !state.queued_turns.is_empty();
+        if let Some(turn_id) = state.turn.as_ref().map(|turn| turn.id.clone()) {
+            state.publish_turn(events);
+            let _ = events.send(AgentEvent::TurnCompleted { turn_id, outcome: TurnOutcome::Failed { message: failed_message } });
+            state.turn = None;
+        }
+        finish_queued_turns(&mut state, events);
+        state.auth_failed = false;
+        if had_open_turn { let _ = events.send(AgentEvent::Status { status: RunStatus::Idle }); }
         return;
     }
     let records = std::mem::take(&mut lock(state).reported_usage);
@@ -1254,11 +1621,12 @@ fn handle_result(value: &Value, state: &Arc<Mutex<LiveState>>, events: &Sender<A
             }
         }
     }
+    let auth_failed = lock(state).auth_failed;
     let outcome = if is_interrupted(subtype, value) || (interrupt_requested && is_error) {
         TurnOutcome::Interrupted
     } else if is_error {
         TurnOutcome::Failed {
-            message: bound(&message, ITEM_TEXT_MAX_BYTES),
+            message: if auth_failed { auth_failure_message(&lock(state), &message) } else { bound(&message, ITEM_TEXT_MAX_BYTES) },
         }
     } else {
         TurnOutcome::Completed
@@ -1270,7 +1638,18 @@ fn handle_result(value: &Value, state: &Arc<Mutex<LiveState>>, events: &Sender<A
     state.stream_messages.clear();
     let turn_id = state.turn.take().map(|turn| turn.id)
         .unwrap_or_else(|| value["uuid"].as_str().or(value["session_id"].as_str()).unwrap_or("turn").into());
+    if let Some(uuids) = value.get("user_message_uuids").and_then(Value::as_array) {
+        let completed: std::collections::HashSet<&str> = uuids.iter().filter_map(Value::as_str).collect();
+        let mut index = 0;
+        while index < state.queued_turns.len() {
+            if completed.contains(state.queued_turns[index].uuid.as_str()) {
+                let queued = state.queued_turns.remove(index).expect("queued turn exists");
+                let _ = events.send(queued.user_item(&turn_id));
+            } else { index += 1; }
+        }
+    }
     let _ = events.send(AgentEvent::TurnCompleted { turn_id, outcome });
+    state.auth_failed = false;
     state.turn = state.queued_turns.pop_front();
     let status = if state.turn.is_some() {
         state.publish_turn(events);
@@ -1279,6 +1658,25 @@ fn handle_result(value: &Value, state: &Arc<Mutex<LiveState>>, events: &Sender<A
         RunStatus::Idle
     };
     let _ = events.send(AgentEvent::Status { status });
+}
+
+fn auth_failure_message(state: &LiveState, message: &str) -> String {
+    if state.account_is_default {
+        format!("Claude の既定のアカウントでログインできませんでした（{message}）。設定の「アカウント」で再ログインするか、新しいスレッドで別のアカウントを選んでから、もう一度送ってください。")
+    } else {
+        format!("Claude のアカウント「{}」でログインできませんでした（{message}）。設定の「アカウント」で「{}」に再ログインしてから、もう一度送ってください。", state.account_label, state.account_label)
+    }
+}
+
+fn finish_queued_turns(state: &mut LiveState, events: &Sender<AgentEvent>) {
+    for turn in state.queued_turns.drain(..) {
+        let _ = events.send(AgentEvent::TurnStarted { turn_id: turn.id.clone() });
+        let _ = events.send(turn.user_item(&turn.id));
+        let _ = events.send(AgentEvent::TurnCompleted {
+            turn_id: turn.id,
+            outcome: TurnOutcome::Failed { message: "Claude が終了したため、このメッセージは届いていません。もう一度送ってください。".into() },
+        });
+    }
 }
 
 fn is_interrupted(subtype: &str, value: &Value) -> bool {
@@ -1389,6 +1787,9 @@ fn turn_id_of(value: &Value, state: &Arc<Mutex<LiveState>>) -> String {
 }
 
 fn handle_assistant(value: &Value, state: &Arc<Mutex<LiveState>>, events: &Sender<AgentEvent>) {
+    if value.get("error").and_then(Value::as_str) == Some("authentication_failed") {
+        lock(state).auth_failed = true;
+    }
     let message = match value.get("message") {
         Some(m) => m,
         None => {
@@ -1506,20 +1907,18 @@ fn tool_item(name: &str, input: &Value) -> (ItemKind, String) {
             .unwrap_or(name);
         return (ItemKind::Command, cmd.to_string());
     }
-    if name == "Read" {
-        let path = input["file_path"].as_str().unwrap_or(name);
-        return (ItemKind::FileRead, path.to_string());
-    }
-    if matches!(
-        name,
-        "Edit" | "Write" | "NotebookEdit" | "MultiEdit" | "StrReplace"
-    ) {
-        let path = input
-            .get("file_path")
-            .or_else(|| input.get("path"))
-            .and_then(Value::as_str)
-            .unwrap_or(name);
-        return (ItemKind::FileChange, path.to_string());
+    use super::FileToolAction;
+    let action = match name {
+        "Read" => Some(FileToolAction::Read),
+        "Write" => Some(FileToolAction::Write),
+        "Edit" | "NotebookEdit" | "MultiEdit" | "StrReplace" => Some(FileToolAction::Edit),
+        _ => None,
+    };
+    if let Some(action) = action {
+        let path = ["file_path", "path", "notebook_path"].into_iter()
+            .find_map(|key| input[key].as_str()).unwrap_or(name);
+        let arguments = bound(&input.to_string(), ITEM_TEXT_MAX_BYTES);
+        return (ItemKind::FileTool { action, arguments }, path.to_owned());
     }
     let text = match serde_json::to_string(input) {
         Ok(s) if s != "null" => format!("{name} {s}"),
@@ -1579,6 +1978,12 @@ fn map_user_tool_result(value: &Value, state: &Arc<Mutex<LiveState>>) -> Mapped 
             exit_code: None,
             outcome: failed.then_some(super::ItemOutcome::Failed),
         });
+        let images = crate::conversation_image::content_images(&block["content"]);
+        if !images.is_empty() {
+            events.push(AgentEvent::OutputImages {
+                turn_id: turn_id.clone(), item_id: item_id.clone(), images, tool: true,
+            });
+        }
         let mut st = lock(state);
         if st.agent_tools.contains_key(&item_id) {
             if let Some(res) = result.filter(|res| res["isAsync"] == true) {
@@ -1819,6 +2224,8 @@ fn handle_control_request(
         .map(str::to_string);
     let input = request.get("input").cloned().unwrap_or(Value::Null);
     let suggestions = request.get("permission_suggestions").cloned();
+    // CLI は承認方法に関係なく AskUserQuestion をここへ回す（dontAsk を除く）。自動で答えず必ず利用者に出す。
+    let questions = (tool == ASK_USER_QUESTION).then(|| ask_user_questions(&input)).flatten();
     let approval_id = request_id.clone();
     let turn_id = request
         .get("session_id")
@@ -1834,11 +2241,23 @@ fn handle_control_request(
                 input: input.clone(),
                 suggestions,
                 _tool_use_id: tool_use_id.clone(),
+                questions: questions
+                    .as_ref()
+                    .map(|items| items.iter().map(|(text, _)| text.clone()).collect()),
             },
         );
     }
-    let kind = approval_kind(tool, &input);
-    let detail = summarize_input(&input);
+    let (kind, detail) = match questions {
+        Some(items) => {
+            let prompt = items.iter().map(|(text, _)| text.as_str()).collect::<Vec<_>>().join("\n");
+            let kind = ApprovalKind::UserInput {
+                prompt: bound(&prompt, ITEM_TEXT_MAX_BYTES),
+                questions: items.into_iter().map(|(_, question)| question).collect(),
+            };
+            (kind, String::new())
+        }
+        None => (approval_kind(tool, &input), summarize_input(&input)),
+    };
     let _ = events.send(AgentEvent::Status {
         status: RunStatus::WaitingApproval,
     });
@@ -1855,6 +2274,89 @@ fn handle_control_request(
             },
         },
     });
+}
+
+const ASK_USER_QUESTION: &str = "AskUserQuestion";
+
+/// `AskUserQuestion` の入力 `{questions: [{question, header, options: [{label, description}], multiSelect}]}`。
+/// id は質問の番号。回答では番号から元の質問文へ戻す。
+fn ask_user_questions(input: &Value) -> Option<Vec<(String, InputQuestion)>> {
+    let items: Vec<_> = input
+        .get("questions")?
+        .as_array()?
+        .iter()
+        .enumerate()
+        .filter_map(|(index, question)| {
+            let text = question.get("question").and_then(Value::as_str)?.to_string();
+            let header = question.get("header").and_then(Value::as_str).unwrap_or("");
+            let options = question
+                .get("options")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|option| {
+                    Some(InputOption {
+                        label: bound(option.get("label").and_then(Value::as_str)?, DETAIL_MAX_BYTES),
+                        description: bound(
+                            option.get("description").and_then(Value::as_str).unwrap_or(""),
+                            DETAIL_MAX_BYTES,
+                        ),
+                    })
+                })
+                .collect();
+            let input = InputQuestion {
+                id: index.to_string(),
+                header: bound(header, DETAIL_MAX_BYTES),
+                question: bound(&text, ITEM_TEXT_MAX_BYTES),
+                options,
+                is_secret: false,
+                // 選択肢に無い答えも書ける。
+                is_other: true,
+                multi_select: question.get("multiSelect").and_then(Value::as_bool).unwrap_or(false),
+            };
+            Some((text, input))
+        })
+        .collect();
+    (!items.is_empty()).then_some(items)
+}
+
+/// Agent SDK の回答形。`updatedInput` は元の入力に `answers`（質問文 → ラベル。複数は ", " でつなぐ）を足したもの。
+fn answers_response(
+    pending: &PendingApproval,
+    answers: &std::collections::BTreeMap<String, Vec<String>>,
+) -> Value {
+    let questions = pending.questions.as_deref().unwrap_or_default();
+    let mut map = serde_json::Map::new();
+    for (id, values) in answers {
+        let values: Vec<&str> = values
+            .iter()
+            .map(|value| value.trim())
+            .filter(|value| !value.is_empty())
+            .collect();
+        if values.is_empty() {
+            continue;
+        }
+        let key = id
+            .parse::<usize>()
+            .ok()
+            .and_then(|index| questions.get(index))
+            .cloned()
+            .unwrap_or_else(|| id.clone());
+        map.insert(key, Value::String(values.join(", ")));
+    }
+    let mut updated = match &pending.input {
+        Value::Object(input) => input.clone(),
+        _ => serde_json::Map::new(),
+    };
+    updated.insert("answers".into(), Value::Object(map));
+    json!({
+        "type": "control_response",
+        "response": {
+            "subtype": "success",
+            "request_id": pending.request_id,
+            "response": { "behavior": "allow", "updatedInput": updated }
+        }
+    })
 }
 
 fn approval_kind(tool: &str, input: &Value) -> ApprovalKind {
@@ -2003,7 +2505,7 @@ pub(super) fn start_live_for_test(
     params: StartParams,
     events: Sender<AgentEvent>,
 ) -> Result<Box<dyn Live>, AgentError> {
-    start_live(ChildProc::spawn(&spec)?, params, events, None, None)
+    start_live(ChildProc::spawn(&spec)?, params, events, None, None, true)
 }
 
 #[cfg(test)]
@@ -2019,6 +2521,7 @@ pub fn response_for(
             input,
             suggestions,
             _tool_use_id: None,
+            questions: None,
         },
         decision,
     )
@@ -2028,6 +2531,9 @@ pub fn response_for(
 fn replay(lines: &str) -> (Vec<AgentEvent>, Arc<Mutex<LiveState>>) {
     let (tx, rx) = std::sync::mpsc::channel();
     let state = Arc::new(Mutex::new(LiveState {
+        account_label: "既定のアカウント".into(),
+        account_is_default: true,
+        auth_failed: false,
         native_id: None,
         pending: HashMap::new(),
         control_replies: HashMap::new(),
@@ -2051,6 +2557,9 @@ fn replay(lines: &str) -> (Vec<AgentEvent>, Arc<Mutex<LiveState>>) {
         stream_messages: HashMap::new(),
         task_ids: HashMap::new(),
         agent_tools: HashMap::new(),
+        permission: "default",
+        permission_restored: false,
+        lifecycle: false,
     }));
     for line in lines.lines().filter(|l| !l.is_empty()) {
         match serde_json::from_str::<Value>(line) {
@@ -2075,6 +2584,7 @@ fn replay_line(value: &Value, state: &Arc<Mutex<LiveState>>, events: &Sender<Age
         "stream_event" => handle_stream(value, state, events),
         "result" => handle_result(value, state, events),
         "rate_limit_event" => emit_mapped(map_rate_limits(value), state, events),
+        "command_lifecycle" => handle_command_lifecycle(value, state, events),
         "control_cancel_request" => {
             if let Some(id) = control_cancel_id(value) {
                 lock(state).pending.remove(&id);
@@ -2095,10 +2605,29 @@ mod tests {
     use crate::agent::location::{build_launch, CommandSpec, HostOs};
     use crate::session::PermissionMode;
     use serde_json::json;
+    use std::collections::BTreeMap;
     use std::fs;
     use std::path::PathBuf;
     use std::sync::mpsc;
     use std::time::Duration;
+
+    #[test]
+    fn last_effort_reads_the_latest_main_reply() {
+        let rows = [
+            r#"{"type":"assistant","effort":"high","perTurnEffort":"high"}"#,
+            r#"{"type":"assistant","isSidechain":true,"effort":"low"}"#,
+            r#"{"type":"user","effort":"max"}"#,
+            r#"{"type":"assistant","effort":"Medium"}"#,
+            r#"{"type":"assistant","isSidechain":true,"effort":"low"}"#,
+            "",
+        ].join("\n");
+        assert_eq!(last_effort(rows.as_bytes(), false).as_deref(), Some("medium"));
+        // 途中から読んだ先頭行は使わない。
+        let cut = r#""effort":"xhigh"}
+{"type":"assistant"}"#;
+        assert_eq!(last_effort(cut.as_bytes(), true), None);
+        assert_eq!(last_effort(br#"{"type":"assistant","effort":"low","perTurnEffort":"high"}"#, false).as_deref(), Some("high"));
+    }
 
     fn sample_start(cwd: &str) -> StartParams {
         StartParams {
@@ -2109,6 +2638,7 @@ mod tests {
             permission_mode: PermissionMode::Supervised,
             initial_prompt: None,
             resume_native_id: None,
+            service_tier: None,
             fork_from_native_id: None,
             effort: None,
             location: Default::default(),
@@ -2221,7 +2751,20 @@ mod tests {
     }
 
     #[test]
-    fn permission_mode_omits_flag_for_supervised() {
+    fn launch_always_passes_the_permission_mode() {
+        for (mode, wire) in [
+            (PermissionMode::Supervised, "default"),
+            (PermissionMode::AutoEdits, "acceptEdits"),
+            (PermissionMode::Auto, "auto"),
+            (PermissionMode::FullAccess, "bypassPermissions"),
+        ] {
+            let mut params = sample_start("/tmp/example");
+            params.permission_mode = mode;
+            let args = cli_args(&params);
+            let at = args.iter().position(|arg| arg == "--permission-mode").expect("--permission-mode");
+            assert_eq!(args[at + 1], wire);
+            assert_eq!(args.iter().filter(|arg| *arg == "--permission-mode").count(), 1);
+        }
         assert_eq!(permission_flag(&PermissionMode::Supervised), None);
         assert_eq!(
             permission_flag(&PermissionMode::AutoEdits),
@@ -2261,7 +2804,7 @@ mod tests {
     #[test]
     fn repeated_claude_init_does_not_start_the_active_turn_again() {
         let (_, state) = replay(r#"{"type":"system","subtype":"init","session_id":"session"}"#);
-        lock(&state).turn = Some(SubmittedTurn { id: "existing-turn".into(), text: "question".into(), send_id: None });
+        lock(&state).turn = Some(SubmittedTurn { id: "existing-turn".into(), text: "question".into(), send_id: None, uuid: "existing-uuid".into() });
         let (tx, rx) = mpsc::channel();
         handle_system(&json!({"type":"system","subtype":"init","session_id":"session"}), &state, &tx);
         assert!(rx.try_recv().is_err());
@@ -2292,8 +2835,9 @@ mod tests {
         "--include-hook-events".into(),
             "--permission-prompt-tool".into(),
             "stdio".into(),
+            "--allow-dangerously-skip-permissions".into(),
         ]));
-        assert!(!base.contains(&"--permission-mode".into()));
+        assert!(base.windows(2).any(|pair| pair == ["--permission-mode", "default"]));
         assert!(!base.contains(&"--resume".into()));
 
         let mut auto = sample_start("/tmp/example");
@@ -2304,6 +2848,9 @@ mod tests {
         assert!(args.windows(2).any(|w| w == ["--permission-mode", "acceptEdits"]));
         assert!(args.windows(2).any(|w| w == ["--model", "claude-test"]));
         assert!(args.windows(2).any(|w| w == ["--effort", "high"]));
+        #[cfg(target_os = "macos")]
+        assert!(args.windows(2).any(|w| w[0] == "--append-system-prompt"
+            && w[1].contains("delegated Codex workers")));
 
         let mut resume = sample_start("/tmp/example");
         resume.resume_native_id = Some("sess-1".into());
@@ -2316,6 +2863,46 @@ mod tests {
         let args = cli_args(&fork);
         assert!(args.windows(2).any(|w| w == ["--resume", "sess-1"]));
         assert!(args.contains(&"--fork-session".into()));
+    }
+
+    #[test]
+    fn auto_compact_off_merges_into_launch_settings_and_switches_by_flag_settings() {
+        let mut args = vec!["--mcp-config".to_string(), "/tmp/mcp.json".into()];
+        add_auto_compact_arg(&mut args, true);
+        assert_eq!(args, ["--mcp-config", "/tmp/mcp.json"]);
+        add_auto_compact_arg(&mut args, false);
+        assert_eq!(args[2], "--settings");
+        assert_eq!(serde_json::from_str::<Value>(&args[3]).unwrap(), json!({"autoCompactEnabled": false}));
+
+        let mut args = vec!["--settings".to_string(), json!({"deniedMcpServers": [{"serverName": "x"}]}).to_string()];
+        add_auto_compact_arg(&mut args, false);
+        assert_eq!(args.len(), 2, "Claude は最後の --settings だけを使う");
+        assert_eq!(serde_json::from_str::<Value>(&args[1]).unwrap(),
+            json!({"deniedMcpServers": [{"serverName": "x"}], "autoCompactEnabled": false}));
+
+        let settings = |on, launched_off| auto_compact_request(on, launched_off)["settings"]["autoCompactEnabled"].clone();
+        assert_eq!(settings(false, false), json!(false));
+        assert_eq!(settings(true, false), Value::Null);
+        assert_eq!(settings(true, true), json!(true));
+        assert_eq!(auto_compact_request(false, false)["subtype"], "apply_flag_settings");
+    }
+
+    #[test]
+    fn auto_compact_off_hides_the_claude_compact_marker() {
+        let (tx, rx) = mpsc::channel();
+        let mut context = ClaudeContext {
+            model: "claude-opus-4-5".into(),
+            settings: ClaudeCompactSettings::from_files(vec![json!({"autoCompactWindow": 150_000})]),
+            ..ClaudeContext::default()
+        };
+        context.publish(10, &tx);
+        context.auto_compact_off = true;
+        context.publish(20, &tx);
+        let thresholds: Vec<_> = rx.try_iter().map(|event| match event {
+            AgentEvent::ContextWindow { context } => context.auto_compact_threshold,
+            other => panic!("{other:?}"),
+        }).collect();
+        assert_eq!(thresholds, [Some(117_000), Some(0)]);
     }
 
     #[test]
@@ -2332,7 +2919,8 @@ mod tests {
     #[test]
     fn launch_spec_invokes_claude_on_native() {
         let spec = launch_spec(&sample_start("/tmp/example"), None, &Default::default(), None, HostOs::current()).unwrap();
-        assert_eq!(spec.program, "claude");
+        // Mac は PATH か ~/.local/bin で見つけた claude を絶対パスで起動する。
+        assert_eq!(std::path::Path::new(&spec.program).file_name().and_then(|name| name.to_str()), Some("claude"));
         assert_eq!(spec.args[0], "-p");
         assert_eq!(
             spec.cwd.as_deref(),
@@ -2659,9 +3247,92 @@ mod tests {
         assert_eq!(cancel["response"]["response"]["interrupt"], true);
     }
 
+    fn ask_user_question_input() -> Value {
+        json!({"questions": [
+            {"question": "How should I format the output?", "header": "Format", "multiSelect": false,
+             "options": [{"label": "Summary", "description": "Brief overview"},
+                         {"label": "Detailed", "description": "Full explanation"}]},
+            {"question": "Which sections should I include?", "header": "Sections", "multiSelect": true,
+             "options": [{"label": "Introduction", "description": "Opening context"},
+                         {"label": "Conclusion", "description": "Final summary"}]}
+        ]})
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ask_user_question_becomes_a_question_with_options() {
+        let spec = super::super::location::LaunchSpec {
+            program: "cat".into(), args: Vec::new(), cwd: None, env: Vec::new(),
+        };
+        let proc = Arc::new(ChildProc::spawn(&spec).unwrap());
+        let (_, state) = replay("");
+        let (tx, rx) = mpsc::channel();
+        let request = json!({"type": "control_request", "request_id": "ask-1", "request": {
+            "subtype": "can_use_tool", "tool_name": "AskUserQuestion", "tool_use_id": "toolu-ask",
+            "input": ask_user_question_input(),
+        }});
+        handle_control_request(&request, &proc, &state, &tx);
+        let request = rx.try_iter().find_map(|event| match event {
+            AgentEvent::Approval { request } => Some(request),
+            _ => None,
+        }).unwrap();
+        assert_eq!(request.detail, None);
+        let ApprovalKind::UserInput { prompt, questions } = request.kind else { panic!("{:?}", request.kind) };
+        assert_eq!(prompt, "How should I format the output?\nWhich sections should I include?");
+        assert_eq!(questions.len(), 2);
+        assert_eq!((questions[0].id.as_str(), questions[0].header.as_str()), ("0", "Format"));
+        assert_eq!(questions[0].options[1], InputOption { label: "Detailed".into(), description: "Full explanation".into() });
+        assert!(!questions[0].multi_select && questions[1].multi_select && questions[1].is_other);
+        assert_eq!(lock(&state).pending["ask-1"].questions.as_ref().unwrap()[1], "Which sections should I include?");
+        proc.stop(Duration::from_millis(100)).unwrap();
+    }
+
+    #[test]
+    fn ask_user_question_answers_use_question_text_and_join_labels() {
+        let pending = PendingApproval {
+            request_id: "ask-1".into(),
+            input: ask_user_question_input(),
+            suggestions: None,
+            _tool_use_id: None,
+            questions: Some(vec!["How should I format the output?".into(), "Which sections should I include?".into()]),
+        };
+        let answers = BTreeMap::from([
+            ("0".to_string(), vec!["Summary".to_string()]),
+            ("1".to_string(), vec!["Introduction".to_string(), "Conclusion".to_string()]),
+        ]);
+        assert_eq!(answers_response(&pending, &answers), json!({
+            "type": "control_response",
+            "response": {
+                "subtype": "success",
+                "request_id": "ask-1",
+                "response": {
+                    "behavior": "allow",
+                    "updatedInput": {
+                        "questions": ask_user_question_input()["questions"],
+                        "answers": {
+                            "How should I format the output?": "Summary",
+                            "Which sections should I include?": "Introduction, Conclusion"
+                        }
+                    }
+                }
+            }
+        }));
+        let free = BTreeMap::from([("0".to_string(), vec!["  表にして  ".to_string()]), ("1".to_string(), vec![])]);
+        let response = answers_response(&pending, &free);
+        assert_eq!(response["response"]["response"]["updatedInput"]["answers"],
+            json!({"How should I format the output?": "表にして"}));
+    }
+
+    #[test]
+    fn plain_tools_cannot_be_answered_as_questions() {
+        assert!(ask_user_questions(&json!({"command": "ls"})).is_none());
+        assert!(ask_user_questions(&json!({"questions": []})).is_none());
+    }
+
     #[test]
     fn steer_is_unsupported() {
         assert!(!ClaudeAdapter::new().capabilities().steer);
+        assert!(ClaudeAdapter::new().capabilities().mid_turn_prompt);
     }
 
     #[test]
@@ -2701,6 +3372,16 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn one_prompt_claude(script: &str) -> super::super::location::LaunchSpec {
+        super::super::location::LaunchSpec {
+            program: "python3".into(),
+            args: vec!["-u".into(), "-c".into(), script.into()],
+            cwd: None,
+            env: Vec::new(),
+        }
+    }
+
+    #[cfg(unix)]
     fn recv_until(
         rx: &mpsc::Receiver<AgentEvent>,
         timeout: Duration,
@@ -2713,6 +3394,354 @@ mod tests {
             if pred(&event) {
                 return event;
             }
+        }
+    }
+
+    /// 作業中の追送を Claude 2.1.331 と同じ順で返す偽物（実物の stream-json で確かめた順）。
+    /// 1 通目で道具を 1 回使い、その途中で届いた 2 通目を同じターンに取り込む
+    /// （`command_lifecycle` started が result より前に来る）。止められたら、まだ取り込んでいない分は
+    /// `cancel_queued` に従って残すか捨てる。
+    #[cfg(unix)]
+    fn follow_up_claude(log: &std::path::Path, mode: &str) -> super::super::location::LaunchSpec {
+        let script = r#"
+import json, sys, time
+log = open(sys.argv[1], "a"); mode = sys.argv[2]
+def out(o): print(json.dumps(o), flush=True)
+def life(u, st): out({"type": "command_lifecycle", "command_uuid": u, "state": st})
+def read():
+    line = sys.stdin.readline(); log.write(line); log.flush(); return json.loads(line)
+first = read(); life(first["uuid"], "queued"); life(first["uuid"], "started")
+out({"type": "system", "subtype": "init", "session_id": "s-1", "model": "m", "permissionMode": "default", "cwd": "/tmp"})
+if mode == "absorb":
+    out({"type": "assistant", "session_id": "s-1", "message": {"id": "a1", "role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "Read", "input": {"file_path": "/tmp/x"}}]}})
+    second = read(); life(second["uuid"], "queued")
+    out({"type": "user", "session_id": "s-1", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "x"}]}})
+    life(second["uuid"], "started")
+    out({"type": "assistant", "session_id": "s-1", "message": {"id": "a2", "role": "assistant", "content": [{"type": "text", "text": "both answered"}]}})
+    life(second["uuid"], "completed")
+    out({"type": "result", "subtype": "success", "session_id": "s-1", "is_error": False, "user_message_uuids": [first["uuid"], second["uuid"]]})
+    life(first["uuid"], "completed")
+else:
+    out({"type": "stream_event", "session_id": "s-1", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "long"}}})
+    second = read(); life(second["uuid"], "queued")
+    interrupt = read()
+    keep = not interrupt["request"].get("cancel_queued", True)
+    out({"type": "control_response", "response": {"subtype": "success", "request_id": interrupt["request_id"], "response": {"still_queued": [second["uuid"]] if keep else [], "cancelled": [] if keep else [second["uuid"]]}}})
+    if not keep: life(second["uuid"], "cancelled")
+    out({"type": "result", "subtype": "error_during_execution", "session_id": "s-1", "is_error": True, "terminal_reason": "aborted_streaming"})
+    life(first["uuid"], "cancelled")
+    if keep:
+        life(second["uuid"], "started")
+        out({"type": "assistant", "session_id": "s-1", "message": {"id": "a3", "role": "assistant", "content": [{"type": "text", "text": "second answered"}]}})
+        out({"type": "result", "subtype": "success", "session_id": "s-1", "is_error": False})
+time.sleep(30)
+"#;
+        super::super::location::LaunchSpec {
+            program: "python3".into(),
+            args: vec!["-u".into(), "-c".into(), script.into(), log.to_string_lossy().into_owned(), mode.into()],
+            cwd: None,
+            env: Vec::new(),
+        }
+    }
+
+    /// 届いたイベントを、次の Idle まで集める。
+    #[cfg(unix)]
+    fn until_idle(rx: &mpsc::Receiver<AgentEvent>, turns: usize) -> Vec<AgentEvent> {
+        let mut seen = Vec::new();
+        let mut completed = 0;
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while let Ok(event) = rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) {
+            if matches!(event, AgentEvent::TurnCompleted { .. }) {
+                completed += 1;
+            }
+            let idle = matches!(event, AgentEvent::Status { status: RunStatus::Idle });
+            seen.push(event);
+            if idle && completed >= turns {
+                break;
+            }
+        }
+        seen
+    }
+
+    #[cfg(unix)]
+    fn user_texts(events: &[AgentEvent]) -> Vec<(usize, String)> {
+        events.iter().enumerate().filter_map(|(at, event)| match event {
+            AgentEvent::Item { kind: ItemKind::UserMessage, text, .. } => Some((at, text.clone())),
+            _ => None,
+        }).collect()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn authentication_failure_names_the_selected_or_default_account_and_closes_the_turn() {
+        let script = r#"
+import json, sys
+sys.stdin.readline()
+def out(o): print(json.dumps(o), flush=True)
+out({"type":"assistant","error":"authentication_failed","message":{"model":"<synthetic>","content":[{"type":"text","text":"Not logged in · Please run /login"}]}})
+out({"type":"result","subtype":"success","is_error":True,"terminal_reason":"api_error","result":"Not logged in · Please run /login"})
+"#;
+        for (profile, expected) in [
+            (Some("new-claude"), "Claude のアカウント「new-claude」でログインできませんでした"),
+            (None, "Claude の既定のアカウントでログインできませんでした"),
+        ] {
+            let (tx, rx) = mpsc::channel();
+            let mut params = sample_start("/tmp/example");
+            params.account_profile = profile.map(str::to_owned);
+            let live = start_live_for_test(one_prompt_claude(script), params, tx).unwrap();
+            live.send("本文").unwrap();
+            let events = until_idle(&rx, 1);
+            assert!(events.iter().any(|event| matches!(event,
+                AgentEvent::TurnCompleted { outcome: TurnOutcome::Failed { message }, .. }
+                    if message.contains(expected))));
+            assert!(matches!(events.last(), Some(AgentEvent::Status { status: RunStatus::Idle })), "{events:?}");
+            assert!(user_texts(&events).iter().any(|(_, text)| text == "本文"), "{events:?}");
+            let _ = live.stop();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn result_error_before_init_publishes_and_closes_the_turn() {
+        let script = r#"
+import json, sys
+sys.stdin.readline()
+print(json.dumps({"type":"result","subtype":"api_error","is_error":True,"result":"rejected"}), flush=True)
+"#;
+        let (tx, rx) = mpsc::channel();
+        let live = start_live_for_test(one_prompt_claude(script), sample_start("/tmp/example"), tx).unwrap();
+        live.send("本文").unwrap();
+        let events = until_idle(&rx, 1);
+        assert!(user_texts(&events).iter().any(|(_, text)| text == "本文"), "{events:?}");
+        assert!(events.iter().any(|event| matches!(event, AgentEvent::TurnCompleted {
+            outcome: TurnOutcome::Failed { message }, .. } if message == "rejected")), "{events:?}");
+        assert!(matches!(events.last(), Some(AgentEvent::Status { status: RunStatus::Idle })), "{events:?}");
+        let _ = live.stop();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unexpected_exit_publishes_and_fails_the_open_turn() {
+        let script = "import sys\nsys.stdin.readline()\n";
+        let (tx, rx) = mpsc::channel();
+        let mut params = sample_start("/tmp/example");
+        params.account_profile = Some("work".into());
+        let live = start_live_for_test(one_prompt_claude(script), params, tx).unwrap();
+        live.send("本文").unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut events = Vec::new();
+        let mut exited = false;
+        while std::time::Instant::now() < deadline {
+            let event = rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())).expect("event");
+            exited = matches!(event, AgentEvent::Exited { .. });
+            events.push(event);
+            if exited { break; }
+        }
+        assert!(user_texts(&events).iter().any(|(_, text)| text == "本文"), "{events:?}");
+        assert!(events.iter().any(|event| matches!(event, AgentEvent::TurnCompleted {
+            outcome: TurnOutcome::Failed { message }, .. }
+            if message.contains("Claude（アカウント「work」）が途中で終了しました"))), "{events:?}");
+        assert!(events.iter().any(|event| matches!(event, AgentEvent::Error {
+            message, fatal: true
+        } if message.contains("Claude（アカウント「work」）が途中で終了しました"))), "{events:?}");
+        assert!(exited, "{events:?}");
+        let _ = live.stop();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unexpected_exit_names_the_default_account() {
+        let script = "import sys\nsys.stdin.readline()\n";
+        let (tx, rx) = mpsc::channel();
+        let live = start_live_for_test(one_prompt_claude(script), sample_start("/tmp/example"), tx).unwrap();
+        live.send("本文").unwrap();
+        let event = recv_until(&rx, Duration::from_secs(5), |event| matches!(event, AgentEvent::TurnCompleted {
+            outcome: TurnOutcome::Failed { message }, .. }
+            if message.contains("Claude（既定のアカウント）が途中で終了しました")));
+        assert!(matches!(event, AgentEvent::TurnCompleted { .. }), "{event:?}");
+        let _ = live.stop();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn result_uuid_absorbs_a_queued_message_into_the_current_turn() {
+        let script = r#"
+import json, sys
+def read(): return json.loads(sys.stdin.readline())
+def out(o): print(json.dumps(o), flush=True)
+first = read()
+out({"type":"system","subtype":"init","session_id":"s1","model":"m"})
+second = read()
+out({"type":"result","subtype":"success","is_error":False,"user_message_uuids":[second["uuid"]]})
+"#;
+        let (tx, rx) = mpsc::channel();
+        let live = start_live_for_test(one_prompt_claude(script), sample_start("/tmp/example"), tx).unwrap();
+        live.send("first").unwrap();
+        recv_until(&rx, Duration::from_secs(5), |event| matches!(event, AgentEvent::Started { .. }));
+        live.send("second").unwrap();
+        let events = until_idle(&rx, 1);
+        let second = user_texts(&events).iter().find(|(_, text)| text == "second").map(|(index, _)| *index).expect("second prompt");
+        let completed = events.iter().position(|event| matches!(event, AgentEvent::TurnCompleted { .. })).unwrap();
+        assert!(second < completed, "{events:?}");
+        assert!(!events[completed..].iter().any(|event| matches!(event, AgentEvent::TurnStarted { .. })), "{events:?}");
+        assert!(matches!(events.last(), Some(AgentEvent::Status { status: RunStatus::Idle })), "{events:?}");
+        let _ = live.stop();
+    }
+
+    /// 作業中に送った文は、Claude が取り込んだ所（返信より前）に出て、ターンが終われば止まる。
+    /// 修正前は result まで出さず返信の下に出たうえ、来ない result を待って実行中のまま残った。
+    #[cfg(unix)]
+    #[test]
+    fn a_follow_up_taken_into_the_running_turn_shows_before_its_answer_and_does_not_stick() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("stdin.jsonl");
+        let (tx, rx) = mpsc::channel();
+        let live = start_live_for_test(follow_up_claude(&log, "absorb"), sample_start("/tmp/example"), tx).unwrap();
+        live.send("first").unwrap();
+        recv_until(&rx, Duration::from_secs(5), |e| matches!(e, AgentEvent::Item { kind: ItemKind::UserMessage, .. }));
+        let send_id = uuid::Uuid::new_v4().to_string();
+        live.send_prompt_with_options(
+            &[super::super::PromptPart::Text("follow-up".into())],
+            &super::super::TurnOptions { send_id: Some(send_id.clone()), ..Default::default() },
+        ).unwrap();
+        let events = until_idle(&rx, 1);
+        let users = user_texts(&events);
+        let follow = users.iter().find(|(_, text)| text == "follow-up").expect("follow-up shown");
+        let answer = events.iter().position(|e| matches!(e, AgentEvent::Item { kind: ItemKind::AgentMessage, text, .. } if text.contains("both answered"))).expect("answer");
+        let completed = events.iter().position(|e| matches!(e, AgentEvent::TurnCompleted { .. })).unwrap();
+        assert!(follow.0 < answer && answer < completed, "{events:?}");
+        assert!(matches!(&events[follow.0], AgentEvent::Item { item_id, .. } if item_id.ends_with(&send_id)));
+        assert!(!events[completed..].iter().any(|e| matches!(e, AgentEvent::TurnStarted { .. })), "{events:?}");
+        assert!(matches!(events.last(), Some(AgentEvent::Status { status: RunStatus::Idle })), "{events:?}");
+        let wire: Vec<Value> = fs::read_to_string(&log).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(wire[1]["uuid"], json!(send_id));
+        let _ = live.stop();
+    }
+
+    /// 取り込まれる前に止めても、追送は捨てずに次のターンで送る（中断してから送る）。
+    #[cfg(unix)]
+    #[test]
+    fn interrupting_keeps_a_waiting_follow_up_and_runs_it_next() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("stdin.jsonl");
+        let (tx, rx) = mpsc::channel();
+        let live = start_live_for_test(follow_up_claude(&log, "interrupt"), sample_start("/tmp/example"), tx).unwrap();
+        live.send("first").unwrap();
+        recv_until(&rx, Duration::from_secs(5), |e| matches!(e, AgentEvent::Delta { .. }));
+        live.send("follow-up").unwrap();
+        // queued の報告が届いてから止める。
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while fs::read_to_string(&log).unwrap().lines().count() < 2 {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        live.interrupt().unwrap();
+        let events = until_idle(&rx, 2);
+        let wire: Vec<Value> = fs::read_to_string(&log).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(wire[2]["request"]["cancel_queued"], json!(false), "{wire:?}");
+        let users = user_texts(&events);
+        assert!(users.iter().any(|(_, text)| text == "follow-up"), "{events:?}");
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::Item { kind: ItemKind::AgentMessage, text, .. } if text.contains("second answered"))), "{events:?}");
+        assert!(matches!(events.last(), Some(AgentEvent::Status { status: RunStatus::Idle })), "{events:?}");
+        let _ = live.stop();
+    }
+
+    /// SessionStart フックが終わるまで stdin を読まない Claude の代わり。読んだ行は記録する。
+    #[cfg(unix)]
+    fn slow_startup_claude(log: &std::path::Path) -> super::super::location::LaunchSpec {
+        let script = r#"
+import json, sys, time
+time.sleep(3.6)
+log = open(sys.argv[1], "a")
+for line in sys.stdin:
+    msg = json.loads(line)
+    log.write(line); log.flush()
+    if msg.get("type") == "control_request":
+        print(json.dumps({"type": "control_response", "response": {"subtype": "success", "request_id": msg["request_id"], "response": {}}}), flush=True)
+    elif msg.get("type") == "user":
+        print(json.dumps({"type": "system", "subtype": "init", "session_id": "slow-1", "model": "claude-test", "permissionMode": "default", "cwd": "/tmp"}), flush=True)
+        print(json.dumps({"type": "assistant", "session_id": "slow-1", "message": {"id": "m1", "role": "assistant", "content": [{"type": "text", "text": "ok"}]}}), flush=True)
+        print(json.dumps({"type": "result", "subtype": "success", "session_id": "slow-1", "is_error": False}), flush=True)
+"#;
+        super::super::location::LaunchSpec {
+            program: "python3".into(),
+            args: vec!["-u".into(), "-c".into(), script.into(), log.to_string_lossy().into_owned()],
+            cwd: None,
+            env: Vec::new(),
+        }
+    }
+
+    /// 原因の再現: 起動直後に承認方法を送ると、フックが終わるまで返事がなく 3 秒で失敗する。
+    #[cfg(unix)]
+    #[test]
+    fn a_permission_change_right_after_launch_times_out_while_startup_hooks_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("stdin.jsonl");
+        let (tx, _rx) = mpsc::channel();
+        let live = start_live_for_test(slow_startup_claude(&log), sample_start("/tmp/example"), tx).unwrap();
+        let error = live.send_prompt_with_options(
+            &[super::super::PromptPart::Text("hello".into())],
+            &super::super::TurnOptions { permission_mode: Some(PermissionMode::Supervised), ..Default::default() },
+        ).unwrap_err();
+        assert!(error.to_string().contains("応答がありません"), "{error}");
+        let _ = live.stop();
+    }
+
+    /// 修正の確認: 承認方法を送らずに本文だけ渡せば、フックが終わったあとに会話 ID と返信が届く。
+    #[cfg(unix)]
+    #[test]
+    fn the_first_prompt_reaches_claude_after_slow_startup_hooks() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("stdin.jsonl");
+        let (tx, rx) = mpsc::channel();
+        let live = start_live_for_test(slow_startup_claude(&log), sample_start("/tmp/example"), tx).unwrap();
+        live.send("hello").unwrap();
+        let started = recv_until(&rx, Duration::from_secs(10), |e| matches!(e, AgentEvent::Started { .. }));
+        assert!(matches!(started, AgentEvent::Started { native_session_id, .. } if native_session_id == "slow-1"));
+        recv_until(&rx, Duration::from_secs(5), |e| matches!(e, AgentEvent::TurnCompleted { .. }));
+        assert_eq!(live.native_session_id().as_deref(), Some("slow-1"));
+        let sent: Vec<Value> = fs::read_to_string(&log).unwrap().lines()
+            .map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(sent[0]["type"], "user");
+        let _ = live.stop();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn claude_leaving_auto_by_itself_is_put_back_once_per_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("stdin.jsonl");
+        let spec = super::super::location::LaunchSpec {
+            program: "sh".into(),
+            args: vec!["-c".into(), format!("cat > '{}'", log.display())],
+            cwd: None,
+            env: Vec::new(),
+        };
+        let proc = ChildProc::spawn(&spec).unwrap();
+        let (_, state) = replay("");
+        let drop_to_default = json!({"type":"system","subtype":"status","status":null,"permissionMode":"default"});
+        restore_permission(&drop_to_default, &proc, &state);
+        lock(&state).permission = "auto";
+        restore_permission(&json!({"type":"system","subtype":"status","permissionMode":"plan"}), &proc, &state);
+        restore_permission(&drop_to_default, &proc, &state);
+        restore_permission(&drop_to_default, &proc, &state);
+        lock(&state).permission_restored = false;
+        restore_permission(&drop_to_default, &proc, &state);
+        proc.stop(Duration::from_millis(500)).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let lines = loop {
+            let text = fs::read_to_string(&log).unwrap_or_default();
+            if text.lines().count() >= 2 || std::time::Instant::now() > deadline {
+                break text;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let sent: Vec<Value> = lines.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert_eq!(sent.len(), 2, "{lines}");
+        for line in sent {
+            assert_eq!(line["request"], json!({"subtype":"set_permission_mode","mode":"auto"}));
         }
     }
 
@@ -2810,7 +3839,10 @@ mod tests {
             &crate::agent::TurnOptions {
                 model: Some("sonnet".into()),
                 effort: Some("high".into()),
+                service_tier: Some(crate::agent::CodexSpeed::Ultrafast),
+                ultracode: Some(true),
                 permission_mode: Some(PermissionMode::AutoEdits),
+                auto_compact: Some(false),
                 send_id: Some("composer-send".into()),
             },
         ).unwrap();
@@ -2831,8 +3863,45 @@ mod tests {
             .map(|line| serde_json::from_str(line).unwrap()).collect();
         assert_eq!(wire[2]["request"], json!({"subtype":"set_permission_mode","mode":"acceptEdits"}));
         assert_eq!(wire[3]["request"], json!({"subtype":"set_model","model":"sonnet"}));
-        assert_eq!(wire[4]["request"], json!({"subtype":"apply_flag_settings","settings":{"effortLevel":"high"}}));
-        assert_eq!(wire[5], user_message("next message"));
+        assert_eq!(wire[4]["request"], json!({"subtype":"apply_flag_settings","settings":{"effortLevel":"high","ultracode":true}}));
+        assert_eq!(wire[5]["request"], json!({"subtype":"apply_flag_settings","settings":{"autoCompactEnabled":false}}));
+        assert!(uuid::Uuid::parse_str(wire[6]["uuid"].as_str().unwrap()).is_ok(), "{}", wire[6]);
+        let mut sent = wire[6].clone();
+        sent.as_object_mut().unwrap().remove("uuid");
+        assert_eq!(sent, user_message("next message"));
+
+        // 同じ値は送り直さない。オンに戻すと flag settings から消す。
+        let send = |text: &str, auto_compact| live.send_prompt_with_options(
+            &[crate::agent::PromptPart::Text(text.into())],
+            &crate::agent::TurnOptions { auto_compact, ..Default::default() },
+        ).unwrap();
+        send("still off", Some(false));
+        send("back on", Some(true));
+        send("unchanged", None);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let wire: Vec<Value> = loop {
+            // 送信ごとに付ける uuid は比べない。
+            let wire: Vec<Value> = fs::read_to_string(&log).unwrap().lines()
+                .map(|line| {
+                    let mut value: Value = serde_json::from_str(line).unwrap();
+                    if let Some(object) = value.as_object_mut() {
+                        object.remove("uuid");
+                    }
+                    value
+                }).collect();
+            if wire.iter().any(|line| *line == user_message("unchanged")) || std::time::Instant::now() >= deadline {
+                break wire;
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
+        let from = wire.iter().position(|line| *line == user_message("still off")).unwrap();
+        assert_eq!(&wire[from..], &[
+            user_message("still off"),
+            json!({"type":"control_request","request_id":wire[from + 1]["request_id"],
+                "request":{"subtype":"apply_flag_settings","settings":{"autoCompactEnabled":null}}}),
+            user_message("back on"),
+            user_message("unchanged"),
+        ]);
         live.stop().unwrap();
         live.stop().unwrap();
         let _ = fs::remove_dir_all(&dir);

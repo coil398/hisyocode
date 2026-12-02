@@ -20,12 +20,14 @@ const SUBMENU_GAP: Pixels = px(4.);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ThreadSubmenu {
+    Copy,
     Pr,
     Other,
 }
 
 struct ThreadMenu {
     primary: Vec<MenuAction>,
+    copy: Vec<MenuAction>,
     pr: Vec<MenuAction>,
     other: Vec<MenuAction>,
 }
@@ -38,10 +40,11 @@ impl RootView {
             ("thread.markUnread", "未読にする")
         };
         if key.0.starts_with("hermes:") {
-            return ThreadMenu { primary: vec![unread], pr: Vec::new(), other: Vec::new() };
+            return ThreadMenu { primary: vec![unread], copy: self.thread_copy_items(key), pr: Vec::new(), other: Vec::new() };
         }
         let mut menu = ThreadMenu {
             primary: vec![unread, ("thread.rename", "タイトルを書き換える")],
+            copy: self.thread_copy_items(key),
             pr: Vec::new(),
             other: Vec::new(),
         };
@@ -58,12 +61,12 @@ impl RootView {
             } else {
                 ("thread.archive", "アーカイブ")
             });
-            menu.primary.push(("thread.fork", "会話をフォーク"));
-            menu.other.push(if matches!(placement, Placement::Settled { .. }) {
+            menu.primary.push(if matches!(placement, Placement::Settled { .. }) {
                 ("thread.unsettle", "完了を戻す")
             } else {
                 ("thread.settle", "完了にする")
             });
+            menu.primary.push(("thread.fork", "会話をフォーク"));
             if self.marked.len() > 1 && self.marked.contains(key) {
                 menu.other.push(("thread.settleRange", "選択を完了にする"));
             }
@@ -76,7 +79,7 @@ impl RootView {
                     ("thread.snoozeUntilReset", "上限リセットまでスヌーズ"),
                 ]);
             }
-            if self.live.usage.iter().any(|(_, state)| matches!(state, hisyocode_core::agent::UsageState::Known { .. })) {
+            if self.sidebar_session(key).and_then(|session| self.local_thread_limit(session)).is_some() {
                 menu.other.push(("thread.resumeAtReset", "リセット後に再開"));
             }
             menu.other.push(if meta.is_some_and(|meta| meta.auto_settle == AutoSettle::Never) {
@@ -91,10 +94,7 @@ impl RootView {
             {
                 menu.primary.insert(2, ("thread.retitle", "タイトルを生成し直す"));
             }
-            menu.other.extend([
-                ("thread.copyRef", "スレッド参照をコピー"),
-                ("thread.mention", "スレッドの参照を入力"),
-            ]);
+            menu.other.push(("thread.mention", "スレッドの参照を入力"));
             if let Some(cwd) = self.sidebar_session(key).and_then(|session| session.cwd.as_deref()) {
                 menu.pr.extend([
                     ("pr.create", "PR を作る"),
@@ -130,6 +130,67 @@ impl RootView {
         menu
     }
 
+    fn thread_copy_items(&self, key: &ThreadKey) -> Vec<MenuAction> {
+        let Some(session) = self.sidebar_session(key) else {
+            return Vec::new();
+        };
+        let mut items = vec![("copy.title", "タイトル")];
+        if !key.0.starts_with("hermes:") {
+            items.push(("copy.ref", "スレッド参照"));
+        }
+        items.push(("copy.id", "セッション ID"));
+        if session.cwd.is_some() {
+            items.push(("copy.cwd", "作業フォルダーのパス"));
+        }
+        let links = hisyocode_core::thread_details::thread_urls(session).len();
+        if links > 0 {
+            items.push(("copy.lastLink", "最新のリンク"));
+        }
+        if links > 1 {
+            items.push(("copy.links", "会話中のリンクをすべて"));
+        }
+        items
+    }
+
+    /// コピーメニューの項目から、クリップボードに入れる文字列と通知を作る。
+    fn thread_copy_text(&self, key: &ThreadKey, command: &str) -> Result<(String, &'static str), String> {
+        let session = self.sidebar_session(key).ok_or("スレッドが見つかりません")?;
+        let urls = || hisyocode_core::thread_details::thread_urls(session);
+        match command {
+            "copy.title" => Ok((self.presented_title(session).to_string(), "タイトルをコピーしました")),
+            "copy.ref" => Ok((hisyocode_core::thread_ref::format_mention(&key.0), "スレッド参照をコピーしました")),
+            "copy.id" => Ok((session.id.0.clone(), "セッション ID をコピーしました")),
+            "copy.cwd" => session.cwd.as_ref()
+                .map(|cwd| (cwd.display().to_string(), "作業フォルダーのパスをコピーしました"))
+                .ok_or_else(|| "作業フォルダーがありません".into()),
+            "copy.lastLink" => urls().into_iter().next()
+                .map(|url| (url, "リンクをコピーしました"))
+                .ok_or_else(|| "リンクがありません".into()),
+            "copy.links" => {
+                let urls = urls();
+                if urls.is_empty() {
+                    return Err("リンクがありません".into());
+                }
+                Ok((urls.join("\n"), "リンクをすべてコピーしました"))
+            }
+            _ => Err("コピーできません".into()),
+        }
+    }
+
+    pub(super) fn copy_thread_text(&mut self, key: &ThreadKey, command: &str, cx: &mut Context<Self>) -> Result<(), String> {
+        self.thread_actions_open = false;
+        self.sidebar_context = None;
+        self.thread_submenu = None;
+        let (text, note) = self.thread_copy_text(key, command)?;
+        if command == "copy.ref" {
+            self.last_copied = Some(key.0.clone());
+        }
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.clone()));
+        self.fill.clipboard = Some(text);
+        self.fill.note(note);
+        Ok(())
+    }
+
     pub(super) fn run_thread_menu_action(&mut self, key: &ThreadKey, command: &'static str) -> Result<(), String> {
         self.thread_actions_open = false;
         self.sidebar_context = None;
@@ -139,7 +200,7 @@ impl RootView {
             return Ok(());
         }
         if self.sidebar_session(key).is_none() && !key.0.starts_with('@') {
-            return Err("スレッドが見つからない".into());
+            return Err("スレッドが見つかりません".into());
         }
         self.last_error = None;
         match command {
@@ -174,6 +235,9 @@ impl RootView {
     }
 
     pub(super) fn show_thread_context(&mut self, key: ThreadKey, position: Point<Pixels>) {
+        if !key.0.starts_with('@') {
+            self.load_thread_account_profile(&key);
+        }
         self.show_sidebar_context(SidebarContext::Thread(key), position);
     }
 
@@ -188,7 +252,7 @@ impl RootView {
     }
 
     pub(super) fn render_thread_actions(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
-        div().absolute().right(px(0.)).top(px(32.))
+        div().absolute().right(px(0.)).top(crate::theme::CONTROL_H)
             .when_some(self.displayed_key(), |menu, key| {
                 menu.child(self.thread_menu(&key, self.thread_menu_items(&key), theme, cx))
             })
@@ -211,8 +275,9 @@ impl RootView {
                     SidebarContext::Thread(key) => {
                         let viewport = window.viewport_size();
                         let items = self.thread_menu_items(key);
-                        let groups = usize::from(!items.pr.is_empty()) + usize::from(!items.other.is_empty());
-                        let height = px((items.primary.len() + groups) as f32 * 28. + 20.);
+                        let groups = usize::from(!items.copy.is_empty()) + usize::from(!items.pr.is_empty())
+                            + usize::from(!items.other.is_empty());
+                        let height = crate::theme::CONTROL_H.to_pixels(window.rem_size()) * (items.primary.len() + groups) as f32 + crate::theme::SP_5;
                         let left = position.x.min(viewport.width - MENU_WIDTH - px(4.)).max(px(4.));
                         div().absolute()
                             .left(left)
@@ -266,6 +331,11 @@ impl RootView {
                     row.child(div().flex_shrink_0().text_color(rgb(theme.fg[1])).child(shortcut.clone()))
                 })
                 .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                    if command.starts_with("copy.") {
+                        root.last_error = root.copy_thread_text(&key, command, cx).err();
+                        cx.notify();
+                        return;
+                    }
                     root.last_error = root.run_thread_menu_action(&key, command).err();
                     if root.last_error.is_none() && command == "thread.copyRef" {
                         root.write_thread_ref_to_clipboard(cx);
@@ -274,30 +344,36 @@ impl RootView {
                 }))
         };
         let groups = [
-            (ThreadSubmenu::Pr, "thread-menu-pr", "PR"),
-            (ThreadSubmenu::Other, "thread-menu-other", "その他"),
+            (ThreadSubmenu::Copy, "thread-menu-copy", "コピー", !items.copy.is_empty()),
+            (ThreadSubmenu::Pr, "thread-menu-pr", "PR", !items.pr.is_empty() && !items.other.is_empty()),
+            (ThreadSubmenu::Other, "thread-menu-other", "その他", !items.other.is_empty()),
         ];
-        let groups = if items.other.is_empty() { &groups[..0] }
-            else if items.pr.is_empty() { &groups[1..] } else { &groups[..] };
+        let groups: Vec<_> = groups.into_iter().filter(|group| group.3)
+            .map(|(group, id, label, _)| (group, id, label)).collect();
         let group_count = groups.len();
-        let group_rows = Rc::new(Cell::new([Bounds::default(); 2]));
+        let group_rows = Rc::new(Cell::new([Bounds::default(); 3]));
+        let delete = items.primary.iter().copied().find(|(id, _)| *id == "thread.delete");
+        let trailing = usize::from(delete.is_some()) * 2;
         let mut primary = thread_menu_surface(theme)
             .on_children_prepainted({
                 let group_rows = group_rows.clone();
                 move |bounds, _, _| {
-                    let mut rows = [Bounds::default(); 2];
-                    rows[..group_count].copy_from_slice(&bounds[bounds.len() - group_count..]);
+                    let mut rows = [Bounds::default(); 3];
+                    let end = bounds.len() - trailing;
+                    rows[..group_count].copy_from_slice(&bounds[end - group_count..end]);
                     group_rows.set(rows);
                 }
             })
             .id("thread-menu")
             .debug_selector(|| "thread-menu".into())
-            .children(items.primary.into_iter().map(&mut action))
+            .children(items.primary.into_iter().filter(|(id, _)| *id != "thread.delete").map(&mut action))
             .when(group_count > 0, |menu| menu.child(div().mx_1().my_1().h(px(1.)).bg(rgb(theme.line))));
 
-        for &(group, id, label) in groups {
+        for &(group, id, label) in &groups {
             primary = primary.child(thread_menu_row(id, label, theme)
                 .debug_selector(move || id.into())
+                .child(crate::ui::icon(crate::ui::Icon::ChevronRight, crate::theme::SP_4, theme.fg[1])
+                    .debug_selector(|| "thread-submenu-chevron".into()))
                 .when(self.thread_submenu == Some(group), |row| row.bg(rgb(theme.bg[2])))
                 .on_hover(cx.listener(move |root, hovered: &bool, _, cx| {
                     if *hovered && root.thread_submenu != Some(group) {
@@ -311,9 +387,15 @@ impl RootView {
                 })));
         }
 
+        if let Some(delete) = delete {
+            primary = primary.child(div().mx(crate::theme::SP_1).my(crate::theme::SP_1).h(px(1.)).bg(rgb(theme.line)))
+                .child(action(delete));
+        }
+
         let flyout = groups.iter().position(|(group, _, _)| self.thread_submenu == Some(*group))
             .map(|index| {
                 let actions = match groups[index].0 {
+                    ThreadSubmenu::Copy => items.copy,
                     ThreadSubmenu::Pr => items.pr,
                     ThreadSubmenu::Other => items.other,
                 };
@@ -333,18 +415,12 @@ impl RootView {
             let rows = group_rows.get();
             let space = size(AvailableSpace::MaxContent, AvailableSpace::MaxContent);
             let mut elements = Vec::new();
-            let chevron = if opens_right { "›" } else { "‹" };
-            for row in &rows[..group_count] {
-                let mut arrow = div().w(row.size.width).h(row.size.height).px_2()
-                    .flex().items_center().justify_end().text_size(crate::theme::TEXT_XS)
-                    .text_color(rgb(theme.fg[1])).child(chevron)
-                    .debug_selector(move || chevron.into())
-                    .into_any_element();
-                arrow.prepaint_as_root(row.origin, space, window, cx);
-                elements.push(arrow);
-            }
             if let Some((index, menu)) = flyout {
-                let mut menu = menu.w(width).max_h(viewport.height.min(px(490.))).into_any_element();
+                let shift = if opens_right { -crate::theme::MOTION_SHIFT } else { crate::theme::MOTION_SHIFT };
+                let mut menu = crate::ui::offset_surface_motion(("thread-submenu-motion", index),
+                    menu.w(width).max_h((viewport.height - crate::theme::SP_4).min(crate::theme::THREAD_MENU_MAX_H)),
+                    crate::theme::MOTION_POP, point(shift, px(0.)),
+                ).into_any_element();
                 let measured = menu.layout_as_root(space, window, cx);
                 let left = parent.left() - SUBMENU_GAP - measured.width;
                 let x = if opens_right { right } else { left };
@@ -369,7 +445,7 @@ impl RootView {
 
     pub(super) fn export_thread(&mut self) -> Result<(), String> {
         let key = self.displayed_key().ok_or("未選択")?;
-        let session = self.sidebar_session(&key).ok_or("会話を読み込んでいない")?;
+        let session = self.sidebar_session(&key).ok_or("会話を読み込んでいません")?;
         let full = self.owned_history_for(session);
         let session = full.as_ref().unwrap_or(session);
         let mut text = format!("# {}\n", self.presented_title(session));
@@ -389,7 +465,7 @@ impl RootView {
         let path = dir.join(format!("thread-{}-{stamp}.md", std::process::id()));
         std::fs::create_dir_all(dir).map_err(|err| err.to_string())?;
         std::fs::write(&path, text).map_err(|err| err.to_string())?;
-        self.fill.note(format!("会話を書き出した {}", path.display()));
+        self.fill.note(format!("会話を書き出しました: {}", path.display()));
         self.last_thread_export = Some(path);
         Ok(())
     }
@@ -435,14 +511,14 @@ impl RootView {
                 account_profile: account_profile.clone(),
                 cwd: path.clone(), additional_folders: Vec::new(), model: model.clone(),
                 permission_mode: permission, initial_prompt: None, resume_native_id: None,
-                fork_from_native_id: None, effort: None, location: location.clone(),
+                fork_from_native_id: None, service_tier: None, effort: None, location: location.clone(),
             };
             let full = history_home.filter(|_| !caps.fork).and_then(|home|
                 super::session_list::load_thread(&home, &parent, supervisor.as_ref()));
             let plan = handoff::plan(full.as_ref().unwrap_or(&session), &provider.0, caps, Budget::default());
             let thread = if caps.fork {
-                params.fork_from_native_id = Some(native_id.ok_or("会話 ID がない")?);
-                let supervisor = supervisor.as_ref().ok_or("会話をフォークできない")?;
+                params.fork_from_native_id = Some(native_id.ok_or("会話 ID がありません")?);
+                let supervisor = supervisor.as_ref().ok_or("会話をフォークできません")?;
                 let history = hisyocode_core::event_replay::fork_history(&home, &session)?;
                 supervisor.fork_owned(&provider, params, ThreadId(parent.clone()), title.clone(), history)
                     .map_err(|error| error.to_string())?
@@ -495,10 +571,9 @@ fn thread_menu_surface(theme: Theme) -> gpui::Div {
 }
 
 fn thread_menu_row(id: &'static str, label: &'static str, theme: Theme) -> gpui::Stateful<gpui::Div> {
-    div().id(id).flex().items_center().justify_between().gap_2().px_2().h(px(28.)).flex_shrink_0()
-        .rounded(crate::theme::R_SM).cursor_pointer()
-        .hover(|row| row.bg(rgb(theme.bg[2])))
-        .child(label)
+    crate::ui::menu_row_shell(id, true, theme)
+        .child(crate::theme::single_line(label).flex_1().min_w_0()
+            .text_color(rgb(if id == "thread.delete" { theme.danger } else { theme.fg[0] })))
 }
 
 fn session_provider(session: &hisyocode_core::session::Session) -> ProviderId {
@@ -524,7 +599,7 @@ mod tests {
         let trigger = cx.debug_bounds("thread-actions").unwrap();
         cx.simulate_click(trigger.center(), gpui::Modifiers::default());
         cx.update(|window, cx| window.draw(cx).clear());
-        assert!(cx.debug_bounds("›").is_some());
+        assert!(cx.debug_bounds("thread-submenu-chevron").is_some());
         assert!(cx.debug_bounds("thread-submenu").is_none());
 
         let row = cx.debug_bounds("thread-menu-other").unwrap();
@@ -545,7 +620,7 @@ mod tests {
         assert_eq!(submenu.right() + SUBMENU_GAP, parent.left());
         assert_eq!(submenu.top(), row.top());
         assert!(submenu.left() >= px(0.));
-        assert!(cx.debug_bounds("‹").is_some());
+        assert!(cx.debug_bounds("thread-submenu-chevron").is_some());
     }
 
     #[gpui::test]
@@ -573,12 +648,13 @@ mod tests {
         let parent = cx.debug_bounds("thread-menu").unwrap();
         let submenu = cx.debug_bounds("thread-submenu").unwrap();
         assert_eq!(submenu.left(), parent.right() + SUBMENU_GAP);
-        assert_eq!(submenu.top(), row.top());
+        assert_eq!(submenu.top(), row.top().min(px(800.) - submenu.size.height));
 
         let row = cx.debug_bounds("thread-menu-other").unwrap();
         cx.simulate_mouse_move(row.center(), None, gpui::Modifiers::default());
         cx.update(|window, cx| window.draw(cx).clear());
-        assert_eq!(cx.debug_bounds("thread-submenu").unwrap().top(), row.top());
+        let submenu = cx.debug_bounds("thread-submenu").unwrap();
+        assert_eq!(submenu.top(), row.top().min(px(800.) - submenu.size.height));
         let viewport = size(px(480.), px(320.));
         cx.simulate_resize(viewport);
         cx.update(|window, cx| window.draw(cx).clear());
@@ -586,7 +662,30 @@ mod tests {
         assert!(submenu.left() >= px(0.) && submenu.right() <= viewport.width);
         assert!(submenu.top() >= px(0.) && submenu.bottom() <= viewport.height);
         assert!(submenu.top() < cx.debug_bounds("thread-menu-other").unwrap().top());
-        assert!(cx.debug_bounds("‹").is_some());
+        assert!(cx.debug_bounds("thread-submenu-chevron").is_some());
+    }
+
+    #[test]
+    fn copy_submenu_offers_title_ref_id_folder_and_links() {
+        let mut row = super::super::tests::session("copy", "コピー対象", TurnStatus::Completed);
+        row.cwd = Some(std::env::temp_dir());
+        row.turns[0].items.push(TurnItem::AssistantMessage { text: "前の https://example.com/a".into() });
+        row.turns[0].items.push(TurnItem::AssistantMessage { text: "後の https://example.com/b".into() });
+        let mut root = RootView::with_sessions(vec![row]);
+        let key = ThreadKey::of(&root.list.sessions[0]);
+        let ids: Vec<_> = root.thread_menu_items(&key).copy.iter().map(|item| item.0).collect();
+        assert_eq!(ids, ["copy.title", "copy.ref", "copy.id", "copy.cwd", "copy.lastLink", "copy.links"]);
+        assert_eq!(root.thread_copy_text(&key, "copy.title").unwrap().0, "コピー対象");
+        assert_eq!(root.thread_copy_text(&key, "copy.id").unwrap().0, "copy");
+        assert_eq!(root.thread_copy_text(&key, "copy.ref").unwrap().0,
+            hisyocode_core::thread_ref::format_mention(&key.0));
+        assert_eq!(root.thread_copy_text(&key, "copy.cwd").unwrap().0, std::env::temp_dir().display().to_string());
+        assert_eq!(root.thread_copy_text(&key, "copy.lastLink").unwrap().0, "https://example.com/b");
+        assert_eq!(root.thread_copy_text(&key, "copy.links").unwrap().0, "https://example.com/b\nhttps://example.com/a");
+        root.list.sessions[0].turns.clear();
+        root.list.sessions[0].cwd = None;
+        let ids: Vec<_> = root.thread_menu_items(&key).copy.iter().map(|item| item.0).collect();
+        assert_eq!(ids, ["copy.title", "copy.ref", "copy.id"]);
     }
 
     #[test]
@@ -603,7 +702,8 @@ mod tests {
         root.show_thread_context(target.clone(), gpui::point(px(20.), px(30.)));
         let choices = root.thread_menu_items(&target);
         assert_eq!(choices.primary.iter().map(|item| item.0).collect::<Vec<_>>(), [
-            "thread.markUnread", "thread.rename", "thread.retitle", "thread.pin", "thread.archive", "thread.fork", "thread.rollback", "thread.delete",
+            "thread.markUnread", "thread.rename", "thread.retitle", "thread.pin", "thread.archive",
+            "thread.settle", "thread.fork", "thread.rollback", "thread.delete",
         ]);
         root.run_thread_menu_action(&target, "thread.markUnread").unwrap();
         assert!(root.unread.thread(&target));
@@ -613,10 +713,10 @@ mod tests {
         assert!(choices.pr.iter().all(|item| item.0.starts_with("pr.")));
         assert!(choices.pr.iter().any(|item| item.0 == "pr.review"));
         assert!(choices.other.iter().any(|item| item.0 == "thread.export"));
-        assert!(choices.other.iter().any(|item| item.0 == "thread.settle"));
+        assert!(choices.primary.iter().any(|item| item.0 == "thread.settle"));
         root.run_thread_menu_action(&target, "thread.settle").unwrap();
         assert!(matches!(root.sidebar.store.threads[&target].placement, Placement::Settled { .. }));
-        assert!(root.thread_menu_items(&target).other.iter().any(|item| item.0 == "thread.unsettle"));
+        assert!(root.thread_menu_items(&target).primary.iter().any(|item| item.0 == "thread.unsettle"));
         root.run_thread_menu_action(&target, "thread.unsettle").unwrap();
         root.run_thread_menu_action(&target, "thread.pin").unwrap();
         assert!(root.sidebar.store.threads[&target].pin.is_some());

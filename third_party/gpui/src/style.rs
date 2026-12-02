@@ -608,6 +608,26 @@ impl Style {
         cx: &mut App,
         continuation: impl FnOnce(&mut Window, &mut App),
     ) {
+        self.paint_with_colors(bounds, window, cx, None, continuation)
+    }
+
+    pub(crate) fn paint_with_colors(
+        &self,
+        bounds: Bounds<Pixels>,
+        window: &mut Window,
+        cx: &mut App,
+        motion: Option<(crate::PaintTiming, [crate::Rgba; 2])>,
+        continuation: impl FnOnce(&mut Window, &mut App),
+    ) {
+        let paint_quad = |window: &mut Window, quad, border| {
+            if let Some((timing, from)) = motion {
+                window.paint_with_transition(timing, crate::PaintTransition::QuadColor {
+                    from: from[usize::from(border)], border,
+                }, |window| window.paint_quad(quad));
+            } else {
+                window.paint_quad(quad);
+            }
+        };
         #[cfg(debug_assertions)]
         if self.debug_below {
             cx.set_global(DebugBelow)
@@ -627,7 +647,7 @@ impl Style {
         window.paint_shadows(bounds, corner_radii, &self.box_shadow);
 
         let background_color = self.background.as_ref().and_then(Fill::color);
-        if background_color.is_some_and(|color| !color.is_transparent()) {
+        if background_color.is_some_and(|color| !color.is_transparent()) || motion.is_some() {
             let mut border_color = match background_color {
                 Some(color) => match color.tag {
                     BackgroundTag::Solid => color.solid,
@@ -641,19 +661,19 @@ impl Style {
                 None => Hsla::default(),
             };
             border_color.a = 0.;
-            window.paint_quad(quad(
+            paint_quad(window, quad(
                 bounds,
                 corner_radii,
                 background_color.unwrap_or_default(),
                 Edges::default(),
                 border_color,
                 self.border_style,
-            ));
+            ), false);
         }
 
         continuation(window, cx);
 
-        if self.is_border_visible() {
+        if self.is_border_visible() || (motion.is_some() && self.border_widths.any(|length| !length.is_zero())) {
             let border_widths = self.border_widths.to_pixels(rem_size);
             let max_border_width = border_widths.max();
             let max_corner_radius = corner_radii.max();
@@ -687,14 +707,14 @@ impl Style {
             );
 
             window.with_content_mask(Some(ContentMask { bounds: top_bounds }), |window| {
-                window.paint_quad(quad.clone());
+                paint_quad(window, quad.clone(), true);
             });
             window.with_content_mask(
                 Some(ContentMask {
                     bounds: right_bounds,
                 }),
                 |window| {
-                    window.paint_quad(quad.clone());
+                    paint_quad(window, quad.clone(), true);
                 },
             );
             window.with_content_mask(
@@ -702,7 +722,7 @@ impl Style {
                     bounds: bottom_bounds,
                 }),
                 |window| {
-                    window.paint_quad(quad.clone());
+                    paint_quad(window, quad.clone(), true);
                 },
             );
             window.with_content_mask(
@@ -710,7 +730,7 @@ impl Style {
                     bounds: left_bounds,
                 }),
                 |window| {
-                    window.paint_quad(quad);
+                    paint_quad(window, quad, true);
                 },
             );
         }

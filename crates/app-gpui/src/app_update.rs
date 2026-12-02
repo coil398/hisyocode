@@ -1,6 +1,6 @@
 use std::{sync::mpsc, time::Instant};
 
-use gpui::{div, prelude::*, ClickEvent, Context, IntoElement, SharedString};
+use gpui::{div, prelude::*, ClickEvent, Context, IntoElement};
 use hisyocode_core::{
     dlog,
     release_update::{self, Progress, Release},
@@ -37,13 +37,23 @@ pub(super) struct AppUpdate {
     installed_source: bool,
 }
 
+/// 開発ビルドはソースから更新する。macOS はこの経路を使わない。
+fn source_update_possible() -> bool {
+    !cfg!(target_os = "macos") && release_update::development()
+}
+
+/// アプリ内で配布版かソースのどちらかに更新できるか。
+fn updatable() -> bool {
+    release_update::supported() || source_update_possible()
+}
+
 impl RootView {
     pub(crate) fn request_app_update(&mut self, install: bool) -> Result<(), String> {
         if self.app_update.busy {
             return Err("更新を処理中".into());
         }
         if install && self.app_update.available.is_none() {
-            return Err("更新なし".into());
+            return Err("利用できる更新はありません".into());
         }
         self.app_update.requested = Some(install);
         Ok(())
@@ -66,6 +76,7 @@ impl RootView {
         let install = match state.requested.take() {
             Some(install) => install,
             None if self.desktop_services
+                && updatable()
                 && state
                     .checked
                     .is_none_or(|at| at.elapsed() >= release_update::INTERVAL) =>
@@ -97,9 +108,9 @@ impl RootView {
                                 .map(|()| None)
                             }
                             Some(Available::Source(_)) => update::install().map(|_| None),
-                            None => Err("更新なし".into()),
+                            None => Err("利用できる更新はありません".into()),
                         }
-                    } else if !cfg!(target_os = "macos") && release_update::development() {
+                    } else if source_update_possible() {
                         update::check()
                             .map(|source| source.available.then_some(Available::Source(source)))
                     } else {
@@ -135,52 +146,22 @@ impl RootView {
         .detach();
     }
 
-    pub(super) fn app_update_available(&self) -> bool {
-        self.app_update.available.is_some()
-    }
-
     pub(super) fn sidebar_update(
         &self,
         theme: Theme,
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement> {
-        let update = self.app_update.available.as_ref()?;
-        let label = self
-            .app_update
-            .progress
-            .map(SharedString::from)
-            .unwrap_or_else(|| format!("更新 {}", update.version()).into());
-        Some(control_button("sidebar-update", label, false, theme).when(
-            !self.app_update.busy,
-            |button| {
-                button.on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
-                    let _ = root.dispatch("update.install");
-                    cx.notify();
-                }))
-            },
-        ))
-    }
-
-    pub(crate) fn app_update_label(&self) -> String {
-        let state = &self.app_update;
-        if let Some(error) = &state.error {
-            return error.clone();
-        }
-        if let Some(progress) = state.progress {
-            return progress.into();
-        }
-        if let Some(available) = &state.available {
-            return format!("更新 {}", available.version());
-        }
-        if state.installed_source {
-            return "ソースを更新した".into();
-        }
-        if state.checked.is_some() {
-            "最新"
-        } else {
-            "確認中…"
-        }
-        .into()
+        self.app_update.available.as_ref()?;
+        Some(crate::ui::compact_button(
+            "sidebar-update", "更新がある", crate::ui::ButtonVariant::Ghost,
+            false, true, theme,
+        )
+            .rounded(crate::theme::R_FULL)
+            .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
+                root.activate_from_button("settings.open", window, cx);
+                root.settings.select_page(crate::settings::Page::About);
+                cx.notify();
+            })))
     }
 
     pub(crate) fn app_update_buttons(
@@ -193,20 +174,53 @@ impl RootView {
             Some(Available::Release(release)) => Some(release.html_url.clone()),
             _ => None,
         };
+        let status = state.progress.or(if !updatable() {
+            Some(release_update::UNSUPPORTED)
+        } else if state.error.is_some() {
+            Some("確認できません")
+        } else if state.available.is_some() {
+            None
+        } else if state.installed_source {
+            Some("更新しました")
+        } else if state.checked.is_some() {
+            Some("最新バージョン")
+        } else {
+            Some("確認中")
+        });
         div()
             .flex()
             .items_center()
-            .gap_2()
+            .gap(crate::theme::SP_2)
+            .when_some(status, |row, status| {
+                row.child(
+                    crate::settings::hint(status, theme)
+                        .id("app-update-status")
+                        .when_some(state.error.clone(), |label, error| {
+                            label.tooltip(crate::theme::tooltip(error))
+                        }),
+                )
+            })
             .when_some(url, |row, url| {
                 row.child(
                     control_button("update-notes", "リリースノート", false, theme)
                         .on_click(move |_, _, cx| cx.open_url(&url)),
                 )
             })
-            .when(state.available.is_some(), |row| {
-                row.child(control_button("update-install", "更新", false, theme).when(
-                    !state.busy,
-                    |button| {
+            .when_some(state.available.as_ref(), |row, available| {
+                row.child(
+                    crate::ui::compact_button(
+                        "update-install",
+                        "今すぐ更新",
+                        crate::ui::ButtonVariant::Primary,
+                        false,
+                        !state.busy,
+                        theme,
+                    )
+                    .tooltip(crate::theme::tooltip(format!(
+                        "更新 {}",
+                        available.version()
+                    )))
+                    .when(!state.busy, |button| {
                         button.on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
                             let _ = root.dispatch("update.install");
                             cx.notify();
@@ -214,14 +228,23 @@ impl RootView {
                     },
                 ))
             })
-            .child(control_button("update-check", "確認", false, theme).when(
-                !state.busy,
-                |button| {
-                    button.on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
-                        let _ = root.dispatch("update.check");
-                        cx.notify();
-                    }))
-                },
-            ))
+            .when(state.available.is_none() && updatable(), |row| {
+                row.child(
+                    crate::ui::compact_button(
+                        "update-check",
+                        "更新を確認",
+                        crate::ui::ButtonVariant::Secondary,
+                        false,
+                        !state.busy,
+                        theme,
+                    )
+                    .when(!state.busy, |button| {
+                        button.on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
+                            let _ = root.dispatch("update.check");
+                            cx.notify();
+                        }))
+                    }),
+                )
+            })
     }
 }

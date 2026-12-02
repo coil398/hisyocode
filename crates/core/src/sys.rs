@@ -290,6 +290,26 @@ pub fn open_path(path: &Path) -> Result<(), String> {
     open_impl(path.as_os_str())
 }
 
+/// ディレクトリをファイルマネージャで開く。macOS のバンドルを起動しない。
+pub fn open_directory(path: &Path) -> Result<(), String> {
+    let path = path.canonicalize().map_err(|_| "フォルダがありません".to_string())?;
+    if !path.is_dir() {
+        return Err("フォルダではありません".into());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let status = cmd("open").args(["-a", "Finder"]).arg(&path)
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+            .status().map_err(|_| "フォルダを開けませんでした".to_string())?;
+        if !status.success() {
+            return Err("フォルダを開けませんでした".into());
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    open_path(&path)
+}
+
 /// URL を既定のブラウザで開く。
 pub fn open_url(url: &str) -> Result<(), String> {
     open_impl(OsStr::new(url))
@@ -390,7 +410,7 @@ pub fn pick_folder(prompt: &str) -> Result<Option<String>, String> {
         let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
         return Ok(if s.is_empty() { None } else { Some(s) });
     }
-    Err("フォルダ選択はこの環境では使えない".into())
+    Err("フォルダ選択はこの環境では使えません".into())
 }
 
 #[cfg(target_os = "windows")]
@@ -411,7 +431,7 @@ pub fn pick_folder(prompt: &str) -> Result<Option<String>, String> {
     unsafe {
         let hr = CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32);
         if hr < 0 {
-            return Err(format!("フォルダ選択を開けない ({hr:#x})"));
+            return Err(format!("フォルダ選択を開けません ({hr:#x})"));
         }
         let folder = SHBrowseForFolderW(&browse);
         let result = if folder.is_null() {
@@ -420,7 +440,7 @@ pub fn pick_folder(prompt: &str) -> Result<Option<String>, String> {
             let found = SHGetPathFromIDListEx(folder, path.as_mut_ptr(), path.len() as u32, 0);
             CoTaskMemFree(folder.cast());
             if found == 0 {
-                Err("フォルダの場所を取得できない".into())
+                Err("フォルダの場所を取得できません".into())
             } else {
                 let len = path.iter().position(|&unit| unit == 0).unwrap_or(path.len());
                 Ok(Some(String::from_utf16_lossy(&path[..len])))
@@ -455,11 +475,11 @@ return ""
         .output()
         .map_err(|e| e.to_string())?;
     if !out.status.success() {
-        return Err("窓がない".into());
+        return Err("窓がありません".into());
     }
     let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if s.is_empty() || !s.contains(',') {
-        return Err("窓がない".into());
+        return Err("窓がありません".into());
     }
     Ok(s)
 }
@@ -481,7 +501,7 @@ pub fn screenshot() -> Result<Vec<u8>, String> {
         let err = String::from_utf8_lossy(&out.stderr);
         let _ = std::fs::remove_file(&path);
         return Err(if err.trim().is_empty() {
-            "画面が撮れない".into()
+            "画面が撮れません".into()
         } else {
             err.trim().into()
         });
@@ -525,12 +545,12 @@ pub fn screenshot() -> Result<Vec<u8>, String> {
         }
     }
     let _ = std::fs::remove_file(&path);
-    Err("画面が撮れない".into())
+    Err("画面が撮れません".into())
 }
 
 #[cfg(target_os = "windows")]
 pub fn screenshot() -> Result<Vec<u8>, String> {
-    Err("画面が撮れない".into())
+    Err("画面が撮れません".into())
 }
 
 #[cfg(target_os = "macos")]
@@ -691,7 +711,7 @@ pub fn speak(text: &str) -> Result<(), String> {
     cmd.args(["-r", "185", text]);
     let st = cmd.status().map_err(|e| e.to_string())?;
     if !st.success() {
-        return Err("読めない".into());
+        return Err("読めません".into());
     }
     Ok(())
 }
@@ -706,7 +726,7 @@ pub fn speak(text: &str) -> Result<(), String> {
         return if st.success() {
             Ok(())
         } else {
-            Err("読めない".into())
+            Err("読めません".into())
         };
     }
     for bin in ["espeak-ng", "espeak"] {
@@ -718,16 +738,16 @@ pub fn speak(text: &str) -> Result<(), String> {
             return if st.success() {
                 Ok(())
             } else {
-                Err("読めない".into())
+                Err("読めません".into())
             };
         }
     }
-    Err("読み上げコマンドがない".into())
+    Err("読み上げコマンドがありません".into())
 }
 
 #[cfg(target_os = "windows")]
 pub fn speak(_text: &str) -> Result<(), String> {
-    Err("読み上げコマンドがない".into())
+    Err("読み上げコマンドがありません".into())
 }
 
 #[cfg(target_os = "macos")]

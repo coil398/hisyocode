@@ -173,21 +173,21 @@ fn set_cloexec(fd: RawFd) {
 fn open_pty() -> Result<(RawFd, RawFd), String> {
     let master = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY) };
     if master < 0 {
-        return Err("pty を開けない".into());
+        return Err("pty を開けません".into());
     }
     set_cloexec(master);
     if unsafe { libc::grantpt(master) } != 0 || unsafe { libc::unlockpt(master) } != 0 {
         let _ = unsafe { libc::close(master) };
-        return Err("pty を初期化できない".into());
+        return Err("pty を初期化できません".into());
     }
     let Some(path) = pty_name(master) else {
         let _ = unsafe { libc::close(master) };
-        return Err("pty 名が取れない".into());
+        return Err("pty 名が取れません".into());
     };
     let slave = unsafe { libc::open(path.as_ptr(), libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC) };
     if slave < 0 {
         let _ = unsafe { libc::close(master) };
-        return Err("pty を開けない".into());
+        return Err("pty を開けません".into());
     }
     set_cloexec(slave);
     Ok((master, slave))
@@ -227,10 +227,10 @@ fn set_size(fd: RawFd, cols: u16, rows: u16) -> Result<(), String> {
 fn set_nonblock(fd: RawFd) -> Result<(), String> {
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL, 0) };
     if flags < 0 {
-        return Err("pty を設定できない".into());
+        return Err("pty を設定できません".into());
     }
     if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
-        return Err("pty を設定できない".into());
+        return Err("pty を設定できません".into());
     }
     Ok(())
 }

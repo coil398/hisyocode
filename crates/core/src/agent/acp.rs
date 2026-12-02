@@ -119,6 +119,7 @@ impl Adapter for AcpAdapter {
             approvals: true,
             rate_limits: self.profile.rate_limits,
             models: true,
+            mid_turn_prompt: false,
         }
     }
 
@@ -239,6 +240,7 @@ impl AcpAdapter {
             permission_mode: crate::session::PermissionMode::Supervised,
             initial_prompt: None,
             resume_native_id: None,
+            service_tier: None,
             fork_from_native_id: None,
             effort: None,
             location: location.clone(),
@@ -538,7 +540,7 @@ impl AcpConnection {
             None => {
                 let _ = rpc.stop(Duration::ZERO);
                 return Err(AgentError::Io {
-                    message: "ACP の受信を開始できない".into(),
+                    message: "ACP の受信を開始できません".into(),
                 });
             }
         };
@@ -721,7 +723,7 @@ impl AcpLive {
         match result.recv_timeout(CANCEL_TIMEOUT.saturating_sub(started.elapsed())) {
             Ok(result) => return result,
             Err(mpsc::RecvTimeoutError::Disconnected) => {
-                return Err(AgentError::Io { message: "ACP の中断処理が停止した".into() });
+                return Err(AgentError::Io { message: "ACP の中断処理が停止しました".into() });
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
@@ -1267,15 +1269,21 @@ fn emit_chunk(
     stream: DeltaStream,
     events: &Sender<AgentEvent>,
 ) {
-    let text = content_text(update.get("content"));
-    if text.is_empty() {
-        return;
-    }
     let item_id = update
         .get("messageId")
         .and_then(Value::as_str)
         .unwrap_or(fallback_id)
         .to_string();
+    if stream == DeltaStream::Message {
+        let images = crate::conversation_image::content_images(&update["content"]);
+        if !images.is_empty() {
+            let _ = events.send(AgentEvent::OutputImages {
+                turn_id: turn_id.to_string(), item_id: item_id.clone(), images, tool: false,
+            });
+        }
+    }
+    let text = content_text(update.get("content"));
+    if text.is_empty() { return; }
     let _ = events.send(AgentEvent::Delta {
         turn_id: turn_id.to_string(),
         item_id,
@@ -1324,14 +1332,21 @@ fn emit_tool(turn_id: String, update: &Value, started: bool, events: &Sender<Age
         _ => ItemPhase::Updated,
     };
     let _ = events.send(AgentEvent::Item {
-        turn_id,
-        item_id,
+        turn_id: turn_id.clone(),
+        item_id: item_id.clone(),
         phase,
         kind,
         text: bound(&text, ITEM_TEXT_MAX_BYTES),
         exit_code: None,
         outcome: (status == "failed").then_some(ItemOutcome::Failed),
     });
+    let mut images = crate::conversation_image::content_images(&update["content"]);
+    if images.is_empty() {
+        images = crate::conversation_image::content_images(&update["rawOutput"]["content"]);
+    }
+    if !images.is_empty() {
+        let _ = events.send(AgentEvent::OutputImages { turn_id, item_id, images, tool: true });
+    }
 }
 
 fn emit_plan(turn_id: &str, update: &Value, events: &Sender<AgentEvent>) {
@@ -1719,6 +1734,7 @@ mod tests {
             permission_mode: PermissionMode::Supervised,
             initial_prompt: None,
             resume_native_id: None,
+            service_tier: None,
             fork_from_native_id: None,
             effort: None,
             location: Default::default(),

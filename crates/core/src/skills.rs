@@ -317,10 +317,11 @@ pub fn context_block() -> String {
         }
         let take: String = body.chars().take(1200).collect();
         let chunk = format!("\n# SKILL {}\n{}", s.id, take);
-        if used + chunk.len() > 4000 {
+        let chunk_chars = chunk.chars().count();
+        if used + chunk_chars > 4000 {
             break;
         }
-        used += chunk.len();
+        used += chunk_chars;
         lines.push(chunk);
     }
     lines.join("\n")
@@ -385,7 +386,7 @@ pub fn doc(id: &str, rel: &str) -> Result<SkillDocBody, String> {
     let skill = list()?
         .into_iter()
         .find(|s| s.id == id)
-        .ok_or_else(|| "スキルがない".to_string())?;
+        .ok_or_else(|| "スキルがありません".to_string())?;
     let rel = rel.trim_start_matches('/');
     let (kind, text, title) = if rel.is_empty() || rel.eq_ignore_ascii_case("SKILL.md") {
         (
@@ -461,7 +462,7 @@ fn import_single_file(src: &Path, dest_root: &Path) -> Result<(), String> {
     let dest = unique_dir(dest_root, &id);
     fs::create_dir_all(dest.join("docs")).map_err(|e| e.to_string())?;
     let Some(name) = src.file_name() else {
-        return Err("ファイル名がない".into());
+        return Err("ファイル名がありません".into());
     };
     let is_skill_md = src
         .file_name()

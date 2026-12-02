@@ -14,7 +14,7 @@ pub fn chat_ex(
     model: &str,
     images: &[crate::xai::ImagePart],
 ) -> Result<String, String> {
-    let tok = token_key().ok_or("OPENAI_API_KEY がない")?;
+    let tok = token_key().ok_or("OPENAI_API_KEY がありません")?;
     crate::xai::post_ex(
         "https://api.openai.com/v1/chat/completions",
         &tok,

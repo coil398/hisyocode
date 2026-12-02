@@ -33,7 +33,7 @@ pub struct FakeScript {
 impl FakeScript {
     pub fn new(native_session_id: impl Into<String>) -> Self {
         Self {
-            capabilities: Capabilities { images: false, ..Capabilities::all() },
+            capabilities: Capabilities { images: false, mid_turn_prompt: false, ..Capabilities::all() },
             native_session_id: native_session_id.into(),
             model: "fake-model".into(),
             after_start: Vec::new(),

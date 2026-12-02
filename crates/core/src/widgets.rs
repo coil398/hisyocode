@@ -1107,7 +1107,7 @@ fn decode_xml_entities(s: &str) -> String {
 pub fn open_url(url: &str) -> Result<(), String> {
     let u = url.trim();
     if !(u.starts_with("https://") || u.starts_with("http://")) {
-        return Err("URLが開けない".into());
+        return Err("URLが開けません".into());
     }
     crate::sys::open_url(u)
 }
@@ -1603,7 +1603,7 @@ pub fn google_login() -> Result<String, String> {
         cfg.google_mac = true;
         save_cfg(&cfg)?;
         bust();
-        return Ok("この Mac のカレンダーとメールをつないだ".into());
+        return Ok("この Mac のカレンダーとメールをつなぎました".into());
     }
     let (verifier, challenge) = crate::oauth::pkce();
     let state = crate::oauth::random_state();
@@ -1636,7 +1636,7 @@ pub fn google_login() -> Result<String, String> {
     let access = v.get("access_token").and_then(|x| x.as_str()).unwrap_or("");
     let refresh = v.get("refresh_token").and_then(|x| x.as_str()).unwrap_or("");
     if access.is_empty() {
-        let err = v.get("error_description").or(v.get("error")).and_then(|x| x.as_str()).unwrap_or("トークンが取れない");
+        let err = v.get("error_description").or(v.get("error")).and_then(|x| x.as_str()).unwrap_or("トークンが取れません");
         return Err(err.into());
     }
     cfg.google_client_id = cid;
@@ -1651,7 +1651,7 @@ pub fn google_login() -> Result<String, String> {
     let _ = connect_mac("calendar");
     let _ = connect_mac("mail");
     bust();
-    Ok("つながった".into())
+    Ok("つながりました".into())
 }
 
 pub fn google_logout() -> Result<WidgetCfg, String> {
@@ -1673,10 +1673,10 @@ pub fn oauth_apps() -> crate::oauth::OAuthApps {
 pub fn set_google_client(id: &str, secret: &str) -> Result<WidgetCfg, String> {
     let id = id.trim();
     if id.is_empty() {
-        return Err("クライアントIDがない".into());
+        return Err("クライアントIDがありません".into());
     }
     if crate::oauth::is_blocked_google_id(id) {
-        return Err("gcloud のクライアントは使えない".into());
+        return Err("gcloud のクライアントは使えません".into());
     }
     crate::oauth::save_google_client(id, secret)?;
     let mut c = load_cfg();
@@ -1696,7 +1696,7 @@ pub fn slack_login() -> Result<String, String> {
             cfg.slack = t;
             save_cfg(&cfg)?;
             bust();
-            return Ok("つながった".into());
+            return Ok("つながりました".into());
         }
         return Err("NEED_SLACK_OAUTH".into());
     }
@@ -1723,7 +1723,7 @@ pub fn slack_login() -> Result<String, String> {
     let out = crate::oauth::curl_post("https://slack.com/api/oauth.v2.access", &[], &body)?;
     let v: serde_json::Value = serde_json::from_str(&out).unwrap_or(serde_json::json!({}));
     if v.get("ok").and_then(|x| x.as_bool()) == Some(false) {
-        let err = v.get("error").and_then(|x| x.as_str()).unwrap_or("Slack のトークンが取れない");
+        let err = v.get("error").and_then(|x| x.as_str()).unwrap_or("Slack のトークンが取れません");
         return Err(err.into());
     }
     let access = v
@@ -1732,7 +1732,7 @@ pub fn slack_login() -> Result<String, String> {
         .and_then(|x| x.as_str())
         .unwrap_or("");
     if access.is_empty() {
-        return Err("Slack のトークンが取れない".into());
+        return Err("Slack のトークンが取れません".into());
     }
     cfg.slack = access.into();
     if let Some(r) = v
@@ -1754,14 +1754,14 @@ pub fn slack_login() -> Result<String, String> {
     cfg.slack_exp = if exp == 0 { 0 } else { now + exp };
     save_cfg(&cfg)?;
     bust();
-    Ok("つながった".into())
+    Ok("つながりました".into())
 }
 
 pub fn set_slack_oauth(id: &str, secret: &str) -> Result<WidgetCfg, String> {
     let id = id.trim();
     let secret = secret.trim();
     if id.is_empty() || secret.is_empty() {
-        return Err("Slack アプリのクライアントIDとシークレットが要る".into());
+        return Err("Slack アプリのクライアントIDとシークレットが必要です".into());
     }
     crate::oauth::save_slack_oauth(id, secret)?;
     Ok(load_cfg())
@@ -1770,7 +1770,7 @@ pub fn set_slack_oauth(id: &str, secret: &str) -> Result<WidgetCfg, String> {
 pub fn set_slack_token(token: &str) -> Result<WidgetCfg, String> {
     let token = token.trim();
     if token.is_empty() {
-        return Err("トークンがない".into());
+        return Err("トークンがありません".into());
     }
     let mut c = load_cfg();
     c.slack = token.into();
@@ -1799,11 +1799,11 @@ pub fn connect_mac(kind: &str) -> Result<String, String> {
     match kind {
         "calendar" => {
             let _ = osascript(r#"tell application "Calendar" to get name of first calendar"#);
-            Ok("カレンダーを開いた".into())
+            Ok("カレンダーを開きました".into())
         }
         "mail" => {
             let _ = osascript(r#"tell application "Mail" to unread count of inbox"#);
-            Ok("メールを開いた".into())
+            Ok("メールを開きました".into())
         }
         _ => Err("不明".into()),
     }

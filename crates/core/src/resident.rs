@@ -71,7 +71,7 @@ impl Status {
         if self.applied {
             format!("常駐: 有効（{kind}）")
         } else {
-            format!("常駐: 未有効（{kind}）")
+            format!("常駐: 停止中（{kind}）")
         }
     }
 }
@@ -297,13 +297,13 @@ pub fn status(home: &Path) -> Status {
 
 /// 設定ファイルを書き、`apply_enabled` のときだけホストへ登録する。自動では呼ばない。
 pub fn install(home: &Path, spec: &Spec) -> Result<Status, String> {
-    let kind = detect().ok_or("この環境ではサーバーを常駐できない")?;
+    let kind = detect().ok_or("この環境ではサーバーを常駐できません")?;
     install_kind(home, spec, kind)
 }
 
 pub fn install_kind(home: &Path, spec: &Spec, kind: Kind) -> Result<Status, String> {
     if spec.program.as_os_str().is_empty() {
-        return Err("hisyocode-server が見つからない".into());
+        return Err("hisyocode-server が見つかりません".into());
     }
     if spec.bind.trim().is_empty() {
         return Err("待ち受けが空".into());
@@ -329,7 +329,7 @@ pub fn install_kind(home: &Path, spec: &Spec, kind: Kind) -> Result<Status, Stri
     )?;
     let mut status = status(home);
     if !applied {
-        status.message = format!("{}。ホストへの有効化はしていない", status.label());
+        status.message = format!("{}。ホストへの有効化はしていません", status.label());
     }
     Ok(status)
 }
@@ -383,7 +383,7 @@ fn run(program: &str, args: &[&str]) -> Result<(), String> {
         .output()
         .map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
-                format!("{program} がない")
+                format!("{program} がありません")
             } else {
                 e.to_string()
             }
@@ -393,7 +393,7 @@ fn run(program: &str, args: &[&str]) -> Result<(), String> {
     } else {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
         Err(if err.is_empty() {
-            format!("{program} に失敗した")
+            format!("{program} に失敗しました")
         } else {
             err
         })
@@ -548,7 +548,7 @@ mod tests {
         let path = unit_path(&home, Kind::SystemdUser);
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.contains("ExecStart=/opt/hisyocode/hisyocode-server"));
-        assert!(status(&home).label().contains("未有効"));
+        assert!(status(&home).label().contains("停止中"));
         let cleared = remove(&home).unwrap();
         assert!(!cleared.registered);
         assert!(!path.exists());

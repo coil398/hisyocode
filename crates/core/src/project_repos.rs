@@ -33,7 +33,7 @@ pub fn load(project: &Path) -> ProjectRepos {
 
 pub fn save(project: &Path, repos: &ProjectRepos) -> Result<(), String> {
     if !project.is_dir() {
-        return Err("フォルダがない".into());
+        return Err("フォルダがありません".into());
     }
     if let Some(dir) = path(project).parent() {
         fs::create_dir_all(dir).map_err(|e| e.to_string())?;

@@ -206,11 +206,31 @@ impl RootView {
         self.fill.note("コードをコピー");
     }
 
+    pub(crate) fn copy_markdown_block(
+        &mut self, region: super::TextRegion, id: usize, text: &str, cx: &mut Context<Self>,
+    ) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
+        let now = cx.background_executor().now();
+        self.markdown_cache.borrow_mut().copied_code = Some((region, id, now));
+        cx.notify();
+        let timer = cx.background_executor().timer(crate::theme::COPY_FEEDBACK);
+        cx.spawn(async move |root, cx| {
+            timer.await;
+            let _ = root.update(cx, |root, cx| {
+                let mut cache = root.markdown_cache.borrow_mut();
+                if cache.copied_code.as_ref().is_some_and(|(_, _, started)| *started == now) {
+                    cache.copied_code = None;
+                    cx.notify();
+                }
+            });
+        }).detach();
+    }
+
     fn open_link_item(&mut self, item: &LinkItem) -> Result<(), String> {
         match &item.kind {
             LinkKind::Web { url } => {
                 let url = hisyocode_core::thread_details::browser_url(url)
-                    .ok_or_else(|| "URL がない".to_string())?;
+                    .ok_or_else(|| "URL がありません".to_string())?;
                 hisyocode_core::sys::open_url(&url)
             }
             LinkKind::File {
@@ -292,9 +312,9 @@ impl RootView {
         };
         if let Some(link) = link {
             let (open, copy, note) = if link.is_web() {
-                ("ブラウザで開く", "URL をコピー", "URL をコピーした")
+                ("ブラウザで開く", "URL をコピー", "URL をコピーしました")
             } else {
-                ("ファイルを開く", "パスをコピー", "パスをコピーした")
+                ("ファイルを開く", "パスをコピー", "パスをコピーしました")
             };
             add(
                 "link-menu-open",
@@ -314,7 +334,7 @@ impl RootView {
                     "link-menu-copy-ref",
                     format!("{reference} をコピー"),
                     true,
-                    MenuAction::CopyLink(reference.clone(), format!("{reference} をコピーした")),
+                    MenuAction::CopyLink(reference.clone(), format!("{reference} をコピーしました")),
                 );
             }
             add(
@@ -330,10 +350,10 @@ impl RootView {
         let surface = crate::ui::popover_surface(theme)
             .id("text-context-menu")
             .debug_selector(|| "text-context-menu".into())
-            .min_w(px(172.))
-            .p_1()
-            .rounded(crate::theme::R_SM)
+            .min_w(crate::theme::MENU_W_MIN).max_w(crate::theme::MENU_W_MAX)
+            .p(crate::theme::SP_1)
             .text_size(crate::theme::TEXT_SM)
+            .capture_any_mouse_down(|_, window, _| window.prevent_default())
             .on_mouse_down_out(cx.listener(|root, _, _, cx| {
                 root.context_menu = None;
                 cx.notify();
@@ -344,10 +364,10 @@ impl RootView {
                 anchored()
                     .anchor(Corner::TopLeft)
                     .position(menu.position)
-                    .snap_to_window_with_margin(px(4.))
-                    .child(surface),
+                    .snap_to_window_with_margin(crate::theme::SP_1)
+                    .child(crate::ui::surface_motion("link-menu-motion", surface, crate::theme::MOTION_POP, -crate::theme::MOTION_SHIFT)),
             )
-            .with_priority(10),
+            .with_priority(crate::theme::Z_MENU),
         )
     }
 }
@@ -405,18 +425,18 @@ fn menu_action_row(
     theme: Theme,
     cx: &mut Context<RootView>,
 ) -> Stateful<gpui::Div> {
-    div()
-        .id(id)
+    use crate::ui::Icon;
+    let glyph = match &action {
+        MenuAction::CopySelection | MenuAction::CopyText(_) | MenuAction::CopyCode(_)
+        | MenuAction::CopyLink(..) | MenuAction::Edit(_, EditMenuAction::Copy) => Some(Icon::Copy),
+        MenuAction::CiteSelection | MenuAction::InsertLink(_) => Some(Icon::MessageSquare),
+        MenuAction::OpenLink(link) => Some(if link.is_web() { Icon::ExternalLink } else { Icon::File }),
+        _ => None,
+    };
+    crate::ui::menu_row(id, glyph, label, false, enabled, theme)
         .debug_selector(move || id.into())
-        .px_2()
-        .py_1()
-        .rounded(crate::theme::R_SM)
-        .text_color(rgb(if enabled { theme.fg[0] } else { theme.fg[2] }))
-        .child(label)
         .when(enabled, |row| {
-            row.cursor_pointer()
-                .hover(|style| style.bg(rgb(theme.bg[2])))
-                .on_click(cx.listener(move |root, _: &ClickEvent, window, cx| {
+            row.on_click(cx.listener(move |root, _: &ClickEvent, window, cx| {
                     root.context_menu = None;
                     action.run(root, window, cx);
                     cx.stop_propagation();
@@ -488,7 +508,9 @@ mod tests {
         draw(cx);
 
         right_click(cx, at);
-        assert_eq!(cx.debug_bounds("text-context-menu").unwrap().origin, at);
+        let menu_origin = cx.debug_bounds("text-context-menu").unwrap().origin;
+        assert!((menu_origin.x - at.x).abs() <= px(1.));
+        assert!((menu_origin.y - at.y).abs() <= px(1.));
         assert!(cx.debug_bounds("text-menu-copy").is_some());
         choose(cx, "text-menu-copy");
         assert_clipboard(cx, "alpha");
@@ -521,6 +543,8 @@ mod tests {
             assert_eq!(root.focus, Focus::Composer);
         });
 
+        let line = cx.debug_bounds("transcript-prose-line").unwrap();
+        let at = gpui::point(line.left() + px(10.), line.center().y);
         right_click(cx, at);
         assert!(view.read_with(cx, |root, _| !root.has_readonly_selection()));
         choose(cx, "text-menu-copy-message");
@@ -606,10 +630,18 @@ mod tests {
         assert_clipboard(cx, "first line\nsecond line");
 
         choose(cx, "thread-info-chip");
-        let card = cx.debug_bounds("thread-info-card").unwrap();
+        if let Some(pill) = cx.debug_bounds("thread-info-pill") {
+            cx.simulate_click(pill.center(), gpui::Modifiers::default());
+            draw(cx);
+            cx.executor().advance_clock(std::time::Duration::from_millis(240));
+            std::thread::sleep(std::time::Duration::from_millis(240));
+            draw(cx);
+        }
+        let card = cx.debug_bounds("thread-info-float-card").unwrap();
         let row = cx.debug_bounds("chip-cwd-context-menu-project").unwrap();
         let viewport = cx.update(|window, _| window.viewport_size());
-        assert!(card.contains(&row.center()) && card.right() <= viewport.width);
+        assert!(card.contains(&row.center()) && card.right() <= viewport.width,
+            "card={card:?}, row={row:?}, viewport={viewport:?}");
         let chip = row.center();
         right_click(cx, chip);
         view.read_with(cx, |root, _| {

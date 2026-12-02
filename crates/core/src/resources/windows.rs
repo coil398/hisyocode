@@ -16,6 +16,7 @@ use windows_sys::Win32::System::Performance::*;
 use windows_sys::Win32::System::ProcessStatus::{
     K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX,
 };
+use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::Threading::{
     GetActiveProcessorCount, GetProcessTimes, OpenProcess, ALL_PROCESSOR_GROUPS,
     PROCESS_QUERY_LIMITED_INFORMATION,
@@ -84,11 +85,18 @@ impl Sampler {
         }
 
         let guests = self.guests(at, has_vm, agents);
+        let mut memory = MEMORYSTATUSEX {
+            dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+            ..Default::default()
+        };
+        let total_memory =
+            (unsafe { GlobalMemoryStatusEx(&mut memory) } != 0).then_some(memory.ullTotalPhys);
         Sample {
             host: Domain {
                 distro: None,
                 at,
                 used_memory: None,
+                total_memory,
                 processes,
             },
             guests,

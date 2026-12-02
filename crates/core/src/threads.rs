@@ -21,7 +21,11 @@ pub struct ThreadKey(pub String);
 
 impl ThreadKey {
     pub fn of(session: &Session) -> Self {
-        Self(format!("{}/{}", agent_label(&session.agent), session.id.0))
+        Self::with_id(session, &session.id.0)
+    }
+
+    pub fn with_id(session: &Session, id: &str) -> Self {
+        Self(format!("{}/{}", agent_label(&session.agent), id))
     }
 }
 
@@ -60,6 +64,15 @@ pub enum AutoSettle {
 pub struct ThreadMeta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_mode: Option<crate::session::PermissionMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_override: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<crate::agent::CodexSpeed>,
+    /// Claude の ultracode。思考量とは別に、スレッドで選んだオン・オフを覚える。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ultracode: Option<bool>,
     #[serde(default)]
     pub title: Option<String>,
     #[serde(default, skip_serializing_if = "is_default_title")]
@@ -82,12 +95,19 @@ pub struct ThreadMeta {
     /// 手動または自動で付けた PR。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pr: Option<crate::prlink::PrLink>,
+    /// 手でアーカイブを解除した時刻。自動アーカイブはここから数え直す。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept_at: Option<Timestamp>,
 }
 
 impl Default for ThreadMeta {
     fn default() -> Self {
         Self {
             permission_mode: None,
+            model_override: None,
+            effort: None,
+            service_tier: None,
+            ultracode: None,
             title: None,
             generated_title: Default::default(),
             pin: None,
@@ -97,6 +117,7 @@ impl Default for ThreadMeta {
             changed_at: 0,
             parent: None,
             pr: None,
+            kept_at: None,
         }
     }
 }
@@ -267,6 +288,7 @@ impl MetaStore {
                 return false;
             }
             meta.placement = Placement::Active;
+            meta.kept_at = Some(now);
             true
         })
     }
@@ -396,6 +418,43 @@ impl MetaStore {
         save_atomic(dir, &path, &body)
     }
 
+    /// Another running app may have written the file since we read it.
+    /// `other` wins where it is newer; on a tie `other_wins_tie` decides.
+    pub fn absorb(&mut self, other: MetaStore, other_wins_tie: bool) -> bool {
+        let mut changed = false;
+        for (key, meta) in other.threads {
+            let take = self.threads.get(&key).is_none_or(|mine| {
+                meta.changed_at > mine.changed_at
+                    || (other_wins_tie && meta.changed_at == mine.changed_at)
+            });
+            if take && self.threads.get(&key) != Some(&meta) {
+                self.threads.insert(key, meta);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Writes only these keys over what is on disk now, so edits by another
+    /// running app to other threads survive.
+    pub fn save_changes(base: &Path, changes: &[(ThreadKey, Option<ThreadMeta>)]) -> Result<(), &'static str> {
+        let mut disk = Self::load(base)?;
+        for (key, meta) in changes {
+            match meta {
+                Some(meta) => disk.threads.insert(key.clone(), meta.clone()),
+                None => disk.threads.remove(key),
+            };
+        }
+        disk.save(base)
+    }
+
+    /// Like `save`, but keeps entries on disk that are newer than ours.
+    pub fn save_merged(&self, base: &Path) -> Result<(), &'static str> {
+        let mut disk = Self::load(base)?;
+        disk.absorb(self.clone(), true);
+        disk.save(base)
+    }
+
     fn persisted(&self) -> Self {
         let mut threads = self.threads.clone();
         threads.retain(|_, meta| !blank(meta));
@@ -428,6 +487,10 @@ fn is_default_title(title: &crate::titles::Cached) -> bool {
 /// 表示する状態が Default と同じ記録は `changed_at` だけ残さない。
 fn blank(meta: &ThreadMeta) -> bool {
     meta.permission_mode.is_none()
+        && meta.model_override.is_none()
+        && meta.effort.is_none()
+        && meta.ultracode.is_none()
+        && meta.service_tier.is_none()
         && meta.title.is_none()
         && is_default_title(&meta.generated_title)
         && meta.pin.is_none()
@@ -436,6 +499,7 @@ fn blank(meta: &ThreadMeta) -> bool {
         && meta.auto_settle == AutoSettle::Follow
         && meta.parent.is_none()
         && meta.pr.is_none()
+        && meta.kept_at.is_none()
 }
 
 fn normalize_title(title: &str) -> Option<String> {
@@ -455,6 +519,19 @@ fn next_pin(threads: &BTreeMap<ThreadKey, ThreadMeta>, key: &ThreadKey) -> u32 {
         (_, Some(top)) => top.saturating_add(1),
         (_, None) => 0,
     }
+}
+
+/// Seed the same per-thread choice that desktop, web and MCP read on resume.
+pub(crate) fn remember_auto_review(base: &Path, id: &crate::agent::ThreadId, now: Timestamp) -> Result<(), &'static str> {
+    let key = ThreadKey(format!("codex/{}", id.0));
+    let mut store = MetaStore::load(base)?;
+    let mut meta = store.threads.remove(&key).unwrap_or_default();
+    if meta.permission_mode.is_none() {
+        meta.permission_mode = Some(crate::session::PermissionMode::AutoReview);
+        meta.changed_at = now;
+        MetaStore::save_changes(base, &[(key, Some(meta))])?;
+    }
+    Ok(())
 }
 
 pub fn threads_path(base: &Path) -> PathBuf {
@@ -706,6 +783,58 @@ fn idle_done(session: &Session, policy: AutoSettlePolicy, now: Timestamp) -> boo
     now - at >= limit
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AutoArchivePolicy {
+    pub enabled: bool,
+    pub idle_hours: u32,
+}
+
+/// 最後の動きから `idle_hours` 経ったスレッド。ピン留め・スヌーズ・実行中・承認待ちは外す。
+pub fn due_for_archive(
+    sessions: &[Session],
+    store: &MetaStore,
+    policy: AutoArchivePolicy,
+    now: Timestamp,
+) -> Vec<ThreadKey> {
+    if !policy.enabled || policy.idle_hours == 0 {
+        return Vec::new();
+    }
+    let limit = u64::from(policy.idle_hours).saturating_mul(3_600_000);
+    sessions
+        .iter()
+        .filter(|session| {
+            let meta = store.threads.get(&ThreadKey::of(session));
+            let Some(last) = session
+                .updated_at
+                .or(session.started_at)
+                .max(meta.and_then(|item| item.kept_at))
+            else {
+                return false;
+            };
+            if now < last || now - last < limit {
+                return false;
+            }
+            if !matches!(resolved(session, meta, now), Placement::Active | Placement::Settled { .. }) {
+                return false;
+            }
+            if meta.is_some_and(|item| item.pin.is_some()) {
+                return false;
+            }
+            if !session.pending_approvals.is_empty()
+                || matches!(
+                    session.turns.last().map(|turn| &turn.status),
+                    Some(TurnStatus::Running | TurnStatus::WaitingApproval)
+                )
+                || child_running(session, sessions)
+            {
+                return false;
+            }
+            true
+        })
+        .map(ThreadKey::of)
+        .collect()
+}
+
 fn ensure_dir(dir: &Path) -> Result<(), &'static str> {
     if dir.exists() && !dir.is_dir() {
         return Err(IO);
@@ -939,6 +1068,7 @@ mod tests {
         store.archive(key.clone(), 18);
         let undo = store.unarchive(key.clone(), 19);
         assert_eq!(store.threads[&key].placement, Placement::Active);
+        assert_eq!(store.threads[&key].kept_at, Some(19));
         store.restore(&undo);
         assert_eq!(store.threads[&key].placement, Placement::Archived { at: 18 });
 
@@ -986,6 +1116,51 @@ mod tests {
         store.pin(c.clone(), 6);
         assert_eq!(store.threads[&c].pin, Some(2));
         assert_eq!(store.threads[&b].pin, Some(1));
+    }
+
+    #[test]
+    fn due_for_archive_skips_kept_threads() {
+        let now = 10 * DAY_MS;
+        let old = now - 2 * DAY_MS;
+        let mut sessions = Vec::new();
+        for (id, updated_at) in [
+            ("normal", old),
+            ("settled", old),
+            ("recent", now - 3_600_000),
+            ("pinned", old),
+            ("snoozed", old),
+            ("running", old),
+            ("kept", old),
+        ] {
+            let mut session = bare(AgentKind::Codex, id);
+            session.updated_at = Some(updated_at);
+            sessions.push(session);
+        }
+
+        let mut store = MetaStore::default();
+        store.settle(key_of(AgentKind::Codex, "settled"), old + 1);
+        store.pin(key_of(AgentKind::Codex, "pinned"), now);
+        store.snooze(key_of(AgentKind::Codex, "snoozed"), now + 1, now);
+        store.threads.entry(key_of(AgentKind::Codex, "kept")).or_default().kept_at =
+            Some(now - 3_600_000);
+        sessions[5] = with_status(sessions[5].clone(), TurnStatus::Running);
+
+        let policy = AutoArchivePolicy { enabled: true, idle_hours: 24 };
+        let due = due_for_archive(&sessions, &store, policy, now);
+        assert_eq!(
+            due,
+            vec![
+                key_of(AgentKind::Codex, "normal"),
+                key_of(AgentKind::Codex, "settled"),
+            ]
+        );
+        assert!(due_for_archive(
+            &sessions,
+            &store,
+            AutoArchivePolicy { enabled: false, idle_hours: 24 },
+            now,
+        )
+        .is_empty());
     }
 
     #[test]
@@ -1650,5 +1825,33 @@ mod tests {
         assert_eq!(groups[2].1, vec![key_of(AgentKind::Claude, "loose")]);
         assert_eq!(project_label(&sessions[0]), "docs");
         assert_eq!(project_label(&sessions[3]), "その他");
+    }
+
+    #[test]
+    fn two_running_apps_do_not_roll_each_other_back() {
+        let home = tempfile::tempdir().unwrap();
+        let (a_key, b_key) = (ThreadKey("claude/a".into()), ThreadKey("claude/b".into()));
+        let mut seed = MetaStore::default();
+        seed.begin_title(a_key.clone(), crate::titles::Stage::Initial, 1);
+        seed.begin_title(b_key.clone(), crate::titles::Stage::Initial, 1);
+        seed.save(home.path()).unwrap();
+        let mut first = MetaStore::load(home.path()).unwrap();
+        let mut second = MetaStore::load(home.path()).unwrap();
+
+        first.finish_title(a_key.clone(), "Aの題".into(), false, 5);
+        MetaStore::save_changes(home.path(), &[(a_key.clone(), first.threads.get(&a_key).cloned())]).unwrap();
+        // The second app still holds the old A and writes B.
+        second.finish_title(b_key.clone(), "Bの題".into(), false, 6);
+        MetaStore::save_changes(home.path(), &[(b_key.clone(), second.threads.get(&b_key).cloned())]).unwrap();
+        // A whole-store write from the stale app keeps the newer A on disk.
+        second.save_merged(home.path()).unwrap();
+
+        let disk = MetaStore::load(home.path()).unwrap();
+        assert_eq!(disk.threads[&a_key].generated_title.title.as_deref(), Some("Aの題"));
+        assert_eq!(disk.threads[&b_key].generated_title.title.as_deref(), Some("Bの題"));
+        assert!(second.absorb(disk.clone(), false));
+        assert_eq!(second.threads[&a_key].generated_title.title.as_deref(), Some("Aの題"));
+        assert!(first.absorb(disk, false));
+        assert_eq!(first.threads[&b_key].generated_title.title.as_deref(), Some("Bの題"));
     }
 }

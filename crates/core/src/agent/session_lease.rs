@@ -20,7 +20,8 @@ pub(super) struct ProcessIdentity {
 pub(super) struct SessionLease {
     id: String,
     record: PathBuf,
-    lock: File,
+    /// 別のアプリが同じ会話を持っているときは None。送信は止めず、相手のプロセスにも触らない。
+    lock: Option<File>,
 }
 
 impl SessionLease {
@@ -57,10 +58,12 @@ impl SessionLease {
                     id,
                     &place,
                     saved.map(|process| process.pid),
-                    "busy",
+                    "shared",
                 );
-                return Err(AgentError::Rejected {
-                    message: "この会話はすでに起動している".into(),
+                return Ok(Self {
+                    id: id.into(),
+                    record,
+                    lock: None,
                 });
             }
             Err(TryLockError::Error(error)) => return Err(io_error(error)),
@@ -106,7 +109,7 @@ impl SessionLease {
                 id,
                 &place,
                 busy.or(pid),
-                if busy.is_some() { "busy" } else { state },
+                if busy.is_some() { "shared" } else { state },
             );
         }
         if killed {
@@ -115,15 +118,10 @@ impl SessionLease {
         if saved.is_some() {
             fs::remove_file(&record).map_err(io_error)?;
         }
-        if busy.is_some() {
-            return Err(AgentError::Rejected {
-                message: "この会話はすでに起動している".into(),
-            });
-        }
         Ok(Self {
             id: id.into(),
             record,
-            lock,
+            lock: Some(lock),
         })
     }
 
@@ -132,6 +130,9 @@ impl SessionLease {
     }
 
     pub fn publish(&self, process: &ProcessIdentity) -> Result<(), AgentError> {
+        if self.lock.is_none() {
+            return Ok(());
+        }
         // Publish as one rename. An interrupted write cannot leave an unreadable lease.
         let mut file =
             tempfile::NamedTempFile::new_in(self.record.parent().unwrap()).map_err(io_error)?;
@@ -145,7 +146,9 @@ impl SessionLease {
 impl Drop for SessionLease {
     fn drop(&mut self) {
         // A concurrent Unix fork can briefly hold a copy until exec closes it.
-        let _ = self.lock.unlock();
+        if let Some(lock) = &self.lock {
+            let _ = lock.unlock();
+        }
     }
 }
 

@@ -61,14 +61,14 @@ impl WinPty {
         let mut output_read = INVALID_HANDLE_VALUE;
         let mut output_write = INVALID_HANDLE_VALUE;
         if unsafe { CreatePipe(&mut input_read, &mut input_write, &mut sa, 0) } == 0 {
-            return Err("pipe を作れない".into());
+            return Err("pipe を作れません".into());
         }
         if unsafe { CreatePipe(&mut output_read, &mut output_write, &mut sa, 0) } == 0 {
             unsafe {
                 CloseHandle(input_read);
                 CloseHandle(input_write);
             }
-            return Err("pipe を作れない".into());
+            return Err("pipe を作れません".into());
         }
         let size = COORD { X: 80, Y: 24 };
         let mut pc: HPCON = 0 as HPCON;
@@ -83,7 +83,7 @@ impl WinPty {
                 CloseHandle(input_write);
                 CloseHandle(output_read);
             }
-            return Err("ConPTY を作れない".into());
+            return Err("ConPTY を作れません".into());
         }
 
         let mut attr_size = 0usize;
@@ -98,7 +98,7 @@ impl WinPty {
                 CloseHandle(output_read);
                 ClosePseudoConsole(pc);
             }
-            return Err("ConPTY を設定できない".into());
+            return Err("ConPTY を設定できません".into());
         }
         if unsafe {
             UpdateProcThreadAttribute(
@@ -118,7 +118,7 @@ impl WinPty {
                 CloseHandle(output_read);
                 ClosePseudoConsole(pc);
             }
-            return Err("ConPTY を設定できない".into());
+            return Err("ConPTY を設定できません".into());
         }
 
         let mut cmdline = wide(&join_args(&launch.program, &launch.args));
@@ -153,7 +153,7 @@ impl WinPty {
                 CloseHandle(output_read);
                 ClosePseudoConsole(pc);
             }
-            return Err("プロセスを起動できない".into());
+            return Err("プロセスを起動できません".into());
         }
         let input = unsafe { File::from_raw_handle(input_write as RawHandle) };
         let output = unsafe { File::from_raw_handle(output_read as RawHandle) };
@@ -171,7 +171,7 @@ impl WinPty {
 impl ShellIo for WinPty {
     fn resize(&mut self, cols: u16, rows: u16) -> Result<(), String> {
         let hr = unsafe { ResizePseudoConsole(self.pc, COORD { X: cols as i16, Y: rows as i16 }) };
-        if hr == 0 { Ok(()) } else { Err(format!("ConPTY のサイズを変えられない: {hr:#x}")) }
+        if hr == 0 { Ok(()) } else { Err(format!("ConPTY のサイズを変えられません: {hr:#x}")) }
     }
 
     fn write(&mut self, bytes: &[u8]) -> Result<(), String> {

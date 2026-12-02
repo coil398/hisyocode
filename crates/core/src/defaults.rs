@@ -47,6 +47,7 @@ impl Defaults {
     pub fn permission_mode(&self) -> PermissionMode {
         match self.permission.as_str() {
             "auto_edits" => PermissionMode::AutoEdits,
+            "auto_review" => PermissionMode::AutoReview,
             "auto" => PermissionMode::Auto,
             "full_access" => PermissionMode::FullAccess,
             _ => PermissionMode::Supervised,
@@ -57,6 +58,7 @@ impl Defaults {
         self.permission = match mode {
             PermissionMode::Supervised => "supervised",
             PermissionMode::AutoEdits => "auto_edits",
+            PermissionMode::AutoReview => "auto_review",
             PermissionMode::Auto => "auto",
             PermissionMode::FullAccess => "full_access",
         }.into();

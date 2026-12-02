@@ -25,6 +25,8 @@ async function main() {
     const tab = name => settings.getByRole("navigation").getByRole("button", { name, exact: true });
     const row = name => settings.getByRole("switch", { name, exact: true });
     const select = name => settings.getByRole("combobox", { name, exact: true });
+    const showWorking = row("実行中の内容を見出しに出す");
+    const autoComplete = "応答が終わったら完了にする";
     const shot = name => screenshots && page.screenshot({ path: path.join(screenshots, `websettings-${name}.png`), caret: "hide", scale: "css" });
     const changed = () => page.waitForResponse(response =>
       response.request().method() === "POST" &&
@@ -34,44 +36,48 @@ async function main() {
       const response = changed();
       await action();
       assert.ok((await (await response).json()).body);
+      await page.locator("#settings-content:not([inert])").waitFor({ state: "attached" });
     };
 
     await page.goto(qr);
     await page.getByRole("button", { name: "設定", exact: true }).click();
-    await row("実行中の見出し").waitFor();
-    assert.equal(await row("実行中の見出し").isChecked(), true);
+    await showWorking.waitFor();
+    assert.equal(await showWorking.isChecked(), true);
     assert.equal(await settings.evaluate(node => node.getBoundingClientRect().width), 390);
     assert.equal(await tab("一般").evaluate(node => node.getBoundingClientRect().height >= 44), true);
     assert.deepEqual(await settings.getByRole("navigation").getByRole("button").allTextContents(),
-      ["一般", "プロバイダー", "プラグイン", "権限", "プロジェクト", "この端末", "接続"]);
+      ["一般", "プロバイダー", "プラグイン", "プロジェクト", "この端末", "接続"]);
     await shot("general-dark");
 
-    const pluginVisibility = row("サイドバーにプラグインを出す");
-    const pluginPosition = select("プラグインの位置");
+    const pluginVisibility = row("サイドバーに出す");
+    const pluginPosition = select("サイドバーでの位置");
+    assert.equal(await pluginVisibility.count(), 0);
+    await tab("プラグイン").click();
     await set(() => pluginVisibility.uncheck());
     await set(() => pluginPosition.selectOption({ label: "下" }));
     const plugins = read(path.join(home, ".hisyocode", "sidebar-plugins.json"));
     assert.equal(plugins.hidden, true);
     assert.equal(plugins.position, "bottom");
 
-    await set(() => row("実行中の見出し").uncheck());
+    await tab("一般").click();
+    await set(() => showWorking.uncheck());
     assert.equal(read(prefs).show_working, false);
     const pcChange = path.join(home, ".hisyocode", "ui-prefs-write.json");
     fs.writeFileSync(pcChange, JSON.stringify({ ...read(prefs), show_working: true }));
     fs.renameSync(pcChange, prefs);
     await settings.locator('#setting-features\\.toggleWorking:checked').waitFor();
 
-    await settings.getByRole("searchbox").fill("応答後に");
-    await settings.getByRole("button", { name: "自動完了 一般" }).waitFor();
+    await settings.getByRole("searchbox").fill("応答が終わったら");
+    const searchResult = settings.getByRole("button", { name: `${autoComplete} 一般` });
+    await searchResult.waitFor();
     await shot("search-dark");
-    await settings.getByRole("button", { name: "自動完了 一般" }).click();
-    await row("自動完了").waitFor();
-    assert.equal(await row("自動完了").evaluate(node => node === document.activeElement), true);
+    await searchResult.click();
+    await row(autoComplete).waitFor();
+    assert.equal(await row(autoComplete).evaluate(node => node === document.activeElement), true);
     await settings.getByRole("searchbox").fill("一致しない検索語");
     assert.equal(await settings.locator(".settings-results button").count(), 0);
     await settings.getByRole("searchbox").fill("");
 
-    await tab("権限").click();
     await set(() => select("既定の承認方法").selectOption("AutoEdits"));
     assert.equal(read(defaults).permission, "auto_edits");
     await select("既定の承認方法").waitFor();
@@ -81,9 +87,9 @@ async function main() {
     await select("Codex · 既定のモデル").waitFor();
     await shot("providers-dark");
     await tab("プラグイン").click();
-    await row("ChatGPT をつなぐ").waitFor();
-    await row("Dot をつなぐ").waitFor();
-    assert.equal(await pluginVisibility.count(), 0);
+    await row("ChatGPT").waitFor();
+    await row("Dot").waitFor();
+    assert.equal(await pluginVisibility.isChecked(), false);
     await shot("plugins-dark");
     await tab("プロジェクト").click();
     const project = select("プロジェクト");
@@ -99,7 +105,7 @@ async function main() {
     await row("Codex").waitFor({ state: "hidden" });
     await tab("一般").click();
     await page.emulateMedia({ colorScheme: "light" });
-    await row("実行中の見出し").waitFor();
+    await showWorking.waitFor();
     await shot("general-light");
     await tab("この端末").click();
     await select("テーマ").selectOption("dark");

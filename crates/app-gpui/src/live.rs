@@ -36,12 +36,12 @@ fn wait_for_cache_compaction(
                         TurnOutcome::Completed => Ok("completed"),
                         // The provider's failure already appears in the transcript.
                         TurnOutcome::Failed { .. } => Ok("failed"),
-                        TurnOutcome::Interrupted => Err("圧縮が中断された".into()),
+                        TurnOutcome::Interrupted => Err("圧縮が中断されました".into()),
                     };
                 }
                 AgentEvent::Error { .. } => error_reported = true,
                 AgentEvent::Exited { .. } if error_reported => return Ok("exited"),
-                AgentEvent::Exited { .. } => return Err("プロバイダーが終了した".into()),
+                AgentEvent::Exited { .. } => return Err("プロバイダーが終了しました".into()),
                 _ => {}
             }
         }
@@ -84,7 +84,7 @@ pub trait AgentClient: Send + Sync {
     fn stop(&self, thread_id: &ThreadId) -> Result<(), String>;
     fn interrupt(&self, thread_id: &ThreadId) -> Result<(), String>;
     fn list(&self) -> Result<Vec<ThreadInfo>, String>;
-    fn usage(&self) -> Result<Vec<(ProviderId, UsageState)>, String>;
+    fn usage(&self) -> Result<Vec<(ProviderId, Option<String>, UsageState)>, String>;
     fn events_since(&self, thread_id: &ThreadId, since: u64) -> Result<EventWindow, String>;
 }
 
@@ -231,7 +231,7 @@ impl AgentClient for LocalAgent {
         Ok(self.supervisor.list())
     }
 
-    fn usage(&self) -> Result<Vec<(ProviderId, UsageState)>, String> {
+    fn usage(&self) -> Result<Vec<(ProviderId, Option<String>, UsageState)>, String> {
         Ok(self.supervisor.usage())
     }
 
@@ -274,8 +274,13 @@ pub fn usage_label(state: &UsageState) -> String {
     }
 }
 
-pub fn usage_line(provider: &ProviderId, state: &UsageState) -> String {
-    format!("{} {}", provider_label(&provider.0), usage_label(state))
+pub fn usage_line(provider: &ProviderId, account: Option<&str>, state: &UsageState) -> String {
+    let provider = provider_label(provider.as_str());
+    let usage = usage_label(state);
+    match account {
+        Some(account) => format!("{provider} · {account} {usage}"),
+        None => format!("{provider} {usage}"),
+    }
 }
 
 pub fn context_window_max(context: Option<&ContextWindow>, model: Option<&str>) -> Option<u64> {
@@ -291,8 +296,8 @@ pub fn thread_usage_rows(
     cost_usd: Option<f64>,
 ) -> [String; 3] {
     let limits = match limits {
-        UsageState::Unknown => "取得できない".to_string(),
-        UsageState::Known { snapshot, .. } if snapshot.windows.is_empty() => "取得できない".to_string(),
+        UsageState::Unknown => "取得できません".to_string(),
+        UsageState::Known { snapshot, .. } if snapshot.windows.is_empty() => "取得できません".to_string(),
         UsageState::Known { snapshot, .. } => snapshot.windows.iter().map(|window| {
             let mut line = format!("{} {}%", window.label, hisyocode_core::usage::remaining_percent(window));
             if let Some(reset) = window.resets_at_ms {
@@ -313,7 +318,7 @@ pub fn thread_usage_rows(
             value.push_str(&format!("（{percent:.0}%）"));
         }
         value
-    }).unwrap_or_else(|| "取得できない".to_string());
+    }).unwrap_or_else(|| "取得できません".to_string());
     let tokens = if usage.input + usage.output + usage.cached_input + usage.cache_write > 0 {
         format!("{tokens} · 累計 入力 {} / 出力 {} / キャッシュ {}",
             hisyocode_core::usage::format_tokens(usage.input),
@@ -343,7 +348,7 @@ pub(crate) struct LivePoll {
 
 pub(crate) struct LiveSnapshot {
     threads: Result<Vec<ThreadInfo>, String>,
-    usage: Result<Vec<(ProviderId, UsageState)>, String>,
+    usage: Result<Vec<(ProviderId, Option<String>, UsageState)>, String>,
     pending: Vec<(ThreadId, ApprovalRequest)>,
     revision: u64,
 }
@@ -383,7 +388,7 @@ pub struct LivePanel {
     pub draft: String,
     pub selected_thread: Option<usize>,
     pub threads: Vec<ThreadInfo>,
-    pub usage: Vec<(ProviderId, UsageState)>,
+    pub usage: Vec<(ProviderId, Option<String>, UsageState)>,
     pub pending: Vec<(ThreadId, ApprovalRequest)>,
     pub last_error: Option<String>,
     notify_enabled: bool,
@@ -461,7 +466,7 @@ impl LivePanel {
     pub fn usage_lines(&self) -> Vec<String> {
         self.usage
             .iter()
-            .map(|(provider, state)| usage_line(provider, state))
+            .map(|(provider, account, state)| usage_line(provider, account.as_deref(), state))
             .collect()
     }
 
@@ -544,7 +549,7 @@ impl LivePanel {
     ) -> Result<ThreadId, String> {
         let id = ThreadId(session.id.0.clone());
         if self.thread_info(&id.0).is_some_and(|thread| !thread.status.is_exited()) {
-            return self.fail("すでに起動している");
+            return self.fail("すでに起動しています");
         }
         let id = Self::resume_session_in(self.client.as_ref(), home, session, options, permission)?;
         self.refresh();
@@ -556,7 +561,7 @@ impl LivePanel {
         options: &hisyocode_core::agent::TurnOptions, permission: PermissionMode,
     ) -> Result<ThreadId, String> {
         let id = ThreadId(session.id.0.clone());
-        let supervisor = client.supervisor_handle().ok_or("スレッドを再開できない")?;
+        let supervisor = client.supervisor_handle().ok_or("スレッドを再開できません")?;
         supervisor.resume_saved(home, id, session, permission, options)
     }
 
@@ -579,12 +584,12 @@ impl LivePanel {
         permission: PermissionMode,
         id: ThreadId,
     ) -> Result<(), String> {
-        let supervisor = client.supervisor_handle().ok_or("このスレッドはアプリから操作できない")?;
+        let supervisor = client.supervisor_handle().ok_or("このスレッドはアプリから操作できません")?;
         if supervisor.start_meta(&id).is_some() {
             supervisor.clear(&id).map_err(|error| error.to_string())?;
         } else {
             if hisyocode_core::event_replay::thread_id_for(home, &id.0).is_none() {
-                return Err("このスレッドはアプリから操作できない".into());
+                return Err("このスレッドはアプリから操作できません".into());
             }
             let provider = ProviderId(crate::session_list::runtime_name(&session.agent).into());
             let (params, seq, previous) = hisyocode_core::event_replay::owned_restart_params(
@@ -636,7 +641,7 @@ impl LivePanel {
     ) -> Result<(), String> {
         if let Some(op) = parse_slash(text) {
             if !images.is_empty() {
-                return Err("スラッシュ操作に画像は付けられない".into());
+                return Err("スラッシュ操作に画像は付けられません".into());
             }
             match op {
                 SlashOp::Compact => client.compact(thread_id),
@@ -664,7 +669,7 @@ impl LivePanel {
                 ("elapsed_ms", &started.elapsed().as_millis().to_string()),
                 ("result", result.as_ref().map_or("failed", |result| result)),
             ]);
-            result.err().map(|error| format!("圧縮できなかった（{error}）"))
+            result.err().map(|error| format!("圧縮できませんでした（{error}）"))
         } else {
             None
         };
@@ -829,6 +834,13 @@ impl LivePanel {
         self.client.clone()
     }
 
+    pub(super) fn update_thread_account(&mut self, id: &ThreadId, account: Option<String>) {
+        if let Some(thread) = self.threads.iter_mut().find(|thread| &thread.thread_id == id) {
+            thread.account_profile = account;
+            self.refresh_revision += 1;
+        }
+    }
+
     pub(crate) fn begin_poll(&self) -> LivePoll {
         LivePoll { client: self.client.clone(), threads: self.threads.clone(), revision: self.refresh_revision }
     }
@@ -915,8 +927,8 @@ impl LivePanel {
         let known_usage: Vec<String> = self
             .usage
             .iter()
-            .filter(|(_, state)| !matches!(state, UsageState::Unknown))
-            .map(|(provider, state)| usage_line(provider, state))
+            .filter(|(_, _, state)| !matches!(state, UsageState::Unknown))
+            .map(|(provider, account, state)| usage_line(provider, account.as_deref(), state))
             .collect();
         if self.threads.is_empty() && known_usage.is_empty() && self.last_error.is_none() {
             return div().id("live-idle").into_any();
@@ -956,7 +968,7 @@ impl LivePanel {
                     rows.sort_by_key(|(status, _)| status.priority());
                     rows.into_iter().map(|(status, thread)| {
                         div().flex().items_center().gap_2()
-                            .child(format!("{} · {}", provider_label(&thread.provider.0), location_label(&thread.location)))
+                            .child(crate::session_list::join_meta([provider_label(&thread.provider.0), &location_label(&thread.location)]))
                             .child(crate::session_list::status_badge(status, theme))
                     })
                 },
@@ -974,12 +986,16 @@ impl LivePanel {
         if self.cwd.is_empty() {
             return self.fail("フォルダ未選択");
         }
-        let account_profile = resume_native_id.as_deref().filter(|_| hisyocode_core::account_profiles::supported(provider.as_str()) && self.supervisor_handle().is_some())
-            .and_then(|native| {
-                let home = hisyocode_core::sys::home_dir();
-                let thread = hisyocode_core::event_replay::thread_id_for(&home, native)?;
-                hisyocode_core::event_replay::load_meta(&home, &thread)?.account_profile
-            });
+        let account_profile = if resume_native_id.is_none() && provider.as_str() == "claude" && self.supervisor_handle().is_some() {
+            hisyocode_core::account_profiles::last_claude(&hisyocode_core::sys::home_dir(), &self.selected_location())
+        } else {
+            resume_native_id.as_deref().filter(|_| hisyocode_core::account_profiles::supported(provider.as_str()) && self.supervisor_handle().is_some())
+                .and_then(|native| {
+                    let home = hisyocode_core::sys::home_dir();
+                    let thread = hisyocode_core::event_replay::thread_id_for(&home, native)?;
+                    hisyocode_core::event_replay::load_meta(&home, &thread)?.account_profile
+                })
+        };
         let params = StartParams {
             account_profile,
             cwd: PathBuf::from(&self.cwd),
@@ -992,6 +1008,7 @@ impl LivePanel {
             permission_mode: self.permission.clone(),
             initial_prompt: None,
             resume_native_id,
+            service_tier: None,
             fork_from_native_id: None,
             effort: None,
             location: self.selected_location(),
@@ -1161,7 +1178,7 @@ pub(crate) mod tests {
     fn usage_unknown_is_fumei() {
         assert_eq!(usage_label(&UsageState::Unknown), "不明");
         assert_eq!(
-            usage_line(&ProviderId("fake".into()), &UsageState::Unknown),
+            usage_line(&ProviderId("fake".into()), None, &UsageState::Unknown),
             "fake 不明"
         );
     }
@@ -1183,8 +1200,8 @@ pub(crate) mod tests {
                 _ => None,
             });
             if let (Some(usage), Some(context)) = (usage, context) {
-                if matches!(panel.usage.first().map(|(_, state)| state), Some(UsageState::Known { .. })) {
-                    break thread_usage_rows(&usage, Some(&context), Some("claude-sonnet-4-6"), &panel.usage[0].1, None);
+                if matches!(panel.usage.first().map(|(_, _, state)| state), Some(UsageState::Known { .. })) {
+                    break thread_usage_rows(&usage, Some(&context), Some("claude-sonnet-4-6"), &panel.usage[0].2, None);
                 }
             }
             if Instant::now() >= deadline { panic!("usage events missing: {:?}", window.events); }
@@ -1313,7 +1330,7 @@ pub(crate) mod tests {
         let image = std::path::PathBuf::from("/tmp/example/shot.png");
         assert_eq!(
             panel.send_parts("/compact", &[image.clone()]),
-            Err("スラッシュ操作に画像は付けられない".into())
+            Err("スラッシュ操作に画像は付けられません".into())
         );
         panel.send_parts("see this", &[image]).expect("image");
         assert!(panel.draft.is_empty());

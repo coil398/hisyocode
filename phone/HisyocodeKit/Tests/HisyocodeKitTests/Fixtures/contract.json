@@ -14,11 +14,13 @@
       "canSend": true,
       "canSendNow": false,
       "canSteer": false,
+      "effort": null,
       "model": "gpt-test",
       "observed": [
         704,
         9
       ],
+      "permissionMode": "Supervised",
       "queue": [],
       "supportsImages": false,
       "thread": {
@@ -32,6 +34,7 @@
         "parent": null,
         "provider": "codex",
         "status": "waitingApproval",
+        "statusLabel": "要対応",
         "threadId": null,
         "title": "日本語のスレッド",
         "unread": true,
@@ -79,7 +82,7 @@
   },
   "error": {
     "body": null,
-    "error": "スレッドが見つからない",
+    "error": "スレッドが見つかりません",
     "id": "phone.detail"
   },
   "list": {
@@ -103,6 +106,7 @@
             "parent": null,
             "provider": "codex",
             "status": "waitingApproval",
+            "statusLabel": "要対応",
             "threadId": null,
             "title": "日本語のスレッド",
             "unread": true,

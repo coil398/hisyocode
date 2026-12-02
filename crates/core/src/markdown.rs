@@ -436,3 +436,70 @@ mod tests {
         }
     }
 }
+
+/// Source ranges for image syntax. Code spans and fenced examples produce no image.
+pub fn replace_images(input: &str, mut render: impl FnMut(crate::conversation_image::ConversationImage) -> String) -> String {
+    use pulldown_cmark::{Event, LinkType, Options, Parser, Tag, TagEnd};
+
+    if !input.contains("![") { return input.to_owned(); }
+    let parser = Parser::new_ext(input, Options::ENABLE_MATH | Options::ENABLE_TABLES);
+    let mut found = Vec::new();
+    let mut image = None;
+    let mut events = parser.into_offset_iter();
+    while let Some((event, range)) = events.next() {
+        match event {
+            Event::Start(Tag::Image { dest_url, id, link_type, .. }) if image.is_none() => {
+                if matches!(link_type, LinkType::Reference | LinkType::Collapsed | LinkType::Shortcut) {
+                    if let Some(definition) = events.reference_definitions().get(&id) {
+                        found.push((definition.span.clone(), String::new()));
+                    }
+                }
+                image = Some((range, dest_url, String::new(), 1));
+            }
+            Event::Start(Tag::Image { .. }) => {
+                if let Some((_, _, _, depth)) = &mut image { *depth += 1; }
+            }
+            Event::End(TagEnd::Image) => {
+                if let Some((_, _, _, depth)) = &mut image {
+                    *depth -= 1;
+                    if *depth == 0 {
+                        let (range, target, label, _) = image.take().unwrap();
+                        let replacement = render(crate::conversation_image::ConversationImage::reference(&target, &label));
+                        found.push((range, replacement));
+                    }
+                }
+            }
+            Event::Text(text) | Event::Code(text) => {
+                if let Some((_, _, label, _)) = &mut image { label.push_str(&text); }
+            }
+            _ => {}
+        }
+    }
+    found.sort_unstable_by_key(|(range, _)| (range.start, range.end));
+    found.dedup_by(|(left, _), (right, _)| left == right);
+    let mut text = input.to_owned();
+    for (range, replacement) in found.into_iter().rev() {
+        text.replace_range(range, &replacement);
+    }
+    text
+}
+
+#[cfg(test)]
+mod image_tests {
+    use super::*;
+
+    #[test]
+    fn markdown_images_preserve_order_and_remove_reference_targets() {
+        let source = "前 ![**図**](<out/plot (1).png>) 後\n\n![写真][ref]\n\n[ref]: file:///private/photo.png\n\n`![例](test.png)`";
+        let mut labels = Vec::new();
+        let result = replace_images(source, |image| {
+            labels.push(image.label);
+            "|image|".into()
+        });
+        assert_eq!(labels, ["図", "写真"]);
+        assert!(result.contains("前 |image| 後"));
+        assert!(result.ends_with("`![例](test.png)`"));
+        assert!(!result.contains("private"));
+        assert!(!result.contains("out/plot"));
+    }
+}

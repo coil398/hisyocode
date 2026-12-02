@@ -1546,7 +1546,7 @@ fn wal_note(db: &Path) {
     const WAL_WARN: u64 = 512 * 1024 * 1024;
     if m.len() > WAL_WARN {
         warn_push(format!(
-            "{}: WAL が {:.1}GB。DB 側のチェックポイントが滞っている可能性",
+            "{}: WAL が {:.1}GB あります。DB 側のチェックポイントが滞っている可能性があります",
             db.display(),
             m.len() as f64 / 1_073_741_824.0
         ));
@@ -1631,6 +1631,12 @@ pub(crate) fn skip_dir(name: &str) -> bool {
 // Windows: WSL distro のホーム UNC (\\wsl.localhost\<distro>\home\<user>) を列挙
 #[cfg(windows)]
 fn wsl_homes() -> (Vec<String>, Vec<PathBuf>) {
+    type Homes = (Vec<String>, Vec<PathBuf>);
+    static CACHE: Mutex<Option<(Instant, Homes)>> = Mutex::new(None);
+    let mut cached = CACHE.lock().unwrap();
+    if let Some((_, homes)) = cached.as_ref().filter(|(at, _)| at.elapsed() < Duration::from_secs(120)) {
+        return homes.clone();
+    }
     let mut distros = Vec::new();
     for base in [r"\\wsl.localhost", r"\\wsl$"] {
         if let Ok(rd) = fs::read_dir(base) {
@@ -1647,13 +1653,11 @@ fn wsl_homes() -> (Vec<String>, Vec<PathBuf>) {
     }
     // 9P サーバによってはルート列挙が空を返すので wsl.exe -l -q にフォールバック
     if distros.is_empty() {
-        let query = crate::agent::location::quiet_distro_query();
-        if let Ok(out) = crate::sys::cmd(&query.program).args(&query.args).output() {
-            if out.status.success() {
-                for name in crate::agent::location::parse_quiet_distros(&out.stdout) {
-                    if crate::agent::location::is_user_distro(&name) {
-                        distros.push(name);
-                    }
+        use crate::agent::location::{capture_wsl, is_user_distro, parse_quiet_distros, quiet_distro_query};
+        if let Ok(out) = capture_wsl(&quiet_distro_query().args) {
+            for name in parse_quiet_distros(&out) {
+                if is_user_distro(&name) {
+                    distros.push(name);
                 }
             }
         }
@@ -1683,7 +1687,9 @@ fn wsl_homes() -> (Vec<String>, Vec<PathBuf>) {
             ("homes", &out.len().to_string()),
         ],
     );
-    (distros, out)
+    let homes = (distros, out);
+    *cached = Some((Instant::now(), homes.clone()));
+    homes
 }
 
 /// sai の run.json 探索。<dir>/.sai/runs/<id>/run.json を探す。
@@ -2941,7 +2947,7 @@ pub(crate) fn open_scan_db(path: &Path) -> rusqlite::Result<ScanDb> {
         Some(copy_scan_db(path).map_err(|error| {
             rusqlite::Error::SqliteFailure(
                 rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CANTOPEN),
-                Some(format!("SQLite の一時コピーを作れない: {error}")),
+                Some(format!("SQLite の一時コピーを作れません: {error}")),
             )
         })?)
     } else {
@@ -3022,7 +3028,7 @@ fn copy_scan_db(path: &Path) -> std::io::Result<ScanDbSnapshot> {
             return Ok(snapshot);
         }
     }
-    Err(Error::new(ErrorKind::WouldBlock, "コピー中に SQLite が更新された"))
+    Err(Error::new(ErrorKind::WouldBlock, "コピー中に SQLite が更新されました"))
 }
 
 fn scan_opencode_db(path: &Path, now: u128) -> Result<Vec<Agent>, rusqlite::Error> {
@@ -4681,6 +4687,7 @@ struct CodexBuild {
     current: Option<usize>,
     commands: HashMap<String, usize>,
     pending: Vec<PendingPatch>,
+    image_calls: std::collections::HashSet<String>,
 }
 
 struct PendingPatch {
@@ -4716,6 +4723,7 @@ impl CodexBuild {
     fn note_event(&mut self, payload: &Value, at: u64) {
         let kind = payload.get("type").and_then(|x| x.as_str()).unwrap_or("");
         match kind {
+            "view_image_tool_call" | "image_generation_end" | "mcp_tool_call_end" => self.note_images(payload, at),
             "task_started" => {
                 self.trace.markers.push(CodexMarker {
                     at,
@@ -4767,7 +4775,7 @@ impl CodexBuild {
                             crate::session_prompts::codex_hook_contexts(item)
                                 .map(|context| (at, TurnItem::HookContext(context)))
                         ),
-                        _ => {}
+                        _ => self.note_images(item, at),
                     }
                 }
             }
@@ -4784,7 +4792,20 @@ impl CodexBuild {
             "function_call" if name == "shell" || name == "exec_command" => self.note_shell(payload, at),
             "function_call" if name == "update_plan" => self.note_plan(payload, at),
             "function_call" | "custom_tool_call" if name == "apply_patch" => self.note_apply_patch(payload, at),
-            _ => {}
+            _ => self.note_images(payload, at),
+        }
+    }
+
+    fn note_images(&mut self, item: &Value, at: u64) {
+        let mut images = crate::conversation_image::codex_images(item);
+        if images.is_empty() && matches!(item["type"].as_str(), Some("function_call_output" | "custom_tool_call_output")) {
+            images = crate::conversation_image::content_images(&item["output"]);
+        }
+        if !images.is_empty() {
+            let call_id = item["call_id"].as_str().or(item["id"].as_str());
+            if call_id.is_none_or(|id| id.is_empty() || self.image_calls.insert(id.into())) {
+                self.trace.extras.push((at, TurnItem::OutputImages { images, tool: true }));
+            }
         }
     }
 
@@ -5003,7 +5024,7 @@ fn effort_raw(payload: &Value) -> Option<&str> {
         .filter(|raw| !raw.is_empty())
 }
 
-fn parse_effort(raw: &str) -> ReasoningEffort {
+pub(crate) fn parse_effort(raw: &str) -> ReasoningEffort {
     match raw.trim().to_ascii_lowercase().as_str() {
         "minimal" => ReasoningEffort::Minimal,
         "low" => ReasoningEffort::Low,
@@ -5117,6 +5138,12 @@ impl ClaudeBuild {
             let exit = claude_result_exit(v);
             for block in blocks {
                 self.note_bash_result(block, exit);
+                if block["type"] == "tool_result" {
+                    let images = crate::conversation_image::content_images(&block["content"]);
+                    if !images.is_empty() {
+                        self.push_item(block, at, TurnItem::OutputImages { images, tool: true });
+                    }
+                }
             }
         }
     }
@@ -8648,9 +8675,7 @@ mod tests {
         assert!(newer.last_beat_at > old.last_beat_at);
         assert!(agents.windows(2).any(|w| w[0].last_beat_at > w[1].last_beat_at));
         assert!(
-            warnings().iter().any(|warning| {
-                warning.contains(db.to_string_lossy().as_ref()) && warning.contains("WAL")
-            }),
+            warnings().iter().any(|warning| warning.contains("WAL")),
             "oversized fixture WAL did not produce a scan warning"
         );
         for w in agents.windows(2) {

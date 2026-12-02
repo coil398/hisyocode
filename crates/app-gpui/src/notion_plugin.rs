@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use gpui::prelude::*;
-use gpui::{div, px, rgb, AnyElement, ClickEvent, Context, FontWeight, SharedString};
+use gpui::{div, px, AnyElement, ClickEvent, Context, SharedString};
 use hisyocode_core::notion::{self, RecentPage};
 use hisyocode_core::{dlog, oauth, sys};
 
@@ -9,7 +9,7 @@ use super::super::{disclosure_icon, input_field, InputField, RootView, Theme};
 use super::super::sidebar_reorder::{reorder_handle, SidebarItem};
 use super::NativePlugin;
 use crate::settings::{control_button, hint, setting_row};
-use crate::theme::{single_line, CONTROL_H, CONTROL_SM_H, R_MD, TEXT_XS};
+use crate::theme::{single_line, CONTROL_H, CONTROL_SM_H, TEXT_XS};
 use crate::ui::{
     button_shell, icon_button, input_shell, provider_logo, ButtonVariant, Icon, ProviderAsset,
 };
@@ -55,11 +55,11 @@ impl NotionState {
 
     fn page_status(&self) -> Option<&'static str> {
         if self.fetch_failed {
-            Some("ページを取得できない")
+            Some("ページを取得できません")
         } else if self.pending_fetch.is_some() {
             Some("読み込み中…")
         } else if self.pages.is_empty() {
-            Some("ページがない")
+            Some("ページがありません")
         } else {
             None
         }
@@ -181,7 +181,7 @@ impl NativePlugin for NotionPlugin {
                                 root.last_error = NotionPlugin.select(root).err();
                                 cx.notify();
                             },
-                        )), SidebarItem::Plugin(ID.into()), theme, cx),
+                        )), SidebarItem::Plugin(ID.into()), "Notion", theme, cx),
                     )
                     .child(
                         icon_button(
@@ -232,28 +232,20 @@ impl NativePlugin for NotionPlugin {
             .flex()
             .items_center()
             .gap_1()
-            .font_weight(FontWeight::SEMIBOLD)
             .children(provider_logo(ID, px(14.)))
-            .child("Notion をつなぐ");
+            .child("Notion");
         let mut card = div()
             .id("settings-row-notion")
             .debug_selector(|| "settings-row-notion".into())
             .flex()
-            .flex_col()
-            .gap_1()
-            .p_3()
-            .my_1()
-            .bg(rgb(theme.card))
-            .rounded(R_MD)
-            .border_1()
-            .border_color(rgb(theme.line));
+            .flex_col();
 
         if saving {
             card = card.child(title);
         } else if connected {
             card = card.child(setting_row(
                 title,
-                "接続済み",
+                "連携中",
                 div()
                     .flex()
                     .gap_2()
@@ -278,13 +270,71 @@ impl NativePlugin for NotionPlugin {
         } else if connecting {
             card = card.child(setting_row(
                 title,
-                "接続中",
+                "接続中…",
                 control_button("notion-cancel", "中止", false, theme)
                     .on_click(|_, _, _| oauth::cancel_listen()),
                 theme,
             ));
         } else {
-            card = card.child(title).child(render_setup(root, theme, cx));
+            let setup_open = root.settings.menu.as_deref() == Some("notion-settings");
+            let setup = crate::ui::button_shell(
+                "notion-settings",
+                crate::ui::ButtonVariant::Ghost,
+                setup_open,
+                true,
+                theme,
+            )
+            .relative()
+            .child("設定方法")
+            .debug_selector(|| "notion-settings".into())
+            .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
+                root.settings.menu = if root.settings.menu.as_deref() == Some("notion-settings") {
+                    None
+                } else {
+                    Some("notion-settings".into())
+                };
+                cx.notify();
+            }))
+            .when(setup_open, |button| {
+                button.child(crate::ui::trigger_popover(
+                    gpui::Corner::TopRight,
+                    crate::ui::popover_surface(theme)
+                        .id("notion-setup")
+                        .debug_selector(|| "notion-setup".into())
+                        .w(crate::theme::DIALOG_W)
+                        .p(crate::theme::SP_3)
+                        .overflow_y_scroll()
+                        .on_mouse_down_out(cx.listener(|root, _: &gpui::MouseDownEvent, _, cx| {
+                            // The popup owns its input focus while it is open.
+                            if !matches!(root.input_target(), Some(InputField::NativePlugin(ID, _)))
+                            {
+                                root.settings.menu = None;
+                                cx.notify();
+                            }
+                        }))
+                        .child(render_setup(root, theme, cx)),
+                    None,
+                ))
+            });
+            card = card.child(setting_row(
+                title,
+                "",
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(crate::theme::SP_2)
+                    .child(setup)
+                    .child(
+                        control_button("notion-connect", "接続", false, theme).on_click(
+                            cx.listener(|root, _: &ClickEvent, _, cx| {
+                                root.settings.menu = None;
+                                root.last_error = NotionPlugin.toggle(root).err();
+                                cx.notify();
+                            }),
+                        ),
+                    ),
+                theme,
+            ));
         }
         card.into_any_element()
     }
@@ -390,7 +440,7 @@ fn connect(root: &mut RootView) {
             let result = notion::login();
             let status = match result.as_ref().map_err(String::as_str) {
                 Ok(_) => "connected",
-                Err("やめた") => "canceled",
+                Err("やめました") => "canceled",
                 Err("NEED_NOTION_OAUTH") => "needs_client",
                 Err(_) => "failed",
             };
@@ -405,9 +455,10 @@ fn connect(root: &mut RootView) {
                         connected(root);
                         Ok(())
                     }
-                    Err(error) if error == "やめた" => Ok(()),
+                    Err(error) if error == "やめました" => Ok(()),
                     Err(error) if error == "NEED_NOTION_OAUTH" => {
-                        Err("手順 2 でクライアント ID とシークレットを保存".into())
+                        root.settings.menu = Some("notion-settings".into());
+                        Ok(())
                     }
                     Err(error) => Err(error),
                 }
@@ -468,7 +519,7 @@ fn render_setup(root: &RootView, theme: Theme, cx: &mut Context<RootView>) -> gp
             theme,
         ))
         .child(setting_row(
-            "2. クライアント ID とシークレットを貼って「保存」",
+            "2. クライアント ID とシークレットを入力して「保存」",
             "",
             div()
                 .flex()
@@ -500,20 +551,11 @@ fn render_setup(root: &RootView, theme: Theme, cx: &mut Context<RootView>) -> gp
                 ),
             theme,
         ))
+        .child(hint("3. 「接続」を押してブラウザで許可", theme))
+        .child(crate::settings::hint("または内部インテグレーションで接続", theme).pt(crate::theme::SP_3))
         .child(setting_row(
-            "3. 「接続」でブラウザから許可",
-            "",
-            control_button("notion-connect", "接続", true, theme).on_click(cx.listener(
-                |root, _: &ClickEvent, _, cx| {
-                    root.last_error = NotionPlugin.toggle(root).err();
-                    cx.notify();
-                },
-            )),
-            theme,
-        ))
-        .child(setting_row(
-            "内部インテグレーションのシークレットを貼って「保存」",
-            "Notion のページの「接続」からインテグレーションを追加。",
+            "内部インテグレーションのシークレットを入力して「保存」",
+            "Notion のページの「接続」からインテグレーションを追加",
             div()
                 .flex()
                 .w_full()
@@ -633,6 +675,10 @@ mod tests {
         cx.update(draw_for_bounds);
         assert!(cx.debug_bounds("settings-row-notion").is_some());
         assert!(cx.debug_bounds("notion-connect").is_some());
+        assert!(cx.debug_bounds("notion-save-client").is_none());
+        let setup = cx.debug_bounds("notion-settings").unwrap().center();
+        cx.simulate_click(setup, gpui::Modifiers::default());
+        cx.update(draw_for_bounds);
         assert!(cx.debug_bounds("notion-save-client").is_some());
         assert!(cx.debug_bounds("notion-save-token").is_some());
         view.update(cx, |root, cx| {
@@ -719,7 +765,7 @@ mod tests {
         view.update(cx, |root, cx| {
             let state = root.plugins.native_state.get_mut::<NotionState>();
             state.finish_fetch(2, Err("fixture request failed".into()));
-            assert_eq!(state.page_status(), Some("ページを取得できない"));
+            assert_eq!(state.page_status(), Some("ページを取得できません"));
             cx.notify();
         });
         cx.update(draw_for_bounds);
@@ -729,7 +775,7 @@ mod tests {
             let state = root.plugins.native_state.get_mut::<NotionState>();
             state.pending_fetch = Some(3);
             state.finish_fetch(3, Ok(Vec::new()));
-            assert_eq!(state.page_status(), Some("ページがない"));
+            assert_eq!(state.page_status(), Some("ページがありません"));
             state.pending_fetch = Some(4);
             state.finish_fetch(
                 4,
