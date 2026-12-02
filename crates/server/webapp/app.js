@@ -1388,7 +1388,11 @@ function fillLaunchOptions() {
   const saved = picker.source ? null : savedLaunchOptions(agent?.id);
   const accounts = agent?.accounts || [];
   $("account").replaceChildren(new Option("既定", ""), ...accounts.map(name => new Option(name, name)));
-  if (accounts.includes(agent?.defaults?.account)) $("account").value = agent.defaults.account;
+  if (agent?.id === "claude") {
+    const label = agent.lastAccount || "既定";
+    $("account").prepend(new Option("前回の選択（" + label + "）", "@last"));
+    $("account").value = "@last";
+  } else if (accounts.includes(agent?.defaults?.account)) $("account").value = agent.defaults.account;
   show("account-label", accounts.length > 0);
   const modes = agent?.permissions || [];
   $("permission").replaceChildren(...modes.map(mode =>
@@ -1470,7 +1474,7 @@ async function openModel(fresh, source = null, spawnQuote = null) {
       $("project").disabled = true;
       let installed;
       try {
-        installed = await rpc("phone.options", { cwd: project.cwd });
+        installed = await rpc("phone.options", { cwd: project.cwd, location: project.location });
       } finally {
         if (isOpen()) $("project").disabled = false;
       }
@@ -1530,6 +1534,10 @@ $("model-form").addEventListener("submit", async event => {
   if (!current.spawnQuote && !text.trim() && !photos.length) return;
   const fields = { ...options, provider: $("provider").value, cwd: project.cwd, location: project.location,
     permissionMode: $("permission").value || "Supervised", accountProfile: $("account").value || null };
+  if (fields.provider === "claude") {
+    if (fields.accountProfile === "@last") delete fields.accountProfile;
+    else fields.rememberAccount = true;
+  }
   current.starting = true;
   $("model-submit").disabled = true;
   try {
@@ -1729,7 +1737,7 @@ $("project").addEventListener("change", async () => {
   current.loadingOptions = true;
   $("model-submit").disabled = true;
   try {
-    const agents = await rpc("phone.options", { cwd: project.cwd });
+    const agents = await rpc("phone.options", { cwd: project.cwd, location: project.location });
     if (picker !== current || picker.project !== project || !$("model").open) return;
     const provider = $("provider").value;
     current.agents = agents;

@@ -596,7 +596,12 @@ impl Phone {
             .map(decode)
             .transpose()?
             .unwrap_or_default();
-        let incoming: AgentStartBody = decode(body)?;
+        let remember = body.get("rememberAccount").and_then(Value::as_bool) == Some(true);
+        let mut incoming: AgentStartBody = decode(body)?;
+        let claude = incoming.provider == "claude";
+        if claude && !remember && incoming.account_profile.is_none() {
+            incoming.account_profile = account_profiles::last_claude(home, &incoming.location);
+        }
         let supervisor = backend.supervisor().ok_or("起動できません")?;
         if sidebar.is_none() {
             self.refresh(backend);
@@ -647,6 +652,12 @@ impl Phone {
         let mut started = response
             .body
             .ok_or_else(|| response.error.unwrap_or_else(|| "起動できません".into()))?;
+        if claude && remember {
+            // The thread already exists; a preference error must not invite a duplicate launch.
+            if let Err(error) = account_profiles::remember_claude(home, &incoming.location, incoming.account_profile.as_deref()) {
+                hisyocode_core::dlog::err("phone.account.remember", &error);
+            }
+        }
         if sidebar.is_some() {
             let id: String = decode(started["threadId"].clone())?;
             self.web_started.insert(id);
@@ -1227,6 +1238,8 @@ fn phone_options(backend: &impl Backend, home: &Path, body: &Value) -> Result<Va
             hisyocode_core::project_providers::ProjectProviders::load(home),
         )
     });
+    let location: Location = decode(body.get("location").cloned().unwrap_or_else(|| json!(Location::Native)))?;
+    let accounts = account_profiles::AccountHome::for_location(home, &location).ok();
     Ok(json!(supervisor
         .providers()
         .into_iter()
@@ -1245,12 +1258,15 @@ fn phone_options(backend: &impl Backend, home: &Path, body: &Value) -> Result<Va
             let mut option = json!({
                 "id": row.id,
                 "images": row.capabilities.images,
-                "accounts": account_profiles::names(home, &row.id.0),
+                "accounts": accounts.as_ref().and_then(|accounts| accounts.names(&row.id.0).ok()).unwrap_or_default(),
                 "permissions": permissions,
                 "permissionLabels": permission_labels,
             });
             if let Some((_, defaults, models, _)) = &launch {
                 option["defaults"] = json!(defaults.provider(&row.id.0, models));
+                if row.id.as_str() == "claude" {
+                    option["lastAccount"] = json!(account_profiles::last_claude(home, &location));
+                }
                 option["defaultPermission"] = json!(defaults.permission_mode());
             }
             option
@@ -2181,6 +2197,53 @@ mod tests {
             supervisor.list()[0].prompt_title.as_deref(),
             Some("最初のメッセージ")
         );
+    }
+
+    #[test]
+    fn claude_phone_and_mcp_share_only_explicit_new_account_choices() {
+        use hisyocode_core::agent::{FakeAdapter, FakeScript};
+        use std::sync::Arc;
+
+        let home = tempfile::tempdir().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let location = Location::Native;
+        let profiles = account_profiles::AccountHome::for_location(home.path(), &location).unwrap();
+        profiles.create("claude", "work").unwrap();
+        let mut script = FakeScript::new("account-test");
+        script.provider_id = Some("claude".into());
+        let supervisor = Supervisor::new(vec![Arc::new(FakeAdapter::new(script))]);
+        let mut backend = MemoryBackend::with_supervisor(supervisor.handle());
+        let mut row = session();
+        row.cwd = Some(folder.path().to_owned());
+        backend.insert_session(row);
+        let mut backend = Loopback::new(backend);
+        let mut phone = Phone::default();
+        let mut start = |name: Option<&str>, remember: bool| {
+            let mut body = json!({"provider":"claude", "cwd":folder.path()});
+            if remember || name.is_some() {
+                body["accountProfile"] = json!(name);
+                body["rememberAccount"] = json!(remember);
+            }
+            let response = call(&mut phone, &mut backend, home.path(), "phone.start", body);
+            ThreadId(response.body.expect("phone start")["threadId"].as_str().unwrap().into())
+        };
+        let account = |id: &ThreadId| supervisor.start_meta(id).unwrap().1.account_profile;
+        let mcp = || {
+            let request = json!({"scope":"full", "tool":"thread_launch", "arguments":{
+                "provider":"claude", "folder":folder.path(), "prompt":"hello", "permission_mode":"auto"
+            }});
+            let result = crate::mcp::call_linked(&supervisor, home.path(), request, || true).unwrap();
+            ThreadId(result["thread_id"].as_str().unwrap().into())
+        };
+        assert_eq!(account(&mcp()), None);
+        let original = start(Some("work"), true);
+        assert_eq!(account(&mcp()).as_deref(), Some("work"));
+        assert_eq!(account(&start(None, false)).as_deref(), Some("work"));
+        assert_eq!(account(&start(None, true)), None);
+        assert_eq!(hisyocode_core::defaults::load(home.path()).providers["claude"].account.as_deref(), Some(""));
+        assert_eq!(account(&start(Some("work"), false)).as_deref(), Some("work"));
+        assert_eq!(account(&mcp()), None);
+        assert_eq!(account(&original).as_deref(), Some("work"));
     }
 
     #[test]

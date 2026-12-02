@@ -417,6 +417,26 @@ pub(crate) fn selected(
         .map_err(|message| AgentError::Rejected { message })
 }
 
+/// The last explicit choice belongs to the PC and CLI location running Claude.
+pub fn last_claude(home: &Path, location: &Location) -> Option<String> {
+    let accounts = AccountHome::for_location(home, location).ok()?;
+    let prefs = crate::defaults::load(accounts.host.parent()?);
+    let name = prefs.providers.get("claude")?.account.as_ref()?;
+    accounts.resolve("claude", name).ok().map(|_| name.clone())
+}
+
+pub fn remember_claude(home: &Path, location: &Location, name: Option<&str>) -> Result<(), String> {
+    let accounts = AccountHome::for_location(home, location)?;
+    if let Some(name) = name {
+        accounts.resolve("claude", name)?;
+    }
+    let home = accounts.host.parent().ok_or("実行場所のホームが見つかりません")?;
+    crate::settings_catalog::update(|| {
+        let models = crate::model_catalog::snapshot(None).unwrap_or_default();
+        crate::settings_catalog::set_provider_default(home, &models, "claude.account", name.unwrap_or_default())
+    })
+}
+
 pub fn names(home: &Path, provider: &str) -> Vec<String> {
     AccountHome::native(home)
         .names(provider)

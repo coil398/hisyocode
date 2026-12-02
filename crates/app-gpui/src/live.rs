@@ -974,12 +974,16 @@ impl LivePanel {
         if self.cwd.is_empty() {
             return self.fail("フォルダ未選択");
         }
-        let account_profile = resume_native_id.as_deref().filter(|_| hisyocode_core::account_profiles::supported(provider.as_str()) && self.supervisor_handle().is_some())
-            .and_then(|native| {
-                let home = hisyocode_core::sys::home_dir();
-                let thread = hisyocode_core::event_replay::thread_id_for(&home, native)?;
-                hisyocode_core::event_replay::load_meta(&home, &thread)?.account_profile
-            });
+        let account_profile = if resume_native_id.is_none() && provider.as_str() == "claude" && self.supervisor_handle().is_some() {
+            hisyocode_core::account_profiles::last_claude(&hisyocode_core::sys::home_dir(), &self.selected_location())
+        } else {
+            resume_native_id.as_deref().filter(|_| hisyocode_core::account_profiles::supported(provider.as_str()) && self.supervisor_handle().is_some())
+                .and_then(|native| {
+                    let home = hisyocode_core::sys::home_dir();
+                    let thread = hisyocode_core::event_replay::thread_id_for(&home, native)?;
+                    hisyocode_core::event_replay::load_meta(&home, &thread)?.account_profile
+                })
+        };
         let params = StartParams {
             account_profile,
             cwd: PathBuf::from(&self.cwd),

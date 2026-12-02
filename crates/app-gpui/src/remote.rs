@@ -488,7 +488,7 @@ impl AgentClient for RemoteAgent {
         Ok(self.host_and_locations()?.1)
     }
     fn start(&self, provider: &ProviderId, params: StartParams) -> Result<ThreadId, String> {
-        let args = json!({
+        let mut args = json!({
             "provider": provider.0,
             "cwd": params.cwd,
             "additionalFolders": params.additional_folders,
@@ -501,6 +501,10 @@ impl AgentClient for RemoteAgent {
             "effort": params.effort,
             "location": params.location,
         });
+        if provider.as_str() == "claude" && params.account_profile.is_none()
+            && params.resume_native_id.is_none() && params.fork_from_native_id.is_none() {
+            args.as_object_mut().unwrap().remove("accountProfile");
+        }
         self.call("agent.start", args).and_then(|v: Value| {
             serde_json::from_value(v.get("threadId").cloned().unwrap_or(Value::Null))
                 .map_err(|e| e.to_string())

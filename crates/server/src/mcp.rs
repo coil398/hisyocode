@@ -817,7 +817,8 @@ fn launch(
         .start(
             &provider,
             StartParams {
-                account_profile: None,
+                account_profile: (provider.as_str() == "claude")
+                    .then(|| hisyocode_core::account_profiles::last_claude(home, &location)).flatten(),
                 cwd,
                 location,
                 additional_folders,

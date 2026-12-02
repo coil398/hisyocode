@@ -434,12 +434,21 @@ fn locations(id: String) -> RpcResponse {
 }
 
 fn start(supervisor: &Supervisor, id: String, body: serde_json::Value, resume_only: bool) -> RpcResponse {
-    let params = match serde_json::from_value::<AgentStartBody>(body) {
+    let has_account = body.get("accountProfile").is_some() || body.get("codexProfile").is_some();
+    let mut params = match serde_json::from_value::<AgentStartBody>(body) {
         Ok(params) => params,
         Err(_) => return fail(id, "invalid request"),
     };
     if resume_only && params.resume_native_id.as_ref().map(|s| s.is_empty()).unwrap_or(true) {
         return fail(id, "invalid request");
+    }
+    if params.provider == "claude" && params.account_profile.is_none()
+        && params.resume_native_id.is_none() && params.fork_from_native_id.is_none()
+        && !has_account
+    {
+        params.account_profile = hisyocode_core::account_profiles::last_claude(
+            &hisyocode_core::sys::home_dir(), &params.location,
+        );
     }
     launch(supervisor, id, params)
 }
@@ -847,6 +856,37 @@ mod tests {
         let thread_id = started.body.as_ref().unwrap()["threadId"].as_str().unwrap().to_string();
         let row = wait_native(&mut loopback, &thread_id);
         assert_eq!(row["nativeSessionId"], "native-1");
+    }
+
+    #[test]
+    fn claude_remote_fresh_start_inherits_but_resume_and_fork_keep_their_account() {
+        use hisyocode_core::{account_profiles, agent::{location::Location, ThreadId}};
+        let _isolation = crate::backend::IsolatedHome::new();
+        let home = hisyocode_core::sys::home_dir();
+        let accounts = account_profiles::AccountHome::for_location(&home, &Location::Native).unwrap();
+        accounts.create("claude", "work").unwrap();
+        account_profiles::remember_claude(&home, &Location::Native, Some("work")).unwrap();
+        let mut claude = script();
+        claude.provider_id = Some("claude".into());
+        let supervisor = Supervisor::new(vec![
+            Arc::new(FakeAdapter::new(claude)), Arc::new(FakeAdapter::new(script())),
+        ]);
+        let mut backend = Loopback::new(MemoryBackend::with_supervisor(supervisor.handle()));
+        for (method, provider, extra, expected) in [
+            ("agent.start", "claude", json!({}), Some("work")),
+            ("agent.start", "fake", json!({}), None),
+            ("agent.resume", "claude", json!({"resumeNativeId":"original"}), None),
+            ("agent.start", "claude", json!({"forkFromNativeId":"original"}), None),
+            ("agent.start", "claude", json!({"accountProfile": null}), None),
+            ("agent.start", "claude", json!({}), Some("work")),
+        ] {
+            let mut body = json!({"provider":provider, "cwd":home});
+            body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            let response = backend.call(request("test", method, body));
+            assert!(response.error.is_none(), "{response:?}");
+            let id = ThreadId(response.body.unwrap()["threadId"].as_str().unwrap().into());
+            assert_eq!(supervisor.start_meta(&id).unwrap().1.account_profile.as_deref(), expected);
+        }
     }
 
     #[test]

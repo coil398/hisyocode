@@ -696,6 +696,15 @@ impl RootView {
                                                     cx.notify();
                                                     return;
                                                 }
+                                                if provider.as_str() == "claude" {
+                                                    if let Err(error) = hisyocode_core::account_profiles::remember_claude(
+                                                        &hisyocode_core::sys::home_dir(), &root.composer_location(), name.as_deref(),
+                                                    ) {
+                                                        root.last_error = Some(error);
+                                                        cx.notify();
+                                                        return;
+                                                    }
+                                                }
                                                 if root.composer_provider().as_ref() != Some(&provider) {
                                                     root.new_thread.provider = Some(provider.clone());
                                                     root.composer.set_model(None);

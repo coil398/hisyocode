@@ -265,10 +265,14 @@ impl RootView {
         let values = self.side_values(&provider, &location);
         let defaults = self.frame_data().defaults.provider(provider.as_str(), &self.models);
         let params = StartParams {
-            account_profile: defaults.account.filter(|account| {
-                !account.is_empty() && location == Location::Native
-                    && hisyocode_core::account_profiles::supported(provider.as_str())
-            }),
+            account_profile: if provider.as_str() == "claude" {
+                hisyocode_core::account_profiles::last_claude(&hisyocode_core::sys::home_dir(), &location)
+            } else {
+                defaults.account.filter(|account| {
+                    !account.is_empty() && location == Location::Native
+                        && hisyocode_core::account_profiles::supported(provider.as_str())
+                })
+            },
             cwd,
             additional_folders: Vec::new(),
             model: values.model_id,

@@ -1213,6 +1213,11 @@ impl RootView {
     pub(super) fn switch_thread_account(&mut self, name: Option<String>) -> Result<(), String> {
         let account = self.picker.thread_account.clone().ok_or("このスレッドはアカウントを替えられません")?;
         if account.current == name {
+            if account.provider.as_str() == "claude" {
+                hisyocode_core::account_profiles::remember_claude(
+                    &hisyocode_core::sys::home_dir(), &account.location, name.as_deref(),
+                )?;
+            }
             return Ok(());
         }
         let base = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
@@ -1234,6 +1239,11 @@ impl RootView {
                 meta.account_profile = target.clone();
                 hisyocode_core::event_replay::save_meta(&base, &meta)
             })?;
+            if account.provider.as_str() == "claude" {
+                hisyocode_core::account_profiles::remember_claude(
+                    &hisyocode_core::sys::home_dir(), &account.location, target.as_deref(),
+                )?;
+            }
             Ok(account.thread)
         }, move |root, result| {
             let thread = result?;
@@ -1412,9 +1422,14 @@ impl RootView {
                 let model_id = row.model.id;
                 if self.new_composer() {
                     if self.new_thread.provider.as_ref() != Some(&row.provider) {
-                        self.new_thread.account_profile = (self.new_thread.remote.is_none() && self.composer_location() == Location::Native)
-                            .then(|| self.frame_data().defaults.provider(row.provider.as_str(), &self.models).account)
-                            .flatten().filter(|account| !account.is_empty());
+                        self.new_thread.account_profile = if row.provider.as_str() == "claude" {
+                            self.fresh_claude_account()
+                        } else if self.new_thread.remote.is_none() && self.composer_location() == Location::Native {
+                            self.frame_data().defaults.provider(row.provider.as_str(), &self.models).account
+                                .filter(|account| !account.is_empty())
+                        } else {
+                            None
+                        };
                     }
                     self.new_thread.provider = Some(row.provider.clone());
                     self.composer.set_model(Some(model_id));
@@ -1800,6 +1815,12 @@ impl RootView {
         self.apply_fresh_defaults();
     }
 
+    fn fresh_claude_account(&self) -> Option<String> {
+        self.new_thread.remote.is_none().then(|| hisyocode_core::account_profiles::last_claude(
+            &hisyocode_core::sys::home_dir(), &self.composer_location(),
+        )).flatten()
+    }
+
     fn apply_fresh_defaults(&mut self) {
         // 設定で既定の承認方法を決めていればそちらを優先する。
         self.restore_last_permission();
@@ -1817,7 +1838,9 @@ impl RootView {
             if let Some(effort) = choice.effort {
                 self.composer.effort = (!effort.is_empty()).then(|| parse_reasoning_effort(effort));
             }
-            if let Some(account) = choice.account.filter(|_| self.composer_location() == Location::Native) {
+            if self.composer_provider().is_some_and(|id| id.as_str() == "claude") {
+                self.new_thread.account_profile = self.fresh_claude_account();
+            } else if let Some(account) = choice.account.filter(|_| self.composer_location() == Location::Native) {
                 self.new_thread.account_profile = (!account.is_empty()).then_some(account);
             }
         }
@@ -1888,6 +1911,11 @@ impl RootView {
         self.new_thread.cwd = folder;
         self.remember_fresh_folder();
         if self.composer_provider() != previous {
+            self.new_thread.account_profile = if self.composer_provider().is_some_and(|id| id.as_str() == "claude") {
+                self.fresh_claude_account()
+            } else {
+                None
+            };
             self.composer.set_model(None);
             self.composer.effort = None;
         }
@@ -1971,6 +1999,9 @@ impl RootView {
             self.new_thread.location = location;
             self.new_thread.provider = provider;
             let target = self.composer_location();
+            if self.composer_provider().is_some_and(|id| id.as_str() == "claude") {
+                self.new_thread.account_profile = self.fresh_claude_account();
+            }
             let recent = self.fill.prefs.last_folder.as_ref()
                 .filter(|last| last.remote == self.new_thread.remote && last.location == target);
             self.new_thread.cwd = recent.map(|last| last.cwd.clone()).unwrap_or_default();
@@ -2019,9 +2050,14 @@ impl RootView {
             .find(|mode| *mode == self.composer.permission)
             .unwrap_or(PermissionMode::Supervised);
         let params = StartParams {
-            account_profile: self.new_thread.account_profile.clone().filter(|_| {
-                hisyocode_core::account_profiles::supported(provider.as_str()) && self.new_thread.remote.is_none()
-            }),
+            account_profile: if provider.as_str() == "claude" {
+                self.fresh_claude_account()
+            } else {
+                self.new_thread.account_profile.clone().filter(|_| {
+                    self.new_thread.provider.as_ref() == Some(&provider) && self.new_thread.remote.is_none()
+                        && hisyocode_core::account_profiles::supported(provider.as_str())
+                })
+            },
             cwd: PathBuf::from(cwd),
             additional_folders: self.composer_additional_folders(&provider, cwd),
             model: self.composer.model.clone().filter(|id| self.current_model_exists(id)),
@@ -2662,6 +2698,13 @@ mod tests {
                 ).unwrap();
                 assert_eq!(restored.account_profile, params.account_profile);
             });
+            if provider_name == "claude" {
+                assert_eq!(hisyocode_core::account_profiles::last_claude(&home, &Location::Native).as_deref(), Some("work"));
+                let normal = cx.debug_bounds("claude-profile-0").unwrap();
+                cx.simulate_click(normal.center(), gpui::Modifiers::default());
+                assert_eq!(hisyocode_core::defaults::load(&home).providers["claude"].account.as_deref(), Some(""));
+                assert_eq!(hisyocode_core::event_replay::load_meta(&home, "h-profile-claude").unwrap().account_profile.as_deref(), Some("work"));
+            }
         }
     }
 
