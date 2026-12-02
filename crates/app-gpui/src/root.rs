@@ -20,6 +20,7 @@ use hisyocode_core::model_catalog::{self, ModelCatalog};
 use hisyocode_core::model_prefs::{self, ModelPrefs};
 use hisyocode_core::terminal::{ProjectDirectory, Terminal};
 use hisyocode_core::project_actions;
+use project_terminal::ActionStart;
 use hisyocode_core::threads::{self, ThreadKey};
 use hisyocode_core::usage_history::{ThreadBreakdown, Totals};
 use hisyocode_core::ui_prefs::ThreadInfoItem;
@@ -520,7 +521,7 @@ pub struct RootView {
     manual_job_busy: bool,
     selection_revision: u64,
     thread_drafts: thread_drafts::ThreadDrafts,
-    pending_action_project: Option<(ProjectDirectory, Option<String>)>,
+    pending_action_project: Option<(ProjectDirectory, Option<ActionStart>)>,
     pending_merge_cwd: Option<std::path::PathBuf>,
     pending_child_worktree: Option<ProjectDirectory>,
     sending_threads: BTreeMap<ThreadKey, ComposerSend>,
@@ -5272,7 +5273,7 @@ impl RootView {
         ProjectDirectory::new(&self.active_cwd().ok_or("フォルダがありません")?, self.composer_location())
     }
 
-    fn ask_action_permission(&mut self, project: ProjectDirectory, start: Option<String>) {
+    fn ask_action_permission(&mut self, project: ProjectDirectory, start: Option<ActionStart>) {
         self.palette.close();
         self.pending_confirm = Some(PendingConfirm {
             command: "action.trust".into(),
@@ -5288,7 +5289,12 @@ impl RootView {
         let home = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
         project_actions::set_permission(&home, &project, allow)?;
         self.settings.data_generation += 1;
-        if let Some(id) = start.filter(|_| allow) { self.launch_resident_action(&project, &id)?; }
+        match start.filter(|_| allow) {
+            Some(ActionStart::Resident(id)) => self.launch_resident_action(&project, &id)?,
+            Some(ActionStart::TerminalTab(id)) => self.start_terminal_action(project, &id)?,
+            Some(ActionStart::TerminalPresets) => self.open_preset_tabs(project)?,
+            None => {}
+        }
         Ok(())
     }
 
@@ -6165,7 +6171,7 @@ impl RootView {
         let id = self.palette_query();
         match project_actions::permission(&home, &project)? {
             Some(true) => self.launch_resident_action(&project, &id),
-            None => { self.ask_action_permission(project, Some(id)); Ok(()) }
+            None => { self.ask_action_permission(project, Some(ActionStart::Resident(id))); Ok(()) }
             Some(false) => Err("設定の「プロジェクト」でこのフォルダを許可して".into()),
         }
     }
@@ -9945,7 +9951,7 @@ fn start_terminal_tick(window: &mut Window, monitor: std::sync::Arc<ui_diagnosti
                     cx.notify();
                 }
                 let terminal_visible = !root.settings.open && !root.usage_page.open && root.project_terminal_open();
-                if terminal_visible {
+                if root.unread.focused && terminal_visible {
                     Duration::from_millis(40)
                 } else {
                     Duration::from_millis(200)

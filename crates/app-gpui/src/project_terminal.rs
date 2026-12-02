@@ -90,6 +90,13 @@ struct TerminalMenu {
     loading: bool,
 }
 
+/// フォルダの実行を許可したあとに続ける操作。
+pub(super) enum ActionStart {
+    Resident(String),
+    TerminalTab(String),
+    TerminalPresets,
+}
+
 /// 新しいタブで動かすもの。
 enum TabLaunch {
     Shell(Option<String>),
@@ -599,31 +606,53 @@ impl RootView {
     }
 
     /// そのフォルダで最初にターミナルを開いたとき、登録したタブがあればそれを並べ、なければシェルを一つ開く。
+    /// 登録があっても実行を許可していないフォルダでは、シェルを開いたうえで許可を聞く。
     fn open_project_tabs(&mut self, project: ProjectTarget) -> Result<(), String> {
-        let presets = self.terminal_presets(&project);
-        if presets.is_empty() {
+        let ProjectTarget::Local(local) = &project else {
             return self.spawn_shell_tab(Some(project), TabLaunch::Shell(None), None);
+        };
+        let local = local.clone();
+        let home = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
+        let registered = !Self::registered_tabs(&local).is_empty();
+        match hisyocode_core::project_actions::permission(&home, &local) {
+            Ok(Some(true)) if registered => self.open_preset_tabs(local),
+            Ok(None) if registered => {
+                self.spawn_shell_tab(Some(project), TabLaunch::Shell(None), None)?;
+                self.ask_action_permission(local, Some(ActionStart::TerminalPresets));
+                Ok(())
+            }
+            _ => self.spawn_shell_tab(Some(project), TabLaunch::Shell(None), None),
         }
-        let key = project.key();
-        for action in presets {
-            self.spawn_shell_tab(Some(project.clone()), TabLaunch::Action(action), None)?;
+    }
+
+    /// 実行タイミングを `terminal` にしたアクション。
+    fn registered_tabs(project: &ProjectDirectory) -> Vec<ProjectAction> {
+        hisyocode_core::project_actions::config_root(project).map(|root| {
+            hisyocode_core::project_actions::for_when(&hisyocode_core::project_actions::load(&root), "terminal")
+        }).unwrap_or_default()
+    }
+
+    /// 登録したタブを並べる。先頭のタブを表に出す。
+    pub(super) fn open_preset_tabs(&mut self, project: ProjectDirectory) -> Result<(), String> {
+        let key = ProjectTarget::Local(project.clone()).key();
+        let before = self.project_terminals.projects.get(&key).map_or(0, |panel| panel.tabs.len());
+        for action in Self::registered_tabs(&project) {
+            self.spawn_shell_tab(Some(ProjectTarget::Local(project.clone())), TabLaunch::Action(action), None)?;
         }
         if let Some(panel) = self.project_terminals.projects.get_mut(&key) {
-            panel.active = 0;
+            panel.active = before.min(panel.tabs.len().saturating_sub(1));
         }
         Ok(())
     }
 
-    /// 実行タイミングを `terminal` にしたアクション。フォルダの実行を許可しているときだけ。
-    fn terminal_presets(&self, project: &ProjectTarget) -> Vec<ProjectAction> {
-        let ProjectTarget::Local(project) = project else { return Vec::new() };
-        let home = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
-        if hisyocode_core::project_actions::permission(&home, project) != Ok(Some(true)) {
-            return Vec::new();
-        }
-        hisyocode_core::project_actions::config_root(project).map(|root| {
-            hisyocode_core::project_actions::for_when(&hisyocode_core::project_actions::load(&root), "terminal")
-        }).unwrap_or_default()
+    /// 許可のあとに、保存したコマンドを新しいタブで動かす。
+    pub(super) fn start_terminal_action(&mut self, project: ProjectDirectory, id: &str) -> Result<(), String> {
+        let root = hisyocode_core::project_actions::config_root(&project)?;
+        let list = hisyocode_core::project_actions::load(&root);
+        let action = hisyocode_core::project_actions::find(&list, id).ok_or("アクションがありません")?.clone();
+        self.spawn_shell_tab(Some(ProjectTarget::Local(project)), TabLaunch::Action(action), None)?;
+        self.focus = Focus::Terminal;
+        Ok(())
     }
 
     pub(super) fn split_project_terminal(&mut self, vertical: bool) -> Result<(), String> {
@@ -756,7 +785,9 @@ impl RootView {
         let changed = self.drain_terminal_updates(|text| {
             cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
         });
-        self.request_terminal_frames();
+        if !self.desktop_services || self.unread.focused {
+            self.request_terminal_frames();
+        }
         changed
     }
 
@@ -836,7 +867,7 @@ impl RootView {
                         if visible && !panel.open {
                             self.leave_fullscreen_terminal();
                         }
-                        self.fill.announce(hisyocode_core::announce::error(&error));
+                        self.fill.announce(hisyocode_core::announce::error(error.lines().next().unwrap_or(&error)));
                         self.last_error = Some(error);
                     }
                     Event::Frame(frame) => {
@@ -905,7 +936,7 @@ impl RootView {
                         if self.focus == Focus::LoginTerminal {
                             self.focus = pending.previous_focus;
                         }
-                        self.fill.announce(hisyocode_core::announce::error(&error));
+                        self.fill.announce(hisyocode_core::announce::error(error.lines().next().unwrap_or(&error)));
                         self.last_error = Some(error);
                     }
                     Event::Frame(frame) if visible => {
@@ -1560,8 +1591,8 @@ impl RootView {
                 Ok(())
             }
             None => {
-                let local = local.clone();
-                self.ask_action_permission(local, None);
+                let (local, id) = (local.clone(), action.id);
+                self.ask_action_permission(local, Some(ActionStart::TerminalTab(id)));
                 Ok(())
             }
             Some(false) => Err("設定の「プロジェクト」でこのフォルダを許可してください".into()),
@@ -1621,8 +1652,8 @@ impl RootView {
         let rows = shells
             .chain([divider().into_any_element()])
             .chain([
-                split("terminal-split-right", format!("左右に分割  {}", crate::keys::plus_shift("D")), false),
-                split("terminal-split-down", "上下に分割".to_owned(), true),
+                split("terminal-split-right", format!("左右に分割  {}", if cfg!(target_os = "macos") { crate::keys::plus("D") } else { crate::keys::plus_shift("D") }), false),
+                split("terminal-split-down", format!("上下に分割  {}", if cfg!(target_os = "macos") { crate::keys::plus_shift("D") } else { crate::keys::plus_shift("O") }), true),
             ])
             .chain((!menu.actions.is_empty()).then(|| divider().into_any_element()))
             .chain(menu.actions.iter().enumerate().map(|(index, action)| {
@@ -2555,6 +2586,95 @@ mod tests {
         cx.simulate_keystrokes("escape");
         assert!(view.read_with(cx, |root, _| root.project_terminals.search.is_none() && root.focus == Focus::Terminal));
         assert!(written.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn registered_tabs_start_once_the_folder_is_allowed() {
+        use hisyocode_core::project_actions;
+
+        let base = std::env::temp_dir().join(format!("hisyocode-presets-{}", std::process::id()));
+        let (home, project) = (base.join("home"), base.join("project"));
+        std::fs::create_dir_all(&project).unwrap();
+        let action = project_actions::add(&project, "待機", "sleep", vec!["30".into()]).unwrap();
+        project_actions::set_when(&project, &action.id, Some("terminal")).unwrap();
+
+        let mut root = RootView::with_sessions(Vec::new());
+        root.term_base = Some(home.clone());
+        root.new_thread.open = true;
+        root.new_thread.cwd = project.to_string_lossy().into_owned();
+        root.toggle_project_terminal().unwrap();
+        let key = root.terminal_project().unwrap().key();
+        assert_eq!(root.project_terminals.projects[&key].tabs.len(), 1);
+        assert_eq!(root.pending_confirm.as_ref().map(|pending| pending.command.as_str()), Some("action.trust"));
+
+        root.dispatch("confirm").unwrap();
+        let panel = &root.project_terminals.projects[&key];
+        assert_eq!(panel.tabs.len(), 2);
+        assert_eq!(panel.active, 1);
+        root.wait_for_terminal_test(|root| root.visible_project_terminal().is_some_and(|(_, tab)| tab.title == "待機"));
+        assert_eq!(project_actions::permission(&home, &root.terminal_project().unwrap()), Ok(Some(true)));
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[gpui::test]
+    fn split_keys_move_input_between_the_panes(cx: &mut gpui::TestAppContext) {
+        let written = [Arc::new(std::sync::Mutex::new(Vec::new())), Arc::new(std::sync::Mutex::new(Vec::new()))];
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(Vec::new());
+            for (index, written) in written.iter().enumerate() {
+                let id = root.terminal_workers.id();
+                let spy = InputSpy(written.clone(), Vec::new());
+                let worker = root.terminal_workers.start(Target::Panel(None, id), move || {
+                    Ok((Backend::Project(Box::new(ProjectTerminal::new(Box::new(spy)))), None))
+                }).unwrap();
+                root.project_terminals.independent.push(id, worker, format!("t{index}"), None);
+            }
+            let panel = &mut root.project_terminals.independent;
+            panel.active = 0;
+            panel.split = Some(Split { id: panel.tabs[1].id, vertical: false, second: false });
+            root
+        });
+        cx.simulate_resize(size(px(1280.), px(720.)));
+        cx.simulate_keystrokes(crate::keys::FULLSCREEN_TERMINAL);
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        cx.simulate_keystrokes("a ctrl-shift-]");
+        cx.simulate_keystrokes("b");
+        view.update(cx, |root, _| root.wait_for_terminal_test(|_| written[0].lock().unwrap().ends_with(b"a")
+            && written[1].lock().unwrap().ends_with(b"b")));
+        assert_eq!(*written[0].lock().unwrap(), b"a");
+        assert_eq!(*written[1].lock().unwrap(), b"b");
+    }
+
+    #[gpui::test]
+    fn fullscreen_output_is_drawn_while_the_window_is_not_reported_active(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(Vec::new());
+            root.desktop_services = true;
+            let id = root.terminal_workers.id();
+            let spy = InputSpy(Arc::default(), b"prompt$ ".to_vec());
+            let worker = root.terminal_workers.start(Target::Panel(None, id), move || {
+                Ok((Backend::Project(Box::new(ProjectTerminal::new(Box::new(spy)))), Some(Started::Project("sh".into()))))
+            }).unwrap();
+            root.project_terminals.independent.push(id, worker, String::new(), None);
+            root
+        });
+        cx.simulate_resize(size(px(1280.), px(720.)));
+        cx.simulate_keystrokes(crate::keys::FULLSCREEN_TERMINAL);
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let drawn = view.update(cx, |root, cx| {
+                root.apply_terminal_updates(cx);
+                root.visible_project_terminal().is_some_and(|(_, tab)| {
+                    tab.grid.rows.first().is_some_and(|row| row.iter().take(8).map(|cell| cell.text).collect::<String>() == "prompt$ ")
+                })
+            });
+            if drawn {
+                break;
+            }
+            assert!(Instant::now() < deadline, "shell output never reached the grid");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
     }
 
     #[test]
