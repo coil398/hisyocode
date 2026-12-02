@@ -102,11 +102,6 @@ fn ios_available() -> bool {
     cfg!(target_os = "macos") && on_path("xcrun").is_some()
 }
 
-/// 入っている道具で扱える種類が一つでもあるか。
-pub fn available() -> bool {
-    ios_available() || adb().is_some() || emulator().is_some()
-}
-
 fn run(program: impl AsRef<std::ffi::OsStr>, args: &[&str]) -> Result<Vec<u8>, String> {
     let out = cmd(program).args(args).stdin(Stdio::null()).output().map_err(|error| error.to_string())?;
     if !out.status.success() {
@@ -272,20 +267,20 @@ pub fn screenshot(device: &Device) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-/// `adb shell input text` に渡せる形にする。空白は `%s`。`%` と先頭の `#` は送れない。
+/// `adb shell input text` に渡せる形にする。adb shell は引数を連結して sh に渡すので、
+/// 全体を単引用符で包む。空白は `%s`。ASCII 以外と `%` は送れない。
 pub fn android_text_arg(text: &str) -> Result<String, String> {
-    let mut out = String::new();
-    if text.starts_with('#') {
-        return Err("この文字は送れません".into());
-    }
+    let mut out = String::from("'");
     for ch in text.chars() {
         match ch {
             ' ' => out.push_str("%s"),
-            ch if ch.is_ascii_alphanumeric() => out.push(ch),
-            '.' | ',' | '_' | '-' | '@' | ':' | '/' | '=' | '+' | '?' | '#' => out.push(ch),
+            '\'' => out.push_str("'\\''"),
+            '%' => return Err("この文字は送れません".into()),
+            ch if ch.is_ascii() && !ch.is_ascii_control() => out.push(ch),
             _ => return Err("この文字は送れません".into()),
         }
     }
+    out.push('\'');
     Ok(out)
 }
 
@@ -378,13 +373,14 @@ mod tests {
     }
 
     #[test]
-    fn android_text_escapes_spaces_and_rejects_unsendable_characters() {
-        assert_eq!(android_text_arg("a b").unwrap(), "a%sb");
+    fn android_text_quotes_and_rejects_unsendable_characters() {
+        assert_eq!(android_text_arg("a b").unwrap(), "'a%sb'");
+        assert_eq!(android_text_arg("#tag").unwrap(), "'#tag'");
+        assert_eq!(android_text_arg("?a=1&b=2").unwrap(), "'?a=1&b=2'");
+        assert_eq!(android_text_arg("hi!(x)").unwrap(), "'hi!(x)'");
+        assert_eq!(android_text_arg("it's").unwrap(), "'it'\\''s'");
         assert!(android_text_arg("50%").is_err());
-        assert!(android_text_arg("#tag").is_err());
-        assert_eq!(android_text_arg("a#b").unwrap(), "a#b");
         assert!(android_text_arg("日本語").is_err());
-        assert!(android_text_arg("a;b").is_err());
     }
 
     #[test]

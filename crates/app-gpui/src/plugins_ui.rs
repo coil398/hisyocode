@@ -1330,10 +1330,16 @@ impl RootView {
             Ok(recording) => {
                 self.plugins.recording = Some(recording);
                 self.last_error = None;
+                let recorded_id = id.clone();
                 cx.spawn(async move |root, cx| loop {
                     cx.background_executor().timer(std::time::Duration::from_millis(500)).await;
                     let alive = root
                         .update(cx, |root, cx| {
+                            if root.plugins.selected.as_deref() != Some(recorded_id.as_str()) || !root.displaying_web_plugin() {
+                                root.plugins.recording = None;
+                                cx.notify();
+                                return false;
+                            }
                             let ended = root.plugins.recording.as_mut().map(|recording| recording.exited());
                             match ended {
                                 None => false,

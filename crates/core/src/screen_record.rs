@@ -113,6 +113,17 @@ pub fn start(_: Region, _: &Path, _: u128) -> Result<Recording, String> {
     Err("この OS では録画できません".into())
 }
 
+impl Drop for Recording {
+    /// 止めないまま手放した録画は打ち切り、ファイルを残さない。
+    fn drop(&mut self) {
+        if matches!(self.child.try_wait(), Ok(None)) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
 impl Recording {
     pub fn elapsed_secs(&self) -> u64 {
         self.started.elapsed().as_secs()
@@ -129,8 +140,15 @@ impl Recording {
             if let Some(mut stdin) = self.child.stdin.take() {
                 let _ = std::io::Write::write_all(&mut stdin, b"q\n");
             }
+            // 書き出しの最中に割り込まないよう、止まるのを少し待つ。
+            for _ in 0..10 {
+                if !matches!(self.child.try_wait(), Ok(None)) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
             #[cfg(unix)]
-            {
+            if matches!(self.child.try_wait(), Ok(None)) {
                 let _ = crate::sys::cmd("kill").args(["-INT", &self.child.id().to_string()]).status();
             }
         }
@@ -144,7 +162,7 @@ impl Recording {
         }
         #[cfg(target_os = "macos")]
         shrink(&self.path)?;
-        Ok(self.path)
+        Ok(std::mem::take(&mut self.path))
     }
 }
 
@@ -156,7 +174,7 @@ fn shrink(path: &Path) -> Result<(), String> {
         return Ok(());
     }
     let small = path.with_extension("small.mov");
-    for preset in ["Preset1280x720", "Preset640x480"] {
+    for preset in ["Preset1280x720", "Preset640x480", "PresetLowQuality"] {
         let _ = std::fs::remove_file(&small);
         let done = crate::sys::cmd("avconvert")
             .args(["--preset", preset, "--source"])

@@ -222,6 +222,21 @@ impl RootView {
         .detach();
     }
 
+    /// 送る文字を取り出す。送れない文字なら入力欄に残してエラーを出す。
+    fn take_device_text(&mut self) -> Option<String> {
+        let state = &self.right_panel.devices;
+        if state.text.is_empty() {
+            return None;
+        }
+        if state.selected_device().is_some_and(|device| device.platform == Platform::Android) {
+            if let Err(error) = devices::android_text_arg(&state.text) {
+                self.last_error = Some(error);
+                return None;
+            }
+        }
+        Some(std::mem::take(&mut self.right_panel.devices.text))
+    }
+
     fn attach_device_screen(&mut self, cx: &mut Context<Self>) {
         let Some(png) = self.right_panel.devices.frame.as_ref().map(|frame| frame.png.as_ref().clone()) else {
             return;
@@ -239,8 +254,7 @@ impl RootView {
         }
         match stroke {
             "enter" => {
-                let text = std::mem::take(&mut self.right_panel.devices.text);
-                if !text.is_empty() {
+                if let Some(text) = self.take_device_text() {
                     self.right_panel.devices.queued.push(Input::Text(text));
                 }
                 Some(Ok(()))
@@ -425,8 +439,7 @@ impl RootView {
                     .child(
                         ui::compact_button("device-send-text", "送る", ButtonVariant::Secondary, false, true, theme)
                             .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
-                                let text = std::mem::take(&mut root.right_panel.devices.text);
-                                if !text.is_empty() {
+                                if let Some(text) = root.take_device_text() {
                                     root.send_to_device(Input::Text(text), cx);
                                 }
                                 cx.notify();
