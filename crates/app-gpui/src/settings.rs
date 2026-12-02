@@ -2028,6 +2028,27 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                 )
                 .into_any_element()
         }
+        "chat-width" => {
+            use hisyocode_core::ui_prefs::ChatWidth;
+            let choices = ui::segment_control("settings-chat-width", theme);
+            choices.row(ChatWidth::ALL.map(|width| {
+                choices.item(("chat-width", width as u32), width.label(), root.fill.prefs.chat_width == width, true)
+                    .debug_selector(move || format!("chat-width-{width:?}"))
+                    .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| root.set_chat_width(width, cx)))
+            })).into_any_element()
+        }
+        "body-font" | "code-font" => {
+            let code = id == "code-font";
+            let current = if code { &root.fill.prefs.code_font } else { &root.fill.prefs.body_font };
+            let choices = ui::segment_control(if code { "settings-code-font" } else { "settings-body-font" }, theme);
+            let mut items = vec![String::new()];
+            items.extend(crate::theme::font_choices(cx, code).iter().cloned());
+            choices.row(items.into_iter().enumerate().map(|(index, family)| {
+                let label = if family.is_empty() { "標準".to_owned() } else { family.clone() };
+                choices.item((if code { "code-font" } else { "body-font" }, index), label, *current == family, true)
+                    .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| root.set_conversation_font(code, &family, cx)))
+            })).into_any_element()
+        }
         "reduced-motion" => {
             use hisyocode_core::ui_prefs::ReducedMotion;
             let choices = crate::ui::segment_control("settings-reduced-motion", theme);
@@ -4111,6 +4132,9 @@ mod tests {
                     "theme",
                     "color-theme",
                     "text-size",
+                    "chat-width",
+                    "body-font",
+                    "code-font",
                     "reduced-motion",
                     "language",
                     "settings.toggleResources",

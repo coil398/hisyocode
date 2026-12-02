@@ -101,6 +101,9 @@ impl Page {
                         Row("theme", "テーマ", ""),
                         Row("color-theme", "カラーセット", ""),
                         Row("text-size", "文字の大きさ", ""),
+                        Row("chat-width", "会話の幅", ""),
+                        Row("body-font", "会話の本文の書体", ""),
+                        Row("code-font", "会話のコードの書体", ""),
                         Row("reduced-motion", "アニメーションを減らす", ""),
                         Row("language", "言語", ""),
                         Row(
