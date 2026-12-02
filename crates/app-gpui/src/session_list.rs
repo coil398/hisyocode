@@ -1416,6 +1416,13 @@ fn message_footer(
                 root.last_error = root.edit_from_turn(turn).err();
                 cx.notify();
             }))))
+        .when_some(cited.clone(), |row, cited| row.child(button("返信", format!("reply-{turn}-{item_index}").into(), crate::ui::Icon::Reply)
+            .debug_selector(|| "transcript-reply".into())
+            .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                root.composer.set_reply(&hisyocode_core::scan::decode_message_entities(&cited));
+                root.focus = crate::root::Focus::Composer;
+                cx.notify();
+            }))))
         .when_some(cited, |row, cited| row.child(button("引用", format!("cite-{turn}-{item_index}").into(), crate::ui::Icon::MessageSquare)
             .debug_selector(|| "transcript-cite".into())
             .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {

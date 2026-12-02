@@ -84,6 +84,7 @@ lucide_icons! {
     PanelRight => "panel-right",
     Plus => "plus",
     RefreshCw => "refresh-cw",
+    Reply => "reply",
     Search => "search",
     Send => "send",
     Settings => "settings",
