@@ -531,7 +531,7 @@ impl Sidebar {
             "working" => "実行中",
             "active" => "要対応",
             "snoozed" => "スヌーズ",
-            "settled" => "応答済み",
+            "settled" => "返答あり",
             DONE_SECTION => "完了",
             ARCHIVE_SECTION => "アーカイブ",
             _ => "",

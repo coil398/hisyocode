@@ -265,7 +265,7 @@ impl RootView {
                 if matches!(status, "pinned" | "snoozed") {
                     keys.sort_by_key(|key| statuses.get(key).priority());
                 }
-                let label = if status == "settled" { "応答済み" } else { crate::sidebar::Sidebar::section_label(status) };
+                let label = if status == "settled" { "返答あり" } else { crate::sidebar::Sidebar::section_label(status) };
                 result.push((format!("{group}/{status}"), label.into(), keys));
             }
         }

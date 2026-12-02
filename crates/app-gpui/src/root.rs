@@ -13172,7 +13172,7 @@ mod tests {
         check(&root, "workspace:1/active", &["waiting"]);
         check(&root, "workspace:2/settled", &["done"]);
         let sections = root.sidebar_sections();
-        assert_eq!(sections.iter().find(|(id, _, _)| id == "workspace:2/settled").unwrap().1, "応答済み");
+        assert_eq!(sections.iter().find(|(id, _, _)| id == "workspace:2/settled").unwrap().1, "返答あり");
         let folders: Vec<_> = sections.iter().filter(|(id, name, keys)| {
             workspaces::sidebar_group(id) == Some(id.as_str()) && name == "hs-flow" && keys.is_empty()
         }).collect();
