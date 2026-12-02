@@ -39,9 +39,31 @@ pub(super) struct ProjectGit {
     comment: Option<(ProjectDirectory, PathBuf, u32)>,
     summary: Option<(DiffTab, String)>,
     selected_tab: Option<DiffTab>,
+    change_cursor: Option<(usize, usize)>,
 }
 
 const PATCH_PAGE_LINES: usize = 160;
+
+/// 現在のページに出る範囲を、ハンクの番号と行で返す。
+fn page_slices(file: &FileDiff, page: usize) -> (usize, Vec<(usize, &[project_git::Line])>) {
+    let total: usize = file.hunks.iter().map(|hunk| hunk.lines.len()).sum();
+    let page = page.min(total.saturating_sub(1) / PATCH_PAGE_LINES);
+    let (first, end) = (page * PATCH_PAGE_LINES, (page + 1) * PATCH_PAGE_LINES);
+    let mut start = 0;
+    let mut slices = Vec::new();
+    for (index, hunk) in file.hunks.iter().enumerate() {
+        let hunk_start = start;
+        start += hunk.lines.len();
+        if start <= first {
+            continue;
+        }
+        if hunk_start >= end {
+            break;
+        }
+        slices.push((index, &hunk.lines[first.saturating_sub(hunk_start)..(end - hunk_start).min(hunk.lines.len())]));
+    }
+    (page, slices)
+}
 
 #[derive(Default)]
 struct FileDisplay {
@@ -68,6 +90,7 @@ impl ProjectGit {
     fn clear_diff(&mut self) {
         self.summary = None;
         self.selected_tab = None;
+        self.change_cursor = None;
         self.revision += 1;
         self.files_revision += 1;
         self.files = None;
@@ -484,10 +507,12 @@ impl RootView {
         let tabs = crate::ui::tabs("diff-tabs", theme);
         let summary = self.project_git.summary.as_ref();
         let selected_tab = self.project_git.selected_tab.unwrap_or(DiffTab::Turn);
+        let (split, ignore) = (self.fill.prefs.diff_split, self.fill.prefs.diff_ignore_whitespace);
+        let layout = ui::segment_control("diff-layout", theme);
         div().id("diff-panel").flex().flex_col().flex_1().min_h_0().min_w_0()
-            .when(!self.terminal_remote(), |panel| panel.child(div().flex().flex_wrap().items_center().gap(theme::SP_1)
+            .child(div().flex().flex_wrap().items_center().gap(theme::SP_1)
                 .px(theme::SP_3).py(theme::SP_2).flex_shrink_0()
-                .child(tabs.row([
+                .when(!self.terminal_remote(), |row| row.child(tabs.row([
                     (DiffTab::Turn, "ターンの差分"),
                     (DiffTab::Branch, "ブランチを比較"),
                 ].map(|(tab, label)| {
@@ -508,8 +533,27 @@ impl RootView {
                             }
                             cx.notify();
                         }))
+                }))))
+                .child(layout.row([(false, "一列"), (true, "左右並べ")].map(|(value, label)| {
+                    layout.item(label, label, split == value, true)
+                        .debug_selector(move || format!("diff-layout-{label}"))
+                        .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                            root.fill.prefs.diff_split = value;
+                            root.save_right_panel();
+                            cx.notify();
+                        }))
                 })))
-                .child(super::command_button(cx, "review.guide", "レビュー", theme))))
+                .child(ui::button_shell("diff-ignore-whitespace", ButtonVariant::Ghost, ignore, true, theme)
+                    .h(theme::CONTROL_SM_H).px_2()
+                    .child(theme::single_line("空白を無視").text_size(theme::TEXT_XS))
+                    .debug_selector(|| "diff-ignore-whitespace".into())
+                    .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
+                        root.fill.prefs.diff_ignore_whitespace = !root.fill.prefs.diff_ignore_whitespace;
+                        root.save_right_panel();
+                        cx.notify();
+                    })))
+                .when(!self.terminal_remote(), |row| row
+                    .child(super::command_button(cx, "review.guide", "レビュー", theme))))
             .when_some(summary, |panel, (_, text)| panel.child(
                 ui::surface_motion(("diff-summary-motion", summary.map_or(0, |(tab, _)| *tab as usize)),
                     div().id("diff-summary").max_h(theme::SP_12 * 3.).overflow_y_scroll()
@@ -530,9 +574,12 @@ impl RootView {
         let untracked = file.untracked;
         let name = hisyocode_core::project_files::relative_label(&path);
         let patch = if untracked { state.patches.get(&path).map(|patch| patch.result.as_ref()) } else { Some(Ok(file)) };
+        let filtered = self.fill.prefs.diff_ignore_whitespace
+            .then(|| patch.and_then(Result::ok).map(project_git::ignore_whitespace)).flatten();
+        let patch = filtered.as_ref().map_or(patch, |filtered| Some(Ok(filtered)));
         let page = state.display.get(&(path.clone(), untracked)).map_or(0, |display| display.page);
         div().id(("diff-file", index)).border_b_1().border_color(rgb(theme.line))
-            .child(div().flex().items_center().gap_1().p_1().bg(rgb(theme.bg[1]))
+            .child(div().flex().items_center().gap_1().px_1().h(theme::DIFF_FILE_H).bg(rgb(theme.bg[1]))
                 .child(ui::button_shell(("diff-collapse", index), ButtonVariant::Ghost, false, true, theme)
                     .tooltip(theme::tooltip(name.clone()))
                     .child(ui::animated_disclosure_icon(open, theme::SP_2 + theme::SP_1_5, theme.fg[1]))
@@ -581,54 +628,77 @@ impl RootView {
         let theme = Theme::current();
         let syntax = Syntax::for_path(&file.path);
         let total: usize = file.hunks.iter().map(|hunk| hunk.lines.len()).sum();
-        let page = page.min(total.saturating_sub(1) / PATCH_PAGE_LINES);
-        let first = page * PATCH_PAGE_LINES;
-        let end = first + PATCH_PAGE_LINES;
+        let (page, hunks) = page_slices(file, page);
+        let end = (page + 1) * PATCH_PAGE_LINES;
+        let split = self.fill.prefs.diff_split;
         let key = (file.path.clone(), file.untracked);
+        let prepare = |line: &project_git::Line| {
+            let limit = line.text.floor_char_boundary(2048);
+            let mut text = line.text[..limit].replace('\t', "    ").trim_end_matches('\r').to_owned();
+            if limit < line.text.len() {
+                text.push('…');
+            }
+            let colors = syntax.map_or_else(Vec::new, |syntax| syntax.highlights(&text, theme));
+            StyledText::new(text).with_highlights(colors)
+        };
+        let number = |value: Option<u32>| value.map(|n| n.to_string()).unwrap_or_default();
+        let tint = |mark: char| match mark {
+            '+' => Some(Theme::mix(theme.success, theme.card, 13)),
+            '-' => Some(Theme::mix(theme.danger, theme.card, 13)),
+            _ => None,
+        };
         div()
-            .children(file.summary.iter().map(|line| div().px_2().py_1().text_size(crate::theme::TEXT_XS).child(line.clone())))
-            .children(file.hunks.iter().enumerate().scan(0, |offset, (index, hunk)| {
-                let start = *offset;
-                *offset += hunk.lines.len();
-                Some((index, hunk, start))
-            }).skip_while(|(_, hunk, start)| start + hunk.lines.len() <= first)
-                .take_while(|(_, _, start)| *start < end)
-                .map(|(index, hunk, start)| {
-                    let path = file.path.clone();
-                    let lines = &hunk.lines[first.saturating_sub(start)..(end - start).min(hunk.lines.len())];
-                    let target = lines.iter().find(|line| line.mark == '+').and_then(|line| line.new)
-                        .or_else(|| lines.iter().find_map(|line| line.new))
-                        .or_else(|| lines.iter().find_map(|line| line.old));
-                    div().id(("diff-hunk", index))
-                        .child(div().flex().items_center().gap_1().px_2().py_1().bg(rgb(theme.bg[2]))
-                            .text_color(rgb(theme.fg[1])).text_size(crate::theme::TEXT_XS)
-                            .child(crate::theme::single_line(hunk.header.clone()).flex_1())
-                            .when_some(target.filter(|_| !self.terminal_remote()), |header, line| header.child(
-                                toolbar_button("diff-comment-hunk", "コメント", "差分にコメント", theme)
-                                    .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
-                                        root.last_error = root.comment_at(path.clone(), line).err();
-                                        cx.notify();
-                                    })))))
-                        .child(div().id("diff-lines").overflow_x_scroll()
+            .children(file.summary.iter().map(|line| div().h(theme::DIFF_LINE_H).flex().items_center().px_2()
+                .text_size(crate::theme::TEXT_XS).child(line.clone())))
+            .children(hunks.into_iter().map(|(hunk_index, lines)| {
+                let hunk = &file.hunks[hunk_index];
+                let path = file.path.clone();
+                let target = lines.iter().find(|line| line.mark == '+').and_then(|line| line.new)
+                    .or_else(|| lines.iter().find_map(|line| line.new))
+                    .or_else(|| lines.iter().find_map(|line| line.old));
+                div().id(("diff-hunk", hunk_index))
+                    .child(div().flex().items_center().gap_1().px_2().h(theme::DIFF_HUNK_H).bg(rgb(theme.bg[2]))
+                        .text_color(rgb(theme.fg[1])).text_size(crate::theme::TEXT_XS)
+                        .child(crate::theme::single_line(hunk.header.clone()).flex_1())
+                        .when_some(target.filter(|_| !self.terminal_remote()), |header, line| header.child(
+                            toolbar_button("diff-comment-hunk", "コメント", "差分にコメント", theme)
+                                .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                                    root.last_error = root.comment_at(path.clone(), line).err();
+                                    cx.notify();
+                                })))))
+                    .child(if split {
+                        div().id("diff-lines")
+                            .font_family(crate::theme::font_mono())
+                            .text_size(crate::theme::TEXT_XS)
+                            .children(project_git::split_rows(lines).into_iter().map(|(left, right)| {
+                                let cell = |line: Option<&project_git::Line>, old: bool| {
+                                    div().flex().flex_1().min_w_0().h_full().overflow_hidden().whitespace_nowrap()
+                                        .when_some(line.and_then(|line| tint(line.mark)), |cell, color| cell.bg(color))
+                                        .when_some(line, |cell, line| cell
+                                            .child(div().w(px(36.)).pr_1().flex_shrink_0().text_right()
+                                                .text_color(rgb(theme.fg[1]))
+                                                .child(number(if old { line.old } else { line.new })))
+                                            .child(prepare(line)))
+                                };
+                                div().flex().w_full().h(theme::DIFF_LINE_H)
+                                    .child(cell(left, true))
+                                    .child(div().w(px(1.)).h_full().flex_shrink_0().bg(rgb(theme.line)))
+                                    .child(cell(right, false))
+                            })).into_any_element()
+                    } else {
+                        div().id("diff-lines").overflow_x_scroll()
                             .font_family(crate::theme::font_mono())
                             .text_size(crate::theme::TEXT_XS)
                             .children(lines.iter().map(|line| {
-                                let limit = line.text.floor_char_boundary(2048);
-                                let mut text = line.text[..limit].replace('\t', "    ").trim_end_matches('\r').to_owned();
-                                if limit < line.text.len() {
-                                    text.push('…');
-                                }
-                                let colors = syntax.map_or_else(Vec::new, |syntax| syntax.highlights(&text, theme));
-                                let number = |value: Option<u32>| value.map(|n| n.to_string()).unwrap_or_default();
-                                div().flex().whitespace_nowrap().min_w_full()
-                                    .when(line.mark == '+', |row| row.bg(Theme::mix(theme.success, theme.card, 13)))
-                                    .when(line.mark == '-', |row| row.bg(Theme::mix(theme.danger, theme.card, 13)))
+                                div().flex().items_center().h(theme::DIFF_LINE_H).whitespace_nowrap().min_w_full()
+                                    .when_some(tint(line.mark), |row, color| row.bg(color))
                                     .children([line.old, line.new].map(|n| div().w(px(36.)).pr_1().flex_shrink_0()
                                         .text_right().text_color(rgb(theme.fg[1])).child(number(n))))
                                     .child(div().w(px(18.)).flex_shrink_0().child(line.mark.to_string()))
-                                    .child(StyledText::new(text).with_highlights(colors))
-                            })))
-                }))
+                                    .child(prepare(line))
+                            })).into_any_element()
+                    })
+            }))
             .when(total > PATCH_PAGE_LINES, |body| body.child(
                 div().flex().items_center().gap_1().p_1()
                     .children([
@@ -649,6 +719,50 @@ impl RootView {
                             })))
                     }))))
             .into_any_element()
+    }
+
+    /// 開いているファイルの変更箇所へ順に移る。
+    pub(super) fn step_diff_change(&mut self, forward: bool) {
+        if self.panel_tab() != Some(PanelTab::Diff) {
+            return;
+        }
+        let state = &self.project_git;
+        let Some(Ok(files)) = &state.files else { return };
+        let rem = theme::text_rem_size(self.fill.prefs.text_size);
+        let (line, hunk, file_head) = (
+            theme::DIFF_LINE_H.to_pixels(rem), theme::DIFF_HUNK_H.to_pixels(rem), theme::DIFF_FILE_H.to_pixels(rem),
+        );
+        let mut targets = Vec::new();
+        for (file_index, file) in files.iter().enumerate() {
+            if !state.open(file, files.len()) {
+                continue;
+            }
+            let patch = if file.untracked {
+                state.patches.get(&file.path).and_then(|patch| patch.result.as_ref().ok())
+            } else {
+                Some(file)
+            };
+            let Some(patch) = patch else { continue };
+            let filtered = self.fill.prefs.diff_ignore_whitespace.then(|| project_git::ignore_whitespace(patch));
+            let patch = filtered.as_ref().unwrap_or(patch);
+            let page = state.display.get(&(file.path.clone(), file.untracked)).map_or(0, |display| display.page);
+            let mut offset = file_head + line * patch.summary.len() as f32;
+            for (hunk_index, lines) in page_slices(patch, page).1 {
+                targets.push((file_index, hunk_index, offset));
+                let rows = if self.fill.prefs.diff_split { project_git::split_rows(lines).len() } else { lines.len() };
+                offset += hunk + line * rows as f32;
+            }
+        }
+        let current = state.change_cursor;
+        let target = if forward {
+            targets.iter().find(|(file, hunk, _)| current.is_none_or(|cursor| (*file, *hunk) > cursor)).or(targets.first())
+        } else {
+            targets.iter().rev().find(|(file, hunk, _)| current.is_some_and(|cursor| (*file, *hunk) < cursor)).or(targets.last())
+        };
+        let Some(&(file, hunk, offset)) = target else { return };
+        let state = &mut self.project_git;
+        state.change_cursor = Some((file, hunk));
+        state.list.0.scroll_to(gpui::ListOffset { item_ix: file, offset_in_item: offset });
     }
 
     pub(super) fn open_diff_file(&mut self, path: &Path) -> Result<(), String> {

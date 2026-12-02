@@ -53,6 +53,8 @@ pub fn default_bindings() -> &'static [Binding] {
         Binding { keys: "cmd-shift-m", command: "composer.modelPicker" },
         Binding { keys: "ctrl-shift-e", command: "files.toggle" },
         Binding { keys: "cmd-shift-e", command: "files.toggle" },
+        Binding { keys: "f7", command: "diff.nextChange" },
+        Binding { keys: "shift-f7", command: "diff.previousChange" },
         Binding { keys: "ctrl-w", command: "file.close" },
         Binding { keys: "cmd-w", command: "file.close" },
         Binding { keys: "ctrl-tab", command: "file.nextTab" },

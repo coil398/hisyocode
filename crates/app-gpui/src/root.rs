@@ -1690,6 +1690,20 @@ impl RootView {
             "git.login" => self.login_git_host(),
             "folder.open" => self.open_folder_from_palette(),
             "files.toggle" => self.toggle_panel_tab(PanelTab::Files),
+            "diff.nextChange" | "diff.previousChange" => {
+                self.step_diff_change(command == "diff.nextChange");
+                Ok(())
+            }
+            "diff.layout" => {
+                self.fill.prefs.diff_split = !self.fill.prefs.diff_split;
+                self.save_right_panel();
+                Ok(())
+            }
+            "diff.ignoreWhitespace" => {
+                self.fill.prefs.diff_ignore_whitespace = !self.fill.prefs.diff_ignore_whitespace;
+                self.save_right_panel();
+                Ok(())
+            }
             "file.open" => self.open_file_from_palette(),
             "file.close" => {
                 self.close_active_file_tab();

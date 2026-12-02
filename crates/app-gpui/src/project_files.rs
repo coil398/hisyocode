@@ -207,7 +207,7 @@ impl RootView {
         (self.fill.prefs.right_panel.width as f32).clamp(MIN_WIDTH, max_width(chat_width))
     }
 
-    fn save_right_panel(&mut self) {
+    pub(super) fn save_right_panel(&mut self) {
         if self.state_writer.is_some() {
             if let Err(error) = self.save_ui_preferences() {
                 self.last_error = Some(error);

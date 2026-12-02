@@ -497,6 +497,10 @@ pub const CODE_HEADER_H: Rems = text_units(28.);
 pub const COPY_FEEDBACK: Duration = Duration::from_millis(1500);
 pub const CONTROL_SM_H: Rems = text_units(26.);
 pub const CONTROL_H: Rems = text_units(32.);
+/// 差分の1行・ハンク見出し・ファイル見出しの高さ。次の変更への移動がこの値で位置を数える。
+pub const DIFF_LINE_H: Rems = text_units(18.);
+pub const DIFF_HUNK_H: Rems = CONTROL_SM_H;
+pub const DIFF_FILE_H: Rems = text_units(34.);
 pub const ROW_MIN_H: Rems = text_units(44.);
 pub const SIDEBAR_ROW_MIN_H: Rems = text_units(40.);
 pub const PALETTE_W: Pixels = px(512.);

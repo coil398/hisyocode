@@ -262,6 +262,12 @@ pub struct UiPrefs {
     /// ファイル一覧に `.git` と除外フォルダも出す。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub show_hidden_files: bool,
+    /// 差分を左右並べで表示する。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub diff_split: bool,
+    /// 差分で空白だけの違いを隠す。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub diff_ignore_whitespace: bool,
     #[serde(default)]
     pub thread_info: ThreadInfoCard,
 }
@@ -289,6 +295,8 @@ impl Default for UiPrefs {
             last_permissions: BTreeMap::new(),
             right_panel: RightPanel::default(),
             show_hidden_files: false,
+            diff_split: false,
+            diff_ignore_whitespace: false,
             thread_info: ThreadInfoCard::default(),
         }
     }
