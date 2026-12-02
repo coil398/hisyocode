@@ -754,7 +754,10 @@ fn list(supervisor: &Supervisor, home: &Path, args: List) -> Result<Value, Strin
                 }),
         )
     {
-        let last_error = status_info.and_then(|info| last_error(supervisor, home, &meta.thread_id, Some(info)));
+        let last_error = match status_info {
+            Some(info) => last_error(supervisor, home, &meta.thread_id, Some(info)),
+            None => hisyocode_core::events::last_turn_error(home, &meta.thread_id),
+        };
         if append(meta, status, last_error) {
             break;
         }
@@ -794,11 +797,10 @@ fn state_with_error(status: SessionStatus, has_error: bool) -> State {
 }
 
 fn last_error(supervisor: &Supervisor, home: &Path, id: &str, info: Option<&ThreadInfo>) -> Option<String> {
-    let events = if let Some(info) = info {
-        supervisor.events_since(&info.thread_id, 0).ok()?.events
-    } else {
-        hisyocode_core::events::load(home, id).ok()?
+    let Some(info) = info else {
+        return hisyocode_core::events::last_turn_error(home, id);
     };
+    let events = supervisor.events_since(&info.thread_id, 0).ok()?.events;
     let outcome = events.iter().rev().find_map(|entry| match &entry.event {
         AgentEvent::TurnCompleted { outcome, .. } => Some(outcome),
         _ => None,

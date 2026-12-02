@@ -1372,7 +1372,8 @@ mod tests {
         let after_restart = restarted.call(&restarted_read, "thread_list", json!({"workspace":1,"limit":10}));
         let rows = &after_restart["structuredContent"]["threads"];
         let saved = rows.as_array().unwrap().iter().find(|row| row["thread_id"] == failed_id).unwrap_or_else(|| panic!("{after_restart}"));
-        assert!(saved["last_error"].is_null());
+        assert_eq!(saved["state"], "要対応");
+        assert_eq!(saved["last_error"], "x");
         assert_eq!(
             client.call(&read, "thread_stop", json!({"thread_id":id}))["isError"],
             true
