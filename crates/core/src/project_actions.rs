@@ -190,7 +190,8 @@ fn launch_spec(project: &ProjectDirectory, action: &ProjectAction, host: HostOs)
     let location = if host == HostOs::Windows { &project.location } else { &Location::Native };
     location::build_launch(location, &CommandSpec {
         program: action.program.clone(), args: action.args.clone(),
-        cwd: Some(project.cwd.to_string_lossy().into_owned()), env: Vec::new(),
+        cwd: Some(project.cwd.to_string_lossy().into_owned()),
+        env: crate::project_ports::project_env(&crate::sys::home_dir(), project),
     }, host).map_err(|err| err.to_string())
 }
 

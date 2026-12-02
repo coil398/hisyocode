@@ -496,16 +496,21 @@ impl RootView {
     fn spawn_shell_tab(&mut self, project: Option<ProjectTarget>) -> Result<(), String> {
         let key = project.as_ref().map(ProjectTarget::key);
         let id = self.terminal_workers.id();
+        let home = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
         let worker = self.terminal_workers.start(Target::Panel(key.clone(), id), move || {
+            let mut env = Vec::new();
             let (choice, cwd) = match project {
-                Some(ProjectTarget::Local(project)) => (project.shell()?, Some(project.cwd)),
+                Some(ProjectTarget::Local(project)) => {
+                    env = hisyocode_core::project_ports::project_env(&home, &project);
+                    (project.shell()?, Some(project.cwd))
+                }
                 Some(ProjectTarget::Remote { directory, agent, .. }) => {
                     let (io, title) = agent.open_terminal(&directory)?;
                     return Ok((Backend::Project(Box::new(ProjectTerminal::new(io))), Some(Started::Project(title))));
                 }
                 None => hisyocode_core::terminal::home_shell()?,
             };
-            let io = spawn_shell(&choice, cwd.as_deref(), HostOs::current())?;
+            let io = spawn_shell(&choice, cwd.as_deref(), HostOs::current(), &env)?;
             let title = if matches!(choice.location, Location::Wsl { .. }) {
                 choice.label
             } else {

@@ -43,8 +43,9 @@ pub struct WinPty {
 unsafe impl Send for WinPty {}
 
 impl WinPty {
-    pub fn spawn(choice: &ShellChoice, cwd: Option<&Path>) -> Result<Self, String> {
-        let launch = windows_launch_spec(choice, cwd)?;
+    pub fn spawn(choice: &ShellChoice, cwd: Option<&Path>, env: &[(String, String)]) -> Result<Self, String> {
+        let mut launch = windows_launch_spec(choice, cwd)?;
+        launch.env.extend_from_slice(env);
         Self::spawn_launch(&launch, &[])
     }
 

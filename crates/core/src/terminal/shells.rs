@@ -24,7 +24,7 @@ pub fn list_shells(
             let mut seen = Vec::new();
             if let Ok(shell) = std::env::var("SHELL") {
                 if !shell.is_empty() && exists(&shell) {
-                    push_unique(&mut out, &mut seen, native_unix(&shell, "既定"));
+                    push_unique(&mut out, &mut seen, native_unix(&shell, ""));
                 }
             }
             for (path, label) in [("/bin/bash", "bash"), ("/bin/zsh", "zsh"), ("/bin/sh", "sh")] {
@@ -36,6 +36,7 @@ pub fn list_shells(
         HostOs::Windows => {
             for (id, label, program) in [
                 ("pwsh", "pwsh", "pwsh.exe"),
+                ("powershell", "Windows PowerShell", "powershell.exe"),
                 ("cmd", "コマンド プロンプト", "cmd.exe"),
             ] {
                 if exists(program) {
@@ -86,7 +87,7 @@ pub fn home_shell() -> Result<(ShellChoice, Option<std::path::PathBuf>), String>
         wsl.args.extend(["--cd".into(), "~".into()]);
         return Ok((wsl, None));
     }
-    let choice = choices.into_iter().find(|shell| host == HostOs::Unix || shell.id == "pwsh")
+    let choice = choices.into_iter().find(|shell| host == HostOs::Unix || matches!(shell.id.as_str(), "pwsh" | "powershell"))
         .ok_or("シェルがありません")?;
     Ok((choice, Some(crate::sys::home_dir())))
 }
@@ -125,8 +126,8 @@ fn native_unix(program: &str, label: &str) -> ShellChoice {
         .unwrap_or(label)
         .to_string();
     ShellChoice {
+        label: if label.is_empty() { id.clone() } else { label.to_string() },
         id,
-        label: label.to_string(),
         program: program.to_string(),
         args: Vec::new(),
         location: Location::Native,
