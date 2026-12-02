@@ -7,5 +7,11 @@ export RUSTFLAGS="--remap-path-prefix=$HOME=~ --remap-path-prefix=$HOME/.cargo/r
 cargo build --release -p hisyocode -p hisyocode-server --target-dir target/dist
 out=target/dist/pkg && rm -rf "$out" && mkdir -p "$out"
 cp target/dist/release/hisyocode target/dist/release/hisyocode-server LICENSE "$out/"
-tar -C "$out" -czf target/dist/hisyocode-linux-x86_64.tar.gz .
-echo target/dist/hisyocode-linux-x86_64.tar.gz
+case $(uname -m) in
+    x86_64) arch=x86_64 ;;
+    aarch64|arm64) arch=arm64 ;;
+    *) echo "未対応の CPU です: $(uname -m)" >&2; exit 1 ;;
+esac
+archive=target/dist/hisyocode-linux-$arch.tar.gz
+tar -C "$out" -czf "$archive" .
+echo "$archive"

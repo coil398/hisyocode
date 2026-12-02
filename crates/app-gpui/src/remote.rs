@@ -5,7 +5,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use hisyocode_core::agent::location::Location;
@@ -347,6 +347,7 @@ mod tests {
         let history = panel.history_worker.lock().unwrap()
             .apply("pc", vec![window("remote-find", 0, false, events)]);
         assert!(panel.finish_poll(panel.generation, Ok(RemoteSnapshot {
+            app_version: None,
             catalog: None, models: None, history, usage: None,
         }), 0, false));
         let thread = ThreadId("remote-find".into());
@@ -491,6 +492,7 @@ mod tests {
         assert!(panel.finish_poll(
             generation,
             Ok(RemoteSnapshot {
+                app_version: None,
                 catalog: None,
                 models: None,
                 history,
@@ -517,6 +519,7 @@ mod tests {
             worker.apply("pc", vec![replacement])
         };
         let snapshot = RemoteSnapshot {
+            app_version: None,
             catalog: None,
             models: None,
             history,
@@ -540,6 +543,7 @@ mod tests {
         assert!(!relinked.finish_poll(
             generation,
             Ok(RemoteSnapshot {
+                app_version: None,
                 catalog: None,
                 models: None,
                 history: stale,
@@ -767,6 +771,18 @@ impl RemoteAgent {
             .ok_or("つないだ PC が見つかりません")?;
         let agent = Self::new(remote.origin, remote.token);
         agent.call_with_timeout("mcp.call", json!({"scope":scope,"tool":tool,"arguments":args}), Duration::from_secs(45))
+    }
+
+    /// つないだ PC の hisyocode のバージョン。
+    pub(crate) fn app_version(&self) -> Result<String, String> {
+        let value: Value = self.call("app.version", json!({}))?;
+        value.get("version").and_then(Value::as_str).map(str::to_owned).ok_or_else(|| "バージョンが届かない".into())
+    }
+
+    /// つないだ PC の更新を始める。更新があれば新しいバージョンを返す。
+    pub(crate) fn app_update(&self) -> Result<Option<String>, String> {
+        let value: Value = self.call_with_timeout("app.update", json!({}), Duration::from_secs(60))?;
+        Ok(value.get("version").and_then(Value::as_str).map(str::to_owned))
     }
 
     pub fn host_and_locations(&self) -> Result<(String, Vec<Location>), String> {
@@ -1015,6 +1031,8 @@ pub(crate) struct RemotePanel {
     refreshing: bool,
     port_forwards: Arc<Mutex<PortForwards>>,
     next_poll_ms: u64,
+    pub(crate) app_version: Option<String>,
+    pub(crate) updating: Option<Instant>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -1269,6 +1287,7 @@ pub(crate) struct RemotePoll {
 }
 
 pub(crate) struct RemoteSnapshot {
+    app_version: Option<String>,
     catalog: Option<(Vec<ProviderInfo>, Vec<Location>)>,
     models: Option<Result<Option<ModelCatalog>, String>>,
     history: RemoteHistoryDiff,
@@ -1301,7 +1320,9 @@ impl RemotePoll {
             self.agent.call("agent.models", json!({ "after": after, "refresh": refresh }))
         });
         let usage = self.agent.usage().ok();
+        let app_version = self.catalog.then(|| self.agent.app_version().ok()).flatten();
         Ok(RemoteSnapshot {
+            app_version,
             catalog,
             models,
             history: history.apply(&self.remote_id, windows),
@@ -1337,6 +1358,8 @@ impl RemotePanel {
             refreshing: false,
             port_forwards: Arc::default(),
             next_poll_ms: 0,
+            app_version: None,
+            updating: None,
         }
     }
 
@@ -1362,6 +1385,15 @@ impl RemotePanel {
 
     pub fn connected(&self) -> bool {
         matches!(self.state, RemoteState::Connected)
+    }
+
+    /// この PC より古いバージョンで動いているか。
+    pub(crate) fn outdated(&self) -> bool {
+        self.app_version.as_deref().is_some_and(|version| hisyocode_core::release_update::is_older(version, hisyocode_core::version()))
+    }
+
+    pub(crate) fn is_updating(&self) -> bool {
+        self.updating.is_some_and(|at| at.elapsed() < Duration::from_secs(180))
     }
 
     pub fn connection_label(&self) -> &'static str {
@@ -1518,6 +1550,10 @@ impl RemotePanel {
         }
         if let Some(usage) = snapshot.usage {
             self.panel.usage = usage;
+        }
+        if snapshot.app_version.is_some() {
+            self.app_version = snapshot.app_version;
+            self.updating = None;
         }
         if !snapshot.history.removed.is_empty() {
             self.port_forwards.lock().unwrap().retain(|(thread, _), _| !snapshot.history.removed.contains(thread));

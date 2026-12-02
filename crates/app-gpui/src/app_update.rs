@@ -25,8 +25,8 @@ impl Available {
     }
 }
 
-#[derive(Default)]
 pub(super) struct AppUpdate {
+    prefs: release_update::Prefs,
     checked: Option<Instant>,
     requested: Option<bool>,
     available: Option<Available>,
@@ -35,6 +35,39 @@ pub(super) struct AppUpdate {
     error: Option<String>,
     busy: bool,
     installed_source: bool,
+}
+
+impl Default for AppUpdate {
+    fn default() -> Self {
+        Self {
+            prefs: release_update::load_prefs(&hisyocode_core::sys::home_dir()),
+            checked: None,
+            requested: None,
+            available: None,
+            progress: None,
+            phases: None,
+            error: None,
+            busy: false,
+            installed_source: false,
+        }
+    }
+}
+
+impl AppUpdate {
+    pub(super) fn prefs(&self) -> release_update::Prefs {
+        self.prefs
+    }
+
+    /// 設定を保存し、新しい配信先で確認し直す。
+    pub(super) fn set_prefs(&mut self, prefs: release_update::Prefs) -> Result<(), String> {
+        release_update::save_prefs(&hisyocode_core::sys::home_dir(), prefs)?;
+        if prefs.channel != self.prefs.channel {
+            self.checked = None;
+            self.available = None;
+        }
+        self.prefs = prefs;
+        Ok(())
+    }
 }
 
 /// 開発ビルドはソースから更新する。macOS はこの経路を使わない。
@@ -57,6 +90,40 @@ impl RootView {
         }
         self.app_update.requested = Some(install);
         Ok(())
+    }
+
+    pub(crate) fn app_update_prefs(&self) -> release_update::Prefs {
+        self.app_update.prefs()
+    }
+
+    pub(crate) fn set_app_update_prefs(&mut self, prefs: release_update::Prefs) -> Result<(), String> {
+        self.app_update.set_prefs(prefs)
+    }
+
+    /// つないだ PC の hisyocode を更新する。入れ替えと再起動は接続先が行い、再接続でバージョンが変わる。
+    pub(crate) fn update_remote(&mut self, remote_id: String, cx: &mut Context<Self>) {
+        let Some(panel) = self.remotes.iter_mut().find(|panel| panel.remote.id == remote_id) else { return };
+        if panel.is_updating() {
+            return;
+        }
+        panel.updating = Some(Instant::now());
+        let agent = panel.agent();
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_executor().spawn(async move { agent.app_update() }).await;
+            let _ = this.update(cx, |root, cx| {
+                if !matches!(result, Ok(Some(_))) {
+                    if let Some(panel) = root.remotes.iter_mut().find(|panel| panel.remote.id == remote_id) {
+                        panel.updating = None;
+                    }
+                }
+                if let Err(error) = result {
+                    dlog::err("remote.update", &error);
+                    root.last_error = Some(error);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(super) fn drive_app_update(&mut self, cx: &mut Context<Self>) {
@@ -86,6 +153,7 @@ impl RootView {
             None => return,
         };
         let target = state.available.clone();
+        let channel = state.prefs.channel;
         state.busy = true;
         state.error = None;
         state.progress = Some(if install {
@@ -114,7 +182,7 @@ impl RootView {
                         update::check()
                             .map(|source| source.available.then_some(Available::Source(source)))
                     } else {
-                        release_update::check().map(|release| release.map(Available::Release))
+                        release_update::check(channel).map(|release| release.map(Available::Release))
                     }
                 })
                 .await;
@@ -126,8 +194,14 @@ impl RootView {
                 state.checked = Some(Instant::now());
                 match result {
                     Ok(available) => {
+                        let auto = !install
+                            && state.prefs.apply == release_update::Apply::Auto
+                            && matches!(available, Some(Available::Release(_)));
                         state.available = available;
                         state.installed_source = install;
+                        if auto {
+                            state.requested = Some(true);
+                        }
                     }
                     Err(error) => {
                         if install {
@@ -174,18 +248,19 @@ impl RootView {
             Some(Available::Release(release)) => Some(release.html_url.clone()),
             _ => None,
         };
-        let status = state.progress.or(if !updatable() {
-            Some(release_update::UNSUPPORTED)
+        let managed = release_update::managed().map(|name| format!("{name} で更新"));
+        let status = state.progress.map(str::to_owned).or(if !updatable() {
+            Some(managed.unwrap_or_else(|| release_update::UNSUPPORTED.to_owned()))
         } else if state.error.is_some() {
-            Some("確認できません")
+            Some("確認できません".to_owned())
         } else if state.available.is_some() {
             None
         } else if state.installed_source {
-            Some("更新しました")
+            Some("更新しました".to_owned())
         } else if state.checked.is_some() {
-            Some("最新バージョン")
+            Some("最新バージョン".to_owned())
         } else {
-            Some("確認中")
+            Some("確認中".to_owned())
         });
         div()
             .flex()

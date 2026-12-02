@@ -1163,6 +1163,7 @@ fn write_method(method: &str) -> bool {
             | "workspace.worktree"
             | "workspace.scratch"
             | "workspace.remove"
+            | "app.update"
     ) || crate::phone_rpc::PHONE_WRITES.contains(&method)
 }
 

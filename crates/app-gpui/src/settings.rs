@@ -1408,6 +1408,7 @@ fn row_available(root: &RootView, row: SettingsRow) -> bool {
         "listen-address" => !settings.lan_ips.is_empty(),
         "phone-devices" => !data.phone_devices.as_ref().is_ok_and(Vec::is_empty),
         "login-startup" => data.service_supported,
+        "update-channel" | "update-apply" => hisyocode_core::release_update::supported(),
         "project.identity" | "repository" | "project-actions" | "schedule" | "issues" | "settings.resetProject" =>
             root.settings_project_path().is_some(),
         "diff-comments" => project_loaded && !data.comment_lines.is_empty(),
@@ -2628,14 +2629,28 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                 .child(section_label(label, theme))
                 .children(root.remotes.iter().map(|remote| {
                     let id = remote.remote.id.clone();
+                    let state = match (&remote.app_version, remote.is_updating()) {
+                        (_, true) => format!("{} · 更新中", remote.connection_label()),
+                        (Some(version), false) => format!("{} · {version}", remote.connection_label()),
+                        (None, false) => remote.connection_label().to_owned(),
+                    };
+                    let update = remote.outdated() && !remote.is_updating();
+                    let update_id = id.clone();
                     setting_row(
                         remote.remote.name.clone(),
-                        remote.connection_label(),
-                        control_button(format!("remote-unlink-{id}"), "外す", false, theme)
-                            .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
-                                root.last_error = root.unlink_remote(id.clone()).err();
-                                cx.notify();
-                            })),
+                        &state,
+                        div().flex().items_center().gap(SP_2)
+                            .when(update, |row| row.child(
+                                control_button(format!("remote-update-{update_id}"), "更新", false, theme)
+                                    .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
+                                        root.update_remote(update_id.clone(), cx);
+                                    })),
+                            ))
+                            .child(control_button(format!("remote-unlink-{id}"), "外す", false, theme)
+                                .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
+                                    root.last_error = root.unlink_remote(id.clone()).err();
+                                    cx.notify();
+                                }))),
                         theme,
                     )
                 }))
@@ -2713,6 +2728,36 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
             .child(setting_value(env!("CARGO_PKG_VERSION"), theme))
             .child(root.app_update_buttons(theme, cx))
             .into_any_element(),
+        "update-channel" => {
+            use hisyocode_core::release_update::{Channel, Prefs};
+            let current = root.app_update_prefs();
+            let choices = ui::segment_control("settings-update-channel", theme);
+            choices
+                .row([(Channel::Stable, "安定版"), (Channel::Beta, "先行版")].map(|(channel, label)| {
+                    choices
+                        .item(label, label, current.channel == channel, true)
+                        .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
+                            root.last_error = root.set_app_update_prefs(Prefs { channel, ..current }).err();
+                            cx.notify();
+                        }))
+                }))
+                .into_any_element()
+        }
+        "update-apply" => {
+            use hisyocode_core::release_update::{Apply, Prefs};
+            let current = root.app_update_prefs();
+            let choices = ui::segment_control("settings-update-apply", theme);
+            choices
+                .row([(Apply::Notify, "確認して入れる"), (Apply::Auto, "自動で入れる")].map(|(apply, label)| {
+                    choices
+                        .item(label, label, current.apply == apply, true)
+                        .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
+                            root.last_error = root.set_app_update_prefs(Prefs { apply, ..current }).err();
+                            cx.notify();
+                        }))
+                }))
+                .into_any_element()
+        }
         "log-path" => {
             let path = hisyocode_core::dlog::dir();
             let name = path
@@ -4164,7 +4209,7 @@ mod tests {
             (Page::Sharing, &["mcp"]),
             (Page::Data, &["history", "thread.export", "usage", "storage.organize"]),
             (Page::Resources, &["resources"]),
-            (Page::About, &["version", "log-path", "diagnostics.export"]),
+            (Page::About, &["version", "update-channel", "update-apply", "log-path", "diagnostics.export"]),
         ];
         assert_eq!(expected.iter().map(|(page, _)| *page).collect::<Vec<_>>(), Page::ALL);
         let mut all_ids = std::collections::BTreeSet::new();
