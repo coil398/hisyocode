@@ -467,7 +467,7 @@ pub(crate) fn argument_prompt(id: &str) -> Option<(&'static str, &'static str)> 
         "titles.setInstructions" => Some(("titles.setInstructions", "タイトル生成の指示文を入力")),
         "instance.upsert" => Some(("instance.upsert", "id=... provider=... bin=... の形で入力")),
         "instance.remove" => Some(("instance.remove", "削除するインスタンス ID を入力")),
-        "preset.save" => Some(("preset.save", "プリセット名を入力")),
+        "preset.save" => Some(("preset.save", "プリセット名、または 名前=追加の指示 を入力")),
         "preset.apply" => Some(("preset.apply", "プリセット名を入力")),
         "defaults.set" => Some(("defaults.set", "model=... effort=... の形で入力")),
         "job.add" => Some(("job.add", "タイトルと内容を入力")),

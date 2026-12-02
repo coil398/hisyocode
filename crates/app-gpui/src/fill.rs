@@ -275,14 +275,20 @@ impl RootView {
     }
 
     fn save_preset(&mut self) -> Result<(), String> {
-        let name = query(self);
-        let name = if name.trim().is_empty() { "default" } else { name.trim() };
-        let preset = hisyocode_core::presets::Preset {
-            name: name.into(),
-            cwd: self.active_cwd().map(|path| path.display().to_string()).unwrap_or_default(),
-            model: self.current_model_id().unwrap_or_default(),
-            permission: format!("{:?}", self.current_permission()).to_ascii_lowercase(),
+        let raw = query(self);
+        let (name, instructions) = match raw.split_once('=') {
+            Some((name, text)) => (name.trim(), Some(text.trim().to_owned())),
+            None => (raw.trim(), None),
         };
+        let name = if name.is_empty() { "default" } else { name };
+        let mut preset = self.preset_from_choice(name);
+        preset.instructions = instructions.unwrap_or_else(|| {
+            hisyocode_core::presets::list(&home())
+                .into_iter()
+                .find(|row| row.name == name)
+                .map(|row| row.instructions)
+                .unwrap_or_default()
+        });
         self.manual_command("preferences.preset.save", move || {
             let name = preset.name.clone();
             hisyocode_core::presets::upsert(&home(), preset)?;
@@ -297,14 +303,7 @@ impl RootView {
             .find(|row| row.name == name.trim())
             .ok_or("プリセットがありません")?;
         self.open_new_thread()?;
-        if !preset.cwd.is_empty() {
-            let _ = hisyocode_core::presets::touch_folder(&home(), &preset.cwd);
-            self.set_fresh_folder(preset.cwd);
-        }
-        if !preset.model.is_empty() {
-            self.composer.set_model(Some(preset.model));
-            self.composer.effort = None;
-        }
+        self.apply_preset_choice(&preset);
         self.fill.note(format!("プリセットを適用しました: {}", preset.name));
         Ok(())
     }

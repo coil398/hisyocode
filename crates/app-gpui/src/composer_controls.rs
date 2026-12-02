@@ -121,6 +121,7 @@ enum PickerFocus {
 #[derive(Default)]
 pub(super) struct Picker {
     account_profiles: BTreeMap<String, Vec<String>>,
+    presets: Vec<hisyocode_core::presets::Preset>,
     account_target: Option<AccountTarget>,
     /// Display names per provider, keyed by folder name ("" is the default account).
     account_labels: BTreeMap<String, BTreeMap<String, String>>,
@@ -1409,6 +1410,9 @@ impl RootView {
             self.picker.tab = self.composer_provider();
             self.settings.data_generation += 1;
             self.picker.auto_favorites = self.new_composer();
+            if self.new_composer() {
+                self.picker.presets = hisyocode_core::presets::list(&hisyocode_core::sys::home_dir());
+            }
             if let Some(group) = self.current_model().zip(self.composer_provider())
                 .and_then(|(model, provider)| model_group(model, &provider))
             {
@@ -2050,6 +2054,57 @@ impl RootView {
         self.new_thread.provider.as_ref().and_then(|provider| self.composer_catalog().get(provider.as_str(), &self.composer_location()))
             .is_none_or(|entry| entry.state == model_catalog::ModelState::Loading
                 || entry.models.iter().any(|model| model.matches_id(id)))
+    }
+
+    /// いま選んでいる設定を、名前を付けたプリセットにする。
+    pub(crate) fn preset_from_choice(&self, name: &str) -> hisyocode_core::presets::Preset {
+        let speed = self.fresh_speed().or(self.composer.service_tier);
+        hisyocode_core::presets::Preset {
+            name: name.into(),
+            cwd: self.active_cwd().map(|path| path.display().to_string()).unwrap_or_default(),
+            provider: self.composer_provider().map(|id| id.0).unwrap_or_default(),
+            model: self.current_model_id().unwrap_or_default(),
+            effort: self.chosen_effort().unwrap_or_default(),
+            speed: speed.map(|speed| format!("{speed:?}").to_ascii_lowercase()).unwrap_or_default(),
+            permission: format!("{:?}", self.current_permission()).to_ascii_lowercase(),
+            instructions: String::new(),
+        }
+    }
+
+    /// 新しいスレッドの入力欄へプリセットの設定を一度に反映する。
+    pub(crate) fn apply_preset_choice(&mut self, preset: &hisyocode_core::presets::Preset) {
+        if !preset.cwd.is_empty() {
+            let _ = hisyocode_core::presets::touch_folder(&hisyocode_core::sys::home_dir(), &preset.cwd);
+            self.set_fresh_folder(preset.cwd.clone());
+        }
+        if !preset.provider.is_empty() && self.composer_provider().map(|id| id.0) != Some(preset.provider.clone()) {
+            let provider = ProviderId(preset.provider.clone());
+            self.new_thread.account_profile = self.new_thread.provider_accounts.get(provider.as_str()).cloned().flatten();
+            self.new_thread.provider = Some(provider);
+        }
+        self.composer.set_model((!preset.model.is_empty()).then(|| preset.model.clone()));
+        self.composer.effort = (!preset.effort.is_empty()).then(|| parse_reasoning_effort(preset.effort.clone()));
+        self.composer.service_tier = match preset.speed.as_str() {
+            "normal" => Some(CodexSpeed::Normal),
+            "priority" => Some(CodexSpeed::Priority),
+            "ultrafast" => Some(CodexSpeed::Ultrafast),
+            _ => None,
+        };
+        let permission = match preset.permission.as_str() {
+            "autoedits" => Some(PermissionMode::AutoEdits),
+            "autoreview" => Some(PermissionMode::AutoReview),
+            "auto" => Some(PermissionMode::Auto),
+            "fullaccess" => Some(PermissionMode::FullAccess),
+            "supervised" => Some(PermissionMode::Supervised),
+            _ => None,
+        };
+        if let Some(mode) = permission.filter(|mode| self.composer_permissions().contains(mode)) {
+            self.composer.permission = mode;
+        }
+        if !preset.instructions.is_empty() {
+            self.composer.set_draft(preset.instructions.clone());
+        }
+        self.remember_fresh_choice();
     }
 
     fn remember_fresh_choice(&mut self) {

@@ -4,15 +4,25 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Preset {
     pub name: String,
     #[serde(default)]
     pub cwd: String,
     #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
     pub model: String,
     #[serde(default)]
+    pub effort: String,
+    /// Codex の速度（normal / priority / ultrafast）。空は既定。
+    #[serde(default)]
+    pub speed: String,
+    #[serde(default)]
     pub permission: String,
+    /// 適用したとき入力欄に入る追加の指示。
+    #[serde(default)]
+    pub instructions: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,20 +63,10 @@ pub fn upsert(home: &Path, preset: Preset) -> Result<Vec<Preset>, String> {
         return Err("名前がありません".into());
     }
     let mut store = load(home);
-    if let Some(existing) = store.presets.iter_mut().find(|row| row.name == name) {
-        *existing = Preset {
-            name: name.to_string(),
-            cwd: preset.cwd,
-            model: preset.model,
-            permission: preset.permission,
-        };
-    } else {
-        store.presets.push(Preset {
-            name: name.to_string(),
-            cwd: preset.cwd,
-            model: preset.model,
-            permission: preset.permission,
-        });
+    let preset = Preset { name: name.to_string(), ..preset };
+    match store.presets.iter_mut().find(|row| row.name == preset.name) {
+        Some(existing) => *existing = preset,
+        None => store.presets.push(preset),
     }
     save(home, &store)?;
     Ok(store.presets)
@@ -123,6 +123,7 @@ mod tests {
                 cwd: "/tmp/docs".into(),
                 model: "opus".into(),
                 permission: "supervised".into(),
+                ..Preset::default()
             },
         )
         .unwrap();
@@ -133,12 +134,16 @@ mod tests {
                 cwd: "/tmp/docs2".into(),
                 model: "sonnet".into(),
                 permission: "auto".into(),
+                effort: "high".into(),
+                instructions: "短く".into(),
+                ..Preset::default()
             },
         )
         .unwrap();
         let listed = list(&home);
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].cwd, "/tmp/docs2");
+        assert_eq!((listed[0].effort.as_str(), listed[0].instructions.as_str()), ("high", "短く"));
         touch_folder(&home, "/tmp/a").unwrap();
         touch_folder(&home, "/tmp/b").unwrap();
         touch_folder(&home, "/tmp/a").unwrap();

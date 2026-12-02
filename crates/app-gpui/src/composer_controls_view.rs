@@ -772,6 +772,17 @@ impl RootView {
                                             .flex_shrink_0().min_w_0()
                                             .children(crate::ui::provider_logo(id.as_str(), SP_4))
                                             .child(crate::theme::single_line(label.to_owned()).flex_1().min_w_0())
+                                    })))
+                                .when(!self.picker.presets.is_empty(), |pane| pane
+                                    .child(crate::ui::section_heading("プリセット", theme))
+                                    .children(self.picker.presets.iter().cloned().enumerate().map(|(index, preset)| {
+                                        let label = preset.name.clone();
+                                        crate::ui::menu_row(("model-preset", index), None, label, false, true, theme)
+                                            .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                                                root.apply_preset_choice(&preset);
+                                                root.focus_composer();
+                                                cx.notify();
+                                            }))
                                     })))),
                         )
                     })
