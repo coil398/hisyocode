@@ -1531,12 +1531,15 @@ fn approval_from_tool(id: String, turn_id: String, tool: &Value) -> ApprovalRequ
     } else {
         Some(bound(title, DETAIL_MAX_BYTES))
     };
+    let diff = tool.get("content").and_then(super::approval_diff::from_acp_content);
     ApprovalRequest {
         id,
         turn_id,
         item_id,
         kind,
         detail,
+        reason: None,
+        diff,
     }
 }
 

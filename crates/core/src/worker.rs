@@ -459,7 +459,7 @@ mod tests {
                         kind: ApprovalKind::Other {
                             summary: "fixture".into(),
                         },
-                        detail: None,
+                        detail: None, reason: None, diff: None,
                     },
                 },
                 AgentEvent::ApprovalResolved {

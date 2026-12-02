@@ -8312,6 +8312,27 @@ impl RootView {
                     .when_some(full_command, |body, command| body.tooltip(crate::theme::tooltip(command.to_owned())))
                     .child(session_list::stacked_text(&body, theme, None)),
             );
+        let reason = request.and_then(|request| request.reason.as_deref());
+        let diff = request.and_then(|request| request.diff.as_deref());
+        if let Some(reason) = reason {
+            dock = dock.child(div().id("approval-reason").min_w_0().w_full().px_1()
+                .text_size(crate::theme::TEXT_XS).text_color(rgb(theme.fg[1]))
+                .child(SharedString::from(reason.to_owned())));
+        }
+        if let Some(diff) = diff {
+            dock = dock.child(div().id("approval-diff").debug_selector(|| "approval-diff".into())
+                .min_w_0().w_full().max_h(px(220.)).overflow_y_scroll().rounded(crate::theme::R_SM)
+                .border_1().border_color(rgb(theme.line)).bg(rgb(theme.log))
+                .font_family(crate::theme::font_mono()).text_size(crate::theme::TEXT_XS)
+                .children(diff.lines().map(|line| {
+                    let mark = line.chars().next();
+                    div().px_2().whitespace_nowrap().min_w_full()
+                        .when(mark == Some('+'), |row| row.bg(Theme::mix(theme.success, theme.card, 13)))
+                        .when(mark == Some('-'), |row| row.bg(Theme::mix(theme.danger, theme.card, 13)))
+                        .when(line.starts_with("@@"), |row| row.text_color(rgb(theme.fg[1])))
+                        .child(SharedString::from(line.to_owned()))
+                })));
+        }
         if let Some((approval_id, question, multi, chosen, options)) = question_options {
             let hint = if multi { "複数選べます。選んで「送信」。ほかの答えは入力欄に書いてください" } else { "選ぶと答えます。ほかの答えは入力欄に書いて「送信」" };
             dock = dock.child(div().flex().flex_col()
@@ -13526,7 +13547,7 @@ mod tests {
                 command: format!("ls {}", "/長いパス\n".repeat(50)),
                 cwd: "/tmp/example".into(),
             },
-            detail: None,
+            detail: None, reason: None, diff: None,
         }));
         (live, child)
     }
@@ -13840,7 +13861,7 @@ mod tests {
             let _ = events.send(AgentEvent::Approval { request: ApprovalRequest {
                 id: "ask".into(), turn_id: "turn".into(), item_id: None,
                 kind: ApprovalKind::UserInput { prompt: "どの形式？\nどの節を入れる？".into(), questions },
-                detail: None,
+                detail: None, reason: None, diff: None,
             } });
             Ok(Box::new(QuestionLive(self.0.clone(), events)))
         }
@@ -14976,7 +14997,7 @@ mod tests {
                     },
                     AgentEvent::Approval { request: ApprovalRequest {
                         id: "compact-gate".into(), turn_id: "compact".into(),
-                        item_id: None, kind: ApprovalKind::Other { summary: "hold compaction".into() }, detail: None,
+                        item_id: None, kind: ApprovalKind::Other { summary: "hold compaction".into() }, detail: None, reason: None, diff: None,
                     } },
                     AgentEvent::TurnCompleted { turn_id: "compact".into(), outcome: outcome.clone() },
                 ],

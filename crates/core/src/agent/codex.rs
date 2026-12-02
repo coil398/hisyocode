@@ -1491,12 +1491,21 @@ fn approval_request(id: &str, method: &str, params: &Value) -> ApprovalRequest {
             None,
         ),
     };
+    let diff = (method == "applyPatchApproval")
+        .then(|| params.get("fileChanges").and_then(super::approval_diff::from_file_changes))
+        .flatten();
+    let reason = reason
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(|text| bound(text, DETAIL_MAX_BYTES));
     ApprovalRequest {
         id: id.to_string(),
         turn_id,
         item_id,
         kind,
         detail,
+        reason,
+        diff,
     }
 }
 

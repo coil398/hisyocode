@@ -16,6 +16,7 @@ mod supervisor;
 pub mod codex;
 pub mod claude;
 mod claude_commands;
+mod approval_diff;
 pub mod acp;
 mod acp_config;
 pub mod opencode;
@@ -384,6 +385,12 @@ pub struct ApprovalRequest {
     pub item_id: Option<String>,
     pub kind: ApprovalKind,
     pub detail: Option<String>,
+    /// 提供元が示した理由。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// 変更内容。`@@` の見出しと `+` `-` ` ` で始まる行。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

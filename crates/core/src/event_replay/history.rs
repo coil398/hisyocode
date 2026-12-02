@@ -842,7 +842,7 @@ mod tests {
                             cwd: "/tmp".into(),
                         },
                         turn_id: turn_id.clone(),
-                        detail: None,
+                        detail: None, reason: None, diff: None,
                     },
                 });
             }
