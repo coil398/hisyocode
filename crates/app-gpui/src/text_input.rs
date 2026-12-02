@@ -3833,6 +3833,7 @@ mod tests {
                 let _ = root.composer.take_sent();
             });
             assert!(!view.update(cx, |root, cx| root.on_text_edit_key("ctrl-z", window, cx)));
+            assert!(view.update(cx, |root, cx| root.on_text_edit_key("ctrl-shift-z", window, cx)));
         });
     }
 }
