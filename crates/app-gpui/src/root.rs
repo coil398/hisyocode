@@ -4715,7 +4715,9 @@ impl RootView {
                         .children(session.and_then(|session| crate::ui::provider_logo(
                             session_list::runtime_name(&session.agent), px(14.),
                         ))))
-                    .child(crate::theme::single_line(title).flex_1()
+                    .child(crate::theme::single_line(title.clone()).flex_1()
+                        .id(SharedString::from(format!("thread-title-{}", key.0)))
+                        .tooltip(crate::theme::tooltip(title))
                         .debug_selector(|| format!("thread-title-{}", key.0))
                         .text_size(crate::theme::TEXT_SM)
                         .font_weight(if unread { gpui::FontWeight::SEMIBOLD }
