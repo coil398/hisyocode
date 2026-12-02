@@ -85,6 +85,7 @@ const TOOLS: [Tool; 9] = [
 fn schema(name: &str) -> Value {
     let thread = json!({"type":"string", "description":"thread_list / thread_launch の thread_id"});
     let limit = json!({"type":"integer","minimum":1,"maximum":200});
+    let from = json!({"type":"string","description":"送り主の名前。受け手に依頼の送り主として伝わる"});
     let (properties, required) = match name {
         "thread_list" => (
             json!({
@@ -114,12 +115,12 @@ fn schema(name: &str) -> Value {
                 "account":{"type":"string","description":"アカウント名。空文字で既定アカウント。省略時は親スレッド、なければ同じプロバイダーで前回使ったアカウント、なければ設定の既定"},
                 "parent_thread_id":{"type":"string","description":"このスレッドと同じアカウントで起動する。account を指定したときはそちらを使う"},
                 "permission_mode":{"enum":["supervised","auto_edits","auto_review","auto","full_access"],"description":"auto_review は Codex 専用"},
-                "prompt":{"type":"string","minLength":1}
+                "prompt":{"type":"string","minLength":1}, "from":from
             }),
             &["provider", "prompt"][..],
         ),
         "thread_send" => (
-            json!({"thread_id":thread, "prompt":{"type":"string","minLength":1}}),
+            json!({"thread_id":thread, "prompt":{"type":"string","minLength":1}, "from":from}),
             &["thread_id", "prompt"][..],
         ),
         "thread_wait" => (
@@ -335,6 +336,8 @@ struct Launch {
     permission_mode: Option<LaunchPermission>,
     prompt: String,
     #[serde(default)]
+    from: Option<String>,
+    #[serde(default)]
     additional_folders: Vec<String>,
 }
 
@@ -358,6 +361,16 @@ struct Read {
 struct SendPrompt {
     thread_id: String,
     prompt: String,
+    #[serde(default)]
+    from: Option<String>,
+}
+
+/// 送り主の名前があれば、受け手に分かるよう本文の先頭に付ける。
+fn with_sender(prompt: String, from: Option<&str>) -> String {
+    match from.map(str::trim).filter(|name| !name.is_empty()) {
+        Some(name) => format!("[{name} からの依頼]\n{prompt}"),
+        None => prompt,
+    }
 }
 #[derive(Deserialize)]
 struct Wait {
@@ -526,11 +539,12 @@ fn call(
         "thread_read" => read(supervisor, home, parse(args)?),
         "thread_launch" => launch(supervisor, home, scope, parse(args)?),
         "thread_send" => {
-            let SendPrompt { thread_id, prompt } = parse(args)?;
+            let SendPrompt { thread_id, prompt, from } = parse(args)?;
             let thread_id = ThreadId(thread_id);
             if prompt.trim().is_empty() {
                 return Err("メッセージを入力".into());
             }
+            let prompt = with_sender(prompt, from.as_deref());
             let info = live_thread(supervisor, &thread_id);
             let meta = supervisor.start_meta(&thread_id);
             if info.as_ref().is_none_or(|info| info.status.is_exited()) {
@@ -817,7 +831,7 @@ fn launch(
     supervisor: &Supervisor,
     home: &Path,
     scope: Scope,
-    args: Launch,
+    mut args: Launch,
 ) -> Result<Value, String> {
     let permission = match args.permission_mode.unwrap_or(LaunchPermission::Supervised) {
         LaunchPermission::Supervised => PermissionMode::Supervised,
@@ -852,6 +866,7 @@ fn launch(
     if cwd.as_os_str().is_empty() || args.prompt.trim().is_empty() {
         return Err("フォルダとメッセージを入力".into());
     }
+    args.prompt = with_sender(std::mem::take(&mut args.prompt), args.from.as_deref());
     let provider = ProviderId(args.provider);
     if permission == PermissionMode::Supervised {
         require_approvals(supervisor, &provider)?;
@@ -992,6 +1007,16 @@ fn resumed_permission(scope: Scope, saved: Option<PermissionMode>) -> Permission
     match (scope, saved) {
         (Scope::Full, Some(mode @ (PermissionMode::Auto | PermissionMode::AutoReview))) => mode,
         _ => PermissionMode::Supervised,
+    }
+}
+
+#[cfg(test)]
+mod sender_tests {
+    #[test]
+    fn sender_name_prefixes_the_prompt() {
+        assert_eq!(super::with_sender("やって".into(), Some("Claude")), "[Claude からの依頼]\nやって");
+        assert_eq!(super::with_sender("やって".into(), Some(" ")), "やって");
+        assert_eq!(super::with_sender("やって".into(), None), "やって");
     }
 }
 
