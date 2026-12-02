@@ -38,6 +38,7 @@ pub(super) struct ProjectGit {
     list: DiffList,
     comment: Option<(ProjectDirectory, PathBuf, u32)>,
     summary: Option<(DiffTab, String)>,
+    selected_tab: Option<DiffTab>,
 }
 
 const PATCH_PAGE_LINES: usize = 160;
@@ -66,6 +67,7 @@ impl ProjectGit {
 
     fn clear_diff(&mut self) {
         self.summary = None;
+        self.selected_tab = None;
         self.revision += 1;
         self.files_revision += 1;
         self.files = None;
@@ -481,6 +483,7 @@ impl RootView {
         };
         let tabs = crate::ui::tabs("diff-tabs", theme);
         let summary = self.project_git.summary.as_ref();
+        let selected_tab = self.project_git.selected_tab.unwrap_or(DiffTab::Turn);
         div().id("diff-panel").flex().flex_col().flex_1().min_h_0().min_w_0()
             .when(!self.terminal_remote(), |panel| panel.child(div().flex().flex_wrap().items_center().gap(theme::SP_1)
                 .px(theme::SP_3).py(theme::SP_2).flex_shrink_0()
@@ -488,9 +491,10 @@ impl RootView {
                     (DiffTab::Turn, "ターンの差分"),
                     (DiffTab::Branch, "ブランチを比較"),
                 ].map(|(tab, label)| {
-                    tabs.item(label, label, summary.is_some_and(|(selected, _)| *selected == tab), true)
+                    tabs.item(label, label, selected_tab == tab, true)
                         .debug_selector(move || format!("diff-tab-{label}"))
                         .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                            root.project_git.selected_tab = Some(tab);
                             let result = match tab {
                                 DiffTab::Turn => root.turn_diff_summary(),
                                 DiffTab::Branch => root.branch_compare_summary(),
