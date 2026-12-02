@@ -1014,6 +1014,16 @@ pub fn cli_args(params: &StartParams) -> Vec<String> {
         "--allow-dangerously-skip-permissions".into(),
     ];
     args.extend(params.additional_folders.iter().flat_map(|dir| ["--add-dir".into(), dir.clone()]));
+    #[cfg(target_os = "macos")]
+    if matches!(params.location, Location::Native) {
+        // macOS can attribute a shell tool or a delegated worker's filesystem reads to hisyocode.
+        args.extend(["--append-system-prompt".into(), concat!(
+            "Start file searches in the current workspace and explicitly selected folders. ",
+            "Do not recursively search the home directory, the entire disk, or other broad roots to find a file. ",
+            "If the user asks you to work with a file outside the workspace, use its exact path or the smallest relevant folder. ",
+            "Pass the same search scope to delegated Codex workers and other subagents."
+        ).into()]);
+    }
     args.push("--permission-mode".into());
     args.push(permission_wire(&params.permission_mode).into());
     if let Some(model) = &params.model {
@@ -2838,6 +2848,9 @@ mod tests {
         assert!(args.windows(2).any(|w| w == ["--permission-mode", "acceptEdits"]));
         assert!(args.windows(2).any(|w| w == ["--model", "claude-test"]));
         assert!(args.windows(2).any(|w| w == ["--effort", "high"]));
+        #[cfg(target_os = "macos")]
+        assert!(args.windows(2).any(|w| w[0] == "--append-system-prompt"
+            && w[1].contains("delegated Codex workers")));
 
         let mut resume = sample_start("/tmp/example");
         resume.resume_native_id = Some("sess-1".into());
