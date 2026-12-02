@@ -75,7 +75,7 @@ impl RootView {
             return Err("取得中です".into());
         }
         if self.voice_model_installed(size) {
-            return Err("取得済みです".into());
+            return Err("もう取得しています".into());
         }
         let progress = Arc::new(model::Progress::default());
         let outcome: Outcome<()> = Arc::default();

@@ -71,6 +71,8 @@ cat > "$contents/Info.plist" <<EOF
     <string>$version</string>
     <key>CFBundleVersion</key>
     <string>$version</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>音声入力で話した内容を文字にするために使います</string>
 </dict>
 </plist>
 EOF

@@ -34,6 +34,18 @@ fn install_line(source: Source) -> String {
     }
 }
 
+/// cmd へ引数を分けて渡す。内側の二重引用符は cmd が解かないので使わない。
+fn windows_args(source: Source, login: &provider_login::LoginCmd) -> Vec<String> {
+    let Source::Npm(package) = source else {
+        return Vec::new();
+    };
+    ["/C", "npm", "install", "-g", package, "&&", login.program.as_str()]
+        .into_iter()
+        .map(str::to_owned)
+        .chain(login.args.iter().cloned())
+        .collect()
+}
+
 /// 導入してそのままログインまで進める端末のコマンド。
 pub fn launch(kind: ProviderLogin, place: &Location, cwd: &Path) -> Result<LaunchSpec, String> {
     let windows = cfg!(windows) && matches!(place, Location::Native);
@@ -41,10 +53,10 @@ pub fn launch(kind: ProviderLogin, place: &Location, cwd: &Path) -> Result<Launc
     let login = provider_login::login_cmd(kind);
     match place {
         Location::Native => {
-            let script = format!("{} && {}", install_line(source), provider_login::terminal_command(&login));
             let (program, args) = if windows {
-                ("cmd".to_owned(), vec!["/C".to_owned(), script])
+                ("cmd".to_owned(), windows_args(source, &login))
             } else {
+                let script = format!("{} && {}", install_line(source), provider_login::terminal_command(&login));
                 ("sh".to_owned(), vec!["-c".to_owned(), script])
             };
             Ok(LaunchSpec { program, args, cwd: Some(cwd.to_path_buf()), env: Vec::new() })
@@ -74,6 +86,17 @@ mod tests {
         assert!(installable(ProviderLogin::Claude, &Location::Native));
         assert!(!installable(ProviderLogin::Grok, &Location::Native));
         assert!(launch(ProviderLogin::Grok, &Location::Native, Path::new("/tmp")).is_err());
+    }
+
+    #[test]
+    fn windows_passes_cmd_separate_arguments_without_inner_quotes() {
+        let login = provider_login::login_cmd(ProviderLogin::Claude);
+        let args = windows_args(Source::Npm("@anthropic-ai/claude-code"), &login);
+        assert_eq!(
+            args,
+            ["/C", "npm", "install", "-g", "@anthropic-ai/claude-code", "&&", login.program.as_str(), "auth", "login"]
+        );
+        assert!(args.iter().all(|arg| !arg.contains('"')));
     }
 
     #[test]

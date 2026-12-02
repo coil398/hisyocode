@@ -137,14 +137,23 @@ impl RootView {
         menu
     }
 
-    /// 公式 CLI で会話を再開するコマンド。他の PC の会話にはない。
+    /// 公式 CLI で会話を再開するコマンド。他の PC の会話と、既定以外のアカウントの会話にはない。
     pub(super) fn resume_command(&self, key: &ThreadKey, with_cwd: bool) -> Option<String> {
         if key.0.starts_with('@') {
             return None;
         }
         let session = self.sidebar_session(key)?;
+        if self.thread_account_profile(session).is_some() {
+            return None;
+        }
         let cwd = session.cwd.as_deref().filter(|_| with_cwd);
-        hisyocode_core::thread_details::resume_command(session.agent.runtime_name(), &session.id.0, cwd)
+        let home = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
+        let native = hisyocode_core::event_replay::native_session_id(&home, &session.id.0);
+        hisyocode_core::thread_details::resume_command(
+            session.agent.runtime_name(),
+            native.as_deref().unwrap_or(&session.id.0),
+            cwd,
+        )
     }
 
     /// 会話の作業フォルダーで新しい端末を開き、再開コマンドを実行する。
@@ -821,6 +830,28 @@ mod tests {
         view.read_with(cx, |root, _| {
             assert!(root.last_error.as_deref().unwrap().starts_with("「別の会話」を書き出せなかった"));
             assert_eq!(root.last_thread_export.as_ref(), Some(&saved));
+        });
+    }
+
+    #[gpui::test]
+    fn resume_command_uses_the_native_session_id(cx: &mut gpui::TestAppContext) {
+        let home = tempfile::tempdir().unwrap();
+        let view = cx.new(|_| {
+            let mut root = RootView::with_sessions(vec![
+                super::super::tests::session("h-resume", "会話", TurnStatus::Completed),
+            ]);
+            root.term_base = Some(home.path().to_owned());
+            root
+        });
+        view.read_with(cx, |root, _| {
+            let key = ThreadKey::of(&root.list.sessions[0]);
+            let id = root.list.sessions[0].id.0.clone();
+            let agent = root.list.sessions[0].agent.runtime_name().to_owned();
+            hisyocode_core::event_replay::save_meta(home.path(), &hisyocode_core::event_replay::ThreadMeta {
+                account_profile: None, thread_id: id.clone(), agent, cwd: None, location: None, title: None,
+                native_session_id: Some("native-123".into()), model: None, parent: None,
+            }).unwrap();
+            assert_eq!(root.resume_command(&key, false).as_deref(), Some("codex resume native-123"));
         });
     }
 

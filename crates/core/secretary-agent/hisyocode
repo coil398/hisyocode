@@ -152,7 +152,7 @@ def mcp_call(tool, arguments):
         with urllib.request.urlopen(req, timeout=60) as r:
             res = json.loads(r.read())
     except urllib.error.URLError as e:
-        fail("hisyocode に接続できません: %s" % e)
+        fail("hisyocode に接続できませんでした: %s" % e)
     if "error" in res:
         fail(res["error"].get("message", "失敗しました"))
     out = res["result"]
@@ -218,14 +218,15 @@ def wait_thread(thread_id, after_seq, as_json, timeout):
         print(json.dumps(result, ensure_ascii=False, indent=2))
     else:
         if reason in ("approval", "question"):
-            print("許可待ちです: hisyocode permit で応じてください (%s)" % thread_id, file=sys.stderr)
+            print("許可を求めています。hisyocode permit で答えてください (%s)" % thread_id, file=sys.stderr)
         elif reason == "timeout":
             print("まだ実行中です: hisyocode wait %s" % thread_id, file=sys.stderr)
         elif w.get("last_error"):
             print(w["last_error"], file=sys.stderr)
         if reply:
             print(reply)
-    sys.exit(0 if reason in ("turn_end", "exited") and not w.get("last_error") else 2)
+    done = reason == "turn_end" or (reason == "exited" and bool(reply))
+    sys.exit(0 if done and not w.get("last_error") else 2)
 
 
 def run_cmd(args):

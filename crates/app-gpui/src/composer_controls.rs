@@ -2102,7 +2102,13 @@ impl RootView {
             self.composer.permission = mode;
         }
         if !preset.instructions.is_empty() {
-            self.composer.set_draft(preset.instructions.clone());
+            let draft = self.composer.draft.trim_end();
+            let text = if draft.is_empty() {
+                preset.instructions.clone()
+            } else {
+                format!("{}\n{draft}", preset.instructions)
+            };
+            self.composer.set_draft(text);
         }
         self.remember_fresh_choice();
     }
