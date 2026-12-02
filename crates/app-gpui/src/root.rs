@@ -1036,6 +1036,7 @@ impl RootView {
     pub(crate) fn set_conversation_font(&mut self, code: bool, family: &str, cx: &mut Context<Self>) {
         let target = if code { &mut self.fill.prefs.code_font } else { &mut self.fill.prefs.body_font };
         *target = family.to_owned();
+        crate::theme::remeasure_text_rows(&self.detail_list, 1.);
         if self.desktop_services {
             self.last_error = self.save_ui_preferences().err();
         }

@@ -427,11 +427,11 @@ impl RootView {
     ) -> gpui::Stateful<gpui::Div> {
         let interrupt = !ready && !pending && !self.new_composer() && self.progress_turn().is_some();
         let (glyph, tooltip, command) = if pending {
-            (Icon::LoaderCircle, "送信中".to_owned(), "composer.send")
+            (Icon::LoaderCircle, "送信中", "composer.send")
         } else if interrupt {
-            (Icon::Square, "止める".to_owned(), "thread.interrupt")
+            (Icon::Square, "止める", "thread.interrupt")
         } else {
-            (Icon::ArrowUp, format!("送信 · {}", keys::plus("Enter")), "composer.send")
+            (Icon::ArrowUp, "送信", "composer.send")
         };
         let enabled = ready || interrupt;
         let variant = if ready { ButtonVariant::Primary } else { ButtonVariant::Ghost };
@@ -440,7 +440,7 @@ impl RootView {
             .size(CONTROL_SM_H + crate::theme::text_units(f32::from(crate::theme::SP_HALF)))
             .flex_shrink_0().px_0().rounded(R_FULL)
             .when(!enabled, |button| button.bg(rgb(theme.bg[2])).opacity(1.))
-            .tooltip(crate::theme::tooltip(tooltip))
+            .tooltip(crate::theme::command_tooltip(tooltip.into(), command))
             .child(crate::ui::surface_motion(
                 (if pending { "sending" } else if interrupt { "stop" } else { "send" }, usize::from(ready)),
                 icon(glyph, SP_4, color), MOTION_FAST, px(0.),
@@ -925,7 +925,7 @@ impl RootView {
                                         )),
                                 )
                             })
-                            .children(shortcut.map(|key| subdued(key.clone(), theme))),
+                            .children(shortcut.map(|key| crate::ui::kbd_badge(key.clone(), theme))),
                     )
                     .when(!enabled, |row| row.opacity(0.48))
                     .when(enabled, |button| {
