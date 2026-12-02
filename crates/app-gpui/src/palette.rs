@@ -144,11 +144,6 @@ impl Palette {
             .min_h_0().overflow_y_scroll().track_scroll(scroll)
             .when(!self.items.is_empty(), |rows| {
                 rows.p(SP_1).max_h(if complete > px(0.) { complete } else { max_height })
-            })
-            .when(self.items.is_empty() && self.search_complete, |rows| {
-                rows.child(ui::empty_message(
-                    (!self.query.trim().is_empty()).then(|| "見つかりません".into()), theme,
-                ).pb(SP_3))
             });
         let generation = self.generation;
         for (index, item) in self.items.iter().enumerate() {
