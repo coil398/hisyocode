@@ -349,7 +349,7 @@ async function run() {
           return node.scrollLeft > 0 && document.documentElement.scrollWidth === 390;
         }));
         await transcript.getByRole("button", { name: "コピー", exact: true }).click();
-        await transcript.getByRole("button", { name: "コピーした", exact: true }).waitFor();
+        await transcript.getByRole("button", { name: "コピーしました", exact: true }).waitFor();
       }
       await page.locator("#back").click();
       await page.locator('[data-thread="opencode/permission"]').first().click();

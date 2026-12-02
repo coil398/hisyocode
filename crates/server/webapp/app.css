@@ -778,7 +778,7 @@ dialog.sheet:not(.new-thread)::before {
 .settings-row textarea { resize: vertical; }
 .segment { display: flex; max-inline-size: 100%; margin-inline-start: auto; gap: var(--sp-half); }
 .segment button { flex: 1 1 auto; border-color: transparent; background: none; color: var(--fg-secondary); font-weight: 400; }
-.segment button[aria-checked="true"] { background: var(--bg-elevated); color: var(--fg-primary); font-weight: 600; }
+.segment button:is([aria-checked="true"], [aria-selected="true"]) { background: var(--bg-elevated); color: var(--fg-primary); font-weight: 600; }
 .settings-switch {
   position: relative;
   display: grid;
@@ -1093,4 +1093,39 @@ dialog.sheet:not(.new-thread)::before {
   @media (forced-colors: active) {
     .shimmer { background: none !important; color: CanvasText !important; animation: none !important; }
   }
+}
+
+.file-link { min-height: 0; padding: 0; border: 0; background: none; color: var(--accent); font: var(--text-xs) var(--mono); text-align: start; overflow-wrap: anywhere; }
+.work-sheet[open] { display: flex; flex-direction: column; height: min(calc(var(--viewport-height, 100dvh) - var(--sp-8)), 44rem); }
+.work-sheet .dialog-heading { flex: none; }
+.work-sheet .dialog-heading h2 { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.workspace-actions { display: flex; gap: var(--sp-1); }
+.work-sheet > .segment { flex: none; margin: var(--sp-2) var(--sp-4) 0; }
+.work-sheet > .segment button { flex: 1; }
+.work-sheet > .error { flex: none; margin: var(--sp-2) var(--sp-4) 0; width: auto; }
+.work-sheet .dialog-body { flex: 1; min-height: 0; overflow: auto; display: flex; flex-direction: column; gap: var(--sp-2); }
+.workspace-list { display: flex; flex-direction: column; }
+.workspace-row { display: flex; align-items: center; gap: var(--sp-2); min-height: var(--touch-target); padding: var(--sp-1) var(--sp-2); border: 0; border-radius: var(--r-sm); background: none; color: var(--fg-primary); text-align: start; text-decoration: none; font-weight: 400; }
+.workspace-row > span:not(.muted) { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.workspace-row .icon { flex: none; color: var(--fg-muted); }
+.workspace-change { min-height: var(--control-h); }
+.workspace-text { margin: 0; padding: var(--sp-2); border-radius: var(--r-sm); background: var(--bg-elevated); overflow: auto; white-space: pre; overflow-wrap: normal; flex: 1; min-height: 0; }
+.workspace-image { max-width: 100%; height: auto; align-self: start; border-radius: var(--r-sm); }
+.terminal-output { flex: 1; min-height: 8rem; margin: 0; padding: var(--sp-2); border-radius: var(--r-sm); background: var(--bg-canvas); border: 1px solid var(--line); overflow: auto; white-space: pre; overflow-wrap: normal; user-select: text; }
+.terminal-cell { font: var(--text-xs)/1.6 var(--mono); position: absolute; visibility: hidden; }
+.terminal-line { display: flex; gap: var(--sp-2); flex: none; }
+.terminal-input { flex: 1; min-width: 0; font: var(--text-xs) var(--mono); }
+.terminal-keys { display: flex; flex-wrap: wrap; gap: var(--sp-1); flex: none; }
+.work-sheet h3 { margin: 0; font-size: var(--text-sm); }
+
+.thread[aria-current] { background: var(--bg-elevated); font-weight: 600; }
+@media (min-width: 900px) {
+  body, body:has(#thread-list:not([hidden])) { background: var(--bg-canvas); --nav-surface: var(--bg-canvas); }
+  main { display: grid; grid-template-columns: minmax(var(--sheet-w), 28vw) minmax(0, 1fr); }
+  main > :is(#pair, #startup-progress) { grid-column: 1 / -1; }
+  #thread-list { min-height: 0; background: var(--bg-rail); border-inline-end: 1px solid var(--line); }
+  #thread-list > * { width: 100%; }
+  #conversation { min-width: 0; }
+  #back { display: none; }
+  body:has(#thread-list:not([hidden])) #title { opacity: 1; }
 }

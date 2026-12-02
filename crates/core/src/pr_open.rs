@@ -341,6 +341,10 @@ pub fn list_stack(cwd: &Path) -> Result<Vec<Vec<StackPr>>, String> {
 }
 
 pub fn parse_stack(raw: &str) -> Result<Vec<Vec<StackPr>>, String> {
+    parse_prs(raw).map(stack_chains)
+}
+
+pub fn parse_prs(raw: &str) -> Result<Vec<StackPr>, String> {
     let value: serde_json::Value =
         serde_json::from_str(raw.trim()).map_err(|_| "PR の情報が読めません".to_string())?;
     let items = value.as_array().ok_or_else(|| "PR の情報が読めません".to_string())?;
@@ -355,7 +359,19 @@ pub fn parse_stack(raw: &str) -> Result<Vec<Vec<StackPr>>, String> {
             state: item.get("state").and_then(|v| v.as_str()).unwrap_or("").to_string(),
         });
     }
-    Ok(stack_chains(prs))
+    Ok(prs)
+}
+
+pub fn list_open_in(project: &crate::terminal::ProjectDirectory) -> Result<Vec<StackPr>, String> {
+    let out = run_project(
+        project,
+        &["pr", "list", "--state", "open", "--limit", "30", "--json", "number,title,baseRefName,headRefName,url,state"],
+    )?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if err.is_empty() { "PR を列挙できません".into() } else { err });
+    }
+    parse_prs(&String::from_utf8_lossy(&out.stdout))
 }
 
 pub fn stack_chains(prs: Vec<StackPr>) -> Vec<Vec<StackPr>> {

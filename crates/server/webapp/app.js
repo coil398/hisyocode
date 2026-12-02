@@ -1,6 +1,7 @@
 const $ = id => document.getElementById(id);
 import { closeImage, gallery, installMarkdownImages, observeGalleries } from "./images.js";
 import { markdownMessage } from "./markdown.js";
+import { installWorkspace } from "./workspace.js";
 
 const show = (id, visible) => {
   const node = $(id);
@@ -28,12 +29,14 @@ const state = {
 };
 const cacheKey = "hisyocode-phone-sidebar";
 const launchKey = "hisyocode-phone-launch";
+const wide = matchMedia("(min-width: 900px)");
 const touchPrimary = matchMedia("(hover: none) and (pointer: coarse)").matches;
 const connectionNoticeDuration = 4000;
 const cache = { sidebar: null, details: [] };
 let nextId = 0;
 let socket;
 let socketRetryAt = 0;
+let workspace;
 
 function element(tag, text, className) {
   const node = document.createElement(tag);
@@ -140,7 +143,7 @@ function setOnline(online) {
     };
     updateConnectionLabel();
   }
-  for (const id of ["new-thread", "empty-new-thread", "thread-menu", "show-diff"]) $(id).disabled = !online;
+  for (const id of ["new-thread", "empty-new-thread", "thread-menu", "show-diff", "open-workspace"]) $(id).disabled = !online;
   $("compose").inert = !online;
   $("pending").inert = !online;
   for (const id of ["approvals", "queue"]) $(id).inert = !online;
@@ -344,7 +347,7 @@ function showPair() {
   setPromptText($("prompt"), "");
   $("photos").value = "";
   heading("hisyocode");
-  for (const id of ["back", "thread-list", "thread-status", "conversation", "open-settings", "show-diff", "thread-menu", "new-thread"]) show(id, false);
+  for (const id of ["back", "thread-list", "thread-status", "conversation", "open-settings", "show-diff", "open-workspace", "thread-menu", "new-thread"]) show(id, false);
   show("startup-progress", false);
   show("logo", true);
   show("pair", true);
@@ -440,6 +443,14 @@ function updateSidebar(sidebar, persist = true) {
   if (JSON.stringify(previous) === serialized && query === state.renderedQuery) return;
   state.renderedQuery = query;
   drawSidebar(sidebar.sections, query);
+  markCurrent();
+}
+
+function markCurrent() {
+  for (const link of $("list").querySelectorAll("a.thread")) {
+    if (state.target && link.dataset.thread === state.target.key) link.setAttribute("aria-current", "page");
+    else link.removeAttribute("aria-current");
+  }
 }
 
 function updateListActions() {
@@ -448,7 +459,7 @@ function updateListActions() {
   show("empty-list", !hasThreads);
   show("empty-new-thread", canLaunch);
   show("search", hasThreads);
-  show("new-thread", !state.target && canLaunch && hasThreads);
+  show("new-thread", (!state.target || wide.matches) && canLaunch && hasThreads);
 }
 
 function drawSidebar(sections, query) {
@@ -641,13 +652,14 @@ function routeToLocation() {
     delete $(id).dataset.content;
   }
   for (const dialog of document.querySelectorAll("dialog[open]")) dialog.close();
-  $("thread-list").classList.toggle("returning", fromConversation && !state.target);
-  show("thread-list", !state.target);
-  show("conversation", Boolean(state.target));
+  $("thread-list").classList.toggle("returning", fromConversation && !state.target && !wide.matches);
+  show("thread-list", !state.target || wide.matches);
+  show("conversation", Boolean(state.target) || wide.matches);
   show("back", Boolean(state.target));
   show("logo", !state.target);
   show("thread-status", false);
   show("show-diff", false);
+  show("open-workspace", false);
   show("thread-menu", false);
   show("activity", false);
   show("latest", false);
@@ -656,6 +668,7 @@ function routeToLocation() {
   show("open-settings", true);
   syncSettings();
   updateListActions();
+  markCurrent();
   heading(state.target ? thread?.title || "会話" : "スレッド", thread?.agent || "");
   $("title").focus({ preventScroll: true });
   errorMessage(null);
@@ -686,6 +699,11 @@ async function refresh() {
       setOnline(true);
       applyDetail(detail);
       if (isActive(detail.thread.status)) delay = 650;
+      if (wide.matches) {
+        const sidebar = await liveRead("phone.list", {});
+        if (revision !== state.revision) return;
+        updateSidebar(sidebar);
+      }
     } else {
       const sidebar = await liveRead("phone.list", {});
       if (revision !== state.revision) return;
@@ -733,6 +751,7 @@ function applyDetail(detail, fresh = true) {
   setThreadStatus(status, detail.thread.status, statusText);
   show("thread-status", Boolean(statusText));
   show("show-diff", true);
+  show("open-workspace", Boolean(detail.thread.cwd));
   show("thread-menu", !detail.archived);
   show("compose", !detail.archived && (detail.canSend || detail.canInterrupt));
   show("prompt", detail.canSend);
@@ -902,7 +921,7 @@ function drawTurns() {
         message.append(messageActions(item.text));
         block.append(message);
       } else if (item.kind === "assistant") {
-        const message = markdownMessage(item.text, icon);
+        const message = markdownMessage(item.text, icon, path => workspace.openFile(path));
         installMarkdownImages(message, item.images);
         if (itemIndex === finalMessage) message.append(element("span", "中断", "message-state"));
         message.append(messageActions(item.text));
@@ -1437,11 +1456,11 @@ function fillModels(model, effort) {
   fillEfforts(effort);
 }
 
-async function openModel(fresh, source = null, spawnQuote = null) {
+async function openModel(fresh, source = null, spawnQuote = null, preferred = null) {
   if (!state.online || $("model").open) return;
   const projects = fresh ? state.sidebar.projects : [];
   const project = source ? projects.find(row => row.cwd === source.thread.cwd &&
-    JSON.stringify(row.location) === JSON.stringify(source.thread.location)) : projects[0];
+    JSON.stringify(row.location) === JSON.stringify(source.thread.location)) : preferred || projects[0];
   if (fresh && !project) return;
   const next = {
     project, thread: state.detail?.thread, current: project ? "" : state.detail?.model,
@@ -1466,6 +1485,7 @@ async function openModel(fresh, source = null, spawnQuote = null) {
   show("initial-photo-button", false);
   $("provider").replaceChildren();
   $("project").replaceChildren(...projects.map(row => new Option(row.name, row.id)));
+  if (project) $("project").value = project.id;
   show("project-label", Boolean(project));
   show("provider-label", Boolean(project));
   show("launch-context", Boolean(project));
@@ -1771,6 +1791,14 @@ $("model-name").addEventListener("change", () => {
 $("effort").addEventListener("change", () => { picker.modelEdited = true; updateLaunchModel(); });
 $("older").addEventListener("click", olderTurns);
 $("show-diff").addEventListener("click", () => showDiff());
+workspace = installWorkspace({
+  rpc, element, button, icon, state, handleError,
+  startFromPull: (place, pull) => {
+    const project = state.sidebar.projects.find(row => row.cwd === place.cwd &&
+      JSON.stringify(row.location) === JSON.stringify(place.location));
+    openModel(true, null, `PR #${pull.number}「${pull.title}」を確認して作業を進めてください。\n${pull.url}`, project);
+  },
+});
 $("interrupt").addEventListener("click", event => act(event.currentTarget, "phone.interrupt", state.target));
 $("search").addEventListener("input", () => {
   if (state.sidebar) updateSidebar(state.sidebar, false);
@@ -1862,6 +1890,7 @@ const locationChanged = () => {
   if ($("startup-progress").hidden && state.route !== location.hash) routeToLocation();
   else syncSettings();
 };
+wide.addEventListener("change", () => { if (state.connected) routeToLocation(); });
 window.addEventListener("hashchange", locationChanged);
 window.addEventListener("popstate", locationChanged);
 document.addEventListener("visibilitychange", restartRefresh);

@@ -86,6 +86,7 @@ fn main() {
         "copy",
         "download",
         "ellipsis",
+        "file",
         "file-diff",
         "folder",
         "globe",

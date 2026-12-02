@@ -117,6 +117,22 @@ pub fn switch(project: &ProjectDirectory, name: &str, create: bool) -> Result<()
     result.map(drop)
 }
 
+/// 変更をすべてステージしてコミットする。
+pub fn commit_all(project: &ProjectDirectory, message: &str) -> Result<(), String> {
+    git(project, &["add", "-A"])?;
+    git(project, &["commit", "-m", message]).map(drop)
+}
+
+/// 上流があればそのまま、なければ origin に現在のブランチを作って push する。
+pub fn push(project: &ProjectDirectory) -> Result<(), String> {
+    let upstream = output(project, &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"])?;
+    if upstream.status.success() {
+        git(project, &["push"]).map(drop)
+    } else {
+        git(project, &["push", "-u", "origin", "HEAD"]).map(drop)
+    }
+}
+
 #[derive(Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub struct FileDiff {
     pub path: PathBuf,

@@ -2464,6 +2464,115 @@ mod tests {
         assert!(status.success(), "WebKit conversation images failed");
     }
 
+    fn workspace_fixture(home: &Path) -> PathBuf {
+        let project = home.join("workspace-project");
+        std::fs::create_dir_all(project.join("src")).unwrap();
+        std::fs::write(project.join("src/main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(project.join("README.md"), "# hello\n").unwrap();
+        for args in [
+            vec!["init", "-q"],
+            vec!["config", "user.email", "test@example.com"],
+            vec!["config", "user.name", "Test"],
+            vec!["add", "-A"],
+            vec!["commit", "-q", "-m", "初期"],
+        ] {
+            assert!(std::process::Command::new("git").args(args).current_dir(&project).status().unwrap().success());
+        }
+        std::fs::write(project.join("notes.txt"), "メモ\n").unwrap();
+        hisyocode_core::project_meta::set_name(home, &project, "作業場所").unwrap();
+        project
+    }
+
+    #[test]
+    fn phone_workspace_files_terminal_and_commit() {
+        let home = tempfile::tempdir().unwrap();
+        let project = workspace_fixture(home.path());
+        let mut backend = MemoryBackend::new();
+        backend.phone_home = Some(home.path().to_owned());
+        let (server, _) = started_with(backend);
+        let origin = format!("http://{}", server.local_addr());
+        let client = reqwest::blocking::Client::builder().no_proxy().build().unwrap();
+        let paired = crate::phone_auth::issue(home.path(), "Safari".into(), "PC".into(), DeviceKind::Web).unwrap();
+        let rpc = |method, body: serde_json::Value| {
+            let response = client.post(format!("{origin}/phone"))
+                .header("origin", &origin)
+                .header("sec-fetch-site", "same-origin")
+                .header("cookie", format!("hisyocode_web={}", paired.token))
+                .body(frame("workspace", method, body))
+                .send().unwrap();
+            assert_eq!(response.status(), 200);
+            serde_json::from_str::<RpcResponse>(&response.text().unwrap()).unwrap()
+        };
+        let place = serde_json::json!({ "cwd": project });
+        let with = |extra: serde_json::Value| {
+            let mut body = place.clone();
+            body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            body
+        };
+        let listing = rpc("phone.files", with(serde_json::json!({ "path": "" }))).body.unwrap();
+        let names: Vec<_> = listing["entries"].as_array().unwrap().iter().map(|entry| entry["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["src", "notes.txt", "README.md"]);
+        let file = rpc("phone.file", with(serde_json::json!({ "path": "src/main.rs" }))).body.unwrap();
+        assert_eq!(file["text"], "fn main() {}\n");
+        for path in ["../outside", "/etc/passwd", "src/../../x"] {
+            assert!(rpc("phone.file", with(serde_json::json!({ "path": path }))).error.is_some(), "{path}");
+        }
+        assert!(rpc("phone.files", serde_json::json!({ "cwd": home.path() })).error.is_some());
+
+        let terminal = rpc("phone.terminal", with(serde_json::json!({ "cols": 60, "rows": 24, "input": "echo shell-$((6*7))\r" }))).body.unwrap();
+        assert_eq!(terminal["running"], true);
+        let mut text = terminal["text"].as_str().unwrap_or_default().to_owned();
+        for _ in 0..50 {
+            if text.contains("shell-42") { break; }
+            std::thread::sleep(Duration::from_millis(100));
+            text = rpc("phone.terminal", place.clone()).body.unwrap()["text"].as_str().unwrap_or_default().to_owned();
+        }
+        assert!(text.contains("shell-42"), "{text}");
+
+        let status = rpc("phone.git", place.clone()).body.unwrap();
+        assert_eq!(status["files"][0]["path"], "notes.txt");
+        assert!(rpc("phone.commit", with(serde_json::json!({ "message": " " }))).error.is_some());
+        assert!(rpc("phone.commit", with(serde_json::json!({ "message": "メモを追加" }))).error.is_none());
+        let status = rpc("phone.git", place).body.unwrap();
+        assert_eq!(status["files"].as_array().unwrap().len(), 0);
+    }
+
+    #[test]
+    #[ignore = "requires Node.js and Playwright WebKit"]
+    fn phone_workspace_webkit() {
+        let home = tempfile::tempdir().unwrap();
+        let project = workspace_fixture(home.path());
+        let mut backend = MemoryBackend::new();
+        backend.phone_home = Some(home.path().to_owned());
+        let mut session = fixture_session("workspace", "Workspace thread", AgentKind::Codex);
+        session.cwd = Some(project);
+        session.turns.push(hisyocode_core::session::Turn {
+            index: 0,
+            status: hisyocode_core::session::TurnStatus::Completed,
+            started_at: None,
+            completed_at: None,
+            items: vec![
+                hisyocode_core::session::TurnItem::UserMessage { text: "見て".into() },
+                hisyocode_core::session::TurnItem::AssistantMessage { text: "[main.rs](src/main.rs:1) を直しました".into() },
+            ],
+            user_message_sends: Default::default(),
+            tool_updates: Default::default(),
+            event_ids: Default::default(),
+            usage: None,
+            reported_usage: Vec::new(),
+            checkpoint: None,
+        });
+        backend.insert_session(session);
+        let (server, _) = started_with(backend);
+        let qr = server.relay_claimer().issue_phone_invite().url(&format!("http://{}", server.local_addr()));
+        let status = std::process::Command::new("node")
+            .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/webkit-workspace.cjs"))
+            .arg(qr)
+            .status()
+            .unwrap();
+        assert!(status.success(), "WebKit workspace failed");
+    }
+
     #[test]
     #[ignore = "requires Node.js and Playwright WebKit"]
     fn phone_tool_labels_webkit() {
