@@ -1786,6 +1786,7 @@ fn deliver_parts(
                 permission_mode: mode,
                 initial_prompt: None,
                 resume_native_id: Some(native_id),
+                service_tier: item.options.service_tier,
                 fork_from_native_id: None,
                 effort: item.options.effort.clone(),
                 location: session.location.clone().unwrap_or_default(),
@@ -2338,6 +2339,7 @@ mod tests {
             resolved_id: None,
             efforts,
             default_effort: None,
+            service_tiers: Vec::new(),
             effort_labels: BTreeMap::new(),
         };
         let models = json_ok(

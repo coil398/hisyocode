@@ -1922,6 +1922,7 @@ printf 'test:x:1000:1000::/tmp:%s\n' "$TEST_SHELL"
             permission_mode: PermissionMode::Supervised,
             initial_prompt: None,
             resume_native_id: None,
+            service_tier: None,
             fork_from_native_id: None,
             effort: None,
             location: wsl,

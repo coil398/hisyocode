@@ -138,7 +138,7 @@ mod core_backend_tests {
         let id = supervisor.start(&ProviderId("fake".into()), StartParams {
             account_profile: None,
             cwd: std::env::temp_dir(), additional_folders: Vec::new(), model: None, permission_mode: PermissionMode::Supervised,
-            initial_prompt: None, resume_native_id: None, fork_from_native_id: None, effort: None,
+            initial_prompt: None, resume_native_id: None, fork_from_native_id: None, service_tier: None, effort: None,
             location: Location::Native,
         }).unwrap();
         let backend = CoreBackend::with_supervisor(supervisor.handle());

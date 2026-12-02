@@ -996,6 +996,7 @@ impl LivePanel {
             permission_mode: self.permission.clone(),
             initial_prompt: None,
             resume_native_id,
+            service_tier: None,
             fork_from_native_id: None,
             effort: None,
             location: self.selected_location(),

@@ -505,6 +505,9 @@ impl AgentClient for RemoteAgent {
             && params.resume_native_id.is_none() && params.fork_from_native_id.is_none() {
             args.as_object_mut().unwrap().remove("accountProfile");
         }
+        if let Some(speed) = params.service_tier.filter(|_| provider.as_str() == "codex") {
+            args["serviceTier"] = json!(speed);
+        }
         self.call("agent.start", args).and_then(|v: Value| {
             serde_json::from_value(v.get("threadId").cloned().unwrap_or(Value::Null))
                 .map_err(|e| e.to_string())

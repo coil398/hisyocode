@@ -140,7 +140,29 @@ struct PendingApproval {
     params: Value,
 }
 
+#[derive(Default)]
+struct TierCatalog(std::sync::OnceLock<Vec<crate::model_catalog::Model>>);
+
+impl TierCatalog {
+    fn apply(&self, rpc: &RpcClient, body: &mut Value, model: Option<&str>, speed: Option<super::CodexSpeed>) {
+        let Some(speed) = speed else { return };
+        let id = speed.tier_id().filter(|_| {
+            if self.0.get().is_none() {
+                if let Ok(models) = crate::model_catalog::codex_model_list(rpc) {
+                    let _ = self.0.set(models);
+                }
+            }
+            self.0.get().is_some_and(|models| models.iter()
+                .find(|row| model.is_some_and(|id| row.matches_id(id)))
+                .is_some_and(|row| row.service_tiers.contains(&speed)))
+        });
+        body["serviceTier"] = json!(id);
+    }
+}
+
 struct CodexLive {
+    tier_catalog: TierCatalog,
+    current_model: Mutex<String>,
     rpc: Arc<RpcClient>,
     state: Arc<Mutex<LiveState>>,
     effort: Option<String>,
@@ -358,6 +380,8 @@ impl CodexLive {
         if let Some(model) = &options.model {
             params["model"] = json!(model);
         }
+        let model = options.model.clone().unwrap_or_else(|| lock(&self.current_model).clone());
+        self.tier_catalog.apply(&self.rpc, &mut params, Some(&model), options.service_tier);
         let mode = options.permission_mode.clone().or_else(|| lock(&self.state).permission_mode.clone());
         if let Some(mode) = mode {
             let (approval, sandbox) = permission_policy(&mode);
@@ -370,6 +394,7 @@ impl CodexLive {
             params["sandboxPolicy"] = json!({"type": sandbox});
         }
         self.rpc.request_until_closed("turn/start", params).map_err(map_rpc)?;
+        *lock(&self.current_model) = model;
         Ok(())
     }
 
@@ -381,6 +406,10 @@ impl CodexLive {
         state.native_id.clone().ok_or(AgentError::NotRunning)
     }
 }
+pub(crate) const SPEED_FEATURE_ARGS: &[&str] = &[
+    "-c", "features.fast_mode=true", "-c", "features.ultrafast_mode=true",
+];
+
 fn app_server_launch(
     location: &Location,
     cwd: Option<String>,
@@ -395,6 +424,7 @@ fn app_server_launch(
         Location::Native => Vec::new(),
     };
     let mut args = vec!["app-server".into()];
+    args.extend(SPEED_FEATURE_ARGS.iter().map(|arg| (*arg).to_owned()));
     args.extend(overrides);
     let (program, args) = if matches!(location, Location::Native) {
         native_codex_command(args)
@@ -473,7 +503,8 @@ fn start_live(
             }));
         }
     }
-    let native_id = match handshake_thread(&rpc, &params, &cwd) {
+    let tier_catalog = TierCatalog::default();
+    let native_id = match handshake_thread(&rpc, &params, &cwd, &tier_catalog) {
         Ok(v) => v,
         Err(err) => return Err(rpc.failed_start(err)),
     };
@@ -517,6 +548,8 @@ fn start_live(
     let live = CodexLive {
         rpc,
         state,
+        current_model: Mutex::new(native_id.model),
+        tier_catalog,
         effort: params.effort.clone(),
         location: params.location.clone(),
         events,
@@ -547,8 +580,10 @@ fn handshake_thread(
     rpc: &RpcClient,
     params: &StartParams,
     cwd: &str,
+    tiers: &TierCatalog,
 ) -> Result<OpenedThread, AgentError> {
-    let (method, body) = thread_open_params(params, cwd);
+    let (method, mut body) = thread_open_params(params, cwd);
+    tiers.apply(rpc, &mut body, params.model.as_deref(), params.service_tier);
     let result = rpc.request(method, body, THREAD_TIMEOUT).map_err(map_rpc)?;
     parse_thread_open(&result)
 }
@@ -1698,6 +1733,7 @@ mod tests {
             permission_mode: PermissionMode::Supervised,
             initial_prompt: None,
             resume_native_id: None,
+            service_tier: None,
             fork_from_native_id: None,
             effort: None,
             location: Default::default(),
@@ -2397,7 +2433,7 @@ mod tests {
         let incoming = rpc.take_incoming().unwrap();
         let start = sample_start("/tmp");
         handshake(&rpc).unwrap();
-        let opened = handshake_thread(&rpc, &start, "/tmp").unwrap();
+        let opened = handshake_thread(&rpc, &start, "/tmp", &TierCatalog::default()).unwrap();
         assert_eq!(opened.id, "thread-1");
         let _ = tx.send(AgentEvent::Started {
             native_session_id: opened.id.clone(),
@@ -2417,6 +2453,8 @@ mod tests {
         let pump_tx = tx.clone();
         thread::spawn(move || pump(incoming, pump_rpc, pump_state, pump_tx));
         let live = CodexLive {
+            tier_catalog: TierCatalog::default(),
+            current_model: Mutex::new(opened.model),
             rpc,
             state,
             effort: None,
@@ -2509,6 +2547,7 @@ mod tests {
                 permission_mode: PermissionMode::Supervised,
                 initial_prompt: None,
                 resume_native_id: None,
+                service_tier: None,
                 fork_from_native_id: None,
                 effort: None,
                 location: Default::default(),

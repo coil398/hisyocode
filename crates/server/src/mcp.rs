@@ -827,6 +827,7 @@ fn launch(
                 permission_mode: permission,
                 initial_prompt: (!supervised).then(|| args.prompt.clone()),
                 resume_native_id: None,
+                service_tier: None,
                 fork_from_native_id: None,
             },
         )

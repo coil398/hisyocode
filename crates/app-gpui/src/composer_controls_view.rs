@@ -570,7 +570,7 @@ impl RootView {
         let rows = self.current_model_rows();
         let empty = rows.is_empty();
         let effort_column = self.picker_effort_model(&rows)
-            .filter(|(_, row)| !row.model.efforts.is_empty())
+            .filter(|(_, row)| !row.model.efforts.is_empty() || !row.model.service_tiers.is_empty())
             .map(|(index, row)| self.render_effort_column(index, row, rows.clone(), theme, cx));
         let query = &self.picker.query;
         let searching = !query.trim().is_empty();
@@ -1004,6 +1004,25 @@ impl RootView {
                         ))
                     })
             }))
+            .when(row.provider.as_str() == "codex" && !row.model.service_tiers.is_empty(), |column| {
+                let selected = self.chosen_speed().filter(|tier| row.model.service_tiers.contains(tier)).unwrap_or(CodexSpeed::Normal);
+                column.child(subdued("速度", theme)).children(
+                    std::iter::once(CodexSpeed::Normal).chain(row.model.service_tiers.iter().copied())
+                        .enumerate().map(|(index, speed)| {
+                            let row = row.clone();
+                            let rows = current_rows.clone();
+                            menu_row(("codex-speed", index), theme)
+                                .child(div().flex_1().child(speed.label()))
+                                .when(selected == speed, |button| button.child(crate::ui::icon(Icon::Check, px(14.), theme.fg[0])))
+                                .when(can_edit, |button| button.cursor_pointer().on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                                    if root.model_rows_current(&rows) {
+                                        root.pick_speed(row_index, &row, speed);
+                                        cx.notify();
+                                    }
+                                })))
+                        })
+                )
+            })
             .when(supports_ultracode(row.provider.as_str(), &row.model), |column| {
                 let on = selected_ultracode;
                 let row = row.clone();

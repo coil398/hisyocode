@@ -508,7 +508,7 @@ impl RootView {
                 account_profile: account_profile.clone(),
                 cwd: path.clone(), additional_folders: Vec::new(), model: model.clone(),
                 permission_mode: permission, initial_prompt: None, resume_native_id: None,
-                fork_from_native_id: None, effort: None, location: location.clone(),
+                fork_from_native_id: None, service_tier: None, effort: None, location: location.clone(),
             };
             let full = history_home.filter(|_| !caps.fork).and_then(|home|
                 super::session_list::load_thread(&home, &parent, supervisor.as_ref()));

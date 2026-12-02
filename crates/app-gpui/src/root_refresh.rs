@@ -2269,6 +2269,7 @@ mod queue_tests {
             permission_mode: hisyocode_core::session::PermissionMode::Supervised,
             initial_prompt: None,
             resume_native_id: Some("native-agy".into()),
+            service_tier: None,
             fork_from_native_id: None,
             effort: None,
             location: Location::Native,
@@ -2500,7 +2501,7 @@ mod queue_tests {
             account_profile: None,
             cwd: home.clone(), additional_folders: Vec::new(), model: None, effort: None,
             permission_mode: hisyocode_core::session::PermissionMode::Supervised,
-            initial_prompt: None, resume_native_id: None, fork_from_native_id: None,
+            initial_prompt: None, resume_native_id: None, fork_from_native_id: None, service_tier: None,
             location: Location::Native,
         }, thread.clone()).unwrap();
         root.composer.set_draft("ignore cancel");
@@ -2926,7 +2927,7 @@ mod owned_watch_tests {
             account_profile: None,
             cwd: home.clone(), additional_folders: Vec::new(), model: None,
             permission_mode: hisyocode_core::session::PermissionMode::Supervised,
-            initial_prompt: None, resume_native_id: None, fork_from_native_id: None,
+            initial_prompt: None, resume_native_id: None, fork_from_native_id: None, service_tier: None,
             effort: None, location: Location::Native,
         }).unwrap();
         root.start_owned_list(home.clone(), Instant::now());

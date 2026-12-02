@@ -75,6 +75,7 @@ pub struct Composer {
     pub attachments: Vec<Attachment>,
     pub model: Option<String>,
     pub effort: Option<ReasoningEffort>,
+    pub service_tier: Option<hisyocode_core::agent::CodexSpeed>,
     /// Claude の ultracode。思考量とは別のオン・オフ。
     pub ultracode: bool,
     pub permission: PermissionMode,
@@ -95,6 +96,7 @@ impl Default for Composer {
             attachments: Vec::new(),
             model: None,
             effort: None,
+            service_tier: None,
             ultracode: false,
             permission: PermissionMode::Supervised,
             send_mode: "queue".into(),

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{ScrollHandle, ScrollStrategy, UniformListScrollHandle};
-use hisyocode_core::agent::{Availability, StartParams};
+use hisyocode_core::agent::{Availability, CodexSpeed, StartParams};
 use hisyocode_core::model_catalog::Model;
 use hisyocode_core::model_prefs::FavoriteModel;
 use hisyocode_core::session::PermissionMode;
@@ -794,6 +794,9 @@ impl RootView {
                 options.model = meta.model_override.clone();
                 options.effort = meta.effort.clone();
             }
+            if self.sidebar_session(key).is_some_and(|s| s.agent.runtime_name() == "codex") {
+                options.service_tier = meta.service_tier;
+            }
             options.ultracode = options.ultracode.or(meta.ultracode);
         }
         if let Some(mode) = self.saved_thread_permission(key) {
@@ -903,6 +906,46 @@ impl RootView {
     /// 送信欄に出す ultracode。切り替えられないモデルでは出さない。
     pub(super) fn displayed_ultracode(&self) -> bool {
         self.ultracode_available() && self.chosen_ultracode()
+    }
+
+    pub(super) fn chosen_speed(&self) -> Option<CodexSpeed> {
+        if self.new_composer() {
+            self.composer.service_tier.or_else(|| {
+                self.new_thread.remote.is_none().then(|| CodexSpeed::from_tier_id(&self.frame_data().defaults.service_tier)).flatten()
+            })
+        } else {
+            self.composer_turn_options().service_tier
+        }
+    }
+
+    fn fresh_speed(&self) -> Option<CodexSpeed> {
+        if self.composer_provider()?.as_str() != "codex" { return None }
+        let model = self.current_model()?;
+        if model.service_tiers.is_empty() { return None }
+        Some(self.chosen_speed().filter(|speed| model.service_tiers.contains(speed)).unwrap_or(CodexSpeed::Normal))
+    }
+
+    fn save_thread_speed(&mut self, key: ThreadKey, speed: CodexSpeed) {
+        let meta = self.sidebar.store.threads.entry(key).or_default();
+        if meta.service_tier != Some(speed) {
+            meta.service_tier = Some(speed);
+            self.sidebar.persist_now();
+        }
+    }
+
+    fn pick_speed(&mut self, index: usize, row: &ModelRow, speed: CodexSpeed) {
+        if row.provider.as_str() != "codex" || row.model.service_tiers.is_empty()
+            || (speed != CodexSpeed::Normal && !row.model.service_tiers.contains(&speed)) {
+            return;
+        }
+        if self.activate_model_row(index, PickerRow::Model(row.clone())) {
+            if self.new_composer() {
+                self.composer.service_tier = Some(speed);
+                self.remember_fresh_choice();
+            } else if let Some(key) = self.displayed_key() {
+                self.save_thread_speed(key, speed);
+            }
+        }
     }
 
     fn set_ultracode(&mut self, on: bool) {
@@ -1800,6 +1843,7 @@ impl RootView {
             (old_model, old_effort, default_permission.unwrap_or(PermissionMode::Supervised))
         };
         let account_profile = saved.filter(|_| use_saved_model).and_then(|choice| choice.account_profile.clone());
+        let speed = saved.filter(|_| use_saved_model).and_then(|choice| choice.service_tier);
         let ultracode = saved.filter(|_| use_saved_model).map_or(self.composer.ultracode, |choice| choice.ultracode);
         self.new_thread = FreshThread {
             account_profile,
@@ -1810,6 +1854,7 @@ impl RootView {
         };
         self.composer.set_model(model);
         self.composer.effort = effort.map(parse_reasoning_effort);
+        self.composer.service_tier = speed;
         self.composer.ultracode = ultracode;
         self.composer.permission = permission;
         self.apply_fresh_defaults();
@@ -1865,6 +1910,7 @@ impl RootView {
                 self.new_thread.provider = saved.provider;
                 self.composer.set_model(saved.model.filter(|id| self.current_model_exists(id)));
                 self.composer.effort = saved.effort.map(parse_reasoning_effort);
+                self.composer.service_tier = saved.service_tier;
                 self.composer.ultracode = saved.ultracode;
                 self.composer.permission = saved.permission;
             }
@@ -1975,6 +2021,7 @@ impl RootView {
             provider: self.composer_provider().or_else(|| self.new_thread.provider.clone()),
             model: self.composer.model.clone(),
             effort: self.composer.effort.as_ref().map(reasoning_effort_id),
+            service_tier: self.composer.service_tier,
             ultracode: self.composer.ultracode,
             permission: self.composer.permission.clone(),
         };
@@ -2049,6 +2096,11 @@ impl RootView {
             .into_iter()
             .find(|mode| *mode == self.composer.permission)
             .unwrap_or(PermissionMode::Supervised);
+        let speed = self.fresh_speed();
+        let mut model = self.composer.model.clone().filter(|id| self.current_model_exists(id));
+        if model.is_none() && speed.and_then(CodexSpeed::tier_id).is_some() {
+            model = self.current_model().map(|model| model.id.clone());
+        }
         let params = StartParams {
             account_profile: if provider.as_str() == "claude" {
                 self.fresh_claude_account()
@@ -2060,10 +2112,11 @@ impl RootView {
             },
             cwd: PathBuf::from(cwd),
             additional_folders: self.composer_additional_folders(&provider, cwd),
-            model: self.composer.model.clone().filter(|id| self.current_model_exists(id)),
+            model,
             permission_mode: permission,
             initial_prompt: None,
             resume_native_id: None,
+            service_tier: speed,
             fork_from_native_id: None,
             effort: self.chosen_effort().filter(|effort| {
                 self.current_model().is_some_and(|model| {
@@ -2100,7 +2153,7 @@ impl RootView {
             let remote_id = remote.remote.id.clone();
             self.queue_remote(move || {
                 let thread = agent.start(&provider, params.clone())?;
-                let options = TurnOptions { ultracode, ..TurnOptions::default() };
+                let options = TurnOptions { ultracode, service_tier: params.service_tier, ..TurnOptions::default() };
                 let sent = LivePanel::send_input_with_options(&agent, &thread, &text, &images, &options);
                 Ok(Box::new(move |root| {
                     root.fresh_starting = false;
@@ -2109,6 +2162,7 @@ impl RootView {
                     if let Some(effort) = params.effort.as_ref() {
                         root.save_thread_model_effort(key.clone(), None, Some(effort.clone()));
                     }
+                    if let Some(speed) = params.service_tier { root.save_thread_speed(key.clone(), speed); }
                     if let Some(on) = ultracode {
                         root.save_thread_ultracode(key.clone(), on);
                     }
@@ -2152,6 +2206,7 @@ impl RootView {
         let mut preview = hisyocode_core::event_replay::session_from_events(&id.0, Some(&meta), &[]);
         preview.started_at = Some(self.sidebar.now_ms);
         let key = ThreadKey::of(&preview);
+        if let Some(speed) = params.service_tier { self.save_thread_speed(key.clone(), speed); }
         if let Some(on) = ultracode {
             self.save_thread_ultracode(key.clone(), on);
         }
@@ -2193,6 +2248,7 @@ impl RootView {
         let pending = self.show_pending_prompt(&key, &text, &images, false);
         let options = TurnOptions {
             send_id: self.track_pending_send(&key, pending),
+            service_tier: request.params.service_tier,
             ultracode: self.thread_turn_options(&key).ultracode,
             ..TurnOptions::default()
         };
@@ -2583,7 +2639,7 @@ mod tests {
         after.list.select(0);
         after.fill.prefs.new_thread = Some(NewThreadChoice {
             account_profile: None, location: Location::Native, remote: None,
-            provider: Some(ProviderId("claude".into())), model: None, effort: None, ultracode: false,
+            provider: Some(ProviderId("claude".into())), model: None, effort: None, service_tier: None, ultracode: false,
             permission: PermissionMode::Auto,
         });
         assert_eq!(after.current_permission(), PermissionMode::Auto);
@@ -3092,6 +3148,66 @@ mod tests {
         assert!(root.chosen_effort().is_none());
         root.handle_key("escape").unwrap();
         assert_eq!(root.composer_menu, None);
+    }
+
+    #[test]
+    fn codex_speed_is_restored_for_the_addressed_thread() {
+        let mut codex = hisyocode_core::event_replay::session_from_events("c", None, &[]);
+        codex.agent = AgentKind::Codex;
+        let mut claude = codex.clone();
+        claude.agent = AgentKind::Claude;
+        let codex_key = ThreadKey::of(&codex);
+        let claude_key = ThreadKey::of(&claude);
+        let sessions = vec![codex, claude];
+        let mut root = RootView::with_sessions(sessions.clone());
+        root.save_thread_speed(codex_key.clone(), CodexSpeed::Priority);
+        let saved = serde_json::to_vec(&root.sidebar.store).unwrap();
+        let mut reopened = RootView::with_sessions(sessions);
+        reopened.sidebar.store = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(reopened.thread_turn_options(&codex_key).service_tier, Some(CodexSpeed::Priority));
+        assert_eq!(reopened.thread_turn_options(&claude_key).service_tier, None);
+    }
+
+    #[test]
+    fn codex_speed_picker_is_independent_and_provider_scoped() {
+        let mut root = RootView::with_sessions(vec![]);
+        root.live = fake_live();
+        root.live.providers.push(hisyocode_core::agent::ProviderInfo {
+            id: ProviderId("claude".into()), ..root.live.providers[0].clone()
+        });
+        root.open_new_thread().unwrap();
+        root.new_thread.cwd = "/tmp".into();
+        let supported = Model {
+            efforts: vec!["high".into()], default_effort: Some("high".into()),
+            service_tiers: vec![CodexSpeed::Priority, CodexSpeed::Ultrafast],
+            ..model("supported", "Supported", true)
+        };
+        catalog(&mut root, "codex", Location::Native, vec![supported.clone(), model("plain", "Plain", false)]);
+        catalog(&mut root, "claude", Location::Native, vec![supported.clone()]);
+        root.open_model_picker();
+        for (provider, id) in [("codex", "supported"), ("codex", "plain"), ("claude", "supported")] {
+            root.browse_provider(Some(ProviderId(provider.into())));
+            complete_model_picker_fixture(&mut root, ModelPrefs::default());
+            let rows = root.picker_rows(&root.composer_provider_tabs(), &ModelPrefs::default());
+            let (index, row) = rows.iter().enumerate().find_map(|(index, row)| match row {
+                PickerRow::Model(row) if row.model.id == id => Some((index, row.clone())),
+                _ => None,
+            }).unwrap();
+            assert!(root.activate_model_row(index, PickerRow::Model(row.clone())));
+            if provider == "codex" && id == "supported" { root.pick_model_effort(index, &row, 0); }
+            for speed in [CodexSpeed::Normal, CodexSpeed::Priority, CodexSpeed::Ultrafast] {
+                root.pick_speed(index, &row, speed);
+                let (_, params) = root.fresh_start_params().unwrap();
+                assert_eq!(params.model.as_deref(), Some(id));
+                if provider == "codex" && id == "supported" {
+                    assert_eq!(params.service_tier, Some(speed));
+                    assert_eq!(params.effort.as_deref(), Some("high"));
+                    assert_eq!(root.fill.prefs.new_thread.as_ref().unwrap().service_tier, Some(speed));
+                } else {
+                    assert_eq!(params.service_tier, None);
+                }
+            }
+        }
     }
 
     #[test]

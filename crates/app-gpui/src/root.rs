@@ -78,7 +78,7 @@ impl LocalSendTarget {
                     ("thread", &session.id.0), ("provider", session_list::runtime_name(&session.agent)),
                     ("reason", reason), ("result", if result.is_ok() { "connected" } else { "failed" }),
                 ]);
-                (result?, TurnOptions { send_id: options.send_id, ..TurnOptions::default() })
+                (result?, TurnOptions { service_tier: options.service_tier, send_id: options.send_id, ..TurnOptions::default() })
             }
         };
         let compact_error = LivePanel::send_existing_input(client, &thread, text, images, &options, idle_cutoff_ms)?;
@@ -2321,7 +2321,7 @@ impl RootView {
                     account_profile: account_profile.clone(),
                     cwd: cwd.into(), model: Some(model.trim().into()), location: location.clone(),
                     permission_mode: permission.clone(), additional_folders: Vec::new(), initial_prompt: None,
-                    resume_native_id: None, fork_from_native_id: None, effort: None,
+                    resume_native_id: None, fork_from_native_id: None, service_tier: None, effort: None,
                 };
                 let id = client.start(provider.as_ref().ok_or("未選択")?, params)?;
                 selected = Some(id.clone());
@@ -3181,6 +3181,7 @@ impl RootView {
         let workspace = self.current_workspace().cloned();
         let model = self.current_model_id();
         let effort = self.chosen_effort();
+        let speed = self.chosen_speed();
         let permission = self.current_permission();
 
         self.open_new_thread()?;
@@ -3190,6 +3191,7 @@ impl RootView {
         self.new_thread.waiting_default_permission = false;
         self.composer.set_model(model);
         self.composer.effort = effort.map(composer_controls::parse_reasoning_effort);
+        self.composer.service_tier = speed;
         self.composer.permission = permission;
         if let Some(workspace) = workspace.filter(|workspace| {
             workspace.location == location && workspace.remote == remote
@@ -14381,7 +14383,7 @@ mod tests {
             cwd: std::env::temp_dir(), additional_folders: Vec::new(), model: None,
             permission_mode: hisyocode_core::session::PermissionMode::Supervised,
             initial_prompt: None, resume_native_id: Some("native-agy".into()),
-            fork_from_native_id: None, effort: None, location: Location::Native,
+            fork_from_native_id: None, service_tier: None, effort: None, location: Location::Native,
         }, thread.clone(), 0).unwrap();
         let (tx, rx) = mpsc::channel();
         supervisor.subscribe(Arc::new(move |event| {
@@ -14423,7 +14425,7 @@ mod tests {
                 account_profile: None,
                 cwd: std::env::temp_dir(), additional_folders: Vec::new(), model: None,
                 permission_mode: hisyocode_core::session::PermissionMode::Supervised,
-                initial_prompt: None, resume_native_id: None, fork_from_native_id: None,
+                initial_prompt: None, resume_native_id: None, fork_from_native_id: None, service_tier: None,
                 effort: None, location: Location::Native,
             }).unwrap();
             supervisor.send(&thread, "working").unwrap();
@@ -14515,7 +14517,7 @@ mod tests {
                 account_profile: None,
                 cwd: std::env::temp_dir(), additional_folders: Vec::new(), model: None,
                 permission_mode: hisyocode_core::session::PermissionMode::Supervised,
-                initial_prompt: None, resume_native_id: None, fork_from_native_id: None,
+                initial_prompt: None, resume_native_id: None, fork_from_native_id: None, service_tier: None,
                 effort: None, location: Location::Native,
             }).unwrap();
             let mut history = session(&thread.0, "cache", TurnStatus::Completed);

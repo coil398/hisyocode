@@ -1926,6 +1926,7 @@ fn owned_params(
         permission_mode: options.permission_mode.clone().unwrap_or(permission),
         initial_prompt: None,
         resume_native_id: None,
+        service_tier: options.service_tier,
         fork_from_native_id: None,
         effort: options.effort.clone(),
         location,
@@ -2182,9 +2183,13 @@ mod tests {
         })).unwrap();
         let session = replay(&base, &id.0).unwrap();
         assert_eq!(session.location, Some(place.clone()));
+        let options = crate::agent::TurnOptions {
+            service_tier: Some(crate::agent::CodexSpeed::Ultrafast), ..Default::default()
+        };
         let (params, seq) = owned_start_params(
-            &base, &id, &session, PermissionMode::Supervised, &Default::default(), true,
+            &base, &id, &session, PermissionMode::Supervised, &options, true,
         ).unwrap();
+        assert_eq!(params.service_tier, options.service_tier);
         assert_eq!(seq, 1);
         assert_eq!(params.resume_native_id.as_deref(), Some("native"));
         assert_wsl_launch(&params);

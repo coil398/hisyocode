@@ -312,7 +312,7 @@ mod tests {
             account_profile: None,
             cwd: home.path().to_owned(), initial_prompt: None, resume_native_id: Some(native_id.into()),
             permission_mode: PermissionMode::Supervised, additional_folders: Vec::new(),
-            model: None, effort: None, fork_from_native_id: None, location: Default::default(),
+            model: None, effort: None, fork_from_native_id: None, service_tier: None, location: Default::default(),
         };
         supervisor.resume_owned(&ProviderId("claude".into()), params, id.clone(), 824).unwrap();
         let resuming = history.snapshot(Some(&supervisor)).0;

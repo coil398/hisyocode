@@ -20,6 +20,8 @@ pub struct NewThreadChoice {
     pub provider: Option<crate::agent::ProviderId>,
     pub model: Option<String>,
     pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<crate::agent::CodexSpeed>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ultracode: bool,
     pub permission: crate::session::PermissionMode,
@@ -615,6 +617,7 @@ mod tests {
             model: None,
             effort: None,
             permission: PermissionMode::Auto,
+            service_tier: None,
             ultracode: Default::default(),
         });
         assert_eq!(prefs.last_permission("claude"), Some(PermissionMode::Auto));

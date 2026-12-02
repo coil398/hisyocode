@@ -279,6 +279,7 @@ impl RootView {
             permission_mode: values.permission,
             initial_prompt: None,
             resume_native_id: None,
+            service_tier: None,
             fork_from_native_id: None,
             effort: values.effort,
             location,

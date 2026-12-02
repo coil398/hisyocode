@@ -34,6 +34,8 @@ pub struct Model {
     pub resolved_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub efforts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub service_tiers: Vec<crate::agent::CodexSpeed>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_effort: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -420,7 +422,10 @@ fn fetch_non_acp(kind: ProviderLogin, location: &Location) -> ProbeResult<Vec<Mo
             (cli.official_name.into(), location::wsl_home(distro).ok())
         }
     };
-    let args: Vec<String> = args.iter().map(|arg| (*arg).into()).collect();
+    let mut args: Vec<String> = args.iter().map(|arg| (*arg).into()).collect();
+    if matches!(kind, Codex) {
+        args.extend(crate::agent::codex::SPEED_FEATURE_ARGS.iter().map(|arg| (*arg).to_owned()));
+    }
     #[cfg(windows)]
     let (program, args) = if matches!(location, Location::Native) {
         let (path, mut prefix) = provider_login::native_cli(&program).ok_or("spawn")?;
@@ -503,8 +508,12 @@ fn normalize_claude_names(entries: &mut [ModelList]) {
 
 fn codex_models(launch: &LaunchSpec) -> ProbeResult<Vec<Model>> {
     let rpc = RpcClient::spawn(launch, WireStyle::Lite).map_err(|_| "spawn")?;
-    let deadline = Instant::now() + TIMEOUT;
     crate::agent::codex::handshake(&rpc).map_err(|_| "initialize")?;
+    codex_model_list(&rpc)
+}
+
+pub(crate) fn codex_model_list(rpc: &RpcClient) -> ProbeResult<Vec<Model>> {
+    let deadline = Instant::now() + TIMEOUT;
     let mut models = Vec::new();
     let mut params = json!({});
     loop {
@@ -542,6 +551,7 @@ fn parse_codex_models(response: Value) -> ProbeResult<(Vec<Model>, Option<String
                 .into_iter()
                 .map(|choice| choice.reasoning_effort)
                 .collect(),
+            service_tiers: row.service_tiers.iter().filter_map(|tier| crate::agent::CodexSpeed::from_tier_id(&tier.id)).collect(),
             default_effort: row.default_reasoning_effort,
             ..Model::default()
         })
@@ -564,7 +574,15 @@ struct CodexModel {
     is_default: bool,
     #[serde(default)]
     supported_reasoning_efforts: Vec<CodexEffort>,
+    #[serde(default)]
+    service_tiers: Vec<CodexServiceTier>,
     default_reasoning_effort: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CodexServiceTier {
+    id: String,
 }
 
 #[derive(Deserialize)]

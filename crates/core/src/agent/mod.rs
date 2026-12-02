@@ -140,6 +140,8 @@ pub struct StartParams {
     pub resume_native_id: Option<String>,
     pub fork_from_native_id: Option<String>,
     pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<CodexSpeed>,
     /// 子プロセスの場所。JSON から省いたときは `Native`。
     /// `cwd` はその場所自身のパス形式で表す。WSL なら Linux の絶対パス。
     #[serde(default)]
@@ -154,12 +156,49 @@ pub enum RunStatus {
     WaitingApproval,
 }
 
+/// Codex の速度。通常を明示した場合は app-server の serviceTier を null にする。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CodexSpeed {
+    Normal,
+    Priority,
+    Ultrafast,
+}
+
+impl CodexSpeed {
+    pub fn tier_id(self) -> Option<&'static str> {
+        match self {
+            Self::Normal => None,
+            Self::Priority => Some("priority"),
+            Self::Ultrafast => Some("ultrafast"),
+        }
+    }
+
+    pub fn from_tier_id(id: &str) -> Option<Self> {
+        match id {
+            "priority" => Some(Self::Priority),
+            "ultrafast" => Some(Self::Ultrafast),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Normal => "通常",
+            Self::Priority => "Fast",
+            Self::Ultrafast => "Ultrafast",
+        }
+    }
+}
+
 /// ターン単位の上書き。指定が無い項目はセッションの設定を使う。
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TurnOptions {
     pub model: Option<String>,
     pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<CodexSpeed>,
     /// Claude の ultracode。思考量とは別のオン・オフで、指定が無ければ今の状態を保つ。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ultracode: Option<bool>,

@@ -133,6 +133,7 @@ impl Fixture {
                     permission_mode: PermissionMode::Supervised,
                     initial_prompt: None,
                     resume_native_id: None,
+                    service_tier: None,
                     fork_from_native_id: None,
                     effort: None,
                     location: Location::Native,

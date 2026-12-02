@@ -40,6 +40,7 @@ pub struct AgentStartBody {
     pub fork_from_native_id: Option<String>,
     #[serde(default)]
     pub effort: Option<String>,
+    pub service_tier: Option<hisyocode_core::agent::CodexSpeed>,
     #[serde(default)]
     pub location: Location,
 }
@@ -60,6 +61,7 @@ pub struct AgentResumeBody {
     pub initial_prompt: Option<String>,
     #[serde(default)]
     pub effort: Option<String>,
+    pub service_tier: Option<hisyocode_core::agent::CodexSpeed>,
     #[serde(default)]
     pub location: Location,
 }
@@ -473,6 +475,7 @@ fn resume(supervisor: &Supervisor, id: String, body: serde_json::Value) -> RpcRe
             permission_mode: incoming.permission_mode,
             initial_prompt: incoming.initial_prompt,
             resume_native_id: Some(incoming.resume_native_id),
+            service_tier: incoming.service_tier,
             fork_from_native_id: None,
             effort: incoming.effort,
             location: incoming.location,
@@ -495,6 +498,7 @@ fn launch(supervisor: &Supervisor, id: String, body: AgentStartBody) -> RpcRespo
         resume_native_id: body.resume_native_id,
         fork_from_native_id: body.fork_from_native_id,
         effort: body.effort,
+        service_tier: body.service_tier,
         location: body.location,
     };
     if let Some(native_id) = params.resume_native_id.as_ref().or(params.fork_from_native_id.as_ref()) {
