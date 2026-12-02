@@ -174,6 +174,20 @@ impl RootView {
         }
     }
 
+    /// 作業フォルダがなく、フォルダを使うタブが開けないときの理由。
+    pub(super) fn folder_unavailable(&self) -> Option<String> {
+        if self.terminal_remote() {
+            return None;
+        }
+        match self.terminal_project() {
+            Err(error) if error == "フォルダを選んでください" => Some("作業フォルダがありません".into()),
+            Err(error) => Some(error),
+            Ok(project) => project_files::filesystem_root(&project)
+                .is_ok_and(|root| !root.exists())
+                .then(|| "作業フォルダが見つかりません".into()),
+        }
+    }
+
     pub(super) fn panel_tab(&self) -> Option<PanelTab> {
         let prefs = &self.fill.prefs.right_panel;
         if !prefs.open {

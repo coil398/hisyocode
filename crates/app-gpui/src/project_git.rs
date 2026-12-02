@@ -456,21 +456,22 @@ impl RootView {
         let body = match &self.project_git.files {
             None => {
                 let label = if self.project_git.project.is_none() {
-                    None
+                    self.folder_unavailable().map(Into::into)
                 } else if self.project_git.last_read.is_some() && self.project_git.branches.is_none() {
-                    Some("Git リポジトリがありません")
+                    Some("Git リポジトリがありません".into())
                 } else if self.project_git.reading {
-                    Some("読み込み中…")
-                } else if self.project_git.last_read.is_some() && self.project_git.branches.is_none() {
-                    Some("Git リポジトリがない")
+                    Some("読み込み中…".into())
                 } else {
                     None
                 };
-                crate::ui::empty_message(label.map(Into::into), theme).into_any_element()
+                crate::ui::empty_message(label, theme).into_any_element()
             }
-            Some(Err(error)) => div().p(theme::SP_3).child(ui::error_banner_shell(theme)
-                .id("diff-error").tooltip(theme::tooltip(error.clone()))
-                .child("差分を読み込めません。作業フォルダを確認してください")).into_any_element(),
+            Some(Err(error)) => match self.folder_unavailable() {
+                Some(reason) => crate::ui::empty_message(Some(reason.into()), theme).into_any_element(),
+                None => div().p(theme::SP_3).child(ui::error_banner_shell(theme)
+                    .id("diff-error").tooltip(theme::tooltip(error.clone()))
+                    .child("差分を読み込めませんでした")).into_any_element(),
+            },
             Some(Ok(files)) if files.is_empty() => crate::ui::empty_message(Some("変更なし".into()), theme).into_any_element(),
             Some(Ok(_)) => list(self.project_git.list.0.clone(), cx.processor(|root, index, _, cx| {
                 let file = root.project_git.files.as_ref().and_then(|files| files.as_ref().ok())
