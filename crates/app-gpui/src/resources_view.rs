@@ -65,12 +65,14 @@ pub(super) struct ResourcesView {
     pressure: MemoryPressure,
     sampler: Option<(Sampler, Supervisor)>,
     last_sample: Option<Instant>,
+    received: u32,
 }
 
 impl ResourcesView {
     fn sample_due(&self, now: Instant, footer: bool, detail: bool) -> bool {
         let interval = match (detail, footer) {
             (true, _) => SAMPLE_EVERY,
+            (false, true) if self.received < 2 => SAMPLE_EVERY,
             (false, true) => SAMPLE_FOOTER,
             (false, false) => SAMPLE_BACKGROUND,
         };
@@ -94,6 +96,7 @@ impl ResourcesView {
             !readings.is_empty()
         });
         self.sample = Some(sample);
+        self.received += 1;
     }
 
     fn footer_usage(&self) -> Usage {
@@ -113,6 +116,11 @@ impl ResourcesView {
             .cpu
             .map(|cpu| format!("CPU {cpu:.0}%"))
             .unwrap_or_default()
+    }
+
+    fn footer_text(&self) -> String {
+        let text = self.compact_text();
+        if text.is_empty() { "CPU".to_owned() } else { text }
     }
 
     fn hovered(&self) -> bool {
@@ -251,7 +259,7 @@ impl RootView {
         theme: Theme,
         cx: &mut Context<Self>,
     ) -> Div {
-        let text = self.resources.compact_text();
+        let text = self.resources.footer_text();
         let mut button =
             ui::button_shell("resources-footer", ButtonVariant::Ghost, false, true, theme)
                 .debug_selector(|| "resources-footer".into())
@@ -265,7 +273,7 @@ impl RootView {
                     cx.notify();
                 }))
                 .on_hover(track_hover(cx, false));
-        if collapsed || text.is_empty() {
+        if collapsed {
             button = button.child(
                 div()
                     .debug_selector(|| "resources-icon".into())
@@ -275,7 +283,7 @@ impl RootView {
             let selector = format!("resources-text-{text}");
             button = button.child(
                 div()
-                    .min_w_0()
+                    .min_w(px(60.))
                     .truncate()
                     .debug_selector(move || selector)
                     .child(text),
@@ -869,6 +877,8 @@ mod tests {
                             ..Usage::default()
                         },
                     },
+        assert!(root.resources.sample_due(at + SAMPLE_EVERY, true, false));
+        root.resources.received = 2;
                     Process {
                         pid: 413,
                         name: "hisyocode-server".into(),
@@ -1021,3 +1031,26 @@ mod tests {
         assert!(cx.debug_bounds("resources-footer").is_none());
     }
 }
+    #[gpui::test]
+    fn footer_keeps_its_width_before_the_first_cpu_value(cx: &mut TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::new();
+            root.fill.prefs.show_resources = true;
+            root.fill.sidebar.width = 320;
+            root.sidebar.collapsed = false;
+            root
+        });
+        cx.simulate_resize(size(px(720.), px(480.)));
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        let before = cx.debug_bounds("resources-footer").unwrap();
+        assert!(cx.debug_bounds("resources-icon").is_none());
+        view.update(cx, |root, cx| {
+            root.resources.receive(fake_sample(Instant::now()));
+            cx.notify();
+        });
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        let after = cx.debug_bounds("resources-footer").unwrap();
+        assert_eq!(before.size.width, after.size.width);
+        assert_eq!(before.origin, after.origin);
+    }
+
