@@ -2383,7 +2383,11 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                 .debug_selector(|| "settings-row-keys.list".into())
                 .flex()
                 .flex_col()
-                .children(data.key_groups.iter().map(|(category, bindings)| {
+                .children({
+                    let mut groups: Vec<_> = data.key_groups.iter().collect();
+                    groups.sort_by_key(|(category, _)| **category == "その他");
+                    groups
+                }.into_iter().map(|(category, bindings)| {
                     div()
                         .flex()
                         .flex_col()
@@ -2936,10 +2940,16 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
             div().into_any_element()
         }
         "schedule" => {
-            if root.settings_project_path() == data.project_cwd {
+            let current = root.settings_project_path() == data.project_cwd;
+            if current {
                 details = details.child(hint(data.schedule_lines.clone(), theme));
             }
-            commands(cx, &[("schedule.add", "追加"), ("schedule.remove", "削除")], theme).into_any_element()
+            let scheduled = current && !data.schedule_lines.is_empty();
+            if scheduled {
+                commands(cx, &[("schedule.add", "追加"), ("schedule.remove", "削除")], theme).into_any_element()
+            } else {
+                commands(cx, &[("schedule.add", "追加")], theme).into_any_element()
+            }
         }
         "issues" => {
             if let Some(issues) = root.project_issues() {
