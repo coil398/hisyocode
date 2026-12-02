@@ -433,16 +433,15 @@ pub fn launch_choice_from(
     if *location != Location::Native || !supported(provider) {
         return None;
     }
-    if let Some(account) = defaults.providers.get(provider).and_then(|choice| choice.account.as_ref()) {
-        return (!account.is_empty()).then(|| account.clone());
-    }
-    prefs.new_thread.as_ref().and_then(|choice| {
-        (choice.provider.as_ref().is_some_and(|id| id.0 == provider)
+    if let Some(choice) = prefs.new_thread.as_ref().filter(|choice| {
+        choice.provider.as_ref().is_some_and(|id| id.0 == provider)
             && choice.location == *location
-            && choice.remote.is_none())
-        .then(|| choice.account_profile.clone())
-        .flatten()
-    })
+            && choice.remote.is_none()
+    }) {
+        return choice.account_profile.clone();
+    }
+    defaults.providers.get(provider).and_then(|choice| choice.account.as_ref())
+        .filter(|account| !account.is_empty()).cloned()
 }
 
 /// 新規スレッドのアカウント設定を読み込む。
@@ -487,21 +486,26 @@ mod tests {
     }
 
     #[test]
-    fn launch_choice_empty_provider_default_overrides_saved_account() {
+    fn launch_choice_saved_account_overrides_empty_provider_default() {
         let mut defaults = crate::defaults::Defaults::default();
         defaults.providers.insert("claude".into(), crate::defaults::ProviderDefaults {
             account: Some(String::new()), ..Default::default()
         });
-        assert_eq!(launch_choice_from(&defaults, &saved_claude_choice(), "claude", &Location::Native), None);
+        assert_eq!(launch_choice_from(&defaults, &saved_claude_choice(), "claude", &Location::Native).as_deref(), Some("new-claude"));
     }
 
     #[test]
-    fn launch_choice_uses_provider_default_account() {
+    fn launch_choice_uses_provider_default_only_without_matching_history() {
         let mut defaults = crate::defaults::Defaults::default();
         defaults.providers.insert("claude".into(), crate::defaults::ProviderDefaults {
             account: Some("work".into()), ..Default::default()
         });
-        assert_eq!(launch_choice_from(&defaults, &saved_claude_choice(), "claude", &Location::Native).as_deref(), Some("work"));
+        let mut prefs = saved_claude_choice();
+        assert_eq!(launch_choice_from(&defaults, &prefs, "claude", &Location::Native).as_deref(), Some("new-claude"));
+        prefs.new_thread.as_mut().unwrap().account_profile = None;
+        assert_eq!(launch_choice_from(&defaults, &prefs, "claude", &Location::Native), None);
+        prefs.new_thread.as_mut().unwrap().provider = Some(crate::agent::ProviderId("codex".into()));
+        assert_eq!(launch_choice_from(&defaults, &prefs, "claude", &Location::Native).as_deref(), Some("work"));
     }
 
     #[test]
