@@ -2116,7 +2116,7 @@ impl RootView {
         };
 
         let (job, pending) = match target {
-            QueueTarget::Running(thread) => {
+            QueueTarget::Running(thread) if !queue_mid_turn_prompt(&supervisor, &thread) => {
                 let Some(item) = self.next_queued_prompt(key, ThreadState::Busy) else { return Ok(false) };
                 let steer = supervisor.list().iter().find(|info| info.thread_id == thread)
                     .and_then(|info| supervisor.provider_capabilities(&info.provider))
@@ -2124,7 +2124,17 @@ impl RootView {
                 let pending = steer.then(|| self.show_pending_prompt(key, &item.text, &item.images, item.front)).flatten();
                 (ThreadJob::spawn("queue.force", move || force_queued_prompt(&supervisor, &thread, &item)), pending)
             }
-            QueueTarget::Idle(thread) => {
+            target @ (QueueTarget::Running(_) | QueueTarget::Idle(_)) => {
+                let (thread, running) = match target {
+                    QueueTarget::Running(thread) => (Some(thread), true),
+                    QueueTarget::Idle(thread) => (thread, false),
+                };
+                let item = if running {
+                    let Some(item) = self.next_queued_prompt(key, ThreadState::Busy) else { return Ok(false) };
+                    item
+                } else {
+                    item.clone()
+                };
                 let target = match thread {
                     Some(thread) => Ok(LocalSendTarget::Active(thread)),
                     None => self.local_send_target(&item.text),
@@ -2139,7 +2149,7 @@ impl RootView {
                     } else {
                         self.list.index_of(key).and_then(|index| self.list.sessions.get(index))
                     };
-                    let cutoff = self.cache_compact_cutoff(session, &item.text);
+                    let cutoff = if running { None } else { self.cache_compact_cutoff(session, &item.text) };
                     let (text, images) = (item.text.clone(), item.images.clone());
                     ThreadJob::spawn("queue.send", move || {
                         target.send(client.as_ref(), &text, &images, options, cutoff, "queue_send")
@@ -2221,12 +2231,18 @@ mod queue_tests {
     const MESSAGE: &str = "queued message";
 
     fn queued_root(status: TurnStatus) -> (RootView, ThreadKey, mpsc::Receiver<AgentEvent>) {
+        queued_root_with(status, false)
+    }
+
+    fn queued_root_with(status: TurnStatus, mid_turn_prompt: bool) -> (RootView, ThreadKey, mpsc::Receiver<AgentEvent>) {
         let mut row = super::super::test_session(THREAD, "queue", status);
-        row.agent = AgentKind::Other("agy".into());
+        // send ids are only issued for Claude rows.
+        row.agent = if mid_turn_prompt { AgentKind::Claude } else { AgentKind::Other("agy".into()) };
         let key = ThreadKey::of(&row);
         let mut script = FakeScript::new("native-agy");
         script.provider_id = Some("agy".into());
         script.capabilities.steer = false;
+        script.capabilities.mid_turn_prompt = mid_turn_prompt;
         script.rules.push(FakeRule {
             text: MESSAGE.into(),
             events: vec![AgentEvent::TurnCompleted {
@@ -2248,6 +2264,10 @@ mod queue_tests {
                 AgentEvent::TurnCompleted { turn_id: "working".into(), outcome: TurnOutcome::Completed },
             ],
         });
+        if mid_turn_prompt {
+            // The fake worker parks on an approval; a mid-turn prompt provider keeps taking input instead.
+            script.rules[1].events.truncate(1);
+        }
         let mut root = RootView::with_sessions(vec![row]);
         root.live = LivePanel::fake(script);
         root.list.select(0);
@@ -2464,6 +2484,28 @@ mod queue_tests {
         wait_agent_jobs(&mut root);
         assert!(root.queue.list(&key).is_empty());
         expect_prompt(&events);
+    }
+
+    #[test]
+    fn queue_send_now_sends_mid_turn_without_interrupting_when_the_provider_takes_prompts() {
+        let (mut root, key, events) = queued_root_with(TurnStatus::Running, true);
+        let thread = resume(&root);
+        let supervisor = root.live.supervisor_handle().unwrap();
+        supervisor.send(&thread, "working").unwrap();
+        expect_event(&events, |event| matches!(event, AgentEvent::TurnStarted { .. }));
+        root.live.refresh();
+        let item = root.queue.enqueue(key.clone(), MESSAGE, 1).unwrap();
+        root.queue_selected = Some(item.id);
+        root.dispatch("queue.sendNow").unwrap();
+        assert!(root.refresh.queue_sending.is_some());
+        expect_event(&events, |event| {
+            assert!(!matches!(event, AgentEvent::TurnCompleted { outcome: TurnOutcome::Interrupted, .. }));
+            matches!(event, AgentEvent::Item { kind: ItemKind::UserMessage, item_id, text, .. }
+                if text == MESSAGE && item_id.starts_with("hisyocode-send:"))
+        });
+        wait_agent_jobs(&mut root);
+        assert!(root.queue.list(&key).is_empty());
+        assert!(root.queue_send_now_held.is_empty());
     }
 
     #[cfg(unix)]

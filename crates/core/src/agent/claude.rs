@@ -105,6 +105,7 @@ impl Adapter for ClaudeAdapter {
             rate_limits: true,
             models: true,
             images: true,
+            mid_turn_prompt: true,
         }
     }
 
@@ -3287,6 +3288,7 @@ mod tests {
     #[test]
     fn steer_is_unsupported() {
         assert!(!ClaudeAdapter::new().capabilities().steer);
+        assert!(ClaudeAdapter::new().capabilities().mid_turn_prompt);
     }
 
     #[test]

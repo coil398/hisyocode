@@ -84,6 +84,9 @@ pub struct Capabilities {
     pub models: bool,
     #[serde(default)]
     pub images: bool,
+    /// 作業中に送った文をアダプタが預かり、止めずに作業中のターンへ取り込む。
+    #[serde(default)]
+    pub mid_turn_prompt: bool,
 }
 
 impl Capabilities {
@@ -99,6 +102,7 @@ impl Capabilities {
             rate_limits: true,
             models: true,
             images: true,
+            mid_turn_prompt: true,
         }
     }
 
@@ -114,6 +118,7 @@ impl Capabilities {
             rate_limits: false,
             models: false,
             images: false,
+            mid_turn_prompt: false,
         }
     }
 }

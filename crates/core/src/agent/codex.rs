@@ -90,6 +90,7 @@ impl Adapter for CodexAdapter {
             rate_limits: true,
             models: true,
             images: true,
+            mid_turn_prompt: false,
         }
     }
 

@@ -97,6 +97,13 @@ fn queue_thread_busy(status: SessionStatus) -> bool {
     matches!(status, SessionStatus::Running | SessionStatus::WaitingApproval)
 }
 
+/// 作業中に送った文をアダプタが預かって同じターンへ取り込み、steer は持たないプロバイダーか。
+fn queue_mid_turn_prompt(supervisor: &hisyocode_core::agent::Supervisor, thread: &ThreadId) -> bool {
+    supervisor.list().iter().find(|info| &info.thread_id == thread)
+        .and_then(|info| supervisor.provider_capabilities(&info.provider))
+        .is_some_and(|caps| caps.mid_turn_prompt && !caps.steer)
+}
+
 fn force_queued_prompt(
     supervisor: &hisyocode_core::agent::Supervisor, thread: &ThreadId, item: &QueueItem,
 ) -> Result<QueueDelivery, String> {
@@ -2761,7 +2768,7 @@ impl RootView {
         }
         let mut options = self.composer_turn_options();
         let target = self.local_send_target(text)?;
-        let cutoff = self.cache_compact_cutoff(self.list.selected_session(), text);
+        let cutoff = if self.is_selected_busy() { None } else { self.cache_compact_cutoff(self.list.selected_session(), text) };
         let key = self.selected_key();
         let pending = key.as_ref().and_then(|key| self.show_pending_prompt(key, text, images, reveal));
         options.send_id = key.as_ref().and_then(|key| self.track_pending_send(key, pending));
@@ -3049,6 +3056,10 @@ impl RootView {
             }
             if let Some(thread) = thread {
                 let supervisor = self.live.supervisor_handle().ok_or("このスレッドはアプリから操作できません")?;
+                if queue_mid_turn_prompt(&supervisor, &thread) {
+                    let item = self.queue.remove(&id).map_err(str::to_owned)?;
+                    return self.send_queued_prompt(item);
+                }
                 let delivered = force_queued_prompt(&supervisor, &thread, &item);
                 if matches!(delivered, Ok(QueueDelivery::Steered)) {
                     self.show_pending_prompt(&key, &item.text, &item.images, true);
@@ -14416,6 +14427,49 @@ mod tests {
         root.queue_selected = Some(item.id);
         root.dispatch("queue.sendNow").unwrap();
         assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap(), "send now");
+    }
+
+    #[test]
+    fn queue_send_now_without_desktop_services_sends_mid_turn_without_interrupting() {
+        use hisyocode_core::agent::{AgentEvent, FakeRule, FakeScript, StartParams, TurnOutcome};
+        use std::sync::{Arc, mpsc};
+        use std::time::Duration;
+
+        let mut script = FakeScript::new("native-queue");
+        script.capabilities = Capabilities { steer: false, mid_turn_prompt: true, ..Capabilities::all() };
+        script.rules.push(FakeRule {
+            text: "working".into(),
+            events: vec![AgentEvent::TurnStarted { turn_id: "original".into() }],
+        });
+        let mut root = RootView::new();
+        root.live = LivePanel::fake(script);
+        let supervisor = root.live.supervisor_handle().unwrap();
+        let (tx, rx) = mpsc::channel();
+        supervisor.subscribe(Arc::new(move |event| { let _ = tx.send(event.event.clone()); }));
+        let thread = supervisor.start(&ProviderId("fake".into()), StartParams {
+            account_profile: None,
+            cwd: std::env::temp_dir(), additional_folders: Vec::new(), model: None,
+            permission_mode: hisyocode_core::session::PermissionMode::Supervised,
+            initial_prompt: None, resume_native_id: None, fork_from_native_id: None,
+            effort: None, location: Location::Native,
+        }).unwrap();
+        supervisor.send(&thread, "working").unwrap();
+        while !matches!(rx.recv_timeout(Duration::from_secs(3)).unwrap(), AgentEvent::TurnStarted { .. }) {}
+        root.live.refresh();
+        root.list = SessionList::new(vec![session(&thread.0, "queue", TurnStatus::Running)]);
+        root.list.select(0);
+        let key = root.selected_key().unwrap();
+        let first = root.queue.enqueue(key.clone(), "wait in queue", 1).unwrap();
+        let selected = root.queue.enqueue(key.clone(), "change direction", 2).unwrap();
+        root.queue_selected = Some(selected.id);
+        root.dispatch("queue.sendNow").unwrap();
+        loop {
+            let event = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            assert!(!matches!(event, AgentEvent::TurnCompleted { outcome: TurnOutcome::Interrupted, .. }));
+            if matches!(&event, AgentEvent::Item { text, .. } if text == "change direction") { break; }
+        }
+        assert_eq!(root.queue.list(&key), [first]);
+        assert!(root.queue_send_now_held.is_empty());
     }
 
     #[test]
