@@ -2242,9 +2242,8 @@ impl RootView {
         if matches!(stroke, "ctrl-shift-z" | "cmd-shift-z") {
             if self.apply_text_history(field, true) {
                 self.context_menu = None;
-                return true;
             }
-            return false;
+            return true;
         }
         let (text, selection, _) = self.current_input(field);
         let range = selection.range();
