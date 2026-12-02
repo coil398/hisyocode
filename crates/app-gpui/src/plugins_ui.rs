@@ -3135,6 +3135,7 @@ mod tests {
                     }),
                     updated_at: "2026-11-29T10:00:00Z".into(),
                     url: "https://github.com/acme/demo/issues/42".into(),
+                    state: "OPEN".into(),
                 },
                 cx.background_executor().now(),
             );

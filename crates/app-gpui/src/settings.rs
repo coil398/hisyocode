@@ -1334,19 +1334,20 @@ pub(crate) fn element(root: &mut RootView, viewport_width: f32, cx: &mut Context
             }));
     }
 
-    let available = px(viewport_width) - theme::SETTINGS_NAV_W - SP_6 - SP_6;
+    let available = px(viewport_width) - theme::SETTINGS_NAV_W - SP_8 - SP_6;
     let content_width = available.max(Pixels::ZERO).min(WIDE_W);
     let mut content = div()
         .id("settings-scroll")
         .debug_selector(|| "settings-scroll".into())
         .flex()
         .flex_col()
-        .items_center()
+        .items_start()
         .flex_1()
         .min_h_0()
         .overflow_y_scroll()
         .track_scroll(settings.scroll())
-        .px(SP_6)
+        .pl(SP_8)
+        .pr(SP_6)
         .pb(SP_6);
     let mut row_index = 0;
     for group in page.groups() {
@@ -1512,7 +1513,8 @@ pub(crate) fn element(root: &mut RootView, viewport_width: f32, cx: &mut Context
                                 .min_w_0()
                                 .text_size(TEXT_XL)
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .child(page.title()),
+                                .child(page.title())
+                                .debug_selector(|| "settings-page-title".into()),
                         )
                         .when_some(subtitle, |header, subtitle| {
                             header.child(hint(subtitle, theme).truncate())
@@ -1520,26 +1522,46 @@ pub(crate) fn element(root: &mut RootView, viewport_width: f32, cx: &mut Context
                 )
                 .when_some(root.last_error.as_ref(), |panel, error| {
                     panel.child(
-                        ui::error_banner_shell(theme)
-                            .mx(SP_8)
-                            .child("設定を変更できません")
-                            .child(settings_menu(
-                                "settings-error-details",
-                                "エラーの詳細",
-                                div().child("詳細"),
-                                vec![ui::error_banner_details(error.clone(), theme)
-                                    .into_any_element()],
-                                settings,
-                                theme,
-                                cx,
-                            ))
+                        div()
+                            .flex_shrink_0()
+                            .pl(SP_8)
+                            .pr(SP_6)
+                            .pt(SP_2)
                             .child(
-                                ui::icon_close_button("settings-error-close", "閉じる", theme)
-                                    .on_click(cx.listener(|root, _: &gpui::ClickEvent, _, cx| {
-                                        root.last_error = None;
-                                        root.settings.menu = None;
-                                        cx.notify();
-                                    })),
+                                div()
+                                    .w(content_width)
+                                    .min_w_0()
+                                    .debug_selector(|| "settings-error-banner".into())
+                                    .child(
+                                        ui::error_banner_shell(theme)
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .whitespace_normal()
+                                                    .debug_selector(|| "settings-error-text".into())
+                                                    .child("設定を変更できません"),
+                                            )
+                                            .child(settings_menu(
+                                                "settings-error-details",
+                                                "エラーの詳細",
+                                                div().child("詳細"),
+                                                vec![ui::error_banner_details(error.clone(), theme)
+                                                    .into_any_element()],
+                                                settings,
+                                                theme,
+                                                cx,
+                                            ))
+                                            .child(
+                                                ui::icon_close_button("settings-error-close", "閉じる", theme)
+                                                    .debug_selector(|| "settings-error-close".into())
+                                                    .on_click(cx.listener(|root, _: &gpui::ClickEvent, _, cx| {
+                                                        root.last_error = None;
+                                                        root.settings.menu = None;
+                                                        cx.notify();
+                                                    })),
+                                            ),
+                                    ),
                             ),
                     )
                 })
@@ -2745,7 +2767,7 @@ pub(crate) fn settings_menu(
         true,
         theme,
     )
-    .when(!labelled, |button| button.h(CONTROL_SM_H).px(SP_1))
+    .when(!labelled, |button| button.h(CONTROL_SM_H).px(if id == "settings-error-details" { SP_2 } else { SP_1 }))
     .debug_selector(move || selector.clone())
     .relative()
     .child(label)
@@ -3253,6 +3275,36 @@ fn phone_device_description(name: &str, kind: Option<DeviceKind>, last_seen: Opt
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn settings_page_aligns_title_error_banner_and_body_to_left_column(cx: &mut gpui::TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(Vec::new());
+            root.settings.open = true;
+            root.settings.select_page(Page::Connection);
+            root.last_error = Some("bind failed".into());
+            root
+        });
+        cx.simulate_resize(gpui::size(px(1400.), px(900.)));
+        cx.update(|window, cx| window.draw(cx).clear());
+
+        let title = cx.debug_bounds("settings-page-title").unwrap();
+        let banner = cx.debug_bounds("settings-error-banner").unwrap();
+        let body = cx.debug_bounds("settings-row-listen-scope").unwrap();
+        let text = cx.debug_bounds("settings-error-text").unwrap();
+        let details = cx.debug_bounds("settings-error-details").unwrap();
+        let close = cx.debug_bounds("settings-error-close").unwrap();
+
+        for bounds in [banner, body] {
+            assert!((f32::from(bounds.left()) - f32::from(title.left())).abs() <= 1.);
+        }
+        assert!((f32::from(banner.size.width) - f32::from(theme::WIDE_W)).abs() <= 1.);
+        assert!((f32::from(banner.size.width) - f32::from(body.size.width)).abs() <= 1.);
+        assert!(close.right() <= banner.right());
+        assert!(f32::from(text.left() - banner.left()) <= 40.);
+        assert!(details.right() <= close.left());
+        assert!(f32::from(close.left() - details.right()) <= 16.);
+    }
 
     #[gpui::test]
     fn settings_search_clear_button_clears_query(cx: &mut gpui::TestAppContext) {

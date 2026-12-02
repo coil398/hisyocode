@@ -625,7 +625,6 @@ pub fn error_banner_shell(theme: Theme) -> Div {
         .bg(rgb(tint))
         .flex()
         .items_center()
-        .justify_between()
         .gap_2()
         .text_size(TEXT_SM)
         .text_color(rgb(theme.fg[0]))
