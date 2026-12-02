@@ -40,17 +40,20 @@ impl Attachment {
         Ok(Self { path: path.to_path_buf(), bytes })
     }
 
-    /// 添付用の文字ファイルを `~/.hisyocode/attachments` に書く。
-    pub(crate) fn save_text(home: &Path, stem: &str, extension: &str, text: &str) -> Result<Self, String> {
+    /// 添付用の文字ファイルを `~/.hisyocode/attachments/<一意の名前>/<name>` に書く。`name` は添付の表示名になる。
+    pub(crate) fn save_text(home: &Path, name: &str, text: &str) -> Result<Self, String> {
         let _span = hisyocode_core::dlog::slow("composer.text.save");
         if text.len() as u64 > ATTACH_MAX_BYTES {
             return Err("貼り付けが大きすぎます".into());
         }
-        let dir = home.join(".hisyocode").join("attachments");
+        let name: String = name.chars()
+            .map(|ch| if ch.is_whitespace() { '-' } else if ch.is_control() || "/\\:*?\"<>|".contains(ch) { '_' } else { ch })
+            .take(60).collect();
         let clock = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH).map_err(|err| err.to_string())?.as_nanos();
-        let path = dir.join(format!("{stem}-{}-{clock}.{extension}", std::process::id()));
-        std::fs::create_dir_all(dir).map_err(|err| err.to_string())?;
+        let dir = home.join(".hisyocode").join("attachments").join(format!("text-{}-{clock}", std::process::id()));
+        std::fs::create_dir_all(&dir).map_err(|err| err.to_string())?;
+        let path = dir.join(name.trim());
         std::fs::write(&path, text).map_err(|err| err.to_string())?;
         Ok(Self { path, bytes: text.len() as u64 })
     }
@@ -607,9 +610,10 @@ mod tests {
     #[test]
     fn pasted_text_is_saved_as_an_attachment_file() {
         let home = std::env::temp_dir().join(format!("paste-attachment-test-{}", std::process::id()));
-        let item = Attachment::save_text(&home, "paste", "txt", "本文\n二行目").unwrap();
+        let item = Attachment::save_text(&home, "貼り付け.txt", "本文\n二行目").unwrap();
         assert!(item.path.starts_with(home.join(".hisyocode/attachments")));
         assert_eq!(std::fs::read_to_string(&item.path).unwrap(), "本文\n二行目");
+        assert_eq!(item.path.file_name().unwrap(), "貼り付け.txt");
         assert!(!is_image(&item.path));
         let _ = std::fs::remove_dir_all(&home);
     }

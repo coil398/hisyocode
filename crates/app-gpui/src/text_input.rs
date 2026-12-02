@@ -1808,7 +1808,7 @@ impl RootView {
         }
     }
 
-    fn insert_input(&mut self, field: InputField, text: &str) {
+    pub(super) fn insert_input(&mut self, field: InputField, text: &str) {
         let (value, start) = self.edit_input(field, None, text);
         self.commit_input(field, value, start + text.len());
     }
@@ -2416,6 +2416,12 @@ impl RootView {
                 if let Some(text) = text {
                     let text = text.replace("\r\n", "\n").replace('\r', "\n");
                     if field == InputField::Composer {
+                        if matches!(action, EditMenuAction::Paste) && self.composer_remote().is_none()
+                            && hisyocode_core::github::parse_link(text.trim()).is_some()
+                        {
+                            self.attach_link(text.trim().to_owned(), cx);
+                            return;
+                        }
                         if matches!(action, EditMenuAction::Paste) && crate::composer::is_long_paste(&text) {
                             self.attach_pasted_text(text, cx);
                             return;
@@ -3350,6 +3356,31 @@ mod tests {
         });
         assert!(view.read_with(cx, |root, _| root.composer.draft.ends_with("日本語\n確定")));
         assert!(check_caret(cx) < pasted);
+    }
+
+    #[gpui::test]
+    fn long_paste_becomes_an_attachment_and_shift_paste_keeps_the_text(cx: &mut TestAppContext) {
+        let home = std::env::temp_dir().join(format!("hisyocode-long-paste-{}", std::process::id()));
+        let base = home.clone();
+        let (view, cx) = cx.add_window_view(move |_, _| {
+            let mut root = RootView::with_sessions(Vec::new());
+            root.term_base = Some(base);
+            root.focus = Focus::Composer;
+            root
+        });
+        cx.update(|window, _| window.activate_window());
+        let long = "長い行\n".repeat(60);
+        cx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string(long.clone())));
+        cx.simulate_keystrokes("ctrl-v");
+        cx.run_until_parked();
+        view.read_with(cx, |root, _| {
+            assert_eq!(root.composer.draft, "");
+            let [item] = root.composer.attachments.as_slice() else { panic!("{:?}", root.composer.attachments) };
+            assert_eq!(std::fs::read_to_string(&item.path).unwrap(), long);
+        });
+        cx.simulate_keystrokes("ctrl-shift-v");
+        view.read_with(cx, |root, _| assert_eq!(root.composer.draft, long));
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[gpui::test]

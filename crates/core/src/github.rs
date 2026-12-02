@@ -600,6 +600,48 @@ pub fn read(repo: &Repository, query: &Query) -> Result<Data, String> {
     Ok(data)
 }
 
+/// 貼り付けた Issue・PR の URL を読んで得た件名と本文。
+#[derive(Debug, PartialEq, Eq)]
+pub struct LinkContent {
+    /// 添付の名前に使う短い見出し。
+    pub label: String,
+    pub text: String,
+}
+
+/// `https://github.com/{owner}/{repo}/issues/{n}` と `.../pull/{n}`。空白を含む文字列は対象にしない。
+pub fn parse_link(url: &str) -> Option<(String, Query)> {
+    let rest = url.strip_prefix("https://github.com/")?;
+    let mut parts = rest.split(['?', '#']).next()?.trim_end_matches('/').split('/');
+    let (owner, repo, kind, number) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+    if parts.next().is_some() || owner.is_empty() || repo.is_empty() || url.contains(char::is_whitespace) {
+        return None;
+    }
+    let number = number.parse().ok()?;
+    let query = match kind {
+        "issues" => Query::Issue(number),
+        "pull" => Query::Pull(number),
+        _ => return None,
+    };
+    Some((format!("github.com/{owner}/{repo}"), query))
+}
+
+/// URL の Issue・PR の件名と本文を読む。
+pub fn read_link(project: &ProjectDirectory, url: &str) -> Result<LinkContent, String> {
+    let (slug, query) = parse_link(url).ok_or("Issue・PR の URL ではありません")?;
+    let repo = Repository { project: project.clone(), host: GitHost::GitHub, slug, branch: None };
+    let (title, body) = match parse(&query, &gh(&repo, query.args())?)? {
+        Data::Issue(issue) => (issue.title, issue.body),
+        Data::Pull(detail) => (detail.pull.title, detail.body),
+        _ => unreachable!("issue and pull queries parse to their own data"),
+    };
+    let repo_name = repo.slug.rsplit('/').next().unwrap_or_default();
+    let (Query::Issue(number) | Query::Pull(number)) = query else { unreachable!() };
+    Ok(LinkContent {
+        label: format!("{repo_name}#{number} {title}"),
+        text: format!("# {title}\n{url}\n\n{}\n", body.trim()),
+    })
+}
+
 fn log_lines(bytes: &[u8]) -> Vec<String> {
     // Workflow stdout can include ANSI terminal escapes. The panel renders plain text.
     String::from_utf8_lossy(bytes)
@@ -707,6 +749,22 @@ mod tests {
         assert_eq!(view.updated_at, "");
         assert!(view.labels.is_empty());
         assert!(view.comments[0].author.is_some());
+    }
+
+    #[test]
+    fn parses_issue_and_pull_links() {
+        assert_eq!(
+            parse_link("https://github.com/coil398/hisyocode/issues/12"),
+            Some(("github.com/coil398/hisyocode".into(), Query::Issue(12)))
+        );
+        assert_eq!(
+            parse_link("https://github.com/coil398/hisyocode/pull/7#issuecomment-1"),
+            Some(("github.com/coil398/hisyocode".into(), Query::Pull(7)))
+        );
+        assert!(parse_link("https://github.com/coil398/hisyocode").is_none());
+        assert!(parse_link("https://github.com/coil398/hisyocode/pull/7/files").is_none());
+        assert!(parse_link("https://example.com/a/b/issues/1").is_none());
+        assert!(parse_link("https://github.com/a/b/issues/x").is_none());
     }
 
     #[test]
