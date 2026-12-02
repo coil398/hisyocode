@@ -808,57 +808,60 @@ impl RootView {
                     )),
                 theme,
             ))
-            .child(
-                crate::settings::setting_row(
-                    "SSH ホスト",
-                    "SSH 接続先のホスト名",
-                    input(
-                        "host",
-                        "hermes-host",
+            .when(enabled, |panel| {
+                panel
+                .child(
+                    crate::settings::setting_row(
                         "SSH ホスト",
-                        &self.hermes.host,
-                        "SSH ホスト",
-                        cx,
-                    ),
-                    theme,
+                        "SSH 接続先のホスト名",
+                        input(
+                            "host",
+                            "hermes-host",
+                            "SSH ホスト",
+                            &self.hermes.host,
+                            "SSH ホスト",
+                            cx,
+                        ),
+                        theme,
+                    )
+                    .pl(crate::theme::SP_6),
                 )
-                .pl(crate::theme::SP_6),
-            )
-            .child(
-                crate::settings::setting_row(
-                    "プロファイル",
-                    "使う Hermes プロファイル（空欄なら接続先の既定）",
-                    input(
-                        "profile",
-                        "hermes-profile",
+                .child(
+                    crate::settings::setting_row(
                         "プロファイル",
-                        &self.hermes.profile,
-                        "接続先の既定",
-                        cx,
-                    ),
-                    theme,
+                        "使う Hermes プロファイル（空欄なら接続先の既定）",
+                        input(
+                            "profile",
+                            "hermes-profile",
+                            "プロファイル",
+                            &self.hermes.profile,
+                            "接続先の既定",
+                            cx,
+                        ),
+                        theme,
+                    )
+                    .pl(crate::theme::SP_6),
                 )
-                .pl(crate::theme::SP_6),
-            )
-            .when(dirty, |panel| {
-                panel.child(
-                    div().pl(crate::theme::SP_6).flex().justify_end().child(
-                        crate::ui::compact_button(
-                            "hermes-save",
-                            "保存",
-                            crate::ui::ButtonVariant::Primary,
-                            false,
-                            true,
-                            theme,
-                        )
-                        .debug_selector(|| "hermes-save".into())
-                        .on_click(cx.listener(
-                            |root, _: &ClickEvent, window, cx| {
-                                root.activate_from_button("hermes.save", window, cx);
-                            },
-                        )),
-                    ),
-                )
+                .when(dirty, |panel| {
+                    panel.child(
+                        div().pl(crate::theme::SP_6).flex().justify_end().child(
+                            crate::ui::compact_button(
+                                "hermes-save",
+                                "保存",
+                                crate::ui::ButtonVariant::Primary,
+                                false,
+                                true,
+                                theme,
+                            )
+                            .debug_selector(|| "hermes-save".into())
+                            .on_click(cx.listener(
+                                |root, _: &ClickEvent, window, cx| {
+                                    root.activate_from_button("hermes.save", window, cx);
+                                },
+                            )),
+                        ),
+                    )
+                })
             })
             .when(enabled, |panel| {
                 panel.child(
