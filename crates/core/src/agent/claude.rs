@@ -963,7 +963,36 @@ pub(crate) fn native_claude_command(args: Vec<String>) -> (String, Vec<String>) 
         prefix.extend(args);
         return (path.to_string_lossy().into_owned(), prefix);
     }
+    #[cfg(target_os = "macos")]
+    if let Some(path) = mac_claude_executable(
+        std::env::var_os("PATH").as_deref(),
+        std::env::var_os("HOME").as_deref().map(std::path::Path::new),
+    ) {
+        return (path.to_string_lossy().into_owned(), args);
+    }
     ("claude".into(), args)
+}
+
+#[cfg(any(target_os = "macos", all(unix, test)))]
+fn mac_claude_executable(
+    path: Option<&std::ffi::OsStr>,
+    home: Option<&std::path::Path>,
+) -> Option<std::path::PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let is_executable = |p: &std::path::Path| {
+        p.metadata()
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    };
+    let found = path
+        .into_iter()
+        .flat_map(std::env::split_paths)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join("claude"))
+        .find(|p| is_executable(p));
+    found.or_else(|| {
+        let installed = home.filter(|p| p.is_absolute())?.join(".local/bin/claude");
+        is_executable(&installed).then_some(installed)
+    })
 }
 
 /// 承認方法は起動時に必ず渡す。Supervised も `--permission-mode default` を付ける

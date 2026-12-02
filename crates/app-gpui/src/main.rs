@@ -6,6 +6,8 @@
 mod test_home;
 
 fn main() {
+    #[cfg(target_os = "macos")]
+    restore_macos_cli_path();
     hisyocode_core::dlog::install_panic_hook();
     #[cfg(windows)]
     if std::env::var_os("GPUI_DISABLE_DIRECT_COMPOSITION").is_none() {
@@ -28,6 +30,32 @@ fn main() {
             hisyocode::root::open(cx);
             cx.activate(true);
         });
+}
+
+#[cfg(target_os = "macos")]
+fn restore_macos_cli_path() {
+    use std::path::PathBuf;
+    let inherited = std::env::var_os("PATH");
+    let mut dirs: Vec<PathBuf> = inherited
+        .as_deref()
+        .into_iter()
+        .flat_map(std::env::split_paths)
+        .collect();
+    let home_bin = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|home| home.is_absolute())
+        .map(|home| home.join(".local/bin"));
+    for dir in home_bin.into_iter().chain(
+        ["/opt/homebrew/bin", "/usr/local/bin"].into_iter().map(PathBuf::from),
+    ) {
+        if dir.is_dir() && !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    if let Ok(path) = std::env::join_paths(dirs) {
+        // Set the app-only PATH before GPUI or provider probes spawn threads.
+        unsafe { std::env::set_var("PATH", path) };
+    }
 }
 
 #[cfg(target_os = "macos")]

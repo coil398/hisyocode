@@ -21,7 +21,11 @@ pub struct ThreadKey(pub String);
 
 impl ThreadKey {
     pub fn of(session: &Session) -> Self {
-        Self(format!("{}/{}", agent_label(&session.agent), session.id.0))
+        Self::with_id(session, &session.id.0)
+    }
+
+    pub fn with_id(session: &Session, id: &str) -> Self {
+        Self(format!("{}/{}", agent_label(&session.agent), id))
     }
 }
 

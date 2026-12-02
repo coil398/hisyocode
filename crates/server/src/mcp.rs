@@ -539,12 +539,13 @@ fn call(
                     .or_else(|| meta.as_ref().map(|(provider, _, _)| provider.clone()))
                     .ok_or("プロバイダーが見つかりません")?;
                 require_approvals(supervisor, &provider)?;
-                ensure_visible(home, &saved)?;
+                let saved_mode = visible_thread_permission(home, &saved, Some(&thread_id))?;
+                let permission = resumed_permission(scope, saved_mode);
                 let (params, seq) = event_replay::owned_start_params(
                     home,
                     &thread_id,
                     &saved,
-                    PermissionMode::Supervised,
+                    permission,
                     &Default::default(),
                     true,
                 )?;
@@ -965,12 +966,47 @@ fn require_approvals(supervisor: &Supervisor, provider: &ProviderId) -> Result<(
     }
 }
 
-fn ensure_visible(home: &Path, session: &Session) -> Result<(), String> {
+fn visible_thread_permission(
+    home: &Path, session: &Session, owned_thread: Option<&ThreadId>,
+) -> Result<Option<PermissionMode>, String> {
     let store = hisyocode_core::threads::MetaStore::load(home).map_err(str::to_owned)?;
-    if hisyocode_core::threads::is_deleted(store.threads.get(&ThreadKey::of(session))) {
+    let native = store.threads.get(&ThreadKey::of(session));
+    let owned = owned_thread.and_then(|thread| {
+        // The desktop stores the selection under its owned ID, not Claude's resume ID.
+        store.threads.get(&ThreadKey::with_id(session, &thread.0))
+    });
+    if hisyocode_core::threads::is_deleted(owned) || hisyocode_core::threads::is_deleted(native) {
         return Err("スレッドが見つかりません".into());
     }
-    Ok(())
+    Ok(owned.and_then(|meta| meta.permission_mode.clone())
+        .or_else(|| native.and_then(|meta| meta.permission_mode.clone())))
+}
+
+fn ensure_visible(home: &Path, session: &Session) -> Result<(), String> {
+    visible_thread_permission(home, session, None).map(|_| ())
+}
+
+fn resumed_permission(scope: Scope, saved: Option<PermissionMode>) -> PermissionMode {
+    match (scope, saved) {
+        (Scope::Full, Some(PermissionMode::Auto)) => PermissionMode::Auto,
+        _ => PermissionMode::Supervised,
+    }
+}
+
+#[cfg(test)]
+mod resume_permissions_tests {
+    use super::*;
+
+    #[test]
+    fn full_connector_resumes_saved_auto_without_promoting_other_modes() {
+        assert_eq!(resumed_permission(Scope::Full, Some(PermissionMode::Auto)), PermissionMode::Auto);
+        for scope in [Scope::Read, Scope::Supervised] {
+            assert_eq!(resumed_permission(scope, Some(PermissionMode::Auto)), PermissionMode::Supervised);
+        }
+        for saved in [None, Some(PermissionMode::Supervised), Some(PermissionMode::FullAccess)] {
+            assert_eq!(resumed_permission(Scope::Full, saved), PermissionMode::Supervised);
+        }
+    }
 }
 
 fn wait(
