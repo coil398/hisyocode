@@ -334,6 +334,14 @@ where
         handle_plain_http(&mut stream, peer, &shared, &request, stop);
         return;
     }
+    if request.path == crate::port_tunnel::PATH {
+        handle_dev_port(stream, &shared, request, stop);
+        return;
+    }
+    if request.path == crate::terminal_tunnel::PATH {
+        handle_terminal(stream, request, stop);
+        return;
+    }
     let shared_for_auth = Arc::clone(&shared);
     let handed = RefCell::new(None);
     let token_scope = RefCell::new(None);
@@ -383,6 +391,74 @@ where
                 continue;
             }
             Err(_) => break,
+        }
+    }
+}
+
+fn linked_token(request: &HttpRequest) -> Option<&str> {
+    let token = request.header("authorization")?.strip_prefix("Bearer ")?;
+    hisyocode_core::links::verify(token).ok().flatten().map(|_| token)
+}
+
+fn handle_terminal(mut stream: TcpStream, request: HttpRequest, stop: &AtomicBool) {
+    let Some(token) = linked_token(&request).map(str::to_owned) else {
+        let _ = http::write_response(&mut stream, 401, UNAUTHORIZED, JSON, br#"{"error":"unauthorized"}"#);
+        return;
+    };
+    let socket = accept_hdr(ReplayStream::new(request.raw, stream), |_: &Request, response| Ok(response));
+    if let Ok(socket) = socket {
+        let _span = hisyocode_core::dlog::slow("project_terminal.stream");
+        let result = crate::terminal_tunnel::serve(socket, |stream| crate::port_tunnel::prepare_tcp(&stream.inner),
+            || !stop.load(Ordering::Relaxed), || hisyocode_core::links::verify(&token).ok().flatten().is_some());
+        if let Err(error) = result {
+            hisyocode_core::dlog::err("project_terminal.stream", &error);
+        }
+    }
+}
+
+fn handle_dev_port<I, B: Backend>(
+    mut stream: TcpStream, shared: &Mutex<Shared<I, B>>, request: HttpRequest, stop: &AtomicBool,
+) {
+    use crate::port_tunnel;
+    use hisyocode_core::{agent::ThreadId, terminal::ProjectDirectory};
+
+    if linked_token(&request).is_none() {
+        let _ = http::write_response(&mut stream, 401, UNAUTHORIZED, JSON, br#"{"error":"unauthorized"}"#);
+        return;
+    }
+    let args = request.header(port_tunnel::THREAD_HEADER).zip(
+        request.header(port_tunnel::PORT_HEADER).and_then(|port| port.parse::<u16>().ok()),
+    );
+    let Some((thread, port)) = args.filter(|(_, port)| !request.has_query && *port != 0) else {
+        let _ = http::write_response(&mut stream, 400, BAD_REQUEST, JSON, br#"{"error":"bad request"}"#);
+        return;
+    };
+    let meta = lock(shared).loopback.backend.supervisor()
+        .and_then(|sup| sup.start_meta(&ThreadId(thread.into())));
+    let dial = || {
+        let (_, params, _) = meta.ok_or("スレッドが見つからない")?;
+        let project = ProjectDirectory::new(&params.cwd, params.location)?;
+        let ip = crate::agent_rpc::project_listeners(&project)?.remove(&port)
+            .ok_or("ポートが見つからない")?;
+        port_tunnel::connect_target(&project.location, SocketAddr::new(ip, port))
+            .map_err(|error| error.to_string())
+    };
+    let target = match dial() {
+        Ok(target) => target,
+        Err(error) => {
+            hisyocode_core::dlog::err("dev_port.connect", &format!("thread={thread} port={port} {error}"));
+            let _ = http::write_response(&mut stream, 404, "not found", JSON, br#"{"error":"port unavailable"}"#);
+            return;
+        }
+    };
+    let _span = hisyocode_core::dlog::slow("dev_port.forward");
+    let thread = thread.to_owned();
+    let socket = accept_hdr(ReplayStream::new(request.raw, stream), |_: &Request, response| Ok(response));
+    if let Ok(socket) = socket {
+        let result = port_tunnel::prepare_tcp(&socket.get_ref().inner)
+            .and_then(|()| port_tunnel::forward(socket, target, || !stop.load(Ordering::Relaxed)));
+        if let Err(error) = result {
+            hisyocode_core::dlog::err("dev_port.forward", &format!("thread={thread} port={port} {error}"));
         }
     }
 }
@@ -529,14 +605,10 @@ fn handle_http_pair<I, B>(
 fn handle_http_rpc<I: Issuer, B: Backend>(
     stream: &mut TcpStream, shared: &Mutex<Shared<I, B>>, request: &HttpRequest, stop: &AtomicBool,
 ) {
-    let Some(token) = request.header("authorization").and_then(|header| header.strip_prefix("Bearer ")) else {
+    let Some(token) = linked_token(request) else {
         let _ = http::write_response(stream, 401, UNAUTHORIZED, JSON, br#"{"error":"unauthorized"}"#);
         return;
     };
-    if hisyocode_core::links::verify(token).ok().flatten().is_none() {
-        let _ = http::write_response(stream, 401, UNAUTHORIZED, JSON, br#"{"error":"unauthorized"}"#);
-        return;
-    }
     let Ok(request) = serde_json::from_slice::<RpcRequest>(&request.body) else {
         let _ = http::write_response(stream, 400, BAD_REQUEST, JSON, br#"{"error":"bad request"}"#);
         return;
@@ -552,6 +624,9 @@ fn handle_http_rpc<I: Issuer, B: Backend>(
             Ok(body) => crate::json_ok(request.id, body),
             Err(error) => crate::fail(request.id, error),
         }
+    } else if request.method == "agent.projectGit" {
+        let supervisor = lock(shared).loopback.backend.supervisor().map(|supervisor| supervisor.handle());
+        crate::agent_rpc::linked_git(supervisor.as_ref(), request)
     } else {
         lock(shared).loopback.call(request)
     };
@@ -1637,6 +1712,157 @@ mod tests {
         assert!(address_allowed(SocketAddr::from(([100, 127, 255, 254], 17475))));
         assert!(!address_allowed(SocketAddr::from(([100, 63, 0, 1], 17475))));
         assert!(!address_allowed(SocketAddr::from(([100, 128, 0, 1], 17475))));
+    }
+
+    #[test]
+    fn linked_project_git_reads_and_switches_the_host_checkout() {
+        use hisyocode_core::agent::Supervisor;
+        use hisyocode_core::project_git::{PatchUpdate, Refresh, UntrackedPatch};
+        use serde_json::{json, Value};
+
+        let _home = crate::backend::IsolatedHome::new();
+        let repo = hisyocode_core::sys::home_dir().join("checkout");
+        let cwd = repo.join("work");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let git = |args: &[&str]| {
+            let output = hisyocode_core::sys::cmd("git").current_dir(&repo).args(args).output().unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
+        git(&["init", "-b", "main"]);
+        let tracked = repo.join("tracked.txt");
+        std::fs::write(&tracked, "original\n").unwrap();
+        git(&["add", "tracked.txt"]);
+        git(&["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "initial"]);
+        std::fs::write(&tracked, "staged\n").unwrap();
+        git(&["add", "tracked.txt"]);
+        std::fs::write(&tracked, "staged\nunstaged\n").unwrap();
+        std::fs::write(cwd.join("new.txt"), "new\n").unwrap();
+
+        let (_, token) = hisyocode_core::links::issue("git test").unwrap();
+        let (server, _) = started_with(MemoryBackend::with_supervisor(Supervisor::new(Vec::new())));
+        let port = server.local_addr().port();
+        let project = crate::agent_rpc::RemoteDirectory { cwd: cwd.clone(), location: Default::default() };
+        let exchange = |token: &str, mut body: Value| {
+            body["project"] = json!(project);
+            let rpc = json!({"id": "git", "method": "agent.projectGit", "body": body}).to_string();
+            http_exchange(port, &format!(
+                "POST /rpc HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\n\r\n{rpc}",
+                rpc.len()
+            ))
+        };
+        let call = |body| {
+            let (status, response) = exchange(&token, body);
+            assert_eq!(status, 200);
+            serde_json::from_slice::<RpcResponse>(&response).unwrap()
+        };
+        let refresh = json!({"op": "refresh", "diff": true, "patches": []});
+        assert_eq!(exchange("invalid-token", refresh.clone()).0, 401);
+        let state: Refresh = serde_json::from_value(call(refresh).body.unwrap()).unwrap();
+        assert_eq!(state.branches.current.as_deref(), Some("main"));
+        assert_eq!(state.branches.changed, 2);
+        let diff = state.diff.unwrap().unwrap();
+        let file = diff.files.iter().find(|file| !file.untracked).unwrap();
+        assert_eq!((file.added, file.removed), (2, 1));
+        assert!(file.hunks.iter().flat_map(|hunk| &hunk.lines).any(|line| line.text == "unstaged"));
+        let path = &diff.files.iter().find(|file| file.untracked).unwrap().path;
+        let patch: UntrackedPatch = serde_json::from_value(call(json!({"op": "patch", "path": path})).body.unwrap()).unwrap();
+        assert_eq!(patch.result.unwrap().added, 1);
+        assert!(call(json!({"op": "patch", "path": "../outside"})).error.is_some());
+        std::fs::write(cwd.join("new.txt"), "edited\nnew\n").unwrap();
+        let state: Refresh = serde_json::from_value(call(json!({
+            "op": "refresh", "diff": true, "patches": [{"path": path, "open": true, "version": patch.version}],
+        })).body.unwrap()).unwrap();
+        let mut updates = state.diff.unwrap().unwrap().patches.into_iter();
+        let Some(PatchUpdate::Loaded(patch)) = updates.next() else { panic!("open patch not refreshed") };
+        assert_eq!(patch.result.unwrap().added, 2);
+
+        assert_eq!(call(json!({"op": "switch", "name": "feature", "create": true})).error, None);
+        assert_eq!(git(&["branch", "--show-current"]), "feature");
+        assert_eq!(call(json!({"op": "switch", "name": "main", "create": false})).error, None);
+        assert_eq!(git(&["branch", "--show-current"]), "main");
+        assert_eq!(std::fs::read_to_string(&tracked).unwrap(), "staged\nunstaged\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_project_terminal_streams_pty_and_closes_the_shell() {
+        use hisyocode_core::terminal::ShellIo;
+        use crate::terminal_tunnel::{RemoteShell, PATH};
+
+        let _home = crate::backend::IsolatedHome::new();
+        let home = hisyocode_core::sys::home_dir();
+        // Opening a shell in the isolated home must not launch zsh's first-run menu.
+        std::fs::write(home.join(".zshrc"), "").unwrap();
+        let cwd = home.join("remote cwd");
+        std::fs::create_dir(&cwd).unwrap();
+        let cwd = cwd.canonicalize().unwrap();
+        let (_, token) = hisyocode_core::links::issue("terminal test").unwrap();
+        let (server, _) = started();
+        let addr = server.local_addr();
+        expect_reject(dial(addr.port(), PATH, None), 401, r#"{"error":"unauthorized"}"#, None);
+        let open = || {
+            let tcp = TcpStream::connect(addr).unwrap();
+            tcp.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
+            tcp.set_write_timeout(Some(IO_TIMEOUT)).unwrap();
+            let project = crate::agent_rpc::RemoteDirectory { cwd: cwd.clone(), location: Default::default() };
+            let (shell, title) = RemoteShell::connect(tcp, &addr.to_string(), &token, &project).unwrap();
+            assert!(!title.is_empty());
+            crate::port_tunnel::prepare_tcp(shell.stream()).unwrap();
+            shell
+        };
+        let mut shell = open();
+        shell.resize(101, 37).unwrap();
+        shell.write(b"pwd; stty size; sh -c 'echo shell_pid=$PPID'\r").unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut output = Vec::new();
+        let pid = loop {
+            output.extend(shell.read().unwrap());
+            let text = String::from_utf8_lossy(&output);
+            let lines = text.split("\r\n");
+            if let Some(pid) = lines.clone().find_map(|line| line.strip_prefix("shell_pid="))
+                .and_then(|pid| pid.parse::<u32>().ok())
+            {
+                assert!(lines.clone().any(|line| line == "37 101"), "{text:?}");
+                assert!(lines.clone().any(|line| line == cwd.to_string_lossy()), "{text:?}");
+                break pid.to_string();
+            }
+            assert!(std::time::Instant::now() < deadline, "{text:?}");
+        };
+        shell.close().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while hisyocode_core::sys::cmd("kill").args(["-0", &pid]).output().unwrap().status.success() {
+            assert!(std::time::Instant::now() < deadline, "remote shell still running");
+            thread::sleep(Duration::from_millis(15));
+        }
+
+        let mut shell = open();
+        shell.write(b"echo terminal-finished; exit\r").unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut output = Vec::new();
+        loop {
+            match shell.read() {
+                Ok(bytes) => output.extend(bytes),
+                Err(error) => {
+                    assert_eq!(error, "端末を終了しました");
+                    let output = String::from_utf8_lossy(&output);
+                    assert!(output.split("\r\n").any(|line| line == "terminal-finished"), "{output:?}");
+                    break;
+                }
+            }
+            assert!(std::time::Instant::now() < deadline);
+        }
+
+        let mut shell = open();
+        drop(server);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Err(error) = shell.read() {
+                assert_eq!(error, "接続が切れました");
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline);
+        }
     }
 
     #[test]

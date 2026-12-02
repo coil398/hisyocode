@@ -1,6 +1,7 @@
 //! One project panel for files, diffs and thread details.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use std::sync::{Arc, Weak};
@@ -23,6 +24,7 @@ use hisyocode_core::{
 };
 
 use super::link_menu::{with_link_actions, LinkItem};
+use crate::remote::{RemoteAgent, RemoteThread};
 use super::{
     input_field, toolbar_button, toolbar_button_label, toolbar_button_shell, Focus, InputField,
     RootView, Theme,
@@ -56,9 +58,9 @@ const TABS: [(PanelTab, &str); 10] = [
 #[derive(Default)]
 pub(super) struct RightPanel {
     pub(super) address: String,
-    port_project: Option<ProjectDirectory>,
+    port_project: Option<PanelSource<ProjectDirectory>>,
     port_read_at: Option<Instant>,
-    ports: Option<Result<BTreeSet<u16>, String>>,
+    ports: Option<Result<BTreeMap<u16, String>, String>>,
     port_reading: bool,
     expanded: BTreeSet<(ThreadKey, String)>,
     agy: AgySubagents,
@@ -106,11 +108,18 @@ struct ArtifactRow {
 
 #[derive(Default)]
 struct PromptPanel {
-    source: Option<session_prompts::Query>,
+    source: Option<PanelSource<session_prompts::Query>>,
     reader: Option<session_prompts::Reader>,
     checked_at: Option<Instant>,
     reading: bool,
     data: Prompts,
+    error: bool,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum PanelSource<T> {
+    Local(T),
+    Remote(RemoteThread),
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -123,11 +132,12 @@ struct HookSource {
 
 #[derive(Default)]
 struct HookPanel {
-    source: Option<HookSource>,
+    source: Option<PanelSource<HookSource>>,
     reader: Option<session_hooks::Reader>,
     reading: bool,
     rows: Vec<HookRow>,
     toggled: BTreeSet<Disclosure>,
+    error: bool,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -139,14 +149,14 @@ struct AgySource {
 
 #[derive(Default)]
 struct AgySubagents {
-    source: Option<AgySource>,
+    source: Option<PanelSource<AgySource>>,
     reader: Option<agy::Reader>,
     children: Vec<agy::Child>,
     worker: Option<std::sync::Arc<agy::WorkerState>>,
     tab: Option<PanelTab>,
     checked_at: Option<Instant>,
     reading: bool,
-    error: Option<String>,
+    error: Option<io::Error>,
 }
 
 fn load_artifacts(
@@ -410,44 +420,58 @@ impl RootView {
         }
     }
 
-    fn hook_source(&self) -> Option<HookSource> {
-        if self.panel_tab() != Some(PanelTab::Hooks) || self.terminal_remote()
-            || self.composer_remote().is_some()
-            || self.displaying_hermes()
-        {
+    pub(super) fn panel_remote_thread(&self) -> Option<RemoteThread> {
+        let (remote, thread) = self.panel_remote()?;
+        Some(remote.thread_source(thread))
+    }
+
+    pub(super) fn panel_remote_agent(&self, source: &RemoteThread) -> Option<RemoteAgent> {
+        self.remotes.iter().find(|remote| remote.owns(source)).map(|remote| remote.agent())
+    }
+
+    fn hook_source(&self) -> Option<PanelSource<HookSource>> {
+        if self.panel_tab() != Some(PanelTab::Hooks) || self.displaying_hermes() {
             return None;
         }
         if let Some(session) = self.panel_session() {
             let provider = session_hooks::Provider::for_agent(&session.agent)?;
-            return Some(HookSource {
+            if let Some(remote) = self.panel_remote_thread() {
+                return Some(PanelSource::Remote(remote));
+            }
+            return Some(PanelSource::Local(HookSource {
                 thread: Some(session.id.0.clone()),
                 provider,
                 location: self.live.session_location(session),
                 cwd: session.cwd.clone(),
-            });
+            }));
         }
-        if self.displaying_web_plugin() {
+        if self.displaying_web_plugin() || self.terminal_remote() || self.composer_remote().is_some() {
             return None;
         }
         let cwd = self.current_workspace().map(|workspace| workspace.folder.as_str())
             .unwrap_or_else(|| self.new_thread.cwd.trim());
         let provider = session_hooks::Provider::for_id(self.composer_provider()?.as_str())?;
-        Some(HookSource {
+        Some(PanelSource::Local(HookSource {
             thread: None,
             provider,
             location: self.composer_location(),
             cwd: (!cwd.is_empty()).then(|| PathBuf::from(cwd)),
-        })
+        }))
     }
 
     pub(super) fn sync_session_hooks(&mut self, cx: &mut Context<Self>) {
         let source = self.hook_source();
+        let remote = match &source {
+            Some(PanelSource::Remote(source)) => self.panel_remote_agent(source),
+            _ => None,
+        };
         let state = &mut self.right_panel.hooks;
         if state.source == source {
             return;
         }
         state.rows.clear();
         state.toggled.clear();
+        state.error = false;
         if state.reading {
             // Retry for the current selection once the cache returns.
             state.source = None;
@@ -462,11 +486,18 @@ impl RootView {
         cx.spawn(async move |view, cx| {
             let query = source.clone();
             let (reader, rows) = cx.background_executor().spawn(async move {
-                let home = home.unwrap_or_else(hisyocode_core::sys::home_dir);
-                let rows = filesystems.resolve(home, &query.location).map_or_else(Vec::new, |fs| {
-                    let rows = reader.read(std::slice::from_ref(&query.provider), &fs, &query.location, query.cwd.as_deref());
-                    hooks::prepare_rows(rows, &fs, &query.location, query.cwd.as_deref())
-                });
+                let rows = match query {
+                    PanelSource::Local(query) => {
+                        let home = home.unwrap_or_else(hisyocode_core::sys::home_dir);
+                        Ok(filesystems.resolve(home, &query.location).map_or_else(Vec::new, |fs| {
+                            let rows = reader.read(&[query.provider], &fs, &query.location, query.cwd.as_deref());
+                            hooks::prepare_rows(rows, &fs, &query.location, query.cwd.as_deref())
+                        }))
+                    }
+                    PanelSource::Remote(query) => remote.ok_or_else(|| "接続先が見つからない".to_owned())
+                        .and_then(|agent| agent.session_hooks(&query.thread))
+                        .map(|data| hooks::prepare_configured_rows(data.hooks, &data.home)),
+                };
                 (reader, rows)
             }).await;
             let _ = view.update(cx, |root, cx| {
@@ -476,7 +507,13 @@ impl RootView {
                 state.reading = false;
                 if current.as_ref() == Some(&source) {
                     state.source = current;
-                    state.rows = rows;
+                    match rows {
+                        Ok(rows) => state.rows = rows,
+                        Err(error) => {
+                            hisyocode_core::dlog::err("remote.session_hooks", &error);
+                            state.error = true;
+                        }
+                    }
                     root.notify_right_panel(cx);
                 } else {
                     root.sync_session_hooks(cx);
@@ -497,30 +534,37 @@ impl RootView {
         })
     }
 
-    fn prompt_source(&self) -> Option<session_prompts::Query> {
-        if self.panel_tab() != Some(PanelTab::Prompts) || self.terminal_remote()
-            || self.displaying_hermes()
-        {
+    fn prompt_source(&self) -> Option<PanelSource<session_prompts::Query>> {
+        if self.panel_tab() != Some(PanelTab::Prompts) || self.displaying_hermes() {
             return None;
         }
         let session = self.panel_session()?;
+        let provider = session_prompts::Query::provider(&session.agent)?;
+        if let Some(remote) = self.panel_remote_thread() {
+            return Some(PanelSource::Remote(remote));
+        }
         let info = self.live.thread_info(&session.id.0);
-        Some(session_prompts::Query {
-            provider: session_prompts::Query::provider(&session.agent)?,
+        Some(PanelSource::Local(session_prompts::Query {
+            provider,
             location: self.live.session_location(session),
             cwd: session.cwd.clone(),
             thread: info.map_or_else(|| session.id.0.clone(), |info| info.thread_id.0.clone()),
             native_id: info.and_then(|info| info.native_session_id.clone()),
-        })
+        }))
     }
 
     pub(super) fn sync_session_prompts(&mut self, cx: &mut Context<Self>) {
         let source = self.prompt_source();
+        let remote = match &source {
+            Some(PanelSource::Remote(source)) => self.panel_remote_agent(source),
+            _ => None,
+        };
         let state = &mut self.right_panel.prompts;
         if state.source != source {
             state.source = source.clone();
             state.checked_at = None;
             state.data = Prompts::default();
+            state.error = false;
         }
         if state.reading || state.checked_at.is_some_and(|at| at.elapsed() < Duration::from_secs(2)) {
             return;
@@ -533,11 +577,16 @@ impl RootView {
         cx.spawn(async move |view, cx| {
             let query = source.clone();
             let (reader, data) = cx.background_executor().spawn(async move {
-                let home = home.unwrap_or_else(hisyocode_core::sys::home_dir);
-                let data = filesystems.resolve(home.clone(), &query.location).map_or_else(
-                    Prompts::default,
-                    |fs| reader.read(&home, &query, &fs),
-                );
+                let data = match query {
+                    PanelSource::Local(query) => {
+                        let home = home.unwrap_or_else(hisyocode_core::sys::home_dir);
+                        filesystems.resolve(home.clone(), &query.location)
+                            .ok_or_else(|| "設定を読めない".to_owned())
+                            .map(|fs| reader.read(&home, &query, &fs))
+                    }
+                    PanelSource::Remote(query) => remote.ok_or_else(|| "接続先が見つからない".to_owned())
+                        .and_then(|agent| agent.session_prompts(&query.thread)),
+                };
                 (reader, data)
             }).await;
             let _ = view.update(cx, |root, cx| {
@@ -549,9 +598,25 @@ impl RootView {
                     root.sync_session_prompts(cx);
                     return;
                 }
-                state.checked_at = Some(Instant::now());
-                if state.data != data {
-                    state.data = data;
+                let first_read = state.checked_at.replace(Instant::now()).is_none();
+                let changed = match data {
+                    Ok(data) => {
+                        let recovered = std::mem::take(&mut state.error);
+                        if state.data != data || recovered {
+                            state.data = data;
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    Err(error) if !state.error => {
+                        hisyocode_core::dlog::err("session_prompts.panel_error", &error);
+                        state.error = true;
+                        true
+                    }
+                    Err(_) => false,
+                };
+                if changed || first_read {
                     root.notify_right_panel(cx);
                 }
             });
@@ -561,7 +626,11 @@ impl RootView {
     fn render_prompts_tab(&self, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
         let mut body = panel_scroll("session-prompts").gap_1();
         let Some(thread) = self.panel_key() else { return body.into_any_element() };
-        let data = &self.right_panel.prompts.data;
+        let state = &self.right_panel.prompts;
+        if state.error {
+            body = body.child(panel_message("指示文を読めない", theme));
+        }
+        let data = &state.data;
         if !data.instructions.is_empty() {
             body = body.child(prompt_heading("prompt-instructions", "指示ファイル", theme));
             for file in data.instructions.iter() {
@@ -593,7 +662,12 @@ impl RootView {
                 }
             }
         }
-        if !turns.is_empty() {
+        if turns.is_empty() {
+            if !state.error && state.checked_at.is_some() && data.instructions.is_empty() {
+                body = body.child(panel_message("記録なし", theme)
+                    .debug_selector(|| "prompt-no-records".into()));
+            }
+        } else {
             body = body.child(prompt_heading("prompt-turns", "ターンごとの追加プロンプト", theme));
             for (number, (timestamp, prompts)) in turns {
                 let key = (thread.clone(), format!("prompt-turn:{number}"));
@@ -617,22 +691,21 @@ impl RootView {
         })
     }
 
-    fn agy_source(&self) -> Option<AgySource> {
-        if !matches!(self.panel_tab(), Some(PanelTab::Subagents | PanelTab::Worker))
-            || self.terminal_remote()
-        {
+    fn agy_source(&self) -> Option<PanelSource<AgySource>> {
+        let tab = self.panel_tab();
+        if !matches!(tab, Some(PanelTab::Subagents | PanelTab::Worker)) || !self.is_agy_panel_session() {
             return None;
+        }
+        if let Some(remote) = self.panel_remote_thread() {
+            return (tab == Some(PanelTab::Worker)).then_some(PanelSource::Remote(remote));
         }
         let session = self.panel_session()?;
-        if !matches!(session_list::runtime_name(&session.agent), "agy" | "antigravity") {
-            return None;
-        }
         let info = self.live.thread_info(&session.id.0);
-        Some(AgySource {
+        Some(PanelSource::Local(AgySource {
             thread_id: session.id.0.clone(),
             native_id: info.and_then(|info| info.native_session_id.clone()),
             location: self.live.session_location(session),
-        })
+        }))
     }
 
     pub(super) fn sync_agy_subagents(&mut self, cx: &mut Context<Self>) {
@@ -643,6 +716,10 @@ impl RootView {
 
         let tab = self.panel_tab();
         let source = self.agy_source();
+        let remote = match &source {
+            Some(PanelSource::Remote(source)) => self.panel_remote_agent(source),
+            _ => None,
+        };
         let state = &mut self.right_panel.agy;
         if state.source != source {
             *state = AgySubagents {
@@ -661,29 +738,37 @@ impl RootView {
         }) {
             return;
         }
-        let (Some(source), Some(home)) = (source, self.term_base.clone()) else { return };
+        let Some(source) = source else { return };
+        let home = self.term_base.clone();
+        if matches!(source, PanelSource::Local(_)) && home.is_none() {
+            return;
+        }
         let want_worker = tab == Some(PanelTab::Worker);
         state.reading = true;
         let reader = state.reader.take();
-        let previous_error = state.error.clone();
+        let previous_error = state.error.as_ref().map(ToString::to_string);
         cx.spawn(async move |view, cx| {
             let queried = source.clone();
             let (reader, result) = cx.background_executor().spawn(async move {
+                let queried = match queried {
+                    PanelSource::Remote(query) => {
+                        let result = remote.ok_or_else(|| io::Error::other("接続先が見つからない"))
+                            .and_then(|agent| agent.agy_worker(&query.thread))
+                            .map(AgyRead::Worker);
+                        if let Err(error) = &result {
+                            if previous_error.as_deref() != Some(error.to_string().as_str()) {
+                                hisyocode_core::dlog::err("remote.agy_worker", &format!("thread={} {error}", query.thread.0));
+                            }
+                        }
+                        return (None, result);
+                    }
+                    PanelSource::Local(query) => query,
+                };
+                let home = home.expect("local Antigravity home");
                 let opened = match reader {
                     Some(reader) => Ok(Some(reader)),
                     None => {
-                        let native_id = queried
-                            .native_id
-                            .or_else(|| {
-                                hisyocode_core::event_replay::native_session_id(&home, &queried.thread_id)
-                            })
-                            .or_else(|| {
-                                let id = queried
-                                    .thread_id
-                                    .strip_prefix("agy:")
-                                    .unwrap_or(&queried.thread_id);
-                                agy::is_conversation_id(id).then(|| id.to_owned())
-                            });
+                        let native_id = agy::conversation_id(&home, &queried.thread_id, queried.native_id);
                         native_id.map(|id| agy::Reader::open(&home, &queried.location, &id)).transpose()
                     }
                 };
@@ -693,8 +778,7 @@ impl RootView {
                             reader.read_worker().map(AgyRead::Worker)
                         } else {
                             reader.read().map(AgyRead::Subagents)
-                        }
-                        .map_err(|error| error.to_string());
+                        };
                         (Some(reader), payload)
                     }
                     Ok(None) => (
@@ -705,10 +789,10 @@ impl RootView {
                             AgyRead::Subagents(Vec::new())
                         }),
                     ),
-                    Err(error) => (None, Err(error)),
+                    Err(error) => (None, Err(io::Error::other(error))),
                 };
                 if let Err(error) = &result {
-                    if previous_error.as_ref() != Some(error) {
+                    if previous_error.as_deref() != Some(error.to_string().as_str()) {
                         hisyocode_core::dlog::err("agy.subagents.read", &format!("thread={} {error}", queried.thread_id));
                     }
                 }
@@ -743,7 +827,8 @@ impl RootView {
                         }
                     }
                     Err(error) => {
-                        let changed = first_read || state.error.as_ref() != Some(&error);
+                        let changed = first_read
+                            || state.error.as_ref().map(ToString::to_string) != Some(error.to_string());
                         state.error = Some(error);
                         if changed {
                             root.notify_right_panel(cx);
@@ -761,7 +846,11 @@ impl RootView {
             }
             return;
         }
-        let project = self.terminal_project().ok();
+        let project = if !self.new_thread.open {
+            self.panel_remote_thread().map(PanelSource::Remote)
+        } else {
+            None
+        }.or_else(|| self.terminal_project().ok().map(PanelSource::Local));
         if self.right_panel.port_project != project {
             self.right_panel.port_project = project.clone();
             self.right_panel.port_read_at = None;
@@ -777,17 +866,31 @@ impl RootView {
             return;
         }
         self.right_panel.port_reading = true;
-        let pids: Vec<_> = self
-            .running_actions
-            .iter()
-            .filter(|((cwd, _), _)| cwd.as_deref() == Some(project.cwd.as_path()))
-            .map(|(_, child)| child.id())
-            .collect();
+        let remote = match &project {
+            PanelSource::Remote(source) => self.remotes.iter().find(|remote| remote.owns(source))
+                .map(|remote| remote.project_ports(source)),
+            PanelSource::Local(_) => None,
+        };
+        let pids: Vec<_> = match &project {
+            PanelSource::Local(project) => self.running_actions.iter()
+                .filter(|((cwd, _), _)| cwd.as_deref() == Some(project.cwd.as_path()))
+                .map(|(_, child)| child.id())
+                .collect(),
+            PanelSource::Remote(_) => Vec::new(),
+        };
         cx.spawn(async move |view, cx| {
             let queried = project.clone();
             let ports = cx
                 .background_executor()
-                .spawn(async move { project_ports::listening(&queried, &pids) })
+                .spawn(async move {
+                    match queried {
+                        PanelSource::Local(project) => project_ports::listening(&project, &pids).map(|ports| {
+                            ports.into_iter().map(|port| (port, format!("http://localhost:{port}"))).collect()
+                        }),
+                        PanelSource::Remote(_) => remote.ok_or_else(|| "接続先が見つからない".to_owned())
+                            .and_then(|query| query.read()),
+                    }
+                })
                 .await;
             let _ = view.update(cx, |root, cx| {
                 let state = &mut root.right_panel;
@@ -849,6 +952,7 @@ impl RootView {
                         browser_link(
                             ("thread-url", index),
                             format!("browser-thread-url-{index}"),
+                            url.clone(),
                             url,
                             theme,
                             cx,
@@ -856,8 +960,10 @@ impl RootView {
                     })
                     .collect::<Vec<_>>(),
             )
-            .when(!self.terminal_remote(), |rows| rows.child(panel_heading("開発サーバー", theme)));
-        if !self.terminal_remote() && self.right_panel.port_project.is_some() {
+            .when(!self.terminal_remote() || self.right_panel.port_project.is_some(), |rows| {
+                rows.child(panel_heading("開発サーバー", theme))
+            });
+        if self.right_panel.port_project.is_some() {
             match &self.right_panel.ports {
                 None if self.right_panel.port_reading => {
                     rows = rows.child(panel_message("確認中…", theme));
@@ -868,11 +974,17 @@ impl RootView {
                     rows = rows.children(
                         ports
                             .iter()
-                            .map(|port| {
+                            .map(|(port, url)| {
+                                let label = if matches!(self.right_panel.port_project, Some(PanelSource::Remote(_))) {
+                                    format!("ポート {port}")
+                                } else {
+                                    url.clone()
+                                };
                                 browser_link(
-                                    ("local-port", usize::from(*port)),
+                                    ("dev-port", usize::from(*port)),
                                     format!("browser-local-port-{port}"),
-                                    format!("http://localhost:{port}"),
+                                    label,
+                                    url.clone(),
                                     theme,
                                     cx,
                                 )
@@ -1251,12 +1363,16 @@ impl RootView {
         let Some(parent) = self.panel_session() else {
             return rows.into_any_element();
         };
-        if self.terminal_remote() {
-            return rows
-                .child(panel_message("この PC / WSL のスレッドのみ対応", theme))
-                .into_any_element();
-        }
         let agy = &self.right_panel.agy;
+        if let Some(link_error) = agy.error.as_ref().and_then(io::Error::get_ref)
+            .and_then(|error| error.downcast_ref::<agy::WorkerLogLinkError>())
+        {
+            let message = match link_error {
+                agy::WorkerLogLinkError::OutsideBrain => "記録のリンク先が範囲外",
+                agy::WorkerLogLinkError::Broken => "記録のリンク切れ",
+            };
+            return rows.child(panel_message(message, theme)).into_any_element();
+        }
         let Some(worker) = agy.worker.as_ref() else {
             let message = if agy.reading && agy.checked_at.is_none() {
                 "読み込み中…"
@@ -1268,19 +1384,22 @@ impl RootView {
             return rows.child(panel_message(message, theme)).into_any_element();
         };
 
-        let panel = self.panel_remote().map_or(&self.live, |(remote, _)| &remote.panel);
-        let local_status = self.local_row_status(parent);
-        let parent_running = panel.thread_info(&parent.id.0).is_some_and(|info| {
+        let (info, status) = if let Some((remote, thread)) = self.panel_remote() {
+            (remote.panel.thread_info(&thread.0), remote.thread_status(thread))
+        } else {
+            (self.live.thread_info(&parent.id.0), self.local_row_status(parent))
+        };
+        let parent_running = info.is_some_and(|info| {
             matches!(
                 info.status,
                 hisyocode_core::agent::SessionStatus::Running
                     | hisyocode_core::agent::SessionStatus::WaitingApproval
             )
-        }) || local_status == RowStatus::Running;
+        }) || status == RowStatus::Running;
         let badge_status = if parent_running {
             RowStatus::Running
         } else {
-            local_status
+            status
         };
         let parent_key = self.panel_key().unwrap_or_else(|| ThreadKey::of(parent));
 
@@ -1828,6 +1947,7 @@ fn panel_heading(text: &'static str, theme: Theme) -> gpui::Div {
 fn browser_link(
     id: impl Into<gpui::ElementId>,
     selector: String,
+    label: String,
     url: String,
     theme: Theme,
     cx: &mut Context<RootView>,
@@ -1848,7 +1968,7 @@ fn browser_link(
         .cursor_pointer()
         .hover(|style| style.bg(rgb(theme.bg[2])))
         .child(
-            single_line(url.clone())
+            single_line(label)
                 .flex_1()
                 .text_color(rgb(theme.accent))
                 .id("browser-link-url")
@@ -2171,6 +2291,7 @@ mod tests {
             cx.notify();
         });
         assert!(cx.debug_bounds("prompt-instructions").is_none());
+        assert!(cx.debug_bounds("prompt-no-records").is_none());
         view.read_with(cx, |root, _| assert!(root.right_panel.prompts.reading));
         cx.run_until_parked();
         assert!(cx.debug_bounds("prompt-instructions").is_some());
@@ -2199,6 +2320,7 @@ mod tests {
         draw(cx);
         cx.run_until_parked();
         draw(cx);
+        assert!(cx.debug_bounds("prompt-no-records").is_some());
         view.read_with(cx, |root, _| {
             assert_eq!(root.panel_tab(), Some(PanelTab::Prompts));
             let data = &root.right_panel.prompts.data;

@@ -7,19 +7,16 @@ use std::time::{Duration, Instant};
 use gpui::{FutureExt, ScrollHandle, Task};
 use hisyocode_core::agent::location::{location_cwd, windows_view, wsl_home, HostOs};
 use hisyocode_core::{dlog, sys};
+use hisyocode_server::agent_rpc::FolderRow;
+
+use crate::remote;
 
 use super::*;
-
-#[derive(Clone)]
-pub(super) struct FolderRow {
-    pub(super) name: String,
-    pub(super) path: String,
-    pub(super) git: bool,
-}
 
 struct Directory {
     path: String,
     rows: Vec<FolderRow>,
+    breadcrumbs: Vec<(String, String)>,
 }
 
 #[derive(Clone)]
@@ -51,6 +48,11 @@ fn absolute_folder(path: &str, location: &Location) -> bool {
     }
 }
 
+fn absolute_remote_folder(path: &str) -> bool {
+    path.starts_with('/') || path.starts_with(r"\\")
+        || matches!(path.as_bytes(), [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic())
+}
+
 fn folder_host_path(path: &str, location: &Location) -> Result<PathBuf, String> {
     match location {
         Location::Native => Ok(PathBuf::from(path)),
@@ -77,7 +79,7 @@ fn folder_child(path: &str, name: &str, location: &Location) -> String {
     }
 }
 
-pub(super) fn folder_breadcrumb(path: &str, location: &Location) -> Vec<(String, String)> {
+fn folder_breadcrumb(path: &str, location: &Location) -> Vec<(String, String)> {
     let mut crumbs = Vec::new();
     let mut path = path.to_owned();
     loop {
@@ -148,11 +150,27 @@ impl Directory {
             .into_iter()
             .chain(children)
             .collect();
-        Ok(Self { path, rows })
+        let breadcrumbs = folder_breadcrumb(&path, location);
+        Ok(Self { path, rows, breadcrumbs })
     }
 }
 
 impl FolderRequest {
+    fn read_remote(self, location: &Location, agent: &remote::RemoteAgent) -> Result<Option<Directory>, String> {
+        let typed = matches!(self, Self::Typed(_));
+        let path = match &self {
+            Self::Start(path) if path.is_empty() => None,
+            Self::Start(path) | Self::Navigate(path) | Self::Typed(path) => Some(path.as_str()),
+        };
+        match agent.folders(location, path)? {
+            Some(listing) => Ok(Some(Directory {
+                path: listing.path, rows: listing.rows, breadcrumbs: listing.breadcrumbs,
+            })),
+            None if typed => Ok(None),
+            None => Err("フォルダが見つからない".into()),
+        }
+    }
+
     fn read(self, location: &Location) -> Result<Option<Directory>, String> {
         let typed = matches!(self, Self::Typed(_));
         let path = match self {
@@ -208,6 +226,10 @@ impl FolderBrowser {
         self.directory.as_ref().map(|dir| dir.path.as_str())
     }
 
+    pub(super) fn breadcrumbs(&self) -> &[(String, String)] {
+        self.directory.as_ref().map_or(&[], |dir| &dir.breadcrumbs)
+    }
+
     pub(super) fn loading(&self) -> bool {
         self.request.is_some()
     }
@@ -261,13 +283,18 @@ impl RootView {
     }
 
     pub(in crate::root) fn sync_folder_browser(&mut self, cx: &mut Context<Self>) {
-        if self.composer_menu != Some(ComposerMenu::Folder) || self.folder_browser_remote().is_some() {
+        if self.composer_menu != Some(ComposerMenu::Folder) {
             return;
         }
         let location = self.folder_browser_location();
+        let remote = self.folder_browser_remote().map(|id| {
+            self.remotes.iter().find(|remote| remote.remote.id == id)
+                .map(|remote| remote.agent()).ok_or("つないだ PC が見つからない")
+        });
         let query = &self.picker.query;
+        let absolute = if remote.is_some() { absolute_remote_folder(query) } else { absolute_folder(query, &location) };
         let folder = &mut self.picker.folder;
-        if folder.request.is_none() && !folder.checked_query && absolute_folder(query, &location) {
+        if folder.request.is_none() && !folder.checked_query && absolute {
             folder.request = Some(FolderRequest::Typed(query.clone()));
             folder.checked_query = true;
             folder.error = None;
@@ -286,6 +313,7 @@ impl RootView {
             FolderRequest::Typed(_) => "typed",
         };
         let typed = operation == "typed";
+        let timeout = if remote.is_some() { remote::IO_TIMEOUT } else { Duration::from_secs(2) };
         folder.load = Some(cx.spawn(async move |this, cx| {
             let executor = cx.background_executor();
             if typed {
@@ -294,7 +322,11 @@ impl RootView {
             let result = executor
                 .spawn(async move {
                     let started = Instant::now();
-                    let result = request.read(&location);
+                    let result = match remote {
+                        Some(Ok(agent)) => request.read_remote(&location, &agent),
+                        Some(Err(error)) => Err(error.into()),
+                        None => request.read(&location),
+                    };
                     let (outcome, rows) = match &result {
                         Ok(Some(dir)) => ("listed", dir.rows.len()),
                         Ok(None) => ("filter", 0),
@@ -312,7 +344,7 @@ impl RootView {
                     );
                     result
                 })
-                .with_timeout(Duration::from_secs(2), executor)
+                .with_timeout(timeout, executor)
                 .await
                 .unwrap_or_else(|_| Err("フォルダの読み込みがタイムアウト".into()));
             let _ = this.update(cx, |root, cx| {
@@ -426,19 +458,13 @@ impl RootView {
             self.set_picker_query(query);
             return true;
         }
-        if self.folder_browser_remote().is_some() {
-            return match key {
-                "enter" => {
-                    if !self.picker.query.trim().is_empty() {
-                        self.select_browser_folder(self.picker.query.trim().to_owned());
-                    }
-                    true
-                }
-                _ => false,
-            };
-        }
         let location = self.folder_browser_location();
         let query = &self.picker.query;
+        let absolute = if self.folder_browser_remote().is_some() {
+            absolute_remote_folder(query)
+        } else {
+            absolute_folder(query, &location)
+        };
         let folder = &mut self.picker.folder;
         folder.click = None;
         match key {
@@ -448,18 +474,13 @@ impl RootView {
                 }
             }
             "left" | "backspace" if query.is_empty() => {
-                if let Some(path) = folder
-                    .directory()
-                    .and_then(|path| folder_parent(path, &location))
-                {
+                if let Some((_, path)) = folder.breadcrumbs().iter().rev().nth(1).cloned() {
                     self.navigate_folder_browser(path);
                 }
             }
             "right" | "enter" | "tab" => {
-                if folder.loading() || (!folder.checked_query && absolute_folder(query, &location))
-                {
-                    folder.select_when_loaded |=
-                        key == "enter" && absolute_folder(query, &location);
+                if folder.loading() || (!folder.checked_query && absolute) {
+                    folder.select_when_loaded |= key == "enter" && absolute;
                 } else if let Some(row) = folder.highlighted(query) {
                     match key {
                         "right" => self.navigate_folder_browser(row.path),

@@ -177,6 +177,8 @@ pub fn spawn(project: &Path, id_or_label: &str) -> Result<(String, std::process:
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("起動できない: {e}"))?;
+    #[cfg(windows)]
+    crate::project_ports::remember_action(project, &child);
     Ok((action.id.clone(), child))
 }
 

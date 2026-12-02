@@ -21,7 +21,12 @@ use hisyocode_core::agent::{
 };
 use hisyocode_core::links::{self, Remote};
 use hisyocode_core::session::PermissionMode;
-use hisyocode_server::{backend::MemoryBackend, pairing::OsIssuer, ws::Server};
+use hisyocode_server::{
+    agent_rpc::{AgentEventCursor, AgentEventsResult},
+    backend::MemoryBackend,
+    pairing::OsIssuer,
+    ws::Server,
+};
 
 const FIRST_PROMPT: &str = "最初の質問";
 const SECOND_PROMPT: &str = "画面から続ける";
@@ -185,6 +190,34 @@ fn remote_agent_starts_sends_lists_and_reads_events() {
     agent.send(&thread, SECOND_PROMPT).unwrap();
     let info = agent.list().unwrap().into_iter().find(|info| info.thread_id == thread).unwrap();
     assert_eq!(info.prompt_title.as_deref(), Some(FIRST_PROMPT));
+}
+
+#[test]
+fn remote_agent_batch_reads_each_cursor_and_returns_thread_errors() {
+    let fixture = Fixture::new();
+    let agent = fixture.agent();
+    let first = fixture.start(&agent);
+    let second = fixture.start(&agent);
+    let missing = ThreadId("h-missing".into());
+    for id in [&first, &second] {
+        agent.send(id, FIRST_PROMPT).unwrap();
+        wait_for_event(&agent, id, |event| matches!(event, AgentEvent::TurnCompleted { .. }));
+    }
+    let first_full = agent.events_since(&first, 0).unwrap();
+    let second_full = agent.events_since(&second, 0).unwrap();
+    let first_seq = first_full.events.last().unwrap().seq;
+    let second_seq = second_full.events[0].seq;
+    let results = agent.events_batch(&[
+        AgentEventCursor { thread_id: first.clone(), since_seq: first_seq },
+        AgentEventCursor { thread_id: missing.clone(), since_seq: 0 },
+        AgentEventCursor { thread_id: second.clone(), since_seq: second_seq },
+    ]).unwrap();
+    assert_eq!(results.len(), 3);
+    assert!(matches!(&results[&first], AgentEventsResult::Window(window)
+        if window.events.is_empty() && !window.truncated));
+    assert!(matches!(&results[&missing], AgentEventsResult::Error(error) if !error.is_empty()));
+    assert!(matches!(&results[&second], AgentEventsResult::Window(window)
+        if window.events == second_full.events[1..] && !window.truncated));
 }
 
 #[test]

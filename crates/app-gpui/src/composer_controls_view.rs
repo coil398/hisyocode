@@ -1206,7 +1206,6 @@ impl RootView {
     ) -> impl IntoElement {
         let recent = self.recent_folders();
         let folder = &self.picker.folder;
-        let location = self.folder_browser_location();
         let current = folder.directory();
         let rows: Vec<_> = folder.rows(&self.picker.query).into_iter().cloned().collect();
         let has_rows = !folder.loading() && !rows.is_empty();
@@ -1275,14 +1274,14 @@ impl RootView {
                                 cx.notify();
                             }))
                     }))))
-            .when_some(current, |menu, current| {
+            .when(current.is_some(), |menu| {
                 menu.child(
                     div().id("folder-breadcrumb")
                         .flex().flex_wrap().items_center().gap_1().flex_shrink_0()
                         .max_h(px(64.)).overflow_y_scroll()
                         .track_scroll(&folder.breadcrumb_scroll)
-                        .children(folder_browser::folder_breadcrumb(current, &location)
-                            .into_iter().enumerate().map(|(index, (name, path))| {
+                        .children(folder.breadcrumbs().iter().cloned()
+                            .enumerate().map(|(index, (name, path))| {
                                 toolbar_button(("folder-crumb", index), &name, &path, theme)
                                     .max_w_full()
                                     .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {

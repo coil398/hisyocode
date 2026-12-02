@@ -17,6 +17,8 @@ pub mod search_rpc;
 pub mod link;
 pub mod pairing;
 pub mod pending_rpc;
+pub mod port_tunnel;
+pub mod terminal_tunnel;
 pub mod workspace_rpc;
 pub mod ws;
 
@@ -72,7 +74,14 @@ pub(crate) const RPC_METHODS: &[&str] = &[
     "agent.interrupt",
     "agent.list",
     "agent.usage",
-    "agent.events",
+    "agent.eventsBatch",
+    "agent.sessionHooks",
+    "agent.sessionPrompts",
+    "agent.agyWorker",
+    "agent.projectPorts",
+    "agent.folders",
+    "agent.projectFiles",
+    "agent.projectFile",
     "threads.events",
     "threads.handoff",
     "search",
@@ -112,11 +121,12 @@ pub struct RpcResponse {
 
 pub struct Loopback<B> {
     backend: B,
+    panel_readers: agent_rpc::PanelReaders,
 }
 
 impl<B> Loopback<B> {
     pub fn new(backend: B) -> Self {
-        Self { backend }
+        Self { backend, panel_readers: agent_rpc::PanelReaders::default() }
     }
 
     #[cfg(test)]
@@ -154,6 +164,9 @@ impl<B: Backend> Loopback<B> {
             "agent.providers"
             | "agent.models"
             | "agent.locations"
+            | "agent.folders"
+            | "agent.projectFiles"
+            | "agent.projectFile"
             | "agent.start"
             | "agent.delegate"
             | "agent.resume"
@@ -172,8 +185,11 @@ impl<B: Backend> Loopback<B> {
             | "agent.interrupt"
             | "agent.list"
             | "agent.usage"
-            | "agent.events" => {
+            | "agent.eventsBatch" => {
                 crate::agent_rpc::dispatch(self.backend.supervisor(), id, &method, body)
+            }
+            "agent.sessionHooks" | "agent.sessionPrompts" | "agent.agyWorker" | "agent.projectPorts" => {
+                self.panel_readers.dispatch(self.backend.supervisor(), id, &method, body)
             }
             "search" => {
                 let sessions = self.backend.sessions();
@@ -1006,7 +1022,14 @@ mod tests {
                 "agent.interrupt",
                 "agent.list",
                 "agent.usage",
-                "agent.events",
+                "agent.eventsBatch",
+                "agent.sessionHooks",
+                "agent.sessionPrompts",
+                "agent.agyWorker",
+                "agent.projectPorts",
+                "agent.folders",
+                "agent.projectFiles",
+                "agent.projectFile",
                 "threads.events",
                 "threads.handoff",
                 "search",

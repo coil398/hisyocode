@@ -1,9 +1,9 @@
 //! `/rpc` 経由で別 PC の agent を操作するクライアント。
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::net::{Ipv4Addr, TcpListener, TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -13,25 +13,41 @@ use hisyocode_core::agent::{
     ApprovalDecision, ApprovalRequest, EventWindow, PromptPart, ProviderId, ProviderInfo,
     StartParams, ThreadEvent, ThreadId, ThreadInfo, UsageState,
 };
-use hisyocode_core::event_replay::ThreadMeta;
+use hisyocode_core::event_replay::{EventReplay, ThreadMeta};
 use hisyocode_core::links::Remote;
 use hisyocode_core::model_catalog::ModelCatalog;
+use hisyocode_core::project_git::{PatchRequest, Refresh, UntrackedPatch};
 use hisyocode_core::reconnect::Backoff;
 use hisyocode_core::session::Session;
+use hisyocode_core::terminal::ShellIo;
 use hisyocode_core::threads::ThreadKey;
 use hisyocode_core::usage_history::ThreadUsage;
+use hisyocode_server::agent_rpc::{
+    AgentEventCursor, AgentEventsResult, FolderListing, ProjectFile, ProjectFileListing, RemoteDirectory, SessionHooks, WorkerResult,
+};
+use hisyocode_server::port_tunnel;
+use hisyocode_server::terminal_tunnel::RemoteShell;
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 
 use crate::live::{AgentClient, LivePanel};
 use crate::root::TurnProgress;
 
-const IO_TIMEOUT: Duration = Duration::from_secs(5);
+pub(super) const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const IMAGE_IO_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_REMOTE_IMAGE: u64 = 10 * 1024 * 1024;
 
-trait ReadWrite: Read + Write {}
-impl<T: Read + Write> ReadWrite for T {}
+trait ReadWrite: Read + Write + Send {
+    fn tcp(&self) -> &TcpStream;
+}
+
+impl ReadWrite for TcpStream {
+    fn tcp(&self) -> &TcpStream { self }
+}
+
+impl ReadWrite for rustls::StreamOwned<rustls::ClientConnection, TcpStream> {
+    fn tcp(&self) -> &TcpStream { &self.sock }
+}
 
 fn origin_parts(origin: &str) -> Result<(&str, &str, &str, u16), String> {
     let (scheme, authority) = origin.split_once("://").ok_or("URL を確認")?;
@@ -97,7 +113,7 @@ fn connect(origin: &str, timeout: Duration) -> Result<(&str, Box<dyn ReadWrite>)
     Ok((authority, Box::new(rustls::StreamOwned::new(connection, stream))))
 }
 
-fn read_response(stream: &mut dyn ReadWrite, status_error: &str) -> Result<Value, String> {
+fn read_response(stream: &mut (impl Read + Write + ?Sized), status_error: &str) -> Result<Value, String> {
     stream.flush().map_err(|e| e.to_string())?;
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
@@ -155,7 +171,10 @@ fn read_response(stream: &mut dyn ReadWrite, status_error: &str) -> Result<Value
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hisyocode_core::agent::{AgentEvent, ApprovalKind, SessionStatus};
+    use hisyocode_core::agent::{
+        AgentEvent, ApprovalKind, DeltaStream, RateLimitSnapshot, SessionStatus, TurnOutcome,
+    };
+    use hisyocode_core::session::{ReportedUsage, TokenUsage};
 
     #[test]
     fn https_origin_uses_port_443_by_default() {
@@ -169,12 +188,90 @@ mod tests {
         assert_eq!(read_response(&mut response, "接続に失敗").unwrap(), json!({"ok":true}));
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn remote_dev_port_skips_conflicting_client_listener() {
+        use hisyocode_core::agent::{FakeAdapter, FakeScript, Supervisor};
+        use hisyocode_core::session::PermissionMode;
+        use hisyocode_server::{backend::MemoryBackend, pairing::OsIssuer, ws::Server};
+        use std::net::Ipv6Addr;
+        use std::process::{Child, Command, Stdio};
+        use std::time::SystemTime;
+
+        // The fixture needs its own process and working directory for /proc attribution.
+        if let Ok(port) = std::env::var("HISYOCODE_TEST_DEV_PORT") {
+            let listener = TcpListener::bind((Ipv6Addr::LOCALHOST, port.parse::<u16>().unwrap())).unwrap();
+            println!("dev-port-fixture-ready");
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
+            let mut request = BufReader::new(&mut socket);
+            let mut line = String::new();
+            request.read_line(&mut line).unwrap();
+            assert_eq!(line, "GET /from-bridge HTTP/1.1\r\n");
+            while line != "\r\n" {
+                line.clear();
+                assert_ne!(request.read_line(&mut line).unwrap(), 0);
+            }
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\nremote hello").unwrap();
+            return;
+        }
+
+        struct Fixture(Child);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                self.0.wait().expect("reap dev port fixture");
+            }
+        }
+
+        let local = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = local.local_addr().unwrap().port();
+        let project = tempfile::tempdir().unwrap();
+        let mut fixture = Fixture(Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "remote::tests::remote_dev_port_skips_conflicting_client_listener", "--nocapture"])
+            .env("HISYOCODE_TEST_DEV_PORT", port.to_string())
+            .current_dir(project.path()).stdout(Stdio::piped()).spawn().unwrap());
+        let mut output = BufReader::new(fixture.0.stdout.take().unwrap());
+        assert!(output.by_ref().lines().map(Result::unwrap).any(|line| line.contains("dev-port-fixture-ready")));
+
+        let supervisor = Supervisor::new(vec![Arc::new(FakeAdapter::new(FakeScript::new("remote-dev-port")))]);
+        let thread = supervisor.start(&ProviderId("fake".into()), StartParams {
+            cwd: project.path().to_path_buf(), additional_folders: Vec::new(), model: None,
+            permission_mode: PermissionMode::Supervised, initial_prompt: None, resume_native_id: None,
+            fork_from_native_id: None, effort: None, location: Location::Native,
+        }).unwrap();
+        let server = Server::bind((Ipv4Addr::LOCALHOST, 0).into(), OsIssuer,
+            MemoryBackend::with_supervisor(supervisor), Arc::new(SystemTime::now)).unwrap();
+        let (_, token) = hisyocode_core::links::issue("dev port test").unwrap();
+        let authority = server.local_addr().to_string();
+        let socket = TcpStream::connect(server.local_addr()).unwrap();
+        assert!(port_tunnel::connect_client(socket, &authority, "invalid-token", &thread.0, port).is_err());
+        let query = RemotePortQuery {
+            agent: RemoteAgent::new(format!("http://{authority}"), token),
+            thread, forwards: Arc::default(),
+        };
+        let forwards = query.forwards.clone();
+        let ports = query.read().unwrap();
+        let local_url = &ports[&port];
+        assert_ne!(local_url, &format!("http://127.0.0.1:{port}"));
+        let mut browser = TcpStream::connect(local_url.strip_prefix("http://").unwrap()).unwrap();
+        browser.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
+        browser.write_all(b"GET /from-bridge HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+        let mut response = String::new();
+        browser.read_to_string(&mut response).unwrap();
+        assert!(response.ends_with("\r\n\r\nremote hello"), "{response:?}");
+        assert!(fixture.0.wait().unwrap().success());
+        local.set_nonblocking(true).unwrap();
+        assert_eq!(local.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        drop(forwards);
+    }
+
     fn window(
         id: &str,
         pending: usize,
         truncated: bool,
         events: Vec<(u64, AgentEvent)>,
-    ) -> (ThreadInfo, EventWindow) {
+    ) -> (ThreadInfo, Result<EventWindow, String>) {
         let thread_id = ThreadId(id.into());
         let info = ThreadInfo {
             thread_id: thread_id.clone(),
@@ -197,7 +294,7 @@ mod tests {
                 event,
             })
             .collect();
-        (info, EventWindow { events, truncated })
+        (info, Ok(EventWindow { events, truncated }))
     }
 
     fn turn(id: &str) -> AgentEvent {
@@ -328,7 +425,7 @@ mod tests {
             Some("tail")
         );
         assert_eq!(worker.cursor(&b), 9);
-        assert_eq!(worker.threads[&b].events.len(), 1);
+        assert_eq!(truncated.changed[&b].session.turns.len(), 1);
 
         let mut renamed = window("b", 0, false, vec![]);
         renamed.0.prompt_title = Some("名前を変更".into());
@@ -345,7 +442,7 @@ mod tests {
     }
 
     #[test]
-    fn reconnect_retains_display_and_cursor_and_relink_rejects_old_poll() {
+    fn reconnect_replays_full_windows_and_relink_rejects_old_poll() {
         let remote = Remote {
             id: "pc".into(),
             name: "PC".into(),
@@ -362,7 +459,11 @@ mod tests {
                 "b",
                 1,
                 false,
-                vec![(1, turn("turn")), (2, approval("a"))],
+                vec![
+                    (1, turn("turn")),
+                    (2, AgentEvent::Usage { usage: TokenUsage { input: 8, ..TokenUsage::default() } }),
+                    (3, approval("a")),
+                ],
             )],
         );
         assert!(panel.finish_poll(
@@ -381,12 +482,17 @@ mod tests {
         assert!(!panel.connected());
         assert_eq!(panel.panel.last_error.as_deref(), Some("切断"));
         let cached = panel.session_ref(&thread).unwrap();
+        assert_eq!(panel.usage_history(&thread).unwrap().tokens().input, 8);
+        assert_eq!(panel.panel.pending[0].1.id, "a");
         assert!(panel.begin_poll(1_999, false).is_none());
         let reconnect = panel.begin_poll(2_000, false).unwrap();
         let history = {
             let mut worker = reconnect.history_worker.lock().unwrap();
-            assert_eq!(worker.cursor(&thread), 2);
-            worker.apply("pc", vec![window("b", 1, false, vec![])])
+            assert_eq!(worker.cursor(&thread), 3);
+            let replacement = window("b", 0, false, vec![(1, turn("new"))]);
+            let cursors = worker.cursors(std::slice::from_ref(&replacement.0), reconnect.reconnect);
+            assert_eq!(cursors[0].since_seq, 0);
+            worker.apply("pc", vec![replacement])
         };
         let snapshot = RemoteSnapshot {
             catalog: None,
@@ -397,8 +503,10 @@ mod tests {
         assert!(panel.finish_poll(generation, Ok(snapshot), 2_000, false));
         assert!(panel.connected());
         assert!(panel.panel.last_error.is_none());
-        assert!(Arc::ptr_eq(&cached, &panel.session_ref(&thread).unwrap()));
-        assert_eq!(panel.panel.pending[0].1.id, "a");
+        assert!(!Arc::ptr_eq(&cached, &panel.session_ref(&thread).unwrap()));
+        assert!(panel.panel.pending.is_empty());
+        assert_eq!(panel.usage_history(&thread).unwrap().tokens().input, 0);
+        assert_eq!(panel.latest_turn_id(&thread).as_deref(), Some("new"));
 
         let mut relinked = RemotePanel::new(remote);
         let current = relinked.begin_poll(0, false).unwrap();
@@ -406,7 +514,7 @@ mod tests {
             .history_worker
             .lock()
             .unwrap()
-            .apply("pc", vec![window("b", 0, false, vec![(3, turn("old"))])]);
+            .apply("pc", vec![window("b", 0, false, vec![(2, turn("old"))])]);
         assert!(!relinked.finish_poll(
             generation,
             Ok(RemoteSnapshot {
@@ -425,8 +533,112 @@ mod tests {
         assert_eq!(current.history_worker.lock().unwrap().cursor(&thread), 0);
     }
 
+    #[test]
+    fn history_keeps_failed_thread_and_applies_the_other_window() {
+        let mut worker = RemoteHistoryWorker::default();
+        let a = ThreadId("a".into());
+        let b = ThreadId("b".into());
+        worker.apply("pc", vec![window("a", 1, false, vec![(1, approval("a1"))])]);
+        let mut failed = window("a", 1, false, vec![]);
+        failed.1 = Err("履歴を取得できない".into());
+        let diff = worker.apply("pc", vec![failed, window("b", 0, false, vec![(1, turn("b1"))])]);
+        assert_eq!(diff.threads.iter().map(|info| &info.thread_id).collect::<Vec<_>>(), [&a, &b]);
+        assert!(diff.removed.is_empty());
+        assert!(!diff.changed.contains_key(&a));
+        assert!(diff.changed.contains_key(&b));
+        assert_eq!(diff.pending.len(), 1);
+        assert_eq!(diff.pending[0].0, a);
+        assert_eq!(diff.pending[0].1.id, "a1");
+        assert_eq!(worker.cursor(&a), 1);
+
+        let retry = window("a", 0, false, vec![(1, turn("a2"))]);
+        assert_eq!(worker.cursors(std::slice::from_ref(&retry.0), true)[0].since_seq, 0);
+        let diff = worker.apply("pc", vec![(retry.0.clone(), Err("一時的な失敗".into()))]);
+        assert!(diff.changed.is_empty());
+        assert_eq!(worker.cursors(std::slice::from_ref(&retry.0), false)[0].since_seq, 0);
+        let diff = worker.apply("pc", vec![retry]);
+        assert_eq!(diff.changed[&a].latest_turn_id.as_deref(), Some("a2"));
+        assert!(diff.pending.is_empty());
+    }
+
+    #[test]
+    fn history_incremental_append_matches_full_replay() {
+        use hisyocode_core::agent::{ApprovalDecision, ItemKind, ItemPhase};
+
+        let cmd = |phase| AgentEvent::Item {
+            turn_id: "turn".into(), item_id: "cmd".into(), phase,
+            kind: ItemKind::Command, text: "test".into(), exit_code: None, outcome: None,
+        };
+        let usage = |input| AgentEvent::Usage {
+            usage: TokenUsage { input, output: 2, ..TokenUsage::default() },
+        };
+        let mut request = approval("a");
+        if let AgentEvent::Approval { request } = &mut request {
+            request.item_id = Some("cmd".into());
+        }
+        let events = vec![
+            AgentEvent::Started { native_session_id: "native".into(), model: "model".into() },
+            turn("turn"),
+            cmd(ItemPhase::Started),
+            AgentEvent::Delta {
+                turn_id: "turn".into(), item_id: "cmd".into(),
+                stream: DeltaStream::CommandOutput, text: "out".into(),
+            },
+            usage(5),
+            request,
+            approval("b"),
+            AgentEvent::ApprovalResolved { approval_id: "a".into(), decision: Some(ApprovalDecision::Decline) },
+            cmd(ItemPhase::Completed),
+            usage(8),
+            AgentEvent::ReportedUsage { records: vec![ReportedUsage {
+                request: None, model: "reported".into(), usage: TokenUsage { input: 3, ..TokenUsage::default() },
+                cost_usd: 1.into(),
+            }] },
+            AgentEvent::RateLimits { snapshot: RateLimitSnapshot { windows: vec![], plan: Some("plus".into()) } },
+            AgentEvent::ApprovalResolved { approval_id: "b".into(), decision: None },
+            AgentEvent::TurnCompleted { turn_id: "turn".into(), outcome: TurnOutcome::Completed },
+            turn("next"),
+            usage(13),
+            AgentEvent::TurnReverted { before_turn_id: "next".into(), native_session_id: None },
+            turn("replacement"),
+            usage(21),
+        ].into_iter().enumerate().map(|(i, event)| (i as u64 + 1, event)).collect::<Vec<_>>();
+        let id = ThreadId("a".into());
+        let mut worker = RemoteHistoryWorker::default();
+        for (index, event) in events.iter().enumerate() {
+            let (info, full) = window("a", 2, false, events[..=index].to_vec());
+            let full = full.unwrap();
+            let (mut expected, usage) = hisyocode_core::usage_history::from_events(
+                &id.0, Some(&ThreadMeta {
+                    thread_id: id.0.clone(), agent: info.provider.0.clone(), cwd: None,
+                    location: Some(info.location), title: None, native_session_id: None, model: None, parent: None,
+                }), &full.events, 0,
+            );
+            expected.id.0 = "@pc:a".into();
+            let diff = worker.apply("pc", vec![window("a", 2, false, vec![event.clone()])]);
+            let display = &diff.changed[&id];
+            assert_eq!(*display.session, expected, "seq={}", event.0);
+            assert!(display.usage.records == usage.records, "seq={}", event.0);
+            assert_eq!(display.usage.limits, usage.limits);
+            assert_eq!(display.latest_turn_id,
+                hisyocode_core::event_replay::visible_turn_ids(&full.events, false).pop());
+            assert_eq!(diff.pending.iter().map(|(_, request)| request.clone()).collect::<Vec<_>>(),
+                crate::live::pending_approvals(&full.events));
+        }
+
+        let tail = vec![(23, turn("tail")), (24, usage(34)), (25, approval("tail"))];
+        let mut fresh = RemoteHistoryWorker::default();
+        let expected = fresh.apply("pc", vec![window("a", 1, false, tail.clone())]);
+        let replaced = worker.apply("pc", vec![window("a", 1, true, tail)]);
+        assert_eq!(replaced.changed[&id].session, expected.changed[&id].session);
+        assert!(replaced.changed[&id].usage.records == expected.changed[&id].usage.records);
+        assert_eq!(replaced.changed[&id].usage.limits, None);
+        assert_eq!(replaced.pending, expected.pending);
+        assert_eq!(worker.cursor(&id), 25);
+    }
 }
 
+#[derive(Clone, PartialEq, Eq)]
 pub struct RemoteAgent {
     origin: String,
     token: String,
@@ -438,6 +650,71 @@ impl RemoteAgent {
             origin: origin.into(),
             token: token.into(),
         }
+    }
+
+    pub fn events_batch(
+        &self,
+        cursors: &[AgentEventCursor],
+    ) -> Result<HashMap<ThreadId, AgentEventsResult>, String> {
+        self.call("agent.eventsBatch", json!({"threads": cursors}))
+    }
+
+    pub(super) fn session_hooks(&self, thread: &ThreadId) -> Result<SessionHooks, String> {
+        self.call("agent.sessionHooks", json!({"threadId": thread}))
+    }
+
+    pub(super) fn folders(&self, location: &Location, path: Option<&str>) -> Result<Option<FolderListing>, String> {
+        self.call("agent.folders", json!({"location": location, "path": path}))
+    }
+
+    pub(super) fn project_files(
+        &self, thread: &ThreadId, directories: &[String], search: bool,
+    ) -> Result<ProjectFileListing, String> {
+        self.call("agent.projectFiles", json!({"threadId": thread, "directories": directories, "search": search}))
+    }
+
+    pub(super) fn project_file(&self, thread: &ThreadId, path: &str) -> Result<ProjectFile, String> {
+        self.call("agent.projectFile", json!({"threadId": thread, "path": path}))
+    }
+
+    pub(super) fn project_git(
+        &self, project: &RemoteDirectory, diff: bool, patches: &[PatchRequest],
+    ) -> Result<Option<Refresh>, String> {
+        self.call("agent.projectGit", json!({"project": project, "op": "refresh", "diff": diff, "patches": patches}))
+    }
+
+    pub(super) fn project_patch(&self, project: &RemoteDirectory, path: &std::path::Path) -> Result<UntrackedPatch, String> {
+        self.call("agent.projectGit", json!({"project": project, "op": "patch", "path": path}))
+    }
+
+    pub(super) fn switch_branch(&self, project: &RemoteDirectory, name: &str, create: bool) -> Result<(), String> {
+        self.call("agent.projectGit", json!({"project": project, "op": "switch", "name": name, "create": create}))
+    }
+
+    pub(super) fn open_terminal(&self, project: &RemoteDirectory) -> Result<(Box<dyn ShellIo + Send>, String), String> {
+        let (authority, stream) = connect(&self.origin, IO_TIMEOUT)?;
+        let (shell, title) = RemoteShell::connect(stream, authority, &self.token, project)?;
+        port_tunnel::prepare_tcp(shell.stream().tcp()).map_err(|error| error.to_string())?;
+        Ok((Box::new(shell), title))
+    }
+
+    pub(super) fn session_prompts(&self, thread: &ThreadId) -> Result<hisyocode_core::session_prompts::Prompts, String> {
+        self.call("agent.sessionPrompts", json!({"threadId": thread}))
+    }
+
+    pub(super) fn agy_worker(&self, thread: &ThreadId) -> std::io::Result<Option<Arc<hisyocode_core::subagents::agy::WorkerState>>> {
+        let result: WorkerResult = self.call("agent.agyWorker", json!({"threadId": thread}))
+            .map_err(std::io::Error::other)?;
+        result.map_err(std::io::Error::other)
+    }
+
+    fn forward_port(&self, browser: TcpStream, thread: &ThreadId, port: u16, stop: &AtomicBool) -> Result<(), String> {
+        let (authority, stream) = connect(&self.origin, IO_TIMEOUT)?;
+        let socket = port_tunnel::connect_client(stream, authority, &self.token, &thread.0, port)?;
+        port_tunnel::prepare_tcp(socket.get_ref().tcp()).map_err(|error| error.to_string())?;
+        port_tunnel::prepare_tcp(&browser).map_err(|error| error.to_string())?;
+        port_tunnel::forward(socket, browser, || !stop.load(Ordering::Relaxed))
+            .map_err(|error| error.to_string())
     }
 
     fn call<T: DeserializeOwned>(&self, method: &str, args: Value) -> Result<T, String> {
@@ -679,7 +956,11 @@ impl AgentClient for RemoteAgent {
             .collect()
     }
     fn events_since(&self, id: &ThreadId, since: u64) -> Result<EventWindow, String> {
-        self.call("agent.events", json!({"threadId":id.0,"sinceSeq":since}))
+        let mut results = self.events_batch(&[AgentEventCursor {
+            thread_id: id.clone(),
+            since_seq: since,
+        }])?;
+        event_window(results.remove(id))
     }
 }
 
@@ -701,14 +982,91 @@ pub(crate) struct RemotePanel {
     history_worker: Arc<Mutex<RemoteHistoryWorker>>,
     generation: u64,
     refreshing: bool,
+    port_forwards: Arc<Mutex<PortForwards>>,
     next_poll_ms: u64,
 }
 
-#[derive(Default)]
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct RemoteThread {
+    remote_id: String,
+    generation: u64,
+    pub(super) thread: ThreadId,
+}
+
+type PortForwards = HashMap<(ThreadId, u16), PortForward>;
+
+pub(super) struct RemotePortQuery {
+    agent: RemoteAgent,
+    thread: ThreadId,
+    forwards: Arc<Mutex<PortForwards>>,
+}
+
+impl RemotePortQuery {
+    pub(super) fn read(self) -> Result<BTreeMap<u16, String>, String> {
+        let ports: BTreeSet<u16> = self.agent.call("agent.projectPorts", json!({"threadId": self.thread}))?;
+        let mut forwards = self.forwards.lock().unwrap();
+        forwards.retain(|(thread, port), _| thread != &self.thread || ports.contains(port));
+        ports.into_iter().map(|port| {
+            let key = (self.thread.clone(), port);
+            let forward = match forwards.entry(key) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(PortForward::start(self.agent.clone(), self.thread.clone(), port)?)
+                }
+            };
+            Ok((port, format!("http://127.0.0.1:{}", forward.local_port)))
+        }).collect()
+    }
+}
+
+struct PortForward {
+    local_port: u16,
+    stop: Arc<AtomicBool>,
+}
+
+impl PortForward {
+    fn start(agent: RemoteAgent, thread: ThreadId, port: u16) -> Result<Self, String> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|error| error.to_string())?;
+        let local_port = listener.local_addr().map_err(|error| error.to_string())?.port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopping = stop.clone();
+        std::thread::spawn(move || {
+            for browser in listener.incoming() {
+                if stopping.load(Ordering::Relaxed) {
+                    break;
+                }
+                let browser = match browser {
+                    Ok(browser) => browser,
+                    Err(error) => {
+                        hisyocode_core::dlog::err("remote.dev_port.listen", &error.to_string());
+                        break;
+                    }
+                };
+                let (agent, thread, stopping) = (agent.clone(), thread.clone(), stopping.clone());
+                std::thread::spawn(move || {
+                    if let Err(error) = agent.forward_port(browser, &thread, port, &stopping) {
+                        hisyocode_core::dlog::err("remote.dev_port.forward", &format!("thread={} port={port} {error}", thread.0));
+                    }
+                });
+            }
+        });
+        Ok(Self { local_port, stop })
+    }
+}
+
+impl Drop for PortForward {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        // Wake the listener blocked in accept.
+        let _ = TcpStream::connect((Ipv4Addr::LOCALHOST, self.local_port));
+    }
+}
+
 struct RemoteHistory {
-    events: Vec<ThreadEvent>,
+    cursor: Option<u64>,
+    replay: EventReplay,
     title: Option<String>,
-    approvals: Option<Vec<ApprovalRequest>>,
+    approvals: BTreeMap<String, ApprovalRequest>,
 }
 
 #[derive(Default)]
@@ -734,16 +1092,29 @@ struct RemoteHistoryDiff {
 
 impl RemoteHistoryWorker {
     fn cursor(&self, id: &ThreadId) -> u64 {
-        self.threads
-            .get(id)
-            .and_then(|entry| entry.events.last())
-            .map_or(0, |event| event.seq)
+        self.threads.get(id).and_then(|entry| entry.cursor).unwrap_or(0)
+    }
+
+    fn cursors(&mut self, threads: &[ThreadInfo], reconnect: bool) -> Vec<AgentEventCursor> {
+        if reconnect {
+            // Keep the last display until each replacement window arrives.
+            for entry in self.threads.values_mut() {
+                entry.cursor = None;
+            }
+        }
+        threads
+            .iter()
+            .map(|info| AgentEventCursor {
+                thread_id: info.thread_id.clone(),
+                since_seq: self.cursor(&info.thread_id),
+            })
+            .collect()
     }
 
     fn apply(
         &mut self,
         remote_id: &str,
-        windows: Vec<(ThreadInfo, EventWindow)>,
+        windows: Vec<(ThreadInfo, Result<EventWindow, String>)>,
     ) -> RemoteHistoryDiff {
         let _span = hisyocode_core::dlog::slow("remote.history");
         let mut diff = RemoteHistoryDiff {
@@ -755,31 +1126,39 @@ impl RemoteHistoryWorker {
         let mut previous = std::mem::take(&mut self.threads);
         for (info, window) in windows {
             let id = &info.thread_id;
-            let old = previous.remove(id);
-            let title_changed = info.prompt_title.as_ref().is_some_and(|title| {
-                old.as_ref().and_then(|entry| entry.title.as_ref()) != Some(title)
-            });
-            let events_changed = window.truncated || !window.events.is_empty();
-            let rebuild = old.is_none() || events_changed || title_changed;
-            let mut entry = old.unwrap_or_default();
-            if events_changed {
-                if window.truncated {
-                    entry.events.clear();
+            let mut entry = previous.remove(id);
+            match window {
+                Ok(window) => {
+                    let rebuild = window.truncated
+                        || entry.as_ref().is_none_or(|entry| entry.cursor.is_none());
+                    let _replay_span = rebuild.then(|| hisyocode_core::dlog::slow("remote.history.replay"));
+                    let entry = if rebuild {
+                        entry.insert(RemoteHistory::new(&info))
+                    } else {
+                        entry.as_mut().unwrap()
+                    };
+                    let title_changed = info.prompt_title.as_ref().is_some_and(|title| {
+                        entry.title.as_ref() != Some(title)
+                    });
+                    if rebuild || title_changed || !window.events.is_empty() {
+                        entry.append(&window.events);
+                        diff.changed.insert(id.clone(), entry.display(remote_id, &info));
+                    }
                 }
-                entry.events.extend(window.events);
-                entry.approvals = None;
+                Err(error) => {
+                    hisyocode_core::dlog::kv("remote.history.read_failed", &[
+                        ("remote", remote_id), ("thread", &id.0), ("error", &error),
+                    ]);
+                }
             }
-            if rebuild {
-                diff.changed.insert(id.clone(), entry.replay(remote_id, &info));
+            if let Some(entry) = entry {
+                if info.pending_approvals_count > 0 {
+                    diff.pending.extend(
+                        entry.approvals.values().cloned().map(|request| (id.clone(), request)),
+                    );
+                }
+                self.threads.insert(id.clone(), entry);
             }
-            if info.pending_approvals_count > 0 {
-                let approvals = entry
-                    .approvals
-                    .get_or_insert_with(|| crate::live::pending_approvals(&entry.events));
-                diff.pending
-                    .extend(approvals.iter().cloned().map(|request| (id.clone(), request)));
-            }
-            self.threads.insert(id.clone(), entry);
             diff.threads.push(info);
         }
         diff.removed.extend(previous.into_keys());
@@ -788,37 +1167,52 @@ impl RemoteHistoryWorker {
 }
 
 impl RemoteHistory {
-    fn replay(&mut self, remote_id: &str, info: &ThreadInfo) -> RemoteThreadDisplay {
-        let _span = hisyocode_core::dlog::slow("remote.history.replay");
+    fn new(info: &ThreadInfo) -> Self {
         let id = &info.thread_id.0;
         let meta = ThreadMeta {
             thread_id: id.clone(),
             agent: info.provider.0.clone(),
             cwd: None,
             location: Some(info.location.clone()),
-            title: info.prompt_title.clone().or_else(|| self.title.clone()),
+            title: info.prompt_title.clone(),
             native_session_id: None,
             model: None,
             parent: None,
         };
-        let (mut session, usage) =
-            hisyocode_core::usage_history::from_events(id, Some(&meta), &self.events, 0);
+        Self {
+            cursor: Some(0),
+            replay: EventReplay::new(id, &meta),
+            title: None,
+            approvals: BTreeMap::new(),
+        }
+    }
+
+    fn append(&mut self, events: &[ThreadEvent]) {
+        self.replay.append(events);
+        for event in events {
+            crate::live::update_pending_approvals(&mut self.approvals, &event.event);
+        }
+        if let Some(last) = events.last() {
+            self.cursor = Some(last.seq);
+        }
+    }
+
+    fn display(&mut self, remote_id: &str, info: &ThreadInfo) -> RemoteThreadDisplay {
+        let title = info.prompt_title.as_deref().or(self.title.as_deref());
+        let mut session = self.replay.snapshot(title);
         if session.title.as_deref().is_none_or(|title| title.trim().is_empty()) {
             session.title = hisyocode_core::titles::suggest(&session);
         }
-        session.id.0 = format!("@{remote_id}:{id}");
+        session.id.0 = format!("@{remote_id}:{}", info.thread_id.0);
+        session.location = Some(info.location.clone());
         self.title.clone_from(&session.title);
-        let latest_turn_id = hisyocode_core::event_replay::visible_turn_ids(
-            &self.events,
-            session.agent == hisyocode_core::session::AgentKind::Claude,
-        )
-        .pop();
+        let latest_turn_id = self.replay.latest_turn_id().map(str::to_owned);
         let progress = session.turns.last().filter(|turn| turn.status.is_active())
             .map(TurnProgress::from_turn);
         let plan = crate::session_list::TranscriptPlan::prepare(&session, None);
         RemoteThreadDisplay {
             session: Arc::new(session),
-            usage: Arc::new(usage),
+            usage: Arc::new(self.replay.usage()),
             latest_turn_id,
             progress,
             plan,
@@ -831,6 +1225,7 @@ impl RemoteHistory {
 pub(crate) struct RemotePoll {
     agent: RemoteAgent,
     catalog: bool,
+    reconnect: bool,
     models: Option<(Option<u64>, bool)>,
     pub remote_id: String,
     pub generation: u64,
@@ -853,14 +1248,19 @@ impl RemotePoll {
         } else {
             None
         };
-        let threads = threads
+        let cursors = history.cursors(&threads, self.reconnect);
+        let mut results = if cursors.is_empty() {
+            HashMap::new()
+        } else {
+            self.agent.events_batch(&cursors)?
+        };
+        let windows = threads
             .into_iter()
             .map(|info| {
-                let seq = history.cursor(&info.thread_id);
-                let window = self.agent.events_since(&info.thread_id, seq)?;
-                Ok((info, window))
+                let window = event_window(results.remove(&info.thread_id));
+                (info, window)
             })
-            .collect::<Result<_, String>>()?;
+            .collect();
         let models = self.models.map(|(after, refresh)| {
             self.agent.call("agent.models", json!({ "after": after, "refresh": refresh }))
         });
@@ -868,9 +1268,17 @@ impl RemotePoll {
         Ok(RemoteSnapshot {
             catalog,
             models,
-            history: history.apply(&self.remote_id, threads),
+            history: history.apply(&self.remote_id, windows),
             usage,
         })
+    }
+}
+
+fn event_window(result: Option<AgentEventsResult>) -> Result<EventWindow, String> {
+    match result {
+        Some(AgentEventsResult::Window(window)) => Ok(window),
+        Some(AgentEventsResult::Error(error)) => Err(error),
+        None => Err("履歴が届かない".into()),
     }
 }
 
@@ -891,12 +1299,29 @@ impl RemotePanel {
             history_worker: Arc::default(),
             generation: NEXT_GENERATION.fetch_add(1, Ordering::Relaxed),
             refreshing: false,
+            port_forwards: Arc::default(),
             next_poll_ms: 0,
         }
     }
 
     pub fn agent(&self) -> RemoteAgent {
         RemoteAgent::new(&self.remote.origin, &self.remote.token)
+    }
+
+    pub(super) fn thread_source(&self, thread: &ThreadId) -> RemoteThread {
+        RemoteThread {
+            remote_id: self.remote.id.clone(), generation: self.generation, thread: thread.clone(),
+        }
+    }
+
+    pub(super) fn owns(&self, source: &RemoteThread) -> bool {
+        self.remote.id == source.remote_id && self.generation == source.generation
+    }
+
+    pub(super) fn project_ports(&self, source: &RemoteThread) -> RemotePortQuery {
+        RemotePortQuery {
+            agent: self.agent(), thread: source.thread.clone(), forwards: self.port_forwards.clone(),
+        }
     }
 
     pub fn connected(&self) -> bool {
@@ -986,6 +1411,7 @@ impl RemotePanel {
         Some(RemotePoll {
             agent: self.agent(),
             catalog,
+            reconnect: !self.connected(),
             models: (models_needed || refresh).then_some((
                 (!catalog && self.models.revision != 0).then_some(self.models.revision),
                 refresh,
@@ -1052,6 +1478,9 @@ impl RemotePanel {
         }
         if let Some(usage) = snapshot.usage {
             self.panel.usage = usage;
+        }
+        if !snapshot.history.removed.is_empty() {
+            self.port_forwards.lock().unwrap().retain(|(thread, _), _| !snapshot.history.removed.contains(thread));
         }
         for id in snapshot.history.removed {
             self.displays.remove(&id);

@@ -6747,7 +6747,7 @@ impl RootView {
             None => location_name,
         };
         let cwd = session.and_then(|session| session.cwd.as_ref());
-        let branches = remote.is_none().then_some(self.project_git.branches.as_ref()).flatten();
+        let branches = self.project_git.branches.as_ref();
         let branch = match (branches, session) {
             (Some(branches), _) => Some(branches.current.as_deref().unwrap_or("detached HEAD")),
             (None, Some(session)) => self.git_status.as_ref()

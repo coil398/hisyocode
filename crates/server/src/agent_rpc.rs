@@ -3,19 +3,24 @@
 //! 既存の `send` / `permit.decide` / `threads.*` は観察型のセッション向け。
 //! こちらは `Supervisor` が起動した子プロセスを操作する。
 
-use std::collections::BTreeMap;
-use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::collections::{BTreeMap, HashMap};
+use std::fs;
+use std::io::{ErrorKind, Write};
+use std::net::IpAddr;
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Serialize};
 
-use hisyocode_core::agent::location::{list_location_choices, HostOs, Location};
+use hisyocode_core::agent::location::{self, list_location_choices, HostOs, Location};
 use hisyocode_core::agent::{
-    AgentError, ApprovalDecision, PromptPart, ProviderId, StartParams, Supervisor, ThreadId,
+    AgentError, ApprovalDecision, EventWindow, PromptPart, ProviderId, SessionStatus, StartParams, Supervisor, ThreadId,
     UsageState,
 };
 use hisyocode_core::session::PermissionMode;
+use hisyocode_core::{dlog, file_view, project_files, project_git, project_ports, session_hooks, session_prompts, subagents::agy};
+use hisyocode_core::terminal::ProjectDirectory;
 
 use crate::{fail, json_ok, RpcResponse};
 
@@ -64,6 +69,429 @@ pub struct AgentResumeBody {
 #[serde(rename_all = "camelCase")]
 pub struct AgentThreadBody {
     pub thread_id: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct SessionHooks {
+    pub home: PathBuf,
+    pub hooks: Vec<session_hooks::ConfiguredHook>,
+}
+
+pub type WorkerResult = Result<Option<Arc<agy::WorkerState>>, agy::WorkerLogLinkError>;
+
+#[derive(Default)]
+pub(crate) struct PanelReaders {
+    filesystems: session_hooks::Filesystems,
+    hooks: session_hooks::Reader,
+    prompts: session_prompts::Reader,
+    worker: Option<(Location, String, agy::Reader)>,
+}
+
+impl PanelReaders {
+    pub(crate) fn dispatch(
+        &mut self, supervisor: Option<&Supervisor>, id: String, method: &str, body: serde_json::Value,
+    ) -> RpcResponse {
+        let Ok(req) = serde_json::from_value::<AgentThreadBody>(body) else {
+            return fail(id, "invalid request");
+        };
+        let _span = hisyocode_core::dlog::slow("agent.panel");
+        let result = self.read(supervisor, method, &req.thread_id);
+        hisyocode_core::dlog::kv("agent.panel", &[
+            ("method", method), ("thread", &req.thread_id),
+            ("result", if result.is_ok() { "ok" } else { "error" }),
+        ]);
+        match result {
+            Ok(body) => json_ok(id, body),
+            Err(error) => fail(id, error),
+        }
+    }
+
+    fn read(
+        &mut self, supervisor: Option<&Supervisor>, method: &str, thread: &str,
+    ) -> Result<serde_json::Value, String> {
+        let (provider, params, native_id) = supervisor
+            .and_then(|sup| sup.start_meta(&ThreadId(thread.into())))
+            .ok_or("スレッドが見つからない")?;
+        if method == "agent.projectPorts" {
+            let project = ProjectDirectory::new(&params.cwd, params.location)?;
+            return encode(project_listeners(&project)?.into_keys().collect::<Vec<_>>());
+        }
+        let home = hisyocode_core::sys::home_dir();
+        match method {
+            "agent.sessionHooks" | "agent.sessionPrompts" => {
+                let fs = self.filesystems.resolve(home.clone(), &params.location).ok_or("設定を読めない")?;
+                if method == "agent.sessionHooks" {
+                    let provider = session_hooks::Provider::for_id(provider.as_str()).ok_or("プロバイダーを確認")?;
+                    let cwd = Some(params.cwd.as_path());
+                    let hooks = self.hooks.read(&[provider], &fs, &params.location, cwd);
+                    encode(SessionHooks {
+                        home: fs.home().to_path_buf(),
+                        hooks: session_hooks::describe_hooks(hooks, &fs, &params.location, cwd),
+                    })
+                } else {
+                    let provider = session_prompts::Provider::for_id(provider.as_str()).ok_or("プロバイダーを確認")?;
+                    let query = session_prompts::Query {
+                        provider, location: params.location, cwd: Some(params.cwd),
+                        thread: thread.into(), native_id,
+                    };
+                    encode(self.prompts.read(&home, &query, &fs))
+                }
+            }
+            "agent.agyWorker" if matches!(provider.as_str(), "agy" | "antigravity") => {
+                let Some(conversation) = agy::conversation_id(&home, thread, native_id) else {
+                    return encode(WorkerResult::Ok(None));
+                };
+                if self.worker.as_ref().is_none_or(|(location, id, _)| {
+                    location != &params.location || id != &conversation
+                }) {
+                    let reader = agy::Reader::open(&home, &params.location, &conversation)?;
+                    self.worker = Some((params.location, conversation, reader));
+                }
+                let (_, _, reader) = self.worker.as_mut().expect("opened worker reader");
+                match reader.read_worker() {
+                    Ok(worker) => encode(WorkerResult::Ok(worker)),
+                    Err(error) => match error.get_ref().and_then(|inner| inner.downcast_ref::<agy::WorkerLogLinkError>()) {
+                        Some(link) => encode(WorkerResult::Err(*link)),
+                        None => Err(error.to_string()),
+                    },
+                }
+            }
+            _ => Err("プロバイダーを確認".into()),
+        }
+    }
+}
+
+fn encode(value: impl Serialize) -> Result<serde_json::Value, String> {
+    serde_json::to_value(value).map_err(|error| error.to_string())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteDirectory {
+    pub cwd: PathBuf,
+    pub location: Location,
+}
+
+impl RemoteDirectory {
+    pub(crate) fn resolve(self) -> Result<ProjectDirectory, String> {
+        let project = ProjectDirectory::new(&self.cwd, self.location)?;
+        if HostOs::current() == HostOs::Windows {
+            location::validate_location(&project.location, HostOs::Windows).map_err(|error| error.to_string())?;
+        }
+        if !project_files::filesystem_root(&project)?.is_absolute() {
+            return Err("フォルダのパスを確認".into());
+        }
+        Ok(project)
+    }
+}
+
+pub(crate) fn linked_git(supervisor: Option<&Supervisor>, request: crate::RpcRequest) -> RpcResponse {
+    #[derive(Deserialize)]
+    struct GitRequest {
+        project: RemoteDirectory,
+        #[serde(flatten)]
+        operation: GitOperation,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(tag = "op", rename_all = "camelCase")]
+    enum GitOperation {
+        Refresh { diff: bool, patches: Vec<project_git::PatchRequest> },
+        Patch { path: PathBuf },
+        Switch { name: String, create: bool },
+    }
+
+    let _span = dlog::slow("agent.projectGit");
+    let result = (|| {
+        let req: GitRequest = serde_json::from_value(request.body).map_err(|_| "invalid request")?;
+        let project = req.project.resolve()?;
+        let relative = |path: &Path| {
+            if path.as_os_str().is_empty() || !path.components().all(|part| matches!(part, Component::Normal(_))) {
+                return Err("ファイルのパスを確認".to_owned());
+            }
+            Ok(())
+        };
+        match req.operation {
+            GitOperation::Refresh { diff, patches } => {
+                for patch in &patches {
+                    relative(&patch.path)?;
+                }
+                let refresh = project_git::refresh(&project, diff, &patches)?;
+                dlog::kv("agent.projectGit", &[
+                    ("op", "refresh"),
+                    ("patches", &patches.len().to_string()),
+                    ("changed", &refresh.as_ref().map_or_else(|| "none".into(), |r| r.branches.changed.to_string())),
+                ]);
+                encode(refresh)
+            }
+            GitOperation::Patch { path } => {
+                relative(&path)?;
+                let branches = project_git::branches(&project)?.ok_or("Git リポジトリがない")?;
+                let repo = ProjectDirectory::new(&branches.root, project.location)?;
+                let patch = project_git::untracked_patch(&repo, &path);
+                dlog::kv("agent.projectGit", &[("op", "patch"), ("ok", &patch.result.is_ok().to_string())]);
+                encode(patch)
+            }
+            GitOperation::Switch { name, create } => {
+                let supervisor = supervisor.ok_or("スレッドに接続できない")?;
+                let branches = project_git::branches(&project)?.ok_or("Git リポジトリがない")?;
+                if supervisor.list().iter().any(|thread| {
+                    matches!(thread.status, SessionStatus::Running | SessionStatus::WaitingApproval)
+                        && supervisor.start_meta(&thread.thread_id).and_then(|(_, params, _)| {
+                            ProjectDirectory::new(&params.cwd, params.location).ok()
+                        }).is_some_and(|dir| dir.location == project.location && dir.cwd.starts_with(&branches.root))
+                }) {
+                    return Err("この作業場所でスレッドが実行中".into());
+                }
+                project_git::switch(&project, &name, create)?;
+                encode(())
+            }
+        }
+    })();
+    match result {
+        Ok(body) => json_ok(request.id, body),
+        Err(error) => {
+            dlog::err("agent.projectGit", &error);
+            fail(request.id, error)
+        }
+    }
+}
+
+pub(crate) fn project_listeners(project: &ProjectDirectory) -> Result<BTreeMap<u16, IpAddr>, String> {
+    #[cfg(windows)]
+    let pids = project_ports::action_pids(&project.cwd);
+    #[cfg(not(windows))]
+    let pids = [];
+    project_ports::listeners(project, &pids)
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct FolderRow {
+    pub name: String,
+    pub path: String,
+    pub git: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct FolderListing {
+    pub path: String,
+    pub breadcrumbs: Vec<(String, String)>,
+    pub rows: Vec<FolderRow>,
+}
+
+#[derive(Deserialize)]
+struct FoldersBody {
+    location: Location,
+    path: Option<String>,
+}
+
+fn location_home(location: &Location) -> Result<PathBuf, String> {
+    match location {
+        Location::Native => Ok(hisyocode_core::sys::home_dir()),
+        Location::Wsl { distro } => hisyocode_core::agent::location::wsl_home(distro)
+            .map(PathBuf::from)
+            .map_err(|error| error.to_string()),
+    }
+}
+
+fn list_folders(req: FoldersBody) -> Result<Option<FolderListing>, String> {
+    location::validate_location(&req.location, HostOs::current()).map_err(|error| error.to_string())?;
+    let cwd = match req.path {
+        Some(path) => PathBuf::from(path),
+        None => location_home(&req.location)?,
+    };
+    let (cwd, host) = match &req.location {
+        Location::Native => (cwd.clone(), cwd),
+        Location::Wsl { distro } => {
+            let path = location::location_cwd(&cwd.to_string_lossy(), &req.location, HostOs::Windows)
+                .map_err(|error| error.to_string())?;
+            let host = location::windows_view(&path, distro).map_err(|error| error.to_string())?;
+            (PathBuf::from(path), PathBuf::from(host))
+        }
+    };
+    if !host.is_absolute() {
+        return Ok(None);
+    }
+    let entries = match fs::read_dir(host) {
+        Ok(entries) => entries,
+        Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => return Ok(None),
+        Err(error) => return Err(error.to_string()),
+    };
+    let path = display_path(&cwd);
+    let mut rows = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|error| error.to_string())?;
+        let Ok(name) = entry.file_name().into_string() else { continue };
+        let kind = entry.file_type().map_err(|error| error.to_string())?;
+        let entry_path = entry.path();
+        if kind.is_dir() || (kind.is_symlink() && entry_path.is_dir()) {
+            rows.push(FolderRow {
+                path: display_path(&cwd.join(&name)),
+                name,
+                git: entry_path.join(".git").exists(),
+            });
+        }
+    }
+    rows.sort_by_cached_key(|row| (row.name.to_lowercase(), row.name.clone()));
+    let mut breadcrumbs: Vec<_> = cwd.ancestors().map(|part| {
+        let path = display_path(part);
+        let name = part.file_name().and_then(|name| name.to_str()).unwrap_or(&path).to_owned();
+        (name, path)
+    }).collect();
+    breadcrumbs.reverse();
+    if let Some((_, parent)) = breadcrumbs.iter().rev().nth(1) {
+        rows.insert(0, FolderRow { name: "..".into(), path: parent.clone(), git: false });
+    }
+    Ok(Some(FolderListing { path, rows, breadcrumbs }))
+}
+
+fn display_path(path: &Path) -> String {
+    #[cfg(windows)]
+    return hisyocode_core::checkpoint::strip_verbatim(path.to_path_buf())
+        .to_string_lossy()
+        .replace('\\', "/");
+    #[cfg(not(windows))]
+    path.to_string_lossy().into_owned()
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProjectFilesBody {
+    thread_id: String,
+    directories: Vec<PathBuf>,
+    search: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct ProjectFileEntry {
+    pub path: String,
+    pub directory: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct ProjectFileIndex {
+    pub files: Vec<String>,
+    pub capped: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct ProjectFileListing {
+    pub root: String,
+    pub listings: Vec<Result<Vec<ProjectFileEntry>, String>>,
+    pub index: Option<ProjectFileIndex>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProjectFileBody {
+    thread_id: String,
+    path: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct ProjectFile {
+    pub path: PathBuf,
+    pub text: String,
+    pub html: bool,
+}
+
+fn thread_project(supervisor: &Supervisor, thread: String) -> Result<ProjectDirectory, String> {
+    let (_, params, _) = supervisor.start_meta(&ThreadId(thread)).ok_or("スレッドが見つからない")?;
+    ProjectDirectory::new(&params.cwd, params.location)
+}
+
+fn project_target(root: &Path, path: &Path) -> Result<PathBuf, String> {
+    let target = path.canonicalize().map_err(|_| "パスが見つからない")?;
+    if !target.starts_with(root) {
+        return Err("作業フォルダの外は開けない".into());
+    }
+    Ok(target)
+}
+
+fn list_project_files(supervisor: &Supervisor, req: ProjectFilesBody) -> Result<ProjectFileListing, String> {
+    let project = thread_project(supervisor, req.thread_id)?;
+    let root = project_root(&project)?;
+    let listings = req.directories.into_iter().map(|directory| {
+        if directory.has_root() || directory.components().any(|part| matches!(part, std::path::Component::Prefix(_))) {
+            return Err("相対パスを指定".into());
+        }
+        let target = project_target(&root, &root.join(&directory))?;
+        let rows = project_files::list(&target, Path::new("")).map_err(|_| "フォルダが読めない")?;
+        Ok(rows.into_iter().filter_map(|entry| {
+            let path = directory.join(entry.path);
+            Some(ProjectFileEntry {
+                path: display_path(Path::new(path.to_str()?)),
+                directory: entry.directory,
+            })
+        }).collect())
+    }).collect();
+    let index = req.search.then(|| {
+        let index = project_files::index(&root);
+        ProjectFileIndex {
+            files: index.files.iter().filter(|path| path.to_str().is_some()).map(|path| display_path(path)).collect(),
+            capped: index.capped,
+        }
+    });
+    Ok(ProjectFileListing { root: display_path(&project.cwd), listings, index })
+}
+
+fn project_root(project: &ProjectDirectory) -> Result<PathBuf, String> {
+    project_files::filesystem_root(project)?.canonicalize().map_err(|_| "作業フォルダが見つからない".into())
+}
+
+fn read_project_file(supervisor: &Supervisor, req: ProjectFileBody) -> Result<ProjectFile, String> {
+    let project = thread_project(supervisor, req.thread_id)?;
+    let root = project_root(&project)?;
+    let path = if let Some(relative) = req.path.strip_prefix("~/") {
+        location_home(&project.location)?.join(relative)
+    } else {
+        PathBuf::from(req.path)
+    };
+    let logical = ProjectDirectory::new(&project.cwd.join(path), project.location.clone())?;
+    let host = project_files::filesystem_root(&logical)?;
+    let target = project_target(&root, &host)?;
+    let file = file_view::load(&target)?;
+    match file.kind {
+        file_view::Kind::Text | file_view::Kind::Html => Ok(ProjectFile {
+            path: PathBuf::from(display_path(&project.cwd.join(target.strip_prefix(&root).expect("project target")))),
+            text: file.text,
+            html: file.kind == file_view::Kind::Html,
+        }),
+        _ => Err("テキストとして開けない".into()),
+    }
+}
+
+fn project_read(
+    supervisor: &Supervisor, id: String, method: &str, body: serde_json::Value,
+) -> RpcResponse {
+    let _span = dlog::slow("agent.projectRead");
+    let result = match method {
+        "agent.folders" => serde_json::from_value(body).map_err(|_| "invalid request".to_owned())
+            .and_then(list_folders).and_then(|listing| {
+                let rows = listing.as_ref().map_or(0, |listing| listing.rows.len());
+                Ok((encode(listing)?, rows))
+            }),
+        "agent.projectFiles" => serde_json::from_value(body).map_err(|_| "invalid request".to_owned())
+            .and_then(|req| list_project_files(supervisor, req)).and_then(|listing| {
+                let rows = listing.listings.iter().filter_map(|rows| rows.as_ref().ok()).map(Vec::len).sum::<usize>()
+                    + listing.index.as_ref().map_or(0, |index| index.files.len());
+                Ok((encode(listing)?, rows))
+            }),
+        _ => serde_json::from_value(body).map_err(|_| "invalid request".to_owned())
+            .and_then(|req| read_project_file(supervisor, req)).and_then(|file| {
+                let bytes = file.text.len();
+                Ok((encode(file)?, bytes))
+            }),
+    };
+    match result {
+        Ok((body, count)) => {
+            dlog::kv("agent.projectRead", &[("method", method), ("count", &count.to_string())]);
+            json_ok(id, body)
+        }
+        Err(error) => {
+            dlog::kv("agent.projectRead", &[("method", method), ("error", &error)]);
+            fail(id, error)
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -132,12 +560,23 @@ struct AgentSetNameBody {
     name: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct AgentEventsBody {
-    pub thread_id: String,
-    #[serde(default)]
+pub struct AgentEventCursor {
+    pub thread_id: ThreadId,
     pub since_seq: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct AgentEventsBatchBody {
+    threads: Vec<AgentEventCursor>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AgentEventsResult {
+    Window(EventWindow),
+    Error(String),
 }
 
 #[derive(Debug, Serialize)]
@@ -211,6 +650,7 @@ pub fn dispatch(
         "agent.providers" => json_ok(id, supervisor.providers()),
         "agent.models" => models(id, body, &CatalogDiscovery),
         "agent.locations" => locations(id),
+        "agent.folders" | "agent.projectFiles" | "agent.projectFile" => project_read(supervisor, id, method, body),
         "agent.start" => start(supervisor, id, body, false),
         "agent.delegate" => delegate(supervisor, id, body),
         "agent.resume" => resume(supervisor, id, body),
@@ -243,7 +683,7 @@ pub fn dispatch(
         "agent.interrupt" => thread_op(supervisor, id, body, |sup, tid| sup.interrupt(tid)),
         "agent.list" => json_ok(id, supervisor.list()),
         "agent.usage" => usage(supervisor, id),
-        "agent.events" => events(supervisor, id, body),
+        "agent.eventsBatch" => events_batch(supervisor, id, body),
         _ => fail(id, "unknown method"),
     }
 }
@@ -537,16 +977,20 @@ fn thread_op(
     }
 }
 
-fn events(supervisor: &Supervisor, id: String, body: serde_json::Value) -> RpcResponse {
-    let incoming = match serde_json::from_value::<AgentEventsBody>(body) {
+fn events_batch(supervisor: &Supervisor, id: String, body: serde_json::Value) -> RpcResponse {
+    let incoming = match serde_json::from_value::<AgentEventsBatchBody>(body) {
         Ok(incoming) => incoming,
         Err(_) => return fail(id, "invalid request"),
     };
-    let thread_id = ThreadId(incoming.thread_id);
-    match supervisor.events_since(&thread_id, incoming.since_seq) {
-        Ok(window) => json_ok(id, window),
-        Err(err) => fail(id, agent_error(&err)),
-    }
+    let _span = hisyocode_core::dlog::slow("agent.events_batch");
+    let results: HashMap<_, _> = incoming.threads.into_iter().map(|cursor| {
+        let result = match supervisor.events_since(&cursor.thread_id, cursor.since_seq) {
+            Ok(window) => AgentEventsResult::Window(window),
+            Err(err) => AgentEventsResult::Error(agent_error(&err)),
+        };
+        (cursor.thread_id, result)
+    }).collect();
+    json_ok(id, results)
 }
 
 fn usage(supervisor: &Supervisor, id: String) -> RpcResponse {
@@ -572,6 +1016,7 @@ fn agent_error(err: &AgentError) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::{agy, session_hooks, session_prompts, FolderListing, Location, ProjectFile, ProjectFileListing, SessionHooks, WorkerResult};
     use crate::backend::MemoryBackend;
     use crate::{Loopback, RpcRequest};
     use base64::{engine::general_purpose::STANDARD, Engine};
@@ -580,6 +1025,7 @@ mod tests {
         RateWindow, Supervisor,
     };
     use serde_json::{json, Value};
+    use std::{fs, path::Path};
     use std::sync::Arc;
     use std::thread;
     use std::time::{Duration, Instant};
@@ -628,6 +1074,183 @@ mod tests {
     fn loopback() -> Loopback<MemoryBackend> {
         let supervisor = Supervisor::new(vec![Arc::new(FakeAdapter::new(script()))]);
         Loopback::new(MemoryBackend::with_supervisor(supervisor))
+    }
+
+    fn remote_panel_thread(provider: &str, cwd: &Path, native: &str) -> (Loopback<MemoryBackend>, String) {
+        let mut script = FakeScript::new(native);
+        script.provider_id = Some(provider.into());
+        let supervisor = Supervisor::new(vec![Arc::new(FakeAdapter::new(script))]);
+        let mut rpc = Loopback::new(MemoryBackend::with_supervisor(supervisor));
+        let started = rpc.call(request("start", "agent.start", json!({"provider": provider, "cwd": cwd})));
+        assert_eq!(started.error, None);
+        let thread = started.body.unwrap()["threadId"].as_str().unwrap().to_owned();
+        assert_eq!(wait_native(&mut rpc, &thread)["nativeSessionId"], native);
+        (rpc, thread)
+    }
+
+    #[test]
+    fn remote_folders_browse_the_host_tree() {
+        let root = std::env::temp_dir().join(format!("hisyocode-folders-{}", uuid::Uuid::new_v4()));
+        let project = root.join("project");
+        fs::create_dir_all(project.join(".git")).unwrap();
+        fs::write(root.join("file.txt"), "not a folder").unwrap();
+        let mut rpc = loopback();
+        let mut browse = |path: &Path| -> Option<FolderListing> {
+            let response = rpc.call(request("folders", "agent.folders", json!({
+                "path": path, "location": Location::Native,
+            })));
+            assert_eq!(response.error, None);
+            serde_json::from_value(response.body.unwrap()).unwrap()
+        };
+        let listing = browse(&root).unwrap();
+        let child = &listing.rows[1];
+        assert_eq!(child.name, "project");
+        assert!(child.git);
+        assert_eq!(listing.rows.len(), 2);
+        let listing = browse(Path::new(&child.path)).unwrap();
+        assert_eq!(listing.rows[0].name, "..");
+        assert_eq!(Path::new(&listing.rows[0].path).canonicalize().unwrap(), root.canonicalize().unwrap());
+        assert_eq!(listing.breadcrumbs.last().unwrap().1, listing.path);
+        assert!(browse(&root.join("file.txt")).is_none());
+        assert!(browse(Path::new("relative")).is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn remote_project_files_are_scoped_to_the_thread_cwd() {
+        let base = std::env::temp_dir().join(format!("hisyocode-files-{}", uuid::Uuid::new_v4()));
+        let project = base.join("project");
+        let sibling = base.join("project-backup");
+        fs::create_dir_all(project.join("src")).unwrap();
+        fs::create_dir_all(&sibling).unwrap();
+        let file = project.join("src/hello.rs");
+        let contents = "fn main() {\n    println!(\"こんにちは\");\n}\n";
+        fs::write(&file, contents).unwrap();
+        fs::write(sibling.join("other.rs"), "outside").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&sibling, project.join("escape")).unwrap();
+            std::os::unix::fs::symlink(sibling.join("other.rs"), project.join("other.rs")).unwrap();
+        }
+        let (mut rpc, thread) = remote_panel_thread("fake", &project, "remote-project-files");
+        let listed = rpc.call(request("list", "agent.projectFiles", json!({
+            "threadId": thread, "directories": ["", "src", "../project-backup", "escape"], "search": true,
+        })));
+        assert_eq!(listed.error, None);
+        let listed: ProjectFileListing = serde_json::from_value(listed.body.unwrap()).unwrap();
+        assert_eq!(Path::new(&listed.root).canonicalize().unwrap(), project.canonicalize().unwrap());
+        assert!(listed.listings[0].as_ref().unwrap().iter().any(|row| row.path == "src" && row.directory));
+        assert_eq!(listed.listings[1].as_ref().unwrap()[0].path, "src/hello.rs");
+        assert!(listed.listings[2..].iter().all(Result::is_err));
+        let index = listed.index.unwrap();
+        assert!(index.files.iter().any(|path| path == "src/hello.rs"));
+        assert!(!index.files.iter().any(|path| path.starts_with("escape/")));
+
+        let mut read = |path: &Path| rpc.call(request("read", "agent.projectFile", json!({
+            "threadId": thread, "path": path,
+        })));
+        for path in [Path::new("src/hello.rs"), &file] {
+            let response = read(path);
+            assert_eq!(response.error, None);
+            let opened: ProjectFile = serde_json::from_value(response.body.unwrap()).unwrap();
+            assert_eq!(opened.path.canonicalize().unwrap(), file.canonicalize().unwrap());
+            assert_eq!(opened.text, contents);
+        }
+        for path in [Path::new("../project-backup/other.rs"), &sibling.join("other.rs")] {
+            assert_eq!(read(path).error.as_deref(), Some("作業フォルダの外は開けない"));
+        }
+        #[cfg(unix)]
+        for path in ["other.rs", "escape/other.rs"] {
+            assert_eq!(read(Path::new(path)).error.as_deref(), Some("作業フォルダの外は開けない"));
+        }
+        drop(rpc);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn remote_panel_reads_grok_rules() {
+        let root = std::env::temp_dir().join(format!("hisyocode-grok-rules-{}", uuid::Uuid::new_v4()));
+        let rules = root.join(".grok/rules");
+        fs::create_dir_all(&rules).unwrap();
+        let path = rules.join("project.md");
+        fs::write(&path, "Project rule").unwrap();
+        let (mut rpc, thread) = remote_panel_thread("grok", &root, "remote-grok");
+        let response = rpc.call(request("prompts", "agent.sessionPrompts", json!({"threadId": thread})));
+        assert_eq!(response.error, None);
+        let prompts: session_prompts::Prompts = serde_json::from_value(response.body.unwrap()).unwrap();
+        assert!(prompts.instructions.iter().any(|file| Path::new(&file.source) == path && &*file.text == "Project rule"));
+        assert!(prompts.turns.is_empty());
+        drop(rpc);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn remote_panel_reads_project_hooks_and_recorded_prompts() {
+        let home = hisyocode_core::sys::home_dir();
+        let native = uuid::Uuid::new_v4().to_string();
+        let cwd = home.join(format!("panel-project-{native}"));
+        let transcript_dir = std::env::var_os("CLAUDE_CONFIG_DIR").map(std::path::PathBuf::from)
+            .unwrap_or_else(|| home.join(".claude")).join("projects").join(&native);
+        fs::create_dir_all(&transcript_dir).unwrap();
+        fs::create_dir_all(cwd.join(".claude")).unwrap();
+        fs::write(
+            cwd.join(".claude/settings.json"),
+            r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"bash ./guard.sh","timeout":3}]}]}}"#,
+        ).unwrap();
+        fs::write(cwd.join("guard.sh"), "#!/bin/bash\n# Check the project\nexit 0\n").unwrap();
+        fs::write(cwd.join("CLAUDE.md"), "Project instructions").unwrap();
+        fs::write(
+            transcript_dir.join(format!("{native}.jsonl")),
+            concat!(
+                r#"{"type":"user","message":{"role":"user","content":"typed question"}}"#, "\n",
+                r#"{"type":"system","subtype":"hook_response","hook_event":"UserPromptSubmit","exit_code":0,"stdout":"{\"hookSpecificOutput\":{\"additionalContext\":\"recorded context\",\"hookEventName\":\"UserPromptSubmit\"}}"}"#, "\n",
+            )
+        ).unwrap();
+        let (mut rpc, thread) = remote_panel_thread("claude", &cwd, &native);
+
+        let response = rpc.call(request("hooks", "agent.sessionHooks", json!({"threadId": thread})));
+        assert_eq!(response.error, None);
+        let configuration: SessionHooks = serde_json::from_value(response.body.unwrap()).unwrap();
+        let entry = configuration.hooks.iter().find(|entry| entry.hook.scope == session_hooks::Scope::Project).unwrap();
+        assert_eq!(entry.hook.source, cwd.join(".claude/settings.json"));
+        assert_eq!(entry.hook.matcher.as_deref(), Some("Bash"));
+        assert_eq!(entry.hook.timeout, Some(3.into()));
+        assert_eq!(entry.description.as_deref(), Some("Check the project"));
+
+        let response = rpc.call(request("prompts", "agent.sessionPrompts", json!({"threadId": thread})));
+        assert_eq!(response.error, None);
+        let prompts: session_prompts::Prompts = serde_json::from_value(response.body.unwrap()).unwrap();
+        assert!(prompts.instructions.iter().any(|file| &*file.text == "Project instructions"));
+        assert!(prompts.turns.iter().flat_map(|turn| &turn.context).any(|prompt| {
+            matches!(prompt, session_prompts::InjectedPrompt::Hook(context)
+                if context.event == "UserPromptSubmit" && context.text == "recorded context")
+        }));
+        assert!(rpc.call(request("missing", "agent.sessionHooks", json!({"threadId": native}))).error.is_some());
+    }
+
+    #[test]
+    fn remote_panel_worker_matches_the_local_reader() {
+        let home = hisyocode_core::sys::home_dir();
+        let native = uuid::Uuid::new_v4().to_string();
+        let logs = home.join(".gemini/antigravity-cli/brain").join(&native).join(".system_generated/logs");
+        fs::create_dir_all(&logs).unwrap();
+        fs::write(
+            logs.join("transcript.jsonl"),
+            concat!(
+                r#"{"step_index":0,"type":"PLANNER_RESPONSE","created_at":"2026-11-29T10:00:02Z","model":"gemini-pro-orchestrator-neon","tool_calls":[{"name":"exit_plan_mode","args":{"plan":"\"Run the tests\""}}]}"#, "\n",
+                r#"{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-11-29T10:00:10Z","model":"gemini-flash-worker-agy","input_tokens":20,"cache_read_tokens":30,"output_tokens":5,"tool_calls":[{"name":"update_steps","args":{"steps":"[{\"status\":\"done\",\"title\":\"Run the tests\"}]"}}]}"#, "\n",
+            )
+        ).unwrap();
+        let (mut rpc, thread) = remote_panel_thread("agy", &home, &native);
+        let response = rpc.call(request("worker", "agent.agyWorker", json!({"threadId": thread})));
+        assert_eq!(response.error, None);
+        let worker = serde_json::from_value::<WorkerResult>(response.body.unwrap()).unwrap().unwrap().unwrap();
+        let local = agy::Reader::open(&home, &Location::Native, &native).unwrap().read_worker().unwrap().unwrap();
+        assert_eq!(worker, local);
+        assert_eq!(worker.current_role, Some(agy::WorkerRole::Worker));
+        assert_eq!(worker.checklist[0].status, agy::StepStatus::Done);
+        let tokens = worker.models.iter().find(|model| model.role == agy::WorkerRole::Worker).unwrap();
+        assert_eq!((tokens.steps, tokens.input_tokens, tokens.cache_read_tokens, tokens.output_tokens), (1, 20, 30, 5));
     }
 
     fn start_body() -> Value {
@@ -779,10 +1402,11 @@ mod tests {
         let events = loop {
             let ev = loopback.call(request(
                 "ev",
-                "agent.events",
-                json!({ "threadId": thread_id, "sinceSeq": 0 }),
+                "agent.eventsBatch",
+                json!({ "threads": [{ "threadId": thread_id, "sinceSeq": 0 }] }),
             ));
-            let evs = ev.body.as_ref().unwrap()["events"].as_array().cloned().unwrap_or_default();
+            let evs = ev.body.as_ref().unwrap()[&thread_id]["window"]["events"]
+                .as_array().unwrap().clone();
             if evs.iter().any(|e| e["event"]["type"] == "approval") || Instant::now() >= deadline {
                 break evs;
             }

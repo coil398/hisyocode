@@ -76,6 +76,12 @@ impl UsageRecord {
     }
 }
 
+impl event_replay::UsageStamp {
+    pub(crate) fn records<'a>(&'a self, turn: &'a Turn) -> impl Iterator<Item = UsageRecord> + 'a {
+        UsageRecord::for_turn(turn, self.model.as_deref(), self.at_ms)
+    }
+}
+
 #[derive(Default)]
 pub struct ThreadUsage {
     pub records: Vec<UsageRecord>,
@@ -126,7 +132,7 @@ impl ThreadUsage {
             let Some(stamp) = stamp.as_ref().filter(|stamp| stamp.event_index >= inherited) else {
                 continue;
             };
-            records.extend(UsageRecord::for_turn(turn, stamp.model.as_deref(), stamp.at_ms));
+            records.extend(stamp.records(turn));
         }
         Self { records, limits: None }
     }
@@ -275,19 +281,18 @@ pub fn from_events(
     let mut stamps = Vec::new();
     let session = event_replay::replay_events(id, meta, events, Some(&mut stamps));
     let mut usage = ThreadUsage::from_stamps(&session, &stamps, inherited);
-    let limits = events
-        .iter()
-        .filter_map(|record| match &record.event {
-            AgentEvent::RateLimits { snapshot } => Some((record.at_ms, snapshot)),
-            _ => None,
-        })
-        .max_by_key(|(at, _)| *at)
-        .map(|(at_ms, snapshot)| UsageState::Known {
-            snapshot: snapshot.clone(),
-            at_ms,
-        });
-    usage.limits = limits;
+    for event in events {
+        observe_limits(&mut usage.limits, event);
+    }
     (session, usage)
+}
+
+pub(crate) fn observe_limits(limits: &mut Option<UsageState>, event: &ThreadEvent) {
+    if let AgentEvent::RateLimits { snapshot } = &event.event {
+        if !matches!(limits, Some(UsageState::Known { at_ms, .. }) if *at_ms > event.at_ms) {
+            *limits = Some(UsageState::Known { snapshot: snapshot.clone(), at_ms: event.at_ms });
+        }
+    }
 }
 
 /// フォークにコピーされた履歴は、元のログと一致する先頭部分で判別する。

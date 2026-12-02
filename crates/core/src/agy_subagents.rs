@@ -1,17 +1,19 @@
 //! Antigravity の親に紐づいた子の記録を読む。
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::Status;
 use crate::agent::location::{self, Location};
+use crate::event_replay::file_identity;
 use crate::session::{Timestamp, TokenUsage, TurnItem};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -61,14 +63,23 @@ pub fn is_conversation_id(id: &str) -> bool {
     Uuid::parse_str(id).is_ok()
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub fn conversation_id(home: &Path, thread: &str, native_id: Option<String>) -> Option<String> {
+    native_id
+        .or_else(|| crate::event_replay::native_session_id(home, thread))
+        .or_else(|| {
+            let id = thread.strip_prefix("agy:").unwrap_or(thread);
+            is_conversation_id(id).then(|| id.to_owned())
+        })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum WorkerRole {
     Planner,
     Worker,
     Single,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StepStatus {
     Pending,
     InProgress,
@@ -77,13 +88,13 @@ pub enum StepStatus {
     Failed,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkStep {
     pub title: String,
     pub status: StepStatus,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelStats {
     pub model: String,
     pub role: WorkerRole,
@@ -94,14 +105,14 @@ pub struct ModelStats {
     pub last_at: Option<Timestamp>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Handoff {
     pub step_index: u64,
     pub at: Option<Timestamp>,
     pub text: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkerRun {
     pub id: String,
     pub role: WorkerRole,
@@ -114,7 +125,7 @@ pub struct WorkerRun {
     pub handoff: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkerState {
     pub orchestrator: bool,
     pub current_role: Option<WorkerRole>,
@@ -131,6 +142,23 @@ pub struct WorkerState {
     pub runs: Vec<WorkerRun>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WorkerLogLinkError {
+    OutsideBrain,
+    Broken,
+}
+
+impl fmt::Display for WorkerLogLinkError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::OutsideBrain => "worker log link points outside the brain directory",
+            Self::Broken => "worker log link target is missing",
+        })
+    }
+}
+
+impl std::error::Error for WorkerLogLinkError {}
+
 pub struct Reader {
     brain: PathBuf,
     parent_id: Uuid,
@@ -146,12 +174,60 @@ struct CachedTranscript {
     transcript: Arc<Transcript>,
 }
 
-#[derive(Clone)]
 struct CachedWorker {
     path: PathBuf,
-    modified: SystemTime,
+    identity: (u64, u64),
+    modified: Option<SystemTime>,
     size: u64,
+    pending: Vec<u8>,
+    anchor: Vec<u8>,
+    progress: WorkerProgress,
     state: Option<Arc<WorkerState>>,
+}
+
+impl CachedWorker {
+    fn anchor_matches(&self, file: &mut File) -> io::Result<bool> {
+        let mut bytes = [0; 128];
+        let bytes = &mut bytes[..self.anchor.len()];
+        file.seek(SeekFrom::Start(self.size - bytes.len() as u64))?;
+        file.read_exact(bytes)?;
+        Ok(bytes == self.anchor)
+    }
+
+    fn read(&mut self, file: &mut File, size: u64) -> io::Result<()> {
+        file.seek(SeekFrom::Start(self.size))?;
+        let mut reader = BufReader::new(file.take(size - self.size));
+        let mut changed = false;
+        loop {
+            let len = reader.read_until(b'\n', &mut self.pending)?;
+            if len == 0 {
+                break;
+            }
+            let tail = &self.pending[self.pending.len() - len.min(128)..];
+            let discard = (self.anchor.len() + tail.len()).saturating_sub(128);
+            self.anchor.drain(..discard);
+            self.anchor.extend_from_slice(tail);
+            if self.pending.last() != Some(&b'\n') {
+                break;
+            }
+            if let Ok(step) = serde_json::from_slice(&self.pending) {
+                self.progress.apply(step);
+                changed = true;
+            }
+            self.pending.clear();
+        }
+        if reader.get_ref().limit() != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "worker log shrank while reading",
+            ));
+        }
+        self.size = size;
+        if changed {
+            self.state = self.progress.snapshot().map(Arc::new);
+        }
+        Ok(())
+    }
 }
 
 impl Reader {
@@ -175,52 +251,85 @@ impl Reader {
     }
 
     pub fn read_worker(&mut self) -> io::Result<Option<Arc<WorkerState>>> {
-        let _span = crate::dlog::slow("agy.worker.read");
-        let logs = self.brain.join(self.parent_id.to_string()).join(".system_generated/logs");
-        // The short transcript truncates plans and handback reasons inside tool arguments.
-        let mut transcript = None;
-        for name in ["transcript_full.jsonl", "transcript.jsonl"] {
-            let path = logs.join(name);
-            match fs::metadata(&path) {
-                Ok(meta) if meta.is_file() => {
-                    transcript = Some((path, meta));
-                    break;
-                }
-                Ok(_) => {}
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error),
-            }
-        }
-        let Some((path, meta)) = transcript else {
-            self.worker = None;
+        let started = Instant::now();
+        let previous = self.worker.take();
+        let Some((path, mut file)) = self.open_worker_log()? else {
             return Ok(None);
         };
+        let meta = file.metadata()?;
         let size = meta.len();
         let modified = meta.modified().ok();
-        if let Some(previous) = self
-            .worker
-            .as_ref()
-            .filter(|previous| {
-                previous.path == path && Some(previous.modified) == modified && previous.size == size
-            })
-        {
-            return Ok(previous.state.clone());
-        }
-        let state = read_worker_transcript(File::open(&path)?)?.map(Arc::new);
+        let identity = file_identity(&file, &meta)?;
+        let previous = previous.filter(|previous| {
+            previous.path == path && previous.identity == identity
+        });
+        let mut cache = match previous {
+            Some(previous) if size == previous.size && modified == previous.modified => {
+                let state = previous.state.clone();
+                self.worker = Some(previous);
+                return Ok(state);
+            }
+            // The prior bytes at the append boundary must survive a truncate and regrow.
+            Some(previous) if size > previous.size && previous.anchor_matches(&mut file)? => previous,
+            _ => CachedWorker {
+                path,
+                identity,
+                modified,
+                size: 0,
+                pending: Vec::new(),
+                anchor: Vec::new(),
+                progress: WorkerProgress::default(),
+                state: None,
+            },
+        };
+        let start = cache.size;
+        cache.read(&mut file, size)?;
+        cache.modified = modified;
+        let state = cache.state.clone();
+        self.worker = Some(cache);
         crate::dlog::kv("agy.worker.loaded", &[
             ("conversation", &self.parent_id.to_string()),
-            ("bytes", &size.to_string()),
+            ("read_from", &start.to_string()),
+            ("bytes_read", &(size - start).to_string()),
             ("steps", &state.as_ref().map_or(0, |state| state.total_steps).to_string()),
+            ("ms", &started.elapsed().as_millis().to_string()),
         ]);
-        if let Some(modified) = modified {
-            self.worker = Some(CachedWorker {
-                path,
-                modified,
-                size,
-                state: state.clone(),
-            });
-        }
         Ok(state)
+    }
+
+    fn open_worker_log(&self) -> io::Result<Option<(PathBuf, File)>> {
+        let logs = self.brain.join(self.parent_id.to_string()).join(".system_generated/logs");
+        // The short transcript truncates plans and handback reasons inside tool arguments.
+        for name in ["transcript_full.jsonl", "transcript.jsonl"] {
+            let path = logs.join(name);
+            let entry = match path.symlink_metadata() {
+                Ok(entry) if entry.is_file() || entry.is_symlink() => entry,
+                Ok(_) => continue,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            let target = match path.canonicalize() {
+                Ok(target) => target,
+                Err(error) if entry.is_symlink() && error.kind() == io::ErrorKind::NotFound => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        WorkerLogLinkError::Broken,
+                    ));
+                }
+                Err(error) => return Err(error),
+            };
+            if !target.starts_with(self.brain.canonicalize()?) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    WorkerLogLinkError::OutsideBrain,
+                ));
+            }
+            if entry.is_file() || target.metadata()?.is_file() {
+                let file = File::open(&target)?;
+                return Ok(Some((target, file)));
+            }
+        }
+        Ok(None)
     }
 
     pub(crate) fn open_usage(home: &Path, location: &Location, parent_id: &str) -> Result<Self, String> {
@@ -578,20 +687,21 @@ struct RawWorkStep {
     status: String,
 }
 
-fn read_worker_transcript(file: File) -> io::Result<Option<WorkerState>> {
-    let mut out = WorkerState::default();
-    let mut models: BTreeMap<(WorkerRole, String), ModelStats> = BTreeMap::new();
-    let mut runs: Vec<WorkerRun> = Vec::new();
-    let mut saw_plan_switch = false;
-    let mut in_execution = false;
-    let mut break_run = true;
+const WORKER_RUN_LIMIT: usize = 24;
 
-    let mut reader = BufReader::new(file);
-    let mut line = Vec::new();
-    while reader.read_until(b'\n', &mut line)? != 0 {
-        let parsed = serde_json::from_slice::<ParentStep>(&line);
-        line.clear();
-        let Ok(step) = parsed else { continue };
+#[derive(Default)]
+struct WorkerProgress {
+    out: WorkerState,
+    models: BTreeMap<(WorkerRole, String), ModelStats>,
+    saw_plan_switch: bool,
+    in_execution: bool,
+    continue_run: bool,
+}
+
+impl WorkerProgress {
+    fn apply(&mut self, step: ParentStep) {
+        let out = &mut self.out;
+        let runs = &mut out.runs;
 
         let at = step
             .created_at
@@ -603,8 +713,8 @@ fn read_worker_transcript(file: File) -> io::Result<Option<WorkerState>> {
 
         match step.kind.as_str() {
             "USER_INPUT" => {
-                in_execution = false;
-                break_run = true;
+                self.in_execution = false;
+                self.continue_run = false;
                 out.current_role = None;
                 out.current_model = None;
             }
@@ -618,15 +728,15 @@ fn read_worker_transcript(file: File) -> io::Result<Option<WorkerState>> {
                 let lower = model.to_ascii_lowercase();
                 let role = if lower.contains("orchestrator") {
                     WorkerRole::Planner
-                } else if lower.contains("worker") || in_execution {
+                } else if lower.contains("worker") || self.in_execution {
                     WorkerRole::Worker
-                } else if saw_plan_switch {
+                } else if self.saw_plan_switch {
                     WorkerRole::Planner
                 } else {
                     WorkerRole::Single
                 };
 
-                let entry = models
+                let entry = self.models
                     .entry((role, model.clone()))
                     .or_insert_with(|| ModelStats {
                         model: model.clone(),
@@ -649,11 +759,14 @@ fn read_worker_transcript(file: File) -> io::Result<Option<WorkerState>> {
                     .saturating_add(step.output_tokens.unwrap_or(0));
                 entry.last_at = entry.last_at.max(at);
 
-                let same_run = !break_run
+                let same_run = self.continue_run
                     && runs
                         .last()
                         .is_some_and(|run| run.role == role && run.model == model);
                 if !same_run {
+                    if runs.len() == WORKER_RUN_LIMIT {
+                        runs.remove(0);
+                    }
                     runs.push(WorkerRun {
                         id: step.step_index.to_string(),
                         role,
@@ -666,7 +779,7 @@ fn read_worker_transcript(file: File) -> io::Result<Option<WorkerState>> {
                         handoff: None,
                     });
                 }
-                break_run = false;
+                self.continue_run = true;
 
                 if let Some(run) = runs.last_mut() {
                     run.updated_at = run.updated_at.max(at);
@@ -699,9 +812,9 @@ fn read_worker_transcript(file: File) -> io::Result<Option<WorkerState>> {
                             }
                         }
                         "exit_plan_mode" => {
-                            saw_plan_switch = true;
-                            in_execution = true;
-                            break_run = true;
+                            self.saw_plan_switch = true;
+                            self.in_execution = true;
+                            self.continue_run = false;
                             out.handoffs += 1;
                             out.current_role = Some(WorkerRole::Worker);
                             out.current_model = None;
@@ -718,9 +831,9 @@ fn read_worker_transcript(file: File) -> io::Result<Option<WorkerState>> {
                             });
                         }
                         "enter_plan_mode" => {
-                            saw_plan_switch = true;
-                            in_execution = false;
-                            break_run = true;
+                            self.saw_plan_switch = true;
+                            self.in_execution = false;
+                            self.continue_run = false;
                             out.handbacks += 1;
                             out.current_role = Some(WorkerRole::Planner);
                             out.current_model = None;
@@ -748,67 +861,65 @@ fn read_worker_transcript(file: File) -> io::Result<Option<WorkerState>> {
         }
     }
 
-    if out.total_steps == 0 {
-        return Ok(None);
-    }
+    fn snapshot(&self) -> Option<WorkerState> {
+        if self.out.total_steps == 0 {
+            return None;
+        }
 
-    let has_worker = models
-        .keys()
-        .any(|(role, _)| *role == WorkerRole::Worker);
-    if saw_plan_switch || has_worker {
-        for run in &mut runs {
-            if run.role == WorkerRole::Single {
-                run.role = WorkerRole::Planner;
+        let mut out = self.out.clone();
+        let mut models = self.models.clone();
+        let has_worker = models.keys().any(|(role, _)| *role == WorkerRole::Worker);
+        if self.saw_plan_switch || has_worker {
+            for run in &mut out.runs {
+                if run.role == WorkerRole::Single {
+                    run.role = WorkerRole::Planner;
+                }
+            }
+            let mut merged: BTreeMap<(WorkerRole, String), ModelStats> = BTreeMap::new();
+            for ((role, name), stats) in models {
+                let role = if role == WorkerRole::Single {
+                    WorkerRole::Planner
+                } else {
+                    role
+                };
+                let entry = merged.entry((role, name.clone())).or_insert_with(|| ModelStats {
+                    model: name,
+                    role,
+                    steps: 0,
+                    input_tokens: 0,
+                    cache_read_tokens: 0,
+                    output_tokens: 0,
+                    last_at: None,
+                });
+                entry.steps = entry.steps.saturating_add(stats.steps);
+                entry.input_tokens = entry.input_tokens.saturating_add(stats.input_tokens);
+                entry.cache_read_tokens = entry
+                    .cache_read_tokens
+                    .saturating_add(stats.cache_read_tokens);
+                entry.output_tokens = entry.output_tokens.saturating_add(stats.output_tokens);
+                entry.last_at = entry.last_at.max(stats.last_at);
+            }
+            models = merged;
+            if out.current_role == Some(WorkerRole::Single) {
+                out.current_role = Some(WorkerRole::Planner);
             }
         }
-        let mut merged: BTreeMap<(WorkerRole, String), ModelStats> = BTreeMap::new();
-        for ((role, name), stats) in models {
-            let role = if role == WorkerRole::Single {
-                WorkerRole::Planner
-            } else {
-                role
-            };
-            let entry = merged.entry((role, name.clone())).or_insert_with(|| ModelStats {
-                model: name,
-                role,
-                steps: 0,
-                input_tokens: 0,
-                cache_read_tokens: 0,
-                output_tokens: 0,
-                last_at: None,
-            });
-            entry.steps = entry.steps.saturating_add(stats.steps);
-            entry.input_tokens = entry.input_tokens.saturating_add(stats.input_tokens);
-            entry.cache_read_tokens = entry
-                .cache_read_tokens
-                .saturating_add(stats.cache_read_tokens);
-            entry.output_tokens = entry.output_tokens.saturating_add(stats.output_tokens);
-            entry.last_at = entry.last_at.max(stats.last_at);
-        }
-        models = merged;
-        if out.current_role == Some(WorkerRole::Single) {
-            out.current_role = Some(WorkerRole::Planner);
-        }
+
+        out.models = models.into_values().collect();
+        out.models.sort_by(|a, b| {
+            a.role
+                .cmp(&b.role)
+                .then_with(|| b.steps.cmp(&a.steps))
+                .then_with(|| a.model.cmp(&b.model))
+        });
+        out.orchestrator = self.saw_plan_switch
+            || out.models.iter().any(|m| m.role != WorkerRole::Single)
+            || out.handoffs > 0
+            || out.handbacks > 0;
+        out.runs.reverse();
+
+        Some(out)
     }
-
-    let mut model_list: Vec<ModelStats> = models.into_values().collect();
-    model_list.sort_by(|a, b| {
-        a.role
-            .cmp(&b.role)
-            .then_with(|| b.steps.cmp(&a.steps))
-            .then_with(|| a.model.cmp(&b.model))
-    });
-    out.orchestrator = saw_plan_switch
-        || model_list.iter().any(|m| m.role != WorkerRole::Single)
-        || out.handoffs > 0
-        || out.handbacks > 0;
-    out.models = model_list;
-
-    runs.reverse();
-    runs.truncate(24);
-    out.runs = runs;
-
-    Ok(Some(out))
 }
 
 fn push_action(actions: &mut Vec<String>, action: String) {
@@ -962,6 +1073,42 @@ mod tests {
             "spawnStepIndex": 12,
             "workspaceUris": ["file:///example"],
         })
+    }
+
+    fn worker_fixture() -> (tempfile::TempDir, Reader, PathBuf) {
+        let home = tempfile::tempdir().unwrap();
+        let reader = Reader::open(home.path(), &Location::Native, PARENT).unwrap();
+        let log = reader.brain.join(PARENT).join(".system_generated/logs/transcript.jsonl");
+        fs::create_dir_all(log.parent().unwrap()).unwrap();
+        (home, reader, log)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worker_log_links_distinguish_outside_and_missing_targets() {
+        use std::os::unix::fs::symlink;
+
+        let (home, mut reader, log) = worker_fixture();
+        assert!(reader.read_worker().unwrap().is_none());
+        let row = "{\"step_index\":0,\"type\":\"PLANNER_RESPONSE\",\"model\":\"linked-model\"}\n";
+        let local = reader.brain.join("linked.jsonl");
+        fs::write(&local, row).unwrap();
+        symlink("../../../linked.jsonl", &log).unwrap();
+        assert_eq!(reader.read_worker().unwrap().unwrap().current_model.as_deref(), Some("linked-model"));
+
+        fs::remove_file(&local).unwrap();
+        let error = reader.read_worker().unwrap_err();
+        assert_eq!(error.get_ref().unwrap().downcast_ref::<WorkerLogLinkError>(), Some(&WorkerLogLinkError::Broken));
+
+        let outside = home.path().join("outside.jsonl");
+        fs::write(&outside, row).unwrap();
+        symlink(&outside, &local).unwrap();
+        let error = reader.read_worker().unwrap_err();
+        assert_eq!(error.get_ref().unwrap().downcast_ref::<WorkerLogLinkError>(), Some(&WorkerLogLinkError::OutsideBrain));
+
+        fs::remove_file(&local).unwrap();
+        fs::write(&local, row).unwrap();
+        assert_eq!(reader.read_worker().unwrap().unwrap().total_steps, 1);
     }
 
     #[cfg(unix)]
@@ -1189,10 +1336,10 @@ mod tests {
         let cached = reader.read_worker().unwrap().expect("cached");
         assert!(Arc::ptr_eq(&state, &cached));
 
-        let appended = format!(
-            "{initial},\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-11-29T10:00:15Z\",\"model\":\"gemini-pro-orchestrator-neon\",\"tool_calls\":[{{\"name\":\"exit_plan_mode\",\"args\":{{\"plan\":\"完了\"}}}}]}}\n"
-        );
-        fs::write(&log, appended).unwrap();
+        let mut file = fs::OpenOptions::new().append(true).open(&log).unwrap();
+        file.write_all(
+            ",\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-11-29T10:00:15Z\",\"model\":\"gemini-pro-orchestrator-neon\",\"tool_calls\":[{\"name\":\"exit_plan_mode\",\"args\":{\"plan\":\"完了\"}}]}\n".as_bytes(),
+        ).unwrap();
         let updated = reader.read_worker().unwrap().expect("updated");
         assert!(!Arc::ptr_eq(&state, &updated));
         assert_eq!(updated.current_role, Some(WorkerRole::Worker));
@@ -1202,8 +1349,7 @@ mod tests {
 
     #[test]
     fn worker_phase_model_follows_transcript_at_each_handoff() {
-        let home = tempfile::tempdir().unwrap();
-        let log = home.path().join("transcript.jsonl");
+        let (_home, mut reader, log) = worker_fixture();
         let records = [
             (
                 r#"{"step_index":0,"type":"PLANNER_RESPONSE","model":"gemini-pro-orchestrator"}"#,
@@ -1231,14 +1377,10 @@ mod tests {
                 Some("gemini-pro-orchestrator"),
             ),
         ];
-        let mut transcript = String::new();
+        let mut file = fs::OpenOptions::new().create(true).append(true).open(log).unwrap();
         for (record, role, model) in records {
-            transcript.push_str(record);
-            transcript.push('\n');
-            fs::write(&log, &transcript).unwrap();
-            let state = read_worker_transcript(File::open(&log).unwrap())
-                .unwrap()
-                .unwrap();
+            writeln!(file, "{record}").unwrap();
+            let state = reader.read_worker().unwrap().unwrap();
             assert_eq!(
                 (state.current_role, state.current_model.as_deref()),
                 (Some(role), model)
@@ -1259,7 +1401,7 @@ mod tests {
                 "model": "gemini-pro-orchestrator",
                 "tool_calls": [{"name": "exit_plan_mode", "args": {"plan": plan}}],
             });
-            fs::write(logs.join(file), row.to_string()).unwrap();
+            fs::write(logs.join(file), format!("{row}\n")).unwrap();
         };
         write("transcript.jsonl", "短縮した計画");
         assert_eq!(reader.read_worker().unwrap().unwrap().latest_plan.as_ref().unwrap().text, "短縮した計画");
@@ -1271,16 +1413,85 @@ mod tests {
 
     #[test]
     fn a_new_turn_clears_the_previous_model_until_a_response() {
-        let home = tempfile::tempdir().unwrap();
-        let log = home.path().join("transcript.jsonl");
+        let (_home, mut reader, log) = worker_fixture();
         fs::write(&log, concat!(
             "{\"step_index\":0,\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-flash-worker\"}\n",
             "{\"step_index\":1,\"type\":\"USER_INPUT\"}\n"
         )).unwrap();
-        let state = read_worker_transcript(File::open(&log).unwrap()).unwrap().unwrap();
+        let state = reader.read_worker().unwrap().unwrap();
         assert_eq!(state.current_model, None);
         assert_eq!(state.current_role, None);
         assert_eq!(state.models[0].role, WorkerRole::Worker);
+    }
+
+    #[test]
+    fn worker_append_matches_full_read_after_split_records_and_handoff() {
+        let (home, mut reader, log) = worker_fixture();
+        fs::write(&log, concat!(
+            "{\"step_index\":0,\"type\":\"PLANNER_RESPONSE\",\"model\":\"pro\",\"input_tokens\":11,\"cache_read_tokens\":4,\"output_tokens\":5}\n",
+            "{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"model\":\"pro\",\"input_tokens\":23,\"cache_read_tokens\":9,\"output_tokens\":7}"
+        )).unwrap();
+        let cold_read = || Reader::open(home.path(), &Location::Native, PARENT).unwrap().read_worker().unwrap();
+        let initial = reader.read_worker().unwrap().unwrap();
+        assert_eq!(initial.total_steps, 1);
+        assert_eq!(initial.models[0].input_tokens, 11);
+        assert_eq!(Some(initial), cold_read());
+
+        let mut file = fs::OpenOptions::new().append(true).open(&log).unwrap();
+        file.write_all(b"\n{\"step_index\":2,\"type\":\"PLANNER_RESPONSE\",").unwrap();
+        let partial = reader.read_worker().unwrap().unwrap();
+        assert_eq!(partial.total_steps, 2);
+        assert_eq!(partial.models[0].input_tokens, 34);
+        assert_eq!(Some(partial.clone()), cold_read());
+
+        file.write_all(b"\"model\":\"pro\",\"tool_calls\":[{\"name\":\"exit_plan_mode\"}]}").unwrap();
+        assert!(Arc::ptr_eq(&reader.read_worker().unwrap().unwrap(), &partial));
+        file.write_all(concat!(
+            "\n{\"step_index\":3,\"type\":\"PLANNER_RESPONSE\",\"model\":\"flash\",\"input_tokens\":17,\"cache_read_tokens\":19,\"output_tokens\":3}\n",
+            "{\"step_index\":4,\"type\":\"PLANNER_RESPONSE\",\"model\":\"flash\",\"input_tokens\":41,\"cache_read_tokens\":31,\"output_tokens\":2}\n"
+        ).as_bytes()).unwrap();
+        let finished = reader.read_worker().unwrap().unwrap();
+        assert_eq!(finished.total_steps, 5);
+        assert_eq!(finished.models[0].role, WorkerRole::Planner);
+        assert_eq!(finished.models[0].steps, 3);
+        assert_eq!((finished.models[0].input_tokens, finished.models[0].cache_read_tokens, finished.models[0].output_tokens), (34, 13, 12));
+        assert_eq!(finished.models[1].role, WorkerRole::Worker);
+        assert_eq!(finished.models[1].steps, 2);
+        assert_eq!((finished.models[1].input_tokens, finished.models[1].cache_read_tokens, finished.models[1].output_tokens), (58, 50, 5));
+        assert_eq!(Some(finished), cold_read());
+    }
+
+    #[test]
+    fn worker_log_restarts_after_truncation_regrowth_and_replacement() {
+        let (home, mut reader, log) = worker_fixture();
+        let cold_read = || Reader::open(home.path(), &Location::Native, PARENT).unwrap().read_worker().unwrap();
+        let row = |index, model, tokens| format!(
+            "{{\"step_index\":{index},\"type\":\"PLANNER_RESPONSE\",\"model\":\"{model}\",\"input_tokens\":{tokens}}}\n"
+        );
+        let pro = row(0, "pro", 21) + &row(1, "pro", 21);
+        let new = row(0, "new", 43);
+        fs::write(&log, &pro).unwrap();
+        assert_eq!(reader.read_worker().unwrap().unwrap().total_steps, 2);
+
+        fs::write(&log, &new).unwrap();
+        let shrunk = reader.read_worker().unwrap().unwrap();
+        assert_eq!(shrunk.total_steps, 1);
+        assert_eq!(shrunk.models[0].input_tokens, 43);
+        assert_eq!(Some(shrunk), cold_read());
+
+        fs::write(&log, &pro).unwrap();
+        let regrown = reader.read_worker().unwrap().unwrap();
+        assert_eq!(regrown.total_steps, 2);
+        assert_eq!(regrown.models[0].input_tokens, 42);
+        assert_eq!(Some(regrown), cold_read());
+
+        let mut replacement = tempfile::NamedTempFile::new_in(log.parent().unwrap()).unwrap();
+        replacement.write_all((new + &row(1, "new", 43)).as_bytes()).unwrap();
+        replacement.as_file().set_modified(log.metadata().unwrap().modified().unwrap()).unwrap();
+        replacement.persist(&log).unwrap();
+        let replaced = reader.read_worker().unwrap().unwrap();
+        assert_eq!(replaced.models[0].input_tokens, 86);
+        assert_eq!(Some(replaced), cold_read());
     }
 
     #[test]
