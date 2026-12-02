@@ -890,6 +890,9 @@ impl Supervisor {
             if let Err(error) = crate::event_replay::persist(&base, event, hint.as_ref()) {
                 crate::dlog::err("events.persist", &format!("thread={} {error}", id.0));
             }
+            if matches!(event.event, AgentEvent::Exited { .. }) {
+                crate::event_replay::hide_if_no_prompt(&base, &id.0);
+            }
         }));
     }
 
@@ -1415,6 +1418,59 @@ mod tests {
             AgentEvent::Exited { code: Some(3) }));
         assert!(find(&sup.lock().sessions, &id).unwrap().pump.is_none());
         sup.shutdown();
+    }
+
+    #[test]
+    fn exited_history_hides_only_threads_without_a_prompt() {
+        use crate::event_replay;
+
+        fn wait_hidden(home: &std::path::Path, id: &ThreadId) -> bool {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                if let Ok(session) = event_replay::replay(home, &id.0) {
+                    if let Ok(store) = crate::threads::MetaStore::load(home) {
+                        if crate::threads::is_deleted(store.threads.get(&crate::threads::ThreadKey::of(&session))) {
+                            return true;
+                        }
+                    }
+                }
+                if Instant::now() >= deadline { return false; }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        let home = tempfile::tempdir().unwrap();
+        let mut empty_script = FakeScript::new("empty-exit-native");
+        empty_script.after_start.push(AgentEvent::Exited { code: Some(1) });
+        let (_, empty_sup) = boot(empty_script);
+        event_replay::persist_supervised(home.path().to_path_buf(), &empty_sup);
+        let empty_id = empty_sup.start(&provider(), params()).unwrap();
+        assert!(wait_hidden(home.path(), &empty_id));
+        empty_sup.shutdown();
+
+        let mut sent_script = FakeScript::new("sent-exit-native");
+        sent_script.rules.push(FakeRule {
+            text: "hello".into(),
+            events: vec![AgentEvent::Exited { code: Some(0) }],
+        });
+        let (_, sent_sup) = boot(sent_script);
+        event_replay::persist_supervised(home.path().to_path_buf(), &sent_sup);
+        let sent_id = sent_sup.start(&provider(), params()).unwrap();
+        sent_sup.send(&sent_id, "hello").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let sent_session = loop {
+            if let Ok(session) = event_replay::replay(home.path(), &sent_id.0) {
+                if session.turns.iter().flat_map(|turn| &turn.items)
+                    .any(|item| matches!(item, crate::session::TurnItem::UserMessage { .. })) {
+                    break session;
+                }
+            }
+            assert!(Instant::now() < deadline, "sent thread history was not persisted");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let store = crate::threads::MetaStore::load(home.path()).unwrap();
+        assert!(!crate::threads::is_deleted(store.threads.get(&crate::threads::ThreadKey::of(&sent_session))));
+        sent_sup.shutdown();
     }
 
     #[test]

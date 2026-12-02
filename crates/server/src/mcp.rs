@@ -902,22 +902,14 @@ pub(crate) fn thread_session(supervisor: &Supervisor, home: &Path, id: &ThreadId
 pub(crate) fn hide_if_empty(supervisor: &Supervisor, home: &Path, id: &ThreadId) {
     let info = live_thread(supervisor, id);
     let Ok(history) = session(supervisor, home, id, info.as_ref()) else { return };
-    if !history.session.turns.is_empty() {
+    if history.session.turns.iter().flat_map(|turn| &turn.items).any(|item| matches!(
+        item,
+        hisyocode_core::session::TurnItem::UserMessage { .. }
+            | hisyocode_core::session::TurnItem::Attachment { .. }
+    )) {
         return;
     }
-    let key = ThreadKey::of(&history.session);
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_millis() as u64);
-    let result = hisyocode_core::threads::MetaStore::load(home).and_then(|mut store| {
-        store.delete(key.clone(), now);
-        let meta = store.threads.get(&key).cloned();
-        hisyocode_core::threads::MetaStore::save_changes(home, &[(key, meta)])
-    });
-    hisyocode_core::dlog::kv(
-        "mcp.launch_cleanup",
-        &[("status", if result.is_ok() { "hidden" } else { "hide_failed" })],
-    );
+    event_replay::hide_if_no_prompt(home, &id.0);
 }
 
 fn send_prompt(

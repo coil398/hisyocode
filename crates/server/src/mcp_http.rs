@@ -1498,7 +1498,9 @@ mod tests {
                     AgentEvent::Status { status: RunStatus::Idle },
                 ],
             });
-            Supervisor::new(vec![Arc::new(FakeAdapter::new(script))])
+            let supervisor = Supervisor::new(vec![Arc::new(FakeAdapter::new(script))]);
+            hisyocode_core::event_replay::persist_supervised(home.clone(), &supervisor);
+            supervisor
         };
         let start = |supervisor: &Supervisor| supervisor.start(&ProviderId("fake".into()), StartParams {
             account_profile: None,

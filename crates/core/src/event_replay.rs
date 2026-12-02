@@ -62,6 +62,46 @@ pub fn load_meta(base: &Path, thread_id: &str) -> Option<ThreadMeta> {
     serde_json::from_str(&raw).ok()
 }
 
+/// 本文が届かなかったスレッドを一覧から隠す。履歴と入力待ちの内容は保持する。
+pub fn hide_if_no_prompt(base: &Path, thread_id: &str) -> bool {
+    let Ok(records) = events::load(base, thread_id) else { return false };
+    if records.iter().any(|record| matches!(
+        &record.event,
+        AgentEvent::Item { kind: ItemKind::UserMessage, .. } | AgentEvent::Attachment { .. }
+    )) {
+        return false;
+    }
+    let Some(meta) = load_meta(base, thread_id) else { return false };
+    let session = session_from_events(thread_id, Some(&meta), &records);
+    let key = crate::threads::ThreadKey::of(&session);
+
+    #[derive(Deserialize)]
+    struct Draft { #[serde(default)] text: String }
+    let drafts_path = base.join(".hisyocode").join("drafts.json");
+    let drafts: BTreeMap<String, Draft> = match fs::read_to_string(drafts_path) {
+        Ok(raw) => match serde_json::from_str(&raw) { Ok(drafts) => drafts, Err(_) => return false },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+        Err(_) => return false,
+    };
+    if drafts.get(&format!("thread:{}", key.0)).is_some_and(|draft| !draft.text.trim().is_empty()) {
+        return false;
+    }
+    let Ok(queue) = crate::queue::QueueStore::load(base) else { return false };
+    if queue.threads.get(&key).is_some_and(|thread| !thread.items.is_empty()) {
+        return false;
+    }
+    let Ok(mut store) = crate::threads::MetaStore::load(base) else { return false };
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis() as u64);
+    store.delete(key.clone(), now);
+    let meta = store.threads.get(&key).cloned();
+    if crate::threads::MetaStore::save_changes(base, &[(key, meta)]).is_err() {
+        return false;
+    }
+    crate::dlog::kv("events.hide_empty", &[("thread", thread_id)]);
+    true
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Usage {
     pub files: u32,
@@ -1948,6 +1988,83 @@ fn output_turn_id<'a>(id: &'a str, native: Option<&str>, last_started: Option<&'
 
 #[cfg(test)]
 mod tests {
+    fn empty_thread_events() -> Vec<AgentEvent> {
+        vec![
+            AgentEvent::Item {
+                turn_id: "t".into(), item_id: "hook".into(), phase: ItemPhase::Completed,
+                kind: ItemKind::Hook { event: "SessionStart".into(), label: "SessionStart".into(),
+                    status: crate::agent::HookStatus::Succeeded, source: None, duration_ms: None },
+                text: String::new(), exit_code: None, outcome: None,
+            },
+            AgentEvent::Exited { code: Some(1) },
+        ]
+    }
+
+    fn save_hide_test_thread(base: &Path, events: Vec<AgentEvent>) -> (String, crate::threads::ThreadKey) {
+        let thread_id = "h-hide-empty";
+        let meta = ThreadMeta {
+            account_profile: None, thread_id: thread_id.into(), agent: "codex".into(),
+            cwd: None, location: None, title: None, native_session_id: Some("native-hide-empty".into()),
+            model: None, parent: None,
+        };
+        save_meta(base, &meta).unwrap();
+        for (index, event) in events.into_iter().enumerate() {
+            append(base, &ThreadEvent {
+                thread_id: ThreadId(thread_id.into()), seq: index as u64 + 1, at_ms: index as u64 + 1, event,
+            }).unwrap();
+        }
+        let records = events::load(base, thread_id).unwrap();
+        let session = session_from_events(thread_id, Some(&meta), &records);
+        (thread_id.into(), crate::threads::ThreadKey::of(&session))
+    }
+
+    #[test]
+    fn hide_if_no_prompt_hides_hook_only_history() {
+        let base = tempfile::tempdir().unwrap();
+        let (thread, key) = save_hide_test_thread(base.path(), empty_thread_events());
+        assert!(hide_if_no_prompt(base.path(), &thread));
+        let store = crate::threads::MetaStore::load(base.path()).unwrap();
+        assert!(crate::threads::is_deleted(store.threads.get(&key)));
+    }
+
+    #[test]
+    fn hide_if_no_prompt_keeps_user_message_history() {
+        let base = tempfile::tempdir().unwrap();
+        let mut events = empty_thread_events();
+        events.insert(1, AgentEvent::Item {
+            turn_id: "t".into(), item_id: "user".into(), phase: ItemPhase::Completed,
+            kind: ItemKind::UserMessage, text: "hello".into(), exit_code: None, outcome: None,
+        });
+        let (thread, key) = save_hide_test_thread(base.path(), events);
+        assert!(!hide_if_no_prompt(base.path(), &thread));
+        let store = crate::threads::MetaStore::load(base.path()).unwrap();
+        assert!(!crate::threads::is_deleted(store.threads.get(&key)));
+    }
+
+    #[test]
+    fn hide_if_no_prompt_keeps_thread_with_saved_draft() {
+        let base = tempfile::tempdir().unwrap();
+        let (thread, key) = save_hide_test_thread(base.path(), empty_thread_events());
+        let dir = base.path().join(".hisyocode");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("drafts.json"), format!(r#"{{"thread:{}":{{"text":" draft "}}}}"#, key.0)).unwrap();
+        assert!(!hide_if_no_prompt(base.path(), &thread));
+        let store = crate::threads::MetaStore::load(base.path()).unwrap();
+        assert!(!crate::threads::is_deleted(store.threads.get(&key)));
+    }
+
+    #[test]
+    fn hide_if_no_prompt_keeps_thread_with_queued_item() {
+        let base = tempfile::tempdir().unwrap();
+        let (thread, key) = save_hide_test_thread(base.path(), empty_thread_events());
+        let mut queue = crate::queue::QueueStore::default();
+        queue.enqueue(key.clone(), "queued", 1).unwrap();
+        queue.save(base.path()).unwrap();
+        assert!(!hide_if_no_prompt(base.path(), &thread));
+        let store = crate::threads::MetaStore::load(base.path()).unwrap();
+        assert!(!crate::threads::is_deleted(store.threads.get(&key)));
+    }
+
     #[test]
     fn reasoning_stays_between_tools_when_a_provider_reuses_the_item_id() {
         let delta = |text: &str| AgentEvent::Delta {
