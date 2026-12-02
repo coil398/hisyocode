@@ -213,6 +213,8 @@ mod resources_view;
 mod side_session;
 use side_session::SideSession;
 
+#[path = "limit_fallback.rs"]
+mod limit_fallback;
 #[path = "composer_controls.rs"]
 mod composer_controls;
 use composer_controls::{ComposerMenu, FreshLaunch, FreshThread, Picker};
@@ -587,6 +589,8 @@ pub struct RootView {
     pub settings: Settings,
     usage_page: usage_view::UsagePage,
     thread_accounts: BTreeMap<ThreadKey, Option<String>>,
+    limit_fallback: BTreeMap<ThreadKey, limit_fallback::FallbackState>,
+    limit_fallback_busy: bool,
     resources: resources_view::ResourcesView,
     pub fanout_models: String,
     pub export_dest: Option<std::path::PathBuf>,
@@ -905,6 +909,8 @@ impl RootView {
             new_thread: FreshThread::default(),
             settings,
             thread_accounts: BTreeMap::new(),
+            limit_fallback: BTreeMap::new(),
+            limit_fallback_busy: false,
             usage_page: usage_view::UsagePage::with_tab(usage_tab),
             resources: Default::default(),
             fanout_models: String::new(),
@@ -9848,6 +9854,7 @@ fn start_refresh_tick(window: &mut Window, cx: &mut Context<RootView>) {
                 if root.finish_thread_controls() {
                     cx.notify();
                 }
+                root.drive_limit_fallback();
                 root.flush_queue_background(cx);
                 if ticks % 2 == 0 || root.live.threads.iter().any(|thread| !thread.status.is_exited()) {
                     root.refresh_live(cx);

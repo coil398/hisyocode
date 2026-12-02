@@ -83,6 +83,7 @@ pub mod worker;
 pub mod worktrees;
 pub mod xai;
 pub mod limit_actions;
+pub mod limit_fallback;
 pub mod thread_ref;
 pub mod thread_details;
 pub mod session_hooks;

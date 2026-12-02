@@ -145,6 +145,8 @@ impl RootView {
             "preset.save" => self.save_preset(),
             "preset.apply" => self.apply_preset(),
             "preset.list" => self.list_presets(),
+            "fallback.set" => self.set_limit_fallback(),
+            "fallback.list" => self.list_limit_fallbacks(),
             "folder.recent" => self.list_recent_folders(),
             "thread.pickFolder" => self.pick_folder(),
             "thread.pickFanout" => self.pick_fanout(),
@@ -305,6 +307,46 @@ impl RootView {
         self.open_new_thread()?;
         self.apply_preset_choice(&preset);
         self.fill.note(format!("プリセットを適用しました: {}", preset.name));
+        Ok(())
+    }
+
+    fn set_limit_fallback(&mut self) -> Result<(), String> {
+        // `claude accounts=sub,既定 models=sonnet`。「既定」は既定のアカウント。値を空にすると解除する。
+        let raw = query(self);
+        let mut parts = raw.split_whitespace();
+        let provider = parts.next().ok_or("プロバイダーがありません")?;
+        let mut rule = hisyocode_core::limit_fallback::Rule { provider: provider.into(), ..Default::default() };
+        for part in parts {
+            let (key, value) = part.split_once('=').ok_or("形式は key=value")?;
+            let values = value.split(',').map(str::trim).filter(|item| !item.is_empty());
+            match key {
+                "accounts" => rule.accounts = values.map(|name| if name == "既定" { String::new() } else { name.into() }).collect(),
+                "models" => rule.models = values.map(str::to_owned).collect(),
+                _ => return Err("不明な項目".into()),
+            }
+        }
+        if !rule.accounts.is_empty() && !hisyocode_core::account_profiles::supported(provider) {
+            return Err("このプロバイダーではアカウントを替えられません".into());
+        }
+        let cleared = rule.accounts.is_empty() && rule.models.is_empty();
+        hisyocode_core::limit_fallback::set(&home(), rule)?;
+        self.fill.note(if cleared { format!("予備を解除しました: {provider}") } else { format!("予備を保存しました: {provider}") });
+        Ok(())
+    }
+
+    fn list_limit_fallbacks(&mut self) -> Result<(), String> {
+        let rules = hisyocode_core::limit_fallback::list(&home());
+        let text = if rules.is_empty() {
+            "予備なし".into()
+        } else {
+            rules.into_iter()
+                .map(|rule| format!("{}: アカウント {} / モデル {}", rule.provider,
+                    rule.accounts.iter().map(|name| if name.is_empty() { "既定" } else { name.as_str() }).collect::<Vec<_>>().join(","),
+                    rule.models.join(",")))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        self.fill.note(text);
         Ok(())
     }
 
