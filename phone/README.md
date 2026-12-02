@@ -22,7 +22,7 @@ swift test
 2. iPhone の「PC を追加」で「QR を読む」。PC の QR の下にある「コピー」で取った URL を貼り付けてもつなげる。ローカルネットワークと、QR を使う場合はカメラの利用を許可する。
 3. 左上の PC メニューで切り替える。別の端末をつなぐときは PC でもう一度「スマホをつなぐ」。解除は PC の「つないだスマホ」で「外す」。
 
-平文 HTTP は信頼できる LAN 内で使う。PC と iPhone を同じ Tailscale ネットワークにつなぐ場合は、PC で「外からも使う」をオンにして HTTPS の QR を読む。端末キーは iPhone の Keychain に保存する。
+平文 HTTP は信頼できる LAN 内で使う。PC と iPhone を同じ Tailscale ネットワークにつなぐ場合は、PC の「設定」→「スマホ・別 PC」→「詳細設定」で HTTPS 証明書が使える Tailscale のアドレスを選んで QR を読む。端末キーは iPhone の Keychain に保存する。
 
 ## スレッド
 

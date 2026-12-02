@@ -2042,7 +2042,7 @@ impl RootView {
                     .child(icon(Icon::Globe, px(14.), theme.fg[1]))
             });
 
-        let status = if enabled { "接続中" } else { "" };
+        let status = if enabled { "有効" } else { "" };
         let title = div()
             .flex()
             .items_center()
@@ -2057,7 +2057,7 @@ impl RootView {
                 row.child(
                     control_button(
                         format!("plugin-mcp-{}", desc.id),
-                        "MCP 共有を開く",
+                        "外部アプリ連携を開く",
                         false,
                         theme,
                     )
@@ -2174,12 +2174,12 @@ impl RootView {
                             },
                         )),
                     );
-                let details = div().flex().flex_col().child(url).child(setting_row(
-                    "サイドバーに出す",
+                let details = div().pl(crate::theme::SP_6).flex().flex_col().child(url).child(setting_row(
+                    "サイドバーに表示",
                     "",
                     toggle_switch(
                         format!("plugin-hide-{}", desc.id),
-                        "サイドバーに出す",
+                        "サイドバーに表示",
                         !hidden,
                         theme,
                     )

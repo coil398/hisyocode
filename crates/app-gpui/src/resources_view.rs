@@ -318,9 +318,9 @@ impl RootView {
     pub(crate) fn resource_page(&self, theme: Theme) -> Div {
         let Some(sample) = &self.resources.sample else {
             let label = if Sampler::SUPPORTED {
-                "計測中"
+                "計測中…"
             } else {
-                "この OS は未対応"
+                "この OS ではリソース計測に対応していません"
             };
             return div().py_4().text_color(rgb(theme.fg[1])).child(label);
         };

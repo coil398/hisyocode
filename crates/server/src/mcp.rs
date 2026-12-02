@@ -72,7 +72,7 @@ const TOOLS: [Tool; 9] = [
     },
     Tool {
         name: "approval_respond",
-        description: "承認リクエストへの判断、または質問への回答を送る。全権が必要。",
+        description: "承認リクエストへの判断、または質問への回答を送る。「すべて許可」権限が必要。",
         scope: Scope::Full,
     },
     Tool {
@@ -549,7 +549,7 @@ fn call(
                 if scope == Scope::Supervised {
                     require_approvals(supervisor, &provider)?;
                     if params.permission_mode != PermissionMode::Supervised {
-                        return Err("監督権限では承認ありのスレッドにしか送れません".into());
+                        return Err("「操作（承認は手動）」権限では承認ありのスレッドにしか送れません".into());
                     }
                 }
             }
@@ -777,7 +777,7 @@ fn launch(
         LaunchPermission::FullAccess => PermissionMode::FullAccess,
     };
     if scope < Scope::Full && permission != PermissionMode::Supervised {
-        return Err("この承認方法には全権が必要".into());
+        return Err("この承認方法には「すべて許可」権限が必要です".into());
     }
     let (cwd, location, additional_folders) = match (args.workspace, args.folder) {
         (Some(id), None) => {

@@ -76,7 +76,7 @@ impl Page {
         match self {
             Self::General => "見た目・入力・スレッドの自動処理・会話の圧縮",
             Self::Project => "開いているフォルダにだけ適用される設定",
-            Self::Keys => "キーボードショートカットの確認と変更",
+            Self::Keys => "キーボードショートカットの確認と変更（キーを押して編集）",
             Self::Providers => "各 AI CLI の導入・ログイン・更新と、既定モデル・価格",
             Self::Mcp => "Claude Code・Codex が起動時に読み込む MCP サーバー",
             Self::Plugins => "サイドバーに並べる組み込み機能と Web プラグイン",
@@ -679,7 +679,7 @@ pub fn provider_fields(
         choices.push(Choice::new(chosen_model, chosen_model));
     }
     let model = Field::new(row, "select", chosen_model, "", DEFAULTS)
-        .child(provider, format!("{label} · {}", row.1))
+        .child(provider, format!("{label} · モデル"))
         .select(choices);
     let mut efforts = vec![Choice::new("", "既定")];
     for entry in models

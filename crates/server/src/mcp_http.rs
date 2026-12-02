@@ -335,7 +335,7 @@ fn consent_page(info: AuthPage) -> Reply {
             r#"
         <h1>hisyocode への接続</h1>
         <p><strong>{name}</strong> から接続の依頼。</p>
-        <p class="detail">戻り先 <code>{redirect}</code></p>
+        <p class="detail">リダイレクト先 <code>{redirect}</code></p>
         <form action="/oauth/consent" method="post">
           <input type="hidden" name="request" value="{}">
           <fieldset><legend>許可する範囲</legend>{choices}</fieldset>

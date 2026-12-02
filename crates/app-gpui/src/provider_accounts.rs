@@ -298,7 +298,7 @@ impl RootView {
                 .find(|row| row.target == account.target)
                 .map_or_else(|| account.name.clone(), |row| account_profiles::display_name(&row.labels, Some(&account.name)))),
             detail: format!(
-                "{place} のアカウント用フォルダーと、その中の CLI の会話履歴・設定を削除します。"
+                "{place} のアカウント用フォルダと、その中の CLI の会話履歴・設定を削除します"
             ),
             thread_keys: Vec::new(),
         });
@@ -437,6 +437,7 @@ impl RootView {
                 "{}-accounts",
                 super::provider_updates::terminal_key(name, location)
             )))
+            .pl(crate::theme::SP_6)
             .flex()
             .flex_col()
             .when(form.is_none(), |accounts| {
@@ -470,8 +471,8 @@ impl RootView {
                 let target = row.target.clone();
                 accounts.child(crate::settings::setting_row(
                     account_profiles::display_name(&row.labels, None),
-                    "CLI に元からログインしているアカウント",
-                    control_button("account-default-rename", "名前を変える", false, theme)
+                    "CLI で標準として使っているアカウント",
+                    control_button("account-default-rename", "名前を変更", false, theme)
                         .when(available, |button| {
                             button.on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
                                 root.start_account_form(target.clone(), Some(None));
@@ -483,7 +484,7 @@ impl RootView {
             })
             .children(row.entries.iter().map(|(name, auth)| {
                 let shown = account_profiles::display_name(&row.labels, Some(name));
-                let folder = if shown == *name { String::new() } else { format!("フォルダー: {name}") };
+                let folder = if shown == *name { String::new() } else { format!("フォルダ: {name}") };
                 let rename_target = row.target.clone();
                 let rename_name = name.clone();
                 let account = AccountId {
@@ -521,7 +522,7 @@ impl RootView {
                             logging_in && self.login_terminals.contains_key(&key),
                             |actions| {
                                 actions.child(
-                                    control_button("account-terminal", "端末", false, theme)
+                                    control_button("account-terminal", "ログイン画面", false, theme)
                                         .on_click(cx.listener(
                                             move |root, _: &ClickEvent, _, cx| {
                                                 root.active_login_terminal = Some(key.clone());
@@ -570,7 +571,7 @@ impl RootView {
                                 )
                             },
                         )
-                        .child(control_button("account-rename", "名前を変える", false, theme).when(
+                        .child(control_button("account-rename", "名前を変更", false, theme).when(
                             available,
                             |button| {
                                 button.on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {

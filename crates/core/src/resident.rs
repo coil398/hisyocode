@@ -71,7 +71,7 @@ impl Status {
         if self.applied {
             format!("常駐: 有効（{kind}）")
         } else {
-            format!("常駐: 未有効（{kind}）")
+            format!("常駐: 停止中（{kind}）")
         }
     }
 }
@@ -548,7 +548,7 @@ mod tests {
         let path = unit_path(&home, Kind::SystemdUser);
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.contains("ExecStart=/opt/hisyocode/hisyocode-server"));
-        assert!(status(&home).label().contains("未有効"));
+        assert!(status(&home).label().contains("停止中"));
         let cleared = remove(&home).unwrap();
         assert!(!cleared.registered);
         assert!(!path.exists());

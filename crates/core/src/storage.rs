@@ -27,8 +27,8 @@ impl Category {
             Self::Attachments => "添付",
             Self::Caches => "キャッシュ",
             Self::Logs => "ログ",
-            Self::Terminals => "端末の保存",
-            Self::Archived => "アーカイブ済みスレッド",
+            Self::Terminals => "端末の履歴",
+            Self::Archived => "アーカイブしたスレッド",
             Self::Other => "その他",
         }
     }

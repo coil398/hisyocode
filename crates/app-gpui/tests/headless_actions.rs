@@ -559,7 +559,7 @@ fn service_install_and_remove_without_applying(cx: &mut TestAppContext) {
         match model.dispatch("service.install") {
             Ok(()) => {
                 let label = model.service_label();
-                assert!(label.contains("未有効") || label.contains("有効"), "{label}");
+                assert!(label.contains("停止中") || label.contains("有効"), "{label}");
                 assert!(!label.starts_with("常駐: 未登録"));
                 let status = hisyocode_core::resident::status(&home.dir);
                 assert!(status.registered);

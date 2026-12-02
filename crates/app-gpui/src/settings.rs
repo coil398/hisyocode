@@ -333,7 +333,7 @@ impl Settings {
     pub(crate) fn connection_enabled(&self) -> bool { self.connection.enabled }
 
     pub fn issue_link_url(&mut self) -> Result<(), String> {
-        if !self.is_running() || !self.lan { return Err("同じネットワークから使うにはサーバーを起動".into()); }
+        if !self.is_running() || !self.lan { return Err("ほかの PC とつなぐには接続サーバーを起動してください".into()); }
         let host = self.share_host().ok_or("接続先が見つかりません")?;
         if host == "127.0.0.1" { return Err("接続先が見つかりません".into()); }
         let codes = self.server.as_ref().and_then(|server| server.share_codes.as_ref())
@@ -1546,7 +1546,7 @@ pub(crate) fn element(root: &mut RootView, viewport_width: f32, cx: &mut Context
                     })
                     .when(first && title == "会話の圧縮", |section| {
                         section.child(hint(
-                            "各 AI（Claude・Codex・Gemini 等）の本体の自動圧縮は既定で有効 · Claude だけ下から停止可能 · 通常は推奨のまま利用",
+                            "各 AI（Claude・Codex・Antigravity 等）の本体の自動圧縮は既定で有効 · Claude だけ下から停止可能 · 通常は推奨のまま利用",
                             theme,
                         ).pb(SP_2))
                     })
@@ -1834,6 +1834,7 @@ fn storage_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootVie
             false, !plan.items.is_empty(), theme,
         )
         .debug_selector(move || selector.clone())
+        .when(plan.items.is_empty(), |button| button.tooltip(crate::theme::tooltip("整理できる不要データはありません")))
         .when(!plan.items.is_empty(), |button| {
             let plan = plan.clone();
             button.on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
@@ -1863,7 +1864,7 @@ fn storage_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootVie
             .font_weight(gpui::FontWeight::MEDIUM).child("合計").child(storage_size(inventory.total.bytes))));
     }
     if let Some(bytes) = root.storage_freed {
-        lines = lines.child(div().text_color(rgb(theme.accent)).child(format!("前回の整理で {} 解放", storage_size(bytes))));
+        lines = lines.child(div().text_color(rgb(theme.accent)).child(format!("前回の整理で {} を解放しました", storage_size(bytes))));
     }
     let auto = root.fill.prefs.storage_auto_cleanup;
     let auto_switch = crate::ui::toggle_switch("storage-auto-cleanup", "この PC を自動で整理", auto, theme)
@@ -2131,7 +2132,7 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                     .filter(|latest| version.is_some_and(|installed| is_newer(latest, installed)));
                 any_outdated |= latest.is_some();
                 let verb = match update.map(|row| row.progress) {
-                    Some(UpdateProgress::Queued) => "更新待ち",
+                    Some(UpdateProgress::Queued) => "順番待ち",
                     Some(UpdateProgress::Running) => "更新中…",
                     _ => "更新",
                 };
@@ -2176,7 +2177,7 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                                     }))),
                             ))
                             .when(update.is_some_and(|row| row.has_terminal), |row| row.child(
-                                control_button(format!("{terminal_id}-output"), "端末", false, theme)
+                                control_button(format!("{terminal_id}-output"), "出力を見る", false, theme)
                                     .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
                                         root.show_update_terminal(&terminal_id);
                                         cx.notify();
@@ -2333,7 +2334,7 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                 let id = id.clone();
                 let label = root.models.display_name_for_id(&id).to_owned();
                 let price = format!("入力 {} / 出力 {}", price.input, price.output);
-                setting_row(label, &price, value_button(cx, "models.clearPrice", "価格を消す", id, theme), theme)
+                setting_row(label, &price, value_button(cx, "models.clearPrice", "独自価格を削除", id, theme), theme)
             }));
             commands(cx, &[("models.setPrice", "価格を編集")], theme).into_any_element()
         }
@@ -2469,7 +2470,7 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                     } else if settings.is_running() {
                         "待ち受け中"
                     } else {
-                        "停止"
+                        "停止中"
                     },
                     theme,
                 )
@@ -2568,7 +2569,7 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                     ui::menu_row(
                         "settings-lan-start",
                         None,
-                        "同じネットワークで起動",
+                        "ほかの端末からの接続を有効にして起動",
                         false,
                         true,
                         theme,
@@ -2655,7 +2656,7 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
         }
         "history" => {
             if let Some(dropped) = root.last_prune {
-                details = details.child(hint(format!("{dropped} 件削除"), theme));
+                details = details.child(hint(format!("{dropped} 件の古い記録を削除しました"), theme));
             }
             div().flex().items_center().gap_2()
                 .children(data.history_files.map(|count| setting_value(format!("{count} 件"), theme)))
@@ -2802,9 +2803,9 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                 ));
             }
             let actions = [
-                ("repo.clone", "複製"),
-                ("repo.init", "新規作成"),
-                ("repo.publish", "リモートに送る"),
+                ("repo.clone", "リポジトリを複製"),
+                ("repo.init", "リポジトリを新規作成"),
+                ("repo.publish", "リモートへ公開"),
                 ("git.login", "Git ホストへログイン"),
             ]
             .map(|(command, label)| {
@@ -2877,7 +2878,7 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                                 let actions = [
                                     ("action.run", "実行"),
                                     ("action.start", "起動"),
-                                    ("action.setWhen", "タイミング"),
+                                    ("action.setWhen", "実行タイミングを変更"),
                                     ("action.remove", "削除"),
                                 ]
                                 .map(|(command, label)| {
@@ -2931,7 +2932,7 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
             }
             commands(cx, &[("issue.list", "一覧を取得"), ("issue.create", "作成")], theme).into_any_element()
         }
-        "settings.resetProject" => commands(cx, &[("settings.resetProject", "戻す")], theme).into_any_element(),
+        "settings.resetProject" => commands(cx, &[("settings.resetProject", "全体設定に戻す")], theme).into_any_element(),
         command => {
             let key = row.layered().unwrap_or_else(|| unreachable!("unknown setting {command}"));
             let on = if let Some(flag) = frame.resolved.as_ref().and_then(|resolved| resolved.get(key)) {
@@ -3168,7 +3169,7 @@ fn model_visibility_groups(
         .cloned().collect();
     if !unavailable.is_empty() {
         let id = "model-group-unavailable";
-        let group = collapsible_group(id, format!("取得できていないモデル · {} 件", unavailable.len()), &root.settings, theme, cx);
+        let group = collapsible_group(id, format!("未取得のモデル · {} 件", unavailable.len()), &root.settings, theme, cx);
         groups.push(group.when(root.settings.expanded_groups.contains(id), |group| {
             group.children(unavailable.into_iter().map(|model| setting_row(model.clone(), "",
                 toggle_switch(format!("{id}-{model}"), &model, false, theme)

@@ -98,26 +98,38 @@ pub(crate) fn element(root: &RootView, theme: Theme, cx: &mut Context<RootView>)
                             .flex()
                             .flex_col()
                             .when(!account, |group| {
-                                group.child(settings::section_label(title, theme))
+                                group.child(
+                                    div()
+                                        .pl(crate::theme::SP_4)
+                                        .pt(crate::theme::SP_3)
+                                        .pb(crate::theme::SP_1)
+                                        .text_size(crate::theme::TEXT_MICRO)
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(gpui::rgb(theme.fg[2]))
+                                        .child(title),
+                                )
                             })
                             .when(account, |group| {
-                                group.child(settings::setting_row(
-                                    "claude.ai のコネクタ",
-                                    "",
-                                    settings::toggle_switch(
-                                        "mcp-connectors",
+                                group.child(
+                                    settings::setting_row(
                                         "claude.ai のコネクタ",
-                                        prefs.claude_ai,
+                                        "claude.ai に連携したツールを Claude Code でも使う",
+                                        settings::toggle_switch(
+                                            "mcp-connectors",
+                                            "claude.ai のコネクタ",
+                                            prefs.claude_ai,
+                                            theme,
+                                        )
+                                        .on_click(cx.listener(
+                                            |root, _: &ClickEvent, _, cx| {
+                                                save(root, |prefs| prefs.claude_ai = !prefs.claude_ai);
+                                                cx.notify();
+                                            },
+                                        )),
                                         theme,
                                     )
-                                    .on_click(cx.listener(
-                                        |root, _: &ClickEvent, _, cx| {
-                                            save(root, |prefs| prefs.claude_ai = !prefs.claude_ai);
-                                            cx.notify();
-                                        },
-                                    )),
-                                    theme,
-                                ))
+                                    .pl(crate::theme::SP_4),
+                                )
                             });
                         Some(group.children(rows.cloned().map(|server| {
                             let available = !account || prefs.claude_ai;
@@ -138,10 +150,21 @@ pub(crate) fn element(root: &RootView, theme: Theme, cx: &mut Context<RootView>)
                                 }))
                             });
                             settings::setting_row(label, "", toggle, theme)
+                                .pl(if account {
+                                    crate::theme::SP_6
+                                } else {
+                                    crate::theme::SP_4
+                                })
                                 .when(!available, |row| row.opacity(0.65))
                         })))
                     }),
                 )
+                .when(servers.is_empty(), |section| {
+                    section.child(
+                        settings::hint("設定されている MCP サーバーはありません", theme)
+                            .pt(crate::theme::SP_2),
+                    )
+                })
         }),
     )
 }

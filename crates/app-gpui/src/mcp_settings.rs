@@ -1,4 +1,4 @@
-//! 共有とアクセス。接続手順とデスクトップでの OAuth 承認。
+//! 外部アプリ連携。接続手順とデスクトップでの OAuth 承認。
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -229,12 +229,13 @@ fn title(text: &'static str) -> gpui::Div {
 fn copy_row(
     id: String,
     label: &'static str,
+    description: &str,
     value: String,
     theme: Theme,
     cx: &mut Context<RootView>,
 ) -> impl IntoElement {
     let detail = (id != "mcp-token-once").then(|| value.clone());
-    setting_row(label, "", copy(id, value, theme, cx)
+    setting_row(label, description, copy(id, value, theme, cx)
         .when_some(detail, |button, detail| button.tooltip(theme::tooltip(detail))), theme)
 }
 
@@ -325,33 +326,43 @@ pub(crate) fn element(
         .flex_col()
         .child(section_label("接続サーバー", theme))
         .child(
-            setting_row("待ち受ける範囲", "", choices, theme)
+            setting_row("待ち受ける範囲", "同じネットワークを選ぶと LAN 内の別端末からも接続可能", choices, theme)
                 .border_b_1()
                 .border_color(rgb(theme.line)),
         )
         .child(setting_row(
-            "接続サーバー",
-            "",
-            control_button(
-                "mcp-server",
-                if running { "停止" } else { "起動" },
-                false,
-                theme,
-            )
-            .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
-                let _ = root.dispatch(if running {
-                    "settings.stop"
-                } else {
-                    "settings.start"
-                });
-                cx.notify();
-            })),
+            "サーバーの状態",
+            "外部アプリからの接続を受け付けるローカルサーバー",
+            div()
+                .flex()
+                .items_center()
+                .gap(theme::SP_2)
+                .child(crate::settings::hint(
+                    if running { "待ち受け中" } else { "停止中" },
+                    theme,
+                ))
+                .child(
+                    control_button(
+                        "mcp-server",
+                        if running { "停止" } else { "起動" },
+                        false,
+                        theme,
+                    )
+                    .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                        let _ = root.dispatch(if running {
+                            "settings.stop"
+                        } else {
+                            "settings.start"
+                        });
+                        cx.notify();
+                    })),
+                ),
             theme,
         ))
         .when(mcp.tailnet.is_some() && !settings.lan, |row| {
             row.child(setting_row(
                 "Tailscale HTTPS",
-                "",
+                "同じ Tailscale ネットワーク内から HTTPS で安全に接続",
                 crate::settings::toggle_switch(
                     "mcp-https",
                     "Tailscale HTTPS",
@@ -366,7 +377,7 @@ pub(crate) fn element(
             ))
         });
     if settings.lan && !settings.lan_ips.is_empty() {
-        reach = reach.child(setting_row("待ち受け先", "",
+        reach = reach.child(setting_row("待ち受けるアドレス", "",
             div().flex().flex_wrap().justify_end().gap(theme::SP_2).children(
             settings.lan_ips.iter().enumerate().map(|(index, ip)| {
                 let label = if mcp.tailnet.as_ref().and_then(|tail| tail.ip.as_ref()) == Some(ip) {
@@ -390,9 +401,9 @@ pub(crate) fn element(
         ), theme));
     }
     reach = reach.when_some(settings.error.as_ref(), |parent, error| parent.child(line(error.clone(), theme)))
-        .when(!settings.lan || settings.share_host().is_some(), |parent| parent.child(copy_row("mcp-url".into(), "MCP URL", url.clone(), theme, cx)))
+        .when(!settings.lan || settings.share_host().is_some(), |parent| parent.child(copy_row("mcp-url".into(), "MCP URL", &url, url.clone(), theme, cx)))
         .when(mcp.use_https && !settings.lan && mcp.tailnet.is_some(), |parent| parent
-            .child(copy_row("mcp-serve".into(), "この PC のターミナルで実行", serve_command, theme, cx)));
+            .child(copy_row("mcp-serve".into(), "この PC のターミナルで実行", "", serve_command, theme, cx)));
 
     let app_choices = Client::ALL.into_iter().enumerate().map(|(index, app)| {
         ui::menu_row(("mcp-app", index), None, app.label(), mcp.app == app, true, theme)
@@ -437,7 +448,7 @@ pub(crate) fn element(
         .when(!settings.lan || settings.share_host().is_some(), |parent| {
             parent.children(mcp.app.steps(&url, oauth).into_iter().enumerate().map(
                 |(index, (label, value))| {
-                    copy_row(format!("mcp-step-{index}"), label, value, theme, cx)
+                    copy_row(format!("mcp-step-{index}"), label, "", value, theme, cx)
                 },
             ))
         });
@@ -463,7 +474,7 @@ pub(crate) fn element(
         )
         .child(setting_row(
             "アクセストークン",
-            "",
+            "OAuth に未対応のアプリや LAN 接続で使う認証キー",
             control_button("mcp-issue", "トークンを発行", false, theme).on_click(cx.listener(
                 |root, _: &ClickEvent, _, cx| {
                     let mcp = &mut root.settings.mcp;
@@ -486,7 +497,8 @@ pub(crate) fn element(
         tokens = tokens
             .child(copy_row(
                 "mcp-token-once".into(),
-                "閉じる前にトークンをコピー",
+                "今だけ表示されます（閉じる前にコピーしてください）",
+                "",
                 token.clone(),
                 theme,
                 cx,
@@ -566,7 +578,7 @@ pub(crate) fn approval(
                                 ),
                                 theme,
                             ))
-                            .child(line(format!("戻り先 {}", pending.redirect_uri), theme))
+                            .child(line(format!("リダイレクト先 {}", pending.redirect_uri), theme))
                             .child(line(
                                 format!(
                                     "確認コード {} · ブラウザの表示と照合",

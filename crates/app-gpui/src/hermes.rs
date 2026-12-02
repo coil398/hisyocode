@@ -743,7 +743,8 @@ impl RootView {
             || self.hermes.profile != self.hermes.config.profile;
         let status = self.hermes.status.as_ref();
         let caption = match status {
-            Some(Status::Connecting | Status::Connected(_)) => "接続中",
+            Some(Status::Connecting) => "接続中…",
+            Some(Status::Connected(_)) => "連携中",
             Some(Status::Failed(_)) => "接続できません",
             None => "",
         };
@@ -782,7 +783,7 @@ impl RootView {
                     .child(
                         crate::settings::control_button(
                             "plugin-mcp-hermes",
-                            "MCP 共有を開く",
+                            "外部アプリ連携を開く",
                             false,
                             theme,
                         )
@@ -803,35 +804,41 @@ impl RootView {
                     )),
                 theme,
             ))
-            .child(crate::settings::setting_row(
-                "SSH ホスト",
-                "",
-                input(
-                    "host",
-                    "hermes-host",
+            .child(
+                crate::settings::setting_row(
                     "SSH ホスト",
-                    &self.hermes.host,
-                    "SSH ホスト",
-                    cx,
-                ),
-                theme,
-            ))
-            .child(crate::settings::setting_row(
-                "プロファイル",
-                "",
-                input(
-                    "profile",
-                    "hermes-profile",
+                    "SSH 接続先のホスト名",
+                    input(
+                        "host",
+                        "hermes-host",
+                        "SSH ホスト",
+                        &self.hermes.host,
+                        "SSH ホスト",
+                        cx,
+                    ),
+                    theme,
+                )
+                .pl(crate::theme::SP_6),
+            )
+            .child(
+                crate::settings::setting_row(
                     "プロファイル",
-                    &self.hermes.profile,
-                    "接続先の既定",
-                    cx,
-                ),
-                theme,
-            ))
+                    "使う Hermes プロファイル（空欄なら接続先の既定）",
+                    input(
+                        "profile",
+                        "hermes-profile",
+                        "プロファイル",
+                        &self.hermes.profile,
+                        "接続先の既定",
+                        cx,
+                    ),
+                    theme,
+                )
+                .pl(crate::theme::SP_6),
+            )
             .when(dirty, |panel| {
                 panel.child(
-                    div().flex().justify_end().child(
+                    div().pl(crate::theme::SP_6).flex().justify_end().child(
                         crate::ui::compact_button(
                             "hermes-save",
                             "保存",
@@ -850,21 +857,24 @@ impl RootView {
                 )
             })
             .when(enabled, |panel| {
-                panel.child(crate::settings::setting_row(
-                    "サイドバーに出す",
-                    "",
-                    crate::settings::toggle_switch(
-                        "plugin-hide-hermes",
-                        "サイドバーに出す",
-                        !self.is_plugin_hidden(ID),
+                panel.child(
+                    crate::settings::setting_row(
+                        "サイドバーに表示",
+                        "",
+                        crate::settings::toggle_switch(
+                            "plugin-hide-hermes",
+                            "サイドバーに表示",
+                            !self.is_plugin_hidden(ID),
+                            theme,
+                        )
+                        .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
+                            root.last_error = root.toggle_plugin_hidden(ID).err();
+                            cx.notify();
+                        })),
                         theme,
                     )
-                    .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
-                        root.last_error = root.toggle_plugin_hidden(ID).err();
-                        cx.notify();
-                    })),
-                    theme,
-                ))
+                    .pl(crate::theme::SP_6),
+                )
             })
             .into_any_element()
     }

@@ -269,7 +269,7 @@ pub(crate) fn shortcut_labels(focus: &str) -> std::collections::BTreeMap<String,
 pub fn unassign(home: &Path, keys: &str) -> Result<UserKeys, String> {
     let keys = normalize(keys);
     if keys.is_empty() {
-        return Err("キーが空".into());
+        return Err("キーを入力してください".into());
     }
     let mut user = load(home);
     user.bindings.retain(|binding| normalize(&binding.keys) != keys);
@@ -293,10 +293,10 @@ pub(crate) fn bind_replacing(
     let keys = normalize(keys);
     let command = command.trim();
     if keys.is_empty() {
-        return Err("キーが空".into());
+        return Err("キーを入力してください".into());
     }
     if command.is_empty() {
-        return Err("コマンドが空".into());
+        return Err("コマンドを入力してください".into());
     }
     let mut user = load(home);
     let mut when = None;

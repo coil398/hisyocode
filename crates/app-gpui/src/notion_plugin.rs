@@ -245,7 +245,7 @@ impl NativePlugin for NotionPlugin {
         } else if connected {
             card = card.child(setting_row(
                 title,
-                "接続中",
+                "連携中",
                 div()
                     .flex()
                     .gap_2()
@@ -270,7 +270,7 @@ impl NativePlugin for NotionPlugin {
         } else if connecting {
             card = card.child(setting_row(
                 title,
-                "接続中",
+                "接続中…",
                 control_button("notion-cancel", "中止", false, theme)
                     .on_click(|_, _, _| oauth::cancel_listen()),
                 theme,
@@ -519,7 +519,7 @@ fn render_setup(root: &RootView, theme: Theme, cx: &mut Context<RootView>) -> gp
             theme,
         ))
         .child(setting_row(
-            "2. クライアント ID とシークレットを貼って「保存」",
+            "2. クライアント ID とシークレットを入力して「保存」",
             "",
             div()
                 .flex()
@@ -551,9 +551,10 @@ fn render_setup(root: &RootView, theme: Theme, cx: &mut Context<RootView>) -> gp
                 ),
             theme,
         ))
-        .child(hint("3. 「接続」でブラウザから許可", theme))
+        .child(hint("3. 「接続」を押してブラウザで許可", theme))
+        .child(crate::settings::hint("または内部インテグレーションで接続", theme).pt(crate::theme::SP_3))
         .child(setting_row(
-            "内部インテグレーションのシークレットを貼って「保存」",
+            "内部インテグレーションのシークレットを入力して「保存」",
             "Notion のページの「接続」からインテグレーションを追加",
             div()
                 .flex()

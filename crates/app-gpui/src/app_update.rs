@@ -53,7 +53,7 @@ impl RootView {
             return Err("更新を処理中".into());
         }
         if install && self.app_update.available.is_none() {
-            return Err("更新なし".into());
+            return Err("利用できる更新はありません".into());
         }
         self.app_update.requested = Some(install);
         Ok(())
@@ -108,7 +108,7 @@ impl RootView {
                                 .map(|()| None)
                             }
                             Some(Available::Source(_)) => update::install().map(|_| None),
-                            None => Err("更新なし".into()),
+                            None => Err("利用できる更新はありません".into()),
                         }
                     } else if source_update_possible() {
                         update::check()
@@ -183,7 +183,7 @@ impl RootView {
         } else if state.installed_source {
             Some("更新しました")
         } else if state.checked.is_some() {
-            Some("最新")
+            Some("最新バージョン")
         } else {
             Some("確認中")
         });
@@ -210,7 +210,7 @@ impl RootView {
                 row.child(
                     crate::ui::compact_button(
                         "update-install",
-                        "更新",
+                        "今すぐ更新",
                         crate::ui::ButtonVariant::Primary,
                         false,
                         !state.busy,
@@ -232,7 +232,7 @@ impl RootView {
                 row.child(
                     crate::ui::compact_button(
                         "update-check",
-                        "確認",
+                        "更新を確認",
                         crate::ui::ButtonVariant::Secondary,
                         false,
                         !state.busy,
