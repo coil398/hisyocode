@@ -590,13 +590,17 @@ impl Phone {
     fn start(
         &mut self, backend: &impl Backend, home: &Path, body: Value, sidebar: Option<&SidebarSnapshot>,
     ) -> Result<Value, String> {
+        let account_given = body.get("accountProfile").is_some();
         let parts: Vec<AgentPromptPart> = body
             .get("parts")
             .cloned()
             .map(decode)
             .transpose()?
             .unwrap_or_default();
-        let incoming: AgentStartBody = decode(body)?;
+        let mut incoming: AgentStartBody = decode(body)?;
+        if !account_given {
+            incoming.account_profile = account_profiles::launch_choice(home, &incoming.provider, &incoming.location);
+        }
         let supervisor = backend.supervisor().ok_or("起動できません")?;
         if sidebar.is_none() {
             self.refresh(backend);
@@ -1251,6 +1255,9 @@ fn phone_options(backend: &impl Backend, home: &Path, body: &Value) -> Result<Va
             });
             if let Some((_, defaults, models, _)) = &launch {
                 option["defaults"] = json!(defaults.provider(&row.id.0, models));
+                option["defaults"]["account"] = json!(account_profiles::launch_choice(
+                    home, &row.id.0, &Location::Native,
+                ));
                 option["defaultPermission"] = json!(defaults.permission_mode());
             }
             option
@@ -2169,7 +2176,8 @@ mod tests {
             "provider": "fake", "cwd": folder.path(), "model": "selected-model", "effort": "high",
             "parts": [{ "type": "text", "text": "最初のメッセージ" }],
         });
-        let started = call(&mut phone, &mut backend, home.path(), "phone.start", body);
+        assert!(!account_profiles::supported("fake"));
+        let started = call(&mut phone, &mut backend, home.path(), "phone.start", body.clone());
         assert!(started.error.is_none(), "{:?}", started.error);
         let started = started.body.unwrap();
         assert!(started.get("sendError").is_none());
@@ -2181,6 +2189,20 @@ mod tests {
             supervisor.list()[0].prompt_title.as_deref(),
             Some("最初のメッセージ")
         );
+
+        let started = call(
+            &mut phone,
+            &mut backend,
+            home.path(),
+            "phone.start",
+            json!({
+                "provider": "fake", "cwd": folder.path(), "parts": [], "accountProfile": null
+            }),
+        );
+        assert!(started.error.is_none(), "{:?}", started.error);
+        let id = ThreadId(started.body.unwrap()["threadId"].as_str().unwrap().into());
+        let (_, params, _) = supervisor.start_meta(&id).unwrap();
+        assert_eq!(params.account_profile, None);
     }
 
     #[test]

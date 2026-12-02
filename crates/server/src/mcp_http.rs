@@ -1379,6 +1379,57 @@ mod tests {
         assert_eq!(sent["isError"], true, "{sent}");
     }
 
+    #[test]
+    fn mcp_launch_uses_saved_account_unless_account_is_explicit() {
+        let _isolation = crate::backend::IsolatedHome::new();
+        let home = hisyocode_core::sys::home_dir();
+        for name in ["new-claude", "work"] {
+            std::fs::create_dir_all(home.join(".hisyocode/claude-profiles").join(name)).unwrap();
+        }
+        let mut prefs = hisyocode_core::ui_prefs::UiPrefs::default();
+        prefs.new_thread = Some(hisyocode_core::ui_prefs::NewThreadChoice {
+            account_profile: Some("new-claude".into()),
+            location: hisyocode_core::agent::location::Location::Native,
+            remote: None,
+            provider: Some(hisyocode_core::agent::ProviderId("claude".into())),
+            model: Some("opus".into()),
+            effort: Some("medium".into()),
+            ultracode: false,
+            permission: PermissionMode::Auto,
+        });
+        hisyocode_core::ui_prefs::save(&home, &prefs).unwrap();
+        let mut script = FakeScript::new("claude-native");
+        script.provider_id = Some("claude".into());
+        let client = Client::start(Authorization::memory(), script);
+        let mut workspaces = hisyocode_core::workspaces::Workspaces::default();
+        workspaces.put(hisyocode_core::workspaces::Workspace {
+            folder: home.to_string_lossy().into_owned(),
+            name: "qa".into(),
+            ..Default::default()
+        });
+        workspaces.save(&home).unwrap();
+        let full = client.auth.issue_bearer("full", Scope::Full, client.now()).unwrap();
+
+        let launch = |account: Option<&str>| {
+            let mut args = json!({
+                "workspace":1,"provider":"claude","permission_mode":"auto","prompt":"hello"
+            });
+            if let Some(account) = account {
+                args["account"] = json!(account);
+            }
+            client.call(&full, "thread_launch", args)
+        };
+        let saved = launch(None);
+        assert_eq!(saved["isError"], false, "{saved}");
+        assert_eq!(saved["structuredContent"]["account"], "new-claude", "{saved}");
+        let default = launch(Some(""));
+        assert_eq!(default["isError"], false, "{default}");
+        assert_eq!(default["structuredContent"]["account"], Value::Null, "{default}");
+        let named = launch(Some("work"));
+        assert_eq!(named["isError"], false, "{named}");
+        assert_eq!(named["structuredContent"]["account"], "work", "{named}");
+    }
+
     /// 最初の送信に失敗した起動では、本文のないスレッドだけを一覧から隠す。
     #[test]
     fn failed_launch_hides_only_threads_without_a_prompt() {

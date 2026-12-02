@@ -111,6 +111,7 @@ fn schema(name: &str) -> Value {
                     {"type":"object","properties":{"type":{"const":"wsl"},"distro":{"type":"string"}},"required":["type","distro"]}
                 ]},
                 "provider":{"type":"string"}, "model":{"type":"string"}, "effort":{"type":"string"},
+                "account":{"type":"string","description":"アカウント名。空文字で既定アカウント。省略時は設定の既定、なければ最後に新規スレッドで選んだもの"},
                 "permission_mode":{"enum":["supervised","auto_edits","auto","full_access"]},
                 "prompt":{"type":"string","minLength":1}
             }),
@@ -324,6 +325,8 @@ struct Launch {
     folder: Option<PathBuf>,
     location: Option<Location>,
     provider: String,
+    #[serde(default)]
+    account: Option<String>,
     model: Option<String>,
     effort: Option<String>,
     permission_mode: Option<LaunchPermission>,
@@ -596,7 +599,19 @@ fn call(
             #[cfg(not(test))]
             model_catalog::request_refresh(false);
             let catalog = model_catalog::snapshot(None).unwrap_or_default();
-            Ok(json!({"providers":supervisor.providers(),
+            let providers = supervisor.providers().into_iter().map(|provider| {
+                let id = provider.id.0.clone();
+                json!({
+                    "id":provider.id,
+                    "capabilities":provider.capabilities,
+                    "availability":provider.availability,
+                    "accounts":hisyocode_core::account_profiles::names(home, &id),
+                    "default_account":hisyocode_core::account_profiles::launch_choice(
+                        home, &id, &hisyocode_core::agent::location::Location::Native,
+                    ),
+                })
+            }).collect::<Vec<_>>();
+            Ok(json!({"providers":providers,
                 "locations":list_location_choices(HostOs::current()), "models":catalog.entries,
                 "refreshing":catalog.refreshing}))
         }
@@ -813,11 +828,16 @@ fn launch(
         Vec::new()
     };
     let supervised = permission == PermissionMode::Supervised;
+    let account_profile = args.account.map(|name| {
+        (!name.trim().is_empty()).then_some(name)
+    }).unwrap_or_else(|| {
+        hisyocode_core::account_profiles::launch_choice(home, &provider.0, &location)
+    });
     let id = supervisor
         .start(
             &provider,
             StartParams {
-                account_profile: None,
+                account_profile: account_profile.clone(),
                 cwd,
                 location,
                 additional_folders,
@@ -842,7 +862,7 @@ fn launch(
             return Err(error);
         }
     }
-    Ok(json!({"thread_id":id,"after_seq":0}))
+    Ok(json!({"thread_id":id,"after_seq":0,"account":account_profile}))
 }
 
 #[cfg(test)]

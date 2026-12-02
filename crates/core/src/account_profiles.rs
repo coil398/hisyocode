@@ -423,9 +423,95 @@ pub fn names(home: &Path, provider: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// 新規スレッドで使うアカウントを設定から選ぶ。
+pub fn launch_choice_from(
+    defaults: &crate::defaults::Defaults,
+    prefs: &crate::ui_prefs::UiPrefs,
+    provider: &str,
+    location: &Location,
+) -> Option<String> {
+    if *location != Location::Native || !supported(provider) {
+        return None;
+    }
+    if let Some(account) = defaults.providers.get(provider).and_then(|choice| choice.account.as_ref()) {
+        return (!account.is_empty()).then(|| account.clone());
+    }
+    prefs.new_thread.as_ref().and_then(|choice| {
+        (choice.provider.as_ref().is_some_and(|id| id.0 == provider)
+            && choice.location == *location
+            && choice.remote.is_none())
+        .then(|| choice.account_profile.clone())
+        .flatten()
+    })
+}
+
+/// 新規スレッドのアカウント設定を読み込む。
+pub fn launch_choice(home: &Path, provider: &str, location: &Location) -> Option<String> {
+    launch_choice_from(
+        &crate::defaults::load(home),
+        &crate::ui_prefs::load(home),
+        provider,
+        location,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn saved_claude_choice() -> crate::ui_prefs::UiPrefs {
+        let mut prefs = crate::ui_prefs::UiPrefs::default();
+        prefs.new_thread = Some(crate::ui_prefs::NewThreadChoice {
+            account_profile: Some("new-claude".into()),
+            location: Location::Native,
+            remote: None,
+            provider: Some(crate::agent::ProviderId("claude".into())),
+            model: Some("opus".into()),
+            effort: Some("medium".into()),
+            ultracode: false,
+            permission: crate::session::PermissionMode::Auto,
+        });
+        prefs
+    }
+
+    #[test]
+    fn launch_choice_uses_saved_native_claude_account_when_defaults_have_no_provider_entry() {
+        let defaults = crate::defaults::Defaults::default();
+        let prefs = saved_claude_choice();
+        assert_eq!(launch_choice_from(&defaults, &prefs, "claude", &Location::Native).as_deref(), Some("new-claude"));
+
+        let home = tempfile::tempdir().unwrap();
+        crate::defaults::save(home.path(), &defaults).unwrap();
+        crate::ui_prefs::save(home.path(), &prefs).unwrap();
+        assert_eq!(launch_choice(home.path(), "claude", &Location::Native).as_deref(), Some("new-claude"));
+    }
+
+    #[test]
+    fn launch_choice_empty_provider_default_overrides_saved_account() {
+        let mut defaults = crate::defaults::Defaults::default();
+        defaults.providers.insert("claude".into(), crate::defaults::ProviderDefaults {
+            account: Some(String::new()), ..Default::default()
+        });
+        assert_eq!(launch_choice_from(&defaults, &saved_claude_choice(), "claude", &Location::Native), None);
+    }
+
+    #[test]
+    fn launch_choice_uses_provider_default_account() {
+        let mut defaults = crate::defaults::Defaults::default();
+        defaults.providers.insert("claude".into(), crate::defaults::ProviderDefaults {
+            account: Some("work".into()), ..Default::default()
+        });
+        assert_eq!(launch_choice_from(&defaults, &saved_claude_choice(), "claude", &Location::Native).as_deref(), Some("work"));
+    }
+
+    #[test]
+    fn launch_choice_requires_matching_provider_and_native_location() {
+        let defaults = crate::defaults::Defaults::default();
+        let mut prefs = saved_claude_choice();
+        prefs.new_thread.as_mut().unwrap().provider = Some(crate::agent::ProviderId("codex".into()));
+        assert_eq!(launch_choice_from(&defaults, &prefs, "claude", &Location::Native), None);
+        assert_eq!(launch_choice_from(&defaults, &saved_claude_choice(), "claude", &Location::Wsl { distro: "Ubuntu".into() }), None);
+    }
 
     #[test]
     fn accounts_keep_free_display_names() {
