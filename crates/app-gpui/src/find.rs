@@ -68,10 +68,8 @@ impl FindBar {
     }
 
     pub fn status(&self) -> String {
-        if self.query.trim().is_empty() {
-            "スレッド内を検索".into()
-        } else if self.hits.is_empty() {
-            "0 件".into()
+        if self.hits.is_empty() {
+            String::new()
         } else {
             format!("{} / {}", self.index + 1, self.hits.len())
         }
@@ -348,7 +346,7 @@ mod tests {
         let session = session();
         let mut bar = FindBar { open: true, ..Default::default() };
         assert!(bar.open);
-        assert_eq!(bar.status(), "スレッド内を検索");
+        assert_eq!(bar.status(), "");
         bar.query = "ミドルウェア".into();
         let hits = search(&session, None, &bar.query, &[]);
         bar.apply(bar.generation, hits);
@@ -361,7 +359,7 @@ mod tests {
         let hits = search(&session, None, &bar.query, &[]);
         bar.apply(bar.generation, hits);
         assert!(bar.hits.is_empty());
-        assert_eq!(bar.status(), "0 件");
+        assert_eq!(bar.status(), "");
         bar.close();
         assert!(!bar.open);
     }

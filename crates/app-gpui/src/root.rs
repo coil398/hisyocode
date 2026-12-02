@@ -7962,15 +7962,6 @@ impl RootView {
                                 cx.notify();
                             })),
                     )
-                    .when(!self.find.query.is_empty(), |bar| bar.child(
-                        crate::ui::icon_close_button("find-query-clear", "検索をクリア", theme)
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                this.set_find_query(String::new());
-                                this.focus = Focus::Find;
-                                this.ensure_focus(cx).focus(window);
-                                cx.notify();
-                            })),
-                    ))
                     .child(SharedString::from(self.find.status()))
                     .child(
                         div()
