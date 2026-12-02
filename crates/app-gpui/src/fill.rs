@@ -2,7 +2,9 @@
 
 use std::path::{Path, PathBuf};
 
-use hisyocode_core::agent::{ProviderId, RateLimitSnapshot, UsageState};
+use hisyocode_core::agent::{ProviderId, RateLimitSnapshot};
+#[cfg(test)]
+use hisyocode_core::agent::UsageState;
 use hisyocode_core::session::{PlanStep, Session};
 use hisyocode_core::threads::ThreadKey;
 
@@ -186,11 +188,10 @@ impl RootView {
     }
 
     fn selected_limit_snapshots(&self) -> impl Iterator<Item = &RateLimitSnapshot> {
-        let provider = self.list.selected_session().map(|s| crate::session_list::runtime_name(&s.agent));
-        self.live.usage.iter().filter_map(move |(id, state)| match state {
-            UsageState::Known { snapshot, .. } if Some(id.0.as_str()) == provider => Some(snapshot),
-            _ => None,
-        })
+        self.list.selected_session()
+            .and_then(|session| self.local_thread_limit(session))
+            .map(|limit| limit.snapshot)
+            .into_iter()
     }
 
     fn snooze_until_reset(&mut self) -> Result<(), String> {
@@ -975,7 +976,7 @@ mod tests {
         let mut root = RootView::with_sessions(vec![session]);
         root.list.select(0);
         root.sidebar.now_ms = 100;
-        let usage = |id: &str, reset| (ProviderId(id.into()), UsageState::Known {
+        let usage = |id: &str, reset| (ProviderId(id.into()), None, UsageState::Known {
             snapshot: RateLimitSnapshot {
                 windows: vec![RateWindow {
                     label: "5h".into(), used_percent: 100.0, window_minutes: Some(300),

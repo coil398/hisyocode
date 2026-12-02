@@ -1083,6 +1083,7 @@ fn real_machine_review_fixes(cx: &mut TestAppContext) {
         use hisyocode_core::agent::{ProviderId, RateLimitSnapshot, RateWindow, UsageState};
         model.live.usage = vec![(
             ProviderId("codex".into()),
+            None,
             UsageState::Known {
                 snapshot: RateLimitSnapshot {
                     windows: vec![RateWindow {
@@ -1621,6 +1622,7 @@ fn gaps_live_rollback_resume_at_reset_and_restart_succeed(cx: &mut TestAppContex
         let usage = |reset: u64| {
             vec![(
                 ProviderId("codex".into()),
+                None,
                 UsageState::Known {
                     snapshot: RateLimitSnapshot {
                         windows: vec![RateWindow {

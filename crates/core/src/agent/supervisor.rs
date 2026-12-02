@@ -38,6 +38,8 @@ pub struct EventWindow {
 pub struct ThreadInfo {
     pub thread_id: ThreadId,
     pub provider: ProviderId,
+    #[serde(default)]
+    pub account_profile: Option<String>,
     pub native_session_id: Option<String>,
     pub status: SessionStatus,
     pub pending_approvals_count: usize,
@@ -60,16 +62,18 @@ pub struct ProviderInfo {
     pub availability: Availability,
 }
 
-/// A provider's limit observation at a specific location.
+/// A provider account's limit observation at a specific location.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LocatedLimit {
     pub location: Location,
     pub provider: ProviderId,
+    #[serde(default)]
+    pub account: Option<String>,
     pub state: UsageState,
 }
 
 pub enum LimitEvent {
-    TurnCompleted { location: Location, provider: ProviderId },
+    TurnCompleted { location: Location, provider: ProviderId, account: Option<String> },
     Observed(LocatedLimit),
 }
 
@@ -134,7 +138,7 @@ struct Inner {
     next_sub: u64,
     sessions: Vec<SessionRec>,
     subscribers: Vec<(SubscriptionId, Arc<dyn Fn(&ThreadEvent) + Send + Sync>)>,
-    usage: Vec<(ProviderId, UsageState)>,
+    usage: Vec<(ProviderId, Option<String>, UsageState)>,
 }
 
 pub struct Supervisor {
@@ -155,7 +159,7 @@ impl Supervisor {
             .collect();
         let usage = registered
             .iter()
-            .map(|reg| (reg.id.clone(), UsageState::Unknown))
+            .map(|reg| (reg.id.clone(), None, UsageState::Unknown))
             .collect();
         Self {
             registered,
@@ -834,6 +838,7 @@ impl Supervisor {
             .sessions
             .iter()
             .map(|session| ThreadInfo {
+                account_profile: session.params.account_profile.clone(),
                 thread_id: session.thread_id.clone(),
                 provider: session.provider.clone(),
                 native_session_id: session.native_session_id.clone(),
@@ -930,7 +935,7 @@ impl Supervisor {
         self.lock().subscribers.retain(|(existing, _)| *existing != id);
     }
 
-    pub fn usage(&self) -> Vec<(ProviderId, UsageState)> {
+    pub fn usage(&self) -> Vec<(ProviderId, Option<String>, UsageState)> {
         self.lock().usage.clone()
     }
 
@@ -944,18 +949,19 @@ impl Supervisor {
                 return;
             }
             let Some(inner) = events.upgrade() else { return };
-            let (location, provider) = {
+            let (location, provider, account) = {
                 let guard = lock_of(&inner);
                 let Some(session) = find(&guard.sessions, &event.thread_id) else { return };
-                (session.location.clone(), session.provider.clone())
+                (session.location.clone(), session.provider.clone(), session.params.account_profile.clone())
             };
             let update = match &event.event {
                 AgentEvent::RateLimits { snapshot } => LimitEvent::Observed(LocatedLimit {
                     location,
                     provider,
+                    account,
                     state: UsageState::Known { snapshot: snapshot.clone(), at_ms: event.at_ms },
                 }),
-                _ => LimitEvent::TurnCompleted { location, provider },
+                _ => LimitEvent::TurnCompleted { location, provider, account },
             };
             let _ = tx.send(update);
         }));
@@ -1227,7 +1233,7 @@ fn accept(
         AgentEvent::RateLimits { snapshot } => Some(snapshot.clone()),
         _ => None,
     };
-    let stamped = {
+    let (stamped, account) = {
         let session = guard
             .sessions
             .iter_mut()
@@ -1244,14 +1250,17 @@ fn accept(
             session.ring.pop_front();
         }
         session.ring.push_back(stamped.clone());
-        stamped
+        (stamped, rate.as_ref().and_then(|_| session.params.account_profile.clone()))
     };
     if let Some(snapshot) = rate {
-        if let Some((_, state)) = guard.usage.iter_mut().find(|(id, _)| id == provider) {
-            *state = UsageState::Known {
-                snapshot,
-                at_ms: stamped.at_ms,
-            };
+        let state = UsageState::Known { snapshot, at_ms };
+        match guard.usage.iter_mut().find(|(id, profile, _)| id == provider && *profile == account) {
+            Some((_, _, current)) => {
+                if !matches!(current, UsageState::Known { at_ms: previous, .. } if *previous > at_ms) {
+                    *current = state;
+                }
+            }
+            None => guard.usage.push((provider.clone(), account, state)),
         }
     }
     let subscribers = guard
@@ -1409,6 +1418,7 @@ mod tests {
         sup.switch_account(&id, Some("work".into()), || { ran = true; Ok(()) }).unwrap();
         assert!(ran);
         assert_eq!(sup.start_meta(&id).unwrap().1.account_profile.as_deref(), Some("work"));
+        assert_eq!(sup.list()[0].account_profile.as_deref(), Some("work"));
         sup.shutdown();
     }
 
@@ -1866,16 +1876,66 @@ mod tests {
         let sup = Supervisor::new(vec![fake, silent]);
         let before = sup.usage();
         assert_eq!(before.len(), 2);
-        assert!(before.iter().all(|(_, state)| matches!(state, UsageState::Unknown)));
+        assert!(before.iter().all(|(_, _, state)| matches!(state, UsageState::Unknown)));
         let rx = tap(&sup);
         let _id = sup.start(&provider(), params()).unwrap();
         let _ = wait_until(&rx, |event| matches!(event.event, AgentEvent::RateLimits { .. }));
         let after = sup.usage();
-        assert!(matches!(after[0].1, UsageState::Known { at_ms, ref snapshot } if at_ms > 0
+        assert!(matches!(after[0].2, UsageState::Known { at_ms, ref snapshot } if at_ms > 0
             && snapshot.plan.as_deref() == Some("test")
             && snapshot.windows[0].used_percent == 40.0));
-        assert!(matches!(after[1].1, UsageState::Unknown));
+        assert!(matches!(after[1].2, UsageState::Unknown));
         assert_eq!(after[1].0, ProviderId("other".to_string()));
+    }
+
+    #[test]
+    fn claude_limit_events_keep_default_and_work_accounts_separate() {
+        let mut script = FakeScript::new("claude-limits");
+        script.provider_id = Some("claude".into());
+        for (text, used_percent) in [("default", 20.), ("work", 71.)] {
+            script.rules.push(FakeRule {
+                text: text.into(),
+                events: vec![
+                    AgentEvent::RateLimits {
+                        snapshot: RateLimitSnapshot {
+                            plan: None,
+                            windows: vec![RateWindow {
+                                label: "5h".into(), used_percent,
+                                window_minutes: Some(300), resets_at_ms: None,
+                            }],
+                        },
+                    },
+                    AgentEvent::TurnCompleted { turn_id: text.into(), outcome: TurnOutcome::Completed },
+                ],
+            });
+        }
+        let (_, sup) = boot(script);
+        let feed = sup.limit_events();
+        let claude = ProviderId("claude".into());
+        let default = sup.start(&claude, params()).unwrap();
+        let work = sup.start(&claude, StartParams { account_profile: Some("work".into()), ..params() }).unwrap();
+        for (thread, text, account, expected) in [
+            (&default, "default", None, 20.),
+            (&work, "work", Some("work"), 71.),
+        ] {
+            sup.send(thread, text).unwrap();
+            assert!(matches!(feed.recv_timeout(WAIT).unwrap(),
+                LimitEvent::Observed(LocatedLimit { account: profile, state: UsageState::Known { snapshot, .. }, .. })
+                    if profile.as_deref() == account && snapshot.windows[0].used_percent == expected
+            ));
+            assert!(matches!(feed.recv_timeout(WAIT).unwrap(),
+                LimitEvent::TurnCompleted { account: profile, .. } if profile.as_deref() == account
+            ));
+        }
+        let usage = sup.usage();
+        for (thread, account, expected) in [(&default, None, 20.), (&work, Some("work"), 71.)] {
+            let info = sup.list().into_iter().find(|info| &info.thread_id == thread).unwrap();
+            assert_eq!(info.account_profile.as_deref(), account);
+            let (_, _, state) = usage.iter().find(|(provider, profile, _)| {
+                *provider == claude && profile.as_deref() == account
+            }).unwrap();
+            assert!(matches!(state, UsageState::Known { snapshot, .. } if snapshot.windows[0].used_percent == expected));
+        }
     }
 
     #[test]
@@ -1904,14 +1964,14 @@ mod tests {
         assert!(matches!(
             rx.recv_timeout(WAIT).unwrap(),
             LimitEvent::Observed(LocatedLimit {
-                location: Location::Native, provider: source,
+                location: Location::Native, provider: source, account: None,
                 state: UsageState::Known { snapshot: observed, at_ms },
             }) if source == provider() && observed == snapshot && at_ms > 0
         ));
         sup.send(&id, "finish").unwrap();
         assert!(matches!(
             rx.recv_timeout(WAIT).unwrap(),
-            LimitEvent::TurnCompleted { location: Location::Native, provider: source }
+            LimitEvent::TurnCompleted { location: Location::Native, provider: source, account: None }
                 if source == provider()
         ));
         let subscription = rx.subscription;

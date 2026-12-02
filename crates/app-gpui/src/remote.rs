@@ -192,6 +192,7 @@ mod tests {
     ) -> (ThreadInfo, EventWindow) {
         let thread_id = ThreadId(id.into());
         let info = ThreadInfo {
+            account_profile: None,
             thread_id: thread_id.clone(),
             provider: ProviderId("codex".into()),
             native_session_id: None,
@@ -655,12 +656,13 @@ impl AgentClient for RemoteAgent {
     fn list(&self) -> Result<Vec<ThreadInfo>, String> {
         self.call("agent.list", json!({}))
     }
-    fn usage(&self) -> Result<Vec<(ProviderId, UsageState)>, String> {
+    fn usage(&self) -> Result<Vec<(ProviderId, Option<String>, UsageState)>, String> {
         let rows: Vec<Value> = self.call("agent.usage", json!({}))?;
         rows.into_iter()
             .map(|row| {
                 Ok((
                     serde_json::from_value(row["provider"].clone()).map_err(|e| e.to_string())?,
+                    serde_json::from_value(row["account"].clone()).map_err(|e| e.to_string())?,
                     serde_json::from_value(row["state"].clone()).map_err(|e| e.to_string())?,
                 ))
             })
@@ -780,7 +782,7 @@ impl RemoteHistory {
         let _span = hisyocode_core::dlog::slow("remote.history.replay");
         let id = &info.thread_id.0;
         let meta = ThreadMeta {
-            account_profile: None,
+            account_profile: info.account_profile.clone(),
             thread_id: id.clone(),
             agent: info.provider.0.clone(),
             cwd: None,
@@ -830,7 +832,7 @@ pub(crate) struct RemoteSnapshot {
     catalog: Option<(Vec<ProviderInfo>, Vec<Location>)>,
     models: Option<Result<Option<ModelCatalog>, String>>,
     history: RemoteHistoryDiff,
-    usage: Option<Vec<(ProviderId, UsageState)>>,
+    usage: Option<Vec<(ProviderId, Option<String>, UsageState)>>,
 }
 
 impl RemotePoll {

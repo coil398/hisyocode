@@ -19,7 +19,7 @@ use hisyocode_core::usage_history::{
     self, day_label, AgyCache, Day, LimitCache, ModelSummary, Project, ThreadUsage, Totals,
     UsageReport, UsageThread,
 };
-use hisyocode_core::{dlog, event_replay, events, model_prefs, sys, workspaces::Workspaces};
+use hisyocode_core::{account_profiles, dlog, event_replay, events, model_prefs, sys, workspaces::Workspaces};
 
 use super::{Focus, RootView};
 use crate::live::{location_label, provider_label, LivePanel};
@@ -50,6 +50,7 @@ pub(super) struct UsagePage {
     limit_events: Option<LimitEvents>,
     limit_providers: Vec<ProviderId>,
     limit_probes: Vec<LimitProbe>,
+    limit_accounts: Vec<(Location, ProviderId, AccountNames)>,
 }
 
 impl UsagePage {
@@ -62,6 +63,12 @@ const LIMIT_TURN_INTERVAL: Duration = Duration::from_secs(30);
 const LIMIT_ERROR_DURATION: Duration = Duration::from_secs(15);
 
 type LimitResult = Result<Option<UsageState>, &'static str>;
+
+#[derive(PartialEq)]
+struct AccountNames {
+    labels: BTreeMap<String, String>,
+    has_profiles: bool,
+}
 
 struct LimitProbe {
     location: Location,
@@ -77,8 +84,8 @@ impl LimitProbe {
         Self { location, provider, last_started: None, result: None, failed_at: None, turn_pending: false }
     }
 
-    fn matches(&self, location: &Location, provider: &ProviderId) -> bool {
-        self.provider == *provider && same_limit_location(&self.location, location)
+    fn matches(&self, location: &Location, provider: &ProviderId, account: Option<&str>) -> bool {
+        account.is_none() && self.provider == *provider && same_limit_location(&self.location, location)
     }
 
     fn start(
@@ -207,12 +214,13 @@ struct Source {
     cwd: Option<std::path::PathBuf>,
     location: Location,
     remote: Option<String>,
+    account: Option<String>,
     usage: Arc<ThreadUsage>,
     agy_id: Option<String>,
 }
 
 impl Source {
-    fn from_session(session: &Session, key: ThreadKey, usage: Arc<ThreadUsage>) -> Self {
+    fn from_session(session: &Session, key: ThreadKey, usage: Arc<ThreadUsage>, account: Option<String>) -> Self {
         Self {
             key,
             title: display_title(session).to_owned(),
@@ -221,6 +229,7 @@ impl Source {
             cwd: session.cwd.clone(),
             location: session.location.clone().unwrap_or_default(),
             remote: None,
+            account,
             usage,
             agy_id: None,
         }
@@ -269,7 +278,7 @@ impl Source {
     }
 }
 
-pub(super) fn load_thread_usage(home: &Path, id: &str) -> Result<(Session, ThreadUsage), String> {
+pub(super) fn load_thread_usage(home: &Path, id: &str) -> Result<(Session, ThreadUsage, Option<String>), String> {
     let records = events::load(home, id).map_err(|error| error.to_string())?;
     let meta = event_replay::load_meta(home, id);
     let inherited = meta
@@ -278,13 +287,14 @@ pub(super) fn load_thread_usage(home: &Path, id: &str) -> Result<(Session, Threa
         .filter(|parent| *parent != id)
         .and_then(|parent| events::load(home, parent).ok())
         .map_or(0, |parent| usage_history::inherited_prefix(&records, &parent));
-    Ok(usage_history::from_events(id, meta.as_ref(), &records, inherited))
+    let (session, usage) = usage_history::from_events(id, meta.as_ref(), &records, inherited);
+    Ok((session, usage, meta.and_then(|meta| meta.account_profile)))
 }
 
 fn load_local(home: &Path) -> LocalUsage {
     let mut local = LocalUsage::default();
     for id in event_replay::list_thread_ids(home) {
-        let (mut session, usage) = match load_thread_usage(home, &id) {
+        let (mut session, usage, account) = match load_thread_usage(home, &id) {
             Ok(thread) => thread,
             Err(error) => {
                 dlog::err("app.usage.history", &format!("thread={id} {error}"));
@@ -302,6 +312,7 @@ fn load_local(home: &Path) -> LocalUsage {
             &session,
             ThreadKey::of(&session),
             Arc::new(usage),
+            account,
         );
         source.agy_id = agy_id;
         local.threads.push(source);
@@ -404,7 +415,7 @@ impl RootView {
                     let session = remote.session(&thread.thread_id)?;
                     let usage = remote.usage_history(&thread.thread_id)?;
                     let mut source =
-                        Source::from_session(session, remote.key(&thread.thread_id), usage);
+                        Source::from_session(session, remote.key(&thread.thread_id), usage, thread.account_profile.clone());
                     source.provider.clone_from(&thread.provider.0);
                     source.remote = Some(remote.remote.id.clone());
                     Some(source)
@@ -414,13 +425,19 @@ impl RootView {
         for host in &self.remotes {
             for limit in remote_limit_probes(&host.panel) {
                 page.limit_cache_dirty |= page.limits.merge(
-                    Some(&host.remote.id), &limit.location, limit.provider.as_str(), &limit.state,
+                    Some(&host.remote.id), &limit.location, limit.provider.as_str(), limit.account.as_deref(), &limit.state,
                 );
             }
         }
         page.merge_history_limits(&remote);
+        let mut account_locations: Vec<_> = self.live.locations.clone();
+        for limit in &page.limits.local {
+            if !account_locations.iter().any(|location| same_limit_location(location, &limit.location)) {
+                account_locations.push(limit.location.clone());
+            }
+        }
         cx.spawn(async move |root, cx| {
-            let data = cx
+            let (data, accounts) = cx
                 .background_executor()
                 .spawn(async move {
                     let started = Instant::now();
@@ -446,6 +463,23 @@ impl RootView {
                             }
                         }
                     }
+                    for source in &local.threads {
+                        if !account_locations.iter().any(|location| same_limit_location(location, &source.location)) {
+                            account_locations.push(source.location.clone());
+                        }
+                    }
+                    let accounts = account_locations.into_iter().filter_map(|location| {
+                        let accounts = account_profiles::AccountHome::for_location(home.as_deref()?, &location).ok()?;
+                        Some((location, accounts))
+                    }).flat_map(|(location, accounts)| {
+                        account_profiles::PROVIDERS.into_iter().map(move |provider| {
+                            let names = AccountNames {
+                                labels: accounts.labels(provider),
+                                has_profiles: accounts.names(provider).is_ok_and(|names| !names.is_empty()),
+                            };
+                            (location.clone(), ProviderId(provider.into()), names)
+                        })
+                    }).collect();
                     let prefs = home
                         .as_deref()
                         .map(model_prefs::load_from)
@@ -464,7 +498,7 @@ impl RootView {
                     if reused_local && !agy_changed
                         && previous_inputs.as_ref().is_some_and(|previous| previous.matches(&inputs))
                     {
-                        return None;
+                        return (None, accounts);
                     }
                     let sources: Vec<_> = local
                         .threads
@@ -518,18 +552,22 @@ impl RootView {
                             ("ms", &started.elapsed().as_millis().to_string()),
                         ],
                     );
-                    Some(PageData {
+                    (Some(PageData {
                         reports,
                         summary,
                         local,
                         revision,
                         inputs: Some(Arc::new(inputs)),
-                    })
+                    }), accounts)
                 })
                 .await;
             let _ = root.update(cx, |root, cx| {
                 let page = &mut root.usage_page;
                 page.busy = false;
+                if page.limit_accounts != accounts {
+                    page.limit_accounts = accounts;
+                    cx.notify();
+                }
                 page.next_refresh = Some(Instant::now() + Duration::from_secs(10));
                 if let Some(data) = data.filter(|_| root.refresh.revision == revision) {
                     page.merge_history_limits(&data.local.threads);
@@ -613,6 +651,7 @@ impl RootView {
         let show_thread_info = self.thread_limits_can_appear();
         let selected = (self.remote_selected.is_none() && show_thread_info)
             .then(|| self.list.selected_session()).flatten()
+            .filter(|session| self.thread_account_profile(session).is_none())
             .map(|session| (runtime_name(&session.agent), self.live.session_location(session)));
         let page = &mut self.usage_page;
         if !page.limit_cache_loaded {
@@ -620,7 +659,7 @@ impl RootView {
         }
         for location in &self.live.locations {
             for provider in &page.limit_providers {
-                if !page.limit_probes.iter().any(|probe| probe.matches(location, provider)) {
+                if !page.limit_probes.iter().any(|probe| probe.matches(location, provider, None)) {
                     page.limit_probes.push(LimitProbe::new(location.clone(), provider.clone()));
                 }
             }
@@ -631,14 +670,14 @@ impl RootView {
             match event {
                 LimitEvent::Observed(limit) => {
                     cache_changed |= page.limits.merge(
-                        None, &limit.location, limit.provider.as_str(), &limit.state,
+                        None, &limit.location, limit.provider.as_str(), limit.account.as_deref(), &limit.state,
                     );
                 }
-                LimitEvent::TurnCompleted { location, provider } => {
-                    if !page.limit_providers.contains(&provider) {
+                LimitEvent::TurnCompleted { location, provider, account } => {
+                    if account.is_some() || !page.limit_providers.contains(&provider) {
                         continue;
                     }
-                    if let Some(probe) = page.limit_probes.iter_mut().find(|probe| probe.matches(&location, &provider)) {
+                    if let Some(probe) = page.limit_probes.iter_mut().find(|probe| probe.matches(&location, &provider, account.as_deref())) {
                         probe.turn_pending = true;
                     } else {
                         let mut probe = LimitProbe::new(location, provider);
@@ -655,7 +694,7 @@ impl RootView {
             let fetching = probe.result.is_some();
             if let Some(state) = probe.finish(now) {
                 cache_changed |= page.limits.merge(
-                    None, &probe.location, probe.provider.as_str(), &state,
+                    None, &probe.location, probe.provider.as_str(), None, &state,
                 );
             }
             fetching_changed |= fetching && probe.result.is_none();
@@ -910,6 +949,7 @@ impl UsagePage {
         live: &'a LivePanel,
         location: &Location,
         provider: &str,
+        account: Option<&str>,
     ) -> Option<ThreadLimit<'a>> {
         let provider = if usage_history::is_agy(provider) { "agy" } else { provider };
         let cached = match host {
@@ -917,18 +957,21 @@ impl UsagePage {
             None => &self.limits.local,
         };
         let cached = cached.iter().find(|limit| {
-            limit.provider.as_str() == provider && same_limit_location(&limit.location, location)
+            limit.provider.as_str() == provider && limit.account.as_deref() == account
+                && same_limit_location(&limit.location, location)
         }).map(|limit| &limit.state);
         // The live aggregate has no location.
         let latest = (location == &Location::Native && native_limits_only(live)).then(|| {
-            live.usage.iter().find(|(id, _)| provider_label(id.as_str()) == provider_label(provider))
-                .map(|(_, state)| state)
+            live.usage.iter().find(|(id, profile, _)| {
+                (id.as_str() == provider || provider == "agy" && usage_history::is_agy(id.as_str()))
+                    && profile.as_deref() == account
+            }).map(|(_, _, state)| state)
         }).flatten();
         let (snapshot, at_ms) = cached.into_iter().chain(latest).filter_map(|state| match state {
             UsageState::Known { snapshot, at_ms } if !snapshot.windows.is_empty() => Some((snapshot, *at_ms)),
             _ => None,
         }).max_by_key(|(_, at_ms)| *at_ms)?;
-        let fetching = host.is_none() && self.limit_probes.iter().any(|probe| {
+        let fetching = account.is_none() && host.is_none() && self.limit_probes.iter().any(|probe| {
             probe.result.is_some() && probe.provider.as_str() == provider && same_limit_location(&probe.location, location)
         });
         Some(ThreadLimit { snapshot, at_ms, fetching })
@@ -938,7 +981,7 @@ impl UsagePage {
         for source in sources {
             if let Some(state) = source.usage.limits.as_ref() {
                 self.limit_cache_dirty |= self.limits.merge(
-                    source.remote.as_deref(), &source.location, &source.provider, state,
+                    source.remote.as_deref(), &source.location, &source.provider, source.account.as_deref(), state,
                 );
             }
         }
@@ -1908,23 +1951,41 @@ impl RootView {
         );
         let mut cards = Vec::new();
         for (host, limits) in hosts {
-            let mut limits: Vec<_> = limits.iter().collect();
-            limits.sort_by_key(|limit| {
+            let mut sorted: Vec<_> = limits.iter().collect();
+            sorted.sort_by_key(|limit| {
                 let distro = match &limit.location {
                     Location::Native => None,
-                    Location::Wsl { distro } => Some(distro.as_str()),
+                    Location::Wsl { distro } => Some(distro.to_ascii_lowercase()),
                 };
-                (distro, limit.provider.as_str())
+                (distro, limit.provider.as_str(), limit.account.as_deref())
             });
 
-            for limit in limits {
+            for limit in sorted {
                 let place = limit_place(host, &limit.location);
                 let probe = host.is_none().then(|| {
-                    page.limit_probes.iter().find(|probe| probe.matches(&limit.location, &limit.provider))
+                    page.limit_probes.iter().find(|probe| probe.matches(&limit.location, &limit.provider, limit.account.as_deref()))
                 }).flatten();
-                if let Some(card) = limit_card(place, limit, self.sidebar.now_ms, probe, now, theme) {
-                    cards.push(card.id(("usage-limit-card", cards.len()))
-                        .debug_selector(|| format!("usage-limit-card:{}", limit.provider.as_str())));
+                let accounts = host.is_none().then(|| page.limit_accounts.iter().find(|(location, provider, _)| {
+                    *provider == limit.provider && same_limit_location(location, &limit.location)
+                })).flatten().map(|(_, _, names)| names);
+                let multiple = accounts.is_some_and(|names| names.has_profiles) || limits.iter().any(|other| {
+                    other.provider == limit.provider && other.account != limit.account
+                        && same_limit_location(&other.location, &limit.location)
+                });
+                let provider = limit.provider.as_str();
+                let mut heading = provider_label(provider).to_owned();
+                if multiple || limit.account.is_some() {
+                    let empty = BTreeMap::new();
+                    let labels = accounts.map_or(&empty, |names| &names.labels);
+                    let account = account_profiles::display_name(labels, limit.account.as_deref());
+                    heading.push_str(&format!(" · {account}"));
+                }
+                if let Some(card) = limit_card(place, heading, limit, self.sidebar.now_ms, probe, now, theme) {
+                    let selector = match limit.account.as_deref() {
+                        Some(account) => format!("usage-limit-card:{provider}:{account}"),
+                        None => format!("usage-limit-card:{provider}"),
+                    };
+                    cards.push(card.id(("usage-limit-card", cards.len())).debug_selector(move || selector.clone()));
                 }
             }
         }
@@ -1945,25 +2006,31 @@ fn limit_place(host: Option<&str>, location: &Location) -> String {
 
 fn remote_limit_probes(live: &LivePanel) -> Vec<LocatedLimit> {
     let native_only = native_limits_only(live);
-    live.providers
-        .iter()
-        .filter_map(|provider| {
-            let location = match &provider.availability {
-                Availability::Ready { version } => version.strip_prefix("wsl:")
-                    .map_or(Location::Native, |distro| Location::Wsl { distro: distro.to_owned() }),
-                Availability::Broken { .. } => Location::Native,
-                Availability::Missing => return None,
-            };
-            // The remote aggregate has no location; only use it when its origin is unambiguous.
-            let state = if native_only && location == Location::Native {
-                live.usage.iter().find(|(id, _)| *id == provider.id)
-                    .map_or(UsageState::Unknown, |(_, state)| state.clone())
+    let mut limits: Vec<_> = live.providers.iter().filter_map(|provider| {
+        let location = match &provider.availability {
+            Availability::Ready { version } => version.strip_prefix("wsl:")
+                .map_or(Location::Native, |distro| Location::Wsl { distro: distro.to_owned() }),
+            Availability::Broken { .. } => Location::Native,
+            Availability::Missing => return None,
+        };
+        Some(LocatedLimit { location, provider: provider.id.clone(), account: None, state: UsageState::Unknown })
+    }).collect();
+    // The remote aggregate has no location; only use it when its origin is unambiguous.
+    if native_only {
+        for (provider, account, state) in &live.usage {
+            let Some(default) = limits.iter_mut().find(|limit| {
+                limit.account.is_none() && limit.location == Location::Native && limit.provider == *provider
+            }) else { continue };
+            if account.is_none() {
+                default.state = state.clone();
             } else {
-                UsageState::Unknown
-            };
-            Some(LocatedLimit { location, provider: provider.id.clone(), state })
-        })
-        .collect()
+                limits.push(LocatedLimit {
+                    location: Location::Native, provider: provider.clone(), account: account.clone(), state: state.clone(),
+                });
+            }
+        }
+    }
+    limits
 }
 
 fn native_limits_only(live: &LivePanel) -> bool {
@@ -1978,7 +2045,7 @@ fn same_limit_location(left: &Location, right: &Location) -> bool {
     }
 }
 
-pub(super) struct ThreadLimit<'a> {
+pub(crate) struct ThreadLimit<'a> {
     pub snapshot: &'a RateLimitSnapshot,
     at_ms: u64,
     fetching: bool,
@@ -2002,6 +2069,7 @@ impl ThreadLimit<'_> {
 
 fn limit_card(
     place: String,
+    heading: String,
     limit: &LocatedLimit,
     now_ms: u64,
     probe: Option<&LimitProbe>,
@@ -2035,7 +2103,7 @@ fn limit_card(
                             .children(crate::ui::provider_logo(provider, px(14.)))
                             .child(
                                 div().text_size(theme::TEXT_SM).font_weight(FontWeight::SEMIBOLD)
-                                    .child(provider_label(provider).to_owned()),
+                                    .child(heading),
                             ),
                     )
                     .child(limit_timestamp(*at_ms, now_ms, probe.is_some_and(|probe| probe.result.is_some()), theme)),
@@ -2095,7 +2163,7 @@ fn start_stale_limit_probes<'a>(
     for probe in probes {
         let state = limits
             .iter()
-            .find(|limit| probe.matches(&limit.location, &limit.provider))
+            .find(|limit| probe.matches(&limit.location, &limit.provider, limit.account.as_deref()))
             .map(|limit| &limit.state);
         if probe.turn_pending || limit_refresh_due(state, now_ms, interval) {
             probe.start(now, interval, |location, provider| run(location, provider));
@@ -2173,6 +2241,107 @@ mod limit_tests {
     use hisyocode_core::agent::{RateLimitSnapshot, ThreadEvent};
     use hisyocode_core::event_replay::ThreadMeta;
 
+    #[test]
+    fn claude_thread_limits_use_the_account_that_emitted_each_event() {
+        use crate::live::LocalAgent;
+        use hisyocode_core::agent::{AgentEvent, FakeAdapter, FakeRule, FakeScript, StartParams, ThreadId};
+        use hisyocode_core::session::{PermissionMode, TurnStatus};
+
+        let home = super::super::tests::temp_home("thread-limit-accounts");
+        let mut script = FakeScript::new("account-limits");
+        script.provider_id = Some("claude".into());
+        for (text, percent) in [("default", 23.), ("work", 84.)] {
+            let UsageState::Known { snapshot, .. } = known_limit(1, percent) else { unreachable!() };
+            script.rules.push(FakeRule {
+                text: text.into(), events: vec![AgentEvent::RateLimits { snapshot }],
+            });
+        }
+        let mut root = RootView::new();
+        root.term_base = Some(home.clone());
+        root.live = LivePanel::new(Box::new(LocalAgent::new(vec![Arc::new(FakeAdapter::new(script))])));
+        let supervisor = root.live.supervisor_handle().unwrap();
+        let feed = supervisor.limit_events();
+        let provider = ProviderId("claude".into());
+        let mut threads = Vec::new();
+        for (text, account) in [("default", None), ("work", Some("work"))] {
+            let id = supervisor.start(&provider, StartParams {
+                account_profile: account.map(str::to_owned), cwd: home.clone(),
+                additional_folders: Vec::new(), model: None, permission_mode: PermissionMode::Supervised,
+                initial_prompt: None, resume_native_id: None, service_tier: None,
+                fork_from_native_id: None, effort: None, location: Location::Native,
+            }).unwrap();
+            supervisor.send(&id, text).unwrap();
+            let LimitEvent::Observed(limit) = feed.recv_timeout(Duration::from_secs(2)).unwrap() else {
+                panic!("expected rate limits");
+            };
+            root.usage_page.limits.merge(None, &limit.location, "claude", limit.account.as_deref(), &limit.state);
+            let mut session = super::super::tests::session(&id.0, text, TurnStatus::Completed);
+            session.agent = AgentKind::Claude;
+            threads.push(session);
+        }
+        root.list = RootView::with_sessions(threads).list;
+        root.live.refresh();
+        for (index, expected) in [(0, 23.), (1, 84.)] {
+            root.list.select(index);
+            let header = root.thread_header_data();
+            assert_eq!(header.limits.unwrap().snapshot.windows[0].used_percent, expected);
+            assert!(header.usage.unwrap().lines.iter().any(|line| line.contains(&format!("残り {}%", 100. - expected))));
+        }
+
+        // The saved thread must resolve the same account without a live ThreadInfo.
+        let work = root.list.sessions.iter().find(|session| display_title(session) == "work").unwrap();
+        let key = ThreadKey::of(work);
+        let work_id = ThreadId(work.id.0.clone());
+        event_replay::save_meta(&home, &ThreadMeta {
+            account_profile: Some("work".into()), thread_id: work_id.0,
+            agent: "claude".into(), cwd: None, location: Some(Location::Native),
+            title: None, native_session_id: None, model: None, parent: None,
+        }).unwrap();
+        root.live.threads.clear();
+        root.select_key(&key);
+        assert_eq!(root.thread_header_data().limits.unwrap().snapshot.windows[0].used_percent, 84.);
+        root.usage_page.limits.local.retain(|limit| limit.account.is_none());
+        root.live.usage.retain(|(_, account, _)| account.is_none());
+        assert!(root.thread_header_data().limits.is_none());
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[gpui::test]
+    fn limits_tab_renders_one_card_for_each_claude_account(cx: &mut gpui::TestAppContext) {
+        use hisyocode_core::agent::{AgentEvent, ThreadId};
+        let home = super::super::tests::temp_home("usage-limit-accounts");
+        for (id, account, percent) in [("h-work", Some("work"), 84.), ("h-default", None, 23.)] {
+            let UsageState::Known { snapshot, .. } = known_limit(123, percent) else { unreachable!() };
+            let meta = ThreadMeta {
+                account_profile: account.map(str::to_owned), thread_id: id.into(),
+                agent: "claude".into(), cwd: None, location: Some(Location::Native),
+                title: None, native_session_id: None, model: None, parent: None,
+            };
+            event_replay::persist(&home, &ThreadEvent {
+                thread_id: ThreadId(id.into()), seq: 1, at_ms: 123,
+                event: AgentEvent::RateLimits { snapshot },
+            }, None).unwrap();
+            event_replay::save_meta(&home, &meta).unwrap();
+        }
+        let local = load_local(&home);
+        let (_, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::new();
+            root.usage_page.open = true;
+            root.usage_page.tab = Tab::Limits;
+            root.usage_page.busy = true;
+            root.usage_page.merge_history_limits(&local.threads);
+            root
+        });
+        cx.simulate_resize(size(px(1400.), px(720.)));
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        let default = cx.debug_bounds("usage-limit-card:claude").unwrap();
+        let work = cx.debug_bounds("usage-limit-card:claude:work").unwrap();
+        assert!(default.right() <= work.left());
+        assert!(default.contains(&cx.debug_bounds("limit-window-週間-23.0%").unwrap().center()));
+        assert!(work.contains(&cx.debug_bounds("limit-window-週間-84.0%").unwrap().center()));
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
     #[gpui::test]
     fn thread_info_usage_uses_the_selected_provider_and_location(cx: &mut gpui::TestAppContext) {
         use hisyocode_core::session::TurnStatus;
@@ -2188,7 +2357,7 @@ mod limit_tests {
             root.fill.prefs.thread_info.visible = false;
             let now = 1_800_000_000_000;
             root.sidebar.now_ms = now;
-            root.usage_page.limits.merge(None, &Location::Native, "claude", &known_limit(now, 98.));
+            root.usage_page.limits.merge(None, &Location::Native, "claude", None, &known_limit(now, 98.));
             let mut probe = LimitProbe::new(location, ProviderId("claude".into()));
             probe.result = Some(rx);
             root.usage_page.limit_probes.push(probe);
@@ -2226,7 +2395,7 @@ mod limit_tests {
                 at_ms: now - 4 * 60_000,
             };
             let location = Location::Wsl { distro: "ubuntu".into() };
-            root.usage_page.limits.merge(None, &location, "claude", &cached);
+            root.usage_page.limits.merge(None, &location, "claude", None, &cached);
             cx.notify();
         });
         draw(cx);
@@ -2332,15 +2501,15 @@ mod limit_tests {
                 }
             }
             let (session, usage) = usage_history::from_events(id, Some(&meta), &records, 0);
-            local.threads.push(Source::from_session(&session, ThreadKey(id.into()), Arc::new(usage)));
+            local.threads.push(Source::from_session(&session, ThreadKey(id.into()), Arc::new(usage), None));
         }
         let cached = known_limit(4, 31.);
-        page.limits.merge(None, &ubuntu, "codex", &cached);
-        page.limits.merge(None, &debian, "claude", &UsageState::Unknown);
-        page.limits.merge(Some("remote"), &Location::Native, "codex", &cached);
+        page.limits.merge(None, &ubuntu, "codex", None, &cached);
+        page.limits.merge(None, &debian, "claude", None, &UsageState::Unknown);
+        page.limits.merge(Some("remote"), &Location::Native, "codex", None, &cached);
         page.merge_history_limits(&local.threads);
         // A failed live probe retains the latest known limit.
-        page.limits.merge(None, &ubuntu, "codex", &UsageState::Unknown);
+        page.limits.merge(None, &ubuntu, "codex", None, &UsageState::Unknown);
         let rows: Vec<_> = page.limits.local.iter().map(|limit| {
             let measured = match &limit.state {
                 UsageState::Known { snapshot, at_ms } => Some((*at_ms, snapshot.windows[0].used_percent)),
@@ -2355,7 +2524,7 @@ mod limit_tests {
         ]);
         assert_eq!(page.limits.remotes["remote"][0].state, cached);
         let probed = known_limit(10, 72.);
-        assert!(page.limits.merge(None, &ubuntu, "codex", &probed));
+        assert!(page.limits.merge(None, &ubuntu, "codex", None, &probed));
         assert_eq!(page.limits.local[0].state, probed);
     }
 
@@ -2383,7 +2552,7 @@ mod limit_tests {
         let (wsl_tx, wsl_rx) = mpsc::channel();
         native.start(start, LIMIT_BACKGROUND_INTERVAL, |_, _| native_rx);
         wsl.start(start, LIMIT_BACKGROUND_INTERVAL, |_, _| wsl_rx);
-        assert!(wsl.matches(&Location::Wsl { distro: "ubuntu".into() }, &ProviderId("agy".into())));
+        assert!(wsl.matches(&Location::Wsl { distro: "ubuntu".into() }, &ProviderId("agy".into()), None));
         let value = known_limit(9, 35.);
         native_tx.send(Ok(Some(value.clone()))).unwrap();
         assert_eq!(native.finish(start + Duration::from_secs(1)), Some(value));
@@ -2536,7 +2705,7 @@ mod limit_tests {
         let home = super::super::tests::temp_home("usage-limit");
         let mut limits = LimitCache::default();
         let cached = known_limit(1_000, 32.);
-        limits.merge(None, &Location::Native, "codex", &cached);
+        limits.merge(None, &Location::Native, "codex", None, &cached);
         limits.save(&home).unwrap();
 
         let clock = cx.executor().now();
@@ -2557,7 +2726,7 @@ mod limit_tests {
             assert_eq!(page.limits.local[0].state, cached);
             let now_ms = 1_800_000_000_000;
             let fresh = known_limit(now_ms - 30_000, 22.);
-            page.limits.merge(None, &Location::Native, "agy", &fresh);
+            page.limits.merge(None, &Location::Native, "agy", None, &fresh);
             page.limit_probes = vec![
                 LimitProbe::new(Location::Native, ProviderId("codex".into())),
                 LimitProbe::new(Location::Native, ProviderId("agy".into())),
@@ -2576,7 +2745,7 @@ mod limit_tests {
             );
             assert!(page.limit_probes[0].result.is_some());
             assert!(page.limit_probes[1].result.is_none());
-            page.limits.merge(None, &Location::Native, "claude", &UsageState::Unknown);
+            page.limits.merge(None, &Location::Native, "claude", None, &UsageState::Unknown);
             cx.notify();
         });
         cx.update(|window, cx| window.draw(cx).clear());

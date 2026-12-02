@@ -238,7 +238,7 @@ impl LimitCache {
     }
 
     /// Returns true when the persisted observation changes. Unknown results only affect the UI.
-    pub fn merge(&mut self, remote: Option<&str>, location: &Location, provider: &str, state: &UsageState) -> bool {
+    pub fn merge(&mut self, remote: Option<&str>, location: &Location, provider: &str, account: Option<&str>, state: &UsageState) -> bool {
         let limits = match remote {
             Some(host) => self.remotes.entry(host.to_owned()).or_default(),
             None => &mut self.local,
@@ -246,7 +246,7 @@ impl LimitCache {
         let provider = if provider == "antigravity" { "agy" } else { provider };
         let at = limit_time(state);
         let current = limits.iter_mut().find(|limit| {
-            limit.provider.as_str() == provider && match (&limit.location, location) {
+            limit.provider.as_str() == provider && limit.account.as_deref() == account && match (&limit.location, location) {
                 (Location::Wsl { distro: saved }, Location::Wsl { distro }) => saved.eq_ignore_ascii_case(distro),
                 (saved, location) => saved == location,
             }
@@ -257,6 +257,7 @@ impl LimitCache {
             None => limits.push(LocatedLimit {
                 location: location.clone(),
                 provider: ProviderId(provider.to_owned()),
+                account: account.map(str::to_owned),
                 state: if at.is_some() { state.clone() } else { UsageState::Unknown },
             }),
         }

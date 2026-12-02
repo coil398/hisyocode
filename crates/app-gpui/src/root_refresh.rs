@@ -945,8 +945,8 @@ impl RootView {
                     // timestamps and model stamps maintained by the incremental replay.
                     let history = if session.parent.is_some() {
                         usage_view::load_thread_usage(&home, &session.id.0).ok()
-                            .filter(|(replayed, _)| session.usage == replayed.usage)
-                            .map(|(_, history)| history)
+                            .filter(|(replayed, _, _)| session.usage == replayed.usage)
+                            .map(|(_, history, _)| history)
                     } else {
                         replay_usage
                     };

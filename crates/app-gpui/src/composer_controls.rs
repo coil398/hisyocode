@@ -1268,6 +1268,7 @@ impl RootView {
         let client = self.live.client();
         let target = name.clone();
         let label = self.account_label(account.provider.as_str(), name.as_deref());
+        let key = self.selected_key();
         self.serial_command("thread.account", move || {
             let supervisor = client.supervisor_handle().ok_or("このスレッドはアプリから操作できません")?;
             supervisor.switch_account(&account.thread, target.clone(), || {
@@ -1283,17 +1284,24 @@ impl RootView {
                 meta.account_profile = target.clone();
                 hisyocode_core::event_replay::save_meta(&base, &meta)
             })?;
-            if account.provider.as_str() == "claude" {
+            let remembered = if account.provider.as_str() == "claude" {
                 hisyocode_core::account_profiles::remember_claude(
                     &hisyocode_core::sys::home_dir(), &account.location, target.as_deref(),
-                )?;
-            }
-            Ok(account.thread)
+                )
+            } else {
+                Ok(())
+            };
+            Ok((account.thread, remembered))
         }, move |root, result| {
-            let thread = result?;
+            let (thread, remembered) = result?;
+            root.live.update_thread_account(&thread, name.clone());
+            if let Some(key) = key {
+                root.thread_accounts.insert(key, name.clone());
+            }
             if let Some(account) = root.picker.thread_account.as_mut().filter(|account| account.thread == thread) {
                 account.current = name.clone();
             }
+            remembered?;
             root.fill.note(format!("「{label}」で続ける"));
             Ok(())
         })
@@ -2533,6 +2541,9 @@ pub(super) fn supports_ultracode(provider: &str, model: &Model) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 前回の Claude アカウントはテスト間で共有するホームに保存されるので、選び直すテストは順に流す。
+    static CLAUDE_ACCOUNT_CHOICE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     use hisyocode_core::agent::FakeScript;
     use hisyocode_core::model_catalog::{ModelList, ModelState};
 
@@ -2756,6 +2767,7 @@ mod tests {
 
     #[gpui::test]
     fn account_profile_picker_sets_launch_and_saved_thread(cx: &mut gpui::TestAppContext) {
+        let _choice = CLAUDE_ACCOUNT_CHOICE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         for (provider_name, selector) in [("codex", "codex-profile-2"), ("claude", "claude-profile-2")] {
             let home = hisyocode_core::sys::home_dir();
             let profiles = home.join(".hisyocode").join(format!("{provider_name}-profiles"));
@@ -2852,6 +2864,7 @@ mod tests {
 
     #[gpui::test]
     fn account_picker_moves_an_existing_conversation_to_another_account(cx: &mut gpui::TestAppContext) {
+        let _choice = CLAUDE_ACCOUNT_CHOICE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         use hisyocode_core::session::AgentKind;
         let home = hisyocode_core::sys::home_dir();
         let profiles = home.join(".hisyocode/claude-profiles");

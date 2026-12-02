@@ -2906,7 +2906,8 @@ mod tests {
     #[test]
     fn launch_spec_invokes_claude_on_native() {
         let spec = launch_spec(&sample_start("/tmp/example"), None, &Default::default(), None, HostOs::current()).unwrap();
-        assert_eq!(spec.program, "claude");
+        // Mac は PATH か ~/.local/bin で見つけた claude を絶対パスで起動する。
+        assert_eq!(std::path::Path::new(&spec.program).file_name().and_then(|name| name.to_str()), Some("claude"));
         assert_eq!(spec.args[0], "-p");
         assert_eq!(
             spec.cwd.as_deref(),

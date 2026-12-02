@@ -556,6 +556,7 @@ pub struct RootView {
     new_thread: FreshThread,
     pub settings: Settings,
     usage_page: usage_view::UsagePage,
+    thread_accounts: BTreeMap<ThreadKey, Option<String>>,
     resources: resources_view::ResourcesView,
     pub fanout_models: String,
     pub export_dest: Option<std::path::PathBuf>,
@@ -853,6 +854,7 @@ impl RootView {
             term_base: None,
             new_thread: FreshThread::default(),
             settings,
+            thread_accounts: BTreeMap::new(),
             usage_page: usage_view::UsagePage::with_tab(usage_tab),
             resources: Default::default(),
             fanout_models: String::new(),
@@ -2064,6 +2066,7 @@ impl RootView {
             self.reveal_sidebar_selection.set(true);
             self.remote_selected = None;
             self.list.select(index);
+            self.load_thread_account_profile(key);
             self.reveal_thread_in_sidebar(key, self.list.sessions[index].parent.is_some());
             self.live.selected_thread = self.live.threads.iter()
                 .position(|thread| thread.thread_id.0 == self.list.sessions[index].id.0);
@@ -6989,12 +6992,42 @@ impl RootView {
         }
     }
 
+    fn load_thread_account_profile(&mut self, key: &ThreadKey) {
+        let Some(session) = self.sidebar_session(key) else { return };
+        if !hisyocode_core::account_profiles::supported(session_list::runtime_name(&session.agent))
+            || self.live.thread_info(&session.id.0).is_some()
+        {
+            return;
+        }
+        let home = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
+        let account = hisyocode_core::event_replay::load_meta(&home, &session.id.0)
+            .or_else(|| hisyocode_core::event_replay::thread_id_for(&home, &session.id.0)
+                .and_then(|id| hisyocode_core::event_replay::load_meta(&home, &id)))
+            .and_then(|meta| meta.account_profile);
+        self.thread_accounts.insert(key.clone(), account);
+    }
+
+    fn thread_account_profile(&self, session: &Session) -> Option<&str> {
+        self.live.thread_info(&session.id.0).map_or_else(
+            || self.thread_accounts.get(&ThreadKey::of(session)).and_then(|account| account.as_deref()),
+            |info| info.account_profile.as_deref(),
+        )
+    }
+
+    pub(crate) fn local_thread_limit(&self, session: &Session) -> Option<usage_view::ThreadLimit<'_>> {
+        let location = self.live.session_location(session);
+        let provider = session_list::runtime_name(&session.agent);
+        self.usage_page.thread_limit(None, &self.live, &location, provider, self.thread_account_profile(session))
+    }
+
     fn thread_header_data(&self) -> ThreadHeaderData<'_> {
         let remote = self.selected_remote();
         let session = self.transcript_session();
+        let remote_info = remote.and_then(|(remote, thread)| {
+            remote.panel.threads.iter().find(|info| &info.thread_id == thread)
+        });
         let live = match remote {
-            Some((remote, thread)) if remote.connected() => remote.panel.threads.iter().find(|info| &info.thread_id == thread),
-            Some(_) => None,
+            Some((remote, _)) => remote_info.filter(|_| remote.connected()),
             None => session.and_then(|session| self.live.thread_info(&session.id.0)),
         };
         let agent = session.map(|session| {
@@ -7003,14 +7036,15 @@ impl RootView {
             let id = info.provider.as_str();
             (id, crate::live::provider_label(id).to_owned())
         }));
-        let location = live.map(|info| &info.location)
-            .or_else(|| session.and_then(|session| session.location.as_ref()));
-        let limits = agent.as_ref().and_then(|(provider, _)| {
-            let (host, panel) = remote.map_or((None, &self.live), |(remote, _)| {
-                (Some(remote.remote.id.as_str()), &remote.panel)
-            });
-            self.usage_page.thread_limit(host, panel, location.unwrap_or(&Location::Native), provider)
-        });
+        let limits = match remote {
+            Some((remote, _)) => remote_info.and_then(|info| {
+                self.usage_page.thread_limit(
+                    Some(&remote.remote.id), &remote.panel, &info.location,
+                    info.provider.as_str(), info.account_profile.as_deref(),
+                )
+            }),
+            None => session.and_then(|session| self.local_thread_limit(session)),
+        };
         let usage = session.map(|session| self.thread_header_usage(session, remote, limits.as_ref().map(|limit| limit.snapshot)));
         ThreadHeaderData { session, remote, live, agent, limits, usage }
     }
@@ -9946,7 +9980,7 @@ mod tests {
             });
             let mut root = RootView::with_sessions(vec![row]);
             root.list.select(0);
-            root.live.usage = vec![(ProviderId("claude".into()), UsageState::Known {
+            root.live.usage = vec![(ProviderId("claude".into()), None, UsageState::Known {
                 snapshot: RateLimitSnapshot {
                     windows: vec![
                         RateWindow {
@@ -10452,7 +10486,7 @@ mod tests {
             let mut root = RootView::with_sessions(vec![row]);
             root.list.select(0);
             root.fill.sidebar.width = 280;
-            root.live.usage = vec![(ProviderId("codex".into()), UsageState::Known {
+            root.live.usage = vec![(ProviderId("codex".into()), None, UsageState::Known {
                 snapshot: RateLimitSnapshot {
                     windows: vec![RateWindow {
                         label: "5 時間".into(), used_percent: 79.0, window_minutes: Some(300), resets_at_ms: None,
@@ -10484,7 +10518,7 @@ mod tests {
         assert!(cx.debug_bounds("thread-rate-limit").is_none());
 
         view.update(cx, |root, cx| {
-            let UsageState::Known { snapshot, .. } = &mut root.live.usage[0].1 else { unreachable!() };
+            let UsageState::Known { snapshot, .. } = &mut root.live.usage[0].2 else { unreachable!() };
             snapshot.windows[0].used_percent = 80.0;
             cx.notify();
         });
@@ -14802,6 +14836,7 @@ mod tests {
 
     fn completion_thread(id: &str, provider: &str, commands: Vec<SlashCommand>) -> ThreadInfo {
         ThreadInfo {
+            account_profile: None,
             thread_id: ThreadId(id.into()),
             provider: ProviderId(provider.into()),
             native_session_id: None,

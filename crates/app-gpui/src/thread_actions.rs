@@ -79,7 +79,7 @@ impl RootView {
                     ("thread.snoozeUntilReset", "上限リセットまでスヌーズ"),
                 ]);
             }
-            if self.live.usage.iter().any(|(_, state)| matches!(state, hisyocode_core::agent::UsageState::Known { .. })) {
+            if self.sidebar_session(key).and_then(|session| self.local_thread_limit(session)).is_some() {
                 menu.other.push(("thread.resumeAtReset", "リセット後に再開"));
             }
             menu.other.push(if meta.is_some_and(|meta| meta.auto_settle == AutoSettle::Never) {
@@ -235,6 +235,9 @@ impl RootView {
     }
 
     pub(super) fn show_thread_context(&mut self, key: ThreadKey, position: Point<Pixels>) {
+        if !key.0.starts_with('@') {
+            self.load_thread_account_profile(&key);
+        }
         self.show_sidebar_context(SidebarContext::Thread(key), position);
     }
 

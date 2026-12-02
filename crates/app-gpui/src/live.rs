@@ -84,7 +84,7 @@ pub trait AgentClient: Send + Sync {
     fn stop(&self, thread_id: &ThreadId) -> Result<(), String>;
     fn interrupt(&self, thread_id: &ThreadId) -> Result<(), String>;
     fn list(&self) -> Result<Vec<ThreadInfo>, String>;
-    fn usage(&self) -> Result<Vec<(ProviderId, UsageState)>, String>;
+    fn usage(&self) -> Result<Vec<(ProviderId, Option<String>, UsageState)>, String>;
     fn events_since(&self, thread_id: &ThreadId, since: u64) -> Result<EventWindow, String>;
 }
 
@@ -231,7 +231,7 @@ impl AgentClient for LocalAgent {
         Ok(self.supervisor.list())
     }
 
-    fn usage(&self) -> Result<Vec<(ProviderId, UsageState)>, String> {
+    fn usage(&self) -> Result<Vec<(ProviderId, Option<String>, UsageState)>, String> {
         Ok(self.supervisor.usage())
     }
 
@@ -274,8 +274,13 @@ pub fn usage_label(state: &UsageState) -> String {
     }
 }
 
-pub fn usage_line(provider: &ProviderId, state: &UsageState) -> String {
-    format!("{} {}", provider_label(&provider.0), usage_label(state))
+pub fn usage_line(provider: &ProviderId, account: Option<&str>, state: &UsageState) -> String {
+    let provider = provider_label(provider.as_str());
+    let usage = usage_label(state);
+    match account {
+        Some(account) => format!("{provider} · {account} {usage}"),
+        None => format!("{provider} {usage}"),
+    }
 }
 
 pub fn context_window_max(context: Option<&ContextWindow>, model: Option<&str>) -> Option<u64> {
@@ -343,7 +348,7 @@ pub(crate) struct LivePoll {
 
 pub(crate) struct LiveSnapshot {
     threads: Result<Vec<ThreadInfo>, String>,
-    usage: Result<Vec<(ProviderId, UsageState)>, String>,
+    usage: Result<Vec<(ProviderId, Option<String>, UsageState)>, String>,
     pending: Vec<(ThreadId, ApprovalRequest)>,
     revision: u64,
 }
@@ -383,7 +388,7 @@ pub struct LivePanel {
     pub draft: String,
     pub selected_thread: Option<usize>,
     pub threads: Vec<ThreadInfo>,
-    pub usage: Vec<(ProviderId, UsageState)>,
+    pub usage: Vec<(ProviderId, Option<String>, UsageState)>,
     pub pending: Vec<(ThreadId, ApprovalRequest)>,
     pub last_error: Option<String>,
     notify_enabled: bool,
@@ -461,7 +466,7 @@ impl LivePanel {
     pub fn usage_lines(&self) -> Vec<String> {
         self.usage
             .iter()
-            .map(|(provider, state)| usage_line(provider, state))
+            .map(|(provider, account, state)| usage_line(provider, account.as_deref(), state))
             .collect()
     }
 
@@ -829,6 +834,13 @@ impl LivePanel {
         self.client.clone()
     }
 
+    pub(super) fn update_thread_account(&mut self, id: &ThreadId, account: Option<String>) {
+        if let Some(thread) = self.threads.iter_mut().find(|thread| &thread.thread_id == id) {
+            thread.account_profile = account;
+            self.refresh_revision += 1;
+        }
+    }
+
     pub(crate) fn begin_poll(&self) -> LivePoll {
         LivePoll { client: self.client.clone(), threads: self.threads.clone(), revision: self.refresh_revision }
     }
@@ -915,8 +927,8 @@ impl LivePanel {
         let known_usage: Vec<String> = self
             .usage
             .iter()
-            .filter(|(_, state)| !matches!(state, UsageState::Unknown))
-            .map(|(provider, state)| usage_line(provider, state))
+            .filter(|(_, _, state)| !matches!(state, UsageState::Unknown))
+            .map(|(provider, account, state)| usage_line(provider, account.as_deref(), state))
             .collect();
         if self.threads.is_empty() && known_usage.is_empty() && self.last_error.is_none() {
             return div().id("live-idle").into_any();
@@ -1166,7 +1178,7 @@ pub(crate) mod tests {
     fn usage_unknown_is_fumei() {
         assert_eq!(usage_label(&UsageState::Unknown), "不明");
         assert_eq!(
-            usage_line(&ProviderId("fake".into()), &UsageState::Unknown),
+            usage_line(&ProviderId("fake".into()), None, &UsageState::Unknown),
             "fake 不明"
         );
     }
@@ -1188,8 +1200,8 @@ pub(crate) mod tests {
                 _ => None,
             });
             if let (Some(usage), Some(context)) = (usage, context) {
-                if matches!(panel.usage.first().map(|(_, state)| state), Some(UsageState::Known { .. })) {
-                    break thread_usage_rows(&usage, Some(&context), Some("claude-sonnet-4-6"), &panel.usage[0].1, None);
+                if matches!(panel.usage.first().map(|(_, _, state)| state), Some(UsageState::Known { .. })) {
+                    break thread_usage_rows(&usage, Some(&context), Some("claude-sonnet-4-6"), &panel.usage[0].2, None);
                 }
             }
             if Instant::now() >= deadline { panic!("usage events missing: {:?}", window.events); }

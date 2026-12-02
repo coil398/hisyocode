@@ -584,16 +584,18 @@ fn usage(supervisor: &Supervisor, id: String) -> RpcResponse {
     json_ok(id, usage_body(supervisor.usage()))
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct UsageRow {
     provider: ProviderId,
+    #[serde(default)]
+    account: Option<String>,
     state: UsageState,
 }
 
-fn usage_body(rows: Vec<(ProviderId, UsageState)>) -> Vec<UsageRow> {
+fn usage_body(rows: Vec<(ProviderId, Option<String>, UsageState)>) -> Vec<UsageRow> {
     rows.into_iter()
-        .map(|(provider, state)| UsageRow { provider, state })
+        .map(|(provider, account, state)| UsageRow { provider, account, state })
         .collect()
 }
 
