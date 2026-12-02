@@ -313,11 +313,11 @@ impl RootView {
                     .child(
                         crate::ui::button_shell("composer-model", ButtonVariant::Ghost, false, true, theme)
                         .h(CONTROL_SM_H).px(SP_2)
-                        .tooltip(crate::theme::tooltip({
+                        .tooltip(crate::theme::trigger_tooltip({
                             let label = provider_label
                                 .map_or_else(|| model_trigger.clone(), |provider| format!("{provider} · {model_label}"));
                             if ultracode { format!("{label} · ultracode") } else { label }
-                        }))
+                        }, "composer-model"))
                         .debug_selector(|| "composer-model".into())
                         .min_w_0()
                         .max_w(px(if compact { 174. } else { 252. }))
@@ -398,7 +398,7 @@ impl RootView {
                 )
             })
             .child(
-                icon_button(
+                crate::ui::command_icon_button(
                     "stash-btn",
                     if restore_stash { Icon::ArrowUp } else { Icon::ArrowDown },
                     if restore_stash {
@@ -406,6 +406,7 @@ impl RootView {
                     } else {
                         "入力を退避"
                     },
+                    "composer.stash",
                     ButtonVariant::Ghost, restore_stash, true, theme,
                 )
                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {

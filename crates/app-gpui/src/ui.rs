@@ -83,6 +83,7 @@ lucide_icons! {
     Pencil => "pencil",
     PanelRight => "panel-right",
     Plus => "plus",
+    Quote => "quote",
     RefreshCw => "refresh-cw",
     Search => "search",
     Send => "send",
@@ -219,6 +220,43 @@ pub fn icon_button(
     enabled: bool,
     theme: Theme,
 ) -> Stateful<Div> {
+    icon_button_with(id, glyph, theme::tooltip(tooltip.into()), variant, selected, enabled, theme)
+}
+
+/// ツールチップに、コマンドに割り当てたキーを「名前 · キー」で添えるアイコンボタン。
+pub fn command_icon_button(
+    id: impl Into<ElementId>,
+    glyph: Icon,
+    name: impl Into<SharedString>,
+    command: &'static str,
+    variant: ButtonVariant,
+    selected: bool,
+    enabled: bool,
+    theme: Theme,
+) -> Stateful<Div> {
+    icon_button_with(id, glyph, theme::command_tooltip(name.into(), command), variant, selected, enabled, theme)
+}
+
+/// ポップオーバーを開くアイコンボタン。開いている間はツールチップを出さない。
+pub fn trigger_icon_button(
+    id: &'static str,
+    glyph: Icon,
+    tooltip: impl Into<SharedString>,
+    open: bool,
+    theme: Theme,
+) -> Stateful<Div> {
+    icon_button_with(id, glyph, theme::trigger_tooltip(tooltip.into(), id), ButtonVariant::Ghost, open, true, theme)
+}
+
+fn icon_button_with(
+    id: impl Into<ElementId>,
+    glyph: Icon,
+    tooltip: impl Fn(&mut gpui::Window, &mut gpui::App) -> gpui::AnyView + 'static,
+    variant: ButtonVariant,
+    selected: bool,
+    enabled: bool,
+    theme: Theme,
+) -> Stateful<Div> {
     let color = match variant {
         _ if !enabled => theme.fg[2],
         ButtonVariant::Primary => theme.on_accent,
@@ -234,7 +272,7 @@ pub fn icon_button(
         .text_size(TEXT_XS)
         .text_color(rgb(color))
         .when(variant == ButtonVariant::Primary, |button| button.rounded_full())
-        .tooltip(theme::tooltip(tooltip.into()))
+        .tooltip(tooltip)
         .child(icon(glyph, px(16.), color))
 
 }

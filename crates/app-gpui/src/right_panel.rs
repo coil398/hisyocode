@@ -407,7 +407,7 @@ impl RootView {
         let tabs = strip.row(tabs).flex_1().min_w_0();
         let other = (!overflow.is_empty()).then(|| {
             let open = self.right_panel.overflow_open;
-            icon_button("right-panel-more", Icon::Ellipsis, "その他", ButtonVariant::Ghost, open, true, theme)
+            crate::ui::trigger_icon_button("right-panel-more", Icon::Ellipsis, "その他", open, theme)
                 .debug_selector(|| "right-panel-more".into())
                 .relative()
                 .tab_index(0)

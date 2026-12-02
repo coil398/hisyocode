@@ -755,10 +755,11 @@ impl RootView {
             "使用量".into(), self.usage_page.open);
         let update = self.sidebar_update(theme, cx).map(IntoElement::into_any_element);
         let inline_update = !collapsed && width >= f32::from(theme::SIDEBAR_FOOTER_INLINE_W);
-        let terminal = crate::ui::icon_button(
+        let terminal = crate::ui::command_icon_button(
             "sidebar-terminal",
             crate::ui::Icon::Terminal,
-            format!("ターミナル（全画面）  {}", crate::keys::plus_shift("T")),
+            "ターミナル（全画面）",
+            "terminal.fullscreen",
             crate::ui::ButtonVariant::Ghost,
             self.fullscreen_terminal(),
             true,

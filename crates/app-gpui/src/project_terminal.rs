@@ -787,9 +787,8 @@ impl RootView {
             return div().into_any_element();
         }
         let open = self.visible_project_terminal().is_some();
-        let label = format!("ターミナル  {}", crate::keys::plus("`"));
-        crate::ui::icon_button(
-            "project-terminal-toggle", crate::ui::Icon::Terminal, label,
+        crate::ui::command_icon_button(
+            "project-terminal-toggle", crate::ui::Icon::Terminal, "ターミナル", "terminal.toggle",
             crate::ui::ButtonVariant::Ghost, open, true, theme,
         )
             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {

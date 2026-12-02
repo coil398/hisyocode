@@ -83,6 +83,47 @@ impl PriceMemo {
     }
 }
 
+static PREFS: Mutex<Option<(Option<SystemTime>, Arc<ModelPrefs>)>> = Mutex::new(None);
+
+/// 設定ファイルが変わるまで読み直さない価格設定。
+fn prefs() -> Arc<ModelPrefs> {
+    let home = hisyocode_core::sys::home_dir();
+    let modified = std::fs::metadata(hisyocode_core::model_prefs::path(&home)).and_then(|meta| meta.modified()).ok();
+    let mut cache = PREFS.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some((_, prefs)) = cache.as_ref().filter(|(cached, _)| *cached == modified) {
+        return prefs.clone();
+    }
+    let prefs = Arc::new(hisyocode_core::model_prefs::load_from(&home));
+    *cache = Some((modified, prefs.clone()));
+    prefs
+}
+
+/// ターンの費用（USD）。料金が分からないリクエストが一つでもあれば出さない。
+pub(crate) fn turn_cost(session: &Session, turn: &hisyocode_core::session::Turn) -> Option<f64> {
+    let provider = crate::session_list::runtime_name(&session.agent);
+    if hisyocode_core::usage_history::is_agy(provider) {
+        return None;
+    }
+    let rates = rates();
+    let prefs = prefs();
+    let thread_tier = session.model.service_tier.as_deref().filter(|tier| {
+        matches!(*tier, "standard" | "default" | "fast" | "priority" | "ultrafast")
+    });
+    let mut total = 0.;
+    let mut any = false;
+    for (model, usage, reported, tier) in hisyocode_core::usage::turn_usage_parts(turn, session.model.model.as_deref()) {
+        if usage == hisyocode_core::session::TokenUsage::default() && reported.is_none() {
+            continue;
+        }
+        let quote = hisyocode_core::usage::quote_usage(
+            rates.as_deref(), model.unwrap_or("不明"), &usage, tier.or(thread_tier), &prefs, reported,
+        )?;
+        total += quote.usd;
+        any = true;
+    }
+    any.then_some(total)
+}
+
 pub(crate) fn rates() -> Option<Arc<Value>> {
     RATES.lock().unwrap_or_else(|error| error.into_inner()).clone()
 }
