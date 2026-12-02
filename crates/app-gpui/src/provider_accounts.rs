@@ -9,6 +9,12 @@ use super::{Focus, InputField, Location, PendingConfirm, RootView};
 use crate::settings::{control_button, Settings};
 use crate::theme::Theme;
 
+/// プロバイダー行の下に並ぶ子の行。親より小さく淡くし、区切り線を引く。
+fn child_row(row: gpui::Div, theme: Theme) -> gpui::Div {
+    row.text_size(crate::theme::TEXT_XS).text_color(gpui::rgb(theme.fg[1]))
+        .py(crate::theme::SP_2).border_t_1().border_color(gpui::rgb(theme.line))
+}
+
 #[derive(Clone, PartialEq, Eq)]
 struct Target {
     provider: String,
@@ -441,7 +447,7 @@ impl RootView {
             .flex()
             .flex_col()
             .when(form.is_none(), |accounts| {
-                accounts.child(crate::settings::setting_row(
+                accounts.child(child_row(crate::settings::setting_row(
                     "アカウント",
                     "",
                     control_button(
@@ -457,7 +463,7 @@ impl RootView {
                         },
                     )),
                     theme,
-                ))
+                ), theme))
             })
             .when(row.loading && row.entries.is_empty(), |accounts| {
                 accounts.child(
@@ -469,7 +475,7 @@ impl RootView {
             })
             .when(!row.entries.is_empty(), |accounts| {
                 let target = row.target.clone();
-                accounts.child(crate::settings::setting_row(
+                accounts.child(child_row(crate::settings::setting_row(
                     account_profiles::display_name(&row.labels, None),
                     "CLI で標準として使っているアカウント",
                     control_button("account-default-rename", "名前を変更", false, theme)
@@ -480,7 +486,7 @@ impl RootView {
                             }))
                         }),
                     theme,
-                ))
+                ), theme))
             })
             .children(row.entries.iter().map(|(name, auth)| {
                 let shown = account_profiles::display_name(&row.labels, Some(name));
@@ -506,7 +512,7 @@ impl RootView {
                     AuthState::Unauthenticated => "未ログイン",
                     AuthState::Unknown => "",
                 };
-                crate::settings::setting_row(
+                child_row(crate::settings::setting_row(
                     shown,
                     &folder,
                     div()
@@ -590,7 +596,7 @@ impl RootView {
                             },
                         )),
                     theme,
-                )
+                ), theme)
                 .id(SharedString::from(account_key))
             }))
             .when_some(form, |accounts, form| {
