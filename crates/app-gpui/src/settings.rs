@@ -134,6 +134,7 @@ pub struct Settings {
     link_url: Option<String>,
     port: Option<u16>,
     pub error: Option<String>,
+    pub listen_error: Option<String>,
     pub light: bool,
     theme_mode: ThemeMode,
     pub theme_preset: ThemePreset,
@@ -168,6 +169,7 @@ impl std::fmt::Debug for Settings {
             .field("addr", &self.addr)
             .field("link_url", &self.link_url.as_ref().map(|_| "[redacted]"))
             .field("error", &self.error)
+            .field("listen_error", &self.listen_error)
             .field("light", &self.light)
             .field("theme_preset", &self.theme_preset)
             .field("running", &self.server.is_some())
@@ -247,6 +249,7 @@ impl Settings {
             link_url: None,
             port: None,
             error: None,
+            listen_error: None,
             light: theme_mode == ThemeMode::Light,
             theme_mode,
             theme_preset,
@@ -425,7 +428,7 @@ impl Settings {
     pub(crate) fn restore_connection(&mut self, supervisor: Supervisor) {
         if self.connection.enabled {
             if let Err(error) = self.start(supervisor) {
-                self.error = Some(error);
+                self.listen_error = Some(error);
             }
         }
     }
@@ -492,6 +495,7 @@ impl Settings {
             }
         }).map_err(|error| error.to_string())?;
         self.error = None;
+        self.listen_error = None;
         self.status = "起動中…".into();
         self.server_transition = Some(ServerTransition::Starting { stop, serve, result });
         Ok(())
@@ -515,6 +519,7 @@ impl Settings {
             self.offer_own_mcp(started.port);
         }
         self.error = None;
+        self.listen_error = None;
         self.port = Some(started.port);
         self.lan_ips = started.ips;
         self.selected_lan = started.selected_lan;
@@ -579,7 +584,7 @@ impl Settings {
                             self.mcp.auth.clear_pending();
                             if error != "接続サーバーを停止しました" {
                                 self.phone_requested = false;
-                                self.error = Some(error);
+                                self.listen_error = Some(error);
                             }
                             self.finish_stop();
                         }
@@ -590,7 +595,7 @@ impl Settings {
                         Err(error) => {
                             self.status = "停止中".into();
                             self.phone_requested = false;
-                            self.error = Some(error);
+                            self.listen_error = Some(error);
                         }
                     }
                 }
@@ -621,7 +626,7 @@ impl Settings {
         if let Some(supervisor) = self.restart_after_stop.take() {
             if let Err(error) = self.start(supervisor) {
                 self.phone_requested = false;
-                self.error = Some(error);
+                self.listen_error = Some(error);
             }
         }
     }
@@ -707,6 +712,7 @@ impl Settings {
         self.port = None;
         self.addr = None;
         self.error = None;
+        self.listen_error = None;
     }
 
     fn server_toggle_on(&self) -> bool {
@@ -3275,6 +3281,11 @@ fn setting_value(label: impl Into<SharedString>, theme: Theme) -> gpui::Div {
 }
 
 fn connection_error(settings: &Settings, row: &str) -> Option<String> {
+    if let Some(error) = settings.listen_error.as_ref() {
+        if row == "listen-scope" || row == "phone-pair" {
+            return Some(error.clone());
+        }
+    }
     let error = settings.error.as_ref()?;
     let row_for_error = if error.contains("切り替え")
         || error.contains("ネットワーク")
@@ -3284,8 +3295,7 @@ fn connection_error(settings: &Settings, row: &str) -> Option<String> {
     } else {
         "phone-pair"
     };
-    let listen_failed = error.contains("使用中") || error.contains("起動できな") || error.contains("選んだ IP");
-    (row == row_for_error || (row == "listen-scope" && listen_failed)).then(|| error.clone())
+    (row == row_for_error).then(|| error.clone())
 }
 
 pub(crate) fn hint(label: impl Into<SharedString>, theme: Theme) -> gpui::Div {
@@ -3827,7 +3837,7 @@ mod tests {
         cx.update(|window, cx| window.draw(cx).clear());
         view.read_with(cx, |root, _| {
             assert!(!root.settings.phone_requested, "error={:?} status={}", root.settings.error, root.settings.status);
-            assert_eq!(root.settings.error.as_deref(), Some(format!("ポート {port} が使用中").as_str()));
+            assert_eq!(root.settings.listen_error.as_deref(), Some(format!("ポート {port} が使用中").as_str()));
         });
         assert!(cx.debug_bounds("settings-phone-error").is_some());
         assert!(cx.debug_bounds("settings-phone-invite").is_none());

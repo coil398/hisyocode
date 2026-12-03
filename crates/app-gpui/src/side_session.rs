@@ -17,13 +17,9 @@ const CONTEXT_CLOSE: &str = "</hisyocode-session-context>";
 
 /// 思考量の表示。共通の段階は日本語、プロバイダー固有の値はモデルの表示名。
 fn side_effort_label(model: &Model, id: &str) -> String {
-    match id {
-        "minimal" => "最小".into(),
-        "low" => "低".into(),
-        "medium" => "中".into(),
-        "high" => "高".into(),
-        "xhigh" => "最高".into(),
-        _ => model.effort_label(id).to_owned(),
+    match crate::root::composer_controls::parse_reasoning_effort(id.to_owned()) {
+        hisyocode_core::session::ReasoningEffort::Other(_) => model.effort_label(id).to_owned(),
+        known => crate::composer::effort_label(&known),
     }
 }
 
@@ -738,10 +734,10 @@ impl RootView {
         let allowed = hisyocode_core::mode_filter::allowed(
             hisyocode_core::mode_filter::declared_for(provider.as_str()).as_deref(),
         );
-        let permission_label = hisyocode_core::settings_catalog::permission_text(&values.permission).0;
+        let permission_label = crate::composer::permission_label(Some(provider.as_str()), &values.permission);
         let permission_rows = allowed.iter().enumerate().map(|(index, mode)| {
             let mode = mode.clone();
-            let label = hisyocode_core::settings_catalog::permission_text(&mode).0;
+            let label = crate::composer::permission_label(Some(provider.as_str()), &mode);
             crate::ui::menu_row(("side-permission", index), None, label, mode == values.permission, true, theme)
                 .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
                     root.set_side_permission(mode.clone());
@@ -1026,17 +1022,18 @@ mod tests {
     }
 
     #[gpui::test]
-    fn launcher_opens_the_floating_panel(cx: &mut gpui::TestAppContext) {
+    fn side_panel_flows_beside_the_conversation_and_folds_the_right_panel(cx: &mut gpui::TestAppContext) {
         let (view, cx) = cx.add_window_view(|_, _| fake_root());
-        cx.simulate_resize(gpui::size(px(1200.), px(800.)));
+        cx.simulate_resize(gpui::size(px(900.), px(800.)));
+        view.update(cx, |root, cx| {
+            root.toggle_side_session();
+            cx.notify();
+        });
         cx.update(crate::ui_diagnostics::draw_for_bounds);
-        let launcher = cx.debug_bounds("side-session-launcher").expect("launcher drawn");
-        assert!(launcher.origin.x > px(1100.) && launcher.origin.y > px(700.), "{launcher:?}");
-        assert!(cx.debug_bounds("side-session-panel").is_none());
-        cx.simulate_click(launcher.center(), gpui::Modifiers::none());
-        cx.update(crate::ui_diagnostics::draw_for_bounds);
-        assert!(view.read_with(cx, |root, _| root.side.open));
+        let widths = cx.update(|window, cx| view.read(cx).window_widths(window));
+        assert!(widths.side > 0. && widths.panel == 0.);
+        assert!(widths.conversation >= 300., "{}", widths.conversation);
         let panel = cx.debug_bounds("side-session-panel").expect("panel drawn");
-        assert!(panel.right() <= px(1200.) && panel.bottom() < launcher.top(), "{panel:?}");
+        assert!(panel.right() <= px(900.), "{panel:?}");
     }
 }

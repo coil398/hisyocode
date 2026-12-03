@@ -9440,7 +9440,7 @@ impl Render for RootView {
                             )
                         }))
                 )
-                    .when(widths.side > 0. && !widths.side_overlay, |row| {
+                    .when(widths.side > 0., |row| {
                         row.child(self.render_side_panel(widths.side, cx))
                     })
                     .when(widths.panel > 0., |row| {
@@ -9463,10 +9463,6 @@ impl Render for RootView {
                         row.child(panel)
                     }
                 })
-                    .when(widths.side > 0. && widths.side_overlay, |row| {
-                        row.child(div().absolute().top_0().bottom_0().right(px(widths.panel))
-                            .child(self.render_side_panel(widths.side, cx)))
-                    })
                     )
                     .when(terminal_visible, |area| area.child(self.render_project_terminal(window, cx)))
                 )
