@@ -286,8 +286,7 @@ fn match_metadata(session: &Session, query: &Query, store: Option<&MetaStore>) -
         .unwrap_or_default();
     let pr = store
         .and_then(|item| item.threads.get(&ThreadKey::of(session)))
-        .and_then(|meta| meta.pr.as_ref())
-        .map(pr_haystack)
+        .map(|meta| meta.links.iter().map(pr_haystack).collect::<Vec<_>>().join(" "))
         .unwrap_or_default();
     let fields = [
         (Field::Title, title.as_str()),
@@ -1225,14 +1224,15 @@ mod tests {
         hidden.cwd = Some(std::path::PathBuf::from("/tmp/example/secret"));
         let sessions = vec![by_pr, by_cwd, hidden];
         let mut store = MetaStore::default();
-        store.set_pr(
+        store.link(
             ThreadKey::of(&sessions[0]),
-            Some(PrLink {
+            PrLink {
+                kind: crate::prlink::LinkKind::Pr,
                 number: 12,
                 url: "https://github.com/example-repo/pull/12".into(),
                 title: Some("fix typo".into()),
                 state: crate::prlink::PrState::Open,
-            }),
+            },
             1,
         );
         store.delete(ThreadKey::of(&sessions[2]), 2);

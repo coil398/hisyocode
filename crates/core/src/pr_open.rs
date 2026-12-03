@@ -97,17 +97,102 @@ impl MergeMethod {
     }
 }
 
-pub fn create(cwd: &Path, title: &str, body: &str) -> Result<String, String> {
-    let project = crate::terminal::ProjectDirectory::new(cwd, Default::default())?;
-    create_in(&project, title, body)
+/// PR の宛先ブランチとドラフト指定。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CreateOptions {
+    pub base: Option<String>,
+    pub draft: bool,
 }
 
-pub fn create_in(project: &crate::terminal::ProjectDirectory, title: &str, body: &str) -> Result<String, String> {
+pub fn create(cwd: &Path, title: &str, body: &str) -> Result<String, String> {
+    let project = crate::terminal::ProjectDirectory::new(cwd, Default::default())?;
+    create_in(&project, title, body, &CreateOptions::default())
+}
+
+pub fn create_in(
+    project: &crate::terminal::ProjectDirectory,
+    title: &str,
+    body: &str,
+    options: &CreateOptions,
+) -> Result<String, String> {
     let title = title.trim();
     if title.is_empty() {
         return Err("タイトルが空".into());
     }
-    finish(run_project(project, &["pr", "create", "--title", title, "--body", body]), "PR を作りました", "PR を作れません")
+    let mut args = vec!["pr", "create", "--title", title, "--body", body];
+    if let Some(base) = options.base.as_deref().map(str::trim).filter(|base| !base.is_empty()) {
+        args.extend(["--base", base]);
+    }
+    if options.draft {
+        args.push("--draft");
+    }
+    finish(run_project(project, &args), "PR を作りました", "PR を作れません")
+}
+
+/// `origin/HEAD` が指すブランチ。分からなければ `main`。
+pub fn default_base(project: &crate::terminal::ProjectDirectory) -> String {
+    crate::project_git::git(project, &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"])
+        .ok()
+        .and_then(|out| {
+            let name = String::from_utf8_lossy(&out).trim().to_owned();
+            name.strip_prefix("origin/").map(str::to_owned)
+        })
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "main".into())
+}
+
+/// 文案の材料。宛先との差分だけを読み、リモートには触れない。`conversation` は呼び出し側が入れる。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DraftContext {
+    pub branch: String,
+    pub base: String,
+    pub log: String,
+    pub diff: String,
+    pub template: Option<String>,
+    pub conversation: String,
+}
+
+const DIFF_LIMIT: usize = 24 * 1024;
+
+pub fn draft_context(
+    project: &crate::terminal::ProjectDirectory,
+    base: &str,
+) -> Result<DraftContext, String> {
+    let git = |args: &[&str]| crate::project_git::git(project, args).map(|out| String::from_utf8_lossy(&out).into_owned());
+    let base = base.trim();
+    if base.is_empty() {
+        return Err("宛先ブランチが空".into());
+    }
+    if base.starts_with('-') {
+        return Err("宛先ブランチが正しくありません".into());
+    }
+    let remote = format!("origin/{base}");
+    let compare = if git(&["rev-parse", "--verify", "--quiet", &format!("{remote}^{{commit}}")]).is_ok() {
+        remote
+    } else {
+        base.to_owned()
+    };
+    let range = format!("{compare}...HEAD");
+    let branch = git(&["branch", "--show-current"])?.trim().to_owned();
+    let log = git(&["log", "--format=%s%n%b", "--no-merges", &range])?;
+    let mut diff = git(&["diff", "--stat", "--patch", &range])?;
+    if diff.len() > DIFF_LIMIT {
+        let mut end = DIFF_LIMIT;
+        while !diff.is_char_boundary(end) {
+            end -= 1;
+        }
+        diff.truncate(end);
+    }
+    if log.trim().is_empty() && diff.trim().is_empty() {
+        return Err("宛先との差分がありません".into());
+    }
+    let root = crate::project_files::filesystem_root(project)?;
+    let template = ["pull_request_template.md", "PULL_REQUEST_TEMPLATE.md"]
+        .iter()
+        .flat_map(|name| [root.join(".github").join(name), root.join(name)])
+        .find_map(|path| std::fs::read_to_string(path).ok())
+        .filter(|text| !text.trim().is_empty());
+    Ok(DraftContext { branch, base: base.to_owned(), log, diff, template, conversation: String::new() })
 }
 
 pub fn view(cwd: &Path) -> Result<PrView, String> {

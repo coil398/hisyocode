@@ -5,7 +5,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::session::{GitContext, Session};
-use crate::threads::{MetaStore, ThreadKey, Undo};
+use crate::threads::{MetaStore, ThreadKey};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -15,9 +15,19 @@ pub enum PrState {
     Closed,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LinkKind {
+    #[default]
+    Pr,
+    Issue,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PrLink {
+    #[serde(default)]
+    pub kind: LinkKind,
     pub number: u64,
     pub url: String,
     pub title: Option<String>,
@@ -33,10 +43,15 @@ pub fn view(cwd: &Path, url: Option<&str>, gh: &dyn Gh) -> Result<PrLink, String
     let mut args = vec!["pr", "view"];
     args.extend(url);
     args.extend(["--json", "number,url,title,state"]);
-    parse_view(&gh.run(cwd, &args)?)
+    parse_view(&gh.run(cwd, &args)?, LinkKind::Pr)
 }
 
-pub fn parse_view(raw: &str) -> Result<PrLink, String> {
+/// `gh issue view URL --json number,url,title,state`
+pub fn view_issue(cwd: &Path, url: &str, gh: &dyn Gh) -> Result<PrLink, String> {
+    parse_view(&gh.run(cwd, &["issue", "view", url, "--json", "number,url,title,state"])?, LinkKind::Issue)
+}
+
+pub fn parse_view(raw: &str, kind: LinkKind) -> Result<PrLink, String> {
     #[derive(Deserialize)]
     struct Raw {
         number: u64,
@@ -52,6 +67,7 @@ pub fn parse_view(raw: &str) -> Result<PrLink, String> {
         _ => PrState::Open,
     };
     Ok(PrLink {
+        kind,
         number: raw.number,
         url: raw.url,
         title: raw.title,
@@ -59,15 +75,8 @@ pub fn parse_view(raw: &str) -> Result<PrLink, String> {
     })
 }
 
-pub fn set_pr(store: &mut MetaStore, key: ThreadKey, pr: PrLink, now: u64) -> Undo {
-    store.set_pr(key, Some(pr), now)
-}
-
-pub fn clear_pr(store: &mut MetaStore, key: ThreadKey, now: u64) -> Undo {
-    store.set_pr(key, None, now)
-}
-
-/// `auto_link` が false なら新規リンクはしない。既にリンクがあるスレッドは状態だけ更新する。
+/// 現在のブランチの PR を足す。つないだ PR と Issue は状態だけ更新する。
+/// `auto_link` が false なら新規リンクはしない。
 pub fn refresh(
     sessions: &[Session],
     store: &mut MetaStore,
@@ -78,8 +87,9 @@ pub fn refresh(
     let mut updated = 0usize;
     for session in sessions {
         let key = ThreadKey::of(session);
-        let linked = store.threads.get(&key).and_then(|meta| meta.pr.clone());
-        if linked.is_none() && !auto_link {
+        let linked = store.threads.get(&key).map(|meta| meta.links.clone()).unwrap_or_default();
+        let unlinked = store.threads.get(&key).map(|meta| meta.unlinked.clone()).unwrap_or_default();
+        if linked.is_empty() && !auto_link {
             continue;
         }
         let Some(cwd) = session.cwd.as_deref().or_else(|| {
@@ -90,14 +100,26 @@ pub fn refresh(
         }) else {
             continue;
         };
-        let Ok(pr) = view(cwd, linked.as_ref().map(|pr| pr.url.as_str()), gh) else {
-            continue;
-        };
-        if linked.as_ref() == Some(&pr) {
-            continue;
+        for item in &linked {
+            let fresh = match item.kind {
+                LinkKind::Pr => view(cwd, Some(&item.url), gh),
+                LinkKind::Issue => view_issue(cwd, &item.url, gh),
+            };
+            if let Ok(fresh) = fresh {
+                if fresh != *item {
+                    store.link(key.clone(), fresh, now);
+                    updated += 1;
+                }
+            }
         }
-        store.set_pr(key, Some(pr), now);
-        updated += 1;
+        if auto_link {
+            if let Ok(branch) = view(cwd, None, gh) {
+                if !linked.iter().any(|item| item.url == branch.url) && !unlinked.contains(&branch.url) {
+                    store.link(key.clone(), branch, now);
+                    updated += 1;
+                }
+            }
+        }
     }
     updated
 }
@@ -195,6 +217,7 @@ mod tests {
     fn parse_view_reads_merged_state() {
         let pr = parse_view(
             r#"{"number":7,"url":"https://github.com/example-repo/app/pull/7","title":"fix","state":"MERGED"}"#,
+            LinkKind::Pr,
         )
         .unwrap();
         assert_eq!(pr.number, 7);
@@ -203,7 +226,7 @@ mod tests {
     }
 
     #[test]
-    fn refresh_links_only_when_enabled_and_follows_the_same_pr_after_branch_switch() {
+    fn refresh_links_only_when_enabled_and_keeps_every_linked_item_after_branch_switch() {
         let sessions = vec![session()];
         let mut store = MetaStore::default();
         let gh = FakeGh { branch_pr: 1 };
@@ -211,12 +234,21 @@ mod tests {
         assert!(store.threads.is_empty());
         assert_eq!(refresh(&sessions, &mut store, true, 11, &gh), 1);
         let key = ThreadKey::of(&sessions[0]);
-        assert_eq!(store.threads[&key].pr.as_ref().unwrap().number, 1);
-        assert_eq!(store.threads[&key].pr.as_ref().unwrap().state, PrState::Open);
+        assert_eq!(store.threads[&key].links.len(), 1);
+        assert_eq!(store.threads[&key].links[0].state, PrState::Open);
         let gh = FakeGh { branch_pr: 2 };
-        assert_eq!(refresh(&sessions, &mut store, false, 12, &gh), 1);
-        let pr = store.threads[&key].pr.as_ref().unwrap();
-        assert_eq!(pr.number, 1);
-        assert_eq!(pr.state, PrState::Merged);
+        assert_eq!(refresh(&sessions, &mut store, true, 12, &gh), 2);
+        let links = &store.threads[&key].links;
+        assert_eq!(links.len(), 2);
+        assert_eq!((links[0].number, links[0].state), (1, PrState::Merged));
+        assert_eq!(links[1].number, 2);
+        store.unlink(key.clone(), &links[0].url.clone(), 13);
+        assert_eq!(store.threads[&key].links.len(), 1);
+        assert_eq!(refresh(&sessions, &mut store, true, 14, &FakeGh { branch_pr: 2 }), 0);
+        let removed = store.threads[&key].links[0].url.clone();
+        store.unlink(key.clone(), &removed, 15);
+        assert!(store.threads[&key].links.is_empty());
+        assert_eq!(refresh(&sessions, &mut store, true, 16, &FakeGh { branch_pr: 2 }), 0);
+        assert!(store.threads[&key].links.is_empty());
     }
 }

@@ -92,9 +92,12 @@ pub struct ThreadMeta {
     /// hisyocode が作ったフォーク / 切替の親。
     #[serde(default)]
     pub parent: Option<ThreadKey>,
-    /// 手動または自動で付けた PR。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pr: Option<crate::prlink::PrLink>,
+    /// 手動または自動でつないだ PR と Issue。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<crate::prlink::PrLink>,
+    /// 手で外したつなぎの URL。自動のひも付けで戻さない。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unlinked: Vec<String>,
     /// 手でアーカイブを解除した時刻。自動アーカイブはここから数え直す。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kept_at: Option<Timestamp>,
@@ -116,7 +119,8 @@ impl Default for ThreadMeta {
             auto_settle: AutoSettle::Follow,
             changed_at: 0,
             parent: None,
-            pr: None,
+            links: Vec::new(),
+            unlinked: Vec::new(),
             kept_at: None,
         }
     }
@@ -190,13 +194,30 @@ impl MetaStore {
         })
     }
 
-    pub fn set_pr(&mut self, key: ThreadKey, pr: Option<crate::prlink::PrLink>, now: Timestamp) -> Undo {
+    /// 同じ URL のつなぎがあれば置き換え、なければ末尾に足す。
+    pub fn link(&mut self, key: ThreadKey, link: crate::prlink::PrLink, now: Timestamp) -> Undo {
         self.edit(key, now, |meta| {
-            if meta.pr == pr {
-                return false;
+            let forgot = meta.unlinked.len();
+            meta.unlinked.retain(|url| *url != link.url);
+            let forgot = meta.unlinked.len() != forgot;
+            match meta.links.iter_mut().find(|item| item.url == link.url) {
+                Some(item) if *item == link => return forgot,
+                Some(item) => *item = link,
+                None => meta.links.push(link),
             }
-            meta.pr = pr;
             true
+        })
+    }
+
+    pub fn unlink(&mut self, key: ThreadKey, url: &str, now: Timestamp) -> Undo {
+        self.edit(key, now, |meta| {
+            let before = meta.links.len();
+            meta.links.retain(|item| item.url != url);
+            let removed = meta.links.len() != before;
+            if removed && !meta.unlinked.iter().any(|item| item == url) {
+                meta.unlinked.push(url.to_owned());
+            }
+            removed
         })
     }
 
@@ -498,7 +519,8 @@ fn blank(meta: &ThreadMeta) -> bool {
         && meta.placement == Placement::Active
         && meta.auto_settle == AutoSettle::Follow
         && meta.parent.is_none()
-        && meta.pr.is_none()
+        && meta.links.is_empty()
+        && meta.unlinked.is_empty()
         && meta.kept_at.is_none()
 }
 
@@ -766,10 +788,10 @@ fn due(session: &Session, sessions: &[Session], store: &MetaStore, policy: AutoS
 }
 
 fn pr_merged(meta: Option<&ThreadMeta>) -> bool {
-    matches!(
-        meta.and_then(|item| item.pr.as_ref()).map(|pr| pr.state),
-        Some(crate::prlink::PrState::Merged)
-    )
+    use crate::prlink::{LinkKind, PrState};
+    let Some(meta) = meta else { return false };
+    let mut prs = meta.links.iter().filter(|link| link.kind == LinkKind::Pr).peekable();
+    prs.peek().is_some() && prs.all(|link| link.state == PrState::Merged)
 }
 
 fn idle_done(session: &Session, policy: AutoSettlePolicy, now: Timestamp) -> bool {
@@ -1634,14 +1656,15 @@ mod tests {
         session.updated_at = Some(now);
         let key = key_of(AgentKind::Codex, "pr");
         let mut store = MetaStore::default();
-        store.set_pr(
+        store.link(
             key.clone(),
-            Some(crate::prlink::PrLink {
+            crate::prlink::PrLink {
+                kind: crate::prlink::LinkKind::Pr,
                 number: 1,
                 url: "https://github.com/example-repo/app/pull/1".into(),
                 title: Some("fix".into()),
                 state: crate::prlink::PrState::Merged,
-            }),
+            },
             now,
         );
         let due = due_for_settle(&[session], &store, AutoSettlePolicy::default(), now);

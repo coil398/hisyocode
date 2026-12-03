@@ -242,6 +242,12 @@ mod right_panel;
 use right_panel::{PanelTab, RightPanel};
 #[path = "github_panel.rs"]
 mod github_panel;
+#[path = "github_review.rs"]
+mod github_review;
+#[path = "github_projects.rs"]
+mod github_projects;
+#[path = "tracker_panel.rs"]
+mod tracker_panel;
 #[path = "link_menu.rs"]
 mod link_menu;
 pub(crate) use link_menu::{DragLink, LinkItem};
@@ -294,6 +300,7 @@ pub enum Focus {
     BrowserAddress,
     DeviceText,
     IssueSearch,
+    GithubDraft,
     HermesPanel,
     LoginTerminal,
     Settings,
@@ -308,7 +315,7 @@ impl Focus {
             Self::Composer => "composer",
             Self::Palette => "palette",
             Self::Terminal | Self::LoginTerminal => "terminal",
-            Self::Files | Self::FileFilter | Self::BrowserAddress | Self::DeviceText | Self::IssueSearch => "files",
+            Self::Files | Self::FileFilter | Self::BrowserAddress | Self::DeviceText | Self::IssueSearch | Self::GithubDraft => "files",
             Self::HermesPanel => "hermes",
             Self::Settings => "settings",
             Self::Find => "find",
@@ -1193,6 +1200,9 @@ impl RootView {
         if let Some(result) = self.device_text_key(&normalized) {
             return result;
         }
+        if let Some(result) = self.github_draft_key(&normalized) {
+            return result;
+        }
         if let Some(result) = self.browser_address_key(&normalized) {
             return result;
         }
@@ -1810,6 +1820,7 @@ impl RootView {
             "project.addExclude" => self.add_project_exclude(),
             "diff.toggle" => self.toggle_panel_tab(PanelTab::Diff),
             "git.createBranch" => self.create_branch(),
+            "git.worktreeBase" => self.set_worktree_base(),
             "diff.comment" => self.add_diff_comment(),
             "diff.deleteComment" => self.delete_diff_comment(),
             "action.add" => self.add_project_action(),
@@ -1946,7 +1957,7 @@ impl RootView {
                 }
                 self.focus = match self.focus {
                     Focus::Composer | Focus::Terminal | Focus::LoginTerminal | Focus::Settings | Focus::Find | Focus::Side => Focus::List,
-                    Focus::List | Focus::Palette | Focus::Files | Focus::FileFilter | Focus::BrowserAddress | Focus::DeviceText | Focus::IssueSearch | Focus::HermesPanel => Focus::Composer,
+                    Focus::List | Focus::Palette | Focus::Files | Focus::FileFilter | Focus::BrowserAddress | Focus::DeviceText | Focus::IssueSearch | Focus::GithubDraft | Focus::HermesPanel => Focus::Composer,
                 };
                 Ok(())
             }
@@ -5542,7 +5553,7 @@ impl RootView {
         let title = self.palette_query();
         let draft = self.composer.draft.clone();
         self.manual_command("gh.pr.create",
-            move || hisyocode_core::pr_open::create_in(&project, &title, &draft), Self::report_pr)
+            move || hisyocode_core::pr_open::create_in(&project, &title, &draft, &Default::default()), Self::report_pr)
     }
 
     fn list_pr_stack(&mut self) -> Result<(), String> {
@@ -7862,11 +7873,12 @@ impl RootView {
             .when(remote.is_none(), |panel| {
                 let changes = visible(ThreadInfoItem::Changes);
                 let pr = changes.then(|| self.render_github_pr_status(theme, cx)).flatten();
+                let links = if changes { self.render_thread_links(theme, cx) } else { Vec::new() };
                 let branches = branches.filter(|_| changes);
-                if pr.is_none() && branches.is_none() && editor.is_none() {
+                if pr.is_none() && links.is_empty() && branches.is_none() && editor.is_none() {
                     return panel;
                 }
-                panel.child(div().flex().flex_wrap().gap_1().children(pr)
+                panel.child(div().flex().flex_wrap().gap_1().children(pr).children(links)
                     .when_some(branches, |row, branches| {
                         let label = if branches.changed == 0 { "差分".into() } else { format!("変更 {} 件", branches.changed) };
                         row.child(toolbar_button("thread-info-diff", &label, "差分を開く", theme)
@@ -8608,10 +8620,11 @@ impl RootView {
         };
         let mut chips: Vec<(String, String, String)> = Vec::new();
         let key = ThreadKey::of(session);
-        if let Some(pr) = self.sidebar.store.threads.get(&key).and_then(|meta| meta.pr.as_ref()) {
-            let label = format!("PR #{}", pr.number);
-            let value = if pr.url.is_empty() { label.clone() } else { pr.url.clone() };
-            chips.push(("chip-pr".into(), label, value));
+        for (index, link) in self.sidebar.store.threads.get(&key).map(|meta| meta.links.as_slice()).unwrap_or_default().iter().enumerate() {
+            let kind = if link.kind == hisyocode_core::prlink::LinkKind::Issue { "Issue" } else { "PR" };
+            let label = format!("{kind} #{}", link.number);
+            let value = if link.url.is_empty() { label.clone() } else { link.url.clone() };
+            chips.push((format!("chip-pr-{index}"), label, value));
         }
         if let Some(file) = self.file_view() {
             let name = file

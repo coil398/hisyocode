@@ -379,6 +379,7 @@ pub(crate) enum InputField {
     BrowserAddress,
     DeviceText,
     IssueSearch,
+    GithubDraft(&'static str),
     Side,
     Terminal,
 }
@@ -1251,15 +1252,15 @@ pub(crate) fn plugin_url_field(
 }
 
 fn field_display_text(field: InputField, text: &str, secret: bool) -> Cow<'_, str> {
+    let secret = secret
+        || match field {
+            InputField::NativePlugin(id, key) => super::plugin_host::native_plugin(id).is_some_and(|plugin| plugin.secret_field(key)),
+            InputField::GithubDraft(key) => key == "svc-secret",
+            _ => false,
+        };
     if secret {
         // Keep the layout's byte offsets aligned with the underlying selection.
         return Cow::Owned("*".repeat(text.len()));
-    }
-    if let InputField::NativePlugin(id, key) = field {
-        if super::plugin_host::native_plugin(id).is_some_and(|plugin| plugin.secret_field(key)) {
-            // Keep the layout's byte offsets aligned with the underlying selection.
-            return Cow::Owned("*".repeat(text.len()));
-        }
     }
     Cow::Borrowed(text)
 }
@@ -1307,7 +1308,7 @@ fn input_field_with_id(
     let left_filter = filter.map(str::to_owned);
     let right_filter = left_filter.clone();
     let entity = cx.entity();
-    let single_line = !matches!(field, InputField::Composer | InputField::Side);
+    let single_line = !matches!(field, InputField::Composer | InputField::Side | InputField::GithubDraft("pr-body" | "review-body" | "review-line"));
     let input_scroll = input.single_scroll.clone();
     let elem_id: SharedString = match filter.or(id_tag) {
         Some(tag) => format!("text-input-{field:?}-{tag}").into(),
@@ -1438,6 +1439,8 @@ impl RootView {
             Some(InputField::IssueSearch)
         } else if self.focus == Focus::DeviceText && self.panel_tab() == Some(super::PanelTab::Devices) {
             Some(InputField::DeviceText)
+        } else if self.focus == Focus::GithubDraft && self.github.editing.is_some() {
+            self.github.editing.map(InputField::GithubDraft)
         } else if self.focus == Focus::BrowserAddress {
             Some(InputField::BrowserAddress)
         } else if self.focus == Focus::FileFilter {
@@ -1701,6 +1704,7 @@ impl RootView {
             InputField::Find => &self.find.query,
             InputField::FileFilter => self.project_file_query(),
             InputField::IssueSearch => &self.github.search,
+            InputField::GithubDraft(key) => self.github.draft(key),
             InputField::Side => &self.side.draft,
             InputField::BrowserAddress => &self.right_panel.address,
             InputField::DeviceText => self.right_panel.device_text(),
@@ -1950,6 +1954,7 @@ impl RootView {
             InputField::BrowserAddress => self.right_panel.address = text,
             InputField::DeviceText => self.right_panel.set_device_text(text),
             InputField::IssueSearch => self.github.search = text,
+            InputField::GithubDraft(key) => self.github.set_draft(key, text),
             InputField::Side => self.side.draft = text,
             InputField::Folder | InputField::Model => self.set_picker_query(text),
             InputField::WorkspaceName => {
@@ -1999,6 +2004,7 @@ impl RootView {
             InputField::Find => self.focus = Focus::Find,
             InputField::FileFilter => self.focus_file_filter(),
             InputField::IssueSearch => self.focus = Focus::IssueSearch,
+            InputField::GithubDraft(key) => self.focus_github_draft(key),
             InputField::Side => self.focus = Focus::Side,
             InputField::BrowserAddress => self.focus = Focus::BrowserAddress,
             InputField::DeviceText => self.focus = Focus::DeviceText,
@@ -2783,6 +2789,8 @@ mod tests {
             assert_eq!(displayed, "*".repeat(text.len()));
         }
         assert_eq!(field_display_text(InputField::NativePlugin("notion", "client_id"), text, false), text);
+        assert_eq!(field_display_text(InputField::GithubDraft("svc-secret"), text, false), "*".repeat(text.len()));
+        assert_eq!(field_display_text(InputField::GithubDraft("svc-client"), text, false), text);
     }
 
     #[test]

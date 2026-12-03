@@ -256,6 +256,16 @@ impl Sidebar {
         Ok(())
     }
 
+    pub fn link_item(&mut self, key: ThreadKey, link: hisyocode_core::prlink::PrLink) {
+        let undo = self.store.link(key, link, self.now_ms.max(1));
+        self.persist_undos(vec![undo], Vec::new());
+    }
+
+    pub fn unlink_item(&mut self, key: ThreadKey, url: &str) {
+        let undo = self.store.unlink(key, url, self.now_ms.max(1));
+        self.persist_undos(vec![undo], Vec::new());
+    }
+
     pub fn unpin(&mut self, sessions: &[Session], key: &ThreadKey) -> Result<(), String> {
         self.require(sessions, key)?;
         let undo = self.store.unpin(key.clone(), self.now_ms);

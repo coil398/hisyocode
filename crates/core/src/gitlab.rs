@@ -175,6 +175,7 @@ fn comments(bytes: &[u8]) -> Result<Vec<Comment>, String> {
                     created_at: Some(note.created_at),
                     path: None,
                     line: None,
+                    ..Default::default()
                 }),
         );
     }
@@ -245,6 +246,7 @@ fn read_project(
                 author: issue.author,
                 updated_at: issue.updated_at,
                 labels: issue.labels,
+                assignees: Vec::new(),
                 comments: comments(&api(
                     &format!("{endpoint}/notes"),
                     &["sort=asc", "per_page=100"],
@@ -267,7 +269,38 @@ fn read_project(
                 inline: None,
             })
         }
+        Query::PullDiff(number) => {
+            #[derive(Deserialize)]
+            struct Changes {
+                changes: Vec<Change>,
+            }
+            #[derive(Deserialize)]
+            struct Change {
+                old_path: String,
+                new_path: String,
+                diff: String,
+            }
+            let changes: Changes = json(&api(
+                &format!("{project}/merge_requests/{number}/changes"),
+                &[],
+                false,
+            )?)?;
+            let text = changes
+                .changes
+                .iter()
+                .map(|change| {
+                    format!(
+                        "diff --git a/{old} b/{new}\n--- a/{old}\n+++ b/{new}\n{}",
+                        change.diff,
+                        old = change.old_path,
+                        new = change.new_path
+                    )
+                })
+                .collect::<String>();
+            Data::PullDiff(crate::pr_diff::parse(&text))
+        }
         Query::Runs(_) | Query::Run(_) | Query::JobLog(_) => return Err(GITHUB_ACTIONS_ONLY.into()),
+        Query::Projects | Query::Project(_) => return Err("Projects は GitHub 用".into()),
     })
 }
 

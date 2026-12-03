@@ -47,7 +47,7 @@ use shell_subagents::ShellSubagents;
 
 pub(super) use hisyocode_core::ui_prefs::PanelTab;
 
-const TABS: [(PanelTab, &str); 12] = [
+const TABS: [(PanelTab, &str); 14] = [
     (PanelTab::Files, "ファイル"),
     (PanelTab::Diff, "差分"),
     (PanelTab::Browser, "ブラウザ"),
@@ -56,6 +56,8 @@ const TABS: [(PanelTab, &str); 12] = [
     (PanelTab::Issue, "Issue"),
     (PanelTab::Pull, "PR"),
     (PanelTab::Actions, "Actions"),
+    (PanelTab::Projects, "Projects"),
+    (PanelTab::Tracker, "課題"),
     (PanelTab::Hooks, "フック"),
     (PanelTab::Prompts, "プロンプト"),
     (PanelTab::Mcp, "MCP"),
@@ -463,7 +465,8 @@ impl RootView {
             PanelTab::Mcp => self.render_mcp_tab(theme, cx),
             PanelTab::Devices => self.render_devices_tab(theme, cx),
             PanelTab::Worker => self.render_agy_worker_tab(theme, cx),
-            PanelTab::Issue | PanelTab::Pull | PanelTab::Actions => self.render_github_tab(tab, theme, cx),
+            PanelTab::Tracker => self.render_tracker_tab(theme, cx),
+            PanelTab::Issue | PanelTab::Pull | PanelTab::Actions | PanelTab::Projects => self.render_github_tab(tab, theme, cx),
             PanelTab::Hermes => self.render_hermes_right_panel(theme, cx),
         };
         div()

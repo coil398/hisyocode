@@ -15,8 +15,12 @@ use crate::{
 
 #[path = "gitlab.rs"]
 mod gitlab;
+#[path = "host_rest.rs"]
+mod host_rest;
 
-pub const UNSUPPORTED_ORIGIN: &str = "GitHub・GitLab の origin が見つからない";
+pub use host_rest::NEED_LOGIN;
+
+pub const UNSUPPORTED_ORIGIN: &str = "対応する Git ホストの origin が見つからない";
 pub const GITHUB_ACTIONS_ONLY: &str = "Actions は GitHub 用";
 const NOT_LOGGED_IN: &str =
     "gh にログインしていません（設定→プロバイダーではなく gh auth login が必要）";
@@ -116,6 +120,11 @@ fn origin_repository(
             GitHost::GitLab,
             format!("{}/{path}", host.to_ascii_lowercase()),
         )),
+        host_kind @ (GitHost::Gitea | GitHost::Forgejo | GitHost::Bitbucket)
+            if path.matches('/').count() == 1 =>
+        {
+            Some((host_kind, format!("{}/{path}", host.to_ascii_lowercase())))
+        }
         GitHost::Other(_) if valid(&bare_host) && configured_gitlab(&bare_host) => Some((
             GitHost::GitLab,
             format!("{}/{path}", host.to_ascii_lowercase()),
@@ -140,6 +149,9 @@ pub enum Query {
     Runs(Option<String>),
     Issue(u64),
     Pull(u64),
+    PullDiff(u64),
+    Projects,
+    Project(u64),
     Run(u64),
     JobLog(u64),
 }
@@ -173,9 +185,11 @@ impl Query {
                 "issue",
                 "view",
                 "--json",
-                "number,title,body,comments,url,state,author,updatedAt,labels",
+                "number,title,body,comments,url,state,author,updatedAt,labels,assignees",
             ],
             Self::Pull(_) => vec!["pr", "view", "--json", PR_DETAIL_FIELDS],
+            Self::PullDiff(_) => vec!["pr", "diff", "--color=never"],
+            Self::Projects | Self::Project(_) => return Vec::new(),
             Self::Run(id) => {
                 return vec![
                     "run".into(),
@@ -207,8 +221,10 @@ impl Query {
             }
             Self::BranchPull(branch) => args.push(format!("--head={branch}")),
             Self::Runs(Some(branch)) => args.push(format!("--branch={branch}")),
-            Self::Issue(number) | Self::Pull(number) => args.push(number.to_string()),
-            Self::Pulls | Self::Runs(None) | Self::Run(_) | Self::JobLog(_) => {}
+            Self::Issue(number) | Self::Pull(number) | Self::PullDiff(number) => {
+                args.push(number.to_string())
+            }
+            Self::Pulls | Self::Runs(None) | Self::Run(_) | Self::JobLog(_) | Self::Projects | Self::Project(_) => {}
         }
         args
     }
@@ -238,9 +254,14 @@ pub struct Issue {
     pub url: String,
 }
 
-#[derive(Debug, PartialEq, Deserialize)]
+#[derive(Debug, Default, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Comment {
+    /// GraphQL のノード ID。`gh pr view` は `id`、REST は `node_id` で返す。
+    #[serde(default, rename = "id", deserialize_with = "string_id")]
+    pub gql_id: Option<String>,
+    #[serde(default, rename = "node_id")]
+    pub rest_node_id: Option<String>,
     #[serde(alias = "user")]
     pub author: Option<User>,
     pub body: String,
@@ -250,6 +271,20 @@ pub struct Comment {
     pub path: Option<String>,
     #[serde(default)]
     pub line: Option<u64>,
+}
+
+fn string_id<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    Ok(match serde_json::Value::deserialize(deserializer)? {
+        serde_json::Value::String(id) => Some(id),
+        _ => None,
+    })
+}
+
+impl Comment {
+    /// リアクションを付けるときの対象 ID。
+    pub fn reaction_id(&self) -> Option<&str> {
+        self.rest_node_id.as_deref().or(self.gql_id.as_deref())
+    }
 }
 
 #[derive(Debug, PartialEq, Deserialize)]
@@ -268,6 +303,8 @@ pub struct IssueDetail {
     pub updated_at: String,
     #[serde(default)]
     pub labels: Vec<Label>,
+    #[serde(default)]
+    pub assignees: Vec<User>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -443,6 +480,9 @@ pub enum Data {
     Runs(Vec<Run>),
     Issue(IssueDetail),
     Pull(PullDetail),
+    PullDiff(Vec<crate::pr_diff::DiffFile>),
+    Projects(Vec<ProjectSummary>),
+    Project(ProjectBoard),
     Run(RunDetail, Option<Result<String, String>>),
     JobLog(Vec<String>),
 }
@@ -458,7 +498,9 @@ fn parse(query: &Query, bytes: &[u8]) -> Result<Data, String> {
         Query::Runs(_) => Data::Runs(json(bytes)?),
         Query::Issue(_) => Data::Issue(json(bytes)?),
         Query::Pull(_) => Data::Pull(json(bytes)?),
+        Query::PullDiff(_) => Data::PullDiff(crate::pr_diff::parse(&String::from_utf8_lossy(bytes))),
         Query::Run(_) => Data::Run(json(bytes)?, None),
+        Query::Projects | Query::Project(_) => unreachable!("read handles Projects"),
         Query::JobLog(_) => Data::JobLog(log_lines(bytes)),
     })
 }
@@ -469,7 +511,7 @@ fn gh_launch(
     mut args: Vec<String>,
     host: HostOs,
 ) -> Result<LaunchSpec, String> {
-    if args[0] != "api" {
+    if !matches!(args[0].as_str(), "api" | "project") {
         args.extend(["--repo".into(), repo.slug.clone()]);
     }
     let args: Vec<_> = args.iter().map(String::as_str).collect();
@@ -478,7 +520,9 @@ fn gh_launch(
 
 fn gh_error(status: ExitStatus, stderr: &[u8]) -> String {
     let error = String::from_utf8_lossy(stderr);
-    if status.code() == Some(4)
+    if error.contains("missing required scopes") {
+        "Projects には gh auth refresh -s project が必要".into()
+    } else if status.code() == Some(4)
         || error.contains("gh auth login")
         || error.contains("HTTP 401")
         || error.contains("Bad credentials")
@@ -499,11 +543,32 @@ fn cli_output(
     action: &str,
     launch: LaunchSpec,
 ) -> Result<Output, String> {
+    cli_output_with_input(repo, cli, action, launch, None)
+}
+
+fn cli_output_with_input(
+    repo: &Repository,
+    cli: &str,
+    action: &str,
+    launch: LaunchSpec,
+    input: Option<&[u8]>,
+) -> Result<Output, String> {
+    use std::io::Write;
     crate::project_files::filesystem_root(&repo.project)?;
     let mut command = crate::sys::cmd(&launch.program);
     location::apply_to_command(&launch, &mut command);
     let started = Instant::now();
-    let result = command.output().map_err(|error| {
+    let result = (|| {
+        let Some(input) = input else { return command.output() };
+        let mut child = command
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()?;
+        child.stdin.take().expect("piped stdin").write_all(input)?;
+        child.wait_with_output()
+    })()
+    .map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
             format!("{cli} が見つからない")
         } else {
@@ -549,9 +614,323 @@ fn gh(repo: &Repository, args: Vec<String>) -> Result<Vec<u8>, String> {
         .ok_or_else(|| gh_error(output.status, &output.stderr))
 }
 
+fn gh_input(repo: &Repository, args: Vec<String>, input: &[u8]) -> Result<Vec<u8>, String> {
+    let action = format!("{} {}", args[0], args[1]);
+    let launch = gh_launch(repo, &pr_open::gh_bin(), args, HostOs::current())?;
+    let output = cli_output_with_input(repo, "gh", &action, launch, Some(input))?;
+    output
+        .status
+        .success()
+        .then_some(output.stdout)
+        .ok_or_else(|| gh_error(output.status, &output.stderr))
+}
+
+/// 差分の行につけた下書きコメント。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LineComment {
+    pub path: String,
+    pub line: u32,
+    pub side: crate::pr_diff::Side,
+    pub body: String,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ReviewEvent {
+    #[default]
+    Comment,
+    Approve,
+    RequestChanges,
+}
+
+impl ReviewEvent {
+    fn api(self) -> &'static str {
+        match self {
+            Self::Comment => "COMMENT",
+            Self::Approve => "APPROVE",
+            Self::RequestChanges => "REQUEST_CHANGES",
+        }
+    }
+}
+
+fn review_payload(event: ReviewEvent, body: &str, comments: &[LineComment]) -> Result<serde_json::Value, String> {
+    if comments.is_empty() && body.trim().is_empty() && event != ReviewEvent::Approve {
+        return Err("コメントが空".into());
+    }
+    Ok(serde_json::json!({
+        "event": event.api(),
+        "body": body,
+        "comments": comments.iter().map(|comment| serde_json::json!({
+            "path": comment.path,
+            "line": comment.line,
+            "side": comment.side.api(),
+            "body": comment.body,
+        })).collect::<Vec<_>>(),
+    }))
+}
+
+/// 下書きの行コメントをまとめて一つのレビューとして出す。GitHub だけ。
+pub fn submit_review(
+    repo: &Repository,
+    number: u64,
+    event: ReviewEvent,
+    body: &str,
+    comments: &[LineComment],
+) -> Result<(), String> {
+    if repo.host != GitHost::GitHub {
+        return Err("この操作は GitHub だけ".into());
+    }
+    let payload = review_payload(event, body, comments)?;
+    let (host, slug) = repo.slug.split_once('/').expect("validated repository");
+    let args = vec![
+        "api".into(),
+        format!("repos/{slug}/pulls/{number}/reviews"),
+        "--hostname".into(),
+        host.into(),
+        "--method".into(),
+        "POST".into(),
+        "--input".into(),
+        "-".into(),
+    ];
+    gh_input(repo, args, payload.to_string().as_bytes()).map(drop)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reaction {
+    ThumbsUp,
+    Heart,
+    Hooray,
+    Eyes,
+}
+
+impl Reaction {
+    fn api(self) -> &'static str {
+        match self {
+            Self::ThumbsUp => "THUMBS_UP",
+            Self::Heart => "HEART",
+            Self::Hooray => "HOORAY",
+            Self::Eyes => "EYES",
+        }
+    }
+}
+
+/// コメントにリアクションを付ける。GitHub だけ。
+pub fn react(repo: &Repository, subject: &str, reaction: Reaction) -> Result<(), String> {
+    if repo.host != GitHost::GitHub {
+        return Err("この操作は GitHub だけ".into());
+    }
+    let (host, _) = repo.slug.split_once('/').expect("validated repository");
+    gh(
+        repo,
+        vec![
+            "api".into(),
+            "graphql".into(),
+            "--hostname".into(),
+            host.into(),
+            "-f".into(),
+            "query=mutation($id:ID!,$content:ReactionContent!){addReaction(input:{subjectId:$id,content:$content}){reaction{content}}}".into(),
+            "-f".into(),
+            format!("id={subject}"),
+            "-f".into(),
+            format!("content={}", reaction.api()),
+        ],
+    )
+    .map(drop)
+}
+
+#[derive(Debug, PartialEq, Deserialize)]
+pub struct ProjectSummary {
+    pub number: u64,
+    pub title: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StatusOption {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct ProjectItem {
+    pub id: String,
+    pub title: String,
+    pub status: Option<String>,
+    pub kind: String,
+    pub number: Option<u64>,
+    pub url: Option<String>,
+    pub repository: Option<String>,
+}
+
+/// Projects のボード。列は「Status」フィールドの選択肢。
+#[derive(Debug, PartialEq)]
+pub struct ProjectBoard {
+    pub id: String,
+    pub number: u64,
+    pub title: String,
+    pub status_field: Option<String>,
+    pub columns: Vec<StatusOption>,
+    pub items: Vec<ProjectItem>,
+}
+
+fn project_owner(repo: &Repository) -> &str {
+    repo.slug.split('/').nth(1).expect("validated repository")
+}
+
+fn parse_projects(bytes: &[u8]) -> Result<Vec<ProjectSummary>, String> {
+    #[derive(Deserialize)]
+    struct List {
+        projects: Vec<ProjectSummary>,
+    }
+    Ok(json::<List>(bytes)?.projects)
+}
+
+fn parse_board(view: &[u8], fields: &[u8], items: &[u8]) -> Result<ProjectBoard, String> {
+    #[derive(Deserialize)]
+    struct View {
+        id: String,
+        number: u64,
+        title: String,
+    }
+    #[derive(Deserialize)]
+    struct Fields {
+        fields: Vec<Field>,
+    }
+    #[derive(Deserialize)]
+    struct Field {
+        id: String,
+        name: String,
+        #[serde(default)]
+        options: Vec<Opt>,
+    }
+    #[derive(Deserialize)]
+    struct Opt {
+        id: String,
+        name: String,
+    }
+    #[derive(Deserialize)]
+    struct Items {
+        items: Vec<Item>,
+    }
+    #[derive(Deserialize)]
+    struct Item {
+        id: String,
+        #[serde(default)]
+        title: String,
+        #[serde(default)]
+        status: Option<String>,
+        #[serde(default)]
+        content: Option<Content>,
+    }
+    #[derive(Deserialize)]
+    struct Content {
+        #[serde(rename = "type", default)]
+        kind: String,
+        #[serde(default)]
+        number: Option<u64>,
+        #[serde(default)]
+        url: Option<String>,
+        #[serde(default)]
+        repository: Option<String>,
+    }
+    let view: View = json(view)?;
+    let fields: Fields = json(fields)?;
+    let items: Items = json(items)?;
+    let status = fields
+        .fields
+        .into_iter()
+        .find(|field| field.name == "Status" && !field.options.is_empty());
+    let (status_field, columns) = match status {
+        Some(field) => (
+            Some(field.id),
+            field
+                .options
+                .into_iter()
+                .map(|option| StatusOption { id: option.id, name: option.name })
+                .collect(),
+        ),
+        None => (None, Vec::new()),
+    };
+    Ok(ProjectBoard {
+        id: view.id,
+        number: view.number,
+        title: view.title,
+        status_field,
+        columns,
+        items: items
+            .items
+            .into_iter()
+            .map(|item| {
+                let content = item.content.unwrap_or(Content {
+                    kind: String::new(),
+                    number: None,
+                    url: None,
+                    repository: None,
+                });
+                ProjectItem {
+                    id: item.id,
+                    title: item.title,
+                    status: item.status,
+                    kind: content.kind,
+                    number: content.number,
+                    url: content.url,
+                    repository: content.repository,
+                }
+            })
+            .collect(),
+    })
+}
+
+fn read_projects(repo: &Repository, query: &Query) -> Result<Data, String> {
+    let owner = project_owner(repo).to_owned();
+    let call = |args: &[&str]| gh(repo, args.iter().map(|arg| (*arg).to_owned()).collect());
+    match query {
+        Query::Projects => Ok(Data::Projects(parse_projects(&call(&[
+            "project", "list", "--owner", &owner, "--format", "json", "--limit", "30",
+        ])?)?)),
+        Query::Project(number) => {
+            let number = number.to_string();
+            let view = call(&["project", "view", &number, "--owner", &owner, "--format", "json"])?;
+            let fields = call(&[
+                "project", "field-list", &number, "--owner", &owner, "--format", "json", "--limit", "50",
+            ])?;
+            let items = call(&[
+                "project", "item-list", &number, "--owner", &owner, "--format", "json", "--limit", "100",
+            ])?;
+            Ok(Data::Project(parse_board(&view, &fields, &items)?))
+        }
+        _ => unreachable!("Projects queries only"),
+    }
+}
+
+/// カードを別の列へ動かす。
+pub fn move_project_item(
+    repo: &Repository,
+    project_id: &str,
+    field_id: &str,
+    item: &str,
+    option_id: &str,
+) -> Result<(), String> {
+    gh(
+        repo,
+        [
+            "project", "item-edit", "--id", item, "--project-id", project_id, "--field-id", field_id,
+            "--single-select-option-id", option_id,
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect(),
+    )
+    .map(drop)
+}
+
 pub fn read(repo: &Repository, query: &Query) -> Result<Data, String> {
     if repo.host == GitHost::GitLab {
         return gitlab::read(repo, query);
+    }
+    if matches!(repo.host, GitHost::Gitea | GitHost::Forgejo | GitHost::Bitbucket) {
+        return host_rest::read(repo, query);
+    }
+    if matches!(query, Query::Projects | Query::Project(_)) {
+        return read_projects(repo, query);
     }
     let mut data = parse(query, &gh(repo, query.args())?)?;
     match (&mut data, query) {
@@ -680,6 +1059,145 @@ pub fn rerun(repo: &Repository, id: u64) -> Result<(), String> {
     .map(drop)
 }
 
+/// Issue への操作。GitHub の `gh issue` だけが対応する。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum IssueEdit {
+    Comment(String),
+    Close,
+    Reopen,
+    Labels { add: Vec<String>, remove: Vec<String> },
+    Assignees { add: Vec<String>, remove: Vec<String> },
+}
+
+/// `a, -b` のような入力を追加と削除に分ける。
+pub fn split_changes(text: &str) -> (Vec<String>, Vec<String>) {
+    let mut add = Vec::new();
+    let mut remove = Vec::new();
+    for item in text.split(|c: char| c == ',' || c == '、') {
+        let item = item.trim();
+        if let Some(name) = item.strip_prefix('-') {
+            if !name.is_empty() {
+                remove.push(name.to_owned());
+            }
+        } else if !item.is_empty() {
+            add.push(item.trim_start_matches('+').to_owned());
+        }
+    }
+    (add, remove)
+}
+
+fn issue_edit_args(number: u64, edit: &IssueEdit) -> Result<Vec<String>, String> {
+    let number = number.to_string();
+    let mut args: Vec<String> = vec!["issue".into()];
+    match edit {
+        IssueEdit::Comment(body) => {
+            if body.trim().is_empty() {
+                return Err("コメントが空".into());
+            }
+            args.extend(["comment".into(), number, "--body".into(), body.clone()]);
+        }
+        IssueEdit::Close => args.extend(["close".into(), number]),
+        IssueEdit::Reopen => args.extend(["reopen".into(), number]),
+        IssueEdit::Labels { add, remove } | IssueEdit::Assignees { add, remove } => {
+            if add.is_empty() && remove.is_empty() {
+                return Err("変更がありません".into());
+            }
+            let (add_flag, remove_flag) = if matches!(edit, IssueEdit::Labels { .. }) {
+                ("--add-label", "--remove-label")
+            } else {
+                ("--add-assignee", "--remove-assignee")
+            };
+            args.extend(["edit".into(), number]);
+            if !add.is_empty() {
+                args.extend([add_flag.into(), add.join(",")]);
+            }
+            if !remove.is_empty() {
+                args.extend([remove_flag.into(), remove.join(",")]);
+            }
+        }
+    }
+    Ok(args)
+}
+
+pub fn edit_issue(repo: &Repository, number: u64, edit: &IssueEdit) -> Result<(), String> {
+    if repo.host != GitHost::GitHub {
+        return Err("この操作は GitHub だけ".into());
+    }
+    gh(repo, issue_edit_args(number, edit)?).map(drop)
+}
+
+/// worktree の起点にするもの。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WorktreeSource {
+    Pull { number: u64, branch: String, fork: bool },
+    Issue { number: u64 },
+}
+
+/// worktree を切る起点とブランチ名。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorktreeStart {
+    pub base: String,
+    pub branch: String,
+}
+
+/// PR は先頭コミットを取得して起点にし、Issue は既定ブランチを起点にする。
+pub fn worktree_start(repo: &Repository, source: &WorktreeSource) -> Result<WorktreeStart, String> {
+    let git = |args: &[&str]| project_git::git(&repo.project, args).map(|out| String::from_utf8_lossy(&out).trim().to_owned());
+    match source {
+        WorktreeSource::Pull { number, branch, fork } => {
+            let refspec = match repo.host {
+                GitHost::GitLab => format!("merge-requests/{number}/head"),
+                GitHost::Bitbucket if *fork || branch.starts_with('-') => return Err("フォークの PR は取得できません".into()),
+                GitHost::Bitbucket => branch.clone(),
+                _ => format!("pull/{number}/head"),
+            };
+            git(&["fetch", "origin", &refspec])?;
+            let base = git(&["rev-parse", "--verify", "FETCH_HEAD^{commit}"])?;
+            let local = project_git::branches(&repo.project)?.ok_or(UNSUPPORTED_ORIGIN)?.local;
+            let branch = if *fork || local.iter().any(|name| name == branch) {
+                format!("pr-{number}")
+            } else {
+                branch.clone()
+            };
+            Ok(WorktreeStart { base, branch })
+        }
+        WorktreeSource::Issue { number } => worktree_branch_start(&repo.project, &format!("issue-{number}")),
+    }
+}
+
+/// 既定ブランチ（リモートがあればそちら）から `branch` を始める。
+pub fn worktree_branch_start(project: &ProjectDirectory, branch: &str) -> Result<WorktreeStart, String> {
+    let git = |args: &[&str]| project_git::git(project, args).map(|out| String::from_utf8_lossy(&out).trim().to_owned());
+    let default = pr_open::default_base(project);
+    let remote = format!("origin/{default}");
+    let base = if git(&["rev-parse", "--verify", "--quiet", &format!("{remote}^{{commit}}")]).is_ok() {
+        remote
+    } else {
+        default
+    };
+    Ok(WorktreeStart { base, branch: safe_branch(branch) })
+}
+
+fn safe_branch(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '/') { c } else { '-' })
+        .collect();
+    let cleaned = cleaned.trim_matches(|c| c == '-' || c == '/').replace("//", "/");
+    if cleaned.is_empty() { "issue".into() } else { cleaned }
+}
+
+/// 手で入力したリモートブランチやコミットが解決できるか確かめる。
+pub fn resolve_start(project: &ProjectDirectory, text: &str) -> Result<String, String> {
+    let text = text.trim();
+    if text.is_empty() || text.starts_with('-') {
+        return Err("起点を入力".into());
+    }
+    project_git::git(project, &["rev-parse", "--verify", "--quiet", &format!("{text}^{{commit}}")])
+        .map(|_| text.to_owned())
+        .map_err(|_| format!("{text} が見つかりません"))
+}
+
 pub fn switch_pull(repo: &Repository, number: u64, branch: &str, fork: bool) -> Result<(), String> {
     let branches = project_git::branches(&repo.project)?.ok_or(UNSUPPORTED_ORIGIN)?;
     if !fork && branches.local.iter().any(|local| local == branch) {
@@ -715,6 +1233,71 @@ mod tests {
     const PR_VIEW: &[u8] = include_bytes!("../tests/fixtures/github/cli-pr-view.json");
     const RUN_LIST: &[u8] = include_bytes!("../tests/fixtures/github/hisyocode-run-list.json");
     const RUN_VIEW: &[u8] = include_bytes!("../tests/fixtures/github/hisyocode-run-view.json");
+
+    #[test]
+    fn review_payload_carries_line_comments_and_rejects_empty_reviews() {
+        let comment = LineComment {
+            path: "src/a.rs".into(),
+            line: 12,
+            side: crate::pr_diff::Side::Right,
+            body: "ここは分けたい".into(),
+        };
+        let payload = review_payload(ReviewEvent::RequestChanges, "全体", &[comment]).unwrap();
+        assert_eq!(payload["event"], "REQUEST_CHANGES");
+        assert_eq!(payload["comments"][0]["line"], 12);
+        assert_eq!(payload["comments"][0]["side"], "RIGHT");
+        assert!(review_payload(ReviewEvent::Comment, " ", &[]).is_err());
+        assert!(review_payload(ReviewEvent::Approve, "", &[]).is_ok());
+    }
+
+    #[test]
+    fn comment_reaction_id_prefers_rest_node_id_and_ignores_numeric_ids() {
+        let rest: Comment = serde_json::from_str(r#"{"id":5,"node_id":"PRRC_x","body":"b","user":null}"#).unwrap();
+        assert_eq!(rest.reaction_id(), Some("PRRC_x"));
+        let view: Comment = serde_json::from_str(r#"{"id":"IC_y","body":"b","author":null}"#).unwrap();
+        assert_eq!(view.reaction_id(), Some("IC_y"));
+        let plain: Comment = serde_json::from_str(r#"{"id":7,"body":"b","author":null}"#).unwrap();
+        assert_eq!(plain.reaction_id(), None);
+    }
+
+    #[test]
+    fn project_board_groups_items_by_status_columns() {
+        let view = r#"{"id":"PVT_1","number":3,"title":"Roadmap","url":"u"}"#;
+        let fields = r#"{"fields":[{"id":"F0","name":"Title","type":"ProjectV2Field"},{"id":"F1","name":"Status","type":"ProjectV2SingleSelectField","options":[{"id":"o1","name":"Todo"},{"id":"o2","name":"Done"}]}],"totalCount":2}"#;
+        let items = r#"{"items":[{"id":"I1","title":"直す","status":"Todo","content":{"type":"Issue","number":9,"url":"https://github.com/example-repo/app/issues/9","repository":"example-repo/app","title":"直す"}},{"id":"I2","title":"メモ","content":{"type":"DraftIssue"}}],"totalCount":2}"#;
+        let board = parse_board(view.as_bytes(), fields.as_bytes(), items.as_bytes()).unwrap();
+        assert_eq!((board.id.as_str(), board.status_field.as_deref()), ("PVT_1", Some("F1")));
+        assert_eq!(board.columns.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["Todo", "Done"]);
+        assert_eq!(board.items[0].number, Some(9));
+        assert_eq!(board.items[1].status, None);
+        assert_eq!(parse_projects(r#"{"projects":[{"number":3,"title":"Roadmap"}],"totalCount":1}"#.as_bytes()).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn issue_edits_become_gh_arguments() {
+        let args = |edit| issue_edit_args(7, &edit).unwrap();
+        assert_eq!(args(IssueEdit::Close), ["issue", "close", "7"]);
+        assert_eq!(args(IssueEdit::Reopen), ["issue", "reopen", "7"]);
+        assert_eq!(
+            args(IssueEdit::Comment("確認しました".into())),
+            ["issue", "comment", "7", "--body", "確認しました"]
+        );
+        let (add, remove) = split_changes("bug, -wontfix, +help, good first issue");
+        assert_eq!(
+            (add.as_slice(), remove.as_slice()),
+            (&["bug".to_owned(), "help".to_owned(), "good first issue".to_owned()][..], &["wontfix".to_owned()][..])
+        );
+        assert_eq!(
+            args(IssueEdit::Labels { add, remove }),
+            ["issue", "edit", "7", "--add-label", "bug,help,good first issue", "--remove-label", "wontfix"]
+        );
+        assert_eq!(
+            args(IssueEdit::Assignees { add: vec!["@me".into()], remove: Vec::new() }),
+            ["issue", "edit", "7", "--add-assignee", "@me"]
+        );
+        assert!(issue_edit_args(7, &IssueEdit::Comment("  ".into())).is_err());
+        assert!(issue_edit_args(7, &IssueEdit::Labels { add: Vec::new(), remove: Vec::new() }).is_err());
+    }
 
     #[test]
     fn parses_issue_list_and_view() {
@@ -989,6 +1572,23 @@ mod tests {
     }
 
     #[test]
+    fn identifies_gitea_forgejo_and_bitbucket_origins() {
+        assert_eq!(
+            origin_repository("https://gitea.example.com/org/app.git", |_| false),
+            Some((GitHost::Gitea, "gitea.example.com/org/app".into()))
+        );
+        assert_eq!(
+            origin_repository("git@codeberg.org:user/app.git", |_| false),
+            Some((GitHost::Forgejo, "codeberg.org/user/app".into()))
+        );
+        assert_eq!(
+            origin_repository("git@bitbucket.org:team/app.git", |_| false),
+            Some((GitHost::Bitbucket, "bitbucket.org/team/app".into()))
+        );
+        assert!(origin_repository("https://bitbucket.org/team/app/extra", |_| false).is_none());
+    }
+
+    #[test]
     fn identifies_gitlab_origin_with_nested_namespace_and_web_port() {
         for origin in [
             "https://user:example-secret@gitlab.example.com/Org/Sub/App.git",
@@ -1010,5 +1610,25 @@ mod tests {
                 == "salsa.debian.org"),
             Some((GitHost::GitLab, "salsa.debian.org/Org/Team/App".into()))
         );
+    }
+
+    #[test]
+    fn worktree_start_resolves_commits_and_issue_base() {
+        let dir = tempfile::Builder::new().prefix("worktree-start").tempdir().unwrap();
+        let project = ProjectDirectory::new(dir.path(), Location::Native).unwrap();
+        let git = |args: &[&str]| project_git::git(&project, args).unwrap();
+        git(&["init", "-q", "-b", "main"]);
+        std::fs::write(dir.path().join("a"), "a").unwrap();
+        git(&["add", "."]);
+        git(&["-c", "user.name=QA", "-c", "user.email=qa@example.invalid", "commit", "-qm", "first"]);
+        let head = String::from_utf8(git(&["rev-parse", "HEAD"])).unwrap();
+        assert_eq!(resolve_start(&project, &head[..8]).unwrap(), head[..8]);
+        assert!(resolve_start(&project, "origin/missing").is_err());
+        assert!(resolve_start(&project, "--output=x").is_err());
+        let repo = Repository { project, host: GitHost::GitHub, slug: "github.com/example-repo/app".into(), branch: None };
+        let start = worktree_start(&repo, &WorktreeSource::Issue { number: 7 }).unwrap();
+        assert_eq!(start, WorktreeStart { base: "main".into(), branch: "issue-7".into() });
+        let named = worktree_branch_start(&repo.project, "coil/eng-12: 直す").unwrap();
+        assert_eq!(named.branch, "coil/eng-12");
     }
 }
