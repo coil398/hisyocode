@@ -326,13 +326,13 @@ pub(crate) fn element(
         .flex_col()
         .child(section_label("接続サーバー", theme))
         .child(
-            setting_row("待ち受ける範囲", "同じネットワークを選ぶと LAN 内の別端末からも接続可能", choices, theme)
+            setting_row("待ち受ける範囲", "", choices, theme)
                 .border_b_1()
                 .border_color(rgb(theme.line)),
         )
         .child(setting_row(
             "サーバーの状態",
-            "外部アプリからの接続を受け付けるローカルサーバー",
+            "",
             div()
                 .flex()
                 .items_center()
@@ -362,7 +362,7 @@ pub(crate) fn element(
         .when(mcp.tailnet.is_some() && !settings.lan, |row| {
             row.child(setting_row(
                 "Tailscale HTTPS",
-                "同じ Tailscale ネットワーク内から HTTPS で安全に接続",
+                "",
                 crate::settings::toggle_switch(
                     "mcp-https",
                     "Tailscale HTTPS",
@@ -474,7 +474,7 @@ pub(crate) fn element(
         )
         .child(setting_row(
             "アクセストークン",
-            "OAuth に未対応のアプリや LAN 接続で使う認証キー",
+            "",
             control_button("mcp-issue", "トークンを発行", false, theme).on_click(cx.listener(
                 |root, _: &ClickEvent, _, cx| {
                     let mcp = &mut root.settings.mcp;
@@ -497,7 +497,7 @@ pub(crate) fn element(
         tokens = tokens
             .child(copy_row(
                 "mcp-token-once".into(),
-                "今だけ表示されます（閉じる前にコピーしてください）",
+                "発行したトークン",
                 "",
                 token.clone(),
                 theme,

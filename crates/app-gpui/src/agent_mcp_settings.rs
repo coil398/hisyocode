@@ -113,7 +113,7 @@ pub(crate) fn element(root: &RootView, theme: Theme, cx: &mut Context<RootView>)
                                 group.child(
                                     settings::setting_row(
                                         "claude.ai のコネクタ",
-                                        "claude.ai に連携したツールを Claude Code でも使う",
+                                        "",
                                         settings::toggle_switch(
                                             "mcp-connectors",
                                             "claude.ai のコネクタ",

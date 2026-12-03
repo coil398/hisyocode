@@ -863,7 +863,7 @@ fn render_setup(root: &RootView, theme: Theme, cx: &mut Context<RootView>) -> gp
         .child(crate::settings::hint("または内部インテグレーションで接続", theme).pt(crate::theme::SP_3))
         .child(setting_row(
             "内部インテグレーションのシークレットを入力して「保存」",
-            "Notion のページの「接続」からインテグレーションを追加",
+            "",
             div()
                 .flex()
                 .w_full()

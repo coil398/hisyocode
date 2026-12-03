@@ -64,27 +64,11 @@ impl Page {
             Self::Plugins => "プラグイン",
             Self::Mcp => "AI が使う MCP",
             Self::Keys => "ショートカット",
-            Self::Connection => "スマホ・別 PC",
+            Self::Connection => "スマホ・他の PC",
             Self::Sharing => "外部アプリ連携",
             Self::Data => "データと容量",
             Self::Project => "プロジェクト",
             Self::About => "アプリ情報",
-        }
-    }
-
-    pub fn summary(self) -> &'static str {
-        match self {
-            Self::General => "見た目・入力・スレッドの自動処理・会話の圧縮",
-            Self::Project => "開いているフォルダにだけ適用される設定",
-            Self::Keys => "キーボードショートカットの確認と変更（キーを押して編集）",
-            Self::Providers => "各 AI CLI の導入・ログイン・更新と、既定モデル・価格",
-            Self::Mcp => "Claude Code・Codex が起動時に読み込む MCP サーバー",
-            Self::Plugins => "サイドバーに並べる組み込み機能と Web プラグイン",
-            Self::Connection => "この PC の待ち受け設定と、スマホ・ほかの PC との接続",
-            Self::Sharing => "外部アプリから hisyocode を MCP サーバーとして操作するための設定",
-            Self::Data => "会話履歴の整理・書き出し、トークン使用量、保存領域の管理",
-            Self::Resources => "この PC の CPU・メモリ・GPU の使用状況と直近 5 分の推移",
-            Self::About => "バージョン確認・アプリの更新・ログと診断情報の書き出し",
         }
     }
 
@@ -106,97 +90,40 @@ impl Page {
                         Row("body-font", "会話の本文の書体", ""),
                         Row("code-font", "会話のコードの書体", ""),
                         Row("reduced-motion", "アニメーションを減らす", ""),
-                        Row("language", "言語", ""),
                         Row("editor", "エディタ", ""),
-                        Row(
-                            "settings.toggleResources",
-                            "左下に CPU 使用量を表示",
-                            "サイドバーの左下に使用率を表示",
-                        ),
+                        Row("settings.toggleResources", "左下に CPU 使用量を表示", ""),
                         Row("os-notify", "OS 通知", ""),
                         Row("notify-sound", "通知音", ""),
-                        Row(
-                            "workspace.toggleGrouping",
-                            "サイドバーをワークスペースでまとめる",
-                            "スレッド一覧を登録したワークスペースごとに分類",
-                        ),
+                        Row("workspace.toggleGrouping", "サイドバーをワークスペースでまとめる", ""),
                     ],
                 ),
                 Group::Settings(
                     "新規スレッドと入力",
                     &[
-                        Row(
-                            "default-permission",
-                            "既定の承認方法",
-                            "新規スレッドで最初に選ばれる承認方法",
-                        ),
-                        Row(
-                            "features.toggleAutoWorktree",
-                            "worktree を自動で作る",
-                            "新規スレッドを別の Git worktree で開始",
-                        ),
-                        Row(
-                            "features.toggleSendKey",
-                            "Shift+Enter で送信",
-                            "オフなら Enter で送信、Shift+Enter で改行",
-                        ),
+                        Row("default-permission", "既定の承認方法", ""),
+                        Row("features.toggleAutoWorktree", "worktree を自動で作る", ""),
+                        Row("features.toggleSendKey", "Shift+Enter で送信", ""),
                         Row("voice-input", "音声入力", ""),
-                        Row(
-                            "features.toggleSuggest",
-                            "次に送る文を提案",
-                            "返答のあとに入力候補を表示",
-                        ),
+                        Row("features.toggleSuggest", "次に送る文を提案", ""),
                     ],
                 ),
                 Group::Settings(
                     "スレッドの自動処理",
                     &[
                         Row("features.toggleAutoTitle", "タイトルを自動で付ける", ""),
-                        Row(
-                            "titles.setInstructions",
-                            "タイトルの付け方",
-                            "自動生成するときのルールを編集",
-                        ),
-                        Row(
-                            "features.toggleWorking",
-                            "作業内容を一覧に出す",
-                            "実行中の操作をサイドバーとタブに表示",
-                        ),
-                        Row(
-                            "features.toggleAutoPrLink",
-                            "PR を自動でひも付ける",
-                            "ブランチに対応する GitHub PR をスレッドに結び付ける",
-                        ),
-                        Row(
-                            "features.toggleAutoSettle",
-                            "応答が終わったら「完了」へ移す",
-                            "返答が終わったスレッドをサイドバーの完了欄へ移動",
-                        ),
+                        Row("titles.setInstructions", "タイトルの付け方", ""),
+                        Row("features.toggleWorking", "作業内容を一覧に出す", ""),
+                        Row("features.toggleAutoPrLink", "PR を自動でひも付ける", ""),
+                        Row("features.toggleAutoSettle", "応答が終わったら「完了」へ移す", ""),
                     ],
                 ),
                 Group::Settings(
                     "Git",
                     &[
-                        Row(
-                            "git.toggleKeepDefaultFresh",
-                            "既定ブランチを最新に保つ",
-                            "取得して、早送りできるときだけ進める",
-                        ),
-                        Row(
-                            "git.toggleStripAiCoauthor",
-                            "マージで AI の共著者行を外す",
-                            "スカッシュのときだけ。人の共著者は残る",
-                        ),
-                        Row(
-                            "git.setBranchPrefix",
-                            "ブランチ名の接頭辞",
-                            "新しい worktree のブランチ名の先頭",
-                        ),
-                        Row(
-                            "git.setBranchInstructions",
-                            "ブランチ名の付け方",
-                            "最初の依頼から名前を付けるときのルールを編集",
-                        ),
+                        Row("git.toggleKeepDefaultFresh", "既定ブランチを最新に保つ", ""),
+                        Row("git.toggleStripAiCoauthor", "マージで AI の共著者行を外す", ""),
+                        Row("git.setBranchPrefix", "ブランチ名の接頭辞", ""),
+                        Row("git.setBranchInstructions", "ブランチ名の付け方", ""),
                     ],
                 ),
                 Group::Settings(
@@ -212,37 +139,17 @@ impl Page {
                 Group::Settings(
                     "自動アーカイブ",
                     &[
-                        Row(
-                            "features.toggleAutoArchive",
-                            "放置したスレッドを自動でアーカイブ",
-                            "ピン留め・スヌーズ中・実行中のスレッドは対象外",
-                        ),
-                        Row(
-                            "auto-archive-after",
-                            "アーカイブするまでの時間",
-                            "最後のやり取りからの経過時間",
-                        ),
+                        Row("features.toggleAutoArchive", "放置したスレッドを自動でアーカイブ", ""),
+                        Row("auto-archive-after", "アーカイブするまでの時間", ""),
                     ],
                 ),
                 Group::Settings(
                     "会話の圧縮",
                     &[
-                        Row(
-                            "composer.toggleAutoCompact",
-                            "Claude 本体の自動圧縮",
-                            "オフにすると hisyocode から起動する Claude だけ本体の自動圧縮を停止（ほかの AI には影響しません）",
-                        ),
-                        Row(
-                            "features.toggleCacheCompact",
-                            "時間が空いた長い会話を先に圧縮（Claude）",
-                            "キャッシュ期限切れ後に送るとき、長い会話を先に圧縮して消費を抑える",
-                        ),
+                        Row("composer.toggleAutoCompact", "Claude 本体の自動圧縮", ""),
+                        Row("features.toggleCacheCompact", "時間が空いた長い会話を先に圧縮（Claude）", ""),
                         Row("compaction-details", "詳細設定（しきい値・ほかの AI）", ""),
-                        Row(
-                            "cache-compact-claude-ttl",
-                            "Claude のキャッシュ期限",
-                            "API キーの 5 分キャッシュを使う場合は 5 分に変更",
-                        ),
+                        Row("cache-compact-claude-ttl", "Claude のキャッシュ期限", ""),
                         Row(
                             "features.toggleCodexCacheCompact",
                             "Codex でも時間が空いたら先に圧縮",
@@ -259,16 +166,8 @@ impl Page {
                             "OpenCode のキャッシュ期限",
                             "",
                         ),
-                        Row(
-                            "cache-compact-tokens",
-                            "先に圧縮する会話の長さ",
-                            "標準は 200k トークン超の長い会話だけを対象",
-                        ),
-                        Row(
-                            "features.toggleAutoCompact",
-                            "コンテキスト使用率で自動圧縮",
-                            "AI 本体の自動圧縮とは別に、待機中に指定の使用率へ達したら圧縮",
-                        ),
+                        Row("cache-compact-tokens", "先に圧縮する会話の長さ", ""),
+                        Row("features.toggleAutoCompact", "コンテキスト使用率で自動圧縮", ""),
                         Row("compact-threshold", "圧縮を始める使用率", ""),
                     ],
                 ),
@@ -278,31 +177,15 @@ impl Page {
                     "インストールとログイン",
                     &[
                         Row("provider-status", "プロバイダーの状態・ログイン", ""),
-                        Row(
-                            "provider-versions",
-                            "取得したバージョン情報",
-                            "アイコンにカーソルを置くと検出結果を表示",
-                        ),
+                        Row("provider-versions", "取得したバージョン情報", ""),
                     ],
                 ),
                 Group::Settings(
                     "モデルと価格",
                     &[
-                        Row(
-                            "provider-defaults",
-                            "既定のモデル・思考量",
-                            "新規スレッドで最初に選ばれるモデル・思考量・アカウント",
-                        ),
-                        Row(
-                            "model-visibility",
-                            "一覧に出すモデル",
-                            "プロバイダーを開いてモデルの表示・非表示を切り替え",
-                        ),
-                        Row(
-                            "model-prices",
-                            "モデルの独自価格",
-                            "公開料金表の代わりに使う単価を設定",
-                        ),
+                        Row("provider-defaults", "既定のモデル・思考量", ""),
+                        Row("model-visibility", "一覧に出すモデル", ""),
+                        Row("model-prices", "モデルの独自価格", ""),
                     ],
                 ),
             ],
@@ -310,26 +193,14 @@ impl Page {
                 Group::Settings(
                     "サイドバー",
                     &[
-                        Row(
-                            "plugins-visibility",
-                            "サイドバーに表示",
-                            "組み込み機能と Web プラグインをサイドバーへ表示",
-                        ),
-                        Row(
-                            "plugins-position",
-                            "サイドバーでの位置",
-                            "一覧の上と下のどちらに置くかを選択",
-                        ),
+                        Row("plugins-visibility", "サイドバーに表示", ""),
+                        Row("plugins-position", "サイドバーでの位置", ""),
                     ],
                 ),
                 Group::BuiltinPlugins,
                 Group::Settings(
                     "Web プラグイン",
-                    &[Row(
-                        "plugins-custom",
-                        "カスタム Web プラグイン",
-                        "任意の URL をサイドバーに追加",
-                    )],
+                    &[Row("plugins-custom", "カスタム Web プラグイン", "")],
                 ),
             ],
             Self::Keys => &[Group::Settings(
@@ -343,45 +214,21 @@ impl Page {
                 Group::Settings(
                     "この PC",
                     &[
-                        Row(
-                            "listen-scope",
-                            "ほかの端末からの接続を受け付ける",
-                            "オフにするとこの PC 内だけで待ち受け",
-                        ),
-                        Row(
-                            "connection-autostart",
-                            "アプリ起動時に自動で待ち受ける",
-                            "オフにすると次回から手動で起動するまで接続を受け付けない",
-                        ),
+                        Row("listen-scope", "ほかの端末からの接続を受け付ける", ""),
+                        Row("connection-autostart", "アプリ起動時に自動で待ち受ける", ""),
                         Row("connection-details", "詳細設定", ""),
-                        Row("server", "接続サーバー", "今すぐ待ち受けを開始・停止"),
-                        Row(
-                            "listen-address",
-                            "待ち受けるアドレス",
-                            "スマホや別 PC から接続する IP アドレス",
-                        ),
-                        Row(
-                            "login-startup",
-                            "PC 起動時にバックグラウンド起動",
-                            "アプリを開いていなくても接続サーバーを常駐",
-                        ),
-                        Row(
-                            "phone-apns",
-                            "プッシュ通知 (APNs)",
-                            "iOS アプリへ通知を送るための設定ファイルを読み込む",
-                        ),
+                        Row("server", "接続サーバー", ""),
+                        Row("listen-address", "待ち受けるアドレス", ""),
+                        Row("login-startup", "PC 起動時にバックグラウンド起動", ""),
+                        Row("phone-apns", "プッシュ通知 (APNs)", ""),
                     ],
                 ),
                 Group::Settings(
                     "ほかの端末",
                     &[
-                        Row("phone-pair", "スマホをつなぐ", "QR コードを読み取ってスマホから操作"),
+                        Row("phone-pair", "スマホをつなぐ", ""),
                         Row("phone-devices", "つないだスマホ", ""),
-                        Row(
-                            "link-url",
-                            "ほかの PC をつなぐ",
-                            "接続用 URL を発行するか、相手の URL を入力して連携",
-                        ),
+                        Row("link-url", "他の PC をつなぐ", ""),
                         Row("linked-pcs", "つないだ PC", ""),
                     ],
                 ),
@@ -395,33 +242,17 @@ impl Page {
                 Group::Settings(
                     "会話履歴",
                     &[
-                        Row(
-                            "history",
-                            "会話の記録",
-                            "保存している件数の確認と古い記録の削除",
-                        ),
-                        Row(
-                            "thread.export",
-                            "選択中の会話を書き出す",
-                            "開いている会話を Markdown ファイルで保存",
-                        ),
+                        Row("history", "会話の記録", ""),
+                        Row("thread.export", "選択中の会話を書き出す", ""),
                     ],
                 ),
                 Group::Settings(
                     "使用量",
-                    &[Row(
-                        "usage",
-                        "トークン・費用の合計",
-                        "全スレッドの累計使用量を確認",
-                    )],
+                    &[Row("usage", "トークン・費用の合計", "")],
                 ),
                 Group::Settings(
                     "保存領域",
-                    &[Row(
-                        "storage.organize",
-                        "ストレージ",
-                        "キャッシュやログの使用量確認と不要データの整理",
-                    )],
+                    &[Row("storage.organize", "ストレージ", "")],
                 ),
             ],
             Self::About => &[Group::Settings(
@@ -430,50 +261,22 @@ impl Page {
                     Row("version", "バージョンと更新", ""),
                     Row("update-channel", "更新の配信先", ""),
                     Row("update-apply", "更新の入れ方", ""),
-                    Row("log-path", "ログの場所", "デバッグログの保存先を開く"),
-                    Row(
-                        "diagnostics.export",
-                        "診断ログを書き出す",
-                        "不具合調査用のログをまとめて保存",
-                    ),
+                    Row("log-path", "ログの場所", ""),
+                    Row("diagnostics.export", "診断ログを書き出す", ""),
                 ],
             )],
             Self::Project => &[Group::Settings(
                 "",
                 &[
-                    Row(
-                        "project.identity",
-                        "名前と表示",
-                        "サイドバーでの表示名・アイコン・ピン留め・アーカイブ",
-                    ),
-                    Row(
-                        "project-providers",
-                        "使うプロバイダー",
-                        "このプロジェクトで有効にする AI プロバイダー",
-                    ),
-                    Row(
-                        "repository",
-                        "リポジトリ",
-                        "このプロジェクトにひも付ける Git リポジトリ",
-                    ),
-                    Row("diff-comments", "差分コメント", "差分パネルで付けたメモ一覧"),
-                    Row(
-                        "project-actions",
-                        "アクション",
-                        "このフォルダで実行するコマンドや開発サーバーの登録",
-                    ),
-                    Row(
-                        "running-servers",
-                        "起動中のサーバー",
-                        "アクションから起動したサーバーを停止",
-                    ),
-                    Row("schedule", "定期実行", "アクションを決まったタイミングで自動実行"),
-                    Row("issues", "Issue", "リポジトリの Issue を取得・作成"),
-                    Row(
-                        "settings.resetProject",
-                        "このフォルダの上書き設定を戻す",
-                        ".hisyocode/settings.json を消して全体設定に戻す",
-                    ),
+                    Row("project.identity", "名前と表示", ""),
+                    Row("project-providers", "使うプロバイダー", ""),
+                    Row("repository", "リポジトリ", ""),
+                    Row("diff-comments", "差分コメント", ""),
+                    Row("project-actions", "アクション", ""),
+                    Row("running-servers", "起動中のサーバー", ""),
+                    Row("schedule", "定期実行", ""),
+                    Row("issues", "Issue", ""),
+                    Row("settings.resetProject", "このフォルダの上書き設定を戻す", ""),
                 ],
             )],
         }

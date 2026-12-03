@@ -813,7 +813,7 @@ impl RootView {
                 .child(
                     crate::settings::setting_row(
                         "SSH ホスト",
-                        "SSH 接続先のホスト名",
+                        "",
                         input(
                             "host",
                             "hermes-host",
@@ -829,7 +829,7 @@ impl RootView {
                 .child(
                     crate::settings::setting_row(
                         "プロファイル",
-                        "使う Hermes プロファイル（空欄なら接続先の既定）",
+                        "",
                         input(
                             "profile",
                             "hermes-profile",

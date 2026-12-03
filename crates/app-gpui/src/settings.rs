@@ -353,7 +353,7 @@ impl Settings {
     pub(crate) fn connection_enabled(&self) -> bool { self.connection.enabled }
 
     pub fn issue_link_url(&mut self) -> Result<(), String> {
-        if !self.is_running() || !self.lan { return Err("ほかの PC とつなぐには接続サーバーを起動してください".into()); }
+        if !self.is_running() || !self.lan { return Err("他の PC とつなぐには接続サーバーを起動してください".into()); }
         let host = self.share_host().ok_or("接続先が見つかりません")?;
         if host == "127.0.0.1" { return Err("接続先が見つかりません".into()); }
         let codes = self.server.as_ref().and_then(|server| server.share_codes.as_ref())
@@ -1550,14 +1550,6 @@ pub(crate) fn element(root: &mut RootView, viewport_width: f32, cx: &mut Context
         .pl(SP_8)
         .pr(SP_6)
         .pb(SP_6);
-    content = content.child(
-        div()
-            .w(content_width)
-            .min_w_0()
-            .flex_shrink_0()
-            .pt(SP_4)
-            .child(hint(page.summary(), theme).debug_selector(|| "settings-page-summary".into())),
-    );
     let project_empty = page == Page::Project && root.settings_project_path().is_none();
     if project_empty {
         content = content.child(
@@ -1571,7 +1563,7 @@ pub(crate) fn element(root: &mut RootView, viewport_width: f32, cx: &mut Context
                 .debug_selector(|| "settings-project-empty".into()),
         );
     }
-    let mut row_index = 1 + usize::from(project_empty);
+    let mut row_index = usize::from(project_empty);
     for group in page.groups() {
         let title = group.title();
         let mut rows = group_rows(group)
@@ -1591,12 +1583,6 @@ pub(crate) fn element(root: &mut RootView, viewport_width: f32, cx: &mut Context
                     .flex_shrink_0()
                     .when(first && !title.is_empty(), |section| {
                         section.child(section_label(title, theme))
-                    })
-                    .when(first && title == "会話の圧縮", |section| {
-                        section.child(hint(
-                            "各 AI（Claude・Codex・Antigravity 等）の本体の自動圧縮は既定で有効 · Claude だけ下から停止可能 · 通常は推奨のまま利用",
-                            theme,
-                        ).pb(SP_2))
                     })
                     .child(
                         div()
@@ -2165,7 +2151,6 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                     .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| root.set_notify_sound(value, cx)))
             })).into_any_element()
         }
-        "language" => setting_value("日本語", theme).into_any_element(),
         "editor" => {
             let current = root.fill.prefs.editor.clone();
             let choices = ui::segment_control("settings-editor", theme);
@@ -2807,7 +2792,7 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                 })
                 .child(settings_menu(
                     "settings-peer-menu",
-                    "ほかの PC をつなぐ",
+                    "他の PC をつなぐ",
                     div().child("つなぐ"),
                     actions,
                     settings,
@@ -4340,13 +4325,12 @@ mod tests {
         });
         cx.simulate_resize(gpui::size(px(1200.), px(900.)));
         cx.update(|window, cx| window.draw(cx).clear());
-        assert!(cx.debug_bounds("settings-page-summary").is_some());
         assert!(cx.debug_bounds("settings-project-empty").is_some());
         assert!(cx.debug_bounds("settings-row-project-actions").is_none());
     }
 
     #[test]
-    fn nav_groups_are_contiguous_and_pages_have_copy() {
+    fn nav_groups_are_contiguous() {
         let mut seen = Vec::new();
         for page in Page::ALL {
             let group = page.nav_group();
@@ -4354,7 +4338,6 @@ mod tests {
                 assert!(!seen.contains(&group), "{group}");
                 seen.push(group);
             }
-            assert!(!page.summary().is_empty() && !page.summary().ends_with('。'), "{}", page.title());
         }
         assert_eq!(seen, ["基本", "AI と拡張", "端末と外部連携", "管理"]);
     }
@@ -4373,7 +4356,6 @@ mod tests {
                     "body-font",
                     "code-font",
                     "reduced-motion",
-                    "language",
                     "editor",
                     "settings.toggleResources",
                     "os-notify",
@@ -4476,7 +4458,7 @@ mod tests {
 
     #[test]
     fn search_finds_a_setting_by_its_label_across_pages() {
-        let matches: Vec<_> = search_rows(" ほかの PC ")
+        let matches: Vec<_> = search_rows(" 他の PC ")
             .map(|(page, row)| (page, row.id()))
             .collect();
         assert_eq!(matches, [(Page::Connection, "link-url")]);

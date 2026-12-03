@@ -1,4 +1,4 @@
-//! `/rpc` 経由で別 PC の agent を操作するクライアント。
+//! `/rpc` 経由で他の PC の agent を操作するクライアント。
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{BufRead, BufReader, Read, Write};
