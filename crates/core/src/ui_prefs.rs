@@ -283,6 +283,18 @@ pub struct UiPrefs {
     pub last_permissions: BTreeMap<String, crate::session::PermissionMode>,
     #[serde(default)]
     pub right_panel: RightPanel,
+    /// ファイル一覧に `.` で始まる名前と除外フォルダも出す。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub show_hidden_files: bool,
+    /// 「エディタで開く」で使うコマンド。空なら `HISYOCODE_EDITOR`。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub editor: String,
+    /// 差分を左右並べで表示する。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub diff_split: bool,
+    /// 差分で空白だけの違いを隠す。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub diff_ignore_whitespace: bool,
     #[serde(default)]
     pub thread_info: ThreadInfoCard,
 }
@@ -312,6 +324,10 @@ impl Default for UiPrefs {
             side: SideChoice::default(),
             last_permissions: BTreeMap::new(),
             right_panel: RightPanel::default(),
+            show_hidden_files: false,
+            editor: String::new(),
+            diff_split: false,
+            diff_ignore_whitespace: false,
             thread_info: ThreadInfoCard::default(),
         }
     }

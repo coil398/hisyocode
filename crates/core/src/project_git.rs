@@ -321,6 +321,98 @@ fn parse_diff(bytes: &[u8]) -> Vec<FileDiff> {
     out
 }
 
+/// 空白だけが違う行を文脈行にし、変更の残らないハンクを除く。
+pub fn ignore_whitespace(file: &FileDiff) -> FileDiff {
+    let squash = |text: &str| text.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+    let mut out = FileDiff {
+        path: file.path.clone(),
+        deleted: file.deleted,
+        untracked: file.untracked,
+        added: 0,
+        removed: 0,
+        hunks: Vec::new(),
+        summary: file.summary.clone(),
+    };
+    for hunk in &file.hunks {
+        let mut lines: Vec<Line> = Vec::new();
+        let copy = |line: &Line, mark| Line { old: line.old, new: line.new, mark, text: line.text.clone() };
+        let mut index = 0;
+        while index < hunk.lines.len() {
+            if hunk.lines[index].mark == ' ' || hunk.lines[index].mark == '\\' {
+                lines.push(copy(&hunk.lines[index], hunk.lines[index].mark));
+                index += 1;
+                continue;
+            }
+            let start = index;
+            while index < hunk.lines.len() && hunk.lines[index].mark != ' ' {
+                index += 1;
+            }
+            let run = &hunk.lines[start..index];
+            let removed: Vec<_> = run.iter().filter(|line| line.mark == '-').collect();
+            let added: Vec<_> = run.iter().filter(|line| line.mark == '+').collect();
+            if removed.len() != added.len() {
+                lines.extend(removed.iter().map(|line| copy(line, '-')));
+                lines.extend(added.iter().map(|line| copy(line, '+')));
+            } else {
+                let (mut gone, mut came) = (Vec::new(), Vec::new());
+                for (old, new) in removed.into_iter().zip(added) {
+                    if squash(&old.text) == squash(&new.text) {
+                        lines.extend(gone.drain(..).map(|line: &Line| copy(line, '-')));
+                        lines.extend(came.drain(..).map(|line: &Line| copy(line, '+')));
+                        lines.push(Line { old: old.old, new: new.new, mark: ' ', text: new.text.clone() });
+                    } else {
+                        gone.push(old);
+                        came.push(new);
+                    }
+                }
+                lines.extend(gone.into_iter().map(|line| copy(line, '-')));
+                lines.extend(came.into_iter().map(|line| copy(line, '+')));
+            }
+            lines.extend(run.iter().filter(|line| line.mark == '\\').map(|line| copy(line, '\\')));
+        }
+        let added = lines.iter().filter(|line| line.mark == '+').count();
+        let removed = lines.iter().filter(|line| line.mark == '-').count();
+        if added + removed > 0 {
+            out.added += added;
+            out.removed += removed;
+            out.hunks.push(Hunk { header: hunk.header.clone(), lines });
+        }
+    }
+    out
+}
+
+/// 左右並べ用に、削除行と追加行を同じ段へ並べる。
+pub fn split_rows(lines: &[Line]) -> Vec<(Option<&Line>, Option<&Line>)> {
+    let mut rows = Vec::new();
+    let mut index = 0;
+    while index < lines.len() {
+        match lines[index].mark {
+            '-' | '+' => {
+                let start = index;
+                while index < lines.len() && matches!(lines[index].mark, '-' | '+') {
+                    index += 1;
+                }
+                let run = &lines[start..index];
+                let mut removed = run.iter().filter(|line| line.mark == '-');
+                let mut added = run.iter().filter(|line| line.mark == '+');
+                loop {
+                    let (left, right) = (removed.next(), added.next());
+                    if left.is_none() && right.is_none() {
+                        break;
+                    }
+                    rows.push((left, right));
+                }
+            }
+            '\\' => index += 1,
+            _ => {
+                rows.push((Some(&lines[index]), Some(&lines[index])));
+                index += 1;
+            }
+        }
+    }
+    rows
+}
+
 pub(crate) fn commit_diff(
     project: &ProjectDirectory,
     from: &str,
@@ -764,6 +856,36 @@ mod tests {
         assert!(diff.files[2].untracked);
         assert!(diff.files[2].hunks.is_empty());
         assert_eq!(untracked_patch(&repo, &diff.files[2].path).result.unwrap().added, 1);
+    }
+
+    #[test]
+    fn whitespace_only_changes_become_context_and_split_rows_pair_up() {
+        let line = |old, new, mark, text: &str| Line { old, new, mark, text: text.into() };
+        let file = FileDiff {
+            path: "a.rs".into(), deleted: false, untracked: false, added: 3, removed: 2, summary: Vec::new(),
+            hunks: vec![
+                Hunk { header: "@@ -1,2 +1,2 @@".into(), lines: vec![
+                    line(Some(1), None, '-', "  a  b"), line(None, Some(1), '+', "a b"),
+                    line(Some(2), Some(2), ' ', "x"),
+                ] },
+                Hunk { header: "@@ -5,2 +5,3 @@".into(), lines: vec![
+                    line(Some(5), None, '-', "old"), line(None, Some(5), '+', "new"),
+                    line(None, Some(6), '+', "more"),
+                ] },
+            ],
+        };
+        let shown = ignore_whitespace(&file);
+        assert_eq!(shown.hunks.len(), 1);
+        assert_eq!((shown.added, shown.removed), (2, 1));
+        assert_eq!(shown.hunks[0].header, "@@ -5,2 +5,3 @@");
+        let first = ignore_whitespace(&FileDiff { hunks: vec![Hunk { header: "h".into(), lines: file.hunks[0].lines.iter().map(|l| line(l.old, l.new, l.mark, &l.text)).collect() }], ..file });
+        assert!(first.hunks.is_empty());
+        let rows = split_rows(&shown.hunks[0].lines);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].0.unwrap().text, "old");
+        assert_eq!(rows[0].1.unwrap().text, "new");
+        assert!(rows[1].0.is_none());
+        assert_eq!(rows[1].1.unwrap().text, "more");
     }
 
     #[test]

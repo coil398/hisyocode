@@ -371,7 +371,10 @@ pub fn reveal(path: &Path) -> Result<(), String> {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        open_path(path)
+        match path.parent() {
+            Some(parent) if path.is_file() => open_path(parent),
+            _ => open_path(path),
+        }
     }
 }
 

@@ -81,6 +81,21 @@ pub(crate) struct ConnectionPreferences {
     address: Option<String>,
 }
 
+/// 描画のたびに PATH を探さないよう、探した結果を覚える。
+fn editor_installed(bin: &str) -> bool {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    static CACHE: Mutex<Vec<(String, Instant, bool)>> = Mutex::new(Vec::new());
+    let mut cache = CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some((_, _, found)) = cache.iter().find(|(name, at, _)| name == bin && at.elapsed() < Duration::from_secs(30)) {
+        return *found;
+    }
+    let found = hisyocode_core::sys::has_bin(bin);
+    cache.retain(|(name, _, _)| name != bin);
+    cache.push((bin.to_string(), Instant::now(), found));
+    found
+}
+
 fn default_connection_enabled() -> bool { true }
 fn default_connection_lan() -> bool { true }
 
@@ -2049,6 +2064,20 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
             })).into_any_element()
         }
         "language" => setting_value("日本語", theme).into_any_element(),
+        "editor" => {
+            let current = root.fill.prefs.editor.clone();
+            let choices = ui::segment_control("settings-editor", theme);
+            let installed = [("code", "VS Code"), ("cursor", "Cursor"), ("zed", "Zed")]
+                .into_iter().filter(|(bin, _)| *bin == current || editor_installed(bin));
+            choices.row(std::iter::once(("", "既定")).chain(installed).map(|(bin, label)| {
+                choices.item(SharedString::from(format!("editor-{bin}")), label, current == bin, true)
+                    .debug_selector(move || format!("settings-editor-{bin}"))
+                    .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
+                        root.set_editor(bin);
+                        cx.notify();
+                    }))
+            })).into_any_element()
+        }
         "settings.toggleResources" => toggle(cx, id, label, root.fill.prefs.show_resources, theme, id).into_any_element(),
         "workspace.toggleGrouping" => toggle(cx, id, label, root.workspace_grouped(), theme, id).into_any_element(),
         "titles.setInstructions" => commands(cx, &[("titles.setInstructions", "編集")], theme).into_any_element(),
@@ -4166,6 +4195,7 @@ mod tests {
                     "text-size",
                     "reduced-motion",
                     "language",
+                    "editor",
                     "settings.toggleResources",
                     "os-notify",
                     "workspace.toggleGrouping",

@@ -567,6 +567,9 @@ impl RootView {
     ) -> AnyElement {
         let state = &self.github;
         let Some(repo) = state.repo() else {
+            if let Some(reason) = self.folder_unavailable() {
+                return ui::empty_message(Some(reason.into()), theme).into_any_element();
+            }
             let status = match &state.repository {
                 Some(Err(error)) if error == github::UNSUPPORTED_ORIGIN => Some(github::UNSUPPORTED_ORIGIN),
                 Some(Err(_)) => Some("リポジトリを確認できません"),

@@ -1050,6 +1050,13 @@ impl RootView {
         Ok(())
     }
 
+    pub(crate) fn set_editor(&mut self, editor: &str) {
+        self.fill.prefs.editor = editor.to_owned();
+        if self.desktop_services {
+            self.last_error = self.save_ui_preferences().err();
+        }
+    }
+
     fn refresh_system_motion(&self, cx: &mut Context<Self>) {
         let preference = cx.background_executor().spawn(async { crate::motion_preference::system_reduced_motion() });
         cx.spawn(async move |root, cx| {
@@ -1732,6 +1739,20 @@ impl RootView {
             "git.login" => self.login_git_host(),
             "folder.open" => self.open_folder_from_palette(),
             "files.toggle" => self.toggle_panel_tab(PanelTab::Files),
+            "diff.nextChange" | "diff.previousChange" => {
+                self.step_diff_change(command == "diff.nextChange");
+                Ok(())
+            }
+            "diff.layout" => {
+                self.fill.prefs.diff_split = !self.fill.prefs.diff_split;
+                self.save_right_panel();
+                Ok(())
+            }
+            "diff.ignoreWhitespace" => {
+                self.fill.prefs.diff_ignore_whitespace = !self.fill.prefs.diff_ignore_whitespace;
+                self.save_right_panel();
+                Ok(())
+            }
             "file.open" => self.open_file_from_palette(),
             "file.close" => {
                 self.close_active_file_tab();
@@ -10144,7 +10165,7 @@ mod tests {
         let diff_labels = [
             ("ファイル", true),
             ("差分", false),
-            ("ターンの差分", true),
+            ("ターンの差分", false),
             ("ブランチを比較", true),
             ("レビュー", true),
         ];

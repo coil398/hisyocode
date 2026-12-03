@@ -179,6 +179,7 @@ impl RootView {
             "instance.upsert" => self.upsert_instance(),
             "instance.remove" => self.remove_instance(),
             "file.openEditor" => self.open_in_editor(),
+            "file.reveal" => self.reveal_file(),
             "job.add" => self.add_job(),
             "job.assign" => self.assign_job(),
             "job.done" => self.done_job(),
@@ -853,6 +854,24 @@ impl RootView {
         }, |root, ()| { root.fill.note("インスタンスを消しました"); Ok(()) })
     }
 
+    fn reveal_file(&mut self) -> Result<(), String> {
+        let raw = query(self);
+        let path = if raw.trim().is_empty() {
+            if self.remote_file_preview() {
+                return Err("つないだ PC のファイルは開けません".into());
+            }
+            self.file_view()
+                .map(|file| file.path.clone())
+                .ok_or("ファイルがありません")?
+        } else {
+            PathBuf::from(raw.trim())
+        };
+        if !path.exists() {
+            return Err("ファイルがありません".into());
+        }
+        hisyocode_core::sys::reveal(&path)
+    }
+
     fn open_in_editor(&mut self) -> Result<(), String> {
         let raw = query(self);
         let path = if raw.trim().is_empty() {
@@ -865,7 +884,7 @@ impl RootView {
         } else {
             PathBuf::from(raw.trim())
         };
-        let text = hisyocode_core::file_view::open_in_editor(&path)?;
+        let text = hisyocode_core::file_view::open_in_editor(&path, &self.fill.prefs.editor)?;
         self.fill.note(text);
         Ok(())
     }

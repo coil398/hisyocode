@@ -161,6 +161,22 @@ fn append_rows(parent: &Path, listings: &Listings, rows: &mut Vec<Entry>) {
     }
 }
 
+/// 描画のたびにファイルシステムを引かないよう、結果を数秒だけ覚える。
+fn root_exists_cached(root: &std::path::Path) -> bool {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    static CACHE: Mutex<Option<(std::path::PathBuf, Instant, bool)>> = Mutex::new(None);
+    let mut cache = CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some((path, at, exists)) = cache.as_ref() {
+        if path == root && at.elapsed() < Duration::from_secs(3) {
+            return *exists;
+        }
+    }
+    let exists = root.exists();
+    *cache = Some((root.to_path_buf(), Instant::now(), exists));
+    exists
+}
+
 fn max_width(chat_width: f32) -> f32 {
     (chat_width - 320.).max(MIN_WIDTH)
 }
@@ -171,6 +187,20 @@ impl RootView {
             self.panel_remote_thread().map(FileProject::Remote)
         } else {
             self.terminal_project().ok().map(FileProject::Local)
+        }
+    }
+
+    /// 作業フォルダがなく、フォルダを使うタブが開けないときの理由。
+    pub(super) fn folder_unavailable(&self) -> Option<String> {
+        if self.terminal_remote() {
+            return None;
+        }
+        match self.terminal_project() {
+            Err(error) if error == "フォルダを選んでください" => Some("作業フォルダがありません".into()),
+            Err(error) => Some(error),
+            Ok(project) => project_files::filesystem_root(&project)
+                .is_ok_and(|root| !root_exists_cached(&root))
+                .then(|| "作業フォルダが見つかりません".into()),
         }
     }
 
@@ -193,7 +223,7 @@ impl RootView {
         (self.fill.prefs.right_panel.width as f32).clamp(MIN_WIDTH, max_width(chat_width))
     }
 
-    fn save_right_panel(&mut self) {
+    pub(super) fn save_right_panel(&mut self) {
         if self.state_writer.is_some() {
             if let Err(error) = self.save_ui_preferences() {
                 self.last_error = Some(error);
@@ -280,6 +310,7 @@ impl RootView {
             }
         }
         self.sync_project_file_rank(cx);
+        let show_hidden = self.fill.prefs.show_hidden_files;
         let tree = self.project_files.active.as_mut().expect("open file panel");
         let Ok(root) = tree.root.clone() else { return };
         if tree.busy {
@@ -322,7 +353,7 @@ impl RootView {
                     let Some(project) = local else {
                         let paths: Vec<_> = needed.iter().map(|path| project_files::relative_label(path)).collect();
                         let result = remote.ok_or_else(|| "つないだ PC が見つからない".to_owned())
-                            .and_then(|(agent, thread)| agent.project_files(&thread, &paths, search));
+                            .and_then(|(agent, thread)| agent.project_files(&thread, &paths, search, show_hidden));
                         return match result {
                             Ok(listing) => {
                                 let listings = needed.into_iter().zip(listing.listings).map(|(path, rows)| {
@@ -363,18 +394,25 @@ impl RootView {
                     let listings: Listings = needed
                         .into_iter()
                         .map(|directory| {
-                            let rows = project_files::list(&root, &directory).map_err(|err| {
+                            let rows = project_files::list(&root, &directory, show_hidden).map_err(|err| {
                                 hisyocode_core::dlog::err(
                                     "project_files.list",
                                     &format!("{}: {err}", root.join(&directory).display()),
                                 );
-                                "フォルダが読めません".to_string()
+                                match (err.kind(), directory.as_os_str().is_empty()) {
+                                    (std::io::ErrorKind::NotFound, true) => {
+                                        "作業フォルダが見つかりません。別のフォルダで新規スレッドを開いてください"
+                                    }
+                                    (std::io::ErrorKind::NotFound, false) => "フォルダが見つかりません",
+                                    (std::io::ErrorKind::PermissionDenied, _) => "フォルダを読む権限がありません",
+                                    _ => "フォルダを読み込めませんでした",
+                                }.to_string()
                             });
                             (directory, rows)
                         })
                         .collect();
                     let git = refresh_git.then(|| project_files::git_files(&project));
-                    let index = search.then(|| Arc::new(project_files::index(&root)));
+                    let index = search.then(|| Arc::new(project_files::index(&root, show_hidden)));
                     if let Some(watcher) = &mut watcher {
                         let current_git_dir = git
                             .as_ref()
@@ -711,7 +749,8 @@ impl RootView {
             let rows = tree.rows.clone();
             let id = tree.id;
             let generation = tree.rank_generation;
-            let message = tree
+            let shown_hidden = self.fill.prefs.show_hidden_files;
+            let error = tree
                 .root
                 .as_ref()
                 .err()
@@ -727,8 +766,9 @@ impl RootView {
                         .as_ref()
                         .and_then(|path| tree.listings.get(path))
                         .and_then(|result| result.as_ref().err().map(String::as_str))
-                })
-                .or_else(|| (rows.is_empty() && (tree.busy || tree.rank_dirty || tree.rank_job.is_some())).then_some("読み込み中…"));
+                });
+            let message = (error.is_none() && rows.is_empty()
+                && (tree.busy || tree.rank_dirty || tree.rank_job.is_some())).then_some("読み込み中…");
             contents = contents
                 .child(
                     ui::input_shell("project-files-filter", self.focus == Focus::FileFilter, false, theme)
@@ -747,6 +787,24 @@ impl RootView {
                             )
                             .flex_1().min_w_0(),
                         )
+                        .child(
+                            ui::icon_button(
+                                "project-files-hidden",
+                                if shown_hidden { Icon::Eye } else { Icon::EyeOff },
+                                if shown_hidden { "隠しファイルを隠す" } else { "隠しファイルを表示" },
+                                ButtonVariant::Ghost, shown_hidden, true, theme,
+                            )
+                            .debug_selector(|| "project-files-hidden".into())
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                cx.stop_propagation();
+                                this.fill.prefs.show_hidden_files = !this.fill.prefs.show_hidden_files;
+                                if let Some(tree) = &mut this.project_files.active {
+                                    tree.refresh = true;
+                                }
+                                this.save_right_panel();
+                                cx.notify();
+                            })),
+                        )
                         .when(!tree.query.is_empty(), |field| field.child(
                             crate::ui::icon_close_button("project-files-filter-clear", "検索をクリア", theme)
                                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
@@ -762,8 +820,12 @@ impl RootView {
                             cx.notify();
                         })),
                 )
+                .when_some(error, |contents, error| {
+                    contents.child(div().px(theme::SP_3).pb(theme::SP_2).child(
+                        ui::error_banner_shell(theme).id("project-files-error").child(error.to_owned())))
+                })
                 .when_some(message, |contents, message| {
-                    contents.child(ui::empty_message(Some(message.to_owned().into()), theme))
+                    contents.child(ui::empty_message(Some(message.into()), theme))
                 })
                 .child(
                     uniform_list(
@@ -798,6 +860,9 @@ impl RootView {
                         )
                     },
                 );
+        }
+        else if let Some(reason) = self.folder_unavailable() {
+            contents = contents.child(ui::empty_message(Some(reason.into()), theme));
         }
         div().id("project-files").flex().flex_col().flex_1().min_h_0().min_w_0()
             .child(contents).into_any_element()
