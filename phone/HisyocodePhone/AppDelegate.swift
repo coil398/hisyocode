@@ -206,7 +206,7 @@ final class PhoneNotifications: ObservableObject {
                 for thread in record(projects, computer: computer.id) {
                     let content = UNMutableNotificationContent()
                     switch thread.status {
-                    case .waitingApproval: content.title = "承認待ち"
+                    case .waitingApproval: content.title = "要対応"
                     case .failed: content.title = "失敗"
                     default: content.title = "完了"
                     }

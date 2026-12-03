@@ -85,7 +85,7 @@ impl Attachment {
             format => format.mime_type().trim_start_matches("image/"),
         };
         if bytes.is_empty() {
-            return Err("画像が空".into());
+            return Err("画像を読み込めませんでした".into());
         }
         if bytes.len() as u64 > ATTACH_MAX_BYTES {
             return Err("画像が大きすぎます".into());
@@ -782,10 +782,10 @@ mod tests {
         use hisyocode_core::mode_filter::ALL;
 
         for (provider, labels) in [
-            ("claude", ["毎回確認", "編集のみ自動", "自動判定", "確認なし"]),
-            ("codex", ["毎回確認", "編集のみ自動", "自動判定", "確認なし"]),
-            ("agy", ["毎回確認", "編集のみ自動", "自動判定", "確認なし"]),
-            ("other", ["毎回確認", "編集のみ自動", "自動判定", "確認なし"]),
+            ("claude", ["毎回確認", "編集は自動", "自動判定", "確認なし"]),
+            ("codex", ["毎回確認", "編集は自動", "自動判定", "確認なし"]),
+            ("agy", ["毎回確認", "編集は自動", "自動判定", "確認なし"]),
+            ("other", ["毎回確認", "編集は自動", "自動判定", "確認なし"]),
         ] {
             assert_eq!(ALL.map(|mode| permission_label(Some(provider), &mode)), labels);
         }

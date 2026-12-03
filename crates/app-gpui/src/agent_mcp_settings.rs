@@ -158,12 +158,6 @@ pub(crate) fn element(root: &RootView, theme: Theme, cx: &mut Context<RootView>)
                         })))
                     }),
                 )
-                .when(servers.is_empty(), |section| {
-                    section.child(
-                        settings::hint("設定されている MCP サーバーはありません", theme)
-                            .pt(crate::theme::SP_2),
-                    )
-                })
         }),
     )
 }

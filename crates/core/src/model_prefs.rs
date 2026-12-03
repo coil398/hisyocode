@@ -105,7 +105,7 @@ pub fn toggle_favorite(home: &Path, target: FavoriteModel) -> Result<(), String>
 fn parse_amount(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err("金額が空".into());
+        return Err("金額を入力してください".into());
     }
     let value: f64 = trimmed.parse().map_err(|_| "金額が数字ではありません".to_string())?;
     if !value.is_finite() || value < 0.0 {
@@ -117,7 +117,7 @@ fn parse_amount(raw: &str) -> Result<String, String> {
 fn model_id(name: &str) -> Result<String, String> {
     let name = name.trim();
     if name.is_empty() {
-        return Err("モデル名が空".into());
+        return Err("モデル名を入力してください".into());
     }
     if name.chars().any(|c| c.is_control() || c == '\\') {
         return Err("モデル名が不正".into());

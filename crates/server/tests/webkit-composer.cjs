@@ -17,7 +17,7 @@ const agents = [
   { id: "codex", images: true, permissions: ["Supervised", "AutoEdits", "Auto"], defaultPermission: "Supervised",
     defaults: { model: "gpt-default", effort: "medium" } },
   { id: "claude", images: true, permissions: ["Supervised", "AutoEdits", "Auto"], defaultPermission: "Supervised",
-    defaults: { model: "claude-default", effort: "low" }, permissionLabels: { AutoEdits: "編集のみ自動" } },
+    defaults: { model: "claude-default", effort: "low" }, permissionLabels: { AutoEdits: "編集は自動" } },
 ];
 const models = { revision: 1, entries: [
   { provider: "codex", location, models: [
@@ -191,7 +191,7 @@ async function main() {
     await page.locator("#model-name").selectOption("claude-opus");
     await page.locator("#effort").selectOption("high");
     await page.locator("#permission").selectOption("AutoEdits");
-    assert.equal(await page.locator("#permission option:checked").textContent(), "編集のみ自動");
+    assert.equal(await page.locator("#permission option:checked").textContent(), "編集は自動");
     await page.locator("#launch-model [data-close]").click();
     await page.locator("#initial-prompt").fill("開始");
     await page.locator("#model-submit").click();

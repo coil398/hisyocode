@@ -779,7 +779,7 @@ impl RootView {
     }
 
     fn render_prompts_tab(&self, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
-        let empty = || ui::empty_message(Some("プロンプトはまだありません".into()), theme).into_any_element();
+        let empty = || ui::empty_message(None, theme).into_any_element();
         let mut body = panel_scroll("session-prompts").gap(theme::SP_1);
         let Some(thread) = self.panel_key() else {
             return empty();
@@ -825,8 +825,7 @@ impl RootView {
             return if self.prompt_source().is_some() && state.checked_at.is_none() {
                 ui::empty_message(Some("読み込み中".into()), theme).into_any_element()
             } else {
-                ui::empty_message(Some("プロンプトはまだありません".into()), theme)
-                    .debug_selector(|| "prompt-no-records".into()).into_any_element()
+                ui::empty_message(None, theme).into_any_element()
             };
         }
         if !turns.is_empty() {
@@ -2448,7 +2447,6 @@ mod tests {
             cx.notify();
         });
         assert!(cx.debug_bounds("prompt-instructions").is_none());
-        assert!(cx.debug_bounds("prompt-no-records").is_none());
         view.read_with(cx, |root, _| assert!(root.right_panel.prompts.reading));
         cx.run_until_parked();
         assert!(cx.debug_bounds("prompt-instructions").is_some());
@@ -2477,7 +2475,6 @@ mod tests {
         draw(cx);
         cx.run_until_parked();
         draw(cx);
-        assert!(cx.debug_bounds("prompt-no-records").is_some());
         view.read_with(cx, |root, _| {
             assert_eq!(root.panel_tab(), Some(PanelTab::Prompts));
             let data = &root.right_panel.prompts.data;

@@ -143,7 +143,7 @@ struct ProjectsView: View {
         .overlay {
             if !loaded && error == nil { ProgressView() }
             if loaded && projects.isEmpty && error == nil {
-                ContentUnavailableView("スレッドなし", systemImage: "bubble.left.and.bubble.right")
+                ContentUnavailableView("スレッドがありません", systemImage: "bubble.left.and.bubble.right")
             }
         }
         .refreshable { await refresh() }
@@ -264,7 +264,7 @@ struct StatusIcon: View {
         switch status {
         case .running: ProgressView().controlSize(.small).accessibilityLabel("実行中")
         case .waitingApproval:
-            Label(approvals > 1 ? "\(approvals)" : "承認待ち", systemImage: "exclamationmark.circle")
+            Label(approvals > 1 ? "\(approvals)" : "要対応", systemImage: "exclamationmark.circle")
                 .foregroundStyle(.orange).font(.caption)
         case .failed:
             Image(systemName: "xmark.circle").foregroundStyle(.red).accessibilityLabel("失敗")

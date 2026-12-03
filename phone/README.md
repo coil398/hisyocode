@@ -52,7 +52,7 @@ swift test
 
 ## 通知
 
-iPhone の「接続」→「通知」で「バックグラウンド更新」をオンにする。通知の許可と、iOS の「App のバックグラウンド更新」が必要。更新時刻は iOS が決める。完了・失敗・承認待ちの通知を開くと、そのスレッドに移る。
+iPhone の「接続」→「通知」で「バックグラウンド更新」をオンにする。通知の許可と、iOS の「App のバックグラウンド更新」が必要。更新時刻は iOS が決める。完了・失敗・要対応の通知を開くと、そのスレッドに移る。
 
 ### APNs
 
@@ -70,6 +70,6 @@ iPhone の「接続」→「通知」で「バックグラウンド更新」を�
 }
 ```
 
-4. iPhone の「接続」→「通知」で「プッシュ通知」をオンにする。PC が接続を受け付けている間、完了・失敗・承認待ちを APNs 経由で送る。PC で無効にするには「プッシュ通知 (APNs)」の「解除」を押す。
+4. iPhone の「接続」→「通知」で「プッシュ通知」をオンにする。PC が接続を受け付けている間、完了・失敗・要対応を APNs 経由で送る。PC で無効にするには「プッシュ通知 (APNs)」の「解除」を押す。
 
 [APNs の鍵と署名](https://developer.apple.com/documentation/usernotifications/establishing-a-token-based-connection-to-apns) · [バックグラウンド更新](https://developer.apple.com/documentation/uikit/using-background-tasks-to-update-your-app)

@@ -128,7 +128,7 @@ pub fn create_labeled(
     let title = title.trim();
     let body = body.trim();
     if title.is_empty() && body.is_empty() && images.is_empty() {
-        return Err("内容が空".into());
+        return Err("内容を入力してください".into());
     }
     let title = if title.is_empty() {
         body.lines().next().unwrap_or("フィードバック").chars().take(72).collect::<String>()
@@ -222,7 +222,7 @@ pub fn thread(number: u64) -> Result<FeedbackThread, String> {
 pub fn reply(number: u64, body: String) -> Result<String, String> {
     let body = body.trim().to_string();
     if body.is_empty() {
-        return Err("内容が空".into());
+        return Err("内容を入力してください".into());
     }
     run_gh(cmd("gh").args([
         "issue", "comment", &number.to_string(), "--repo", &repo(), "--body-file", "-",
@@ -330,7 +330,7 @@ pub fn diagnostics() -> String {
     let waiting = agents.iter().filter(|s| s.status == "waiting").count();
     let logs = crate::dlog::feedback_tail(32);
     let mut s = format!(
-        "---\nhisyocode {v}\nエージェント {} · 実行中 {running} · 待ち {waiting}\n",
+        "---\nhisyocode {v}\nエージェント {} · 実行中 {running} · 要対応 {waiting}\n",
         agents.len()
     );
     if !logs.is_empty() {

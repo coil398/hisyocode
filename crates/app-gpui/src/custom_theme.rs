@@ -6,7 +6,9 @@ use std::sync::{OnceLock, RwLock};
 
 use serde_json::{Map, Value};
 
-use crate::theme::{mix_u32, Theme, ThemePreset};
+use crate::theme::{
+    mix_u32, Theme, ThemePreset, ACCENTS, ACCENT_BLUE, ACCENT_CYAN, ACCENT_GREEN, ACCENT_RED, ACCENT_YELLOW, BLACK, WHITE,
+};
 
 const MAX_THEMES: usize = 100;
 
@@ -18,18 +20,6 @@ pub struct Custom {
     pub dark: Option<Theme>,
     pub light: Option<Theme>,
 }
-
-/// 色の選択肢。アクセント色を差し替えた独自テーマを作る。
-pub const ACCENTS: [(&str, u32); 8] = [
-    ("青", 0x4F8CF7),
-    ("水色", 0x2FB3D1),
-    ("緑", 0x3FAE74),
-    ("黄", 0xD9A92B),
-    ("橙", 0xE0803A),
-    ("赤", 0xE0545C),
-    ("桃", 0xE060A0),
-    ("紫", 0x9B73E0),
-];
 
 fn dir() -> PathBuf {
     hisyocode_core::sys::home_dir().join(".hisyocode").join("themes")
@@ -234,7 +224,7 @@ fn nudge(color: u32, toward: u32, ok: impl Fn(u32) -> bool) -> u32 {
 }
 
 fn best_text_on(background: u32) -> u32 {
-    if Theme::contrast(0x000000, background) >= Theme::contrast(0xFFFFFF, background) { 0x000000 } else { 0xFFFFFF }
+    if Theme::contrast(BLACK, background) >= Theme::contrast(WHITE, background) { BLACK } else { WHITE }
 }
 
 fn surfaces(theme: &Theme) -> [u32; 5] {
@@ -324,9 +314,9 @@ fn parse_vscode(text: &str, fallback_name: &str) -> Result<(String, bool, Theme)
     let light = match value.get("type").and_then(Value::as_str) {
         Some("light" | "hc-light") => true,
         Some("dark" | "hc-black") => false,
-        _ => Theme::contrast(canvas, 0xFFFFFF) < Theme::contrast(canvas, 0x000000),
+        _ => Theme::contrast(canvas, WHITE) < Theme::contrast(canvas, BLACK),
     };
-    let extreme = if light { 0x000000 } else { 0xFFFFFF };
+    let extreme = if light { BLACK } else { WHITE };
     let rail = color(&["sideBar.background", "activityBar.background"]).unwrap_or_else(|| mix_u32(extreme, canvas, 4));
     let elevated = color(&["input.background", "list.hoverBackground"]).unwrap_or_else(|| mix_u32(fg0, canvas, 10));
     let card = color(&["editorWidget.background", "sideBar.background"]).unwrap_or_else(|| mix_u32(fg0, canvas, 5));
@@ -349,12 +339,12 @@ fn parse_vscode(text: &str, fallback_name: &str) -> Result<(String, bool, Theme)
         ring: accent,
         accent,
         on_accent: best_text_on(accent),
-        success: status(&["terminal.ansiGreen"], 0x3FAE74),
-        warn: status(&["terminal.ansiYellow"], 0xD9A92B),
-        danger: status(&["errorForeground", "terminal.ansiRed"], 0xE0545C),
-        info: status(&["terminal.ansiCyan", "terminal.ansiBlue"], 0x2FB3D1),
+        success: status(&["terminal.ansiGreen"], ACCENT_GREEN),
+        warn: status(&["terminal.ansiYellow"], ACCENT_YELLOW),
+        danger: status(&["errorForeground", "terminal.ansiRed"], ACCENT_RED),
+        info: status(&["terminal.ansiCyan", "terminal.ansiBlue"], ACCENT_CYAN),
         idle: fg1,
-        done: status(&["terminal.ansiBlue", "textLink.foreground"], 0x4F8CF7),
+        done: status(&["terminal.ansiBlue", "textLink.foreground"], ACCENT_BLUE),
     };
     let issues = theme.contrast_issues();
     if !issues.is_empty() {

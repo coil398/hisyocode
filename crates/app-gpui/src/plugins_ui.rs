@@ -1832,7 +1832,7 @@ impl RootView {
             .map_or(&[][..], |state| state.bookmarks.as_slice());
         let plugin_id = id.to_owned();
         let list = if bookmarks.is_empty() {
-            hint("ブックマークはまだありません", theme).into_any_element()
+            div().into_any_element()
         } else {
             div()
                 .id("plugin-popover-list")

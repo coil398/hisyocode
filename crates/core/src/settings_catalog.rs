@@ -461,7 +461,7 @@ pub fn provider_permission_text(provider: Option<&str>, mode: &crate::session::P
         (Some("claude" | "agy"), Auto) => (label, "危険な操作だけ確認"),
         (Some("claude"), FullAccess) => (label, "操作を確認なしで実行"),
         (Some("agy"), FullAccess) => (label, "許可できる操作を自動で承認"),
-        (Some("codex"), Supervised) => (label, "読み取りのみ、編集と通信は確認"),
+        (Some("codex"), Supervised) => (label, "読み取りは自動、編集と通信は確認"),
         (Some("codex"), AutoEdits) => (label, "フォルダ内で編集・実行、範囲外の編集と通信は確認"),
         (Some("codex"), Auto) => (label, "フォルダ内で編集・実行、範囲外の編集と通信は制限"),
         (Some("codex"), FullAccess) => (label, "サンドボックスと承認確認なしで実行"),
@@ -473,7 +473,7 @@ pub fn permission_text(mode: &crate::session::PermissionMode) -> (&'static str, 
     use crate::session::PermissionMode::*;
     match mode {
         Supervised => ("毎回確認", "編集もコマンドも毎回確認"),
-        AutoEdits => ("編集のみ自動", "ファイルの編集は自動、コマンドは確認"),
+        AutoEdits => ("編集は自動", "ファイルの編集は自動、コマンドは確認"),
         AutoReview => ("自動審査", "承認が必要な操作は Codex が審査して許可または拒否"),
         Auto => ("自動判定", "危険な操作だけ確認"),
         FullAccess => ("確認なし", "すべての操作を確認なしで実行"),

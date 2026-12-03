@@ -108,7 +108,7 @@ impl ModelList {
             "timeout" => "応答がタイムアウト",
             "initialize" => "CLI の初期化に失敗",
             "model_list_response" => "モデル一覧の形式を読めません",
-            "empty_catalog" => "モデル一覧が空",
+            "empty_catalog" => "モデル一覧を取得できませんでした",
             "auth_required" => "CLI にログインが必要",
             "cli_exit" => "CLI が異常終了",
             "stdout" => "CLI の出力を読めません",

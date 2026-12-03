@@ -495,7 +495,7 @@ private struct ApprovalView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
-            Label(approval.kind == "input" ? "回答待ち" : "承認待ち", systemImage: "exclamationmark.circle")
+            Label(approval.kind == "input" ? "質問" : "承認", systemImage: "exclamationmark.circle")
                 .font(.headline)
             if !approval.detail.isEmpty { CodeBlock(code: approval.detail) }
             if approval.buttons {

@@ -208,7 +208,7 @@ impl Live for CodexLive {
         let objective = objective.trim();
         if objective.is_empty() {
             return Err(AgentError::Rejected {
-                message: "目標が空".into(),
+                message: "目標を入力してください".into(),
             });
         }
         let thread_id = self.thread_id()?;
@@ -244,7 +244,7 @@ impl Live for CodexLive {
         let name = name.trim();
         if name.is_empty() {
             return Err(AgentError::Rejected {
-                message: "タイトルが空".into(),
+                message: "タイトルを入力してください".into(),
             });
         }
         let thread_id = self.thread_id()?;
@@ -626,7 +626,7 @@ fn initialize_params() -> Value {
 fn thread_revert_params(thread_id: &str, before_turn_id: &str) -> Result<(&'static str, Value), AgentError> {
     let before_turn_id = before_turn_id.trim();
     if before_turn_id.is_empty() {
-        return Err(AgentError::Rejected { message: "ターンが空".into() });
+        return Err(AgentError::Rejected { message: "ターンを入力してください".into() });
     }
     Ok(("thread/revert", json!({ "threadId": thread_id, "beforeTurnId": before_turn_id })))
 }

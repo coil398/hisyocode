@@ -565,7 +565,7 @@ pub fn screenshot() -> Result<Vec<u8>, String> {
     let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
     let _ = std::fs::remove_file(&path);
     if bytes.is_empty() {
-        return Err("画面が空".into());
+        return Err("画面を取得できませんでした".into());
     }
     Ok(bytes)
 }

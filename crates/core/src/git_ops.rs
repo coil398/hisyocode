@@ -20,7 +20,7 @@ fn git(cwd: Option<&Path>, args: &[&str]) -> Result<String, String> {
 
 fn reject_empty(value: &str, what: &str) -> Result<(), String> {
     if value.trim().is_empty() {
-        Err(format!("{what}が空"))
+        Err(format!("{what}を入力してください"))
     } else {
         Ok(())
     }

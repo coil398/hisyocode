@@ -916,10 +916,10 @@ impl Phone {
                     let title = body
                         .get("title")
                         .and_then(Value::as_str)
-                        .ok_or("名前が空")?
+                        .ok_or("名前を入力してください")?
                         .trim();
                     if title.is_empty() {
-                        return Err("名前が空".into());
+                        return Err("名前を入力してください".into());
                     }
                     Edit::Rename(title.into())
                 } else {
@@ -986,7 +986,7 @@ impl Phone {
                 |part| matches!(part, AgentPromptPart::Text { text } if text.trim().is_empty()),
             )
         {
-            return Err("メッセージが空".into());
+            return Err("メッセージを入力してください".into());
         }
         if parts
             .iter()
@@ -1701,7 +1701,7 @@ fn approve(
     if let (Some(info), Some(supervisor)) = (live.filter(|row| !row.status.is_exited()), supervisor)
     {
         if request.kind == "input" {
-            let answers = decode(body.get("answers").cloned().ok_or("回答が空")?)?;
+            let answers = decode(body.get("answers").cloned().ok_or("回答を入力してください")?)?;
             supervisor
                 .answer_input(&info.thread_id, id, &answers)
                 .map_err(|error| error.to_string())?;

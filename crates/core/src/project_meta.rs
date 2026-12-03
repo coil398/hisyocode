@@ -70,7 +70,7 @@ fn upsert<'a>(store: &'a mut Store, project: &Path) -> &'a mut ProjectMeta {
 pub fn set_name(home: &Path, project: &Path, name: &str) -> Result<ProjectMeta, String> {
     let name = name.trim();
     if name.is_empty() {
-        return Err("名前が空".into());
+        return Err("名前を入力してください".into());
     }
     let mut store = load(home);
     upsert(&mut store, project).name = Some(name.to_string());
@@ -82,7 +82,7 @@ pub fn set_name(home: &Path, project: &Path, name: &str) -> Result<ProjectMeta, 
 pub fn set_icon(home: &Path, project: &Path, icon: &str) -> Result<ProjectMeta, String> {
     let icon = icon.trim();
     if icon.is_empty() {
-        return Err("アイコンが空".into());
+        return Err("アイコンを入力してください".into());
     }
     if icon.chars().count() > 8 {
         return Err("アイコンが長すぎます".into());

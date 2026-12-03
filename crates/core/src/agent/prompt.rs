@@ -15,7 +15,7 @@ pub(crate) fn encode_image(path: &Path) -> Result<(&'static str, String), AgentE
         message: err.to_string(),
     })?;
     if data.is_empty() {
-        return Err(AgentError::Rejected { message: "画像が空".into() });
+        return Err(AgentError::Rejected { message: "画像を読み込めませんでした".into() });
     }
     Ok((mime, base64(&data)))
 }

@@ -355,10 +355,8 @@ impl Totals {
 
     pub fn tier_note(&self) -> Option<&'static str> {
         match (self.thread_tier_estimated, self.unknown_tier) {
-            (true, true) => Some("スレッド区分で概算 · 料金区分不明"),
-            (true, false) => Some("スレッド区分で概算"),
-            (false, true) => Some("料金区分不明"),
-            (false, false) => None,
+            (true, _) => Some("スレッド区分で概算"),
+            (false, _) => None,
         }
     }
 

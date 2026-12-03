@@ -26,9 +26,6 @@ pub fn format(summary: &ModelSummary, model_label: impl Fn(&str) -> String) -> S
     if total.estimated {
         line.push_str(" · 概算");
     }
-    if total.unpriced && total.cost.is_some() {
-        line.push_str(" · コスト一部不明");
-    }
     lines.push(line);
     lines.join("\n")
 }
@@ -111,7 +108,7 @@ mod tests {
             "opus · 入力 34.9k · キャッシュ 4 · 出力 4\n",
             "sonnet · 入力 2 · キャッシュ 2 · 出力 4\n",
             "不明 · 入力 7 · キャッシュ 2 · 出力 0\n",
-            "合計 · 入力 34.9k · キャッシュ 7.7M · 出力 8 · $1.25 · 概算 · コスト一部不明",
+            "合計 · 入力 34.9k · キャッシュ 7.7M · 出力 8 · $1.25 · 概算",
         ));
     }
 }

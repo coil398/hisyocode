@@ -71,7 +71,7 @@ pub fn summary(probes: &[Probe]) -> String {
     probes
         .iter()
         .map(|item| {
-            let ver = item.version.as_deref().unwrap_or("バージョン不明");
+            let ver = item.version.as_deref().unwrap_or("—");
             let place = match (&item.wsl_distro, &item.path) {
                 (Some(distro), Some(path)) => format!("wsl:{distro} {}", path.display()),
                 (_, Some(path)) => path.display().to_string(),

@@ -277,7 +277,7 @@ impl RootView {
         let list = match &state.list {
             None => return empty("読み込み中…"),
             Some(Err(error)) => return empty(error),
-            Some(Ok(list)) if list.is_empty() => return empty("エミュレーターが見つかりません"),
+            Some(Ok(list)) if list.is_empty() => return ui::empty_message(None, theme).into_any_element(),
             Some(Ok(list)) => list,
         };
         let mut body = panel_scroll("device-list").gap(theme::SP_1).child(panel_heading("エミュレーター", theme));

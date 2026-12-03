@@ -258,7 +258,7 @@ impl Source {
                     .next()
             })
             .filter(|name| !name.is_empty())
-            .unwrap_or("ワークスペースなし");
+            .unwrap_or("—");
         Project {
             key: format!("{:?}:{:?}:{path:?}", self.remote, self.location),
             name: name.to_owned(),
@@ -1807,14 +1807,14 @@ mod tests {
     }
 
     #[test]
-    fn usage_cost_note_distinguishes_thread_estimates_and_unknown_tiers() {
+    fn usage_cost_note_hides_unknown_tiers() {
         let mut totals = Totals { cost: Some(2.5), estimated: true, ..Totals::default() };
         assert_eq!(cost_note(&totals).as_deref(), Some("概算"));
         totals.thread_tier_estimated = true;
         assert_eq!(cost_note(&totals).as_deref(), Some("スレッド区分で概算"));
         totals.thread_tier_estimated = false;
         totals.unknown_tier = true;
-        assert_eq!(cost_note(&totals).as_deref(), Some("料金区分不明"));
+        assert_eq!(cost_note(&totals).as_deref(), Some("概算"));
     }
 
     #[gpui::test]
@@ -2011,7 +2011,6 @@ impl RootView {
         }
         div().id("usage-limits").debug_selector(|| "usage-limits".into())
             .flex().flex_wrap().gap_2().items_start()
-            .when(cards.is_empty(), |list| list.child(crate::ui::empty_message(Some("リミットの情報はまだありません".into()), theme)))
             .children(cards)
     }
 }
