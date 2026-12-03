@@ -506,6 +506,7 @@ impl RootView {
         let keys = self.section_read_keys(Some(&group));
         popover_surface(theme).p_1().flex().flex_col()
             .child(self.mark_all_read_row(keys, Vec::new(), theme, cx))
+            .child(self.group_mute_row(group.clone(), theme, cx))
             .child(compact_button("folder-remove", "一覧から消す", ButtonVariant::Ghost, false, true, theme)
                 .debug_selector(|| "folder-remove".into())
                 .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {

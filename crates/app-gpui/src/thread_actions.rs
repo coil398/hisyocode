@@ -311,12 +311,13 @@ impl RootView {
                             .top(position.y.min(viewport.height - height).max(px(4.)))
                             .child(self.thread_menu(key, items, theme, cx))
                     }
-                    SidebarContext::Unread { keys, web, workspace } => div().absolute().child(
+                    SidebarContext::Unread { keys, web, workspace, group } => div().absolute().child(
                         gpui::anchored().position(*position)
                             .snap_to_window_with_margin(crate::theme::SP_2)
                             .child(thread_menu_surface(theme).p_1()
                                 .child(self.mark_all_read_row(keys.clone(), web.clone(), theme, cx))
-                                .when_some(*workspace, |menu, id| menu.child(self.workspace_mute_row(id, theme, cx)))),
+                                .when_some(*workspace, |menu, id| menu.child(self.workspace_mute_row(id, theme, cx)))
+                                .when_some(group.clone(), |menu, group| menu.child(self.group_mute_row(group, theme, cx)))),
                     ),
                     SidebarContext::Folder(group) => div().absolute().child(
                         gpui::anchored()
@@ -356,6 +357,22 @@ impl RootView {
                 root.last_error = root.change_workspaces(|workspaces| {
                     if !workspaces.muted.remove(&id) {
                         workspaces.muted.insert(id);
+                    }
+                }).err();
+                cx.notify();
+            }))
+    }
+
+    pub(super) fn group_mute_row(&self, group: String, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let muted = self.workspaces.muted_groups.contains(&group);
+        crate::ui::compact_button("group-mute", if muted { "通知を再開" } else { "通知を止める" },
+            crate::ui::ButtonVariant::Ghost, false, true, theme)
+            .debug_selector(|| "group-mute".into())
+            .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                root.sidebar_context = None;
+                root.last_error = root.change_workspaces(|workspaces| {
+                    if !workspaces.muted_groups.remove(&group) {
+                        workspaces.muted_groups.insert(group.clone());
                     }
                 }).err();
                 cx.notify();

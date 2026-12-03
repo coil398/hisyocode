@@ -695,13 +695,16 @@ pub(crate) fn banner_with_activation(
 }
 
 #[cfg(unix)]
+const CLICK_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+#[cfg(unix)]
 fn run_clickable_command(
     program: &str,
     args: &[String],
     click: &'static str,
     activate: impl FnOnce() + Send + 'static,
 ) -> Result<(), String> {
-    let child = cmd(program)
+    let mut child = cmd(program)
         .args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -715,6 +718,14 @@ fn run_clickable_command(
     std::thread::Builder::new()
         .name("os-notification".into())
         .spawn(move || {
+            // 通知サーバーが通知を残し続けても、待つのは一定時間まで。
+            let deadline = std::time::Instant::now() + CLICK_WAIT;
+            while matches!(child.try_wait(), Ok(None)) && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+            if matches!(child.try_wait(), Ok(None)) {
+                let _ = child.kill();
+            }
             let outcome = child
                 .wait_with_output()
                 .map_err(|error| format!("{program} を待てない（{error}）"))

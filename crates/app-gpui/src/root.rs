@@ -387,7 +387,7 @@ struct SidebarThreadRow {
 enum SidebarContext {
     Thread(ThreadKey),
     Folder(String),
-    Unread { keys: Vec<ThreadKey>, web: Vec<String>, workspace: Option<u64> },
+    Unread { keys: Vec<ThreadKey>, web: Vec<String>, workspace: Option<u64>, group: Option<String> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1860,7 +1860,7 @@ impl RootView {
             "thread.unarchive" => self.with_selected_key(|root, key| root.sidebar.unarchive(&root.list.sessions, &key)),
             "thread.delete" => self.delete_keys(&self.action_keys()),
             "thread.addLabel" | "thread.removeLabel" => {
-                let labels: Vec<String> = self.palette_query().split([',', '、']).map(|label| label.trim().to_owned())
+                let labels: Vec<String> = self.palette_query().split([',', '、']).map(|label| label.trim().trim_start_matches('#').trim().to_owned())
                     .filter(|label| !label.is_empty()).collect();
                 if labels.is_empty() {
                     return Err("ラベルが空".into());
@@ -6665,7 +6665,7 @@ impl RootView {
             .unwrap_or_else(|| session_list::display_title(session))
     }
 
-    fn sidebar_session(&self, key: &ThreadKey) -> Option<&Session> {
+    pub(super) fn sidebar_session(&self, key: &ThreadKey) -> Option<&Session> {
         if key.0.starts_with('@') {
             let (remote_id, thread_id) = key.0[1..].rsplit_once(':')?;
             let remote = self.remotes.iter().find(|remote| remote.remote.id == remote_id)?;
@@ -9973,6 +9973,7 @@ fn open_window(cx: &mut App, startup: StartupData, monitor: Arc<ui_diagnostics::
                 }
                 root.sidebar = startup.sidebar;
                 root.sidebar.collapsed = root.fill.sidebar.collapsed;
+                root.sidebar.sort = root.fill.sidebar.sort;
                 let home = startup.home;
                 root.project_terminals = startup.project_terminals;
                 root.term_base = Some(home.clone());

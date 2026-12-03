@@ -43,6 +43,8 @@ pub struct Workspaces {
     pub muted: BTreeSet<u64>,
     /// 通知を止めたスレッド。未読の点は残る。
     pub muted_threads: BTreeSet<ThreadKey>,
+    /// 通知を止めたフォルダ（`folder:…`）とプロジェクト（`project-…`）。未読の点は残る。
+    pub muted_groups: BTreeSet<String>,
 }
 
 impl Workspaces {

@@ -301,7 +301,8 @@ impl RootView {
             let seen = visible.as_ref() == Some(&key);
             if let Some(kind) = self.unread.observe(key.clone(), activity, initial, seen) {
                 let muted = self.workspaces.muted_threads.contains(&key)
-                    || self.workspace_for_key(&key).is_some_and(|workspace| self.workspaces.muted.contains(&workspace.id));
+                    || self.workspace_for_key(&key).is_some_and(|workspace| self.workspaces.muted.contains(&workspace.id))
+                    || self.group_muted(&key);
                 if !muted {
                     notices.push((kind, title, Visible::Thread(key)));
                 }
@@ -404,10 +405,22 @@ impl RootView {
         }
     }
 
+    fn group_muted(&self, key: &ThreadKey) -> bool {
+        if self.workspaces.muted_groups.is_empty() {
+            return false;
+        }
+        let project = self.sidebar_session(key)
+            .map(|session| format!("project-{}", hisyocode_core::threads::project_label(session)));
+        let folder = self.sidebar_sections().into_iter()
+            .find(|(_, _, keys)| keys.contains(key))
+            .and_then(|(section, _, _)| super::workspaces::sidebar_group(&section).map(str::to_owned));
+        project.into_iter().chain(folder).any(|group| self.workspaces.muted_groups.contains(&group))
+    }
+
     pub(super) fn open_mark_all_menu(
         &mut self, keys: Vec<ThreadKey>, web: Vec<String>, position: gpui::Point<gpui::Pixels>,
     ) {
-        self.show_sidebar_context(SidebarContext::Unread { keys, web, workspace: None }, position);
+        self.show_sidebar_context(SidebarContext::Unread { keys, web, workspace: None, group: None }, position);
     }
 
     pub(super) fn section_read_keys(&self, section: Option<&str>) -> Vec<ThreadKey> {
@@ -431,8 +444,9 @@ impl RootView {
 
     pub(super) fn open_section_read_menu(&mut self, section: Option<&str>, position: gpui::Point<gpui::Pixels>) {
         let workspace = section.and_then(super::workspaces::workspace_section_id);
+        let group = section.filter(|id| id.starts_with("project-")).map(str::to_owned);
         self.show_sidebar_context(
-            SidebarContext::Unread { keys: self.section_read_keys(section), web: Vec::new(), workspace },
+            SidebarContext::Unread { keys: self.section_read_keys(section), web: Vec::new(), workspace, group },
             position,
         );
     }
