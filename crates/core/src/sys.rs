@@ -681,7 +681,7 @@ pub fn banner(_kind: &str, subtitle: &str, body: &str) -> Result<(), String> {
     run_banner_command(BANNER_COMMAND, &args)
 }
 
-/// 押せる通知を出せるか。Linux は notify-send の `--action`、macOS は alerter が要る。
+/// 押せる通知を出せるか。Linux は notify-send の `--action`、macOS は .app 起動なら通知センター、そうでなければ alerter が要る。
 #[cfg(unix)]
 fn click_supported() -> bool {
     static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -733,6 +733,13 @@ pub(crate) fn banner_with_activation(
     body: &str,
     activate: impl FnOnce() + Send + 'static,
 ) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    if crate::mac_notify::available() {
+        if let Some(name) = sound_for(kind) {
+            let _ = cmd("afplay").arg(format!("/System/Library/Sounds/{name}.aiff")).spawn();
+        }
+        return crate::mac_notify::post(subtitle, body, Some(Box::new(activate)));
+    }
     if !click_supported() {
         return banner(kind, subtitle, body);
     }

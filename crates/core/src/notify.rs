@@ -132,7 +132,7 @@ pub fn os_problem() -> Option<String> {
 pub struct OsSink;
 
 impl OsSink {
-    /// 通知を押したら `activate` を呼ぶ。Linux は notify-send の `--action`、macOS は alerter が要る。
+    /// 通知を押したら `activate` を呼ぶ。Linux は notify-send の `--action`、macOS は .app 起動なら通知センター、そうでなければ alerter が要る。
     pub fn post_with_activation(
         &mut self,
         kind: Kind,
