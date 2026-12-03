@@ -690,9 +690,9 @@ impl RemoteAgent {
     }
 
     pub(super) fn project_files(
-        &self, thread: &ThreadId, directories: &[String], search: bool,
+        &self, thread: &ThreadId, directories: &[String], search: bool, show_hidden: bool,
     ) -> Result<ProjectFileListing, String> {
-        self.call("agent.projectFiles", json!({"threadId": thread, "directories": directories, "search": search}))
+        self.call("agent.projectFiles", json!({"threadId": thread, "directories": directories, "search": search, "showHidden": show_hidden}))
     }
 
     pub(super) fn project_file(&self, thread: &ThreadId, path: &str) -> Result<ProjectFile, String> {

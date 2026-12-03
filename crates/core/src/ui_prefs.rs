@@ -259,7 +259,7 @@ pub struct UiPrefs {
     pub last_permissions: BTreeMap<String, crate::session::PermissionMode>,
     #[serde(default)]
     pub right_panel: RightPanel,
-    /// ファイル一覧に `.git` と除外フォルダも出す。
+    /// ファイル一覧に `.` で始まる名前と除外フォルダも出す。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub show_hidden_files: bool,
     /// 「エディタで開く」で使うコマンド。空なら `HISYOCODE_EDITOR`。

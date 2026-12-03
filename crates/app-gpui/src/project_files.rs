@@ -352,7 +352,7 @@ impl RootView {
                     let Some(project) = local else {
                         let paths: Vec<_> = needed.iter().map(|path| project_files::relative_label(path)).collect();
                         let result = remote.ok_or_else(|| "つないだ PC が見つからない".to_owned())
-                            .and_then(|(agent, thread)| agent.project_files(&thread, &paths, search));
+                            .and_then(|(agent, thread)| agent.project_files(&thread, &paths, search, show_hidden));
                         return match result {
                             Ok(listing) => {
                                 let listings = needed.into_iter().zip(listing.listings).map(|(path, rows)| {
@@ -786,7 +786,7 @@ impl RootView {
                             )
                             .flex_1().min_w_0(),
                         )
-                        .when(matches!(tree.project, FileProject::Local(_)), |field| field.child(
+                        .child(
                             ui::icon_button(
                                 "project-files-hidden",
                                 if shown_hidden { Icon::Eye } else { Icon::EyeOff },
@@ -803,7 +803,7 @@ impl RootView {
                                 this.save_right_panel();
                                 cx.notify();
                             })),
-                        ))
+                        )
                         .when(!tree.query.is_empty(), |field| field.child(
                             crate::ui::icon_close_button("project-files-filter-clear", "検索をクリア", theme)
                                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {

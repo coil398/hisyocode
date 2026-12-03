@@ -299,21 +299,22 @@ pub fn ignore_whitespace(file: &FileDiff) -> FileDiff {
             if removed.len() != added.len() {
                 lines.extend(removed.iter().map(|line| copy(line, '-')));
                 lines.extend(added.iter().map(|line| copy(line, '+')));
-                continue;
-            }
-            let (mut gone, mut came) = (Vec::new(), Vec::new());
-            for (old, new) in removed.into_iter().zip(added) {
-                if squash(&old.text) == squash(&new.text) {
-                    lines.extend(gone.drain(..).map(|line: &Line| copy(line, '-')));
-                    lines.extend(came.drain(..).map(|line: &Line| copy(line, '+')));
-                    lines.push(Line { old: old.old, new: new.new, mark: ' ', text: new.text.clone() });
-                } else {
-                    gone.push(old);
-                    came.push(new);
+            } else {
+                let (mut gone, mut came) = (Vec::new(), Vec::new());
+                for (old, new) in removed.into_iter().zip(added) {
+                    if squash(&old.text) == squash(&new.text) {
+                        lines.extend(gone.drain(..).map(|line: &Line| copy(line, '-')));
+                        lines.extend(came.drain(..).map(|line: &Line| copy(line, '+')));
+                        lines.push(Line { old: old.old, new: new.new, mark: ' ', text: new.text.clone() });
+                    } else {
+                        gone.push(old);
+                        came.push(new);
+                    }
                 }
+                lines.extend(gone.into_iter().map(|line| copy(line, '-')));
+                lines.extend(came.into_iter().map(|line| copy(line, '+')));
             }
-            lines.extend(gone.into_iter().map(|line| copy(line, '-')));
-            lines.extend(came.into_iter().map(|line| copy(line, '+')));
+            lines.extend(run.iter().filter(|line| line.mark == '\\').map(|line| copy(line, '\\')));
         }
         let added = lines.iter().filter(|line| line.mark == '+').count();
         let removed = lines.iter().filter(|line| line.mark == '-').count();
