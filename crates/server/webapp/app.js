@@ -1354,7 +1354,7 @@ async function showDiff(turn) {
           const response = await rpc(method, { ...fields, path: change.path });
           const [row] = turn == null ? response : response.files;
           if (row?.patch) drawPatch(patch, row.patch);
-          else patch.textContent = row?.patch === "" ? "" : "差分の記録がありません";
+          else patch.textContent = "";
           patch.dataset.loaded = "true";
         } catch (error) {
           if (error === revoked) handleError(error);
@@ -1366,9 +1366,6 @@ async function showDiff(turn) {
       });
       return file;
     }));
-    if (!changes.length && turn != null && !result.captured) {
-      files.append(element("p", "このターンの差分は記録されていません", "muted"));
-    }
   } catch (error) {
     if (error === revoked) handleError(error);
     else if (current()) files.replaceChildren(element("p", error.message, "status-error"));

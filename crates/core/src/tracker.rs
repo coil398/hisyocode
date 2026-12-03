@@ -54,7 +54,7 @@ fn send(service: &Service, request: reqwest::blocking::RequestBuilder) -> Result
     }
     let raw = response.text().map_err(|error| error.to_string())?;
     if !status.is_success() {
-        return Err(format!("{} が失敗（{status}）", service.label()));
+        return Err(format!("{} の要求に失敗しました（{status}）", service.label()));
     }
     serde_json::from_str(&raw).map_err(|error| format!("{} の応答を読めません（{error}）", service.label()))
 }

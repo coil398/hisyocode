@@ -715,7 +715,7 @@ fn run_clickable_command(
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|error| match error.kind() {
-            std::io::ErrorKind::NotFound => format!("{program} がない"),
+            std::io::ErrorKind::NotFound => format!("{program} が見つかりません"),
             _ => format!("{program} を起動できません（{error}）"),
         })?;
     let (sent, result) = std::sync::mpsc::channel();
@@ -733,7 +733,7 @@ fn run_clickable_command(
             }
             let outcome = child
                 .wait_with_output()
-                .map_err(|error| format!("{program} を待てない（{error}）"))
+                .map_err(|error| format!("{program} を待てません（{error}）"))
                 .and_then(|output| {
                     if !output.status.success() {
                         return Err(banner_failure(&program, &output));
@@ -759,7 +759,7 @@ fn run_banner_command(program: &str, args: &[&str]) -> Result<(), String> {
         .stdout(Stdio::null())
         .output()
         .map_err(|error| match error.kind() {
-            std::io::ErrorKind::NotFound => format!("{program} がない"),
+            std::io::ErrorKind::NotFound => format!("{program} が見つかりません"),
             _ => format!("{program} を起動できません（{error}）"),
         })?;
     if output.status.success() {
@@ -775,7 +775,7 @@ fn banner_failure(program: &str, output: &std::process::Output) -> String {
         |code| format!("終了コード {code}"),
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
-    let mut reason = format!("{program} で送れない（{status}）");
+    let mut reason = format!("{program} で送れませんでした（{status}）");
     if let Some(detail) = stderr.lines().map(str::trim).find(|line| !line.is_empty()) {
         reason.push_str(" · ");
         reason.extend(detail.chars().take(100));
@@ -905,7 +905,7 @@ fn banner_command_distinguishes_missing_spawn_failure_and_nonzero_exit() {
     let dir = tempfile::tempdir().unwrap();
     let program = dir.path().join("notify-test");
     let path = program.to_str().unwrap();
-    assert_eq!(run_banner_command(path, &[]), Err(format!("{path} がない")));
+    assert_eq!(run_banner_command(path, &[]), Err(format!("{path} が見つかりません")));
     std::fs::write(&program, "#!/bin/sh\nexit 0\n").unwrap();
     assert!(run_banner_command(path, &[])
         .unwrap_err()
@@ -915,11 +915,11 @@ fn banner_command_distinguishes_missing_spawn_failure_and_nonzero_exit() {
             "/bin/sh",
             &["-c", "printf '\\n通知サービスがない\\n詳細\\n' >&2; exit 3"],
         ),
-        Err("/bin/sh で送れない（終了コード 3） · 通知サービスがない".into()),
+        Err("/bin/sh で送れませんでした（終了コード 3） · 通知サービスがない".into()),
     );
     assert_eq!(
         run_banner_command("/bin/sh", &["-c", "exit 4"]),
-        Err("/bin/sh で送れない（終了コード 4）".into()),
+        Err("/bin/sh で送れませんでした（終了コード 4）".into()),
     );
     assert_eq!(run_banner_command("/bin/sh", &["-c", "exit 0"]), Ok(()));
 }

@@ -2020,7 +2020,7 @@ impl RootView {
                 let labels: Vec<String> = self.palette_query().split([',', '、']).map(|label| label.trim().trim_start_matches('#').trim().to_owned())
                     .filter(|label| !label.is_empty()).collect();
                 if labels.is_empty() {
-                    return Err("ラベルが空".into());
+                    return Err("ラベルを入力してください".into());
                 }
                 let keys = self.action_keys();
                 if command == "thread.addLabel" {

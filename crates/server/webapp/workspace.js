@@ -232,7 +232,7 @@ export function installWorkspace({ rpc, element, button, icon, state, handleErro
       body.replaceChildren(element("p", "Git のフォルダではありません", "muted"));
       return;
     }
-    sections.push(element("h3", status.branch || "ブランチなし"));
+    if (status.branch) sections.push(element("h3", status.branch));
     if (status.pr) {
       const pr = status.pr;
       const link = element("a", `#${pr.number} ${pr.title}`, "workspace-row");

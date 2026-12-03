@@ -1127,7 +1127,7 @@ impl RootView {
             return panel.child(message(github::GITHUB_ACTIONS_ONLY, theme)).into_any_element();
         }
         if tab == PanelTab::Projects && repo.host != GitHost::GitHub {
-            return panel.child(message("Projects は GitHub 用", theme)).into_any_element();
+            return panel.child(message("Projects は GitHub でしか使えません", theme)).into_any_element();
         }
         if detail.is_none() {
             match tab {

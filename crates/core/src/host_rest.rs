@@ -55,7 +55,7 @@ fn get(service: &Service, url: &str) -> Result<Vec<u8>, String> {
     }
     let bytes = response.bytes().map_err(|error| error.to_string())?;
     if !status.is_success() {
-        return Err(format!("{} が失敗（{status}）", service.label()));
+        return Err(format!("{} の要求に失敗しました（{status}）", service.label()));
     }
     Ok(bytes.to_vec())
 }
@@ -208,7 +208,7 @@ fn gitea(service: &Service, authority: &str, path: &str, query: &Query) -> Resul
             let bytes = get(service, &format!("{api}/pulls/{n}.diff"))?;
             Data::PullDiff(crate::pr_diff::parse(&String::from_utf8_lossy(&bytes)))
         }
-        _ => return Err("この操作は GitHub 用".into()),
+        _ => return Err("この操作は GitHub でしか使えません".into()),
     })
 }
 
@@ -357,7 +357,7 @@ fn bitbucket(path: &str, query: &Query) -> Result<Data, String> {
             let bytes = get(&service, &format!("{api}/pullrequests/{n}/diff"))?;
             Data::PullDiff(crate::pr_diff::parse(&String::from_utf8_lossy(&bytes)))
         }
-        _ => return Err("この操作は GitHub 用".into()),
+        _ => return Err("この操作は GitHub でしか使えません".into()),
     })
 }
 

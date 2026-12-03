@@ -1617,7 +1617,7 @@ fn gaps_live_rollback_resume_at_reset_and_restart_succeed(cx: &mut TestAppContex
         model.sidebar.now_ms = 1_000_000;
         model.live.usage = usage(1_000_000 + 10 * 60_000);
         let err = model.dispatch("thread.resumeAtReset").unwrap_err();
-        assert_eq!(err, "まだリセット前（あと 10 分）");
+        assert_eq!(err, "まだリセットされていません（あと 10 分）");
         assert!(model.live.threads.is_empty());
         model.live.usage = usage(999_000);
         model.dispatch("thread.resumeAtReset").unwrap();

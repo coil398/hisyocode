@@ -253,7 +253,7 @@ private fun HomeScreen(
 
 private fun statusLabel(thread: ThreadSummary) = when (thread.status) {
     "running" -> "実行中"
-    "waitingApproval" -> if (thread.approvalCount > 1) "承認待ち ${thread.approvalCount}" else "承認待ち"
+    "waitingApproval" -> if (thread.approvalCount > 1) "要対応 ${thread.approvalCount}" else "要対応"
     "failed" -> "失敗"
     "completed" -> "完了"
     "interrupted" -> "停止"
@@ -316,7 +316,7 @@ private fun ThreadScreen(computer: Computer, route: Route.Thread, back: () -> Un
                 detail?.approvals?.let { approvals ->
                     items(approvals) { approval ->
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text(if (approval.kind == "input") "回答待ち" else "承認待ち", fontWeight = FontWeight.SemiBold)
+                            Text(if (approval.kind == "input") "質問" else "承認", fontWeight = FontWeight.SemiBold)
                             if (approval.detail.isNotEmpty()) Code(approval.detail)
                             if (approval.buttons) {
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

@@ -108,7 +108,7 @@ pub fn set_when(project: &Path, id: &str, when: Option<&str>) -> Result<ProjectA
     let value = when.map(str::trim).filter(|s| !s.is_empty()).map(|s| s.to_string());
     if let Some(raw) = &value {
         if !matches!(raw.as_str(), "settle" | "terminal") {
-            return Err("タイミングは settle か terminal".into());
+            return Err("タイミングは settle か terminal を指定してください".into());
         }
     }
     action.when = value;

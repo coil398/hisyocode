@@ -559,8 +559,8 @@ impl RootView {
         }
         if !ready {
             return Err(match next {
-                Some(at) => format!("まだリセット前（{}）", hisyocode_core::session::remaining_time(at, now)),
-                None => "まだリセット前".into(),
+                Some(at) => format!("まだリセットされていません（{}）", hisyocode_core::session::remaining_time(at, now)),
+                None => "まだリセットされていません".into(),
             });
         }
         let session = self.list.selected_session().cloned().ok_or("未選択")?;
@@ -717,13 +717,12 @@ impl RootView {
             .items
             .iter()
             .map(|item| {
-                format!(
-                    "{} ({}) {} {}",
-                    item.label,
-                    item.provider,
-                    item.bin.as_deref().unwrap_or("（既定の実行ファイル）"),
-                    item.extra_args.join(" ")
-                )
+                let mut line = format!("{} ({})", item.label, item.provider);
+                for part in item.bin.iter().chain(&item.extra_args) {
+                    line.push(' ');
+                    line.push_str(part);
+                }
+                line
             })
             .collect::<Vec<_>>()
             .join("\n");
@@ -1074,7 +1073,7 @@ mod tests {
         root.snooze_until_reset().unwrap();
         assert_eq!(root.sidebar.store.threads[&key].placement, Placement::Snoozed { until: 150 });
         root.sidebar.now_ms = 120;
-        assert!(root.resume_at_reset().unwrap_err().starts_with("まだリセット前"));
+        assert!(root.resume_at_reset().unwrap_err().starts_with("まだリセットされていません"));
         root.live.usage.pop();
         assert_eq!(root.snooze_until_reset().unwrap_err(), "リセット時刻がありません");
         assert_eq!(root.resume_at_reset().unwrap_err(), "リセット時刻がありません");

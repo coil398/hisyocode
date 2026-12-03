@@ -521,7 +521,7 @@ fn gh_launch(
 fn gh_error(status: ExitStatus, stderr: &[u8]) -> String {
     let error = String::from_utf8_lossy(stderr);
     if error.contains("missing required scopes") {
-        "Projects には gh auth refresh -s project が必要".into()
+        "Projects を読むには gh auth refresh -s project を実行してください".into()
     } else if status.code() == Some(4)
         || error.contains("gh auth login")
         || error.contains("HTTP 401")
@@ -654,7 +654,7 @@ impl ReviewEvent {
 
 fn review_payload(event: ReviewEvent, body: &str, comments: &[LineComment]) -> Result<serde_json::Value, String> {
     if comments.is_empty() && body.trim().is_empty() && event != ReviewEvent::Approve {
-        return Err("コメントが空".into());
+        return Err("コメントを入力してください".into());
     }
     Ok(serde_json::json!({
         "event": event.api(),
@@ -677,7 +677,7 @@ pub fn submit_review(
     comments: &[LineComment],
 ) -> Result<(), String> {
     if repo.host != GitHost::GitHub {
-        return Err("この操作は GitHub だけ".into());
+        return Err("この操作は GitHub でしか使えません".into());
     }
     let payload = review_payload(event, body, comments)?;
     let (host, slug) = repo.slug.split_once('/').expect("validated repository");
@@ -716,7 +716,7 @@ impl Reaction {
 /// コメントにリアクションを付ける。GitHub だけ。
 pub fn react(repo: &Repository, subject: &str, reaction: Reaction) -> Result<(), String> {
     if repo.host != GitHost::GitHub {
-        return Err("この操作は GitHub だけ".into());
+        return Err("この操作は GitHub でしか使えません".into());
     }
     let (host, _) = repo.slug.split_once('/').expect("validated repository");
     gh(
@@ -1092,7 +1092,7 @@ fn issue_edit_args(number: u64, edit: &IssueEdit) -> Result<Vec<String>, String>
     match edit {
         IssueEdit::Comment(body) => {
             if body.trim().is_empty() {
-                return Err("コメントが空".into());
+                return Err("コメントを入力してください".into());
             }
             args.extend(["comment".into(), number, "--body".into(), body.clone()]);
         }
@@ -1121,7 +1121,7 @@ fn issue_edit_args(number: u64, edit: &IssueEdit) -> Result<Vec<String>, String>
 
 pub fn edit_issue(repo: &Repository, number: u64, edit: &IssueEdit) -> Result<(), String> {
     if repo.host != GitHost::GitHub {
-        return Err("この操作は GitHub だけ".into());
+        return Err("この操作は GitHub でしか使えません".into());
     }
     gh(repo, issue_edit_args(number, edit)?).map(drop)
 }

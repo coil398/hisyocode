@@ -161,7 +161,7 @@ pub fn draft_context(
     let git = |args: &[&str]| crate::project_git::git(project, args).map(|out| String::from_utf8_lossy(&out).into_owned());
     let base = base.trim();
     if base.is_empty() {
-        return Err("宛先ブランチが空".into());
+        return Err("宛先ブランチを入力してください".into());
     }
     if base.starts_with('-') {
         return Err("宛先ブランチが正しくありません".into());
@@ -262,7 +262,7 @@ pub fn review(cwd: &Path, action: ReviewAction, body: &str) -> Result<String, St
         args.push("--body");
         args.push(body);
     } else if matches!(action, ReviewAction::Comment | ReviewAction::RequestChanges) {
-        return Err("コメントが空".into());
+        return Err("コメントを入力してください".into());
     }
     finish(run(cwd, &args), "レビューしました", "レビューできません")
 }
@@ -714,7 +714,7 @@ mod tests {
         let dir = tmp();
         assert_eq!(
             review(&dir, ReviewAction::Comment, "  ").unwrap_err(),
-            "コメントが空"
+            "コメントを入力してください"
         );
         let _ = fs::remove_dir_all(&dir);
     }
