@@ -8,7 +8,7 @@ use super::*;
 
 use crate::composer::{permission_description, permission_label};
 use crate::theme::{
-    CHAT_W, CONTROL_H, CONTROL_SM_H, MENU_W_MAX, MOTION_FAST, R_FULL, SP_1, SP_1_5, SP_2,
+    CONTROL_H, CONTROL_SM_H, MENU_W_MAX, MOTION_FAST, R_FULL, SP_1, SP_1_5, SP_2,
     SP_3, SP_4, TEXT_SM, TEXT_TITLE, WIDE_W,
 };
 use crate::ui::trigger_popover;
@@ -313,11 +313,11 @@ impl RootView {
                     .child(
                         crate::ui::button_shell("composer-model", ButtonVariant::Ghost, false, true, theme)
                         .h(CONTROL_SM_H).px(SP_2)
-                        .tooltip(crate::theme::tooltip({
+                        .tooltip(crate::theme::trigger_tooltip({
                             let label = provider_label
                                 .map_or_else(|| model_trigger.clone(), |provider| format!("{provider} · {model_label}"));
                             if ultracode { format!("{label} · ultracode") } else { label }
-                        }))
+                        }, "composer-model", Some("composer.modelPicker")))
                         .debug_selector(|| "composer-model".into())
                         .min_w_0()
                         .max_w(px(if compact { 174. } else { 252. }))
@@ -398,7 +398,7 @@ impl RootView {
                 )
             })
             .child(
-                icon_button(
+                crate::ui::command_icon_button(
                     "stash-btn",
                     if restore_stash { Icon::ArrowUp } else { Icon::ArrowDown },
                     if restore_stash {
@@ -406,6 +406,7 @@ impl RootView {
                     } else {
                         "入力を退避"
                     },
+                    "composer.stash",
                     ButtonVariant::Ghost, restore_stash, true, theme,
                 )
                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
@@ -426,11 +427,11 @@ impl RootView {
     ) -> gpui::Stateful<gpui::Div> {
         let interrupt = !ready && !pending && !self.new_composer() && self.progress_turn().is_some();
         let (glyph, tooltip, command) = if pending {
-            (Icon::LoaderCircle, "送信中".to_owned(), "composer.send")
+            (Icon::LoaderCircle, "送信中", "composer.send")
         } else if interrupt {
-            (Icon::Square, "止める".to_owned(), "thread.interrupt")
+            (Icon::Square, "止める", "thread.interrupt")
         } else {
-            (Icon::ArrowUp, format!("送信 · {}", keys::plus("Enter")), "composer.send")
+            (Icon::ArrowUp, "送信", "composer.send")
         };
         let enabled = ready || interrupt;
         let variant = if ready { ButtonVariant::Primary } else { ButtonVariant::Ghost };
@@ -439,7 +440,7 @@ impl RootView {
             .size(CONTROL_SM_H + crate::theme::text_units(f32::from(crate::theme::SP_HALF)))
             .flex_shrink_0().px_0().rounded(R_FULL)
             .when(!enabled, |button| button.bg(rgb(theme.bg[2])).opacity(1.))
-            .tooltip(crate::theme::tooltip(tooltip))
+            .tooltip(crate::theme::command_tooltip(tooltip.into(), command))
             .child(crate::ui::surface_motion(
                 (if pending { "sending" } else if interrupt { "stop" } else { "send" }, usize::from(ready)),
                 icon(glyph, SP_4, color), MOTION_FAST, px(0.),
@@ -935,7 +936,7 @@ impl RootView {
                                         )),
                                 )
                             })
-                            .children(shortcut.map(|key| subdued(key.clone(), theme))),
+                            .children(shortcut.map(|key| crate::ui::kbd_badge(key.clone(), theme))),
                     )
                     .when(!enabled, |row| row.opacity(0.48))
                     .when(enabled, |button| {
@@ -1444,7 +1445,7 @@ impl RootView {
                     .px(crate::theme::SP_4)
                     .pb(crate::theme::SP_6)
                     .flex_shrink_0()
-                    .child(div().flex().flex_col().w_full().max_w(CHAT_W).mx_auto()
+                    .child(div().flex().flex_col().w_full().max_w(px(self.window_widths(window).content)).mx_auto()
                         .child(self.render_fresh_context(window, cx))
                         .children(self.render_workspace_folder_notice(theme))
                         .child(self.render_composer_notices(px(self.window_widths(window).content), cx))

@@ -1068,6 +1068,25 @@ impl RootView {
         }).detach();
     }
 
+    pub(crate) fn set_chat_width(&mut self, width: hisyocode_core::ui_prefs::ChatWidth, cx: &mut Context<Self>) {
+        self.fill.prefs.chat_width = width;
+        if self.desktop_services {
+            self.last_error = self.save_ui_preferences().err();
+        }
+        cx.notify();
+    }
+
+    /// 空の名前は標準の書体に戻す。
+    pub(crate) fn set_conversation_font(&mut self, code: bool, family: &str, cx: &mut Context<Self>) {
+        let target = if code { &mut self.fill.prefs.code_font } else { &mut self.fill.prefs.body_font };
+        *target = family.to_owned();
+        crate::theme::remeasure_text_rows(&self.detail_list, 1.);
+        if self.desktop_services {
+            self.last_error = self.save_ui_preferences().err();
+        }
+        cx.notify();
+    }
+
     pub(crate) fn set_reduced_motion(&mut self, setting: hisyocode_core::ui_prefs::ReducedMotion, cx: &mut Context<Self>) {
         self.fill.prefs.reduced_motion = setting;
         let system = cx.try_global::<crate::theme::MotionPreference>().is_some_and(|preference| preference.system);
@@ -7438,8 +7457,8 @@ impl RootView {
                                 .with_priority(crate::theme::Z_FLOAT))
                         }))
                     .child(div().relative().flex_shrink_0()
-                        .child(icon_button("thread-info", Icon::Info, "スレッド情報", ButtonVariant::Ghost,
-                            self.thread_info_open, true, theme)
+                        .child(crate::ui::trigger_icon_button("thread-info", Icon::Info, "スレッド情報",
+                            self.thread_info_open, theme)
                             .debug_selector(|| "thread-info".into())
                             .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
                                 let _ = root.dispatch("detail.info");
@@ -7998,7 +8017,7 @@ impl RootView {
     }
 
     fn render_find_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        icon_button("find.open", Icon::Search, "検索", ButtonVariant::Ghost,
+        crate::ui::command_icon_button("find.open", Icon::Search, "検索", "find.open", ButtonVariant::Ghost,
             self.find.open, true, Theme::current())
             .debug_selector(|| "find.open".into())
             .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
@@ -8050,15 +8069,6 @@ impl RootView {
                                 cx.notify();
                             })),
                     )
-                    .when(!self.find.query.is_empty(), |bar| bar.child(
-                        crate::ui::icon_close_button("find-query-clear", "検索をクリア", theme)
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                this.set_find_query(String::new());
-                                this.focus = Focus::Find;
-                                this.ensure_focus(cx).focus(window);
-                                cx.notify();
-                            })),
-                    ))
                     .child(SharedString::from(self.find.status()))
                     .child(
                         div()
@@ -8708,7 +8718,7 @@ impl RootView {
             .flex_col()
             .flex_shrink_0()
             .w_full()
-            .max_w(crate::theme::CHAT_W)
+            .max_w(px(self.window_widths(window).content))
             .p_1()
             .gap_0p5()
             .child(list)
@@ -8908,7 +8918,7 @@ fn dispatch_icon_button(
     command: &'static str,
     theme: Theme,
 ) -> gpui::Stateful<gpui::Div> {
-    icon_button(id, glyph, tooltip, ButtonVariant::Ghost, false, true, theme)
+    crate::ui::command_icon_button(id, glyph, tooltip, command, ButtonVariant::Ghost, false, true, theme)
         .debug_selector(|| id.into())
         .on_click(cx.listener(move |root, _: &ClickEvent, window, cx| {
             let _ = root.dispatch(command);
@@ -9184,6 +9194,12 @@ impl Render for RootView {
         let hide_hover = self.lightbox.is_some() || self.settings.open || self.palette.open
             || self.pending_confirm.is_some() || self.thread_actions_open || self.sidebar_context.is_some();
         crate::theme::hide_hover_tooltips(cx, hide_hover);
+        crate::theme::set_conversation_fonts(cx, &self.fill.prefs.body_font, &self.fill.prefs.code_font);
+        crate::theme::set_open_triggers(cx, [
+            (self.thread_info_open, "thread-info"),
+            (self.composer_menu == Some(ComposerMenu::Model), "composer-model"),
+            (self.right_panel.overflow_open, "right-panel-more"),
+        ].into_iter().filter_map(|(open, id)| open.then_some(id)).collect());
         if hide_hover {
             self.resources.close_card();
         }
@@ -10678,6 +10694,11 @@ mod tests {
                     cx.notify();
                 });
             }
+            for (chat_width, widest) in [
+                (hisyocode_core::ui_prefs::ChatWidth::Standard, crate::theme::CHAT_W),
+                (hisyocode_core::ui_prefs::ChatWidth::Wide, crate::theme::CHAT_W * 1.3),
+                (hisyocode_core::ui_prefs::ChatWidth::Full, px(100000.)),
+            ] {
             for width in [1000., 1430., 1900.] {
                 cx.simulate_resize(size(px(width), px(700.)));
                 for panel_open in [false, true] {
@@ -10686,6 +10707,7 @@ mod tests {
                             root.fill.prefs.right_panel.open = panel_open;
                             root.fill.prefs.right_panel.tab = PanelTab::Diff;
                             root.fill.prefs.thread_info.visible = card_visible;
+                            root.fill.prefs.chat_width = chat_width;
                             root.thread_info_chip_open = true;
                             cx.notify();
                         });
@@ -10709,7 +10731,7 @@ mod tests {
                             assert!((card.right() - (detail.right() - crate::theme::SP_4)).abs() <= px(1.), "{state:?}");
                         }
                         let composer = cx.debug_bounds("composer").unwrap();
-                        let expected_width = (detail.size.width - crate::theme::SP_4 * 2.).min(crate::theme::CHAT_W);
+                        let expected_width = (detail.size.width - crate::theme::SP_4 * 2.).min(widest);
                         assert!((composer.size.width - expected_width).abs() <= px(1.), "{state:?}");
                         assert!((composer.center().x - detail.center().x).abs() <= px(1.), "{state:?}");
                         for selector in ["transcript-rows", "work-log", "user-message-bubble"] {
@@ -10723,6 +10745,7 @@ mod tests {
                         }
                     }
                 }
+            }
             }
         }
     }

@@ -151,6 +151,28 @@ pub enum TextSize {
     Large,
 }
 
+/// 会話の幅。標準は既定の列幅、広めはその約 1.3 倍、全幅は窓いっぱい。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatWidth {
+    #[default]
+    Standard,
+    Wide,
+    Full,
+}
+
+impl ChatWidth {
+    pub const ALL: [Self; 3] = [Self::Standard, Self::Wide, Self::Full];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Standard => "標準",
+            Self::Wide => "広め",
+            Self::Full => "全幅",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReducedMotion {
@@ -234,6 +256,14 @@ pub struct UiPrefs {
     #[serde(default)]
     pub text_size: TextSize,
     #[serde(default)]
+    pub chat_width: ChatWidth,
+    /// 会話の本文の書体。空は標準。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub body_font: String,
+    /// 会話のコードの書体。空は標準。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub code_font: String,
+    #[serde(default)]
     pub reduced_motion: ReducedMotion,
     /// 実行中の見出しを出す。
     #[serde(default = "show_working_by_default")]
@@ -303,6 +333,9 @@ impl Default for UiPrefs {
     fn default() -> Self {
         Self {
             text_size: TextSize::default(),
+            chat_width: ChatWidth::default(),
+            body_font: String::new(),
+            code_font: String::new(),
             reduced_motion: ReducedMotion::default(),
             show_working: show_working_by_default(),
             show_resources: show_resources_by_default(),

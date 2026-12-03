@@ -455,11 +455,14 @@ pub(crate) fn render_rows(
     cx: &mut Context<crate::root::RootView>,
 ) -> gpui::Div {
     let theme = crate::theme::Theme::current();
-    let mono = markdown_cache.borrow().monospace(cx);
+    let mono = crate::theme::conversation_code_font(cx).unwrap_or_else(|| markdown_cache.borrow().monospace(cx));
     let copied = markdown_cache.borrow().copied_code.as_ref().map(|(region, id, _)| (region.clone(), *id));
     let markdown = crate::transcript_view::MarkdownView::new(session, theme, find_query, mono, local, copied, cx);
     markdown_cache.borrow_mut().begin(ThreadKey::of(session));
     let mut body = div().debug_selector(|| "transcript-rows".into()).flex().flex_col().flex_shrink_0().w_full().min_w_0();
+    if let Some(font) = crate::theme::conversation_body_font(cx) {
+        body = body.font_family(font);
+    }
     for (position, row) in rows.iter().enumerate() {
         let content = match row {
             TranscriptRow::Item(turn_index, index) => {
@@ -518,7 +521,7 @@ pub(crate) fn render_rows(
                     true,
                     attachments.len() <= 1,
                     format!("transcript-message-{}-{}", turn_obj.index, range.start),
-                    message_footer(None, None, turn_obj.index, range.start, false, false, theme, cx),
+                    message_footer(None, None, turn_obj.index, range.start, false, false, None, theme, cx),
                     render_attachments(turn_obj.index, range.start, attachments, theme, cx),
                     theme,
                     false,
@@ -671,7 +674,8 @@ fn append_turn_item<E: ParentElement>(
                 mine,
                 short,
                 format!("transcript-message-{turn}-{item_index}"),
-                message_footer(Some(Arc::<str>::from(text.as_str())), message.map(|m| m.source.clone()), turn, item_index, editable, interrupted, theme, cx),
+                message_footer(Some(Arc::<str>::from(text.as_str())), message.map(|m| m.source.clone()), turn, item_index, editable, interrupted,
+                    (!pending).then(|| message_meta(session, turn, item_index, mine)).flatten(), theme, cx),
                 mark_hit(content, hit, theme),
                 theme,
                 pending,
@@ -1393,6 +1397,53 @@ fn disclosure(
         }))
 }
 
+/// 発言の下に出す時刻と、ターンの使用量。
+struct MessageMeta {
+    label: String,
+    detail: Option<String>,
+}
+
+/// ユーザーの発言はターンの開始時刻、ターン最後の返答は完了時刻とトークン・費用を出す。
+fn message_meta(session: &Session, turn: u32, item_index: usize, mine: bool) -> Option<MessageMeta> {
+    use hisyocode_core::usage::{format_tokens, format_usage_usd};
+    let turn = session.turns.iter().find(|candidate| candidate.index == turn)?;
+    let last_reply = !mine && turn.items.iter()
+        .rposition(|item| matches!(item, TurnItem::AssistantMessage { .. })) == Some(item_index);
+    if !mine && !last_reply {
+        return None;
+    }
+    let at = if mine { turn.started_at } else { turn.completed_at };
+    let mut parts = Vec::new();
+    if let Some(at) = at {
+        let day = hisyocode_core::sys::local_date(at);
+        let clock = &hisyocode_core::sys::local_clock(at)[..5];
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_millis() as u64);
+        parts.push(if day == hisyocode_core::sys::local_date(now) {
+            clock.to_owned()
+        } else {
+            format!("{}/{} {clock}", &day[5..7], &day[8..10])
+        });
+    }
+    let mut detail = None;
+    if last_reply {
+        if let Some(usage) = turn.usage.as_ref().filter(|usage| usage.input != 0 || usage.output != 0) {
+            parts.push(format!("入力 {}", format_tokens(usage.input)));
+            parts.push(format!("出力 {}", format_tokens(usage.output)));
+            let mut lines = vec![token_usage_text(usage)];
+            if let Some(cost) = crate::usage_pricing::turn_cost(session, turn) {
+                parts.push(format_usage_usd(cost));
+                lines.push(format!("費用 {}", format_usage_usd(cost)));
+            }
+            if let Some((start, end)) = turn.started_at.zip(turn.completed_at) {
+                lines.push(format!("所要時間 {}", tool_view::elapsed_text(start, end)));
+            }
+            detail = Some(lines.join("\n"));
+        }
+    }
+    (!parts.is_empty()).then(|| MessageMeta { label: parts.join(" · "), detail })
+}
+
 fn message_footer(
     message_text: Option<std::sync::Arc<str>>,
     cited: Option<std::sync::Arc<str>>,
@@ -1400,6 +1451,7 @@ fn message_footer(
     item_index: usize,
     editable: bool,
     interrupted: bool,
+    meta: Option<MessageMeta>,
     theme: crate::theme::Theme,
     cx: &mut Context<crate::root::RootView>,
 ) -> gpui::Div {
@@ -1416,7 +1468,7 @@ fn message_footer(
                 root.last_error = root.edit_from_turn(turn).err();
                 cx.notify();
             }))))
-        .when_some(cited, |row, cited| row.child(button("引用", format!("cite-{turn}-{item_index}").into(), crate::ui::Icon::MessageSquare)
+        .when_some(cited, |row, cited| row.child(button("引用", format!("cite-{turn}-{item_index}").into(), crate::ui::Icon::Quote)
             .debug_selector(|| "transcript-cite".into())
             .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
                 root.composer.cite(&hisyocode_core::scan::decode_message_entities(&cited));
@@ -1452,6 +1504,12 @@ fn message_footer(
         });
     div().flex().w_full().min_w(px(0.)).items_center().justify_end().gap_2()
         .when(has_actions, |row| row.h(crate::theme::CONTROL_SM_H))
+        .when_some(meta, |row, meta| row.child(div().id(SharedString::from(format!("message-meta-{turn}-{item_index}")))
+            .flex_shrink_0().whitespace_nowrap()
+            .text_size(crate::theme::TEXT_MICRO).text_color(rgb(theme.fg[2]))
+            .debug_selector(|| "transcript-message-meta".into())
+            .when_some(meta.detail, |label, detail| label.tooltip(crate::theme::tooltip(detail)))
+            .child(meta.label)))
         .when(interrupted, |row| row.child(div().text_size(crate::theme::TEXT_MICRO)
             .text_color(rgb(theme.fg[2])).child("中断")
             .debug_selector(|| "transcript-message-interrupted".into())))

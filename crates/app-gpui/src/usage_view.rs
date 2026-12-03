@@ -737,28 +737,27 @@ impl RootView {
         theme: Theme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let navigation = |cx: &mut Context<Self>, command: &'static str, glyph, label: &'static str, tooltip: String, active| {
+        let navigation = |cx: &mut Context<Self>, command: &'static str, glyph, label: &'static str, active| {
             let button = if collapsed {
-                crate::ui::icon_button(command, glyph, tooltip,
+                crate::ui::command_icon_button(command, glyph, label, command,
                     crate::ui::ButtonVariant::Ghost, active, true, theme)
             } else {
                 crate::ui::compact_button(command, label, crate::ui::ButtonVariant::Ghost,
-                    active, true, theme).tooltip(theme::tooltip(tooltip))
+                    active, true, theme).tooltip(theme::command_tooltip(label.into(), command))
             };
             button.debug_selector(move || command.into()).flex_shrink_0().on_click(cx.listener(move |root, _: &ClickEvent, window, cx| {
                 root.activate_from_button(command, window, cx);
             }))
         };
-        let settings = navigation(cx, "settings.open", crate::ui::Icon::Settings, "設定",
-            format!("設定 · {}", crate::keys::plus(",")), self.settings.open);
-        let usage = navigation(cx, "usage.open", crate::ui::Icon::Activity, "使用量",
-            "使用量".into(), self.usage_page.open);
+        let settings = navigation(cx, "settings.open", crate::ui::Icon::Settings, "設定", self.settings.open);
+        let usage = navigation(cx, "usage.open", crate::ui::Icon::Activity, "使用量", self.usage_page.open);
         let update = self.sidebar_update(theme, cx).map(IntoElement::into_any_element);
         let inline_update = !collapsed && width >= f32::from(theme::SIDEBAR_FOOTER_INLINE_W);
-        let terminal = crate::ui::icon_button(
+        let terminal = crate::ui::command_icon_button(
             "sidebar-terminal",
             crate::ui::Icon::Terminal,
-            format!("ターミナル（全画面）  {}", crate::keys::plus_shift("T")),
+            "ターミナル（全画面）",
+            "terminal.fullscreen",
             crate::ui::ButtonVariant::Ghost,
             self.fullscreen_terminal(),
             true,

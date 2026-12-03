@@ -372,7 +372,7 @@ impl RootView {
             thread_menu_row(command, label, theme)
                 .debug_selector(move || command.into())
                 .when_some(shortcuts.get(command), |row, shortcut| {
-                    row.child(div().flex_shrink_0().text_color(rgb(theme.fg[1])).child(shortcut.clone()))
+                    row.child(crate::ui::kbd_badge(shortcut.clone(), theme))
                 })
                 .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
                     if command.starts_with("copy.") {

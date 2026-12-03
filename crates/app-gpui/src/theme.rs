@@ -776,11 +776,22 @@ impl Element for SingleLine {
     }
 }
 
-struct Tooltip(SharedString);
+struct Tooltip(SharedString, Option<&'static str>);
 
 struct HideHoverTooltips(bool);
 
 impl Global for HideHoverTooltips {}
+
+/// 開いているポップオーバーのきっかけ。そのツールチップは消す。
+struct OpenTriggers(Vec<&'static str>);
+
+impl Global for OpenTriggers {}
+
+pub(crate) fn set_open_triggers(cx: &mut App, open: Vec<&'static str>) {
+    if cx.try_global::<OpenTriggers>().is_none_or(|state| state.0 != open) {
+        cx.set_global(OpenTriggers(open));
+    }
+}
 
 pub(crate) fn hide_hover_tooltips(cx: &mut App, hide: bool) {
     if cx.try_global::<HideHoverTooltips>().is_none_or(|state| state.0 != hide) {
@@ -790,7 +801,8 @@ pub(crate) fn hide_hover_tooltips(cx: &mut App, hide: bool) {
 
 impl Render for Tooltip {
     fn render(&mut self, _: &mut Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
-        div().when(hover_tooltips_visible(cx), |tooltip| tooltip.child(crate::ui::surface_motion(
+        let trigger_open = self.1.is_some_and(|id| cx.try_global::<OpenTriggers>().is_some_and(|state| state.0.contains(&id)));
+        div().when(hover_tooltips_visible(cx) && !trigger_open, |tooltip| tooltip.child(crate::ui::surface_motion(
             "tooltip-motion", tooltip_panel().child(self.0.clone()), MOTION_POP, MOTION_SHIFT,
         )))
     }
@@ -809,7 +821,32 @@ pub(crate) fn tooltip_panel() -> Div {
 
 pub fn tooltip(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyView {
     let text = text.into();
-    move |_, cx| cx.new(|_| Tooltip(text.clone())).into()
+    move |_, cx| cx.new(|_| Tooltip(text.clone(), None)).into()
+}
+
+/// ポップオーバーを開くボタンのツールチップ。`trigger` が開いている間は出さない。
+pub fn trigger_tooltip(
+    text: impl Into<SharedString>, trigger: &'static str, command: Option<&'static str>,
+) -> impl Fn(&mut Window, &mut App) -> AnyView {
+    let text: SharedString = text.into();
+    move |_, cx| {
+        let text = match command.and_then(crate::keys::command_shortcut) {
+            Some(key) => SharedString::from(format!("{text} · {key}")),
+            None => text.clone(),
+        };
+        cx.new(|_| Tooltip(text, Some(trigger))).into()
+    }
+}
+
+/// 「名前 · キー」。キーは表示するときにコマンドの割当から引く。
+pub fn command_tooltip(text: SharedString, command: &'static str) -> impl Fn(&mut Window, &mut App) -> AnyView {
+    move |_, cx| {
+        let text = match crate::keys::command_shortcut(command) {
+            Some(key) => SharedString::from(format!("{text} · {key}")),
+            None => text.clone(),
+        };
+        cx.new(|_| Tooltip(text, None)).into()
+    }
 }
 
 pub fn logo() -> std::sync::Arc<gpui::Image> {
@@ -837,6 +874,49 @@ pub fn font_sans() -> Option<&'static str> {
     } else {
         None
     }
+}
+
+/// 会話の本文とコードに選んだ書体。空は標準。
+struct ConversationFonts {
+    body: String,
+    code: String,
+}
+
+impl Global for ConversationFonts {}
+
+pub(crate) fn set_conversation_fonts(cx: &mut App, body: &str, code: &str) {
+    if cx.try_global::<ConversationFonts>().is_none_or(|fonts| fonts.body != body || fonts.code != code) {
+        cx.set_global(ConversationFonts { body: body.to_owned(), code: code.to_owned() });
+    }
+}
+
+pub(crate) fn conversation_body_font(cx: &App) -> Option<SharedString> {
+    cx.try_global::<ConversationFonts>().filter(|fonts| !fonts.body.is_empty())
+        .map(|fonts| SharedString::from(fonts.body.clone()))
+}
+
+pub(crate) fn conversation_code_font(cx: &App) -> Option<SharedString> {
+    cx.try_global::<ConversationFonts>().filter(|fonts| !fonts.code.is_empty())
+        .map(|fonts| SharedString::from(fonts.code.clone()))
+}
+
+/// 設定で選べる書体。この PC に入っているものだけ。
+pub(crate) fn font_choices(cx: &App, code: bool) -> &'static [String] {
+    static BODY: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    static CODE: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let (cell, candidates): (_, &[&str]) = match (code, cfg!(target_os = "windows"), cfg!(target_os = "macos")) {
+        (false, true, _) => (&BODY, &["Yu Gothic UI", "Meiryo UI", "Yu Mincho", "Segoe UI"]),
+        (false, _, true) => (&BODY, &["Hiragino Sans", "Hiragino Mincho ProN", "Helvetica Neue", "Avenir Next"]),
+        (false, _, _) => (&BODY, &["Noto Sans CJK JP", "Noto Serif CJK JP", "DejaVu Sans", "Liberation Sans"]),
+        (true, true, _) => (&CODE, &["Consolas", "Cascadia Mono", "Courier New", "MS Gothic"]),
+        (true, _, true) => (&CODE, &["Menlo", "Monaco", "SF Mono", "Courier New"]),
+        (true, _, _) => (&CODE, &["DejaVu Sans Mono", "Liberation Mono", "Noto Sans Mono", "Noto Sans Mono CJK JP"]),
+    };
+    cell.get_or_init(|| {
+        let installed = cx.text_system().all_font_names();
+        candidates.iter().filter(|family| installed.iter().any(|name| name == *family))
+            .map(|family| (*family).to_owned()).collect()
+    })
 }
 
 pub fn font_mono() -> &'static str {

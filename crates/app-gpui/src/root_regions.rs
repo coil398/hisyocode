@@ -95,6 +95,8 @@ impl Render for WindowRegion {
     }
 }
 
+use hisyocode_core::ui_prefs::ChatWidth;
+
 pub(super) struct WindowWidths {
     pub(super) available: f32,
     pub(super) sidebar: f32,
@@ -133,7 +135,12 @@ impl RootView {
         let panel = self.right_panel_width(chat);
         let conversation = chat - panel;
         let gutter = f32::from(crate::theme::SP_4) * 2.;
-        let content = (conversation - gutter).clamp(0., f32::from(crate::theme::CHAT_W));
+        let widest = match self.fill.prefs.chat_width {
+            ChatWidth::Standard => f32::from(crate::theme::CHAT_W),
+            ChatWidth::Wide => f32::from(crate::theme::CHAT_W) * 1.3,
+            ChatWidth::Full => f32::MAX,
+        };
+        let content = (conversation - gutter).clamp(0., widest);
         WindowWidths {
             available,
             sidebar,

@@ -144,11 +144,6 @@ impl Palette {
             .min_h_0().overflow_y_scroll().track_scroll(scroll)
             .when(!self.items.is_empty(), |rows| {
                 rows.p(SP_1).max_h(if complete > px(0.) { complete } else { max_height })
-            })
-            .when(self.items.is_empty() && self.search_complete, |rows| {
-                rows.child(ui::empty_message(
-                    (!self.query.trim().is_empty()).then(|| "見つかりません".into()), theme,
-                ).pb(SP_3))
             });
         let generation = self.generation;
         for (index, item) in self.items.iter().enumerate() {
@@ -169,8 +164,12 @@ impl Palette {
                 .child(ui::menu_row_shell(("palette-option", index), true, theme)
                     .px(SP_3)
                     .when(selected, |row| row.bg(rgb(theme.bg[2])).text_color(rgb(theme.fg[0])))
-                    .child(ui::icon(if item.thread_key.is_some() { Icon::MessageSquare } else { Icon::Terminal },
-                        crate::theme::SP_4, theme.fg[1]))
+                    .child(match item.thread_key.is_some().then_some(Icon::MessageSquare)
+                        .or_else(|| item.command.as_deref().and_then(command_icon))
+                    {
+                        Some(glyph) => ui::icon(glyph, crate::theme::SP_4, theme.fg[1]).into_any_element(),
+                        None => div().w(crate::theme::SP_4).flex_shrink_0().into_any_element(),
+                    })
                     .child(crate::theme::single_line(label.to_owned()).min_w_0().flex_1())
                     .when_some(item.status, |row, status| row.child(session_list::status_badge(status, theme)))
                     .when_some(shortcut, |row, shortcut| row.child(crate::ui::kbd_badge(shortcut.clone(), theme)))
@@ -498,6 +497,38 @@ pub(crate) fn argument_prompt(id: &str) -> Option<(&'static str, &'static str)> 
         "env.set" => Some(("env.set", "環境設定のキーと値を入力")),
         _ => None,
     }
+}
+
+/// コマンドの種類を表すアイコン。当てはまらないものは付けない。
+fn command_icon(command: &str) -> Option<Icon> {
+    let id = command.split(':').next().unwrap_or(command);
+    Some(match id {
+        "thread.new" | "repo.init" | "project.addRepo" | "action.add" | "composer.sendAndNew" => Icon::Plus,
+        "thread.interrupt" | "thread.stop" | "action.stop" => Icon::CircleStop,
+        "thread.pin" | "thread.unpin" => Icon::Star,
+        "thread.archive" | "thread.unarchive" | "thread.export" => Icon::Download,
+        "thread.rename" | "thread.retitle" | "titles.setInstructions" => Icon::Pencil,
+        "thread.copyRef" => Icon::Copy,
+        "thread.restart" | "hermes.reconnect" => Icon::RefreshCw,
+        "palette.searchThreads" => Icon::Search,
+        "detail.info" => Icon::Info,
+        "side.toggle" | "side.sendDraft" => Icon::PanelRight,
+        _ => match id.split(['.', ':']).next().unwrap_or(id) {
+            "thread" => Icon::MessageSquare,
+            "settings" | "defaults" | "models" | "titles" | "keys" | "features" | "preset" | "env" | "instance" | "storage" | "voice" | "provider" | "providers" | "update" => Icon::Settings,
+            "composer" | "queue" | "prompt" => Icon::Send,
+            "approval" => Icon::ShieldCheck,
+            "terminal" => Icon::Terminal,
+            "find" => Icon::Search,
+            "usage" | "diagnostics" | "job" | "schedule" => Icon::Activity,
+            "file" | "files" => Icon::File,
+            "folder" | "sidebar" | "list" | "workspace" => Icon::Folder,
+            "diff" | "review" => Icon::FileDiff,
+            "git" | "pr" | "repo" | "project" | "issue" | "action" => Icon::GitBranch,
+            "remote" | "mcp" | "hermes" | "plugins" | "service" => Icon::Globe,
+            _ => return None,
+        },
+    })
 }
 
 fn command_item(id: &str, label: &str, group: &'static str, command: String) -> PaletteItem {

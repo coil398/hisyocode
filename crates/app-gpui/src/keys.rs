@@ -270,6 +270,11 @@ pub(crate) fn shortcut_labels(focus: &str) -> std::collections::BTreeMap<String,
     labels
 }
 
+/// ツールチップ用に、コマンドへ割り当てたキーの表示。
+pub(crate) fn command_shortcut(command: &str) -> Option<String> {
+    shortcut_labels("").remove(command)
+}
+
 pub fn unassign(home: &Path, keys: &str) -> Result<UserKeys, String> {
     let keys = normalize(keys);
     if keys.is_empty() {
