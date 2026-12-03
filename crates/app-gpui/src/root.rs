@@ -6432,6 +6432,9 @@ impl RootView {
     pub(crate) fn local_row_status(&self, session: &Session) -> RowStatus {
         let stored = session_list::row_status(session);
         let Some(thread) = self.live.thread_info(&session.id.0).filter(|thread| !thread.status.is_exited()) else {
+            if self.resources.stopped.contains_key(&session.id.0) {
+                return RowStatus::Attention(session_list::AttentionReason::Stopped);
+            }
             return stored;
         };
         if thread.status == hisyocode_core::agent::SessionStatus::Idle

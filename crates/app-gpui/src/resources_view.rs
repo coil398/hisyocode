@@ -67,6 +67,8 @@ pub(super) struct ResourcesView {
     last_sample: Option<Instant>,
     received: u32,
     pub(super) pending_stop: Option<hisyocode_core::agent::ThreadId>,
+    /// 止めたスレッド。値は、止まった状態を見届けたかどうか。
+    pub(super) stopped: BTreeMap<String, bool>,
     strain: StrainWatch,
     /// 画面に出している逼迫の知らせ。種類ごとの文面。
     pub(super) strained: Vec<(Strain, String)>,
@@ -544,7 +546,7 @@ impl RootView {
         let selector = id.to_string();
         let thread = thread.clone();
         let name = name.to_owned();
-        ui::icon_button(id, Icon::CircleStop, "止める", ButtonVariant::Danger, false, true, theme)
+        ui::icon_button(id, Icon::CircleStop, "停止", ButtonVariant::Danger, false, true, theme)
             .debug_selector(move || selector)
             .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
                 root.ask_resource_stop(thread.clone(), &name);
@@ -566,7 +568,9 @@ impl RootView {
     pub(super) fn confirm_resource_stop(&mut self) -> Result<(), String> {
         let thread = self.resources.pending_stop.take().ok_or("止める対象がありません")?;
         let client = self.live.client();
-        self.manual_command("resource.stop", move || client.stop(&thread), |root, ()| {
+        let id = thread.as_str().to_owned();
+        self.manual_command("resource.stop", move || client.stop(&thread), move |root, ()| {
+            root.resources.stopped.insert(id, false);
             root.fill.note("止めました");
             Ok(())
         })

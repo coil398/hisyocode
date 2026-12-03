@@ -84,14 +84,27 @@ impl RootView {
 
     /// 更新のたびに呼ぶ。終了、作業中の会話の記録、待機中の会話の休止を進める。
     pub(super) fn drive_ops(&mut self, cx: &mut Context<Self>) {
+        self.save_working_threads();
         if self.ops.quit_now || self.ops.quit_when_idle && self.working_threads().is_empty() {
             self.ops.quit_now = false;
             self.ops.quit_when_idle = false;
             cx.quit();
             return;
         }
-        self.save_working_threads();
         self.hibernate_idle_threads(cx);
+        self.forget_restarted_stops();
+    }
+
+    /// 止めたあとに動き出したスレッドは、停止の表示を外す。
+    fn forget_restarted_stops(&mut self) {
+        let live = &self.live;
+        self.resources.stopped.retain(|id, seen| {
+            let exited = live.thread_info(id).is_none_or(|thread| thread.status.is_exited());
+            if exited {
+                *seen = true;
+            }
+            exited || !*seen
+        });
     }
 
     fn save_working_threads(&mut self) {
@@ -194,6 +207,7 @@ impl RootView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::AppContext as _;
     use hisyocode_core::agent::location::Location;
     use hisyocode_core::agent::{ProviderId, ThreadInfo};
 
@@ -242,5 +256,24 @@ mod tests {
         root.live.threads = vec![thread(SessionStatus::Running)];
         root.save_working_threads();
         assert_eq!(hisyocode_core::resume_work::load(dir.path()), vec!["h-1".to_string()]);
+    }
+
+    #[gpui::test]
+    fn finished_work_is_saved_before_the_window_closes(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = cx.new(|_| RootView::new());
+        root.update(cx, |root, cx| {
+            root.term_base = Some(dir.path().to_path_buf());
+            root.fill.prefs.resume_work = true;
+            root.fill.prefs.keep_running = true;
+            root.ops.loaded = true;
+            root.live.threads = vec![thread(SessionStatus::Running)];
+            root.drive_ops(cx);
+            assert_eq!(hisyocode_core::resume_work::load(dir.path()), vec!["h-1".to_string()]);
+            assert!(root.hold_for_work());
+            root.live.threads = vec![thread(SessionStatus::Idle)];
+            root.drive_ops(cx);
+            assert!(hisyocode_core::resume_work::load(dir.path()).is_empty());
+        });
     }
 }
