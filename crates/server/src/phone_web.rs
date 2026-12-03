@@ -20,6 +20,14 @@ pub(crate) fn serve(stream: &mut TcpStream, path: &str) -> bool {
             "text/javascript; charset=utf-8",
             include_bytes!("../webapp/settings.js"),
         ),
+        "/webapp/workspace.js" => (
+            "text/javascript; charset=utf-8",
+            include_bytes!("../webapp/workspace.js"),
+        ),
+        "/webapp/share.js" => (
+            "text/javascript; charset=utf-8",
+            include_bytes!("../webapp/share.js"),
+        ),
         "/webapp/images.js" => (
             "text/javascript; charset=utf-8",
             include_bytes!("../webapp/images.js"),

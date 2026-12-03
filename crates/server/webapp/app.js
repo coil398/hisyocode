@@ -1,6 +1,8 @@
 const $ = id => document.getElementById(id);
 import { closeImage, gallery, installMarkdownImages, observeGalleries } from "./images.js";
 import { markdownMessage } from "./markdown.js";
+import { installShare } from "./share.js";
+import { installWorkspace } from "./workspace.js";
 
 const show = (id, visible) => {
   const node = $(id);
@@ -28,12 +30,15 @@ const state = {
 };
 const cacheKey = "hisyocode-phone-sidebar";
 const launchKey = "hisyocode-phone-launch";
+const wide = matchMedia("(min-width: 900px)");
 const touchPrimary = matchMedia("(hover: none) and (pointer: coarse)").matches;
 const connectionNoticeDuration = 4000;
 const cache = { sidebar: null, details: [] };
 let nextId = 0;
 let socket;
 let socketRetryAt = 0;
+let workspace;
+let share;
 
 function element(tag, text, className) {
   const node = document.createElement(tag);
@@ -117,7 +122,7 @@ function setOnline(online) {
     $("connection").classList.remove("connection-waiting");
     if (!wasOnline) {
       const notice = $("connection");
-      statusLabel($("connection-label"), "接続した", false);
+      statusLabel($("connection-label"), "接続しました", false);
       notice.classList.add("connection-success");
       show("connection", true);
       clearTimeout(state.connectionNotice);
@@ -140,7 +145,7 @@ function setOnline(online) {
     };
     updateConnectionLabel();
   }
-  for (const id of ["new-thread", "empty-new-thread", "thread-menu", "show-diff"]) $(id).disabled = !online;
+  for (const id of ["new-thread", "empty-new-thread", "thread-menu", "show-diff", "open-workspace"]) $(id).disabled = !online;
   $("compose").inert = !online;
   $("pending").inert = !online;
   for (const id of ["approvals", "queue"]) $(id).inert = !online;
@@ -227,9 +232,11 @@ function readReply(frame, reply) {
   return reply.body;
 }
 
-async function request(url, options) {
+const slowMethods = ["phone.commit", "phone.git", "phone.prs"];
+
+async function request(url, options, limit = 10000) {
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 10000);
+  const timeout = setTimeout(() => controller.abort(), limit);
   try {
     const reply = await fetch(url, {
       ...options, method: "POST", cache: "no-store", redirect: "error", signal: controller.signal,
@@ -246,7 +253,7 @@ async function rpc(method, body = {}) {
   const frame = rpcFrame(method, body);
   const { status, data } = await request("/phone", {
     headers: { "Content-Type": "application/json" }, body: JSON.stringify(frame),
-  });
+  }, slowMethods.includes(method) ? 120000 : 10000);
   if (status === 401) throw revoked;
   if (status !== 200) throw invalidReply;
   return readReply(frame, data);
@@ -344,7 +351,7 @@ function showPair() {
   setPromptText($("prompt"), "");
   $("photos").value = "";
   heading("hisyocode");
-  for (const id of ["back", "thread-list", "thread-status", "conversation", "open-settings", "show-diff", "thread-menu", "new-thread"]) show(id, false);
+  for (const id of ["back", "thread-list", "thread-status", "conversation", "open-settings", "show-diff", "open-workspace", "thread-menu", "new-thread"]) show(id, false);
   show("startup-progress", false);
   show("logo", true);
   show("pair", true);
@@ -366,8 +373,8 @@ async function pair(code) {
       "X-Hisyocode-Device-Name": encodeURIComponent(name + " · ウェブアプリ"),
     },
   });
-  if (status === 429) throw new Error("少し待って再試行");
-  if (status !== 200 || !data.deviceId) throw new Error("PC で新しい QR を出す");
+  if (status === 429) throw new Error("接続できませんでした。少し待ってから再試行してください");
+  if (status !== 200 || !data.deviceId) throw new Error("接続できませんでした。PC で新しい QR を出してください");
   $("pair-link").value = "";
   if (new URLSearchParams(location.hash.slice(1)).has("k")) history.replaceState(null, "", "/");
   await connect();
@@ -440,6 +447,14 @@ function updateSidebar(sidebar, persist = true) {
   if (JSON.stringify(previous) === serialized && query === state.renderedQuery) return;
   state.renderedQuery = query;
   drawSidebar(sidebar.sections, query);
+  markCurrent();
+}
+
+function markCurrent() {
+  for (const link of $("list").querySelectorAll("a.thread")) {
+    if (state.target && link.dataset.thread === state.target.key) link.setAttribute("aria-current", "page");
+    else link.removeAttribute("aria-current");
+  }
 }
 
 function updateListActions() {
@@ -448,7 +463,7 @@ function updateListActions() {
   show("empty-list", !hasThreads);
   show("empty-new-thread", canLaunch);
   show("search", hasThreads);
-  show("new-thread", !state.target && canLaunch && hasThreads);
+  show("new-thread", (!state.target || wide.matches) && canLaunch && hasThreads);
 }
 
 function drawSidebar(sections, query) {
@@ -641,13 +656,14 @@ function routeToLocation() {
     delete $(id).dataset.content;
   }
   for (const dialog of document.querySelectorAll("dialog[open]")) dialog.close();
-  $("thread-list").classList.toggle("returning", fromConversation && !state.target);
-  show("thread-list", !state.target);
-  show("conversation", Boolean(state.target));
+  $("thread-list").classList.toggle("returning", fromConversation && !state.target && !wide.matches);
+  show("thread-list", !state.target || wide.matches);
+  show("conversation", Boolean(state.target) || wide.matches);
   show("back", Boolean(state.target));
   show("logo", !state.target);
   show("thread-status", false);
   show("show-diff", false);
+  show("open-workspace", false);
   show("thread-menu", false);
   show("activity", false);
   show("latest", false);
@@ -656,6 +672,7 @@ function routeToLocation() {
   show("open-settings", true);
   syncSettings();
   updateListActions();
+  markCurrent();
   heading(state.target ? thread?.title || "会話" : "スレッド", thread?.agent || "");
   $("title").focus({ preventScroll: true });
   errorMessage(null);
@@ -663,6 +680,7 @@ function routeToLocation() {
     (threadId && row.thread.threadId === threadId) || (key && row.thread.key === key));
   if (saved) applyDetail(saved, false);
   restartRefresh();
+  if (location.hash === "#share") share.open().catch(handleError);
 }
 
 let refreshingRevision;
@@ -686,6 +704,11 @@ async function refresh() {
       setOnline(true);
       applyDetail(detail);
       if (isActive(detail.thread.status)) delay = 650;
+      if (wide.matches) {
+        const sidebar = await liveRead("phone.list", {});
+        if (revision !== state.revision) return;
+        updateSidebar(sidebar);
+      }
     } else {
       const sidebar = await liveRead("phone.list", {});
       if (revision !== state.revision) return;
@@ -733,6 +756,7 @@ function applyDetail(detail, fresh = true) {
   setThreadStatus(status, detail.thread.status, statusText);
   show("thread-status", Boolean(statusText));
   show("show-diff", true);
+  show("open-workspace", Boolean(detail.thread.cwd));
   show("thread-menu", !detail.archived);
   show("compose", !detail.archived && (detail.canSend || detail.canInterrupt));
   show("prompt", detail.canSend);
@@ -902,7 +926,7 @@ function drawTurns() {
         message.append(messageActions(item.text));
         block.append(message);
       } else if (item.kind === "assistant") {
-        const message = markdownMessage(item.text, icon);
+        const message = markdownMessage(item.text, icon, path => workspace.openFile(path));
         installMarkdownImages(message, item.images);
         if (itemIndex === finalMessage) message.append(element("span", "中断", "message-state"));
         message.append(messageActions(item.text));
@@ -996,8 +1020,9 @@ function drawTurns() {
 
 function messageActions(text) {
   const actions = element("details", null, "message-actions");
-  const menu = element("summary", "⋯");
+  const menu = element("summary");
   menu.setAttribute("aria-label", "メッセージの操作");
+  menu.append(icon("ellipsis"));
   const quote = button("引用", () => {
     const prompt = $("prompt");
     const quoteText = text.split("\n").map(line => `> ${line}`).join("\n");
@@ -1119,7 +1144,7 @@ async function answerApproval(fields) {
 function drawQueue(container) {
   container.replaceChildren(...state.detail.queue.map(item => {
     const card = element("div", null, "queued");
-    card.append(element("strong", "順番待ち"), element("p", item.text || ("写真 " + item.images + " 枚")));
+    card.append(element("strong", "キュー"), element("p", item.text || ("写真 " + item.images + " 枚")));
     if (item.error) card.append(element("p", item.error, "status-error"));
     const actions = element("div", null, "actions");
     if (!isActive(state.detail.thread.status) || state.detail.canSendNow) actions.append(button("今すぐ送る", event => act(event.currentTarget, "phone.queueNow", { id: item.id })));
@@ -1311,7 +1336,12 @@ async function showDiff(turn) {
       if (change.added != null) counts.append(element("span", "+" + change.added, "added"), " ");
       if (change.removed != null) counts.append(element("span", "−" + change.removed, "removed"));
       const name = element("summary");
-      name.append(icon("file-diff"), element("span", change.path, "diff-path"), counts, icon("chevron-right"));
+      const path = element("span", null, "diff-path");
+      change.path.split("/").forEach((part, index, parts) => {
+        path.append(part + (index < parts.length - 1 ? "/" : ""));
+        if (index < parts.length - 1) path.append(document.createElement("wbr"));
+      });
+      name.append(icon("file-diff"), path, counts, icon("chevron-right"));
       const patch = element("pre", null, "patch");
       file.append(name, patch);
       let loading = false;
@@ -1324,7 +1354,7 @@ async function showDiff(turn) {
           const response = await rpc(method, { ...fields, path: change.path });
           const [row] = turn == null ? response : response.files;
           if (row?.patch) drawPatch(patch, row.patch);
-          else patch.textContent = row?.patch === "" ? "差分なし" : "差分の記録がありません";
+          else patch.textContent = row?.patch === "" ? "" : "差分の記録がありません";
           patch.dataset.loaded = "true";
         } catch (error) {
           if (error === revoked) handleError(error);
@@ -1336,8 +1366,9 @@ async function showDiff(turn) {
       });
       return file;
     }));
-    if (!changes.length) files.append(element("p",
-      turn == null || result.captured ? "差分なし" : "このターンの差分は記録されていません", "muted"));
+    if (!changes.length && turn != null && !result.captured) {
+      files.append(element("p", "このターンの差分は記録されていません", "muted"));
+    }
   } catch (error) {
     if (error === revoked) handleError(error);
     else if (current()) files.replaceChildren(element("p", error.message, "status-error"));
@@ -1430,11 +1461,11 @@ function fillModels(model, effort) {
   fillEfforts(effort);
 }
 
-async function openModel(fresh, source = null, spawnQuote = null) {
+async function openModel(fresh, source = null, spawnQuote = null, preferred = null) {
   if (!state.online || $("model").open) return;
   const projects = fresh ? state.sidebar.projects : [];
   const project = source ? projects.find(row => row.cwd === source.thread.cwd &&
-    JSON.stringify(row.location) === JSON.stringify(source.thread.location)) : projects[0];
+    JSON.stringify(row.location) === JSON.stringify(source.thread.location)) : preferred || projects[0];
   if (fresh && !project) return;
   const next = {
     project, thread: state.detail?.thread, current: project ? "" : state.detail?.model,
@@ -1459,6 +1490,7 @@ async function openModel(fresh, source = null, spawnQuote = null) {
   show("initial-photo-button", false);
   $("provider").replaceChildren();
   $("project").replaceChildren(...projects.map(row => new Option(row.name, row.id)));
+  if (project) $("project").value = project.id;
   show("project-label", Boolean(project));
   show("provider-label", Boolean(project));
   show("launch-context", Boolean(project));
@@ -1764,6 +1796,15 @@ $("model-name").addEventListener("change", () => {
 $("effort").addEventListener("change", () => { picker.modelEdited = true; updateLaunchModel(); });
 $("older").addEventListener("click", olderTurns);
 $("show-diff").addEventListener("click", () => showDiff());
+share = installShare({ rpc, element, button, icon, state, handleError, imagePart });
+workspace = installWorkspace({
+  rpc, element, button, icon, state, handleError,
+  startFromPull: (place, pull) => {
+    const project = state.sidebar.projects.find(row => row.cwd === place.cwd &&
+      JSON.stringify(row.location) === JSON.stringify(place.location));
+    openModel(true, null, `PR #${pull.number}「${pull.title}」を確認して作業を進めてください。\n${pull.url}`, project);
+  },
+});
 $("interrupt").addEventListener("click", event => act(event.currentTarget, "phone.interrupt", state.target));
 $("search").addEventListener("input", () => {
   if (state.sidebar) updateSidebar(state.sidebar, false);
@@ -1855,6 +1896,7 @@ const locationChanged = () => {
   if ($("startup-progress").hidden && state.route !== location.hash) routeToLocation();
   else syncSettings();
 };
+wide.addEventListener("change", () => { if (state.connected) routeToLocation(); });
 window.addEventListener("hashchange", locationChanged);
 window.addEventListener("popstate", locationChanged);
 document.addEventListener("visibilitychange", restartRefresh);

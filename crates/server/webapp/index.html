@@ -32,6 +32,9 @@
     <button id="new-thread" type="button" class="icon-button" aria-label="新規スレッド" title="新規スレッド" hidden>
       <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-plus"></use></svg>
     </button>
+    <button id="open-workspace" type="button" class="icon-button" aria-label="作業フォルダ" title="作業フォルダ" hidden>
+      <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-folder"></use></svg>
+    </button>
     <button id="show-diff" type="button" class="icon-button" aria-label="差分" title="差分" hidden>
       <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-file-diff"></use></svg>
     </button>
@@ -103,6 +106,20 @@
   <dialog id="diff" class="sheet" aria-labelledby="diff-title">
     <div class="dialog-heading"><h2 id="diff-title">差分</h2><button type="button" class="icon-button" aria-label="閉じる" title="閉じる" data-close><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-x"></use></svg></button></div>
     <div id="diff-files" class="dialog-body"></div>
+  </dialog>
+  <dialog id="workspace" class="sheet work-sheet" aria-labelledby="workspace-title">
+    <div class="dialog-heading">
+      <h2 id="workspace-title">ファイル</h2>
+      <div id="workspace-actions" class="workspace-actions"></div>
+      <button type="button" class="icon-button" aria-label="閉じる" title="閉じる" data-close><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-x"></use></svg></button>
+    </div>
+    <div id="workspace-tabs" class="segment" role="tablist"></div>
+    <div id="workspace-error" class="error" role="status" hidden></div>
+    <div id="workspace-body" class="dialog-body"></div>
+  </dialog>
+  <dialog id="share" class="sheet" aria-labelledby="share-title">
+    <div class="dialog-heading"><h2 id="share-title">会話に送る</h2><button type="button" class="icon-button" aria-label="閉じる" title="閉じる" data-close><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-x"></use></svg></button></div>
+    <div id="share-body" class="dialog-body"></div>
   </dialog>
   <dialog id="model" class="sheet" aria-labelledby="model-title">
     <div class="dialog-heading">

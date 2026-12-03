@@ -22,7 +22,15 @@ use crate::phone_auth::DeviceKind;
 use crate::phone_sidebar::{Edit, SidebarSnapshot};
 use crate::{fail, json_ok, Loopback, RpcRequest, RpcResponse};
 
+mod workspace;
+
+pub(crate) fn run_slow(project: &ProjectDirectory, method: &str, body: Value) -> Result<Value, String> {
+    workspace::run_slow(project, method, body)
+}
+
 pub(crate) const PHONE_WRITES: &[&str] = &[
+    "phone.terminal",
+    "phone.commit",
     "phone.start",
     "phone.send",
     "phone.approve",
@@ -54,6 +62,7 @@ pub(crate) struct Phone {
     notices: Option<HashMap<String, NoticeState>>,
     snapshots: HashMap<SessionId, TurnSnapshot>,
     web_started: std::collections::HashSet<String>,
+    terminals: HashMap<String, workspace::PhoneTerminal>,
 }
 
 struct TurnSnapshot {
@@ -394,6 +403,24 @@ impl Phone {
         self.call_for_device(loopback, home, device, request, DeviceKind::App)
     }
 
+    pub(crate) fn is_slow(method: &str) -> bool {
+        workspace::SLOW_METHODS.contains(&method)
+    }
+
+    pub(crate) fn locate_workspace<B: Backend>(
+        &mut self,
+        loopback: &mut Loopback<B>,
+        home: &Path,
+        body: &Value,
+        kind: DeviceKind,
+    ) -> Result<ProjectDirectory, String> {
+        let backend = &mut loopback.backend;
+        let desktop = backend.phone_sidebar();
+        let web = desktop.as_ref().filter(|_| kind == DeviceKind::Web);
+        let sidebar = web.and_then(|sidebar| sidebar.snapshot());
+        self.locate(backend, home, body, sidebar.as_deref())
+    }
+
     pub(crate) fn call_for_device<B: Backend>(
         &mut self,
         loopback: &mut Loopback<B>,
@@ -427,6 +454,9 @@ impl Phone {
             "phone.settings" | "phone.setSetting" => {
                 if sidebar.is_none() { self.refresh(backend); }
                 self.settings(home, sidebar.as_deref(), &method, body)
+            }
+            method if workspace::METHODS.contains(&method) => {
+                self.workspace(backend, home, method, body, sidebar.as_deref())
             }
             "phone.queueRemove" | "phone.queueNow" => self.edit_queue(backend, home, &method, &body),
             "phone.detail" | "phone.diff" | "phone.read" | "phone.send" | "phone.approve"
@@ -587,6 +617,19 @@ impl Phone {
             .collect()
     }
 
+    fn is_known_project(
+        &self, home: &Path, sidebar: Option<&SidebarSnapshot>, cwd: &Path, location: &Location,
+    ) -> bool {
+        let projects = project_meta::load(home);
+        sidebar.map_or_else(|| self.sessions.iter().any(|session| {
+            session.cwd.as_deref() == Some(cwd)
+                && session.location.clone().unwrap_or_default() == *location
+        }) || (*location == Location::Native
+            && project_meta::get(&projects, cwd).is_some()), |sidebar| {
+            sidebar.projects.iter().any(|project| project.cwd == cwd && project.location == *location)
+        })
+    }
+
     fn start(
         &mut self, backend: &impl Backend, home: &Path, body: Value, sidebar: Option<&SidebarSnapshot>,
     ) -> Result<Value, String> {
@@ -612,13 +655,7 @@ impl Phone {
             self.refresh(backend);
         }
         let projects = project_meta::load(home);
-        let known = sidebar.map_or_else(|| self.sessions.iter().any(|session| {
-            session.cwd.as_ref() == Some(&incoming.cwd)
-                && session.location.clone().unwrap_or_default() == incoming.location
-        }) || (incoming.location == Location::Native
-            && project_meta::get(&projects, &incoming.cwd).is_some()), |sidebar| {
-            sidebar.projects.iter().any(|project| project.cwd == incoming.cwd && project.location == incoming.location)
-        });
+        let known = self.is_known_project(home, sidebar, &incoming.cwd, &incoming.location);
         if !known || project_meta::get(&projects, &incoming.cwd).is_some_and(|meta| meta.archived) {
             return Err("プロジェクトが見つかりません".into());
         }

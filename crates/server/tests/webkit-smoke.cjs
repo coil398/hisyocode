@@ -76,9 +76,9 @@ async function main() {
       await page.goto(normalQr);
       assert.equal((await paired).status(), 200);
       await page.getByText("Web thread", { exact: true }).waitFor();
-      await page.getByText("接続した", { exact: true }).waitFor();
+      await page.getByText("接続しました", { exact: true }).waitFor();
       await screenshotBoth(page, "connected");
-      await page.getByText("接続した", { exact: true }).waitFor({ state: "hidden" });
+      await page.getByText("接続しました", { exact: true }).waitFor({ state: "hidden" });
       await screenshotBoth(page, "hidden");
       serverAvailable = false;
       await page.route("**/phone", route => serverAvailable ? route.continue() : route.abort());
@@ -91,9 +91,9 @@ async function main() {
       serverAvailable = true;
       await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
       await page.getByText("Web thread", { exact: true }).waitFor();
-      await page.getByText("接続した", { exact: true }).waitFor();
+      await page.getByText("接続しました", { exact: true }).waitFor();
       await screenshotBoth(page, "restored");
-      await page.getByText("接続した", { exact: true }).waitFor({ state: "hidden" });
+      await page.getByText("接続しました", { exact: true }).waitFor({ state: "hidden" });
       assert.equal(new URL(page.url()).hash, "");
       const cookie = (await context.cookies()).find(cookie => cookie.name === "hisyocode_web");
       assert.ok(cookie?.httpOnly);
@@ -152,7 +152,7 @@ async function main() {
       await rejected.goto(normalQr);
       assert.equal((await reply).status(), 401);
       await rejected.getByRole("heading", { name: "PC をつなぐ" }).waitFor();
-      await rejected.getByText("PC で新しい QR を出す", { exact: true }).waitFor();
+      await rejected.getByText("接続できませんでした。PC で新しい QR を出してください", { exact: true }).waitFor();
       await screenshot(rejected, "pair-failure");
     });
     await rejected.close();

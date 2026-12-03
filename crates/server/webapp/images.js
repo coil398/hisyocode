@@ -206,8 +206,8 @@ function openImage(images, initial) {
         value ? resolve(value) : reject(new Error("画像をコピーできません"))));
     });
     navigator.clipboard.write([new ClipboardItem({ "image/png": png })]).then(
-      () => { copy.textContent = "コピー済み"; },
-      () => { copy.textContent = "コピーできません"; },
+      () => { copy.textContent = "コピーしました"; },
+      () => { copy.textContent = "コピーできませんでした"; },
     );
   }
 

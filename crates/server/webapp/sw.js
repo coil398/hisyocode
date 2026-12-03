@@ -1,6 +1,6 @@
-const CACHE = "hisyocode-shell-__HISYOCODE_VERSION__-8";
+const CACHE = "hisyocode-shell-__HISYOCODE_VERSION__-10";
 const ASSETS = [
-  "/", "/webapp/startup.js", "/webapp/app.js", "/webapp/markdown.js", "/webapp/images.js", "/webapp/app.css", "/webapp/manifest.webmanifest",
+  "/", "/webapp/startup.js", "/webapp/app.js", "/webapp/markdown.js", "/webapp/images.js", "/webapp/workspace.js", "/webapp/share.js", "/webapp/app.css", "/webapp/manifest.webmanifest",
   "/webapp/settings.js", "/webapp/icon-192.png", "/webapp/icon-512.png",
 ];
 
@@ -15,8 +15,31 @@ self.addEventListener("activate", event => {
   )).then(() => self.clients.claim()));
 });
 
+const SHARE = "hisyocode-share";
+
+// The OS share sheet posts here; the page reads the stored files from the cache.
+async function receiveShare(request) {
+  const form = await request.formData();
+  await caches.delete(SHARE);
+  const cache = await caches.open(SHARE);
+  const items = [];
+  for (const [, value] of form.entries()) {
+    if (typeof value === "string") continue;
+    const path = `/webapp/share/${items.length}`;
+    await cache.put(path, new Response(value));
+    items.push({ path, name: value.name, type: value.type });
+  }
+  const text = ["title", "text", "url"].map(name => form.get(name)).filter(Boolean).join("\n");
+  await cache.put("/webapp/share/meta", Response.json({ items, text }));
+  return Response.redirect("/#share", 303);
+}
+
 self.addEventListener("fetch", event => {
   const url = new URL(event.request.url);
+  if (event.request.method === "POST" && url.origin === location.origin && url.pathname === "/webapp/share") {
+    event.respondWith(receiveShare(event.request));
+    return;
+  }
   if (event.request.method !== "GET" || url.origin !== location.origin ||
       url.search || !ASSETS.includes(url.pathname)) return;
   event.respondWith(fetch(event.request).catch(async () => {

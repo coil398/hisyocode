@@ -223,7 +223,7 @@ async function run() {
       await page.routeWebSocket("**/phone", socket => socket.close());
       const shot = name => screenshot(page, name);
       let release, connecting = true, unauthorized = false, empty = false, detailStatus;
-      const connected = page.getByText(after ? "接続した" : "接続しました", { exact: true });
+      const connected = page.getByText("接続しました", { exact: true });
       const firstList = new Promise(resolve => { release = resolve; });
       await page.route("**/phone", async route => {
         if (unauthorized) return route.fulfill({ status: 401, json: {} });
@@ -349,7 +349,7 @@ async function run() {
           return node.scrollLeft > 0 && document.documentElement.scrollWidth === 390;
         }));
         await transcript.getByRole("button", { name: "コピー", exact: true }).click();
-        await transcript.getByRole("button", { name: "コピーした", exact: true }).waitFor();
+        await transcript.getByRole("button", { name: "コピーしました", exact: true }).waitFor();
       }
       await page.locator("#back").click();
       await page.locator('[data-thread="opencode/permission"]').first().click();

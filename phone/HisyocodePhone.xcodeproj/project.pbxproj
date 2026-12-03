@@ -7,6 +7,12 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		A100000000000000000009 /* WorkspaceView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200000000000000000009 /* WorkspaceView.swift */; };
+		C100000000000000000001 /* Computer.swift in Sources */ = {isa = PBXBuildFile; fileRef = C200000000000000000001 /* Computer.swift */; };
+		C100000000000000000002 /* Computer.swift in Sources */ = {isa = PBXBuildFile; fileRef = C200000000000000000001 /* Computer.swift */; };
+		C100000000000000000003 /* ShareViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = C200000000000000000002 /* ShareViewController.swift */; };
+		C100000000000000000004 /* HisyocodeShare.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = C300000000000000000001 /* HisyocodeShare.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		B10000000000000000000002 /* HisyocodeKit in Frameworks */ = {isa = PBXBuildFile; productRef = B20000000000000000000002 /* HisyocodeKit */; };
 		A100000000000000000001 /* HisyocodePhoneApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200000000000000000001 /* HisyocodePhoneApp.swift */; };
 		A100000000000000000002 /* PairStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200000000000000000002 /* PairStore.swift */; };
 		A100000000000000000003 /* PairView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200000000000000000003 /* PairView.swift */; };
@@ -18,6 +24,13 @@
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
+		A200000000000000000009 /* WorkspaceView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkspaceView.swift; sourceTree = "<group>"; };
+		C200000000000000000001 /* Computer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Computer.swift; sourceTree = "<group>"; };
+		C200000000000000000002 /* ShareViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareViewController.swift; sourceTree = "<group>"; };
+		C200000000000000000003 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		C200000000000000000004 /* Share.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = Share.entitlements; sourceTree = "<group>"; };
+		C200000000000000000005 /* App.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = App.entitlements; sourceTree = "<group>"; };
+		C300000000000000000001 /* HisyocodeShare.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = HisyocodeShare.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		A200000000000000000001 /* HisyocodePhoneApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HisyocodePhoneApp.swift; sourceTree = "<group>"; };
 		A200000000000000000002 /* PairStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PairStore.swift; sourceTree = "<group>"; };
 		A200000000000000000003 /* PairView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PairView.swift; sourceTree = "<group>"; };
@@ -40,6 +53,14 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		C400000000000000000001 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				B10000000000000000000002 /* HisyocodeKit in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
@@ -47,6 +68,8 @@
 			isa = PBXGroup;
 			children = (
 				A500000000000000000002 /* HisyocodePhone */,
+				C500000000000000000001 /* Shared */,
+				C500000000000000000002 /* ShareExtension */,
 				B40000000000000000000001 /* Config.xcconfig */,
 				A500000000000000000003 /* Products */,
 			);
@@ -61,17 +84,38 @@
 				A200000000000000000004 /* RootView.swift */,
 				A200000000000000000005 /* ThreadView.swift */,
 				A200000000000000000006 /* ThreadActions.swift */,
+				A200000000000000000009 /* WorkspaceView.swift */,
 				A200000000000000000008 /* AppDelegate.swift */,
 				A200000000000000000007 /* Info.plist */,
+				C200000000000000000005 /* App.entitlements */,
 				B40000000000000000000002 /* Push.entitlements */,
 			);
 			path = HisyocodePhone;
+			sourceTree = "<group>";
+		};
+		C500000000000000000001 /* Shared */ = {
+			isa = PBXGroup;
+			children = (
+				C200000000000000000001 /* Computer.swift */,
+			);
+			path = Shared;
+			sourceTree = "<group>";
+		};
+		C500000000000000000002 /* ShareExtension */ = {
+			isa = PBXGroup;
+			children = (
+				C200000000000000000002 /* ShareViewController.swift */,
+				C200000000000000000003 /* Info.plist */,
+				C200000000000000000004 /* Share.entitlements */,
+			);
+			path = ShareExtension;
 			sourceTree = "<group>";
 		};
 		A500000000000000000003 /* Products */ = {
 			isa = PBXGroup;
 			children = (
 				A300000000000000000001 /* HisyocodePhone.app */,
+				C300000000000000000001 /* HisyocodeShare.appex */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -86,16 +130,36 @@
 				A700000000000000000001 /* Sources */,
 				A400000000000000000001 /* Frameworks */,
 				A700000000000000000002 /* Resources */,
+				C700000000000000000003 /* Embed Foundation Extensions */,
 			);
 			buildRules = (
 			);
 			dependencies = (
+				C900000000000000000001 /* PBXTargetDependency */,
 			);
 			name = HisyocodePhone;
 			packageProductDependencies = (B20000000000000000000001 /* HisyocodeKit */,);
 			productName = HisyocodePhone;
 			productReference = A300000000000000000001 /* HisyocodePhone.app */;
 			productType = "com.apple.product-type.application";
+		};
+		C600000000000000000001 /* HisyocodeShare */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = C800000000000000000003 /* Build configuration list for PBXNativeTarget "HisyocodeShare" */;
+			buildPhases = (
+				C700000000000000000001 /* Sources */,
+				C400000000000000000001 /* Frameworks */,
+				C700000000000000000002 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = HisyocodeShare;
+			packageProductDependencies = (B20000000000000000000002 /* HisyocodeKit */,);
+			productName = HisyocodeShare;
+			productReference = C300000000000000000001 /* HisyocodeShare.appex */;
+			productType = "com.apple.product-type.app-extension";
 		};
 /* End PBXNativeTarget section */
 
@@ -108,6 +172,9 @@
 				LastUpgradeCheck = 1500;
 				TargetAttributes = {
 					A600000000000000000001 = {
+						CreatedOnToolsVersion = 15.0;
+					};
+					C600000000000000000001 = {
 						CreatedOnToolsVersion = 15.0;
 					};
 				};
@@ -128,12 +195,52 @@
 			projectRoot = "";
 			targets = (
 				A600000000000000000001 /* HisyocodePhone */,
+				C600000000000000000001 /* HisyocodeShare */,
 			);
 		};
 /* End PBXProject section */
 
+/* Begin PBXContainerItemProxy section */
+		C900000000000000000002 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = A900000000000000000001 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = C600000000000000000001;
+			remoteInfo = HisyocodeShare;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		C700000000000000000003 /* Embed Foundation Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (
+				C100000000000000000004 /* HisyocodeShare.appex in Embed Foundation Extensions */,
+			);
+			name = "Embed Foundation Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		C900000000000000000001 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = C600000000000000000001 /* HisyocodeShare */;
+			targetProxy = C900000000000000000002 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
 /* Begin PBXResourcesBuildPhase section */
 		A700000000000000000002 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		C700000000000000000002 /* Resources */ = {
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
@@ -154,6 +261,17 @@
 				A100000000000000000005 /* ThreadView.swift in Sources */,
 				A100000000000000000006 /* ThreadActions.swift in Sources */,
 				A100000000000000000007 /* AppDelegate.swift in Sources */,
+				A100000000000000000009 /* WorkspaceView.swift in Sources */,
+				C100000000000000000001 /* Computer.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		C700000000000000000001 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				C100000000000000000003 /* ShareViewController.swift in Sources */,
+				C100000000000000000002 /* Computer.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -168,6 +286,11 @@
 
 /* Begin XCSwiftPackageProductDependency section */
 		B20000000000000000000001 /* HisyocodeKit */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = B30000000000000000000001 /* XCLocalSwiftPackageReference "HisyocodeKit" */;
+			productName = HisyocodeKit;
+		};
+		B20000000000000000000002 /* HisyocodeKit */ = {
 			isa = XCSwiftPackageProductDependency;
 			package = B30000000000000000000001 /* XCLocalSwiftPackageReference "HisyocodeKit" */;
 			productName = HisyocodeKit;
@@ -225,6 +348,7 @@
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.developer-tools";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
 				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = UIInterfaceOrientationPortrait;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
@@ -235,7 +359,7 @@
 				SWIFT_EMIT_LOC_STRINGS = YES;
 				SWIFT_STRICT_CONCURRENCY = complete;
 				SWIFT_VERSION = 6.0;
-				TARGETED_DEVICE_FAMILY = 1;
+				TARGETED_DEVICE_FAMILY = "1,2";
 			};
 			name = Debug;
 		};
@@ -252,6 +376,7 @@
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.developer-tools";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
 				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = UIInterfaceOrientationPortrait;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
@@ -262,7 +387,57 @@
 				SWIFT_EMIT_LOC_STRINGS = YES;
 				SWIFT_STRICT_CONCURRENCY = complete;
 				SWIFT_VERSION = 6.0;
-				TARGETED_DEVICE_FAMILY = 1;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		C800000000000000000021 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = B40000000000000000000001 /* Config.xcconfig */;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = ShareExtension/Share.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = "";
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = ShareExtension/Info.plist;
+				INFOPLIST_KEY_CFBundleDisplayName = HISYOCODE;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks";
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(HISYOCODE_BUNDLE_ID).share";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		C800000000000000000022 /* Release */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = B40000000000000000000001 /* Config.xcconfig */;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = ShareExtension/Share.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = "";
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = ShareExtension/Info.plist;
+				INFOPLIST_KEY_CFBundleDisplayName = HISYOCODE;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks";
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(HISYOCODE_BUNDLE_ID).share";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
 			};
 			name = Release;
 		};
@@ -283,6 +458,15 @@
 			buildConfigurations = (
 				A800000000000000000021 /* Debug */,
 				A800000000000000000022 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		C800000000000000000003 /* Build configuration list for PBXNativeTarget "HisyocodeShare" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				C800000000000000000021 /* Debug */,
+				C800000000000000000022 /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;

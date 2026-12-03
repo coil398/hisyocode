@@ -239,7 +239,7 @@ async function main() {
     await page.locator("#send").waitFor({ state: "visible" });
     assert.equal(await page.locator("#interrupt").isVisible(), false);
     assert.equal(await page.locator(".composer-actions button").allTextContents().then(texts =>
-      texts.some(text => ["今すぐ送る", "順番待ち"].includes(text.trim()))), false);
+      texts.some(text => ["今すぐ送る", "キュー"].includes(text.trim()))), false);
     await page.locator("#send").click();
     await page.waitForFunction(() => document.querySelector("#prompt").innerText === "");
     assert.deepEqual(sends.map(send => send.now), [true]);

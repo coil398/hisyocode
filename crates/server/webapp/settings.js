@@ -24,7 +24,7 @@ export function installSettings({ rpc, element, button, icon, error, canPush, lo
 
   function deviceCategories() {
     const select = (id, name, choices) => ({
-      id, name, kind: "select", value: appearance.get(id),
+      id, name, kind: "segment", value: appearance.get(id),
       choices: choices.map(([value, label]) => ({ value, label })),
     });
     return [
@@ -37,8 +37,9 @@ export function installSettings({ rpc, element, button, icon, error, canPush, lo
           ...(matchMedia("(hover: none) and (pointer: coarse)").matches ? [] : [
             { id: "shiftEnter", name: "Shift+Enter で送信", kind: "toggle", value: appearance.get("shiftEnter") },
           ]),
-          { id: "notifications", name: "通知", description: location.protocol !== "https:" ? "HTTPS のときだけ使える" :
-            !canPush ? "通知に対応するブラウザーで使えます" : pushProblem?.message || "", kind: "toggle", value: pushEnabled, disabled: !canPush || !loadedPush },
+          ...(canPush ? [
+            { id: "notifications", name: "通知", description: pushProblem?.message || "", kind: "toggle", value: pushEnabled, disabled: !loadedPush },
+          ] : []),
         ] },
       ] },
       { id: "connection", name: "接続", groups: [
@@ -124,7 +125,8 @@ export function installSettings({ rpc, element, button, icon, error, canPush, lo
     box.dataset.setting = row.id;
     const id = "setting-" + row.id;
     const title = element("label", row.name);
-    title.htmlFor = id;
+    if (row.kind === "segment") title.id = id + "-label";
+    else title.htmlFor = id;
     const label = element("div");
     label.append(title);
     const description = row.description || row.choices?.find(choice => choice.value === row.value)?.description;
@@ -140,6 +142,17 @@ export function installSettings({ rpc, element, button, icon, error, canPush, lo
       input.append(...row.choices.map(choice => new Option(choice.label, choice.value)));
       input.value = row.value;
       input.addEventListener("change", () => save(row, input.value));
+    } else if (row.kind === "segment") {
+      input = element("div", null, "segment");
+      input.setAttribute("role", "radiogroup");
+      input.setAttribute("aria-labelledby", id + "-label");
+      input.append(...row.choices.map(choice => {
+        const option = button(choice.label, () => { if (choice.value !== row.value) save(row, choice.value); });
+        option.id = `${id}-${choice.value}`;
+        option.setAttribute("role", "radio");
+        option.setAttribute("aria-checked", String(choice.value === row.value));
+        return option;
+      }));
     } else if (row.kind === "toggle") {
       input = element("input");
       input.type = "checkbox";
@@ -176,7 +189,7 @@ export function installSettings({ rpc, element, button, icon, error, canPush, lo
       form.append(input, submit);
       box.append(form);
     }
-    input.id = id;
+    if (row.kind !== "segment") input.id = id;
     if (description) input.setAttribute("aria-describedby", id + "-description");
     if (row.disabled) input.disabled = true;
     if (!input.parentNode) {
