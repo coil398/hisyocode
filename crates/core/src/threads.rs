@@ -614,7 +614,14 @@ pub fn sections_sorted(
             Placement::Archived { at } => archived.push((at, key)),
             Placement::Deleted { .. } => {}
             Placement::Snoozed { until } => snoozed.push((until, key)),
-            Placement::Settled { at } => settled.push((at, key)),
+            Placement::Settled { at } => {
+                let by_sort = match sort {
+                    ThreadSort::Manual => at,
+                    ThreadSort::Created => session.started_at.unwrap_or(0),
+                    ThreadSort::Recent => session.updated_at.unwrap_or(0),
+                };
+                settled.push((by_sort, key));
+            }
             Placement::Active => {
                 if let Some(pin) = meta.and_then(|item| item.pin) {
                     pinned.push((pin, key));
@@ -623,7 +630,7 @@ pub fn sections_sorted(
                     || (!running_implicit_children.is_empty() && session.turns.iter().flat_map(|turn| &turn.items).any(|item| {
                         matches!(item, crate::session::TurnItem::Subagent { child } if child != &session.id && running_implicit_children.contains(child))
                     })) {
-                    working.push(key);
+                    working.push((if sort == ThreadSort::Created { session.started_at } else { session.updated_at }.unwrap_or(0), key));
                 } else {
                     let order = if sort == ThreadSort::Manual { meta.and_then(|item| item.order) } else { None };
                     let at = if sort == ThreadSort::Created { session.started_at } else { session.updated_at };
@@ -634,6 +641,9 @@ pub fn sections_sorted(
     }
 
     pinned.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+    if sort != ThreadSort::Manual {
+        working.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    }
     active.sort_by(|a, b| order_rank(a.0).cmp(&order_rank(b.0)).then(b.1.cmp(&a.1)).then(a.2.cmp(&b.2)));
     snoozed.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
     settled.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
@@ -641,7 +651,7 @@ pub fn sections_sorted(
 
     Sections {
         pinned: pinned.into_iter().map(|(_, key)| key).collect(),
-        working,
+        working: working.into_iter().map(|(_, key)| key).collect(),
         active: active.into_iter().map(|(_, _, key)| key).collect(),
         snoozed: snoozed.into_iter().map(|(_, key)| key).collect(),
         settled: settled.into_iter().map(|(_, key)| key).collect(),
@@ -1877,6 +1887,25 @@ mod tests {
         let new_key = key_of(AgentKind::Codex, "new");
         assert_eq!(sections_sorted(&sessions, &store, 100, ThreadSort::Recent).active, vec![old_key.clone(), new_key.clone()]);
         assert_eq!(sections_sorted(&sessions, &store, 100, ThreadSort::Created).active, vec![new_key, old_key]);
+    }
+
+    #[test]
+    fn sort_orders_settled_threads_too() {
+        use crate::sidebar_layout::ThreadSort;
+        let mut a = bare(AgentKind::Codex, "a");
+        a.started_at = Some(1);
+        a.updated_at = Some(90);
+        let mut b = bare(AgentKind::Codex, "b");
+        b.started_at = Some(50);
+        b.updated_at = Some(60);
+        let sessions = [a, b];
+        let mut store = MetaStore::default();
+        store.settle(key_of(AgentKind::Codex, "a"), 100);
+        store.settle(key_of(AgentKind::Codex, "b"), 100);
+        let ka = key_of(AgentKind::Codex, "a");
+        let kb = key_of(AgentKind::Codex, "b");
+        assert_eq!(sections_sorted(&sessions, &store, 100, ThreadSort::Recent).settled, vec![ka.clone(), kb.clone()]);
+        assert_eq!(sections_sorted(&sessions, &store, 100, ThreadSort::Created).settled, vec![kb, ka]);
     }
 
     #[test]

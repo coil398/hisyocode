@@ -2283,6 +2283,9 @@ impl RootView {
         }
         if self.thread_rename.as_ref().is_some_and(|rename| &rename.key != key) {
             self.thread_rename = None;
+            if self.focus == Focus::ThreadRename {
+                self.focus = Focus::List;
+            }
         }
         self.claim_thread_draft();
         self.leave_fullscreen_terminal();
@@ -4816,6 +4819,7 @@ impl RootView {
         let title = session.map(|session| self.presented_title(session)).unwrap_or_else(|| {
             key.0.rsplit(':').next().unwrap_or(&key.0)
         }).to_owned();
+        let drag_label = title.clone();
         let row_key = key.clone();
         let menu_key = key.clone();
         let marked = self.marked.contains(key);
@@ -4959,6 +4963,13 @@ impl RootView {
                                 cx.notify();
                             }))
                     })),
+            );
+        }
+        if *depth == 0 && !archived && !key.0.starts_with('@') {
+            let item = sidebar_reorder::SidebarItem::Thread(key.clone());
+            row = sidebar_reorder::reorder_target(
+                sidebar_reorder::drag_handle(row, item.clone(), drag_label, theme).cursor_pointer(),
+                item, theme, cx,
             );
         }
         row.w_full().opacity(opacity).into_any_element()
@@ -13984,6 +13995,41 @@ mod tests {
         assert_eq!(root.focus, Focus::List);
         let key = root.selected_key().unwrap();
         assert_eq!(root.sidebar.store.threads[&key].title.as_deref(), Some("renamed"));
+    }
+
+    #[test]
+    fn rename_focus_returns_to_list_when_another_thread_opens() {
+        let mut root = RootView::with_sessions(vec![
+            session("a", "first", TurnStatus::Completed),
+            session("b", "second", TurnStatus::Completed),
+        ]);
+        root.list.select(0);
+        root.begin_thread_rename().unwrap();
+        assert_eq!(root.focus, Focus::ThreadRename);
+        let other = root.visible_sidebar_keys().into_iter().find(|key| Some(key) != root.selected_key().as_ref()).unwrap();
+        root.select_key(&other);
+        assert!(root.thread_rename.is_none());
+        assert_eq!(root.focus, Focus::List);
+    }
+
+    #[test]
+    fn dragging_a_thread_reorders_it_and_switches_to_manual() {
+        let mut root = RootView::with_sessions(vec![
+            session("a", "first", TurnStatus::Completed),
+            session("b", "second", TurnStatus::Completed),
+            session("c", "third", TurnStatus::Completed),
+        ]);
+        root.fill.sidebar.sort = hisyocode_core::sidebar_layout::ThreadSort::Recent;
+        root.sidebar.sort = hisyocode_core::sidebar_layout::ThreadSort::Recent;
+        let sessions = root.list.sessions.clone();
+        let before = root.sidebar.sections(&sessions).active;
+        assert_eq!(before.len(), 3);
+        let home = tempfile::tempdir().unwrap();
+        root.term_base = Some(home.path().into());
+        root.reorder_threads(&before[2], &before[0], false).unwrap();
+        assert_eq!(root.fill.sidebar.sort, hisyocode_core::sidebar_layout::ThreadSort::Manual);
+        let after = root.sidebar.sections(&sessions).active;
+        assert_eq!(after, vec![before[2].clone(), before[0].clone(), before[1].clone()]);
     }
 
     #[test]

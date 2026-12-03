@@ -411,9 +411,17 @@ impl RootView {
         }
         let project = self.sidebar_session(key)
             .map(|session| format!("project-{}", hisyocode_core::threads::project_label(session)));
-        let folder = self.sidebar_sections().into_iter()
-            .find(|(_, _, keys)| keys.contains(key))
-            .and_then(|(section, _, _)| super::workspaces::sidebar_group(&section).map(str::to_owned));
+        let folder = match self.sidebar_session(key).filter(|_| !key.0.starts_with('@')) {
+            Some(session) => {
+                let location = session.location.clone().unwrap_or_default();
+                let (group, _) = super::sidebar_index::SidebarRequest::capture(self)
+                    .group(key, Some(session), &location, None);
+                super::workspaces::sidebar_group(&group).map(str::to_owned)
+            }
+            None => self.sidebar_sections().into_iter()
+                .find(|(_, _, keys)| keys.contains(key))
+                .and_then(|(section, _, _)| super::workspaces::sidebar_group(&section).map(str::to_owned)),
+        };
         project.into_iter().chain(folder).any(|group| self.workspaces.muted_groups.contains(&group))
     }
 

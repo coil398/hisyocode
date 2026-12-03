@@ -157,7 +157,7 @@ pub(super) struct SidebarRequest {
 }
 
 impl SidebarRequest {
-    fn capture(root: &RootView) -> Self {
+    pub(super) fn capture(root: &RootView) -> Self {
         let expired_snoozes = root.sidebar.store.threads.values().filter(|meta| {
             matches!(meta.placement, threads::Placement::Snoozed { until } if until <= root.sidebar.now_ms)
         }).count();
@@ -187,7 +187,7 @@ impl SidebarRequest {
     }
 }
 
-struct RemoteRows {
+pub(super) struct RemoteRows {
     id: String,
     name: String,
     connection: &'static str,
@@ -478,7 +478,7 @@ fn apply_filter(
 }
 
 impl SidebarRequest {
-    fn group(
+    pub(super) fn group(
         &self,
         key: &ThreadKey,
         session: Option<&Session>,
