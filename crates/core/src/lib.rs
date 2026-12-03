@@ -2,6 +2,9 @@
 #[path = "../../test_home.rs"]
 mod test_home;
 
+#[cfg(target_os = "macos")]
+mod mac_notify;
+
 pub mod agent;
 pub mod bridge;
 pub mod checkpoint;
