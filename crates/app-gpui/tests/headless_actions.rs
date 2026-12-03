@@ -1324,14 +1324,14 @@ fn gaps_permission_levels_follow_the_provider(cx: &mut TestAppContext) {
             .unwrap();
         model.list.select(at);
         let summary = model.permission_summary();
-        assert_eq!(summary, "選べる承認方法: Read Only / Ask for approval / Auto Review / Workspace (never) / Full Access");
+        assert_eq!(summary, "選べる承認方法: 毎回確認 / 編集のみ自動 / 自動審査 / 自動判定 / 確認なし");
         let mut seen = Vec::new();
         for _ in 0..5 {
             model.dispatch("composer.cyclePermission").unwrap();
             seen.push(hisyocode::composer::permission_label(Some("codex"), &model.current_permission()));
         }
-        assert_eq!(seen, vec!["Ask for approval", "Auto Review", "Workspace (never)", "Full Access", "Read Only"]);
-        assert_eq!(model.fill.status.as_deref(), Some("承認方法: Read Only"));
+        assert_eq!(seen, vec!["編集のみ自動", "自動審査", "自動判定", "確認なし", "毎回確認"]);
+        assert_eq!(model.fill.status.as_deref(), Some("承認方法: 毎回確認"));
         // 宣言の無いプロバイダーは監督のみ。偽装しない。
         let other = model
             .list

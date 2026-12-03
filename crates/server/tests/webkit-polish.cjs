@@ -192,7 +192,7 @@ async function run() {
         case "phone.settings": result = settings; break;
         case "phone.options": result = [{
           id: "codex", images: true, permissions: ["Supervised", "AutoEdits"],
-          permissionLabels: { Supervised: "Read Only", AutoEdits: "Ask for approval" },
+          permissionLabels: { Supervised: "毎回確認", AutoEdits: "編集のみ自動" },
         }]; break;
         case "agent.models": result = models; break;
         default: result = {};
@@ -403,7 +403,7 @@ async function run() {
       await page.locator("#initial-prompt").blur();
       await shot("new");
       if (after) {
-        assert.equal(await page.locator("#permission option").first().textContent(), "Read Only");
+        assert.equal(await page.locator("#permission option").first().textContent(), "毎回確認");
         assert.equal(await page.locator("#launch-model-button").textContent(), "GPT-6");
         await page.emulateMedia({ reducedMotion: "no-preference" });
         await page.locator("#launch-model-button").evaluate(node => node.click());

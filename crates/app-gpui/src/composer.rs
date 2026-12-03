@@ -782,9 +782,9 @@ mod tests {
         use hisyocode_core::mode_filter::ALL;
 
         for (provider, labels) in [
-            ("claude", ["Default", "Accept edits", "Auto", "Bypass permissions"]),
-            ("codex", ["Read Only", "Ask for approval", "Workspace (never)", "Full Access"]),
-            ("agy", ["Default", "Accept edits", "Auto", "Bypass"]),
+            ("claude", ["毎回確認", "編集のみ自動", "自動判定", "確認なし"]),
+            ("codex", ["毎回確認", "編集のみ自動", "自動判定", "確認なし"]),
+            ("agy", ["毎回確認", "編集のみ自動", "自動判定", "確認なし"]),
             ("other", ["毎回確認", "編集のみ自動", "自動判定", "確認なし"]),
         ] {
             assert_eq!(ALL.map(|mode| permission_label(Some(provider), &mode)), labels);
