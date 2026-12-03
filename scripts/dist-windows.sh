@@ -3,7 +3,13 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 root=$PWD
-export RUSTFLAGS="--remap-path-prefix=$HOME=~ --remap-path-prefix=$HOME/.cargo/registry/src=cargo --remap-path-prefix=$HOME/.rustup=rustup --remap-path-prefix=$root=hisyocode"
+# rustc が見るのは C:\Users\… 形式なので、POSIX 形式と両方を渡す
+win() { cygpath -w "$1" 2>/dev/null || echo "$1"; }
+remap=""
+for pair in "$HOME=~" "$HOME/.cargo/registry/src=cargo" "$HOME/.rustup=rustup" "$root=hisyocode"; do
+    remap="$remap --remap-path-prefix=$(win "${pair%%=*}")=${pair#*=} --remap-path-prefix=${pair%%=*}=${pair#*=}"
+done
+export RUSTFLAGS="$remap"
 case $(rustc -vV | sed -n 's/^host: //p') in
     x86_64-pc-windows-*) arch=x86_64 ;;
     aarch64-pc-windows-*) arch=arm64 ;;

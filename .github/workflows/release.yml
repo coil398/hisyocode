@@ -28,7 +28,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev libfontconfig1-dev libfreetype-dev libx11-xcb-dev libxcb1-dev libssl-dev pkg-config clang libzstd-dev libwebkit2gtk-4.1-dev
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev libfontconfig1-dev libfreetype-dev libx11-xcb-dev libxcb1-dev libssl-dev pkg-config clang libzstd-dev libwebkit2gtk-4.1-dev libasound2-dev
       - if: runner.os == 'macOS'
         run: brew install librsvg
       - if: runner.os == 'macOS'
@@ -93,6 +93,7 @@ jobs:
           path: packaging
   publish-homebrew:
     needs: packaging
+    if: ${{ !cancelled() && needs.packaging.result == 'success' }}
     runs-on: ubuntu-latest
     env:
       TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
@@ -110,6 +111,7 @@ jobs:
           TAG: ${{ github.event.inputs.tag || github.ref_name }}
   publish-scoop:
     needs: packaging
+    if: ${{ !cancelled() && needs.packaging.result == 'success' }}
     runs-on: ubuntu-latest
     env:
       TOKEN: ${{ secrets.SCOOP_BUCKET_TOKEN }}
@@ -127,6 +129,7 @@ jobs:
           TAG: ${{ github.event.inputs.tag || github.ref_name }}
   publish-nix:
     needs: packaging
+    if: ${{ !cancelled() && needs.packaging.result == 'success' }}
     runs-on: ubuntu-latest
     env:
       TOKEN: ${{ secrets.NIX_REPO_TOKEN }}
@@ -144,6 +147,7 @@ jobs:
           TAG: ${{ github.event.inputs.tag || github.ref_name }}
   publish-winget:
     needs: packaging
+    if: ${{ !cancelled() && needs.packaging.result == 'success' }}
     runs-on: ubuntu-latest
     env:
       TOKEN: ${{ secrets.WINGET_TOKEN }}
@@ -162,6 +166,7 @@ jobs:
           WINGET_UPSTREAM: microsoft/winget-pkgs
   publish-aur:
     needs: packaging
+    if: ${{ !cancelled() && needs.packaging.result == 'success' }}
     runs-on: ubuntu-latest
     env:
       KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}

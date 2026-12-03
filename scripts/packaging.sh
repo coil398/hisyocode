@@ -158,7 +158,8 @@ mkdir -p "$out/nix"
 cat > "$out/nix/package.nix" <<NIX
 { lib, stdenv, fetchurl, autoPatchelfHook, makeWrapper
 , libxkbcommon, wayland, vulkan-loader, fontconfig, freetype
-, libx11, libxcb, openssl, zstd }:
+, libx11, libxcb, openssl, zstd
+, gtk3, webkitgtk_4_1, glib, libsoup_3, cairo, pango, gdk-pixbuf, atk, alsa-lib }:
 
 let
   sources = {
@@ -173,7 +174,8 @@ let
   };
   source = sources.\${stdenv.hostPlatform.system}
     or (throw "未対応の環境です: \${stdenv.hostPlatform.system}");
-  runtimeLibs = [ libxkbcommon wayland vulkan-loader fontconfig freetype libx11 libxcb openssl zstd ];
+  runtimeLibs = [ libxkbcommon wayland vulkan-loader fontconfig freetype libx11 libxcb openssl zstd
+    gtk3 webkitgtk_4_1 glib libsoup_3 cairo pango gdk-pixbuf atk alsa-lib ];
 in
 stdenv.mkDerivation {
   pname = "hisyocode";
