@@ -8630,7 +8630,7 @@ impl RootView {
             .flex_col()
             .flex_shrink_0()
             .w_full()
-            .max_w(crate::theme::CHAT_W)
+            .max_w(px(self.window_widths(window).content))
             .p_1()
             .gap_0p5()
             .child(list)
@@ -10601,6 +10601,11 @@ mod tests {
                     cx.notify();
                 });
             }
+            for (chat_width, widest) in [
+                (hisyocode_core::ui_prefs::ChatWidth::Standard, crate::theme::CHAT_W),
+                (hisyocode_core::ui_prefs::ChatWidth::Wide, crate::theme::CHAT_W * 1.3),
+                (hisyocode_core::ui_prefs::ChatWidth::Full, px(100000.)),
+            ] {
             for width in [1000., 1430., 1900.] {
                 cx.simulate_resize(size(px(width), px(700.)));
                 for panel_open in [false, true] {
@@ -10609,6 +10614,7 @@ mod tests {
                             root.fill.prefs.right_panel.open = panel_open;
                             root.fill.prefs.right_panel.tab = PanelTab::Diff;
                             root.fill.prefs.thread_info.visible = card_visible;
+                            root.fill.prefs.chat_width = chat_width;
                             root.thread_info_chip_open = true;
                             cx.notify();
                         });
@@ -10632,7 +10638,7 @@ mod tests {
                             assert!((card.right() - (detail.right() - crate::theme::SP_4)).abs() <= px(1.), "{state:?}");
                         }
                         let composer = cx.debug_bounds("composer").unwrap();
-                        let expected_width = (detail.size.width - crate::theme::SP_4 * 2.).min(crate::theme::CHAT_W);
+                        let expected_width = (detail.size.width - crate::theme::SP_4 * 2.).min(widest);
                         assert!((composer.size.width - expected_width).abs() <= px(1.), "{state:?}");
                         assert!((composer.center().x - detail.center().x).abs() <= px(1.), "{state:?}");
                         for selector in ["transcript-rows", "work-log", "user-message-bubble"] {
@@ -10646,6 +10652,7 @@ mod tests {
                         }
                     }
                 }
+            }
             }
         }
     }

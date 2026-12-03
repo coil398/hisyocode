@@ -8,7 +8,7 @@ use super::*;
 
 use crate::composer::{permission_description, permission_label};
 use crate::theme::{
-    CHAT_W, CONTROL_H, CONTROL_SM_H, MENU_W_MAX, MOTION_FAST, R_FULL, SP_1, SP_1_5, SP_2,
+    CONTROL_H, CONTROL_SM_H, MENU_W_MAX, MOTION_FAST, R_FULL, SP_1, SP_1_5, SP_2,
     SP_3, SP_4, TEXT_SM, TEXT_TITLE, WIDE_W,
 };
 use crate::ui::trigger_popover;
@@ -317,7 +317,7 @@ impl RootView {
                             let label = provider_label
                                 .map_or_else(|| model_trigger.clone(), |provider| format!("{provider} · {model_label}"));
                             if ultracode { format!("{label} · ultracode") } else { label }
-                        }, "composer-model"))
+                        }, "composer-model", Some("composer.modelPicker")))
                         .debug_selector(|| "composer-model".into())
                         .min_w_0()
                         .max_w(px(if compact { 174. } else { 252. }))
@@ -1434,7 +1434,7 @@ impl RootView {
                     .px(crate::theme::SP_4)
                     .pb(crate::theme::SP_6)
                     .flex_shrink_0()
-                    .child(div().flex().flex_col().w_full().max_w(CHAT_W).mx_auto()
+                    .child(div().flex().flex_col().w_full().max_w(px(self.window_widths(window).content)).mx_auto()
                         .child(self.render_fresh_context(window, cx))
                         .children(self.render_workspace_folder_notice(theme))
                         .child(self.render_composer_notices(px(self.window_widths(window).content), cx))

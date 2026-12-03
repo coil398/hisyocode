@@ -245,7 +245,7 @@ pub fn trigger_icon_button(
     open: bool,
     theme: Theme,
 ) -> Stateful<Div> {
-    icon_button_with(id, glyph, theme::trigger_tooltip(tooltip.into(), id), ButtonVariant::Ghost, open, true, theme)
+    icon_button_with(id, glyph, theme::trigger_tooltip(tooltip.into(), id, None), ButtonVariant::Ghost, open, true, theme)
 }
 
 fn icon_button_with(

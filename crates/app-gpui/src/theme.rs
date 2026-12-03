@@ -821,9 +821,17 @@ pub fn tooltip(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) 
 }
 
 /// ポップオーバーを開くボタンのツールチップ。`trigger` が開いている間は出さない。
-pub fn trigger_tooltip(text: impl Into<SharedString>, trigger: &'static str) -> impl Fn(&mut Window, &mut App) -> AnyView {
+pub fn trigger_tooltip(
+    text: impl Into<SharedString>, trigger: &'static str, command: Option<&'static str>,
+) -> impl Fn(&mut Window, &mut App) -> AnyView {
     let text: SharedString = text.into();
-    move |_, cx| cx.new(|_| Tooltip(text.clone(), Some(trigger))).into()
+    move |_, cx| {
+        let text = match command.and_then(crate::keys::command_shortcut) {
+            Some(key) => SharedString::from(format!("{text} · {key}")),
+            None => text.clone(),
+        };
+        cx.new(|_| Tooltip(text, Some(trigger))).into()
+    }
 }
 
 /// 「名前 · キー」。キーは表示するときにコマンドの割当から引く。

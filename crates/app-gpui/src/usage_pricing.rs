@@ -83,18 +83,22 @@ impl PriceMemo {
     }
 }
 
-static PREFS: Mutex<Option<(Option<SystemTime>, Arc<ModelPrefs>)>> = Mutex::new(None);
+static PREFS: Mutex<Option<(std::time::Instant, Option<SystemTime>, Arc<ModelPrefs>)>> = Mutex::new(None);
 
-/// 設定ファイルが変わるまで読み直さない価格設定。
+/// 設定ファイルは1秒に1回だけ見て、変わるまで読み直さない価格設定。
 fn prefs() -> Arc<ModelPrefs> {
     let home = hisyocode_core::sys::home_dir();
-    let modified = std::fs::metadata(hisyocode_core::model_prefs::path(&home)).and_then(|meta| meta.modified()).ok();
     let mut cache = PREFS.lock().unwrap_or_else(|error| error.into_inner());
-    if let Some((_, prefs)) = cache.as_ref().filter(|(cached, _)| *cached == modified) {
+    if let Some((_, _, prefs)) = cache.as_ref().filter(|(checked, _, _)| checked.elapsed() < std::time::Duration::from_secs(1)) {
+        return prefs.clone();
+    }
+    let modified = std::fs::metadata(hisyocode_core::model_prefs::path(&home)).and_then(|meta| meta.modified()).ok();
+    if let Some((checked, _, prefs)) = cache.as_mut().filter(|(_, cached, _)| *cached == modified) {
+        *checked = std::time::Instant::now();
         return prefs.clone();
     }
     let prefs = Arc::new(hisyocode_core::model_prefs::load_from(&home));
-    *cache = Some((modified, prefs.clone()));
+    *cache = Some((std::time::Instant::now(), modified, prefs.clone()));
     prefs
 }
 
