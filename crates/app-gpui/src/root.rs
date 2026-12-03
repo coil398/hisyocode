@@ -11199,7 +11199,7 @@ mod tests {
                         let state = (virtualized, width, panel_open, card_visible);
                         assert_eq!(view.read_with(cx, |root, _| root.detail_list_key.is_some()), virtualized);
                         let detail = cx.debug_bounds("detail").unwrap();
-                        let main_right = if panel_open {
+                        let main_right = if panel_open && px(width) > crate::theme::NARROW_W {
                             cx.debug_bounds("right-panel").unwrap().left()
                         } else {
                             px(width)
@@ -11460,6 +11460,7 @@ mod tests {
             assert_eq!(root.composer.draft, "feature/header");
         });
 
+        cx.simulate_resize(size(px(1200.), px(560.)));
         view.update(cx, |root, cx| {
             root.show_panel_tab(PanelTab::Diff);
             cx.notify();
@@ -12835,7 +12836,7 @@ mod tests {
         cx.update(crate::ui_diagnostics::draw_for_bounds);
         assert!(cx.debug_bounds("work-log").is_some());
         assert!(cx.debug_bounds("tool-row").is_none());
-        cx.simulate_keystrokes("tab tab tab tab tab tab tab tab tab tab tab tab tab tab tab tab tab tab tab tab enter");
+        cx.simulate_keystrokes("tab tab tab tab tab tab tab tab tab tab tab tab tab tab tab tab tab tab tab tab tab enter");
         cx.update(crate::ui_diagnostics::draw_for_bounds);
         assert_eq!(view.read_with(cx, |root, _| root.selected_work_logs().unwrap().choices.len()), 1);
         let row = cx.debug_bounds("tool-row").unwrap();
@@ -16206,7 +16207,7 @@ mod tests {
             root.last_error = Some("エラー本文\n詳細".into());
             root
         });
-        cx.simulate_resize(gpui::size(px(960.), px(720.)));
+        cx.simulate_resize(gpui::size(px(1200.), px(720.)));
         cx.update(crate::ui_diagnostics::draw_for_bounds);
 
         let find_close = cx.debug_bounds("find-close").unwrap().center();
