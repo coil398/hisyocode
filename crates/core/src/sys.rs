@@ -735,15 +735,7 @@ pub(crate) fn banner_with_activation(
 ) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     if crate::mac_notify::available() {
-        crate::mac_notify::post(subtitle, body, Some(Box::new(activate)))?;
-        if let Some(name) = sound_for(kind) {
-            if let Ok(mut child) = cmd("afplay").arg(format!("/System/Library/Sounds/{name}.aiff")).spawn() {
-                std::thread::spawn(move || {
-                    let _ = child.wait();
-                });
-            }
-        }
-        return Ok(());
+        return crate::mac_notify::post(subtitle, body, sound_for(kind), Some(Box::new(activate)));
     }
     if !click_supported() {
         return banner(kind, subtitle, body);

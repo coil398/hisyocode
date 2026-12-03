@@ -11,7 +11,7 @@ use objc2::{define_class, msg_send, AnyThread};
 use objc2_foundation::{NSBundle, NSError, NSObject, NSObjectProtocol, NSString};
 use objc2_user_notifications::{
     UNAuthorizationOptions, UNMutableNotificationContent, UNNotification, UNNotificationDefaultActionIdentifier,
-    UNNotificationPresentationOptions, UNNotificationRequest, UNNotificationResponse, UNUserNotificationCenter,
+    UNNotificationPresentationOptions, UNNotificationRequest, UNNotificationResponse, UNNotificationSound, UNUserNotificationCenter,
     UNUserNotificationCenterDelegate,
 };
 
@@ -104,13 +104,18 @@ fn denied() -> String {
 }
 
 /// 通知を出す。`activate` は押されたときに一度だけ呼ばれる。
-pub fn post(subtitle: &str, body: &str, activate: Option<Activate>) -> Result<(), String> {
+pub fn post(subtitle: &str, body: &str, sound: Option<String>, activate: Option<Activate>) -> Result<(), String> {
     let center = center();
     authorized(&center)?;
     let content = UNMutableNotificationContent::new();
     content.setTitle(&NSString::from_str("HISYOCODE"));
     content.setSubtitle(&NSString::from_str(subtitle));
     content.setBody(&NSString::from_str(body));
+    if let Some(name) = sound {
+        // 見つからない名前は OS が既定の音にする。鳴らすかどうかは OS の設定に従う。
+        let file = if name.contains('.') { name } else { format!("{name}.aiff") };
+        content.setSound(Some(&UNNotificationSound::soundNamed(&NSString::from_str(&file))));
+    }
     let id = format!(
         "hisyocode-{}-{}",
         std::process::id(),
