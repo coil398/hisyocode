@@ -7754,12 +7754,17 @@ impl RootView {
         {
             return;
         }
-        let home = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
-        let account = hisyocode_core::event_replay::load_meta(&home, &session.id.0)
-            .or_else(|| hisyocode_core::event_replay::thread_id_for(&home, &session.id.0)
-                .and_then(|id| hisyocode_core::event_replay::load_meta(&home, &id)))
-            .and_then(|meta| meta.account_profile);
+        let account = self.saved_account_profile(&session.id.0);
         self.thread_accounts.insert(key.clone(), account);
+    }
+
+    /// 保存済みのメタに残るアカウント。選んでいない会話でも読める。
+    fn saved_account_profile(&self, session_id: &str) -> Option<String> {
+        let home = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
+        hisyocode_core::event_replay::load_meta(&home, session_id)
+            .or_else(|| hisyocode_core::event_replay::thread_id_for(&home, session_id)
+                .and_then(|id| hisyocode_core::event_replay::load_meta(&home, &id)))
+            .and_then(|meta| meta.account_profile)
     }
 
     fn thread_account_profile(&self, session: &Session) -> Option<&str> {
