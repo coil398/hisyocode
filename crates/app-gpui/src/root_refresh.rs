@@ -2339,7 +2339,7 @@ mod queue_tests {
                     turn_id: "working".into(),
                     item_id: None,
                     kind: ApprovalKind::Other { summary: "finish turn".into() },
-                    detail: None,
+                    detail: None, reason: None, diff: None,
                 }},
                 AgentEvent::TurnCompleted { turn_id: "working".into(), outcome: TurnOutcome::Completed },
             ],

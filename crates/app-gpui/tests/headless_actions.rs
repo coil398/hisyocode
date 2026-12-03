@@ -707,7 +707,7 @@ fn restores_owned_history_tools_rollback_compact_and_pr_confirm(cx: &mut TestApp
                         command: "ls".into(),
                         cwd: folder.display().to_string(),
                     },
-                    detail: Some("ls".into()),
+                    detail: Some("ls".into()), reason: None, diff: None,
                 },
             },
         ),

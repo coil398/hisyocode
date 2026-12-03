@@ -2289,7 +2289,7 @@ mod tests {
                 turn_id: "turn-1".into(),
                 item_id: None,
                 kind: AgentApprovalKind::Other { summary: "tool".into() },
-                detail: None,
+                detail: None, reason: None, diff: None,
             }}),
             ev(4, started()),
             ev(5, turn()),
@@ -2311,7 +2311,7 @@ mod tests {
                     turn_id: "turn".into(),
                     item_id: None,
                     kind: AgentApprovalKind::Other { summary: "確認".into() },
-                    detail: None,
+                    detail: None, reason: None, diff: None,
                 },
             }),
         ];
@@ -2746,7 +2746,7 @@ mod tests {
                             command: "ls".into(),
                             cwd: "/tmp/proj".into(),
                         },
-                        detail: Some("ls".into()),
+                        detail: Some("ls".into()), reason: None, diff: None,
                     },
                 },
             ),
@@ -2952,7 +2952,7 @@ mod tests {
                         command: "ls".into(),
                         cwd: "/tmp/x".into(),
                     },
-                    detail: None,
+                    detail: None, reason: None, diff: None,
                 },
             },
         );
@@ -3131,7 +3131,7 @@ mod tests {
                 command: "echo hi".into(),
                 cwd: ".".into(),
             },
-            detail: None,
+            detail: None, reason: None, diff: None,
         };
         let events = vec![
             ev(1, AgentEvent::TurnStarted { turn_id: "t1".into() }),

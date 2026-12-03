@@ -1098,7 +1098,7 @@ mod tests {
                             command: "ls".into(),
                             cwd: "/tmp/example".into(),
                         },
-                        detail: Some("ls".into()),
+                        detail: Some("ls".into()), reason: None, diff: None,
                     },
                 },
             ],

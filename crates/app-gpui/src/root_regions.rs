@@ -205,6 +205,7 @@ impl RootView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let _span = ui_diagnostics::span("render.composer");
+        self.text_input.composer_secret.set(self.composer_secret());
         let bar = if self.displaying_hermes() {
             self.render_hermes_composer_bar(cx)
         } else {

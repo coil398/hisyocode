@@ -169,7 +169,8 @@ impl RootView {
             .collect();
         let current = self.thread_drafts.owner.clone().or_else(|| self.displayed_draft_slot());
         if let Some(slot) = current {
-            let stash = PromptStash { draft: self.composer.draft.clone(), attachments: self.composer.attachments.clone() };
+            let draft = if self.composer_secret() { String::new() } else { self.composer.draft.clone() };
+            let stash = PromptStash { draft, attachments: self.composer.attachments.clone() };
             match saved_draft(&stash) {
                 Some(saved) => {
                     file.insert(slot.file_key(), saved);
@@ -224,7 +225,11 @@ impl RootView {
             self.cancel_queue_edit();
         }
         let incoming = self.thread_drafts.saved.remove(&next).unwrap_or_default();
-        let outgoing = self.composer.swap_draft(incoming);
+        let secret = self.text_input.composer_secret.get();
+        let mut outgoing = self.composer.swap_draft(incoming);
+        if secret {
+            outgoing.draft.clear();
+        }
         if !outgoing.draft.is_empty() || !outgoing.attachments.is_empty() {
             self.thread_drafts.saved.insert(owner, outgoing);
         }
@@ -273,5 +278,24 @@ mod tests {
         restored.composer.set_draft("");
         drop(restored.take_draft_flush());
         assert!(!load_drafts(home.path()).contains_key("fresh"));
+    }
+
+    #[test]
+    fn a_secret_draft_does_not_follow_a_thread_switch_to_disk() {
+        use hisyocode_core::session::TurnStatus;
+        let home = tempfile::tempdir().unwrap();
+        let rows = ["a", "b"].map(|id| crate::root::tests::session(id, id, TurnStatus::Completed)).to_vec();
+        let mut root = RootView::with_sessions(rows);
+        root.start_draft_store(home.path());
+        root.list.select(0);
+        root.sync_thread_draft();
+        root.composer.set_draft("sk-secret-value");
+        root.text_input.composer_secret.set(true);
+        root.list.select(1);
+        root.sync_thread_draft();
+        root.persist_thread_drafts();
+        drop(root.take_draft_flush());
+        assert!(root.thread_drafts.saved.values().all(|stash| stash.draft.is_empty()));
+        assert!(!serde_json::to_string(&load_drafts(home.path())).unwrap().contains("sk-secret-value"));
     }
 }

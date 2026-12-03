@@ -134,6 +134,8 @@ struct LiveState {
     unknown: AtomicU64,
     stopped: bool,
     permission_mode: Option<PermissionMode>,
+    /// `item/started` の fileChange の `changes`。承認の依頼が項目の ID で引く。
+    file_changes: HashMap<String, Value>,
 }
 
 struct PendingApproval {
@@ -527,6 +529,7 @@ fn start_live(
         // Overrides are only needed after a change. The first turn inherits the
         // thread configuration, including its additional writable roots.
         permission_mode: None,
+        file_changes: HashMap::new(),
     }));
 
     let pump_rpc = Arc::clone(&rpc);
@@ -776,6 +779,18 @@ fn pump(
                 if !should_process_notification(&method, params, native_id.as_deref()) {
                     continue;
                 }
+                if method == "item/started" {
+                    if let Some(item) = params.get("item").filter(|item| item["type"] == "fileChange") {
+                        if let (Some(id), Some(changes)) = (item["id"].as_str(), item.get("changes")) {
+                            lock(&state).file_changes.insert(id.to_owned(), changes.clone());
+                        }
+                    }
+                }
+                if method == "item/completed" {
+                    if let Some(id) = params.get("item").filter(|item| item["type"] == "fileChange").and_then(|item| item["id"].as_str()) {
+                        lock(&state).file_changes.remove(id);
+                    }
+                }
                 match map_notification(&method, params) {
                     Mapped::Event(event) => {
                         let event = attach_decision(&state, event);
@@ -798,7 +813,9 @@ fn pump(
                 let params = params.unwrap_or(Value::Null);
                 if is_approval_method(&method) {
                     let approval_id = render_id(&id);
-                    let request = approval_request(&approval_id, &method, &params);
+                    let changes = params.get("itemId").and_then(Value::as_str)
+                        .and_then(|item| lock(&state).file_changes.get(item).cloned());
+                    let request = approval_request(&approval_id, &method, &params, changes.as_ref());
                     lock(&state).pending.insert(
                         approval_id,
                         PendingApproval { id, method, params },
@@ -1408,7 +1425,7 @@ fn is_approval_method(method: &str) -> bool {
     )
 }
 
-fn approval_request(id: &str, method: &str, params: &Value) -> ApprovalRequest {
+fn approval_request(id: &str, method: &str, params: &Value, changes: Option<&Value>) -> ApprovalRequest {
     let turn_id = params
         .get("turnId")
         .and_then(Value::as_str)
@@ -1491,12 +1508,25 @@ fn approval_request(id: &str, method: &str, params: &Value) -> ApprovalRequest {
             None,
         ),
     };
+    let diff = match method {
+        "applyPatchApproval" => params.get("fileChanges").and_then(super::approval_diff::from_file_changes),
+        "item/fileChange/requestApproval" => changes.and_then(super::approval_diff::from_item_changes),
+        _ => None,
+    };
+    // 本文に理由を出す種類では、理由を重ねて出さない。
+    let reason = reason
+        .filter(|_| matches!(kind, ApprovalKind::Command { .. }))
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(|text| bound(text, DETAIL_MAX_BYTES));
     ApprovalRequest {
         id: id.to_string(),
         turn_id,
         item_id,
         kind,
         detail,
+        reason,
+        diff,
     }
 }
 
@@ -2207,6 +2237,17 @@ mod tests {
     }
 
     #[test]
+    fn file_change_approval_shows_the_diff_of_the_started_item() {
+        let changes = json!([{"path": "a.rs", "diff": "@@ -1 +1 @@\n-old\n+new\n", "kind": {"type": "update"}}]);
+        let request = approval_request(
+            "1", "item/fileChange/requestApproval",
+            &json!({"itemId": "i3", "reason": "書き換え"}), Some(&changes),
+        );
+        assert_eq!(request.diff.as_deref(), Some("@@ a.rs\n-old\n+new"));
+        assert_eq!(request.reason, None);
+    }
+
+    #[test]
     fn rate_limit_without_used_percent_leaves_the_window_unknown() {
         let snapshot = rate_limits_from_value(&json!({
             "planType": "plus",
@@ -2526,6 +2567,7 @@ mod tests {
             unknown: AtomicU64::new(0),
             stopped: false,
             permission_mode: None,
+            file_changes: HashMap::new(),
         }));
         let pump_rpc = Arc::clone(&rpc);
         let pump_state = Arc::clone(&state);

@@ -1418,7 +1418,7 @@ mod tests {
                 command: "ls".to_string(),
                 cwd: ".".to_string(),
             },
-            detail: None,
+            detail: None, reason: None, diff: None,
         }
     }
 
@@ -2228,7 +2228,7 @@ mod tests {
             AgentEvent::TurnStarted { turn_id: "turn".into() },
             AgentEvent::Approval { request: ApprovalRequest {
                 id: "approval".into(), turn_id: "turn".into(), item_id: None,
-                kind: ApprovalKind::Other { summary: "確認".into() }, detail: None,
+                kind: ApprovalKind::Other { summary: "確認".into() }, detail: None, reason: None, diff: None,
             }},
         ];
         let (_, sup) = boot(script);

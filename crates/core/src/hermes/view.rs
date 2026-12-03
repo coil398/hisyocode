@@ -344,6 +344,8 @@ impl From<&Prompt> for PromptDisplay {
                 }
             },
             detail: prompt.detail.clone(),
+            reason: None,
+            diff: None,
         };
         let steps = prompt
             .questions

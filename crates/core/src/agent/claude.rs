@@ -53,6 +53,7 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
+use super::approval_diff;
 use super::claude_commands::Report as CommandReport;
 pub use super::claude_commands::{builtin_commands, discover as discover_commands};
 use super::SlashCommand;
@@ -2223,6 +2224,13 @@ fn handle_control_request(
         .and_then(Value::as_str)
         .map(str::to_string);
     let input = request.get("input").cloned().unwrap_or(Value::Null);
+    let reason = ["decision_reason", "description"]
+        .iter()
+        .find_map(|key| request.get(*key).and_then(Value::as_str))
+        .or_else(|| input.get("description").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(|text| bound(text, DETAIL_MAX_BYTES));
     let suggestions = request.get("permission_suggestions").cloned();
     // CLI は承認方法に関係なく AskUserQuestion をここへ回す（dontAsk を除く）。自動で答えず必ず利用者に出す。
     let questions = (tool == ASK_USER_QUESTION).then(|| ask_user_questions(&input)).flatten();
@@ -2247,6 +2255,7 @@ fn handle_control_request(
             },
         );
     }
+    let is_question = questions.is_some();
     let (kind, detail) = match questions {
         Some(items) => {
             let prompt = items.iter().map(|(text, _)| text.as_str()).collect::<Vec<_>>().join("\n");
@@ -2272,6 +2281,8 @@ fn handle_control_request(
             } else {
                 Some(bound(&detail, DETAIL_MAX_BYTES))
             },
+            reason: if is_question { None } else { reason },
+            diff: if is_question { None } else { approval_diff::from_tool_input(tool, &input) },
         },
     });
 }

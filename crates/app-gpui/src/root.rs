@@ -219,6 +219,10 @@ mod limit_fallback;
 mod voice;
 #[path = "composer_controls.rs"]
 mod composer_controls;
+#[path = "composer_mention.rs"]
+mod composer_mention;
+#[path = "image_annotate.rs"]
+mod image_annotate;
 use composer_controls::{ComposerMenu, FreshLaunch, FreshThread, Picker};
 
 #[path = "provider_accounts.rs"]
@@ -540,6 +544,8 @@ pub struct RootView {
     input_answers: BTreeMap<(ThreadKey, String), BTreeMap<String, Vec<String>>>,
     /// 複数選択の質問で選んだ選択肢。（質問の番号, 選択肢の番号）。
     input_choices: BTreeMap<(ThreadKey, String), (usize, BTreeSet<usize>)>,
+    /// 伏せ字で聞いている質問。閉じたときに入力欄を空にする目印。
+    secret_question: Option<(ThreadKey, String, usize)>,
     remote_busy: bool,
     pub composer: Composer,
     composer_menu: Option<ComposerMenu>,
@@ -567,6 +573,7 @@ pub struct RootView {
     slash_scroll: gpui::ScrollHandle,
     slash_highlight: usize,
     slash_draft: String,
+    mention_index: Option<composer_mention::MentionIndex>,
     palette_shortcuts: BTreeMap<String, String>,
     pub sidebar: Sidebar,
     app_update: app_update::AppUpdate,
@@ -633,6 +640,7 @@ pub struct RootView {
     file_tabs: BTreeMap<FileTabScope, FileTabs>,
     preview_loading: file_preview::PreviewLoading,
     pub(crate) lightbox: Option<crate::transcript_image::Lightbox>,
+    annotation: Option<image_annotate::Annotation>,
     attachment_jobs: composer_controls::AttachmentJobs,
     pub last_action: Option<hisyocode_core::project_actions::ActionOutput>,
     pub running_actions: BTreeMap<(Option<std::path::PathBuf>, String), std::process::Child>,
@@ -886,6 +894,7 @@ impl RootView {
             approval_answers: BTreeMap::new(),
             input_answers: BTreeMap::new(),
             input_choices: BTreeMap::new(),
+            secret_question: None,
             remote_busy: false,
             composer,
             composer_menu: None,
@@ -913,6 +922,7 @@ impl RootView {
             slash_scroll: gpui::ScrollHandle::new(),
             slash_highlight: 0,
             slash_draft: String::new(),
+            mention_index: None,
             palette_shortcuts: BTreeMap::new(),
             sidebar: Sidebar::empty(),
             app_update: app_update::AppUpdate::default(),
@@ -1004,6 +1014,7 @@ impl RootView {
             file_tabs: BTreeMap::new(),
             preview_loading: Default::default(),
             lightbox: None,
+            annotation: None,
             attachment_jobs: Default::default(),
             last_action: None,
             running_actions: BTreeMap::new(),
@@ -1602,7 +1613,9 @@ impl RootView {
             }
             "composer.send" => self.send_composer(),
             "composer.recallPrevious" => {
-                self.composer.recall_previous();
+                if !self.composer_secret() {
+                    self.composer.recall_previous();
+                }
                 Ok(())
             }
             "composer.recallNext" => {
@@ -1619,7 +1632,7 @@ impl RootView {
                 self.focus_effort_picker();
                 Ok(())
             }
-            "composer.stash" => self.composer.stash_prompt(),
+            "composer.stash" if !self.composer_secret() => self.composer.stash_prompt(),
             "composer.restoreStash" => self.composer.restore_stash(),
             "composer.cite" => self.cite_current(),
             "composer.cycleSendMode" => {
@@ -2082,6 +2095,9 @@ impl RootView {
         let _span = ui_diagnostics::span("approval.answer");
         if self.displaying_web_plugin() {
             return Err("承認待ちがありません".into());
+        }
+        if action == "deny" && self.composer_secret() {
+            self.clear_secret_input();
         }
         if self.displaying_hermes() {
             if matches!(self.hermes.approval().map(|request| &request.kind), Some(ApprovalKind::UserInput { .. })) {
@@ -2685,43 +2701,63 @@ impl RootView {
         Ok(())
     }
 
-    /// `picked` は押した選択肢。無ければ複数選択の選択と送信欄の文を答えにする。
+    /// `picked` は押した選択肢。無ければ複数選択の選択と送信欄の文を答えにする。送信欄の添付はどちらにも付く。
     fn submit_input_answer(&mut self, picked: Option<Vec<String>>) -> Result<(), String> {
         let (key, owner, request, remote) = self.pending_user_input()?;
         let ApprovalKind::UserInput { questions, .. } = &request.kind else { return Err("入力待ちがありません".into()); };
         let target = (key.clone(), request.id.clone());
         let index = self.input_answers.get(&target).map_or(0, BTreeMap::len);
-        let text = self.composer.draft.clone();
-        let typed = picked.is_none() && !text.trim().is_empty();
-        let values = picked.unwrap_or_else(|| {
+        let draft = self.composer.draft.clone();
+        let attached = self.composer.attachment_text();
+        let typed = picked.is_none() && (!draft.trim().is_empty() || !attached.is_empty());
+        let attach_only = picked.is_some() && !attached.is_empty();
+        let text = [draft.trim(), attached.as_str()].into_iter().filter(|part| !part.is_empty())
+            .collect::<Vec<_>>().join("\n\n");
+        let mut values = picked.unwrap_or_else(|| {
             let chosen = self.input_choices.get(&target).filter(|(question, _)| *question == index)
                 .map(|(_, options)| options.clone()).unwrap_or_default();
             let options = questions.get(index).map_or(&[][..], |question| &question.options[..]);
             chosen.iter().filter_map(|option| options.get(*option)).map(|option| option.label.clone())
                 .chain(typed.then(|| text.clone())).collect()
         });
+        if attach_only {
+            values.push(attached);
+        }
         if values.is_empty() {
             return Err("空".into());
         }
-        let draft = typed.then(|| text.clone());
+        let secret = questions.get(index).is_some_and(|question| question.is_secret);
+        let sent = (typed || attach_only).then(|| (draft, typed));
         let saved = self.input_answers.entry(target.clone()).or_default();
         let Some(answers) = collect_input_answer(saved, questions, values)? else {
             self.input_choices.remove(&target);
-            if typed { self.composer.set_draft(""); }
+            if let Some((_, typed)) = sent { self.clear_answered_input(typed); }
             return Ok(());
         };
+        if secret {
+            self.clear_secret_input();
+        }
         if let Some(agent) = remote {
-            return self.submit_approval(key, request.id, draft, move |id| agent.answer_input(&owner, id, &answers));
+            return self.submit_approval(key, request.id, sent, move |id| agent.answer_input(&owner, id, &answers));
         }
         if self.desktop_services {
             let client = self.live.client();
-            return self.submit_approval(key, request.id, draft, move |id| client.answer_input(&owner, id, &answers));
+            return self.submit_approval(key, request.id, sent, move |id| client.answer_input(&owner, id, &answers));
         }
         self.live.answer_input(&owner, &request.id, &answers)?;
         self.input_answers.remove(&target);
         self.input_choices.remove(&target);
-        if typed { self.composer.set_draft(""); }
+        if let Some((_, typed)) = sent { self.clear_answered_input(typed); }
         Ok(())
+    }
+
+    /// 答えに使った送信欄の文と添付を空にする。
+    fn clear_answered_input(&mut self, typed: bool) {
+        if typed {
+            self.composer.set_draft("");
+        }
+        self.composer.attachments.clear();
+        self.composer.attachment_epoch += 1;
     }
 
     fn export_diagnostics(&mut self) -> Result<(), String> {
@@ -2759,6 +2795,9 @@ impl RootView {
     }
 
     fn send_composer(&mut self) -> Result<(), String> {
+        if self.composer_secret() && self.composer_has_prompt() {
+            return self.answer_user_input();
+        }
         if self.queue_editing.is_some() {
             return self.queue_apply_edit();
         }
@@ -2789,6 +2828,9 @@ impl RootView {
     }
 
     fn send_and_new(&mut self) -> Result<(), String> {
+        if self.composer_secret() && self.composer_has_prompt() {
+            return self.answer_user_input();
+        }
         if self.queue_editing.is_some() {
             return self.queue_apply_edit();
         }
@@ -3693,6 +3735,51 @@ impl RootView {
         })
     }
 
+    /// 答えを待っている今の質問。（スレッド, 依頼, 質問の番号）も返す。
+    fn current_input_position(&self) -> Option<(ThreadKey, String, usize, &hisyocode_core::agent::InputQuestion)> {
+        if self.displaying_hermes() || self.displaying_web_plugin() {
+            return None;
+        }
+        let (key, request) = if let Some((remote, thread)) = self.selected_remote() {
+            (remote.key(thread), self.remote_approvals().next()?)
+        } else {
+            let (owner, request) = self.local_approvals().next()?;
+            (ThreadKey(owner.0.clone()), request)
+        };
+        let ApprovalKind::UserInput { questions, .. } = &request.kind else { return None };
+        let index = self.input_answers.get(&(key.clone(), request.id.clone())).map_or(0, BTreeMap::len);
+        Some((key, request.id.clone(), index, questions.get(index)?))
+    }
+
+    fn current_input_question(&self) -> Option<&hisyocode_core::agent::InputQuestion> {
+        self.current_input_position().map(|(_, _, _, question)| question)
+    }
+
+    /// 秘密の質問が答え以外の形で閉じたら、入力欄に残った値を消す。
+    fn drop_closed_secret_input(&mut self) {
+        let now = self.current_input_position()
+            .filter(|(_, _, _, question)| question.is_secret)
+            .map(|(key, id, index, _)| (key, id, index));
+        let previous = std::mem::replace(&mut self.secret_question, now.clone());
+        if let Some(previous) = previous {
+            if now.as_ref() != Some(&previous) && self.displayed_key().as_ref() == Some(&previous.0) {
+                self.clear_secret_input();
+            }
+        }
+    }
+
+    fn clear_secret_input(&mut self) {
+        self.composer.set_draft("");
+        self.composer.attachments.clear();
+        self.composer.attachment_epoch += 1;
+        self.composer.drop_prompt_stash();
+    }
+
+    /// 秘密の値を聞かれている間は、送信欄を伏せ字にして下書きに残さない。
+    pub(crate) fn composer_secret(&self) -> bool {
+        self.current_input_question().is_some_and(|question| question.is_secret)
+    }
+
     fn send_remote(&mut self, open_new: bool) -> Result<(), String> {
         let (remote, thread) = self.selected_remote().ok_or("未選択")?;
         let agent = remote.agent();
@@ -3803,7 +3890,7 @@ impl RootView {
     }
 
     fn submit_approval(
-        &mut self, key: ThreadKey, id: String, draft: Option<String>,
+        &mut self, key: ThreadKey, id: String, sent: Option<(String, bool)>,
         answer: impl FnOnce(&str) -> Result<(), String> + Send + 'static,
     ) -> Result<(), String> {
         let selected = self.displayed_key();
@@ -3819,9 +3906,9 @@ impl RootView {
                 root.input_answers.remove(&approval);
                 root.input_choices.remove(&approval);
                 root.approval_answers.insert(approval, true);
-                if let Some(draft) = draft {
+                if let Some((draft, typed)) = sent {
                     if root.displayed_key() == selected && root.composer.draft == draft {
-                        root.composer.set_draft("");
+                        root.clear_answered_input(typed);
                     }
                 }
                 Ok(())
@@ -4148,7 +4235,7 @@ impl RootView {
         if !self.slash_keys_active() {
             return false;
         }
-        let count = self.composer.slash_completions(self.slash_commands()).count();
+        let count = self.completion_items().len();
         if count == 0 {
             return false;
         }
@@ -4163,7 +4250,7 @@ impl RootView {
         if !self.slash_keys_active() {
             return false;
         }
-        let items: Vec<_> = self.composer.slash_completions(self.slash_commands()).collect();
+        let items = self.completion_items();
         if items.is_empty() {
             return false;
         }
@@ -4172,8 +4259,20 @@ impl RootView {
         true
     }
 
+    /// `@` のファイル候補があればそれを、なければ先頭の `/` のコマンド候補を返す。
+    fn completion_items(&self) -> Vec<(String, String)> {
+        if self.mention_query().is_some() {
+            return self.mention_items();
+        }
+        self.composer.slash_completions(self.slash_commands()).collect()
+    }
+
     fn apply_completion(&mut self, command: &str) {
-        self.composer.apply_slash(command);
+        if self.mention_query().is_some() {
+            self.apply_mention(command);
+        } else {
+            self.composer.apply_slash(command);
+        }
         self.slash_draft.clear();
         self.reset_slash_highlight();
     }
@@ -8373,6 +8472,27 @@ impl RootView {
                     .when_some(full_command, |body, command| body.tooltip(crate::theme::tooltip(command.to_owned())))
                     .child(session_list::stacked_text(&body, theme, None)),
             );
+        let reason = request.and_then(|request| request.reason.as_deref());
+        let diff = request.and_then(|request| request.diff.as_deref());
+        if let Some(reason) = reason {
+            dock = dock.child(div().id("approval-reason").min_w_0().w_full().px_1()
+                .text_size(crate::theme::TEXT_XS).text_color(rgb(theme.fg[1]))
+                .child(SharedString::from(reason.to_owned())));
+        }
+        if let Some(diff) = diff {
+            dock = dock.child(div().id("approval-diff").debug_selector(|| "approval-diff".into())
+                .min_w_0().w_full().max_h(px(220.)).overflow_y_scroll().rounded(crate::theme::R_SM)
+                .border_1().border_color(rgb(theme.line)).bg(rgb(theme.log))
+                .font_family(crate::theme::font_mono()).text_size(crate::theme::TEXT_XS)
+                .children(diff.lines().map(|line| {
+                    let mark = line.chars().next();
+                    div().px_2().whitespace_nowrap().min_w_full()
+                        .when(mark == Some('+'), |row| row.bg(Theme::mix(theme.success, theme.card, 13)))
+                        .when(mark == Some('-'), |row| row.bg(Theme::mix(theme.danger, theme.card, 13)))
+                        .when(line.starts_with("@@"), |row| row.text_color(rgb(theme.fg[1])))
+                        .child(SharedString::from(line.to_owned()))
+                })));
+        }
         if let Some((approval_id, question, multi, chosen, options)) = question_options {
             let hint = if multi { "複数選べます。選んで「送信」。ほかの答えは入力欄に書いてください" } else { "選ぶと答えます。ほかの答えは入力欄に書いて「送信」" };
             dock = dock.child(div().flex().flex_col()
@@ -8635,7 +8755,8 @@ impl RootView {
         cx: &mut Context<Self>,
     ) -> Option<gpui::AnyElement> {
         self.refresh_discovered_slash(cx);
-        let items: Vec<_> = self.composer.slash_completions(self.slash_commands()).collect();
+        self.refresh_mention_index(cx);
+        let items = self.completion_items();
         if items.is_empty() {
             if !self.slash_draft.is_empty() {
                 self.slash_draft.clear();
@@ -9191,7 +9312,7 @@ impl Render for RootView {
         }
         self.sync_folder_browser(cx);
         self.reset_tool_expansion_for_thread();
-        let hide_hover = self.lightbox.is_some() || self.settings.open || self.palette.open
+        let hide_hover = self.lightbox.is_some() || self.annotation.is_some() || self.settings.open || self.palette.open
             || self.pending_confirm.is_some() || self.thread_actions_open || self.sidebar_context.is_some();
         crate::theme::hide_hover_tooltips(cx, hide_hover);
         crate::theme::set_conversation_fonts(cx, &self.fill.prefs.body_font, &self.fill.prefs.code_font);
@@ -9214,7 +9335,9 @@ impl Render for RootView {
         self.sync_unread_visibility(window);
         let theme = Theme::current();
         let focus = self.ensure_focus(cx).tab_stop(self.settings.open);
-        if let Some(lightbox) = &self.lightbox {
+        if let Some(annotation) = &self.annotation {
+            annotation.focus(window);
+        } else if let Some(lightbox) = &self.lightbox {
             lightbox.focus(window);
         } else if std::mem::take(&mut self.settings.focus_nav) || window.focused(cx).is_none()
             || (self.focus != Focus::List && self.focus != Focus::Settings && self.input_target().is_some())
@@ -9302,7 +9425,7 @@ impl Render for RootView {
                     cx.notify();
                 }
                 let stroke = keystroke_label(&event.keystroke);
-                if this.image_key(&stroke, window, cx) {
+                if this.annotation_key(&stroke, window, cx) || this.image_key(&stroke, window, cx) {
                     cx.stop_propagation();
                 } else if stroke == "escape" && cx.stop_active_drag(window) {
                     cx.stop_propagation();
@@ -9623,7 +9746,8 @@ impl Render for RootView {
             .child(crate::mcp_settings::approval(self, theme, cx))
             .child(self.text_mouse_capture(cx))
             .children(self.render_context_menu(cx))
-            .children(self.render_image_lightbox(window, cx));
+            .children(self.render_image_lightbox(window, cx))
+            .children(self.render_annotation(window, cx));
         ui_diagnostics::TimedElement(body.into_element())
     }
 }
@@ -9959,6 +10083,7 @@ fn start_refresh_tick(window: &mut Window, cx: &mut Context<RootView>) {
                 }
                 root.drive_remotes(started, cx);
                 root.prune_approval_answers();
+                root.drop_closed_secret_input();
                 let active = root.unread.focused;
                 root.refresh_limits(active, cx);
                 root.drive_hermes(cx);
@@ -13605,7 +13730,7 @@ mod tests {
                 command: format!("ls {}", "/長いパス\n".repeat(50)),
                 cwd: "/tmp/example".into(),
             },
-            detail: None,
+            detail: None, reason: None, diff: None,
         }));
         (live, child)
     }
@@ -13895,7 +14020,7 @@ mod tests {
     type RecordedAnswers = Arc<std::sync::Mutex<Vec<(String, BTreeMap<String, Vec<String>>)>>>;
 
     /// 起動するとすぐ質問を出し、回答を記録するだけのアダプタ。
-    struct QuestionAdapter(RecordedAnswers);
+    struct QuestionAdapter(RecordedAnswers, bool);
     struct QuestionLive(RecordedAnswers, std::sync::mpsc::Sender<hisyocode_core::agent::AgentEvent>);
 
     impl hisyocode_core::agent::Adapter for QuestionAdapter {
@@ -13911,7 +14036,7 @@ mod tests {
             let option = |label: &str| InputOption { label: label.into(), description: format!("{label} の説明") };
             let questions = vec![
                 InputQuestion { id: "0".into(), header: "形式".into(), question: "どの形式？".into(),
-                    options: vec![option("要約"), option("詳細")], is_secret: false, is_other: true, multi_select: false },
+                    options: vec![option("要約"), option("詳細")], is_secret: self.1, is_other: true, multi_select: false },
                 InputQuestion { id: "1".into(), header: "節".into(), question: "どの節を入れる？".into(),
                     options: vec![option("序論"), option("本論"), option("結論")], is_secret: false, is_other: true, multi_select: true },
             ];
@@ -13919,7 +14044,7 @@ mod tests {
             let _ = events.send(AgentEvent::Approval { request: ApprovalRequest {
                 id: "ask".into(), turn_id: "turn".into(), item_id: None,
                 kind: ApprovalKind::UserInput { prompt: "どの形式？\nどの節を入れる？".into(), questions },
-                detail: None,
+                detail: None, reason: None, diff: None,
             } });
             Ok(Box::new(QuestionLive(self.0.clone(), events)))
         }
@@ -13946,7 +14071,7 @@ mod tests {
     #[gpui::test]
     fn question_options_answer_on_click_and_allow_several_choices(cx: &mut gpui::TestAppContext) {
         let recorded = RecordedAnswers::default();
-        let adapter = QuestionAdapter(recorded.clone());
+        let adapter = QuestionAdapter(recorded.clone(), false);
         let (view, cx) = cx.add_window_view(move |_, _| {
             let mut live = LivePanel::new(Box::new(crate::live::LocalAgent::new(vec![Arc::new(adapter)])));
             live.cwd = "/tmp/example".into();
@@ -13987,6 +14112,61 @@ mod tests {
             ("1".to_string(), vec!["序論".to_string(), "結論".to_string()]),
         ]))]);
         view.read_with(cx, |root, _| assert!(root.input_choices.is_empty() && root.input_answers.is_empty()));
+    }
+
+    #[gpui::test]
+    fn enter_answers_a_secret_question_without_sending_a_message(cx: &mut gpui::TestAppContext) {
+        let adapter = QuestionAdapter(RecordedAnswers::default(), true);
+        let (view, cx) = cx.add_window_view(move |_, _| {
+            let mut live = LivePanel::new(Box::new(crate::live::LocalAgent::new(vec![Arc::new(adapter)])));
+            live.cwd = "/tmp/example".into();
+            let id = live.start().unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while live.pending.is_empty() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                live.refresh();
+            }
+            let mut root = RootView::with_sessions(vec![session(&id.0, "質問", TurnStatus::WaitingApproval)]);
+            root.live = live;
+            root.list.select(0);
+            root
+        });
+        view.update(cx, |root, _| {
+            assert!(root.composer_secret());
+            root.composer.set_draft("sk-secret-value");
+            root.send_composer().unwrap();
+            assert!(root.composer.history_is_empty());
+        });
+        view.read_with(cx, |root, _| {
+            let saved = root.input_answers.values().next().expect("answer recorded");
+            assert_eq!(saved.values().next(), Some(&vec!["sk-secret-value".to_string()]));
+            assert!(root.composer.draft.is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn skipping_a_secret_question_clears_the_typed_value(cx: &mut gpui::TestAppContext) {
+        let adapter = QuestionAdapter(RecordedAnswers::default(), true);
+        let (view, cx) = cx.add_window_view(move |_, _| {
+            let mut live = LivePanel::new(Box::new(crate::live::LocalAgent::new(vec![Arc::new(adapter)])));
+            live.cwd = "/tmp/example".into();
+            let id = live.start().unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while live.pending.is_empty() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                live.refresh();
+            }
+            let mut root = RootView::with_sessions(vec![session(&id.0, "質問", TurnStatus::WaitingApproval)]);
+            root.live = live;
+            root.list.select(0);
+            root
+        });
+        view.update(cx, |root, _| {
+            assert!(root.composer_secret());
+            root.composer.set_draft("sk-secret-value");
+            root.decide_current_approval("deny").unwrap();
+            assert!(root.composer.draft.is_empty());
+        });
     }
 
     #[test]
@@ -15055,7 +15235,7 @@ mod tests {
                     },
                     AgentEvent::Approval { request: ApprovalRequest {
                         id: "compact-gate".into(), turn_id: "compact".into(),
-                        item_id: None, kind: ApprovalKind::Other { summary: "hold compaction".into() }, detail: None,
+                        item_id: None, kind: ApprovalKind::Other { summary: "hold compaction".into() }, detail: None, reason: None, diff: None,
                     } },
                     AgentEvent::TurnCompleted { turn_id: "compact".into(), outcome: outcome.clone() },
                 ],
@@ -15403,6 +15583,74 @@ mod tests {
             assert_eq!(root.composer.draft, "/fixture-project ");
             assert!(root.live.threads.is_empty());
         });
+    }
+
+    #[gpui::test]
+    fn at_sign_lists_project_files_and_tab_inserts_the_path(cx: &mut gpui::TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("hisyocode-mention-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/main.rs"), "fn main() {}").unwrap();
+        std::fs::write(dir.join("README.md"), "x").unwrap();
+        let cwd = dir.display().to_string();
+        let (view, cx) = cx.add_window_view(move |_, _| {
+            let mut root = RootView::with_sessions(Vec::new());
+            root.new_thread.open = true;
+            root.new_thread.cwd = cwd;
+            root.focus = Focus::Composer;
+            root
+        });
+        cx.simulate_resize(gpui::size(px(960.), px(720.)));
+        cx.simulate_input("見て @main");
+        cx.update(|window, cx| window.draw(cx).clear());
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear());
+        assert!(cx.debug_bounds("slash-completions-popup").is_some());
+        assert!(cx.debug_bounds("slash-command-@src/main.rs").is_some());
+        assert!(cx.debug_bounds("slash-command-@README.md").is_none());
+        cx.simulate_keystrokes("tab");
+        view.read_with(cx, |root, _| assert_eq!(root.composer.draft, "見て @src/main.rs "));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    fn attached_image_opens_the_editor_and_done_swaps_in_the_drawn_copy(cx: &mut gpui::TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("hisyocode-annotate-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("shot.png");
+        image::RgbaImage::from_pixel(200, 100, image::Rgba([255, 255, 255, 255])).save(&source).unwrap();
+        let (base, attached) = (dir.clone(), source.clone());
+        let (view, cx) = cx.add_window_view(move |_, _| {
+            let mut root = RootView::with_sessions(Vec::new());
+            root.term_base = Some(base);
+            root.new_thread.open = true;
+            root.composer.attachments.push(Attachment::read(&attached, true).unwrap());
+            root
+        });
+        cx.simulate_resize(gpui::size(px(960.), px(720.)));
+        cx.update(|window, cx| window.draw(cx).clear());
+        let open = cx.debug_bounds("composer-attachment-open").unwrap().center();
+        cx.simulate_click(open, gpui::Modifiers::default());
+        cx.update(|window, cx| window.draw(cx).clear());
+        let area = cx.debug_bounds("annotate-image").expect("editor is open");
+        let (from, to) = (area.origin + gpui::point(px(20.), px(20.)), area.origin + gpui::point(px(120.), px(60.)));
+        cx.simulate_event(gpui::MouseMoveEvent { position: from, ..Default::default() });
+        cx.simulate_event(gpui::MouseDownEvent { position: from, button: gpui::MouseButton::Left, click_count: 1, ..Default::default() });
+        cx.simulate_event(gpui::MouseMoveEvent { position: to, pressed_button: Some(gpui::MouseButton::Left), ..Default::default() });
+        cx.simulate_event(gpui::MouseUpEvent { position: to, button: gpui::MouseButton::Left, click_count: 1, ..Default::default() });
+        cx.update(|window, cx| window.draw(cx).clear());
+        let done = cx.debug_bounds("annotate-done").unwrap().center();
+        cx.simulate_click(done, gpui::Modifiers::default());
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear());
+        view.read_with(cx, |root, _| {
+            assert!(root.annotation.is_none());
+            let [item] = root.composer.attachments.as_slice() else { panic!("{:?}", root.composer.attachments) };
+            assert_ne!(item.path, source);
+            let drawn = image::open(&item.path).unwrap().to_rgba8();
+            assert_eq!(drawn.dimensions(), (200, 100));
+            assert!(drawn.pixels().any(|pixel| pixel.0 != [255, 255, 255, 255]));
+        });
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[gpui::test]

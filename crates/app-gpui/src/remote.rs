@@ -368,7 +368,7 @@ mod tests {
                     command: "test".into(),
                     cwd: String::new(),
                 },
-                detail: None,
+                detail: None, reason: None, diff: None,
             },
         }
     }

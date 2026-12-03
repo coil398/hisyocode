@@ -70,7 +70,7 @@ impl Fixture {
                         kind: ApprovalKind::Other {
                             summary: "確認".into(),
                         },
-                        detail: None,
+                        detail: None, reason: None, diff: None,
                     },
                 });
                 events.push(AgentEvent::ApprovalResolved {

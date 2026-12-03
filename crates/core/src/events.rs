@@ -279,6 +279,8 @@ fn cap_approval(mut request: ApprovalRequest) -> ApprovalRequest {
     if let Some(detail) = request.detail {
         request.detail = Some(bound(&detail, DETAIL_MAX_BYTES));
     }
+    request.reason = request.reason.map(|text| bound(&text, DETAIL_MAX_BYTES));
+    request.diff = request.diff.map(|text| bound(&text, ITEM_TEXT_MAX_BYTES));
     request.kind = match request.kind {
         ApprovalKind::Command { command, cwd } => ApprovalKind::Command {
             command: bound(&command, DETAIL_MAX_BYTES),

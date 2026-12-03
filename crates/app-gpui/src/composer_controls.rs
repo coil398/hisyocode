@@ -411,13 +411,15 @@ struct AttachmentResult {
     attachments: Vec<Attachment>,
     error: Option<String>,
     clear_error: bool,
+    /// 失敗したときに入力欄へ入れる文。
+    insert_on_error: Option<String>,
     #[cfg(windows)]
     fallback: Option<(String, String)>,
 }
 
 impl AttachmentResult {
     fn picker_error(error: impl std::fmt::Display) -> Self {
-        Self { error: Some(format!("ファイルを選べなかった\n{error}")), ..Self::default() }
+        Self { error: Some(format!("ファイルを選べませんでした\n{error}")), ..Self::default() }
     }
 }
 
@@ -487,12 +489,15 @@ impl RootView {
     fn apply_attachment_job(&mut self, id: u64, result: AttachmentResult) {
         let target = self.attachment_target();
         for result in self.attachment_jobs.finish(id, &target, result) {
-            let AttachmentResult { attachments, error, clear_error, #[cfg(windows)] fallback } = result;
+            let AttachmentResult { attachments, error, clear_error, insert_on_error, #[cfg(windows)] fallback } = result;
             for attachment in attachments {
                 self.composer.apply_attachment(attachment);
             }
             if error.is_some() {
                 self.attachment_jobs.deferred_send = None;
+                if let Some(text) = insert_on_error {
+                    self.insert_input(InputField::Composer, &text);
+                }
             }
             if error.is_some() || clear_error {
                 self.last_error = error;
@@ -560,6 +565,35 @@ impl RootView {
             match Attachment::save_image(&home, image.format, image.bytes, supported) {
                 Ok(attachment) => AttachmentResult { attachments: vec![attachment], clear_error: true, ..Default::default() },
                 Err(error) => AttachmentResult { error: Some(error), ..Default::default() },
+            }
+        });
+    }
+
+    /// 貼り付けた Issue・PR の URL の件名と本文を読み、文字ファイルにして添える。読めなければ URL を文のまま入れる。
+    pub(super) fn attach_link(&mut self, url: String, cx: &mut Context<Self>) {
+        let home = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
+        let cwd = self.active_cwd().unwrap_or_else(|| home.clone());
+        let project = hisyocode_core::terminal::ProjectDirectory::new(&cwd, self.composer_location());
+        self.schedule_attachment(cx, move || {
+            let read = project.and_then(|project| hisyocode_core::github::read_link(&project, &url));
+            match read.and_then(|link| Attachment::save_text(&home, &format!("{}.md", link.label), &link.text)) {
+                Ok(attachment) => AttachmentResult { attachments: vec![attachment], clear_error: true, ..Default::default() },
+                Err(error) => AttachmentResult {
+                    error: Some(format!("Issue・PR を読み込めませんでした\n{error}")),
+                    insert_on_error: Some(url),
+                    ..Default::default()
+                },
+            }
+        });
+    }
+
+    /// 長い貼り付けを文字ファイルにして添える。
+    pub(super) fn attach_pasted_text(&mut self, text: String, cx: &mut Context<Self>) {
+        let home = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
+        self.schedule_attachment(cx, move || {
+            match Attachment::save_text(&home, "貼り付け.txt", &text) {
+                Ok(attachment) => AttachmentResult { attachments: vec![attachment], clear_error: true, ..Default::default() },
+                Err(error) => AttachmentResult { error: Some(error), insert_on_error: Some(text), ..Default::default() },
             }
         });
     }

@@ -85,6 +85,7 @@ lucide_icons! {
     Plus => "plus",
     Quote => "quote",
     RefreshCw => "refresh-cw",
+    Reply => "reply",
     Search => "search",
     Send => "send",
     Settings => "settings",

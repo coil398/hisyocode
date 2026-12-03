@@ -10,6 +10,23 @@ use hisyocode_core::session::{PermissionMode, ReasoningEffort};
 
 const HISTORY_CAP: usize = 50;
 const ATTACH_MAX_BYTES: u64 = 10 * 1024 * 1024;
+/// これ以上の貼り付けは入力欄に入れず、ファイルにして添える。
+const LONG_PASTE_CHARS: usize = 2000;
+const LONG_PASTE_LINES: usize = 50;
+
+const REPLY_LINES: usize = 3;
+const REPLY_LINE_CHARS: usize = 120;
+
+fn clip_chars(line: &str, max: usize) -> String {
+    match line.char_indices().nth(max) {
+        Some((at, _)) => format!("{}…", &line[..at]),
+        None => line.to_owned(),
+    }
+}
+
+pub(crate) fn is_long_paste(text: &str) -> bool {
+    text.chars().nth(LONG_PASTE_CHARS).is_some() || text.lines().nth(LONG_PASTE_LINES).is_some()
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Attachment {
@@ -31,6 +48,29 @@ impl Attachment {
             return Err("添付が大きすぎます".into());
         }
         Ok(Self { path: path.to_path_buf(), bytes })
+    }
+
+    /// 添付用の文字ファイルを `~/.hisyocode/attachments/<一意の名前>/<name>` に書く。`name` は添付の表示名になる。
+    pub(crate) fn save_text(home: &Path, name: &str, text: &str) -> Result<Self, String> {
+        let _span = hisyocode_core::dlog::slow("composer.text.save");
+        if text.len() as u64 > ATTACH_MAX_BYTES {
+            return Err("貼り付けが大きすぎます".into());
+        }
+        let (stem, extension) = match name.rsplit_once('.') {
+            Some((stem, extension)) => (stem, format!(".{extension}")),
+            None => (name, String::new()),
+        };
+        let stem: String = stem.chars()
+            .map(|ch| if ch.is_whitespace() { '-' } else if ch.is_control() || "/\\:*?\"<>|".contains(ch) { '_' } else { ch })
+            .take(60).collect();
+        let name = format!("{stem}{extension}");
+        let clock = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).map_err(|err| err.to_string())?.as_nanos();
+        let dir = home.join(".hisyocode").join("attachments").join(format!("text-{}-{clock}", std::process::id()));
+        std::fs::create_dir_all(&dir).map_err(|err| err.to_string())?;
+        let path = dir.join(name.trim());
+        std::fs::write(&path, text).map_err(|err| err.to_string())?;
+        Ok(Self { path, bytes: text.len() as u64 })
     }
 
     pub(crate) fn save_image(
@@ -73,6 +113,8 @@ pub struct PromptStash {
 pub struct Composer {
     pub draft: String,
     pub attachments: Vec<Attachment>,
+    /// 返信先の返答の抜粋。送るときに引用として先頭へ付ける。
+    pub reply: Option<String>,
     pub model: Option<String>,
     pub effort: Option<ReasoningEffort>,
     pub service_tier: Option<hisyocode_core::agent::CodexSpeed>,
@@ -94,6 +136,7 @@ impl Default for Composer {
         Self {
             draft: String::new(),
             attachments: Vec::new(),
+            reply: None,
             model: None,
             effort: None,
             service_tier: None,
@@ -122,6 +165,21 @@ impl Composer {
         self.stash = None;
     }
 
+    /// 返信先を返答の先頭数行の抜粋にして控える。
+    pub fn set_reply(&mut self, text: &str) {
+        let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
+        let mut excerpt: Vec<String> = lines.by_ref().take(REPLY_LINES).map(|line| clip_chars(line, REPLY_LINE_CHARS)).collect();
+        if excerpt.is_empty() {
+            return;
+        }
+        if lines.next().is_some() {
+            if let Some(last) = excerpt.last_mut() {
+                last.push('…');
+            }
+        }
+        self.reply = Some(excerpt.join("\n"));
+    }
+
     pub fn insert(&mut self, text: &str) {
         self.draft.push_str(text);
         self.history_index = None;
@@ -143,6 +201,14 @@ impl Composer {
     pub(crate) fn apply_attachment(&mut self, attachment: Attachment) {
         if !self.attachments.iter().any(|item| item.path == attachment.path) {
             self.attachments.push(attachment);
+        }
+    }
+
+    /// 添付を同じ位置のまま別のファイルに差し替える。
+    pub(crate) fn replace_attachment(&mut self, old: &Path, new: Attachment) {
+        if let Some(slot) = self.attachments.iter_mut().find(|item| item.path == old) {
+            *slot = new;
+            self.attachment_epoch += 1;
         }
     }
 
@@ -190,10 +256,33 @@ impl Composer {
         }
     }
 
+    /// 返信先の抜粋を引用にした文。返信先が無ければ空。
+    fn reply_quote(&self) -> String {
+        let mut out = String::new();
+        if let Some(reply) = &self.reply {
+            for line in reply.lines() {
+                out.push_str("> ");
+                out.push_str(line);
+                out.push('\n');
+            }
+            out.push('\n');
+        }
+        out
+    }
+
     pub(crate) fn prompt_text(&self) -> String {
-        let mut text = self.draft.clone();
+        let mut text = self.reply_quote();
+        text.push_str(&self.draft);
         append_paths(&mut text, "添付:", self.attachments.iter().filter(|attachment| !is_image(&attachment.path)));
         text
+    }
+
+    /// 添付のパスだけを並べた文。添付が無ければ空。
+    pub(crate) fn attachment_text(&self) -> String {
+        let mut out = String::new();
+        append_paths(&mut out, "添付:", self.attachments.iter().filter(|item| !is_image(&item.path)));
+        append_paths(&mut out, "添付画像:", self.attachments.iter().filter(|item| is_image(&item.path)));
+        out
     }
 
     pub fn message(&self) -> Result<String, String> {
@@ -201,10 +290,11 @@ impl Composer {
         if text.is_empty() && self.attachments.is_empty() {
             return Err("空".into());
         }
+        let mut out = self.reply_quote();
         if self.attachments.is_empty() {
-            return Ok(text.to_string());
+            out.push_str(text);
+            return Ok(out);
         }
-        let mut out = String::new();
         if !text.is_empty() {
             out.push_str(text);
             out.push_str("\n\n");
@@ -283,6 +373,7 @@ impl Composer {
         }
         self.draft.clear();
         self.attachments.clear();
+        self.reply = None;
         self.attachment_epoch += 1;
         self.history_index = None;
         self.stash = None;
@@ -338,6 +429,10 @@ impl Composer {
         }
     }
 
+    pub fn drop_prompt_stash(&mut self) {
+        self.prompt_stash = None;
+    }
+
     pub fn has_prompt_stash(&self) -> bool {
         self.prompt_stash.is_some()
     }
@@ -365,10 +460,16 @@ impl Composer {
             draft: std::mem::take(&mut self.draft),
             attachments: std::mem::take(&mut self.attachments),
         };
+        self.reply = None;
         self.set_draft(next.draft);
         self.attachments = next.attachments;
         self.attachment_epoch += 1;
         previous
+    }
+
+    #[cfg(test)]
+    pub(crate) fn history_is_empty(&self) -> bool {
+        self.history.is_empty()
     }
 
     pub fn restore_stash(&mut self) -> Result<(), String> {
@@ -462,6 +563,21 @@ impl Composer {
             }))
             .child(gpui::canvas(move |bounds, _, _| top.set(Some(bounds.top())),
                 |_, (), _, _| {}).absolute().inset_0())
+            .when_some(self.reply.clone(), |composer, reply| composer.child(
+                div().id("composer-reply").debug_selector(|| "composer-reply".into())
+                    .flex().items_start().gap_2().min_w_0()
+                    .mx(crate::theme::SP_3).mt(crate::theme::SP_3).px_2().py_1()
+                    .rounded(crate::theme::R_SM).bg(rgb(theme.bg[2]))
+                    .child(crate::ui::icon(crate::ui::Icon::Reply, px(12.), theme.fg[2]))
+                    .child(div().flex_1().min_w_0().max_h(px(64.)).overflow_hidden()
+                        .text_size(crate::theme::TEXT_XS).text_color(rgb(theme.fg[1]))
+                        .child(gpui::SharedString::from(reply)))
+                    .child(crate::ui::icon_close_button("remove-reply", "返信を外す", theme)
+                        .on_click(cx.listener(|root, _: &gpui::ClickEvent, _, cx| {
+                            root.composer.reply = None;
+                            cx.notify();
+                        }))),
+            ))
             .when(!self.attachments.is_empty(), |composer| composer.child(
                 div().id("composer-attachments").flex().flex_wrap().gap_1()
                     .mx(crate::theme::SP_3).mt(crate::theme::SP_3)
@@ -470,13 +586,20 @@ impl Composer {
                         let path = item.path.clone();
                         let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned();
                         let image = is_image(&path);
+                        let open_path = path.clone();
                         div().when(image, |chip| chip.image_cache(crate::ui::file_image_cache(&path)))
                             .id(("composer-attachment", index)).flex().items_center().gap_1()
                             .h(px(36.)).max_w(px(200.)).px_1().rounded(crate::theme::R_SM)
                             .bg(rgb(theme.bg[2])).text_size(crate::theme::TEXT_MICRO)
                             .when(image, |chip| chip.child(
-                                gpui::img(path.clone()).size(px(28.)).flex_shrink_0()
-                                    .object_fit(gpui::ObjectFit::Contain)))
+                                div().id(("composer-attachment-open", index)).flex_shrink_0().cursor_pointer()
+                                    .debug_selector(|| "composer-attachment-open".into())
+                                    .tooltip(crate::theme::tooltip("画像に書き込む"))
+                                    .on_click(cx.listener(move |root, _: &gpui::ClickEvent, window, cx| {
+                                        root.open_annotation(&open_path, window, cx);
+                                    }))
+                                    .child(gpui::img(path.clone()).size(px(28.))
+                                        .object_fit(gpui::ObjectFit::Contain))))
                             .child(crate::theme::single_line(name))
                             .child(crate::ui::icon_close_button(("remove-attachment", index), "添付を外す", theme)
                                 .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
@@ -493,7 +616,7 @@ impl Composer {
                     .w_full()
                     .min_w(px(0.))
                     .px(crate::theme::SP_3)
-                    .when(self.attachments.is_empty(), |field| field.pt(crate::theme::SP_3))
+                    .when(self.attachments.is_empty() && self.reply.is_none(), |field| field.pt(crate::theme::SP_3))
                     .whitespace_normal()
                     .child(crate::root::composer_input_field(input, &self.draft, wysiwyg, cx)
                         .max_h(input_height)),
@@ -563,6 +686,26 @@ mod tests {
         let mut file = std::fs::File::create(&path).unwrap();
         file.write_all(body).unwrap();
         path
+    }
+
+    #[test]
+    fn long_pastes_are_detected_by_length_or_lines() {
+        assert!(!is_long_paste("短い文"));
+        assert!(!is_long_paste(&"あ".repeat(LONG_PASTE_CHARS)));
+        assert!(is_long_paste(&"あ".repeat(LONG_PASTE_CHARS + 1)));
+        assert!(!is_long_paste(&"a\n".repeat(LONG_PASTE_LINES)));
+        assert!(is_long_paste(&"a\n".repeat(LONG_PASTE_LINES + 1)));
+    }
+
+    #[test]
+    fn pasted_text_is_saved_as_an_attachment_file() {
+        let home = std::env::temp_dir().join(format!("paste-attachment-test-{}", std::process::id()));
+        let item = Attachment::save_text(&home, "貼り付け.txt", "本文\n二行目").unwrap();
+        assert!(item.path.starts_with(home.join(".hisyocode/attachments")));
+        assert_eq!(std::fs::read_to_string(&item.path).unwrap(), "本文\n二行目");
+        assert_eq!(item.path.file_name().unwrap(), "貼り付け.txt");
+        assert!(!is_image(&item.path));
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
@@ -742,6 +885,19 @@ mod tests {
         composer.restore_stash().unwrap();
         assert_eq!(composer.draft, "新しい");
         assert_eq!(composer.prompt_stash.as_ref().map(|item| item.draft.as_str()), Some("別の文"));
+    }
+
+    #[test]
+    fn reply_quotes_the_excerpt_ahead_of_the_message_and_clears_on_send() {
+        let mut composer = Composer::new();
+        composer.set_reply("一行目\n\n二行目\n三行目\n四行目");
+        assert_eq!(composer.reply.as_deref(), Some("一行目\n二行目\n三行目…"));
+        composer.set_draft("了解");
+        assert_eq!(composer.prompt_text(), "> 一行目\n> 二行目\n> 三行目…\n\n了解");
+        assert_eq!(composer.take_sent().unwrap(), "> 一行目\n> 二行目\n> 三行目…\n\n了解");
+        assert!(composer.reply.is_none());
+        composer.set_reply("   ");
+        assert!(composer.reply.is_none());
     }
 
     #[test]

@@ -1198,7 +1198,7 @@ mod tests {
                             command: "fake command".into(),
                             cwd: "example".into(),
                         },
-                        detail: None,
+                        detail: None, reason: None, diff: None,
                     },
                 },
                 AgentEvent::TurnCompleted {
