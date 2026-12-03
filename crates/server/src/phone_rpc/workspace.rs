@@ -22,6 +22,18 @@ pub(super) const METHODS: &[&str] = &[
     "phone.commit",
 ];
 
+/// gh・push・コミットなどネットワークや hook を待つ呼び出し。作業スレッドの外で動かす。
+pub(super) const SLOW_METHODS: &[&str] = &["phone.git", "phone.prs", "phone.commit"];
+
+pub(super) fn run_slow(project: &ProjectDirectory, method: &str, body: Value) -> Result<Value, String> {
+    match method {
+        "phone.git" => git(project),
+        "phone.prs" => prs(project),
+        "phone.commit" => commit(project, decode(body)?),
+        _ => Err("unknown method".into()),
+    }
+}
+
 pub(super) struct PhoneTerminal {
     term: ProjectTerminal,
     version: u64,
@@ -83,6 +95,22 @@ impl Phone {
         body: Value,
         sidebar: Option<&SidebarSnapshot>,
     ) -> Result<Value, String> {
+        let project = self.locate(backend, home, &body, sidebar)?;
+        match method {
+            "phone.files" => files(&project, decode(body)?),
+            "phone.file" => file(&project, decode(body)?),
+            "phone.terminal" => self.terminal(&project, decode(body)?),
+            _ => run_slow(&project, method, body),
+        }
+    }
+
+    pub(super) fn locate(
+        &mut self,
+        backend: &impl Backend,
+        home: &Path,
+        body: &Value,
+        sidebar: Option<&SidebarSnapshot>,
+    ) -> Result<ProjectDirectory, String> {
         let place: Where = decode(body.clone())?;
         if sidebar.is_none() {
             self.refresh(backend);
@@ -90,16 +118,7 @@ impl Phone {
         if !self.is_known_project(home, sidebar, &place.cwd, &place.location) {
             return Err("プロジェクトが見つかりません".into());
         }
-        let project = ProjectDirectory::new(&place.cwd, place.location)?;
-        match method {
-            "phone.files" => files(&project, decode(body)?),
-            "phone.file" => file(&project, decode(body)?),
-            "phone.terminal" => self.terminal(&project, decode(body)?),
-            "phone.git" => git(&project),
-            "phone.prs" => prs(&project),
-            "phone.commit" => commit(&project, decode(body)?),
-            _ => Err("unknown method".into()),
-        }
+        ProjectDirectory::new(&place.cwd, place.location)
     }
 
     fn terminal(&mut self, project: &ProjectDirectory, query: TerminalQuery) -> Result<Value, String> {
@@ -166,12 +185,17 @@ fn file(project: &ProjectDirectory, query: PathQuery) -> Result<Value, String> {
     let path = resolve(project, &query.path)?;
     let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
     if file_view::is_image(&path) {
-        let bytes = std::fs::read(&path).map_err(|_| "ファイルを読めませんでした")?;
-        if bytes.len() as u64 > IMAGE_LIMIT {
+        let length = std::fs::metadata(&path).map_err(|_| "ファイルを読めませんでした")?.len();
+        if length > IMAGE_LIMIT {
             return Err("ファイルが大きすぎます".into());
         }
+        let bytes = std::fs::read(&path).map_err(|_| "ファイルを読めませんでした")?;
         let ext = path.extension().and_then(|ext| ext.to_str()).unwrap_or("png").to_ascii_lowercase();
-        let mime = if ext == "jpg" { "jpeg".into() } else { ext };
+        let mime = match ext.as_str() {
+            "jpg" => "jpeg".to_owned(),
+            "ico" => "x-icon".to_owned(),
+            _ => ext,
+        };
         let data = base64::engine::general_purpose::STANDARD.encode(bytes);
         return Ok(json!({ "name": name, "kind": "image", "mime": format!("image/{mime}"), "data": data }));
     }

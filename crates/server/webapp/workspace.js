@@ -84,6 +84,16 @@ export function installWorkspace({ rpc, element, button, icon, state, handleErro
     clearFailure();
   }
 
+  function pathSpan(path) {
+    const span = element("span", null, "diff-path");
+    const parts = path.split("/");
+    parts.forEach((part, index) => {
+      span.append(part + (index < parts.length - 1 ? "/" : ""));
+      if (index < parts.length - 1) span.append(document.createElement("wbr"));
+    });
+    return span;
+  }
+
   function entryRow(name, folder, action) {
     const row = button(null, action, "workspace-row");
     row.append(icon(folder ? "folder" : "file"), element("span", name));
@@ -242,7 +252,7 @@ export function installWorkspace({ rpc, element, button, icon, state, handleErro
       const counts = element("span", null, "muted");
       if (!file.untracked) counts.append(element("span", "+" + file.added, "added"), " ", element("span", "−" + file.removed, "removed"));
       else counts.textContent = "新規";
-      row.append(icon("file-diff"), element("span", file.path, "diff-path"), counts);
+      row.append(icon("file-diff"), pathSpan(file.path), counts);
       files.append(row);
     }
     if (status.files.length) sections.push(files);
@@ -262,6 +272,7 @@ export function installWorkspace({ rpc, element, button, icon, state, handleErro
           await rpc("phone.commit", { ...place, message: text, push });
           await showGit();
         } catch (error) {
+          await showGit().catch(() => {});
           fail(error);
           for (const control of actions.children) control.disabled = false;
         }

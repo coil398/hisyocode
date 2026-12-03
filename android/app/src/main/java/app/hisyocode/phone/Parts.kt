@@ -17,8 +17,16 @@ class Shared(val text: String, val uris: List<Uri>)
 
 private fun textPart(text: String) = JSONObject().put("type", "text").put("text", text)
 
+private fun readBytes(resolver: ContentResolver, uri: Uri, name: String): ByteArray = try {
+    resolver.openInputStream(uri)?.use { it.readBytes() }
+} catch (_: java.io.IOException) {
+    null
+} catch (_: SecurityException) {
+    null
+} ?: throw RemoteException("$name は添付できませんでした")
+
 private fun imagePart(resolver: ContentResolver, uri: Uri): JSONObject {
-    val bytes = resolver.openInputStream(uri)?.use { it.readBytes() } ?: throw RemoteException("画像を読めません")
+    val bytes = readBytes(resolver, uri, "画像")
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
     var sample = 1
@@ -39,8 +47,8 @@ private fun imagePart(resolver: ContentResolver, uri: Uri): JSONObject {
 
 private fun filePart(resolver: ContentResolver, uri: Uri): JSONObject {
     val name = uri.lastPathSegment?.substringAfterLast('/') ?: "ファイル"
-    val bytes = resolver.openInputStream(uri)?.use { it.readBytes() }
-    if (bytes == null || bytes.size > TEXT_LIMIT || bytes.contains(0)) throw RemoteException("$name は添付できませんでした")
+    val bytes = readBytes(resolver, uri, name)
+    if (bytes.size > TEXT_LIMIT || bytes.contains(0)) throw RemoteException("$name は添付できませんでした")
     val text = try {
         Charsets.UTF_8.newDecoder().decode(java.nio.ByteBuffer.wrap(bytes)).toString()
     } catch (_: java.nio.charset.CharacterCodingException) {

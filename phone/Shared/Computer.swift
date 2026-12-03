@@ -14,7 +14,27 @@ struct Computer: Codable, Hashable, Identifiable, Sendable {
     let name: String
     let endpoint: URL
 
+    /// 共有前の保存先（アプリ専用の UserDefaults と Keychain）に残る接続先を共有側へ移す。
+    private static func migrate() {
+        let old = UserDefaults.standard
+        guard AppGroup.defaults.data(forKey: "phone.computers") == nil,
+              let data = old.data(forKey: "phone.computers"),
+              let computers = try? JSONDecoder().decode([Self].self, from: data)
+        else { return }
+        for computer in computers {
+            guard let token = Credentials.readUnshared(computer.id) else { continue }
+            try? Credentials.save(token, id: computer.id)
+        }
+        AppGroup.defaults.set(data, forKey: "phone.computers")
+        if let selected = old.string(forKey: "phone.selectedComputer") {
+            AppGroup.defaults.set(selected, forKey: "phone.selectedComputer")
+        }
+        old.removeObject(forKey: "phone.computers")
+        old.removeObject(forKey: "phone.selectedComputer")
+    }
+
     static func load() -> [Self] {
+        migrate()
         guard let data = AppGroup.defaults.data(forKey: "phone.computers"),
               let computers = try? JSONDecoder().decode([Self].self, from: data)
         else { return [] }
@@ -32,6 +52,20 @@ enum Credentials {
          kSecAttrService as String: "app.hisyocode.phone.remote",
          kSecAttrAccessGroup as String: AppGroup.keychain,
          kSecAttrAccount as String: id]
+    }
+
+    static func readUnshared(_ id: String) -> String? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: "app.hisyocode.phone.remote",
+            kSecAttrAccount as String: id,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        var result: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess, let bytes = result as? Data
+        else { return nil }
+        return String(data: bytes, encoding: .utf8)
     }
 
     static func save(_ token: String, id: String) throws {

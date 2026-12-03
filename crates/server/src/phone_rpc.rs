@@ -24,6 +24,10 @@ use crate::{fail, json_ok, Loopback, RpcRequest, RpcResponse};
 
 mod workspace;
 
+pub(crate) fn run_slow(project: &ProjectDirectory, method: &str, body: Value) -> Result<Value, String> {
+    workspace::run_slow(project, method, body)
+}
+
 pub(crate) const PHONE_WRITES: &[&str] = &[
     "phone.terminal",
     "phone.commit",
@@ -397,6 +401,24 @@ impl Phone {
         request: RpcRequest,
     ) -> RpcResponse {
         self.call_for_device(loopback, home, device, request, DeviceKind::App)
+    }
+
+    pub(crate) fn is_slow(method: &str) -> bool {
+        workspace::SLOW_METHODS.contains(&method)
+    }
+
+    pub(crate) fn locate_workspace<B: Backend>(
+        &mut self,
+        loopback: &mut Loopback<B>,
+        home: &Path,
+        body: &Value,
+        kind: DeviceKind,
+    ) -> Result<ProjectDirectory, String> {
+        let backend = &mut loopback.backend;
+        let desktop = backend.phone_sidebar();
+        let web = desktop.as_ref().filter(|_| kind == DeviceKind::Web);
+        let sidebar = web.and_then(|sidebar| sidebar.snapshot());
+        self.locate(backend, home, body, sidebar.as_deref())
     }
 
     pub(crate) fn call_for_device<B: Backend>(

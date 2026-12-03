@@ -6,6 +6,8 @@ function node(tag, text) {
 
 const filePath = /^[\w@.\-/\\]*[\w@.\-]\.[A-Za-z0-9]{1,8}(?::\d+(?::\d+)?|#L\d+)?$/;
 
+const codePath = text => filePath.test(text) && /[/\\]|:\d+$|#L\d+$/.test(text);
+
 function fileLink(label, target, openFile) {
   const link = node("button", label);
   link.type = "button";
@@ -24,7 +26,7 @@ function inline(parent, text, openFile) {
       image.dataset.imageId = match[1];
       parent.append(image);
     } else if (match[2]) {
-      if (openFile && filePath.test(match[2])) parent.append(fileLink(match[2], match[2], openFile));
+      if (openFile && codePath(match[2])) parent.append(fileLink(match[2], match[2], openFile));
       else parent.append(node("code", match[2]));
     } else if (match[3]) {
       const strong = node("strong");

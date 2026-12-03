@@ -692,6 +692,7 @@ fn phone_response<I, B: Backend + 'static>(
             }
             return phone_list(shared, home.to_owned(), device_id, request);
         }
+        method if Phone::is_slow(method) => return phone_slow(shared, home.to_owned(), request, kind),
         _ => {
             let id = request.id.clone();
             let home = home.to_owned();
@@ -718,6 +719,35 @@ fn phone_response<I, B: Backend + 'static>(
     match result {
         Ok(value) => crate::json_ok(request.id, value),
         Err(error) => crate::fail(request.id, error),
+    }
+}
+
+/// 場所の確認だけ作業スレッドで行い、gh・push・コミットは接続のスレッドで待つ。
+fn phone_slow<I, B: Backend + 'static>(
+    shared: &Shared<I, B>, home: PathBuf, request: RpcRequest, kind: DeviceKind,
+) -> RpcResponse {
+    let RpcRequest { id, method, body } = request;
+    let deadline = Instant::now() + PHONE_READ_WAIT;
+    let (reply, result) = mpsc::channel();
+    let job_body = body.clone();
+    let job: Job<B> = Box::new(move |loopback, phone| {
+        if Instant::now() < deadline {
+            let _ = reply.send(phone.locate_workspace(loopback, &home, &job_body, kind));
+        }
+    });
+    match shared.rpc.try_send(job) {
+        Ok(()) => {}
+        Err(mpsc::TrySendError::Full(_)) => return crate::fail(id, BACKEND_BUSY),
+        Err(mpsc::TrySendError::Disconnected(_)) => return crate::fail(id, BACKEND_UNAVAILABLE),
+    }
+    let project = match result.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(project) => project,
+        Err(mpsc::RecvTimeoutError::Timeout) => return crate::fail(id, "PC の応答待ちがタイムアウトしました"),
+        Err(mpsc::RecvTimeoutError::Disconnected) => return crate::fail(id, BACKEND_BUSY),
+    };
+    match project.and_then(|project| crate::phone_rpc::run_slow(&project, &method, body)) {
+        Ok(value) => crate::json_ok(id, value),
+        Err(error) => crate::fail(id, error),
     }
 }
 
