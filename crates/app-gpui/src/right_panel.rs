@@ -1047,7 +1047,12 @@ impl RootView {
                 .spawn(async move {
                     match queried {
                         PanelSource::Local(project) => project_ports::listening(&project, &pids).map(|ports| {
-                            ports.into_iter().map(|port| (port, format!("http://localhost:{port}"))).collect()
+                            let name = project_ports::worktree_name(&project);
+                            ports.into_iter().map(|port| {
+                                let url = name.as_deref()
+                                    .map_or_else(|| format!("http://localhost:{port}"), |name| project_ports::named_url(name, port));
+                                (port, url)
+                            }).collect()
                         }),
                         PanelSource::Remote(_) => remote.ok_or_else(|| "接続先が見つからない".to_owned())
                             .and_then(|query| query.read()),

@@ -1,10 +1,10 @@
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use alacritty_terminal::event::{Event, EventListener, WindowSize};
 use alacritty_terminal::grid::{Dimensions, Scroll};
-use alacritty_terminal::index::{Column, Point, Side};
+use alacritty_terminal::index::{Column, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::{
     viewport_to_point, Config, Osc52, RenderableContent, TermMode, MIN_COLUMNS, MIN_SCREEN_LINES,
@@ -14,7 +14,9 @@ use alacritty_terminal::Term;
 
 use crate::agent::location::{location_cwd, unc_linux, HostOs, Location};
 
-use super::{list_shells_on, render::palette, ShellChoice, ShellIo, MAX_LINES};
+use super::{
+    find_link, list_shells_on, render::palette, ShellChoice, ShellIo, TerminalFlags, TerminalLink, MAX_LINES,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProjectDirectory {
@@ -52,22 +54,36 @@ impl ProjectDirectory {
         }
     }
 
-    pub fn shell(&self) -> Result<ShellChoice, String> {
+    /// このフォルダで開けるシェル。WSL のフォルダはそのディストリビューションの一つだけ。
+    pub fn shells(&self) -> Result<Vec<ShellChoice>, String> {
         let host = HostOs::current();
         if let Location::Wsl { distro } = &self.location {
             if host == HostOs::Windows {
-                return list_shells_on(host, std::slice::from_ref(distro))
+                return Ok(list_shells_on(host, std::slice::from_ref(distro))
                     .into_iter()
-                    .find(|choice| choice.location == self.location)
-                    .ok_or_else(|| "WSL のシェルがありません".into());
+                    .filter(|choice| choice.location == self.location)
+                    .collect());
             }
             let local = std::env::var("WSL_DISTRO_NAME").unwrap_or_default();
             if !local.eq_ignore_ascii_case(distro) {
                 return Err(format!("この PC から WSL の {distro} を開けません"));
             }
         }
-        let choices = list_shells_on(host, &[]);
-        choices.into_iter().next().ok_or_else(|| "シェルがありません".into())
+        Ok(list_shells_on(host, &[]))
+    }
+
+    pub fn shell(&self) -> Result<ShellChoice, String> {
+        self.shell_with(None)
+    }
+
+    /// `preferred` の id があればそのシェル、なければ先頭のシェル。
+    pub fn shell_with(&self, preferred: Option<&str>) -> Result<ShellChoice, String> {
+        let mut choices = self.shells()?;
+        let index = preferred.and_then(|id| choices.iter().position(|choice| choice.id == id)).unwrap_or(0);
+        if index >= choices.len() {
+            return Err(if matches!(self.location, Location::Wsl { .. }) { "WSL のシェルがありません" } else { "シェルがありません" }.into());
+        }
+        Ok(choices.swap_remove(index))
     }
 }
 
@@ -80,6 +96,9 @@ impl EventListener for TerminalEvents {
         }
     }
 }
+
+/// 出力が流れ続けるあいだ、検索の一致を数え直す間隔。
+const SEARCH_INTERVAL: Duration = Duration::from_millis(200);
 
 #[derive(Clone, Copy)]
 struct GridSize(WindowSize);
@@ -98,6 +117,33 @@ impl Dimensions for GridSize {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SearchOptions {
+    pub regex: bool,
+    pub case_sensitive: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Found {
+    line: i32,
+    start: usize,
+    end: usize,
+}
+
+struct Search {
+    query: String,
+    options: SearchOptions,
+    found: Vec<Found>,
+    current: usize,
+}
+
+/// 押したところにある URL かパスと、画面で下線を引く範囲（表示行・開始列・終了列）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkHit {
+    pub link: TerminalLink,
+    pub spans: Vec<(usize, usize, usize)>,
+}
+
 /// An interactive terminal tab backed by the application's PTY transport.
 pub struct ProjectTerminal {
     term: Term<TerminalEvents>,
@@ -106,6 +152,10 @@ pub struct ProjectTerminal {
     size: GridSize,
     foreground: u32,
     background: u32,
+    search: Option<Search>,
+    /// 出力が増えたあと、一致を数え直していない。
+    search_stale: bool,
+    searched_at: Instant,
     io: Option<Box<dyn ShellIo + Send>>,
 }
 
@@ -134,6 +184,9 @@ impl ProjectTerminal {
             size,
             foreground: 0xd4d4d4,
             background: 0x151515,
+            search: None,
+            search_stale: false,
+            searched_at: Instant::now(),
             io: Some(io),
         }
     }
@@ -196,6 +249,13 @@ impl ProjectTerminal {
         let bytes = io.read()?;
         let mut changed = !bytes.is_empty();
         self.parser.advance(&mut self.term, &bytes);
+        if changed && self.search.is_some() {
+            self.search_stale = true;
+        }
+        if self.search_stale && self.searched_at.elapsed() >= SEARCH_INTERVAL {
+            self.refresh_search();
+            changed = true;
+        }
         if self.parser.sync_timeout().sync_timeout().is_some_and(|until| until <= Instant::now()) {
             self.parser.stop_sync(&mut self.term);
             changed = true;
@@ -264,6 +324,172 @@ impl ProjectTerminal {
 
     pub fn selection(&self) -> Option<String> {
         self.term.selection_to_string()
+    }
+
+    /// 一行ぶんの文字と、その文字が置かれた列と幅。2 桁目の空き（全角の後ろ）は含めない。
+    fn line_chars(&self, line: i32) -> Vec<(char, usize, usize)> {
+        let row = &self.term.grid()[Line(line)];
+        let mut chars = Vec::new();
+        for col in 0..self.size.columns() {
+            let cell = &row[Column(col)];
+            if cell.flags.intersects(TerminalFlags::WIDE_CHAR_SPACER | TerminalFlags::LEADING_WIDE_CHAR_SPACER) {
+                continue;
+            }
+            let width = if cell.flags.contains(TerminalFlags::WIDE_CHAR) { 2 } else { 1 };
+            chars.push((cell.c, col, width));
+        }
+        chars
+    }
+
+    /// 検索語を設定して一致を数える。空の語は一致なし。正規表現が不正なら `Err`。
+    pub fn set_search(&mut self, query: &str, options: SearchOptions) -> Result<(), String> {
+        let found = Self::compile(query, options).map(|regex| self.scan(regex.as_ref()));
+        let (found, result) = match found {
+            Ok(found) => (found, Ok(())),
+            Err(error) => (Vec::new(), Err(error)),
+        };
+        let current = found.len().saturating_sub(1);
+        if let Some(last) = found.last() {
+            self.reveal(last.line);
+        }
+        self.search = Some(Search { query: query.to_owned(), options, found, current });
+        result
+    }
+
+    pub fn clear_search(&mut self) {
+        self.search = None;
+    }
+
+    /// 次（`forward`）か前の一致へ進み、画面に出す。
+    pub fn step_search(&mut self, forward: bool) {
+        let Some(search) = &mut self.search else { return };
+        let count = search.found.len();
+        if count == 0 {
+            return;
+        }
+        search.current = if forward { (search.current + 1) % count } else { (search.current + count - 1) % count };
+        let line = search.found[search.current].line;
+        self.reveal(line);
+    }
+
+    /// 現在の一致の番号（1 から）と一致の数。検索していなければ `None`。
+    pub fn search_status(&self) -> Option<(usize, usize)> {
+        self.search.as_ref().map(|search| (usize::from(!search.found.is_empty()) * (search.current + 1), search.found.len()))
+    }
+
+    /// 一致した範囲（行・開始列・終了列・現在の一致か）。
+    pub fn search_found(&self) -> Vec<(i32, usize, usize, bool)> {
+        self.search.as_ref().map_or_else(Vec::new, |search| {
+            search.found.iter().enumerate()
+                .map(|(index, found)| (found.line, found.start, found.end, index == search.current))
+                .collect()
+        })
+    }
+
+    fn compile(query: &str, options: SearchOptions) -> Result<Option<regex::Regex>, String> {
+        if query.is_empty() {
+            return Ok(None);
+        }
+        let pattern = if options.regex { query.to_owned() } else { regex::escape(query) };
+        regex::RegexBuilder::new(&pattern)
+            .case_insensitive(!options.case_sensitive)
+            .size_limit(1 << 20)
+            .build()
+            .map(Some)
+            .map_err(|_| "正規表現が正しくありません".to_owned())
+    }
+
+    fn scan(&self, regex: Option<&regex::Regex>) -> Vec<Found> {
+        let Some(regex) = regex else { return Vec::new() };
+        let mut found = Vec::new();
+        for line in self.term.topmost_line().0..=self.term.bottommost_line().0 {
+            let chars = self.line_chars(line);
+            let text: String = chars.iter().map(|(ch, ..)| *ch).collect();
+            if text.trim().is_empty() {
+                continue;
+            }
+            let starts: Vec<usize> = text.char_indices().map(|(byte, _)| byte).collect();
+            for hit in regex.find_iter(&text).filter(|hit| !hit.is_empty()) {
+                let (Ok(first), Ok(last)) = (
+                    starts.binary_search(&hit.start()),
+                    starts.binary_search(&(hit.end() - text[..hit.end()].chars().next_back().map_or(1, char::len_utf8))),
+                ) else {
+                    continue;
+                };
+                found.push(Found { line, start: chars[first].1, end: chars[last].1 + chars[last].2 });
+            }
+        }
+        found
+    }
+
+    fn refresh_search(&mut self) {
+        self.search_stale = false;
+        self.searched_at = Instant::now();
+        let Some(search) = &self.search else { return };
+        let Ok(regex) = Self::compile(&search.query, search.options) else { return };
+        let previous = search.found.get(search.current).copied();
+        let found = self.scan(regex.as_ref());
+        let current = previous
+            .and_then(|previous| found.iter().position(|item| item.line == previous.line && item.start == previous.start))
+            .unwrap_or_else(|| found.len().saturating_sub(1));
+        if let Some(search) = &mut self.search {
+            search.found = found;
+            search.current = current;
+        }
+    }
+
+    fn reveal(&mut self, line: i32) {
+        let screen = self.size.screen_lines() as i32;
+        let offset = self.term.grid().display_offset() as i32;
+        if line >= -offset && line < screen - offset {
+            return;
+        }
+        let target = (screen / 2 - line).clamp(0, self.term.history_size() as i32);
+        self.term.scroll_display(Scroll::Delta(target - offset));
+    }
+
+    /// 表示中の (`row`, `col`) にある URL かパス。折り返した行は一続きとして読む。
+    pub fn link_at(&self, row: usize, col: usize) -> Option<LinkHit> {
+        let columns = self.size.columns();
+        let offset = self.term.grid().display_offset() as i32;
+        let line = row.min(self.size.screen_lines() - 1) as i32 - offset;
+        let wrapped = |line: i32| self.term.grid()[Line(line)][Column(columns - 1)].flags.contains(TerminalFlags::WRAPLINE);
+        let (top, bottom) = (self.term.topmost_line().0, self.term.bottommost_line().0);
+        let mut first = line;
+        while first > top && line - first < 20 && wrapped(first - 1) {
+            first -= 1;
+        }
+        let mut last = line;
+        while last < bottom && last - line < 20 && wrapped(last) {
+            last += 1;
+        }
+        let mut chars = Vec::new();
+        let mut cells = Vec::new();
+        for current in first..=last {
+            for (ch, column, width) in self.line_chars(current) {
+                chars.push(ch);
+                cells.push((current, column, width));
+            }
+        }
+        let col = col.min(columns - 1);
+        let at = cells.iter().position(|(current, column, width)| *current == line && (*column..*column + *width).contains(&col))?;
+        let hit = find_link(&chars, at)?;
+        let mut spans: Vec<(usize, usize, usize)> = Vec::new();
+        for (current, column, width) in &cells[hit.range] {
+            let row = (current + offset) as usize;
+            match spans.last_mut() {
+                Some(span) if span.0 == row => span.2 = column + width,
+                _ => spans.push((row, *column, column + width)),
+            }
+        }
+        Some(LinkHit { link: hit.link, spans })
+    }
+
+    /// 子プロセスが終わったことを画面の最後に書く。入力は受け付けない。
+    pub fn announce_exit(&mut self, code: i32) {
+        self.parser.stop_sync(&mut self.term);
+        self.parser.advance(&mut self.term, format!("\r\n終了しました（コード {code}）\r\n").as_bytes());
+        self.term.scroll_display(Scroll::Bottom);
     }
 
     pub fn finish_with_error(&mut self, error: &str) {
@@ -401,6 +627,59 @@ mod tests {
         let calls = calls.lock().unwrap();
         assert_eq!(calls.resize, [(96, 18)]);
         assert_eq!(calls.written, "\x1b[8;18;96t\x1b[1;1R\x1b[200~日本語\n次の行\x1b[201~".as_bytes());
+    }
+
+    #[test]
+    fn search_counts_matches_and_steps_through_scrollback() {
+        let mut lines = String::new();
+        for n in 0..30 {
+            lines.push_str(&format!("row {n} Needle\r\n"));
+        }
+        let mut terminal = ProjectTerminal::new(Box::new(super::super::MemoryShell {
+            incoming: lines.into_bytes(),
+            ..Default::default()
+        }));
+        terminal.resize(40, 5, 7, 18).unwrap();
+        terminal.poll_changed().unwrap();
+        terminal.set_search("needle", SearchOptions::default()).unwrap();
+        assert_eq!(terminal.search_status(), Some((30, 30)));
+        terminal.step_search(true);
+        assert_eq!(terminal.search_status(), Some((1, 30)));
+        let visible = terminal.search_found().into_iter().find(|found| found.3).unwrap();
+        let offset = terminal.content().display_offset as i32;
+        assert!(visible.0 + offset >= 0 && visible.0 + offset < 5, "current match is scrolled into view");
+        terminal.set_search("needle", SearchOptions { case_sensitive: true, ..Default::default() }).unwrap();
+        assert_eq!(terminal.search_status(), Some((0, 0)));
+        terminal.set_search(r"row (\d)\b", SearchOptions { regex: true, case_sensitive: true }).unwrap();
+        assert_eq!(terminal.search_status().unwrap().1, 10);
+        assert!(terminal.set_search("(", SearchOptions { regex: true, ..Default::default() }).is_err());
+        assert_eq!(terminal.search_status(), Some((0, 0)));
+        terminal.clear_search();
+        assert_eq!(terminal.search_status(), None);
+    }
+
+    #[test]
+    fn link_at_reads_wrapped_urls_and_reports_cells() {
+        let mut terminal = ProjectTerminal::new(Box::new(super::super::MemoryShell {
+            incoming: b"go https://example.com/abcdefghij now src/lib.rs:3\r\n".to_vec(),
+            ..Default::default()
+        }));
+        terminal.resize(20, 5, 7, 18).unwrap();
+        terminal.poll_changed().unwrap();
+        let hit = terminal.link_at(0, 5).unwrap();
+        assert_eq!(hit.link, TerminalLink::Url("https://example.com/abcdefghij".into()));
+        assert_eq!(hit.spans, [(0, 3, 20), (1, 0, 13)]);
+        assert!(terminal.link_at(1, 14).is_none());
+        let hit = terminal.link_at(2, 4).unwrap();
+        assert_eq!(hit.link, TerminalLink::Path { path: "src/lib.rs".into(), line: Some(3) });
+    }
+
+    #[test]
+    fn announce_exit_writes_below_the_last_output() {
+        let mut terminal = ProjectTerminal::new(Box::new(super::super::MemoryShell::default()));
+        terminal.parser.advance(&mut terminal.term, b"bye");
+        terminal.announce_exit(3);
+        assert!(terminal.text().contains("bye\n終了しました（コード 3）"));
     }
 
     #[test]

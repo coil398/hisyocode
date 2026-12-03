@@ -24,7 +24,7 @@ pub fn list_shells(
             let mut seen = Vec::new();
             if let Ok(shell) = std::env::var("SHELL") {
                 if !shell.is_empty() && exists(&shell) {
-                    push_unique(&mut out, &mut seen, native_unix(&shell, "既定"));
+                    push_unique(&mut out, &mut seen, native_unix(&shell, ""));
                 }
             }
             for (path, label) in [("/bin/bash", "bash"), ("/bin/zsh", "zsh"), ("/bin/sh", "sh")] {
@@ -71,8 +71,7 @@ pub fn list_shells_on(host: HostOs, distros: &[String]) -> Vec<ShellChoice> {
     list_shells(host, distros, |program| which_exists(program))
 }
 
-/// User shell for an independent terminal. WSL resolves its Linux home itself.
-pub fn home_shell() -> Result<(ShellChoice, Option<std::path::PathBuf>), String> {
+fn home_choices() -> Vec<ShellChoice> {
     let host = HostOs::current();
     let distros = if host == HostOs::Windows {
         crate::agent::location::list_distros(host).unwrap_or_default().into_iter()
@@ -81,14 +80,55 @@ pub fn home_shell() -> Result<(ShellChoice, Option<std::path::PathBuf>), String>
     } else {
         Vec::new()
     };
-    let choices = list_shells_on(host, &distros);
-    if let Some(mut wsl) = choices.iter().find(|shell| matches!(shell.location, Location::Wsl { .. })).cloned() {
+    list_shells_on(host, &distros)
+}
+
+/// フォルダを選ばない端末で開けるシェル。
+pub fn home_shells() -> Vec<ShellChoice> {
+    home_choices()
+}
+
+/// User shell for an independent terminal. WSL resolves its Linux home itself.
+/// `preferred` の id があればそのシェル、なければ既定の並びの先頭。
+pub fn home_shell(preferred: Option<&str>) -> Result<(ShellChoice, Option<std::path::PathBuf>), String> {
+    let host = HostOs::current();
+    let choices = home_choices();
+    let pick = preferred.and_then(|id| choices.iter().find(|shell| shell.id == id).cloned());
+    let wsl = |mut wsl: ShellChoice| {
         wsl.args.extend(["--cd".into(), "~".into()]);
-        return Ok((wsl, None));
+        (wsl, None)
+    };
+    if let Some(choice) = pick {
+        return Ok(if matches!(choice.location, Location::Wsl { .. }) {
+            wsl(choice)
+        } else {
+            (choice, Some(crate::sys::home_dir()))
+        });
     }
-    let choice = choices.into_iter().find(|shell| host == HostOs::Unix || shell.id == "pwsh")
+    if let Some(found) = choices.iter().find(|shell| matches!(shell.location, Location::Wsl { .. })).cloned() {
+        return Ok(wsl(found));
+    }
+    let choice = choices.into_iter().find(|shell| host == HostOs::Unix || matches!(shell.id.as_str(), "pwsh"))
         .ok_or("シェルがありません")?;
     Ok((choice, Some(crate::sys::home_dir())))
+}
+
+fn default_shell_path(home: &std::path::Path) -> std::path::PathBuf {
+    home.join(".hisyocode/terminal-shell.json")
+}
+
+/// 新しいタブで使うシェルの id。決めていなければ `None`。
+pub fn default_shell(home: &std::path::Path) -> Option<String> {
+    let bytes = std::fs::read(default_shell_path(home)).ok()?;
+    serde_json::from_slice::<std::collections::BTreeMap<String, String>>(&bytes).ok()?.remove("shell")
+}
+
+pub fn set_default_shell(home: &std::path::Path, id: &str) -> Result<(), String> {
+    let path = default_shell_path(home);
+    let dir = path.parent().ok_or("保存先がありません")?;
+    std::fs::create_dir_all(dir).map_err(|err| err.to_string())?;
+    let bytes = serde_json::to_vec(&std::collections::BTreeMap::from([("shell", id)])).map_err(|err| err.to_string())?;
+    crate::events::save_atomic(dir, &path, &bytes).map_err(str::to_owned)
 }
 
 fn which_exists(program: &str) -> bool {
@@ -125,8 +165,8 @@ fn native_unix(program: &str, label: &str) -> ShellChoice {
         .unwrap_or(label)
         .to_string();
     ShellChoice {
+        label: if label.is_empty() { id.clone() } else { label.to_string() },
         id,
-        label: label.to_string(),
         program: program.to_string(),
         args: Vec::new(),
         location: Location::Native,
@@ -186,6 +226,15 @@ mod tests {
         assert_eq!(launch.program, "wsl.exe");
         assert_eq!(launch.args, ["-d", "Ubuntu", "--cd", "/home/me/my repo"]);
         assert!(launch.cwd.is_none());
+    }
+
+    #[test]
+    fn default_shell_round_trips_in_the_home_folder() {
+        let home = std::env::temp_dir().join(format!("hisyocode-shell-{}", std::process::id()));
+        assert_eq!(default_shell(&home), None);
+        set_default_shell(&home, "zsh").unwrap();
+        assert_eq!(default_shell(&home).as_deref(), Some("zsh"));
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]

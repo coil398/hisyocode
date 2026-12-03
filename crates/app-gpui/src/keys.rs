@@ -16,6 +16,13 @@ pub fn default_bindings() -> &'static [Binding] {
         Binding { keys: FULLSCREEN_TERMINAL, command: "terminal.fullscreen" },
         Binding { keys: "ctrl-`", command: "terminal.toggle" },
         Binding { keys: "cmd-`", command: "terminal.toggle" },
+        Binding { keys: "ctrl-shift-d", command: "terminal.split" },
+        Binding { keys: "cmd-d", command: "terminal.split" },
+        Binding { keys: "ctrl-shift-o", command: "terminal.splitDown" },
+        Binding { keys: "cmd-shift-d", command: "terminal.splitDown" },
+        Binding { keys: "ctrl-shift-]", command: "terminal.focusNext" },
+        Binding { keys: "cmd-shift-]", command: "terminal.focusNext" },
+        Binding { keys: "ctrl-shift-f", command: "terminal.search" },
         Binding { keys: "ctrl-k", command: "palette.open" },
         Binding { keys: "cmd-k", command: "palette.open" },
         Binding { keys: "escape", command: "palette.close" },
@@ -573,6 +580,14 @@ mod tests {
         assert_eq!(lookup_default("ctrl-n"), Some("thread.new"));
         assert_eq!(lookup_default("cmd-n"), Some("thread.new"));
         assert_eq!(lookup_default("ctrl-f"), Some("find.open"));
+        for (stroke, command) in [
+            ("ctrl-shift-d", "terminal.split"), ("cmd-d", "terminal.split"),
+            ("ctrl-shift-o", "terminal.splitDown"), ("cmd-shift-d", "terminal.splitDown"),
+            ("ctrl-shift-]", "terminal.focusNext"), ("cmd-shift-]", "terminal.focusNext"),
+            ("ctrl-shift-f", "terminal.search"),
+        ] {
+            assert_eq!(lookup_default(stroke), Some(command), "{stroke}");
+        }
         assert_eq!(lookup_default("cmd-s"), Some("composer.stash"));
         assert_eq!(lookup_default("ctrl-shift-enter"), Some("composer.sendAndNew"));
         assert_eq!(lookup_default("ctrl-,"), Some("settings.open"));

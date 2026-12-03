@@ -15,7 +15,8 @@ pub struct ProjectAction {
     pub program: String,
     #[serde(default)]
     pub args: Vec<String>,
-    /// `settle` のとき、スレッド完了に連動して実行する。
+    /// `settle` のとき、スレッド完了に連動して実行する。`terminal` のとき、
+    /// そのフォルダで最初にターミナルを開いたときにタブで起動する。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub when: Option<String>,
 }
@@ -106,8 +107,8 @@ pub fn set_when(project: &Path, id: &str, when: Option<&str>) -> Result<ProjectA
     };
     let value = when.map(str::trim).filter(|s| !s.is_empty()).map(|s| s.to_string());
     if let Some(raw) = &value {
-        if raw != "settle" {
-            return Err("タイミングは settle だけ".into());
+        if !matches!(raw.as_str(), "settle" | "terminal") {
+            return Err("タイミングは settle か terminal".into());
         }
     }
     action.when = value;
@@ -190,7 +191,8 @@ fn launch_spec(project: &ProjectDirectory, action: &ProjectAction, host: HostOs)
     let location = if host == HostOs::Windows { &project.location } else { &Location::Native };
     location::build_launch(location, &CommandSpec {
         program: action.program.clone(), args: action.args.clone(),
-        cwd: Some(project.cwd.to_string_lossy().into_owned()), env: Vec::new(),
+        cwd: Some(project.cwd.to_string_lossy().into_owned()),
+        env: crate::project_ports::project_env(&crate::sys::home_dir(), project),
     }, host).map_err(|err| err.to_string())
 }
 
@@ -213,6 +215,14 @@ pub fn run(project: &ProjectDirectory, id_or_label: &str) -> Result<ActionOutput
         stdout: truncate(&String::from_utf8_lossy(&out.stdout)),
         stderr: truncate(&String::from_utf8_lossy(&out.stderr)),
     })
+}
+
+/// ターミナルのタブで動かす。コマンドが終わるとタブの出力は残り、入力は受け付けない。
+pub fn open_terminal(
+    project: &ProjectDirectory,
+    action: &ProjectAction,
+) -> Result<Box<dyn crate::terminal::ShellIo + Send>, String> {
+    crate::terminal::spawn_command(&launch_spec(project, action, HostOs::current())?)
 }
 
 /// 長時間走らせる用。呼び出し側が Child を保持して止める。

@@ -384,6 +384,7 @@ pub(crate) enum InputField {
     ThreadRename,
     Side,
     Terminal,
+    TerminalSearch,
 }
 
 struct Composition {
@@ -1441,6 +1442,8 @@ impl RootView {
             Some(InputField::SidebarFilter)
         } else if self.focus == Focus::ThreadRename && self.thread_rename.is_some() {
             Some(InputField::ThreadRename)
+        } else if self.focus == Focus::TerminalSearch && self.project_terminals.search.is_some() && self.project_terminal_open() {
+            Some(InputField::TerminalSearch)
         } else if self.focus == Focus::IssueSearch && self.panel_tab() == Some(super::PanelTab::Issue) {
             Some(InputField::IssueSearch)
         } else if self.focus == Focus::DeviceText && self.panel_tab() == Some(super::PanelTab::Devices) {
@@ -1713,6 +1716,7 @@ impl RootView {
             InputField::GithubDraft(key) => self.github.draft(key),
             InputField::SidebarFilter => &self.sidebar_filter.text,
             InputField::ThreadRename => self.thread_rename.as_ref().map_or("", |rename| rename.text.as_str()),
+            InputField::TerminalSearch => self.project_terminals.search.as_ref().map_or("", |search| search.query.as_str()),
             InputField::Side => &self.side.draft,
             InputField::BrowserAddress => &self.right_panel.address,
             InputField::DeviceText => self.right_panel.device_text(),
@@ -1969,6 +1973,7 @@ impl RootView {
                     rename.text = text;
                 }
             }
+            InputField::TerminalSearch => self.set_terminal_search_query(text),
             InputField::Side => self.side.draft = text,
             InputField::Folder | InputField::Model => self.set_picker_query(text),
             InputField::WorkspaceName => {
@@ -2021,6 +2026,7 @@ impl RootView {
             InputField::GithubDraft(key) => self.focus_github_draft(key),
             InputField::SidebarFilter => self.focus = Focus::SidebarFilter,
             InputField::ThreadRename => self.focus = Focus::ThreadRename,
+            InputField::TerminalSearch => self.focus = Focus::TerminalSearch,
             InputField::Side => self.focus = Focus::Side,
             InputField::BrowserAddress => self.focus = Focus::BrowserAddress,
             InputField::DeviceText => self.focus = Focus::DeviceText,

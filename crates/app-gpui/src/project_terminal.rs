@@ -11,13 +11,15 @@ use gpui::{
     Point, ScrollWheelEvent, StrikethroughStyle, TextRun, UnderlineStyle, Window,
 };
 use hisyocode_core::agent::location::{HostOs, Location};
+use hisyocode_core::project_actions::ProjectAction;
 use hisyocode_core::terminal::{
-    spawn_shell, ProjectDirectory, ProjectTerminal, TerminalCursorShape, TerminalFlags, TerminalMode,
+    spawn_shell, ProjectDirectory, ProjectTerminal, SearchOptions, ShellChoice, TerminalCursorShape, TerminalFlags,
+    TerminalLink, TerminalMode,
 };
 use hisyocode_server::agent_rpc::RemoteDirectory;
 use serde::{Deserialize, Serialize};
 
-use super::terminal_worker::{self, Backend, Command, Event, Frame, Grid, Handle, Message, Started, Target};
+use super::terminal_worker::{self, Backend, Command, Event, Frame, Grid, Handle, Mark, Message, Started, Target};
 use super::{terminal_input_field, Focus, InputField, RootView};
 use crate::remote::RemoteAgent;
 use crate::theme::{CONTROL_H, TEXT_XS, Theme, text_units};
@@ -67,6 +69,38 @@ pub(super) struct ProjectTerminals {
     fullscreen: Option<Fullscreen>,
     drag: Option<(String, Pixels, f32)>,
     closing: BTreeSet<usize>,
+    pub(super) search: Option<TermSearch>,
+    menu: Option<TerminalMenu>,
+}
+
+/// 出力の検索バー。開いているタブの出力を探す。
+pub(super) struct TermSearch {
+    tab_id: usize,
+    pub(super) query: String,
+    options: SearchOptions,
+    status: Option<(usize, usize)>,
+    invalid: bool,
+}
+
+/// タブ列の「＋」の隣のメニュー。シェルとフォルダの保存したコマンド。
+struct TerminalMenu {
+    shells: Vec<ShellChoice>,
+    actions: Vec<ProjectAction>,
+    default: Option<String>,
+    loading: bool,
+}
+
+/// フォルダの実行を許可したあとに続ける操作。
+pub(super) enum ActionStart {
+    Resident(String),
+    TerminalTab(String),
+    TerminalPresets,
+}
+
+/// 新しいタブで動かすもの。
+enum TabLaunch {
+    Shell(Option<String>),
+    Action(ProjectAction),
 }
 
 struct Fullscreen {
@@ -86,6 +120,14 @@ struct Panel {
     prefs: PanelPrefs,
     tabs: Vec<Tab>,
     active: usize,
+    split: Option<Split>,
+}
+
+/// 並べて表示する二つ目のタブ。`vertical` は上下、そうでなければ左右。
+struct Split {
+    id: usize,
+    vertical: bool,
+    second: bool,
 }
 
 struct Tab {
@@ -98,6 +140,8 @@ struct Tab {
     selecting: bool,
     wheel_pixels: f32,
     size: Option<(gpui::Size<Pixels>, Pixels)>,
+    hover: Option<(usize, usize)>,
+    wsl: bool,
 }
 
 struct TabStart {
@@ -121,6 +165,8 @@ impl Panel {
             selecting: false,
             wheel_pixels: 0.,
             size: None,
+            hover: None,
+            wsl: false,
         });
         self.active = self.tabs.len() - 1;
         self.open = true;
@@ -128,11 +174,61 @@ impl Panel {
     }
 
     fn remove(&mut self, index: usize) -> Tab {
+        let was_active = index == self.active;
         let tab = self.tabs.remove(index);
         self.active =
             (self.active - usize::from(index < self.active)).min(self.tabs.len().saturating_sub(1));
         self.open = self.open && !self.tabs.is_empty();
+        if let Some(split) = &self.split {
+            let second = self.tabs.iter().position(|tab| tab.id == split.id);
+            match second {
+                Some(second) if was_active => self.active = second,
+                Some(second) if second != self.active => return tab,
+                _ => {}
+            }
+            self.split = None;
+        }
         tab
+    }
+
+    fn split_index(&self) -> Option<usize> {
+        let split = self.split.as_ref()?;
+        self.tabs.iter().position(|tab| tab.id == split.id).filter(|index| *index != self.active)
+    }
+
+    /// 入力が届くタブ。
+    fn focused(&self) -> usize {
+        match (self.split_index(), self.split.as_ref()) {
+            (Some(index), Some(split)) if split.second => index,
+            _ => self.active,
+        }
+    }
+
+    /// 画面に出ているタブ。一つ目が先。
+    fn visible_ids(&self) -> Vec<usize> {
+        let mut ids: Vec<usize> = self.tabs.get(self.active).map(|tab| tab.id).into_iter().collect();
+        ids.extend(self.split_index().map(|index| self.tabs[index].id));
+        ids
+    }
+
+    fn focus(&mut self, id: usize) {
+        if let Some(split) = &mut self.split {
+            split.second = split.id == id;
+        }
+    }
+
+    /// タブ列から選んだタブを、入力の届く側に出す。
+    fn select(&mut self, id: usize) {
+        let Some(index) = self.tabs.iter().position(|tab| tab.id == id) else { return };
+        if self.visible_ids().contains(&id) {
+            self.focus(id);
+        } else if self.split_index().is_some() && self.focused() != self.active {
+            if let Some(split) = &mut self.split {
+                split.id = id;
+            }
+        } else {
+            self.active = index;
+        }
     }
 }
 
@@ -326,7 +422,22 @@ impl RootView {
         if !panel.open {
             return None;
         }
-        Some((panel, panel.tabs.get(panel.active)?))
+        Some((panel, panel.tabs.get(panel.focused())?))
+    }
+
+    /// 画面に出ているタブの id。
+    fn visible_tab_ids(&self) -> Vec<usize> {
+        self.visible_project_terminal().map(|(panel, _)| panel.visible_ids()).unwrap_or_default()
+    }
+
+    /// 画面に出ているタブのうち `id` のもの。並べたタブの入力が届かない側も含む。
+    fn terminal_tab_mut(&mut self, id: usize) -> Option<&mut Tab> {
+        let key = self.terminal_tab_project().ok()?.map(|project| project.key());
+        let panel = self.project_terminals.panel_mut(key.as_deref())?;
+        if !panel.open || !panel.visible_ids().contains(&id) {
+            return None;
+        }
+        panel.tabs.iter_mut().find(|tab| tab.id == id)
     }
 
     pub(crate) fn project_terminal_open(&self) -> bool {
@@ -339,7 +450,8 @@ impl RootView {
         if !panel.open {
             return None;
         }
-        panel.tabs.get_mut(panel.active)
+        let focused = panel.focused();
+        panel.tabs.get_mut(focused)
     }
 
     pub(crate) fn active_login_terminal_ref(&self) -> Option<&LoginTerminal> {
@@ -441,7 +553,7 @@ impl RootView {
             Some(self.project_target()?)
         } else {
             if self.project_terminals.independent.tabs.is_empty() {
-                self.spawn_shell_tab(None)?;
+                self.spawn_shell_tab(None, TabLaunch::Shell(None), None)?;
             }
             None
         };
@@ -475,7 +587,7 @@ impl RootView {
             self.focus_composer();
         } else {
             if panel.tabs.is_empty() {
-                self.spawn_shell_tab(Some(project))?;
+                self.open_project_tabs(project)?;
             } else {
                 panel.open = true;
                 panel.closed_at = None;
@@ -488,7 +600,7 @@ impl RootView {
 
     pub(super) fn add_project_terminal(&mut self) -> Result<(), String> {
         let project = self.terminal_tab_project()?;
-        self.spawn_shell_tab(project)?;
+        self.spawn_shell_tab(project, TabLaunch::Shell(None), None)?;
         self.focus = Focus::Terminal;
         Ok(())
     }
@@ -497,37 +609,138 @@ impl RootView {
     pub(super) fn open_terminal_command(&mut self, command: String) -> Result<(), String> {
         let project = self.terminal_tab_project()?;
         let key = project.as_ref().map(ProjectTarget::key);
-        self.spawn_shell_tab(project)?;
+        self.spawn_shell_tab(project, TabLaunch::Shell(None), None)?;
         self.focus = Focus::Terminal;
-        let panel = match &key {
-            Some(key) => self.project_terminals.projects.get(key),
-            None => Some(&self.project_terminals.independent),
-        };
+        let panel = self.project_terminals.panel(key.as_deref());
         if let Some(tab) = panel.and_then(|panel| panel.tabs.last()) {
             tab.worker.send(Command::Write(format!("{command}\r").into_bytes()));
         }
         Ok(())
     }
 
-    fn spawn_shell_tab(&mut self, project: Option<ProjectTarget>) -> Result<(), String> {
+    /// そのフォルダで最初にターミナルを開いたとき、登録したタブがあればそれを並べ、なければシェルを一つ開く。
+    /// 登録があっても実行を許可していないフォルダでは、シェルを開いたうえで許可を聞く。
+    fn open_project_tabs(&mut self, project: ProjectTarget) -> Result<(), String> {
+        let ProjectTarget::Local(local) = &project else {
+            return self.spawn_shell_tab(Some(project), TabLaunch::Shell(None), None);
+        };
+        let local = local.clone();
+        let home = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
+        let registered = !Self::registered_tabs(&local).is_empty();
+        match hisyocode_core::project_actions::permission(&home, &local) {
+            Ok(Some(true)) if registered => self.open_preset_tabs(local),
+            Ok(None) if registered => {
+                self.spawn_shell_tab(Some(project), TabLaunch::Shell(None), None)?;
+                self.ask_action_permission(local, Some(ActionStart::TerminalPresets));
+                Ok(())
+            }
+            _ => self.spawn_shell_tab(Some(project), TabLaunch::Shell(None), None),
+        }
+    }
+
+    /// 実行タイミングを `terminal` にしたアクション。
+    fn registered_tabs(project: &ProjectDirectory) -> Vec<ProjectAction> {
+        hisyocode_core::project_actions::config_root(project).map(|root| {
+            hisyocode_core::project_actions::for_when(&hisyocode_core::project_actions::load(&root), "terminal")
+        }).unwrap_or_default()
+    }
+
+    /// 登録したタブを並べる。先頭のタブを表に出す。
+    pub(super) fn open_preset_tabs(&mut self, project: ProjectDirectory) -> Result<(), String> {
+        let key = ProjectTarget::Local(project.clone()).key();
+        let before = self.project_terminals.projects.get(&key).map_or(0, |panel| panel.tabs.len());
+        for action in Self::registered_tabs(&project) {
+            self.spawn_shell_tab(Some(ProjectTarget::Local(project.clone())), TabLaunch::Action(action), None)?;
+        }
+        if let Some(panel) = self.project_terminals.projects.get_mut(&key) {
+            panel.active = before.min(panel.tabs.len().saturating_sub(1));
+        }
+        Ok(())
+    }
+
+    /// 許可のあとに、保存したコマンドを新しいタブで動かす。
+    pub(super) fn start_terminal_action(&mut self, project: ProjectDirectory, id: &str) -> Result<(), String> {
+        let root = hisyocode_core::project_actions::config_root(&project)?;
+        let list = hisyocode_core::project_actions::load(&root);
+        let action = hisyocode_core::project_actions::find(&list, id).ok_or("アクションがありません")?.clone();
+        self.spawn_shell_tab(Some(ProjectTarget::Local(project)), TabLaunch::Action(action), None)?;
+        self.focus = Focus::Terminal;
+        Ok(())
+    }
+
+    pub(super) fn split_project_terminal(&mut self, vertical: bool) -> Result<(), String> {
+        let project = self.terminal_tab_project()?;
+        let key = project.as_ref().map(ProjectTarget::key);
+        if !self.project_terminals.panel(key.as_deref()).is_some_and(|panel| panel.open) {
+            return Err("ターミナルを開いてください".into());
+        }
+        self.spawn_shell_tab(project, TabLaunch::Shell(None), Some(vertical))?;
+        self.focus = Focus::Terminal;
+        Ok(())
+    }
+
+    /// 並べたターミナルの間で入力先を移す。
+    pub(super) fn focus_next_terminal_pane(&mut self) -> Result<(), String> {
+        let key = self.terminal_tab_project()?.map(|project| project.key());
+        let panel = self.project_terminals.panel_mut(key.as_deref()).ok_or("ターミナルを開いてください")?;
+        if let (Some(_), Some(split)) = (panel.split_index(), &mut panel.split) {
+            split.second = !split.second;
+        }
+        self.focus = Focus::Terminal;
+        Ok(())
+    }
+
+    fn focus_terminal_pane(&mut self, id: usize) {
+        if let Ok(project) = self.terminal_tab_project() {
+            let key = project.map(|project| project.key());
+            if let Some(panel) = self.project_terminals.panel_mut(key.as_deref()) {
+                panel.focus(id);
+            }
+        }
+    }
+
+    fn spawn_shell_tab(
+        &mut self,
+        project: Option<ProjectTarget>,
+        launch: TabLaunch,
+        split: Option<bool>,
+    ) -> Result<(), String> {
         let key = project.as_ref().map(ProjectTarget::key);
         let id = self.terminal_workers.id();
+        let home = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
+        let project_wsl = HostOs::current() == HostOs::Windows
+            && matches!(&project, Some(ProjectTarget::Local(project)) if matches!(project.location, Location::Wsl { .. }));
         let worker = self.terminal_workers.start(Target::Panel(key.clone(), id), move || {
-            let (choice, cwd) = match project {
-                Some(ProjectTarget::Local(project)) => (project.shell()?, Some(project.cwd)),
-                Some(ProjectTarget::Remote { directory, agent, .. }) => {
-                    let (io, title) = agent.open_terminal(&directory)?;
-                    return Ok((Backend::Project(Box::new(ProjectTerminal::new(io))), Some(Started::Project(title))));
-                }
-                None => hisyocode_core::terminal::home_shell()?,
+            let preferred = match &launch {
+                TabLaunch::Shell(Some(shell)) => Some(shell.clone()),
+                TabLaunch::Shell(None) => hisyocode_core::terminal::default_shell(&home),
+                TabLaunch::Action(_) => None,
             };
-            let io = spawn_shell(&choice, cwd.as_deref(), HostOs::current())?;
+            let mut env = Vec::new();
+            let (choice, cwd) = match (project, &launch) {
+                (Some(ProjectTarget::Local(project)), TabLaunch::Action(action)) => {
+                    let io = hisyocode_core::project_actions::open_terminal(&project, action)?;
+                    return Ok((Backend::Project(Box::new(ProjectTerminal::new(io))), Some(Started::Project(action.label.clone(), project_wsl))));
+                }
+                (Some(ProjectTarget::Local(project)), _) => {
+                    env = hisyocode_core::project_ports::project_env(&home, &project);
+                    (project.shell_with(preferred.as_deref())?, Some(project.cwd))
+                }
+                (Some(ProjectTarget::Remote { directory, agent, .. }), _) => {
+                    let (io, title) = agent.open_terminal(&directory)?;
+                    return Ok((Backend::Project(Box::new(ProjectTerminal::new(io))), Some(Started::Project(title, false))));
+                }
+                (None, TabLaunch::Action(_)) => return Err("フォルダを選んでください".into()),
+                (None, _) => hisyocode_core::terminal::home_shell(preferred.as_deref())?,
+            };
+            let io = spawn_shell(&choice, cwd.as_deref(), HostOs::current(), &env)?;
+            let wsl = HostOs::current() == HostOs::Windows && matches!(choice.location, Location::Wsl { .. });
             let title = if matches!(choice.location, Location::Wsl { .. }) {
                 choice.label
             } else {
                 choice.id
             };
-            Ok((Backend::Project(Box::new(ProjectTerminal::new(io))), Some(Started::Project(title))))
+            Ok((Backend::Project(Box::new(ProjectTerminal::new(io))), Some(Started::Project(title, wsl))))
         })?;
         let panel = match key {
             Some(key) => self.project_terminals.projects.entry(key).or_default(),
@@ -538,7 +751,12 @@ impl RootView {
             open: panel.open,
             focus: self.focus,
         };
+        let previous = (!panel.tabs.is_empty()).then_some(panel.active);
         panel.push(id, worker, String::new(), Some(starting));
+        if let (Some(vertical), Some(previous)) = (split, previous) {
+            panel.active = previous;
+            panel.split = Some(Split { id, vertical, second: true });
+        }
         Ok(())
     }
 
@@ -578,7 +796,7 @@ impl RootView {
         let changed = self.drain_terminal_updates(|text| {
             cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
         });
-        if !self.desktop_services || self.unread.focused {
+        if !self.desktop_services || self.unread.focused || !self.visible_tab_ids().is_empty() {
             self.request_terminal_frames();
         }
         changed
@@ -594,8 +812,10 @@ impl RootView {
 
     fn request_terminal_frames(&mut self) {
         if !self.settings.open && !self.usage_page.open {
-            if let Some(tab) = self.visible_project_tab_mut() {
-                tab.worker.draw();
+            for id in self.visible_tab_ids() {
+                if let Some(tab) = self.terminal_tab_mut(id) {
+                    tab.worker.draw();
+                }
             }
         }
         if let Some(terminal) = self.active_login_terminal_mut() {
@@ -629,7 +849,7 @@ impl RootView {
                     }
                     return false;
                 }
-                let visible = self.visible_project_terminal().is_some_and(|(_, tab)| tab.id == id);
+                let visible = self.visible_tab_ids().contains(&id);
                 let Some(panel) = self.project_terminals.panel_mut(key.as_deref()) else {
                     return false;
                 };
@@ -638,9 +858,11 @@ impl RootView {
                 };
                 let tab = &mut panel.tabs[index];
                 match message.event {
-                    Event::Started(Started::Project(title)) => {
+                    Event::Started(Started::Project(title, wsl)) => {
                         tab.title = title;
+                        tab.wsl = wsl;
                         tab.starting = None;
+                        tab.worker.draw();
                     }
                     Event::StartFailed(error) => {
                         let was_active = panel.active == index;
@@ -657,7 +879,7 @@ impl RootView {
                         if visible && !panel.open {
                             self.leave_fullscreen_terminal();
                         }
-                        self.fill.announce(hisyocode_core::announce::error(&error));
+                        self.fill.announce(hisyocode_core::announce::error(error.lines().next().unwrap_or(&error)));
                         self.last_error = Some(error);
                     }
                     Event::Frame(frame) => {
@@ -674,6 +896,16 @@ impl RootView {
                         return false;
                     }
                     Event::Excerpt(result) if visible => return self.finish_terminal_excerpt(result),
+                    Event::Search { status, invalid } => {
+                        let Some(search) = self.project_terminals.search.as_mut().filter(|search| search.tab_id == id) else {
+                            return false;
+                        };
+                        search.status = status;
+                        search.invalid = invalid;
+                    }
+                    Event::Link(link) if visible => {
+                        self.open_terminal_link(link);
+                    }
                     _ => return false,
                 }
                 true
@@ -716,7 +948,7 @@ impl RootView {
                         if self.focus == Focus::LoginTerminal {
                             self.focus = pending.previous_focus;
                         }
-                        self.fill.announce(hisyocode_core::announce::error(&error));
+                        self.fill.announce(hisyocode_core::announce::error(error.lines().next().unwrap_or(&error)));
                         self.last_error = Some(error);
                     }
                     Event::Frame(frame) if visible => {
@@ -771,29 +1003,37 @@ impl RootView {
         if !panel.open {
             return;
         }
-        let Some(tab) = panel.tabs.get_mut(panel.active) else {
-            return;
-        };
-        let theme = Theme::current();
-        let colors = (theme.fg[0], theme.log);
         let rem = window.rem_size();
-        let width = px(chat_width) - crate::theme::SP_3 * 2.;
-        let height = if fullscreen {
+        let area_height = if fullscreen {
             window.viewport_size().height
         } else {
             px(panel.prefs.height.clamp(MIN_HEIGHT, max_height(window)) - RESIZE_HANDLE_HEIGHT)
-        } - CONTROL_H.to_pixels(rem) - crate::theme::SP_2;
+        } - CONTROL_H.to_pixels(rem);
+        let divider = px(1.);
+        let ids = panel.visible_ids();
+        let vertical = ids.len() == 2 && panel.split.as_ref().is_some_and(|split| split.vertical);
+        let (pane_width, pane_height) = match (ids.len(), vertical) {
+            (2, true) => (px(chat_width), (area_height - divider) / 2.),
+            (2, false) => ((px(chat_width) - divider) / 2., area_height),
+            _ => (px(chat_width), area_height),
+        };
+        let width = pane_width - crate::theme::SP_3 * 2.;
+        let height = pane_height - crate::theme::SP_2;
+        let theme = Theme::current();
+        let colors = (theme.fg[0], theme.log);
         let layout = (size(width, height), rem);
-        let new_size = (width > px(0.) && tab.size != Some(layout)).then(|| {
-            let cell = cell_size(window);
-            let cols = (width / cell.width).floor().clamp(2., 32767.) as u16;
-            let rows = (height / cell.height).floor().clamp(1., 32767.) as u16;
-            tab.size = Some(layout);
-            (cols, rows, f32::from(cell.width).round() as u16, f32::from(cell.height).round() as u16)
-        });
-        if new_size.is_some() || tab.colors != Some(colors) {
-            tab.colors = Some(colors);
-            tab.worker.send(Command::Layout { colors, size: new_size });
+        for tab in panel.tabs.iter_mut().filter(|tab| ids.contains(&tab.id)) {
+            let new_size = (width > px(0.) && tab.size != Some(layout)).then(|| {
+                let cell = cell_size(window);
+                let cols = (width / cell.width).floor().clamp(2., 32767.) as u16;
+                let rows = (height / cell.height).floor().clamp(1., 32767.) as u16;
+                tab.size = Some(layout);
+                (cols, rows, f32::from(cell.width).round() as u16, f32::from(cell.height).round() as u16)
+            });
+            if new_size.is_some() || tab.colors != Some(colors) {
+                tab.colors = Some(colors);
+                tab.worker.send(Command::Layout { colors, size: new_size });
+            }
         }
     }
 
@@ -873,6 +1113,8 @@ impl RootView {
         let drawer_height = px(height);
         let motion_revision = panel.motion_revision;
         let closing = visible.is_none();
+        let visible_ids = panel.visible_ids();
+        let menu_open = self.project_terminals.menu.is_some();
 
         let body = div()
             .id("project-terminal")
@@ -915,7 +1157,7 @@ impl RootView {
                     .border_color(rgb(theme.line))
                     .child({
                         let tabs = crate::ui::tabs("terminal-tabs", theme);
-                        tabs.row(panel.tabs.iter().enumerate().map(|(index, tab)| {
+                        tabs.row(panel.tabs.iter().map(|tab| {
                                 let key = key.clone();
                                 let close_key = key.clone();
                                 let tab_id = tab.id;
@@ -931,7 +1173,7 @@ impl RootView {
                                     .child(tabs.item(
                                         ("terminal-select", tab.id),
                                         tab.title.clone(),
-                                        panel.active == index,
+                                        visible_ids.contains(&tab.id),
                                         true,
                                     )
                                             .on_click(cx.listener(
@@ -940,12 +1182,9 @@ impl RootView {
                                                         .project_terminals
                                                         .panel_mut(key.as_deref())
                                                     {
-                                                        if let Some(index) = panel
-                                                            .tabs
-                                                            .iter()
-                                                            .position(|item| item.id == tab_id)
-                                                        {
-                                                            panel.active = index;
+                                                        if panel.tabs.iter().any(|item| item.id == tab_id) {
+                                                            panel.select(tab_id);
+                                                            this.project_terminals.menu = None;
                                                             this.focus = Focus::Terminal;
                                                             this.ensure_focus(cx).focus(window);
                                                             cx.notify();
@@ -1004,6 +1243,7 @@ impl RootView {
                             }),
                         ),
                     )
+                    .child(self.render_terminal_menu(menu_open, theme, cx))
                     .child(div().flex_1())
                     .when(!fullscreen, |bar| bar.child(crate::ui::icon_button(
                         "terminal-cite", crate::ui::Icon::Copy, "会話に貼る",
@@ -1029,7 +1269,8 @@ impl RootView {
                             })),
                     )),
             )
-            .child(self.render_terminal_grid(tab, window, cx));
+            .when_some(self.last_error.clone().filter(|_| fullscreen), |body, error| body.child(self.render_terminal_error(error, theme, cx)))
+            .child(self.render_terminal_panes(panel, tab.id, window, cx));
         if crate::theme::reduce_motion(cx) || !window.is_window_active() {
             body.into_any_element()
         } else {
@@ -1063,13 +1304,25 @@ impl RootView {
         }
     }
 
-    fn render_terminal_grid(&self, tab: &Tab, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_terminal_grid(
+        &self,
+        tab: &Tab,
+        pane_focused: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let theme = Theme::current();
         let cell = cell_size(window);
         let cursor_col = tab.grid.style.map_or(0, |style| style.cursor.col);
         let cursor_row = tab.grid.style.map_or(0, |style| style.cursor.row.max(0));
         let tab_id = tab.id;
-        let focused = self.focus == Focus::Terminal && window.is_window_active();
+        let remote_terminal = self.terminal_remote();
+        let active = window.is_window_active();
+        static LAST_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+        if LAST_ACTIVE.swap(active, std::sync::atomic::Ordering::Relaxed) != active {
+            hisyocode_core::dlog::kv("terminal.window_active", &[("active", if active { "true" } else { "false" })]);
+        }
+        let focused = pane_focused && self.focus == Focus::Terminal && active;
         let bounds = Rc::new(Cell::new(Bounds::default()));
         let prepaint_bounds = bounds.clone();
         let mouse_down_bounds = bounds.clone();
@@ -1090,10 +1343,23 @@ impl RootView {
             .id(("terminal-grid", tab.id))
             .debug_selector(|| "terminal-grid".into())
             .cursor(CursorStyle::IBeam)
+            .can_drop(move |value, _, _| !remote_terminal && value.downcast_ref::<gpui::ExternalPaths>().is_some())
+            .drag_over::<gpui::ExternalPaths>(move |style, _, _, _| style.border_1().border_color(rgb(theme.ring)))
+            .on_drop(cx.listener(move |this, paths: &gpui::ExternalPaths, window, cx| {
+                this.drop_into_terminal(tab_id, paths.paths());
+                this.focus = Focus::Terminal;
+                this.ensure_focus(cx).focus(window);
+                cx.notify();
+            }))
             .on_any_mouse_down(cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                if let Some(tab) = this.visible_project_tab_mut().filter(|tab| tab.id == tab_id) {
+                if this.terminal_tab_mut(tab_id).is_some() {
+                    this.focus_terminal_pane(tab_id);
+                    this.project_terminals.menu = None;
+                    let Some(tab) = this.terminal_tab_mut(tab_id) else { return };
                     let (row, col, right) = mouse_cell(event.position, mouse_down_bounds.get(), cell);
-                    if reporting {
+                    if event.button == MouseButton::Left && event.modifiers.secondary() && !reporting {
+                        tab.worker.send(Command::OpenLink(row, col));
+                    } else if reporting {
                         if let Some(button) = mouse_button(event.button) {
                             tab.report_mouse(mouse, button, false, event.modifiers, row, col);
                         }
@@ -1107,7 +1373,7 @@ impl RootView {
                 }
             }))
             .when(reporting, |grid| grid.capture_any_mouse_up(cx.listener(move |this, event: &gpui::MouseUpEvent, _, _| {
-                if let Some(tab) = this.visible_project_tab_mut().filter(|tab| tab.id == tab_id) {
+                if let Some(tab) = this.terminal_tab_mut(tab_id) {
                     if let Some(button) = mouse_button(event.button) {
                         let (row, col, _) = mouse_cell(event.position, mouse_up_bounds.get(), cell);
                         tab.report_mouse(mouse, button, true, event.modifiers, row, col);
@@ -1115,7 +1381,7 @@ impl RootView {
                 }
             })))
             .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, _| {
-                if let Some(tab) = this.visible_project_tab_mut().filter(|tab| tab.id == tab_id) {
+                if let Some(tab) = this.terminal_tab_mut(tab_id) {
                     if mouse.contains(TerminalMode::MOUSE_MOTION)
                         || (mouse.contains(TerminalMode::MOUSE_DRAG) && event.pressed_button.is_some())
                     {
@@ -1126,10 +1392,18 @@ impl RootView {
                         let (row, col, right) = mouse_cell(event.position, bounds.get(), cell);
                         tab.worker.send(Command::Select(row, col, right, true));
                     }
+                    let hover = (event.modifiers.secondary() && !reporting).then(|| {
+                        let (row, col, _) = mouse_cell(event.position, bounds.get(), cell);
+                        (row, col)
+                    });
+                    if tab.hover != hover {
+                        tab.hover = hover;
+                        tab.worker.send(Command::Hover(hover));
+                    }
                 }
             }))
             .on_scroll_wheel(cx.listener(move |this, event: &ScrollWheelEvent, _, cx| {
-                if let Some(tab) = this.visible_project_tab_mut().filter(|tab| tab.id == tab_id) {
+                if let Some(tab) = this.terminal_tab_mut(tab_id) {
                     let row_height = f32::from(cell.height);
                     tab.wheel_pixels += f32::from(event.delta.pixel_delta(cell.height).y);
                     let lines = (tab.wheel_pixels / row_height) as i32;
@@ -1152,13 +1426,13 @@ impl RootView {
                 },
                 move |bounds, (), window, cx| {
                     entity.update(cx, |root, cx| {
-                        if let Some((_, tab)) = root.visible_project_terminal().filter(|(_, tab)| tab.id == tab_id) {
+                        if let Some(tab) = root.visible_tab(tab_id) {
                             paint_grid(&tab.grid, theme, focused, bounds, cell, window, cx);
                         }
                     });
                 },
             ).size_full())
-            .when(self.focus == Focus::Terminal, |body| {
+            .when(self.focus == Focus::Terminal && pane_focused, |body| {
                 let composing = self.is_composing();
                 let cursor_x = cell.width * cursor_col as f32;
                 let bounds_w = prepaint_bounds.get().size.width;
@@ -1190,6 +1464,519 @@ impl RootView {
                 )
             })
     }
+
+    /// 画面に出ているタブ。二つあるときは区切り線を挟んで並べる。
+    fn render_terminal_panes(
+        &self,
+        panel: &Panel,
+        focused_id: usize,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let theme = Theme::current();
+        let ids = panel.visible_ids();
+        let vertical = ids.len() == 2 && panel.split.as_ref().is_some_and(|split| split.vertical);
+        let search = self.project_terminals.search.as_ref().filter(|search| ids.contains(&search.tab_id));
+        let mut area = div()
+            .flex()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .relative()
+            .when(vertical, |area| area.flex_col());
+        for (index, id) in ids.iter().enumerate() {
+            let Some(tab) = panel.tabs.iter().find(|tab| tab.id == *id) else { continue };
+            if index > 0 {
+                area = area.child(div().flex_shrink_0().bg(rgb(theme.line)).when(vertical, |bar| bar.h(px(1.)).w_full())
+                    .when(!vertical, |bar| bar.w(px(1.)).h_full()));
+            }
+            area = area.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .child(self.render_terminal_grid(tab, *id == focused_id, window, cx)),
+            );
+        }
+        area.when_some(search, |area, search| area.child(self.render_terminal_search(search, theme, cx)))
+            .into_any_element()
+    }
+
+    /// 全画面では会話のエラー欄が出ないので、ターミナルの上に同じ形で出す。
+    fn render_terminal_error(&self, error: String, theme: Theme, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let (message, detail) = error.split_once('\n').unwrap_or((error.as_str(), error.as_str()));
+        let has_detail = message != detail;
+        let expanded = self.expanded_error.as_ref() == Some(&error);
+        let key = error.clone();
+        div().flex().flex_col().flex_shrink_0().mx(crate::theme::SP_3).mt(crate::theme::SP_2)
+            .child(
+                crate::ui::error_banner_shell(theme)
+                    .id("terminal-error")
+                    .child(div().flex_1().min_w_0().child(message.to_owned()))
+                    .when(has_detail, |banner| banner.child(
+                        crate::ui::compact_button("terminal-error-details", "詳細", crate::ui::ButtonVariant::Ghost, expanded, true, theme)
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.expanded_error = (!expanded).then(|| key.clone());
+                                cx.notify();
+                            })),
+                    ))
+                    .child(crate::ui::icon_close_button("terminal-error-close", "エラーを閉じる", theme)
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.last_error = None;
+                            this.expanded_error = None;
+                            cx.notify();
+                        }))),
+            )
+            .when(has_detail && expanded, |banner| banner.child(crate::ui::error_banner_details(detail.to_owned(), theme)))
+            .into_any_element()
+    }
+
+    fn visible_tab(&self, id: usize) -> Option<&Tab> {
+        let (panel, _) = self.visible_project_terminal()?;
+        panel.visible_ids().contains(&id).then(|| panel.tabs.iter().find(|tab| tab.id == id)).flatten()
+    }
+}
+
+impl RootView {
+    /// タブ列のメニューを開閉する。シェルとコマンドの一覧は裏で読む。
+    pub(super) fn toggle_terminal_menu(&mut self, cx: &mut Context<Self>) {
+        if self.project_terminals.menu.take().is_some() {
+            return;
+        }
+        let target = self.terminal_tab_project().ok().flatten();
+        let home = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
+        self.project_terminals.menu = Some(TerminalMenu {
+            shells: Vec::new(),
+            actions: Vec::new(),
+            default: hisyocode_core::terminal::default_shell(&home),
+            loading: true,
+        });
+        cx.spawn(async move |this, cx| {
+            let (shells, actions, fallback) = cx.background_spawn(async move {
+                let fallback = target.is_none()
+                    .then(|| hisyocode_core::terminal::home_shell(None).ok().map(|(shell, _)| shell.id))
+                    .flatten();
+                let (shells, actions) = match target {
+                    Some(ProjectTarget::Local(project)) => (
+                        project.shells().unwrap_or_default(),
+                        hisyocode_core::project_actions::config_root(&project)
+                            .map(|root| hisyocode_core::project_actions::load(&root).actions)
+                            .unwrap_or_default(),
+                    ),
+                    Some(ProjectTarget::Remote { .. }) => (Vec::new(), Vec::new()),
+                    None => (hisyocode_core::terminal::home_shells(), Vec::new()),
+                };
+                (shells, actions, fallback)
+            }).await;
+            let _ = this.update(cx, |root, cx| {
+                if let Some(menu) = &mut root.project_terminals.menu {
+                    menu.shells = shells;
+                    menu.actions = actions;
+                    menu.default = menu.default.take().or(fallback);
+                    menu.loading = false;
+                    cx.notify();
+                }
+            });
+        }).detach();
+    }
+
+    fn open_shell_tab(&mut self, shell: String) -> Result<(), String> {
+        let project = self.terminal_tab_project()?;
+        self.spawn_shell_tab(project, TabLaunch::Shell(Some(shell)), None)?;
+        self.focus = Focus::Terminal;
+        Ok(())
+    }
+
+    fn set_default_terminal_shell(&mut self, shell: String) -> Result<(), String> {
+        let home = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
+        let saved = shell.clone();
+        self.save_state_file("preferences.terminal.shell", move || hisyocode_core::terminal::set_default_shell(&home, &saved))?;
+        if let Some(menu) = &mut self.project_terminals.menu {
+            menu.default = Some(shell);
+        }
+        Ok(())
+    }
+
+    /// 保存したコマンドを新しいタブで動かす。フォルダの実行を許可していないときは先に確認する。
+    fn run_terminal_action(&mut self, action: ProjectAction) -> Result<(), String> {
+        let project = self.terminal_tab_project()?;
+        let Some(ProjectTarget::Local(local)) = &project else {
+            return Err("この PC のフォルダを選んでください".into());
+        };
+        let home = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
+        match hisyocode_core::project_actions::permission(&home, local)? {
+            Some(true) => {
+                self.spawn_shell_tab(project, TabLaunch::Action(action), None)?;
+                self.focus = Focus::Terminal;
+                Ok(())
+            }
+            None => {
+                let (local, id) = (local.clone(), action.id);
+                self.ask_action_permission(local, Some(ActionStart::TerminalTab(id)));
+                Ok(())
+            }
+            Some(false) => Err("設定の「プロジェクト」でこのフォルダを許可してください".into()),
+        }
+    }
+
+    fn render_terminal_menu(&self, open: bool, theme: Theme, cx: &mut Context<Self>) -> gpui::AnyElement {
+        use crate::ui::{self, ButtonVariant, Icon};
+
+        let button = ui::icon_button("terminal-menu", Icon::ChevronDown, "シェルとコマンド", ButtonVariant::Ghost, open, true, theme)
+            .relative()
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.toggle_terminal_menu(cx);
+                cx.notify();
+            }));
+        let Some(menu) = self.project_terminals.menu.as_ref().filter(|_| open) else {
+            return button.into_any_element();
+        };
+        let divider = || div().h(px(1.)).my(crate::theme::SP_1).bg(rgb(theme.line));
+        let effective = menu.default.clone().or_else(|| menu.shells.first().map(|shell| shell.id.clone()));
+        let shells = menu.shells.iter().enumerate().map(|(index, shell)| {
+            let (open_id, default_id) = (shell.id.clone(), shell.id.clone());
+            let is_default = effective.as_deref() == Some(shell.id.as_str());
+            div().flex().items_center().gap_1()
+                .child(ui::menu_row(("terminal-shell", index), None, shell.label.clone(), false, true, theme)
+                    .flex_1().min_w_0()
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.project_terminals.menu = None;
+                        this.last_error = this.open_shell_tab(open_id.clone()).err();
+                        this.ensure_focus(cx).focus(window);
+                        cx.notify();
+                    })))
+                .child(ui::icon_button(
+                    ("terminal-shell-default", index),
+                    if is_default { Icon::StarFilled } else { Icon::Star },
+                    if is_default { "既定のシェル" } else { "既定にする" },
+                    ButtonVariant::Ghost, is_default, true, theme,
+                ).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.last_error = this.set_default_terminal_shell(default_id.clone()).err();
+                    cx.notify();
+                })))
+                .into_any_element()
+        });
+        let split = |id: &'static str, label: String, vertical: bool| {
+            ui::menu_row(id, None, label, false, true, theme)
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.project_terminals.menu = None;
+                    this.last_error = this.split_project_terminal(vertical).err();
+                    this.ensure_focus(cx).focus(window);
+                    cx.notify();
+                }))
+                .into_any_element()
+        };
+        let rows = shells
+            .chain([divider().into_any_element()])
+            .chain([
+                split("terminal-split-right", format!("左右に分割  {}", if cfg!(target_os = "macos") { crate::keys::plus("D") } else { crate::keys::plus_shift("D") }), false),
+                split("terminal-split-down", format!("上下に分割  {}", if cfg!(target_os = "macos") { crate::keys::plus_shift("D") } else { crate::keys::plus_shift("O") }), true),
+            ])
+            .chain((!menu.actions.is_empty()).then(|| divider().into_any_element()))
+            .chain(menu.actions.iter().enumerate().map(|(index, action)| {
+                let action = action.clone();
+                ui::menu_row(("terminal-action", index), None, action.label.clone(), false, true, theme)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.project_terminals.menu = None;
+                        this.last_error = this.run_terminal_action(action.clone()).err();
+                        this.ensure_focus(cx).focus(window);
+                        cx.notify();
+                    }))
+                    .into_any_element()
+            }));
+        button.child(ui::trigger_popover(
+            gpui::Corner::TopLeft,
+            ui::popover_surface(theme).id("terminal-menu-surface")
+                .w(crate::theme::MENU_W_MIN).p(crate::theme::SP_1)
+                .flex().flex_col().overflow_y_scroll()
+                .children(rows),
+            None,
+        )).into_any_element()
+    }
+
+    /// 出力の検索を開く。開いているタブの検索語を引き継ぐ。
+    pub(super) fn open_terminal_search(&mut self) -> Result<(), String> {
+        let id = self.visible_project_terminal().map(|(_, tab)| tab.id).ok_or("ターミナルを開いてください")?;
+        let stale = self.project_terminals.search.as_ref().filter(|search| search.tab_id != id).map(|search| search.tab_id);
+        if let Some(old) = stale {
+            if let Some(tab) = self.terminal_tab_mut(old) {
+                tab.worker.send(Command::SearchClear);
+            }
+            self.project_terminals.search = None;
+        }
+        let search = self.project_terminals.search.get_or_insert_with(|| TermSearch {
+            tab_id: id,
+            query: String::new(),
+            options: SearchOptions::default(),
+            status: None,
+            invalid: false,
+        });
+        let (query, options) = (search.query.clone(), search.options);
+        if !query.is_empty() {
+            if let Some(tab) = self.terminal_tab_mut(id) {
+                tab.worker.send(Command::Search(query, options));
+            }
+        }
+        self.focus = Focus::TerminalSearch;
+        Ok(())
+    }
+
+    pub(super) fn close_terminal_search(&mut self) {
+        if let Some(search) = self.project_terminals.search.take() {
+            if let Some(tab) = self.terminal_tab_mut(search.tab_id) {
+                tab.worker.send(Command::SearchClear);
+            }
+        }
+        if self.focus == Focus::TerminalSearch {
+            self.focus = Focus::Terminal;
+        }
+    }
+
+    pub(super) fn set_terminal_search_query(&mut self, query: String) {
+        let Some(search) = &mut self.project_terminals.search else { return };
+        search.query = query.clone();
+        let (id, options) = (search.tab_id, search.options);
+        if query.is_empty() {
+            search.status = None;
+            search.invalid = false;
+        }
+        if let Some(tab) = self.terminal_tab_mut(id) {
+            tab.worker.send(Command::Search(query, options));
+        }
+    }
+
+    fn toggle_terminal_search_option(&mut self, regex: bool) {
+        let Some(search) = &mut self.project_terminals.search else { return };
+        if regex {
+            search.options.regex = !search.options.regex;
+        } else {
+            search.options.case_sensitive = !search.options.case_sensitive;
+        }
+        let query = search.query.clone();
+        self.set_terminal_search_query(query);
+    }
+
+    fn step_terminal_search(&mut self, forward: bool) {
+        let Some(id) = self.project_terminals.search.as_ref().map(|search| search.tab_id) else { return };
+        if let Some(tab) = self.terminal_tab_mut(id) {
+            tab.worker.send(Command::SearchStep(forward));
+        }
+    }
+
+    /// 検索欄にフォーカスがあるときのキー。ほかのキーは入力欄が受ける。
+    /// ターミナルを操作中だけ効く、分割・検索のキー。
+    pub(super) fn terminal_shortcut(&self, stroke: &str) -> Option<String> {
+        if !(self.fullscreen_terminal() || self.terminal_input_focused()) {
+            return None;
+        }
+        let command = self.lookup_key(stroke)?;
+        match command.as_str() {
+            command if is_terminal_only(command) => Some(command.to_owned()),
+            "find.open" if stroke == "cmd-f" => Some("terminal.search".into()),
+            _ => None,
+        }
+    }
+
+    pub(super) fn terminal_search_key(&mut self, key: &str) -> Option<Result<(), String>> {
+        if self.focus != Focus::TerminalSearch || self.project_terminals.search.is_none() {
+            return None;
+        }
+        match key {
+            "enter" | "f3" => self.step_terminal_search(true),
+            "shift-enter" | "shift-f3" => self.step_terminal_search(false),
+            "escape" => self.close_terminal_search(),
+            "backspace" => {
+                let mut query = self.project_terminals.search.as_ref().map(|search| search.query.clone()).unwrap_or_default();
+                query.pop();
+                self.set_terminal_search_query(query);
+            }
+            _ => return None,
+        }
+        Some(Ok(()))
+    }
+
+    fn render_terminal_search(&self, search: &TermSearch, theme: Theme, cx: &mut Context<Self>) -> gpui::AnyElement {
+        use crate::ui::{self, ButtonVariant, Icon};
+
+        let focused = self.focus == Focus::TerminalSearch;
+        let status = if search.invalid {
+            Some(("正規表現が正しくありません".to_owned(), theme.danger))
+        } else {
+            (!search.query.is_empty()).then(|| {
+                let (current, total) = search.status.unwrap_or((0, 0));
+                (format!("{current}/{total}"), theme.fg[1])
+            })
+        };
+        let case_button = ui::compact_button("terminal-search-case", "Aa", ButtonVariant::Ghost, search.options.case_sensitive, true, theme)
+            .font_family(crate::theme::font_mono())
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                this.toggle_terminal_search_option(false);
+                this.focus = Focus::TerminalSearch;
+                this.ensure_focus(cx).focus(window);
+                cx.notify();
+            }));
+        let regex_button = ui::compact_button("terminal-search-regex", ".*", ButtonVariant::Ghost, search.options.regex, true, theme)
+            .font_family(crate::theme::font_mono())
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                this.toggle_terminal_search_option(true);
+                this.focus = Focus::TerminalSearch;
+                this.ensure_focus(cx).focus(window);
+                cx.notify();
+            }));
+        let previous = ui::icon_button("terminal-search-prev", Icon::ArrowUp, "前の一致", ButtonVariant::Ghost, false, true, theme)
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.step_terminal_search(false);
+                cx.notify();
+            }));
+        let next = ui::icon_button("terminal-search-next", Icon::ArrowDown, "次の一致", ButtonVariant::Ghost, false, true, theme)
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.step_terminal_search(true);
+                cx.notify();
+            }));
+        ui::popover_surface(theme)
+            .id("terminal-search")
+            .debug_selector(|| "terminal-search".into())
+            .absolute()
+            .top(crate::theme::SP_2)
+            .right(crate::theme::SP_4)
+            .flex()
+            .items_center()
+            .gap_1()
+            .p(crate::theme::SP_1)
+            .child(
+                ui::input_shell("terminal-search-field", focused, true, theme)
+                    .flex()
+                    .items_center()
+                    .w(px(200.))
+                    .h(crate::theme::CONTROL_SM_H)
+                    .px(crate::theme::SP_2)
+                    .child(super::input_field(
+                        &self.text_input, InputField::TerminalSearch, &search.query, "検索", cx,
+                    ).flex_1().min_w_0())
+                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                        this.focus = Focus::TerminalSearch;
+                        this.ensure_focus(cx).focus(window);
+                        cx.notify();
+                    })),
+            )
+            .children(status.map(|(text, color)| {
+                div().flex_shrink_0().px_1().text_size(TEXT_XS).text_color(rgb(color)).child(text)
+            }))
+            .child(case_button)
+            .child(regex_button)
+            .child(previous)
+            .child(next)
+            .child(ui::icon_close_button("terminal-search-close", "検索を閉じる", theme)
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.close_terminal_search();
+                    this.ensure_focus(cx).focus(window);
+                    cx.notify();
+                })))
+            .into_any_element()
+    }
+
+    /// 端末に出た URL はブラウザ、パスはプレビューで開く。
+    fn open_terminal_link(&mut self, link: TerminalLink) {
+        let result = match link {
+            TerminalLink::Url(url) => hisyocode_core::sys::open_url(&url),
+            TerminalLink::Path { path, line } => {
+                let (cwd, location) = match self.terminal_tab_project() {
+                    Ok(Some(ProjectTarget::Local(project))) => (Some(project.cwd), project.location),
+                    _ => (None, Location::Native),
+                };
+                self.leave_fullscreen_terminal();
+                self.open_transcript_file(&path, line, cwd.as_deref(), &location)
+            }
+        };
+        self.last_error = result.err();
+    }
+
+    /// 落としたファイルや画像のパスを、動いているプログラムへ入力する。
+    fn drop_into_terminal(&mut self, id: usize, paths: &[std::path::PathBuf]) {
+        if self.terminal_remote() {
+            self.last_error = Some("つないだ PC のターミナルにはファイルを渡せませんでした".into());
+            return;
+        }
+        let Some(tab) = self.terminal_tab_mut(id) else { return };
+        let text = paths.iter().map(|path| terminal_path_text(path, tab.wsl)).collect::<Vec<_>>().join(" ");
+        if !text.is_empty() {
+            tab.worker.send(Command::Paste(text));
+        }
+        self.focus_terminal_pane(id);
+    }
+
+    /// 貼り付け。文字があれば文字を、画像だけなら保存してパスを入力する。
+    pub(super) fn paste_terminal_clipboard(&mut self, cx: &mut Context<Self>) {
+        let Some(item) = cx.read_from_clipboard() else { return };
+        if let Some(text) = item.text() {
+            self.paste_project_terminal(text);
+            return;
+        }
+        let Some((id, wsl)) = self.visible_project_terminal().map(|(_, tab)| (tab.id, tab.wsl)) else { return };
+        let home = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
+        let image = item.into_entries().find_map(|entry| match entry {
+            gpui::ClipboardEntry::Image(image) => Some(image),
+            _ => None,
+        });
+        let Some(image) = image else { return };
+        if self.terminal_remote() {
+            self.last_error = Some("つないだ PC のターミナルにはファイルを渡せませんでした".into());
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let saved = cx.background_spawn(async move {
+                crate::composer::Attachment::save_image(&home, image.format, image.bytes, true)
+            }).await;
+            let _ = this.update(cx, |root, cx| {
+                match saved {
+                    Ok(attachment) => {
+                        if let Some(tab) = root.terminal_tab_mut(id) {
+                            tab.worker.send(Command::Paste(terminal_path_text(&attachment.path, wsl)));
+                        }
+                    }
+                    Err(error) => root.last_error = Some(error),
+                }
+                cx.notify();
+            });
+        }).detach();
+    }
+}
+
+/// ターミナルを操作中だけキーで動かす command。パレットからは常に呼べる。
+pub(super) fn is_terminal_only(command: &str) -> bool {
+    matches!(command, "terminal.split" | "terminal.splitDown" | "terminal.focusNext" | "terminal.search")
+}
+
+/// シェルへそのまま渡せる形にしたパス。WSL のタブでは Linux のパスに直す。
+fn terminal_path_text(path: &Path, wsl: bool) -> String {
+    let raw = path.to_string_lossy().into_owned();
+    let quote = |text: &str| {
+        if text.chars().all(|ch| ch.is_ascii_alphanumeric() || "/._-~:@%+=,".contains(ch)) {
+            text.to_owned()
+        } else {
+            format!("'{}'", text.replace('\'', "'\\''"))
+        }
+    };
+    if HostOs::current() != HostOs::Windows {
+        return quote(&raw);
+    }
+    if wsl {
+        if let Some((_, linux)) = hisyocode_core::agent::location::unc_linux(&raw) {
+            return quote(&linux);
+        }
+        let mut chars = raw.chars();
+        if let (Some(drive), Some(':'), Some('\\' | '/')) = (chars.next(), chars.next(), chars.next()) {
+            let rest: String = raw[3..].replace('\\', "/");
+            return quote(&format!("/mnt/{}/{rest}", drive.to_ascii_lowercase()));
+        }
+    }
+    if raw.contains(' ') { format!("\"{raw}\"") } else { raw }
 }
 
 fn mouse_button(button: MouseButton) -> Option<u8> {
@@ -1298,11 +2085,19 @@ fn paint_grid(
     for (row, col, cell) in cells {
         let origin = bounds.origin + point(width * col as f32, row_height * row as f32);
         let cell_bounds = Bounds::new(origin, cell_size);
-        let flags = cell.flags;
+        let flags = if cell.mark == Mark::Link { cell.flags | TerminalFlags::UNDERLINE } else { cell.flags };
         let (mut fg, bg) = if cell.selected { (theme.on_accent, theme.accent) } else { (cell.fg, cell.bg) };
 
         if bg != default_bg {
             window.paint_quad(fill(cell_bounds, rgb(bg)));
+        }
+        match cell.mark {
+            Mark::Found if !cell.selected => window.paint_quad(fill(cell_bounds, Theme::mix(theme.accent, bg, 32))),
+            Mark::Current if !cell.selected => {
+                fg = theme.on_accent;
+                window.paint_quad(fill(cell_bounds, rgb(theme.accent)));
+            }
+            _ => {}
         }
         let wide = flags.contains(TerminalFlags::WIDE_CHAR);
         if row as i32 == cursor.row && col == cursor.col && cursor.shape != Hidden {
@@ -1512,6 +2307,34 @@ mod tests {
     }
 
     #[test]
+    fn split_keeps_two_tabs_visible_and_collapses_when_one_closes() {
+        let mut workers = Workers::default();
+        let mut panel = Panel::default();
+        for title in ["a", "b", "c"] {
+            push_test_tab(&mut workers, &mut panel, "k", title, MemoryShell::default());
+        }
+        let ids: Vec<usize> = panel.tabs.iter().map(|tab| tab.id).collect();
+        panel.active = 0;
+        panel.split = Some(Split { id: ids[1], vertical: false, second: true });
+        assert_eq!(panel.visible_ids(), [ids[0], ids[1]]);
+        assert_eq!(panel.focused(), 1);
+        panel.select(ids[2]);
+        assert_eq!(panel.visible_ids(), [ids[0], ids[2]]);
+        panel.select(ids[0]);
+        assert_eq!(panel.focused(), 0);
+        panel.remove(0);
+        assert!(panel.split.is_none());
+        assert_eq!(panel.tabs[panel.active].id, ids[2]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dropped_paths_are_quoted_for_the_shell() {
+        assert_eq!(terminal_path_text(Path::new("/tmp/shot.png"), false), "/tmp/shot.png");
+        assert_eq!(terminal_path_text(Path::new("/tmp/a b's.png"), false), "'/tmp/a b'\\''s.png'");
+    }
+
+    #[test]
     fn terminal_keys_encode_xterm_sequences() {
         let cases: &[(&str, bool, &[u8])] = &[
             ("up", false, b"\x1b[A"),
@@ -1555,6 +2378,26 @@ mod tests {
         }
         fn read(&mut self) -> Result<Vec<u8>, String> {
             Ok(std::mem::take(&mut self.1))
+        }
+        fn close(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    /// 最初の出力を返し、続きは合図があるまで返さない。最初のフレームを描いたあとに届く出力を作る。
+    struct LateOutput(Option<Vec<u8>>, Arc<std::sync::atomic::AtomicBool>, Vec<u8>);
+    impl ShellIo for LateOutput {
+        fn write(&mut self, _: &[u8]) -> Result<(), String> {
+            Ok(())
+        }
+        fn read(&mut self) -> Result<Vec<u8>, String> {
+            if let Some(first) = self.0.take() {
+                return Ok(first);
+            }
+            if self.1.load(std::sync::atomic::Ordering::Acquire) {
+                return Ok(std::mem::take(&mut self.2));
+            }
+            Ok(Vec::new())
         }
         fn close(&mut self) -> Result<(), String> {
             Ok(())
@@ -1764,6 +2607,147 @@ mod tests {
         cx.simulate_keystrokes(shortcut);
         cx.simulate_keystrokes("b");
         view.update(cx, |root, _| root.wait_for_terminal_test(|_| written.lock().unwrap().ends_with(b"b")));
+    }
+
+    #[gpui::test]
+    fn fullscreen_search_bar_takes_typing_and_reports_matches(cx: &mut gpui::TestAppContext) {
+        let written = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(Vec::new());
+            let id = root.terminal_workers.id();
+            let spy = InputSpy(written.clone(), b"one needle\r\ntwo Needle\r\n".to_vec());
+            let worker = root.terminal_workers.start(Target::Panel(None, id), move || {
+                Ok((Backend::Project(Box::new(ProjectTerminal::new(Box::new(spy)))), None))
+            }).unwrap();
+            root.project_terminals.independent.push(id, worker, "sh".into(), None);
+            root
+        });
+        cx.simulate_resize(size(px(1280.), px(720.)));
+        cx.simulate_keystrokes(crate::keys::FULLSCREEN_TERMINAL);
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        cx.simulate_keystrokes("ctrl-shift-f");
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        assert!(cx.debug_bounds("terminal-search").is_some());
+        view.update(cx, |root, _| {
+            root.type_text("needle");
+            root.wait_for_terminal_test(|root| {
+                root.project_terminals.search.as_ref().is_some_and(|search| search.status == Some((2, 2)))
+            });
+        });
+        cx.simulate_keystrokes("shift-enter");
+        view.update(cx, |root, _| root.wait_for_terminal_test(|root| {
+            root.project_terminals.search.as_ref().is_some_and(|search| search.status == Some((1, 2)))
+        }));
+        cx.simulate_keystrokes("escape");
+        assert!(view.read_with(cx, |root, _| root.project_terminals.search.is_none() && root.focus == Focus::Terminal));
+        assert!(written.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn terminal_keys_do_nothing_outside_the_terminal() {
+        let mut root = RootView::with_sessions(Vec::new());
+        for key in ["ctrl-shift-f", "ctrl-shift-d", "ctrl-shift-o", "ctrl-shift-]", "cmd-d"] {
+            let _ = root.handle_key(key);
+            assert!(root.project_terminals.search.is_none(), "{key}");
+            assert!(!root.project_terminal_open(), "{key}");
+            assert_ne!(root.focus, Focus::TerminalSearch, "{key}");
+        }
+    }
+
+    #[test]
+    fn registered_tabs_start_once_the_folder_is_allowed() {
+        use hisyocode_core::project_actions;
+
+        let base = std::env::temp_dir().join(format!("hisyocode-presets-{}", std::process::id()));
+        let (home, project) = (base.join("home"), base.join("project"));
+        std::fs::create_dir_all(&project).unwrap();
+        let action = project_actions::add(&project, "待機", "sleep", vec!["30".into()]).unwrap();
+        project_actions::set_when(&project, &action.id, Some("terminal")).unwrap();
+
+        let mut root = RootView::with_sessions(Vec::new());
+        root.term_base = Some(home.clone());
+        root.new_thread.open = true;
+        root.new_thread.cwd = project.to_string_lossy().into_owned();
+        root.toggle_project_terminal().unwrap();
+        let key = root.terminal_project().unwrap().key();
+        assert_eq!(root.project_terminals.projects[&key].tabs.len(), 1);
+        assert_eq!(root.pending_confirm.as_ref().map(|pending| pending.command.as_str()), Some("action.trust"));
+
+        root.dispatch("confirm").unwrap();
+        let panel = &root.project_terminals.projects[&key];
+        assert_eq!(panel.tabs.len(), 2);
+        assert_eq!(panel.active, 1);
+        root.wait_for_terminal_test(|root| root.visible_project_terminal().is_some_and(|(_, tab)| tab.title == "待機"));
+        assert_eq!(project_actions::permission(&home, &root.terminal_project().unwrap()), Ok(Some(true)));
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[gpui::test]
+    fn split_keys_move_input_between_the_panes(cx: &mut gpui::TestAppContext) {
+        let written = [Arc::new(std::sync::Mutex::new(Vec::new())), Arc::new(std::sync::Mutex::new(Vec::new()))];
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(Vec::new());
+            for (index, written) in written.iter().enumerate() {
+                let id = root.terminal_workers.id();
+                let spy = InputSpy(written.clone(), Vec::new());
+                let worker = root.terminal_workers.start(Target::Panel(None, id), move || {
+                    Ok((Backend::Project(Box::new(ProjectTerminal::new(Box::new(spy)))), None))
+                }).unwrap();
+                root.project_terminals.independent.push(id, worker, format!("t{index}"), None);
+            }
+            let panel = &mut root.project_terminals.independent;
+            panel.active = 0;
+            panel.split = Some(Split { id: panel.tabs[1].id, vertical: false, second: false });
+            root
+        });
+        cx.simulate_resize(size(px(1280.), px(720.)));
+        cx.simulate_keystrokes(crate::keys::FULLSCREEN_TERMINAL);
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        cx.simulate_keystrokes("a ctrl-shift-]");
+        cx.simulate_keystrokes("b");
+        view.update(cx, |root, _| root.wait_for_terminal_test(|_| written[0].lock().unwrap().ends_with(b"a")
+            && written[1].lock().unwrap().ends_with(b"b")));
+        assert_eq!(*written[0].lock().unwrap(), b"a");
+        assert_eq!(*written[1].lock().unwrap(), b"b");
+    }
+
+    #[gpui::test]
+    fn fullscreen_output_is_drawn_while_the_window_is_not_reported_active(cx: &mut gpui::TestAppContext) {
+        let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let gate = release.clone();
+        let (view, cx) = cx.add_window_view(move |_, _| {
+            let mut root = RootView::with_sessions(Vec::new());
+            root.desktop_services = true;
+            let id = root.terminal_workers.id();
+            let spy = LateOutput(Some(b"x".to_vec()), gate, b"\rprompt$ ".to_vec());
+            let worker = root.terminal_workers.start(Target::Panel(None, id), move || {
+                Ok((Backend::Project(Box::new(ProjectTerminal::new(Box::new(spy)))), Some(Started::Project("sh".into(), false))))
+            }).unwrap();
+            root.project_terminals.independent.push(id, worker, String::new(), None);
+            root
+        });
+        cx.simulate_resize(size(px(1280.), px(720.)));
+        cx.simulate_keystrokes(crate::keys::FULLSCREEN_TERMINAL);
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let drawn = view.update(cx, |root, cx| {
+                root.unread.focused = false;
+                root.apply_terminal_updates(cx);
+                root.visible_project_terminal().is_some_and(|(_, tab)| {
+                    let first = tab.grid.rows.first().map(|row| row.iter().take(8).map(|cell| cell.text).collect::<String>());
+                    if first.as_deref().is_some_and(|text| text.starts_with('x')) {
+                        release.store(true, std::sync::atomic::Ordering::Release);
+                    }
+                    first.as_deref() == Some("prompt$ ")
+                })
+            });
+            if drawn {
+                break;
+            }
+            assert!(Instant::now() < deadline, "shell output never reached the grid");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
     }
 
     #[test]

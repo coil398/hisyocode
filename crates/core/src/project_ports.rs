@@ -2,10 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-#[cfg(any(target_os = "macos", windows, test))]
-use std::path::Path;
-#[cfg(any(windows, test))]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::terminal::ProjectDirectory;
 
@@ -42,6 +39,117 @@ mod actions {
 
 #[cfg(windows)]
 pub use actions::{pids as action_pids, remember as remember_action};
+
+const PORT_FIRST: u16 = 4100;
+const PORT_LAST: u16 = 4999;
+
+/// 追加の worktree だけが持つ名前。ブランチ名を DNS のラベルに直したもの。
+/// 本体のチェックアウトと git の外では `None`。
+pub fn worktree_name(project: &ProjectDirectory) -> Option<String> {
+    worktree(project).map(|(name, _)| name)
+}
+
+/// 追加の worktree の名前と、その根のパス。
+fn worktree(project: &ProjectDirectory) -> Option<(String, String)> {
+    use crate::project_git::git;
+
+    let dirs = git(project, &["rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir", "--show-toplevel"]).ok()?;
+    let dirs = String::from_utf8_lossy(&dirs);
+    let mut lines = dirs.lines();
+    let (dir, common, top) = (lines.next()?, lines.next()?, lines.next()?);
+    if Path::new(dir) == Path::new(common) {
+        return None;
+    }
+    let branch = git(project, &["branch", "--show-current"]).ok()
+        .map(|branch| String::from_utf8_lossy(&branch).trim().to_owned())
+        .filter(|branch| !branch.is_empty());
+    let name = branch.as_deref().or_else(|| Path::new(top).file_name()?.to_str())?;
+    Some((dns_label(name)?, top.to_owned()))
+}
+
+fn dns_label(name: &str) -> Option<String> {
+    let mut label = String::new();
+    for ch in name.chars().flat_map(char::to_lowercase) {
+        if ch.is_ascii_alphanumeric() {
+            label.push(ch);
+        } else if !label.is_empty() && !label.ends_with('-') {
+            label.push('-');
+        }
+    }
+    label.truncate(63);
+    let label = label.trim_end_matches('-');
+    (!label.is_empty()).then(|| label.to_owned())
+}
+
+/// 名前でつなげる開発サーバーのアドレス。`*.localhost` は OS とブラウザが自分の機械へ向ける。
+pub fn named_url(name: &str, port: u16) -> String {
+    format!("http://{name}.localhost:{port}")
+}
+
+fn ports_path(home: &Path) -> PathBuf {
+    home.join(".hisyocode/worktree-ports.json")
+}
+
+/// worktree ごとの開発サーバーのポート。初めて聞かれたときに空きを割り当て、以後は同じ番号を返す。
+pub fn assigned_port(home: &Path, project: &ProjectDirectory) -> Result<u16, String> {
+    let key = match worktree(project) {
+        Some((_, top)) => ProjectDirectory { cwd: PathBuf::from(top), ..project.clone() }.key(),
+        None => project.key(),
+    };
+    assigned_port_with(home, &key, |port| {
+        std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok()
+    })
+}
+
+fn assigned_port_with(home: &Path, key: &str, free: impl Fn(u16) -> bool) -> Result<u16, String> {
+    let path = ports_path(home);
+    let mut ports: BTreeMap<String, u16> = match std::fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|err| err.to_string())?,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+        Err(err) => return Err(err.to_string()),
+    };
+    if let Some(port) = ports.get(key) {
+        return Ok(*port);
+    }
+    let taken: BTreeSet<u16> = ports.values().copied().collect();
+    let port = (PORT_FIRST..=PORT_LAST)
+        .find(|port| !taken.contains(port) && free(*port))
+        .ok_or("割り当てられるポートがありません")?;
+    ports.insert(key.to_owned(), port);
+    let dir = path.parent().ok_or("保存先がありません")?;
+    std::fs::create_dir_all(dir).map_err(|err| err.to_string())?;
+    let bytes = serde_json::to_vec(&ports).map_err(|err| err.to_string())?;
+    crate::events::save_atomic(dir, &path, &bytes).map_err(str::to_owned)?;
+    Ok(port)
+}
+
+/// worktree のターミナルとアクションへ渡す環境変数。本体のチェックアウトには渡さない。
+pub fn project_env(home: &Path, project: &ProjectDirectory) -> Vec<(String, String)> {
+    let Some(name) = worktree_name(project) else {
+        return Vec::new();
+    };
+    let port = match assigned_port(home, project) {
+        Ok(port) => port.to_string(),
+        Err(error) => {
+            crate::dlog::err("project_ports.assign", &error);
+            return Vec::new();
+        }
+    };
+    let mut env = vec![
+        ("PORT".to_owned(), port.clone()),
+        ("HISYOCODE_PORT".to_owned(), port),
+        ("HISYOCODE_HOST".to_owned(), format!("{name}.localhost")),
+    ];
+    if matches!(project.location, crate::agent::location::Location::Wsl { .. }) {
+        let shared = "PORT:HISYOCODE_PORT:HISYOCODE_HOST";
+        let wslenv = match std::env::var("WSLENV") {
+            Ok(existing) if !existing.is_empty() => format!("{existing}:{shared}"),
+            _ => shared.to_owned(),
+        };
+        env.push(("WSLENV".to_owned(), wslenv));
+    }
+    env
+}
 
 pub fn listening(project: &ProjectDirectory, action_pids: &[u32]) -> Result<BTreeSet<u16>, String> {
     Ok(listeners(project, action_pids)?.into_keys().collect())
@@ -398,6 +506,56 @@ fn lsof_ports(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worktree_names_are_dns_labels() {
+        assert_eq!(dns_label("feature/Login_Form").as_deref(), Some("feature-login-form"));
+        assert_eq!(dns_label("--x--").as_deref(), Some("x"));
+        assert_eq!(dns_label("日本語"), None);
+        assert_eq!(dns_label(&"a".repeat(80)).unwrap().len(), 63);
+        assert_eq!(named_url("fix-a", 4100), "http://fix-a.localhost:4100");
+    }
+
+    #[test]
+    fn each_worktree_keeps_its_own_port() {
+        let home = tempfile::tempdir().unwrap();
+        let first = assigned_port_with(home.path(), "native:/a", |_| true).unwrap();
+        let second = assigned_port_with(home.path(), "native:/b", |_| true).unwrap();
+        assert_eq!((first, second), (PORT_FIRST, PORT_FIRST + 1));
+        assert_eq!(assigned_port_with(home.path(), "native:/a", |_| false).unwrap(), first);
+        let busy = assigned_port_with(home.path(), "native:/c", |port| port != PORT_FIRST + 2).unwrap();
+        assert_eq!(busy, PORT_FIRST + 3);
+    }
+
+    #[test]
+    fn linked_worktrees_get_port_env_and_the_main_checkout_does_not() {
+        use crate::agent::location::Location;
+        let run = |dir: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git").args(args).current_dir(dir).output().unwrap();
+            assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        let root = tempfile::tempdir().unwrap();
+        let repo = root.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        run(&repo, &["init", "-q", "-b", "main"]);
+        run(&repo, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "i"]);
+        let linked = root.path().join("linked");
+        run(&repo, &["worktree", "add", "-q", "-b", "feature/Dev", linked.to_str().unwrap()]);
+        let home = tempfile::tempdir().unwrap();
+        let main = ProjectDirectory::new(&repo, Location::Native).unwrap();
+        let other = ProjectDirectory::new(&linked, Location::Native).unwrap();
+        assert!(project_env(home.path(), &main).is_empty());
+        std::fs::create_dir(repo.join("pkg")).unwrap();
+        let sub = ProjectDirectory::new(&repo.join("pkg"), Location::Native).unwrap();
+        assert!(project_env(home.path(), &sub).is_empty());
+        assert_eq!(worktree_name(&other).as_deref(), Some("feature-dev"));
+        let env = project_env(home.path(), &other);
+        assert!(env.contains(&("PORT".into(), assigned_port(home.path(), &other).unwrap().to_string())));
+        assert!(env.contains(&("HISYOCODE_HOST".into(), "feature-dev.localhost".into())));
+        std::fs::create_dir(linked.join("pkg")).unwrap();
+        let linked_sub = ProjectDirectory::new(&linked.join("pkg"), Location::Native).unwrap();
+        assert_eq!(assigned_port(home.path(), &linked_sub).unwrap(), assigned_port(home.path(), &other).unwrap());
+    }
 
     #[test]
     fn linux_listening_ports_require_an_owned_inode_and_local_binding() {

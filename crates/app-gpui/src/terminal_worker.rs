@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 use gpui::SharedString;
 use hisyocode_core::dlog;
 use hisyocode_core::terminal::{
-    display_lines, ProjectTerminal, Terminal, TerminalColor, TerminalCursorShape, TerminalFlags,
-    TerminalMode, TerminalNamedColor,
+    display_lines, ProjectTerminal, SearchOptions, Terminal, TerminalColor, TerminalCursorShape, TerminalFlags,
+    TerminalLink, TerminalMode, TerminalNamedColor,
 };
 
 use super::project_terminal::CitationDestination;
@@ -36,10 +36,13 @@ pub(super) enum Event {
     Exited,
     Selection(Option<String>),
     Excerpt((CitationDestination, Result<String, String>)),
+    /// 検索の現在位置と一致の数。`invalid` は正規表現が正しくないとき。
+    Search { status: Option<(usize, usize)>, invalid: bool },
+    Link(TerminalLink),
 }
 
 pub(super) enum Started {
-    Project(String),
+    Project(String, bool),
     Login {
         key: String,
         note: Option<String>,
@@ -60,6 +63,12 @@ pub(super) enum Command {
     Select(usize, usize, bool, bool),
     Copy,
     Cite(CitationDestination, String),
+    Search(String, SearchOptions),
+    SearchStep(bool),
+    SearchClear,
+    /// 押したときに開けるリンクの下線。`None` で消す。
+    Hover(Option<(usize, usize)>),
+    OpenLink(usize, usize),
     Persist(PathBuf),
     Poll,
     Close,
@@ -167,6 +176,17 @@ impl Worker {
         });
     }
 
+    fn post_search(&self, backend: &Backend, posted: &mut Option<(Option<(usize, usize)>, bool)>, invalid: bool) {
+        let Backend::Project(terminal) = backend else { return };
+        let status = terminal.search_status();
+        // 正規表現の誤りは検索語を変えたときだけ伝える。出力が増えても同じ表示を送り直さない。
+        if posted.is_some_and(|(old, was_invalid)| old == status && was_invalid == invalid) {
+            return;
+        }
+        *posted = Some((status, invalid));
+        self.post(Event::Search { status, invalid });
+    }
+
     fn run(
         self,
         commands: Receiver<Command>,
@@ -205,6 +225,9 @@ impl Worker {
         let mut home: Option<PathBuf> = None;
         let mut save_dirty = true;
         let mut login_read_error = None;
+        let mut search = false;
+        let mut posted_search = None;
+        let mut search_invalid = false;
         while !self.canceled.load(Ordering::Acquire) {
             if next_poll.is_some_and(|deadline| Instant::now() >= deadline) {
                 // A poll can generate PTY writes. Queue it behind input and resizes
@@ -270,9 +293,16 @@ impl Worker {
                             }
                         }
                     }
+                    if search {
+                        self.post_search(&backend, &mut posted_search, search_invalid);
+                    }
                     if drained && backend.running() {
                         match backend.exit_code() {
-                            Ok(Some(_)) => {
+                            Ok(Some(code)) => {
+                                if let Backend::Project(terminal) = &mut backend {
+                                    terminal.announce_exit(code);
+                                    view.dirty = true;
+                                }
                                 if let Err(error) = backend.close() {
                                     self.post(Event::Error(error));
                                 }
@@ -307,6 +337,40 @@ impl Worker {
                             .join("\n"),
                     };
                     self.post(Event::Excerpt((destination, excerpt(&text, &fallback))));
+                }
+                Command::Search(query, options) => {
+                    let Backend::Project(terminal) = &mut backend else { continue };
+                    search_invalid = terminal.set_search(&query, options).is_err();
+                    search = true;
+                    view.dirty = true;
+                    self.post_search(&backend, &mut posted_search, search_invalid);
+                }
+                Command::SearchStep(forward) => {
+                    let Backend::Project(terminal) = &mut backend else { continue };
+                    terminal.step_search(forward);
+                    view.dirty = true;
+                    self.post_search(&backend, &mut posted_search, search_invalid);
+                }
+                Command::SearchClear => {
+                    let Backend::Project(terminal) = &mut backend else { continue };
+                    terminal.clear_search();
+                    search = false;
+                    posted_search = None;
+                    view.dirty = true;
+                }
+                Command::Hover(cell) => {
+                    let Backend::Project(terminal) = &backend else { continue };
+                    let spans = cell.and_then(|(row, col)| terminal.link_at(row, col)).map(|hit| hit.spans).unwrap_or_default();
+                    if spans != view.link {
+                        view.link = spans;
+                        view.dirty = true;
+                    }
+                }
+                Command::OpenLink(row, col) => {
+                    let Backend::Project(terminal) = &backend else { continue };
+                    if let Some(hit) = terminal.link_at(row, col) {
+                        self.post(Event::Link(hit.link));
+                    }
                 }
                 Command::Persist(path) => {
                     home = Some(path);
@@ -425,6 +489,8 @@ struct View {
     dirty: bool,
     grid: Grid,
     login: Vec<SharedString>,
+    /// 下線を引くリンクの範囲（表示行・開始列・終了列）。
+    link: Vec<(usize, usize, usize)>,
 }
 
 impl Default for View {
@@ -433,6 +499,7 @@ impl Default for View {
             dirty: true,
             grid: Grid::default(),
             login: Vec::new(),
+            link: Vec::new(),
         }
     }
 }
@@ -444,7 +511,7 @@ impl View {
         }
         let _span = dlog::slow("terminal.worker.frame");
         match terminal {
-            Backend::Project(terminal) => self.grid.diff(terminal).map(Frame::Grid),
+            Backend::Project(terminal) => self.grid.diff(terminal, &self.link).map(Frame::Grid),
             Backend::Login(terminal) => self.login_diff(terminal).map(Frame::Login),
         }
     }
@@ -489,6 +556,15 @@ impl LoginPatch {
     }
 }
 
+/// 検索の一致とリンクの印。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Mark {
+    None,
+    Found,
+    Current,
+    Link,
+}
+
 #[derive(PartialEq, Eq)]
 pub(super) struct Cell {
     pub text: char,
@@ -497,6 +573,7 @@ pub(super) struct Cell {
     pub bg: u32,
     pub flags: TerminalFlags,
     pub selected: bool,
+    pub mark: Mark,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -535,7 +612,7 @@ impl Grid {
         self.style = Some(patch.style);
     }
 
-    fn diff(&mut self, terminal: &ProjectTerminal) -> Option<GridPatch> {
+    fn diff(&mut self, terminal: &ProjectTerminal, link: &[(usize, usize, usize)]) -> Option<GridPatch> {
         let content = terminal.content();
         let cursor = content.cursor;
         let style = GridStyle {
@@ -548,6 +625,13 @@ impl Grid {
             cursor_color: terminal.color(TerminalColor::Named(TerminalNamedColor::Cursor)),
             background: terminal.color(TerminalColor::Named(TerminalNamedColor::Background)),
         };
+        let offset = content.display_offset as i32;
+        let mut found: std::collections::HashMap<i32, Vec<(usize, usize, bool)>> = std::collections::HashMap::new();
+        for (line, start, end, current) in terminal.search_found() {
+            if line + offset >= 0 {
+                found.entry(line + offset).or_default().push((start, end, current));
+            }
+        }
         let mut rows = Vec::new();
         let (mut row_count, mut row) = (0, Vec::new());
         for cell in content.display_iter {
@@ -568,6 +652,16 @@ impl Grid {
                 selected: content.selection.is_some_and(|selection| {
                     selection.contains_cell(&cell, cursor.point, cursor.shape)
                 }),
+                mark: {
+                    let col = cell.point.column.0;
+                    if link.iter().any(|&(line, start, end)| line == row_count && (start..end).contains(&col)) {
+                        Mark::Link
+                    } else {
+                        found.get(&(row_count as i32))
+                            .and_then(|hits| hits.iter().find(|&&(start, end, _)| (start..end).contains(&col)))
+                            .map_or(Mark::None, |found| if found.2 { Mark::Current } else { Mark::Found })
+                    }
+                },
             });
         }
         if !row.is_empty() {
@@ -648,6 +742,37 @@ mod tests {
         assert_eq!(grid.rows[0].iter().take(8).map(|cell| cell.text).collect::<String>(), "finished");
         worker.close();
         assert!(matches!(workers.events.recv_timeout(WAIT).unwrap().event, Event::Closed(Ok(()))));
+    }
+
+    #[test]
+    fn search_and_link_commands_report_back_from_the_worker() {
+        let workers = Workers::default();
+        let worker = workers.start(Target::Panel(None, 0), || {
+            let shell = MemoryShell { incoming: b"see Needle at https://example.com/x now\r\n".to_vec(), ..Default::default() };
+            Ok((Backend::Project(Box::new(ProjectTerminal::new(Box::new(shell)))), None))
+        }).unwrap();
+        worker.send(Command::Search("needle".into(), SearchOptions::default()));
+        loop {
+            let message = workers.events.recv_timeout(WAIT).unwrap();
+            if matches!(message.event, Event::Search { status: Some((1, 1)), invalid: false }) {
+                break;
+            }
+        }
+        worker.send(Command::OpenLink(0, 20));
+        loop {
+            let message = workers.events.recv_timeout(WAIT).unwrap();
+            if let Event::Link(link) = message.event {
+                assert_eq!(link, TerminalLink::Url("https://example.com/x".into()));
+                break;
+            }
+        }
+        worker.send(Command::Search("(".into(), SearchOptions { regex: true, case_sensitive: false }));
+        loop {
+            let message = workers.events.recv_timeout(WAIT).unwrap();
+            if matches!(message.event, Event::Search { invalid: true, .. }) {
+                break;
+            }
+        }
     }
 
     #[test]
@@ -807,11 +932,11 @@ mod tests {
         }));
         let mut base = Grid::default();
         let mut visible = Grid::default();
-        visible.apply(base.diff(&terminal).unwrap());
+        visible.apply(base.diff(&terminal, &[]).unwrap());
         let before = visible.rows.clone();
 
         assert!(terminal.poll_changed().unwrap());
-        let patch = base.diff(&terminal).unwrap();
+        let patch = base.diff(&terminal, &[]).unwrap();
         assert_eq!(
             patch.rows.iter().map(|(row, _)| *row).collect::<Vec<_>>(),
             vec![0, 1, 2]
@@ -819,13 +944,13 @@ mod tests {
         visible.apply(patch);
         assert!(Arc::ptr_eq(&before[3], &visible.rows[3]));
         assert_eq!(visible.rows[1][0].text, 't');
-        assert!(base.diff(&terminal).is_none());
+        assert!(base.diff(&terminal, &[]).is_none());
 
         terminal.resize(80, 2, 7, 18).unwrap();
         terminal.scroll(1);
         terminal.select(0, 0, false, false);
         terminal.select(0, 2, true, true);
-        visible.apply(base.diff(&terminal).unwrap());
+        visible.apply(base.diff(&terminal, &[]).unwrap());
         assert_eq!(terminal.selection().as_deref(), Some("one"));
         assert_eq!(visible.rows.len(), 2);
         assert!(visible.rows[0][0].selected);

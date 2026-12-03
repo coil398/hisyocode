@@ -147,7 +147,8 @@ pub(crate) fn serve<S: Read + Write>(
             serde_json::from_str(&start).map_err(|_| "フォルダのパスを確認")?;
         let project = remote.resolve()?;
         let choice = project.shell()?;
-        let shell = spawn_shell(&choice, Some(&project.cwd), HostOs::current())?;
+        let env = hisyocode_core::project_ports::project_env(&hisyocode_core::sys::home_dir(), &project);
+        let shell = spawn_shell(&choice, Some(&project.cwd), HostOs::current(), &env)?;
         let title = if matches!(choice.location, Location::Wsl { .. }) {
             choice.label
         } else {

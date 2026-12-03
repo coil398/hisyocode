@@ -20,6 +20,7 @@ use hisyocode_core::model_catalog::{self, ModelCatalog};
 use hisyocode_core::model_prefs::{self, ModelPrefs};
 use hisyocode_core::terminal::{ProjectDirectory, Terminal};
 use hisyocode_core::project_actions;
+use project_terminal::{is_terminal_only, ActionStart};
 use hisyocode_core::threads::{self, ThreadKey};
 use hisyocode_core::usage_history::{ThreadBreakdown, Totals};
 use hisyocode_core::ui_prefs::ThreadInfoItem;
@@ -302,6 +303,7 @@ pub enum Focus {
     Composer,
     Palette,
     Terminal,
+    TerminalSearch,
     Files,
     FileFilter,
     BrowserAddress,
@@ -323,7 +325,7 @@ impl Focus {
             Self::List => "list",
             Self::Composer => "composer",
             Self::Palette => "palette",
-            Self::Terminal | Self::LoginTerminal => "terminal",
+            Self::Terminal | Self::TerminalSearch | Self::LoginTerminal => "terminal",
             Self::Files | Self::FileFilter | Self::BrowserAddress | Self::DeviceText | Self::IssueSearch | Self::GithubDraft => "files",
             Self::HermesPanel => "hermes",
             Self::Settings => "settings",
@@ -555,7 +557,7 @@ pub struct RootView {
     manual_job_busy: bool,
     selection_revision: u64,
     thread_drafts: thread_drafts::ThreadDrafts,
-    pending_action_project: Option<(ProjectDirectory, Option<String>)>,
+    pending_action_project: Option<(ProjectDirectory, Option<ActionStart>)>,
     pending_merge_cwd: Option<std::path::PathBuf>,
     pending_child_worktree: Option<ProjectDirectory>,
     sending_threads: BTreeMap<ThreadKey, ComposerSend>,
@@ -1175,8 +1177,14 @@ impl RootView {
                 _ => Ok(()),
             };
         }
+        if let Some(result) = self.terminal_search_key(&normalized) {
+            return result;
+        }
         if self.lookup_key(&normalized).as_deref() == Some("terminal.fullscreen") {
             return self.toggle_fullscreen_terminal(false);
+        }
+        if let Some(command) = self.terminal_shortcut(&normalized) {
+            return self.dispatch(&command);
         }
         if self.fullscreen_terminal() {
             return self.write_terminal_key(&normalized);
@@ -1363,7 +1371,7 @@ impl RootView {
         if normalized == "enter" && self.apply_highlighted_completion() {
             return Ok(());
         }
-        if let Some(command) = self.lookup_key(keystroke) {
+        if let Some(command) = self.lookup_key(keystroke).filter(|command| !is_terminal_only(command)) {
             return self.dispatch(&command);
         }
         if matches!(normalized.as_str(), "enter" | "shift-enter") && self.input_target() == Some(InputField::Composer) {
@@ -1461,7 +1469,8 @@ impl RootView {
         let resolves_confirmation = self.pending_confirm.is_some()
             && matches!(command, "confirm" | "palette.close");
         if self.fullscreen_terminal() && !resolves_confirmation
-            && !matches!(command, "terminal.fullscreen" | "terminal.add" | "sidebar.toggle")
+            && !matches!(command, "terminal.fullscreen" | "terminal.add" | "terminal.split" | "terminal.splitDown"
+                | "terminal.focusNext" | "terminal.search" | "sidebar.toggle")
         {
             self.leave_fullscreen_terminal();
         }
@@ -2054,6 +2063,10 @@ impl RootView {
             "terminal.fullscreen" => self.toggle_fullscreen_terminal(false),
             "terminal.toggle" => self.toggle_project_terminal(),
             "terminal.add" => self.add_project_terminal(),
+            "terminal.split" => self.split_project_terminal(false),
+            "terminal.splitDown" => self.split_project_terminal(true),
+            "terminal.focusNext" => self.focus_next_terminal_pane(),
+            "terminal.search" => self.open_terminal_search(),
             "cursor.up" => {
                 if self.palette.open {
                     self.palette.move_up();
@@ -2110,7 +2123,7 @@ impl RootView {
                     return self.cycle_allowed_permission();
                 }
                 self.focus = match self.focus {
-                    Focus::Composer | Focus::Terminal | Focus::LoginTerminal | Focus::Settings | Focus::Find | Focus::Side | Focus::SidebarFilter | Focus::ThreadRename => Focus::List,
+                    Focus::Composer | Focus::Terminal | Focus::TerminalSearch | Focus::LoginTerminal | Focus::Settings | Focus::Find | Focus::Side | Focus::SidebarFilter | Focus::ThreadRename => Focus::List,
                     Focus::List | Focus::Palette | Focus::Files | Focus::FileFilter | Focus::BrowserAddress | Focus::DeviceText | Focus::IssueSearch | Focus::GithubDraft | Focus::HermesPanel => Focus::Composer,
                 };
                 Ok(())
@@ -2487,6 +2500,10 @@ impl RootView {
         if self.workspace_editor_key(stroke) {
             return true;
         }
+        if let Some(result) = self.terminal_search_key(stroke) {
+            self.last_error = result.err();
+            return true;
+        }
         if self.usage_page.open && !self.settings.open && !self.palette.open {
             return self.handle_key(stroke).is_ok();
         }
@@ -2497,9 +2514,7 @@ impl RootView {
                     return true;
                 }
                 "ctrl-shift-v" | "cmd-v" => {
-                    if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                        self.paste_project_terminal(text);
-                    }
+                    self.paste_terminal_clipboard(cx);
                     return true;
                 }
                 _ => {}
@@ -5721,7 +5736,7 @@ impl RootView {
         ProjectDirectory::new(&self.active_cwd().ok_or("フォルダがありません")?, self.composer_location())
     }
 
-    fn ask_action_permission(&mut self, project: ProjectDirectory, start: Option<String>) {
+    fn ask_action_permission(&mut self, project: ProjectDirectory, start: Option<ActionStart>) {
         self.palette.close();
         self.pending_confirm = Some(PendingConfirm {
             command: "action.trust".into(),
@@ -5737,7 +5752,12 @@ impl RootView {
         let home = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
         project_actions::set_permission(&home, &project, allow)?;
         self.settings.data_generation += 1;
-        if let Some(id) = start.filter(|_| allow) { self.launch_resident_action(&project, &id)?; }
+        match start.filter(|_| allow) {
+            Some(ActionStart::Resident(id)) => self.launch_resident_action(&project, &id)?,
+            Some(ActionStart::TerminalTab(id)) => self.start_terminal_action(project, &id)?,
+            Some(ActionStart::TerminalPresets) => self.open_preset_tabs(project)?,
+            None => {}
+        }
         Ok(())
     }
 
@@ -6672,7 +6692,7 @@ impl RootView {
         let id = self.palette_query();
         match project_actions::permission(&home, &project)? {
             Some(true) => self.launch_resident_action(&project, &id),
-            None => { self.ask_action_permission(project, Some(id)); Ok(()) }
+            None => { self.ask_action_permission(project, Some(ActionStart::Resident(id))); Ok(()) }
             Some(false) => Err("設定の「プロジェクト」でこのフォルダを許可して".into()),
         }
     }
@@ -9772,8 +9792,19 @@ impl Render for RootView {
                     cx.stop_propagation();
                     cx.notify();
                 } else if this.fullscreen_terminal() {
-                    if this.ime_commit_key(&event.keystroke.key, cx)
-                        || (!this.is_composing() && this.write_terminal_key(&stroke).is_ok())
+                    if let Some(result) = this.terminal_search_key(&stroke) {
+                        this.last_error = result.err();
+                        this.ensure_focus(cx).focus(window);
+                        cx.stop_propagation();
+                        cx.notify();
+                    } else if let Some(command) = this.terminal_shortcut(&stroke) {
+                        this.last_error = this.dispatch(&command).err();
+                        this.ensure_focus(cx).focus(window);
+                        cx.stop_propagation();
+                        cx.notify();
+                    } else if this.focus != Focus::TerminalSearch
+                        && (this.ime_commit_key(&event.keystroke.key, cx)
+                            || (!this.is_composing() && this.write_terminal_key(&stroke).is_ok()))
                     {
                         cx.stop_propagation();
                     }

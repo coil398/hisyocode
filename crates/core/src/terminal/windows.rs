@@ -43,12 +43,13 @@ pub struct WinPty {
 unsafe impl Send for WinPty {}
 
 impl WinPty {
-    pub fn spawn(choice: &ShellChoice, cwd: Option<&Path>) -> Result<Self, String> {
-        let launch = windows_launch_spec(choice, cwd)?;
-        Self::spawn_launch(&launch, &[])
+    pub fn spawn(choice: &ShellChoice, cwd: Option<&Path>, env: &[(String, String)]) -> Result<Self, String> {
+        let mut launch = windows_launch_spec(choice, cwd)?;
+        launch.env.extend_from_slice(env);
+        Self::spawn_launch(&launch, &[], true)
     }
 
-    pub(super) fn spawn_launch(launch: &LaunchSpec, remove_env: &[&str]) -> Result<Self, String> {
+    pub(super) fn spawn_launch(launch: &LaunchSpec, remove_env: &[&str], shell: bool) -> Result<Self, String> {
         let environment = crate::agent::windows_job::environment(&launch.env, remove_env)
             .map_err(|err| err.to_string())?;
         let mut sa = SECURITY_ATTRIBUTES {
@@ -146,14 +147,15 @@ impl WinPty {
                 &mut pi,
             )
         };
+        let failure = (ok == 0).then(std::io::Error::last_os_error);
         unsafe { DeleteProcThreadAttributeList(attr_list) };
-        if ok == 0 {
+        if let Some(error) = failure {
             unsafe {
                 CloseHandle(input_write);
                 CloseHandle(output_read);
                 ClosePseudoConsole(pc);
             }
-            return Err("プロセスを起動できません".into());
+            return Err(super::spawn_failure(&error, &launch.program, launch.cwd.as_deref(), shell));
         }
         let input = unsafe { File::from_raw_handle(input_write as RawHandle) };
         let output = unsafe { File::from_raw_handle(output_read as RawHandle) };

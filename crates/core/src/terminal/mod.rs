@@ -1,6 +1,7 @@
 //! 端末バッファと PTY。UI は snapshot を描く。
 //! エージェント CLI の TTY（permit）とは別物。
 
+mod links;
 mod persist;
 mod project;
 mod render;
@@ -17,13 +18,16 @@ use std::path::{Path, PathBuf};
 
 use crate::agent::location::HostOs;
 
+pub use links::{find_link, LinkMatch, TerminalLink};
 pub use persist::{SavedTerminal, load, persist_path, save};
-pub use project::{ProjectDirectory, ProjectTerminal};
+pub use project::{LinkHit, ProjectDirectory, ProjectTerminal, SearchOptions};
 pub use render::{display_lines, TerminalStyle};
 pub use alacritty_terminal::term::TermMode as TerminalMode;
 pub use alacritty_terminal::term::cell::Flags as TerminalFlags;
 pub use alacritty_terminal::vte::ansi::{Color as TerminalColor, CursorShape as TerminalCursorShape, NamedColor as TerminalNamedColor};
-pub use shells::{home_shell, ShellChoice, list_shells, list_shells_on};
+pub use shells::{
+    default_shell, home_shell, home_shells, set_default_shell, ShellChoice, list_shells, list_shells_on,
+};
 
 /// 5000 行 / 8MiB で切る。
 pub const MAX_LINES: usize = 5_000;
@@ -219,7 +223,7 @@ impl Terminal {
     /// 選択したシェルを起動する。既存のスクロールバックは残す（再接続復元）。
     pub fn start(&mut self, choice: &ShellChoice, host: HostOs) -> Result<(), String> {
         self.close()?;
-        let io = spawn_shell(choice, self.cwd.as_deref(), host)?;
+        let io = spawn_shell(choice, self.cwd.as_deref(), host, &[])?;
         self.shell_id = Some(choice.id.clone());
         self.attach(io);
         Ok(())
@@ -233,9 +237,9 @@ impl Terminal {
     ) -> Result<(), String> {
         self.close()?;
         #[cfg(unix)]
-        let io = unix::UnixPty::spawn_launch(launch, remove_env)?;
+        let io = unix::UnixPty::spawn_launch(launch, remove_env, false)?;
         #[cfg(windows)]
-        let io = windows::WinPty::spawn_launch(launch, remove_env)?;
+        let io = windows::WinPty::spawn_launch(launch, remove_env, false)?;
         self.shell_id = Some(id.to_owned());
         self.attach(Box::new(io));
         Ok(())
@@ -268,27 +272,82 @@ impl Terminal {
 }
 
 
+/// 起動できなかった理由を「何が起きたか＋次の手」と原文に分ける。原文は `\n` の後ろに置く。
+/// `shell` が偽なら保存コマンドの起動。
+pub(crate) fn spawn_failure(error: &std::io::Error, program: &str, cwd: Option<&Path>, shell: bool) -> String {
+    use std::io::ErrorKind;
+
+    let summary = match error.kind() {
+        ErrorKind::NotFound if cwd.is_some_and(|cwd| !cwd.is_dir()) => {
+            "フォルダが見つかりませんでした。別のフォルダを選んでください"
+        }
+        ErrorKind::NotFound if shell => "シェルが見つかりませんでした。別のシェルを選んでください",
+        ErrorKind::NotFound => "コマンドが見つかりませんでした。設定の「プロジェクト」でコマンドを確認してください",
+        ErrorKind::PermissionDenied if shell => "シェルを起動できませんでした。実行権限を確認してください",
+        ErrorKind::PermissionDenied => "コマンドを起動できませんでした。実行権限を確認してください",
+        _ if shell => "シェルを起動できませんでした。もう一度試してください",
+        _ => "コマンドを起動できませんでした。もう一度試してください",
+    };
+    let target = cwd.map_or_else(|| program.to_owned(), |cwd| format!("{program} {}", cwd.display()));
+    format!("{summary}\n{error}: {target}")
+}
+
+/// シェルを通さず `launch` のコマンドを直接 PTY で動かす。
+pub fn spawn_command(launch: &crate::agent::location::LaunchSpec) -> Result<Box<dyn ShellIo + Send>, String> {
+    #[cfg(unix)]
+    return Ok(Box::new(unix::UnixPty::spawn_launch(launch, &[], false)?));
+    #[cfg(windows)]
+    return Ok(Box::new(windows::WinPty::spawn_launch(launch, &[], false)?));
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = launch;
+        Err("このホストでは端末を起動できません".into())
+    }
+}
+
 /// 実 PTY / ConPTY を開く。試験では呼ばず、メモリ実装を attach する。
+/// `env` は子プロセスへ足す環境変数。
 pub fn spawn_shell(
     choice: &ShellChoice,
     cwd: Option<&Path>,
     host: HostOs,
+    env: &[(String, String)],
 ) -> Result<Box<dyn ShellIo + Send>, String> {
+    if let Some(cwd) = cwd {
+        let checked = match &choice.location {
+            crate::agent::location::Location::Native => Some(cwd.to_path_buf()),
+            crate::agent::location::Location::Wsl { distro } if host == HostOs::Windows => {
+                crate::agent::location::windows_view(&cwd.to_string_lossy(), distro).ok().map(Into::into)
+            }
+            crate::agent::location::Location::Wsl { .. } => None,
+        };
+        let missing = checked.as_deref().and_then(|path: &Path| match std::fs::metadata(path) {
+            Err(error) => Some(error),
+            Ok(meta) if !meta.is_dir() => Some(std::io::Error::new(std::io::ErrorKind::NotFound, "Not a directory")),
+            Ok(_) => None,
+        });
+        if let Some(error) = missing {
+            return Err(spawn_failure(&error, &choice.program, Some(cwd), true));
+        }
+    }
     match (host, &choice.location) {
         #[cfg(unix)]
         (HostOs::Unix, crate::agent::location::Location::Native) => {
-            Ok(Box::new(unix::UnixPty::spawn(choice, cwd)?))
+            Ok(Box::new(unix::UnixPty::spawn(choice, cwd, env)?))
         }
         #[cfg(unix)]
         (HostOs::Unix, crate::agent::location::Location::Wsl { .. }) => {
             Err("このホストでは WSL を起動できません".into())
         }
         #[cfg(windows)]
-        (HostOs::Windows, _) => Ok(Box::new(windows::WinPty::spawn(choice, cwd)?)),
+        (HostOs::Windows, _) => Ok(Box::new(windows::WinPty::spawn(choice, cwd, env)?)),
         #[cfg(windows)]
         (HostOs::Unix, _) => Err("このホストではそのシェルを起動できません".into()),
         #[cfg(not(any(unix, windows)))]
-        _ => Err("このホストでは端末を起動できません".into()),
+        _ => {
+            let _ = env;
+            Err("このホストでは端末を起動できません".into())
+        }
         #[cfg(all(unix, not(windows)))]
         (HostOs::Windows, _) => Err("このホストではそのシェルを起動できません".into()),
     }
@@ -297,6 +356,26 @@ pub fn spawn_shell(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spawn_failures_say_what_happened_and_keep_the_original_after_a_newline() {
+        let missing = std::env::temp_dir().join("hisyocode-no-such-folder");
+        let choice = ShellChoice {
+            id: "sh".into(),
+            label: "sh".into(),
+            program: "/bin/sh".into(),
+            args: Vec::new(),
+            location: crate::agent::location::Location::Native,
+        };
+        let error = spawn_shell(&choice, Some(&missing), HostOs::current(), &[]).err().unwrap();
+        let (summary, detail) = error.split_once('\n').unwrap();
+        assert_eq!(summary, "フォルダが見つかりませんでした。別のフォルダを選んでください");
+        assert!(detail.contains("No such file or directory"), "{detail}");
+        let denied = spawn_failure(&std::io::ErrorKind::PermissionDenied.into(), "/bin/x", None, true);
+        let command = spawn_failure(&std::io::ErrorKind::NotFound.into(), "pnpm", None, false);
+        assert!(command.starts_with("コマンドが見つかりませんでした。設定の「プロジェクト」でコマンドを確認してください\n"));
+        assert!(denied.starts_with("シェルを起動できませんでした。実行権限を確認してください\n"));
+    }
 
     #[test]
     fn buffer_caps_lines_and_keeps_the_tail() {

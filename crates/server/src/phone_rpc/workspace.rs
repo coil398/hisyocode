@@ -99,7 +99,7 @@ impl Phone {
         match method {
             "phone.files" => files(&project, decode(body)?),
             "phone.file" => file(&project, decode(body)?),
-            "phone.terminal" => self.terminal(&project, decode(body)?),
+            "phone.terminal" => self.terminal(home, &project, decode(body)?),
             // 本番では ws.rs が先に phone_slow へ回す。直接呼ぶテスト用。
             _ => run_slow(&project, method, body),
         }
@@ -122,7 +122,7 @@ impl Phone {
         ProjectDirectory::new(&place.cwd, place.location)
     }
 
-    fn terminal(&mut self, project: &ProjectDirectory, query: TerminalQuery) -> Result<Value, String> {
+    fn terminal(&mut self, home: &Path, project: &ProjectDirectory, query: TerminalQuery) -> Result<Value, String> {
         let key = project.key();
         if query.restart {
             if let Some(mut old) = self.terminals.remove(&key) {
@@ -131,7 +131,8 @@ impl Phone {
         }
         if !self.terminals.contains_key(&key) {
             let choice = project.shell()?;
-            let io = spawn_shell(&choice, Some(&project.cwd), HostOs::current())?;
+            let env = hisyocode_core::project_ports::project_env(home, project);
+            let io = spawn_shell(&choice, Some(&project.cwd), HostOs::current(), &env)?;
             self.terminals.insert(key.clone(), PhoneTerminal { term: ProjectTerminal::new(io), version: 1 });
         }
         let shell = self.terminals.get_mut(&key).ok_or("ターミナルを開けませんでした")?;
