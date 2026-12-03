@@ -1031,7 +1031,7 @@ pub enum IssueEdit {
 pub fn split_changes(text: &str) -> (Vec<String>, Vec<String>) {
     let mut add = Vec::new();
     let mut remove = Vec::new();
-    for item in text.split(|c: char| c == ',' || c == '、' || c.is_whitespace()) {
+    for item in text.split(|c: char| c == ',' || c == '、') {
         let item = item.trim();
         if let Some(name) = item.strip_prefix('-') {
             if !name.is_empty() {
@@ -1089,8 +1089,6 @@ pub fn edit_issue(repo: &Repository, number: u64, edit: &IssueEdit) -> Result<()
 pub enum WorktreeSource {
     Pull { number: u64, branch: String, fork: bool },
     Issue { number: u64 },
-    /// 課題管理サービスの課題。ブランチ名は課題が決める。
-    Named { branch: String },
 }
 
 /// worktree を切る起点とブランチ名。
@@ -1105,10 +1103,11 @@ pub fn worktree_start(repo: &Repository, source: &WorktreeSource) -> Result<Work
     let git = |args: &[&str]| project_git::git(&repo.project, args).map(|out| String::from_utf8_lossy(&out).trim().to_owned());
     match source {
         WorktreeSource::Pull { number, branch, fork } => {
-            let refspec = if repo.host == GitHost::GitLab {
-                format!("merge-requests/{number}/head")
-            } else {
-                format!("pull/{number}/head")
+            let refspec = match repo.host {
+                GitHost::GitLab => format!("merge-requests/{number}/head"),
+                GitHost::Bitbucket if *fork || branch.starts_with('-') => return Err("フォークの PR は取得できません".into()),
+                GitHost::Bitbucket => branch.clone(),
+                _ => format!("pull/{number}/head"),
             };
             git(&["fetch", "origin", &refspec])?;
             let base = git(&["rev-parse", "--verify", "FETCH_HEAD^{commit}"])?;
@@ -1120,22 +1119,21 @@ pub fn worktree_start(repo: &Repository, source: &WorktreeSource) -> Result<Work
             };
             Ok(WorktreeStart { base, branch })
         }
-        WorktreeSource::Issue { .. } | WorktreeSource::Named { .. } => {
-            let branch = match source {
-                WorktreeSource::Issue { number } => format!("issue-{number}"),
-                WorktreeSource::Named { branch } => safe_branch(branch),
-                WorktreeSource::Pull { .. } => unreachable!(),
-            };
-            let default = pr_open::default_base(&repo.project);
-            let remote = format!("origin/{default}");
-            let base = if git(&["rev-parse", "--verify", "--quiet", &format!("{remote}^{{commit}}")]).is_ok() {
-                remote
-            } else {
-                default
-            };
-            Ok(WorktreeStart { base, branch })
-        }
+        WorktreeSource::Issue { number } => worktree_branch_start(&repo.project, &format!("issue-{number}")),
     }
+}
+
+/// 既定ブランチ（リモートがあればそちら）から `branch` を始める。
+pub fn worktree_branch_start(project: &ProjectDirectory, branch: &str) -> Result<WorktreeStart, String> {
+    let git = |args: &[&str]| project_git::git(project, args).map(|out| String::from_utf8_lossy(&out).trim().to_owned());
+    let default = pr_open::default_base(project);
+    let remote = format!("origin/{default}");
+    let base = if git(&["rev-parse", "--verify", "--quiet", &format!("{remote}^{{commit}}")]).is_ok() {
+        remote
+    } else {
+        default
+    };
+    Ok(WorktreeStart { base, branch: safe_branch(branch) })
 }
 
 fn safe_branch(name: &str) -> String {
@@ -1242,11 +1240,14 @@ mod tests {
             args(IssueEdit::Comment("確認しました".into())),
             ["issue", "comment", "7", "--body", "確認しました"]
         );
-        let (add, remove) = split_changes("bug, -wontfix +help");
-        assert_eq!((add.as_slice(), remove.as_slice()), (&["bug".to_owned(), "help".to_owned()][..], &["wontfix".to_owned()][..]));
+        let (add, remove) = split_changes("bug, -wontfix, +help, good first issue");
+        assert_eq!(
+            (add.as_slice(), remove.as_slice()),
+            (&["bug".to_owned(), "help".to_owned(), "good first issue".to_owned()][..], &["wontfix".to_owned()][..])
+        );
         assert_eq!(
             args(IssueEdit::Labels { add, remove }),
-            ["issue", "edit", "7", "--add-label", "bug,help", "--remove-label", "wontfix"]
+            ["issue", "edit", "7", "--add-label", "bug,help,good first issue", "--remove-label", "wontfix"]
         );
         assert_eq!(
             args(IssueEdit::Assignees { add: vec!["@me".into()], remove: Vec::new() }),
@@ -1569,7 +1570,7 @@ mod tests {
         let repo = Repository { project, host: GitHost::GitHub, slug: "github.com/example-repo/app".into(), branch: None };
         let start = worktree_start(&repo, &WorktreeSource::Issue { number: 7 }).unwrap();
         assert_eq!(start, WorktreeStart { base: "main".into(), branch: "issue-7".into() });
-        let named = worktree_start(&repo, &WorktreeSource::Named { branch: "coil/eng-12: 直す".into() }).unwrap();
+        let named = worktree_branch_start(&repo.project, "coil/eng-12: 直す").unwrap();
         assert_eq!(named.branch, "coil/eng-12");
     }
 }

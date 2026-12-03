@@ -111,7 +111,6 @@ pub(super) struct GithubPanel {
     drafts: HashMap<&'static str, String>,
     compose: Option<Compose>,
     submit: bool,
-    pub(super) busy: usize,
     pr_form: bool,
     pr_draft: bool,
     pub(super) review: super::github_review::ReviewState,
@@ -176,6 +175,10 @@ impl GithubPanel {
             }
         }
         removed
+    }
+
+    pub(super) fn pr_key(&self, number: u64) -> (String, u64) {
+        (self.repo().map(|repo| repo.slug.clone()).unwrap_or_default(), number)
     }
 
     pub(super) fn repo(&self) -> Option<&Repository> {
@@ -455,6 +458,8 @@ impl RootView {
     pub(super) fn show_github_detail(&mut self, detail: Query, cx: &mut Context<Self>) {
         self.focus_composer();
         self.github.job_log = None;
+        self.github.compose = None;
+        self.github.drafts.remove("compose");
         self.github.detail = Some(detail.clone());
         if let Some(repo) = self.github.repo().cloned() {
             self.fetch_github(&repo, detail, cx.background_executor().now(), true, cx);
@@ -535,11 +540,9 @@ impl RootView {
         apply: impl FnOnce(&mut Self, T) + 'static,
         cx: &mut Context<Self>,
     ) {
-        self.github.busy += 1;
         cx.spawn(async move |view, cx| {
             let result = cx.background_executor().spawn(async move { work() }).await;
             let _ = view.update(cx, |root, cx| {
-                root.github.busy = root.github.busy.saturating_sub(1);
                 match result {
                     Ok(value) => {
                         root.last_error = None;
@@ -583,10 +586,12 @@ impl RootView {
             .filter(hisyocode_core::titles::supported)
             .unwrap_or(hisyocode_core::session::AgentKind::Claude);
         let native_id = session.map(|session| session.id.0.clone());
+        let conversation = session.map(hisyocode_core::generate::conversation_excerpt).unwrap_or_default();
         let location = project.location.clone();
         self.run_github(
             move || {
-                let context = hisyocode_core::pr_open::draft_context(&project, &base)?;
+                let mut context = hisyocode_core::pr_open::draft_context(&project, &base)?;
+                context.conversation = conversation;
                 let account = native_id
                     .and_then(|id| hisyocode_core::event_replay::load_meta(&home, &id))
                     .and_then(|meta| meta.account_profile);
@@ -665,7 +670,6 @@ impl RootView {
                     .on_click(cx.listener(|root, _: &ClickEvent, window, cx| root.open_pr_form(window, cx))),
             ));
         }
-        let idle = self.github.busy == 0;
         let draft = self.github.pr_draft;
         bar.child(self.draft_field("github-pr-title-field", "pr-title", "件名", theme, cx))
             .child(self.draft_field("github-pr-body-field", "pr-body", "本文", theme, cx))
@@ -680,11 +684,11 @@ impl RootView {
                             })),
                     )
                     .child(
-                        ui::compact_button("github-pr-generate", "文案を生成", ButtonVariant::Secondary, false, idle, theme)
+                        ui::compact_button("github-pr-generate", "文案を生成", ButtonVariant::Secondary, false, true, theme)
                             .on_click(cx.listener(|root, _: &ClickEvent, _, cx| root.generate_pr_draft(cx))),
                     )
                     .child(
-                        ui::compact_button("github-pr-submit", "作成", ButtonVariant::Primary, false, idle, theme)
+                        ui::compact_button("github-pr-submit", "作成", ButtonVariant::Primary, false, true, theme)
                             .on_click(cx.listener(|root, _: &ClickEvent, _, cx| root.submit_pr_form(cx))),
                     )
                     .child(
@@ -726,7 +730,7 @@ impl RootView {
                 let label = format!("{} #{}", if issue { "Issue" } else { "PR" }, link.number);
                 let state = match link.state {
                     PrState::Open => "オープン",
-                    PrState::Merged => "マージ済み",
+                    PrState::Merged => "マージ",
                     PrState::Closed => "クローズ",
                 };
                 let tooltip = match &link.title {
@@ -857,7 +861,7 @@ impl RootView {
                         "送信",
                         ButtonVariant::Secondary,
                         false,
-                        self.github.busy == 0,
+                        true,
                         theme,
                     )
                     .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
@@ -867,7 +871,7 @@ impl RootView {
         )
     }
 
-    pub(super) fn github_draft(&mut self, repo: &Repository, draft: String) -> Result<(), String> {
+    pub(super) fn github_draft(&mut self, project: &ProjectDirectory, draft: String) -> Result<(), String> {
         if self.new_thread.open
             && (!self.composer.draft.is_empty() || !self.composer.attachments.is_empty())
         {
@@ -877,7 +881,7 @@ impl RootView {
             .live
             .locations
             .iter()
-            .position(|location| location == &repo.project.location)
+            .position(|location| location == &project.location)
             .or_else(|| {
                 cfg!(unix)
                     .then(|| {
@@ -893,13 +897,13 @@ impl RootView {
             .current_workspace()
             .filter(|workspace| {
                 Self::local_project(workspace.folder.as_ref(), workspace.location.clone()).as_ref()
-                    == Ok(&repo.project)
+                    == Ok(project)
             })
             .map(|workspace| workspace.id);
         self.open_new_thread()?;
         let location = self.live.locations[location].clone();
         self.set_fresh_location(None, location);
-        self.set_fresh_folder(repo.project.cwd.to_string_lossy().into_owned());
+        self.set_fresh_folder(project.cwd.to_string_lossy().into_owned());
         self.new_thread.workspace = workspace;
         self.composer.set_draft(draft);
         Ok(())
@@ -907,15 +911,14 @@ impl RootView {
 
     pub(super) fn start_worktree_thread(
         &mut self,
-        repo: Repository,
-        source: github::WorktreeSource,
+        project: ProjectDirectory,
+        start: impl FnOnce() -> Result<github::WorktreeStart, String> + Send + 'static,
         draft: String,
         cx: &mut Context<Self>,
     ) {
-        let target = repo.clone();
         self.run_github(
-            move || github::worktree_start(&target, &source),
-            move |root, start| match root.github_draft(&repo, draft) {
+            start,
+            move |root, start| match root.github_draft(&project, draft) {
                 Ok(()) => {
                     root.new_thread.worktree = Some(true);
                     root.new_thread.worktree_base = Some(start.base);
@@ -965,6 +968,9 @@ impl RootView {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let pr = self.github.branch_pr()?;
+        if self.thread_links().iter().any(|link| link.url == pr.url) {
+            return None;
+        }
         let repo = self.github.repo()?;
         let number = pr.number;
         let item = pull_item(repo, pr);
@@ -1056,6 +1062,8 @@ impl RootView {
                         )
                         .on_click(cx.listener(
                             |root, _: &ClickEvent, _, cx| {
+                                root.github.compose = None;
+                                root.github.drafts.remove("compose");
                                 if root.github.job_log.take().is_none() {
                                     root.github.detail = match root.github.detail {
                                         Some(Query::PullDiff(number)) => Some(Query::Pull(number)),
@@ -1533,7 +1541,7 @@ impl RootView {
                                 .on_click(cx.listener(
                                     move |root, _: &ClickEvent, _, cx| {
                                         root.last_error =
-                                            root.github_draft(&target, draft.clone()).err();
+                                            root.github_draft(&target.project, draft.clone()).err();
                                         cx.notify();
                                     },
                                 )),
@@ -1550,8 +1558,8 @@ impl RootView {
                                     theme,
                                 )
                                 .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
-                                    let source = github::WorktreeSource::Issue { number };
-                                    root.start_worktree_thread(worktree.clone(), source, draft.clone(), cx);
+                                    let (project, repo) = (worktree.project.clone(), worktree.clone());
+                                    root.start_worktree_thread(project, move || github::worktree_start(&repo, &github::WorktreeSource::Issue { number }), draft.clone(), cx);
                                 }))
                             })
                             .child({
@@ -1674,7 +1682,7 @@ impl RootView {
                                 .on_click(cx.listener(
                                     move |root, _: &ClickEvent, _, cx| {
                                         root.last_error =
-                                            root.github_draft(&target, draft.clone()).err();
+                                            root.github_draft(&target.project, draft.clone()).err();
                                         cx.notify();
                                     },
                                 )),
@@ -1700,7 +1708,7 @@ impl RootView {
                                     root.generate_guide(number, title.clone(), body.clone(), cx);
                                 }))
                             })
-                            .child({
+                            .when(!(worktree_repo.host == GitHost::Bitbucket && fork), |row| row.child({
                                 let worktree = worktree_repo.clone();
                                 let draft = worktree_draft.clone();
                                 let branch = pr.head_ref_name.clone();
@@ -1714,9 +1722,10 @@ impl RootView {
                                 )
                                 .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
                                     let source = github::WorktreeSource::Pull { number, branch: branch.clone(), fork };
-                                    root.start_worktree_thread(worktree.clone(), source, draft.clone(), cx);
+                                    let (project, repo) = (worktree.project.clone(), worktree.clone());
+                                    root.start_worktree_thread(project, move || github::worktree_start(&repo, &source), draft.clone(), cx);
                                 }))
-                            })
+                            }))
                             .child({
                                 let link = pull_link(pr);
                                 let linked = thread_links.iter().any(|item| item.url == link.url);

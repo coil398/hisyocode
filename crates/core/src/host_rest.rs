@@ -150,7 +150,8 @@ fn gitea(service: &Service, authority: &str, path: &str, query: &Query) -> Resul
             let state = if *filter == IssueFilter::Closed { "closed" } else { "open" };
             let mut url = format!("{api}/issues?type=issues&state={state}&limit=30");
             if *filter == IssueFilter::Assigned {
-                url.push_str("&assigned=true");
+                let me = text(&get_json(service, &format!("https://{authority}/api/v1/user"))?["login"]);
+                url.push_str(&format!("&assigned_by={}", crate::oauth::urlenc(&me)));
             }
             if !search.is_empty() {
                 url.push_str(&format!("&q={}", crate::oauth::urlenc(search)));
@@ -282,6 +283,10 @@ fn bitbucket(path: &str, query: &Query) -> Result<Data, String> {
             } else {
                 "(state=\"new\" OR state=\"open\")".to_owned()
             };
+            if *filter == IssueFilter::Assigned {
+                let uuid = text(&get_json(&service, "https://api.bitbucket.org/2.0/user")?["uuid"]);
+                q.push_str(&format!(" AND assignee.uuid=\"{}\"", uuid.replace('"', "")));
+            }
             if !search.is_empty() {
                 q.push_str(&format!(" AND title~\"{}\"", search.replace('"', "")));
             }

@@ -59,7 +59,7 @@ impl Service {
             ],
             Self::Jira => vec![
                 "developer.atlassian.com の Developer console で OAuth 2.0 (3LO) のアプリを作る".into(),
-                "Permissions で Jira API に read:jira-work と write:jira-work を足す".into(),
+                "Permissions で Jira API に read:jira-work を足す".into(),
                 format!("Authorization の Callback URL に {REDIRECT} を入れる"),
                 "Settings の Client ID と Secret を下に入れる".into(),
             ],
@@ -81,11 +81,11 @@ impl Service {
         let (client, redirect, state) = (oauth::urlenc(client), oauth::urlenc(REDIRECT), oauth::urlenc(state));
         match self {
             Self::Linear => format!(
-                "https://linear.app/oauth/authorize?client_id={client}&redirect_uri={redirect}&response_type=code&scope=read,write&state={state}&code_challenge={challenge}&code_challenge_method=S256"
+                "https://linear.app/oauth/authorize?client_id={client}&redirect_uri={redirect}&response_type=code&scope=read&state={state}&code_challenge={challenge}&code_challenge_method=S256"
             ),
             Self::Jira => format!(
                 "https://auth.atlassian.com/authorize?audience=api.atlassian.com&client_id={client}&scope={}&redirect_uri={redirect}&state={state}&response_type=code&prompt=consent",
-                oauth::urlenc("read:jira-work write:jira-work offline_access")
+                oauth::urlenc("read:jira-work offline_access")
             ),
             Self::Bitbucket => format!(
                 "https://bitbucket.org/site/oauth2/authorize?client_id={client}&response_type=code&state={state}"

@@ -242,7 +242,7 @@ impl RootView {
                                 column.name.clone(),
                                 ButtonVariant::Secondary,
                                 false,
-                                self.github.busy == 0,
+                                true,
                                 theme,
                             )
                             .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
@@ -256,7 +256,7 @@ impl RootView {
                 bar = bar.child(
                     ui::compact_button(("github-project-thread", id), "会話を始める", ButtonVariant::Secondary, false, true, theme)
                         .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
-                            root.last_error = root.github_draft(&target, thread_draft.clone()).err();
+                            root.last_error = root.github_draft(&target.project, thread_draft.clone()).err();
                             cx.notify();
                         })),
                 );
@@ -265,7 +265,8 @@ impl RootView {
                     bar = bar.child(
                         ui::compact_button(("github-project-worktree", id), "worktree で新規スレッド", ButtonVariant::Secondary, false, true, theme)
                             .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
-                                root.start_worktree_thread(target.clone(), github::WorktreeSource::Issue { number }, draft.clone(), cx);
+                                let (project, repo) = (target.project.clone(), target.clone());
+                                root.start_worktree_thread(project, move || github::worktree_start(&repo, &github::WorktreeSource::Issue { number }), draft.clone(), cx);
                             })),
                     );
                 }

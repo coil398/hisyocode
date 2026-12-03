@@ -1237,11 +1237,14 @@ pub(crate) fn plugin_url_field(
 }
 
 fn field_display_text(field: InputField, text: &str) -> Cow<'_, str> {
-    if let InputField::NativePlugin(id, key) = field {
-        if super::plugin_host::native_plugin(id).is_some_and(|plugin| plugin.secret_field(key)) {
-            // Keep the layout's byte offsets aligned with the underlying selection.
-            return Cow::Owned("*".repeat(text.len()));
-        }
+    let secret = match field {
+        InputField::NativePlugin(id, key) => super::plugin_host::native_plugin(id).is_some_and(|plugin| plugin.secret_field(key)),
+        InputField::GithubDraft(key) => key == "svc-secret",
+        _ => false,
+    };
+    if secret {
+        // Keep the layout's byte offsets aligned with the underlying selection.
+        return Cow::Owned("*".repeat(text.len()));
     }
     Cow::Borrowed(text)
 }
@@ -2741,6 +2744,8 @@ mod tests {
             assert_eq!(displayed, "*".repeat(text.len()));
         }
         assert_eq!(field_display_text(InputField::NativePlugin("notion", "client_id"), text), text);
+        assert_eq!(field_display_text(InputField::GithubDraft("svc-secret"), text), "*".repeat(text.len()));
+        assert_eq!(field_display_text(InputField::GithubDraft("svc-client"), text), text);
     }
 
     #[test]

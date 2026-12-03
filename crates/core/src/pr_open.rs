@@ -141,7 +141,7 @@ pub fn default_base(project: &crate::terminal::ProjectDirectory) -> String {
         .unwrap_or_else(|| "main".into())
 }
 
-/// 文案の材料。宛先との差分だけを読み、リモートには触れない。
+/// 文案の材料。宛先との差分だけを読み、リモートには触れない。`conversation` は呼び出し側が入れる。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DraftContext {
     pub branch: String,
@@ -149,6 +149,7 @@ pub struct DraftContext {
     pub log: String,
     pub diff: String,
     pub template: Option<String>,
+    pub conversation: String,
 }
 
 const DIFF_LIMIT: usize = 24 * 1024;
@@ -162,7 +163,16 @@ pub fn draft_context(
     if base.is_empty() {
         return Err("宛先ブランチが空".into());
     }
-    let range = format!("{base}...HEAD");
+    if base.starts_with('-') {
+        return Err("宛先ブランチが正しくありません".into());
+    }
+    let remote = format!("origin/{base}");
+    let compare = if git(&["rev-parse", "--verify", "--quiet", &format!("{remote}^{{commit}}")]).is_ok() {
+        remote
+    } else {
+        base.to_owned()
+    };
+    let range = format!("{compare}...HEAD");
     let branch = git(&["branch", "--show-current"])?.trim().to_owned();
     let log = git(&["log", "--format=%s%n%b", "--no-merges", &range])?;
     let mut diff = git(&["diff", "--stat", "--patch", &range])?;
@@ -182,7 +192,7 @@ pub fn draft_context(
         .flat_map(|name| [root.join(".github").join(name), root.join(name)])
         .find_map(|path| std::fs::read_to_string(path).ok())
         .filter(|text| !text.trim().is_empty());
-    Ok(DraftContext { branch, base: base.to_owned(), log, diff, template })
+    Ok(DraftContext { branch, base: base.to_owned(), log, diff, template, conversation: String::new() })
 }
 
 pub fn view(cwd: &Path) -> Result<PrView, String> {

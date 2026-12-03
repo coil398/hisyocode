@@ -28,11 +28,43 @@ pub fn pr_draft_prompt(context: &crate::pr_open::DraftContext) -> String {
         prompt.push_str(template.trim());
         prompt.push('\n');
     }
+    if !context.conversation.is_empty() {
+        prompt.push_str("--- 会話の抜粋（変更の意図の参考） ---\n");
+        prompt.push_str(&context.conversation);
+        prompt.push('\n');
+    }
     prompt.push_str("--- コミット ---\n");
     prompt.push_str(context.log.trim());
     prompt.push_str("\n--- 差分 ---\n");
     prompt.push_str(&context.diff);
     prompt
+}
+
+/// 会話の末尾から、ユーザーと返答の発言を新しい順に集めて古い順に並べる。
+pub fn conversation_excerpt(session: &crate::session::Session) -> String {
+    use crate::session::TurnItem;
+    const MESSAGES: usize = 6;
+    const EACH: usize = 600;
+    let mut lines = Vec::new();
+    'turns: for turn in session.turns.iter().rev() {
+        for item in turn.items.iter().rev() {
+            let (who, text) = match item {
+                TurnItem::UserMessage { text } if crate::scan::injected_user_turn(text).is_none() => ("ユーザー", text),
+                TurnItem::AssistantMessage { text } => ("エージェント", text),
+                _ => continue,
+            };
+            let text = text.trim();
+            if text.is_empty() {
+                continue;
+            }
+            lines.push(format!("{who}: {}", text.chars().take(EACH).collect::<String>()));
+            if lines.len() == MESSAGES {
+                break 'turns;
+            }
+        }
+    }
+    lines.reverse();
+    lines.join("\n")
 }
 
 /// `pr_draft_prompt` の返答を件名と本文に分ける。

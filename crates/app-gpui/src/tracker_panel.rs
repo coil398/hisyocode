@@ -2,7 +2,7 @@
 
 use gpui::prelude::*;
 use gpui::{div, rgb, AnyElement, ClickEvent, Context, Div, FontWeight};
-use hisyocode_core::github::{Comment, User, WorktreeSource};
+use hisyocode_core::github::{worktree_branch_start, Comment, User};
 use hisyocode_core::service_auth::{self, Service};
 use hisyocode_core::tracker::{self, TrackerDetail, TrackerIssue};
 
@@ -19,6 +19,7 @@ use crate::{
 pub(super) struct TrackerState {
     service: Service,
     connected: Option<bool>,
+    has_client: bool,
     list: Option<Result<Vec<TrackerIssue>, String>>,
     detail: Option<Result<TrackerDetail, String>>,
     detail_key: Option<String>,
@@ -53,6 +54,7 @@ impl RootView {
         let state = &mut self.github.tracker;
         if state.connected.is_none() {
             state.connected = Some(service_auth::connected(&state.service));
+            state.has_client = service_auth::client(&state.service).is_some();
         }
         let refresh = std::mem::take(&mut state.refresh) || submit;
         if state.connected == Some(true) && !state.loading && (state.list.is_none() || refresh) {
@@ -121,6 +123,7 @@ impl RootView {
                 cx.notify();
                 return;
             }
+            self.github.tracker.has_client = true;
         }
         hisyocode_core::oauth::reset_listen();
         self.github.tracker.connecting = true;
@@ -149,7 +152,7 @@ impl RootView {
 
     /// クライアントの登録手順か、接続ボタン。
     pub(super) fn render_service_connect(&self, service: &Service, theme: Theme, cx: &mut Context<Self>) -> Div {
-        let has_client = service_auth::client(service).is_some();
+        let has_client = self.github.tracker.has_client;
         let connecting = self.github.tracker.connecting;
         let target = service.clone();
         div()
@@ -197,10 +200,16 @@ impl RootView {
     }
 
     fn start_tracker_thread(&mut self, detail: &TrackerDetail, worktree: bool, cx: &mut Context<Self>) {
-        let Some(repo) = self.github.repo().cloned() else {
-            self.last_error = Some("Git リポジトリがありません".into());
-            cx.notify();
-            return;
+        let project = match self.github.repo().map(|repo| repo.project.clone()) {
+            Some(project) => project,
+            None => match self.terminal_project() {
+                Ok(project) => project,
+                Err(error) => {
+                    self.last_error = Some(error);
+                    cx.notify();
+                    return;
+                }
+            },
         };
         let issue = &detail.issue;
         let mut draft = format!("# {} {}\n\n{}", issue.key, issue.title, issue.url);
@@ -210,9 +219,10 @@ impl RootView {
         }
         if worktree {
             let branch = if detail.branch.is_empty() { issue.key.to_ascii_lowercase() } else { detail.branch.clone() };
-            self.start_worktree_thread(repo, WorktreeSource::Named { branch }, draft, cx);
+            let start_project = project.clone();
+            self.start_worktree_thread(project, move || worktree_branch_start(&start_project, &branch), draft, cx);
         } else {
-            self.last_error = self.github_draft(&repo, draft).err();
+            self.last_error = self.github_draft(&project, draft).err();
             cx.notify();
         }
     }

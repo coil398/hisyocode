@@ -75,25 +75,6 @@ pub fn parse_view(raw: &str, kind: LinkKind) -> Result<PrLink, String> {
     })
 }
 
-/// 手で入力した番号か URL を、会話の作業フォルダの GitHub で PR か Issue として探す。
-/// 番号だけなら PR を先に、なければ Issue を探す。
-pub fn find(cwd: &Path, reference: &str, gh: &dyn Gh) -> Result<PrLink, String> {
-    let reference = reference.trim().trim_start_matches('#');
-    if reference.is_empty() {
-        return Err("番号か URL が空".into());
-    }
-    if reference.contains("/issues/") {
-        return view_issue(cwd, reference, gh);
-    }
-    view(cwd, Some(reference), gh).or_else(|pr_error| {
-        if reference.contains("/pull/") {
-            Err(pr_error)
-        } else {
-            view_issue(cwd, reference, gh).map_err(|_| pr_error)
-        }
-    })
-}
-
 /// 現在のブランチの PR を足す。つないだ PR と Issue は状態だけ更新する。
 /// `auto_link` が false なら新規リンクはしない。
 pub fn refresh(
@@ -107,6 +88,7 @@ pub fn refresh(
     for session in sessions {
         let key = ThreadKey::of(session);
         let linked = store.threads.get(&key).map(|meta| meta.links.clone()).unwrap_or_default();
+        let unlinked = store.threads.get(&key).map(|meta| meta.unlinked.clone()).unwrap_or_default();
         if linked.is_empty() && !auto_link {
             continue;
         }
@@ -132,7 +114,7 @@ pub fn refresh(
         }
         if auto_link {
             if let Ok(branch) = view(cwd, None, gh) {
-                if !linked.iter().any(|item| item.url == branch.url) {
+                if !linked.iter().any(|item| item.url == branch.url) && !unlinked.contains(&branch.url) {
                     store.link(key.clone(), branch, now);
                     updated += 1;
                 }
@@ -262,21 +244,11 @@ mod tests {
         assert_eq!(links[1].number, 2);
         store.unlink(key.clone(), &links[0].url.clone(), 13);
         assert_eq!(store.threads[&key].links.len(), 1);
-    }
-
-    #[test]
-    fn find_falls_back_from_pull_request_to_issue() {
-        struct IssueOnly;
-        impl Gh for IssueOnly {
-            fn run(&self, _cwd: &Path, args: &[&str]) -> Result<String, String> {
-                match args {
-                    ["issue", "view", "5", ..] => Ok(r#"{"number":5,"url":"https://github.com/example-repo/app/issues/5","title":"bug","state":"OPEN"}"#.into()),
-                    _ => Err("pr がありません".into()),
-                }
-            }
-        }
-        let found = find(Path::new("."), "#5", &IssueOnly).unwrap();
-        assert_eq!((found.kind, found.number), (LinkKind::Issue, 5));
-        assert!(find(Path::new("."), "9", &IssueOnly).is_err());
+        assert_eq!(refresh(&sessions, &mut store, true, 14, &FakeGh { branch_pr: 2 }), 0);
+        let removed = store.threads[&key].links[0].url.clone();
+        store.unlink(key.clone(), &removed, 15);
+        assert!(store.threads[&key].links.is_empty());
+        assert_eq!(refresh(&sessions, &mut store, true, 16, &FakeGh { branch_pr: 2 }), 0);
+        assert!(store.threads[&key].links.is_empty());
     }
 }

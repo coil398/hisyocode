@@ -95,6 +95,9 @@ pub struct ThreadMeta {
     /// 手動または自動でつないだ PR と Issue。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub links: Vec<crate::prlink::PrLink>,
+    /// 手で外したつなぎの URL。自動のひも付けで戻さない。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unlinked: Vec<String>,
     /// 手でアーカイブを解除した時刻。自動アーカイブはここから数え直す。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kept_at: Option<Timestamp>,
@@ -117,6 +120,7 @@ impl Default for ThreadMeta {
             changed_at: 0,
             parent: None,
             links: Vec::new(),
+            unlinked: Vec::new(),
             kept_at: None,
         }
     }
@@ -193,8 +197,11 @@ impl MetaStore {
     /// 同じ URL のつなぎがあれば置き換え、なければ末尾に足す。
     pub fn link(&mut self, key: ThreadKey, link: crate::prlink::PrLink, now: Timestamp) -> Undo {
         self.edit(key, now, |meta| {
+            let forgot = meta.unlinked.len();
+            meta.unlinked.retain(|url| *url != link.url);
+            let forgot = meta.unlinked.len() != forgot;
             match meta.links.iter_mut().find(|item| item.url == link.url) {
-                Some(item) if *item == link => return false,
+                Some(item) if *item == link => return forgot,
                 Some(item) => *item = link,
                 None => meta.links.push(link),
             }
@@ -206,7 +213,11 @@ impl MetaStore {
         self.edit(key, now, |meta| {
             let before = meta.links.len();
             meta.links.retain(|item| item.url != url);
-            meta.links.len() != before
+            let removed = meta.links.len() != before;
+            if removed && !meta.unlinked.iter().any(|item| item == url) {
+                meta.unlinked.push(url.to_owned());
+            }
+            removed
         })
     }
 
@@ -509,6 +520,7 @@ fn blank(meta: &ThreadMeta) -> bool {
         && meta.auto_settle == AutoSettle::Follow
         && meta.parent.is_none()
         && meta.links.is_empty()
+        && meta.unlinked.is_empty()
         && meta.kept_at.is_none()
 }
 

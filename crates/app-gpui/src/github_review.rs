@@ -21,7 +21,7 @@ const PAGE_LINES: usize = 600;
 
 #[derive(Default)]
 pub(super) struct ReviewState {
-    pending: HashMap<u64, Vec<LineComment>>,
+    pending: HashMap<(String, u64), Vec<LineComment>>,
     target: Option<(String, u32, Side)>,
     event: ReviewEvent,
     open: HashSet<String>,
@@ -33,7 +33,7 @@ pub(super) struct ReviewState {
 
 impl ReviewState {
     pub(super) fn clear(&mut self) {
-        *self = Self::default();
+        *self = Self { pending: std::mem::take(&mut self.pending), ..Self::default() };
     }
 
     pub(super) fn guiding(&self) -> bool {
@@ -63,14 +63,14 @@ impl RootView {
         self.github.review.guiding = true;
         self.run_github(
             move || {
-                let Data::PullDiff(files) = github::read(&repo, &Query::PullDiff(number))? else {
-                    return Err("差分を読み込めませんでした".to_owned());
-                };
                 let account = native_id
                     .and_then(|id| hisyocode_core::event_replay::load_meta(&home, &id))
                     .and_then(|meta| meta.account_profile);
-                let prompt = hisyocode_core::generate::guide_prompt(&title, &body, &files);
                 Ok((|| {
+                    let Data::PullDiff(files) = github::read(&repo, &Query::PullDiff(number))? else {
+                        return Err("差分を読み込めませんでした".to_owned());
+                    };
+                    let prompt = hisyocode_core::generate::guide_prompt(&title, &body, &files);
                     let output = hisyocode_core::titles::TitleCli
                         .complete(&home, &agent, &repo.project.location, account.as_deref(), &prompt, 90, 16 * 1024)
                         .map_err(|_| "読む順番を作れませんでした".to_owned())?;
@@ -100,10 +100,8 @@ impl RootView {
         if body.is_empty() {
             return;
         }
-        self.github
-            .review
-            .pending
-            .entry(number)
+        let key = self.github.pr_key(number);
+        self.github.review.pending.entry(key)
             .or_default()
             .push(LineComment { path, line, side, body });
         self.github.drafts_remove("review-line");
@@ -112,13 +110,14 @@ impl RootView {
 
     fn submit_review(&mut self, number: u64, cx: &mut Context<Self>) {
         let Some(repo) = self.github.repo().cloned() else { return };
-        let comments = self.github.review.pending.get(&number).cloned().unwrap_or_default();
+        let key = self.github.pr_key(number);
+        let comments = self.github.review.pending.get(&key).cloned().unwrap_or_default();
         let body = self.github.draft("review-body").trim().to_owned();
         let event = self.github.review.event;
         self.run_github(
             move || github::submit_review(&repo, number, event, &body, &comments),
             move |root, ()| {
-                root.github.review.pending.remove(&number);
+                root.github.review.pending.remove(&key);
                 root.github.drafts_remove("review-body");
                 root.github.refresh_now = true;
                 root.focus_composer();
@@ -212,7 +211,7 @@ impl RootView {
         cx: &mut Context<Self>,
     ) -> Div {
         let review = &self.github.review;
-        let pending = review.pending.get(&number).map(Vec::as_slice).unwrap_or_default();
+        let pending = review.pending.get(&self.github.pr_key(number)).map(Vec::as_slice).unwrap_or_default();
         let only = review.only.as_deref();
         let can_review = repo.host == GitHost::GitHub;
         let events = ui::segment_control("github-review-events", theme);
@@ -284,7 +283,7 @@ impl RootView {
                                 "レビューを出す",
                                 ButtonVariant::Primary,
                                 false,
-                                self.github.busy == 0,
+                                true,
                                 theme,
                             )
                             .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
@@ -313,7 +312,7 @@ impl RootView {
     ) -> Div {
         let review = &self.github.review;
         let open = review.open.contains(&file.path) || review.only.as_deref() == Some(file.path.as_str());
-        let pending = review.pending.get(&number).map(Vec::as_slice).unwrap_or_default();
+        let pending = review.pending.get(&self.github.pr_key(number)).map(Vec::as_slice).unwrap_or_default();
         let count = pending.iter().filter(|comment| comment.path == file.path).count();
         let path = file.path.clone();
         let limit = PAGE_LINES + review.extra.get(&file.path).copied().unwrap_or(0);
@@ -460,6 +459,7 @@ impl RootView {
         theme: Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let key = self.github.pr_key(number);
         div()
             .flex()
             .items_start()
@@ -478,7 +478,7 @@ impl RootView {
             .child(
                 ui::compact_button(("github-review-remove", index), "消す", ButtonVariant::Ghost, false, true, theme)
                     .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
-                        if let Some(list) = root.github.review.pending.get_mut(&number) {
+                        if let Some(list) = root.github.review.pending.get_mut(&key) {
                             if index < list.len() {
                                 list.remove(index);
                             }
