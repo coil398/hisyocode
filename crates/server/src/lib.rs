@@ -108,6 +108,8 @@ pub(crate) const RPC_METHODS: &[&str] = &[
     "workspace.worktree",
     "workspace.scratch",
     "workspace.remove",
+    "app.version",
+    "app.update",
 ];
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -230,6 +232,12 @@ impl<B: Backend> Loopback<B> {
             "pending.list" => crate::pending_rpc::list(&self.backend, id, body),
             "pending.enqueue" => crate::pending_rpc::enqueue(&mut self.backend, id, body),
             "pending.flush" => crate::pending_rpc::flush(&mut self.backend, id, body),
+            "app.version" => json_ok(id, serde_json::json!({
+                "version": hisyocode_core::version(),
+                "updatable": hisyocode_core::release_update::supported() && !hisyocode_core::release_update::development(),
+                "updateError": UPDATE_ERROR.lock().unwrap().clone(),
+            })),
+            "app.update" => app_update(id),
             _ => fail(id, "unknown method"),
         }
     }
@@ -625,6 +633,37 @@ fn capabilities(id: String) -> RpcResponse {
             checkpoints: false,
         },
     )
+}
+
+/// このアプリの更新を確認し、あれば入れ替えて再起動する。入れ替えは応答のあとも続く。
+/// 確認は通信を待つので、RPC の worker ではなく接続ごとのスレッドから呼ぶ。
+static UPDATE_ERROR: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+pub(crate) fn app_update(id: String) -> RpcResponse {
+    use hisyocode_core::release_update;
+    *UPDATE_ERROR.lock().unwrap() = None;
+    if release_update::development() {
+        return fail(id, release_update::UNSUPPORTED);
+    }
+    if !release_update::supported() {
+        return fail(id, release_update::managed()
+            .map_or_else(|| release_update::UNSUPPORTED.to_owned(), |name| format!("{name} で更新してください")));
+    }
+    let channel = release_update::load_prefs(&hisyocode_core::sys::home_dir()).channel;
+    match release_update::check(channel) {
+        Ok(Some(release)) => {
+            let version = release.version().to_owned();
+            std::thread::spawn(move || {
+                if let Err(error) = release_update::install(&release, |_| {}) {
+                    hisyocode_core::dlog::err("app.update", &error);
+                    *UPDATE_ERROR.lock().unwrap() = Some(error);
+                }
+            });
+            json_ok(id, serde_json::json!({ "version": version }))
+        }
+        Ok(None) => json_ok(id, serde_json::json!({ "version": null })),
+        Err(error) => fail(id, error),
+    }
 }
 
 pub(crate) fn json_ok(id: String, body: impl Serialize) -> RpcResponse {
@@ -1057,6 +1096,8 @@ mod tests {
                 "workspace.worktree",
                 "workspace.scratch",
                 "workspace.remove",
+                "app.version",
+                "app.update",
             ]
         );
         assert_eq!(body["steer"], false);

@@ -797,7 +797,7 @@ fn chart(
                 .flex()
                 .justify_between()
                 .text_color(rgb(theme.fg[1]))
-                .child("5分前")
+                .child("5 分前")
                 .child("現在"),
         )
 }

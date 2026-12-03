@@ -100,6 +100,7 @@ impl Page {
                     &[
                         Row("theme", "テーマ", ""),
                         Row("color-theme", "カラーセット", ""),
+                        Row("custom-theme", "独自テーマ", ""),
                         Row("text-size", "文字の大きさ", ""),
                         Row("chat-width", "会話の幅", ""),
                         Row("body-font", "会話の本文の書体", ""),
@@ -416,6 +417,8 @@ impl Page {
                 "hisyocode",
                 &[
                     Row("version", "バージョンと更新", ""),
+                    Row("update-channel", "更新の配信先", ""),
+                    Row("update-apply", "更新の入れ方", ""),
                     Row("log-path", "ログの場所", "デバッグログの保存先を開く"),
                     Row(
                         "diagnostics.export",

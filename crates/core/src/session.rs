@@ -20,6 +20,27 @@ pub fn relative_time(at: Timestamp, now: Timestamp) -> String {
     }
 }
 
+/// 時間の長さ。全画面で同じ書式（「5 日 14 時間」）。1 分未満は「1 分未満」。
+pub fn duration_text(ms: u64) -> String {
+    if ms < 60_000 {
+        return "1 分未満".into();
+    }
+    let minutes = ms.div_ceil(60_000);
+    let (days, hours, minutes) = (minutes / 1_440, minutes / 60 % 24, minutes % 60);
+    if days > 0 {
+        if hours > 0 { format!("{days} 日 {hours} 時間") } else { format!("{days} 日") }
+    } else if hours > 0 {
+        if minutes > 0 { format!("{hours} 時間 {minutes} 分") } else { format!("{hours} 時間") }
+    } else {
+        format!("{minutes} 分")
+    }
+}
+
+/// 残り時間（「あと 5 日 14 時間」）。
+pub fn remaining_time(until: Timestamp, now: Timestamp) -> String {
+    format!("あと {}", duration_text(until.saturating_sub(now)))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct SessionId(pub String);

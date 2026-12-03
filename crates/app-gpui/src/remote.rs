@@ -5,7 +5,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use hisyocode_core::agent::location::Location;
@@ -347,6 +347,7 @@ mod tests {
         let history = panel.history_worker.lock().unwrap()
             .apply("pc", vec![window("remote-find", 0, false, events)]);
         assert!(panel.finish_poll(panel.generation, Ok(RemoteSnapshot {
+            app_version: None,
             catalog: None, models: None, history, usage: None,
         }), 0, false));
         let thread = ThreadId("remote-find".into());
@@ -491,6 +492,7 @@ mod tests {
         assert!(panel.finish_poll(
             generation,
             Ok(RemoteSnapshot {
+                app_version: None,
                 catalog: None,
                 models: None,
                 history,
@@ -517,6 +519,7 @@ mod tests {
             worker.apply("pc", vec![replacement])
         };
         let snapshot = RemoteSnapshot {
+            app_version: None,
             catalog: None,
             models: None,
             history,
@@ -540,6 +543,7 @@ mod tests {
         assert!(!relinked.finish_poll(
             generation,
             Ok(RemoteSnapshot {
+                app_version: None,
                 catalog: None,
                 models: None,
                 history: stale,
@@ -767,6 +771,20 @@ impl RemoteAgent {
             .ok_or("つないだ PC が見つかりません")?;
         let agent = Self::new(remote.origin, remote.token);
         agent.call_with_timeout("mcp.call", json!({"scope":scope,"tool":tool,"arguments":args}), Duration::from_secs(45))
+    }
+
+    /// つないだ PC の hisyocode のバージョンと、アプリ内で更新できるか。
+    pub(crate) fn app_version(&self) -> Result<(String, bool, Option<String>), String> {
+        let value: Value = self.call("app.version", json!({}))?;
+        let version = value.get("version").and_then(Value::as_str).map(str::to_owned).ok_or("バージョンが届かない")?;
+        let error = value.get("updateError").and_then(Value::as_str).map(str::to_owned);
+        Ok((version, value.get("updatable").and_then(Value::as_bool).unwrap_or(false), error))
+    }
+
+    /// つないだ PC の更新を始める。更新があれば新しいバージョンを返す。
+    pub(crate) fn app_update(&self) -> Result<Option<String>, String> {
+        let value: Value = self.call_with_timeout("app.update", json!({}), Duration::from_secs(60))?;
+        Ok(value.get("version").and_then(Value::as_str).map(str::to_owned))
     }
 
     pub fn host_and_locations(&self) -> Result<(String, Vec<Location>), String> {
@@ -1015,6 +1033,10 @@ pub(crate) struct RemotePanel {
     refreshing: bool,
     port_forwards: Arc<Mutex<PortForwards>>,
     next_poll_ms: u64,
+    pub(crate) app_version: Option<(String, bool)>,
+    pub(crate) updating: Option<Instant>,
+    pub(crate) update_error: Option<String>,
+    next_version_ms: u64,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -1261,6 +1283,7 @@ impl RemoteHistory {
 pub(crate) struct RemotePoll {
     agent: RemoteAgent,
     catalog: bool,
+    version: bool,
     reconnect: bool,
     models: Option<(Option<u64>, bool)>,
     pub remote_id: String,
@@ -1269,6 +1292,7 @@ pub(crate) struct RemotePoll {
 }
 
 pub(crate) struct RemoteSnapshot {
+    app_version: Option<(String, bool, Option<String>)>,
     catalog: Option<(Vec<ProviderInfo>, Vec<Location>)>,
     models: Option<Result<Option<ModelCatalog>, String>>,
     history: RemoteHistoryDiff,
@@ -1301,7 +1325,9 @@ impl RemotePoll {
             self.agent.call("agent.models", json!({ "after": after, "refresh": refresh }))
         });
         let usage = self.agent.usage().ok();
+        let app_version = self.version.then(|| self.agent.app_version().ok()).flatten();
         Ok(RemoteSnapshot {
+            app_version,
             catalog,
             models,
             history: history.apply(&self.remote_id, windows),
@@ -1337,6 +1363,10 @@ impl RemotePanel {
             refreshing: false,
             port_forwards: Arc::default(),
             next_poll_ms: 0,
+            app_version: None,
+            updating: None,
+            update_error: None,
+            next_version_ms: 0,
         }
     }
 
@@ -1362,6 +1392,15 @@ impl RemotePanel {
 
     pub fn connected(&self) -> bool {
         matches!(self.state, RemoteState::Connected)
+    }
+
+    /// この PC より古いバージョンで動いているか。
+    pub(crate) fn outdated(&self) -> bool {
+        self.app_version.as_ref().is_some_and(|(version, updatable)| *updatable && hisyocode_core::release_update::is_older(version, hisyocode_core::version()))
+    }
+
+    pub(crate) fn is_updating(&self) -> bool {
+        self.updating.is_some_and(|at| at.elapsed() < Duration::from_secs(180))
     }
 
     pub fn connection_label(&self) -> &'static str {
@@ -1447,10 +1486,15 @@ impl RemotePanel {
         self.refreshing = true;
         self.next_poll_ms = now + 1_000;
         let catalog = self.panel.locations.is_empty() || !self.connected();
+        let version = catalog || self.is_updating() || now >= self.next_version_ms;
+        if version {
+            self.next_version_ms = now + 120_000;
+        }
         let refresh = std::mem::take(&mut self.refresh_models);
         Some(RemotePoll {
             agent: self.agent(),
             catalog,
+            version,
             reconnect: !self.connected(),
             models: (models_needed || refresh).then_some((
                 (!catalog && self.models.revision != 0).then_some(self.models.revision),
@@ -1518,6 +1562,16 @@ impl RemotePanel {
         }
         if let Some(usage) = snapshot.usage {
             self.panel.usage = usage;
+        }
+        if let Some((version, updatable, error)) = snapshot.app_version {
+            if self.is_updating() {
+                let unchanged = self.app_version.as_ref().is_some_and(|(old, _)| *old == version);
+                if !unchanged || error.is_some() {
+                    self.updating = None;
+                    self.update_error = error;
+                }
+            }
+            self.app_version = Some((version, updatable));
         }
         if !snapshot.history.removed.is_empty() {
             self.port_forwards.lock().unwrap().retain(|(thread, _), _| !snapshot.history.removed.contains(thread));

@@ -14,7 +14,7 @@ use hisyocode_core::agent::{
 };
 use hisyocode_core::session::{AgentKind, ModelSelection, Session, TokenUsage};
 use hisyocode_core::threads::ThreadKey;
-use hisyocode_core::usage::{format_exact_tokens, format_usage_tokens, format_usage_usd, quote_usage};
+use hisyocode_core::usage::{format_exact_tokens, Forecast, format_usage_tokens, format_usage_usd, quote_usage};
 use hisyocode_core::usage_history::{
     self, day_label, AgyCache, Day, LimitCache, ModelSummary, Project, ThreadUsage, Totals,
     UsageReport, UsageThread,
@@ -1091,18 +1091,6 @@ impl Metric {
     }
 }
 
-fn provider_color(provider: &str, theme: Theme) -> u32 {
-    match provider {
-        "codex" => theme.accent,
-        "claude" => theme.warn,
-        "opencode" => theme.success,
-        "grok" => theme.info,
-        "cursor" => theme.danger,
-        "antigravity" | "agy" => theme.done,
-        _ => theme.idle,
-    }
-}
-
 fn track_hover(
     cx: &Context<RootView>,
     target: UsageHover,
@@ -1492,7 +1480,6 @@ fn day_tip(day: &Day, row_height: Pixels, theme: Theme) -> Div {
             match provider {
                 Some(provider) => name
                     .debug_selector(|| format!("usage-tip-provider-{provider}"))
-                    .child(theme::dot(provider_color(provider, theme)))
                     .children(crate::ui::provider_logo(provider, row_height * 0.75))
                     .child(theme::single_line(provider_label(provider).to_owned())),
                 None => name
@@ -1587,7 +1574,7 @@ fn day_bar(day: &Day, metric: Metric, axis: f64, animation_revision: u64, animat
         .flex_col()
         .items_center()
         .justify_end()
-        .hover(|column| column.bg(Theme::tint(theme.fg[1])))
+        .hover(|column| column.bg(rgb(theme.bg[2])))
         .children(day.providers.iter().filter_map(|(provider, totals)| {
             let value = metric.value(totals);
             (axis > 0. && value > 0.).then(|| {
@@ -2091,8 +2078,8 @@ impl ThreadLimit<'_> {
             .child(div().flex().flex_wrap().items_center().justify_between().gap_x_2()
                 .child(div().flex().items_center().gap_2()
                     .child("使用量")
-                    .children(self.snapshot.plan.as_deref().filter(|plan| !plan.is_empty()).map(|plan| {
-                        div().text_color(rgb(theme.fg[1])).child(plan.to_owned())
+                    .children(self.snapshot.plan.as_deref().and_then(hisyocode_core::usage::plan_label).map(|plan| {
+                        div().text_color(rgb(theme.fg[1])).child(plan)
                     })))
                 .child(limit_timestamp(self.at_ms, now_ms, self.fetching, theme)))
             .children(self.snapshot.windows.iter().enumerate()
@@ -2111,9 +2098,9 @@ fn limit_card(
 ) -> Option<Div> {
     let UsageState::Known { snapshot, at_ms } = &limit.state else { return None };
     let provider = limit.provider.as_str();
-    let caption = match snapshot.plan.as_deref() {
-        Some(plan) if !plan.is_empty() => format!("{place} · {plan}"),
-        _ => place,
+    let caption = match snapshot.plan.as_deref().and_then(hisyocode_core::usage::plan_label) {
+        Some(plan) => format!("{place} · {plan}"),
+        None => place,
     };
     Some(card(theme)
         .w(px(264.))
@@ -2132,7 +2119,6 @@ fn limit_card(
                     .gap_x_2()
                     .child(
                         div().flex().items_center().gap_1p5()
-                            .child(theme::dot(provider_color(provider, theme)))
                             .children(crate::ui::provider_logo(provider, px(14.)))
                             .child(
                                 div().text_size(theme::TEXT_SM).font_weight(FontWeight::SEMIBOLD)
@@ -2152,7 +2138,7 @@ fn limit_card(
 }
 
 fn limit_timestamp(at_ms: u64, now_ms: u64, fetching: bool, theme: Theme) -> Div {
-    let age = limit_age(at_ms, now_ms);
+    let age = hisyocode_core::session::relative_time(at_ms, now_ms);
     let selector = format!("limit-age-{age}");
     div().flex().items_center().gap_1().text_color(rgb(theme.fg[1])).text_size(theme::TEXT_MICRO)
         .debug_selector(move || selector.clone())
@@ -2164,16 +2150,6 @@ fn limit_timestamp(at_ms: u64, now_ms: u64, fetching: bool, theme: Theme) -> Div
                 .child(crate::ui::icon(crate::ui::Icon::LoaderCircle, px(12.), theme.fg[1])
                     .with_transformation(gpui::Transformation::rotate(angle))))
         })
-}
-
-fn limit_age(at_ms: u64, now: u64) -> String {
-    let minutes = now.saturating_sub(at_ms) / 60_000;
-    match minutes {
-        0 => "たった今".into(),
-        1..=59 => format!("{minutes}分前"),
-        60..=1_439 => format!("{}時間前", minutes / 60),
-        _ => format!("{}日前", minutes / 1_440),
-    }
 }
 
 fn limit_refresh_due(state: Option<&UsageState>, now_ms: u64, interval: Duration) -> bool {
@@ -2204,26 +2180,15 @@ fn start_stale_limit_probes<'a>(
     }
 }
 
-pub(super) fn limit_window_label(window: &RateWindow) -> &str {
-    match (window.window_minutes, window.label.as_str()) {
-        (Some(300), "Session" | "5h") => "5時間",
-        (_, "Session") => "セッション",
-        (_, "Weekly" | "weekly" | "7d") => "週間",
-        (_, "Monthly") => "月間",
-        (_, "7d-overage") => "週間（超過込み）",
-        (_, other) => other,
-    }
-}
-
 fn limit_window(index: usize, window: &RateWindow, now: u64, theme: Theme) -> Div {
     let display = usage_history::limit_display(window, now);
-    let label = limit_window_label(window).to_owned();
+    let label = hisyocode_core::usage::window_label(window).to_owned();
     let fill = if display.used_percent >= 90. {
         theme.danger
     } else if display.used_percent >= 80. {
         theme.warn
     } else {
-        theme.accent
+        theme.fg[1]
     };
     let selector = format!("limit-window-{label}-{}", display.percent);
     div()
@@ -2266,6 +2231,17 @@ fn limit_window(index: usize, window: &RateWindow, now: u64, theme: Theme) -> Di
                 .text_size(theme::TEXT_XS)
                 .child(reset),
         ))
+        .when_some(hisyocode_core::usage::forecast(window, now), |row, forecast| {
+            let (text, color) = match forecast {
+                Forecast::Enough => ("リセットまで足りる見込み".to_owned(), theme.fg[1]),
+                Forecast::Exhausts(ms) => (
+                    format!("このペースだと {}後に上限", hisyocode_core::session::duration_text(ms)),
+                    theme.warn,
+                ),
+            };
+            row.child(div().id(("limit-forecast", index)).debug_selector(|| "limit-forecast".into())
+                .text_color(rgb(color)).text_size(theme::TEXT_XS).child(text))
+        })
 }
 
 #[cfg(test)]
@@ -2318,7 +2294,7 @@ mod limit_tests {
             root.list.select(index);
             let header = root.thread_header_data();
             assert_eq!(header.limits.unwrap().snapshot.windows[0].used_percent, expected);
-            assert!(header.usage.unwrap().lines.iter().any(|line| line.contains(&format!("残り {}%", 100. - expected))));
+            assert!(header.usage.unwrap().lines.iter().any(|line| line.contains(&format!("{expected:.1}% 使用"))));
         }
 
         // The saved thread must resolve the same account without a live ThreadInfo.
@@ -2433,8 +2409,8 @@ mod limit_tests {
         });
         draw(cx);
         let panel = cx.debug_bounds("thread-info-popover").unwrap();
-        for selector in ["thread-info-usage", "limit-window-5時間-32.0%", "limit-window-週間-13.0%",
-            "limit-age-4分前", "limit-reset", "limit-spinner"]
+        for selector in ["thread-info-usage", "limit-window-5 時間-32.0%", "limit-window-週間-13.0%",
+            "limit-age-4 分前", "limit-reset", "limit-spinner"]
         {
             assert!(panel.contains(&cx.debug_bounds(selector).unwrap().center()), "{selector}");
         }
@@ -2792,9 +2768,9 @@ mod limit_tests {
         assert!(cx.debug_bounds("limit-reset").is_none());
         assert!(cx.debug_bounds("usage-limit-card:claude").is_none());
         assert!(cx.debug_bounds("limit-error").is_none());
-        assert_eq!(limit_age(0, 0), "たった今");
-        assert_eq!(limit_age(0, 60_001), "1分前");
-        assert_eq!(limit_age(0, 4 * 60 * 60_000), "4時間前");
+        assert_eq!(hisyocode_core::session::relative_time(0, 0), "たった今");
+        assert_eq!(hisyocode_core::session::relative_time(0, 60_001), "1 分前");
+        assert_eq!(hisyocode_core::session::relative_time(0, 4 * 60 * 60_000), "4 時間前");
 
         tx.send(Err("rate_probe_failed")).unwrap();
         view.update(cx, |root, cx| {

@@ -6,7 +6,7 @@ use std::{
 };
 
 use semver::Version;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub const INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
@@ -20,11 +20,80 @@ pub const UNSUPPORTED: &str = "この環境はアプリ内で更新できませ�
 const SUMS: [&str; 2] = ["SHA256SUMS", "SHA256SUMS.txt"];
 
 /// 配布版を入れ替えられる OS と CPU か。macOS は .app から起動したときだけ。
+/// パッケージマネージャーで入れた版は、そちらで更新する。
 pub fn supported() -> bool {
     Platform::current().is_some_and(|platform| {
         !platform.is_macos()
             || std::env::current_exe().ok().and_then(|exe| mac_bundle(&exe)).is_some()
-    })
+    }) && managed().is_none()
+}
+
+/// このアプリを入れたパッケージマネージャー。パスから判断する。
+pub fn managed() -> Option<&'static str> {
+    let exe = std::env::current_exe().ok()?;
+    managed_by(&fs::canonicalize(&exe).unwrap_or(exe))
+}
+
+fn managed_by(exe: &Path) -> Option<&'static str> {
+    let path = exe.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+    let has = |part: &str| path.contains(part);
+    if has("/cellar/") || has("/linuxbrew/") || has("/homebrew/") {
+        Some("Homebrew")
+    } else if has("/nix/store/") {
+        Some("Nix")
+    } else if has("/scoop/apps/") {
+        Some("Scoop")
+    } else if has("/winget/packages/") {
+        Some("WinGet")
+    } else if path.starts_with("/usr/bin/") || path.starts_with("/usr/lib/") {
+        Some("パッケージマネージャー")
+    } else {
+        None
+    }
+}
+
+/// 配信先。先行版は正式版より新しい先行リリースも対象にする。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Channel {
+    #[default]
+    Stable,
+    Beta,
+}
+
+/// 新しい版が見つかったときの扱い。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Apply {
+    #[default]
+    Notify,
+    Auto,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Prefs {
+    #[serde(default)]
+    pub channel: Channel,
+    #[serde(default)]
+    pub apply: Apply,
+}
+
+fn prefs_path(home: &Path) -> PathBuf {
+    home.join(".hisyocode").join("update.json")
+}
+
+pub fn load_prefs(home: &Path) -> Prefs {
+    fs::read_to_string(prefs_path(home))
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_prefs(home: &Path, prefs: Prefs) -> Result<(), String> {
+    let dir = home.join(".hisyocode");
+    crate::events::ensure_dir(&dir).map_err(|error| error.to_string())?;
+    let bytes = serde_json::to_vec_pretty(&prefs).map_err(|error| error.to_string())?;
+    crate::events::save_atomic(&dir, &prefs_path(home), &bytes).map_err(|error| error.to_string())
 }
 
 /// `…/hisyocode.app/Contents/MacOS/hisyocode` からバンドルの場所を返す。
@@ -39,7 +108,9 @@ fn mac_bundle(exe: &Path) -> Option<PathBuf> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Platform {
     Windows,
+    WindowsArm,
     Linux,
+    LinuxArm,
     MacOs,
     MacOsIntel,
 }
@@ -48,7 +119,9 @@ impl Platform {
     fn current() -> Option<Self> {
         match (std::env::consts::OS, std::env::consts::ARCH) {
             ("windows", "x86_64") => Some(Self::Windows),
+            ("windows", "aarch64") => Some(Self::WindowsArm),
             ("linux", "x86_64") => Some(Self::Linux),
+            ("linux", "aarch64") => Some(Self::LinuxArm),
             ("macos", "aarch64") => Some(Self::MacOs),
             ("macos", "x86_64") => Some(Self::MacOsIntel),
             _ => None,
@@ -58,7 +131,9 @@ impl Platform {
     fn asset(self) -> &'static str {
         match self {
             Self::Windows => "hisyocode-windows-x86_64.zip",
+            Self::WindowsArm => "hisyocode-windows-arm64.zip",
             Self::Linux => "hisyocode-linux-x86_64.tar.gz",
+            Self::LinuxArm => "hisyocode-linux-arm64.tar.gz",
             Self::MacOs => "hisyocode-macos-arm64.zip",
             Self::MacOsIntel => "hisyocode-macos-x86_64.zip",
         }
@@ -68,10 +143,19 @@ impl Platform {
         matches!(self, Self::MacOs | Self::MacOsIntel)
     }
 
+    fn is_windows(self) -> bool {
+        matches!(self, Self::Windows | Self::WindowsArm)
+    }
+
+    fn is_linux(self) -> bool {
+        matches!(self, Self::Linux | Self::LinuxArm)
+    }
+
     fn binaries(self) -> [&'static str; 2] {
-        match self {
-            Self::Windows => ["hisyocode-server.exe", "hisyocode.exe"],
-            Self::Linux | Self::MacOs | Self::MacOsIntel => ["hisyocode-server", "hisyocode"],
+        if self.is_windows() {
+            ["hisyocode-server.exe", "hisyocode.exe"]
+        } else {
+            ["hisyocode-server", "hisyocode"]
         }
     }
 }
@@ -113,15 +197,23 @@ impl Release {
     }
 }
 
-/// この OS の配布物と SHA-256 がそろった、いちばん新しい正式版。
-fn pick(releases: Vec<Release>, asset: &str) -> Option<Release> {
+/// この OS の配布物と SHA-256 がそろった、配信先でいちばん新しい版。
+fn pick(releases: Vec<Release>, asset: &str, channel: Channel) -> Option<Release> {
     releases
         .into_iter()
-        .filter(|release| !release.draft && !release.prerelease)
+        .filter(|release| !release.draft && (channel == Channel::Beta || !release.prerelease))
         .filter(|release| release.asset_url(asset).is_ok() && release.sums_url().is_ok())
         .filter_map(|release| Some((Version::parse(release.tag_name.strip_prefix('v')?).ok()?, release)))
         .max_by(|(a, _), (b, _)| a.cmp_precedence(b))
         .map(|(_, release)| release)
+}
+
+/// `version` が `than` より古いか。読めない版は古いとみなさない。
+pub fn is_older(version: &str, than: &str) -> bool {
+    match (Version::parse(version), Version::parse(than)) {
+        (Ok(version), Ok(than)) => version.cmp_precedence(&than).is_lt(),
+        _ => false,
+    }
 }
 
 fn newer(current: &str, tag: &str) -> Result<bool, String> {
@@ -171,12 +263,12 @@ fn get(client: &reqwest::blocking::Client, url: &str) -> Result<Vec<u8>, String>
         .map_err(|e| e.without_url().to_string())
 }
 
-pub fn check() -> Result<Option<Release>, String> {
+pub fn check(channel: Channel) -> Result<Option<Release>, String> {
     let platform = Platform::current().ok_or(UNSUPPORTED)?;
     let releases: Vec<Release> =
         serde_json::from_slice(&get(&client()?, RELEASES)?).map_err(|e| e.to_string())?;
     let current = env!("CARGO_PKG_VERSION");
-    let Some(release) = pick(releases, platform.asset()) else {
+    let Some(release) = pick(releases, platform.asset(), channel) else {
         crate::dlog::kv("release_update.check", &[("current", current), ("latest", "none"), ("available", "no")]);
         return Ok(None);
     };
@@ -381,7 +473,7 @@ fn extract(platform: Platform, bytes: Vec<u8>, dir: &Path) -> io::Result<()> {
     let names = platform.binaries();
     match platform {
         #[cfg(windows)]
-        Platform::Windows => futures_lite::future::block_on(async {
+        Platform::Windows | Platform::WindowsArm => futures_lite::future::block_on(async {
             let zip = async_zip::base::read::mem::ZipFileReader::new(bytes)
                 .await
                 .map_err(io::Error::other)?;
@@ -404,7 +496,7 @@ fn extract(platform: Platform, bytes: Vec<u8>, dir: &Path) -> io::Result<()> {
             Ok(())
         }),
         #[cfg(target_os = "linux")]
-        Platform::Linux => {
+        Platform::Linux | Platform::LinuxArm => {
             use async_std::prelude::*;
             use std::io::Read as _;
             use std::os::unix::fs::PermissionsExt;
@@ -492,9 +584,10 @@ fn replace(
         for (source, dest) in &files {
             let backup = backup_path(dest);
             if dest.try_exists()? {
-                match platform {
-                    Platform::Windows => fs::rename(dest, &backup)?,
-                    Platform::Linux | Platform::MacOs | Platform::MacOsIntel => fs::hard_link(dest, &backup)?,
+                if platform.is_windows() {
+                    fs::rename(dest, &backup)?
+                } else {
+                    fs::hard_link(dest, &backup)?
                 }
                 backups.push((dest, Some(backup), false));
             } else {
@@ -511,7 +604,7 @@ fn replace(
         let mut failures = Vec::new();
         for (dest, backup, replaced) in backups.into_iter().rev() {
             let result = if let Some(backup) = backup {
-                if platform == Platform::Linux && !replaced {
+                if platform.is_linux() && !replaced {
                     fs::remove_file(backup)
                 } else {
                     fs::rename(backup, dest)
@@ -659,9 +752,46 @@ mod tests {
             release("v0.9.10", &[Platform::MacOs.asset()], false),
             release("v0.9.9", &all, false),
         ];
-        assert_eq!(pick(releases.clone(), Platform::MacOs.asset()).unwrap().version(), "0.9.11");
-        assert_eq!(pick(releases.clone(), Platform::Linux.asset()).unwrap().version(), "0.9.9");
-        assert!(pick(releases[..3].to_vec(), Platform::Windows.asset()).is_none());
+        let stable = |asset| pick(releases.clone(), asset, Channel::Stable);
+        assert_eq!(stable(Platform::MacOs.asset()).unwrap().version(), "0.9.11");
+        assert_eq!(stable(Platform::Linux.asset()).unwrap().version(), "0.9.9");
+        assert!(pick(releases[..3].to_vec(), Platform::Windows.asset(), Channel::Stable).is_none());
+        assert_eq!(pick(releases.clone(), Platform::MacOs.asset(), Channel::Beta).unwrap().version(), "0.9.12");
+        assert_eq!(pick(releases.clone(), Platform::Linux.asset(), Channel::Beta).unwrap().version(), "0.9.9");
+    }
+
+    #[test]
+    fn older_versions_are_detected() {
+        assert!(is_older("0.9.58", "0.9.59"));
+        assert!(!is_older("0.9.59", "0.9.59"));
+        assert!(!is_older("0.10.0", "0.9.59"));
+        assert!(!is_older("unknown", "0.9.59"));
+    }
+
+    #[test]
+    fn update_prefs_round_trip_and_default() {
+        let home = tempfile::tempdir().unwrap();
+        assert_eq!(load_prefs(home.path()), Prefs::default());
+        let prefs = Prefs { channel: Channel::Beta, apply: Apply::Auto };
+        save_prefs(home.path(), prefs).unwrap();
+        assert_eq!(load_prefs(home.path()), prefs);
+    }
+
+    #[test]
+    fn package_manager_installs_are_recognized_by_path() {
+        for (path, name) in [
+            ("/opt/homebrew/Cellar/hisyocode/0.9.1/bin/hisyocode", "Homebrew"),
+            ("/home/linuxbrew/.linuxbrew/Cellar/hisyocode/0.9.1/bin/hisyocode", "Homebrew"),
+            ("/nix/store/abc-hisyocode/bin/hisyocode", "Nix"),
+            ("C:\\Users\\a\\scoop\\apps\\hisyocode\\current\\hisyocode.exe", "Scoop"),
+            ("/usr/bin/hisyocode", "パッケージマネージャー"),
+        ] {
+            assert_eq!(managed_by(Path::new(path)), Some(name), "{path}");
+        }
+        assert_eq!(managed_by(Path::new("/home/a/.local/bin/hisyocode")), None);
+        assert_eq!(managed_by(Path::new("/opt/hisyocode/hisyocode")), None);
+        assert_eq!(managed_by(Path::new("/usr/local/bin/hisyocode")), None);
+        assert_eq!(managed_by(Path::new("/Applications/hisyocode.app/Contents/MacOS/hisyocode")), None);
     }
 
     #[test]
@@ -837,6 +967,8 @@ mod tests {
         assert_eq!(Platform::Windows.asset(), "hisyocode-windows-x86_64.zip");
         assert_eq!(Platform::MacOs.asset(), "hisyocode-macos-arm64.zip");
         assert_eq!(Platform::MacOsIntel.asset(), "hisyocode-macos-x86_64.zip");
+        assert_eq!(Platform::LinuxArm.asset(), "hisyocode-linux-arm64.tar.gz");
+        assert_eq!(Platform::WindowsArm.asset(), "hisyocode-windows-arm64.zip");
     }
 
     #[test]
