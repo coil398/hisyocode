@@ -262,7 +262,7 @@ pub fn commands() -> &'static [(&'static str, &'static str)] {
         ("diagnostics.export", "診断ログを書き出す"),
         ("settings.start", "接続サーバーを起動"),
         ("settings.stop", "接続サーバーを停止"),
-        ("approval.allow", "今回のみ"),
+        ("approval.allow", "今回だけ許可"),
         ("approval.always", "このセッションで許可"),
         ("approval.deny", "拒否"),
         ("terminal.toggle", "ターミナル"),

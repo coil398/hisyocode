@@ -216,7 +216,7 @@ pub fn plus_backspace() -> String {
 }
 
 pub fn approval_allow_label() -> String {
-    format!("今回のみ  {}", plus("Y"))
+    format!("今回だけ許可  {}", plus("Y"))
 }
 
 pub fn approval_always_label() -> String {
@@ -604,7 +604,7 @@ mod tests {
             assert_eq!(plus_backspace(), "⌘⌫");
             assert_eq!(plus("N"), "⌘N");
             assert_eq!(plus(","), "⌘,");
-            assert_eq!(approval_allow_label(), "今回のみ  ⌘Y");
+            assert_eq!(approval_allow_label(), "今回だけ許可  ⌘Y");
             assert_eq!(approval_always_label(), "このセッションで許可  ⇧⌘Y");
             assert_eq!(approval_deny_label(), "拒否  ⌘⌫");
         }
@@ -615,7 +615,7 @@ mod tests {
             assert_eq!(plus_backspace(), "Ctrl+Backspace");
             assert_eq!(plus("N"), "Ctrl+N");
             assert_eq!(plus(","), "Ctrl+,");
-            assert_eq!(approval_allow_label(), "今回のみ  Ctrl+Y");
+            assert_eq!(approval_allow_label(), "今回だけ許可  Ctrl+Y");
             assert_eq!(approval_always_label(), "このセッションで許可  Ctrl+Shift+Y");
             assert_eq!(approval_deny_label(), "拒否  Ctrl+Backspace");
         }

@@ -1093,7 +1093,7 @@ fn approval_line(request: &ApprovalRequest) -> String {
         ApprovalKind::UserInput { prompt, .. } => format!("入力 {prompt}"),
         ApprovalKind::Other { summary } => summary.clone(),
     };
-    format!("{body}  今回のみ / このセッションで許可 / 拒否")
+    format!("{body}  今回だけ許可 / このセッションで許可 / 拒否")
 }
 
 impl Render for LivePanel {

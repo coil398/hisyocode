@@ -2136,7 +2136,7 @@ pub fn approval_lines(session: &Session) -> Vec<String> {
         .iter()
         .map(|approval| {
             format!(
-                "{} {}  今回のみ / このセッションで許可 / 拒否",
+                "{} {}  今回だけ許可 / このセッションで許可 / 拒否",
                 approval_kind_label(&approval.kind),
                 approval.detail
             )
