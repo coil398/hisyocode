@@ -1805,7 +1805,7 @@ pub fn connect_mac(kind: &str) -> Result<String, String> {
             let _ = osascript(r#"tell application "Mail" to unread count of inbox"#);
             Ok("メールを開きました".into())
         }
-        _ => Err("不明".into()),
+        _ => Err("未対応のウィジェットです".into()),
     }
 }
 

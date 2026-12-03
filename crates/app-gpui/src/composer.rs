@@ -41,7 +41,7 @@ impl Attachment {
         }
         let meta = std::fs::metadata(path).map_err(|_| "添付ファイルがありません".to_string())?;
         if !meta.is_file() {
-            return Err("添付はファイルのみ".into());
+            return Err("ファイル以外は添付できません".into());
         }
         let bytes = meta.len();
         if bytes > ATTACH_MAX_BYTES {
@@ -737,7 +737,7 @@ mod tests {
             composer.attach("/tmp/example-missing-hisyocode-attach"),
             Err("添付ファイルがありません".into())
         );
-        assert_eq!(composer.attach(std::env::temp_dir()), Err("添付はファイルのみ".into()));
+        assert_eq!(composer.attach(std::env::temp_dir()), Err("ファイル以外は添付できません".into()));
     }
 
     #[test]

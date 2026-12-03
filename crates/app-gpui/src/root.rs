@@ -2272,7 +2272,7 @@ impl RootView {
     fn decide_current_approval(&mut self, action: &str) -> Result<(), String> {
         let _span = ui_diagnostics::span("approval.answer");
         if self.displaying_web_plugin() {
-            return Err("承認待ちがありません".into());
+            return Err("承認の要求がありません".into());
         }
         if action == "deny" && self.composer_secret() {
             self.clear_secret_input();
@@ -2289,7 +2289,7 @@ impl RootView {
             _ => ApprovalDecision::Decline,
         };
         if let Some((remote, thread)) = self.selected_remote() {
-            let approval = self.remote_approvals().next().ok_or("承認待ちがありません")?;
+            let approval = self.remote_approvals().next().ok_or("承認の要求がありません")?;
             if matches!(&approval.kind, ApprovalKind::UserInput { .. }) && action != "deny" {
                 return self.answer_user_input();
             }
@@ -2902,7 +2902,7 @@ impl RootView {
     fn answer_user_input(&mut self) -> Result<(), String> {
         let _span = ui_diagnostics::span("approval.input");
         if self.displaying_web_plugin() {
-            return Err("入力待ちがありません".into());
+            return Err("入力の要求がありません".into());
         }
         if self.displaying_hermes() {
             let text = self.composer.draft.clone();
@@ -2910,7 +2910,7 @@ impl RootView {
                 return Err("空".into());
             }
             if !matches!(self.hermes.approval().map(|request| &request.kind), Some(ApprovalKind::UserInput { .. })) {
-                return Err("入力待ちがありません".into());
+                return Err("入力の要求がありません".into());
             }
             return self.respond_hermes(text);
         }
@@ -2920,24 +2920,24 @@ impl RootView {
     /// 開いている質問。（スレッド, 依頼元, 依頼, 他PC）。
     fn pending_user_input(&mut self) -> Result<(ThreadKey, ThreadId, ApprovalRequest, Option<RemoteAgent>), String> {
         if self.displaying_web_plugin() || self.displaying_hermes() {
-            return Err("入力待ちがありません".into());
+            return Err("入力の要求がありません".into());
         }
         if !self.desktop_services && self.remote_selected.is_none() { self.live.refresh(); }
         let (key, owner, request, remote) = if let Some((remote, thread)) = self.selected_remote() {
-            let request = self.remote_approvals().next().ok_or("入力待ちがありません")?;
+            let request = self.remote_approvals().next().ok_or("入力の要求がありません")?;
             (remote.key(thread), thread.clone(), request.clone(), Some(remote.agent()))
         } else {
-            let (owner, request) = self.local_approvals().next().ok_or("入力待ちがありません")?;
+            let (owner, request) = self.local_approvals().next().ok_or("入力の要求がありません")?;
             (ThreadKey(owner.0.clone()), owner.clone(), request.clone(), None)
         };
-        if !matches!(request.kind, ApprovalKind::UserInput { .. }) { return Err("入力待ちがありません".into()); }
+        if !matches!(request.kind, ApprovalKind::UserInput { .. }) { return Err("入力の要求がありません".into()); }
         Ok((key, owner, request, remote))
     }
 
     /// 質問の選択肢を押した。1 つだけ選ぶ質問はそのまま答え、複数選べる質問は選択を切り替える。
     fn choose_input_option(&mut self, approval_id: &str, question: usize, option: usize) -> Result<(), String> {
         let (key, _, request, _) = self.pending_user_input()?;
-        let ApprovalKind::UserInput { questions, .. } = &request.kind else { return Err("入力待ちがありません".into()); };
+        let ApprovalKind::UserInput { questions, .. } = &request.kind else { return Err("入力の要求がありません".into()); };
         let target = (key, request.id.clone());
         let current = self.input_answers.get(&target).map_or(0, BTreeMap::len);
         if request.id != approval_id || current != question {
@@ -2957,7 +2957,7 @@ impl RootView {
     /// `picked` は押した選択肢。無ければ複数選択の選択と送信欄の文を答えにする。送信欄の添付はどちらにも付く。
     fn submit_input_answer(&mut self, picked: Option<Vec<String>>) -> Result<(), String> {
         let (key, owner, request, remote) = self.pending_user_input()?;
-        let ApprovalKind::UserInput { questions, .. } = &request.kind else { return Err("入力待ちがありません".into()); };
+        let ApprovalKind::UserInput { questions, .. } = &request.kind else { return Err("入力の要求がありません".into()); };
         let target = (key.clone(), request.id.clone());
         let index = self.input_answers.get(&target).map_or(0, BTreeMap::len);
         let draft = self.composer.draft.clone();
@@ -5923,8 +5923,8 @@ impl RootView {
     fn review_thread_input(&self) -> Result<(usize, String), String> {
         let raw = self.palette_query();
         let (index, body) = raw.split_once(char::is_whitespace).ok_or_else(|| "指摘番号を入力".to_string())?;
-        let index = index.parse::<usize>().map_err(|_| "指摘番号が不明".to_string())?;
-        if index == 0 || index > self.last_review_threads.len() { return Err("指摘番号が不明".into()); }
+        let index = index.parse::<usize>().map_err(|_| "その番号の指摘がありません".to_string())?;
+        if index == 0 || index > self.last_review_threads.len() { return Err("その番号の指摘がありません".into()); }
         Ok((index - 1, body.trim().to_string()))
     }
 
@@ -5940,8 +5940,8 @@ impl RootView {
     }
 
     fn resolve_review_thread(&mut self) -> Result<(), String> {
-        let index = self.palette_query().parse::<usize>().map_err(|_| "指摘番号が不明".to_string())?;
-        if index == 0 || index > self.last_review_threads.len() { return Err("指摘番号が不明".into()); }
+        let index = self.palette_query().parse::<usize>().map_err(|_| "その番号の指摘がありません".to_string())?;
+        if index == 0 || index > self.last_review_threads.len() { return Err("その番号の指摘がありません".into()); }
         let cwd = self.review_threads_cwd()?;
         let id = self.last_review_threads[index - 1].id.clone();
         self.manual_command("gh.review.resolve", move || {
@@ -6155,8 +6155,8 @@ impl RootView {
         }
         if pending.command.starts_with("merge:") {
             let value = pending.command.trim_start_matches("merge:");
-            let (method, expected_head) = value.split_once(':').ok_or_else(|| "マージ対象が不明".to_string())?;
-            let cwd = self.pending_merge_cwd.take().ok_or("マージ対象が不明")?;
+            let (method, expected_head) = value.split_once(':').ok_or_else(|| "マージ対象がありません".to_string())?;
+            let cwd = self.pending_merge_cwd.take().ok_or("マージ対象がありません")?;
             let method = hisyocode_core::pr_open::MergeMethod::parse(method)?;
             let expected_head = expected_head.to_owned();
             let strip_ai = self.fill.prefs.strip_ai_coauthors;

@@ -889,7 +889,7 @@ fn run_owned_op(
                 return Err("承認の対象が一つに決まりません".into());
             };
             if matches!(request.kind, ApprovalKind::UserInput { .. }) {
-                return Err("入力待ち".into());
+                return Err("入力の要求には許可できません".into());
             }
             let decision = match action {
                 "allow" | "once" => ApprovalDecision::Accept,

@@ -102,7 +102,7 @@ fn cli(bin: &str, model: &str, prompt: &str) -> Result<String, String> {
         "codex" => vec!["exec".into(), "--skip-git-repo-check".into()],
         "grok" | "cursor" => vec!["-p".into()],
         "opencode" => vec!["run".into()],
-        _ => return Err("不明".into()),
+        _ => return Err("未対応のプロバイダーです".into()),
     };
     if !model.trim().is_empty() {
         args.push("--model".into());

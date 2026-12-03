@@ -575,7 +575,7 @@ impl RootView {
             return Err("Hermes に送れません".into());
         }
         if !self.composer.attachments.is_empty() {
-            return Err("Hermes はテキストのみ".into());
+            return Err("Hermes にはテキスト以外を送れません".into());
         }
         let text = self.composer.prompt_text();
         if text.trim().is_empty() {
@@ -605,7 +605,7 @@ impl RootView {
             .selected
             .clone()
             .ok_or("Hermes のセッションを選んでください")?;
-        let request = self.hermes.approval().ok_or("回答待ちがありません")?;
+        let request = self.hermes.approval().ok_or("回答の要求がありません")?;
         let id = request.id.clone();
         let clarify = matches!(request.kind, ApprovalKind::UserInput { .. });
         let mut answers = self.hermes.answers.clone();
