@@ -2417,7 +2417,7 @@ impl RootView {
                     let text = text.replace("\r\n", "\n").replace('\r', "\n");
                     if field == InputField::Composer {
                         let secret = self.composer_secret();
-                        let local = self.composer_remote().is_none();
+                        let local = self.composer_remote().is_none() && !self.displaying_hermes() && !self.displaying_web_plugin();
                         if matches!(action, EditMenuAction::Paste) && local && !secret
                             && hisyocode_core::github::parse_link(text.trim()).is_some()
                         {

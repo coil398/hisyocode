@@ -582,7 +582,7 @@ impl RootView {
         self.schedule_attachment(cx, move || {
             match Attachment::save_text(&home, "貼り付け.txt", &text) {
                 Ok(attachment) => AttachmentResult { attachments: vec![attachment], clear_error: true, ..Default::default() },
-                Err(error) => AttachmentResult { error: Some(error), ..Default::default() },
+                Err(error) => AttachmentResult { error: Some(error), insert_on_error: Some(text), ..Default::default() },
             }
         });
     }

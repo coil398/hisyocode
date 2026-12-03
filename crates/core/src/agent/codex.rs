@@ -786,6 +786,11 @@ fn pump(
                         }
                     }
                 }
+                if method == "item/completed" {
+                    if let Some(id) = params.get("item").filter(|item| item["type"] == "fileChange").and_then(|item| item["id"].as_str()) {
+                        lock(&state).file_changes.remove(id);
+                    }
+                }
                 match map_notification(&method, params) {
                     Mapped::Event(event) => {
                         let event = attach_decision(&state, event);

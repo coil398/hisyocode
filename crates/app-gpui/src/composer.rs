@@ -429,6 +429,10 @@ impl Composer {
         }
     }
 
+    pub fn drop_prompt_stash(&mut self) {
+        self.prompt_stash = None;
+    }
+
     pub fn has_prompt_stash(&self) -> bool {
         self.prompt_stash.is_some()
     }

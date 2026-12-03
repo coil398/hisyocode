@@ -536,6 +536,8 @@ pub struct RootView {
     input_answers: BTreeMap<(ThreadKey, String), BTreeMap<String, Vec<String>>>,
     /// 複数選択の質問で選んだ選択肢。（質問の番号, 選択肢の番号）。
     input_choices: BTreeMap<(ThreadKey, String), (usize, BTreeSet<usize>)>,
+    /// 伏せ字で聞いている質問。閉じたときに入力欄を空にする目印。
+    secret_question: Option<(ThreadKey, String, usize)>,
     remote_busy: bool,
     pub composer: Composer,
     composer_menu: Option<ComposerMenu>,
@@ -858,6 +860,7 @@ impl RootView {
             approval_answers: BTreeMap::new(),
             input_answers: BTreeMap::new(),
             input_choices: BTreeMap::new(),
+            secret_question: None,
             remote_busy: false,
             composer,
             composer_menu: None,
@@ -1544,7 +1547,9 @@ impl RootView {
             }
             "composer.send" => self.send_composer(),
             "composer.recallPrevious" => {
-                self.composer.recall_previous();
+                if !self.composer_secret() {
+                    self.composer.recall_previous();
+                }
                 Ok(())
             }
             "composer.recallNext" => {
@@ -1561,7 +1566,7 @@ impl RootView {
                 self.focus_effort_picker();
                 Ok(())
             }
-            "composer.stash" => self.composer.stash_prompt(),
+            "composer.stash" if !self.composer_secret() => self.composer.stash_prompt(),
             "composer.restoreStash" => self.composer.restore_stash(),
             "composer.cite" => self.cite_current(),
             "composer.cycleSendMode" => {
@@ -2004,6 +2009,9 @@ impl RootView {
         let _span = ui_diagnostics::span("approval.answer");
         if self.displaying_web_plugin() {
             return Err("承認待ちがありません".into());
+        }
+        if action == "deny" && self.composer_secret() {
+            self.clear_secret_input();
         }
         if self.displaying_hermes() {
             if matches!(self.hermes.approval().map(|request| &request.kind), Some(ApprovalKind::UserInput { .. })) {
@@ -2630,6 +2638,7 @@ impl RootView {
         if values.is_empty() {
             return Err("空".into());
         }
+        let secret = questions.get(index).is_some_and(|question| question.is_secret);
         let sent = (typed || attach_only).then(|| (draft, typed));
         let saved = self.input_answers.entry(target.clone()).or_default();
         let Some(answers) = collect_input_answer(saved, questions, values)? else {
@@ -2637,6 +2646,9 @@ impl RootView {
             if let Some((_, typed)) = sent { self.clear_answered_input(typed); }
             return Ok(());
         };
+        if secret {
+            self.clear_secret_input();
+        }
         if let Some(agent) = remote {
             return self.submit_approval(key, request.id, sent, move |id| agent.answer_input(&owner, id, &answers));
         }
@@ -3635,8 +3647,8 @@ impl RootView {
         })
     }
 
-    /// 答えを待っている今の質問。
-    fn current_input_question(&self) -> Option<&hisyocode_core::agent::InputQuestion> {
+    /// 答えを待っている今の質問。（スレッド, 依頼, 質問の番号）も返す。
+    fn current_input_position(&self) -> Option<(ThreadKey, String, usize, &hisyocode_core::agent::InputQuestion)> {
         if self.displaying_hermes() || self.displaying_web_plugin() {
             return None;
         }
@@ -3647,8 +3659,32 @@ impl RootView {
             (ThreadKey(owner.0.clone()), request)
         };
         let ApprovalKind::UserInput { questions, .. } = &request.kind else { return None };
-        let index = self.input_answers.get(&(key, request.id.clone())).map_or(0, BTreeMap::len);
-        questions.get(index)
+        let index = self.input_answers.get(&(key.clone(), request.id.clone())).map_or(0, BTreeMap::len);
+        Some((key, request.id.clone(), index, questions.get(index)?))
+    }
+
+    fn current_input_question(&self) -> Option<&hisyocode_core::agent::InputQuestion> {
+        self.current_input_position().map(|(_, _, _, question)| question)
+    }
+
+    /// 秘密の質問が答え以外の形で閉じたら、入力欄に残った値を消す。
+    fn drop_closed_secret_input(&mut self) {
+        let now = self.current_input_position()
+            .filter(|(_, _, _, question)| question.is_secret)
+            .map(|(key, id, index, _)| (key, id, index));
+        let previous = std::mem::replace(&mut self.secret_question, now.clone());
+        if let Some(previous) = previous {
+            if now.as_ref() != Some(&previous) && self.displayed_key().as_ref() == Some(&previous.0) {
+                self.clear_secret_input();
+            }
+        }
+    }
+
+    fn clear_secret_input(&mut self) {
+        self.composer.set_draft("");
+        self.composer.attachments.clear();
+        self.composer.attachment_epoch += 1;
+        self.composer.drop_prompt_stash();
     }
 
     /// 秘密の値を聞かれている間は、送信欄を伏せ字にして下書きに残さない。
@@ -9938,6 +9974,7 @@ fn start_refresh_tick(window: &mut Window, cx: &mut Context<RootView>) {
                 }
                 root.drive_remotes(started, cx);
                 root.prune_approval_answers();
+                root.drop_closed_secret_input();
                 let active = root.unread.focused;
                 root.refresh_limits(active, cx);
                 root.drive_hermes(cx);
@@ -13987,6 +14024,31 @@ mod tests {
         view.read_with(cx, |root, _| {
             let saved = root.input_answers.values().next().expect("answer recorded");
             assert_eq!(saved.values().next(), Some(&vec!["sk-secret-value".to_string()]));
+            assert!(root.composer.draft.is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn skipping_a_secret_question_clears_the_typed_value(cx: &mut gpui::TestAppContext) {
+        let adapter = QuestionAdapter(RecordedAnswers::default(), true);
+        let (view, cx) = cx.add_window_view(move |_, _| {
+            let mut live = LivePanel::new(Box::new(crate::live::LocalAgent::new(vec![Arc::new(adapter)])));
+            live.cwd = "/tmp/example".into();
+            let id = live.start().unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while live.pending.is_empty() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                live.refresh();
+            }
+            let mut root = RootView::with_sessions(vec![session(&id.0, "質問", TurnStatus::WaitingApproval)]);
+            root.live = live;
+            root.list.select(0);
+            root
+        });
+        view.update(cx, |root, _| {
+            assert!(root.composer_secret());
+            root.composer.set_draft("sk-secret-value");
+            root.decide_current_approval("deny").unwrap();
             assert!(root.composer.draft.is_empty());
         });
     }
