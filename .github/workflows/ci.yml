@@ -29,3 +29,8 @@ jobs:
           fetch-depth: 0
       - run: git fetch origin ${{ github.base_ref }}
       - run: scripts/guard-diff.sh origin/${{ github.base_ref }}...HEAD
+  packaging:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: scripts/packaging-test.sh
