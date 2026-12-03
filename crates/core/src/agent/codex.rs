@@ -626,7 +626,7 @@ fn initialize_params() -> Value {
 fn thread_revert_params(thread_id: &str, before_turn_id: &str) -> Result<(&'static str, Value), AgentError> {
     let before_turn_id = before_turn_id.trim();
     if before_turn_id.is_empty() {
-        return Err(AgentError::Rejected { message: "ターンを入力してください".into() });
+        return Err(AgentError::Rejected { message: "ターンを選んでください".into() });
     }
     Ok(("thread/revert", json!({ "threadId": thread_id, "beforeTurnId": before_turn_id })))
 }

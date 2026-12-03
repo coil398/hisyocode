@@ -120,7 +120,7 @@ pub(crate) fn turn_cost(session: &Session, turn: &hisyocode_core::session::Turn)
             continue;
         }
         let quote = hisyocode_core::usage::quote_usage(
-            rates.as_deref(), model.unwrap_or("不明"), &usage, tier.or(thread_tier), &prefs, reported,
+            rates.as_deref(), model.unwrap_or(hisyocode_core::usage_history::UNKNOWN_MODEL), &usage, tier.or(thread_tier), &prefs, reported,
         )?;
         total += quote.usd;
         any = true;

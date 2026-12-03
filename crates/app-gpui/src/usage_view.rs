@@ -1042,13 +1042,7 @@ pub(super) fn amount(totals: &Totals, exact: bool) -> String {
 }
 
 fn cost_note(totals: &Totals) -> Option<String> {
-    let estimate = totals.tier_note().or(totals.estimated.then_some("概算"));
-    match (estimate, totals.unpriced && totals.cost.is_some()) {
-        (Some(estimate), true) => Some(estimate.into()),
-        (Some(estimate), false) => Some(estimate.into()),
-        (None, true) => None,
-        (None, false) => None,
-    }
+    totals.tier_note().or(totals.estimated.then_some("概算")).map(Into::into)
 }
 
 fn exact_cost(totals: &Totals) -> String {
@@ -1638,7 +1632,7 @@ fn breakdown(
             .models
             .iter()
             .map(|((id, model), totals)| Row {
-                name: model,
+                name: if model == hisyocode_core::usage_history::UNKNOWN_MODEL { "その他" } else { model },
                 detail: Some(provider_label(id)),
                 provider: Some(id),
                 thread: None,

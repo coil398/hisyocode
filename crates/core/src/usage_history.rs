@@ -9,6 +9,9 @@ use serde_json::Value;
 use crate::agent::location::Location;
 use crate::agent::{AgentEvent, LocatedLimit, ProviderId, RateWindow, ThreadEvent, UsageState};
 use crate::event_replay::{self, ThreadMeta};
+
+/// モデル名が記録されていない使用量の集計キー。画面には出さず「その他」に置き換える。
+pub const UNKNOWN_MODEL: &str = "不明";
 use crate::model_prefs::ModelPrefs;
 use crate::session::{Session, Timestamp, TokenUsage, Turn};
 use crate::subagents::agy;
@@ -54,7 +57,7 @@ impl UsageRecord {
     pub fn quote(
         &self, provider: &str, thread_tier: Option<&str>, prefs: &ModelPrefs, rates: Option<&Value>,
     ) -> Option<UsageQuote> {
-        let model = self.model.as_deref().unwrap_or("不明");
+        let model = self.model.as_deref().unwrap_or(UNKNOWN_MODEL);
         let tokens = self.cost_basis.as_ref().unwrap_or(&self.usage);
         if is_agy(provider) {
             let usd = usage::price_litellm(rates?, model, tokens)?;
@@ -418,7 +421,7 @@ impl ModelSummary {
         }
         self.total.add(tokens, quote);
         self.models
-            .entry(model.unwrap_or("不明").to_owned())
+            .entry(model.unwrap_or(UNKNOWN_MODEL).to_owned())
             .or_default()
             .add(tokens, quote);
     }
@@ -471,7 +474,7 @@ impl UsageReport {
                 if !(start..end).contains(&day) {
                     continue;
                 }
-                let model = record.model.as_deref().unwrap_or("不明");
+                let model = record.model.as_deref().unwrap_or(UNKNOWN_MODEL);
                 let quote = record.quote(thread.provider, thread.tier, prefs, rates);
                 let day = &mut report.days[(day - start) as usize];
                 day.total.add(&record.usage, quote);

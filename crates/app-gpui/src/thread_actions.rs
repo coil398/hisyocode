@@ -735,8 +735,6 @@ fn thread_markdown(title: &str, session: &Session, messages_only: bool) -> Strin
                     text.push_str("\n### 結果\n");
                     if let Some(status) = tool_status_in_turn(turn, index) {
                         text.push_str(&format!("\n{}\n", tool_view::command_summary("", &status, &None)));
-                    } else if output.is_none() {
-                        text.push_str("\n結果不明\n");
                     }
                     if let Some(output) = output {
                         append_export_code(&mut text, output);

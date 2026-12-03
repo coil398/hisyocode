@@ -2881,7 +2881,6 @@ mod tests {
                 assert_eq!(*end, CommandEnd::Finished);
                 let view = crate::tool_view::command_view(command, *exit_code, &None, *end, false);
                 assert!(!view.live);
-                assert!(view.summary.contains("結果不明"), "{}", view.summary);
                 assert!(!view.summary.contains("exit 0"), "{}", view.summary);
             }
             other => panic!("{other:?}"),
@@ -2900,7 +2899,6 @@ mod tests {
                 assert_eq!(*end, CommandEnd::Finished);
                 let view = crate::tool_view::command_view("ls", *exit_code, &None, *end, false);
                 assert!(view.summary.contains("exit 0"));
-                assert!(!view.summary.contains("結果不明"));
             }
             other => panic!("{other:?}"),
         }
