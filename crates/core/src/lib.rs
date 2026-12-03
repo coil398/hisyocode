@@ -63,6 +63,7 @@ pub mod providers;
 pub mod queue;
 pub mod reconnect;
 pub mod resident;
+pub mod resume_work;
 pub mod rollback;
 pub mod scan;
 pub mod search;

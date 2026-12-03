@@ -4,6 +4,8 @@ use std::ffi::OsStr;
 use std::path::Path;
 use std::process::Command;
 #[cfg(unix)]
+use std::os::unix::process::CommandExt as _;
+#[cfg(unix)]
 use std::process::Stdio;
 
 /// 指定時刻のローカル時刻と UTC の差（秒）。
@@ -1095,6 +1097,99 @@ pub fn listen_ips() -> Vec<String> {
 #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 pub fn listen_ips() -> Vec<String> { Vec::new() }
 
+/// 持っている間は PC をスリープさせない。手放すか、アプリが終わると戻る。
+pub struct KeepAwake(KeepAwakeInner);
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct KeepAwakeInner(std::process::Child);
+
+#[cfg(windows)]
+struct KeepAwakeInner {
+    release: std::sync::mpsc::Sender<()>,
+}
+
+impl KeepAwake {
+    #[cfg(target_os = "linux")]
+    pub fn acquire() -> Result<Self, String> {
+        let pid = std::process::id().to_string();
+        // アプリが終わると tail も終わり、systemd-inhibit が手放す。
+        let child = cmd("systemd-inhibit")
+            .args(["--what=sleep:idle", "--who=hisyocode", "--why=AI が作業中", "--mode=block"])
+            .args(["tail", "--pid", &pid, "-f", "/dev/null"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .map_err(|error| format!("systemd-inhibit を起動できません: {error}"))?;
+        Ok(Self(KeepAwakeInner(child)))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn acquire() -> Result<Self, String> {
+        let pid = std::process::id().to_string();
+        let child = cmd("caffeinate")
+            .args(["-i", "-s", "-w", &pid])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|error| format!("caffeinate を起動できません: {error}"))?;
+        Ok(Self(KeepAwakeInner(child)))
+    }
+
+    /// 実行状態は呼んだスレッドごとに持つので、専用スレッドで保つ。
+    #[cfg(windows)]
+    pub fn acquire() -> Result<Self, String> {
+        use windows_sys::Win32::System::Power::{
+            SetThreadExecutionState, ES_CONTINUOUS, ES_SYSTEM_REQUIRED,
+        };
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let (ready, started) = std::sync::mpsc::channel::<bool>();
+        std::thread::Builder::new()
+            .name("keep-awake".into())
+            .spawn(move || {
+                // 引数だけを渡す Win32 呼び出し。
+                let held = unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED) } != 0;
+                let _ = ready.send(held);
+                if held {
+                    let _ = wait.recv();
+                    unsafe { SetThreadExecutionState(ES_CONTINUOUS) };
+                }
+            })
+            .map_err(|error| format!("スリープ抑止のスレッドを起動できません: {error}"))?;
+        match started.recv() {
+            Ok(true) => Ok(Self(KeepAwakeInner { release })),
+            _ => Err("スリープを抑止できません".into()),
+        }
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    pub fn acquire() -> Result<Self, String> {
+        Err("この OS ではスリープを抑止できません".into())
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl Drop for KeepAwake {
+    fn drop(&mut self) {
+        // tail も含めてグループごと止める。
+        unsafe { libc::kill(-(self.0 .0.id() as i32), libc::SIGKILL) };
+        let _ = self.0 .0.kill();
+        let _ = self.0 .0.wait();
+    }
+}
+
+#[cfg(windows)]
+impl Drop for KeepAwake {
+    fn drop(&mut self) {
+        let _ = self.0.release.send(());
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+struct KeepAwakeInner;
+
 /// マシンのホスト名。取れなければ "hisyocode"。
 pub fn host_name() -> String {
     let s = cmd("hostname")
@@ -1173,6 +1268,36 @@ pub fn keychain_password(service: &str) -> Option<String> {
 #[cfg(target_os = "windows")]
 pub fn keychain_password(_service: &str) -> Option<String> {
     None
+}
+
+/// `path` があるボリュームの空き容量（バイト）。取得できなければ None。
+pub fn free_disk_bytes(path: &Path) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+        let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) } != 0 {
+            return None;
+        }
+        Some((stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let mut free = 0u64;
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut())
+        };
+        (ok != 0).then_some(free)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        None
+    }
 }
 
 /// pid が生きているか。送信プロセスの追跡スレッドがアプリ再起動で
@@ -1303,4 +1428,17 @@ fn crate_processes_use_the_shared_constructor() {
         }
     }
     assert!(violations.is_empty(), "unsupported process launch: {}", violations.join(", "));
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn keep_awake_releases_its_process_group_on_drop() {
+    if !has_bin("systemd-inhibit") {
+        return;
+    }
+    let awake = KeepAwake::acquire().unwrap();
+    let group = awake.0 .0.id() as i32;
+    drop(awake);
+    // 回収済みなら、そのグループにもう誰もいない。
+    assert_eq!(unsafe { libc::kill(-group, 0) }, -1);
 }

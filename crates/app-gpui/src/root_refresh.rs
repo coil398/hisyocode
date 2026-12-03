@@ -499,9 +499,11 @@ impl RootView {
         self.reconcile_background_prompts();
         self.refresh_find();
         if first {
+            self.resume_interrupted_work(cx);
             let lost: Vec<_> = self.list.sessions.iter()
                 .filter(|session| acp_lost_turn(session))
                 .map(ThreadKey::of)
+                .filter(|key| !self.refresh.reconnecting.contains_key(key))
                 .collect();
             for key in lost {
                 self.reconnect_acp(&key, "startup_interrupted_turn", cx);
@@ -514,7 +516,7 @@ impl RootView {
     }
 
     pub(super) fn can_reconnect_acp(&self, key: &ThreadKey) -> bool {
-        self.list.reconnectable.contains(key)
+        (self.list.reconnectable.contains(key) || self.ops.hibernated.contains(key))
             && !self.refresh.reconnecting.contains_key(key)
             && !self.thread_send_pending(key)
             && !threads::is_deleted(self.sidebar.store.threads.get(key))
@@ -552,6 +554,7 @@ impl RootView {
         if supervisor.pending_ids(&id).is_some() {
             return;
         }
+        self.ops.hibernated.remove(key);
         // アプリを起動し直しても、スレッドに保存した設定で再開する。
         let permission = self.session_permission(&session);
         let options = self.thread_turn_options(key);

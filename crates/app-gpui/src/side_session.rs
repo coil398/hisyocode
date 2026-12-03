@@ -36,7 +36,7 @@ pub(crate) struct SideSession {
     pub(crate) open: bool,
     pub(crate) provider: Option<ProviderId>,
     pub(crate) draft: String,
-    thread: Option<ThreadId>,
+    pub(super) thread: Option<ThreadId>,
     key: Option<ThreadKey>,
     meta: Option<hisyocode_core::event_replay::ThreadMeta>,
     session: Option<Session>,

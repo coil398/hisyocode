@@ -272,6 +272,21 @@ pub struct UiPrefs {
     pub show_working: bool,
     #[serde(default = "show_resources_by_default")]
     pub show_resources: bool,
+    /// AI が作業している間は PC をスリープさせない。
+    #[serde(default = "keep_awake_by_default")]
+    pub keep_awake: bool,
+    /// AI が作業している間はウィンドウを閉じても終了せず、作業が終わったら終了する。
+    #[serde(default = "keep_running_by_default")]
+    pub keep_running: bool,
+    /// 起動時に、前回の終了時に作業中だった会話の続きを始める。
+    #[serde(default)]
+    pub resume_work: bool,
+    /// 待機が続いた会話のプロセスを止める。
+    #[serde(default = "hibernate_by_default")]
+    pub hibernate: bool,
+    /// 待機がこの分数続いた会話のプロセスを止める。
+    #[serde(default = "hibernate_minutes_by_default")]
+    pub hibernate_minutes: u32,
     /// Steer を既定にする。cap が無いときは使わない。
     #[serde(default)]
     pub prefer_steer: bool,
@@ -344,6 +359,11 @@ impl Default for UiPrefs {
             reduced_motion: ReducedMotion::default(),
             show_working: show_working_by_default(),
             show_resources: show_resources_by_default(),
+            keep_awake: keep_awake_by_default(),
+            keep_running: keep_running_by_default(),
+            resume_work: false,
+            hibernate: hibernate_by_default(),
+            hibernate_minutes: hibernate_minutes_by_default(),
             prefer_steer: false,
             shift_enter_sends: false,
             keep_default_fresh: false,
@@ -394,6 +414,31 @@ impl UiPrefs {
 fn show_working_by_default() -> bool { true }
 
 fn show_resources_by_default() -> bool { true }
+
+fn keep_awake_by_default() -> bool { true }
+
+/// 待機の時間（分）の選択肢。
+pub const HIBERNATE_STEPS: [u32; 7] = [5, 15, 30, 60, 120, 240, 480];
+
+/// 次に大きい（小さい）選択肢。端では動かない。
+pub fn step_hibernate_minutes(current: u32, up: bool) -> u32 {
+    let steps = HIBERNATE_STEPS;
+    if up {
+        steps.into_iter().find(|step| *step > current).unwrap_or(steps[steps.len() - 1])
+    } else {
+        steps.into_iter().rev().find(|step| *step < current).unwrap_or(steps[0])
+    }
+}
+
+pub fn hibernate_label(minutes: u32) -> String {
+    if minutes >= 60 && minutes % 60 == 0 { format!("{} 時間", minutes / 60) } else { format!("{minutes} 分") }
+}
+
+fn keep_running_by_default() -> bool { true }
+
+fn hibernate_by_default() -> bool { true }
+
+fn hibernate_minutes_by_default() -> u32 { 60 }
 
 fn claude_auto_compact_by_default() -> bool { true }
 

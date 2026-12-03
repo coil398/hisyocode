@@ -1895,6 +1895,7 @@ pub enum AttentionReason {
     UsageLimit,
     Failure,
     Disconnected,
+    Stopped,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1928,6 +1929,7 @@ impl RowStatus {
             Self::Attention(AttentionReason::UsageLimit) => Some("利用上限".into()),
             Self::Attention(AttentionReason::Failure) => Some("失敗".into()),
             Self::Attention(AttentionReason::Disconnected) => Some("切断".into()),
+            Self::Attention(AttentionReason::Stopped) => Some("停止".into()),
             _ => None,
         }
     }

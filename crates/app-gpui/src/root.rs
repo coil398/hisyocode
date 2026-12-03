@@ -213,6 +213,8 @@ pub(crate) mod live_duration;
 
 #[path = "resources_view.rs"]
 mod resources_view;
+#[path = "ops.rs"]
+mod ops;
 
 #[path = "side_session.rs"]
 mod side_session;
@@ -628,6 +630,7 @@ pub struct RootView {
     limit_fallback_busy: bool,
     voice: voice::VoiceState,
     resources: resources_view::ResourcesView,
+    ops: ops::Ops,
     pub fanout_models: String,
     pub export_dest: Option<std::path::PathBuf>,
     pub last_export: Option<std::path::PathBuf>,
@@ -976,6 +979,7 @@ impl RootView {
             voice: voice::VoiceState::default(),
             usage_page: usage_view::UsagePage::with_tab(usage_tab),
             resources: Default::default(),
+            ops: Default::default(),
             fanout_models: String::new(),
             export_dest: None,
             last_export: None,
@@ -1573,6 +1577,7 @@ impl RootView {
                     self.pending_child_worktree = None;
                     if pending.command == "action.trust" { self.record_action_permission(false)?; }
                     if pending.command == "storage.cleanup" { self.pending_storage_plan = None; }
+                    if pending.command == "resource.stop" { self.resources.pending_stop = None; }
                     self.settings.account_delete = None;
                     self.focus = if self.fullscreen_terminal() { Focus::Terminal }
                         else if self.settings.open { Focus::Settings } else { Focus::Composer };
@@ -1630,10 +1635,43 @@ impl RootView {
                 self.remember_settings_page();
                 Ok(())
             }
+            "settings.data" => {
+                self.open_settings();
+                self.settings.select_page(crate::settings::Page::Data);
+                self.remember_settings_page();
+                Ok(())
+            }
             "settings.toggleResources" => {
                 self.fill.prefs.show_resources = !self.fill.prefs.show_resources;
                 self.resources.close_card();
                 self.save_ui_preferences()
+            }
+            "settings.toggleKeepAwake" => {
+                self.fill.prefs.keep_awake = !self.fill.prefs.keep_awake;
+                self.sync_keep_awake();
+                self.save_ui_preferences()
+            }
+            "settings.toggleKeepRunning" => {
+                self.fill.prefs.keep_running = !self.fill.prefs.keep_running;
+                self.save_ui_preferences()
+            }
+            "settings.toggleResumeWork" => {
+                self.fill.prefs.resume_work = !self.fill.prefs.resume_work;
+                self.save_ui_preferences()
+            }
+            "settings.toggleHibernate" => {
+                self.fill.prefs.hibernate = !self.fill.prefs.hibernate;
+                self.save_ui_preferences()
+            }
+            "settings.decreaseHibernate" | "settings.increaseHibernate" => {
+                self.fill.prefs.hibernate_minutes = hisyocode_core::ui_prefs::step_hibernate_minutes(
+                    self.fill.prefs.hibernate_minutes, command == "settings.increaseHibernate",
+                );
+                self.save_ui_preferences()
+            }
+            "app.quit" => {
+                self.ops.quit_now = true;
+                Ok(())
             }
             "settings.close" => {
                 self.close_settings();
@@ -6062,6 +6100,7 @@ impl RootView {
             });
         }
         if pending.command == "action.trust" { return self.record_action_permission(true); }
+        if pending.command == "resource.stop" { return self.confirm_resource_stop(); }
         if pending.command == "github.rerun" {
             return self.confirm_github_rerun();
         }
@@ -6875,6 +6914,9 @@ impl RootView {
     pub(crate) fn local_row_status(&self, session: &Session) -> RowStatus {
         let stored = session_list::row_status(session);
         let Some(thread) = self.live.thread_info(&session.id.0).filter(|thread| !thread.status.is_exited()) else {
+            if self.resources.stopped.contains_key(&session.id.0) {
+                return RowStatus::Attention(session_list::AttentionReason::Stopped);
+            }
             return stored;
         };
         if thread.status == hisyocode_core::agent::SessionStatus::Idle
@@ -8839,6 +8881,23 @@ impl RootView {
                         crate::theme::MOTION_POP, crate::theme::MOTION_SHIFT)).with_priority(crate::theme::Z_TOAST),
                 ))
             })
+            .children(self.resources.strained.iter().map(|(kind, text)| {
+                let (command, label, id) = match kind {
+                    hisyocode_core::resources::Strain::Memory => ("settings.resources", "リソース", "strain-memory"),
+                    hisyocode_core::resources::Strain::Disk => ("settings.data", "データ", "strain-disk"),
+                };
+                let kind = *kind;
+                div().py(crate::theme::SP_2).min_w_0().child(
+                    crate::ui::error_banner_shell(theme)
+                        .id(id)
+                        .child(div().flex_1().min_w_0().child(text.clone()))
+                        .child(command_button(cx, command, label, theme))
+                        .child(crate::ui::icon_close_button((id, 1usize), "閉じる", theme)
+                            .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                                root.dismiss_strain(kind);
+                                cx.notify();
+                            }))))
+            }))
             .when_some(self.shown_error(), |parent, error| {
                 let (message, detail) = error.split_once('\n').unwrap_or((error, error));
                 let has_detail = message != detail;
@@ -10229,6 +10288,7 @@ fn open_window(cx: &mut App, startup: StartupData, monitor: Arc<ui_diagnostics::
                 let home = startup.home;
                 root.project_terminals = startup.project_terminals;
                 root.term_base = Some(home.clone());
+                root.ops.load_resume(&home);
                 root.unread = startup.unread;
                 root.unread.focused = window.is_window_active();
                 cx.observe_window_appearance(window, |root: &mut RootView, window, cx| {
@@ -10239,6 +10299,7 @@ fn open_window(cx: &mut App, startup: StartupData, monitor: Arc<ui_diagnostics::
                 cx.observe_window_activation(window, |root: &mut RootView, window, cx| {
                     root.sync_unread_visibility(window);
                     if window.is_window_active() {
+                        root.ops.quit_when_idle = false;
                         root.refresh_system_motion(cx);
                         root.refresh_frame(cx);
                     }
@@ -10304,6 +10365,14 @@ fn open_window(cx: &mut App, startup: StartupData, monitor: Arc<ui_diagnostics::
 fn start_refresh_tick(window: &mut Window, cx: &mut Context<RootView>) {
     let started = cx.background_executor().now();
     let handle = window.window_handle();
+    let closing = cx.weak_entity();
+    window.on_window_should_close(cx, move |window, cx| {
+        let hold = closing.update(cx, |root, _| root.hold_for_work()).unwrap_or(false);
+        if hold {
+            window.minimize_window();
+        }
+        !hold
+    });
     cx.spawn_in(window, async move |this, cx| {
         let mut ticks: u64 = 0;
         loop {
@@ -10317,6 +10386,8 @@ fn start_refresh_tick(window: &mut Window, cx: &mut Context<RootView>) {
                     return;
                 }
                 root.refresh_resources(cx);
+                root.sync_keep_awake();
+                root.drive_ops(cx);
                 root.open_unread_notification(handle, cx);
                 let models = {
                     let _span = ui_diagnostics::span("model_catalog.snapshot");
