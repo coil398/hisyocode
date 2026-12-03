@@ -322,7 +322,7 @@ impl RootView {
             match key {
                 "accounts" => rule.accounts = values.map(|name| if name == "既定" { String::new() } else { name.into() }).collect(),
                 "models" => rule.models = values.map(str::to_owned).collect(),
-                _ => return Err("不明な項目".into()),
+                _ => return Err("項目がありません".into()),
             }
         }
         if !rule.accounts.is_empty() && !hisyocode_core::account_profiles::supported(provider) {
@@ -438,7 +438,7 @@ impl RootView {
                         "effort" => defaults.effort = value.into(),
                         "tier" => defaults.service_tier = value.into(),
                         "permission" => defaults.permission = value.into(),
-                        _ => return Err("不明な項目".into()),
+                        _ => return Err("項目がありません".into()),
                     }
                 }
             }
@@ -750,7 +750,7 @@ impl RootView {
                     "label" => agent.label = value.into(),
                     "command" => agent.command = value.into(),
                     "args" => agent.args = value.split(',').filter(|arg| !arg.is_empty()).map(str::to_owned).collect(),
-                    _ => return Err("不明な項目".into()),
+                    _ => return Err("項目がありません".into()),
                 }
             }
             agent
@@ -807,7 +807,7 @@ impl RootView {
                     };
                     extra_env.push((k.to_string(), v.to_string()));
                 }
-                _ => return Err("不明な項目".into()),
+                _ => return Err("項目がありません".into()),
             }
         }
         if label.is_empty() {

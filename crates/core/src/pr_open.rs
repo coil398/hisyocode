@@ -66,7 +66,7 @@ impl ReviewAction {
             "approve" | "lgtm" | "承認" => Ok(Self::Approve),
             "changes" | "request" | "request-changes" | "変更依頼" => Ok(Self::RequestChanges),
             "comment" | "コメント" | "" => Ok(Self::Comment),
-            _ => Err("レビュー操作が不明".into()),
+            _ => Err("レビュー操作がありません".into()),
         }
     }
 }
@@ -84,7 +84,7 @@ impl MergeMethod {
             "" | "merge" | "マージ" => Ok(Self::Merge),
             "squash" | "スカッシュ" => Ok(Self::Squash),
             "rebase" | "リベース" => Ok(Self::Rebase),
-            _ => Err("マージ方法が不明".into()),
+            _ => Err("マージ方法がありません".into()),
         }
     }
 
@@ -692,7 +692,7 @@ mod tests {
             merge(missing, MergeMethod::Merge, "sha", false).unwrap_err(),
             "フォルダがありません"
         );
-        assert_eq!(ReviewAction::parse("不明").unwrap_err(), "レビュー操作が不明");
+        assert_eq!(ReviewAction::parse("不明").unwrap_err(), "レビュー操作がありません");
     }
 
     #[test]

@@ -111,7 +111,7 @@ pub(crate) fn register(home: &Path, id: &str, body: &Value) -> Result<Value, Str
 
 fn payload(notice: &Notice) -> Vec<u8> {
     let title = match notice.status {
-        "waitingApproval" => "承認待ち",
+        "waitingApproval" => "要対応",
         "failed" => "失敗",
         "completed" => "完了",
         _ => "未読",
@@ -291,7 +291,7 @@ mod tests {
             web_push_native::decrypt(request.into_body(), &secret, &[43; 16].into()).unwrap();
         assert_eq!(
             serde_json::from_slice::<Value>(&body).unwrap(),
-            json!({"title":"承認待ち","body":"テスト","threadKey":"codex/session","threadId":"live-thread"})
+            json!({"title":"要対応","body":"テスト","threadKey":"codex/session","threadId":"live-thread"})
         );
     }
 }

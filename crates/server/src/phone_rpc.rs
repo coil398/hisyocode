@@ -1078,7 +1078,7 @@ impl Phone {
         }
         let status = current_status(session, info);
         if status == "waitingApproval" {
-            return Err("承認待ち".into());
+            return Err("承認に答えるまで送信できません".into());
         }
         let now = if status == "running" { Some(prepare_send_now(backend, info)?) } else { None };
         if now == Some(SendNow::Interrupted) {

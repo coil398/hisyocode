@@ -707,7 +707,7 @@ fn phone_response<I, B: Backend + 'static>(
             return match shared.rpc.try_send(job) {
                 Ok(()) => match result.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                     Ok(reply) => reply,
-                    Err(mpsc::RecvTimeoutError::Timeout) => crate::fail(id, "PC の応答待ちがタイムアウトしました"),
+                    Err(mpsc::RecvTimeoutError::Timeout) => crate::fail(id, "PC が応答しませんでした"),
                     Err(mpsc::RecvTimeoutError::Disconnected) if Instant::now() >= deadline => crate::fail(id, BACKEND_BUSY),
                     Err(mpsc::RecvTimeoutError::Disconnected) => crate::fail(id, BACKEND_UNAVAILABLE),
                 },
@@ -742,7 +742,7 @@ fn phone_slow<I, B: Backend + 'static>(
     }
     let project = match result.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
         Ok(project) => project,
-        Err(mpsc::RecvTimeoutError::Timeout) => return crate::fail(id, "PC の応答待ちがタイムアウトしました"),
+        Err(mpsc::RecvTimeoutError::Timeout) => return crate::fail(id, "PC が応答しませんでした"),
         Err(mpsc::RecvTimeoutError::Disconnected) => return crate::fail(id, BACKEND_BUSY),
     };
     match project.and_then(|project| crate::phone_rpc::run_slow(&project, &method, body)) {

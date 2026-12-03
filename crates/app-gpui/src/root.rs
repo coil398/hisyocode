@@ -2320,7 +2320,7 @@ impl RootView {
         if self.list.selected.is_none() {
             return Err("未選択".into());
         }
-        Err("承認待ちではありません".into())
+        Err("承認の要求ではありません".into())
     }
 
     fn provisional_session(&self, meta: &hisyocode_core::event_replay::ThreadMeta) -> Session {
@@ -14723,7 +14723,7 @@ mod tests {
         let mut root = RootView::with_sessions(vec![session("s", "one", TurnStatus::WaitingApproval)]);
         assert_eq!(root.dispatch("approval.allow"), Err("未選択".into()));
         root.list.select(0);
-        assert_eq!(root.dispatch("approval.allow"), Err("承認待ちではありません".into()));
+        assert_eq!(root.dispatch("approval.allow"), Err("承認の要求ではありません".into()));
     }
 
     #[test]

@@ -48,7 +48,7 @@ impl PhoneSidebar {
         });
         result
             .recv_timeout(timeout)
-            .map_err(|_| "PC の応答待ちがタイムアウトしました".to_owned())?
+            .map_err(|_| "PC が応答しませんでした".to_owned())?
     }
 
     pub fn apply_edits(

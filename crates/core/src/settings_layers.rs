@@ -83,7 +83,7 @@ impl LayerPatch {
             "settle" | "auto_settle" => self.auto_settle = value,
             "compact" | "auto_compact" => self.auto_compact = value,
             "archive" | "auto_archive" => self.auto_archive = value,
-            _ => return Err("不明な機能".into()),
+            _ => return Err("機能がありません".into()),
         }
         Ok(())
     }
@@ -358,7 +358,7 @@ pub fn write_layer(
                 "settle" | "auto_settle" => features.auto_settle = value.unwrap_or(true),
                 "compact" | "auto_compact" => features.auto_compact = value.unwrap_or(false),
                 "archive" | "auto_archive" => features.auto_archive = value.unwrap_or(false),
-                _ => return Err("不明な機能".into()),
+                _ => return Err("機能がありません".into()),
             }
             crate::extra::save_in(home, features)?;
             Ok(())
@@ -385,7 +385,7 @@ pub fn write_layer(
 /// 開いているフォルダがあればプロジェクト層、なければユーザー層へ書き込む。
 pub fn toggle(home: &Path, cwd: Option<&Path>, key: &str) -> Result<Resolved, String> {
     let resolved = resolve_in(home, cwd);
-    let current = resolved.get(key).ok_or_else(|| "不明な機能".to_string())?;
+    let current = resolved.get(key).ok_or_else(|| "機能がありません".to_string())?;
     let next = !current.value;
     let layer = if cwd.map(Path::is_dir).unwrap_or(false) {
         Layer::Project

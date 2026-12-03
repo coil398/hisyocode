@@ -1112,7 +1112,7 @@ fn user_prompt(parts: &[super::PromptPart]) -> Result<(Value, String), AgentErro
             super::PromptPart::LocalImage { path } => {
                 let (media_type, data) = super::prompt::encode_image(path)?;
                 if !matches!(media_type, "image/png" | "image/jpeg" | "image/gif" | "image/webp") {
-                    return Err(AgentError::Rejected { message: "画像は PNG・JPEG・GIF・WebP のみ".into() });
+                    return Err(AgentError::Rejected { message: "PNG・JPEG・GIF・WebP 以外の画像は送れません".into() });
                 }
                 content.push(json!({
                     "type": "image",

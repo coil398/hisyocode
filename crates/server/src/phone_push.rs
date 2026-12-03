@@ -180,7 +180,7 @@ impl Sender {
                     return;
                 }
                 let title = match notice.status {
-                    "waitingApproval" => "承認待ち",
+                    "waitingApproval" => "要対応",
                     "failed" => "失敗",
                     _ => "完了",
                 };

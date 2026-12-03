@@ -516,7 +516,7 @@ fn handle(mut stream: TcpStream) {
                             && s.permit.kind.is_empty()
                             && s.permit.call_id.is_empty()
                         {
-                            json_result(&mut stream, Err("承認待ちはありません".into()));
+                            json_result(&mut stream, Err("承認の要求がありません".into()));
                             return;
                         }
                         req.runtime = s.runtime;
