@@ -823,7 +823,8 @@ impl RootView {
                 )
                 .when_some(error, |contents, error| {
                     contents.child(div().px(theme::SP_3).pb(theme::SP_2).child(
-                        ui::error_banner_shell(theme).id("project-files-error").child(error.to_owned())))
+                        ui::error_banner_shell(theme).id("project-files-error")
+                            .child(div().flex_1().min_w_0().child(error.to_owned()))))
                 })
                 .when_some(message, |contents, message| {
                     contents.child(ui::empty_message(Some(message.into()), theme))

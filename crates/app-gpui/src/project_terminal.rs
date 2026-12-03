@@ -1540,6 +1540,10 @@ impl RootView {
 }
 
 impl RootView {
+    pub(super) fn terminal_menu_open(&self) -> bool {
+        self.project_terminals.menu.is_some()
+    }
+
     /// タブ列のメニューを開閉する。シェルとコマンドの一覧は裏で読む。
     pub(super) fn toggle_terminal_menu(&mut self, cx: &mut Context<Self>) {
         if self.project_terminals.menu.take().is_some() {
@@ -1624,7 +1628,7 @@ impl RootView {
     fn render_terminal_menu(&self, open: bool, theme: Theme, cx: &mut Context<Self>) -> gpui::AnyElement {
         use crate::ui::{self, ButtonVariant, Icon};
 
-        let button = ui::icon_button("terminal-menu", Icon::ChevronDown, "シェルとコマンド", ButtonVariant::Ghost, open, true, theme)
+        let button = ui::trigger_icon_button("terminal-menu", Icon::ChevronDown, "シェルとコマンド", open, theme)
             .relative()
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.toggle_terminal_menu(cx);
@@ -1660,8 +1664,9 @@ impl RootView {
                 })))
                 .into_any_element()
         });
-        let split = |id: &'static str, label: String, vertical: bool| {
+        let split = |id: &'static str, label: &'static str, key: String, vertical: bool| {
             ui::menu_row(id, None, label, false, true, theme)
+                .child(ui::kbd_badge(key, theme))
                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                     cx.stop_propagation();
                     this.project_terminals.menu = None;
@@ -1674,8 +1679,10 @@ impl RootView {
         let rows = shells
             .chain([divider().into_any_element()])
             .chain([
-                split("terminal-split-right", format!("左右に分割  {}", if cfg!(target_os = "macos") { crate::keys::plus("D") } else { crate::keys::plus_shift("D") }), false),
-                split("terminal-split-down", format!("上下に分割  {}", if cfg!(target_os = "macos") { crate::keys::plus_shift("D") } else { crate::keys::plus_shift("O") }), true),
+                split("terminal-split-right", "左右に分割",
+                    if cfg!(target_os = "macos") { crate::keys::plus("D") } else { crate::keys::plus_shift("D") }, false),
+                split("terminal-split-down", "上下に分割",
+                    if cfg!(target_os = "macos") { crate::keys::plus_shift("D") } else { crate::keys::plus_shift("O") }, true),
             ])
             .chain((!menu.actions.is_empty()).then(|| divider().into_any_element()))
             .chain(menu.actions.iter().enumerate().map(|(index, action)| {

@@ -2133,7 +2133,7 @@ fn limit_card(
             .map(|(index, window)| limit_window(index, window, now_ms, theme)))
         .when(probe.is_some_and(|probe| probe.failed(now)), |card| {
             card.child(div().id("limit-error").debug_selector(|| "limit-error".into())
-                .text_color(rgb(theme.danger)).text_size(theme::TEXT_XS).child("取得失敗"))
+                .text_color(rgb(theme.danger)).text_size(theme::TEXT_XS).child("取得できませんでした"))
         }))
 }
 

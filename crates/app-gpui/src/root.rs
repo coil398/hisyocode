@@ -9670,6 +9670,7 @@ impl Render for RootView {
             (self.thread_info_open, "thread-info"),
             (self.composer_menu == Some(ComposerMenu::Model), "composer-model"),
             (self.right_panel.overflow_open, "right-panel-more"),
+            (self.terminal_menu_open(), "terminal-menu"),
         ].into_iter().filter_map(|(open, id)| open.then_some(id)).collect());
         if hide_hover {
             self.resources.close_card();

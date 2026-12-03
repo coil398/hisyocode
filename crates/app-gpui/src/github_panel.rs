@@ -1163,7 +1163,8 @@ impl RootView {
                 ui::error_banner_shell(theme)
                     .id("github-error")
                     .tooltip(theme::tooltip(error.to_owned()))
-                    .child(format!("{} を読み込めません。接続を確認してください", hisyocode_core::githost::host_label(&repo.host))),
+                    .child(div().flex_1().min_w_0().child(format!("{} を読み込めません。接続を確認してください",
+                        hisyocode_core::githost::host_label(&repo.host)))),
             );
         }
         if let Some(data) = cached.and_then(|cached| cached.data.as_ref()) {

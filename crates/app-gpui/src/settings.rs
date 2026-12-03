@@ -785,7 +785,7 @@ impl ServeProcess {
             .ok().filter(|_| status.status.success()).ok_or("Tailscale Serve の状態を確認できません")?;
         let host = tailnet.origin.trim_start_matches("https://");
         if serve_port_in_use(&config, &format!("{host}:443")) {
-            return Err("Tailscale Serve のポート 443 は使用中".into());
+            return Err("Tailscale Serve のポート 443 は使用中です".into());
         }
 
         let stdout = {
@@ -881,7 +881,7 @@ fn start_server(
         if let Err(error) = outcome {
             hisyocode_core::dlog::err("connection.listen", error);
             let message = if error == "bind failed" {
-                format!("ポート {} が使用中", bind.rsplit(':').next().unwrap_or("?"))
+                format!("ポート {} は使用中です", bind.rsplit(':').next().unwrap_or("?"))
             } else if error == "refused address" {
                 "選んだ IP が使えません".to_string()
             } else {
@@ -4046,7 +4046,7 @@ mod tests {
         cx.update(|window, cx| window.draw(cx).clear());
         view.read_with(cx, |root, _| {
             assert!(!root.settings.phone_requested, "error={:?} status={}", root.settings.error, root.settings.status);
-            assert_eq!(root.settings.listen_error.as_deref(), Some(format!("ポート {port} が使用中").as_str()));
+            assert_eq!(root.settings.listen_error.as_deref(), Some(format!("ポート {port} は使用中です").as_str()));
         });
         assert!(cx.debug_bounds("settings-phone-error").is_some());
         assert!(cx.debug_bounds("settings-phone-invite").is_none());
