@@ -499,7 +499,7 @@ impl Settings {
                     let outcome = if started.loopback {
                         worker_serve.start(&started.ips[selected], started.port, &worker_stop)
                     } else {
-                        Err("ループバックで接続サーバーを起動できなかった".into())
+                        Err("ループバックで接続サーバーを起動できませんでした".into())
                     };
                     hisyocode_core::dlog::ok_err("phone.serve.start", &outcome);
                     started.server.https_origin = outcome.ok();
@@ -594,7 +594,7 @@ impl Settings {
                         self.server_transition = Some(ServerTransition::Starting { stop, serve, result });
                         return false;
                     }
-                    Err(mpsc::TryRecvError::Disconnected) => Err("接続サーバーを起動できなかった".into()),
+                    Err(mpsc::TryRecvError::Disconnected) => Err("接続サーバーを起動できませんでした".into()),
                 };
                 if stop.load(Ordering::SeqCst) {
                     match outcome {
@@ -885,7 +885,7 @@ fn start_server(
             } else if error == "refused address" {
                 "選んだ IP が使えません".to_string()
             } else {
-                "接続サーバーを起動できなかった".to_string()
+                "接続サーバーを起動できませんでした".to_string()
             };
             let _ = tx.send(Err(message));
         }
@@ -905,7 +905,7 @@ fn start_server(
         }
         Err(_) => {
             server.shutdown();
-            Err("接続サーバーを起動できなかった".into())
+            Err("接続サーバーを起動できませんでした".into())
         }
     }
 }
