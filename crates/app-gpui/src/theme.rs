@@ -534,21 +534,24 @@ pub const ACCENTS: [(&str, u32); 8] = [
     ("水色", ACCENT_CYAN),
     ("緑", ACCENT_GREEN),
     ("黄", ACCENT_YELLOW),
-    ("橙", 0xE0803A),
+    ("橙", ACCENT_ORANGE),
     ("赤", ACCENT_RED),
-    ("桃", 0xE060A0),
-    ("紫", 0x9B73E0),
+    ("桃", ACCENT_PINK),
+    ("紫", ACCENT_PURPLE),
 ];
 pub const ACCENT_BLUE: u32 = 0x4F8CF7;
 pub const ACCENT_CYAN: u32 = 0x2FB3D1;
 pub const ACCENT_GREEN: u32 = 0x3FAE74;
 pub const ACCENT_YELLOW: u32 = 0xD9A92B;
 pub const ACCENT_RED: u32 = 0xE0545C;
+pub const ACCENT_ORANGE: u32 = 0xE0803A;
+pub const ACCENT_PINK: u32 = 0xE060A0;
+pub const ACCENT_PURPLE: u32 = 0x9B73E0;
 pub const BLACK: u32 = 0x000000;
 pub const WHITE: u32 = 0xFFFFFF;
 
-pub const QR_DARK: u32 = 0x000000;
-pub const QR_LIGHT: u32 = 0xffffff;
+pub const QR_DARK: u32 = BLACK;
+pub const QR_LIGHT: u32 = WHITE;
 
 const STANDARD_REM_PX: f32 = 16.;
 

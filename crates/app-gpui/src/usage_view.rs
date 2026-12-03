@@ -258,7 +258,7 @@ impl Source {
                     .next()
             })
             .filter(|name| !name.is_empty())
-            .unwrap_or("—");
+            .unwrap_or("その他");
         Project {
             key: format!("{:?}:{:?}:{path:?}", self.remote, self.location),
             name: name.to_owned(),
@@ -1801,14 +1801,11 @@ mod tests {
     }
 
     #[test]
-    fn usage_cost_note_hides_unknown_tiers() {
+    fn usage_cost_note_shows_thread_tier() {
         let mut totals = Totals { cost: Some(2.5), estimated: true, ..Totals::default() };
         assert_eq!(cost_note(&totals).as_deref(), Some("概算"));
         totals.thread_tier_estimated = true;
         assert_eq!(cost_note(&totals).as_deref(), Some("スレッド区分で概算"));
-        totals.thread_tier_estimated = false;
-        totals.unknown_tier = true;
-        assert_eq!(cost_note(&totals).as_deref(), Some("概算"));
     }
 
     #[gpui::test]

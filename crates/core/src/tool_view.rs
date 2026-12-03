@@ -421,7 +421,7 @@ pub fn command_view(
     }
 }
 
-/// 表示用の終わり方。終了コードも拒否も無い完了は「結果不明」であり、成功とも実行中ともしない。
+/// 表示用の終わり方。終了コードも拒否も無い完了は Unknown で、成功とも実行中ともしない。ラベルは出さない。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CommandStatus {
     Running,
@@ -659,7 +659,7 @@ mod tests {
     fn finished_without_code_is_unknown_not_success_or_live() {
         let view = command_view("ls", None, &None, CommandEnd::Finished, false);
         assert!(!view.live);
-                assert!(!view.summary.contains("exit 0"));
+        assert!(!view.summary.contains("exit 0"));
         assert!(!view.summary.contains("実行中"));
     }
 

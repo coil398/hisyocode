@@ -10,13 +10,14 @@ use crate::agent::location::Location;
 use crate::agent::{AgentEvent, LocatedLimit, ProviderId, RateWindow, ThreadEvent, UsageState};
 use crate::event_replay::{self, ThreadMeta};
 
-/// モデル名が記録されていない使用量の集計キー。画面には出さず「その他」に置き換える。
-pub const UNKNOWN_MODEL: &str = "不明";
 use crate::model_prefs::ModelPrefs;
 use crate::session::{Session, Timestamp, TokenUsage, Turn};
 use crate::subagents::agy;
 use crate::threads::ThreadKey;
 use crate::usage::{self, PriceSource, UsageQuote};
+
+/// モデル名が記録されていない使用量の集計キー。画面には出さず「その他」に置き換える。
+pub const UNKNOWN_MODEL: &str = "不明";
 
 const DAY_SECONDS: i64 = 86_400;
 
@@ -340,7 +341,6 @@ pub struct Totals {
     pub estimated: bool,
     pub unpriced: bool,
     pub thread_tier_estimated: bool,
-    pub unknown_tier: bool,
 }
 
 impl Totals {
@@ -350,17 +350,13 @@ impl Totals {
             self.cost = Some(self.cost.unwrap_or_default() + quote.usd);
             self.estimated |= quote.source != PriceSource::Reported;
             self.thread_tier_estimated |= quote.source == PriceSource::TableThreadTier;
-            self.unknown_tier |= quote.source == PriceSource::TableUnknownTier;
         } else {
             self.unpriced = true;
         }
     }
 
     pub fn tier_note(&self) -> Option<&'static str> {
-        match (self.thread_tier_estimated, self.unknown_tier) {
-            (true, _) => Some("スレッド区分で概算"),
-            (false, _) => None,
-        }
+        self.thread_tier_estimated.then_some("スレッド区分で概算")
     }
 
     pub fn cached(&self) -> u64 {
@@ -648,6 +644,5 @@ mod tests {
         assert_eq!(report.total, breakdown.total);
         assert_eq!(report.total.cost, Some(6.25));
         assert_eq!(report.total.tier_note(), Some("スレッド区分で概算"));
-        assert!(replayed.totals("claude", None, &prefs, Some(&rates)).unknown_tier);
     }
 }

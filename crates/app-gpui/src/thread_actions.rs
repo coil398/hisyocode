@@ -732,9 +732,14 @@ fn thread_markdown(title: &str, session: &Session, messages_only: bool) -> Strin
                     };
                     text.push_str(&format!("\n## {heading}\n"));
                     append_export_code(&mut text, &input);
-                    text.push_str("\n### 結果\n");
-                    if let Some(status) = tool_status_in_turn(turn, index) {
-                        text.push_str(&format!("\n{}\n", tool_view::command_summary("", &status, &None)));
+                    let summary = tool_status_in_turn(turn, index)
+                        .map(|status| tool_view::command_summary("", &status, &None))
+                        .filter(|summary| !summary.is_empty());
+                    if summary.is_some() || output.is_some() {
+                        text.push_str("\n### 結果\n");
+                    }
+                    if let Some(summary) = summary {
+                        text.push_str(&format!("\n{summary}\n"));
                     }
                     if let Some(output) = output {
                         append_export_code(&mut text, output);
