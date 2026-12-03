@@ -473,6 +473,13 @@ impl Settings {
                     .filter(|host| !lan || *host != "127.0.0.1")
                     .ok_or("選んだ IP が使えません")?;
                 let bind = format!("{host}:{port}");
+                // Discover the local HTTPS identity even if the sharing UI has never opened.
+                // The HTTP handler still requires this exact host on its loopback listener.
+                if !cfg!(test) {
+                    let origin = crate::mcp_settings::detect_tailnet()
+                        .map(|(_, tailnet)| tailnet.origin);
+                    auth.set_https_origin(origin);
+                }
                 let mut started = start_server(bind, pairing_file, supervisor, auth, worker_stop.clone(),
                     worker_serve.clone(), lan, ips, selected, phone_sidebar)?;
                 if !cfg!(test) && lan && is_tailscale_ip(&started.ips[selected]) {
