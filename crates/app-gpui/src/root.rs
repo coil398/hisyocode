@@ -2867,7 +2867,7 @@ impl RootView {
     }
 
     fn inspect_child_worktree(&mut self, project: ProjectDirectory) -> Result<(), String> {
-        let supervisor = self.live.supervisor_handle().ok_or("worktree の状態を確認できない")?;
+        let supervisor = self.live.supervisor_handle().ok_or("worktree の状態を確認できません")?;
         self.manual_command("worktree.inspect", move || {
             let status = delegate::child_worktree_status(&project).map_err(|error| {
                 hisyocode_core::dlog::err("delegate.worktree.inspect", &format!("{} {error}", project.cwd.display()));
@@ -2881,8 +2881,8 @@ impl RootView {
                     let busy = if in_use { "\nエージェントが作業中" } else { "" };
                     (format!("{path}\nブランチ {branch}{changed}{busy}"), !status.dirty && !in_use)
                 }
-                Ok(None) => (format!("{path}\nフォルダが見つからない"), false),
-                Err(()) => (format!("{path}\n状態を確認できない"), false),
+                Ok(None) => (format!("{path}\nフォルダが見つかりません"), false),
+                Err(()) => (format!("{path}\n状態を確認できません"), false),
             };
             Ok((can_remove.then_some(project), detail))
         }, |root, (target, detail)| {
@@ -14273,7 +14273,7 @@ mod tests {
         cx.update(crate::ui_diagnostics::draw_for_bounds);
         view.read_with(cx, |root, _| {
             let pending = root.pending_confirm.as_ref().unwrap();
-            assert_eq!(pending.detail, format!("{}\nフォルダが見つからない", path.display()));
+            assert_eq!(pending.detail, format!("{}\nフォルダが見つかりません", path.display()));
             assert!(root.pending_child_worktree.is_none());
         });
         assert!(cx.debug_bounds("confirm-yes").is_none());

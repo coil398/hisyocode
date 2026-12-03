@@ -117,7 +117,7 @@ impl PanelReaders {
     ) -> Result<serde_json::Value, String> {
         let (provider, params, native_id) = supervisor
             .and_then(|sup| sup.start_meta(&ThreadId(thread.into())))
-            .ok_or("スレッドが見つからない")?;
+            .ok_or("スレッドが見つかりません")?;
         if method == "agent.projectPorts" {
             let project = ProjectDirectory::new(&params.cwd, params.location)?;
             return encode(project_listeners(&project)?.into_keys().collect::<Vec<_>>());
@@ -125,7 +125,7 @@ impl PanelReaders {
         let home = hisyocode_core::sys::home_dir();
         match method {
             "agent.sessionHooks" | "agent.sessionPrompts" => {
-                let fs = self.filesystems.resolve(home.clone(), &params.location).ok_or("設定を読めない")?;
+                let fs = self.filesystems.resolve(home.clone(), &params.location).ok_or("設定を読めません")?;
                 if method == "agent.sessionHooks" {
                     let provider = session_hooks::Provider::for_id(provider.as_str()).ok_or("プロバイダーを確認")?;
                     let cwd = Some(params.cwd.as_path());
@@ -238,7 +238,7 @@ pub(crate) fn linked_git(supervisor: Option<&Supervisor>, request: crate::RpcReq
                 encode(patch)
             }
             GitOperation::Switch { name, create } => {
-                let supervisor = supervisor.ok_or("スレッドに接続できない")?;
+                let supervisor = supervisor.ok_or("スレッドに接続できません")?;
                 let branches = project_git::branches(&project)?.ok_or("Git リポジトリがない")?;
                 if supervisor.list().iter().any(|thread| {
                     matches!(thread.status, SessionStatus::Running | SessionStatus::WaitingApproval)
@@ -403,14 +403,14 @@ pub struct ProjectFile {
 }
 
 fn thread_project(supervisor: &Supervisor, thread: String) -> Result<ProjectDirectory, String> {
-    let (_, params, _) = supervisor.start_meta(&ThreadId(thread)).ok_or("スレッドが見つからない")?;
+    let (_, params, _) = supervisor.start_meta(&ThreadId(thread)).ok_or("スレッドが見つかりません")?;
     ProjectDirectory::new(&params.cwd, params.location)
 }
 
 fn project_target(root: &Path, path: &Path) -> Result<PathBuf, String> {
-    let target = path.canonicalize().map_err(|_| "パスが見つからない")?;
+    let target = path.canonicalize().map_err(|_| "パスが見つかりません")?;
     if !target.starts_with(root) {
-        return Err("作業フォルダの外は開けない".into());
+        return Err("作業フォルダの外は開けません".into());
     }
     Ok(target)
 }
@@ -423,7 +423,7 @@ fn list_project_files(supervisor: &Supervisor, req: ProjectFilesBody) -> Result<
             return Err("相対パスを指定".into());
         }
         let target = project_target(&root, &root.join(&directory))?;
-        let rows = project_files::list(&target, Path::new(""), req.show_hidden).map_err(|_| "フォルダが読めない")?;
+        let rows = project_files::list(&target, Path::new(""), req.show_hidden).map_err(|_| "フォルダが読めません")?;
         Ok(rows.into_iter().filter_map(|entry| {
             let path = directory.join(entry.path);
             Some(ProjectFileEntry {
@@ -443,7 +443,7 @@ fn list_project_files(supervisor: &Supervisor, req: ProjectFilesBody) -> Result<
 }
 
 fn project_root(project: &ProjectDirectory) -> Result<PathBuf, String> {
-    project_files::filesystem_root(project)?.canonicalize().map_err(|_| "作業フォルダが見つからない".into())
+    project_files::filesystem_root(project)?.canonicalize().map_err(|_| "作業フォルダが見つかりません".into())
 }
 
 fn read_project_file(supervisor: &Supervisor, req: ProjectFileBody) -> Result<ProjectFile, String> {
@@ -464,7 +464,7 @@ fn read_project_file(supervisor: &Supervisor, req: ProjectFileBody) -> Result<Pr
             text: file.text,
             html: file.kind == file_view::Kind::Html,
         }),
-        _ => Err("テキストとして開けない".into()),
+        _ => Err("テキストとして開けません".into()),
     }
 }
 
@@ -1192,11 +1192,11 @@ mod tests {
             assert_eq!(opened.text, contents);
         }
         for path in [Path::new("../project-backup/other.rs"), &sibling.join("other.rs")] {
-            assert_eq!(read(path).error.as_deref(), Some("作業フォルダの外は開けない"));
+            assert_eq!(read(path).error.as_deref(), Some("作業フォルダの外は開けません"));
         }
         #[cfg(unix)]
         for path in ["other.rs", "escape/other.rs"] {
-            assert_eq!(read(Path::new(path)).error.as_deref(), Some("作業フォルダの外は開けない"));
+            assert_eq!(read(Path::new(path)).error.as_deref(), Some("作業フォルダの外は開けません"));
         }
         drop(rpc);
         fs::remove_dir_all(base).unwrap();

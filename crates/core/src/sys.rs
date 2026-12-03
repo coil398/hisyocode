@@ -716,7 +716,7 @@ fn run_clickable_command(
         .spawn()
         .map_err(|error| match error.kind() {
             std::io::ErrorKind::NotFound => format!("{program} がない"),
-            _ => format!("{program} を起動できない（{error}）"),
+            _ => format!("{program} を起動できません（{error}）"),
         })?;
     let (sent, result) = std::sync::mpsc::channel();
     let program = program.to_owned();
@@ -747,7 +747,7 @@ fn run_clickable_command(
             }
             let _ = sent.send(outcome.map(|_| ()));
         })
-        .map_err(|error| format!("通知を起動できない（{error}）"))?;
+        .map_err(|error| format!("通知を起動できません（{error}）"))?;
     // 出せなかったときだけ直ちに分かる。押されるまで待ち続けない。
     result.recv_timeout(std::time::Duration::from_millis(400)).unwrap_or(Ok(()))
 }
@@ -760,7 +760,7 @@ fn run_banner_command(program: &str, args: &[&str]) -> Result<(), String> {
         .output()
         .map_err(|error| match error.kind() {
             std::io::ErrorKind::NotFound => format!("{program} がない"),
-            _ => format!("{program} を起動できない（{error}）"),
+            _ => format!("{program} を起動できません（{error}）"),
         })?;
     if output.status.success() {
         return Ok(());
@@ -878,12 +878,12 @@ pub(crate) fn banner_with_activation(
                     }
                 } else {
                     crate::dlog::err("notify.show", "notification unavailable");
-                    let _ = submitted.send(Err("通知を送れない".into()));
+                    let _ = submitted.send(Err("通知を送れません".into()));
                 }
                 Shell_NotifyIconW(NIM_DELETE, &icon);
             } else {
                 crate::dlog::err("notify.add", "notification area unavailable");
-                let _ = submitted.send(Err("通知領域が使えない".into()));
+                let _ = submitted.send(Err("通知領域が使えません".into()));
             }
             DestroyWindow(hwnd);
             clicked
@@ -894,7 +894,7 @@ pub(crate) fn banner_with_activation(
     });
     if let Err(error) = worker {
         crate::dlog::err("notify.start", &error.to_string());
-        return Err(format!("通知を起動できない（{error}）"));
+        return Err(format!("通知を起動できません（{error}）"));
     }
     result.recv().map_err(|_| "通知処理が中断された".to_owned())?
 }
@@ -909,7 +909,7 @@ fn banner_command_distinguishes_missing_spawn_failure_and_nonzero_exit() {
     std::fs::write(&program, "#!/bin/sh\nexit 0\n").unwrap();
     assert!(run_banner_command(path, &[])
         .unwrap_err()
-        .contains("起動できない"));
+        .contains("起動できません"));
     assert_eq!(
         run_banner_command(
             "/bin/sh",

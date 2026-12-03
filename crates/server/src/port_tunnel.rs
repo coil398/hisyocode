@@ -41,7 +41,7 @@ pub fn connect_client<S: Read + Write>(
     headers.insert(PORT_HEADER, HeaderValue::from(port));
     tungstenite::client(req, stream)
         .map(|(socket, _)| socket)
-        .map_err(|_| "開発サーバーに届かない".into())
+        .map_err(|_| "開発サーバーに届きません".into())
 }
 
 pub fn prepare_tcp(stream: &TcpStream) -> io::Result<()> {

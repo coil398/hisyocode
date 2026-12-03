@@ -363,7 +363,7 @@ impl RootView {
             (selected.as_ref().map(|(host, _)| host), selected.as_ref().map(|(_, thread)| thread))
         };
         let remote = host.and_then(|id| self.remotes.iter().find(|remote| &remote.remote.id == id))
-            .ok_or("つないだ PC が見つからない")?;
+            .ok_or("つないだ PC が見つかりません")?;
         let workspace = if let Some(thread) = thread {
             self.workspace_for_key(&remote.key(thread))
         } else {
@@ -372,7 +372,7 @@ impl RootView {
         let (cwd, location) = if let Some(workspace) = workspace.filter(|ws| ws.remote.as_ref() == host) {
             (Path::new(&workspace.folder), workspace.location.clone())
         } else if let Some(thread) = thread {
-            let session = remote.session(thread).ok_or("スレッドが見つからない")?;
+            let session = remote.session(thread).ok_or("スレッドが見つかりません")?;
             (session.cwd.as_deref().ok_or("フォルダを選ぶ")?, remote.panel.session_location(session))
         } else {
             (Path::new(self.new_thread.cwd.trim()), self.new_thread.location.clone())

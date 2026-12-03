@@ -579,7 +579,7 @@ fn fetch_pages(root: &mut RootView, cursor: Option<String>) {
     run_job(
         root,
         "notion.recent_pages",
-        "ページを取得できない",
+        "ページを取得できません",
         move || notion::recent_pages(PAGE_LIMIT, cursor.as_deref()),
         move |state, batch| state.apply_pages(batch, append),
     );
@@ -589,7 +589,7 @@ fn fetch_databases(root: &mut RootView) {
     run_job(
         root,
         "notion.task_databases",
-        "データベースを取得できない",
+        "データベースを取得できません",
         notion::task_databases,
         |state, databases| state.section = Section::Databases(databases),
     );
@@ -599,7 +599,7 @@ fn select_database(root: &mut RootView, database: TaskDatabase) {
     run_job(
         root,
         "notion.task_properties",
-        "状態の項目を取得できない",
+        "状態の項目を取得できません",
         move || {
             let mut properties = notion::task_properties(&database)?;
             if properties.len() == 1 {
@@ -618,7 +618,7 @@ fn fetch_tasks(root: &mut RootView, database: TaskDatabase, property: TaskProper
     run_job(
         root,
         "notion.open_tasks",
-        "タスクを取得できない",
+        "タスクを取得できません",
         move || {
             let tasks = notion::open_tasks(&database, &property)?;
             Ok(Section::Tasks(database, property, tasks))
@@ -631,7 +631,7 @@ fn complete_task(root: &mut RootView, task_id: String, property: TaskProperty) {
     run_job(
         root,
         "notion.complete_task",
-        "タスクを完了にできない",
+        "タスクを完了にできません",
         move || {
             notion::complete_task(&task_id, &property)?;
             Ok(task_id)
@@ -1052,7 +1052,7 @@ mod tests {
             state.pending_fetch = Some(2);
             state.finish_job(
                 1,
-                "ページを取得できない",
+                "ページを取得できません",
                 Err("old request".into()),
                 |_, ()| (),
             );
@@ -1066,11 +1066,11 @@ mod tests {
             let state = root.plugins.native_state.get_mut::<NotionState>();
             state.finish_job(
                 2,
-                "ページを取得できない",
+                "ページを取得できません",
                 Err("fixture request failed".into()),
                 |_, ()| (),
             );
-            assert_eq!(state.fetch_status(), Some("ページを取得できない"));
+            assert_eq!(state.fetch_status(), Some("ページを取得できません"));
             cx.notify();
         });
         cx.update(draw_for_bounds);
@@ -1082,7 +1082,7 @@ mod tests {
             state.fetch_error = None;
             state.finish_job(
                 3,
-                "ページを取得できない",
+                "ページを取得できません",
                 Ok(PageBatch {
                     pages: Vec::new(),
                     next_cursor: None,
@@ -1093,7 +1093,7 @@ mod tests {
             state.pending_fetch = Some(4);
             state.finish_job(
                 4,
-                "ページを取得できない",
+                "ページを取得できません",
                 Ok(PageBatch {
                     pages: vec![RecentPage {
                         id: "recovered".into(),
@@ -1120,7 +1120,7 @@ mod tests {
             let state = root.plugins.native_state.get_mut::<NotionState>();
             state.connected = true;
             state.pending_fetch = Some(1);
-            state.finish_job(1, "ページを取得できない", Err(Error::Reconnect), |_, ()| ());
+            state.finish_job(1, "ページを取得できません", Err(Error::Reconnect), |_, ()| ());
             cx.notify();
         });
         cx.update(draw_for_bounds);

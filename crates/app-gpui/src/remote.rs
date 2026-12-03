@@ -566,7 +566,7 @@ mod tests {
         let b = ThreadId("b".into());
         worker.apply("pc", vec![window("a", 1, false, vec![(1, approval("a1"))])]);
         let mut failed = window("a", 1, false, vec![]);
-        failed.1 = Err("履歴を取得できない".into());
+        failed.1 = Err("履歴を取得できません".into());
         let diff = worker.apply("pc", vec![failed, window("b", 0, false, vec![(1, turn("b1"))])]);
         assert_eq!(diff.threads.iter().map(|info| &info.thread_id).collect::<Vec<_>>(), [&a, &b]);
         assert!(diff.removed.is_empty());
@@ -776,7 +776,7 @@ impl RemoteAgent {
     /// つないだ PC の hisyocode のバージョンと、アプリ内で更新できるか。
     pub(crate) fn app_version(&self) -> Result<(String, bool, Option<String>), String> {
         let value: Value = self.call("app.version", json!({}))?;
-        let version = value.get("version").and_then(Value::as_str).map(str::to_owned).ok_or("バージョンが届かない")?;
+        let version = value.get("version").and_then(Value::as_str).map(str::to_owned).ok_or("バージョンが届きません")?;
         let error = value.get("updateError").and_then(Value::as_str).map(str::to_owned);
         Ok((version, value.get("updatable").and_then(Value::as_bool).unwrap_or(false), error))
     }
@@ -1340,7 +1340,7 @@ fn event_window(result: Option<AgentEventsResult>) -> Result<EventWindow, String
     match result {
         Some(AgentEventsResult::Window(window)) => Ok(window),
         Some(AgentEventsResult::Error(error)) => Err(error),
-        None => Err("履歴が届かない".into()),
+        None => Err("履歴が届きません".into()),
     }
 }
 

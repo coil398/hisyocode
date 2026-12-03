@@ -224,12 +224,12 @@ fn read_child_worktree(
 }
 
 fn remove_child_worktree_in(project: &ProjectDirectory, base: &Path) -> Result<(), String> {
-    let (status, common, top) = read_child_worktree(project, base)?.ok_or("worktree が見つからない")?;
+    let (status, common, top) = read_child_worktree(project, base)?.ok_or("worktree が見つかりません")?;
     if status.dirty {
         return Err("未コミットのファイルがある".into());
     }
     let repo = ProjectDirectory::new(&common, project.location.clone())?;
-    let top = top.to_str().ok_or("worktree のパスを読めない")?;
+    let top = top.to_str().ok_or("worktree のパスを読めません")?;
     git(&repo, &["worktree", "remove", "--", top]).map(drop)
 }
 

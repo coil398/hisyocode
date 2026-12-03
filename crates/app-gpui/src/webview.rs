@@ -618,7 +618,7 @@ impl WebViews {
                     host.borrow_mut().errors.remove(&id);
                     if let Err(error) = self.open_linux_window(host, &id, &title, &url, &data_dir) {
                         host.borrow_mut().report_error(
-                            &id, "open_window", &error, "ブラウザを起動できない",
+                            &id, "open_window", &error, "ブラウザを起動できません",
                         );
                     }
                     continue;
@@ -638,7 +638,7 @@ impl WebViews {
             #[cfg(all(target_os = "linux", not(test)))]
             if let Some(view) = self.linux_views.get(&id).filter(|view| !view.closed.get()) {
                 if let Err(error) = native_command(&view.native, command) {
-                    host.borrow_mut().report_error(&id, "navigation", &error, "ページを開けない");
+                    host.borrow_mut().report_error(&id, "navigation", &error, "ページを開けません");
                 }
                 continue;
             }

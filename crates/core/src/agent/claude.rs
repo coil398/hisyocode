@@ -809,7 +809,7 @@ fn materialize_branch(
     }
     let detail = proc.stderr_tail();
     Err(AgentError::Io {
-        message: if detail.is_empty() { "Claude の会話を保存できなかった".into() } else { detail },
+        message: if detail.is_empty() { "Claude の会話を保存できませんでした".into() } else { detail },
     })
 }
 

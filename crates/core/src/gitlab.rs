@@ -147,7 +147,7 @@ fn api(
     }
     let error = String::from_utf8_lossy(&output.stderr);
     if output.status.code() == Some(127) {
-        Err("glab が見つからない".into())
+        Err("glab が見つかりません".into())
     } else if error.contains("glab auth login") || error.contains("401 Unauthorized") {
         Err(format!("glab auth login --hostname {host} が必要"))
     } else if error.trim().is_empty() {

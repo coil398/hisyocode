@@ -233,7 +233,7 @@ impl RootView {
         location: &super::Location,
     ) -> Result<(), String> {
         if self.remote_selected.is_some() {
-            let (remote, thread) = self.selected_remote().ok_or("つないだ PC が見つからない")?;
+            let (remote, thread) = self.selected_remote().ok_or("つないだ PC が見つかりません")?;
             return self.load_remote_file(remote.thread_source(thread), path, line);
         }
         let path = crate::transcript_link::resolve_file(
@@ -257,7 +257,7 @@ impl RootView {
 
     pub(super) fn load_remote_file(&mut self, source: RemoteThread, path: &str, line: Option<usize>) -> Result<(), String> {
         if self.panel_remote_thread().as_ref() != Some(&source) {
-            return Err("つないだ PC が見つからない".into());
+            return Err("つないだ PC が見つかりません".into());
         }
         self.queue_file_preview(PreviewSource::Remote(source, path.into()), line, None);
         Ok(())
@@ -333,7 +333,7 @@ impl RootView {
                 match source {
                     PreviewSource::Local(path) => PreviewTarget::load(&path),
                     PreviewSource::Remote(source, path) => {
-                        let file = agent.ok_or("つないだ PC が見つからない")?.project_file(&source.thread, &path)?;
+                        let file = agent.ok_or("つないだ PC が見つかりません")?.project_file(&source.thread, &path)?;
                         Ok(PreviewTarget::File(LoadedPreview::prepare(file_view::TextFile {
                             path: file.path,
                             text: file.text,

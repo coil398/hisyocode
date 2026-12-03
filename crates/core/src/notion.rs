@@ -146,7 +146,7 @@ fn parse_token_exchange(status: StatusCode, raw: &str) -> Result<(String, String
     let access = body["access_token"]
         .as_str()
         .filter(|token| !token.is_empty())
-        .ok_or("Notion のトークンが取れない")?;
+        .ok_or("Notion のトークンが取れません")?;
     let refresh = body["refresh_token"].as_str().unwrap_or_default();
     Ok((access.into(), refresh.into()))
 }
@@ -168,7 +168,7 @@ fn refresh_token(client: &Client, expired: &str) -> Result<String, Error> {
     let body = json!({"grant_type": "refresh_token", "refresh_token": cfg.notion_refresh});
     let (access, refresh) = exchange_tokens(client, &id, &secret, &body)?;
     if refresh.is_empty() {
-        return Err("Notion の更新トークンが取れない".into());
+        return Err("Notion の更新トークンが取れません".into());
     }
     write_token(&access, &refresh).map_err(Error::Request)?;
     Ok(access)
@@ -366,7 +366,7 @@ fn fetch_list<T>(
         let cursor = response["next_cursor"]
             .as_str()
             .filter(|cursor| !cursor.is_empty() && !cursors.contains(*cursor))
-            .ok_or("Notion の一覧を最後まで取得できない")?;
+            .ok_or("Notion の一覧を最後まで取得できません")?;
         next_cursor = Some(cursor.into());
     }
     items.truncate(limit);
@@ -465,7 +465,7 @@ pub fn task_properties(database: &TaskDatabase) -> Result<Vec<TaskProperty>, Err
 fn parse_task_properties(schema: &Value) -> Result<Vec<TaskProperty>, Error> {
     let properties = schema["properties"]
         .as_object()
-        .ok_or("Notion の項目を取得できない")?;
+        .ok_or("Notion の項目を取得できません")?;
     Ok(properties
         .iter()
         .filter_map(|(name, property)| {

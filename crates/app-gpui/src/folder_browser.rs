@@ -167,7 +167,7 @@ impl FolderRequest {
                 path: listing.path, rows: listing.rows, breadcrumbs: listing.breadcrumbs,
             })),
             None if typed => Ok(None),
-            None => Err("フォルダが見つからない".into()),
+            None => Err("フォルダが見つかりません".into()),
         }
     }
 
@@ -289,7 +289,7 @@ impl RootView {
         let location = self.folder_browser_location();
         let remote = self.folder_browser_remote().map(|id| {
             self.remotes.iter().find(|remote| remote.remote.id == id)
-                .map(|remote| remote.agent()).ok_or("つないだ PC が見つからない")
+                .map(|remote| remote.agent()).ok_or("つないだ PC が見つかりません")
         });
         let query = &self.picker.query;
         let absolute = if remote.is_some() { absolute_remote_folder(query) } else { absolute_folder(query, &location) };

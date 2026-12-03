@@ -649,7 +649,7 @@ impl RootView {
                             hooks::prepare_rows(rows, &fs, &query.location, query.cwd.as_deref())
                         }))
                     }
-                    PanelSource::Remote(query) => remote.ok_or_else(|| "接続先が見つからない".to_owned())
+                    PanelSource::Remote(query) => remote.ok_or_else(|| "接続先が見つかりません".to_owned())
                         .and_then(|agent| agent.session_hooks(&query.thread))
                         .map(|data| hooks::prepare_configured_rows(data.hooks, &data.home)),
                 };
@@ -736,10 +736,10 @@ impl RootView {
                     PanelSource::Local(query) => {
                         let home = home.unwrap_or_else(hisyocode_core::sys::home_dir);
                         filesystems.resolve(home.clone(), &query.location)
-                            .ok_or_else(|| "設定を読めない".to_owned())
+                            .ok_or_else(|| "設定を読めません".to_owned())
                             .map(|fs| reader.read(&home, &query, &fs))
                     }
-                    PanelSource::Remote(query) => remote.ok_or_else(|| "接続先が見つからない".to_owned())
+                    PanelSource::Remote(query) => remote.ok_or_else(|| "接続先が見つかりません".to_owned())
                         .and_then(|agent| agent.session_prompts(&query.thread)),
                 };
                 (reader, data)
@@ -914,7 +914,7 @@ impl RootView {
             let (reader, result) = cx.background_executor().spawn(async move {
                 let queried = match queried {
                     PanelSource::Remote(query) => {
-                        let result = remote.ok_or_else(|| io::Error::other("接続先が見つからない"))
+                        let result = remote.ok_or_else(|| io::Error::other("接続先が見つかりません"))
                             .and_then(|agent| agent.agy_worker(&query.thread))
                             .map(AgyRead::Worker);
                         if let Err(error) = &result {
@@ -1054,7 +1054,7 @@ impl RootView {
                                 (port, url)
                             }).collect()
                         }),
-                        PanelSource::Remote(_) => remote.ok_or_else(|| "接続先が見つからない".to_owned())
+                        PanelSource::Remote(_) => remote.ok_or_else(|| "接続先が見つかりません".to_owned())
                             .and_then(|query| query.read()),
                     }
                 })

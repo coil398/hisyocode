@@ -48,16 +48,16 @@ impl<S: Read + Write> RemoteShell<S> {
             HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| "接続情報を確認")?,
         );
         let (mut socket, _) =
-            tungstenite::client(request, stream).map_err(|_| "接続先の端末を開けない")?;
+            tungstenite::client(request, stream).map_err(|_| "接続先の端末を開けません")?;
         let start = serde_json::to_string(project).map_err(|_| "フォルダのパスを確認")?;
         socket
             .send(Message::text(start))
             .map_err(|_| DISCONNECTED)?;
         let Message::Text(reply) = socket.read().map_err(|_| DISCONNECTED)? else {
-            return Err("接続先の端末を開けない".into());
+            return Err("接続先の端末を開けません".into());
         };
         let title: Result<String, String> =
-            serde_json::from_str(&reply).map_err(|_| "端末の応答を読めない")?;
+            serde_json::from_str(&reply).map_err(|_| "端末の応答を読めません")?;
         Ok((
             Self {
                 socket,
@@ -140,7 +140,7 @@ pub(crate) fn serve<S: Read + Write>(
 ) -> Result<(), String> {
     let socket_error = |error: tungstenite::Error| error.to_string();
     let Message::Text(start) = socket.read().map_err(socket_error)? else {
-        return Err("端末の起動要求を読めない".into());
+        return Err("端末の起動要求を読めません".into());
     };
     let launch = || {
         let remote: RemoteDirectory =
@@ -210,7 +210,7 @@ pub(crate) fn serve<S: Read + Write>(
             Message::Binary(bytes) => shell.write(&bytes)?,
             Message::Text(text) => {
                 let size: Size =
-                    serde_json::from_str(&text).map_err(|_| "端末のサイズを読めない")?;
+                    serde_json::from_str(&text).map_err(|_| "端末のサイズを読めません")?;
                 shell.resize(
                     size.cols.clamp(2, i16::MAX as u16),
                     size.rows.clamp(1, i16::MAX as u16),

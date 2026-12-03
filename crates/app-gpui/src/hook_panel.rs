@@ -391,7 +391,7 @@ impl RootView {
         let (stats, unmatched) = attribute_firings(rows, provider, firings);
         let mut body = panel_scroll("session-hooks").pt_2().gap_2();
         if panel.error {
-            body = body.child(super::panel_message("フックを読めない", theme));
+            body = body.child(super::panel_message("フックを読めません", theme));
         }
         let provider_groups = groups(rows);
         let multiple_providers = provider_groups.len() > 1;

@@ -170,7 +170,7 @@ fn wait_for_event(
         if window.events.iter().any(|event| matches(&event.event)) {
             return;
         }
-        assert!(Instant::now() < deadline, "台本のイベントが届かない");
+        assert!(Instant::now() < deadline, "台本のイベントが届きません");
     }
 }
 

@@ -20,7 +20,7 @@ mod host_rest;
 
 pub use host_rest::NEED_LOGIN;
 
-pub const UNSUPPORTED_ORIGIN: &str = "対応する Git ホストの origin が見つからない";
+pub const UNSUPPORTED_ORIGIN: &str = "対応する Git ホストの origin が見つかりません";
 pub const GITHUB_ACTIONS_ONLY: &str = "Actions は GitHub 用";
 const NOT_LOGGED_IN: &str =
     "gh にログインしていません（設定→プロバイダーではなく gh auth login が必要）";
@@ -570,7 +570,7 @@ fn cli_output_with_input(
     })()
     .map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
-            format!("{cli} が見つからない")
+            format!("{cli} が見つかりません")
         } else {
             error.to_string()
         }

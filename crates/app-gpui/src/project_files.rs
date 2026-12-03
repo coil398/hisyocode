@@ -353,7 +353,7 @@ impl RootView {
                     let started = std::time::Instant::now();
                     let Some(project) = local else {
                         let paths: Vec<_> = needed.iter().map(|path| project_files::relative_label(path)).collect();
-                        let result = remote.ok_or_else(|| "つないだ PC が見つからない".to_owned())
+                        let result = remote.ok_or_else(|| "つないだ PC が見つかりません".to_owned())
                             .and_then(|(agent, thread)| agent.project_files(&thread, &paths, search, show_hidden));
                         return match result {
                             Ok(listing) => {

@@ -595,10 +595,10 @@ fn handle_dev_port<I, B: Backend>(
     let meta = shared.supervisor.as_ref()
         .and_then(|sup| sup.start_meta(&ThreadId(thread.into())));
     let dial = || {
-        let (_, params, _) = meta.ok_or("スレッドが見つからない")?;
+        let (_, params, _) = meta.ok_or("スレッドが見つかりません")?;
         let project = ProjectDirectory::new(&params.cwd, params.location)?;
         let ip = crate::agent_rpc::project_listeners(&project)?.remove(&port)
-            .ok_or("ポートが見つからない")?;
+            .ok_or("ポートが見つかりません")?;
         port_tunnel::connect_target(&project.location, SocketAddr::new(ip, port))
             .map_err(|error| error.to_string())
     };

@@ -123,7 +123,7 @@ pub fn os_problem() -> Option<String> {
     }
     #[cfg(unix)]
     if !crate::sys::has_bin(crate::sys::BANNER_COMMAND) {
-        return Some(format!("{} が見つからない", crate::sys::BANNER_COMMAND));
+        return Some(format!("{} が見つかりません", crate::sys::BANNER_COMMAND));
     }
     None
 }

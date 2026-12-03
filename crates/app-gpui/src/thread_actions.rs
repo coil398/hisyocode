@@ -569,16 +569,16 @@ impl RootView {
                     let session = event_replay::replay_with_supervisor(&home, &id, supervisor.as_ref())
                         .map_err(|error| format!("履歴を読めない: {error}"))?;
                     if session.turns.is_empty() && !events::log_path(&home, &id)?.is_file() {
-                        return Err("履歴が見つからない".into());
+                        return Err("履歴が見つかりません".into());
                     }
                     std::sync::Arc::new(session)
                 } else {
-                    snapshot.ok_or("履歴を読めない")?
+                    snapshot.ok_or("履歴を読めません")?
                 };
                 let text = thread_markdown(&export_title, &session, messages_only);
                 let dir = home.join(".hisyocode").join("exports");
                 let path = save_thread_markdown(&dir, &text)
-                    .map_err(|error| format!("保存できない: {error}"))?;
+                    .map_err(|error| format!("保存できません: {error}"))?;
                 dlog::kv("thread.export.done", &[
                     ("thread", &key.0), ("mode", mode),
                     ("turns", &session.turns.len().to_string()), ("bytes", &text.len().to_string()),
