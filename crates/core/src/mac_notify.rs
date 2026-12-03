@@ -87,10 +87,6 @@ fn center() -> Retained<UNUserNotificationCenter> {
 }
 
 fn authorized(center: &UNUserNotificationCenter) -> Result<(), String> {
-    static GRANTED: OnceLock<bool> = OnceLock::new();
-    if let Some(granted) = GRANTED.get() {
-        return granted.then_some(()).ok_or_else(denied);
-    }
     let (sent, result) = mpsc::channel();
     let handler = RcBlock::new(move |granted: Bool, _error: *mut NSError| {
         let _ = sent.send(granted.as_bool());
@@ -100,7 +96,6 @@ fn authorized(center: &UNUserNotificationCenter) -> Result<(), String> {
         &handler,
     );
     let granted = result.recv_timeout(AUTH_WAIT).map_err(|_| "通知の許可を確認できませんでした".to_owned())?;
-    let _ = GRANTED.set(granted);
     granted.then_some(()).ok_or_else(denied)
 }
 
