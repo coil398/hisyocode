@@ -3769,7 +3769,6 @@ mod tests {
             root
         });
         cx.update(crate::ui_diagnostics::draw_for_bounds);
-        assert!(cx.debug_bounds("workspace-new-1").is_none());
         let header = cx.debug_bounds("section-workspace:1").unwrap();
         cx.simulate_mouse_move(header.center(), None, gpui::Modifiers::default());
         cx.update(crate::ui_diagnostics::draw_for_bounds);

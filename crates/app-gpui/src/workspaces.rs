@@ -27,7 +27,7 @@ pub(super) fn sidebar_group(section: &str) -> Option<&str> {
         .then(|| section.split('/').next().unwrap_or(section))
 }
 
-fn workspace_section_id(section: &str) -> Option<u64> {
+pub(super) fn workspace_section_id(section: &str) -> Option<u64> {
     let group = section.split('/').next()?;
     group.strip_prefix("workspace:")?.parse().ok()
 }
@@ -94,6 +94,19 @@ pub(super) fn disclosure_header(
         }))
 }
 
+fn reveal_workspace_action(
+    button: gpui::Stateful<gpui::Div>,
+    always: bool,
+    group: &SharedString,
+    theme: Theme,
+) -> gpui::Stateful<gpui::Div> {
+    if always {
+        button
+    } else {
+        crate::ui::reveal_on_hover(button, group.clone(), theme)
+    }
+}
+
 pub(super) fn sidebar_count(count: usize, theme: Theme) -> Div {
     div().flex_shrink_0().pr(crate::theme::SP_2)
         .font_family(crate::theme::font_mono())
@@ -143,7 +156,7 @@ impl RootView {
         self.change_workspaces(|prefs| prefs.grouped = Some(grouped))
     }
 
-    fn change_workspaces(&mut self, change: impl FnOnce(&mut Workspaces)) -> Result<(), String> {
+    pub(super) fn change_workspaces(&mut self, change: impl FnOnce(&mut Workspaces)) -> Result<(), String> {
         if let Some(error) = &self.workspace_error {
             return Err(error.clone());
         }
@@ -265,7 +278,7 @@ impl RootView {
                 if matches!(status, "pinned" | "snoozed") {
                     keys.sort_by_key(|key| statuses.get(key).priority());
                 }
-                let label = if status == "settled" { "応答済み" } else { crate::sidebar::Sidebar::section_label(status) };
+                let label = if status == "settled" { "返答あり" } else { crate::sidebar::Sidebar::section_label(status) };
                 result.push((format!("{group}/{status}"), label.into(), keys));
             }
         }
@@ -443,16 +456,13 @@ impl RootView {
             .child(heading)
             .when_some(id, |row, id| row.child(
                 div().id("workspace-actions").flex().flex_shrink_0().gap_1()
-                    .when(selected_workspace != Some(id), |actions| {
-                        actions.invisible().group_hover(hover_group.clone(), |style| style.visible())
-                    })
                     .child(
-                        workspace_button(
+                        reveal_workspace_action(workspace_button(
                             SharedString::from(format!("workspace-new-{id}")),
                             Icon::Plus,
                             "ここで新規スレッド",
                             theme,
-                        )
+                        ), selected_workspace == Some(id), &hover_group, theme)
                         .debug_selector(move || format!("workspace-new-{id}"))
                         .on_click(cx.listener(move |root, _: &ClickEvent, window, cx| {
                             root.last_error = root.open_workspace_thread(id).err();
@@ -461,12 +471,12 @@ impl RootView {
                         })),
                     )
                     .child(
-                        workspace_button(
+                        reveal_workspace_action(workspace_button(
                             SharedString::from(format!("workspace-edit-{id}")),
                             Icon::Ellipsis,
                             "ワークスペースを編集",
                             theme,
-                        )
+                        ), selected_workspace == Some(id), &hover_group, theme)
                         .debug_selector(move || format!("workspace-edit-{id}"))
                         .on_click(cx.listener(move |root, _: &ClickEvent, window, cx| {
                             root.edit_workspace(Some(id));
@@ -476,10 +486,11 @@ impl RootView {
                     ),
             ))
             .when(id.is_none(), |row| row.child(
-                workspace_button("folder-actions", Icon::Ellipsis, "フォルダの操作", theme)
+                reveal_workspace_action(
+                    workspace_button("folder-actions", Icon::Ellipsis, "フォルダの操作", theme),
+                    false, &hover_group, theme,
+                )
                     .debug_selector(|| format!("folder-actions-{group}"))
-                    .invisible()
-                    .group_hover(hover_group, |style| style.visible())
                     .on_click(cx.listener(move |root, event: &ClickEvent, window, cx| {
                         root.show_sidebar_context(SidebarContext::Folder(group.clone()), event.position());
                         root.focus = Focus::List;
@@ -495,6 +506,7 @@ impl RootView {
         let keys = self.section_read_keys(Some(&group));
         popover_surface(theme).p_1().flex().flex_col()
             .child(self.mark_all_read_row(keys, Vec::new(), theme, cx))
+            .child(self.group_mute_row(group.clone(), theme, cx))
             .child(compact_button("folder-remove", "一覧から消す", ButtonVariant::Ghost, false, true, theme)
                 .debug_selector(|| "folder-remove".into())
                 .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {

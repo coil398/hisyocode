@@ -92,6 +92,7 @@ pub struct Sidebar {
     pub auto_settle_enabled: bool,
     pub auto_archive: AutoArchivePolicy,
     pub collapsed: bool,
+    pub sort: hisyocode_core::sidebar_layout::ThreadSort,
 }
 
 fn archive_off() -> AutoArchivePolicy {
@@ -116,6 +117,7 @@ impl Default for Sidebar {
             auto_settle_enabled: true,
             auto_archive: archive_off(),
             collapsed: false,
+            sort: Default::default(),
         }
     }
 }
@@ -168,6 +170,7 @@ impl Sidebar {
             auto_settle_enabled: true,
             auto_archive: archive_off(),
             collapsed: false,
+            sort: Default::default(),
         }
     }
 
@@ -216,7 +219,7 @@ impl Sidebar {
     }
 
     pub fn sections(&self, sessions: &[Session]) -> Sections {
-        threads::sections(sessions, &self.store, self.now_ms)
+        threads::sections_sorted(sessions, &self.store, self.now_ms, self.sort)
     }
 
     pub fn auto_settle(&mut self, sessions: &[Session]) {
@@ -364,6 +367,51 @@ impl Sidebar {
         Ok(())
     }
 
+    /// 複数をまとめてアーカイブする。取り消しは 1 回で全部戻る。
+    pub fn archive_many(&mut self, sessions: &[Session], keys: &[ThreadKey]) -> Result<(), String> {
+        if keys.is_empty() {
+            return Err("未選択".into());
+        }
+        for key in keys {
+            self.require(sessions, key)?;
+        }
+        let undos = keys.iter().map(|key| self.store.archive(key.clone(), self.now_ms)).collect();
+        let ops = keys.iter().map(|key| PendingOp::Archive { key: key.clone() }).collect();
+        self.commit_all(undos, ops, &format!("{} 件をアーカイブしました", keys.len()));
+        Ok(())
+    }
+
+    /// 複数をまとめてスヌーズする。
+    pub fn snooze_many(&mut self, sessions: &[Session], keys: &[ThreadKey]) -> Result<(), String> {
+        if keys.is_empty() {
+            return Err("未選択".into());
+        }
+        for key in keys {
+            self.require(sessions, key)?;
+        }
+        let until = self.now_ms.saturating_add(DAY_MS);
+        let undos = keys.iter().map(|key| self.store.snooze(key.clone(), until, self.now_ms)).collect();
+        let ops = keys.iter().map(|key| PendingOp::Snooze { key: key.clone(), until }).collect();
+        self.commit_all(undos, ops, &format!("{} 件をスヌーズしました", keys.len()));
+        Ok(())
+    }
+
+    pub fn change_labels(
+        &mut self, sessions: &[Session], keys: &[ThreadKey], add: &[String], remove: &[String],
+    ) -> Result<(), String> {
+        if keys.is_empty() {
+            return Err("未選択".into());
+        }
+        for key in keys {
+            self.require(sessions, key)?;
+        }
+        let undos = keys.iter()
+            .map(|key| self.store.change_labels(key.clone(), add, remove, self.now_ms))
+            .collect();
+        self.commit_all(undos, Vec::new(), if add.is_empty() { "ラベルを外しました" } else { "ラベルを付けました" });
+        Ok(())
+    }
+
     pub fn unarchive(&mut self, sessions: &[Session], key: &ThreadKey) -> Result<(), String> {
         self.require(sessions, key)?;
         let undo = self.store.unarchive(key.clone(), self.now_ms);
@@ -388,7 +436,8 @@ impl Sidebar {
             undos.push(self.store.delete(key.clone(), self.now_ms));
             ops.push(PendingOp::Delete { key: key.clone() });
         }
-        self.commit_all(undos, ops, "一覧から削除しました");
+        let message = if keys.len() > 1 { format!("{} 件を一覧から削除しました", keys.len()) } else { "一覧から削除しました".into() };
+        self.commit_all(undos, ops, &message);
     }
 
     pub fn settle_range(&mut self, sessions: &[Session], keys: &[ThreadKey]) -> Result<(), String> {
@@ -541,7 +590,7 @@ impl Sidebar {
             "working" => "実行中",
             "active" => "要対応",
             "snoozed" => "スヌーズ",
-            "settled" => "応答済み",
+            "settled" => "返答あり",
             DONE_SECTION => "完了",
             ARCHIVE_SECTION => "アーカイブ",
             _ => "",

@@ -1458,8 +1458,9 @@ fn message_footer(
     let group = format!("transcript-message-{turn}-{item_index}");
     let has_actions = editable || cited.is_some() || message_text.is_some();
     let spawn_id = SharedString::from(format!("new-thread-from-{turn}-{item_index}"));
-    let button = |label, id: SharedString, glyph| crate::ui::icon_button(
-        id, glyph, label, crate::ui::ButtonVariant::Ghost, false, true, theme,
+    let button = |label, id: SharedString, glyph| crate::ui::reveal_on_hover(
+        crate::ui::icon_button(id, glyph, label, crate::ui::ButtonVariant::Ghost, false, true, theme),
+        group.clone(), theme,
     );
     let actions = div().flex().items_center().justify_end().gap(crate::theme::SP_1)
         .when(editable, |row| row.child(button("ここから編集", format!("edit-from-{turn}-{item_index}").into(), crate::ui::Icon::Pencil)
@@ -1521,8 +1522,7 @@ fn message_footer(
             .text_color(rgb(theme.fg[2])).child("中断")
             .debug_selector(|| "transcript-message-interrupted".into())))
         .when(has_actions, |row| row.child(
-            div().invisible()
-                .group_hover(group.clone(), |style| style.visible())
+            div()
                 .child(crate::ui::surface_motion(
                     SharedString::from(group), actions,
                     crate::theme::MOTION_FAST, px(0.),

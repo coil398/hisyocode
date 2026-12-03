@@ -2128,6 +2128,14 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                     .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| root.set_reduced_motion(setting, cx)))
             })).into_any_element()
         }
+        "notify-sound" => {
+            let choices = crate::ui::segment_control("settings-notify-sound", theme);
+            choices.row(hisyocode_core::notify::sound_choices().iter().map(|&(value, label)| {
+                choices.item(SharedString::from(format!("notify-sound-{value}")), label, root.fill.prefs.notify_sound == value, true)
+                    .debug_selector(move || format!("notify-sound-{value}"))
+                    .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| root.set_notify_sound(value, cx)))
+            })).into_any_element()
+        }
         "language" => setting_value("日本語", theme).into_any_element(),
         "editor" => {
             let current = root.fill.prefs.editor.clone();
@@ -4311,6 +4319,7 @@ mod tests {
                     "editor",
                     "settings.toggleResources",
                     "os-notify",
+                    "notify-sound",
                     "workspace.toggleGrouping",
                     "default-permission",
                     "features.toggleAutoWorktree",

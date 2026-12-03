@@ -132,6 +132,26 @@ impl TabStopMap {
         }
     }
 
+    /// 先頭へ戻らずに次の tab stop を返す。フォーカスが tab stop にないときは先頭。
+    pub fn next_no_wrap(&self, focused_id: Option<&FocusId>) -> Option<FocusHandle> {
+        match focused_id.and_then(|id| self.tab_node_for_focus_id(id)) {
+            Some(node) => self
+                .next_inner(node)
+                .and_then(|order| self.focus_handle_for_order(order)),
+            None => self.next(None),
+        }
+    }
+
+    /// 末尾へ戻らずに前の tab stop を返す。フォーカスが tab stop にないときは末尾。
+    pub fn prev_no_wrap(&self, focused_id: Option<&FocusId>) -> Option<FocusHandle> {
+        match focused_id.and_then(|id| self.tab_node_for_focus_id(id)) {
+            Some(node) => self
+                .prev_inner(node)
+                .and_then(|order| self.focus_handle_for_order(order)),
+            None => self.prev(None),
+        }
+    }
+
     fn next_inner(&self, node: &TabStopNode) -> Option<&TabStopNode> {
         let mut cursor = self.order.cursor::<TabStopNode>(());
         cursor.seek(&node, Bias::Left);

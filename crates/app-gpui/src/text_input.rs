@@ -380,6 +380,8 @@ pub(crate) enum InputField {
     DeviceText,
     IssueSearch,
     GithubDraft(&'static str),
+    SidebarFilter,
+    ThreadRename,
     Side,
     Terminal,
 }
@@ -1435,6 +1437,10 @@ impl RootView {
             Some(InputField::Side)
         } else if self.find.open && self.focus == Focus::Find && !self.new_thread.open {
             Some(InputField::Find)
+        } else if self.focus == Focus::SidebarFilter {
+            Some(InputField::SidebarFilter)
+        } else if self.focus == Focus::ThreadRename && self.thread_rename.is_some() {
+            Some(InputField::ThreadRename)
         } else if self.focus == Focus::IssueSearch && self.panel_tab() == Some(super::PanelTab::Issue) {
             Some(InputField::IssueSearch)
         } else if self.focus == Focus::DeviceText && self.panel_tab() == Some(super::PanelTab::Devices) {
@@ -1705,6 +1711,8 @@ impl RootView {
             InputField::FileFilter => self.project_file_query(),
             InputField::IssueSearch => &self.github.search,
             InputField::GithubDraft(key) => self.github.draft(key),
+            InputField::SidebarFilter => &self.sidebar_filter.text,
+            InputField::ThreadRename => self.thread_rename.as_ref().map_or("", |rename| rename.text.as_str()),
             InputField::Side => &self.side.draft,
             InputField::BrowserAddress => &self.right_panel.address,
             InputField::DeviceText => self.right_panel.device_text(),
@@ -1955,6 +1963,12 @@ impl RootView {
             InputField::DeviceText => self.right_panel.set_device_text(text),
             InputField::IssueSearch => self.github.search = text,
             InputField::GithubDraft(key) => self.github.set_draft(key, text),
+            InputField::SidebarFilter => self.set_sidebar_filter_text(text),
+            InputField::ThreadRename => {
+                if let Some(rename) = &mut self.thread_rename {
+                    rename.text = text;
+                }
+            }
             InputField::Side => self.side.draft = text,
             InputField::Folder | InputField::Model => self.set_picker_query(text),
             InputField::WorkspaceName => {
@@ -2005,6 +2019,8 @@ impl RootView {
             InputField::FileFilter => self.focus_file_filter(),
             InputField::IssueSearch => self.focus = Focus::IssueSearch,
             InputField::GithubDraft(key) => self.focus_github_draft(key),
+            InputField::SidebarFilter => self.focus = Focus::SidebarFilter,
+            InputField::ThreadRename => self.focus = Focus::ThreadRename,
             InputField::Side => self.focus = Focus::Side,
             InputField::BrowserAddress => self.focus = Focus::BrowserAddress,
             InputField::DeviceText => self.focus = Focus::DeviceText,
@@ -2281,9 +2297,8 @@ impl RootView {
         if matches!(stroke, "ctrl-shift-z" | "cmd-shift-z") {
             if self.apply_text_history(field, true) {
                 self.context_menu = None;
-                return true;
             }
-            return false;
+            return true;
         }
         let (text, selection, _) = self.current_input(field);
         let range = selection.range();
@@ -3915,6 +3930,7 @@ mod tests {
                 let _ = root.composer.take_sent();
             });
             assert!(!view.update(cx, |root, cx| root.on_text_edit_key("ctrl-z", window, cx)));
+            assert!(view.update(cx, |root, cx| root.on_text_edit_key("ctrl-shift-z", window, cx)));
         });
     }
 }

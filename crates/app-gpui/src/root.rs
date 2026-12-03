@@ -166,6 +166,8 @@ fn thread_scoped_command(command: &str) -> bool {
         || command.starts_with("queue.") || command.starts_with("approval.")
         || (command.starts_with("thread.")
             && !matches!(command, "thread.new" | "thread.newClose" | "thread.select" | "thread.undo" | "thread.settleRange"))
+            && !command.starts_with("thread.goto")
+            && !matches!(command, "thread.prev" | "thread.next" | "thread.back" | "thread.forward")
 }
 
 fn log_queue_send(item: &QueueItem, result: &str) {
@@ -183,6 +185,9 @@ use root_regions::WindowRegions;
 mod sidebar_index;
 #[path = "sidebar_reorder.rs"]
 mod sidebar_reorder;
+#[path = "sidebar_filter.rs"]
+mod sidebar_filter;
+use sidebar_filter::{SidebarFilter, SidebarMenu, ThreadRename};
 use hisyocode_core::sidebar_plugins::SidebarBlock;
 #[path = "unread.rs"]
 pub(crate) mod unread;
@@ -306,6 +311,8 @@ pub enum Focus {
     Settings,
     Find,
     Side,
+    SidebarFilter,
+    ThreadRename,
 }
 
 impl Focus {
@@ -320,6 +327,7 @@ impl Focus {
             Self::Settings => "settings",
             Self::Find => "find",
             Self::Side => "side",
+            Self::SidebarFilter | Self::ThreadRename => "list",
         }
     }
 }
@@ -398,7 +406,7 @@ struct SidebarThreadRow {
 enum SidebarContext {
     Thread(ThreadKey),
     Folder(String),
-    Unread { keys: Vec<ThreadKey>, web: Vec<String> },
+    Unread { keys: Vec<ThreadKey>, web: Vec<String>, workspace: Option<u64>, group: Option<String> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -517,6 +525,13 @@ pub struct RootView {
     detail_list_drawn: Option<usize>,
     sidebar_scroll: gpui::ScrollHandle,
     keyboard_navigation: bool,
+    list_stop_focused: bool,
+    sidebar_filter: SidebarFilter,
+    sidebar_menu: Option<SidebarMenu>,
+    thread_rename: Option<ThreadRename>,
+    thread_history: Vec<ThreadKey>,
+    history_pos: usize,
+    history_navigating: bool,
     sidebar_folds: std::cell::RefCell<BTreeMap<String, SidebarFold>>,
     sidebar_rows_seen: std::cell::RefCell<Option<BTreeMap<ThreadKey, Instant>>>,
     sidebar_drag: Option<(gpui::Pixels, u32)>,
@@ -987,6 +1002,13 @@ impl RootView {
             detail_list_hit: None,
             sidebar_scroll: gpui::ScrollHandle::new(),
             keyboard_navigation: false,
+            list_stop_focused: false,
+            sidebar_filter: SidebarFilter::default(),
+            sidebar_menu: None,
+            thread_rename: None,
+            thread_history: Vec::new(),
+            history_pos: 0,
+            history_navigating: false,
             sidebar_folds: Default::default(),
             sidebar_rows_seen: Default::default(),
             sidebar_drag: None,
@@ -1109,6 +1131,15 @@ impl RootView {
         self.fill.prefs.reduced_motion = setting;
         let system = cx.try_global::<crate::theme::MotionPreference>().is_some_and(|preference| preference.system);
         cx.set_global(crate::theme::MotionPreference { system, setting });
+        if self.desktop_services {
+            self.last_error = self.save_ui_preferences().err();
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn set_notify_sound(&mut self, sound: &str, cx: &mut Context<Self>) {
+        self.fill.prefs.notify_sound = sound.to_owned();
+        hisyocode_core::notify::set_sound(sound);
         if self.desktop_services {
             self.last_error = self.save_ui_preferences().err();
         }
@@ -1239,6 +1270,43 @@ impl RootView {
         {
             self.close_new_thread();
             return Ok(());
+        }
+        if self.focus == Focus::ThreadRename && !self.palette.open && self.pending_confirm.is_none() {
+            match normalized.as_str() {
+                "escape" => {
+                    self.cancel_thread_rename();
+                    return Ok(());
+                }
+                "enter" => return self.commit_thread_rename(),
+                "backspace" => {
+                    if let Some(rename) = &mut self.thread_rename {
+                        rename.text.pop();
+                    }
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
+        if self.focus == Focus::SidebarFilter && !self.palette.open && self.pending_confirm.is_none() {
+            match normalized.as_str() {
+                "escape" => {
+                    if self.sidebar_filter.text.is_empty() {
+                        self.focus = Focus::List;
+                    } else {
+                        self.sidebar_filter.text.clear();
+                    }
+                    return Ok(());
+                }
+                "enter" => {
+                    self.focus = Focus::List;
+                    return Ok(());
+                }
+                "backspace" => {
+                    self.sidebar_filter.text.pop();
+                    return Ok(());
+                }
+                _ => {}
+            }
         }
         if self.find.open
             && self.focus == Focus::Find
@@ -1775,6 +1843,19 @@ impl RootView {
             "pr.resolve" => self.resolve_review_thread(),
             "thread.retitle" => self.retitle_thread(),
             "thread.rename" => self.rename_thread(),
+            "thread.renameInline" => self.begin_thread_rename(),
+            "sidebar.filter" => {
+                self.sidebar_menu = None;
+                self.focus = Focus::SidebarFilter;
+                Ok(())
+            }
+            "sidebar.filterClear" => {
+                self.clear_sidebar_filter();
+                Ok(())
+            }
+            "list.sortRecent" => self.set_thread_sort(hisyocode_core::sidebar_layout::ThreadSort::Recent),
+            "list.sortCreated" => self.set_thread_sort(hisyocode_core::sidebar_layout::ThreadSort::Created),
+            "list.sortManual" => self.set_thread_sort(hisyocode_core::sidebar_layout::ThreadSort::Manual),
             "titles.setInstructions" => self.set_title_instructions(),
             "git.setBranchPrefix" => self.set_branch_prefix(),
             "git.setBranchInstructions" => self.set_branch_instructions(),
@@ -1883,11 +1964,26 @@ impl RootView {
             "thread.unpin" => self.with_selected_key(|root, key| root.sidebar.unpin(&root.list.sessions, &key)),
             "thread.settle" => self.settle_selected(),
             "thread.unsettle" => self.with_selected_key(|root, key| root.sidebar.unsettle(&root.list.sessions, &key)),
-            "thread.snooze" => self.with_selected_key(|root, key| root.sidebar.snooze(&root.list.sessions, &key)),
+            "thread.snooze" => self.snooze_keys(&self.action_keys()),
             "thread.wake" => self.with_selected_key(|root, key| root.sidebar.wake(&root.list.sessions, &key)),
-            "thread.archive" => self.with_selected_key(|root, key| root.sidebar.archive(&root.list.sessions, &key)),
+            "thread.archive" => self.archive_keys(&self.action_keys()),
             "thread.unarchive" => self.with_selected_key(|root, key| root.sidebar.unarchive(&root.list.sessions, &key)),
-            "thread.delete" => self.with_selected_key(|root, key| root.sidebar.delete(&root.list.sessions, &key)),
+            "thread.delete" => self.delete_keys(&self.action_keys()),
+            "thread.addLabel" | "thread.removeLabel" => {
+                let labels: Vec<String> = self.palette_query().split([',', '、']).map(|label| label.trim().trim_start_matches('#').trim().to_owned())
+                    .filter(|label| !label.is_empty()).collect();
+                if labels.is_empty() {
+                    return Err("ラベルが空".into());
+                }
+                let keys = self.action_keys();
+                if command == "thread.addLabel" {
+                    self.sidebar.change_labels(&self.list.sessions, &keys, &labels, &[])?;
+                } else {
+                    self.sidebar.change_labels(&self.list.sessions, &keys, &[], &labels)?;
+                }
+                self.palette.close();
+                Ok(())
+            }
             "thread.new" => {
                 self.repo_message = None;
                 self.open_new_thread()
@@ -1936,6 +2032,26 @@ impl RootView {
                 }
                 Ok(())
             }
+            "thread.prev" => {
+                self.step_thread(-1);
+                Ok(())
+            }
+            "thread.next" => {
+                self.step_thread(1);
+                Ok(())
+            }
+            "thread.back" => {
+                self.step_thread_history(-1);
+                Ok(())
+            }
+            "thread.forward" => {
+                self.step_thread_history(1);
+                Ok(())
+            }
+            goto if goto.strip_prefix("thread.goto").and_then(|n| n.parse::<usize>().ok()).is_some_and(|n| (1..=9).contains(&n)) => {
+                self.goto_thread(goto["thread.goto".len()..].parse::<usize>().unwrap() - 1);
+                Ok(())
+            }
             "cursor.extendUp" => {
                 self.extend_selection(-1);
                 Ok(())
@@ -1956,7 +2072,7 @@ impl RootView {
                     return self.cycle_allowed_permission();
                 }
                 self.focus = match self.focus {
-                    Focus::Composer | Focus::Terminal | Focus::LoginTerminal | Focus::Settings | Focus::Find | Focus::Side => Focus::List,
+                    Focus::Composer | Focus::Terminal | Focus::LoginTerminal | Focus::Settings | Focus::Find | Focus::Side | Focus::SidebarFilter | Focus::ThreadRename => Focus::List,
                     Focus::List | Focus::Palette | Focus::Files | Focus::FileFilter | Focus::BrowserAddress | Focus::DeviceText | Focus::IssueSearch | Focus::GithubDraft | Focus::HermesPanel => Focus::Composer,
                 };
                 Ok(())
@@ -2210,7 +2326,80 @@ impl RootView {
         self.expanded_error = None;
     }
 
+    fn record_thread_history(&mut self, key: &ThreadKey) {
+        const LIMIT: usize = 100;
+        if self.thread_history.get(self.history_pos) == Some(key) {
+            return;
+        }
+        if self.thread_history.is_empty() {
+            if let Some(current) = self.displayed_key().filter(|current| current != key) {
+                self.thread_history.push(current);
+            }
+        } else {
+            self.thread_history.truncate(self.history_pos + 1);
+        }
+        self.thread_history.push(key.clone());
+        if self.thread_history.len() > LIMIT {
+            self.thread_history.remove(0);
+        }
+        self.history_pos = self.thread_history.len() - 1;
+    }
+
+    /// 見た順に戻る（-1）・進む（1）。消えたスレッドは飛ばす。
+    fn step_thread_history(&mut self, delta: isize) {
+        let mut index = self.history_pos as isize;
+        loop {
+            index += delta;
+            let Some(key) = usize::try_from(index).ok().and_then(|index| self.thread_history.get(index)).cloned() else {
+                return;
+            };
+            let exists = self.list.index_of(&key).is_some()
+                || self.remotes.iter().any(|remote| remote.panel.threads.iter().any(|thread| remote.key(&thread.thread_id) == key));
+            if exists {
+                self.history_pos = index as usize;
+                self.history_navigating = true;
+                self.select_key(&key);
+                self.history_navigating = false;
+                return;
+            }
+        }
+    }
+
+    /// 一覧の表示順で n 番目（0 始まり）のスレッドを開く。フォーカスは動かさない。
+    fn goto_thread(&mut self, n: usize) {
+        if let Some(key) = self.visible_sidebar_keys().get(n).cloned() {
+            self.select_key(&key);
+            self.marked.clear();
+        }
+    }
+
+    /// 表示順で前後のスレッドを開く。端では止まらず反対側へ回る。フォーカスは動かさない。
+    fn step_thread(&mut self, delta: isize) {
+        let keys = self.visible_sidebar_keys();
+        if keys.is_empty() {
+            return;
+        }
+        let len = keys.len() as isize;
+        let current = self.displayed_key().and_then(|key| keys.iter().position(|row| row == &key));
+        let next = match current {
+            Some(index) => (index as isize + delta).rem_euclid(len),
+            None if delta < 0 => len - 1,
+            None => 0,
+        };
+        self.select_key(&keys[next as usize]);
+        self.marked.clear();
+    }
+
     pub fn select_key(&mut self, key: &ThreadKey) {
+        if !self.history_navigating {
+            self.record_thread_history(key);
+        }
+        if self.thread_rename.as_ref().is_some_and(|rename| &rename.key != key) {
+            self.thread_rename = None;
+            if self.focus == Focus::ThreadRename {
+                self.focus = Focus::List;
+            }
+        }
         self.claim_thread_draft();
         self.leave_fullscreen_terminal();
         if self.displayed_key().as_ref() != Some(key) {
@@ -4118,7 +4307,7 @@ impl RootView {
             snapshot = self.compute_sidebar_index();
             &snapshot
         };
-        let (sections, parents, children) = &index.layout;
+        let (sections, parents, children) = index.view();
         sections.iter().flat_map(|(name, _, keys)| {
             self.section_rows(name, keys, parents, children, &index.statuses).into_iter().map(|(_, key, _, _, _)| key)
         }).collect()
@@ -4436,7 +4625,7 @@ impl RootView {
         if self.sidebar.collapsed {
             return self.render_rail(index, cx).into_any_element();
         }
-        let (section_list, parents, children) = &index.layout;
+        let (section_list, parents, children) = index.view();
         let unread = index.unread(&self.unread);
         let statuses = &index.statuses;
         let sidebar = div()
@@ -4696,6 +4885,7 @@ impl RootView {
         }
         sidebar
             .relative()
+            .child(self.render_sidebar_toolbar(theme, cx))
             .child(list)
             .when(!after.is_empty(), |sidebar| {
                 sidebar.child(
@@ -4776,6 +4966,20 @@ impl RootView {
     fn sidebar_thread_subtitle(
         &self, key: &ThreadKey, session: Option<&Session>, status: RowStatus,
     ) -> String {
+        let base = self.sidebar_thread_status_line(key, session, status);
+        let labels = self.sidebar.store.threads.get(key).map_or_else(String::new, |meta| {
+            meta.labels.iter().map(|label| format!("#{label}")).collect::<Vec<_>>().join(" ")
+        });
+        match (base.is_empty(), labels.is_empty()) {
+            (_, true) => base,
+            (true, false) => labels,
+            (false, false) => format!("{base}  {labels}"),
+        }
+    }
+
+    fn sidebar_thread_status_line(
+        &self, key: &ThreadKey, session: Option<&Session>, status: RowStatus,
+    ) -> String {
         if let Some(reason) = status.reason() {
             return reason;
         }
@@ -4818,8 +5022,11 @@ impl RootView {
         let title = session.map(|session| self.presented_title(session)).unwrap_or_else(|| {
             key.0.rsplit(':').next().unwrap_or(&key.0)
         }).to_owned();
+        let drag_label = title.clone();
         let row_key = key.clone();
         let menu_key = key.clone();
+        let marked = self.marked.contains(key);
+        let rename_input = self.sidebar_rename_row(key, cx);
         let row_id = SharedString::from(format!("thread-{}", key.0));
         let row = div()
             .id(row_id.clone())
@@ -4838,8 +5045,9 @@ impl RootView {
             .border_color(gpui::transparent_black())
             .transition_colors(crate::theme::MOTION_FAST, crate::theme::ease_out,
                 |cx| !crate::theme::reduce_motion(cx))
-            .when(selected, |row| row.bg(rgb(theme.bg[2])))
-            .when(selected && self.focus == Focus::List && self.keyboard_navigation,
+            .when(selected || marked, |row| row.bg(rgb(theme.bg[2])))
+            .when(marked && !selected, |row| row.border_color(rgb(theme.line_strong)))
+            .when(selected && self.focus == Focus::List && self.keyboard_navigation && !self.list_stop_focused,
                 |row| row.border_color(rgb(theme.ring)))
             .when(!selected, |row| row.hover(|style| style.bg(rgb(theme.bg[2]))))
             .when(*depth > 0, |row| row.child(
@@ -4848,9 +5056,8 @@ impl RootView {
                     .debug_selector(|| format!("thread-guide-{}", key.0)),
             ))
             .text_color(rgb(theme.fg[0]))
-            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                this.select_key(&row_key);
-                this.focus = Focus::List;
+            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                this.click_thread_row(&row_key, event, window, cx);
                 cx.notify();
             }))
             .on_mouse_down(gpui::MouseButton::Right, cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
@@ -4918,12 +5125,18 @@ impl RootView {
                         .children(session.and_then(|session| crate::ui::provider_logo(
                             session_list::runtime_name(&session.agent), px(14.),
                         ))))
-                    .child(crate::theme::single_line(title).flex_1()
-                        .debug_selector(|| format!("thread-title-{}", key.0))
-                        .text_size(crate::theme::TEXT_SM)
-                        .font_weight(if unread { gpui::FontWeight::SEMIBOLD }
-                            else if selected { gpui::FontWeight::MEDIUM }
-                            else { gpui::FontWeight::NORMAL }))
+                    .child(match rename_input {
+                        Some(input) => input,
+                        None => crate::theme::single_line(title.clone()).flex_1()
+                            .id(SharedString::from(format!("thread-title-{}", key.0)))
+                            .tooltip(crate::theme::tooltip(title))
+                            .debug_selector(|| format!("thread-title-{}", key.0))
+                            .text_size(crate::theme::TEXT_SM)
+                            .font_weight(if unread { gpui::FontWeight::SEMIBOLD }
+                                else if selected { gpui::FontWeight::MEDIUM }
+                                else { gpui::FontWeight::NORMAL })
+                            .into_any_element(),
+                    })
                     .children(toggle)
                     .when_some(trailing, |line, trailing| line.child(div().flex_shrink_0().whitespace_nowrap()
                         .text_size(crate::theme::TEXT_MICRO).text_color(rgb(theme.fg[1])).child(trailing))))
@@ -4935,14 +5148,16 @@ impl RootView {
         );
         if archived {
             row = row.child(
-                div().flex().items_center().gap_1().flex_shrink_0().invisible()
-                    .group_hover(row_id, |style| style.visible())
+                div().flex().items_center().gap_1().flex_shrink_0()
                     .children([
                         ("thread.unarchive", Icon::ArrowUp, "アーカイブ解除"),
                         ("thread.delete", Icon::EyeOff, "一覧から外す"),
                     ].into_iter().map(|(command, glyph, label)| {
                         let key = key.clone();
-                        icon_button(command, glyph, label, ButtonVariant::Ghost, false, true, theme)
+                        crate::ui::reveal_on_hover(
+                            icon_button(command, glyph, label, ButtonVariant::Ghost, false, true, theme),
+                            row_id.clone(), theme,
+                        )
                             .size(px(22.))
                             .debug_selector(|| format!("{command}-{}", key.0))
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -4951,6 +5166,13 @@ impl RootView {
                                 cx.notify();
                             }))
                     })),
+            );
+        }
+        if *depth == 0 && !archived && !key.0.starts_with('@') {
+            let item = sidebar_reorder::SidebarItem::Thread(key.clone());
+            row = sidebar_reorder::reorder_target(
+                sidebar_reorder::drag_handle(row, item.clone(), drag_label, theme).cursor_pointer(),
+                item, theme, cx,
             );
         }
         row.w_full().opacity(opacity).into_any_element()
@@ -5001,7 +5223,7 @@ impl RootView {
         });
         let reveal = self.reveal_sidebar_selection.replace(false);
         let mut item_index = 1 + usize::from(self.initial_list_pending()) + top_rail_count;
-        let (sections, parents, children) = &index.layout;
+        let (sections, parents, children) = index.view();
         for (name, _, keys) in sections {
             for (_, key, _, _, _) in self.section_rows(name, keys, parents, children, &index.statuses) {
                 let key = &key;
@@ -5689,6 +5911,10 @@ impl RootView {
 
     fn rename_thread(&mut self) -> Result<(), String> {
         let title = self.palette_query();
+        self.rename_selected(title)
+    }
+
+    fn rename_selected(&mut self, title: String) -> Result<(), String> {
         if title.trim().is_empty() {
             return Err("タイトルが空".into());
         }
@@ -6191,6 +6417,40 @@ impl RootView {
         self.settle_keys(&[key])
     }
 
+    pub(super) fn archive_keys(&mut self, keys: &[ThreadKey]) -> Result<(), String> {
+        let result = if keys.len() == 1 {
+            self.sidebar.archive(&self.list.sessions, &keys[0])
+        } else {
+            self.sidebar.archive_many(&self.list.sessions, keys)
+        };
+        self.marked.clear();
+        result
+    }
+
+    pub(super) fn snooze_keys(&mut self, keys: &[ThreadKey]) -> Result<(), String> {
+        let result = if keys.len() == 1 {
+            self.sidebar.snooze(&self.list.sessions, &keys[0])
+        } else {
+            self.sidebar.snooze_many(&self.list.sessions, keys)
+        };
+        self.marked.clear();
+        result
+    }
+
+    pub(super) fn delete_keys(&mut self, keys: &[ThreadKey]) -> Result<(), String> {
+        if keys.is_empty() {
+            return Err("未選択".into());
+        }
+        for key in keys {
+            if self.sidebar_session(key).is_none() && !key.0.starts_with('@') {
+                return Err("スレッドが見つかりません".into());
+            }
+        }
+        self.sidebar.delete_many(keys);
+        self.marked.clear();
+        Ok(())
+    }
+
     fn settle_keys(&mut self, keys: &[ThreadKey]) -> Result<(), String> {
         if keys.is_empty() {
             return Err("未選択".into());
@@ -6638,7 +6898,7 @@ impl RootView {
             .unwrap_or_else(|| session_list::display_title(session))
     }
 
-    fn sidebar_session(&self, key: &ThreadKey) -> Option<&Session> {
+    pub(super) fn sidebar_session(&self, key: &ThreadKey) -> Option<&Session> {
         if key.0.starts_with('@') {
             let (remote_id, thread_id) = key.0[1..].rsplit_once(':')?;
             let remote = self.remotes.iter().find(|remote| remote.remote.id == remote_id)?;
@@ -6649,7 +6909,7 @@ impl RootView {
 
     /// プロジェクトごとの見出し。名前・アイコン・ピン・アーカイブを反映する。
     pub fn project_sections(&self) -> Vec<(String, String, Vec<ThreadKey>)> {
-        sidebar_index::project_sections(&self.list.sessions, &self.sidebar.store, &self.refresh.frame.projects)
+        sidebar_index::project_sections(&self.list.sessions, &self.sidebar.store, &self.refresh.frame.projects, self.fill.sidebar.sort)
     }
 
     pub fn project_label(&self) -> String {
@@ -8315,9 +8575,7 @@ impl RootView {
                 );
             }
             body = body.child(session_list::session_detail_header(session, &self.list.sessions, cx));
-        } else if self.active_login_terminal_ref().is_none() && !self.initial_list_pending()
-            && self.list.sessions.is_empty() && self.remotes.is_empty()
-        {
+        } else if self.active_login_terminal_ref().is_none() && !self.initial_list_pending() {
             body = body.child(self.empty_conversation(theme, cx));
         }
         body.when(self.active_login_terminal_ref().is_some(), |body| {
@@ -8327,8 +8585,11 @@ impl RootView {
 
     fn empty_conversation(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let no_workspaces = self.workspaces.workspaces.is_empty();
+        let no_threads = self.list.sessions.is_empty() && self.remotes.is_empty();
         let (glyph, title, action) = if no_workspaces {
             (Icon::Folder, "ワークスペースがありません", "フォルダを追加")
+        } else if !no_threads {
+            (Icon::MessageSquare, "スレッドを開いていません", "新規スレッド")
         } else {
             (Icon::MessageSquare, "スレッドがありません", "新規スレッド")
         };
@@ -9525,21 +9786,28 @@ impl Render for RootView {
                     && !this.settings.open && !this.palette.open && !this.new_thread.open && this.composer_menu.is_none()
                     && !this.file_preview_visible()
                 {
+                    this.list_stop_focused = false;
                     this.ensure_focus(cx).focus(window);
                     return;
+                }
+                if this.list_stop_focused && matches!(event.keystroke.key.as_str(), "up" | "down") {
+                    this.list_stop_focused = false;
+                    this.ensure_focus(cx).focus(window);
                 }
                 if event.keystroke.key == "tab"
                     && !modifiers.control && !modifiers.alt && !modifiers.platform && !modifiers.function
                     && this.focus == Focus::List && !this.settings.open && !this.palette.open && !this.new_thread.open
                 {
-                    if modifiers.shift {
-                        window.focus_prev();
-                    } else {
-                        window.focus_next();
-                    }
-                    if window.focused(cx) != focused {
+                    let moved = if modifiers.shift { window.focus_prev_no_wrap() } else { window.focus_next_no_wrap() };
+                    if moved {
+                        this.list_stop_focused = true;
+                        cx.stop_propagation();
+                        cx.notify();
                         return;
                     }
+                    // 最後の操作を過ぎたら入力欄へ出る。
+                    this.list_stop_focused = false;
+                    this.ensure_focus(cx).focus(window);
                 }
                 let submit = event.keystroke.key == "enter" && this.palette.open;
                 let copy_ref = submit && this.palette.selected_item().is_some_and(|item| item.id == "thread.copyRef");
@@ -9933,6 +10201,7 @@ fn open_window(cx: &mut App, startup: StartupData, monitor: Arc<ui_diagnostics::
         },
         move |window, cx| {
             cx.set_global(Theme::current());
+            hisyocode_core::notify::set_sound(&startup.fill.prefs.notify_sound);
             cx.set_global(crate::theme::MotionPreference {
                 system: false,
                 setting: startup.fill.prefs.reduced_motion,
@@ -9956,6 +10225,7 @@ fn open_window(cx: &mut App, startup: StartupData, monitor: Arc<ui_diagnostics::
                 }
                 root.sidebar = startup.sidebar;
                 root.sidebar.collapsed = root.fill.sidebar.collapsed;
+                root.sidebar.sort = root.fill.sidebar.sort;
                 let home = startup.home;
                 root.project_terminals = startup.project_terminals;
                 root.term_base = Some(home.clone());
@@ -10033,7 +10303,6 @@ fn open_window(cx: &mut App, startup: StartupData, monitor: Arc<ui_diagnostics::
 /// バックグラウンドの更新結果を受け取る。
 fn start_refresh_tick(window: &mut Window, cx: &mut Context<RootView>) {
     let started = cx.background_executor().now();
-    #[cfg(windows)]
     let handle = window.window_handle();
     cx.spawn_in(window, async move |this, cx| {
         let mut ticks: u64 = 0;
@@ -10048,7 +10317,6 @@ fn start_refresh_tick(window: &mut Window, cx: &mut Context<RootView>) {
                     return;
                 }
                 root.refresh_resources(cx);
-                #[cfg(windows)]
                 root.open_unread_notification(handle, cx);
                 let models = {
                     let _span = ui_diagnostics::span("model_catalog.snapshot");
@@ -10653,7 +10921,6 @@ mod tests {
         assert!(cx.debug_bounds("transcript-user-label").is_none());
         assert!(cx.debug_bounds("transcript-assistant-label").is_none());
         assert!(cx.debug_bounds("transcript-message-interrupted").is_some());
-        assert!(cx.debug_bounds("transcript-cite").is_none());
         let assistant = cx.debug_bounds("assistant-message").unwrap();
         cx.simulate_mouse_move(assistant.center(), None, gpui::Modifiers::default());
         draw(cx);
@@ -12488,7 +12755,7 @@ mod tests {
         cx.update(crate::ui_diagnostics::draw_for_bounds);
         assert!(cx.debug_bounds("work-log").is_some());
         assert!(cx.debug_bounds("tool-row").is_none());
-        cx.simulate_keystrokes("tab enter");
+        cx.simulate_keystrokes("tab tab tab tab tab tab tab tab tab tab tab tab tab tab tab tab tab tab tab tab enter");
         cx.update(crate::ui_diagnostics::draw_for_bounds);
         assert_eq!(view.read_with(cx, |root, _| root.selected_work_logs().unwrap().choices.len()), 1);
         let row = cx.debug_bounds("tool-row").unwrap();
@@ -13425,7 +13692,7 @@ mod tests {
         check(&root, "workspace:1/active", &["waiting"]);
         check(&root, "workspace:2/settled", &["done"]);
         let sections = root.sidebar_sections();
-        assert_eq!(sections.iter().find(|(id, _, _)| id == "workspace:2/settled").unwrap().1, "応答済み");
+        assert_eq!(sections.iter().find(|(id, _, _)| id == "workspace:2/settled").unwrap().1, "返答あり");
         let folders: Vec<_> = sections.iter().filter(|(id, name, keys)| {
             workspaces::sidebar_group(id) == Some(id.as_str()) && name == "hs-flow" && keys.is_empty()
         }).collect();
@@ -13959,6 +14226,85 @@ mod tests {
         assert_eq!(root.list.selected, Some(1));
         root.handle_key("tab").unwrap();
         assert_eq!(root.focus, Focus::Composer);
+    }
+
+    #[test]
+    fn sidebar_filter_hides_rows_and_inline_rename_commits() {
+        let mut root = RootView::with_sessions(vec![
+            session("a", "first", TurnStatus::Completed),
+            session("b", "second", TurnStatus::Completed),
+        ]);
+        root.list.select(0);
+        assert_eq!(root.visible_sidebar_keys().len(), 2);
+        root.sidebar_filter.text = "second".into();
+        let shown = root.visible_sidebar_keys();
+        assert_eq!(shown.len(), 1);
+        root.clear_sidebar_filter();
+        assert_eq!(root.visible_sidebar_keys().len(), 2);
+        root.begin_thread_rename().unwrap();
+        assert_eq!(root.focus, Focus::ThreadRename);
+        root.thread_rename.as_mut().unwrap().text = "renamed".into();
+        root.commit_thread_rename().unwrap();
+        assert_eq!(root.focus, Focus::List);
+        let key = root.selected_key().unwrap();
+        assert_eq!(root.sidebar.store.threads[&key].title.as_deref(), Some("renamed"));
+    }
+
+    #[test]
+    fn rename_focus_returns_to_list_when_another_thread_opens() {
+        let mut root = RootView::with_sessions(vec![
+            session("a", "first", TurnStatus::Completed),
+            session("b", "second", TurnStatus::Completed),
+        ]);
+        root.list.select(0);
+        root.begin_thread_rename().unwrap();
+        assert_eq!(root.focus, Focus::ThreadRename);
+        let other = root.visible_sidebar_keys().into_iter().find(|key| Some(key) != root.selected_key().as_ref()).unwrap();
+        root.select_key(&other);
+        assert!(root.thread_rename.is_none());
+        assert_eq!(root.focus, Focus::List);
+    }
+
+    #[test]
+    fn dragging_a_thread_reorders_it_and_switches_to_manual() {
+        let mut root = RootView::with_sessions(vec![
+            session("a", "first", TurnStatus::Completed),
+            session("b", "second", TurnStatus::Completed),
+            session("c", "third", TurnStatus::Completed),
+        ]);
+        root.fill.sidebar.sort = hisyocode_core::sidebar_layout::ThreadSort::Recent;
+        root.sidebar.sort = hisyocode_core::sidebar_layout::ThreadSort::Recent;
+        let sessions = root.list.sessions.clone();
+        let before = root.sidebar.sections(&sessions).active;
+        assert_eq!(before.len(), 3);
+        let home = tempfile::tempdir().unwrap();
+        root.term_base = Some(home.path().into());
+        root.reorder_threads(&before[2], &before[0], false).unwrap();
+        assert_eq!(root.fill.sidebar.sort, hisyocode_core::sidebar_layout::ThreadSort::Manual);
+        let after = root.sidebar.sections(&sessions).active;
+        assert_eq!(after, vec![before[2].clone(), before[0].clone(), before[1].clone()]);
+    }
+
+    #[test]
+    fn thread_keys_jump_step_and_walk_history() {
+        let mut root = RootView::with_sessions(vec![
+            session("a", "first", TurnStatus::Completed),
+            session("b", "second", TurnStatus::Completed),
+            session("c", "third", TurnStatus::Completed),
+        ]);
+        root.list.select(0);
+        let order = root.visible_sidebar_keys();
+        root.handle_key("ctrl-3").unwrap();
+        assert_eq!(root.displayed_key(), Some(order[2].clone()));
+        root.handle_key("ctrl-]").unwrap();
+        assert_eq!(root.displayed_key(), Some(order[0].clone()));
+        root.handle_key("ctrl-[").unwrap();
+        assert_eq!(root.displayed_key(), Some(order[2].clone()));
+        root.handle_key("ctrl-2").unwrap();
+        root.handle_key("ctrl-alt-[").unwrap();
+        assert_eq!(root.displayed_key(), Some(order[2].clone()));
+        root.handle_key("ctrl-alt-]").unwrap();
+        assert_eq!(root.displayed_key(), Some(order[1].clone()));
     }
 
     #[test]

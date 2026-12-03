@@ -1456,6 +1456,34 @@ impl Window {
         }
     }
 
+    /// Move focus to the next tab stop without wrapping. Returns false when there is none.
+    pub fn focus_next_no_wrap(&mut self) -> bool {
+        if !self.focus_enabled {
+            return false;
+        }
+        match self.rendered_frame.tab_stops.next_no_wrap(self.focus.as_ref()) {
+            Some(handle) => {
+                self.focus(&handle);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Move focus to the previous tab stop without wrapping. Returns false when there is none.
+    pub fn focus_prev_no_wrap(&mut self) -> bool {
+        if !self.focus_enabled {
+            return false;
+        }
+        match self.rendered_frame.tab_stops.prev_no_wrap(self.focus.as_ref()) {
+            Some(handle) => {
+                self.focus(&handle);
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Accessor for the text system.
     pub fn text_system(&self) -> &Arc<WindowTextSystem> {
         &self.text_system

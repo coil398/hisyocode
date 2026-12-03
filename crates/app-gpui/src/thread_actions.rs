@@ -42,11 +42,16 @@ impl RootView {
         } else {
             ("thread.markUnread", "未読にする")
         };
+        let mute = if self.workspaces.muted_threads.contains(key) {
+            ("thread.unmute", "通知を再開")
+        } else {
+            ("thread.mute", "通知を止める")
+        };
         if key.0.starts_with("hermes:") {
-            return ThreadMenu { primary: vec![unread], copy: self.thread_copy_items(key), pr: Vec::new(), other: Vec::new() };
+            return ThreadMenu { primary: vec![unread, mute], copy: self.thread_copy_items(key), pr: Vec::new(), other: Vec::new() };
         }
         let mut menu = ThreadMenu {
-            primary: vec![unread, ("thread.rename", "タイトルを書き換える")],
+            primary: vec![unread, mute, ("thread.rename", "タイトルを書き換える")],
             copy: self.thread_copy_items(key),
             pr: Vec::new(),
             other: Vec::new(),
@@ -54,6 +59,10 @@ impl RootView {
         if !key.0.starts_with('@') {
             let meta = self.sidebar.store.threads.get(key);
             let placement = meta.map_or(Placement::Active, |meta| meta.placement);
+            menu.primary.push(("thread.addLabel", "ラベルを付ける"));
+            if meta.is_some_and(|meta| !meta.labels.is_empty()) {
+                menu.primary.push(("thread.removeLabel", "ラベルを外す"));
+            }
             menu.primary.push(if meta.is_some_and(|meta| meta.pin.is_some()) {
                 ("thread.unpin", "ピン解除")
             } else {
@@ -95,7 +104,7 @@ impl RootView {
                     !session.title_from_provider && hisyocode_core::titles::supported(&session.agent)
                 })
             {
-                menu.primary.insert(2, ("thread.retitle", "タイトルを生成し直す"));
+                menu.primary.insert(3, ("thread.retitle", "タイトルを生成し直す"));
             }
             menu.other.push(("thread.mention", "スレッドの参照を入力"));
             if self.resume_command(key, false).is_some() {
@@ -234,6 +243,11 @@ impl RootView {
         Ok(())
     }
 
+    /// メニューを開いた行が複数選択の中なら、選んだ全部に作用させる。
+    fn menu_keys(&self, key: &ThreadKey) -> Vec<ThreadKey> {
+        if self.marked.len() > 1 && self.marked.contains(key) { self.marked.clone() } else { vec![key.clone()] }
+    }
+
     pub(super) fn run_thread_menu_action(&mut self, key: &ThreadKey, command: &'static str) -> Result<(), String> {
         self.thread_actions_open = false;
         self.sidebar_context = None;
@@ -241,6 +255,15 @@ impl RootView {
         if matches!(command, "thread.markRead" | "thread.markUnread") {
             self.mark_thread_unread(key, command == "thread.markUnread");
             return Ok(());
+        }
+        if matches!(command, "thread.mute" | "thread.unmute") {
+            return self.change_workspaces(|workspaces| {
+                if command == "thread.mute" {
+                    workspaces.muted_threads.insert(key.clone());
+                } else {
+                    workspaces.muted_threads.remove(key);
+                }
+            });
         }
         if self.sidebar_session(key).is_none() && !key.0.starts_with('@') {
             return Err("スレッドが見つかりません".into());
@@ -250,13 +273,13 @@ impl RootView {
             "thread.retitle" => return self.request_thread_title(key),
             "thread.pin" => return self.sidebar.pin(&self.list.sessions, key),
             "thread.unpin" => return self.sidebar.unpin(&self.list.sessions, key),
-            "thread.archive" => return self.sidebar.archive(&self.list.sessions, key),
+            "thread.archive" => return self.archive_keys(&self.menu_keys(key)),
             "thread.unarchive" => return self.sidebar.unarchive(&self.list.sessions, key),
-            "thread.delete" => return self.sidebar.delete(&self.list.sessions, key),
+            "thread.delete" => return self.delete_keys(&self.menu_keys(key)),
             "thread.settle" => return self.settle_keys(std::slice::from_ref(key)),
             "thread.unsettle" => return self.sidebar.unsettle(&self.list.sessions, key),
             "thread.openTerminal" => return self.continue_in_terminal(key),
-            "thread.snooze" => return self.sidebar.snooze(&self.list.sessions, key),
+            "thread.snooze" => return self.snooze_keys(&self.menu_keys(key)),
             "thread.wake" => return self.sidebar.wake(&self.list.sessions, key),
             "thread.neverSettle" | "thread.followSettle" => return self.sidebar.set_never_settle(
                 &self.list.sessions, key, command == "thread.neverSettle",
@@ -328,12 +351,13 @@ impl RootView {
                             .top(position.y.min(viewport.height - height).max(px(4.)))
                             .child(self.thread_menu(key, items, theme, cx))
                     }
-                    SidebarContext::Unread { keys, web } => div().absolute().child(
+                    SidebarContext::Unread { keys, web, workspace, group } => div().absolute().child(
                         gpui::anchored().position(*position)
                             .snap_to_window_with_margin(crate::theme::SP_2)
-                            .child(thread_menu_surface(theme).p_1().child(
-                                self.mark_all_read_row(keys.clone(), web.clone(), theme, cx),
-                            )),
+                            .child(thread_menu_surface(theme).p_1()
+                                .child(self.mark_all_read_row(keys.clone(), web.clone(), theme, cx))
+                                .when_some(*workspace, |menu, id| menu.child(self.workspace_mute_row(id, theme, cx)))
+                                .when_some(group.clone(), |menu, group| menu.child(self.group_mute_row(group, theme, cx)))),
                     ),
                     SidebarContext::Folder(group) => div().absolute().child(
                         gpui::anchored()
@@ -359,6 +383,38 @@ impl RootView {
                 for id in &web {
                     root.unread.clear_web(id);
                 }
+                cx.notify();
+            }))
+    }
+
+    fn workspace_mute_row(&self, id: u64, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let muted = self.workspaces.muted.contains(&id);
+        crate::ui::compact_button("workspace-mute", if muted { "通知を再開" } else { "通知を止める" },
+            crate::ui::ButtonVariant::Ghost, false, true, theme)
+            .debug_selector(|| "workspace-mute".into())
+            .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                root.sidebar_context = None;
+                root.last_error = root.change_workspaces(|workspaces| {
+                    if !workspaces.muted.remove(&id) {
+                        workspaces.muted.insert(id);
+                    }
+                }).err();
+                cx.notify();
+            }))
+    }
+
+    pub(super) fn group_mute_row(&self, group: String, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let muted = self.workspaces.muted_groups.contains(&group);
+        crate::ui::compact_button("group-mute", if muted { "通知を再開" } else { "通知を止める" },
+            crate::ui::ButtonVariant::Ghost, false, true, theme)
+            .debug_selector(|| "group-mute".into())
+            .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                root.sidebar_context = None;
+                root.last_error = root.change_workspaces(|workspaces| {
+                    if !workspaces.muted_groups.remove(&group) {
+                        workspaces.muted_groups.insert(group.clone());
+                    }
+                }).err();
                 cx.notify();
             }))
     }
@@ -974,7 +1030,7 @@ mod tests {
         root.show_thread_context(target.clone(), gpui::point(px(20.), px(30.)));
         let choices = root.thread_menu_items(&target);
         assert_eq!(choices.primary.iter().map(|item| item.0).collect::<Vec<_>>(), [
-            "thread.markUnread", "thread.rename", "thread.retitle", "thread.pin", "thread.archive",
+            "thread.markUnread", "thread.mute", "thread.rename", "thread.retitle", "thread.addLabel", "thread.pin", "thread.archive",
             "thread.settle", "thread.fork", "thread.rollback", "thread.delete",
         ]);
         root.run_thread_menu_action(&target, "thread.markUnread").unwrap();

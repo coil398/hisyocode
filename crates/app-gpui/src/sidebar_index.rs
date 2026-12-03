@@ -10,6 +10,8 @@ use crate::session_list::AttentionReason;
 #[derive(Default)]
 pub(super) struct SidebarIndex {
     pub layout: SidebarLayout,
+    /// 絞り込み中だけ入る、デスクトップの一覧に出す分。スマホや未読の数には使わない。
+    filtered: Option<SidebarLayout>,
     pub statuses: SidebarStatuses,
     pub project_pins: BTreeSet<String>,
     pub owned_revision: (u64, u64),
@@ -69,6 +71,11 @@ impl SidebarUnread {
 }
 
 impl SidebarIndex {
+    /// デスクトップの一覧に出す分。
+    pub(super) fn view(&self) -> &SidebarLayout {
+        self.filtered.as_ref().unwrap_or(&self.layout)
+    }
+
     pub(super) fn unread(&self, state: &super::unread::Unread) -> std::cell::Ref<'_, SidebarUnread> {
         if self.unread.borrow().as_ref().is_none_or(|(revision, _)| *revision != state.revision) {
             *self.unread.borrow_mut() = Some((state.revision, SidebarUnread::count(&self.layout, state.threads())));
@@ -139,6 +146,8 @@ pub(super) struct SidebarRequest {
     live: Vec<ThreadInfo>,
     pending: Vec<(ThreadId, ApprovalRequest)>,
     mode: ListMode,
+    sort: hisyocode_core::sidebar_layout::ThreadSort,
+    filter: super::SidebarFilter,
     workspaces: Workspaces,
     projects: project_meta::Store,
     project_order: Vec<String>,
@@ -148,7 +157,7 @@ pub(super) struct SidebarRequest {
 }
 
 impl SidebarRequest {
-    fn capture(root: &RootView) -> Self {
+    pub(super) fn capture(root: &RootView) -> Self {
         let expired_snoozes = root.sidebar.store.threads.values().filter(|meta| {
             matches!(meta.placement, threads::Placement::Snoozed { until } if until <= root.sidebar.now_ms)
         }).count();
@@ -162,6 +171,8 @@ impl SidebarRequest {
             live: root.live.threads.clone(),
             pending: root.live.pending.clone(),
             mode: root.list_mode,
+            sort: root.fill.sidebar.sort,
+            filter: root.sidebar_filter.clone(),
             workspaces: root.workspaces.clone(),
             projects: root.refresh.frame.projects.clone(),
             project_order: root.fill.sidebar.project_order.clone(),
@@ -176,7 +187,7 @@ impl SidebarRequest {
     }
 }
 
-struct RemoteRows {
+pub(super) struct RemoteRows {
     id: String,
     name: String,
     connection: &'static str,
@@ -236,11 +247,11 @@ impl SidebarIndex {
         now: u64,
     ) -> Self {
         let _span = hisyocode_core::dlog::slow("sidebar.classify");
-        let local = threads::sections(sessions, &request.meta, now);
+        let local = threads::sections_sorted(sessions, &request.meta, now, request.sort);
         let settled = local.settled;
         let settled_keys: BTreeSet<_> = settled.iter().cloned().collect();
         let mut sections = if request.mode == ListMode::Project {
-            project_sections(sessions, &request.meta, &request.projects)
+            project_sections(sessions, &request.meta, &request.projects, request.sort)
         } else {
             [
                 ("pinned", local.pinned),
@@ -407,8 +418,14 @@ impl SidebarIndex {
             Sidebar::section_label(ARCHIVE_SECTION).into(),
             local.archived,
         ));
+        let filtered = request.filter.is_active().then(|| {
+            let (mut sections, mut parents, mut children) = (sections.clone(), parents.clone(), children.clone());
+            apply_filter(request, sessions, remotes, &statuses, &mut sections, &mut parents, &mut children);
+            (sections, parents, children)
+        });
         Self {
             layout: (sections, parents, children),
+            filtered,
             statuses,
             project_pins,
             owned_revision: request.owned_revision,
@@ -418,8 +435,50 @@ impl SidebarIndex {
     }
 }
 
+/// 絞り込みに合わないスレッドを一覧から外す。親が外れた子は一段上へ出す。
+fn apply_filter(
+    request: &SidebarRequest,
+    sessions: &[Session],
+    remotes: &[RemoteRows],
+    statuses: &SidebarStatuses,
+    sections: &mut workspaces::Sections,
+    parents: &mut BTreeMap<ThreadKey, ThreadKey>,
+    children: &mut BTreeMap<ThreadKey, Vec<ThreadKey>>,
+) {
+    let mut by_key: HashMap<ThreadKey, &Session> =
+        sessions.iter().map(|session| (ThreadKey::of(session), session)).collect();
+    for remote in remotes {
+        for info in &remote.live {
+            if let Some(session) = remote.sessions.get(&info.thread_id) {
+                by_key.insert(ThreadKey(format!("@{}:{}", remote.id, info.thread_id.0)), session.as_ref());
+            }
+        }
+    }
+    let matched: BTreeSet<ThreadKey> = sections
+        .iter()
+        .flat_map(|(_, _, keys)| keys.iter())
+        .filter(|key| {
+            request.filter.matches(
+                key,
+                by_key.get(*key).copied(),
+                request.meta.threads.get(*key),
+                statuses.get(key),
+            )
+        })
+        .cloned()
+        .collect();
+    for (_, _, keys) in sections.iter_mut() {
+        keys.retain(|key| matched.contains(key));
+    }
+    parents.retain(|key, parent| matched.contains(key) && matched.contains(parent));
+    children.retain(|parent, kids| {
+        kids.retain(|kid| matched.contains(kid));
+        matched.contains(parent) && !kids.is_empty()
+    });
+}
+
 impl SidebarRequest {
-    fn group(
+    pub(super) fn group(
         &self,
         key: &ThreadKey,
         session: Option<&Session>,
@@ -486,12 +545,13 @@ pub(super) fn project_sections(
     sessions: &[Session],
     meta: &threads::MetaStore,
     projects: &project_meta::Store,
+    sort: hisyocode_core::sidebar_layout::ThreadSort,
 ) -> workspaces::Sections {
     let by_key: HashMap<_, _> = sessions
         .iter()
         .map(|session| (ThreadKey::of(session), session))
         .collect();
-    let mut rows: Vec<_> = threads::project_groups(sessions, meta)
+    let mut rows: Vec<_> = threads::project_groups_sorted(sessions, meta, sort)
         .into_iter()
         .filter_map(|(name, keys)| {
             let meta = keys

@@ -8,12 +8,14 @@ use hisyocode_core::{
 };
 
 use super::{workspaces, RootView, Theme};
+use hisyocode_core::threads::ThreadKey;
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) enum SidebarItem {
     Block(SidebarBlock),
     Plugin(String),
     Project { id: String, pinned: bool },
+    Thread(ThreadKey),
 }
 
 impl SidebarItem {
@@ -22,6 +24,7 @@ impl SidebarItem {
             && match (self, source) {
                 (Self::Block(_), Self::Block(_)) | (Self::Plugin(_), Self::Plugin(_)) => true,
                 (Self::Project { pinned: a, .. }, Self::Project { pinned: b, .. }) => a == b,
+                (Self::Thread(_), Self::Thread(_)) => true,
                 _ => false,
             }
     }
@@ -143,6 +146,43 @@ impl Order {
 }
 
 impl RootView {
+    /// ピン同士、またはピン以外の通常のスレッド同士で、ドロップ先の前後へ移す。
+    pub(super) fn reorder_threads(
+        &mut self,
+        source: &ThreadKey,
+        target: &ThreadKey,
+        after: bool,
+    ) -> Result<(), String> {
+        if source == target {
+            return Ok(());
+        }
+        let sessions = self.list.sessions.clone();
+        let sections = self.sidebar.sections(&sessions);
+        let (section, mut list) = if sections.pinned.contains(source) && sections.pinned.contains(target) {
+            ("pinned", sections.pinned)
+        } else if sections.active.contains(source) && sections.active.contains(target) {
+            ("active", sections.active)
+        } else {
+            return Ok(());
+        };
+        list.retain(|key| key != source);
+        let Some(position) = list.iter().position(|key| key == target) else {
+            return Ok(());
+        };
+        self.sidebar.drop_keys(
+            &sessions,
+            std::slice::from_ref(source),
+            crate::sidebar::DropTarget::Index {
+                section: section.into(),
+                index: position + usize::from(after),
+            },
+        )?;
+        if section == "active" && self.fill.sidebar.sort != sidebar_layout::ThreadSort::Manual {
+            self.set_thread_sort(sidebar_layout::ThreadSort::Manual)?;
+        }
+        Ok(())
+    }
+
     fn reorder_sidebar(
         &mut self,
         source: &SidebarItem,
@@ -150,6 +190,9 @@ impl RootView {
         after: bool,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
+        if let (SidebarItem::Thread(source), SidebarItem::Thread(target)) = (source, target) {
+            return self.reorder_threads(source, target, after);
+        }
         if self.sidebar_order_saving || !target.accepts(source) {
             return Ok(());
         }
@@ -515,7 +558,6 @@ mod tests {
         assert_above(cx, d, c);
 
         let end = drag_start(cx, "thread-codex/sidebar-project", b, false);
-        assert!(!cx.update(|_, app| app.has_active_drag()));
         release(cx, end);
         assert_above(cx, b, a);
     }

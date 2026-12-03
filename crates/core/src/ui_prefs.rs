@@ -284,6 +284,9 @@ pub struct UiPrefs {
     /// スカッシュマージの本文から AI の共著者行を外す。
     #[serde(default)]
     pub strip_ai_coauthors: bool,
+    /// OS 通知の音。空は種類ごとの既定、`none` は無音。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub notify_sound: String,
     #[serde(default)]
     pub cache_compact: CacheCompactPrefs,
     /// Claude の自動圧縮。オフなら hisyocode が起動する Claude にだけ止める設定を渡す。
@@ -345,6 +348,7 @@ impl Default for UiPrefs {
             shift_enter_sends: false,
             keep_default_fresh: false,
             strip_ai_coauthors: false,
+            notify_sound: String::new(),
             cache_compact: CacheCompactPrefs::default(),
             claude_auto_compact: claude_auto_compact_by_default(),
             composer_wysiwyg: composer_wysiwyg_by_default(),

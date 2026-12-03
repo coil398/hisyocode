@@ -50,6 +50,7 @@ macro_rules! lucide_icons {
 lucide_icons! {
     Activity => "activity",
     ArrowDown => "arrow-down",
+    ArrowUpDown => "arrow-up-down",
     ArrowLeft => "arrow-left",
     ArrowRight => "arrow-right",
     ArrowUp => "arrow-up",
@@ -73,6 +74,7 @@ lucide_icons! {
     GripVertical => "grip-vertical",
     Image => "image",
     Info => "info",
+    ListFilter => "list-filter",
     ListOrdered => "list-ordered",
     LoaderCircle => "loader-circle",
     MessageCircle => "message-circle",
@@ -385,7 +387,7 @@ pub fn button_shell(
         let hover_text = if variant == ButtonVariant::Ghost { theme.fg[0] } else { text_color };
         transition_colors(
             base.cursor_pointer()
-                .focusable()
+                .tab_index(0)
                 .focus_visible(move |style| style.border_color(rgb(theme.ring)))
                 .hover(move |style| style.bg(hover_bg).border_color(hover_border)
                     .text_color(rgb(hover_text)).font_weight(FontWeight::MEDIUM).text_size(TEXT_SM))
@@ -394,6 +396,13 @@ pub fn button_shell(
     } else {
         base.opacity(0.65)
     }
+}
+
+/// ホバーかキーボードフォーカスのときだけ現れる操作。隠れている間も Tab で届く。
+pub fn reveal_on_hover(button: Stateful<Div>, group: impl Into<SharedString>, theme: Theme) -> Stateful<Div> {
+    button.opacity(0.)
+        .group_hover(group, |style| style.opacity(1.))
+        .focus_visible(move |style| style.border_color(rgb(theme.ring)).opacity(1.))
 }
 
 /// ヘッダ・カード内で使う省スペースボタン。

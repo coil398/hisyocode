@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use gpui::{App, Window};
 use hisyocode_core::notify::{self, Activity, Kind, OsSink};
-#[cfg(any(not(windows), test))]
+#[cfg(test)]
 use hisyocode_core::notify::Sink;
 use hisyocode_core::threads::ThreadKey;
 pub(super) use hisyocode_core::ui_prefs::ThreadReads;
@@ -91,7 +91,6 @@ pub(super) struct Unread {
     pub(super) revision: u64,
     dirty: bool,
     dock_count: Option<u64>,
-    #[cfg(windows)]
     activations: (std::sync::mpsc::Sender<Visible>, std::sync::mpsc::Receiver<Visible>),
 }
 
@@ -125,7 +124,6 @@ impl Unread {
             revision: 0,
             dirty: false,
             dock_count: None,
-            #[cfg(windows)]
             activations: std::sync::mpsc::channel(),
         }
     }
@@ -227,7 +225,7 @@ impl Unread {
     }
 }
 
-#[cfg(any(not(windows), test))]
+#[cfg(test)]
 fn post_notices(enabled: bool, sink: &mut dyn Sink, notices: impl IntoIterator<Item = (Kind, String)>) {
     for (kind, title) in notices {
         notify::post(enabled, sink, kind, &title);
@@ -302,7 +300,12 @@ impl RootView {
         for (key, activity, title) in changes {
             let seen = visible.as_ref() == Some(&key);
             if let Some(kind) = self.unread.observe(key.clone(), activity, initial, seen) {
-                notices.push((kind, title, Visible::Thread(key)));
+                let muted = self.workspaces.muted_threads.contains(&key)
+                    || self.workspace_for_key(&key).is_some_and(|workspace| self.workspaces.muted.contains(&workspace.id))
+                    || self.group_muted(&key);
+                if !muted {
+                    notices.push((kind, title, Visible::Thread(key)));
+                }
             }
         }
         self.save_unread();
@@ -336,22 +339,17 @@ impl RootView {
         if notices.is_empty() || !self.refresh.frame.features.notify || !notify::os_enabled() {
             return;
         }
-        #[cfg(windows)]
         let activations = self.unread.activations.0.clone();
         cx.background_executor().spawn(async move {
-            #[cfg(windows)]
             for (kind, title, item) in notices {
                 let activations = activations.clone();
                 OsSink.post_with_activation(kind, &title, move || {
                     let _ = activations.send(item);
                 });
             }
-            #[cfg(not(windows))]
-            post_notices(true, &mut OsSink, notices.into_iter().map(|(kind, title, _)| (kind, title)));
         }).detach();
     }
 
-    #[cfg(windows)]
     pub(super) fn open_unread_notification(&mut self, window: gpui::AnyWindowHandle, cx: &mut gpui::Context<Self>) {
         let Some(item) = self.unread.activations.1.try_iter().last() else { return };
         if self.settings.open {
@@ -407,10 +405,30 @@ impl RootView {
         }
     }
 
+    fn group_muted(&self, key: &ThreadKey) -> bool {
+        if self.workspaces.muted_groups.is_empty() {
+            return false;
+        }
+        let project = self.sidebar_session(key)
+            .map(|session| format!("project-{}", hisyocode_core::threads::project_label(session)));
+        let folder = match self.sidebar_session(key).filter(|_| !key.0.starts_with('@')) {
+            Some(session) => {
+                let location = session.location.clone().unwrap_or_default();
+                let (group, _) = super::sidebar_index::SidebarRequest::capture(self)
+                    .group(key, Some(session), &location, None);
+                super::workspaces::sidebar_group(&group).map(str::to_owned)
+            }
+            None => self.sidebar_sections().into_iter()
+                .find(|(_, _, keys)| keys.contains(key))
+                .and_then(|(section, _, _)| super::workspaces::sidebar_group(&section).map(str::to_owned)),
+        };
+        project.into_iter().chain(folder).any(|group| self.workspaces.muted_groups.contains(&group))
+    }
+
     pub(super) fn open_mark_all_menu(
         &mut self, keys: Vec<ThreadKey>, web: Vec<String>, position: gpui::Point<gpui::Pixels>,
     ) {
-        self.show_sidebar_context(SidebarContext::Unread { keys, web }, position);
+        self.show_sidebar_context(SidebarContext::Unread { keys, web, workspace: None, group: None }, position);
     }
 
     pub(super) fn section_read_keys(&self, section: Option<&str>) -> Vec<ThreadKey> {
@@ -433,7 +451,12 @@ impl RootView {
     }
 
     pub(super) fn open_section_read_menu(&mut self, section: Option<&str>, position: gpui::Point<gpui::Pixels>) {
-        self.open_mark_all_menu(self.section_read_keys(section), Vec::new(), position);
+        let workspace = section.and_then(super::workspaces::workspace_section_id);
+        let group = section.filter(|id| id.starts_with("project-")).map(str::to_owned);
+        self.show_sidebar_context(
+            SidebarContext::Unread { keys: self.section_read_keys(section), web: Vec::new(), workspace, group },
+            position,
+        );
     }
 
     pub(super) fn apply_unread_app_badge(&mut self, title: String, count: u64) -> String {

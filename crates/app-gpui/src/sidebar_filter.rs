@@ -1,0 +1,427 @@
+//! サイドバーの絞り込み・並び順・行の名前変更。
+
+use std::collections::BTreeSet;
+
+use gpui::{div, prelude::*, ClickEvent, Context, Corner, SharedString, Window};
+use hisyocode_core::session::Session;
+use hisyocode_core::sidebar_layout::ThreadSort;
+use hisyocode_core::threads::{ThreadKey, ThreadMeta};
+
+use super::{input_field, Focus, InputField, RootView};
+use crate::session_list::{self, RowStatus};
+use crate::theme::{self, Theme};
+use crate::ui::{self, ButtonVariant, Icon};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FilterStatus {
+    Running,
+    Attention,
+    Idle,
+}
+
+impl FilterStatus {
+    const ALL: [Self; 3] = [Self::Running, Self::Attention, Self::Idle];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Running => RowStatus::Running.label(),
+            Self::Attention => RowStatus::Attention(session_list::AttentionReason::Failure).label(),
+            Self::Idle => RowStatus::Completed.label(),
+        }
+    }
+
+    fn matches(self, status: RowStatus) -> bool {
+        matches!(
+            (self, status),
+            (Self::Running, RowStatus::Running)
+                | (Self::Attention, RowStatus::Attention(_))
+                | (Self::Idle, RowStatus::Completed)
+        )
+    }
+}
+
+/// 一覧を絞る条件。空なら全部出す。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct SidebarFilter {
+    pub text: String,
+    pub project: Option<String>,
+    pub agent: Option<String>,
+    pub host: Option<String>,
+    pub status: Option<FilterStatus>,
+    pub label: Option<String>,
+}
+
+/// スレッドのキーから、所属する PC を返す。ローカルは `local`。
+pub(crate) fn host_of(key: &ThreadKey) -> &str {
+    key.0.strip_prefix('@').and_then(|rest| rest.split_once(':')).map_or("local", |(host, _)| host)
+}
+
+impl SidebarFilter {
+    pub fn is_active(&self) -> bool {
+        !self.text.trim().is_empty()
+            || self.project.is_some()
+            || self.agent.is_some()
+            || self.host.is_some()
+            || self.status.is_some()
+            || self.label.is_some()
+    }
+
+    pub fn matches(&self, key: &ThreadKey, session: Option<&Session>, meta: Option<&ThreadMeta>, status: RowStatus) -> bool {
+        if self.host.as_deref().is_some_and(|host| host != host_of(key)) {
+            return false;
+        }
+        if self.status.is_some_and(|wanted| !wanted.matches(status)) {
+            return false;
+        }
+        if self.label.as_deref().is_some_and(|label| !meta.is_some_and(|meta| meta.labels.iter().any(|item| item == label))) {
+            return false;
+        }
+        let project = session.map(hisyocode_core::threads::project_label);
+        if self.project.as_deref().is_some_and(|wanted| project.as_deref() != Some(wanted)) {
+            return false;
+        }
+        let agent = session.map(|session| session_list::runtime_name(&session.agent));
+        if self.agent.as_deref().is_some_and(|wanted| agent != Some(wanted)) {
+            return false;
+        }
+        let text = self.text.trim().to_lowercase();
+        if text.is_empty() {
+            return true;
+        }
+        let title = meta.and_then(|meta| meta.title.as_deref()).or_else(|| session.and_then(|session| session.title.as_deref()));
+        title.into_iter().map(str::to_owned)
+            .chain(meta.into_iter().flat_map(|meta| meta.labels.iter().cloned()))
+            .chain(project)
+            .chain(agent.map(|agent| crate::live::provider_label(agent).to_owned()))
+            .any(|field| field.to_lowercase().contains(&text))
+    }
+}
+
+/// 行の名前をその場で書き換えている状態。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ThreadRename {
+    pub key: ThreadKey,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SidebarMenu {
+    Filter,
+    Sort,
+}
+
+impl RootView {
+    pub(crate) fn set_sidebar_filter_text(&mut self, text: String) {
+        self.sidebar_filter.text = text;
+    }
+
+    pub(crate) fn clear_sidebar_filter(&mut self) {
+        self.sidebar_filter = SidebarFilter::default();
+        self.sidebar_menu = None;
+    }
+
+    pub(crate) fn set_thread_sort(&mut self, sort: ThreadSort) -> Result<(), String> {
+        self.fill.sidebar.sort = sort;
+        self.sidebar.sort = sort;
+        self.sidebar_menu = None;
+        let base = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
+        hisyocode_core::sidebar_layout::save_sort(&base, sort)
+    }
+
+    /// 絞り込みの選択肢。いまのスレッドから集める。
+    fn sidebar_filter_choices(&self) -> FilterChoices {
+        let mut choices = FilterChoices::default();
+        let mut hosts = BTreeSet::new();
+        let mut note = |key: &ThreadKey, session: Option<&Session>| {
+            hosts.insert(host_of(key).to_owned());
+            if let Some(session) = session {
+                choices.projects.insert(hisyocode_core::threads::project_label(session));
+                choices.agents.insert(session_list::runtime_name(&session.agent).to_owned());
+            }
+        };
+        for session in &self.list.sessions {
+            let key = ThreadKey::of(session);
+            if !hisyocode_core::threads::is_deleted(self.sidebar.store.threads.get(&key)) {
+                note(&key, Some(session));
+            }
+        }
+        for remote in &self.remotes {
+            for thread in &remote.panel.threads {
+                let key = remote.key(&thread.thread_id);
+                note(&key, remote.session_ref(&thread.thread_id).as_deref());
+            }
+        }
+        for meta in self.sidebar.store.threads.values() {
+            choices.labels.extend(meta.labels.iter().cloned());
+        }
+        choices.hosts = hosts.into_iter().map(|id| {
+            let name = if id == "local" {
+                "この PC".to_owned()
+            } else {
+                self.remotes.iter().find(|remote| remote.remote.id == id)
+                    .map_or_else(|| id.clone(), |remote| remote.remote.name.clone())
+            };
+            (id, name)
+        }).collect();
+        choices
+    }
+
+    /// 行のクリック。Ctrl/Cmd で飛び飛びに、Shift で範囲に選び、ダブルクリックで名前を書き換える。
+    pub(crate) fn click_thread_row(&mut self, key: &ThreadKey, event: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let modifiers = event.modifiers();
+        if modifiers.secondary() {
+            if self.marked.is_empty() {
+                self.marked.extend(self.selected_key());
+            }
+            if let Some(index) = self.marked.iter().position(|marked| marked == key) {
+                self.marked.remove(index);
+            } else {
+                self.marked.push(key.clone());
+            }
+            self.focus = Focus::List;
+            return;
+        }
+        if modifiers.shift {
+            let keys = self.visible_sidebar_keys();
+            let anchor = self.selected_key().and_then(|selected| keys.iter().position(|row| row == &selected));
+            let target = keys.iter().position(|row| row == key);
+            if let (Some(anchor), Some(target)) = (anchor, target) {
+                self.marked = keys[anchor.min(target)..=anchor.max(target)].to_vec();
+                self.select_key(key);
+                self.focus = Focus::List;
+                return;
+            }
+        }
+        self.marked.clear();
+        if self.thread_rename.as_ref().is_some_and(|rename| &rename.key == key) {
+            return;
+        }
+        self.select_key(key);
+        self.focus = Focus::List;
+        if event.click_count() == 2 {
+            self.last_error = self.begin_thread_rename().err();
+            self.ensure_focus(cx).focus(window);
+        }
+    }
+
+    pub(crate) fn begin_thread_rename(&mut self) -> Result<(), String> {
+        let key = self.selected_key().ok_or("未選択")?;
+        let session = self.sidebar_session(&key).ok_or("スレッドが見つかりません")?;
+        let text = self.presented_title(session).to_owned();
+        self.thread_rename = Some(ThreadRename { key, text });
+        self.focus = Focus::ThreadRename;
+        Ok(())
+    }
+
+    pub(crate) fn commit_thread_rename(&mut self) -> Result<(), String> {
+        let Some(rename) = self.thread_rename.take() else { return Ok(()) };
+        self.focus = Focus::List;
+        if self.selected_key().as_ref() != Some(&rename.key) {
+            return Ok(());
+        }
+        self.rename_selected(rename.text)
+    }
+
+    pub(crate) fn cancel_thread_rename(&mut self) {
+        if self.thread_rename.take().is_some() {
+            self.focus = Focus::List;
+        }
+    }
+
+    pub(crate) fn sidebar_rename_row(&self, key: &ThreadKey, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let rename = self.thread_rename.as_ref().filter(|rename| &rename.key == key && self.focus == Focus::ThreadRename)?;
+        let theme = Theme::current();
+        Some(ui::input_shell("thread-rename", true, true, theme)
+            .flex_1().min_w_0().px(theme::SP_1_5)
+            .text_size(theme::TEXT_SM)
+            .debug_selector(|| "thread-rename".into())
+            .child(input_field(&self.text_input, InputField::ThreadRename, &rename.text, "タイトル", cx))
+            .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.stop_propagation()))
+            .into_any_element())
+    }
+
+    pub(crate) fn render_sidebar_toolbar(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let filter = &self.sidebar_filter;
+        let active = filter.is_active();
+        let menu = self.sidebar_menu;
+        let focused = self.focus == Focus::SidebarFilter;
+        let choices = (menu == Some(SidebarMenu::Filter)).then(|| self.sidebar_filter_choices());
+        let chips = self.sidebar_filter_chips();
+        let on_filter = cx.listener(|root, _: &ClickEvent, _, cx| {
+            cx.stop_propagation();
+            root.sidebar_menu = (root.sidebar_menu != Some(SidebarMenu::Filter)).then_some(SidebarMenu::Filter);
+            cx.notify();
+        });
+        let on_sort = cx.listener(|root, _: &ClickEvent, _, cx| {
+            cx.stop_propagation();
+            root.sidebar_menu = (root.sidebar_menu != Some(SidebarMenu::Sort)).then_some(SidebarMenu::Sort);
+            cx.notify();
+        });
+        let filter_button = ui::icon_button(
+            "sidebar-filter-menu", Icon::ListFilter, "絞り込み", ButtonVariant::Ghost,
+            menu == Some(SidebarMenu::Filter) || filter.project.is_some() || filter.agent.is_some()
+                || filter.host.is_some() || filter.status.is_some() || filter.label.is_some(),
+            true, theme,
+        )
+            .debug_selector(|| "sidebar-filter-menu".into())
+            .relative()
+            .on_click(on_filter)
+            .when_some(choices, |button, choices| button.child(ui::trigger_popover(
+                Corner::TopLeft,
+                self.sidebar_filter_menu(choices, theme, cx),
+                None,
+            )));
+        let sort_button = ui::icon_button(
+            "sidebar-sort-menu", Icon::ArrowUpDown, self.fill.sidebar.sort.label(), ButtonVariant::Ghost,
+            menu == Some(SidebarMenu::Sort), true, theme,
+        )
+            .debug_selector(|| "sidebar-sort-menu".into())
+            .relative()
+            .on_click(on_sort)
+            .when(menu == Some(SidebarMenu::Sort), |button| button.child(ui::trigger_popover(
+                Corner::TopRight,
+                ui::popover_surface(theme).id("sidebar-sort-popover")
+                    .w(theme::MENU_W_MIN).p(theme::SP_1).flex().flex_col()
+                    .children(ThreadSort::ALL.into_iter().map(|sort| {
+                        ui::menu_row(
+                            SharedString::from(format!("sidebar-sort-{sort:?}")), None, sort.label(),
+                            self.fill.sidebar.sort == sort, true, theme,
+                        )
+                            .debug_selector(move || format!("sidebar-sort-{sort:?}"))
+                            .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                                cx.stop_propagation();
+                                root.last_error = root.set_thread_sort(sort).err();
+                                cx.notify();
+                            }))
+                    })),
+                None,
+            )));
+        div().flex().flex_col().flex_shrink_0().gap(theme::SP_1).px(theme::SP_2).pt(theme::SP_2)
+            .child(div().flex().items_center().gap(theme::SP_1)
+                .child(filter_button)
+                .child(
+                    ui::input_shell("sidebar-filter-field", focused, true, theme)
+                        .flex_1().min_w_0().h(theme::CONTROL_SM_H).flex().items_center()
+                        .px(theme::SP_1_5).text_size(theme::TEXT_XS)
+                        .debug_selector(|| "sidebar-filter-field".into())
+                        .child(input_field(&self.text_input, InputField::SidebarFilter, &filter.text, "絞り込み", cx))
+                        .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
+                            root.focus = Focus::SidebarFilter;
+                            root.sidebar_menu = None;
+                            root.ensure_focus(cx).focus(window);
+                            cx.notify();
+                        })),
+                )
+                .when(active, |row| row.child(
+                    ui::icon_close_button("sidebar-filter-clear", "絞り込みを解除", theme)
+                        .debug_selector(|| "sidebar-filter-clear".into())
+                        .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
+                            root.clear_sidebar_filter();
+                            if root.focus == Focus::SidebarFilter {
+                                root.ensure_focus(cx).focus(window);
+                            }
+                            cx.notify();
+                        })),
+                ))
+                .child(sort_button))
+            .when(!chips.is_empty(), |column| column.child(
+                div().flex().flex_wrap().gap(theme::SP_1).children(chips.into_iter().enumerate().map(|(index, (label, clear))| {
+                    ui::compact_button(("sidebar-filter-chip", index), label, ButtonVariant::Secondary, false, true, theme)
+                        .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                            clear(&mut root.sidebar_filter);
+                            cx.notify();
+                        }))
+                })),
+            ))
+    }
+
+    /// 条件ごとの札。押すとその条件だけ外れる。
+    fn sidebar_filter_chips(&self) -> Vec<(String, fn(&mut SidebarFilter))> {
+        let filter = &self.sidebar_filter;
+        let mut chips: Vec<(String, fn(&mut SidebarFilter))> = Vec::new();
+        if let Some(project) = &filter.project {
+            chips.push((project.clone(), |filter| filter.project = None));
+        }
+        if let Some(agent) = &filter.agent {
+            chips.push((crate::live::provider_label(agent).to_owned(), |filter| filter.agent = None));
+        }
+        if let Some(host) = &filter.host {
+            let name = if host == "local" {
+                "この PC".to_owned()
+            } else {
+                self.remotes.iter().find(|remote| &remote.remote.id == host)
+                    .map_or_else(|| host.clone(), |remote| remote.remote.name.clone())
+            };
+            chips.push((name, |filter| filter.host = None));
+        }
+        if let Some(status) = filter.status {
+            chips.push((status.label().to_owned(), |filter| filter.status = None));
+        }
+        if let Some(label) = &filter.label {
+            chips.push((label.clone(), |filter| filter.label = None));
+        }
+        chips
+    }
+
+    fn sidebar_filter_menu(&self, choices: FilterChoices, theme: Theme, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let filter = &self.sidebar_filter;
+        let group = |title: &'static str| ui::section_heading(title, theme).px(theme::SP_2).pt(theme::SP_2);
+        let row = |id: String, label: String, selected: bool, apply: Box<dyn Fn(&mut SidebarFilter) + 'static>| {
+            ui::menu_row(SharedString::from(id.clone()), None, label, selected, true, theme)
+                .debug_selector(move || id.clone())
+                .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    apply(&mut root.sidebar_filter);
+                    root.sidebar_menu = None;
+                    cx.notify();
+                }))
+        };
+        let mut surface = ui::popover_surface(theme).id("sidebar-filter-popover")
+            .w(theme::MENU_W_MIN).p(theme::SP_1).flex().flex_col().overflow_y_scroll();
+        if !choices.projects.is_empty() {
+            surface = surface.child(group("プロジェクト")).children(choices.projects.into_iter().map(|name| {
+                let selected = filter.project.as_deref() == Some(name.as_str());
+                let value = name.clone();
+                row(format!("filter-project-{name}"), name, selected,
+                    Box::new(move |filter| filter.project = (filter.project.as_deref() != Some(value.as_str())).then(|| value.clone())))
+            }));
+        }
+        if !choices.agents.is_empty() {
+            surface = surface.child(group("AI")).children(choices.agents.into_iter().map(|id| {
+                let selected = filter.agent.as_deref() == Some(id.as_str());
+                let value = id.clone();
+                row(format!("filter-agent-{id}"), crate::live::provider_label(&id).to_owned(), selected,
+                    Box::new(move |filter| filter.agent = (filter.agent.as_deref() != Some(value.as_str())).then(|| value.clone())))
+            }));
+        }
+        if choices.hosts.len() > 1 {
+            surface = surface.child(group("PC")).children(choices.hosts.into_iter().map(|(id, name)| {
+                let selected = filter.host.as_deref() == Some(id.as_str());
+                let value = id.clone();
+                row(format!("filter-host-{id}"), name, selected,
+                    Box::new(move |filter| filter.host = (filter.host.as_deref() != Some(value.as_str())).then(|| value.clone())))
+            }));
+        }
+        surface = surface.child(group("状態")).children(FilterStatus::ALL.into_iter().map(|status| {
+            row(format!("filter-status-{status:?}"), status.label().to_owned(), filter.status == Some(status),
+                Box::new(move |filter| filter.status = (filter.status != Some(status)).then_some(status)))
+        }));
+        if !choices.labels.is_empty() {
+            surface = surface.child(group("ラベル")).children(choices.labels.into_iter().map(|name| {
+                let selected = filter.label.as_deref() == Some(name.as_str());
+                let value = name.clone();
+                row(format!("filter-label-{name}"), name, selected,
+                    Box::new(move |filter| filter.label = (filter.label.as_deref() != Some(value.as_str())).then(|| value.clone())))
+            }));
+        }
+        surface
+    }
+}
+
+#[derive(Default)]
+struct FilterChoices {
+    projects: BTreeSet<String>,
+    agents: BTreeSet<String>,
+    hosts: Vec<(String, String)>,
+    labels: BTreeSet<String>,
+}
