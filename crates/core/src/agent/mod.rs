@@ -135,6 +135,9 @@ pub enum Availability {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StartParams {
+    /// Set by the local side-session launcher or restored from its thread history.
+    #[serde(skip)]
+    pub side_session: bool,
     #[serde(default, alias = "codex_profile", skip_serializing_if = "Option::is_none")]
     pub account_profile: Option<String>,
     pub cwd: std::path::PathBuf,

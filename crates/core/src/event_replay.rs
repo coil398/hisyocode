@@ -19,12 +19,11 @@ use crate::session::{CommandEnd,
     Timestamp, TokenUsage, ToolOperation, ToolUpdate, Turn, TurnEventIds, TurnItem, TurnStatus,
 };
 
-/// 1 ファイルの上限。超えたら古い行から落とす。
-pub const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadMeta {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub side_session: bool,
     #[serde(default, alias = "codexProfile", skip_serializing_if = "Option::is_none")]
     pub account_profile: Option<String>,
     pub thread_id: String,
@@ -174,33 +173,6 @@ fn thread_id_from_path(root: &Path, path: &Path) -> Option<String> {
     } else {
         Some(parts.join("/"))
     }
-}
-
-/// 追記のあと、ファイルが上限を超えていれば古い行から落とす。
-pub fn cap_file(base: &Path, thread_id: &str) -> Result<u32, String> {
-    let path = log_path(base, thread_id).map_err(|e| e.to_string())?;
-    let Ok(meta) = fs::metadata(&path) else {
-        return Ok(0);
-    };
-    if meta.len() <= MAX_FILE_BYTES {
-        return Ok(0);
-    }
-    let raw = fs::read_to_string(&path).map_err(|e| e.to_string())?;
-    let lines: Vec<&str> = raw.lines().filter(|line| !line.trim().is_empty()).collect();
-    let mut start = 0usize;
-    let mut bytes = raw.len() as u64;
-    while start + 1 < lines.len() && bytes > MAX_FILE_BYTES {
-        bytes = bytes.saturating_sub(lines[start].len() as u64 + 1);
-        start += 1;
-    }
-    let dropped = start as u32;
-    if dropped == 0 {
-        return Ok(0);
-    }
-    let keep = lines[start..].join("\n") + "\n";
-    let dir = path.parent().ok_or_else(|| "event dir missing".to_string())?;
-    events::save_atomic(dir, &path, keep.as_bytes()).map_err(|e| e.to_string())?;
-    Ok(dropped)
 }
 
 pub fn append(base: &Path, event: &ThreadEvent) -> Result<(), String> {
@@ -1868,6 +1840,7 @@ pub fn truncate_before(base: &Path, thread_id: &str, before_turn_id: &str) -> Re
 
 #[derive(Clone, Debug, Default)]
 pub struct MetaHint {
+    pub side_session: bool,
     pub account_profile: Option<String>,
     pub agent: String,
     pub cwd: Option<String>,
@@ -1887,6 +1860,7 @@ pub fn persist(base: &Path, event: &ThreadEvent, hint: Option<&MetaHint>) -> Res
 pub fn touch_meta(base: &Path, event: &ThreadEvent, hint: Option<&MetaHint>) -> Result<(), String> {
     let previous = load_meta(base, &event.thread_id.0);
     let mut meta = previous.clone().unwrap_or_else(|| ThreadMeta {
+        side_session: false,
         account_profile: hint.and_then(|item| item.account_profile.clone()),
         thread_id: event.thread_id.0.clone(),
         agent: hint
@@ -1901,6 +1875,7 @@ pub fn touch_meta(base: &Path, event: &ThreadEvent, hint: Option<&MetaHint>) -> 
         parent: None,
     });
     if let Some(hint) = hint {
+        meta.side_session |= hint.side_session;
         if !hint.agent.is_empty() {
             meta.agent = hint.agent.clone();
         }
@@ -2059,6 +2034,7 @@ fn owned_params(
     let location = saved.location.or_else(|| session.location.clone()).unwrap_or_default();
     let previous = (saved.id.0 != thread.0).then_some(saved.id.0);
     let params = crate::agent::StartParams {
+        side_session: meta.as_ref().is_some_and(|item| item.side_session),
         account_profile: meta.and_then(|item| item.account_profile),
         cwd,
         additional_folders: Vec::new(),
@@ -2104,6 +2080,7 @@ mod tests {
     fn save_hide_test_thread(base: &Path, events: Vec<AgentEvent>) -> (String, crate::threads::ThreadKey) {
         let thread_id = "h-hide-empty";
         let meta = ThreadMeta {
+            side_session: false,
             account_profile: None, thread_id: thread_id.into(), agent: "codex".into(),
             cwd: None, location: None, title: None, native_session_id: Some("native-hide-empty".into()),
             model: None, parent: None,
@@ -2344,6 +2321,7 @@ mod tests {
         fs::create_dir_all(events_dir(&home)).unwrap();
         fs::write(log_path(&home, id).unwrap(), raw).unwrap();
         save_meta(&home, &ThreadMeta {
+            side_session: false,
             account_profile: None,
             thread_id: id.clone(), agent: "claude".into(), cwd: Some("/tmp/hs-flow".into()),
             location: Some(Location::Native), title: None, native_session_id: Some(native_session_id.clone()),
@@ -2395,6 +2373,7 @@ mod tests {
         persist(&base, &ev(1, AgentEvent::Started {
             native_session_id: "native".into(), model: "gpt-6.2-sol".into(),
         }), Some(&MetaHint {
+            side_session: true,
             agent: "codex".into(), cwd: Some("/tmp/hs-flow".into()),
             location: Some(place.clone()), ..Default::default()
         })).unwrap();
@@ -2407,6 +2386,7 @@ mod tests {
             &base, &id, &session, PermissionMode::Supervised, &options, true,
         ).unwrap();
         assert_eq!(params.service_tier, options.service_tier);
+        assert!(params.side_session);
         assert_eq!(seq, 1);
         assert_eq!(params.resume_native_id.as_deref(), Some("native"));
         assert_wsl_launch(&params);
@@ -2414,6 +2394,7 @@ mod tests {
             &base, &id, &session, PermissionMode::Supervised,
         ).unwrap();
         assert_eq!(restart_seq, seq);
+        assert!(restart.side_session);
         assert_eq!(previous.as_deref(), Some("native"));
         assert_eq!(restart.resume_native_id, None);
         assert_wsl_launch(&restart);
@@ -2437,6 +2418,7 @@ mod tests {
             native_session_id: "native-id".into(), model: "gpt-6.2-sol".into(),
         })];
         let meta = ThreadMeta {
+            side_session: false,
             account_profile: None,
             thread_id: id.into(), agent: "codex".into(), cwd: Some("/tmp/hs-flow".into()),
             location: None, title: None, native_session_id: None, model: None, parent: None,
@@ -2503,6 +2485,7 @@ mod tests {
         save_meta(
             &base,
             &ThreadMeta {
+                side_session: false,
                 account_profile: None,
                 thread_id: "h-b".into(),
                 agent: "codex".into(),
@@ -2559,6 +2542,7 @@ mod tests {
     #[test]
     fn a_follow_up_taken_into_a_running_claude_turn_stays_before_its_answer() {
         let meta = ThreadMeta {
+            side_session: false,
             account_profile: None,
             thread_id: "h-1".into(), agent: "claude".into(), cwd: Some("/tmp/hs-follow".into()),
             location: Some(Location::Native), title: None, native_session_id: Some("s-1".into()),
@@ -2665,6 +2649,7 @@ mod tests {
     fn rebuilds_messages_tools_approvals_and_survives_restart() {
         let base = tmp();
         let meta = ThreadMeta {
+            side_session: false,
             account_profile: None,
             thread_id: "h-1".into(),
             agent: "codex".into(),
@@ -2816,8 +2801,8 @@ mod tests {
     #[test]
     fn list_sessions_resolves_delegate_parent_thread_to_native_session() {
         let base = tmp();
-        let parent = ThreadMeta { account_profile: None, thread_id: "h-parent".into(), agent: "codex".into(), cwd: None, location: None, title: None, native_session_id: Some("parent-native".into()), model: None, parent: None };
-        let child = ThreadMeta { account_profile: None, thread_id: "h-child".into(), agent: "codex".into(), cwd: None, location: None, title: None, native_session_id: Some("child-native".into()), model: None, parent: Some("h-parent".into()) };
+        let parent = ThreadMeta { side_session: false, account_profile: None, thread_id: "h-parent".into(), agent: "codex".into(), cwd: None, location: None, title: None, native_session_id: Some("parent-native".into()), model: None, parent: None };
+        let child = ThreadMeta { side_session: false, account_profile: None, thread_id: "h-child".into(), agent: "codex".into(), cwd: None, location: None, title: None, native_session_id: Some("child-native".into()), model: None, parent: Some("h-parent".into()) };
         save_meta(&base, &parent).unwrap(); save_meta(&base, &child).unwrap();
         append_item(&base, "h-parent", 1, AgentEvent::Started { native_session_id: "parent-native".into(), model: "m".into() });
         append_item(&base, "h-child", 1, AgentEvent::Started { native_session_id: "child-native".into(), model: "m".into() });
@@ -2999,28 +2984,6 @@ mod tests {
         assert_eq!(text, "ls");
         assert_eq!(exit_code, None);
         assert_eq!(outcome, None);
-    }
-
-    #[test]
-    fn cap_file_drops_old_lines() {
-        let base = tmp();
-        // small override not available; write many medium events and call cap after shrinking? 
-        // write a huge line via events append then cap_file — MAX is 8MiB, too large for a unit test to fill.
-        // Instead write a raw oversized file and cap_file should trim.
-        let path = log_path(&base, "h-cap").unwrap();
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let line = format!("{}\n", "x".repeat(100));
-        let count = (MAX_FILE_BYTES as usize / line.len()) + 20;
-        let mut raw = String::new();
-        for _ in 0..count {
-            raw.push_str(&line);
-        }
-        fs::write(&path, &raw).unwrap();
-        let dropped = cap_file(&base, "h-cap").unwrap();
-        assert!(dropped > 0);
-        let left = fs::metadata(&path).unwrap().len();
-        assert!(left <= MAX_FILE_BYTES, "{left}");
-        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

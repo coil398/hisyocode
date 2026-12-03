@@ -2274,6 +2274,7 @@ mod limit_tests {
         let mut threads = Vec::new();
         for (text, account) in [("default", None), ("work", Some("work"))] {
             let id = supervisor.start(&provider, StartParams {
+                side_session: false,
                 account_profile: account.map(str::to_owned), cwd: home.clone(),
                 additional_folders: Vec::new(), model: None, permission_mode: PermissionMode::Supervised,
                 initial_prompt: None, resume_native_id: None, service_tier: None,
@@ -2302,6 +2303,7 @@ mod limit_tests {
         let key = ThreadKey::of(work);
         let work_id = ThreadId(work.id.0.clone());
         event_replay::save_meta(&home, &ThreadMeta {
+            side_session: false,
             account_profile: Some("work".into()), thread_id: work_id.0,
             agent: "claude".into(), cwd: None, location: Some(Location::Native),
             title: None, native_session_id: None, model: None, parent: None,
@@ -2322,6 +2324,7 @@ mod limit_tests {
         for (id, account, percent) in [("h-work", Some("work"), 84.), ("h-default", None, 23.)] {
             let UsageState::Known { snapshot, .. } = known_limit(123, percent) else { unreachable!() };
             let meta = ThreadMeta {
+                side_session: false,
                 account_profile: account.map(str::to_owned), thread_id: id.into(),
                 agent: "claude".into(), cwd: None, location: Some(Location::Native),
                 title: None, native_session_id: None, model: None, parent: None,
@@ -2443,6 +2446,7 @@ mod limit_tests {
         std::fs::create_dir_all(&agy).unwrap();
         std::fs::write(agy.join("transcript.jsonl"), include_str!("../../core/tests/fixtures/usage/agy-parent.jsonl")).unwrap();
         event_replay::save_meta(&home, &ThreadMeta {
+            side_session: false,
             account_profile: None,
             thread_id: id.into(), agent: "agy".into(), cwd: None,
             location: Some(Location::Native), title: Some("Antigravity".into()),

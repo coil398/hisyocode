@@ -19,6 +19,8 @@ mod view;
 #[path = "folder_browser.rs"]
 mod folder_browser;
 
+pub(super) use view::permission_icon;
+
 use folder_browser::FolderBrowser;
 
 pub(super) fn live_model_options(provider: &str) -> bool {
@@ -2261,6 +2263,7 @@ impl RootView {
             model = self.current_model().map(|model| model.id.clone());
         }
         let params = StartParams {
+            side_session: false,
             account_profile: if provider.as_str() == "claude" {
                 self.fresh_claude_account()
             } else {
@@ -2511,6 +2514,7 @@ impl RootView {
         id: &ThreadId, provider: &ProviderId, params: &StartParams,
     ) -> hisyocode_core::event_replay::ThreadMeta {
         hisyocode_core::event_replay::ThreadMeta {
+            side_session: params.side_session,
             account_profile: params.account_profile.clone(),
             thread_id: id.0.clone(),
             agent: provider.0.clone(),
@@ -2996,6 +3000,7 @@ mod tests {
         std::fs::write(&transcript, "{\"type\":\"user\"}\n").unwrap();
         let thread = ThreadId("h-switch-account".into());
         let meta = hisyocode_core::event_replay::ThreadMeta {
+            side_session: false,
             account_profile: None, thread_id: thread.0.clone(), agent: "claude".into(),
             cwd: Some(cwd.to_string_lossy().into_owned()), location: Some(Location::Native), title: None,
             native_session_id: Some(native.into()), model: None, parent: None,

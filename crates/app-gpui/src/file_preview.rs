@@ -1012,6 +1012,7 @@ mod tests {
             cwd: project.clone(), additional_folders: Vec::new(), model: None,
             permission_mode: hisyocode_core::session::PermissionMode::Supervised, initial_prompt: None,
             resume_native_id: None, fork_from_native_id: None, effort: None, location: Location::Native,
+            side_session: false,
             account_profile: None, service_tier: None,
         }).unwrap();
         let mut server = Server::bind(

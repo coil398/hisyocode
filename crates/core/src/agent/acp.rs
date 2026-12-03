@@ -260,6 +260,7 @@ impl AcpAdapter {
         let cwd = location_cwd(&workspace.path().to_string_lossy(), location, HostOs::current())
             .map_err(|_| "location")?;
         let params = StartParams {
+            side_session: false,
             account_profile: None,
             cwd: workspace.path().to_owned(),
             additional_folders: Vec::new(),
@@ -642,11 +643,11 @@ fn session_open_params(cwd: &str) -> Value {
 }
 
 /// hisyocode の MCP を、HTTP の MCP を受けると通知した ACP エージェントへ渡す。
-fn hisyocode_mcp_server(caps: &Value, location: &Location) -> Option<Value> {
+fn hisyocode_mcp_server(caps: &Value, params: &StartParams) -> Option<Value> {
     if caps.pointer("/mcpCapabilities/http") != Some(&Value::Bool(true)) {
         return None;
     }
-    let endpoint = crate::mcp_selection::hisyocode_endpoint(location)?;
+    let endpoint = crate::mcp_selection::agent_endpoint(params)?;
     Some(json!({
         "type": "http",
         "name": crate::mcp_selection::HISYOCODE_SERVER,
@@ -670,7 +671,7 @@ fn handshake(
 
     let resume = params.resume_native_id.as_deref().zip(profile.resume_method);
     let mut body = session_open_params(cwd);
-    if let Some(server) = hisyocode_mcp_server(&caps, &params.location) {
+    if let Some(server) = hisyocode_mcp_server(&caps, params) {
         body["mcpServers"] = json!([server]);
     }
     if let Some((id, _)) = resume {
@@ -1789,18 +1790,20 @@ mod tests {
     #[test]
     fn hisyocode_mcp_is_offered_only_to_http_capable_agents() {
         use crate::mcp_selection::{set_hisyocode_endpoint, Endpoint};
-        set_hisyocode_endpoint(Some(Endpoint { url: "http://127.0.0.1:1/mcp".into(), token: "t".into() }));
+        set_hisyocode_endpoint(Some(Endpoint { url: "http://127.0.0.1:1/mcp".into(), supervised_token: "t".into(), full_token: "f".into() }));
         let http = json!({"mcpCapabilities": {"http": true}});
-        let server = hisyocode_mcp_server(&http, &Location::Native).unwrap();
+        let params = sample_start("/tmp");
+        let server = hisyocode_mcp_server(&http, &params).unwrap();
         assert_eq!(server["name"], "hisyocode");
         assert_eq!(server["headers"][0]["value"], "Bearer t");
-        assert!(hisyocode_mcp_server(&json!({}), &Location::Native).is_none());
+        assert!(hisyocode_mcp_server(&json!({}), &params).is_none());
         set_hisyocode_endpoint(None);
-        assert!(hisyocode_mcp_server(&http, &Location::Native).is_none());
+        assert!(hisyocode_mcp_server(&http, &params).is_none());
     }
 
     fn sample_start(cwd: &str) -> StartParams {
         StartParams {
+            side_session: false,
             account_profile: None,
             cwd: PathBuf::from(cwd),
             additional_folders: Vec::new(),

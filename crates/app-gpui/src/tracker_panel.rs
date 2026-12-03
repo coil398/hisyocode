@@ -470,7 +470,7 @@ impl RootView {
                     .child(browser(item, theme, cx)),
             )
             .children(body(&detail.description, theme, "tracker-description"))
-            .child(comments("コメント", &converted, self.sidebar.now_ms, theme, None))
+            .child(comments("コメント", &converted.iter().collect::<Vec<_>>(), self.sidebar.now_ms, theme, None))
     }
 }
 

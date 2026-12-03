@@ -452,8 +452,9 @@ struct ThreadHeaderData<'a> {
     usage: Option<ThreadHeaderUsage>,
 }
 
-const THREAD_INFO_ITEMS: [(&str, &str, ThreadInfoItem); 8] = [
+const THREAD_INFO_ITEMS: [(&str, &str, ThreadInfoItem); 9] = [
     ("identity", "エージェントと場所", ThreadInfoItem::Identity),
+    ("account", "アカウント", ThreadInfoItem::Account),
     ("folder", "フォルダ", ThreadInfoItem::Folder),
     ("branch", "ブランチ", ThreadInfoItem::Branch),
     ("changes", "変更", ThreadInfoItem::Changes),
@@ -2756,6 +2757,7 @@ impl RootView {
                 let model = plan.model;
                 last_plan = Some((cwd.clone(), model.clone()));
                 let params = StartParams {
+                    side_session: false,
                     account_profile: account_profile.clone(),
                     cwd: cwd.into(), model: Some(model.trim().into()), location: location.clone(),
                     permission_mode: permission.clone(), additional_folders: Vec::new(), initial_prompt: None,
@@ -8138,6 +8140,14 @@ impl RootView {
             Some((_, agent)) => session_list::join_meta([agent.as_str(), &location_name]),
             None => location_name,
         };
+        let account = agent.as_ref()
+            .filter(|(id, _)| visible(ThreadInfoItem::Account) && hisyocode_core::account_profiles::supported(id))
+            .and_then(|(id, _)| match remote {
+                // Labels live on the other PC, so a remote thread shows the folder name.
+                Some(_) => live.map(|info| hisyocode_core::account_profiles::display_name(
+                    &Default::default(), info.account_profile.as_deref())),
+                None => session.map(|session| self.account_label(id, self.thread_account_profile(session))),
+            });
         let cwd = session.and_then(|session| session.cwd.as_ref());
         let branches = self.project_git.branches.as_ref();
         let branch = match (branches, session) {
@@ -8168,6 +8178,10 @@ impl RootView {
                 .debug_selector(|| "thread-info-identity".into()).flex().items_center().gap_1().min_w_0().flex_shrink_0()
                 .children(agent.as_ref().and_then(|(id, _)| crate::ui::provider_logo(id, px(14.))))
                 .child(thread_info_value(cx, "thread-identity", &identity, crate::theme::single_line(identity.clone())))))
+            .when_some(account, |panel, account| panel.child(div()
+                .debug_selector(|| "thread-info-account".into()).flex().items_center().gap_2().min_w_0()
+                .child(div().flex_shrink_0().text_color(rgb(theme.fg[1])).child("アカウント"))
+                .child(thread_info_value(cx, "thread-account", &account, crate::theme::single_line(account.clone())))))
             .when_some(cwd.filter(|_| folder_visible), |panel, cwd| {
                 let path = cwd.to_string_lossy().into_owned();
                 let folder = cwd.file_name().map(|name| name.to_string_lossy().into_owned())
@@ -14249,6 +14263,7 @@ mod tests {
                 event: AgentEvent::Started { native_session_id: native.into(), model: "demo".into() },
             }, None).unwrap();
             event_replay::save_meta(&home, &ThreadMeta {
+                side_session: false,
                 account_profile: None,
                 thread_id: id.into(), parent: parent.map(str::to_owned), agent: "codex".into(),
                 native_session_id: Some(native.into()), cwd: None, location: None, title: None, model: None,
@@ -15540,6 +15555,7 @@ mod tests {
         let supervisor = root.live.supervisor_handle().unwrap();
         let thread = ThreadId("h-queue-reconnected".into());
         supervisor.resume_owned(&ProviderId("agy".into()), StartParams {
+            side_session: false,
             account_profile: None,
             cwd: std::env::temp_dir(), additional_folders: Vec::new(), model: None,
             permission_mode: hisyocode_core::session::PermissionMode::Supervised,
@@ -15583,6 +15599,7 @@ mod tests {
         supervisor.subscribe(Arc::new(move |event| { let _ = tx.send(event.event.clone()); }));
         let thread = supervisor.start(&ProviderId("fake".into()), StartParams {
             service_tier: None,
+            side_session: false,
             account_profile: None,
             cwd: std::env::temp_dir(), additional_folders: Vec::new(), model: None,
             permission_mode: hisyocode_core::session::PermissionMode::Supervised,
@@ -15627,6 +15644,7 @@ mod tests {
             let (tx, rx) = mpsc::channel();
             supervisor.subscribe(Arc::new(move |event| { let _ = tx.send(event.event.clone()); }));
             let thread = supervisor.start(&ProviderId("fake".into()), StartParams {
+                side_session: false,
                 account_profile: None,
                 cwd: std::env::temp_dir(), additional_folders: Vec::new(), model: None,
                 permission_mode: hisyocode_core::session::PermissionMode::Supervised,
@@ -15731,6 +15749,7 @@ mod tests {
             root.live = LivePanel::fake(script);
             let supervisor = root.live.supervisor_handle().unwrap();
             let thread = supervisor.start(&ProviderId("claude".into()), StartParams {
+                side_session: false,
                 account_profile: None,
                 cwd: std::env::temp_dir(), additional_folders: Vec::new(), model: None,
                 permission_mode: hisyocode_core::session::PermissionMode::Supervised,

@@ -484,6 +484,7 @@ mod tests {
             .start(
                 &ProviderId("fake".into()),
                 StartParams {
+                    side_session: false,
                     account_profile: None,
                     cwd: home.clone(),
                     additional_folders: Vec::new(),

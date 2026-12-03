@@ -493,6 +493,13 @@ impl Settings {
                     .filter(|host| !lan || *host != "127.0.0.1")
                     .ok_or("選んだ IP が使えません")?;
                 let bind = format!("{host}:{port}");
+                // Discover the local HTTPS identity even if the sharing UI has never opened.
+                // The HTTP handler still requires this exact host on its loopback listener.
+                if !cfg!(test) {
+                    let origin = crate::mcp_settings::detect_tailnet()
+                        .map(|(_, tailnet)| tailnet.origin);
+                    auth.set_https_origin(origin);
+                }
                 let mut started = start_server(bind, pairing_file, supervisor, auth, worker_stop.clone(),
                     worker_serve.clone(), lan, ips, selected, phone_sidebar)?;
                 if !cfg!(test) && lan && is_tailscale_ip(&started.ips[selected]) {
@@ -709,6 +716,9 @@ impl Settings {
 
     /// Lets agents started from hisyocode manage hisyocode's threads through its MCP server.
     fn offer_own_mcp(&mut self, port: u16) {
+        use hisyocode_core::mcp_selection::{set_hisyocode_endpoint, Endpoint};
+        use hisyocode_server::mcp_auth::Scope;
+
         const NAME: &str = "hisyocode 内のエージェント";
         let now = std::time::SystemTime::now();
         let auth = &self.mcp.auth;
@@ -717,15 +727,24 @@ impl Settings {
                 let _ = auth.revoke(&grant.id);
             }
         }
-        match auth.issue_bearer(NAME, hisyocode_server::mcp_auth::Scope::Supervised, now) {
-            Ok(token) => {
-                let endpoint = hisyocode_core::mcp_selection::Endpoint { url: format!("http://127.0.0.1:{port}/mcp"), token };
+        let endpoint = (|| -> Result<Endpoint, &'static str> {
+            Ok(Endpoint {
+                url: format!("http://127.0.0.1:{port}/mcp"),
+                supervised_token: auth.issue_bearer(NAME, Scope::Supervised, now)?,
+                full_token: auth.issue_bearer(NAME, Scope::Full, now)?,
+            })
+        })();
+        match endpoint {
+            Ok(endpoint) => {
                 if let Err(error) = hisyocode_core::mcp_selection::write_cli_endpoint(&hisyocode_core::sys::home_dir(), Some(&endpoint)) {
                     hisyocode_core::dlog::err("mcp.cli_endpoint", &error.to_string());
                 }
-                hisyocode_core::mcp_selection::set_hisyocode_endpoint(Some(endpoint));
+                set_hisyocode_endpoint(Some(endpoint));
             }
-            Err(error) => hisyocode_core::dlog::err("mcp.own_endpoint", &format!("{error:?}")),
+            Err(error) => {
+                set_hisyocode_endpoint(None);
+                hisyocode_core::dlog::err("mcp.own_endpoint", &format!("{error:?}"));
+            }
         }
     }
 
@@ -1535,20 +1554,19 @@ pub(crate) fn element(root: &mut RootView, viewport_width: f32, cx: &mut Context
             }));
     }
 
-    let available = px(viewport_width) - theme::SETTINGS_NAV_W - SP_8 - SP_6;
+    let available = px(viewport_width) - theme::SETTINGS_NAV_W - SP_8 - SP_8;
     let content_width = available.max(Pixels::ZERO).min(WIDE_W);
     let mut content = div()
         .id("settings-scroll")
         .debug_selector(|| "settings-scroll".into())
         .flex()
         .flex_col()
-        .items_start()
+        .items_center()
         .flex_1()
         .min_h_0()
         .overflow_y_scroll()
         .track_scroll(settings.scroll())
-        .pl(SP_8)
-        .pr(SP_6)
+        .px(SP_8)
         .pb(SP_6);
     let project_empty = page == Page::Project && root.settings_project_path().is_none();
     if project_empty {
@@ -1715,32 +1733,39 @@ pub(crate) fn element(root: &mut RootView, viewport_width: f32, cx: &mut Context
                 .child(
                     div()
                         .flex()
-                        .items_center()
-                        .gap(SP_3)
-                        .pl(SP_8)
-                        .pr(SP_6)
+                        .justify_center()
+                        .px(SP_8)
                         .h(TOPBAR_H)
                         .flex_shrink_0()
                         .border_b_1()
                         .border_color(rgb(theme.line))
                         .child(
                             div()
+                                .flex()
+                                .items_center()
+                                .gap(SP_3)
+                                .w(content_width)
                                 .min_w_0()
-                                .text_size(TEXT_XL)
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .child(page.title())
-                                .debug_selector(|| "settings-page-title".into()),
-                        )
-                        .when_some(subtitle, |header, subtitle| {
-                            header.child(hint(subtitle, theme).truncate())
-                        }),
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .text_size(TEXT_XL)
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .child(page.title())
+                                        .debug_selector(|| "settings-page-title".into()),
+                                )
+                                .when_some(subtitle, |header, subtitle| {
+                                    header.child(hint(subtitle, theme).truncate())
+                                }),
+                        ),
                 )
                 .when_some(root.last_error.as_ref(), |panel, error| {
                     panel.child(
                         div()
                             .flex_shrink_0()
-                            .pl(SP_8)
-                            .pr(SP_6)
+                            .flex()
+                            .justify_center()
+                            .px(SP_8)
                             .pt(SP_2)
                             .child(
                                 div()
@@ -3752,7 +3777,7 @@ mod tests {
     use super::*;
 
     #[gpui::test]
-    fn settings_page_aligns_title_error_banner_and_body_to_left_column(cx: &mut gpui::TestAppContext) {
+    fn settings_page_centers_column_and_aligns_title_error_banner_and_body(cx: &mut gpui::TestAppContext) {
         let (_, cx) = cx.add_window_view(|_, _| {
             let mut root = RootView::with_sessions(Vec::new());
             root.settings.open = true;
@@ -3775,6 +3800,10 @@ mod tests {
         }
         assert!((f32::from(banner.size.width) - f32::from(theme::WIDE_W)).abs() <= 1.);
         assert!((f32::from(banner.size.width) - f32::from(body.size.width)).abs() <= 1.);
+        let region_center = (1400. + f32::from(theme::SETTINGS_NAV_W)) / 2.;
+        let scroll = cx.debug_bounds("settings-scroll").unwrap();
+        assert!((f32::from(scroll.center().x) - region_center).abs() <= 1.);
+        assert!((f32::from(body.center().x) - region_center).abs() <= 2.);
         assert!(close.right() <= banner.right());
         assert!(f32::from(text.left() - banner.left()) <= 40.);
         assert!(details.right() <= close.left());

@@ -73,7 +73,8 @@ pub fn append(base: &Path, event: &ThreadEvent) -> Result<(), &'static str> {
     let mut file = open_append(&path)?;
     file.write_all(&line).map_err(io)?;
     file.sync_all().map_err(io)?;
-    let _ = crate::event_replay::cap_file(base, &capped.thread_id.0);
+    // Age-based pruning handles retention separately. Rewriting a full journal
+    // here invalidates live readers after every appended record.
     Ok(())
 }
 

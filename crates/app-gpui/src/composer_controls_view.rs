@@ -112,7 +112,7 @@ enum PermissionDisplay {
     Overflow,
 }
 
-fn permission_icon(mode: &PermissionMode) -> Icon {
+pub(crate) fn permission_icon(mode: &PermissionMode) -> Icon {
     match mode {
         PermissionMode::Supervised => Icon::Shield,
         PermissionMode::AutoEdits | PermissionMode::AutoReview | PermissionMode::Auto => Icon::ShieldCheck,

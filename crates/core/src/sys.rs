@@ -143,6 +143,46 @@ fn env_home() -> Option<std::path::PathBuf> {
     None
 }
 
+pub(crate) fn wsl_mirrored_networking() -> bool {
+    #[cfg(windows)]
+    {
+        std::env::var_os("USERPROFILE")
+            .filter(|value| !value.is_empty())
+            .and_then(|profile| {
+                std::fs::read_to_string(Path::new(&profile).join(".wslconfig")).ok()
+            })
+            .is_some_and(|config| wslconfig_is_mirrored(&config))
+    }
+    #[cfg(not(windows))]
+    false
+}
+
+#[cfg(any(windows, test))]
+fn wslconfig_is_mirrored(config: &str) -> bool {
+    let mut wsl2 = false;
+    let mut mirrored = false;
+    for line in config.trim_start_matches('\u{feff}').lines().map(str::trim) {
+        if let Some(section) = line.strip_prefix('[').and_then(|line| line.strip_suffix(']')) {
+            wsl2 = section.trim().eq_ignore_ascii_case("wsl2");
+        } else if wsl2 {
+            if let Some((key, value)) = line.split_once('=') {
+                if key.trim().eq_ignore_ascii_case("networkingMode") {
+                    mirrored = value.trim().eq_ignore_ascii_case("mirrored");
+                }
+            }
+        }
+    }
+    mirrored
+}
+
+#[test]
+fn wslconfig_reads_networking_mode_in_wsl2_only() {
+    assert!(wslconfig_is_mirrored("\u{feff} [ WSL2 ]\r\n NetworkingMode = MiRrOrEd \r\n[experimental]\nnetworkingMode=nat"));
+    assert!(!wslconfig_is_mirrored("[wsl2]\nnetworkingMode=nat\n[experimental]\nnetworkingMode=mirrored"));
+    assert!(!wslconfig_is_mirrored("[wsl2]\n# networkingMode=mirrored"));
+    assert!(!wslconfig_is_mirrored("networkingMode=mirrored"));
+}
+
 pub(crate) fn cursor_config_dirs(home: &Path) -> Vec<std::path::PathBuf> {
     let use_env = home == home_dir();
     let configured = |name| {
