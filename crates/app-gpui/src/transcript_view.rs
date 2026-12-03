@@ -78,7 +78,13 @@ impl<'a> MarkdownView<'a> {
             move |target: &Target, _: &mut gpui::Window, cx: &mut gpui::App| {
                 let _ = open_entity.update(cx, |root, cx| {
                     root.last_error = match target {
-                        Target::Web(url) => hisyocode_core::sys::open_url(url),
+                        Target::Web(url) => {
+                            if root.open_pull_link(url, cx) {
+                                Ok(())
+                            } else {
+                                hisyocode_core::sys::open_url(url)
+                            }
+                        }
                         Target::File { path, line } => root.open_transcript_file(
                             path,
                             *line,

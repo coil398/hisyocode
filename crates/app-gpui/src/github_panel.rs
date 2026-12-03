@@ -184,6 +184,20 @@ impl GithubPanel {
 }
 
 impl RootView {
+    pub(crate) fn open_pull_link(&mut self, url: &str, cx: &mut Context<Self>) -> bool {
+        let Some(number) = self
+            .github
+            .repo()
+            .and_then(|repo| pull_number_in_repo(repo, url))
+        else {
+            return false;
+        };
+        self.close_thread_info();
+        self.show_panel_tab(PanelTab::Pull);
+        self.show_github_detail(Query::Pull(number), cx);
+        true
+    }
+
     pub(super) fn github_project(&self) -> Result<ProjectDirectory, String> {
         if self.displaying_web_plugin() {
             if let Some(project) = &self.plugins.context_github {
@@ -705,10 +719,12 @@ impl RootView {
             );
         }
         if let Some(data) = cached.and_then(|cached| cached.data.as_ref()) {
-            scroll = scroll.child(
-                self.render_github_data(data, repo, theme, cx)
-                    .flex_shrink_0(),
-            );
+            let data = self.render_github_data(data, repo, theme, cx).flex_shrink_0();
+            scroll = scroll.child(if detail.is_some() && job.is_none() {
+                div().w_full().flex().justify_center().child(data).into_any_element()
+            } else {
+                data.into_any_element()
+            });
         } else if cached.is_some_and(|cached| cached.refresh.busy && cached.error.is_none()) {
             scroll = scroll.child(message("読み込み中…", theme));
         }
@@ -956,6 +972,7 @@ impl RootView {
                     "オープン"
                 };
                 let updated = relative_time_label(&issue.updated_at, self.sidebar.now_ms);
+                let description = body(&issue.body, theme, "github-issue-body");
                 div()
                     .w_full()
                     .max_w(theme::CHAT_W)
@@ -1045,10 +1062,12 @@ impl RootView {
                             )
                             .child(browser(issue_item, theme, cx)),
                     )
-                    .children(body(&issue.body, theme, "github-issue-body"))
+                    .when_some(description, |panel, content| {
+                        panel.child(content).child(div().h(px(1.)).bg(rgb(theme.line)))
+                    })
                     .child(comments(
                         "コメント",
-                        &issue.comments,
+                        &issue.comments.iter().collect::<Vec<_>>(),
                         self.sidebar.now_ms,
                         theme,
                     ))
@@ -1085,15 +1104,20 @@ impl RootView {
                 let number = pr.number;
                 let fork = pr.is_cross_repository;
                 let updated = relative_time_label(&pr.updated_at, self.sidebar.now_ms);
+                let description = body(&detail.body, theme, "github-pr-body");
+                let mut all_comments = detail
+                    .comments
+                    .iter()
+                    .chain(detail.reviews.iter())
+                    .chain(inline.into_iter().flatten())
+                    .collect::<Vec<_>>();
+                all_comments.sort_by_key(|comment| comment.created_at.as_deref());
                 div()
                     .w_full().max_w(theme::CHAT_W).flex().flex_col().gap(theme::SP_4).pt(theme::SP_1).pb(theme::SP_4)
                     .child(div().flex().flex_wrap().items_center().gap(theme::SP_2)
                     .child(pull_state_badge(pr, theme))
                         .when_some(review_badge(pr, theme), |row, badge| row.child(badge))
-                        .child(div().font_family(theme::font_mono()).text_size(theme::TEXT_XS).text_color(rgb(theme.fg[2])).child(format!("#{}", pr.number)))
-                        .when_some(user(pr.author.as_ref()), |row, author| row.child(div().text_size(theme::TEXT_XS).text_color(rgb(theme.fg[1])).child(author.to_owned())))
-                        .when_some(updated, |row, (label, tip)| row.child(div().id(("github-pr-detail-time", pr.number)).text_size(theme::TEXT_MICRO)
-                            .font_family(theme::font_mono()).text_color(rgb(theme.fg[2])).tooltip(theme::tooltip(tip)).child(label))))
+                        .child(div().font_family(theme::font_mono()).text_size(theme::TEXT_XS).text_color(rgb(theme.fg[2])).child(format!("#{}", pr.number))))
                     .child(detail_link_heading(
                         ("github-pr-detail", pr.number),
                         format!("github-pr-detail-{}", pr.number),
@@ -1102,13 +1126,15 @@ impl RootView {
                         theme,
                         cx,
                     ))
-                    .child(div().flex().flex_wrap().items_center().gap(theme::SP_2)
-                        .when(!pr.head_ref_name.is_empty(), |row| row.child(branch_chip(&pr.head_ref_name, theme)))
-                        .when(!pr.base_ref_name.is_empty(), |row| row.child(div().flex().items_center().gap(theme::SP_1).text_size(theme::TEXT_XS).text_color(rgb(theme.fg[1]))
-                            .child(ui::icon(Icon::ArrowRight, px(14.), theme.fg[2])).child(branch_chip(&pr.base_ref_name, theme))))
-                        .when(pr.changed_files > 0, |row| row.child(div().text_size(theme::TEXT_XS)
-                            .text_color(rgb(theme.fg[1])).child(format!("変更 {} ファイル", pr.changed_files))))
-                        .when(pr.additions > 0 || pr.deletions > 0, |row| row.child(div().flex().items_center().gap(theme::SP_2).font_family(theme::font_mono()).text_size(theme::TEXT_XS)
+                    .child(div().flex().flex_wrap().items_center().gap(theme::SP_1_5).text_size(theme::TEXT_XS).text_color(rgb(theme.fg[1]))
+                        .when_some(user(pr.author.as_ref()), |row, author| row.child(div().font_weight(FontWeight::MEDIUM).text_color(rgb(theme.fg[0])).child(author.to_owned())))
+                        .when_some(updated, |row, (label, tip)| row.child(div().id(("github-pr-detail-time", pr.number)).font_family(theme::font_mono()).text_color(rgb(theme.fg[2])).tooltip(theme::tooltip(tip)).child(label)))
+                        .when(!pr.head_ref_name.is_empty() || !pr.base_ref_name.is_empty(), |row| row.child(div().text_color(rgb(theme.fg[2])).child("·")))
+                        .when(!pr.head_ref_name.is_empty(), |row| row.child(div().font_family(theme::font_mono()).child(pr.head_ref_name.clone())))
+                        .when(!pr.head_ref_name.is_empty() && !pr.base_ref_name.is_empty(), |row| row.child(ui::icon(Icon::ArrowRight, px(14.), theme.fg[2])))
+                        .when(!pr.base_ref_name.is_empty(), |row| row.child(div().font_family(theme::font_mono()).child(pr.base_ref_name.clone())))
+                        .when(pr.changed_files > 0, |row| row.child(div().text_color(rgb(theme.fg[2])).child("·")).child(div().child(format!("変更 {} ファイル", pr.changed_files))))
+                        .when(pr.additions > 0 || pr.deletions > 0, |row| row.child(div().text_color(rgb(theme.fg[2])).child("·")).child(div().flex().items_center().gap(theme::SP_2).font_family(theme::font_mono())
                             .child(div().text_color(rgb(theme.success)).child(format!("+{}", pr.additions)))
                             .child(div().text_color(rgb(theme.danger)).child(format!("−{}", pr.deletions))))))
                     .child(
@@ -1151,7 +1177,9 @@ impl RootView {
                             )
                             .child(browser(pr_item, theme, cx)),
                     )
-                    .children(body(&detail.body, theme, "github-pr-body"))
+                    .when_some(description, |panel, content| {
+                        panel.child(content).child(div().h(px(1.)).bg(rgb(theme.line)))
+                    })
                     .when(!pr.checks.is_empty(), |panel| panel.child(div().flex().flex_col().gap(theme::SP_2)
                         .child(div().flex().items_center().justify_between().child(ui::section_heading("チェック", theme))
                             .child(check_counts_badge(("github-pr-detail-checks", pr.number), pr.check_counts(), theme)))
@@ -1167,10 +1195,9 @@ impl RootView {
                         row.id(("github-check", index)).when(url.is_some(), |row| row.cursor_pointer().hover(|row| row.bg(rgb(theme.bg[2]))))
                             .on_click(move |_, _, _| { if let Some(url) = url.as_deref().and_then(hisyocode_core::thread_details::browser_url) { let _ = hisyocode_core::sys::open_url(&url); } })
                     })))))
-                    .child(comments("コメント", &detail.comments, self.sidebar.now_ms, theme))
-                    .child(comments("レビュー", &detail.reviews, self.sidebar.now_ms, theme))
+                    .child(comments("アクティビティ", &all_comments, self.sidebar.now_ms, theme))
                     .when_some(detail.inline.as_ref(), |panel, result| match result {
-                        Ok(inline) => panel.child(comments("差分へのコメント", inline, self.sidebar.now_ms, theme)),
+                        Ok(_) => panel,
                         Err(error) => {
                             panel.child(message(error, theme).text_color(rgb(theme.danger)))
                         }
@@ -1358,6 +1385,42 @@ impl RootView {
             }
         }
     }
+}
+
+fn pull_number_in_repo(repo: &Repository, url: &str) -> Option<u64> {
+    let url = if url
+        .get(..7)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("http://"))
+    {
+        &url[7..]
+    } else if url
+        .get(..8)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"))
+    {
+        &url[8..]
+    } else {
+        url
+    };
+    let repo_prefix = format!("{}/", repo.slug);
+    let path = url
+        .get(..repo_prefix.len())
+        .filter(|prefix| prefix.eq_ignore_ascii_case(&repo_prefix))
+        .map(|_| &url[repo_prefix.len()..])?;
+    let path = match repo.host {
+        GitHost::GitHub => path.strip_prefix("pull/")?,
+        GitHost::GitLab => path.strip_prefix("-/merge_requests/")?,
+        _ => return None,
+    };
+    let digits_len = path.bytes().take_while(u8::is_ascii_digit).count();
+    if digits_len == 0
+        || !path
+            .get(digits_len..)
+            .is_some_and(|rest| rest.is_empty() || matches!(rest.as_bytes()[0], b'/' | b'?' | b'#'))
+    {
+        return None;
+    }
+    let number = path.get(..digits_len)?.parse::<u64>().ok()?;
+    (number > 0).then_some(number)
 }
 
 fn pull_reference(repo: &Repository, number: u64) -> String {
@@ -1696,11 +1759,11 @@ fn detail_link_heading(
             .tooltip(crate::theme::tooltip(tip))
             .child(
                 div()
-                    .text_size(theme::TEXT_BASE)
+                    .text_size(theme::TEXT_XL)
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(theme.fg[0]))
                     .whitespace_normal()
-                    .line_height(gpui::relative(1.4))
+                    .line_height(gpui::relative(1.35))
                     .child(title),
             ),
         item,
@@ -2209,15 +2272,7 @@ fn browser(item: LinkItem, theme: Theme, cx: &mut Context<RootView>) -> gpui::St
 
 fn body(text: &str, theme: Theme, id_prefix: &str) -> Option<Div> {
     markdown_body(text, theme, id_prefix).map(|content| {
-        div()
-            .w_full()
-            .min_w_0()
-            .rounded(theme::R_MD)
-            .border_1()
-            .border_color(rgb(theme.line))
-            .bg(rgb(theme.card))
-            .p(theme::SP_4)
-            .child(content)
+        div().w_full().min_w_0().child(content)
     })
 }
 
@@ -2400,22 +2455,22 @@ fn render_markdown_blocks(
                 Block::Text { heading, lines } => {
                     let (size, weight, color, margin) = match heading {
                         1 => (
+                            theme::TEXT_XL,
+                            FontWeight::SEMIBOLD,
+                            theme.fg[0],
+                            theme::SP_4,
+                        ),
+                        2 => (
                             theme::TEXT_LG,
                             FontWeight::SEMIBOLD,
                             theme.fg[0],
-                            theme::SP_2,
+                            theme::SP_4,
                         ),
-                        2 => (
+                        3.. => (
                             theme::TEXT_BASE,
                             FontWeight::SEMIBOLD,
                             theme.fg[0],
-                            theme::SP_2,
-                        ),
-                        3.. => (
-                            theme::TEXT_SM,
-                            FontWeight::SEMIBOLD,
-                            theme.fg[0],
-                            theme::SP_1,
+                            theme::SP_3,
                         ),
                         _ => (theme::TEXT_SM, FontWeight::NORMAL, theme.fg[0], theme::SP_1),
                     };
@@ -2433,7 +2488,7 @@ fn render_markdown_blocks(
                                 .w_full()
                                 .min_w_0()
                                 .whitespace_normal()
-                                .line_height(gpui::relative(1.55))
+                                .line_height(gpui::relative(1.65))
                                 .child(render_markdown_line(
                                     format!("{id}-line-{line_index}"),
                                     line,
@@ -2492,7 +2547,15 @@ fn render_markdown_blocks(
                             .flex()
                             .items_start()
                             .gap(theme::SP_2)
-                            .child(div().mt(theme::SP_1).child(marker))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .mt(theme::SP_1)
+                                    .h(gpui::Rems(theme::TEXT_SM.0 * 1.65))
+                                    .flex()
+                                    .items_center()
+                                    .child(marker),
+                            )
                             .child(div().flex_1().min_w_0().flex().flex_col().children(
                                 render_markdown_blocks(
                                     &item.blocks,
@@ -2686,7 +2749,7 @@ fn comment_heading(comment: &Comment) -> String {
         .join(" · ")
 }
 
-fn comments(section: &str, comments: &[Comment], now_ms: u64, theme: Theme) -> Div {
+fn comments(section: &str, comments: &[&Comment], now_ms: u64, theme: Theme) -> Div {
     if comments.is_empty() {
         return crate::ui::empty_message(None, theme);
     }
@@ -2700,7 +2763,13 @@ fn comments(section: &str, comments: &[Comment], now_ms: u64, theme: Theme) -> D
                 .flex()
                 .items_center()
                 .gap(theme::SP_2)
-                .child(ui::section_heading(section.to_owned(), theme))
+                .child(
+                    div()
+                        .text_size(theme::TEXT_LG)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(theme.fg[0]))
+                        .child(section.to_owned()),
+                )
                 .child(
                     div()
                         .text_size(theme::TEXT_MICRO)
@@ -2837,6 +2906,72 @@ impl RootView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pull_number_in_repo_matches_github_and_gitlab_merge_requests() {
+        let project = ProjectDirectory {
+            cwd: std::path::PathBuf::from("/project"),
+            location: Location::Native,
+        };
+        let github_repo = Repository {
+            project: project.clone(),
+            host: GitHost::GitHub,
+            slug: "github.com/coil398/hisyocode".into(),
+            branch: None,
+        };
+        assert_eq!(
+            pull_number_in_repo(
+                &github_repo,
+                "https://github.com/coil398/hisyocode/pull/20"
+            ),
+            Some(20)
+        );
+        assert_eq!(
+            pull_number_in_repo(
+                &github_repo,
+                "https://GitHub.com/Coil398/Hisyocode/pull/20/files#diff"
+            ),
+            Some(20)
+        );
+        assert_eq!(
+            pull_number_in_repo(
+                &github_repo,
+                "https://github.com/coil398/hisyocode/pull/20?x=1"
+            ),
+            Some(20)
+        );
+        assert_eq!(
+            pull_number_in_repo(&github_repo, "https://github.com/other/repo/pull/20"),
+            None
+        );
+        assert_eq!(
+            pull_number_in_repo(
+                &github_repo,
+                "https://github.com/coil398/hisyocode/issues/20"
+            ),
+            None
+        );
+        assert_eq!(
+            pull_number_in_repo(
+                &github_repo,
+                "https://github.com/coil398/hisyocode/pull/20abc"
+            ),
+            None
+        );
+        let gitlab_repo = Repository {
+            project,
+            host: GitHost::GitLab,
+            slug: "gitlab.com/g/p".into(),
+            branch: None,
+        };
+        assert_eq!(
+            pull_number_in_repo(
+                &gitlab_repo,
+                "https://gitlab.com/g/p/-/merge_requests/7"
+            ),
+            Some(7)
+        );
+    }
 
     #[gpui::test]
     fn actions_confirmation_can_be_cancelled_with_a_click(cx: &mut gpui::TestAppContext) {
