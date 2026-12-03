@@ -236,7 +236,8 @@ impl AcpAdapter {
         .map_err(|err| AgentError::Io { message: err.to_string() })
     }
 
-    pub(crate) fn discover_models(&self, location: &Location) -> Result<Vec<Model>, &'static str> {
+    /// 作業フォルダを一時に作り、セッションを開かない ACP プロセスを起動する。
+    fn open_probe(&self, location: &Location) -> Result<(tempfile::TempDir, RpcClient, String), &'static str> {
         let mut builder = tempfile::Builder::new();
         builder.prefix("hisyocode-acp-");
         let workspace = match location {
@@ -275,6 +276,11 @@ impl AcpAdapter {
         };
         let spec = self.launch(&params, &cwd).map_err(|_| "spawn")?;
         let rpc = RpcClient::spawn(&spec, WireStyle::JsonRpc2).map_err(|_| "spawn")?;
+        Ok((workspace, rpc, cwd))
+    }
+
+    pub(crate) fn discover_models(&self, location: &Location) -> Result<Vec<Model>, &'static str> {
+        let (_workspace, rpc, cwd) = self.open_probe(location)?;
         let caps = initialize(&rpc).map_err(|error| catalog_error(error, "initialize"))?;
         let opened = rpc.request("session/new", session_open_params(&cwd), SESSION_TIMEOUT)
             .map_err(|error| catalog_error(error, "model_list_response"))?;
@@ -287,6 +293,16 @@ impl AcpAdapter {
         }
         let _ = rpc.stop(STOP_GRACE);
         Ok(models)
+    }
+
+    /// `initialize` の後に拡張メソッドを一度だけ呼ぶ。セッションは作らない。
+    pub(crate) fn probe_ext(&self, location: &Location, method: &str) -> Result<Value, &'static str> {
+        let (_workspace, rpc, _cwd) = self.open_probe(location)?;
+        let result = initialize(&rpc)
+            .map_err(|error| catalog_error(error, "initialize"))
+            .and_then(|_| rpc.request(method, json!({}), SESSION_TIMEOUT).map_err(|error| catalog_error(error, "ext_response")));
+        let _ = rpc.stop(STOP_GRACE);
+        result
     }
 }
 

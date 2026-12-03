@@ -9,9 +9,15 @@
 //! - fork と利用上限イベントは ACP に無いので false。
 //!
 //! 認証は利用者が `grok login` で済ませる。認証ファイルは読まない。
+//! 利用枠は ACP 拡張 `x.ai/billing`（ワイヤ上は `_x.ai/billing`）を `grok agent` に問い合わせる。
+//! 応答の形は xai-org/grok-build のソースに合わせた。実アカウントでの応答は未検証。
 
 use super::acp::{AcpAdapter, AcpProfile};
-use super::{Adapter, AgentError, Availability, Capabilities, Live, ProviderId, StartParams};
+use super::location::Location;
+use super::{
+    Adapter, AgentError, Availability, Capabilities, Live, ProviderId, RateLimitSnapshot, RateWindow, StartParams,
+};
+use serde_json::Value;
 use std::sync::mpsc::Sender;
 
 pub fn cli_args(_: &StartParams) -> Vec<String> {
@@ -30,6 +36,39 @@ pub fn profile() -> AcpProfile {
         fixed_args: Vec::new(),
         args: cli_args,
     }
+}
+
+pub(super) fn probe_rate_limits(location: &Location) -> Result<Option<RateLimitSnapshot>, &'static str> {
+    let billing = AcpAdapter::new(profile()).probe_ext(location, "_x.ai/billing")?;
+    Ok(Some(RateLimitSnapshot { windows: parse_billing(&billing), plan: None }))
+}
+
+/// `x.ai/billing` の応答（`config` は camelCase）から、今の期間の使用率を読む。
+fn parse_billing(billing: &Value) -> Vec<RateWindow> {
+    let Some(config) = billing.get("config").filter(|config| config.is_object()) else { return Vec::new() };
+    let cents = |name: &str| config.pointer(&format!("/{name}/val")).and_then(Value::as_f64).unwrap_or(0.);
+    let percent = config.get("creditUsagePercent").and_then(Value::as_f64).or_else(|| {
+        let limit = cents("monthlyLimit");
+        (limit > 0.).then(|| cents("used") / limit * 100.)
+    });
+    let Some(percent) = percent else { return Vec::new() };
+    let kind = config.pointer("/currentPeriod/type").and_then(Value::as_str);
+    let (label, window_minutes) = match kind {
+        Some(kind) if kind.contains("WEEKLY") => ("7d", Some(10_080)),
+        Some(kind) if !kind.contains("MONTHLY") => ("使用量", None),
+        _ => ("Monthly", None),
+    };
+    let resets_at_ms = config
+        .pointer("/currentPeriod/end")
+        .or_else(|| config.get("billingPeriodEnd"))
+        .and_then(Value::as_str)
+        .and_then(crate::scan::datetime_ms);
+    vec![RateWindow {
+        label: label.into(),
+        used_percent: percent.clamp(0., 100.) as f32,
+        window_minutes,
+        resets_at_ms,
+    }]
 }
 
 pub struct GrokAdapter {
@@ -74,7 +113,8 @@ impl Adapter for GrokAdapter {
 
 #[cfg(test)]
 mod tests {
-    use super::{cli_args, GrokAdapter};
+    use super::{cli_args, parse_billing, GrokAdapter};
+    use serde_json::json;
     use crate::agent::Adapter;
     use crate::session::PermissionMode;
     use std::path::PathBuf;
@@ -119,5 +159,26 @@ mod tests {
             cli_args(&params(PermissionMode::Auto)),
             ["agent", "--no-leader", "stdio"]
         );
+    }
+
+    #[test]
+    fn billing_percent_and_period_become_one_window() {
+        let weekly = parse_billing(&json!({
+            "config": {"creditUsagePercent": 37.5, "currentPeriod": {
+                "type": "USAGE_PERIOD_TYPE_WEEKLY", "start": "2026-11-16T00:00:00Z", "end": "2026-11-23T00:00:00Z"}},
+            "subscription_tier": "SuperGrok"
+        }));
+        assert_eq!(weekly.len(), 1);
+        assert_eq!((weekly[0].label.as_str(), weekly[0].used_percent, weekly[0].window_minutes), ("7d", 37.5, Some(10_080)));
+        assert_eq!(weekly[0].resets_at_ms, crate::scan::datetime_ms("2026-11-23T00:00:00Z"));
+
+        let legacy = parse_billing(&json!({
+            "config": {"monthlyLimit": {"val": 2000}, "used": {"val": 500}, "billingPeriodEnd": "2026-12-01T00:00:00Z"}
+        }));
+        assert_eq!((legacy[0].label.as_str(), legacy[0].used_percent), ("Monthly", 25.));
+        assert!(legacy[0].resets_at_ms.is_some());
+
+        assert!(parse_billing(&json!({"config": {}})).is_empty());
+        assert!(parse_billing(&json!({})).is_empty());
     }
 }

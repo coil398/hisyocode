@@ -1044,7 +1044,10 @@ impl Supervisor {
 
     pub fn limit_probe_providers(&self) -> Vec<ProviderId> {
         self.registered.iter().filter(|reg| {
-            matches!(provider_login::from_name(reg.id.as_str()), Some(ProviderLogin::Codex | ProviderLogin::Agy))
+            matches!(
+                provider_login::from_name(reg.id.as_str()),
+                Some(ProviderLogin::Codex | ProviderLogin::Agy | ProviderLogin::OpenCode | ProviderLogin::Cursor | ProviderLogin::Grok)
+            )
         }).map(|reg| reg.id.clone()).collect()
     }
 
@@ -1125,7 +1128,9 @@ fn find<'a>(sessions: &'a [SessionRec], thread_id: &ThreadId) -> Option<&'a Sess
 
 pub fn probe_limit_at(location: &Location, provider: &ProviderId) -> Result<Option<UsageState>, &'static str> {
     let started = Instant::now();
-    let Some(kind @ (ProviderLogin::Codex | ProviderLogin::Agy)) = provider_login::from_name(provider.as_str()) else {
+    let Some(kind @ (ProviderLogin::Codex | ProviderLogin::Agy | ProviderLogin::OpenCode | ProviderLogin::Cursor | ProviderLogin::Grok)) =
+        provider_login::from_name(provider.as_str())
+    else {
         return Ok(None);
     };
     let command = provider_login::login_cmd(kind);
@@ -1142,12 +1147,16 @@ pub fn probe_limit_at(location: &Location, provider: &ProviderId) -> Result<Opti
                 ProviderLogin::Codex => super::codex::probe_rate_limits(location)
                     .map_err(|_| "rate_probe_failed"),
                 ProviderLogin::Agy => probe_agy_limits(location, program).map(Some),
+                ProviderLogin::OpenCode => super::limit_probe::opencode_go(location),
+                ProviderLogin::Cursor => super::limit_probe::cursor(location),
+                ProviderLogin::Grok => super::grok::probe_rate_limits(location),
                 _ => Ok(None),
             };
             match snapshot {
                 Ok(Some(snapshot)) if !snapshot.windows.is_empty() => {
                     Ok(Some(UsageState::Known { snapshot, at_ms: now_ms() }))
                 }
+                Err(super::limit_probe::NOT_SIGNED_IN) => Ok(None),
                 Ok(_) => Err("rate_output_missing"),
                 Err(reason) => Err(reason),
             }
