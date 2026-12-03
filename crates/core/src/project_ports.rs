@@ -46,6 +46,11 @@ const PORT_LAST: u16 = 4999;
 /// 追加の worktree だけが持つ名前。ブランチ名を DNS のラベルに直したもの。
 /// 本体のチェックアウトと git の外では `None`。
 pub fn worktree_name(project: &ProjectDirectory) -> Option<String> {
+    worktree(project).map(|(name, _)| name)
+}
+
+/// 追加の worktree の名前と、その根のパス。
+fn worktree(project: &ProjectDirectory) -> Option<(String, String)> {
     use crate::project_git::git;
 
     let dirs = git(project, &["rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir", "--show-toplevel"]).ok()?;
@@ -59,7 +64,7 @@ pub fn worktree_name(project: &ProjectDirectory) -> Option<String> {
         .map(|branch| String::from_utf8_lossy(&branch).trim().to_owned())
         .filter(|branch| !branch.is_empty());
     let name = branch.as_deref().or_else(|| Path::new(top).file_name()?.to_str())?;
-    dns_label(name)
+    Some((dns_label(name)?, top.to_owned()))
 }
 
 fn dns_label(name: &str) -> Option<String> {
@@ -87,7 +92,11 @@ fn ports_path(home: &Path) -> PathBuf {
 
 /// worktree ごとの開発サーバーのポート。初めて聞かれたときに空きを割り当て、以後は同じ番号を返す。
 pub fn assigned_port(home: &Path, project: &ProjectDirectory) -> Result<u16, String> {
-    assigned_port_with(home, &project.key(), |port| {
+    let key = match worktree(project) {
+        Some((_, top)) => ProjectDirectory { cwd: PathBuf::from(top), ..project.clone() }.key(),
+        None => project.key(),
+    };
+    assigned_port_with(home, &key, |port| {
         std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok()
     })
 }
@@ -543,6 +552,9 @@ mod tests {
         let env = project_env(home.path(), &other);
         assert!(env.contains(&("PORT".into(), assigned_port(home.path(), &other).unwrap().to_string())));
         assert!(env.contains(&("HISYOCODE_HOST".into(), "feature-dev.localhost".into())));
+        std::fs::create_dir(linked.join("pkg")).unwrap();
+        let linked_sub = ProjectDirectory::new(&linked.join("pkg"), Location::Native).unwrap();
+        assert_eq!(assigned_port(home.path(), &linked_sub).unwrap(), assigned_port(home.path(), &other).unwrap());
     }
 
     #[test]

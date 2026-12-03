@@ -783,7 +783,7 @@ impl RootView {
         let changed = self.drain_terminal_updates(|text| {
             cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
         });
-        if !self.desktop_services || self.unread.focused {
+        if !self.desktop_services || self.unread.focused || !self.visible_tab_ids().is_empty() {
             self.request_terminal_frames();
         }
         changed
@@ -1304,7 +1304,13 @@ impl RootView {
         let cursor_col = tab.grid.style.map_or(0, |style| style.cursor.col);
         let cursor_row = tab.grid.style.map_or(0, |style| style.cursor.row.max(0));
         let tab_id = tab.id;
-        let focused = pane_focused && self.focus == Focus::Terminal && window.is_window_active();
+        let remote_terminal = self.terminal_remote();
+        let active = window.is_window_active();
+        static LAST_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+        if LAST_ACTIVE.swap(active, std::sync::atomic::Ordering::Relaxed) != active {
+            hisyocode_core::dlog::kv("terminal.window_active", &[("active", if active { "true" } else { "false" })]);
+        }
+        let focused = pane_focused && self.focus == Focus::Terminal && active;
         let bounds = Rc::new(Cell::new(Bounds::default()));
         let prepaint_bounds = bounds.clone();
         let mouse_down_bounds = bounds.clone();
@@ -1325,7 +1331,7 @@ impl RootView {
             .id(("terminal-grid", tab.id))
             .debug_selector(|| "terminal-grid".into())
             .cursor(CursorStyle::IBeam)
-            .can_drop(|value, _, _| value.downcast_ref::<gpui::ExternalPaths>().is_some())
+            .can_drop(move |value, _, _| !remote_terminal && value.downcast_ref::<gpui::ExternalPaths>().is_some())
             .drag_over::<gpui::ExternalPaths>(move |style, _, _, _| style.border_1().border_color(rgb(theme.ring)))
             .on_drop(cx.listener(move |this, paths: &gpui::ExternalPaths, window, cx| {
                 this.drop_into_terminal(tab_id, paths.paths());
@@ -1536,8 +1542,11 @@ impl RootView {
             loading: true,
         });
         cx.spawn(async move |this, cx| {
-            let (shells, actions) = cx.background_spawn(async move {
-                match target {
+            let (shells, actions, fallback) = cx.background_spawn(async move {
+                let fallback = target.is_none()
+                    .then(|| hisyocode_core::terminal::home_shell(None).ok().map(|(shell, _)| shell.id))
+                    .flatten();
+                let (shells, actions) = match target {
                     Some(ProjectTarget::Local(project)) => (
                         project.shells().unwrap_or_default(),
                         hisyocode_core::project_actions::config_root(&project)
@@ -1546,12 +1555,14 @@ impl RootView {
                     ),
                     Some(ProjectTarget::Remote { .. }) => (Vec::new(), Vec::new()),
                     None => (hisyocode_core::terminal::home_shells(), Vec::new()),
-                }
+                };
+                (shells, actions, fallback)
             }).await;
             let _ = this.update(cx, |root, cx| {
                 if let Some(menu) = &mut root.project_terminals.menu {
                     menu.shells = shells;
                     menu.actions = actions;
+                    menu.default = menu.default.take().or(fallback);
                     menu.loading = false;
                     cx.notify();
                 }
@@ -1876,6 +1887,10 @@ impl RootView {
 
     /// 落としたファイルや画像のパスを、動いているプログラムへ入力する。
     fn drop_into_terminal(&mut self, id: usize, paths: &[std::path::PathBuf]) {
+        if self.terminal_remote() {
+            self.last_error = Some("つないだ PC のターミナルにはファイルを渡せませんでした".into());
+            return;
+        }
         let Some(tab) = self.terminal_tab_mut(id) else { return };
         let text = paths.iter().map(|path| terminal_path_text(path, tab.wsl)).collect::<Vec<_>>().join(" ");
         if !text.is_empty() {
@@ -1898,6 +1913,10 @@ impl RootView {
             _ => None,
         });
         let Some(image) = image else { return };
+        if self.terminal_remote() {
+            self.last_error = Some("つないだ PC のターミナルにはファイルを渡せませんでした".into());
+            return;
+        }
         cx.spawn(async move |this, cx| {
             let saved = cx.background_spawn(async move {
                 crate::composer::Attachment::save_image(&home, image.format, image.bytes, true)
@@ -2353,6 +2372,26 @@ mod tests {
         }
     }
 
+    /// 最初の出力を返し、続きは合図があるまで返さない。最初のフレームを描いたあとに届く出力を作る。
+    struct LateOutput(Option<Vec<u8>>, Arc<std::sync::atomic::AtomicBool>, Vec<u8>);
+    impl ShellIo for LateOutput {
+        fn write(&mut self, _: &[u8]) -> Result<(), String> {
+            Ok(())
+        }
+        fn read(&mut self) -> Result<Vec<u8>, String> {
+            if let Some(first) = self.0.take() {
+                return Ok(first);
+            }
+            if self.1.load(std::sync::atomic::Ordering::Acquire) {
+                return Ok(std::mem::take(&mut self.2));
+            }
+            Ok(Vec::new())
+        }
+        fn close(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
     #[gpui::test]
     fn project_terminal_receives_control_keys_and_committed_ime_text(cx: &mut gpui::TestAppContext) {
         use gpui::{ElementInputHandler, InputHandler};
@@ -2662,11 +2701,13 @@ mod tests {
 
     #[gpui::test]
     fn fullscreen_output_is_drawn_while_the_window_is_not_reported_active(cx: &mut gpui::TestAppContext) {
-        let (view, cx) = cx.add_window_view(|_, _| {
+        let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let gate = release.clone();
+        let (view, cx) = cx.add_window_view(move |_, _| {
             let mut root = RootView::with_sessions(Vec::new());
             root.desktop_services = true;
             let id = root.terminal_workers.id();
-            let spy = InputSpy(Arc::default(), b"prompt$ ".to_vec());
+            let spy = LateOutput(Some(b"x".to_vec()), gate, b"\rprompt$ ".to_vec());
             let worker = root.terminal_workers.start(Target::Panel(None, id), move || {
                 Ok((Backend::Project(Box::new(ProjectTerminal::new(Box::new(spy)))), Some(Started::Project("sh".into(), false))))
             }).unwrap();
@@ -2679,9 +2720,14 @@ mod tests {
         let deadline = Instant::now() + std::time::Duration::from_secs(5);
         loop {
             let drawn = view.update(cx, |root, cx| {
+                root.unread.focused = false;
                 root.apply_terminal_updates(cx);
                 root.visible_project_terminal().is_some_and(|(_, tab)| {
-                    tab.grid.rows.first().is_some_and(|row| row.iter().take(8).map(|cell| cell.text).collect::<String>() == "prompt$ ")
+                    let first = tab.grid.rows.first().map(|row| row.iter().take(8).map(|cell| cell.text).collect::<String>());
+                    if first.as_deref().is_some_and(|text| text.starts_with('x')) {
+                        release.store(true, std::sync::atomic::Ordering::Release);
+                    }
+                    first.as_deref() == Some("prompt$ ")
                 })
             });
             if drawn {
