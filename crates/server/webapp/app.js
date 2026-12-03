@@ -232,9 +232,11 @@ function readReply(frame, reply) {
   return reply.body;
 }
 
-async function request(url, options) {
+const slowMethods = ["phone.commit", "phone.git", "phone.prs"];
+
+async function request(url, options, limit = 10000) {
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 10000);
+  const timeout = setTimeout(() => controller.abort(), limit);
   try {
     const reply = await fetch(url, {
       ...options, method: "POST", cache: "no-store", redirect: "error", signal: controller.signal,
@@ -251,7 +253,7 @@ async function rpc(method, body = {}) {
   const frame = rpcFrame(method, body);
   const { status, data } = await request("/phone", {
     headers: { "Content-Type": "application/json" }, body: JSON.stringify(frame),
-  });
+  }, slowMethods.includes(method) ? 120000 : 10000);
   if (status === 401) throw revoked;
   if (status !== 200) throw invalidReply;
   return readReply(frame, data);

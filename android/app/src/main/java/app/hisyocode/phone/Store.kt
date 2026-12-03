@@ -58,12 +58,14 @@ class Store(context: Context) {
         get() = preferences.getBoolean("notifications", false)
         set(value) = preferences.edit().putBoolean("notifications", value).apply()
 
-    /** 通知済みの状態。スレッドの key と状態・承認件数の組。 */
-    var observed: Map<String, String>
-        get() {
-            val saved = preferences.getString("observed", null) ?: return emptyMap()
-            val fields = JSONObject(saved)
-            return fields.keys().asSequence().associateWith { fields.getString(it) }
-        }
-        set(value) = preferences.edit().putString("observed", JSONObject(value).toString()).apply()
+    /** PC ごとの通知済みの状態。スレッドの key と状態・承認件数の組。 */
+    fun observed(id: String): Map<String, String> {
+        val saved = preferences.getString("observed:$id", null) ?: return emptyMap()
+        val fields = JSONObject(saved)
+        return fields.keys().asSequence().associateWith { fields.getString(it) }
+    }
+
+    fun observe(id: String, value: Map<String, String>) {
+        preferences.edit().putString("observed:$id", JSONObject(value).toString()).apply()
+    }
 }

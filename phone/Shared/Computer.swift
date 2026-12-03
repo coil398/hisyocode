@@ -23,7 +23,9 @@ struct Computer: Codable, Hashable, Identifiable, Sendable {
         else { return }
         for computer in computers {
             guard let token = Credentials.readUnshared(computer.id) else { continue }
-            try? Credentials.save(token, id: computer.id)
+            if (try? Credentials.read(computer.id)) != nil { continue }
+            do { try Credentials.save(token, id: computer.id) }
+            catch { return }
         }
         AppGroup.defaults.set(data, forKey: "phone.computers")
         if let selected = old.string(forKey: "phone.selectedComputer") {

@@ -1,3 +1,5 @@
+import { copyText } from "./markdown.js";
+
 const keys = [
   ["Tab", "\t"], ["Esc", "\x1b"], ["Ctrl+C", "\x03"], ["Ctrl+D", "\x04"],
   ["↑", "\x1b[A"], ["↓", "\x1b[B"], ["←", "\x1b[D"], ["→", "\x1b[C"],
@@ -131,8 +133,7 @@ export function installWorkspace({ rpc, element, button, icon, state, handleErro
   function copyButton(text) {
     const control = button("コピー", async () => {
       try {
-        await navigator.clipboard.writeText(text());
-        control.textContent = "コピーしました";
+        control.textContent = await copyText(text()) ? "コピーしました" : "コピーできませんでした";
       } catch {
         control.textContent = "コピーできませんでした";
       }
@@ -160,14 +161,16 @@ export function installWorkspace({ rpc, element, button, icon, state, handleErro
     });
     const bar = element("div", null, "terminal-keys");
     bar.append(...keys.map(([label, data]) => button(label, () => send(data))));
-    bar.append(button("貼り付け", async () => {
-      try {
-        const text = await navigator.clipboard.readText();
-        if (text) send(text);
-      } catch (error) {
-        fail(new Error("貼り付けできませんでした"));
-      }
-    }));
+    if (navigator.clipboard?.readText) {
+      bar.append(button("貼り付け", async () => {
+        try {
+          const text = await navigator.clipboard.readText();
+          if (text) send(text);
+        } catch (error) {
+          fail(new Error("貼り付けできませんでした"));
+        }
+      }));
+    }
     $("workspace-actions").replaceChildren(
       copyButton(() => window.getSelection()?.toString() || output.textContent),
       button("開き直す", () => { stopTerminal(); openTerminal(true).catch(fail); }),

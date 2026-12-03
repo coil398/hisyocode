@@ -92,6 +92,16 @@ public struct Remote: Sendable {
         return URLSession(configuration: configuration, delegate: RejectRedirects(), delegateQueue: nil)
     }()
 
+    private static let slowSession: URLSession = {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.httpShouldSetCookies = false
+        configuration.urlCache = nil
+        configuration.timeoutIntervalForRequest = 120
+        configuration.timeoutIntervalForResource = 120
+        return URLSession(configuration: configuration, delegate: RejectRedirects(), delegateQueue: nil)
+    }()
+    private static let slowMethods: Set<String> = ["phone.commit", "phone.git", "phone.prs"]
+
     public init(endpoint: URL, token: String) {
         root = endpoint
         self.token = token
@@ -119,7 +129,7 @@ public struct Remote: Sendable {
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONEncoder().encode(rpc)
-        let (data, status) = try await Self.requestData(request)
+        let (data, status) = try await Self.requestData(request, session: Self.slowMethods.contains(rpc.method) ? Self.slowSession : Self.session)
         if status == 401 { throw RemoteError.revoked }
         guard status == 200 else { throw RemoteError.invalidResponse }
         return try Self.decode(RPCReply<Body>.self, from: data).result(for: rpc)
@@ -134,7 +144,7 @@ public struct Remote: Sendable {
         return RemoteSocket(socket)
     }
 
-    private static func requestData(_ request: URLRequest) async throws -> (Data, Int) {
+    private static func requestData(_ request: URLRequest, session: URLSession = session) async throws -> (Data, Int) {
         let result: (Data, URLResponse)
         do { result = try await session.data(for: request) }
         catch {

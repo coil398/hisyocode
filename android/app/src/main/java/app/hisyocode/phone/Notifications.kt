@@ -30,11 +30,11 @@ class PollWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
         } catch (_: RemoteException) {
             return Result.retry()
         }
-        val before = store.observed
+        val before = store.observed(computer.id)
         val now = projects.flatMap { it.threads }.associate { it.key to "${it.status}:${it.approvalCount}" }
         projects.flatMap { it.threads }.filter { it.notifiable && before[it.key] != now[it.key] && before.isNotEmpty() }
             .forEach { notify(applicationContext, computer, it) }
-        store.observed = now
+        store.observe(computer.id, now)
         return Result.success()
     }
 }

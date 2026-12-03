@@ -100,6 +100,7 @@ impl Phone {
             "phone.files" => files(&project, decode(body)?),
             "phone.file" => file(&project, decode(body)?),
             "phone.terminal" => self.terminal(&project, decode(body)?),
+            // 本番では ws.rs が先に phone_slow へ回す。直接呼ぶテスト用。
             _ => run_slow(&project, method, body),
         }
     }
@@ -133,7 +134,7 @@ impl Phone {
             let io = spawn_shell(&choice, Some(&project.cwd), HostOs::current())?;
             self.terminals.insert(key.clone(), PhoneTerminal { term: ProjectTerminal::new(io), version: 1 });
         }
-        let shell = self.terminals.get_mut(&key).ok_or("端末を開けませんでした")?;
+        let shell = self.terminals.get_mut(&key).ok_or("ターミナルを開けませんでした")?;
         if let (Some(cols), Some(rows)) = (query.cols, query.rows) {
             shell.term.resize(cols.clamp(20, 200), rows.clamp(5, 100), 0, 0)?;
         }
@@ -149,7 +150,7 @@ impl Phone {
                 shell.version += 1;
             }
             if shell.term.exit_code()?.is_some() {
-                shell.term.finish_with_error("端末を終了しました");
+                shell.term.finish_with_error("ターミナルを終了しました");
                 shell.version += 1;
             }
         }

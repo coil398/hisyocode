@@ -65,6 +65,14 @@ function copyFallback(text) {
   finally { field.remove(); }
 }
 
+export async function copyText(text) {
+  if (navigator.clipboard) {
+    await navigator.clipboard.writeText(text);
+    return true;
+  }
+  return copyFallback(text);
+}
+
 function codeBlock(text, language, icon) {
   const block = node("div");
   block.className = "code-block";
@@ -82,10 +90,7 @@ function codeBlock(text, language, icon) {
       copyLabel.textContent = status.textContent = success ? "コピーしました" : "コピーできませんでした";
     };
     try {
-      if (navigator.clipboard) {
-        await navigator.clipboard.writeText(text);
-        report(true);
-      } else report(copyFallback(text));
+      report(await copyText(text));
     } catch {
       report(false);
     }

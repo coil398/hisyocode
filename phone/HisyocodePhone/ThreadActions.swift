@@ -161,7 +161,6 @@ struct DiffView: View {
             }
             .overlay {
                 if files == nil && error == nil { ProgressView() }
-                if files?.isEmpty == true { ContentUnavailableView("差分なし", systemImage: "doc.text") }
             }
             .navigationTitle("変更ファイル")
             .toolbar { Button("閉じる") { dismiss() } }
@@ -202,7 +201,6 @@ private struct DiffPatchView: View {
         .overlay {
             if let error { Text(error).foregroundStyle(.red) }
             else if patch == nil { ProgressView() }
-            else if patch?.isEmpty == true { ContentUnavailableView("差分なし", systemImage: "doc.text") }
         }
         .navigationTitle(path)
         .navigationBarTitleDisplayMode(.inline)

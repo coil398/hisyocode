@@ -351,6 +351,9 @@ private struct GitView: View {
             message = ""
             await load()
         } catch is CancellationError { }
-        catch { self.error = error.localizedDescription }
+        catch {
+            await load()
+            self.error = error.localizedDescription
+        }
     }
 }
