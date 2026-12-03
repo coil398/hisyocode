@@ -278,7 +278,7 @@ mod tests {
             current.efforts,
             ["low", "medium", "high", "xhigh", "max", "default"]
         );
-        assert_eq!(current.effort_label("xhigh"), "Xhigh");
+        assert_eq!(current.effort_label("xhigh"), "最高");
         assert_eq!(current.default_effort.as_deref(), Some("default"));
     }
 

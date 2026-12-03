@@ -665,7 +665,7 @@ pub fn effort_label(effort: &ReasoningEffort) -> String {
         ReasoningEffort::Medium => "中".to_string(),
         ReasoningEffort::High => "高".to_string(),
         ReasoningEffort::XHigh => "最高".to_string(),
-        ReasoningEffort::Other(name) => name.clone(),
+        ReasoningEffort::Other(name) => hisyocode_core::model_catalog::common_effort_label(name).unwrap_or(name).to_string(),
     }
 }
 

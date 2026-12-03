@@ -42,13 +42,27 @@ pub struct Model {
     pub effort_labels: BTreeMap<String, String>,
 }
 
+/// 思考量の共通ラベル。プロバイダー固有の値は持たない。
+pub fn common_effort_label(id: &str) -> Option<&'static str> {
+    Some(match id {
+        "minimal" => "最小",
+        "low" => "低",
+        "medium" => "中",
+        "high" => "高",
+        "xhigh" => "最高",
+        "max" => "最大",
+        "ultra" => "超高",
+        _ => return None,
+    })
+}
+
 impl Model {
     pub fn matches_id(&self, id: &str) -> bool {
         self.id == id || self.resolved_id.as_deref() == Some(id)
     }
 
     pub fn effort_label<'a>(&'a self, id: &'a str) -> &'a str {
-        self.effort_labels.get(id).map_or(id, String::as_str)
+        common_effort_label(id).unwrap_or_else(|| self.effort_labels.get(id).map_or(id, String::as_str))
     }
 
     pub fn display_name(&self) -> &str {

@@ -191,8 +191,8 @@ impl CodexSpeed {
     pub fn label(self) -> &'static str {
         match self {
             Self::Normal => "通常",
-            Self::Priority => "Fast",
-            Self::Ultrafast => "Ultrafast",
+            Self::Priority => "高速",
+            Self::Ultrafast => "超高速",
         }
     }
 }

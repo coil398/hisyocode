@@ -17,10 +17,7 @@ const CONTEXT_CLOSE: &str = "</hisyocode-session-context>";
 
 /// 思考量の表示。共通の段階は日本語、プロバイダー固有の値はモデルの表示名。
 fn side_effort_label(model: &Model, id: &str) -> String {
-    match crate::root::composer_controls::parse_reasoning_effort(id.to_owned()) {
-        hisyocode_core::session::ReasoningEffort::Other(_) => model.effort_label(id).to_owned(),
-        known => crate::composer::effort_label(&known),
-    }
+    model.effort_label(id).to_owned()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
