@@ -997,7 +997,6 @@ impl RootView {
                                 .py_1()
                                 .text_size(crate::theme::TEXT_XS)
                                 .text_color(rgb(theme.fg[1]))
-                                .child("Desktop の会話なし")
                                 .child(
                                     div()
                                         .id("hermes-show-all-sources")
@@ -1013,14 +1012,7 @@ impl RootView {
                                 ),
                         )
                     } else {
-                        group.child(
-                            div()
-                                .px_2()
-                                .py_1()
-                                .text_size(crate::theme::TEXT_XS)
-                                .text_color(rgb(theme.fg[1]))
-                                .child("セッションなし"),
-                        )
+                        group
                     }
                 },
             )
@@ -1237,7 +1229,6 @@ impl RootView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let enabled = self.hermes.enabled();
-        let connected = matches!(self.hermes.status, Some(Status::Connected(_)));
         let status_dot_color = match &self.hermes.status {
             Some(Status::Connected(_)) => theme.success,
             Some(Status::Connecting) => theme.warn,
@@ -1451,23 +1442,10 @@ impl RootView {
 
         let filtered = hermes::filter_rows(&self.hermes.rows, &self.hermes.config.source_filter);
         let sessions_body = if filtered.is_empty() {
-            let msg = if !connected {
-                "接続するとセッションが出る"
-            } else if !self.hermes.rows.is_empty() && active_filter != "all" {
-                "この経路のセッションなし"
-            } else {
-                "セッションなし"
-            };
             div()
                 .flex()
                 .flex_col()
                 .gap_2()
-                .child(
-                    div()
-                        .text_size(crate::theme::TEXT_XS)
-                        .text_color(rgb(theme.fg[1]))
-                        .child(msg),
-                )
                 .child(
                     div()
                         .flex()
@@ -1795,7 +1773,7 @@ impl RootView {
 
 fn activity_label(at: u64) -> String {
     if at == 0 {
-        return "時刻不明".into();
+        return String::new();
     }
     hisyocode_core::session::relative_time(at, crate::sidebar::now_ms())
 }

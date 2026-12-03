@@ -598,7 +598,7 @@ impl RootView {
                     .id("diff-error").tooltip(theme::tooltip(error.clone()))
                     .child("差分を読み込めませんでした")).into_any_element(),
             },
-            Some(Ok(files)) if files.is_empty() => crate::ui::empty_message(Some("変更なし".into()), theme).into_any_element(),
+            Some(Ok(files)) if files.is_empty() => crate::ui::empty_message(None, theme).into_any_element(),
             Some(Ok(_)) => list(self.project_git.list.0.clone(), cx.processor(|root, index, _, cx| {
                 let file = root.project_git.files.as_ref().and_then(|files| files.as_ref().ok())
                     .and_then(|files| files.get(index).map(|file| (file, files.len())));

@@ -447,7 +447,7 @@ pub(crate) fn display_groups(
                 shortcut: display_key(&keys),
                 keys,
                 command: None,
-                label: "割り当てなし".into(),
+                label: String::new(),
             });
     }
     groups

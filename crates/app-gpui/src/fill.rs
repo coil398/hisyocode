@@ -336,41 +336,38 @@ impl RootView {
 
     fn list_limit_fallbacks(&mut self) -> Result<(), String> {
         let rules = hisyocode_core::limit_fallback::list(&home());
-        let text = if rules.is_empty() {
-            "予備なし".into()
-        } else {
-            rules.into_iter()
-                .map(|rule| format!("{}: アカウント {} / モデル {}", rule.provider,
-                    rule.accounts.iter().map(|name| if name.is_empty() { "既定" } else { name.as_str() }).collect::<Vec<_>>().join(","),
-                    rule.models.join(",")))
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
+        if rules.is_empty() {
+            return Ok(());
+        }
+        let text = rules.into_iter()
+            .map(|rule| format!("{}: アカウント {} / モデル {}", rule.provider,
+                rule.accounts.iter().map(|name| if name.is_empty() { "既定" } else { name.as_str() }).collect::<Vec<_>>().join(","),
+                rule.models.join(",")))
+            .collect::<Vec<_>>()
+            .join("\n");
         self.fill.note(text);
         Ok(())
     }
 
     fn list_presets(&mut self) -> Result<(), String> {
         let list = hisyocode_core::presets::list(&home());
-        let text = if list.is_empty() {
-            "プリセットなし".into()
-        } else {
-            list.into_iter()
-                .map(|row| format!("{}: {} {}", row.name, row.model, row.cwd))
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
+        if list.is_empty() {
+            return Ok(());
+        }
+        let text = list.into_iter()
+            .map(|row| format!("{}: {} {}", row.name, row.model, row.cwd))
+            .collect::<Vec<_>>()
+            .join("\n");
         self.fill.note(text);
         Ok(())
     }
 
     fn list_recent_folders(&mut self) -> Result<(), String> {
         let folders = hisyocode_core::presets::recent_folders(&home());
-        let text = if folders.is_empty() {
-            "最近のフォルダなし".into()
-        } else {
-            folders.join("\n")
-        };
+        if folders.is_empty() {
+            return Ok(());
+        }
+        let text = folders.join("\n");
         self.fill.note(text);
         Ok(())
     }
@@ -418,10 +415,10 @@ impl RootView {
     fn report_defaults(&mut self, defaults: hisyocode_core::defaults::Defaults) -> Result<(), String> {
         self.fill.note(format!(
             "既定 · モデル {} / 思考量 {} / サービス区分 {} / 承認方法 {}",
-            empty_as_dash(self.models.display_name_for_id(&defaults.model)),
-            empty_as_dash(&defaults.effort),
-            empty_as_dash(&defaults.service_tier),
-            empty_as_dash(&defaults.permission)
+            self.models.display_name_for_id(&defaults.model),
+            defaults.effort,
+            defaults.service_tier,
+            defaults.permission
         ));
         Ok(())
     }
@@ -713,24 +710,23 @@ impl RootView {
     }
 
     fn report_instances(&mut self, store: hisyocode_core::instances::InstanceStore) -> Result<(), String> {
-        let text = if store.items.is_empty() {
-            "インスタンスなし".into()
-        } else {
-            store
-                .items
-                .iter()
-                .map(|item| {
-                    format!(
-                        "{} ({}) {} {}",
-                        item.label,
-                        item.provider,
-                        item.bin.as_deref().unwrap_or("（既定の実行ファイル）"),
-                        item.extra_args.join(" ")
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
+        if store.items.is_empty() {
+            return Ok(());
+        }
+        let text = store
+            .items
+            .iter()
+            .map(|item| {
+                format!(
+                    "{} ({}) {} {}",
+                    item.label,
+                    item.provider,
+                    item.bin.as_deref().unwrap_or("（既定の実行ファイル）"),
+                    item.extra_args.join(" ")
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
         self.fill.note(text);
         Ok(())
     }
@@ -770,14 +766,13 @@ impl RootView {
 
     fn list_acp_agents(&mut self) -> Result<(), String> {
         let agents = hisyocode_core::acp_agents::list(&home());
-        let text = if agents.is_empty() {
-            "登録なし".into()
-        } else {
-            agents.into_iter()
-                .map(|agent| format!("{}: {} {}", agent.id, agent.command, agent.args.join(" ")))
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
+        if agents.is_empty() {
+            return Ok(());
+        }
+        let text = agents.into_iter()
+            .map(|agent| format!("{}: {} {}", agent.id, agent.command, agent.args.join(" ")))
+            .collect::<Vec<_>>()
+            .join("\n");
         self.fill.note(text);
         Ok(())
     }
@@ -902,14 +897,13 @@ impl RootView {
 
     fn list_jobs(&mut self) -> Result<(), String> {
         let jobs = hisyocode_core::work::list();
-        let text = if jobs.is_empty() {
-            "ジョブなし".into()
-        } else {
-            jobs.into_iter()
-                .map(|job| format!("{}: {}", job.id, job.title))
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
+        if jobs.is_empty() {
+            return Ok(());
+        }
+        let text = jobs.into_iter()
+            .map(|job| format!("{}: {}", job.id, job.title))
+            .collect::<Vec<_>>()
+            .join("\n");
         self.fill.note(text);
         Ok(())
     }
@@ -1035,10 +1029,6 @@ impl RootView {
     fn refresh_git_status_pub(&mut self) {
         self.refresh_git_status();
     }
-}
-
-fn empty_as_dash(value: &str) -> &str {
-    if value.trim().is_empty() { "（なし）" } else { value }
 }
 
 pub(crate) fn selected_plan_steps(session: &Session) -> Vec<PlanStep> {

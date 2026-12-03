@@ -1044,9 +1044,9 @@ pub(super) fn amount(totals: &Totals, exact: bool) -> String {
 fn cost_note(totals: &Totals) -> Option<String> {
     let estimate = totals.tier_note().or(totals.estimated.then_some("概算"));
     match (estimate, totals.unpriced && totals.cost.is_some()) {
-        (Some(estimate), true) => Some(format!("{estimate} · 一部不明")),
+        (Some(estimate), true) => Some(estimate.into()),
         (Some(estimate), false) => Some(estimate.into()),
-        (None, true) => Some("一部不明".into()),
+        (None, true) => None,
         (None, false) => None,
     }
 }

@@ -695,14 +695,8 @@ fn usage_text(usage: Usage, detail: bool) -> String {
         usage.memory.map(memory),
         usage
             .gpu
-            .map(|value| format!("GPU {}", percentage(value)))
-            .or_else(|| detail.then(|| "GPU なし".into())),
-        detail.then(|| {
-            usage.gpu_memory.map_or_else(
-                || "VRAM なし".into(),
-                |value| format!("VRAM {}", memory(value)),
-            )
-        }),
+            .map(|value| format!("GPU {}", percentage(value))),
+        usage.gpu_memory.filter(|_| detail).map(|value| format!("VRAM {}", memory(value))),
         usage
             .private_memory
             .filter(|_| detail)
@@ -979,7 +973,7 @@ mod tests {
 
     #[test]
     fn resources_distinguish_unavailable_gpu_from_measured_zero() {
-        assert_eq!(usage_text(Usage::default(), true), "GPU なし · VRAM なし");
+        assert_eq!(usage_text(Usage::default(), true), "");
         let zero = Usage {
             gpu: Some(0.),
             gpu_memory: Some(0),

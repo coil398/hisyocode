@@ -242,10 +242,10 @@ impl AgentClient for LocalAgent {
     }
 }
 
-/// 利用上限の表示。イベントが来るまでは「不明」。
+/// 利用上限の表示。イベントが来るまでは空。
 pub fn usage_label(state: &UsageState) -> String {
     match state {
-        UsageState::Unknown => "不明".to_string(),
+        UsageState::Unknown => String::new(),
         UsageState::Known { snapshot, .. } => {
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -256,11 +256,7 @@ pub fn usage_label(state: &UsageState) -> String {
                 parts.push(plan.to_string());
             }
             parts.extend(snapshot.windows.iter().map(|window| hisyocode_core::usage::window_summary(window, now)));
-            if parts.is_empty() {
-                "不明".to_string()
-            } else {
-                parts.join(" ")
-            }
+            parts.join(" ")
         }
     }
 }
@@ -272,6 +268,8 @@ pub fn usage_line(provider: &ProviderId, account: Option<&str>, state: &UsageSta
         Some(account) => format!("{provider} · {account} {usage}"),
         None => format!("{provider} {usage}"),
     }
+    .trim_end()
+    .to_owned()
 }
 
 pub fn context_window_max(context: Option<&ContextWindow>, model: Option<&str>) -> Option<u64> {
@@ -1171,11 +1169,11 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn usage_unknown_is_fumei() {
-        assert_eq!(usage_label(&UsageState::Unknown), "不明");
+    fn usage_unknown_is_empty() {
+        assert_eq!(usage_label(&UsageState::Unknown), "");
         assert_eq!(
             usage_line(&ProviderId("fake".into()), None, &UsageState::Unknown),
-            "fake 不明"
+            "fake"
         );
     }
 
@@ -1226,7 +1224,7 @@ pub(crate) mod tests {
     #[test]
     fn start_send_approve_stop_and_usage() {
         let mut panel = ready_panel();
-        assert_eq!(panel.usage_lines(), ["fake 不明".to_string()]);
+        assert_eq!(panel.usage_lines(), ["fake".to_string()]);
         let thread_id = panel.start().expect("start");
         assert!(thread_id.0.starts_with("h-"));
         let row = wait_native(&mut panel);

@@ -2876,10 +2876,10 @@ impl RootView {
             let (detail, can_remove) = match status {
                 Ok(Some(status)) => {
                     let branch = status.branch.as_deref().unwrap_or("detached HEAD");
-                    let changed = if status.dirty { "未コミットのファイルあり" } else { "変更なし" };
+                    let changed = if status.dirty { "\n未コミットのファイルあり" } else { "" };
                     let in_use = Self::child_worktree_in_use(&supervisor, &project);
                     let busy = if in_use { "\nエージェントが作業中" } else { "" };
-                    (format!("{path}\nブランチ {branch}\n{changed}{busy}"), !status.dirty && !in_use)
+                    (format!("{path}\nブランチ {branch}{changed}{busy}"), !status.dirty && !in_use)
                 }
                 Ok(None) => (format!("{path}\nフォルダが見つからない"), false),
                 Err(()) => (format!("{path}\n状態を確認できない"), false),
@@ -5907,7 +5907,7 @@ impl RootView {
             let threads = hisyocode_core::pr_open::review_threads(&cwd, status.number)?;
             let text = if threads.is_empty() { "未解決の指摘がありません".into() } else {
                 threads.iter().enumerate().map(|(i, thread)| {
-                    let line = thread.line.map(|n| n.to_string()).unwrap_or_else(|| "行不明".into());
+                    let line = thread.line.map(|n| n.to_string()).unwrap_or_default();
                     let comment = thread.comments.last().map(|(author, body)| format!("@{author}: {body}")).unwrap_or_default();
                     format!("{}. {}:{line}\n{comment}", i + 1, thread.path)
                 }).collect::<Vec<_>>().join("\n\n")

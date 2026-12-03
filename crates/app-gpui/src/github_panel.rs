@@ -1956,7 +1956,7 @@ impl RootView {
             Data::JobLog(lines) => {
                 let page = self.github.job_log.as_ref().map_or(0, |job| job.page);
                 if lines.is_empty() {
-                    message("ログなし", theme)
+                    message("", theme)
                 } else {
                     let text = lines[job_log_range(page, lines.len())].join("\n");
                     session_list::stacked_text(&text, theme, None)
@@ -2733,7 +2733,6 @@ fn run_state(status: &str, conclusion: &str) -> (&'static str, CheckState) {
             "timed_out" => ("タイムアウト", CheckState::Failed),
             "cancelled" => ("キャンセル", CheckState::Skipped),
             "skipped" => ("スキップ", CheckState::Skipped),
-            "neutral" => ("判定なし", CheckState::Skipped),
             "" => ("完了", CheckState::Skipped),
             _ => ("完了", CheckState::Skipped),
         },
