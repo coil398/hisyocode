@@ -774,10 +774,11 @@ impl RemoteAgent {
     }
 
     /// つないだ PC の hisyocode のバージョンと、アプリ内で更新できるか。
-    pub(crate) fn app_version(&self) -> Result<(String, bool), String> {
+    pub(crate) fn app_version(&self) -> Result<(String, bool, Option<String>), String> {
         let value: Value = self.call("app.version", json!({}))?;
         let version = value.get("version").and_then(Value::as_str).map(str::to_owned).ok_or("バージョンが届かない")?;
-        Ok((version, value.get("updatable").and_then(Value::as_bool).unwrap_or(false)))
+        let error = value.get("updateError").and_then(Value::as_str).map(str::to_owned);
+        Ok((version, value.get("updatable").and_then(Value::as_bool).unwrap_or(false), error))
     }
 
     /// つないだ PC の更新を始める。更新があれば新しいバージョンを返す。
@@ -1034,6 +1035,8 @@ pub(crate) struct RemotePanel {
     next_poll_ms: u64,
     pub(crate) app_version: Option<(String, bool)>,
     pub(crate) updating: Option<Instant>,
+    pub(crate) update_error: Option<String>,
+    next_version_ms: u64,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -1280,6 +1283,7 @@ impl RemoteHistory {
 pub(crate) struct RemotePoll {
     agent: RemoteAgent,
     catalog: bool,
+    version: bool,
     reconnect: bool,
     models: Option<(Option<u64>, bool)>,
     pub remote_id: String,
@@ -1288,7 +1292,7 @@ pub(crate) struct RemotePoll {
 }
 
 pub(crate) struct RemoteSnapshot {
-    app_version: Option<(String, bool)>,
+    app_version: Option<(String, bool, Option<String>)>,
     catalog: Option<(Vec<ProviderInfo>, Vec<Location>)>,
     models: Option<Result<Option<ModelCatalog>, String>>,
     history: RemoteHistoryDiff,
@@ -1321,7 +1325,7 @@ impl RemotePoll {
             self.agent.call("agent.models", json!({ "after": after, "refresh": refresh }))
         });
         let usage = self.agent.usage().ok();
-        let app_version = self.catalog.then(|| self.agent.app_version().ok()).flatten();
+        let app_version = self.version.then(|| self.agent.app_version().ok()).flatten();
         Ok(RemoteSnapshot {
             app_version,
             catalog,
@@ -1361,6 +1365,8 @@ impl RemotePanel {
             next_poll_ms: 0,
             app_version: None,
             updating: None,
+            update_error: None,
+            next_version_ms: 0,
         }
     }
 
@@ -1480,10 +1486,15 @@ impl RemotePanel {
         self.refreshing = true;
         self.next_poll_ms = now + 1_000;
         let catalog = self.panel.locations.is_empty() || !self.connected();
+        let version = catalog || self.is_updating() || now >= self.next_version_ms;
+        if version {
+            self.next_version_ms = now + 120_000;
+        }
         let refresh = std::mem::take(&mut self.refresh_models);
         Some(RemotePoll {
             agent: self.agent(),
             catalog,
+            version,
             reconnect: !self.connected(),
             models: (models_needed || refresh).then_some((
                 (!catalog && self.models.revision != 0).then_some(self.models.revision),
@@ -1552,9 +1563,15 @@ impl RemotePanel {
         if let Some(usage) = snapshot.usage {
             self.panel.usage = usage;
         }
-        if snapshot.app_version.is_some() {
-            self.app_version = snapshot.app_version;
-            self.updating = None;
+        if let Some((version, updatable, error)) = snapshot.app_version {
+            if self.is_updating() {
+                let unchanged = self.app_version.as_ref().is_some_and(|(old, _)| *old == version);
+                if !unchanged || error.is_some() {
+                    self.updating = None;
+                    self.update_error = error;
+                }
+            }
+            self.app_version = Some((version, updatable));
         }
         if !snapshot.history.removed.is_empty() {
             self.port_forwards.lock().unwrap().retain(|(thread, _), _| !snapshot.history.removed.contains(thread));

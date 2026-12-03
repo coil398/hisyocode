@@ -3898,7 +3898,12 @@ impl RootView {
                         if let Some(panel) = root.remotes.iter_mut().find(|panel| panel.remote.id == id) {
                             let initial = !panel.has_history;
                             let activity = result.as_ref().map(|snapshot| panel.unread_activity(snapshot)).unwrap_or_default();
-                            if panel.finish_poll(generation, result, now, notify) {
+                            let finished = panel.finish_poll(generation, result, now, notify);
+                            let update_error = panel.update_error.take();
+                            if update_error.is_some() {
+                                root.last_error = update_error;
+                            }
+                            if finished {
                                 root.observe_thread_activity(activity, initial, cx);
                                 cx.notify();
                             }

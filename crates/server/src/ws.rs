@@ -1185,6 +1185,9 @@ fn on_text<I, B: Backend + 'static>(
             error: Some("read only".into()),
         };
     }
+    if request.method == "app.update" {
+        return crate::app_update(request.id);
+    }
     call_loopback(shared, request)
 }
 

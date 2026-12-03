@@ -235,6 +235,7 @@ impl<B: Backend> Loopback<B> {
             "app.version" => json_ok(id, serde_json::json!({
                 "version": hisyocode_core::version(),
                 "updatable": hisyocode_core::release_update::supported() && !hisyocode_core::release_update::development(),
+                "updateError": UPDATE_ERROR.lock().unwrap().clone(),
             })),
             "app.update" => app_update(id),
             _ => fail(id, "unknown method"),
@@ -636,8 +637,11 @@ fn capabilities(id: String) -> RpcResponse {
 
 /// このアプリの更新を確認し、あれば入れ替えて再起動する。入れ替えは応答のあとも続く。
 /// 確認は通信を待つので、RPC の worker ではなく接続ごとのスレッドから呼ぶ。
+static UPDATE_ERROR: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
 pub(crate) fn app_update(id: String) -> RpcResponse {
     use hisyocode_core::release_update;
+    *UPDATE_ERROR.lock().unwrap() = None;
     if release_update::development() {
         return fail(id, release_update::UNSUPPORTED);
     }
@@ -652,6 +656,7 @@ pub(crate) fn app_update(id: String) -> RpcResponse {
             std::thread::spawn(move || {
                 if let Err(error) = release_update::install(&release, |_| {}) {
                     hisyocode_core::dlog::err("app.update", &error);
+                    *UPDATE_ERROR.lock().unwrap() = Some(error);
                 }
             });
             json_ok(id, serde_json::json!({ "version": version }))
