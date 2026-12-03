@@ -257,11 +257,11 @@ impl RootView {
             root.sidebar_menu = (root.sidebar_menu != Some(SidebarMenu::Sort)).then_some(SidebarMenu::Sort);
             cx.notify();
         });
-        let filter_button = ui::icon_button(
-            "sidebar-filter-menu", Icon::ListFilter, "絞り込み", ButtonVariant::Ghost,
+        let filter_button = ui::trigger_icon_button(
+            "sidebar-filter-menu", Icon::ListFilter, "絞り込み",
             menu == Some(SidebarMenu::Filter) || filter.project.is_some() || filter.agent.is_some()
                 || filter.host.is_some() || filter.status.is_some() || filter.label.is_some(),
-            true, theme,
+            theme,
         )
             .debug_selector(|| "sidebar-filter-menu".into())
             .relative()
@@ -271,9 +271,9 @@ impl RootView {
                 self.sidebar_filter_menu(choices, theme, cx),
                 None,
             )));
-        let sort_button = ui::icon_button(
-            "sidebar-sort-menu", Icon::ArrowUpDown, self.fill.sidebar.sort.label(), ButtonVariant::Ghost,
-            menu == Some(SidebarMenu::Sort), true, theme,
+        let sort_button = ui::trigger_icon_button(
+            "sidebar-sort-menu", Icon::ArrowUpDown, self.fill.sidebar.sort.label(),
+            menu == Some(SidebarMenu::Sort), theme,
         )
             .debug_selector(|| "sidebar-sort-menu".into())
             .relative()

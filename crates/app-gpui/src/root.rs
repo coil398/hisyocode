@@ -9669,8 +9669,11 @@ impl Render for RootView {
         crate::theme::set_open_triggers(cx, [
             (self.thread_info_open, "thread-info"),
             (self.composer_menu == Some(ComposerMenu::Model), "composer-model"),
+            (matches!(self.composer_menu, Some(ComposerMenu::Approval | ComposerMenu::Overflow)), "composer-approval"),
             (self.right_panel.overflow_open, "right-panel-more"),
             (self.terminal_menu_open(), "terminal-menu"),
+            (self.sidebar_menu == Some(SidebarMenu::Filter), "sidebar-filter-menu"),
+            (self.sidebar_menu == Some(SidebarMenu::Sort), "sidebar-sort-menu"),
         ].into_iter().filter_map(|(open, id)| open.then_some(id)).collect());
         if hide_hover {
             self.resources.close_card();
@@ -9862,6 +9865,11 @@ impl Render for RootView {
                 }
                 if event.keystroke.key == "escape" && this.right_panel.overflow_open {
                     this.right_panel.overflow_open = false;
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                if event.keystroke.key == "escape" && this.sidebar_menu.take().is_some() {
                     cx.stop_propagation();
                     cx.notify();
                     return;
@@ -10066,6 +10074,13 @@ impl Render for RootView {
                     div().id("right-panel-more-backdrop").absolute().inset_0().occlude()
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.right_panel.overflow_open = false;
+                            cx.notify();
+                        })),
+                ))
+                .when(self.sidebar_menu.is_some(), |root| root.child(
+                    div().id("sidebar-menu-backdrop").absolute().inset_0().occlude()
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.sidebar_menu = None;
                             cx.notify();
                         })),
                 ))

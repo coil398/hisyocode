@@ -317,7 +317,7 @@ impl RootView {
         let provider = parts.next().ok_or("プロバイダーがありません")?;
         let mut rule = hisyocode_core::limit_fallback::Rule { provider: provider.into(), ..Default::default() };
         for part in parts {
-            let (key, value) = part.split_once('=').ok_or("形式は key=value")?;
+            let (key, value) = part.split_once('=').ok_or("key=value の形で入力してください")?;
             let values = value.split(',').map(str::trim).filter(|item| !item.is_empty());
             match key {
                 "accounts" => rule.accounts = values.map(|name| if name == "既定" { String::new() } else { name.into() }).collect(),
@@ -739,7 +739,7 @@ impl RootView {
         } else {
             let mut agent = hisyocode_core::acp_agents::AcpAgent { id: String::new(), label: String::new(), command: String::new(), args: Vec::new() };
             for part in raw.split_whitespace() {
-                let (key, value) = part.split_once('=').ok_or("形式は key=value")?;
+                let (key, value) = part.split_once('=').ok_or("key=value の形で入力してください")?;
                 match key {
                     "id" => agent.id = value.into(),
                     "label" => agent.label = value.into(),
@@ -752,7 +752,7 @@ impl RootView {
         };
         let label = if agent.label.is_empty() { agent.id.clone() } else { agent.label.clone() };
         hisyocode_core::acp_agents::upsert(&home(), agent)?;
-        self.fill.note(format!("{label} を登録しました（再起動後に反映）"));
+        self.fill.note(format!("{label} を登録しました。アプリを再起動してください"));
         Ok(())
     }
 
@@ -787,7 +787,7 @@ impl RootView {
         let mut extra_env = Vec::new();
         for part in raw.split_whitespace() {
             let Some((key, value)) = part.split_once('=') else {
-                return Err("形式は key=value".into());
+                return Err("key=value の形で入力してください".into());
             };
             match key {
                 "id" => id = value.into(),

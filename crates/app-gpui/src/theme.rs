@@ -373,7 +373,7 @@ impl Theme {
             ("実行中", self.success),
             ("要確認", self.warn),
             ("エラー", self.danger),
-            ("応答待ち", self.info),
+            ("応答中", self.info),
             ("待機", self.idle),
             ("完了", self.done),
         ];

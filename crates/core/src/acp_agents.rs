@@ -55,7 +55,7 @@ pub fn upsert(home: &Path, mut agent: AcpAgent) -> Result<Vec<AcpAgent>, String>
     agent.id = agent.id.trim().to_owned();
     agent.command = agent.command.trim().to_owned();
     if agent.id.is_empty() || !agent.id.chars().all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-') {
-        return Err("名前は半角の小文字・数字・ハイフンで入力".into());
+        return Err("名前は半角の小文字・数字・ハイフンで入力してください".into());
     }
     if crate::provider_login::from_name(&agent.id).is_some() {
         return Err("この名前はすでに使われています".into());

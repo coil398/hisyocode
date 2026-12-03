@@ -1191,7 +1191,7 @@ fn safe_branch(name: &str) -> String {
 pub fn resolve_start(project: &ProjectDirectory, text: &str) -> Result<String, String> {
     let text = text.trim();
     if text.is_empty() || text.starts_with('-') {
-        return Err("起点を入力".into());
+        return Err("起点を入力してください".into());
     }
     project_git::git(project, &["rev-parse", "--verify", "--quiet", &format!("{text}^{{commit}}")])
         .map(|_| text.to_owned())

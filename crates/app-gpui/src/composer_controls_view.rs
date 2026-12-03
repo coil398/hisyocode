@@ -473,11 +473,11 @@ impl RootView {
             .relative()
             .flex_shrink_0()
             .child(
-                icon_button(
+                crate::ui::trigger_icon_button(
                     "composer-approval",
                     glyph,
                     format!("承認方法 · {label}\n{}", permission_description(provider, &permission)),
-                    ButtonVariant::Ghost, self.composer_menu == Some(menu), true, theme,
+                    self.composer_menu == Some(menu), theme,
                 )
                 .debug_selector(|| "composer-approval".into())
                 .when(show_label, |button| button.w_auto().min_w_0().px(SP_2)

@@ -421,7 +421,7 @@ impl RootView {
             Some(Err(error)) => div().p(theme::SP_3).child(ui::error_banner_shell(theme)
                 .id("history-error").tooltip(theme::tooltip(error.clone()))
                 .child("履歴を読み込めません")).into_any_element(),
-            Some(Ok(commits)) if commits.is_empty() => ui::empty_message(Some("コミットがありません".into()), theme).into_any_element(),
+            Some(Ok(commits)) if commits.is_empty() => ui::empty_message(None, theme).into_any_element(),
             Some(Ok(commits)) => div().id("history-list").flex_1().min_h_0().overflow_y_scroll()
                 .track_scroll(&flow.history_scroll)
                 .children(flow.opened.as_deref().filter(|sha| !commits.iter().any(|commit| commit.sha == *sha))

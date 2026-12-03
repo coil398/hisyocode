@@ -4,7 +4,7 @@ use gpui::prelude::*;
 use gpui::{div, rgb, AnyElement, ClickEvent, Context, Div, FontWeight};
 use hisyocode_core::github::{self, Data, ProjectBoard, ProjectItem, Query, Repository, StatusOption};
 
-use super::github_panel::{actions, message};
+use super::github_panel::actions;
 use super::{RootView, Theme};
 use crate::{
     theme,
@@ -121,7 +121,6 @@ impl RootView {
             .pt(theme::SP_1)
             .pb(theme::SP_4)
             .child(ui::section_heading(board.title.clone(), theme))
-            .when(board.items.is_empty(), |panel| panel.child(message("カードがありません", theme)))
             .children(groups.into_iter().map(|(name, _, items)| {
                 let cards: Vec<AnyElement> = items
                     .into_iter()
