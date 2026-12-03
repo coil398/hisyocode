@@ -329,15 +329,15 @@ impl NativePlugin for NotionPlugin {
             ));
         } else {
             let setup_open = root.settings.menu.as_deref() == Some("notion-settings");
-            let setup = crate::ui::button_shell(
+            let setup = crate::ui::compact_button(
                 "notion-settings",
-                crate::ui::ButtonVariant::Ghost,
+                "設定方法",
+                crate::ui::ButtonVariant::Secondary,
                 setup_open,
                 true,
                 theme,
             )
             .relative()
-            .child("設定方法")
             .debug_selector(|| "notion-settings".into())
             .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
                 root.settings.menu = if root.settings.menu.as_deref() == Some("notion-settings") {

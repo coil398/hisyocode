@@ -1,21 +1,27 @@
-//! 右下のサイドセッション。好きな AI で本物のスレッドを立て、小窓のまま話す。
+//! 会話の右に並ぶサイドセッションの列。好きな AI で本物のスレッドを立てて話す。
 
 use hisyocode_core::agent::{Availability, StartParams};
 use hisyocode_core::model_catalog::{Model, ModelState};
 use std::path::PathBuf;
 
-use gpui::Pixels;
 use hisyocode_core::session::PermissionMode;
 
 use super::*;
 
-const PANEL_W: f32 = 420.;
-const PANEL_MAX_H: f32 = 600.;
-const LAUNCHER: f32 = 44.;
+/// 会話の右に並べる列の幅。
+pub(super) const SIDE_W: f32 = 360.;
 /// 一度に添える会話の上限。新しい発言から数える。
 const WATCH_BUDGET: usize = 24 * 1024;
 const CONTEXT_OPEN: &str = "<hisyocode-session-context";
 const CONTEXT_CLOSE: &str = "</hisyocode-session-context>";
+
+/// 思考量の表示。共通の段階は日本語、プロバイダー固有の値はモデルの表示名。
+fn side_effort_label(model: &Model, id: &str) -> String {
+    match crate::root::composer_controls::parse_reasoning_effort(id.to_owned()) {
+        hisyocode_core::session::ReasoningEffort::Other(_) => model.effort_label(id).to_owned(),
+        known => crate::composer::effort_label(&known),
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SideMenu {
@@ -502,43 +508,33 @@ impl RootView {
         }
     }
 
-    pub(super) fn render_side_session(&self, viewport: gpui::Size<Pixels>, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
+    /// 列として出すのは設定・使用量の画面を除く。
+    pub(super) fn side_session_shown(&self) -> bool {
+        self.side.open && !self.settings.open && !self.usage_page.open
+    }
+
+    pub(super) fn render_side_toggle(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let theme = Theme::current();
-        if self.settings.open || self.usage_page.open {
-            return Vec::new();
-        }
-        let launcher = crate::ui::floating_surface(div()).id("side-session-launcher")
+        let open = self.side.open;
+        icon_button("side-session-launcher", Icon::MessageCircle,
+            if open { "サイドセッションをしまう" } else { "サイドセッション" },
+            ButtonVariant::Ghost, open, true, theme)
             .debug_selector(|| "side-session-launcher".into())
-            .absolute().right(crate::theme::SP_4).bottom(crate::theme::SP_4)
-            .size(px(LAUNCHER)).rounded_full().occlude().cursor_pointer()
-            .flex().items_center().justify_center()
-            .bg(rgb(theme.accent))
-            .hover(move |style| style.opacity(0.9))
-            .tooltip(crate::theme::tooltip(if self.side.open { "サイドセッションをしまう" } else { "サイドセッション" }))
-            .child(icon(if self.side.open { Icon::X } else { Icon::MessageCircle }, px(20.), theme.on_accent))
             .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
                 root.toggle_side_session();
                 root.ensure_focus(cx).focus(window);
                 cx.notify();
-            }));
-        let mut layers = Vec::new();
-        if self.side.open {
-            let height = (viewport.height - px(LAUNCHER + 48.)).min(px(PANEL_MAX_H)).max(px(240.));
-            let width = (viewport.width - px(32.)).min(px(PANEL_W));
-            layers.push(div().absolute().right(crate::theme::SP_4).bottom(px(LAUNCHER + 24.))
-                .child(crate::ui::surface_motion("side-session-motion",
-                    self.render_side_panel(width, height, theme, cx), crate::theme::MOTION_BASE, crate::theme::MOTION_SHIFT))
-                .into_any_element());
-        }
-        layers.push(launcher.into_any_element());
-        layers
+            }))
+            .into_any_element()
     }
 
-    fn render_side_panel(&self, width: Pixels, height: Pixels, theme: Theme, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+    pub(super) fn render_side_panel(&self, width: f32, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let theme = Theme::current();
         let has_thread = self.side.thread.is_some();
         let place = self.side_place().0;
         let folder = place.file_name().and_then(|part| part.to_str()).unwrap_or_default().to_owned();
-        let header = div().flex().items_center().gap(crate::theme::SP_1).px(crate::theme::SP_3).py(crate::theme::SP_2)
+        let header = div().flex().items_center().flex_shrink_0().h(crate::theme::TOPBAR_H)
+            .gap(crate::theme::SP_1).px(crate::theme::SP_3)
             .border_b_1().border_color(rgb(theme.line))
             .child(crate::theme::single_line("サイドセッション").flex_1().min_w_0()
                 .text_size(crate::theme::TEXT_SM).font_weight(gpui::FontWeight::MEDIUM))
@@ -565,17 +561,22 @@ impl RootView {
                     cx.notify();
                 })));
         let providers = self.side_providers();
-        let chips = div().id("side-session-providers").flex().flex_wrap().gap(crate::theme::SP_1)
+        let chips = div().id("side-session-providers").flex().gap(crate::theme::SP_1).overflow_hidden()
             .px(crate::theme::SP_3).py(crate::theme::SP_2)
             .when(providers.is_empty(), |row| row.child(div().text_size(crate::theme::TEXT_XS)
                 .text_color(rgb(theme.fg[1])).child("使える AI がありません")))
             .children(providers.into_iter().map(|provider| {
                 let selected = self.side.provider.as_ref() == Some(&provider);
                 let id = provider.0.clone();
+                let logo = crate::ui::provider_logo(&id, px(14.));
+                let named = selected || logo.is_none();
+                let label = crate::live::provider_label(&id).to_owned();
                 crate::ui::button_shell(SharedString::from(format!("side-provider-{id}")), ButtonVariant::Secondary, selected, true, theme)
                     .h(crate::theme::CONTROL_SM_H).px(crate::theme::SP_2).text_size(crate::theme::TEXT_XS)
-                    .children(crate::ui::provider_logo(&id, px(14.)))
-                    .child(crate::theme::single_line(crate::live::provider_label(&id).to_owned()).text_size(crate::theme::TEXT_XS))
+                    .flex_shrink_0()
+                    .tooltip(crate::theme::tooltip(label.clone()))
+                    .children(logo)
+                    .when(named, |chip| chip.child(crate::theme::single_line(label.to_owned()).text_size(crate::theme::TEXT_XS)))
                     .on_click(cx.listener(move |root, _: &ClickEvent, window, cx| {
                         root.choose_side_provider(provider.clone());
                         root.ensure_focus(cx).focus(window);
@@ -603,8 +604,10 @@ impl RootView {
                     cx.notify();
                 })),
         );
-        crate::ui::popover_surface(theme).w(width).h(height).flex().flex_col().overflow_hidden()
-            .id("side-session-panel").debug_selector(|| "side-session-panel".into())
+        div().id("side-session-panel").debug_selector(|| "side-session-panel".into())
+            .relative().w(px(width)).h_full().min_h_0().flex_shrink_0().flex().flex_col()
+            .bg(rgb(theme.bg[0])).text_color(rgb(theme.fg[0])).occlude()
+            .child(div().absolute().left_0().top_0().bottom_0().w(px(1.)).bg(rgb(theme.line)))
             .child(header)
             .child(chips)
             .child(controls)
@@ -627,10 +630,10 @@ impl RootView {
         div().id("side-session-watch").debug_selector(|| "side-session-watch".into())
             .flex().items_center().gap(crate::theme::SP_2).px(crate::theme::SP_3).pb(crate::theme::SP_2)
             .cursor_pointer()
-            .child(crate::ui::toggle_switch("side-watch-switch", "開いているセッションを見る", on, theme))
             .child(crate::theme::single_line("開いているセッションを見る").flex_shrink_0().text_size(crate::theme::TEXT_XS))
             .child(crate::theme::single_line(detail).flex_1().min_w_0()
                 .text_size(crate::theme::TEXT_XS).text_color(rgb(theme.fg[1])))
+            .child(crate::ui::toggle_switch("side-watch-switch", "開いているセッションを見る", on, theme))
             .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
                 root.toggle_side_watch();
                 root.ensure_focus(cx).focus(window);
@@ -643,7 +646,7 @@ impl RootView {
         let (_, location) = self.side_place();
         let values = self.side_values(provider, &location);
         let catalog = self.models.get(provider.as_str(), &location);
-        let mut row = div().flex().gap(crate::theme::SP_1).px(crate::theme::SP_3).pb(crate::theme::SP_1);
+        let mut row = div().flex().flex_wrap().gap(crate::theme::SP_1).px(crate::theme::SP_3).pb(crate::theme::SP_1);
 
         let model_label = values.model.as_ref().map(|model| model.display_name().to_owned())
             .or_else(|| values.model_id.clone()).unwrap_or_else(|| "モデル".into());
@@ -693,10 +696,10 @@ impl RootView {
 
         if let Some(model) = values.model.as_ref().filter(|model| !model.efforts.is_empty()) {
             let effort_id = values.effort.clone().unwrap_or_default();
-            let effort_label = if effort_id.is_empty() { "思考量".into() } else { model.effort_label(&effort_id).to_owned() };
+            let effort_label = if effort_id.is_empty() { "思考量".into() } else { side_effort_label(model, &effort_id) };
             let effort_rows = model.efforts.iter().enumerate().map(|(index, effort)| {
                 let effort = effort.clone();
-                let label = model.effort_label(&effort).to_owned();
+                let label = side_effort_label(model, &effort);
                 crate::ui::menu_row(("side-effort", index), None, label, effort == effort_id, true, theme)
                     .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
                         root.set_side_effort(effort.clone());
@@ -790,7 +793,7 @@ impl RootView {
                             column = column.child(div().flex().justify_end().child(note(label)));
                         }
                         column = column.child(div().flex().justify_end().child(
-                            div().max_w(px(PANEL_W * 0.8)).px(crate::theme::SP_2_5).py(crate::theme::SP_1_5)
+                            div().max_w(px(SIDE_W * 0.8)).px(crate::theme::SP_2_5).py(crate::theme::SP_1_5)
                                 .rounded(crate::theme::R_MD).bg(rgb(theme.bg[2])).child(text.to_owned())));
                     }
                     TurnItem::AssistantMessage { text } => {
@@ -1019,17 +1022,18 @@ mod tests {
     }
 
     #[gpui::test]
-    fn launcher_opens_the_floating_panel(cx: &mut gpui::TestAppContext) {
+    fn side_panel_flows_beside_the_conversation_and_folds_the_right_panel(cx: &mut gpui::TestAppContext) {
         let (view, cx) = cx.add_window_view(|_, _| fake_root());
-        cx.simulate_resize(gpui::size(px(1200.), px(800.)));
+        cx.simulate_resize(gpui::size(px(900.), px(800.)));
+        view.update(cx, |root, cx| {
+            root.toggle_side_session();
+            cx.notify();
+        });
         cx.update(crate::ui_diagnostics::draw_for_bounds);
-        let launcher = cx.debug_bounds("side-session-launcher").expect("launcher drawn");
-        assert!(launcher.origin.x > px(1100.) && launcher.origin.y > px(700.), "{launcher:?}");
-        assert!(cx.debug_bounds("side-session-panel").is_none());
-        cx.simulate_click(launcher.center(), gpui::Modifiers::none());
-        cx.update(crate::ui_diagnostics::draw_for_bounds);
-        assert!(view.read_with(cx, |root, _| root.side.open));
+        let widths = cx.update(|window, cx| view.read(cx).window_widths(window));
+        assert!(widths.side > 0. && widths.panel == 0.);
+        assert!(widths.conversation >= 300., "{}", widths.conversation);
         let panel = cx.debug_bounds("side-session-panel").expect("panel drawn");
-        assert!(panel.right() <= px(1200.) && panel.bottom() < launcher.top(), "{panel:?}");
+        assert!(panel.right() <= px(900.), "{panel:?}");
     }
 }

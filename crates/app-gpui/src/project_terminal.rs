@@ -866,7 +866,7 @@ impl RootView {
         let fullscreen = self.fullscreen_terminal();
         let viewport_height = window.viewport_size().height;
         let widths = self.window_widths(window);
-        let drawer_width = px(widths.conversation + widths.panel);
+        let drawer_width = px(widths.available - widths.sidebar);
         let key = self.terminal_tab_project().expect("visible terminal").map(|project| project.key());
         let drag_key = key.clone();
         let height = panel.prefs.height.clamp(MIN_HEIGHT, max_height(window));

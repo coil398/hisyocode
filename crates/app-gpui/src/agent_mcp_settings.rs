@@ -127,8 +127,7 @@ pub(crate) fn element(root: &RootView, theme: Theme, cx: &mut Context<RootView>)
                                             },
                                         )),
                                         theme,
-                                    )
-                                    .pl(crate::theme::SP_4),
+                                    ),
                                 )
                             });
                         Some(group.children(rows.cloned().map(|server| {

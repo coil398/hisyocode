@@ -372,13 +372,16 @@ impl RootView {
         } else {
             "右パネルを開く"
         };
-        icon_button("right-panel-toggle", Icon::PanelRight, label, ButtonVariant::Ghost, open, true, theme)
+        let toggle = icon_button("right-panel-toggle", Icon::PanelRight, label, ButtonVariant::Ghost, open, true, theme)
             .debug_selector(|| "right-panel-toggle".into())
             .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
                 root.toggle_right_panel();
                 root.ensure_focus(cx).focus(window);
                 cx.notify();
-            }))
+            }));
+        div().flex().items_center().gap(theme::SP_1)
+            .child(self.render_side_toggle(cx))
+            .child(toggle)
             .into_any_element()
     }
 

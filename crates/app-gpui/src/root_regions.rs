@@ -102,6 +102,10 @@ pub(super) struct WindowWidths {
     pub(super) sidebar: f32,
     pub(super) panel: f32,
     pub(super) full_panel: f32,
+    /// 右パネルを会話の上に重ねる（狭い窓）。
+    pub(super) panel_overlay: bool,
+    /// 会話の右に並べるサイドセッション列の幅。0 なら閉じている。
+    pub(super) side: f32,
     pub(super) conversation: f32,
     pub(super) content: f32,
 }
@@ -132,8 +136,22 @@ impl RootView {
         let available = f32::from(window.viewport_size().width.max(crate::theme::WIDE_W));
         let sidebar = self.sidebar_width(available);
         let chat = available - sidebar;
-        let panel = self.right_panel_width(chat);
-        let conversation = chat - panel;
+        let side_min = side_session::SIDE_W * 0.8;
+        let side = if self.side_session_shown() {
+            side_session::SIDE_W.min((chat - f32::from(crate::theme::SIDE_FLOW_MIN_W)).max(side_min)).min(chat * 0.9)
+        } else {
+            0.
+        };
+        let panel_overlay = available <= f32::from(crate::theme::NARROW_W);
+        let wanted_panel = self.right_panel_width(chat);
+        // サイドセッションを開いている間は、会話に最小幅を残せない右パネルを畳む。
+        let panel = if side > 0. && (panel_overlay || chat - wanted_panel - side < f32::from(crate::theme::SIDE_FLOW_MIN_W)) {
+            0.
+        } else {
+            wanted_panel
+        };
+        let flowing_panel = if panel_overlay { 0. } else { panel };
+        let conversation = chat - flowing_panel - side;
         let gutter = f32::from(crate::theme::SP_4) * 2.;
         let widest = match self.fill.prefs.chat_width {
             ChatWidth::Standard => f32::from(crate::theme::CHAT_W),
@@ -146,6 +164,8 @@ impl RootView {
             sidebar,
             panel,
             full_panel: self.right_panel_full_width(chat),
+            panel_overlay,
+            side,
             conversation,
             content,
         }

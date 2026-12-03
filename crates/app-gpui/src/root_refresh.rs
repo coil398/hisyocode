@@ -1222,7 +1222,12 @@ impl RootView {
                 if root.refresh.project_revision != project_revision {
                     frame.projects = std::mem::take(&mut root.refresh.frame.projects);
                 }
-                if frame.settings.request != root.settings_request() {
+                let current = root.settings_request();
+                let same_view = match (&frame.settings.request, &current) {
+                    (Some(loaded), Some(current)) => loaded.same_view(current),
+                    (loaded, current) => loaded == current,
+                };
+                if !same_view {
                     frame.settings = std::mem::take(&mut root.refresh.frame.settings);
                 }
                 let mut shared_changed = false;

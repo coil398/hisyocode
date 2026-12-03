@@ -149,6 +149,8 @@ pub struct Settings {
     link_url: Option<String>,
     port: Option<u16>,
     pub error: Option<String>,
+    pub listen_error: Option<String>,
+    phone_error: Option<String>,
     pub light: bool,
     theme_mode: ThemeMode,
     pub theme_preset: ThemePreset,
@@ -183,6 +185,7 @@ impl std::fmt::Debug for Settings {
             .field("addr", &self.addr)
             .field("link_url", &self.link_url.as_ref().map(|_| "[redacted]"))
             .field("error", &self.error)
+            .field("listen_error", &self.listen_error)
             .field("light", &self.light)
             .field("theme_preset", &self.theme_preset)
             .field("running", &self.server.is_some())
@@ -262,6 +265,8 @@ impl Settings {
             link_url: None,
             port: None,
             error: None,
+            listen_error: None,
+            phone_error: None,
             light: theme_mode == ThemeMode::Light,
             theme_mode,
             theme_preset,
@@ -440,7 +445,7 @@ impl Settings {
     pub(crate) fn restore_connection(&mut self, supervisor: Supervisor) {
         if self.connection.enabled {
             if let Err(error) = self.start(supervisor) {
-                self.error = Some(error);
+                self.listen_error = Some(error);
             }
         }
     }
@@ -507,6 +512,8 @@ impl Settings {
             }
         }).map_err(|error| error.to_string())?;
         self.error = None;
+        self.listen_error = None;
+        self.phone_error = None;
         self.status = "起動中…".into();
         self.server_transition = Some(ServerTransition::Starting { stop, serve, result });
         Ok(())
@@ -530,6 +537,8 @@ impl Settings {
             self.offer_own_mcp(started.port);
         }
         self.error = None;
+        self.listen_error = None;
+        self.phone_error = None;
         self.port = Some(started.port);
         self.lan_ips = started.ips;
         self.selected_lan = started.selected_lan;
@@ -593,8 +602,7 @@ impl Settings {
                         Err(error) => {
                             self.mcp.auth.clear_pending();
                             if error != "接続サーバーを停止しました" {
-                                self.phone_requested = false;
-                                self.error = Some(error);
+                                self.fail_listen(error);
                             }
                             self.finish_stop();
                         }
@@ -604,8 +612,7 @@ impl Settings {
                         Ok(started) => self.apply_started(started),
                         Err(error) => {
                             self.status = "停止中".into();
-                            self.phone_requested = false;
-                            self.error = Some(error);
+                            self.fail_listen(error);
                         }
                     }
                 }
@@ -631,12 +638,17 @@ impl Settings {
         }
     }
 
+    fn fail_listen(&mut self, error: String) {
+        self.phone_error = self.phone_requested.then(|| error.clone());
+        self.phone_requested = false;
+        self.listen_error = Some(error);
+    }
+
     fn finish_stop(&mut self) {
         self.status = "停止中".into();
         if let Some(supervisor) = self.restart_after_stop.take() {
             if let Err(error) = self.start(supervisor) {
-                self.phone_requested = false;
-                self.error = Some(error);
+                self.fail_listen(error);
             }
         }
     }
@@ -729,6 +741,8 @@ impl Settings {
         self.port = None;
         self.addr = None;
         self.error = None;
+        self.listen_error = None;
+        self.phone_error = None;
     }
 
     fn server_toggle_on(&self) -> bool {
@@ -1012,6 +1026,14 @@ pub(crate) struct PanelRequest {
     pub action_project: Option<hisyocode_core::terminal::ProjectDirectory>,
     pub share_url: Option<String>,
     pub data_revision: (u64, u64, u64),
+}
+
+impl PanelRequest {
+    /// 読み込み中に変わる版（data_revision）以外が同じなら、その結果は今の画面に使える。
+    pub(crate) fn same_view(&self, other: &Self) -> bool {
+        self.generation == other.generation && self.page == other.page && self.cwd == other.cwd
+            && self.action_project == other.action_project && self.share_url == other.share_url
+    }
 }
 
 pub(crate) enum UsageInput {
@@ -1852,7 +1874,10 @@ fn storage_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootVie
     let data = root.frame_data();
     let storage = &data.settings.storage;
     let mut lines = div().flex().flex_col().gap_2().mt_2()
-        .when(storage.is_empty(), |lines| lines.child(hint("使用量を読み込み中…", theme)));
+        .when(storage.is_empty(), |lines| {
+            let loaded = data.settings.request.as_ref().is_some_and(|request| request.page == Page::Data);
+            lines.child(hint(if loaded { "使用量を取得できませんでした" } else { "使用量を読み込み中…" }, theme))
+        });
     for (index, (inventory, plan)) in storage.iter().enumerate() {
         let selector = if index == 0 { "storage-organize".into() } else { format!("storage-organize-{index}") };
         let button = crate::ui::compact_button(
@@ -1901,10 +1926,11 @@ fn storage_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootVie
         }));
     div().id("settings-row-storage-organize").debug_selector(|| "settings-row-storage-organize".into())
         .flex().flex_col().py_2().gap_2()
-        .child(div().flex().items_center().justify_between()
-            .child(div().flex().flex_col().child(row.1).child(hint(row.2, theme)))
-            .child(auto_switch))
+        .child(div().flex().flex_col().child(row.1).child(hint(row.2, theme)))
         .child(lines)
+        .child(div().flex().items_center().justify_between().gap_2()
+            .child("この PC を自動で整理")
+            .child(auto_switch))
         .into_any_element()
 }
 
@@ -2538,7 +2564,11 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                 .debug_selector(|| "settings-row-keys.list".into())
                 .flex()
                 .flex_col()
-                .children(data.key_groups.iter().map(|(category, bindings)| {
+                .children({
+                    let mut groups: Vec<_> = data.key_groups.iter().collect();
+                    groups.sort_by_key(|(category, _)| **category == "その他");
+                    groups
+                }.into_iter().map(|(category, bindings)| {
                     div()
                         .flex()
                         .flex_col()
@@ -3135,10 +3165,16 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
             div().into_any_element()
         }
         "schedule" => {
-            if root.settings_project_path() == data.project_cwd {
+            let current = root.settings_project_path() == data.project_cwd;
+            if current {
                 details = details.child(hint(data.schedule_lines.clone(), theme));
             }
-            commands(cx, &[("schedule.add", "追加"), ("schedule.remove", "削除")], theme).into_any_element()
+            let scheduled = current && !data.schedule_lines.is_empty();
+            if scheduled {
+                commands(cx, &[("schedule.add", "追加"), ("schedule.remove", "削除")], theme).into_any_element()
+            } else {
+                commands(cx, &[("schedule.add", "追加")], theme).into_any_element()
+            }
         }
         "issues" => {
             if let Some(issues) = root.project_issues() {
@@ -3464,6 +3500,16 @@ fn setting_value(label: impl Into<SharedString>, theme: Theme) -> gpui::Div {
 }
 
 fn connection_error(settings: &Settings, row: &str) -> Option<String> {
+    if let Some(error) = settings.listen_error.as_ref() {
+        if row == "listen-scope" {
+            return Some(error.clone());
+        }
+    }
+    if row == "phone-pair" {
+        if let Some(error) = settings.phone_error.as_ref() {
+            return Some(error.clone());
+        }
+    }
     let error = settings.error.as_ref()?;
     let row_for_error = if error.contains("切り替え")
         || error.contains("ネットワーク")
@@ -4015,7 +4061,7 @@ mod tests {
         cx.update(|window, cx| window.draw(cx).clear());
         view.read_with(cx, |root, _| {
             assert!(!root.settings.phone_requested, "error={:?} status={}", root.settings.error, root.settings.status);
-            assert_eq!(root.settings.error.as_deref(), Some(format!("ポート {port} が使用中").as_str()));
+            assert_eq!(root.settings.listen_error.as_deref(), Some(format!("ポート {port} が使用中").as_str()));
         });
         assert!(cx.debug_bounds("settings-phone-error").is_some());
         assert!(cx.debug_bounds("settings-phone-invite").is_none());

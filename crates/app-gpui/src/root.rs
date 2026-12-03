@@ -7921,6 +7921,7 @@ impl RootView {
                         crate::ui::compact_button("thread-info-items", "フロートの項目",
                             ButtonVariant::Ghost, self.thread_info_items_open, true, theme)
                             .debug_selector(|| "thread-info-items".into())
+                            .px_0()
                             .child(disclosure_icon(self.thread_info_items_open, theme))
                             .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
                                 root.thread_info_items_open = !root.thread_info_items_open;
@@ -9682,7 +9683,7 @@ impl Render for RootView {
         let widths = self.window_widths(window);
         let content_width = widths.content;
         let composer_column = || div().flex().flex_col().w(px(content_width)).min_w_0().mx_auto();
-        self.resize_project_terminal(window, widths.conversation + widths.panel);
+        self.resize_project_terminal(window, widths.available - widths.sidebar);
         let file_open = self.file_preview_visible();
         let terminal_visible = self.project_terminal_drawing(window, cx)
             && (!self.displaying_web_plugin() || file_open);
@@ -9917,7 +9918,7 @@ impl Render for RootView {
                 let float_visible = show_info && (wide_info || self.thread_info_chip_open);
                 view.child(
                     div().id("thread-work-area").flex().flex_col().flex_1().min_w_0().min_h_0()
-                    .child(div().id("thread-work-row").flex().flex_row().flex_1().min_w_0().min_h_0()
+                    .child(div().id("thread-work-row").relative().flex().flex_row().flex_1().min_w_0().min_h_0()
                     .child(
                     div()
                         .flex()
@@ -10006,16 +10007,25 @@ impl Render for RootView {
                             )
                         }))
                 )
+                    .when(widths.side > 0., |row| {
+                        row.child(self.render_side_panel(widths.side, cx))
+                    })
                     .when(widths.panel > 0., |row| {
                     let panel = gpui::AnyView::from(views.right_panel.clone()).cached(
                         div().w(px(widths.full_panel)).h_full().flex_shrink_0().style().clone(),
                     );
-                    if widths.panel < widths.full_panel {
-                        row.child(div().relative().w(px(widths.panel)).h_full().flex_shrink_0()
+                    let panel = if widths.panel < widths.full_panel {
+                        div().relative().w(px(widths.panel)).h_full().flex_shrink_0()
                             .overflow_hidden().child(panel)
                             .when(closing_right_panel, |panel| {
                                 panel.child(div().absolute().inset_0().occlude())
-                            }))
+                            })
+                            .into_any_element()
+                    } else {
+                        panel.into_any_element()
+                    };
+                    if widths.panel_overlay {
+                        row.child(div().absolute().top_0().right_0().bottom_0().occlude().child(panel))
                     } else {
                         row.child(panel)
                     }
@@ -10053,7 +10063,6 @@ impl Render for RootView {
                         })),
                 ))
             })
-            .children(self.render_side_session(window.viewport_size(), cx))
             .child(self.render_workspace_editor(window, cx))
             .child(self.render_sidebar_context(window, cx))
             .child(self.render_confirm(cx))

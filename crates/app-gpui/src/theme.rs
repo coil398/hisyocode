@@ -576,6 +576,10 @@ pub const SHEET_W: Pixels = px(480.);
 pub const DIALOG_W: Pixels = px(560.);
 pub const SETTINGS_W: Pixels = px(640.);
 pub const WIDE_W: Pixels = px(720.);
+/// この幅以下では右パネルを会話の上に重ねる。
+pub const NARROW_W: Pixels = px(1024.);
+/// サイドセッションを会話と並べるときに会話へ残す最小幅。
+pub const SIDE_FLOW_MIN_W: Pixels = px(480.);
 pub const SIDEBAR_FOOTER_INLINE_W: Pixels = px(264.);
 pub const THREAD_MENU_MAX_H: Pixels = px(490.);
 pub const THREAD_INFO_COST_W: Pixels = px(60.);
@@ -1073,6 +1077,8 @@ mod tests {
         let layout = [
             ("CHAT_W", CHAT_W),
             ("WIDE_W", WIDE_W),
+            ("NARROW_W", NARROW_W),
+            ("SIDE_FLOW_MIN_W", SIDE_FLOW_MIN_W),
             ("SETTINGS_W", SETTINGS_W),
             ("PALETTE_W", PALETTE_W),
             ("PALETTE_TOP", PALETTE_TOP),
