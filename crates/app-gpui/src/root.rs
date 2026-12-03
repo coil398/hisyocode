@@ -8828,8 +8828,7 @@ impl RootView {
                         .child(SharedString::from(line.to_owned()))
                 })));
         }
-        if let Some((approval_id, question, multi, chosen, options)) = question_options {
-            let hint = if multi { "複数選べます。選んで「送信」。ほかの答えは入力欄に書いてください" } else { "選ぶと答えます。ほかの答えは入力欄に書いて「送信」" };
+        if let Some((approval_id, question, _, chosen, options)) = question_options {
             dock = dock.child(div().flex().flex_col()
                 .children(options.iter().enumerate().map(|(index, option)| {
                     let approval_id = approval_id.clone();
@@ -8840,9 +8839,7 @@ impl RootView {
                             root.last_error = root.choose_input_option(&approval_id, question, index).err();
                             cx.notify();
                         }))
-                }))
-                .child(div().px(crate::theme::SP_2).pt(crate::theme::SP_1).text_size(crate::theme::TEXT_XS)
-                    .text_color(rgb(theme.fg[1])).child(hint)));
+                })));
         }
         let actions = div().flex().flex_wrap().flex_shrink_0().justify_end().gap_1();
         let hermes_choices = self.displaying_hermes().then(|| self.hermes.prompt_choices()).flatten();
