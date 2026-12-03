@@ -14,6 +14,7 @@ pub mod event_replay;
 pub mod tool_view;
 pub mod extra;
 pub mod generate;
+pub mod git_flow;
 pub mod git_ops;
 pub mod githost;
 pub mod github;

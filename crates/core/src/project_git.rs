@@ -103,18 +103,72 @@ fn branch_info(root: PathBuf, current: &[u8], local: &[u8], changed: usize, has_
     Branches { current: (!current.is_empty()).then_some(current), local, changed, has_head, root }
 }
 
+const AUTO_STASH: &str = "hisyocode-auto:";
+
+fn auto_stash_ref(project: &ProjectDirectory, branch: &str) -> Result<Option<String>, String> {
+    let list = git(project, &["stash", "list", "--format=%gd%x1f%gs"])?;
+    let suffix = format!(": {AUTO_STASH}{branch}");
+    Ok(String::from_utf8_lossy(&list).lines().find_map(|line| {
+        let (name, message) = line.split_once('\u{1f}')?;
+        message.ends_with(&suffix).then(|| name.to_owned())
+    }))
+}
+
+/// ぶつかる変更があるときは退避して切り替え、戻ったブランチの退避分を元に戻す。
+fn switch_with_stash(project: &ProjectDirectory, name: &str) -> Result<(), String> {
+    let plain = git(project, &["switch", "--no-guess", "--", name]);
+    let Err(error) = plain else { return restore_auto_stash(project, name) };
+    let dirty = !git(project, &["status", "--porcelain", "-uall"])?.is_empty();
+    if !dirty {
+        return Err(error);
+    }
+    let current = String::from_utf8_lossy(&git(project, &["branch", "--show-current"])?).trim().to_owned();
+    let current = if current.is_empty() { "(detached)" } else { &current };
+    let message = format!("{AUTO_STASH}{current}");
+    git(project, &["stash", "push", "-u", "-m", &message]).map_err(|_| error.clone())?;
+    if let Err(error) = git(project, &["switch", "--no-guess", "--", name]) {
+        let _ = git(project, &["stash", "pop", "--index"]);
+        return Err(error);
+    }
+    restore_auto_stash(project, name)
+}
+
+fn restore_auto_stash(project: &ProjectDirectory, name: &str) -> Result<(), String> {
+    let Some(stash) = auto_stash_ref(project, name)? else { return Ok(()) };
+    git(project, &["stash", "pop", &stash]).map(drop).map_err(|_| "退避した変更を戻せませんでした".to_owned())
+}
+
 pub fn switch(project: &ProjectDirectory, name: &str, create: bool) -> Result<(), String> {
     let started = std::time::Instant::now();
     let result = if create {
-        git(project, &["switch", "-c", name])
+        git(project, &["switch", "-c", name]).map(drop)
     } else {
-        git(project, &["switch", "--no-guess", "--", name])
+        switch_with_stash(project, name)
     };
     crate::dlog::kv("project_git.switch", &[
         ("branch", name), ("create", &create.to_string()),
         ("ok", &result.is_ok().to_string()), ("ms", &started.elapsed().as_millis().to_string()),
     ]);
-    result.map(drop)
+    result
+}
+
+/// 上流が設定済み、または origin に同名がある。付け直すと push 先や PR から切れる。
+pub fn is_published(project: &ProjectDirectory, branch: &str) -> bool {
+    git(project, &["rev-parse", "--abbrev-ref", &format!("{branch}@{{u}}")]).is_ok()
+        || git(project, &["show-ref", "--verify", "--quiet", &format!("refs/remotes/origin/{branch}")]).is_ok()
+}
+
+/// 最初の依頼から付けた仮のブランチ名を付け直す。同名があれば連番を付ける。
+pub fn rename_branch(project: &ProjectDirectory, from: &str, to: &str) -> Result<String, String> {
+    let exists = |name: &str| git(project, &["show-ref", "--verify", "--quiet", &format!("refs/heads/{name}")]).is_ok();
+    let mut name = to.to_owned();
+    let mut n = 1;
+    while exists(&name) {
+        name = format!("{to}-{n}");
+        n += 1;
+    }
+    git(project, &["branch", "-m", "--", from, &name])?;
+    Ok(name)
 }
 
 #[derive(Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
@@ -635,6 +689,35 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "after\n");
         assert_eq!(branches(&repo).unwrap().unwrap().current.as_deref(), Some("main"));
         assert!(switch(&repo, "missing", false).is_err());
+    }
+
+    #[test]
+    fn switch_stashes_conflicting_changes_and_restores_them_on_return() {
+        let (_dir, repo) = repo("project-git-stash");
+        git(&repo, &["config", "user.name", "QA"]).unwrap();
+        git(&repo, &["config", "user.email", "qa@example.invalid"]).unwrap();
+        let path = repo.cwd.join("file.txt");
+        std::fs::write(&path, "before\n").unwrap();
+        commit(&repo);
+        switch(&repo, "topic", true).unwrap();
+        std::fs::write(&path, "topic\n").unwrap();
+        commit(&repo);
+        switch(&repo, "main", false).unwrap();
+        std::fs::write(&path, "dirty\n").unwrap();
+        std::fs::write(repo.cwd.join("untracked"), "new\n").unwrap();
+
+        switch(&repo, "topic", false).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "topic\n");
+        assert!(!repo.cwd.join("untracked").exists());
+        switch(&repo, "main", false).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "dirty\n");
+        assert!(repo.cwd.join("untracked").exists());
+        assert!(git(&repo, &["stash", "list"]).unwrap().is_empty());
+        assert_eq!(rename_branch(&repo, "topic", "main").unwrap(), "main-1");
+        assert!(!is_published(&repo, "main"));
+        git(&repo, &["update-ref", "refs/remotes/origin/main", "HEAD"]).unwrap();
+        assert!(is_published(&repo, "main"));
+        assert!(!is_published(&repo, "main-1"));
     }
 
     #[test]

@@ -182,16 +182,72 @@ pub fn review(cwd: &Path, action: ReviewAction, body: &str) -> Result<String, St
     finish(run(cwd, &args), "レビューしました", "レビューできません")
 }
 
+/// AI の共著者が使うメールアドレス。名前は見ない。
+fn is_ai_email(email: &str) -> bool {
+    email == "noreply@anthropic.com"
+        || email == "noreply@openai.com"
+        || email.ends_with("[bot]@users.noreply.github.com")
+        || email.ends_with("@cursor.com")
+        || email.ends_with("@hisyocode.app")
+}
+
+fn is_ai_coauthor(line: &str) -> bool {
+    let line = line.trim().to_lowercase();
+    let Some(who) = line.strip_prefix("co-authored-by:") else { return false };
+    let email = who.rsplit_once('<').and_then(|(_, rest)| rest.split_once('>')).map_or("", |(email, _)| email.trim());
+    is_ai_email(email)
+}
+
+/// コミットメッセージから AI の共著者行だけを外す。人の共著者は残す。
+pub fn strip_ai_coauthors(message: &str) -> String {
+    let kept: Vec<&str> = message.lines().filter(|line| !is_ai_coauthor(line)).collect();
+    kept.join("\n").trim_end().to_owned()
+}
+
+/// 外した行があるときだけ `Some`。なければリポジトリの既定の本文に任せる。
+fn squash_body(commits: &[(String, String)]) -> Option<String> {
+    let mut stripped = false;
+    if let [(_, body)] = commits {
+        let kept = strip_ai_coauthors(body);
+        return (kept != body.trim_end()).then_some(kept);
+    }
+    let parts: Vec<String> = commits.iter().map(|(headline, body)| {
+        let kept = strip_ai_coauthors(body);
+        stripped |= kept != body.trim_end();
+        if kept.trim().is_empty() { format!("* {headline}") } else { format!("* {headline}\n\n{kept}") }
+    }).collect();
+    stripped.then(|| parts.join("\n\n"))
+}
+
+fn pr_commits(raw: &str) -> Result<Vec<(String, String)>, String> {
+    let value: serde_json::Value = serde_json::from_str(raw.trim()).map_err(|_| "PR の情報が読めません".to_string())?;
+    let commits = value.get("commits").and_then(|v| v.as_array()).ok_or_else(|| "PR の情報が読めません".to_string())?;
+    Ok(commits.iter().map(|commit| {
+        let text = |key: &str| commit.get(key).and_then(|v| v.as_str()).unwrap_or("").to_owned();
+        (text("messageHeadline"), text("messageBody"))
+    }).collect())
+}
+
 /// 確認済みのときだけ呼ぶ。`--auto` は付けない。
-pub fn merge(cwd: &Path, method: MergeMethod, expected_head: &str) -> Result<String, String> {
+/// `strip_ai` のスカッシュでは、コミットメッセージから AI の共著者行を外した本文で確定する。
+pub fn merge(cwd: &Path, method: MergeMethod, expected_head: &str, strip_ai: bool) -> Result<String, String> {
     if !cwd.is_dir() {
         return Err("フォルダがありません".into());
     }
-    finish(
-        run(cwd, &["pr", "merge", method.flag(), "--match-head-commit", expected_head]),
-        "マージしました",
-        "マージできません",
-    )
+    let mut args = vec!["pr", "merge", method.flag(), "--match-head-commit", expected_head];
+    let body;
+    if strip_ai && method == MergeMethod::Squash {
+        let out = run(cwd, &["pr", "view", "--json", "commits"])?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(if err.is_empty() { "PR がありません".into() } else { err });
+        }
+        body = squash_body(&pr_commits(&String::from_utf8_lossy(&out.stdout))?);
+        if let Some(body) = &body {
+            args.extend(["--body", body]);
+        }
+    }
+    finish(run(cwd, &args), "マージしました", "マージできません")
 }
 
 pub fn status(cwd: &Path, number: Option<u64>) -> Result<PrStatus, String> {
@@ -485,6 +541,18 @@ fn finish(got: Result<Output, String>, ok: &str, fail: &str) -> Result<String, S
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn squash_body_drops_only_ai_coauthors() {
+        let message = "本文\n\nCo-Authored-By: Claude Sonnet <noreply@anthropic.com>\nCo-authored-by: Hanako <hanako@example.com>\nCo-authored-by: copilot[bot] <x[bot]@users.noreply.github.com>\nCo-authored-by: Claude Tanaka <claude@example.com>";
+        assert_eq!(strip_ai_coauthors(message), "本文\n\nCo-authored-by: Hanako <hanako@example.com>\nCo-authored-by: Claude Tanaka <claude@example.com>");
+        let raw = r#"{"commits":[{"messageHeadline":"直す","messageBody":"Co-Authored-By: Claude <noreply@anthropic.com>"},{"messageHeadline":"足す","messageBody":"詳細"}]}"#;
+        assert_eq!(squash_body(&pr_commits(raw).unwrap()).as_deref(), Some("* 直す\n\n* 足す\n\n詳細"));
+        let single = r#"{"commits":[{"messageHeadline":"直す","messageBody":"詳細\n\nCo-Authored-By: Claude <noreply@anthropic.com>"}]}"#;
+        assert_eq!(squash_body(&pr_commits(single).unwrap()).as_deref(), Some("詳細"));
+        let plain = r#"{"commits":[{"messageHeadline":"直す","messageBody":"詳細"}]}"#;
+        assert_eq!(squash_body(&pr_commits(plain).unwrap()), None);
+    }
+
     use super::*;
     use std::fs;
 
@@ -520,7 +588,7 @@ mod tests {
             "フォルダがありません"
         );
         assert_eq!(
-            merge(missing, MergeMethod::Merge, "sha").unwrap_err(),
+            merge(missing, MergeMethod::Merge, "sha", false).unwrap_err(),
             "フォルダがありません"
         );
         assert_eq!(ReviewAction::parse("不明").unwrap_err(), "レビュー操作が不明");

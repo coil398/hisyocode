@@ -169,6 +169,31 @@ impl Page {
                     ],
                 ),
                 Group::Settings(
+                    "Git",
+                    &[
+                        Row(
+                            "git.toggleKeepDefaultFresh",
+                            "既定ブランチを最新に保つ",
+                            "取得して、早送りできるときだけ進める",
+                        ),
+                        Row(
+                            "git.toggleStripAiCoauthor",
+                            "マージで AI の共著者行を外す",
+                            "スカッシュのときだけ。人の共著者は残る",
+                        ),
+                        Row(
+                            "git.setBranchPrefix",
+                            "ブランチ名の接頭辞",
+                            "新しい worktree のブランチ名の先頭",
+                        ),
+                        Row(
+                            "git.setBranchInstructions",
+                            "ブランチ名の付け方",
+                            "最初の依頼から名前を付けるときのルールを編集",
+                        ),
+                    ],
+                ),
+                Group::Settings(
                     "自動アーカイブ",
                     &[
                         Row(
@@ -466,7 +491,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 
 use crate::{
-    account_profiles, defaults, extra, model_catalog, project_meta, project_providers,
+    account_profiles, defaults, extra, generate, model_catalog, project_meta, project_providers,
     settings_layers::{self, Layer},
     sidebar_plugins::{self, SidebarPosition},
     titles, ui_prefs,
@@ -824,6 +849,34 @@ impl Snapshot<'_> {
                                     )
                                     .select(choices.into())]
                                 }
+                                "git.toggleKeepDefaultFresh" => vec![Field::new(
+                                    row,
+                                    "toggle",
+                                    prefs.keep_default_fresh,
+                                    ui_prefs::UiPrefs::default().keep_default_fresh,
+                                    UI_PREFS,
+                                )],
+                                "git.toggleStripAiCoauthor" => vec![Field::new(
+                                    row,
+                                    "toggle",
+                                    prefs.strip_ai_coauthors,
+                                    ui_prefs::UiPrefs::default().strip_ai_coauthors,
+                                    UI_PREFS,
+                                )],
+                                "git.setBranchPrefix" => vec![Field::new(
+                                    row,
+                                    "text",
+                                    generate::branch_prefix(self.home),
+                                    "hisyocode/",
+                                    "~/.hisyocode/branch-prefix.txt",
+                                )],
+                                "git.setBranchInstructions" => vec![Field::new(
+                                    row,
+                                    "textarea",
+                                    generate::branch_instructions(self.home),
+                                    "",
+                                    "~/.hisyocode/branch-instructions.txt",
+                                )],
                                 "titles.setInstructions" => vec![Field::new(
                                     row,
                                     "textarea",
@@ -1043,6 +1096,18 @@ impl Snapshot<'_> {
                     sidebar_plugins::save_config(self.home, &config)
                 }
                 "titles.setInstructions" => titles::save_instructions(self.home, text()?),
+                "git.setBranchPrefix" => generate::save_branch_prefix(self.home, text()?),
+                "git.setBranchInstructions" => generate::save_branch_instructions(self.home, text()?),
+                "git.toggleKeepDefaultFresh" => {
+                    let mut prefs = ui_prefs::load(self.home);
+                    prefs.keep_default_fresh = flag()?;
+                    ui_prefs::save(self.home, &prefs)
+                }
+                "git.toggleStripAiCoauthor" => {
+                    let mut prefs = ui_prefs::load(self.home);
+                    prefs.strip_ai_coauthors = flag()?;
+                    ui_prefs::save(self.home, &prefs)
+                }
                 "features.toggleWorking" => {
                     let mut prefs = ui_prefs::load(self.home);
                     prefs.show_working = flag()?;

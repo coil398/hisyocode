@@ -247,7 +247,7 @@ fn unique_branch(repo: &Path, base: &str) -> String {
 }
 
 fn branch_base(task: &str) -> String {
-    format!("hisyocode/{}", crate::generate::branch_name(task).unwrap_or_else(|| "task".into()))
+    format!("{}{}", crate::generate::branch_prefix(&crate::sys::home_dir()), crate::generate::branch_name(task).unwrap_or_else(|| "task".into()))
 }
 
 fn wsl_git_argv(distro: &str, args: &[&str]) -> Vec<String> {

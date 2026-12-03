@@ -17,7 +17,7 @@ use crate::remote::RemoteThread;
 use crate::theme;
 use crate::ui;
 
-use super::{RootView, SelectableText, TextRegion, Theme};
+use super::{RootView, SelectableText, TextRegion, Theme, toolbar_button};
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum FileTabScope {
@@ -198,6 +198,13 @@ impl RootView {
         } else {
             FileTabScope::Unselected
         }
+    }
+
+    /// いま開いている手元のファイル。
+    /// 表示中のローカルファイルと、読み込んだ本文の識別子。読み直すと変わる。
+    pub(super) fn active_preview_path(&self) -> Option<(std::path::PathBuf, usize)> {
+        self.active_file_preview().filter(|preview| !preview.remote)
+            .map(|preview| (preview.file.path.clone(), Arc::as_ptr(&preview.text).cast::<u8>() as usize))
     }
 
     fn active_file_preview(&self) -> Option<&Rc<FilePreview>> {
@@ -535,6 +542,8 @@ impl RootView {
         )).id("file-preview-name").tooltip(theme::tooltip(path)).flex_1().min_w_0();
         let preview_name = path_selection.with_context_menu(preview_name, None);
         let selection = SelectableText::new(TextRegion::File(file_id), text.clone(), None, cx);
+        let (blame, ai_marks) = if *remote { (None, None) } else { self.preview_git_marks(&file.path) };
+        let view = cx.entity();
         let content = match file.kind {
             Kind::Image => div()
                 .image_cache(crate::ui::file_image_cache(&file.path))
@@ -579,6 +588,7 @@ impl RootView {
                 };
                 let preview = preview.clone();
                 let selection = selection.clone();
+                let (blame, ai_marks, view) = (blame.clone(), ai_marks.clone(), view.clone());
                 uniform_list(
                     std::sync::Arc::<Path>::from(file.path.as_path()),
                     lines.index.ranges.len(),
@@ -601,6 +611,33 @@ impl RootView {
                                         .h(crate::theme::text_units(19.))
                                         .when(lines.target == Some(index), |row| row
                                             .debug_selector(|| "file-preview-target".into()).bg(rgb(theme.bg[2])))
+                                        .children(blame.as_ref().and_then(|blame| blame.get(index)).map(|entry| {
+                                            let sha = entry.sha.clone();
+                                            let view = view.clone();
+                                            let label = if entry.committed() {
+                                                format!("{} {}", entry.author, crate::mcp_settings::relative_age(u64::try_from(entry.time).unwrap_or(0)))
+                                            } else {
+                                                "未コミット".to_owned()
+                                            };
+                                            let tip = if entry.committed() {
+                                                format!("{}\n{}", entry.summary, &entry.sha[..entry.sha.len().min(10)])
+                                            } else {
+                                                label.clone()
+                                            };
+                                            div().id(("blame-line", index)).w(crate::theme::text_units(176.)).flex_shrink_0()
+                                                .overflow_hidden().whitespace_nowrap().text_size(crate::theme::TEXT_MICRO)
+                                                .text_color(rgb(theme.fg[1])).child(label).tooltip(crate::theme::tooltip(tip))
+                                                .when(entry.committed(), |cell| cell.cursor_pointer().on_click(move |_, _, cx| {
+                                                    let sha = sha.clone();
+                                                    view.update(cx, |root, cx| root.open_commit(sha, cx));
+                                                }))
+                                        }))
+                                        .children(ai_marks.as_ref().map(|marks| {
+                                            let ai = super::git_flow_view::key_of(line).is_some_and(|key| marks.contains(&key));
+                                            div().w(crate::theme::text_units(20.)).flex_shrink_0()
+                                                .text_size(crate::theme::TEXT_MICRO).text_color(rgb(theme.accent))
+                                                .children(ai.then_some("AI"))
+                                        }))
                                         .child(
                                             div()
                                                 .text_right()
@@ -656,6 +693,14 @@ impl RootView {
                     .border_b_1()
                     .border_color(rgb(theme.line))
                     .child(preview_name)
+                    .when(!remote && file.kind == Kind::Text, |header| header.child(
+                        toolbar_button("file-blame", "作者", "行ごとの作者を表示", theme)
+                            .when(self.project_git.flow.blame_on, |button| button.text_color(rgb(theme.accent)))
+                            .on_click(cx.listener(|root, _: &gpui::ClickEvent, _, cx| {
+                                let flow = &mut root.project_git.flow;
+                                flow.blame_on = !flow.blame_on;
+                                cx.notify();
+                            }))))
                     .child(super::command_button(cx, "composer.citePreview", "プレビュー注釈を入れる", theme))
                     .when(!remote, |header| header.child(super::command_button(cx, "file.openEditor", "エディタで開く", theme)))
             )

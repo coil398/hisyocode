@@ -12,6 +12,7 @@ pub struct FanoutReq<'a> {
     pub prompt: &'a str,
     pub cwd: &'a Path,
     pub hisyocode_base: &'a Path,
+    pub branch_prefix: &'a str,
     pub use_worktree: bool,
 }
 
@@ -43,7 +44,7 @@ pub fn plan(req: FanoutReq<'_>) -> Result<Vec<FanoutPlan>, String> {
     for (index, model) in models.into_iter().enumerate() {
         let (cwd, branch) = if req.use_worktree {
             let slug = generate::branch_name(&model).unwrap_or_else(|| format!("m{index}"));
-            let branch = unique_branch(&format!("hisyocode/{slug}"), &mut taken);
+            let branch = unique_branch(&format!("{}{slug}", req.branch_prefix), &mut taken);
             let dest = worktrees::create_worktree(req.cwd, &branch, req.hisyocode_base)
                 .map_err(|err| err.to_string())?;
             (dest, Some(branch))
@@ -130,6 +131,7 @@ mod tests {
             prompt: "fix typo",
             cwd: &repo,
             hisyocode_base: &base,
+            branch_prefix: "hisyocode/",
             use_worktree: false,
         })
         .unwrap();
@@ -143,6 +145,7 @@ mod tests {
             prompt: "fix typo",
             cwd: &repo,
             hisyocode_base: &base,
+            branch_prefix: "hisyocode/",
             use_worktree: true,
         })
         .unwrap();
@@ -157,6 +160,7 @@ mod tests {
             prompt: "  ",
             cwd: &repo,
             hisyocode_base: &base,
+            branch_prefix: "hisyocode/",
             use_worktree: false,
         })
         .is_err());
