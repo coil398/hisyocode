@@ -1,4 +1,4 @@
-//! 右下のサイドセッション。好きな AI で本物のスレッドを立て、小窓のまま話す。
+//! 会話の右に並ぶサイドセッションの列。好きな AI で本物のスレッドを立てて話す。
 
 use hisyocode_core::agent::{Availability, StartParams};
 use hisyocode_core::model_catalog::{Model, ModelState};

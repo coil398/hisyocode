@@ -135,6 +135,7 @@ pub struct Settings {
     port: Option<u16>,
     pub error: Option<String>,
     pub listen_error: Option<String>,
+    phone_error: Option<String>,
     pub light: bool,
     theme_mode: ThemeMode,
     pub theme_preset: ThemePreset,
@@ -250,6 +251,7 @@ impl Settings {
             port: None,
             error: None,
             listen_error: None,
+            phone_error: None,
             light: theme_mode == ThemeMode::Light,
             theme_mode,
             theme_preset,
@@ -496,6 +498,7 @@ impl Settings {
         }).map_err(|error| error.to_string())?;
         self.error = None;
         self.listen_error = None;
+        self.phone_error = None;
         self.status = "起動中…".into();
         self.server_transition = Some(ServerTransition::Starting { stop, serve, result });
         Ok(())
@@ -520,6 +523,7 @@ impl Settings {
         }
         self.error = None;
         self.listen_error = None;
+        self.phone_error = None;
         self.port = Some(started.port);
         self.lan_ips = started.ips;
         self.selected_lan = started.selected_lan;
@@ -583,8 +587,7 @@ impl Settings {
                         Err(error) => {
                             self.mcp.auth.clear_pending();
                             if error != "接続サーバーを停止しました" {
-                                self.phone_requested = false;
-                                self.listen_error = Some(error);
+                                self.fail_listen(error);
                             }
                             self.finish_stop();
                         }
@@ -594,8 +597,7 @@ impl Settings {
                         Ok(started) => self.apply_started(started),
                         Err(error) => {
                             self.status = "停止中".into();
-                            self.phone_requested = false;
-                            self.listen_error = Some(error);
+                            self.fail_listen(error);
                         }
                     }
                 }
@@ -621,12 +623,17 @@ impl Settings {
         }
     }
 
+    fn fail_listen(&mut self, error: String) {
+        self.phone_error = self.phone_requested.then(|| error.clone());
+        self.phone_requested = false;
+        self.listen_error = Some(error);
+    }
+
     fn finish_stop(&mut self) {
         self.status = "停止中".into();
         if let Some(supervisor) = self.restart_after_stop.take() {
             if let Err(error) = self.start(supervisor) {
-                self.phone_requested = false;
-                self.listen_error = Some(error);
+                self.fail_listen(error);
             }
         }
     }
@@ -713,6 +720,7 @@ impl Settings {
         self.addr = None;
         self.error = None;
         self.listen_error = None;
+        self.phone_error = None;
     }
 
     fn server_toggle_on(&self) -> bool {
@@ -3282,7 +3290,12 @@ fn setting_value(label: impl Into<SharedString>, theme: Theme) -> gpui::Div {
 
 fn connection_error(settings: &Settings, row: &str) -> Option<String> {
     if let Some(error) = settings.listen_error.as_ref() {
-        if row == "listen-scope" || row == "phone-pair" {
+        if row == "listen-scope" {
+            return Some(error.clone());
+        }
+    }
+    if row == "phone-pair" {
+        if let Some(error) = settings.phone_error.as_ref() {
             return Some(error.clone());
         }
     }
