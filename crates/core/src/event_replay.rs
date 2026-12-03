@@ -19,9 +19,6 @@ use crate::session::{CommandEnd,
     Timestamp, TokenUsage, ToolOperation, ToolUpdate, Turn, TurnEventIds, TurnItem, TurnStatus,
 };
 
-/// 1 ファイルの上限。超えたら古い行から落とす。
-pub const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadMeta {
@@ -176,33 +173,6 @@ fn thread_id_from_path(root: &Path, path: &Path) -> Option<String> {
     } else {
         Some(parts.join("/"))
     }
-}
-
-/// 追記のあと、ファイルが上限を超えていれば古い行から落とす。
-pub fn cap_file(base: &Path, thread_id: &str) -> Result<u32, String> {
-    let path = log_path(base, thread_id).map_err(|e| e.to_string())?;
-    let Ok(meta) = fs::metadata(&path) else {
-        return Ok(0);
-    };
-    if meta.len() <= MAX_FILE_BYTES {
-        return Ok(0);
-    }
-    let raw = fs::read_to_string(&path).map_err(|e| e.to_string())?;
-    let lines: Vec<&str> = raw.lines().filter(|line| !line.trim().is_empty()).collect();
-    let mut start = 0usize;
-    let mut bytes = raw.len() as u64;
-    while start + 1 < lines.len() && bytes > MAX_FILE_BYTES {
-        bytes = bytes.saturating_sub(lines[start].len() as u64 + 1);
-        start += 1;
-    }
-    let dropped = start as u32;
-    if dropped == 0 {
-        return Ok(0);
-    }
-    let keep = lines[start..].join("\n") + "\n";
-    let dir = path.parent().ok_or_else(|| "event dir missing".to_string())?;
-    events::save_atomic(dir, &path, keep.as_bytes()).map_err(|e| e.to_string())?;
-    Ok(dropped)
 }
 
 pub fn append(base: &Path, event: &ThreadEvent) -> Result<(), String> {
@@ -3014,28 +2984,6 @@ mod tests {
         assert_eq!(text, "ls");
         assert_eq!(exit_code, None);
         assert_eq!(outcome, None);
-    }
-
-    #[test]
-    fn cap_file_drops_old_lines() {
-        let base = tmp();
-        // small override not available; write many medium events and call cap after shrinking? 
-        // write a huge line via events append then cap_file — MAX is 8MiB, too large for a unit test to fill.
-        // Instead write a raw oversized file and cap_file should trim.
-        let path = log_path(&base, "h-cap").unwrap();
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let line = format!("{}\n", "x".repeat(100));
-        let count = (MAX_FILE_BYTES as usize / line.len()) + 20;
-        let mut raw = String::new();
-        for _ in 0..count {
-            raw.push_str(&line);
-        }
-        fs::write(&path, &raw).unwrap();
-        let dropped = cap_file(&base, "h-cap").unwrap();
-        assert!(dropped > 0);
-        let left = fs::metadata(&path).unwrap().len();
-        assert!(left <= MAX_FILE_BYTES, "{left}");
-        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

@@ -895,6 +895,43 @@ mod tests {
     }
 
     #[test]
+    fn large_journal_appends_without_reloading_or_losing_the_first_turn() {
+        let (home, path, mut history) = fixture();
+        let records = |seq: u64, event| ThreadEvent {
+            thread_id: ThreadId(ID.into()), seq, at_ms: seq, event,
+        };
+        let first = records(1, AgentEvent::TurnStarted { turn_id: "first".into() });
+        let mut padding = vec![first.clone()];
+        let data = "x".repeat(crate::agent::ITEM_TEXT_MAX_BYTES);
+        for seq in 2..=520 {
+            padding.push(records(seq, AgentEvent::Delta {
+                turn_id: "first".into(),
+                item_id: "answer".into(),
+                stream: DeltaStream::Message,
+                text: data.clone(),
+            }));
+        }
+        append(&path, &padding);
+        assert!(fs::metadata(&path).unwrap().len() > 8 * 1024 * 1024);
+        history.refresh().unwrap();
+        history.set_window(0..1).unwrap();
+        let identity = history.version.as_ref().unwrap().identity;
+        let start = history.snapshot(None).0.turns[0].clone();
+
+        for seq in 521..=524 {
+            crate::events::append(home.path(), &records(seq, AgentEvent::Status {
+                status: crate::agent::RunStatus::Running,
+            })).unwrap();
+            assert!(history.refresh().unwrap());
+            assert_eq!(history.version.as_ref().unwrap().identity, identity);
+            assert_eq!(history.snapshot(None).0.turns[0], start);
+        }
+        let stored = crate::events::load(home.path(), ID).unwrap();
+        assert_eq!(stored.len(), 524);
+        assert_eq!(stored[0], first);
+    }
+
+    #[test]
     fn archived_shell_calls_receive_late_output() {
         let (_home, path, mut history) = fixture();
         let records = [
