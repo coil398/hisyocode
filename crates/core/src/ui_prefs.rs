@@ -187,6 +187,7 @@ impl TextSize {
 #[serde(rename_all = "snake_case")]
 pub enum ThreadInfoItem {
     Identity,
+    Account,
     Folder,
     Branch,
     Changes,

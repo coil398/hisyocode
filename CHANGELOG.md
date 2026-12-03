@@ -1,5 +1,9 @@
 # 変更
 
+## 0.9.63 — 2026-12-03
+
+- スレッド情報に、そのスレッドで使っている Claude・Codex のアカウントを出すようにした。
+
 ## 0.9.62 — 2026-12-03
 
 - mirrored networking の WSL でも Claude Code と Codex に hisyocode MCP が入るようにした。
