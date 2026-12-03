@@ -27,7 +27,7 @@ pub(super) struct ReviewState {
     open: HashSet<String>,
     only: Option<String>,
     extra: HashMap<String, usize>,
-    guide: HashMap<u64, Vec<GuideItem>>,
+    guide: HashMap<(String, u64), Vec<GuideItem>>,
     guiding: bool,
 }
 
@@ -61,6 +61,7 @@ impl RootView {
             .unwrap_or(hisyocode_core::session::AgentKind::Claude);
         let native_id = session.map(|session| session.id.0.clone());
         self.github.review.guiding = true;
+        let key = self.github.pr_key(number);
         self.run_github(
             move || {
                 let account = native_id
@@ -85,7 +86,7 @@ impl RootView {
                 root.github.review.guiding = false;
                 match result {
                     Ok(items) => {
-                        root.github.review.guide.insert(number, items);
+                        root.github.review.guide.insert(key, items);
                     }
                     Err(error) => root.last_error = Some(error),
                 }
@@ -140,7 +141,7 @@ impl RootView {
     }
 
     pub(super) fn render_guide(&self, number: u64, theme: Theme, cx: &mut Context<Self>) -> Option<Div> {
-        let items = self.github.review.guide.get(&number).filter(|items| !items.is_empty())?;
+        let items = self.github.review.guide.get(&self.github.pr_key(number)).filter(|items| !items.is_empty())?;
         Some(
             div()
                 .flex()

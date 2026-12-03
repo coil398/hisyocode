@@ -19,7 +19,8 @@ use crate::{
 pub(super) struct TrackerState {
     service: Service,
     connected: Option<bool>,
-    has_client: bool,
+    /// サービスごとのクライアント登録の有無。描画で初めて見るときに一度だけ読む。
+    has_client: std::cell::RefCell<std::collections::HashMap<String, bool>>,
     list: Option<Result<Vec<TrackerIssue>, String>>,
     detail: Option<Result<TrackerDetail, String>>,
     detail_key: Option<String>,
@@ -54,7 +55,6 @@ impl RootView {
         let state = &mut self.github.tracker;
         if state.connected.is_none() {
             state.connected = Some(service_auth::connected(&state.service));
-            state.has_client = service_auth::client(&state.service).is_some();
         }
         let refresh = std::mem::take(&mut state.refresh) || submit;
         if state.connected == Some(true) && !state.loading && (state.list.is_none() || refresh) {
@@ -123,7 +123,7 @@ impl RootView {
                 cx.notify();
                 return;
             }
-            self.github.tracker.has_client = true;
+            self.github.tracker.has_client.borrow_mut().insert(service.key(), true);
         }
         hisyocode_core::oauth::reset_listen();
         self.github.tracker.connecting = true;
@@ -152,7 +152,13 @@ impl RootView {
 
     /// クライアントの登録手順か、接続ボタン。
     pub(super) fn render_service_connect(&self, service: &Service, theme: Theme, cx: &mut Context<Self>) -> Div {
-        let has_client = self.github.tracker.has_client;
+        let has_client = *self
+            .github
+            .tracker
+            .has_client
+            .borrow_mut()
+            .entry(service.key())
+            .or_insert_with(|| service_auth::client(service).is_some());
         let connecting = self.github.tracker.connecting;
         let target = service.clone();
         div()

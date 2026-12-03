@@ -777,9 +777,11 @@ impl RootView {
         cx.notify();
     }
 
-    fn finish_github_edit(&mut self, note: &str) {
-        self.github.compose = None;
-        self.github.drafts.remove("compose");
+    fn finish_github_edit(&mut self, sent: Option<Compose>, note: &str) {
+        if sent.is_some() && self.github.compose == sent {
+            self.github.compose = None;
+            self.github.drafts.remove("compose");
+        }
         self.github.refresh_now = true;
         self.focus_composer();
         self.fill.note(note);
@@ -789,6 +791,7 @@ impl RootView {
         let Some(compose) = self.github.compose.clone() else { return };
         let Some(repo) = self.github.repo().cloned() else { return };
         let text = self.github.draft("compose").trim().to_owned();
+        let sent = Some(compose.clone());
         let (number, edit, note) = match compose {
             Compose::IssueComment(number) => (number, github::IssueEdit::Comment(text), "コメントしました"),
             Compose::IssueLabels(number) => {
@@ -802,7 +805,7 @@ impl RootView {
         };
         self.run_github(
             move || github::edit_issue(&repo, number, &edit),
-            move |root, ()| root.finish_github_edit(note),
+            move |root, ()| root.finish_github_edit(sent, note),
             cx,
         );
     }
@@ -813,7 +816,7 @@ impl RootView {
         let note = if close { "Issue を閉じました" } else { "Issue を開き直しました" };
         self.run_github(
             move || github::edit_issue(&repo, number, &edit),
-            move |root, ()| root.finish_github_edit(note),
+            move |root, ()| root.finish_github_edit(None, note),
             cx,
         );
     }
