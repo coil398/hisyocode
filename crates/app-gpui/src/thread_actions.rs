@@ -921,7 +921,7 @@ mod tests {
             root.fill.prefs.right_panel.open = false;
             root
         });
-        cx.simulate_resize(size(px(1750.), px(800.)));
+        cx.simulate_resize(size(px(1750.), px(900.)));
         cx.update(|window, cx| window.draw(cx).clear());
         let trigger = cx.debug_bounds("thread-actions").unwrap();
         cx.simulate_click(trigger.center(), gpui::Modifiers::default());
@@ -938,7 +938,7 @@ mod tests {
         assert_eq!(submenu.top(), row.top());
         assert!(submenu.right() <= px(1750.));
 
-        cx.simulate_resize(size(px(1000.), px(800.)));
+        cx.simulate_resize(size(px(1000.), px(900.)));
         cx.update(|window, cx| window.draw(cx).clear());
         let parent = cx.debug_bounds("thread-menu").unwrap();
         let row = cx.debug_bounds("thread-menu-other").unwrap();

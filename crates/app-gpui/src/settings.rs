@@ -3770,7 +3770,7 @@ mod tests {
             root.settings.select_page(Page::General);
             root
         });
-        cx.simulate_resize(gpui::size(px(980.), px(760.)));
+        cx.simulate_resize(gpui::size(px(980.), px(1000.)));
         let id = "workspace.toggleGrouping";
         let knob = "workspace.toggleGrouping-knob";
         cx.update(|window, cx| window.draw(cx).clear());
