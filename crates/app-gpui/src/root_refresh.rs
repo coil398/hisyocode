@@ -1816,7 +1816,8 @@ impl RootView {
                 let project = hisyocode_core::terminal::ProjectDirectory::new(&cwd, location.clone())?;
                 let Some(branch) = hisyocode_core::agent::delegate::child_worktree_status(&project)?
                     .and_then(|status| status.branch) else { return Ok(None) };
-                if !hisyocode_core::generate::is_provisional_branch(&home, &branch, input.first_request()) {
+                if hisyocode_core::project_git::is_published(&project, &branch)
+                    || !hisyocode_core::generate::is_provisional_branch(&home, &branch, input.first_request()) {
                     return Ok(None);
                 }
                 let account = hisyocode_core::event_replay::load_meta(&home, &native_id)

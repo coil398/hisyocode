@@ -12,7 +12,7 @@ use hisyocode_core::project_git::{self, Branches, FileDiff, PatchRequest, PatchU
 use hisyocode_core::terminal::ProjectDirectory;
 use hisyocode_core::watch::ProjectWatcher;
 
-use super::{RootView, Theme, file_preview::Syntax, git_flow_view::GitFlow, project_terminal::ProjectTarget, right_panel::PanelTab, toolbar_button};
+use super::{RootView, Theme, file_preview::Syntax, git_flow_view::{Author, GitFlow}, project_terminal::ProjectTarget, right_panel::PanelTab, toolbar_button};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DiffTab {
@@ -123,6 +123,9 @@ impl RootView {
         let project = self.project_target().ok();
         let panel_open = self.project_diff_visible();
         let busy = self.project_git.branches.as_ref().is_some_and(|branches| self.repo_busy(&branches.root));
+        let busy_cwds = self.busy_cwds().collect::<Vec<_>>();
+        let selected = self.project_git.branches.as_ref().map(|branches| branches.root.clone());
+        self.project_git.flow.note_away(busy_cwds, selected.as_deref());
         let state = &mut self.project_git;
         if state.project != project {
             state.project = project.clone();
@@ -141,7 +144,7 @@ impl RootView {
         }
         // パネルを閉じていても、エージェントの実行中とその直後、初めて開いた作業フォルダでは差分を読んで行の持ち主を記録する。
         let tracking = !panel_open && state.branches.as_ref().is_some_and(|branches| {
-            busy || state.flow.agent_prev || !state.flow.is_baselined(&branches.root)
+            busy || state.flow.agent_ran(&branches.root) || !state.flow.is_baselined(&branches.root)
         });
         let diff_open = panel_open;
         let with_diff = panel_open || tracking;
@@ -155,11 +158,13 @@ impl RootView {
         state.dirty = false;
         state.reading = true;
         let revision = state.revision;
-        let by_agent = busy || state.flow.agent_prev;
-        if with_diff {
-            state.flow.agent_prev = busy;
-        }
         let repo_root = state.branches.as_ref().map(|branches| branches.root.clone());
+        let by_agent = busy || repo_root.as_deref().is_some_and(|root| state.flow.agent_ran(root));
+        if with_diff {
+            if let Some(root) = &repo_root {
+                state.flow.set_agent_prev(root, busy);
+            }
+        }
         let cached = state.patches.iter().map(|(path, patch)| PatchRequest {
             path: path.clone(),
             version: patch.version.clone(),
@@ -228,7 +233,9 @@ impl RootView {
             }).await;
             let _ = view.update(cx, |root, cx| {
                 let diff_open = root.project_diff_visible();
-                let by_agent = by_agent || branches.as_ref().is_some_and(|branches| root.repo_busy(&branches.root));
+                let author = branches.as_ref().map_or(Author::Hand, |branches| {
+                    root.project_git.flow.author(&branches.root, by_agent || root.repo_busy(&branches.root))
+                });
                 let state = &mut root.project_git;
                 if state.revision != revision {
                     return;
@@ -251,6 +258,7 @@ impl RootView {
                     if let Some(branches) = &state.branches {
                         let root = branches.root.clone();
                         state.flow.mark_baselined(&root);
+                        state.flow.settle_away(&root);
                     }
                 }
                 if diff_open {
@@ -265,7 +273,7 @@ impl RootView {
                             match update {
                                 PatchUpdate::Loaded(patch) => {
                                     if let Ok(file) = &patch.result {
-                                        state.flow.record(&path, file, by_agent);
+                                        state.flow.record(&path, file, author);
                                     }
                                     state.patches.insert(path, patch);
                                 }
@@ -281,7 +289,7 @@ impl RootView {
                         state.set_files(files, &mut reload);
                         if let Some(Ok(files)) = &state.files {
                             for file in files.iter().filter(|file| !file.untracked) {
-                                state.flow.record(&file.path, file, by_agent);
+                                state.flow.record(&file.path, file, author);
                             }
                         }
                     }
@@ -292,7 +300,7 @@ impl RootView {
                 } else if with_diff {
                     if let Some(Ok(files)) = &files {
                         for file in files.iter().filter(|file| !file.untracked).chain(&tracked) {
-                            state.flow.record(&file.path, file, by_agent);
+                            state.flow.record(&file.path, file, author);
                         }
                     }
                     state.watcher = watcher;
@@ -322,14 +330,15 @@ impl RootView {
                 (path, patch)
             }).await;
             let _ = view.update(cx, |root, cx| {
-                let by_agent = root.project_git.branches.as_ref().is_some_and(|branches| root.repo_busy(&branches.root))
-                    || root.project_git.flow.agent_prev;
+                let author = root.project_git.branches.as_ref().map_or(Author::Hand, |branches| {
+                    root.project_git.flow.author(&branches.root, root.repo_busy(&branches.root))
+                });
                 let state = &mut root.project_git;
                 if state.revision != revision || !state.loading.remove(&path) {
                     return;
                 }
                 if let Ok(file) = &patch.result {
-                    state.flow.record(&path, file, by_agent);
+                    state.flow.record(&path, file, author);
                 }
                 state.patches.insert(path, patch);
                 cx.notify();
@@ -652,7 +661,7 @@ impl RootView {
                             cx.notify();
                         })))))
             .when(open, |section| section.child(match patch {
-                Some(Ok(patch)) => self.render_patch(index, patch, page, true, cx),
+                Some(Ok(patch)) => self.render_patch(index, patch, page, None, cx),
                 Some(Err(error)) => div().px_2().py_1().text_size(crate::theme::TEXT_XS)
                     .text_color(rgb(theme.danger)).child(error.clone()).into_any_element(),
                 None => div().px_2().py_1().text_size(crate::theme::TEXT_XS)
@@ -661,7 +670,7 @@ impl RootView {
             .into_any_element()
     }
 
-    pub(super) fn render_patch(&self, index: usize, file: &FileDiff, page: usize, owners: bool, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_patch(&self, index: usize, file: &FileDiff, page: usize, commit: Option<&str>, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::current();
         let syntax = Syntax::for_path(&file.path);
         let total: usize = file.hunks.iter().map(|hunk| hunk.lines.len()).sum();
@@ -670,7 +679,7 @@ impl RootView {
         let end = first + PATCH_PAGE_LINES;
         let key = (file.path.clone(), file.untracked);
         let flow = &self.project_git.flow;
-        let show_owner = owners && flow.tracks(&file.path);
+        let show_owner = commit.is_none() && flow.tracks(&file.path);
         div()
             .children(file.summary.iter().map(|line| div().px_2().py_1().text_size(crate::theme::TEXT_XS).child(line.clone())))
             .children(file.hunks.iter().enumerate().scan(0, |offset, (index, hunk)| {
@@ -689,7 +698,7 @@ impl RootView {
                         .child(div().flex().items_center().gap_1().px_2().py_1().bg(rgb(theme.bg[2]))
                             .text_color(rgb(theme.fg[1])).text_size(crate::theme::TEXT_XS)
                             .child(crate::theme::single_line(hunk.header.clone()).flex_1())
-                            .when_some(target.filter(|_| !self.terminal_remote()), |header, line| header.child(
+                            .when_some(target.filter(|_| commit.is_none() && !self.terminal_remote()), |header, line| header.child(
                                 toolbar_button("diff-comment-hunk", "コメント", "差分にコメント", theme)
                                     .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
                                         root.last_error = root.comment_at(path.clone(), line).err();
@@ -728,9 +737,15 @@ impl RootView {
                     ].into_iter().filter_map(|(id, label, target)| {
                         let target = target?;
                         let key = key.clone();
+                        let sha = commit.map(str::to_owned);
                         Some(toolbar_button(id, label, label, theme)
                             .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
                                 let state = &mut root.project_git;
+                                if let Some(sha) = &sha {
+                                    state.flow.set_commit_page(sha, &key.0, target);
+                                    cx.notify();
+                                    return;
+                                }
                                 state.display.insert(key.clone(), FileDisplay { open: true, page: target });
                                 state.list.0.scroll_to(gpui::ListOffset {
                                     item_ix: index,

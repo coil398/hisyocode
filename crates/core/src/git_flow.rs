@@ -218,7 +218,8 @@ fn keep_default_fresh(project: &ProjectDirectory) -> Result<String, String> {
         let dir = dir.to_string_lossy().into_owned();
         let clean = text(git(project, &["-C", &dir, "status", "--porcelain", "-uno"])?).is_empty();
         let merging = git(project, &["-C", &dir, "rev-parse", "-q", "--verify", "MERGE_HEAD"]).is_ok();
-        if clean && !merging && git(project, &["-C", &dir, "merge", "--ff-only", "@{u}"]).is_ok() {
+        let behind = git(project, &["-C", &dir, "rev-list", "--count", "HEAD..@{u}"]).map(text).unwrap_or_default();
+        if clean && !merging && !matches!(behind.as_str(), "" | "0") && git(project, &["-C", &dir, "merge", "--ff-only", "@{u}"]).is_ok() {
             return Ok("最新にしました".into());
         }
         return Ok(String::new());
@@ -483,6 +484,30 @@ mod tests {
         std::fs::write(dir.join(file), body).unwrap();
         run_git(dir, &["add", file]);
         run_git(dir, &["commit", "-q", "-m", message]);
+    }
+
+    #[test]
+    fn default_branch_held_by_another_worktree_is_reported_only_when_it_moves() {
+        let root = tempfile::tempdir().unwrap();
+        let origin = root.path().join("origin.git");
+        std::fs::create_dir(&origin).unwrap();
+        run_git(&origin, &["init", "-q", "--bare", "-b", "main"]);
+        let main = root.path().join("main");
+        run_git(root.path(), &["clone", "-q", origin.to_str().unwrap(), "main"]);
+        commit(&main, "a.txt", "1\n", "first");
+        run_git(&main, &["push", "-q", "-u", "origin", "main"]);
+        run_git(&main, &["remote", "set-head", "origin", "main"]);
+        let work = root.path().join("work");
+        run_git(&main, &["worktree", "add", "-q", "-b", "topic", work.to_str().unwrap()]);
+        let project = ProjectDirectory::new(&work, Location::Native).unwrap();
+        assert_eq!(keep_default_fresh(&project).unwrap(), "");
+
+        let other = root.path().join("other");
+        run_git(root.path(), &["clone", "-q", origin.to_str().unwrap(), "other"]);
+        commit(&other, "a.txt", "2\n", "second");
+        run_git(&other, &["push", "-q", "origin", "main"]);
+        assert_eq!(keep_default_fresh(&project).unwrap(), "最新にしました");
+        assert_eq!(keep_default_fresh(&project).unwrap(), "");
     }
 
     #[test]

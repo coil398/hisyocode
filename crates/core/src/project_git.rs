@@ -152,6 +152,12 @@ pub fn switch(project: &ProjectDirectory, name: &str, create: bool) -> Result<()
     result
 }
 
+/// 上流が設定済み、または origin に同名がある。付け直すと push 先や PR から切れる。
+pub fn is_published(project: &ProjectDirectory, branch: &str) -> bool {
+    git(project, &["rev-parse", "--abbrev-ref", &format!("{branch}@{{u}}")]).is_ok()
+        || git(project, &["show-ref", "--verify", "--quiet", &format!("refs/remotes/origin/{branch}")]).is_ok()
+}
+
 /// 最初の依頼から付けた仮のブランチ名を付け直す。同名があれば連番を付ける。
 pub fn rename_branch(project: &ProjectDirectory, from: &str, to: &str) -> Result<String, String> {
     let exists = |name: &str| git(project, &["show-ref", "--verify", "--quiet", &format!("refs/heads/{name}")]).is_ok();
@@ -708,6 +714,10 @@ mod tests {
         assert!(repo.cwd.join("untracked").exists());
         assert!(git(&repo, &["stash", "list"]).unwrap().is_empty());
         assert_eq!(rename_branch(&repo, "topic", "main").unwrap(), "main-1");
+        assert!(!is_published(&repo, "main"));
+        git(&repo, &["update-ref", "refs/remotes/origin/main", "HEAD"]).unwrap();
+        assert!(is_published(&repo, "main"));
+        assert!(!is_published(&repo, "main-1"));
     }
 
     #[test]

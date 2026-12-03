@@ -27,15 +27,28 @@ pub(super) struct GitFlow {
     opened: Option<String>,
     opened_files: Option<(String, Result<Vec<FileDiff>, String>)>,
     opened_loading: bool,
+    /// コミットの差分の表示位置。作業ツリーの差分とは別に持つ。
+    commit_pages: HashMap<(String, PathBuf), usize>,
+    history_scroll: gpui::ScrollHandle,
     fresh_at: Option<Instant>,
     /// 作業フォルダごとの AI 行の記録。差分パネルの開閉やブランチの変更では消えない。
     ai: HashMap<PathBuf, AiLines>,
     root: Option<PathBuf>,
     baselined: HashSet<PathBuf>,
-    /// 前回の差分読み込みの開始時にエージェントが動いていたか。
-    pub(super) agent_prev: bool,
+    /// 前回の差分読み込みの開始時にエージェントが動いていた作業フォルダ。
+    agent_prev: HashSet<PathBuf>,
+    /// 選ばれていない間にエージェントが動いていたフォルダ。そこで増えた行の持ち主は分からない。
+    away: HashSet<PathBuf>,
     pub(super) blame_on: bool,
     blame: Option<BlameView>,
+}
+
+/// 追加行の持ち主。見ていない間に増えた行は分からないので印を付けない。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Author {
+    Hand,
+    Agent,
+    Unknown,
 }
 
 struct BlameView {
@@ -48,6 +61,7 @@ struct BlameView {
 #[derive(Default)]
 struct AiLines {
     ai: Arc<HashSet<u64>>,
+    hand: HashSet<u64>,
     seen: HashSet<u64>,
 }
 
@@ -67,7 +81,8 @@ impl GitFlow {
             blame_on: self.blame_on,
             ai: std::mem::take(&mut self.ai),
             baselined: std::mem::take(&mut self.baselined),
-            agent_prev: self.agent_prev,
+            agent_prev: std::mem::take(&mut self.agent_prev),
+            away: std::mem::take(&mut self.away),
             root: self.root.take(),
             ..Self::default()
         };
@@ -87,6 +102,38 @@ impl GitFlow {
         self.baselined.insert(root.to_path_buf());
     }
 
+    /// この作業フォルダの追加行を、いま誰のものとして記録するか。
+    pub(super) fn author(&self, root: &Path, busy: bool) -> Author {
+        if busy || self.agent_prev.contains(root) {
+            Author::Agent
+        } else if self.away.iter().any(|cwd| cwd.starts_with(root)) {
+            Author::Unknown
+        } else {
+            Author::Hand
+        }
+    }
+
+    pub(super) fn agent_ran(&self, root: &Path) -> bool {
+        self.agent_prev.contains(root)
+    }
+
+    pub(super) fn set_agent_prev(&mut self, root: &Path, busy: bool) {
+        if busy {
+            self.agent_prev.insert(root.to_path_buf());
+        } else {
+            self.agent_prev.remove(root);
+        }
+    }
+
+    /// 選ばれていない作業フォルダで動いているエージェントの cwd を覚える。選ばれたら `settle_away` で消す。
+    pub(super) fn note_away(&mut self, busy_cwds: impl IntoIterator<Item = PathBuf>, selected: Option<&Path>) {
+        self.away.extend(busy_cwds.into_iter().filter(|cwd| selected.is_none_or(|root| !cwd.starts_with(root))));
+    }
+
+    pub(super) fn settle_away(&mut self, root: &Path) {
+        self.away.retain(|cwd| !cwd.starts_with(root));
+    }
+
     fn key_path(&self, path: &Path) -> Option<PathBuf> {
         self.root.as_ref().map(|root| root.join(path))
     }
@@ -94,17 +141,40 @@ impl GitFlow {
     pub(super) fn reload_history(&mut self) {
         self.history = None;
         self.opened_files = None;
+        self.commit_pages.clear();
     }
 
-    /// 作業フォルダの差分に現れた追加行を、エージェントの実行中なら AI、そうでなければ自分の行として覚える。
-    pub(super) fn record(&mut self, path: &Path, file: &FileDiff, by_agent: bool) {
+    pub(super) fn commit_page(&self, sha: &str, path: &Path) -> usize {
+        self.commit_pages.get(&(sha.to_owned(), path.to_path_buf())).copied().unwrap_or(0)
+    }
+
+    pub(super) fn set_commit_page(&mut self, sha: &str, path: &Path, page: usize) {
+        self.commit_pages.insert((sha.to_owned(), path.to_path_buf()), page);
+    }
+
+    /// 開いたコミットの行が履歴にあれば、見える位置へ送る。
+    fn scroll_to_opened(&self) {
+        let Some(Ok(commits)) = &self.history else { return };
+        if let Some(index) = commits.iter().position(|commit| Some(commit.sha.as_str()) == self.opened.as_deref()) {
+            self.history_scroll.scroll_to_top_of_item(index);
+        }
+    }
+
+    /// 作業フォルダの差分に現れた追加行を、持ち主ごとに覚える。`Unknown` は印を付けない。
+    pub(super) fn record(&mut self, path: &Path, file: &FileDiff, author: Author) {
         let Some(key) = self.key_path(path) else { return };
         let lines = self.ai.entry(key).or_default();
         let mut added = Vec::new();
         for line in file.hunks.iter().flat_map(|hunk| &hunk.lines).filter(|line| line.mark == '+') {
             let Some(key) = line_key(&line.text) else { continue };
-            if lines.seen.insert(key) && by_agent {
-                added.push(key);
+            if lines.seen.insert(key) {
+                match author {
+                    Author::Agent => added.push(key),
+                    Author::Hand => {
+                        lines.hand.insert(key);
+                    }
+                    Author::Unknown => {}
+                }
             }
         }
         if !added.is_empty() {
@@ -118,7 +188,12 @@ impl GitFlow {
 
     pub(super) fn is_ai(&self, path: &Path, text: &str) -> Option<bool> {
         let key = line_key(text)?;
-        Some(self.key_path(path).and_then(|path| self.ai.get(&path)).is_some_and(|lines| lines.ai.contains(&key)))
+        let lines = self.key_path(path).and_then(|path| self.ai.get(&path))?;
+        if lines.ai.contains(&key) {
+            Some(true)
+        } else {
+            lines.hand.contains(&key).then_some(false)
+        }
     }
 
     fn ai_marks(&self, path: &Path) -> Option<Arc<HashSet<u64>>> {
@@ -129,16 +204,20 @@ impl GitFlow {
 impl RootView {
     /// 実行中のスレッドが、このリポジトリの中で動いているか。
     pub(super) fn repo_busy(&self, repo_root: &Path) -> bool {
-        self.list.sessions.iter().any(|session| {
+        self.busy_cwds().any(|cwd| cwd.starts_with(repo_root))
+    }
+
+    /// 実行中のスレッドの作業フォルダ。
+    pub(super) fn busy_cwds(&self) -> impl Iterator<Item = PathBuf> + '_ {
+        self.list.sessions.iter().filter(|session| {
             let status = self.live.thread_info(&session.id.0).map(|info| info.status);
-            let busy = if let Some(status) = status {
+            if let Some(status) = status {
                 matches!(status, hisyocode_core::agent::SessionStatus::Running | hisyocode_core::agent::SessionStatus::WaitingApproval)
             } else {
                 session.turns.last().is_some_and(|turn| matches!(turn.status,
                     hisyocode_core::session::TurnStatus::Running | hisyocode_core::session::TurnStatus::WaitingApproval))
-            };
-            busy && session.cwd.as_deref().is_some_and(|cwd| cwd.starts_with(repo_root))
-        })
+            }
+        }).filter_map(|session| session.cwd.clone())
     }
 
     pub(super) fn run_git_flow(&mut self, action: Action, cx: &mut Context<Self>) -> Result<(), String> {
@@ -181,12 +260,8 @@ impl RootView {
         self.show_panel_tab(PanelTab::Diff);
         let flow = &mut self.project_git.flow;
         flow.history_open = true;
-        if flow.history.as_ref().and_then(|history| history.as_ref().ok())
-            .is_none_or(|commits| !commits.iter().any(|commit| commit.sha == sha))
-        {
-            flow.history = None;
-        }
         flow.opened = Some(sha);
+        flow.scroll_to_opened();
         cx.notify();
     }
 
@@ -211,6 +286,7 @@ impl RootView {
                     flow.history_loading = false;
                     if root.project_git.revision == revision {
                         root.project_git.flow.history = Some(result);
+                        root.project_git.flow.scroll_to_opened();
                     }
                     cx.notify();
                 });
@@ -254,7 +330,7 @@ impl RootView {
                     let _ = view.update(cx, |root, cx| {
                         if let Some(blame) = root.project_git.flow.blame.as_mut().filter(|blame| blame.path == path && blame.stamp == stamp && blame.revision == blame_revision) {
                             if let Err(error) = &result {
-                                root.last_error = Some(error.clone());
+                                hisyocode_core::dlog::err("git_flow.blame", error);
                             }
                             blame.lines = Some(result);
                         }
@@ -347,6 +423,9 @@ impl RootView {
                 .child("履歴を読み込めません")).into_any_element(),
             Some(Ok(commits)) if commits.is_empty() => ui::empty_message(Some("コミットがありません".into()), theme).into_any_element(),
             Some(Ok(commits)) => div().id("history-list").flex_1().min_h_0().overflow_y_scroll()
+                .track_scroll(&flow.history_scroll)
+                .children(flow.opened.as_deref().filter(|sha| !commits.iter().any(|commit| commit.sha == *sha))
+                    .map(|sha| div().border_b_1().border_color(rgb(theme.line)).child(self.render_commit_detail(sha, cx))))
                 .children(commits.iter().enumerate().map(|(index, commit)| self.render_commit(index, commit, cx)))
                 .into_any_element(),
         }
@@ -375,15 +454,15 @@ impl RootView {
                     flow.opened = if flow.opened.as_deref() == Some(sha.as_str()) { None } else { Some(sha.clone()) };
                     cx.notify();
                 })))
-            .when(open, |row| row.child(self.render_commit_detail(commit, cx)))
+            .when(open, |row| row.child(self.render_commit_detail(&commit.sha, cx)))
             .into_any_element()
     }
 
-    fn render_commit_detail(&self, commit: &Commit, cx: &mut Context<Self>) -> AnyElement {
+    fn render_commit_detail(&self, sha: &str, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::current();
         let flow = &self.project_git.flow;
         let actions = [("commit-pick", "取り込む", true), ("commit-revert", "取り消す", false)].map(|(id, label, pick)| {
-            let sha = commit.sha.clone();
+            let sha = sha.to_owned();
             toolbar_button(id, label, label, theme).on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
                 let action = if pick { Action::CherryPick { sha: sha.clone() } } else { Action::Revert { sha: sha.clone() } };
                 root.last_error = root.run_git_flow(action, cx).err();
@@ -393,10 +472,10 @@ impl RootView {
         div().flex().flex_col().bg(rgb(theme.bg[1]))
             .child(div().flex().items_center().gap(theme::SP_1).px(theme::SP_2).py(theme::SP_1)
                 .child(div().font_family(theme::font_mono()).text_size(theme::TEXT_XS).text_color(rgb(theme.fg[1]))
-                    .child(commit.sha[..commit.sha.len().min(10)].to_owned()))
+                    .child(sha[..sha.len().min(10)].to_owned()))
                 .child(div().flex_1())
                 .children(actions))
-            .child(match flow.opened_files.as_ref().filter(|(sha, _)| *sha == commit.sha) {
+            .child(match flow.opened_files.as_ref().filter(|(loaded, _)| loaded == sha) {
                 None => div().px(theme::SP_2).py(theme::SP_1).text_size(theme::TEXT_XS).text_color(rgb(theme.fg[1]))
                     .child("読み込み中…").into_any_element(),
                 Some((_, Err(error))) => div().px(theme::SP_2).py(theme::SP_1).text_size(theme::TEXT_XS)
@@ -412,7 +491,7 @@ impl RootView {
                                 .text_size(theme::TEXT_MICRO).font_family(theme::font_mono()).child(format!("+{}", file.added))))
                             .when(file.removed > 0, |header| header.child(div().text_color(rgb(theme.danger))
                                 .text_size(theme::TEXT_MICRO).font_family(theme::font_mono()).child(format!("−{}", file.removed)))))
-                        .child(self.render_patch(index, file, 0, false, cx))
+                        .child(self.render_patch(index, file, flow.commit_page(sha, &file.path), Some(sha), cx))
                 })).into_any_element(),
             })
             .into_any_element()
@@ -454,9 +533,9 @@ mod tests {
         let mut flow = GitFlow::default();
         let path = Path::new("a.rs");
         flow.set_root(Some("/repo".into()));
-        flow.record(path, &diff("a.rs", &["let agent = 1;"]), true);
-        flow.record(path, &diff("a.rs", &["let agent = 1;", "let mine = 2;"]), false);
-        flow.record(path, &diff("a.rs", &["let agent = 1;", "let mine = 2;", "let later = 3;"]), true);
+        flow.record(path, &diff("a.rs", &["let agent = 1;"]), Author::Agent);
+        flow.record(path, &diff("a.rs", &["let agent = 1;", "let mine = 2;"]), Author::Hand);
+        flow.record(path, &diff("a.rs", &["let agent = 1;", "let mine = 2;", "let later = 3;"]), Author::Agent);
         assert_eq!(flow.is_ai(path, "  let agent = 1;"), Some(true));
         assert_eq!(flow.is_ai(path, "let mine = 2;"), Some(false));
         assert_eq!(flow.is_ai(path, "let later = 3;"), Some(true));
@@ -468,5 +547,40 @@ mod tests {
         assert!(!flow.tracks(path));
         flow.set_root(Some("/repo".into()));
         assert_eq!(flow.is_ai(path, "let agent = 1;"), Some(true));
+    }
+
+    #[test]
+    fn lines_added_while_the_folder_was_not_selected_get_no_owner() {
+        let mut flow = GitFlow::default();
+        let path = Path::new("a.rs");
+        let root = Path::new("/repo");
+        flow.set_root(Some(root.into()));
+        flow.note_away([PathBuf::from("/repo/sub")], Some(Path::new("/other")));
+        assert_eq!(flow.author(root, false), Author::Unknown);
+        flow.record(path, &diff("a.rs", &["let away = 1;"]), flow.author(root, false));
+        assert_eq!(flow.is_ai(path, "let away = 1;"), None);
+        flow.settle_away(root);
+        assert_eq!(flow.author(root, false), Author::Hand);
+        assert!(!flow.tracks(path));
+    }
+
+    #[test]
+    fn an_agent_running_in_the_selected_folder_is_not_away() {
+        let mut flow = GitFlow::default();
+        flow.note_away([PathBuf::from("/repo/sub")], Some(Path::new("/repo")));
+        assert_eq!(flow.author(Path::new("/repo"), false), Author::Hand);
+    }
+
+    #[test]
+    fn agent_prev_belongs_to_each_folder() {
+        let mut flow = GitFlow::default();
+        flow.set_agent_prev(Path::new("/a"), true);
+        assert_eq!(flow.author(Path::new("/a"), false), Author::Agent);
+        assert_eq!(flow.author(Path::new("/b"), false), Author::Hand);
+        flow.clear();
+        assert!(!flow.agent_ran(Path::new("/b")));
+        assert!(flow.agent_ran(Path::new("/a")));
+        flow.set_agent_prev(Path::new("/a"), false);
+        assert_eq!(flow.author(Path::new("/a"), false), Author::Hand);
     }
 }

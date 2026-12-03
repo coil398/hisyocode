@@ -207,6 +207,10 @@ pub fn strip_ai_coauthors(message: &str) -> String {
 /// 外した行があるときだけ `Some`。なければリポジトリの既定の本文に任せる。
 fn squash_body(commits: &[(String, String)]) -> Option<String> {
     let mut stripped = false;
+    if let [(_, body)] = commits {
+        let kept = strip_ai_coauthors(body);
+        return (kept != body.trim_end()).then_some(kept);
+    }
     let parts: Vec<String> = commits.iter().map(|(headline, body)| {
         let kept = strip_ai_coauthors(body);
         stripped |= kept != body.trim_end();
@@ -543,6 +547,8 @@ mod tests {
         assert_eq!(strip_ai_coauthors(message), "本文\n\nCo-authored-by: Hanako <hanako@example.com>\nCo-authored-by: Claude Tanaka <claude@example.com>");
         let raw = r#"{"commits":[{"messageHeadline":"直す","messageBody":"Co-Authored-By: Claude <noreply@anthropic.com>"},{"messageHeadline":"足す","messageBody":"詳細"}]}"#;
         assert_eq!(squash_body(&pr_commits(raw).unwrap()).as_deref(), Some("* 直す\n\n* 足す\n\n詳細"));
+        let single = r#"{"commits":[{"messageHeadline":"直す","messageBody":"詳細\n\nCo-Authored-By: Claude <noreply@anthropic.com>"}]}"#;
+        assert_eq!(squash_body(&pr_commits(single).unwrap()).as_deref(), Some("詳細"));
         let plain = r#"{"commits":[{"messageHeadline":"直す","messageBody":"詳細"}]}"#;
         assert_eq!(squash_body(&pr_commits(plain).unwrap()), None);
     }
