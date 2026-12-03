@@ -13510,7 +13510,7 @@ mod tests {
             root.settings.open = true;
             root
         });
-        cx.simulate_resize(size(px(960.), px(720.)));
+        cx.simulate_resize(size(px(960.), px(900.)));
         let draw = |cx: &mut gpui::VisualTestContext| cx.update(crate::ui_diagnostics::draw_for_bounds);
         draw(cx);
         let toggle = cx.debug_bounds("workspace.toggleGrouping").unwrap();

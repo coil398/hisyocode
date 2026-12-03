@@ -4056,7 +4056,7 @@ mod tests {
             root.settings.select_page(Page::General);
             root
         });
-        cx.simulate_resize(gpui::size(px(1200.), px(2400.)));
+        cx.simulate_resize(gpui::size(px(1200.), px(2800.)));
         let draw = |cx: &mut gpui::VisualTestContext| cx.update(|window, cx| window.draw(cx).clear());
         let click = |cx: &mut gpui::VisualTestContext, selector: &'static str| {
             let bounds = cx.debug_bounds(selector).unwrap_or_else(|| panic!("{selector}"));
