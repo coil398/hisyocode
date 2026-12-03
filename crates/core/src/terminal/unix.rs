@@ -28,10 +28,10 @@ impl UnixPty {
             cwd: cwd.map(Path::to_path_buf),
             env: env.to_vec(),
         };
-        Self::spawn_launch(&launch, &[])
+        Self::spawn_launch(&launch, &[], true)
     }
 
-    pub(super) fn spawn_launch(launch: &LaunchSpec, remove_env: &[&str]) -> Result<Self, String> {
+    pub(super) fn spawn_launch(launch: &LaunchSpec, remove_env: &[&str], shell: bool) -> Result<Self, String> {
         let (master_fd, slave_fd) = open_pty()?;
         let master = unsafe { File::from_raw_fd(master_fd) };
         let slave = unsafe { File::from_raw_fd(slave_fd) };
@@ -63,7 +63,7 @@ impl UnixPty {
             });
         }
         let child = command.spawn()
-            .map_err(|err| super::spawn_failure(&err, &launch.program, launch.cwd.as_deref()))?;
+            .map_err(|err| super::spawn_failure(&err, &launch.program, launch.cwd.as_deref(), shell))?;
         Ok(Self {
             master,
             child: Some(child),

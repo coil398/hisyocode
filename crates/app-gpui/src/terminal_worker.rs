@@ -42,7 +42,7 @@ pub(super) enum Event {
 }
 
 pub(super) enum Started {
-    Project(String),
+    Project(String, bool),
     Login {
         key: String,
         note: Option<String>,
@@ -626,10 +626,12 @@ impl Grid {
             background: terminal.color(TerminalColor::Named(TerminalNamedColor::Background)),
         };
         let offset = content.display_offset as i32;
-        let found: Vec<(i32, usize, usize, bool)> = terminal.search_found().into_iter()
-            .map(|(line, start, end, current)| (line + offset, start, end, current))
-            .filter(|(row, ..)| *row >= 0)
-            .collect();
+        let mut found: std::collections::HashMap<i32, Vec<(usize, usize, bool)>> = std::collections::HashMap::new();
+        for (line, start, end, current) in terminal.search_found() {
+            if line + offset >= 0 {
+                found.entry(line + offset).or_default().push((start, end, current));
+            }
+        }
         let mut rows = Vec::new();
         let (mut row_count, mut row) = (0, Vec::new());
         for cell in content.display_iter {
@@ -655,9 +657,9 @@ impl Grid {
                     if link.iter().any(|&(line, start, end)| line == row_count && (start..end).contains(&col)) {
                         Mark::Link
                     } else {
-                        found.iter()
-                            .find(|&&(line, start, end, _)| line == row_count as i32 && (start..end).contains(&col))
-                            .map_or(Mark::None, |found| if found.3 { Mark::Current } else { Mark::Found })
+                        found.get(&(row_count as i32))
+                            .and_then(|hits| hits.iter().find(|&&(start, end, _)| (start..end).contains(&col)))
+                            .map_or(Mark::None, |found| if found.2 { Mark::Current } else { Mark::Found })
                     }
                 },
             });

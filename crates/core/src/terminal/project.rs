@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use alacritty_terminal::event::{Event, EventListener, WindowSize};
 use alacritty_terminal::grid::{Dimensions, Scroll};
@@ -97,6 +97,9 @@ impl EventListener for TerminalEvents {
     }
 }
 
+/// 出力が流れ続けるあいだ、検索の一致を数え直す間隔。
+const SEARCH_INTERVAL: Duration = Duration::from_millis(200);
+
 #[derive(Clone, Copy)]
 struct GridSize(WindowSize);
 
@@ -150,6 +153,9 @@ pub struct ProjectTerminal {
     foreground: u32,
     background: u32,
     search: Option<Search>,
+    /// 出力が増えたあと、一致を数え直していない。
+    search_stale: bool,
+    searched_at: Instant,
     io: Option<Box<dyn ShellIo + Send>>,
 }
 
@@ -179,6 +185,8 @@ impl ProjectTerminal {
             foreground: 0xd4d4d4,
             background: 0x151515,
             search: None,
+            search_stale: false,
+            searched_at: Instant::now(),
             io: Some(io),
         }
     }
@@ -242,7 +250,11 @@ impl ProjectTerminal {
         let mut changed = !bytes.is_empty();
         self.parser.advance(&mut self.term, &bytes);
         if changed && self.search.is_some() {
+            self.search_stale = true;
+        }
+        if self.search_stale && self.searched_at.elapsed() >= SEARCH_INTERVAL {
             self.refresh_search();
+            changed = true;
         }
         if self.parser.sync_timeout().sync_timeout().is_some_and(|until| until <= Instant::now()) {
             self.parser.stop_sync(&mut self.term);
@@ -411,6 +423,8 @@ impl ProjectTerminal {
     }
 
     fn refresh_search(&mut self) {
+        self.search_stale = false;
+        self.searched_at = Instant::now();
         let Some(search) = &self.search else { return };
         let Ok(regex) = Self::compile(&search.query, search.options) else { return };
         let previous = search.found.get(search.current).copied();
@@ -474,7 +488,7 @@ impl ProjectTerminal {
     /// 子プロセスが終わったことを画面の最後に書く。入力は受け付けない。
     pub fn announce_exit(&mut self, code: i32) {
         self.parser.stop_sync(&mut self.term);
-        self.parser.advance(&mut self.term, format!("\r\nシェルが終了しました（コード {code}）\r\n").as_bytes());
+        self.parser.advance(&mut self.term, format!("\r\n終了しました（コード {code}）\r\n").as_bytes());
         self.term.scroll_display(Scroll::Bottom);
     }
 
@@ -665,7 +679,7 @@ mod tests {
         let mut terminal = ProjectTerminal::new(Box::new(super::super::MemoryShell::default()));
         terminal.parser.advance(&mut terminal.term, b"bye");
         terminal.announce_exit(3);
-        assert!(terminal.text().contains("bye\nシェルが終了しました（コード 3）"));
+        assert!(terminal.text().contains("bye\n終了しました（コード 3）"));
     }
 
     #[test]

@@ -237,9 +237,9 @@ impl Terminal {
     ) -> Result<(), String> {
         self.close()?;
         #[cfg(unix)]
-        let io = unix::UnixPty::spawn_launch(launch, remove_env)?;
+        let io = unix::UnixPty::spawn_launch(launch, remove_env, false)?;
         #[cfg(windows)]
-        let io = windows::WinPty::spawn_launch(launch, remove_env)?;
+        let io = windows::WinPty::spawn_launch(launch, remove_env, false)?;
         self.shell_id = Some(id.to_owned());
         self.attach(Box::new(io));
         Ok(())
@@ -273,16 +273,20 @@ impl Terminal {
 
 
 /// 起動できなかった理由を「何が起きたか＋次の手」と原文に分ける。原文は `\n` の後ろに置く。
-pub(crate) fn spawn_failure(error: &std::io::Error, program: &str, cwd: Option<&Path>) -> String {
+/// `shell` が偽なら保存コマンドの起動。
+pub(crate) fn spawn_failure(error: &std::io::Error, program: &str, cwd: Option<&Path>, shell: bool) -> String {
     use std::io::ErrorKind;
 
     let summary = match error.kind() {
         ErrorKind::NotFound if cwd.is_some_and(|cwd| !cwd.is_dir()) => {
             "フォルダが見つかりませんでした。別のフォルダを選んでください"
         }
-        ErrorKind::NotFound => "シェルが見つかりませんでした。別のシェルを選んでください",
-        ErrorKind::PermissionDenied => "シェルを起動できませんでした。実行権限を確認してください",
-        _ => "シェルを起動できませんでした。もう一度試してください",
+        ErrorKind::NotFound if shell => "シェルが見つかりませんでした。別のシェルを選んでください",
+        ErrorKind::NotFound => "コマンドが見つかりませんでした。設定の「プロジェクト」でコマンドを確認してください",
+        ErrorKind::PermissionDenied if shell => "シェルを起動できませんでした。実行権限を確認してください",
+        ErrorKind::PermissionDenied => "コマンドを起動できませんでした。実行権限を確認してください",
+        _ if shell => "シェルを起動できませんでした。もう一度試してください",
+        _ => "コマンドを起動できませんでした。もう一度試してください",
     };
     let target = cwd.map_or_else(|| program.to_owned(), |cwd| format!("{program} {}", cwd.display()));
     format!("{summary}\n{error}: {target}")
@@ -291,9 +295,9 @@ pub(crate) fn spawn_failure(error: &std::io::Error, program: &str, cwd: Option<&
 /// シェルを通さず `launch` のコマンドを直接 PTY で動かす。
 pub fn spawn_command(launch: &crate::agent::location::LaunchSpec) -> Result<Box<dyn ShellIo + Send>, String> {
     #[cfg(unix)]
-    return Ok(Box::new(unix::UnixPty::spawn_launch(launch, &[])?));
+    return Ok(Box::new(unix::UnixPty::spawn_launch(launch, &[], false)?));
     #[cfg(windows)]
-    return Ok(Box::new(windows::WinPty::spawn_launch(launch, &[])?));
+    return Ok(Box::new(windows::WinPty::spawn_launch(launch, &[], false)?));
     #[cfg(not(any(unix, windows)))]
     {
         let _ = launch;
@@ -309,14 +313,21 @@ pub fn spawn_shell(
     host: HostOs,
     env: &[(String, String)],
 ) -> Result<Box<dyn ShellIo + Send>, String> {
-    if let (Some(cwd), crate::agent::location::Location::Native) = (cwd, &choice.location) {
-        let missing = match std::fs::metadata(cwd) {
+    if let Some(cwd) = cwd {
+        let checked = match &choice.location {
+            crate::agent::location::Location::Native => Some(cwd.to_path_buf()),
+            crate::agent::location::Location::Wsl { distro } if host == HostOs::Windows => {
+                crate::agent::location::windows_view(&cwd.to_string_lossy(), distro).ok().map(Into::into)
+            }
+            crate::agent::location::Location::Wsl { .. } => None,
+        };
+        let missing = checked.as_deref().and_then(|path: &Path| match std::fs::metadata(path) {
             Err(error) => Some(error),
             Ok(meta) if !meta.is_dir() => Some(std::io::Error::new(std::io::ErrorKind::NotFound, "Not a directory")),
             Ok(_) => None,
-        };
+        });
         if let Some(error) = missing {
-            return Err(spawn_failure(&error, &choice.program, Some(cwd)));
+            return Err(spawn_failure(&error, &choice.program, Some(cwd), true));
         }
     }
     match (host, &choice.location) {
@@ -360,7 +371,9 @@ mod tests {
         let (summary, detail) = error.split_once('\n').unwrap();
         assert_eq!(summary, "フォルダが見つかりませんでした。別のフォルダを選んでください");
         assert!(detail.contains("No such file or directory"), "{detail}");
-        let denied = spawn_failure(&std::io::ErrorKind::PermissionDenied.into(), "/bin/x", None);
+        let denied = spawn_failure(&std::io::ErrorKind::PermissionDenied.into(), "/bin/x", None, true);
+        let command = spawn_failure(&std::io::ErrorKind::NotFound.into(), "pnpm", None, false);
+        assert!(command.starts_with("コマンドが見つかりませんでした。設定の「プロジェクト」でコマンドを確認してください\n"));
         assert!(denied.starts_with("シェルを起動できませんでした。実行権限を確認してください\n"));
     }
 

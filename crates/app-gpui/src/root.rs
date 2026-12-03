@@ -20,7 +20,7 @@ use hisyocode_core::model_catalog::{self, ModelCatalog};
 use hisyocode_core::model_prefs::{self, ModelPrefs};
 use hisyocode_core::terminal::{ProjectDirectory, Terminal};
 use hisyocode_core::project_actions;
-use project_terminal::ActionStart;
+use project_terminal::{is_terminal_only, ActionStart};
 use hisyocode_core::threads::{self, ThreadKey};
 use hisyocode_core::usage_history::{ThreadBreakdown, Totals};
 use hisyocode_core::ui_prefs::ThreadInfoItem;
@@ -1212,7 +1212,7 @@ impl RootView {
         if normalized == "enter" && self.apply_highlighted_completion() {
             return Ok(());
         }
-        if let Some(command) = self.lookup_key(keystroke) {
+        if let Some(command) = self.lookup_key(keystroke).filter(|command| !is_terminal_only(command)) {
             return self.dispatch(&command);
         }
         if matches!(normalized.as_str(), "enter" | "shift-enter") && self.input_target() == Some(InputField::Composer) {

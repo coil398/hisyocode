@@ -695,7 +695,7 @@ impl RootView {
         let key = project.as_ref().map(ProjectTarget::key);
         let id = self.terminal_workers.id();
         let home = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
-        let wsl = HostOs::current() == HostOs::Windows
+        let project_wsl = HostOs::current() == HostOs::Windows
             && matches!(&project, Some(ProjectTarget::Local(project)) if matches!(project.location, Location::Wsl { .. }));
         let worker = self.terminal_workers.start(Target::Panel(key.clone(), id), move || {
             let preferred = match &launch {
@@ -707,7 +707,7 @@ impl RootView {
             let (choice, cwd) = match (project, &launch) {
                 (Some(ProjectTarget::Local(project)), TabLaunch::Action(action)) => {
                     let io = hisyocode_core::project_actions::open_terminal(&project, action)?;
-                    return Ok((Backend::Project(Box::new(ProjectTerminal::new(io))), Some(Started::Project(action.label.clone()))));
+                    return Ok((Backend::Project(Box::new(ProjectTerminal::new(io))), Some(Started::Project(action.label.clone(), project_wsl))));
                 }
                 (Some(ProjectTarget::Local(project)), _) => {
                     env = hisyocode_core::project_ports::project_env(&home, &project);
@@ -715,18 +715,19 @@ impl RootView {
                 }
                 (Some(ProjectTarget::Remote { directory, agent, .. }), _) => {
                     let (io, title) = agent.open_terminal(&directory)?;
-                    return Ok((Backend::Project(Box::new(ProjectTerminal::new(io))), Some(Started::Project(title))));
+                    return Ok((Backend::Project(Box::new(ProjectTerminal::new(io))), Some(Started::Project(title, false))));
                 }
                 (None, TabLaunch::Action(_)) => return Err("フォルダを選んでください".into()),
                 (None, _) => hisyocode_core::terminal::home_shell(preferred.as_deref())?,
             };
             let io = spawn_shell(&choice, cwd.as_deref(), HostOs::current(), &env)?;
+            let wsl = HostOs::current() == HostOs::Windows && matches!(choice.location, Location::Wsl { .. });
             let title = if matches!(choice.location, Location::Wsl { .. }) {
                 choice.label
             } else {
                 choice.id
             };
-            Ok((Backend::Project(Box::new(ProjectTerminal::new(io))), Some(Started::Project(title))))
+            Ok((Backend::Project(Box::new(ProjectTerminal::new(io))), Some(Started::Project(title, wsl))))
         })?;
         let panel = match key {
             Some(key) => self.project_terminals.projects.entry(key).or_default(),
@@ -739,9 +740,6 @@ impl RootView {
         };
         let previous = (!panel.tabs.is_empty()).then_some(panel.active);
         panel.push(id, worker, String::new(), Some(starting));
-        if let Some(tab) = panel.tabs.last_mut() {
-            tab.wsl = wsl;
-        }
         if let (Some(vertical), Some(previous)) = (split, previous) {
             panel.active = previous;
             panel.split = Some(Split { id, vertical, second: true });
@@ -847,8 +845,9 @@ impl RootView {
                 };
                 let tab = &mut panel.tabs[index];
                 match message.event {
-                    Event::Started(Started::Project(title)) => {
+                    Event::Started(Started::Project(title, wsl)) => {
                         tab.title = title;
+                        tab.wsl = wsl;
                         tab.starting = None;
                         tab.worker.draw();
                     }
@@ -1755,7 +1754,7 @@ impl RootView {
         }
         let command = self.lookup_key(stroke)?;
         match command.as_str() {
-            "terminal.split" | "terminal.splitDown" | "terminal.focusNext" | "terminal.search" => Some(command),
+            command if is_terminal_only(command) => Some(command.to_owned()),
             "find.open" if stroke == "cmd-f" => Some("terminal.search".into()),
             _ => None,
         }
@@ -1916,6 +1915,11 @@ impl RootView {
             });
         }).detach();
     }
+}
+
+/// ターミナルを操作中だけキーで動かす command。パレットからは常に呼べる。
+pub(super) fn is_terminal_only(command: &str) -> bool {
+    matches!(command, "terminal.split" | "terminal.splitDown" | "terminal.focusNext" | "terminal.search")
 }
 
 /// シェルへそのまま渡せる形にしたパス。WSL のタブでは Linux のパスに直す。
@@ -2589,6 +2593,17 @@ mod tests {
     }
 
     #[test]
+    fn terminal_keys_do_nothing_outside_the_terminal() {
+        let mut root = RootView::with_sessions(Vec::new());
+        for key in ["ctrl-shift-f", "ctrl-shift-d", "ctrl-shift-o", "ctrl-shift-]", "cmd-d"] {
+            let _ = root.handle_key(key);
+            assert!(root.project_terminals.search.is_none(), "{key}");
+            assert!(!root.project_terminal_open(), "{key}");
+            assert_ne!(root.focus, Focus::TerminalSearch, "{key}");
+        }
+    }
+
+    #[test]
     fn registered_tabs_start_once_the_folder_is_allowed() {
         use hisyocode_core::project_actions;
 
@@ -2653,7 +2668,7 @@ mod tests {
             let id = root.terminal_workers.id();
             let spy = InputSpy(Arc::default(), b"prompt$ ".to_vec());
             let worker = root.terminal_workers.start(Target::Panel(None, id), move || {
-                Ok((Backend::Project(Box::new(ProjectTerminal::new(Box::new(spy)))), Some(Started::Project("sh".into()))))
+                Ok((Backend::Project(Box::new(ProjectTerminal::new(Box::new(spy)))), Some(Started::Project("sh".into(), false))))
             }).unwrap();
             root.project_terminals.independent.push(id, worker, String::new(), None);
             root

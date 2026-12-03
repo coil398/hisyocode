@@ -48,7 +48,7 @@ const PORT_LAST: u16 = 4999;
 pub fn worktree_name(project: &ProjectDirectory) -> Option<String> {
     use crate::project_git::git;
 
-    let dirs = git(project, &["rev-parse", "--git-dir", "--git-common-dir", "--show-toplevel"]).ok()?;
+    let dirs = git(project, &["rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir", "--show-toplevel"]).ok()?;
     let dirs = String::from_utf8_lossy(&dirs);
     let mut lines = dirs.lines();
     let (dir, common, top) = (lines.next()?, lines.next()?, lines.next()?);
@@ -536,6 +536,9 @@ mod tests {
         let main = ProjectDirectory::new(&repo, Location::Native).unwrap();
         let other = ProjectDirectory::new(&linked, Location::Native).unwrap();
         assert!(project_env(home.path(), &main).is_empty());
+        std::fs::create_dir(repo.join("pkg")).unwrap();
+        let sub = ProjectDirectory::new(&repo.join("pkg"), Location::Native).unwrap();
+        assert!(project_env(home.path(), &sub).is_empty());
         assert_eq!(worktree_name(&other).as_deref(), Some("feature-dev"));
         let env = project_env(home.path(), &other);
         assert!(env.contains(&("PORT".into(), assigned_port(home.path(), &other).unwrap().to_string())));
