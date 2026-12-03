@@ -555,19 +555,27 @@ mod tests {
                 let port = listener.local_addr().unwrap().port();
                 (Listener::Wildcard(listener), port)
             } else {
-                let mut server = Server::bind_with_mcp(
-                    SocketAddr::from((ip, 0)),
-                    OsIssuer,
-                    MemoryBackend::with_supervisor(Supervisor::new(vec![Arc::new(
-                        FakeAdapter::new(script),
-                    )])),
-                    Arc::new(move || {
-                        UNIX_EPOCH + Duration::from_secs(clock.load(Ordering::SeqCst))
-                    }),
-                    auth.clone(),
-                )
-                .unwrap();
-                server.listen_on_loopback().unwrap();
+                // A port picked on a non-loopback address can already be taken on 127.0.0.1 by a parallel test.
+                let server = loop {
+                    let clock = Arc::clone(&clock);
+                    let mut server = Server::bind_with_mcp(
+                        SocketAddr::from((ip, 0)),
+                        OsIssuer,
+                        MemoryBackend::with_supervisor(Supervisor::new(vec![Arc::new(
+                            FakeAdapter::new(script.clone()),
+                        )])),
+                        Arc::new(move || {
+                            UNIX_EPOCH + Duration::from_secs(clock.load(Ordering::SeqCst))
+                        }),
+                        auth.clone(),
+                    )
+                    .unwrap();
+                    match server.listen_on_loopback() {
+                        Ok(()) => break server,
+                        Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => continue,
+                        Err(error) => panic!("{error}"),
+                    }
+                };
                 let port = server.local_addr().port();
                 (Listener::Server { _server: server }, port)
             };
