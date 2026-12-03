@@ -66,7 +66,7 @@ impl RootView {
         self.mention_index = Some(MentionIndex { root: root.clone(), entries: Vec::new(), directories: HashSet::new() });
         cx.spawn(async move |view, cx| {
             let walk = root.clone();
-            let found = cx.background_executor().spawn(async move { project_files::index(&walk) }).await;
+            let found = cx.background_executor().spawn(async move { project_files::index(&walk, false) }).await;
             let _ = view.update(cx, |root_view, cx| {
                 if let Some(index) = root_view.mention_index.as_mut().filter(|index| index.root == root) {
                     // 空白を含むパスは `@語` に収まらないので候補にしない。
