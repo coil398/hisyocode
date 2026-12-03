@@ -169,7 +169,11 @@ impl RootView {
         let runtime = session.agent.runtime_name();
         let (syntax, location) = match shell {
             Some(shell) => (ShellSyntax::of(shell), shell.location.clone()),
-            None => (ShellSyntax::default_for(&home), Location::Native),
+            // コピーは会話を動かした場所の端末で使う。WSL の会話は Linux のシェル。
+            None => match self.live.session_location(session) {
+                location @ Location::Wsl { .. } => (ShellSyntax::Posix, location),
+                Location::Native => (ShellSyntax::default_for(&home), Location::Native),
+            },
         };
         let account = match self.live.thread_info(&session.id.0) {
             Some(info) => info.account_profile.clone(),
@@ -969,17 +973,19 @@ mod tests {
                 id: program.into(), label: program.into(), program: program.into(), args: Vec::new(), location: Location::Native,
             };
             let folder = folder.to_str().unwrap();
+            const FLAGS_CMD: &str = "-c \"cli_auth_credentials_store=file\" -c \"model_provider=openai\"";
+            const FLAGS: &str = "-c 'cli_auth_credentials_store=file' -c 'model_provider=openai'";
             assert_eq!(
                 root.resume_command(&key, false, Some(&shell("/bin/bash"))).unwrap(),
-                format!("env CODEX_HOME='{folder}' codex resume native-9"),
+                format!("env CODEX_HOME='{folder}' codex {FLAGS} resume native-9"),
             );
             assert_eq!(
                 root.resume_command(&key, false, Some(&shell("pwsh.exe"))).unwrap(),
-                format!("$env:CODEX_HOME = '{folder}'; codex resume native-9"),
+                format!("$env:CODEX_HOME = '{folder}'; codex {FLAGS} resume native-9"),
             );
             assert_eq!(
                 root.resume_command(&key, false, Some(&shell("cmd.exe"))).unwrap(),
-                format!("set \"CODEX_HOME={folder}\" && codex resume native-9"),
+                format!("set \"CODEX_HOME={folder}\" && codex {FLAGS_CMD} resume native-9"),
             );
         });
     }

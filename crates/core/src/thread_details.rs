@@ -30,7 +30,7 @@ pub enum ShellSyntax {
     /// bash / zsh / sh。WSL のシェルもここに含める。
     Posix,
     Fish,
-    PowerShell,
+    Pwsh,
     Cmd,
 }
 
@@ -40,7 +40,7 @@ impl ShellSyntax {
         let program = program.strip_suffix(".exe").unwrap_or(&program);
         match program {
             "fish" => Self::Fish,
-            "pwsh" | "powershell" => Self::PowerShell,
+            "pwsh" => Self::Pwsh,
             "cmd" => Self::Cmd,
             _ => Self::Posix,
         }
@@ -48,7 +48,7 @@ impl ShellSyntax {
 
     /// 端末を選ばないときに使う、実行ホストの既定のシェルの書式。
     pub fn host_default() -> Self {
-        if cfg!(windows) { Self::PowerShell } else { Self::Posix }
+        if cfg!(windows) { Self::Pwsh } else { Self::Posix }
     }
 
     /// 新しい端末で使うシェルの書式。既定のシェルを決めていなければ、並びの先頭に合わせる。
@@ -64,7 +64,7 @@ impl ShellSyntax {
     fn quote(self, text: &str) -> String {
         match self {
             Self::Posix | Self::Fish => crate::provider_login::shell_quote(text),
-            Self::PowerShell => format!("'{}'", text.replace('\'', "''")),
+            Self::Pwsh => format!("'{}'", text.replace('\'', "''")),
             Self::Cmd => format!("\"{text}\""),
         }
     }
@@ -75,6 +75,8 @@ impl ShellSyntax {
 pub struct EnvEdit {
     pub set: Vec<(String, String)>,
     pub unset: Vec<String>,
+    /// CLI の起動引数に足す設定。コマンド名の直後に置く。
+    pub flags: Vec<String>,
 }
 
 /// 公式 CLI でその会話を再開するコマンド。`env` は端末のシェルの書式で `command` の前に付ける。
@@ -94,14 +96,15 @@ pub fn resume_command(
         }
     };
     let id = quote(session_id);
+    let flags: String = env.flags.iter().map(|flag| format!(" {}", quote(flag))).collect();
     let command = match runtime {
-        "claude" => format!("claude --resume {id}"),
-        "codex" => format!("codex resume {id}"),
-        "opencode" => format!("opencode --session {id}"),
-        "cursor" => format!("cursor-agent --resume {id}"),
+        "claude" => format!("claude{flags} --resume {id}"),
+        "codex" => format!("codex{flags} resume {id}"),
+        "opencode" => format!("opencode{flags} --session {id}"),
+        "cursor" => format!("cursor-agent{flags} --resume {id}"),
         _ => return None,
     };
-    let (mut parts, join) = (Vec::new(), if syntax == ShellSyntax::PowerShell { "; " } else { " && " });
+    let (mut parts, join) = (Vec::new(), if syntax == ShellSyntax::Pwsh { "; " } else { " && " });
     if let Some(cwd) = cwd {
         let cwd = cwd.to_string_lossy();
         parts.push(match syntax {
@@ -121,7 +124,7 @@ pub fn resume_command(
                 parts.push(words.join(" "));
             }
         }
-        ShellSyntax::PowerShell => {
+        ShellSyntax::Pwsh => {
             parts.extend(env.unset.iter().map(|name| format!("$env:{name} = $null")));
             parts.extend(env.set.iter().map(|(name, value)| format!("$env:{name} = {}", syntax.quote(value))));
             parts.push(command);
@@ -273,6 +276,7 @@ mod tests {
         EnvEdit {
             set: vec![("CLAUDE_CONFIG_DIR".into(), "/home/me/it's".into())],
             unset: vec!["ANTHROPIC_API_KEY".into()],
+            flags: Vec::new(),
         }
     }
 
@@ -281,7 +285,7 @@ mod tests {
         let win = std::path::Path::new("C:\\Users\\me\\my proj");
         let none = EnvEdit::default();
         assert_eq!(
-            resume_command("claude", "abc", Some(win), ShellSyntax::PowerShell, &none).as_deref(),
+            resume_command("claude", "abc", Some(win), ShellSyntax::Pwsh, &none).as_deref(),
             Some("cd 'C:\\Users\\me\\my proj'; claude --resume abc")
         );
         assert_eq!(
@@ -309,12 +313,21 @@ mod tests {
             );
         }
         assert_eq!(
-            at(ShellSyntax::PowerShell, None),
+            at(ShellSyntax::Pwsh, None),
             "$env:ANTHROPIC_API_KEY = $null; $env:CLAUDE_CONFIG_DIR = '/home/me/it''s'; claude --resume abc"
         );
         assert_eq!(
             at(ShellSyntax::Cmd, Some(cwd)),
             "cd /d \"/w\" && set \"ANTHROPIC_API_KEY=\" && set \"CLAUDE_CONFIG_DIR=/home/me/it's\" && claude --resume abc"
+        );
+    }
+
+    #[test]
+    fn codex_flags_follow_the_command_name() {
+        let env = EnvEdit { flags: vec!["-c".into(), "a=\"b\"".into()], ..EnvEdit::default() };
+        assert_eq!(
+            resume_command("codex", "abc", None, ShellSyntax::Posix, &env).as_deref(),
+            Some("codex -c 'a=\"b\"' resume abc")
         );
     }
 
@@ -327,7 +340,7 @@ mod tests {
         for (program, syntax) in [
             ("/bin/zsh", ShellSyntax::Posix),
             ("/usr/bin/fish", ShellSyntax::Fish),
-            ("pwsh.exe", ShellSyntax::PowerShell),
+            ("pwsh.exe", ShellSyntax::Pwsh),
             ("C:\\Windows\\System32\\cmd.exe", ShellSyntax::Cmd),
             ("wsl.exe", ShellSyntax::Posix),
         ] {

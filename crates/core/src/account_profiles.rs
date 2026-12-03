@@ -238,13 +238,20 @@ impl ProfilePaths {
     /// 端末の CLI をこのアカウントで動かすための環境変数。起動時と同じものを整える。
     pub fn terminal_env(&self, provider: &str) -> EnvEdit {
         match provider {
-            "codex" => EnvEdit { set: vec![("CODEX_HOME".into(), self.cli.clone())], unset: Vec::new() },
+            "codex" => EnvEdit {
+                set: vec![("CODEX_HOME".into(), self.cli.clone())],
+                unset: Vec::new(),
+                // アカウントの起動と同じく、サインインをファイルで持ち、OpenAI を使う。
+                // 値は TOML でなければそのまま文字列になるので、シェルで引用符を扱わずに済む。
+                flags: ["-c", "cli_auth_credentials_store=file", "-c", "model_provider=openai"].map(String::from).into(),
+            },
             "claude" => EnvEdit {
                 set: vec![
                     ("CLAUDE_CONFIG_DIR".into(), self.cli.clone()),
                     ("ANTHROPIC_CONFIG_DIR".into(), format!("{}/anthropic", self.cli)),
                 ],
                 unset: crate::agent::claude::PROFILE_ENV_REMOVE.iter().map(|name| (*name).to_owned()).collect(),
+                flags: Vec::new(),
             },
             _ => EnvEdit::default(),
         }
@@ -701,6 +708,7 @@ mod tests {
         assert_eq!(codex.set.len(), 1);
         assert_eq!(codex.set[0].0, "CODEX_HOME");
         assert!(codex.unset.is_empty());
+        assert_eq!(codex.flags.len(), 4);
         let claude = home.create("claude", "work").unwrap().terminal_env("claude");
         let names: Vec<_> = claude.set.iter().map(|(name, _)| name.as_str()).collect();
         assert_eq!(names, ["CLAUDE_CONFIG_DIR", "ANTHROPIC_CONFIG_DIR"]);
