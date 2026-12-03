@@ -3913,7 +3913,7 @@ dependencies = [
 
 [[package]]
 name = "hisyocode-voice"
-version = "0.9.59"
+version = "0.9.65"
 dependencies = [
  "candle-core",
  "candle-nn",
