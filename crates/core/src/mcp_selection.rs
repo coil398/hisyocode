@@ -9,7 +9,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 use crate::agent::location::{self, HostOs, Location};
-use crate::agent::AgentError;
+use crate::agent::{AgentError, StartParams};
+use crate::session::PermissionMode;
 
 pub(crate) const CLAUDE_CONNECTORS: &str = "ENABLE_CLAUDEAI_MCP_SERVERS";
 /// Name under which hisyocode's own MCP server is handed to agents it starts.
@@ -17,8 +18,14 @@ pub const HISYOCODE_SERVER: &str = "hisyocode";
 pub(crate) const HISYOCODE_TOKEN_ENV: &str = "HISYOCODE_MCP_TOKEN";
 
 /// hisyocode's own MCP endpoint, reachable from agents on this machine.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct Endpoint {
+    pub url: String,
+    pub supervised_token: String,
+    pub full_token: String,
+}
+
+pub(crate) struct LaunchEndpoint {
     pub url: String,
     pub token: String,
 }
@@ -29,6 +36,7 @@ static HISYOCODE: std::sync::RwLock<Option<Endpoint>> = std::sync::RwLock::new(N
 thread_local! {
     // Keeps parallel tests from seeing each other's endpoint.
     static HISYOCODE: std::cell::RefCell<Option<Endpoint>> = const { std::cell::RefCell::new(None) };
+    static WSL_MIRRORED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Agents started after this call get (or lose) hisyocode's MCP tools.
@@ -41,10 +49,15 @@ pub fn set_hisyocode_endpoint(endpoint: Option<Endpoint>) {
     HISYOCODE.with(|cell| *cell.borrow_mut() = endpoint);
 }
 
-/// The loopback endpoint only reaches agents running on this host.
-pub(crate) fn hisyocode_endpoint(location: &Location) -> Option<Endpoint> {
-    if *location != Location::Native {
-        return None;
+fn hisyocode_endpoint(location: &Location) -> Option<Endpoint> {
+    if matches!(location, Location::Wsl { .. }) {
+        #[cfg(not(test))]
+        let mirrored = crate::sys::wsl_mirrored_networking();
+        #[cfg(test)]
+        let mirrored = WSL_MIRRORED.get().unwrap_or_else(crate::sys::wsl_mirrored_networking);
+        if !mirrored {
+            return None;
+        }
     }
     #[cfg(not(test))]
     return HISYOCODE.read().unwrap_or_else(|error| error.into_inner()).clone();
@@ -52,7 +65,17 @@ pub(crate) fn hisyocode_endpoint(location: &Location) -> Option<Endpoint> {
     HISYOCODE.with(|cell| cell.borrow().clone())
 }
 
-fn hisyocode_definition(endpoint: &Endpoint) -> Value {
+pub(crate) fn agent_endpoint(params: &StartParams) -> Option<LaunchEndpoint> {
+    let endpoint = hisyocode_endpoint(&params.location)?;
+    let token = if params.side_session && params.permission_mode != PermissionMode::Supervised {
+        endpoint.full_token
+    } else {
+        endpoint.supervised_token
+    };
+    Some(LaunchEndpoint { url: endpoint.url, token })
+}
+
+fn hisyocode_definition(endpoint: &LaunchEndpoint) -> Value {
     json!({
         "type": "http",
         "url": endpoint.url,
@@ -680,10 +703,10 @@ pub(crate) fn claude_launch(
     location: &Location,
     cwd: &Path,
     profile: Option<&Path>,
+    own: Option<&LaunchEndpoint>,
 ) -> Result<ClaudeLaunch, AgentError> {
     let _timer = crate::dlog::slow("mcp.claude.launch");
     let prefs = crate::ui_prefs::load(home).mcp;
-    let own = hisyocode_endpoint(location);
     let mut launch = ClaudeLaunch::default();
     if !prefs.claude_ai {
         launch.env.push((CLAUDE_CONNECTORS.into(), "false".into()));
@@ -705,7 +728,7 @@ pub(crate) fn claude_launch(
             .map(|(name, definition)| (name.clone(), definition.clone()))
             .collect();
         let mut selected = selected;
-        if let Some(endpoint) = &own {
+        if let Some(endpoint) = own {
             selected.insert(HISYOCODE_SERVER.into(), hisyocode_definition(endpoint));
         }
         if !selected.is_empty() {
@@ -738,7 +761,7 @@ pub(crate) fn claude_launch(
                 .iter()
                 .all(|server| server.source == Source::ClaudeAi))
     {
-        add_own_config(&mut launch, home, location, cwd, own.as_ref())?;
+        add_own_config(&mut launch, home, location, cwd, own)?;
         return Ok(launch);
     }
     let paths = Paths::resolve(home, location, Some(cwd))?;
@@ -756,7 +779,7 @@ pub(crate) fn claude_launch(
         .map(|server| server.name.as_str())
         .collect();
     if disabled.is_empty() {
-        add_own_config(&mut launch, home, location, cwd, own.as_ref())?;
+        add_own_config(&mut launch, home, location, cwd, own)?;
         return Ok(launch);
     }
     let mut selected = sources.selected(&prefs);
@@ -776,9 +799,9 @@ pub(crate) fn claude_launch(
             "--settings".into(),
             json!({ "deniedMcpServers": denied }).to_string(),
         ]);
-        add_own_config(&mut launch, home, location, cwd, own.as_ref())?;
+        add_own_config(&mut launch, home, location, cwd, own)?;
     } else {
-        if let Some(endpoint) = &own {
+        if let Some(endpoint) = own {
             selected.insert(HISYOCODE_SERVER.into(), hisyocode_definition(endpoint));
         }
         let bytes = serde_json::to_vec(&json!({ "mcpServers": selected })).map_err(launch_error)?;
@@ -807,7 +830,7 @@ fn add_own_config(
     home: &Path,
     location: &Location,
     cwd: &Path,
-    own: Option<&Endpoint>,
+    own: Option<&LaunchEndpoint>,
 ) -> Result<(), AgentError> {
     let Some(endpoint) = own else { return Ok(()) };
     let paths = Paths::resolve(home, location, Some(cwd))?;
@@ -826,12 +849,13 @@ pub(crate) fn codex_args(
     location: &Location,
     cwd: &Path,
     profile_home: Option<&Path>,
+    endpoint: Option<&LaunchEndpoint>,
 ) -> Result<Vec<String>, AgentError> {
     let prefs = crate::ui_prefs::load(home).mcp;
     // Dotted keys add hisyocode without replacing the user's own server table.
-    let own: Vec<String> = hisyocode_endpoint(location).into_iter().flat_map(|endpoint| [
+    let own: Vec<String> = endpoint.into_iter().flat_map(|endpoint| [
         "-c".to_owned(),
-        format!("mcp_servers.{HISYOCODE_SERVER}.url={}", toml::Value::String(endpoint.url)),
+        format!("mcp_servers.{HISYOCODE_SERVER}.url={}", toml::Value::String(endpoint.url.clone())),
         "-c".to_owned(),
         format!("mcp_servers.{HISYOCODE_SERVER}.bearer_token_env_var={}", toml::Value::String(HISYOCODE_TOKEN_ENV.into())),
     ]).collect();
@@ -1094,35 +1118,86 @@ mod tests {
     }
 
     #[test]
+    fn wsl_claude_config_uses_a_linux_path_for_the_cli() {
+        let paths = Paths {
+            location: Location::Wsl { distro: "Ubuntu".into() },
+            home: location::wsl_unc("/home/user", "Ubuntu").unwrap().into(),
+            cwd: None,
+            claude_config: None,
+            codex_home: None,
+        };
+        let config = paths.home.join(".hisyocode/mcp-config/claude.fixture.json");
+        let linux = "/home/user/.hisyocode/mcp-config/claude.fixture.json";
+        assert_eq!(paths.cli_path(&config), linux);
+        assert_eq!(
+            paths.host_path(linux).unwrap(),
+            PathBuf::from(r"\\wsl.localhost\Ubuntu\home\user\.hisyocode\mcp-config\claude.fixture.json"),
+        );
+    }
+
+    #[test]
     fn started_agents_receive_hisyocode_mcp_server() {
         let home = tempfile::tempdir().unwrap();
         let cwd = fixture(home.path());
-        let endpoint = Endpoint { url: "http://127.0.0.1:17475/mcp".into(), token: "hym_fixture".into() };
+        let endpoint = Endpoint {
+            url: "http://127.0.0.1:17475/mcp".into(),
+            supervised_token: "hym_fixture".into(),
+            full_token: "hym_full_fixture".into(),
+        };
         set_hisyocode_endpoint(Some(endpoint.clone()));
+        let mut params = StartParams {
+            side_session: false,
+            account_profile: None,
+            cwd: cwd.clone(),
+            additional_folders: Vec::new(),
+            model: None,
+            permission_mode: PermissionMode::Supervised,
+            initial_prompt: None,
+            resume_native_id: None,
+            service_tier: None,
+            fork_from_native_id: None,
+            effort: None,
+            location: Location::Native,
+        };
         let config_of = |launch: &ClaudeLaunch| {
             let at = launch.args.iter().position(|arg| arg == "--mcp-config").unwrap();
             read_json(Path::new(&launch.args[at + 1]))
         };
 
         // No servers turned off: only hisyocode's config is added.
-        let launch = claude_launch(home.path(), &Location::Native, &cwd, None).unwrap();
-        let config = config_of(&launch);
-        assert_eq!(config["mcpServers"]["hisyocode"]["url"], endpoint.url);
-        assert_eq!(config["mcpServers"]["hisyocode"]["headers"]["Authorization"], "Bearer hym_fixture");
-        assert!(!launch.args.iter().any(|arg| arg == "--strict-mcp-config"));
-        assert!(!launch.args.iter().any(|arg| arg.contains("hym_fixture")));
+        for side_session in [false, true] {
+            for permission in [PermissionMode::Supervised, PermissionMode::AutoEdits,
+                PermissionMode::AutoReview, PermissionMode::Auto, PermissionMode::FullAccess] {
+                let expected = if side_session && permission != PermissionMode::Supervised {
+                    "hym_full_fixture"
+                } else {
+                    "hym_fixture"
+                };
+                params.side_session = side_session;
+                params.permission_mode = permission;
+                let own = agent_endpoint(&params).unwrap();
+                assert_eq!(own.token, expected);
+                let launch = claude_launch(home.path(), &params.location, &cwd, None, Some(&own)).unwrap();
+                let config = config_of(&launch);
+                assert_eq!(config["mcpServers"]["hisyocode"]["url"], endpoint.url);
+                assert_eq!(config["mcpServers"]["hisyocode"]["headers"]["Authorization"], format!("Bearer {expected}"));
+                assert!(!launch.args.iter().any(|arg| arg == "--strict-mcp-config"));
+                assert!(!launch.args.iter().any(|arg| arg.contains(expected)));
+            }
+        }
+        let own = agent_endpoint(&params).unwrap();
 
         // Strict mode keeps hisyocode next to the selected servers.
         let mut prefs = crate::ui_prefs::UiPrefs::default();
         prefs.mcp.set_enabled(Provider::Claude, server(Source::User, "personal"), false);
         crate::ui_prefs::save(home.path(), &prefs).unwrap();
-        let launch = claude_launch(home.path(), &Location::Native, &cwd, None).unwrap();
+        let launch = claude_launch(home.path(), &Location::Native, &cwd, None, Some(&own)).unwrap();
         assert_eq!(launch.args.iter().filter(|arg| *arg == "--mcp-config").count(), 1);
         let config = config_of(&launch);
         assert!(config["mcpServers"]["hisyocode"].is_object());
         assert!(config["mcpServers"]["personal"].is_null());
 
-        let args = codex_args(home.path(), &Location::Native, &cwd, None).unwrap();
+        let args = codex_args(home.path(), &Location::Native, &cwd, None, Some(&own)).unwrap();
         assert_eq!(args, [
             "-c", r#"mcp_servers.hisyocode.url="http://127.0.0.1:17475/mcp""#,
             "-c", r#"mcp_servers.hisyocode.bearer_token_env_var="HISYOCODE_MCP_TOKEN""#,
@@ -1131,10 +1206,18 @@ mod tests {
         let rows = session_servers(home.path(), &Location::Native, Some(&cwd), Provider::Codex).unwrap();
         assert_eq!(rows[0].server.source, Source::Hisyocode);
 
-        let wsl = Location::Wsl { distro: "fixture".into() };
-        assert!(hisyocode_endpoint(&wsl).is_none());
+        params.location = Location::Wsl { distro: "fixture".into() };
+        WSL_MIRRORED.set(Some(false));
+        assert!(agent_endpoint(&params).is_none());
+        WSL_MIRRORED.set(Some(true));
+        let own = agent_endpoint(&params).unwrap();
+        assert_eq!(own.token, endpoint.full_token);
+        assert_eq!(codex_args(home.path(), &params.location, &cwd, None, Some(&own)).unwrap(), args);
+        WSL_MIRRORED.set(None);
         set_hisyocode_endpoint(None);
-        assert!(codex_args(home.path(), &Location::Native, &cwd, None).unwrap().is_empty());
+        params.location = Location::Native;
+        let own = agent_endpoint(&params);
+        assert!(codex_args(home.path(), &params.location, &cwd, None, own.as_ref()).unwrap().is_empty());
     }
 
     #[test]
@@ -1151,7 +1234,7 @@ mod tests {
         }
         crate::ui_prefs::save(home.path(), &prefs).unwrap();
 
-        let launch = claude_launch(home.path(), &Location::Native, &cwd, None).unwrap();
+        let launch = claude_launch(home.path(), &Location::Native, &cwd, None, None).unwrap();
         let path = launch.config.as_deref().unwrap();
         assert_eq!(&launch.args[..2], ["--strict-mcp-config", "--mcp-config"]);
         assert_eq!(Path::new(&launch.args[2]), path);
@@ -1229,7 +1312,7 @@ mod tests {
         prefs.mcp.set_enabled(Provider::Claude, server(Source::Project, "off"), false);
         crate::ui_prefs::save(root, &prefs).unwrap();
 
-        let launch = claude_launch(root, &Location::Native, &project, Some(&profile)).unwrap();
+        let launch = claude_launch(root, &Location::Native, &project, Some(&profile), None).unwrap();
         assert_eq!(launch.args[0], "--mcp-config");
         assert!(!launch.args.iter().any(|s| s == "--strict-mcp-config"));
         let cfg = launch.config.as_deref().unwrap();
@@ -1238,11 +1321,11 @@ mod tests {
         assert_eq!(serde_json::from_str::<Value>(&launch.args[3]).unwrap(),
             json!({"deniedMcpServers": [{"serverName":"off"}]}));
 
-        let launch = claude_launch(root, &Location::Native, &other, Some(&profile)).unwrap();
+        let launch = claude_launch(root, &Location::Native, &other, Some(&profile), None).unwrap();
         assert_eq!(read_json(launch.config.as_deref().unwrap()),
             json!({"mcpServers":{"other":{"command":"other"}}}));
         let different_profile = root.join("different-profile");
-        let launch = claude_launch(root, &Location::Native, &project, Some(&different_profile)).unwrap();
+        let launch = claude_launch(root, &Location::Native, &project, Some(&different_profile), None).unwrap();
         assert!(launch.config.is_none());
     }
 
@@ -1264,7 +1347,7 @@ mod tests {
                         .mcp
                         .set_enabled(Provider::Claude, connector.clone(), connector_on);
                     crate::ui_prefs::save(home.path(), &prefs).unwrap();
-                    let launch = claude_launch(home.path(), &Location::Native, &cwd, None).unwrap();
+                    let launch = claude_launch(home.path(), &Location::Native, &cwd, None, None).unwrap();
                     assert_eq!(
                         launch.env,
                         if connectors_on {
@@ -1314,7 +1397,7 @@ mod tests {
         assert!(!prefs.mcp.claude_ai);
         assert!(prefs.mcp.enabled(Provider::Claude, &personal));
         assert!(prefs.mcp.enabled(Provider::Codex, &personal));
-        assert!(codex_args(home.path(), &Location::Native, &cwd, None)
+        assert!(codex_args(home.path(), &Location::Native, &cwd, None, None)
             .unwrap()
             .is_empty());
         prefs
@@ -1329,7 +1412,7 @@ mod tests {
         assert_eq!(loaded, prefs);
         assert!(loaded.mcp.enabled(Provider::Claude, &personal));
         assert!(!loaded.mcp.enabled(Provider::Codex, &personal));
-        let args = codex_args(home.path(), &Location::Native, &cwd, None).unwrap();
+        let args = codex_args(home.path(), &Location::Native, &cwd, None, None).unwrap();
         assert_eq!(args[0], "-c");
         let overrides: toml::Table = args[1].parse().unwrap();
         assert_eq!(overrides["mcp_servers"].as_table().unwrap().len(), 1);
@@ -1342,11 +1425,11 @@ mod tests {
             .mcp
             .set_enabled(Provider::Codex, server(Source::Project, "project"), false);
         crate::ui_prefs::save(home.path(), &loaded).unwrap();
-        assert!(!codex_args(home.path(), &Location::Native, &cwd, None)
+        assert!(!codex_args(home.path(), &Location::Native, &cwd, None, None)
             .unwrap()
             .is_empty());
         fs::write(home.path().join(".codex/config.toml"), "").unwrap();
-        assert!(codex_args(home.path(), &Location::Native, &cwd, None)
+        assert!(codex_args(home.path(), &Location::Native, &cwd, None, None)
             .unwrap()
             .is_empty());
     }

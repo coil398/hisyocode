@@ -2516,6 +2516,7 @@ mod tests {
 
         let home = temp_home("agy-subagents");
         event_replay::save_meta(&home, &event_replay::ThreadMeta {
+            side_session: false,
             account_profile: None,
             thread_id: "h-parent".into(),
             agent: "agy".into(),
@@ -2599,6 +2600,7 @@ mod tests {
         event_replay::save_meta(
             &home,
             &event_replay::ThreadMeta {
+                side_session: false,
                 account_profile: None,
                 thread_id: "h-agy-worker".into(),
                 agent: "agy".into(),

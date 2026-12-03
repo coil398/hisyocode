@@ -131,6 +131,7 @@ impl Fixture {
             .start(
                 &ProviderId("fake".into()),
                 StartParams {
+                    side_session: false,
                     account_profile: None,
                     cwd: self.home.clone(),
                     additional_folders: Vec::new(),

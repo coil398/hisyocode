@@ -543,6 +543,7 @@ impl RootView {
                 .or_else(|| session.location.clone())
                 .unwrap_or(project.location);
             let mut params = StartParams {
+                side_session: false,
                 account_profile: account_profile.clone(),
                 cwd: path.clone(), additional_folders: Vec::new(), model: model.clone(),
                 permission_mode: permission, initial_prompt: None, resume_native_id: None,
@@ -564,6 +565,7 @@ impl RootView {
             let native_session_id = supervisor.as_ref()
                 .and_then(|supervisor| supervisor.start_meta(&thread)).and_then(|(_, _, native)| native);
             let meta = hisyocode_core::event_replay::ThreadMeta {
+                side_session: false,
                 account_profile: account_profile.clone(),
                 thread_id: thread.0, agent: provider.0, cwd: Some(path.to_string_lossy().into_owned()),
                 location: Some(location), title: Some(title), native_session_id, model, parent: Some(parent),

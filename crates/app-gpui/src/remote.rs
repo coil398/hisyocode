@@ -256,6 +256,7 @@ mod tests {
             cwd: project.path().to_path_buf(), additional_folders: Vec::new(), model: None,
             permission_mode: PermissionMode::Supervised, initial_prompt: None, resume_native_id: None,
             fork_from_native_id: None, effort: None, location: Location::Native,
+            side_session: false,
             account_profile: None, service_tier: None,
         }).unwrap();
         let server = Server::bind((Ipv4Addr::LOCALHOST, 0).into(), OsIssuer,
@@ -632,6 +633,7 @@ mod tests {
             let full = full.unwrap();
             let (mut expected, usage) = hisyocode_core::usage_history::from_events(
                 &id.0, Some(&ThreadMeta {
+                    side_session: false,
                     thread_id: id.0.clone(), agent: info.provider.0.clone(), cwd: None,
                     location: Some(info.location), title: None, native_session_id: None, model: None, parent: None, account_profile: None,
                 }), &full.events, 0,
@@ -1202,6 +1204,7 @@ impl RemoteHistory {
     fn new(info: &ThreadInfo) -> Self {
         let id = &info.thread_id.0;
         let meta = ThreadMeta {
+            side_session: false,
             account_profile: info.account_profile.clone(),
             thread_id: id.clone(),
             agent: info.provider.0.clone(),

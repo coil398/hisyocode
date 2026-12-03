@@ -627,6 +627,7 @@ fn call(
 fn live_meta(supervisor: &Supervisor, info: &ThreadInfo) -> Option<ThreadMeta> {
     let (provider, params, _) = supervisor.start_meta(&info.thread_id)?;
     Some(ThreadMeta {
+        side_session: params.side_session,
         account_profile: params.account_profile,
         thread_id: info.thread_id.0.clone(),
         agent: provider.0,
@@ -880,6 +881,7 @@ fn launch(
         .start(
             &provider,
             StartParams {
+                side_session: false,
                 account_profile: account_profile.clone(),
                 cwd,
                 location,

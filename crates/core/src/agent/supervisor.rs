@@ -915,6 +915,7 @@ impl Supervisor {
                     && session.params.fork_from_native_id.is_none()
                     && session.resumed_after.is_none();
                 Some((crate::event_replay::MetaHint {
+                    side_session: session.params.side_session,
                     account_profile: session.params.account_profile.clone(),
                     agent: session.provider.0.clone(),
                     cwd: Some(session.params.cwd.to_string_lossy().into_owned()),
@@ -1395,6 +1396,7 @@ mod tests {
 
     fn params() -> StartParams {
         StartParams {
+            side_session: false,
             account_profile: None,
             cwd: PathBuf::from("."),
             additional_folders: Vec::new(),

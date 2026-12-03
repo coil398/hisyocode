@@ -233,6 +233,7 @@ impl AcpAdapter {
         let cwd = location_cwd(&workspace.path().to_string_lossy(), location, HostOs::current())
             .map_err(|_| "location")?;
         let params = StartParams {
+            side_session: false,
             account_profile: None,
             cwd: workspace.path().to_owned(),
             additional_folders: Vec::new(),
@@ -1741,6 +1742,7 @@ mod tests {
 
     fn sample_start(cwd: &str) -> StartParams {
         StartParams {
+            side_session: false,
             account_profile: None,
             cwd: PathBuf::from(cwd),
             additional_folders: Vec::new(),

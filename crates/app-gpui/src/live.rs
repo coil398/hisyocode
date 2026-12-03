@@ -997,6 +997,7 @@ impl LivePanel {
                 })
         };
         let params = StartParams {
+            side_session: false,
             account_profile,
             cwd: PathBuf::from(&self.cwd),
             additional_folders: Vec::new(),

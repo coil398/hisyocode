@@ -929,6 +929,7 @@ fn launch(supervisor: &Supervisor, id: String, body: AgentStartBody) -> RpcRespo
     }
     let provider = ProviderId(body.provider);
     let mut params = StartParams {
+        side_session: false,
         account_profile: body.account_profile,
         cwd: body.cwd,
         additional_folders: body.additional_folders,

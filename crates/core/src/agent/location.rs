@@ -1915,6 +1915,7 @@ printf 'test:x:1000:1000::/tmp:%s\n' "$TEST_SHELL"
             r#"{"type":"wsl","distro":"Ubuntu"}"#
         );
         let params = StartParams {
+            side_session: false,
             account_profile: None,
             cwd: PathBuf::from("."),
             additional_folders: Vec::new(),

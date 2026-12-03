@@ -579,8 +579,10 @@ pub(super) fn start_claude(
 ) -> Result<Box<dyn Live>, AgentError> {
     let home = crate::sys::home_dir();
     let profile = crate::account_profiles::selected(&home, &params.location, "claude", params.account_profile.as_deref())?;
+    let endpoint = crate::mcp_selection::agent_endpoint(&params);
     let mut mcp = crate::mcp_selection::claude_launch(
         &home, &params.location, &params.cwd, profile.as_ref().map(|profile| profile.host.as_path()),
+        endpoint.as_ref(),
     )?;
     let auto_compact = crate::ui_prefs::load(&home).claude_auto_compact;
     add_auto_compact_arg(&mut mcp.args, auto_compact);
@@ -2636,6 +2638,7 @@ mod tests {
             additional_folders: Vec::new(),
             model: None,
             permission_mode: PermissionMode::Supervised,
+            side_session: false,
             initial_prompt: None,
             resume_native_id: None,
             service_tier: None,

@@ -766,6 +766,7 @@ impl Phone {
                     .and_then(|supervisor| supervisor.start_meta(&info.thread_id))
                 {
                     let meta = hisyocode_core::event_replay::ThreadMeta {
+                        side_session: params.side_session,
                         account_profile: params.account_profile,
                         thread_id: info.thread_id.0.clone(),
                         agent: provider.0,
@@ -1792,6 +1793,7 @@ fn deliver_parts(
                 .and_then(|meta| meta.permission_mode.clone())
                 .unwrap_or(hisyocode_core::session::PermissionMode::Supervised);
             let params = hisyocode_core::agent::StartParams {
+                side_session: meta.side_session,
                 account_profile: meta.account_profile,
                 cwd: cwd.clone(),
                 additional_folders: Vec::new(),
@@ -2266,6 +2268,7 @@ mod tests {
         }));
         let thread = supervisor.handle().start(&hisyocode_core::agent::ProviderId("fake".into()), StartParams {
             service_tier: None,
+            side_session: false,
             account_profile: None,
             cwd: std::env::temp_dir(),
             additional_folders: Vec::new(),

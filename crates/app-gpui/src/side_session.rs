@@ -43,6 +43,7 @@ pub(crate) struct SideSession {
     session: Option<Session>,
     events: usize,
     starting: bool,
+    pending_permission: Option<PermissionMode>,
     error: Option<String>,
     scroll: gpui::ScrollHandle,
     menu: Option<SideMenu>,
@@ -72,6 +73,7 @@ impl SideSession {
         self.session = None;
         self.events = 0;
         self.starting = false;
+        self.pending_permission = None;
         self.error = None;
         self.menu = None;
         self.shared = None;
@@ -266,6 +268,7 @@ impl RootView {
         let values = self.side_values(&provider, &location);
         let defaults = self.frame_data().defaults.provider(provider.as_str(), &self.models);
         let params = StartParams {
+            side_session: true,
             account_profile: if provider.as_str() == "claude" {
                 hisyocode_core::account_profiles::last_claude(&hisyocode_core::sys::home_dir(), &location)
             } else {
@@ -321,8 +324,17 @@ impl RootView {
         let allowed = hisyocode_core::mode_filter::allowed(
             hisyocode_core::mode_filter::declared_for(provider.as_str()).as_deref(),
         );
-        let permission = saved.and_then(|choice| choice.permission.clone())
-            .filter(|mode| allowed.contains(mode))
+        let permission = if let Some(key) = &self.side.key {
+            self.thread_turn_options(key).permission_mode
+        } else {
+            self.side.pending_permission.clone().or_else(|| {
+                self.displayed_key()
+                    .map(|_| self.current_permission())
+                    .filter(|mode| allowed.contains(mode))
+            })
+        };
+        let permission = permission
+            .or_else(|| saved.and_then(|choice| choice.permission.clone()).filter(|mode| allowed.contains(mode)))
             .or_else(|| self.fill.prefs.last_permission(provider.as_str()))
             .or_else(|| self.frame_data().default_permission.clone().filter(|mode| allowed.contains(mode)))
             .or_else(|| allowed.first().cloned())
@@ -387,6 +399,8 @@ impl RootView {
         self.update_side_choice(|choice| choice.permission = Some(mode.clone()));
         if let Some(key) = self.side.key.clone() {
             self.save_thread_permission(key, mode);
+        } else {
+            self.side.pending_permission = Some(mode);
         }
     }
 
@@ -436,7 +450,8 @@ impl RootView {
                         let meta = Self::fresh_thread_meta(&thread, &provider, &params);
                         let preview = hisyocode_core::event_replay::session_from_events(&thread.0, Some(&meta), &[]);
                         let key = ThreadKey::of(&preview);
-                        root.save_thread_permission(key.clone(), params.permission_mode);
+                        let permission = root.side.pending_permission.take().unwrap_or(params.permission_mode);
+                        root.save_thread_permission(key.clone(), permission);
                         root.side.key = Some(key);
                         root.provisional_owned.insert(thread.0.clone(), meta.clone());
                         root.side.meta = Some(meta);
@@ -882,7 +897,10 @@ mod tests {
 
     #[test]
     fn side_session_starts_a_real_thread_and_maximizes_into_it() {
+        let home = tempfile::tempdir().unwrap();
         let mut root = fake_root();
+        let supervisor = root.live.supervisor_handle().unwrap();
+        hisyocode_core::event_replay::persist_supervised(home.path().to_owned(), &supervisor);
         root.dispatch("side.toggle").unwrap();
         assert!(root.side.open);
         assert_eq!(root.focus, Focus::Side);
@@ -908,6 +926,10 @@ mod tests {
         root.maximize_side_session().unwrap();
         assert!(!root.side.open);
         assert_eq!(root.selected_key(), Some(key));
+        let thread = root.side.thread.as_ref().unwrap();
+        assert!(supervisor.start_meta(thread).unwrap().1.side_session);
+        let saved = hisyocode_core::event_replay::load_meta(home.path(), &thread.0).unwrap();
+        assert!(saved.side_session);
     }
 
     #[test]
@@ -962,6 +984,31 @@ mod tests {
         assert_eq!(params.model.as_deref(), Some("side-model-choice"));
         assert_eq!(params.effort.as_deref(), Some("high"));
         assert_eq!(params.permission_mode, permission);
+    }
+
+    #[test]
+    fn new_side_thread_inherits_main_permission_until_changed_or_reset() {
+        let mut root = fake_root();
+        root.list.sessions = vec![super::super::tests::session("main", "Main", TurnStatus::Completed)];
+        root.list.select(0);
+        let key = root.displayed_key().unwrap();
+        root.save_thread_permission(key, PermissionMode::Auto);
+        assert_eq!(root.current_permission(), PermissionMode::Auto);
+
+        root.choose_side_provider(ProviderId("claude".into()));
+        let (_, params) = root.side_start_params().unwrap();
+        assert!(params.side_session);
+        assert_eq!(params.permission_mode, PermissionMode::Auto);
+
+        root.set_side_permission(PermissionMode::FullAccess);
+        assert_eq!(root.side_start_params().unwrap().1.permission_mode, PermissionMode::FullAccess);
+        root.new_side_session();
+        assert_eq!(root.side_start_params().unwrap().1.permission_mode, PermissionMode::Auto);
+
+        root.choose_side_provider(ProviderId("grok".into()));
+        root.set_side_permission(PermissionMode::AutoEdits);
+        root.new_side_session();
+        assert_eq!(root.side_start_params().unwrap().1.permission_mode, PermissionMode::AutoEdits);
     }
 
     #[test]

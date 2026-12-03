@@ -2399,6 +2399,7 @@ impl RootView {
                 let model = plan.model;
                 last_plan = Some((cwd.clone(), model.clone()));
                 let params = StartParams {
+                    side_session: false,
                     account_profile: account_profile.clone(),
                     cwd: cwd.into(), model: Some(model.trim().into()), location: location.clone(),
                     permission_mode: permission.clone(), additional_folders: Vec::new(), initial_prompt: None,
@@ -13604,6 +13605,7 @@ mod tests {
                 event: AgentEvent::Started { native_session_id: native.into(), model: "demo".into() },
             }, None).unwrap();
             event_replay::save_meta(&home, &ThreadMeta {
+                side_session: false,
                 account_profile: None,
                 thread_id: id.into(), parent: parent.map(str::to_owned), agent: "codex".into(),
                 native_session_id: Some(native.into()), cwd: None, location: None, title: None, model: None,
@@ -14761,6 +14763,7 @@ mod tests {
         let supervisor = root.live.supervisor_handle().unwrap();
         let thread = ThreadId("h-queue-reconnected".into());
         supervisor.resume_owned(&ProviderId("agy".into()), StartParams {
+            side_session: false,
             account_profile: None,
             cwd: std::env::temp_dir(), additional_folders: Vec::new(), model: None,
             permission_mode: hisyocode_core::session::PermissionMode::Supervised,
@@ -14804,6 +14807,7 @@ mod tests {
         supervisor.subscribe(Arc::new(move |event| { let _ = tx.send(event.event.clone()); }));
         let thread = supervisor.start(&ProviderId("fake".into()), StartParams {
             service_tier: None,
+            side_session: false,
             account_profile: None,
             cwd: std::env::temp_dir(), additional_folders: Vec::new(), model: None,
             permission_mode: hisyocode_core::session::PermissionMode::Supervised,
@@ -14848,6 +14852,7 @@ mod tests {
             let (tx, rx) = mpsc::channel();
             supervisor.subscribe(Arc::new(move |event| { let _ = tx.send(event.event.clone()); }));
             let thread = supervisor.start(&ProviderId("fake".into()), StartParams {
+                side_session: false,
                 account_profile: None,
                 cwd: std::env::temp_dir(), additional_folders: Vec::new(), model: None,
                 permission_mode: hisyocode_core::session::PermissionMode::Supervised,
@@ -14952,6 +14957,7 @@ mod tests {
             root.live = LivePanel::fake(script);
             let supervisor = root.live.supervisor_handle().unwrap();
             let thread = supervisor.start(&ProviderId("claude".into()), StartParams {
+                side_session: false,
                 account_profile: None,
                 cwd: std::env::temp_dir(), additional_folders: Vec::new(), model: None,
                 permission_mode: hisyocode_core::session::PermissionMode::Supervised,

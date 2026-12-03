@@ -411,13 +411,17 @@ fn app_server_launch(
     host: HostOs,
     overrides: Vec<String>,
     profile: Option<&crate::account_profiles::ProfilePaths>,
+    mcp_token: Option<String>,
 ) -> Result<LaunchSpec, AgentError> {
-    let env = match location {
+    let mut env = match location {
         Location::Wsl { distro } => super::location::wsl_login_path(distro)
             .map(|path| vec![("PATH".to_string(), path)])
             .unwrap_or_default(),
         Location::Native => Vec::new(),
     };
+    if let Some(token) = mcp_token {
+        env.push((crate::mcp_selection::HISYOCODE_TOKEN_ENV.into(), token));
+    }
     let mut args = vec!["app-server".into()];
     args.extend(SPEED_FEATURE_ARGS.iter().map(|arg| (*arg).to_owned()));
     args.extend(overrides);
@@ -441,7 +445,7 @@ pub(super) fn probe_rate_limits(location: &Location) -> Result<Option<RateLimitS
         Location::Native => None,
         Location::Wsl { .. } => Some("/".into()),
     };
-    let launch = app_server_launch(location, cwd, HostOs::current(), Vec::new(), None)?;
+    let launch = app_server_launch(location, cwd, HostOs::current(), Vec::new(), None, None)?;
     let rpc = RpcClient::spawn(&launch, WireStyle::Lite)?;
     handshake(&rpc)?;
     request_rate_limits(&rpc)
@@ -462,18 +466,18 @@ fn start_live(
         })?;
     let home = crate::sys::home_dir();
     let profile = crate::account_profiles::selected(&home, &params.location, "codex", params.account_profile.as_deref())?;
+    let endpoint = crate::mcp_selection::agent_endpoint(&params);
     let mut overrides = crate::mcp_selection::codex_args(
         &home, &params.location, &params.cwd, profile.as_ref().map(|profile| profile.host.as_path()),
+        endpoint.as_ref(),
     )?;
     if profile.is_some() {
         overrides.extend(["-c", crate::account_profiles::CODEX_FILE_AUTH, "-c", r#"model_provider="openai""#].map(String::from));
     }
-    let mut launch = app_server_launch(
+    let launch = app_server_launch(
         &params.location, Some(cwd.clone()), HostOs::current(), overrides, profile.as_ref(),
+        endpoint.map(|endpoint| endpoint.token),
     )?;
-    if let Some(endpoint) = crate::mcp_selection::hisyocode_endpoint(&params.location) {
-        launch.env.push((crate::mcp_selection::HISYOCODE_TOKEN_ENV.into(), endpoint.token));
-    }
     let rpc = Arc::new(RpcClient::spawn_for(&launch, WireStyle::Lite, "codex", &params)?);
     let incoming = match rpc.take_incoming() {
         Some(rx) => rx,
@@ -1773,6 +1777,7 @@ mod tests {
 
     fn sample_start(cwd: &str) -> StartParams {
         StartParams {
+            side_session: false,
             account_profile: None,
             cwd: PathBuf::from(cwd),
             additional_folders: Vec::new(),
@@ -1853,7 +1858,7 @@ mod tests {
     fn rate_limit_probe_uses_the_selected_wsl_launch() {
         for distro in ["Ubuntu", "Debian"] {
             let location = Location::Wsl { distro: distro.into() };
-            let launch = app_server_launch(&location, Some("/".into()), HostOs::Windows, Vec::new(), None).unwrap();
+            let launch = app_server_launch(&location, Some("/".into()), HostOs::Windows, Vec::new(), None, None).unwrap();
             assert_eq!(launch.program, "wsl.exe");
             assert_eq!(&launch.args[..4], ["-d", distro, "--cd", "/"]);
             assert!(launch.args.ends_with(
@@ -1865,6 +1870,19 @@ mod tests {
             ));
             assert_eq!(launch.cwd, None);
         }
+    }
+
+    #[test]
+    fn mcp_selection_codex_passes_the_token_to_the_wsl_process() {
+        let location = Location::Wsl { distro: "Ubuntu".into() };
+        let launch = app_server_launch(
+            &location, Some("/".into()), HostOs::Windows, Vec::new(), None,
+            Some("hym_fixture".into()),
+        ).unwrap();
+        let env = launch.args.iter().position(|arg| arg == "env").unwrap();
+        assert!(launch.args[env + 1..].windows(2).any(|args| {
+            args == ["HISYOCODE_MCP_TOKEN=hym_fixture", "codex"]
+        }));
     }
 
     #[test]
@@ -2619,6 +2637,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let result = CodexAdapter::new().start(
             StartParams {
+                side_session: false,
                 account_profile: None,
                 cwd: dir.clone(),
                 additional_folders: Vec::new(),

@@ -1475,6 +1475,7 @@ mod tests {
 
         let parent_id = named["structuredContent"]["thread_id"].as_str().unwrap();
         hisyocode_core::event_replay::save_meta(&home, &hisyocode_core::event_replay::ThreadMeta {
+            side_session: false,
             account_profile: Some("work".into()), thread_id: parent_id.into(), agent: "claude".into(),
             cwd: Some(home.to_string_lossy().into_owned()),
             location: Some(hisyocode_core::agent::location::Location::Native),
@@ -1494,6 +1495,7 @@ mod tests {
         assert_eq!(explicit_wins["structuredContent"]["account"], Value::Null, "{explicit_wins}");
 
         hisyocode_core::event_replay::save_meta(&home, &hisyocode_core::event_replay::ThreadMeta {
+            side_session: false,
             account_profile: Some("work".into()), thread_id: parent_id.into(), agent: "codex".into(),
             cwd: Some(home.to_string_lossy().into_owned()),
             location: Some(hisyocode_core::agent::location::Location::Native),
@@ -1543,6 +1545,7 @@ mod tests {
             supervisor
         };
         let start = |supervisor: &Supervisor| supervisor.start(&ProviderId("fake".into()), StartParams {
+            side_session: false,
             account_profile: None,
             cwd: home.clone(),
             location: Default::default(),

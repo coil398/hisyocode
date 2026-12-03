@@ -682,6 +682,9 @@ impl Settings {
 
     /// Lets agents started from hisyocode manage hisyocode's threads through its MCP server.
     fn offer_own_mcp(&mut self, port: u16) {
+        use hisyocode_core::mcp_selection::{set_hisyocode_endpoint, Endpoint};
+        use hisyocode_server::mcp_auth::Scope;
+
         const NAME: &str = "hisyocode 内のエージェント";
         let now = std::time::SystemTime::now();
         let auth = &self.mcp.auth;
@@ -690,11 +693,19 @@ impl Settings {
                 let _ = auth.revoke(&grant.id);
             }
         }
-        match auth.issue_bearer(NAME, hisyocode_server::mcp_auth::Scope::Supervised, now) {
-            Ok(token) => hisyocode_core::mcp_selection::set_hisyocode_endpoint(Some(
-                hisyocode_core::mcp_selection::Endpoint { url: format!("http://127.0.0.1:{port}/mcp"), token },
-            )),
-            Err(error) => hisyocode_core::dlog::err("mcp.own_endpoint", &format!("{error:?}")),
+        let endpoint = (|| -> Result<Endpoint, &'static str> {
+            Ok(Endpoint {
+                url: format!("http://127.0.0.1:{port}/mcp"),
+                supervised_token: auth.issue_bearer(NAME, Scope::Supervised, now)?,
+                full_token: auth.issue_bearer(NAME, Scope::Full, now)?,
+            })
+        })();
+        match endpoint {
+            Ok(endpoint) => set_hisyocode_endpoint(Some(endpoint)),
+            Err(error) => {
+                set_hisyocode_endpoint(None);
+                hisyocode_core::dlog::err("mcp.own_endpoint", &format!("{error:?}"));
+            }
         }
     }
 
