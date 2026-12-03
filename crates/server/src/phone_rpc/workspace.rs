@@ -171,7 +171,7 @@ fn files(project: &ProjectDirectory, query: PathQuery) -> Result<Value, String> 
         return Err("フォルダではありません".into());
     }
     let relative = directory.strip_prefix(&root).map_err(|_| "フォルダの外は開けません")?;
-    let entries = project_files::list(&root, relative).map_err(|_| "フォルダを読めませんでした")?;
+    let entries = project_files::list(&root, relative, false).map_err(|_| "フォルダを読めませんでした")?;
     Ok(json!({
         "path": relative.to_string_lossy().replace('\\', "/"),
         "entries": entries.iter().map(|entry| json!({
