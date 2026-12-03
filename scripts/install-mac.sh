@@ -48,4 +48,11 @@ if [[ "$installed_req" != "$new_req" ]]; then
     echo "入れ替えたあとの署名が想定と違います: $installed_req" >&2
     exit 1
 fi
+# 端末の hisyocode run / say / wait 用に、PATH にある ~/.local/bin から本体へつなぐ。別のファイルがあれば触らない。
+bin_dir=${HISYOCODE_BIN_DIR:-$HOME/.local/bin}
+link="$bin_dir/hisyocode"
+if [[ ! -e "$link" || -L "$link" ]]; then
+    mkdir -p "$bin_dir"
+    ln -sfn "$dest/Contents/MacOS/hisyocode" "$link"
+fi
 printf 'install_mac.done dest=%s requirement=%s\n' "$dest" "${installed_req:-adhoc}" >&2
