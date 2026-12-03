@@ -28,6 +28,7 @@ has "$out/hisyocode.json" "${hashes[3]}"
 has "$out/hisyocode.json" 'v$version/hisyocode-windows-arm64.zip'
 python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["version"]=="1.2.3"; assert set(d["architecture"])=={"64bit","arm64"}; assert set(d["autoupdate"]["architecture"])=={"64bit","arm64"}' "$out/hisyocode.json"
 has "$out/PKGBUILD" "pkgver=1.2.3"
+has "$out/PKGBUILD" "depends=('webkit2gtk-4.1' 'gtk3' 'libsoup3'"
 has "$out/PKGBUILD" "sha256sums_x86_64=('${hashes[4]}')"
 has "$out/PKGBUILD" "sha256sums_aarch64=('${hashes[5]}')"
 has "$win/coil398.hisyocode.installer.yaml" "InstallerSha256: ${hashes[2]^^}"

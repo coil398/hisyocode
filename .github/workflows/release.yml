@@ -177,7 +177,7 @@ jobs:
           name: packaging
           path: packaging
       - if: env.KEY != ''
-        uses: KSXGitHub/github-actions-deploy-aur@v4
+        uses: KSXGitHub/github-actions-deploy-aur@v4.2.0
         with:
           pkgname: hisyocode-bin
           pkgbuild: packaging/PKGBUILD

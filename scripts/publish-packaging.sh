@@ -26,10 +26,13 @@ fi
 branch=main
 if [[ -n ${WINGET_UPSTREAM:-} ]]; then
     branch=hisyocode-$version
-    git checkout -b "$branch"
 fi
+git checkout -B "$branch"
 git -c user.name=hisyocode-release -c user.email=release@users.noreply.github.com commit -m "hisyocode $version"
-git push origin "$branch"
+if [[ -n ${WINGET_UPSTREAM:-} ]]; then git push --force origin "$branch"; else git push origin "$branch"; fi
 if [[ -n ${WINGET_UPSTREAM:-} ]]; then
-    GH_TOKEN=$token gh pr create -R "$WINGET_UPSTREAM" --head "${repo%%/*}:$branch" --title "New version: coil398.hisyocode version $version" --body "hisyocode $version"
+    export GH_TOKEN=$token
+    if [[ -z $(gh pr list -R "$WINGET_UPSTREAM" --head "${repo%%/*}:$branch" --state open --json number --jq '.[].number') ]]; then
+        gh pr create -R "$WINGET_UPSTREAM" --head "${repo%%/*}:$branch" --title "New version: coil398.hisyocode version $version" --body "hisyocode $version"
+    fi
 fi

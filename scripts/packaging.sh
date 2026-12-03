@@ -77,6 +77,7 @@ pkgdesc='AI エージェントを一覧する常駐アプリ'
 url='https://github.com/coil398/hisyocode'
 license=('MIT')
 arch=('x86_64' 'aarch64')
+depends=('webkit2gtk-4.1' 'gtk3' 'libsoup3' 'glib2' 'alsa-lib' 'libxkbcommon-x11' 'libxcb' 'gcc-libs')
 provides=('hisyocode')
 conflicts=('hisyocode')
 PKG
