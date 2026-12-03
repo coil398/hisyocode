@@ -25,7 +25,7 @@ pub fn browser_url(input: &str) -> Option<String> {
 }
 
 /// 公式 CLI でその会話を再開するコマンド。作業フォルダーに移ってから呼ぶ形にする。
-pub fn resume_command(runtime: &str, session_id: &str, cwd: Option<&Path>) -> Option<String> {
+pub fn resume_command(runtime: &str, session_id: &str, cwd: Option<&Path>, windows_host: bool) -> Option<String> {
     let quote = |text: &str| {
         if !text.is_empty() && text.chars().all(|ch| ch.is_ascii_alphanumeric() || "._-/:".contains(ch)) {
             text.to_owned()
@@ -42,7 +42,14 @@ pub fn resume_command(runtime: &str, session_id: &str, cwd: Option<&Path>) -> Op
         _ => return None,
     };
     Some(match cwd {
-        Some(cwd) => format!("cd {} && {command}", quote(&cwd.to_string_lossy())),
+        Some(cwd) => {
+            let cwd = cwd.to_string_lossy();
+            if windows_host && !cwd.starts_with('/') {
+                format!("cd \"{cwd}\"; {command}")
+            } else {
+                format!("cd {} && {command}", quote(&cwd))
+            }
+        }
         None => command,
     })
 }
@@ -180,6 +187,24 @@ pub fn artifacts(session: &Session) -> BTreeMap<PathBuf, ArtifactSource> {
 mod tests {
     use super::*;
     use crate::session::{Session, Turn, TurnStatus};
+
+    #[test]
+    fn resume_command_quotes_the_folder_for_the_host_shell() {
+        let win = std::path::Path::new("C:\\Users\\me\\my proj");
+        assert_eq!(
+            resume_command("claude", "abc", Some(win), true).as_deref(),
+            Some("cd \"C:\\Users\\me\\my proj\"; claude --resume abc")
+        );
+        let unix = std::path::Path::new("/home/me/my proj");
+        assert_eq!(
+            resume_command("claude", "abc", Some(unix), true).as_deref(),
+            Some("cd '/home/me/my proj' && claude --resume abc")
+        );
+        assert_eq!(
+            resume_command("claude", "abc", Some(unix), false).as_deref(),
+            Some("cd '/home/me/my proj' && claude --resume abc")
+        );
+    }
 
     fn session(items: Vec<TurnItem>) -> Session {
         serde_json::from_value(serde_json::json!({

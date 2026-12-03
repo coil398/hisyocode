@@ -153,6 +153,7 @@ impl RootView {
             session.agent.runtime_name(),
             native.as_deref().unwrap_or(&session.id.0),
             cwd,
+            cfg!(windows),
         )
     }
 

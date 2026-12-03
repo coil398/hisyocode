@@ -45,8 +45,8 @@ impl Recorder {
 }
 
 fn open(samples: &Arc<Mutex<Vec<f32>>>) -> Result<(cpal::Stream, u32), String> {
-    let device = cpal::default_host().default_input_device().ok_or("マイクが見つかりません")?;
-    let supported = device.default_input_config().map_err(|error| format!("マイクを開けません（{error}）"))?;
+    let device = cpal::default_host().default_input_device().ok_or("マイクが見つかりませんでした")?;
+    let supported = device.default_input_config().map_err(|error| format!("マイクを開けませんでした（{error}）"))?;
     let rate = supported.sample_rate().0;
     let channels = supported.channels() as usize;
     let config: cpal::StreamConfig = supported.clone().into();
@@ -54,9 +54,9 @@ fn open(samples: &Arc<Mutex<Vec<f32>>>) -> Result<(cpal::Stream, u32), String> {
         cpal::SampleFormat::F32 => build::<f32>(&device, &config, samples, channels),
         cpal::SampleFormat::I16 => build::<i16>(&device, &config, samples, channels),
         cpal::SampleFormat::U16 => build::<u16>(&device, &config, samples, channels),
-        _ => return Err("このマイクの形式には対応していません".into()),
+        _ => return Err("このマイクの形式には対応できませんでした".into()),
     }?;
-    stream.play().map_err(|error| format!("マイクを開けません（{error}）"))?;
+    stream.play().map_err(|error| format!("マイクを開けませんでした（{error}）"))?;
     Ok((stream, rate))
 }
 
@@ -80,7 +80,7 @@ where
             |_| {},
             None,
         )
-        .map_err(|error| format!("マイクを開けません（{error}）"))
+        .map_err(|error| format!("マイクを開けませんでした（{error}）"))
 }
 
 /// 線形補間で 16kHz にする。
