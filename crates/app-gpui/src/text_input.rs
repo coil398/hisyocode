@@ -378,6 +378,8 @@ pub(crate) enum InputField {
     FileFilter,
     BrowserAddress,
     IssueSearch,
+    SidebarFilter,
+    ThreadRename,
     Side,
     Terminal,
 }
@@ -1414,6 +1416,10 @@ impl RootView {
             Some(InputField::Side)
         } else if self.find.open && self.focus == Focus::Find && !self.new_thread.open {
             Some(InputField::Find)
+        } else if self.focus == Focus::SidebarFilter {
+            Some(InputField::SidebarFilter)
+        } else if self.focus == Focus::ThreadRename && self.thread_rename.is_some() {
+            Some(InputField::ThreadRename)
         } else if self.focus == Focus::IssueSearch && self.panel_tab() == Some(super::PanelTab::Issue) {
             Some(InputField::IssueSearch)
         } else if self.focus == Focus::BrowserAddress {
@@ -1679,6 +1685,8 @@ impl RootView {
             InputField::Find => &self.find.query,
             InputField::FileFilter => self.project_file_query(),
             InputField::IssueSearch => &self.github.search,
+            InputField::SidebarFilter => &self.sidebar_filter.text,
+            InputField::ThreadRename => self.thread_rename.as_ref().map_or("", |rename| rename.text.as_str()),
             InputField::Side => &self.side.draft,
             InputField::BrowserAddress => &self.right_panel.address,
             InputField::Folder | InputField::Model => &self.picker.query,
@@ -1919,6 +1927,12 @@ impl RootView {
             InputField::FileFilter => self.set_project_file_query(text),
             InputField::BrowserAddress => self.right_panel.address = text,
             InputField::IssueSearch => self.github.search = text,
+            InputField::SidebarFilter => self.set_sidebar_filter_text(text),
+            InputField::ThreadRename => {
+                if let Some(rename) = &mut self.thread_rename {
+                    rename.text = text;
+                }
+            }
             InputField::Side => self.side.draft = text,
             InputField::Folder | InputField::Model => self.set_picker_query(text),
             InputField::WorkspaceName => {
@@ -1968,6 +1982,8 @@ impl RootView {
             InputField::Find => self.focus = Focus::Find,
             InputField::FileFilter => self.focus_file_filter(),
             InputField::IssueSearch => self.focus = Focus::IssueSearch,
+            InputField::SidebarFilter => self.focus = Focus::SidebarFilter,
+            InputField::ThreadRename => self.focus = Focus::ThreadRename,
             InputField::Side => self.focus = Focus::Side,
             InputField::BrowserAddress => self.focus = Focus::BrowserAddress,
             InputField::Model => self.focus_model_search(),

@@ -98,6 +98,9 @@ pub struct ThreadMeta {
     /// 手でアーカイブを解除した時刻。自動アーカイブはここから数え直す。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kept_at: Option<Timestamp>,
+    /// 自由に付けたラベル。一覧の絞り込みと検索に使う。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<String>,
 }
 
 impl Default for ThreadMeta {
@@ -118,6 +121,7 @@ impl Default for ThreadMeta {
             parent: None,
             pr: None,
             kept_at: None,
+            labels: Vec::new(),
         }
     }
 }
@@ -176,6 +180,25 @@ impl MetaStore {
                 return false;
             }
             meta.title = title;
+            true
+        })
+    }
+
+    /// ラベルを足す・外す。空白だけの名前は無視し、同じ名前は 1 つにまとめる。
+    pub fn change_labels(&mut self, key: ThreadKey, add: &[String], remove: &[String], now: Timestamp) -> Undo {
+        self.edit(key, now, |meta| {
+            let mut next = meta.labels.clone();
+            next.retain(|label| !remove.contains(label));
+            for label in add {
+                let label = label.trim();
+                if !label.is_empty() && !next.iter().any(|item| item == label) {
+                    next.push(label.chars().take(40).collect());
+                }
+            }
+            if next == meta.labels {
+                return false;
+            }
+            meta.labels = next;
             true
         })
     }
@@ -500,6 +523,7 @@ fn blank(meta: &ThreadMeta) -> bool {
         && meta.parent.is_none()
         && meta.pr.is_none()
         && meta.kept_at.is_none()
+        && meta.labels.is_empty()
 }
 
 fn normalize_title(title: &str) -> Option<String> {
@@ -565,6 +589,16 @@ pub struct Sections {
 }
 
 pub fn sections(sessions: &[Session], store: &MetaStore, now: Timestamp) -> Sections {
+    sections_sorted(sessions, store, now, crate::sidebar_layout::ThreadSort::Manual)
+}
+
+pub fn sections_sorted(
+    sessions: &[Session],
+    store: &MetaStore,
+    now: Timestamp,
+    sort: crate::sidebar_layout::ThreadSort,
+) -> Sections {
+    use crate::sidebar_layout::ThreadSort;
     let mut pinned = Vec::new();
     let mut working = Vec::new();
     let mut active = Vec::new();
@@ -591,7 +625,9 @@ pub fn sections(sessions: &[Session], store: &MetaStore, now: Timestamp) -> Sect
                     })) {
                     working.push(key);
                 } else {
-                    active.push((meta.and_then(|item| item.order), session.updated_at.unwrap_or(0), key));
+                    let order = if sort == ThreadSort::Manual { meta.and_then(|item| item.order) } else { None };
+                    let at = if sort == ThreadSort::Created { session.started_at } else { session.updated_at };
+                    active.push((order, at.unwrap_or(0), key));
                 }
             }
         }
@@ -626,6 +662,14 @@ pub fn project_label(session: &Session) -> String {
 
 /// プロジェクトごとの通常スレッドを、新しいものから並べる。
 pub fn project_groups(sessions: &[Session], store: &MetaStore) -> Vec<(String, Vec<ThreadKey>)> {
+    project_groups_sorted(sessions, store, crate::sidebar_layout::ThreadSort::Manual)
+}
+
+pub fn project_groups_sorted(
+    sessions: &[Session],
+    store: &MetaStore,
+    sort: crate::sidebar_layout::ThreadSort,
+) -> Vec<(String, Vec<ThreadKey>)> {
     let mut buckets: std::collections::BTreeMap<String, Vec<(u64, ThreadKey)>> =
         std::collections::BTreeMap::new();
     for session in sessions {
@@ -634,7 +678,12 @@ pub fn project_groups(sessions: &[Session], store: &MetaStore) -> Vec<(String, V
         if is_deleted(meta) || is_archived(meta) {
             continue;
         }
-        let at = session.updated_at.or(session.started_at).unwrap_or(0);
+        let at = if sort == crate::sidebar_layout::ThreadSort::Created {
+            session.started_at.or(session.updated_at)
+        } else {
+            session.updated_at.or(session.started_at)
+        }
+        .unwrap_or(0);
         buckets
             .entry(project_label(session))
             .or_default()
@@ -1799,6 +1848,35 @@ mod tests {
         store.restore(&undo);
         assert_eq!(sections(&sessions, &store, 5).pinned, vec![key.clone()]);
         assert_eq!(store.threads[&key].pin, Some(0));
+    }
+
+    #[test]
+    fn labels_are_trimmed_deduplicated_and_undoable() {
+        let key = key_of(AgentKind::Codex, "lab");
+        let mut store = MetaStore::default();
+        let undo = store.change_labels(key.clone(), &[" 調査 ".into(), "調査".into(), "".into()], &[], 1);
+        assert_eq!(store.threads[&key].labels, ["調査"]);
+        store.change_labels(key.clone(), &[], &["調査".into()], 2);
+        assert!(!store.threads.contains_key(&key));
+        store.restore(&undo);
+        assert!(store.threads.get(&key).is_none_or(|meta| meta.labels.is_empty()));
+    }
+
+    #[test]
+    fn sort_orders_active_threads_by_last_message_or_creation() {
+        use crate::sidebar_layout::ThreadSort;
+        let mut old = bare(AgentKind::Codex, "old");
+        old.started_at = Some(1);
+        old.updated_at = Some(90);
+        let mut new = bare(AgentKind::Codex, "new");
+        new.started_at = Some(50);
+        new.updated_at = Some(60);
+        let sessions = [old, new];
+        let store = MetaStore::default();
+        let old_key = key_of(AgentKind::Codex, "old");
+        let new_key = key_of(AgentKind::Codex, "new");
+        assert_eq!(sections_sorted(&sessions, &store, 100, ThreadSort::Recent).active, vec![old_key.clone(), new_key.clone()]);
+        assert_eq!(sections_sorted(&sessions, &store, 100, ThreadSort::Created).active, vec![new_key, old_key]);
     }
 
     #[test]

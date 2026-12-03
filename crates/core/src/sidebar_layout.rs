@@ -11,6 +11,28 @@ pub const MAX_WIDTH: u32 = 560;
 pub const DEFAULT_WIDTH: u32 = 260;
 pub const NARROW_WIDTH: u32 = 200;
 
+/// 一覧の並び順。手動は並べ替えた位置を先にし、残りを最後の発言順に置く。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ThreadSort {
+    #[default]
+    Manual,
+    Recent,
+    Created,
+}
+
+impl ThreadSort {
+    pub const ALL: [Self; 3] = [Self::Recent, Self::Created, Self::Manual];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Manual => "手動",
+            Self::Recent => "最後の発言順",
+            Self::Created => "作成順",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SidebarLayout {
     pub width: u32,
@@ -18,6 +40,12 @@ pub struct SidebarLayout {
     pub collapsed: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub project_order: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_manual")]
+    pub sort: ThreadSort,
+}
+
+fn is_manual(sort: &ThreadSort) -> bool {
+    *sort == ThreadSort::Manual
 }
 
 impl Default for SidebarLayout {
@@ -26,6 +54,7 @@ impl Default for SidebarLayout {
             width: DEFAULT_WIDTH,
             collapsed: false,
             project_order: Vec::new(),
+            sort: ThreadSort::Manual,
         }
     }
 }
@@ -71,6 +100,12 @@ pub fn save_dimensions(home: &Path, width: u32, collapsed: bool) -> Result<(), S
 pub fn save_project_order(home: &Path, order: Vec<String>) -> Result<(), String> {
     let mut layout = load(home);
     layout.project_order = order;
+    save(home, &layout)
+}
+
+pub fn save_sort(home: &Path, sort: ThreadSort) -> Result<(), String> {
+    let mut layout = load(home);
+    layout.sort = sort;
     save(home, &layout)
 }
 
@@ -159,7 +194,8 @@ mod tests {
             SidebarLayout {
                 width: 240,
                 collapsed: false,
-                project_order: order
+                project_order: order,
+                sort: ThreadSort::Manual,
             }
         );
         let _ = fs::remove_dir_all(&home);

@@ -67,6 +67,33 @@ pub fn default_bindings() -> &'static [Binding] {
         Binding { keys: "cmd-backspace", command: "approval.deny" },
         Binding { keys: "ctrl-up", command: "composer.recallPrevious" },
         Binding { keys: "ctrl-down", command: "composer.recallNext" },
+        Binding { keys: "ctrl-1", command: "thread.goto1" },
+        Binding { keys: "cmd-1", command: "thread.goto1" },
+        Binding { keys: "ctrl-2", command: "thread.goto2" },
+        Binding { keys: "cmd-2", command: "thread.goto2" },
+        Binding { keys: "ctrl-3", command: "thread.goto3" },
+        Binding { keys: "cmd-3", command: "thread.goto3" },
+        Binding { keys: "ctrl-4", command: "thread.goto4" },
+        Binding { keys: "cmd-4", command: "thread.goto4" },
+        Binding { keys: "ctrl-5", command: "thread.goto5" },
+        Binding { keys: "cmd-5", command: "thread.goto5" },
+        Binding { keys: "ctrl-6", command: "thread.goto6" },
+        Binding { keys: "cmd-6", command: "thread.goto6" },
+        Binding { keys: "ctrl-7", command: "thread.goto7" },
+        Binding { keys: "cmd-7", command: "thread.goto7" },
+        Binding { keys: "ctrl-8", command: "thread.goto8" },
+        Binding { keys: "cmd-8", command: "thread.goto8" },
+        Binding { keys: "ctrl-9", command: "thread.goto9" },
+        Binding { keys: "cmd-9", command: "thread.goto9" },
+        Binding { keys: "ctrl-[", command: "thread.prev" },
+        Binding { keys: "cmd-[", command: "thread.prev" },
+        Binding { keys: "ctrl-]", command: "thread.next" },
+        Binding { keys: "cmd-]", command: "thread.next" },
+        Binding { keys: "ctrl-alt-[", command: "thread.back" },
+        Binding { keys: "cmd-alt-[", command: "thread.back" },
+        Binding { keys: "ctrl-alt-]", command: "thread.forward" },
+        Binding { keys: "cmd-alt-]", command: "thread.forward" },
+        Binding { keys: "f2", command: "thread.renameInline" },
         Binding { keys: "tab", command: "focus.next" },
         Binding { keys: "shift-tab", command: "focus.prev" },
     ]
@@ -76,7 +103,7 @@ pub fn lookup_default(keys: &str) -> Option<&'static str> {
     let normalized = normalize(keys);
     default_bindings()
         .iter()
-        .find(|binding| binding.keys == normalized)
+        .find(|binding| normalize(binding.keys) == normalized)
         .map(|binding| binding.command)
 }
 
@@ -433,6 +460,9 @@ fn command_label(id: &str, display: bool) -> String {
             "cursor.up" => return "上のスレッドへ".into(),
             "cursor.down" => return "下のスレッドへ".into(),
             _ => {}
+        }
+        if let Some(n) = id.strip_prefix("thread.goto") {
+            return format!("{n} 番目のスレッドへ");
         }
         if let Some((_, label)) = crate::palette::commands()
             .iter()

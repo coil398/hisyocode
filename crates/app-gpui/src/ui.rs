@@ -50,6 +50,7 @@ macro_rules! lucide_icons {
 lucide_icons! {
     Activity => "activity",
     ArrowDown => "arrow-down",
+    ArrowUpDown => "arrow-up-down",
     ArrowLeft => "arrow-left",
     ArrowRight => "arrow-right",
     ArrowUp => "arrow-up",
@@ -73,6 +74,7 @@ lucide_icons! {
     GripVertical => "grip-vertical",
     Image => "image",
     Info => "info",
+    ListFilter => "list-filter",
     ListOrdered => "list-ordered",
     LoaderCircle => "loader-circle",
     MessageCircle => "message-circle",

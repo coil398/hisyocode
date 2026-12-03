@@ -59,6 +59,10 @@ impl RootView {
         if !key.0.starts_with('@') {
             let meta = self.sidebar.store.threads.get(key);
             let placement = meta.map_or(Placement::Active, |meta| meta.placement);
+            menu.primary.push(("thread.addLabel", "ラベルを付ける"));
+            if meta.is_some_and(|meta| !meta.labels.is_empty()) {
+                menu.primary.push(("thread.removeLabel", "ラベルを外す"));
+            }
             menu.primary.push(if meta.is_some_and(|meta| meta.pin.is_some()) {
                 ("thread.unpin", "ピン解除")
             } else {
@@ -200,6 +204,11 @@ impl RootView {
         Ok(())
     }
 
+    /// メニューを開いた行が複数選択の中なら、選んだ全部に作用させる。
+    fn menu_keys(&self, key: &ThreadKey) -> Vec<ThreadKey> {
+        if self.marked.len() > 1 && self.marked.contains(key) { self.marked.clone() } else { vec![key.clone()] }
+    }
+
     pub(super) fn run_thread_menu_action(&mut self, key: &ThreadKey, command: &'static str) -> Result<(), String> {
         self.thread_actions_open = false;
         self.sidebar_context = None;
@@ -225,12 +234,12 @@ impl RootView {
             "thread.retitle" => return self.request_thread_title(key),
             "thread.pin" => return self.sidebar.pin(&self.list.sessions, key),
             "thread.unpin" => return self.sidebar.unpin(&self.list.sessions, key),
-            "thread.archive" => return self.sidebar.archive(&self.list.sessions, key),
+            "thread.archive" => return self.archive_keys(&self.menu_keys(key)),
             "thread.unarchive" => return self.sidebar.unarchive(&self.list.sessions, key),
-            "thread.delete" => return self.sidebar.delete(&self.list.sessions, key),
+            "thread.delete" => return self.delete_keys(&self.menu_keys(key)),
             "thread.settle" => return self.settle_keys(std::slice::from_ref(key)),
             "thread.unsettle" => return self.sidebar.unsettle(&self.list.sessions, key),
-            "thread.snooze" => return self.sidebar.snooze(&self.list.sessions, key),
+            "thread.snooze" => return self.snooze_keys(&self.menu_keys(key)),
             "thread.wake" => return self.sidebar.wake(&self.list.sessions, key),
             "thread.neverSettle" | "thread.followSettle" => return self.sidebar.set_never_settle(
                 &self.list.sessions, key, command == "thread.neverSettle",
@@ -941,7 +950,7 @@ mod tests {
         root.show_thread_context(target.clone(), gpui::point(px(20.), px(30.)));
         let choices = root.thread_menu_items(&target);
         assert_eq!(choices.primary.iter().map(|item| item.0).collect::<Vec<_>>(), [
-            "thread.markUnread", "thread.rename", "thread.retitle", "thread.pin", "thread.archive",
+            "thread.markUnread", "thread.mute", "thread.rename", "thread.retitle", "thread.addLabel", "thread.pin", "thread.archive",
             "thread.settle", "thread.fork", "thread.rollback", "thread.delete",
         ]);
         root.run_thread_menu_action(&target, "thread.markUnread").unwrap();
