@@ -130,6 +130,170 @@ def logs():
     print("\n".join(lines) if lines else "(ない)")
 
 
+def mcp_call(tool, arguments):
+    import urllib.request, urllib.error
+    p = Path(os.environ.get("HISYOCODE_DIR", str(Path.home() / ".hisyocode"))) / "mcp-endpoint.json"
+    if not p.exists():
+        fail("hisyocode が起動していません。アプリでサーバーを開始してください")
+    ep = json.loads(p.read_text())
+    body = json.dumps(
+        {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "hisyocode_" + tool, "arguments": arguments}}
+    ).encode()
+    req = urllib.request.Request(
+        ep["url"],
+        data=body,
+        headers={
+            "Authorization": "Bearer " + ep["token"],
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r:
+            res = json.loads(r.read())
+    except urllib.error.URLError as e:
+        fail("hisyocode に接続できませんでした: %s" % e)
+    if "error" in res:
+        fail(res["error"].get("message", "失敗しました"))
+    out = res["result"]
+    if out.get("isError"):
+        fail(out["content"][0]["text"])
+    return out.get("structuredContent") or json.loads(out["content"][0]["text"])
+
+
+def fail(message):
+    print(message, file=sys.stderr)
+    sys.exit(1)
+
+
+def parse_opts(args, flags, switches=()):
+    opts, rest, i = {}, [], 0
+    while i < len(args):
+        a = args[i]
+        if a in flags and i + 1 < len(args):
+            opts[flags[a]] = args[i + 1]
+            i += 2
+        elif a in switches:
+            opts[switches[a]] = True
+            i += 1
+        else:
+            rest.append(a)
+            i += 1
+    return opts, rest
+
+
+def last_reply(thread_id):
+    turns = mcp_call("thread_read", {"thread_id": thread_id, "limit": 1}).get("turns") or []
+    texts = [
+        item["AssistantMessage"]["text"]
+        for turn in turns[-1:]
+        for item in turn.get("items", [])
+        if "AssistantMessage" in item
+    ]
+    return "\n\n".join(texts)
+
+
+def wait_thread(thread_id, after_seq, as_json, timeout):
+    import time
+    deadline = time.time() + timeout if timeout else None
+    while True:
+        w = mcp_call("thread_wait", {"thread_id": thread_id, "after_seq": after_seq, "timeout_ms": 25000})
+        after_seq = w.get("next_seq", after_seq)
+        reason = w.get("reason")
+        if reason in ("turn_end", "exited", "approval", "question"):
+            break
+        if deadline and time.time() > deadline:
+            reason = "timeout"
+            break
+    reply = last_reply(thread_id)
+    result = {
+        "thread_id": thread_id,
+        "reason": reason,
+        "status": w.get("status"),
+        "next_seq": after_seq,
+        "reply": reply,
+        "last_error": w.get("last_error"),
+    }
+    if as_json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    else:
+        if reason in ("approval", "question"):
+            print("許可を求めています。hisyocode permit で答えてください (%s)" % thread_id, file=sys.stderr)
+        elif reason == "timeout":
+            print("まだ実行中です: hisyocode wait %s" % thread_id, file=sys.stderr)
+        elif w.get("last_error"):
+            print(w["last_error"], file=sys.stderr)
+        if reply:
+            print(reply)
+    done = reason == "turn_end" or (reason == "exited" and bool(reply))
+    sys.exit(0 if done and not w.get("last_error") else 2)
+
+
+def run_cmd(args):
+    opts, rest = parse_opts(
+        args,
+        {"--provider": "provider", "--folder": "folder", "--model": "model", "--effort": "effort", "--timeout": "timeout", "--account": "account"},
+        {"--json": "json", "--no-wait": "no_wait"},
+    )
+    if not rest or "provider" not in opts:
+        fail("使い方: hisyocode run --provider claude [--folder DIR] [--model M] [--effort E] [--json] [--no-wait] [--timeout 秒] 依頼")
+    launch = {
+        "provider": opts["provider"],
+        "folder": str(Path(opts.get("folder", ".")).resolve()),
+        "prompt": " ".join(rest),
+        "from": "端末のコマンド",
+    }
+    for key in ("model", "effort", "account"):
+        if key in opts:
+            launch[key] = opts[key]
+    started = mcp_call("thread_launch", launch)
+    if opts.get("no_wait"):
+        print(json.dumps(started, ensure_ascii=False) if opts.get("json") else started["thread_id"])
+        return
+    wait_thread(started["thread_id"], started.get("after_seq", 0), opts.get("json"), int(opts.get("timeout", 0)))
+
+
+def say_cmd(args):
+    opts, rest = parse_opts(args, {"--timeout": "timeout"}, {"--json": "json", "--no-wait": "no_wait"})
+    if len(rest) < 2:
+        fail("使い方: hisyocode say [--json] [--no-wait] [--timeout 秒] スレッドID 依頼")
+    sent = mcp_call("thread_send", {"thread_id": rest[0], "prompt": " ".join(rest[1:]), "from": "端末のコマンド"})
+    if opts.get("no_wait"):
+        print(json.dumps(sent, ensure_ascii=False) if opts.get("json") else "ok")
+        return
+    wait_thread(rest[0], sent.get("after_seq", 0), opts.get("json"), int(opts.get("timeout", 0)))
+
+
+def wait_cmd(args):
+    opts, rest = parse_opts(args, {"--timeout": "timeout"}, {"--json": "json"})
+    if not rest:
+        fail("使い方: hisyocode wait [--json] [--timeout 秒] スレッドID")
+    wait_thread(rest[0], 0, opts.get("json"), int(opts.get("timeout", 0)))
+
+
+def threads_cmd(args):
+    opts, _ = parse_opts(args, {"--state": "state", "--limit": "limit"})
+    q = {}
+    if "state" in opts:
+        q["state"] = opts["state"]
+    if "limit" in opts:
+        q["limit"] = int(opts["limit"])
+    print(json.dumps(mcp_call("thread_list", q), ensure_ascii=False, indent=2))
+
+
+def stop_cmd(args):
+    if not args:
+        fail("使い方: hisyocode stop スレッドID")
+    mcp_call("thread_stop", {"thread_id": args[0]})
+    print("ok")
+
+
+def read_cmd(args):
+    if not args:
+        fail("使い方: hisyocode read スレッドID")
+    print(json.dumps(mcp_call("thread_read", {"thread_id": args[0]}), ensure_ascii=False, indent=2))
+
+
 def main():
     cmd = sys.argv[1] if len(sys.argv) > 1 else ""
     args = sys.argv[2:]
@@ -143,6 +307,18 @@ def main():
         inbox({"op": "send", "id": args[0], "text": " ".join(args[1:])})
     elif cmd == "permit" and len(args) >= 2:
         inbox({"op": "permit", "id": args[0], "action": args[1]})
+    elif cmd == "run":
+        run_cmd(args)
+    elif cmd == "say":
+        say_cmd(args)
+    elif cmd == "wait":
+        wait_cmd(args)
+    elif cmd == "threads":
+        threads_cmd(args)
+    elif cmd == "stop":
+        stop_cmd(args)
+    elif cmd == "read":
+        read_cmd(args)
     elif cmd == "whip" and args:
         inbox({"op": "whip", "id": args[0]})
     elif cmd == "remember" and len(args) >= 2:
@@ -210,10 +386,10 @@ def main():
         if p.exists():
             print(p.read_text())
         else:
-            print("hisyocode fleet|inspect|agent|send|permit|whip|remember|jobs|add|assign|done|issue|bug|logs|sql|sqlw|issues")
+            print("hisyocode fleet|inspect|agent|run|say|wait|threads|stop|read|send|permit|whip|remember|jobs|add|assign|done|issue|bug|logs|sql|sqlw|issues")
     elif cmd == "":
         print(
-            "hisyocode fleet|inspect|agent|send|permit|whip|remember|jobs|add|assign|done|issue|bug|logs|sql|sqlw|issues|help"
+            "hisyocode fleet|inspect|agent|run|say|wait|threads|stop|read|send|permit|whip|remember|jobs|add|assign|done|issue|bug|logs|sql|sqlw|issues|help"
         )
     else:
         print("不明")

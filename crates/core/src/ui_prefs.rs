@@ -76,6 +76,21 @@ pub struct RightPanel {
     pub width: u32,
 }
 
+/// 音声入力の設定。`model` は tiny / base / small、`language` は空なら自動判定。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VoicePrefs {
+    pub model: String,
+    pub language: String,
+    pub vocabulary: String,
+}
+
+impl Default for VoicePrefs {
+    fn default() -> Self {
+        Self { model: "base".into(), language: "ja".into(), vocabulary: String::new() }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CacheCompactPrefs {
@@ -240,6 +255,8 @@ pub struct UiPrefs {
     pub composer_wysiwyg: bool,
     #[serde(default)]
     pub mcp: crate::mcp_selection::Preferences,
+    #[serde(default)]
+    pub voice: VoicePrefs,
     /// 最後に開いた設定のカテゴリ。
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub settings_page: String,
@@ -277,6 +294,7 @@ impl Default for UiPrefs {
             claude_auto_compact: claude_auto_compact_by_default(),
             composer_wysiwyg: composer_wysiwyg_by_default(),
             mcp: crate::mcp_selection::Preferences::default(),
+            voice: VoicePrefs::default(),
             settings_page: String::new(),
             usage_tab: UsageTab::default(),
             storage_auto_cleanup: true,

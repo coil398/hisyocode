@@ -691,15 +691,22 @@ impl Settings {
             }
         }
         match auth.issue_bearer(NAME, hisyocode_server::mcp_auth::Scope::Supervised, now) {
-            Ok(token) => hisyocode_core::mcp_selection::set_hisyocode_endpoint(Some(
-                hisyocode_core::mcp_selection::Endpoint { url: format!("http://127.0.0.1:{port}/mcp"), token },
-            )),
+            Ok(token) => {
+                let endpoint = hisyocode_core::mcp_selection::Endpoint { url: format!("http://127.0.0.1:{port}/mcp"), token };
+                if let Err(error) = hisyocode_core::mcp_selection::write_cli_endpoint(&hisyocode_core::sys::home_dir(), Some(&endpoint)) {
+                    hisyocode_core::dlog::err("mcp.cli_endpoint", &error.to_string());
+                }
+                hisyocode_core::mcp_selection::set_hisyocode_endpoint(Some(endpoint));
+            }
             Err(error) => hisyocode_core::dlog::err("mcp.own_endpoint", &format!("{error:?}")),
         }
     }
 
     fn clear_share(&mut self) {
         hisyocode_core::mcp_selection::set_hisyocode_endpoint(None);
+        if let Err(error) = hisyocode_core::mcp_selection::write_cli_endpoint(&hisyocode_core::sys::home_dir(), None) {
+            hisyocode_core::dlog::err("mcp.cli_endpoint", &error.to_string());
+        }
         self.mcp.pending = None;
         self.mcp.issued = None;
         self.phone_invite = None;
@@ -2156,6 +2163,9 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                     "opencode" => "https://opencode.ai/docs/",
                     _ => "",
                 };
+                let can_install = hisyocode_core::provider_login::from_name(&provider)
+                    .is_some_and(|kind| hisyocode_core::provider_install::installable(kind, &location));
+                let (install_location, install_provider) = (location.clone(), provider.clone());
                 let version = version.map(str::to_owned);
                 div().flex().flex_col().flex_shrink_0()
                     .child(setting_row(
@@ -2168,12 +2178,20 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                                 setting_value(status_text, theme).id(SharedString::from(format!("provider-status-{key}")))
                                     .when_some(version, |status, version| status.tooltip(theme::tooltip(version)))
                             ))
-                            .when(not_installed && !install_url.is_empty(), |row| row.child(
+                            .when(not_installed && (can_install || !install_url.is_empty()), |row| row.child({
+                                let (location, provider) = (install_location, install_provider);
                                 ui::compact_button(SharedString::from(format!("provider-install-{key}")), "インストール",
                                     ButtonVariant::Secondary, false, true, theme)
-                                    .tooltip(theme::tooltip("公式のインストール手順を開く"))
-                                    .on_click(move |_, _, cx| cx.open_url(install_url))
-                            ))
+                                    .when(!can_install, |button| button.tooltip(theme::tooltip("公式のインストール手順を開く")))
+                                    .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
+                                        if can_install {
+                                            root.last_error = root.install_provider_at(&provider, location.clone(), cx).err();
+                                            cx.notify();
+                                        } else {
+                                            cx.open_url(install_url);
+                                        }
+                                    }))
+                            }))
                             .when_some(latest, |row, latest| row.child(
                                 div().id(SharedString::from(format!("provider-latest-{key}"))).text_color(rgb(theme.warn))
                                     .tooltip(theme::tooltip(latest.to_owned())).child("更新あり"),
@@ -2345,6 +2363,37 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                 setting_row(label, &price, value_button(cx, "models.clearPrice", "独自価格を削除", id, theme), theme)
             }));
             commands(cx, &[("models.setPrice", "価格を編集")], theme).into_any_element()
+        }
+        "voice-input" => {
+            let size = root.voice_size();
+            let installed = root.voice_model_installed(size);
+            let sizes = ui::segment_control("settings-voice-model", theme);
+            let languages = ui::segment_control("settings-voice-language", theme);
+            let language = root.fill.prefs.voice.language.clone();
+            let download_label = match root.voice_downloading() {
+                Some((_, percent)) => format!("取得中 {percent}%"),
+                None => "モデルを取得".to_owned(),
+            };
+            div().flex().flex_wrap().justify_end().items_center().gap_2()
+                .child(sizes.row(hisyocode_voice::Size::ALL.map(|option| {
+                    sizes.item(option.id(), option.id(), option == size, true)
+                        .debug_selector(move || format!("settings-voice-model-{}", option.id()))
+                        .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
+                            root.last_error = root.set_voice_model(option).err();
+                            cx.notify();
+                        }))
+                })))
+                .child(languages.row([("ja", "日本語"), ("en", "English"), ("", "自動")].map(|(code, label)| {
+                    languages.item(SharedString::from(format!("voice-language-{code}")), label, language == code, true)
+                        .debug_selector(move || format!("settings-voice-language-{code}"))
+                        .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
+                            root.last_error = root.set_voice_language(code).err();
+                            cx.notify();
+                        }))
+                })))
+                .when(!installed, |row| row.child(crate::root::command_button(cx, "voice.download", &download_label, theme)))
+                .child(crate::root::command_button(cx, "voice.vocabulary", "語彙を編集", theme))
+                .into_any_element()
         }
         "default-permission" => {
             let selected = frame.default_permission.as_ref().unwrap_or(&PermissionMode::Supervised);
@@ -4119,6 +4168,7 @@ mod tests {
                     "default-permission",
                     "features.toggleAutoWorktree",
                     "features.toggleSendKey",
+                    "voice-input",
                     "features.toggleSuggest",
                     "features.toggleAutoTitle",
                     "titles.setInstructions",

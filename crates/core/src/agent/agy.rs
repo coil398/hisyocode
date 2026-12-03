@@ -33,6 +33,7 @@ pub fn profile() -> AcpProfile {
         images: true,
         fork: false,
         rate_limits: false,
+        fixed_args: Vec::new(),
         args: cli_args,
     }
 }

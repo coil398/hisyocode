@@ -1,0 +1,17 @@
+[package]
+name = "hisyocode-voice"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "hisyocode_voice"
+
+[dependencies]
+candle-core = "0.9"
+candle-nn = "0.9"
+candle-transformers = "0.9"
+tokenizers = { version = "0.21", default-features = false, features = ["fancy-regex"] }
+cpal = "0.15"
+serde_json.workspace = true
+reqwest = { package = "zed-reqwest", version = "0.12.15-zed", default-features = false, features = ["blocking", "rustls-tls-native-roots"] }

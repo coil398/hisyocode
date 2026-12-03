@@ -145,6 +145,8 @@ impl RootView {
             "preset.save" => self.save_preset(),
             "preset.apply" => self.apply_preset(),
             "preset.list" => self.list_presets(),
+            "fallback.set" => self.set_limit_fallback(),
+            "fallback.list" => self.list_limit_fallbacks(),
             "folder.recent" => self.list_recent_folders(),
             "thread.pickFolder" => self.pick_folder(),
             "thread.pickFanout" => self.pick_fanout(),
@@ -163,6 +165,9 @@ impl RootView {
             "review.guide" => self.show_review_guide(),
             "provider.login" => self.login_provider(),
             "instance.list" => self.list_instances(),
+            "acp.add" => self.add_acp_agent(),
+            "acp.remove" => self.remove_acp_agent(),
+            "acp.list" => self.list_acp_agents(),
             "instance.upsert" => self.upsert_instance(),
             "instance.remove" => self.remove_instance(),
             "file.openEditor" => self.open_in_editor(),
@@ -179,7 +184,9 @@ impl RootView {
             "update.install" => self.request_app_update(true),
             "thread.pinDrag" => self.start_pin_drag(),
             "thread.pinDrop" => self.drop_pin(),
-            "voice.start" => self.start_voice(),
+            "voice.toggle" => self.toggle_voice(),
+            "voice.download" => self.download_voice_model(),
+            "voice.vocabulary" => self.set_voice_vocabulary(),
             "focus.cycle" => self.cycle_focus(),
             "composer.cyclePermission" => self.cycle_allowed_permission(),
             _ => return None,
@@ -275,14 +282,20 @@ impl RootView {
     }
 
     fn save_preset(&mut self) -> Result<(), String> {
-        let name = query(self);
-        let name = if name.trim().is_empty() { "default" } else { name.trim() };
-        let preset = hisyocode_core::presets::Preset {
-            name: name.into(),
-            cwd: self.active_cwd().map(|path| path.display().to_string()).unwrap_or_default(),
-            model: self.current_model_id().unwrap_or_default(),
-            permission: format!("{:?}", self.current_permission()).to_ascii_lowercase(),
+        let raw = query(self);
+        let (name, instructions) = match raw.split_once('=') {
+            Some((name, text)) => (name.trim(), Some(text.trim().to_owned())),
+            None => (raw.trim(), None),
         };
+        let name = if name.is_empty() { "default" } else { name };
+        let mut preset = self.preset_from_choice(name);
+        preset.instructions = instructions.unwrap_or_else(|| {
+            hisyocode_core::presets::list(&home())
+                .into_iter()
+                .find(|row| row.name == name)
+                .map(|row| row.instructions)
+                .unwrap_or_default()
+        });
         self.manual_command("preferences.preset.save", move || {
             let name = preset.name.clone();
             hisyocode_core::presets::upsert(&home(), preset)?;
@@ -297,15 +310,48 @@ impl RootView {
             .find(|row| row.name == name.trim())
             .ok_or("プリセットがありません")?;
         self.open_new_thread()?;
-        if !preset.cwd.is_empty() {
-            let _ = hisyocode_core::presets::touch_folder(&home(), &preset.cwd);
-            self.set_fresh_folder(preset.cwd);
-        }
-        if !preset.model.is_empty() {
-            self.composer.set_model(Some(preset.model));
-            self.composer.effort = None;
-        }
+        self.apply_preset_choice(&preset);
         self.fill.note(format!("プリセットを適用しました: {}", preset.name));
+        Ok(())
+    }
+
+    fn set_limit_fallback(&mut self) -> Result<(), String> {
+        // `claude accounts=sub,既定 models=sonnet`。「既定」は既定のアカウント。値を空にすると解除する。
+        let raw = query(self);
+        let mut parts = raw.split_whitespace();
+        let provider = parts.next().ok_or("プロバイダーがありません")?;
+        let mut rule = hisyocode_core::limit_fallback::Rule { provider: provider.into(), ..Default::default() };
+        for part in parts {
+            let (key, value) = part.split_once('=').ok_or("形式は key=value")?;
+            let values = value.split(',').map(str::trim).filter(|item| !item.is_empty());
+            match key {
+                "accounts" => rule.accounts = values.map(|name| if name == "既定" { String::new() } else { name.into() }).collect(),
+                "models" => rule.models = values.map(str::to_owned).collect(),
+                _ => return Err("不明な項目".into()),
+            }
+        }
+        if !rule.accounts.is_empty() && !hisyocode_core::account_profiles::supported(provider) {
+            return Err("このプロバイダーではアカウントを替えられません".into());
+        }
+        let cleared = rule.accounts.is_empty() && rule.models.is_empty();
+        hisyocode_core::limit_fallback::set(&home(), rule)?;
+        self.fill.note(if cleared { format!("予備を解除しました: {provider}") } else { format!("予備を保存しました: {provider}") });
+        Ok(())
+    }
+
+    fn list_limit_fallbacks(&mut self) -> Result<(), String> {
+        let rules = hisyocode_core::limit_fallback::list(&home());
+        let text = if rules.is_empty() {
+            "予備なし".into()
+        } else {
+            rules.into_iter()
+                .map(|rule| format!("{}: アカウント {} / モデル {}", rule.provider,
+                    rule.accounts.iter().map(|name| if name.is_empty() { "既定" } else { name.as_str() }).collect::<Vec<_>>().join(","),
+                    rule.models.join(",")))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        self.fill.note(text);
         Ok(())
     }
 
@@ -694,6 +740,53 @@ impl RootView {
         Ok(())
     }
 
+    fn add_acp_agent(&mut self) -> Result<(), String> {
+        // `copilot`、または `id=mine command=my-agent args=serve,--stdio label=Mine`
+        let raw = query(self);
+        let raw = raw.trim();
+        let agent = if let Some(known) = hisyocode_core::acp_agents::from_catalog(raw) {
+            known
+        } else {
+            let mut agent = hisyocode_core::acp_agents::AcpAgent { id: String::new(), label: String::new(), command: String::new(), args: Vec::new() };
+            for part in raw.split_whitespace() {
+                let (key, value) = part.split_once('=').ok_or("形式は key=value")?;
+                match key {
+                    "id" => agent.id = value.into(),
+                    "label" => agent.label = value.into(),
+                    "command" => agent.command = value.into(),
+                    "args" => agent.args = value.split(',').filter(|arg| !arg.is_empty()).map(str::to_owned).collect(),
+                    _ => return Err("不明な項目".into()),
+                }
+            }
+            agent
+        };
+        let label = if agent.label.is_empty() { agent.id.clone() } else { agent.label.clone() };
+        hisyocode_core::acp_agents::upsert(&home(), agent)?;
+        self.fill.note(format!("{label} を登録しました（再起動後に反映）"));
+        Ok(())
+    }
+
+    fn remove_acp_agent(&mut self) -> Result<(), String> {
+        let id = query(self);
+        hisyocode_core::acp_agents::remove(&home(), id.trim())?;
+        self.fill.note(format!("{} の登録を外しました", id.trim()));
+        Ok(())
+    }
+
+    fn list_acp_agents(&mut self) -> Result<(), String> {
+        let agents = hisyocode_core::acp_agents::list(&home());
+        let text = if agents.is_empty() {
+            "登録なし".into()
+        } else {
+            agents.into_iter()
+                .map(|agent| format!("{}: {} {}", agent.id, agent.command, agent.args.join(" ")))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        self.fill.note(text);
+        Ok(())
+    }
+
     fn upsert_instance(&mut self) -> Result<(), String> {
         // `id=work provider=codex label=work bin=/usr/bin/codex args=app-server`
         let raw = query(self);
@@ -877,21 +970,6 @@ impl RootView {
         let _ = target;
         self.fill.pin_drag = None;
         self.fill.note("ピンをドロップしました");
-        Ok(())
-    }
-
-    fn start_voice(&mut self) -> Result<(), String> {
-        let Some(cmd) = hisyocode_core::voice_input::command() else {
-            return Err(hisyocode_core::voice_input::missing_message().into());
-        };
-        if !hisyocode_core::voice_input::available(&cmd) {
-            return Err(hisyocode_core::voice_input::missing_message().into());
-        }
-        let child = hisyocode_core::sys::cmd(&cmd.program)
-            .spawn()
-            .map_err(|e| format!("起動できません: {e}"))?;
-        self.running_actions.insert((None, "voice-input".into()), child);
-        self.fill.note("音声入力を起動しました");
         Ok(())
     }
 

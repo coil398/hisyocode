@@ -101,17 +101,17 @@ impl LocalAgent {
     }
 
     pub fn desktop() -> Self {
-        let this = Self {
-            supervisor: Supervisor::new(vec![
-                Arc::new(CodexAdapter::new()),
-                Arc::new(ClaudeAdapter::new()),
-                Arc::new(OpenCodeAdapter::new()),
-                Arc::new(AgyAdapter::new()),
-                Arc::new(GrokAdapter::new()),
-                Arc::new(hisyocode_core::agent::acp::AcpAdapter::cursor()),
-                Arc::new(hisyocode_core::agent::acp::AcpAdapter::devin()),
-            ]),
-        };
+        let mut adapters: Vec<Arc<dyn Adapter>> = vec![
+            Arc::new(CodexAdapter::new()),
+            Arc::new(ClaudeAdapter::new()),
+            Arc::new(OpenCodeAdapter::new()),
+            Arc::new(AgyAdapter::new()),
+            Arc::new(GrokAdapter::new()),
+            Arc::new(hisyocode_core::agent::acp::AcpAdapter::cursor()),
+            Arc::new(hisyocode_core::agent::acp::AcpAdapter::devin()),
+        ];
+        adapters.extend(hisyocode_core::agent::acp::AcpAdapter::registered(&hisyocode_core::sys::home_dir()));
+        let this = Self { supervisor: Supervisor::new(adapters) };
         hisyocode_core::event_replay::persist_supervised(hisyocode_core::sys::home_dir(), &this.supervisor);
         this
     }

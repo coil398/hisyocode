@@ -281,7 +281,7 @@ impl RootView {
                         (self.claude_auto_compact_available(), "composer.toggleAutoCompact",
                             "Claude の自動圧縮", Icon::Minimize2, self.fill.prefs.claude_auto_compact),
                         (true, "composer.toggleWysiwyg", "書式を表示", Icon::Eye, self.fill.prefs.composer_wysiwyg),
-                        (hisyocode_core::voice_input::command().is_some(), "voice.start", "音声入力を開始", Icon::MessageSquare, false),
+                        (true, "voice.toggle", if self.voice.recording() { "音声入力を止める" } else { "音声入力を開始" }, Icon::MessageSquare, self.voice.recording()),
                     ];
                     trigger.child(self.composer_popover(
                         Corner::BottomLeft,
@@ -772,6 +772,17 @@ impl RootView {
                                             .flex_shrink_0().min_w_0()
                                             .children(crate::ui::provider_logo(id.as_str(), SP_4))
                                             .child(crate::theme::single_line(label.to_owned()).flex_1().min_w_0())
+                                    })))
+                                .when(!self.picker.presets.is_empty(), |pane| pane
+                                    .child(crate::ui::section_heading("プリセット", theme))
+                                    .children(self.picker.presets.iter().cloned().enumerate().map(|(index, preset)| {
+                                        let label = preset.name.clone();
+                                        crate::ui::menu_row(("model-preset", index), None, label, false, true, theme)
+                                            .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                                                root.apply_preset_choice(&preset);
+                                                root.focus_composer();
+                                                cx.notify();
+                                            }))
                                     })))),
                         )
                     })

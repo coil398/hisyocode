@@ -57,6 +57,8 @@ pub struct AcpProfile {
     /// 公式 ACP v1 に method が無いので、現状は常に false。
     pub fork: bool,
     pub rate_limits: bool,
+    /// `args` の後ろに足す固定の引数。登録した ACP コマンドの引数。
+    pub fixed_args: Vec<String>,
     /// 子プロセスへ渡す引数の全体（サブコマンドを含む）。
     pub args: fn(&StartParams) -> Vec<String>,
 }
@@ -75,6 +77,7 @@ impl AcpAdapter {
             images: true,
             fork: false,
             rate_limits: false,
+            fixed_args: Vec::new(),
             args: |params| {
                 let mut args: Vec<String> = params.additional_folders.iter()
                     .flat_map(|dir| ["--add-dir".into(), dir.clone()]).collect();
@@ -93,12 +96,35 @@ impl AcpAdapter {
             images: true,
             fork: false,
             rate_limits: false,
+            fixed_args: Vec::new(),
             args: |_| vec!["acp".into()],
         })
     }
 
     pub fn new(profile: AcpProfile) -> Self {
         Self { profile }
+    }
+
+    /// 登録済みの ACP 対応 AI のアダプター。表示名もここで覚える。
+    pub fn registered(home: &Path) -> Vec<Arc<dyn Adapter>> {
+        let agents = crate::acp_agents::list(home);
+        crate::acp_agents::remember_labels(&agents);
+        agents.iter().map(|agent| Arc::new(Self::custom(agent)) as Arc<dyn Adapter>).collect()
+    }
+
+    /// 登録した任意の ACP コマンド。
+    pub fn custom(agent: &crate::acp_agents::AcpAgent) -> Self {
+        Self::new(AcpProfile {
+            id: crate::acp_agents::interned(&agent.id),
+            program: crate::acp_agents::interned(&agent.command),
+            steer: false,
+            resume_method: Some("session/load"),
+            images: false,
+            fork: false,
+            rate_limits: false,
+            fixed_args: agent.args.clone(),
+            args: |_| Vec::new(),
+        })
     }
 }
 
@@ -184,7 +210,8 @@ impl AcpAdapter {
         } else {
             params
         };
-        let args = (self.profile.args)(effective);
+        let mut args = (self.profile.args)(effective);
+        args.extend(self.profile.fixed_args.iter().cloned());
         let (program, args) = if matches!(params.location, Location::Native) {
             native_command(self.native_program(), args)?
         } else {
@@ -614,6 +641,20 @@ fn session_open_params(cwd: &str) -> Value {
     json!({ "cwd": cwd, "mcpServers": [] })
 }
 
+/// hisyocode の MCP を、HTTP の MCP を受けると通知した ACP エージェントへ渡す。
+fn hisyocode_mcp_server(caps: &Value, location: &Location) -> Option<Value> {
+    if caps.pointer("/mcpCapabilities/http") != Some(&Value::Bool(true)) {
+        return None;
+    }
+    let endpoint = crate::mcp_selection::hisyocode_endpoint(location)?;
+    Some(json!({
+        "type": "http",
+        "name": crate::mcp_selection::HISYOCODE_SERVER,
+        "url": endpoint.url,
+        "headers": [{"name": "Authorization", "value": format!("Bearer {}", endpoint.token)}],
+    }))
+}
+
 fn handshake(
     rpc: &RpcClient,
     state: &Arc<Mutex<LiveState>>,
@@ -629,6 +670,9 @@ fn handshake(
 
     let resume = params.resume_native_id.as_deref().zip(profile.resume_method);
     let mut body = session_open_params(cwd);
+    if let Some(server) = hisyocode_mcp_server(&caps, &params.location) {
+        body["mcpServers"] = json!([server]);
+    }
     if let Some((id, _)) = resume {
         body["sessionId"] = json!(id);
     }
@@ -1739,6 +1783,19 @@ mod tests {
         assert_eq!(acp_exit_message(Some(7), None), "エージェントが終了（コード 7）");
     }
 
+    #[test]
+    fn hisyocode_mcp_is_offered_only_to_http_capable_agents() {
+        use crate::mcp_selection::{set_hisyocode_endpoint, Endpoint};
+        set_hisyocode_endpoint(Some(Endpoint { url: "http://127.0.0.1:1/mcp".into(), token: "t".into() }));
+        let http = json!({"mcpCapabilities": {"http": true}});
+        let server = hisyocode_mcp_server(&http, &Location::Native).unwrap();
+        assert_eq!(server["name"], "hisyocode");
+        assert_eq!(server["headers"][0]["value"], "Bearer t");
+        assert!(hisyocode_mcp_server(&json!({}), &Location::Native).is_none());
+        set_hisyocode_endpoint(None);
+        assert!(hisyocode_mcp_server(&http, &Location::Native).is_none());
+    }
+
     fn sample_start(cwd: &str) -> StartParams {
         StartParams {
             account_profile: None,
@@ -1767,6 +1824,7 @@ mod tests {
             images: true,
             fork: false,
             rate_limits: false,
+            fixed_args: Vec::new(),
             args: no_extra,
         }
     }
