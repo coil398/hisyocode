@@ -981,11 +981,11 @@ mod tests {
             );
             assert_eq!(
                 root.resume_command(&key, false, Some(&shell("pwsh.exe"))).unwrap(),
-                format!("$env:CODEX_HOME = '{folder}'; codex {FLAGS} resume native-9"),
+                format!("& {{ $o = @{{ 'CODEX_HOME' = $env:CODEX_HOME }}; $env:CODEX_HOME = '{folder}'; try {{ codex {FLAGS} resume native-9 }} finally {{ $env:CODEX_HOME = $o['CODEX_HOME'] }} }}"),
             );
             assert_eq!(
                 root.resume_command(&key, false, Some(&shell("cmd.exe"))).unwrap(),
-                format!("set \"CODEX_HOME={folder}\" && codex {FLAGS_CMD} resume native-9"),
+                format!("cmd /c \"set \"CODEX_HOME={folder}\" && codex {FLAGS_CMD} resume native-9\""),
             );
         });
     }

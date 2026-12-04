@@ -186,6 +186,10 @@ fn wait(
     let reply = last_reply(client, thread)?;
     let last_error = polled["last_error"].as_str().map(str::to_owned);
     let write = |error: std::io::Error| error.to_string();
+    let program = std::env::args_os()
+        .next()
+        .and_then(|path| Path::new(&path).file_stem().map(|name| name.to_string_lossy().into_owned()))
+        .unwrap_or_else(|| "hisyocode".into());
     if as_json {
         let result = json!({
             "thread_id": thread, "reason": reason, "status": polled["status"],
@@ -194,8 +198,8 @@ fn wait(
         writeln!(out, "{}", serde_json::to_string_pretty(&result).map_err(|error| error.to_string())?).map_err(write)?;
     } else {
         match reason.as_str() {
-            "approval" | "question" => writeln!(err, "許可を求めています。hisyocode permit で答えてください ({thread})"),
-            "timeout" => writeln!(err, "まだ実行中です: hisyocode wait {thread}"),
+            "approval" | "question" => writeln!(err, "許可を求めています。アプリで答えてください ({thread})"),
+            "timeout" => writeln!(err, "まだ実行中です: {program} wait {thread}"),
             _ => match &last_error {
                 Some(message) => writeln!(err, "{message}"),
                 None => Ok(()),
@@ -467,7 +471,7 @@ mod tests {
         });
         let (code, _, err) = execute(&["wait", "--timeout", "1", "t-1"], dir.path());
         assert_eq!(code, 2);
-        assert!(err.contains("hisyocode wait t-1"));
+        assert!(err.contains(" wait t-1"));
         assert!(calls.lock().unwrap().iter().all(|(_, arguments)| arguments.get("after_seq").is_none()));
     }
 
