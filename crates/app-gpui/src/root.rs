@@ -1378,6 +1378,11 @@ impl RootView {
             self.cancel_queue_edit();
             return Ok(());
         }
+        if normalized == "enter" && self.slash_keys_active() && self.slash_highlight == 0
+            && !self.fill.prefs.shift_enter_sends && self.app_slash_route().is_some()
+        {
+            return self.dispatch("composer.send");
+        }
         if normalized == "enter" && self.apply_highlighted_completion() {
             return Ok(());
         }
@@ -1487,16 +1492,17 @@ impl RootView {
         let editing_queue = self.queue_editing.is_some();
         let sends_prompt = matches!(command, "composer.send" | "composer.sendAndNew")
             || (command == "confirm" && self.pending_confirm.is_none() && !self.palette.open);
+        let app_slash = sends_prompt && self.app_slash_route().is_some();
         let attachment_send = match command {
             "composer.sendAndNew" => Some("composer.sendAndNew"),
             "queue.applyEdit" => Some("queue.applyEdit"),
             _ if sends_prompt => Some("composer.send"),
             _ => None,
         };
-        if attachment_send.is_some_and(|command| self.defer_send_for_attachments(command)) {
+        if !app_slash && attachment_send.is_some_and(|command| self.defer_send_for_attachments(command)) {
             return Ok(());
         }
-        if sends_prompt && !editing_queue {
+        if sends_prompt && !editing_queue && !app_slash {
             if let Some(key) = self.queue_key().filter(|key| self.thread_send_pending(key)) {
                 // A new input event can arrive before the next UI tick consumes the result.
                 if self.poll_thread_send(&key) != Some(true) || self.queue_key().as_ref() != Some(&key) {
@@ -1542,7 +1548,7 @@ impl RootView {
         match &result {
             Ok(()) => {
                 self.last_error = None;
-                if !editing_queue && self.remote_selected.is_none() && !self.displaying_hermes() && !self.displaying_web_plugin()
+                if !app_slash && !editing_queue && self.remote_selected.is_none() && !self.displaying_hermes() && !self.displaying_web_plugin()
                     && matches!(command, "composer.send" | "composer.sendAndNew")
                     && self.composer.draft.is_empty() && self.composer.attachments.is_empty()
                     && !self.selected_key().is_some_and(|key| self.thread_send_pending(&key) || self.fresh_launch_waiting(&key))
@@ -3058,12 +3064,68 @@ impl RootView {
         !self.composer.draft.trim().is_empty() || !self.composer.attachments.is_empty()
     }
 
+    fn app_slash_route(&self) -> Option<hisyocode_core::agent::prompt::AppSlashRoute<'_>> {
+        use hisyocode_core::agent::prompt::{app_slash, AppSlashRoute};
+        if self.displaying_hermes() || self.displaying_web_plugin() || self.composer_secret()
+            || self.queue_editing.is_some() || !self.composer.draft.trim_start().starts_with('/')
+        {
+            return None;
+        }
+        let provider = self.composer_provider();
+        let announced = self.composer_command_thread().and_then(|thread| thread.available_commands.as_deref());
+        let route = app_slash(&self.composer.draft, provider.as_ref().map(ProviderId::as_str),
+            announced.unwrap_or_default(), !self.new_composer());
+        (route != AppSlashRoute::Provider).then_some(route)
+    }
+
+    fn try_app_slash(&mut self) -> Option<Result<(), String>> {
+        use hisyocode_core::agent::prompt::{AppSlash, AppSlashRoute};
+        let action = self.app_slash_route()?;
+        let (action, args) = match action {
+            AppSlashRoute::Provider => return None,
+            AppSlashRoute::NeedsThread => return Some(Err("スレッドを選んでください".into())),
+            AppSlashRoute::App(action, args) => (action, args.to_owned()),
+        };
+        Some(self.composer.take_sent().and_then(|_| {
+            if self.empty_composer() && action != AppSlash::New {
+                self.open_new_thread()?;
+            }
+            match action {
+                AppSlash::Mcp => { self.show_panel_tab(PanelTab::Mcp); Ok(()) }
+                AppSlash::Hooks => { self.show_panel_tab(PanelTab::Hooks); Ok(()) }
+                AppSlash::Diff => { self.show_panel_tab(PanelTab::Diff); Ok(()) }
+                AppSlash::Model => self.dispatch_inner("composer.modelPicker"),
+                AppSlash::Status => self.dispatch_inner("detail.info"),
+                AppSlash::Permissions => {
+                    self.focus_composer();
+                    self.toggle_composer_menu(ComposerMenu::Approval);
+                    Ok(())
+                }
+                AppSlash::Resume => self.dispatch_inner("palette.searchThreads"),
+                AppSlash::New => self.dispatch_inner("thread.new"),
+                AppSlash::Rename if args.is_empty() && self.remote_selected.is_some() => {
+                    self.dispatch_inner("palette.open")?;
+                    self.palette.argument = crate::palette::argument_prompt("thread.rename");
+                    Ok(())
+                }
+                AppSlash::Rename if args.is_empty() => self.dispatch_inner("thread.renameInline"),
+                AppSlash::Rename => self.rename_selected(args),
+                AppSlash::Exit => self.dispatch_inner("thread.stop"),
+                AppSlash::Help => { self.focus_composer(); self.composer.set_draft("/"); Ok(()) }
+                AppSlash::Usage => self.dispatch_inner("usage.open"),
+            }
+        }))
+    }
+
     fn send_composer(&mut self) -> Result<(), String> {
         if self.composer_secret() && self.composer_has_prompt() {
             return self.answer_user_input();
         }
         if self.queue_editing.is_some() {
             return self.queue_apply_edit();
+        }
+        if let Some(result) = self.try_app_slash() {
+            return result;
         }
         // 空の入力欄では送るものがないので、エラーも出さずに何もしない。
         if !self.composer_has_prompt() {
@@ -3115,6 +3177,9 @@ impl RootView {
         }
         if self.queue_editing.is_some() {
             return self.queue_apply_edit();
+        }
+        if let Some(result) = self.try_app_slash() {
+            return result;
         }
         // 空の入力欄では送るものがないので、エラーも出さずに何もしない。
         if !self.composer_has_prompt() {
@@ -4518,19 +4583,17 @@ impl RootView {
         }).detach();
     }
 
-    fn slash_commands(&self) -> &[SlashCommand] {
+    fn slash_commands(&self) -> Vec<SlashCommand> {
         if self.composer.slash_query().is_none() {
-            return &[];
+            return Vec::new();
         }
-        if let Some(commands) = self.composer_command_thread()
-            .and_then(|thread| thread.available_commands.as_deref())
-        {
-            return commands;
-        }
-        let Some(provider) = self.composer_provider() else { return &[] };
-        match provider.as_str() {
+        use hisyocode_core::agent::prompt::{app_slash, AppSlashRoute, APP_SLASH_COMMANDS};
+        let announced = self.composer_command_thread().and_then(|thread| thread.available_commands.as_deref());
+        let provider_id = self.composer_provider();
+        let provider = provider_id.as_ref().map(ProviderId::as_str);
+        let base = announced.unwrap_or_else(|| match provider.unwrap_or_default() {
             "claude" => self.discovered_slash.as_ref()
-                .filter(|(source, _)| self.claude_command_source(&provider).as_ref() == Some(source))
+                .filter(|(source, _)| provider_id.as_ref().and_then(|id| self.claude_command_source(id)).as_ref() == Some(source))
                 .filter(|(_, commands)| !commands.is_empty())
                 .map_or_else(|| hisyocode_core::agent::claude::builtin_commands(), |(_, commands)| commands.as_slice()),
             "codex" => {
@@ -4541,7 +4604,19 @@ impl RootView {
                 COMMANDS.as_slice()
             }
             _ => &[],
+        });
+        let mut commands = base.to_vec();
+        for &(name, description, _) in APP_SLASH_COMMANDS {
+            if matches!(app_slash(&format!("/{name}"), provider, announced.unwrap_or_default(), !self.new_composer()), AppSlashRoute::Provider) {
+                continue;
+            }
+            if let Some(command) = commands.iter_mut().find(|command| command.name.trim_start_matches('/') == name) {
+                command.description = description.into();
+            } else {
+                commands.push(SlashCommand { name: name.into(), description: description.into() });
+            }
         }
+        commands
     }
 
     fn slash_keys_active(&self) -> bool {
@@ -4583,7 +4658,7 @@ impl RootView {
         if self.mention_query().is_some() {
             return self.mention_items();
         }
-        self.composer.slash_completions(self.slash_commands()).collect()
+        self.composer.slash_completions(&self.slash_commands()).collect()
     }
 
     fn apply_completion(&mut self, command: &str) {
@@ -16134,6 +16209,35 @@ mod tests {
         (0..20).map(|index| slash_command(&format!("skill-{index:02}"), &format!("説明 {index}"))).collect()
     }
 
+    #[test]
+    fn app_slash_executes_before_the_queue_and_fresh_launch() {
+        let mut row = session("slash-commands", "Slash", TurnStatus::Running);
+        row.agent = AgentKind::Codex;
+        let mut root = RootView::with_sessions(vec![row]);
+        root.list.select(0);
+        root.focus = Focus::Composer;
+        root.composer.send_mode = "queue".into();
+        root.composer.set_draft("/mcp");
+        root.handle_key("enter").unwrap();
+        assert_eq!(root.panel_tab(), Some(PanelTab::Mcp));
+        assert!(root.composer.draft.is_empty());
+        assert!(root.queue.threads.is_empty());
+
+        root.open_new_thread().unwrap();
+        root.composer.set_draft("/permissions");
+        root.dispatch("composer.sendAndNew").unwrap();
+        assert_eq!(root.composer_menu, Some(ComposerMenu::Approval));
+        assert!(root.composer.draft.is_empty());
+
+        root.composer.set_draft("/status");
+        assert_eq!(root.dispatch("composer.send"), Err("スレッドを選んでください".into()));
+        assert_eq!(root.composer.draft, "/status");
+        root.composer.set_draft("/help");
+        root.dispatch("composer.send").unwrap();
+        assert_eq!(root.composer.draft, "/");
+        assert!(root.slash_commands().iter().any(|command| command.name == "mcp"));
+    }
+
     #[gpui::test]
     fn claude_slash_popup_uses_the_selected_threads_report(cx: &mut gpui::TestAppContext) {
         let (view, cx) = cx.add_window_view(|_, _| {
@@ -16162,7 +16266,7 @@ mod tests {
         assert!(cx.debug_bounds("slash-completions-popup").is_some());
         assert!(cx.debug_bounds("slash-command-/compact").is_some());
         assert!(cx.debug_bounds("slash-command-/tools:review").is_some());
-        assert!(cx.debug_bounds("slash-item-2").is_none());
+        assert!(cx.debug_bounds("slash-command-/mcp").is_some());
         assert!(cx.debug_bounds("slash-command-/hisyocode-guide").is_none());
 
         for (id, selector) in [
@@ -16176,7 +16280,7 @@ mod tests {
             });
             cx.update(|window, cx| window.draw(cx).clear());
             assert!(cx.debug_bounds(selector).is_some());
-            view.read_with(cx, |root, _| assert_eq!(root.slash_commands().len(), 1));
+            view.read_with(cx, |root, _| assert_eq!(root.slash_commands().iter().filter(|command| command.name == "mcp").count(), 1));
         }
 
         view.update(cx, |root, cx| {
@@ -16342,7 +16446,7 @@ mod tests {
         let position = list.center();
         cx.simulate_event(gpui::ScrollWheelEvent {
             position,
-            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-600.))),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), -(row_height * 8.))),
             ..Default::default()
         });
         cx.update(|window, cx| window.draw(cx).clear());

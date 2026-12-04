@@ -180,8 +180,9 @@ impl RootView {
     ) -> impl IntoElement {
         let theme = Theme::current();
         let has_prompt = self.composer_has_prompt();
-        let pending = self.queue_key().is_some_and(|key| self.thread_send_pending(&key));
-        let ready = has_prompt && !pending
+        let app_slash = self.app_slash_route().is_some();
+        let pending = !app_slash && self.queue_key().is_some_and(|key| self.thread_send_pending(&key));
+        let ready = app_slash || has_prompt && !pending
             && (!self.new_composer()
                 || (!self.fresh_starting
                     && !self.new_thread.cwd.trim().is_empty()

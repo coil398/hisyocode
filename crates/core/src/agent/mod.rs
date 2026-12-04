@@ -12,7 +12,7 @@ mod session_lease;
 #[cfg(windows)]
 pub(crate) mod windows_job;
 pub mod rpc;
-mod prompt;
+pub mod prompt;
 mod supervisor;
 mod limit_probe;
 pub mod codex;
@@ -642,10 +642,30 @@ pub trait Adapter: Send + Sync {
     ) -> Result<Box<dyn Live>, AgentError>;
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpConnection {
+    Pending, Connected, Failed, NeedsAuth, Disabled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpServerStatus {
+    pub name: String,
+    pub connection: Option<McpConnection>,
+    pub error: Option<String>,
+    pub server: Option<crate::mcp_selection::Server>,
+}
+
 /// 起動済みのセッション。`Sync` なのは、呼び出し元とポンプが同じハンドルを共有するため。
 ///
 /// 子プロセスを持つ実装は `Drop` でそのプロセスを止める。`stop` 済みなら `Drop` は重ねて止めない。
 pub trait Live: Send + Sync {
+    fn mcp_status(&self) -> Result<Vec<McpServerStatus>, AgentError> {
+        Err(AgentError::Unsupported { op: "mcp status".into() })
+    }
+    fn reconnect_mcp(&self, _name: &str) -> Result<(), AgentError> {
+        Err(AgentError::Unsupported { op: "mcp reconnect".into() })
+    }
+
     /// The owned child PID and, for a WSL launch, its Linux PID once available.
     fn process_ids(&self) -> Option<(u32, Option<u32>)> { None }
     fn native_session_id(&self) -> Option<String>;

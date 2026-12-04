@@ -174,7 +174,57 @@ struct CodexLive {
     events: Sender<AgentEvent>,
 }
 
+fn parse_mcp_status_page(value: &Value) -> Result<(Vec<super::McpServerStatus>, Option<&str>), AgentError> {
+    use crate::mcp_selection::{Server, Source, HISYOCODE_SERVER};
+    use super::{McpConnection, McpServerStatus};
+
+    let rows = value["data"].as_array().ok_or_else(|| AgentError::Protocol {
+        message: "Codex の MCP 一覧を読み取れませんでした".into(),
+    })?;
+    let rows = rows.iter().filter_map(|row| {
+        let name = row["name"].as_str()?;
+        let connection = match row["runtimeStatus"].as_str() {
+            Some("notStarted" | "starting") => Some(McpConnection::Pending),
+            Some("connected") => Some(McpConnection::Connected),
+            Some("failed" | "cancelled") => Some(McpConnection::Failed),
+            Some("authenticationRequired") => Some(McpConnection::NeedsAuth),
+            Some("disabled") => Some(McpConnection::Disabled),
+            _ => None,
+        };
+        let server = if name == HISYOCODE_SERVER {
+            Some(Server { source: Source::Hisyocode, name: name.into() })
+        } else {
+            row["pluginId"].as_str().map(|plugin| Server {
+                source: Source::Plugin, name: format!("plugin:{plugin}:{name}"),
+            })
+        };
+        Some(McpServerStatus {
+            name: name.into(), connection, server,
+            error: row["toolsError"].as_str().map(|error| super::bound(error, super::DETAIL_MAX_BYTES)),
+        })
+    }).collect();
+    Ok((rows, value["nextCursor"].as_str()))
+}
+
 impl Live for CodexLive {
+    fn mcp_status(&self) -> Result<Vec<super::McpServerStatus>, AgentError> {
+        let thread = self.thread_id()?;
+        let mut params = json!({"threadId": thread, "detail": "toolsAndAuthOnly"});
+        let mut rows = Vec::new();
+        loop {
+            let response = self.rpc.request("mcpServerStatus/list", params.clone(), THREAD_TIMEOUT).map_err(map_rpc)?;
+            let (page, cursor) = parse_mcp_status_page(&response)?;
+            rows.extend(page);
+            let Some(cursor) = cursor else { return Ok(rows) };
+            params["cursor"] = json!(cursor);
+        }
+    }
+
+    fn reconnect_mcp(&self, _name: &str) -> Result<(), AgentError> {
+        self.rpc.request("config/mcpServer/reload", Value::Null, THREAD_TIMEOUT).map_err(map_rpc)?;
+        Ok(())
+    }
+
     fn process_ids(&self) -> Option<(u32, Option<u32>)> {
         Some(self.rpc.process_ids())
     }
@@ -2100,6 +2150,33 @@ mod tests {
         let opened = opened.expect("thread/start result");
         assert_eq!(opened.id, "01a21321-0f2e-7ed2-bf53-c069764de3b5");
         assert_eq!(opened.model, "gpt-6.1-sol");
+    }
+
+
+    #[test]
+    fn codex_mcp_status_parses_runtime_state_and_next_cursor() {
+        use super::super::McpConnection;
+        use crate::mcp_selection::Source;
+        let response = json!({"data":[
+            {"name":"files","environmentId":null,"runtimeStatus":"connected","pluginId":null,
+             "httpOrigin":null,"serverInfo":{"name":"fixture","version":"1.0"},
+             "serverCapabilities":{},"toolListMeta":null,"tools":{},"toolsError":null,
+             "resources":[],"resourceTemplates":[],"authStatus":"unsupported"},
+            {"name":"broken","runtimeStatus":"failed","pluginId":"fixture@test",
+             "tools":{},"toolsError":"Connection closed","resources":[],"resourceTemplates":[],"authStatus":"unknown"},
+            {"name":"auth","runtimeStatus":"authenticationRequired","tools":{},"resources":[],"resourceTemplates":[],"authStatus":"notLoggedIn"},
+            {"name":"unknown","runtimeStatus":null,"tools":{},"resources":[],"resourceTemplates":[],"authStatus":"unsupported"}
+        ],"nextCursor":"second-page"});
+        let (rows, cursor) = parse_mcp_status_page(&response).unwrap();
+        assert_eq!(cursor, Some("second-page"));
+        assert_eq!(rows[0].connection, Some(McpConnection::Connected));
+        assert_eq!(rows[1].connection, Some(McpConnection::Failed));
+        let plugin = rows[1].server.as_ref().unwrap();
+        assert_eq!(plugin.source, Source::Plugin);
+        assert_eq!(plugin.name, "plugin:fixture@test:broken");
+        assert_eq!(rows[1].error.as_deref(), Some("Connection closed"));
+        assert_eq!(rows[2].connection, Some(McpConnection::NeedsAuth));
+        assert_eq!(rows[3].connection, None);
     }
 
     #[test]

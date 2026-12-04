@@ -108,6 +108,16 @@ pub enum Provider {
     Codex,
 }
 
+impl Provider {
+    pub fn for_id(id: &str) -> Option<Self> {
+        match id {
+            "claude" => Some(Self::Claude),
+            "codex" => Some(Self::Codex),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Source {
@@ -123,6 +133,20 @@ pub enum Source {
 pub struct Server {
     pub source: Source,
     pub name: String,
+}
+
+impl Server {
+    fn codex_plugin(&self) -> Option<(&str, &str)> {
+        if self.source != Source::Plugin { return None; }
+        self.name.strip_prefix("plugin:")?.split_once(':')
+    }
+
+    pub fn display_name(&self, provider: Provider) -> &str {
+        match provider {
+            Provider::Codex => self.codex_plugin().map_or(&self.name, |(_, name)| name),
+            Provider::Claude => &self.name,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -612,7 +636,7 @@ pub fn discover(home: &Path, location: &Location, cwd: Option<&Path>) -> Result<
 }
 
 /// How a server stands for a session started in this folder.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum State {
     On,
     /// Turned off in hisyocode's MCP settings.
@@ -625,7 +649,7 @@ pub enum State {
     Shadowed,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionServer {
     pub server: Server,
     pub state: State,
@@ -701,7 +725,8 @@ pub fn session_servers(
             }
         }
         Provider::Codex => {
-            for server in codex_servers(&paths) {
+            let plugins = prefs.codex_off.iter().filter(|server| server.codex_plugin().is_some()).cloned();
+            for server in codex_servers(&paths).into_iter().chain(plugins) {
                 let state = state(&server);
                 out.push(SessionServer { server, state, transport: None, target: None });
             }
@@ -888,26 +913,25 @@ pub(crate) fn codex_args(
         .filter(|server| !prefs.enabled(Provider::Codex, server))
         .map(|server| server.name)
         .collect();
-    if names.is_empty() {
-        return Ok(own);
+    let mut args = Vec::new();
+    if !names.is_empty() {
+        // The inline table also addresses TOML keys containing dots or quotes.
+        let disabled = toml::Value::Table(names.into_iter().map(|name| {
+            (name, toml::Value::Table([("enabled".into(), toml::Value::Boolean(false))].into_iter().collect()))
+        }).collect());
+        args.extend(["-c".into(), format!("mcp_servers={disabled}")]);
     }
-    // The inline table also addresses TOML keys containing dots or quotes.
-    let disabled = toml::Value::Table(
-        names
-            .into_iter()
-            .map(|name| {
-                (
-                    name,
-                    toml::Value::Table(
-                        [("enabled".to_owned(), toml::Value::Boolean(false))]
-                            .into_iter()
-                            .collect(),
-                    ),
-                )
-            })
-            .collect(),
-    );
-    let mut args = vec!["-c".into(), format!("mcp_servers={disabled}")];
+    let mut plugin_servers: BTreeMap<&str, toml::Table> = BTreeMap::new();
+    for (plugin, name) in prefs.codex_off.iter().filter_map(Server::codex_plugin) {
+        plugin_servers.entry(plugin).or_default().insert(name.into(),
+            toml::Value::Table([("enabled".into(), toml::Value::Boolean(false))].into_iter().collect()));
+    }
+    if !plugin_servers.is_empty() {
+        let disabled = toml::Value::Table(plugin_servers.into_iter().map(|(plugin, servers)| {
+            (plugin.into(), toml::Value::Table([("mcp_servers".into(), toml::Value::Table(servers))].into_iter().collect()))
+        }).collect());
+        args.extend(["-c".into(), format!("plugins={disabled}")]);
+    }
     args.extend(own);
     Ok(args)
 }
@@ -1405,6 +1429,25 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn codex_plugin_switch_disables_just_that_plugins_server_on_launch() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path();
+        let plugin = server(Source::Plugin, "plugin:example@fixture:docs.server");
+        let mut prefs = crate::ui_prefs::load(root);
+        prefs.mcp.set_enabled(Provider::Codex, plugin.clone(), false);
+        crate::ui_prefs::save(root, &prefs).unwrap();
+
+        let rows = session_servers(root, &Location::Native, None, Provider::Codex).unwrap();
+        assert!(rows.iter().any(|row| row.server == plugin && row.state == State::Off));
+        assert_eq!(plugin.display_name(Provider::Codex), "docs.server");
+        let args = codex_args(root, &Location::Native, root, None, None).unwrap();
+        assert_eq!(args[0], "-c");
+        let config: toml::Table = args[1].parse().unwrap();
+        assert_eq!(config["plugins"]["example@fixture"]["mcp_servers"]["docs.server"]["enabled"].as_bool(), Some(false));
+        assert!(config["plugins"]["example@fixture"].get("enabled").is_none());
     }
 
     #[test]

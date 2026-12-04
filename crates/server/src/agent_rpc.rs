@@ -124,6 +124,11 @@ impl PanelReaders {
         }
         let home = hisyocode_core::sys::home_dir();
         match method {
+            "agent.sessionMcp" => {
+                let provider = hisyocode_core::mcp_selection::Provider::for_id(provider.as_str())
+                    .ok_or("このセッションの MCP は読めません")?;
+                encode(hisyocode_core::mcp_selection::session_servers(&home, &params.location, Some(&params.cwd), provider)?)
+            }
             "agent.sessionHooks" | "agent.sessionPrompts" => {
                 let fs = self.filesystems.resolve(home.clone(), &params.location).ok_or("設定を読めません")?;
                 if method == "agent.sessionHooks" {
@@ -1218,6 +1223,20 @@ mod tests {
         assert!(prompts.turns.is_empty());
         drop(rpc);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn remote_panel_reads_project_mcp_configuration() {
+        use hisyocode_core::mcp_selection::{SessionServer, Source};
+
+        let project = tempfile::tempdir().unwrap();
+        fs::write(project.path().join(".mcp.json"),
+            r#"{"mcpServers":{"fixture-mcp":{"command":"fixture"}}}"#).unwrap();
+        let (mut rpc, thread) = remote_panel_thread("claude", project.path(), "remote-mcp");
+        let response = rpc.call(request("mcp", "agent.sessionMcp", json!({"threadId": thread})));
+        assert_eq!(response.error, None);
+        let rows: Vec<SessionServer> = serde_json::from_value(response.body.unwrap()).unwrap();
+        assert!(rows.iter().any(|row| row.server.source == Source::Project && row.server.name == "fixture-mcp"));
     }
 
     #[test]

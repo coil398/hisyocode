@@ -331,6 +331,7 @@ impl RootView {
 
     pub(super) fn sync_right_panel_content(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Keep the current tab's data until the clip reaches zero on close.
+        self.sync_session_mcp(cx);
         if self.panel_tab().is_none() && self.right_panel.visible_tab.is_some() {
             return;
         }
@@ -338,7 +339,6 @@ impl RootView {
         self.sync_artifacts(cx);
         self.sync_session_hooks(cx);
         self.sync_session_prompts(cx);
-        self.sync_session_mcp(cx);
         self.sync_devices(window, cx);
         if !self.desktop_services || window.is_window_active() {
             if !self.settings.open && !self.usage_page.open {
@@ -2266,6 +2266,43 @@ mod tests {
             assert_eq!(row.target.as_deref(), Some("fixture-mcp --stdio"));
         });
         assert!(cx.debug_bounds("mcp-server").is_some());
+    }
+
+    #[gpui::test]
+    fn mcp_tab_switches_persist_in_agent_mcp_settings(cx: &mut gpui::TestAppContext) {
+        use hisyocode_core::mcp_selection::{Provider, Server, Source};
+
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        fs::write(project.path().join(".mcp.json"),
+            r#"{"mcpServers":{"fixture-panel":{"command":"fixture-mcp"}}}"#).unwrap();
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut claude = session("claude", "Claude", TurnStatus::Completed);
+            claude.agent = AgentKind::Claude;
+            claude.cwd = Some(project.path().to_owned());
+            let mut root = RootView::with_sessions(vec![claude]);
+            root.list.select(0);
+            root.start_state_writer(home.path().to_owned());
+            root.show_panel_tab(PanelTab::Mcp);
+            root
+        });
+        cx.simulate_resize(gpui::size(px(1200.), px(720.)));
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        cx.run_until_parked();
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        let server = Server { source: Source::Project, name: "fixture-panel".into() };
+        for id in ["panel-mcp-Project-fixture-panel", "panel-mcp-connectors"] {
+            let click = cx.debug_bounds(id).unwrap().center();
+            cx.simulate_click(click, gpui::Modifiers::default());
+            cx.update(crate::ui_diagnostics::draw_for_bounds);
+        }
+        view.read_with(cx, |root, _| {
+            assert!(!root.fill.prefs.mcp.enabled(Provider::Claude, &server));
+            assert!(root.fill.prefs.mcp.claude_ai);
+        });
+        let prefs = hisyocode_core::ui_prefs::load(home.path()).mcp;
+        assert!(!prefs.enabled(Provider::Claude, &server));
+        assert!(prefs.claude_ai);
     }
 
     #[gpui::test]

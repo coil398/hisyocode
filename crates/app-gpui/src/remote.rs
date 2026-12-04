@@ -687,6 +687,10 @@ impl RemoteAgent {
         self.call("agent.eventsBatch", json!({"threads": cursors}))
     }
 
+    pub(super) fn session_mcp(&self, thread: &ThreadId) -> Result<Vec<hisyocode_core::mcp_selection::SessionServer>, String> {
+        self.call("agent.sessionMcp", json!({"threadId": thread}))
+    }
+
     pub(super) fn session_hooks(&self, thread: &ThreadId) -> Result<SessionHooks, String> {
         self.call("agent.sessionHooks", json!({"threadId": thread}))
     }

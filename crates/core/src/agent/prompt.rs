@@ -53,6 +53,58 @@ pub fn parse_slash(text: &str) -> Option<SlashOp> {
     None
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppSlash {
+    Mcp, Model, Status, Hooks, Permissions, Resume, New, Diff, Rename, Exit, Help, Usage,
+}
+
+pub const APP_SLASH_COMMANDS: &[(&str, &str, AppSlash)] = &[
+    ("mcp", "MCP サーバーを管理", AppSlash::Mcp),
+    ("model", "モデルを選択", AppSlash::Model),
+    ("status", "スレッド情報を表示", AppSlash::Status),
+    ("hooks", "フックを表示", AppSlash::Hooks),
+    ("permissions", "承認方法を選択", AppSlash::Permissions),
+    ("approvals", "承認方法を選択", AppSlash::Permissions),
+    ("resume", "スレッドを検索", AppSlash::Resume),
+    ("new", "新規スレッドを開く", AppSlash::New),
+    ("diff", "差分を表示", AppSlash::Diff),
+    ("rename", "会話名を変更", AppSlash::Rename),
+    ("exit", "セッションを終了", AppSlash::Exit),
+    ("quit", "セッションを終了", AppSlash::Exit),
+    ("help", "コマンドの候補を表示", AppSlash::Help),
+    ("usage", "使用量を表示", AppSlash::Usage),
+    ("cost", "使用量を表示", AppSlash::Usage),
+];
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum AppSlashRoute<'a> {
+    Provider,
+    App(AppSlash, &'a str),
+    NeedsThread,
+}
+
+pub fn app_slash<'a>(
+    text: &'a str, provider: Option<&str>, advertised: &[super::SlashCommand], has_thread: bool,
+) -> AppSlashRoute<'a> {
+    let Some(slash) = text.trim().strip_prefix('/') else { return AppSlashRoute::Provider };
+    let (name, args) = slash.split_once(char::is_whitespace).unwrap_or((slash, ""));
+    let args = args.trim();
+    let Some(&(_, _, action)) = APP_SLASH_COMMANDS.iter().find(|(id, _, _)| *id == name) else {
+        return AppSlashRoute::Provider;
+    };
+    if (has_thread && provider != Some("claude")
+        && advertised.iter().any(|command| command.name.trim_start_matches('/') == name))
+        || (provider == Some("claude") && (action == AppSlash::Usage
+            || (action == AppSlash::Model && !args.is_empty())))
+    {
+        return AppSlashRoute::Provider;
+    }
+    if !has_thread && matches!(action, AppSlash::Status | AppSlash::Rename | AppSlash::Exit | AppSlash::Diff) {
+        return AppSlashRoute::NeedsThread;
+    }
+    AppSlashRoute::App(action, args)
+}
+
 pub fn mime_of(path: &std::path::Path) -> Option<&'static str> {
     match path
         .extension()
@@ -121,6 +173,30 @@ mod tests {
         assert!(parse_slash("/goals").is_none());
         assert!(parse_slash("please /compact").is_none());
         assert!(parse_slash("hello").is_none());
+    }
+
+    #[test]
+    fn app_slash_routes_by_provider_arguments_and_thread() {
+        use AppSlashRoute::*;
+        let announced = [super::super::SlashCommand { name: "/mcp".into(), description: String::new() }];
+        for provider in ["opencode", "devin", "cursor", "agy", "grok", "custom-acp"] {
+            assert_eq!(app_slash("/mcp", Some(provider), &announced, true), Provider);
+            assert_eq!(app_slash("/mcp", Some(provider), &[], true), App(AppSlash::Mcp, ""));
+            assert_eq!(app_slash("/mcp", Some(provider), &announced, false), App(AppSlash::Mcp, ""));
+        }
+        assert_eq!(app_slash("/mcp", Some("claude"), &announced, true), App(AppSlash::Mcp, ""));
+        assert_eq!(app_slash("/cost", Some("claude"), &[], true), Provider);
+        assert_eq!(app_slash("/cost", Some("codex"), &[], false), App(AppSlash::Usage, ""));
+        assert_eq!(app_slash("/model", Some("claude"), &[], false), App(AppSlash::Model, ""));
+        assert_eq!(app_slash("/model sonnet", Some("claude"), &[], true), Provider);
+        assert_eq!(app_slash("/model sonnet", Some("codex"), &[], true), App(AppSlash::Model, "sonnet"));
+        assert_eq!(app_slash("/rename 新しい 名前", Some("codex"), &[], true), App(AppSlash::Rename, "新しい 名前"));
+        for command in ["/status", "/rename", "/exit", "/diff"] {
+            assert_eq!(app_slash(command, Some("codex"), &[], false), NeedsThread);
+        }
+        for command in ["/compact", "/clear", "/goal", "/context"] {
+            assert_eq!(app_slash(command, Some("claude"), &[], true), Provider);
+        }
     }
 
     #[test]

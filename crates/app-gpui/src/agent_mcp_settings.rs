@@ -162,7 +162,7 @@ pub(crate) fn element(root: &RootView, theme: Theme, cx: &mut Context<RootView>)
     )
 }
 
-fn save(root: &mut RootView, edit: impl FnOnce(&mut Preferences)) {
+pub(crate) fn save(root: &mut RootView, edit: impl FnOnce(&mut Preferences)) {
     let previous = root.fill.prefs.mcp.clone();
     edit(&mut root.fill.prefs.mcp);
     root.last_error = root.save_ui_preferences_before_launch().err();

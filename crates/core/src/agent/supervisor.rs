@@ -464,6 +464,14 @@ impl Supervisor {
         self.running(thread_id)?.set_goal(objective)
     }
 
+    pub fn mcp_status(&self, thread: &ThreadId) -> Result<Vec<super::McpServerStatus>, AgentError> {
+        self.running(thread)?.mcp_status()
+    }
+
+    pub fn reconnect_mcp(&self, thread: &ThreadId, name: &str) -> Result<(), AgentError> {
+        self.running(thread)?.reconnect_mcp(name)
+    }
+
     pub fn compact(&self, thread_id: &ThreadId) -> Result<(), AgentError> {
         self.running(thread_id)?.compact()
     }

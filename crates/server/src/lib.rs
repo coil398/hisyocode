@@ -83,6 +83,7 @@ pub(crate) const RPC_METHODS: &[&str] = &[
     "agent.usage",
     "agent.eventsBatch",
     "agent.sessionHooks",
+    "agent.sessionMcp",
     "agent.sessionPrompts",
     "agent.agyWorker",
     "agent.projectPorts",
@@ -197,7 +198,7 @@ impl<B: Backend> Loopback<B> {
             | "agent.eventsBatch" => {
                 crate::agent_rpc::dispatch(self.backend.supervisor(), id, &method, body)
             }
-            "agent.sessionHooks" | "agent.sessionPrompts" | "agent.agyWorker" | "agent.projectPorts" => {
+            "agent.sessionHooks" | "agent.sessionMcp" | "agent.sessionPrompts" | "agent.agyWorker" | "agent.projectPorts" => {
                 self.panel_readers.dispatch(self.backend.supervisor(), id, &method, body)
             }
             "search" => {
@@ -1071,6 +1072,7 @@ mod tests {
                 "agent.usage",
                 "agent.eventsBatch",
                 "agent.sessionHooks",
+                "agent.sessionMcp",
                 "agent.sessionPrompts",
                 "agent.agyWorker",
                 "agent.projectPorts",

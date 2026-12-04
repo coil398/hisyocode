@@ -274,6 +274,39 @@ pub(crate) struct CommandOutput {
 }
 
 pub(crate) fn run(location: &Location, program: &str, args: &[&str]) -> Option<CommandOutput> {
+    run_in(location, program, args, None)
+}
+
+pub fn mcp_list(location: &Location, provider: &str, cwd: Option<&std::path::Path>) -> Result<String, String> {
+    let program = match provider {
+        "opencode" | "devin" | "agy" | "grok" => provider,
+        "antigravity" => "agy",
+        "cursor" => "cursor-agent",
+        _ => return Err("このセッションの MCP は読めません".into()),
+    };
+    let error = || format!("{program} の MCP 一覧を読み込めませんでした");
+    let _timer = crate::dlog::slow("provider.mcp.list");
+    let result = (|| {
+        if program == "grok" {
+            let help = run_in(location, program, &["--help"], cwd)
+                .filter(|output| output.success).ok_or_else(error)?;
+            if !help.output.lines().any(|line| line.split_whitespace().next() == Some("mcp")) {
+                return Err("このセッションの MCP は読めません".into());
+            }
+        }
+        run_in(location, program, &["mcp", "list"], cwd)
+            .filter(|output| output.success).map(|output| output.output).ok_or_else(error)
+    })();
+    crate::dlog::kv("provider.mcp.list", &[
+        ("provider", provider),
+        ("result", if result.is_ok() { "ok" } else { "error" }),
+    ]);
+    result
+}
+
+fn run_in(
+    location: &Location, program: &str, args: &[&str], cwd: Option<&std::path::Path>,
+) -> Option<CommandOutput> {
     let command = match location {
         Location::Native => {
             #[cfg(windows)]
@@ -287,11 +320,20 @@ pub(crate) fn run(location: &Location, program: &str, args: &[&str]) -> Option<C
             #[cfg(not(windows))]
             let mut cmd = crate::sys::cmd(program);
             cmd.args(args);
+            if let Some(cwd) = cwd { cmd.current_dir(cwd); }
             cmd
         }
         Location::Wsl { distro } => {
             let mut cmd = crate::sys::cmd("wsl.exe");
-            if let Some(path) = location::wsl_login_path(distro) {
+            if let Some(cwd) = cwd {
+                let launch = location::build_launch(location, &location::CommandSpec {
+                    program: program.into(),
+                    args: args.iter().map(|arg| (*arg).into()).collect(),
+                    cwd: Some(cwd.to_string_lossy().into_owned()),
+                    env: Vec::new(),
+                }, location::HostOs::current()).ok()?;
+                location::apply_to_command(&launch, &mut cmd);
+            } else if let Some(path) = location::wsl_login_path(distro) {
                 let path_env = format!("PATH={path}");
                 cmd.args(["-d", distro, "--exec", "env", path_env.as_str(), program]);
                 cmd.args(args);

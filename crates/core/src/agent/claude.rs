@@ -147,7 +147,7 @@ struct LiveState {
     auth_failed: bool,
     native_id: Option<String>,
     pending: HashMap<String, PendingApproval>,
-    control_replies: HashMap<String, Sender<Result<(), AgentError>>>,
+    control_replies: HashMap<String, Sender<Result<Value, AgentError>>>,
     model_scoped_limits: Vec<RateWindow>,
     unknown: AtomicU64,
     stopped: bool,
@@ -363,13 +363,17 @@ impl ClaudeLive {
     }
 
     fn apply_control(&self, request: Value) -> Result<(), AgentError> {
+        self.request_control(request, Duration::from_secs(3)).map(|_| ())
+    }
+
+    fn request_control(&self, request: Value, timeout: Duration) -> Result<Value, AgentError> {
         let id = next_control_id(&self.state);
         let (reply, result) = mpsc::channel();
         lock(&self.state).control_replies.insert(id.clone(), reply);
         let command = json!({"type": "control_request", "request_id": id, "request": request});
         let result = write_json(&self.proc, &command).and_then(|()| {
-            result.recv_timeout(Duration::from_secs(3)).map_err(|error| AgentError::Io {
-                message: format!("Claude の設定変更に応答がありません ({error})"),
+            result.recv_timeout(timeout).map_err(|error| AgentError::Io {
+                message: format!("Claude の制御リクエストに応答がありません ({error})"),
             })?
         });
         lock(&self.state).control_replies.remove(&id);
@@ -421,7 +425,56 @@ impl ClaudeLive {
     }
 }
 
+fn parse_mcp_status(value: &Value) -> Result<Vec<super::McpServerStatus>, AgentError> {
+    use crate::mcp_selection::{Server, Source, HISYOCODE_SERVER};
+    use super::{McpConnection, McpServerStatus};
+
+    let rows = value["mcpServers"].as_array().ok_or_else(|| AgentError::Protocol {
+        message: "Claude の MCP 一覧を読み取れませんでした".into(),
+    })?;
+    Ok(rows.iter().filter_map(|row| {
+        let name = row["name"].as_str()?;
+        let connection = match row["status"].as_str() {
+            Some("pending") => Some(McpConnection::Pending),
+            Some("connected") => Some(McpConnection::Connected),
+            Some("failed") => Some(McpConnection::Failed),
+            Some("needs-auth") => Some(McpConnection::NeedsAuth),
+            Some("disabled") => Some(McpConnection::Disabled),
+            _ => None,
+        };
+        let scope = row["scope"].as_str().or_else(|| row["config"]["scope"].as_str());
+        let source = if name == HISYOCODE_SERVER {
+            Some(Source::Hisyocode)
+        } else if name.starts_with("claude.ai ") {
+            Some(Source::ClaudeAi)
+        } else if name.starts_with("plugin:") {
+            Some(Source::Plugin)
+        } else {
+            match scope.or_else(|| row["source"].as_str()) {
+                Some("user") => Some(Source::User),
+                Some("project" | "local") => Some(Source::Project),
+                Some("plugin") => Some(Source::Plugin),
+                Some("claude.ai") => Some(Source::ClaudeAi),
+                _ => None,
+            }
+        };
+        Some(McpServerStatus {
+            name: name.into(), connection,
+            server: source.map(|source| Server { source, name: name.into() }),
+            error: row["error"].as_str().map(|error| bound(error, DETAIL_MAX_BYTES)),
+        })
+    }).collect())
+}
+
 impl Live for ClaudeLive {
+    fn mcp_status(&self) -> Result<Vec<super::McpServerStatus>, AgentError> {
+        parse_mcp_status(&self.request_control(json!({"subtype": "mcp_status"}), Duration::from_secs(10))?)
+    }
+
+    fn reconnect_mcp(&self, name: &str) -> Result<(), AgentError> {
+        self.request_control(json!({"subtype": "mcp_reconnect", "serverName": name}), Duration::from_secs(60)).map(|_| ())
+    }
+
     fn process_ids(&self) -> Option<(u32, Option<u32>)> {
         Some(self.proc.process_ids())
     }
@@ -1383,7 +1436,7 @@ fn handle_line(
                 if let Some(reply) = lock(state).control_replies.remove(id) {
                     let response = &value["response"];
                     let result = if response["subtype"] == "success" {
-                        Ok(())
+                        Ok(response["response"].clone())
                     } else {
                         Err(AgentError::Rejected { message: bound(
                             response["error"].as_str().unwrap_or("Claude の設定を変更できません"),
@@ -3426,6 +3479,31 @@ mod tests {
             }
         });
         assert_eq!(claude_reported_context_max(&result), Some(200_000));
+    }
+
+
+    #[test]
+    fn claude_mcp_status_parses_control_response() {
+        use super::super::McpConnection;
+        use crate::mcp_selection::Source;
+        let reply = json!({
+            "type":"control_response",
+            "response":{"subtype":"success","request_id":"hisyocode-1","response":{"mcpServers":[
+                {"name":"files","status":"connected","serverInfo":{"name":"files","version":"1"},"config":{"type":"stdio","scope":"project"},"tools":[]},
+                {"name":"broken","status":"failed","error":"Connection closed","scope":"user"},
+                {"name":"claude.ai Fixture","status":"needs-auth","transport":"http"},
+                {"name":"starting","status":"pending"},
+                {"name":"inactive","status":"disabled"}
+            ]}}}
+        );
+        let rows = parse_mcp_status(&reply["response"]["response"]).unwrap();
+        assert_eq!(rows.iter().map(|row| row.connection.unwrap()).collect::<Vec<_>>(), [
+            McpConnection::Connected, McpConnection::Failed, McpConnection::NeedsAuth,
+            McpConnection::Pending, McpConnection::Disabled,
+        ]);
+        assert_eq!(rows[0].server.as_ref().map(|server| server.source), Some(Source::Project));
+        assert_eq!(rows[1].error.as_deref(), Some("Connection closed"));
+        assert_eq!(rows[2].server.as_ref().map(|server| server.source), Some(Source::ClaudeAi));
     }
 
     #[test]

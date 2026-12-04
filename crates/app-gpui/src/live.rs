@@ -13,7 +13,7 @@ use hisyocode_core::agent::location::{list_location_choices, HostOs, Location};
 use hisyocode_core::agent::{parse_slash, PromptPart, SlashOp,
     Adapter, AgentEvent, ApprovalDecision, ApprovalKind, ApprovalRequest, AgyAdapter, ClaudeAdapter,
     CodexAdapter, EventWindow, FakeAdapter, GrokAdapter, FakeScript, OpenCodeAdapter, ProviderId, ProviderInfo,
-    SessionStatus, StartParams, Supervisor, ThreadId, ThreadInfo, TurnOutcome, UsageState,
+    McpServerStatus, SessionStatus, StartParams, Supervisor, ThreadId, ThreadInfo, TurnOutcome, UsageState,
 };
 use hisyocode_core::session::PermissionMode;
 use hisyocode_core::session::{ContextWindow, TokenUsage};
@@ -64,6 +64,12 @@ pub trait AgentClient: Send + Sync {
     ) -> Result<(), String>;
     fn set_goal(&self, thread_id: &ThreadId, objective: &str) -> Result<(), String>;
     fn set_permission_mode(&self, thread_id: &ThreadId, mode: &PermissionMode) -> Result<(), String>;
+    fn mcp_status(&self, _thread: &ThreadId) -> Result<Vec<McpServerStatus>, String> {
+        Err(hisyocode_core::agent::AgentError::Unsupported { op: "mcp status".into() }.to_string())
+    }
+    fn reconnect_mcp(&self, _thread: &ThreadId, _name: &str) -> Result<(), String> {
+        Err(hisyocode_core::agent::AgentError::Unsupported { op: "mcp reconnect".into() }.to_string())
+    }
     fn compact(&self, thread_id: &ThreadId) -> Result<(), String>;
     fn compact_after_cache_expiry(&self, thread_id: &ThreadId, idle_cutoff_ms: u64) -> Result<Option<u64>, String>;
     fn revert(&self, thread_id: &ThreadId, before_turn_id: &str) -> Result<(), String>;
@@ -169,6 +175,14 @@ impl AgentClient for LocalAgent {
 
     fn set_permission_mode(&self, thread_id: &ThreadId, mode: &PermissionMode) -> Result<(), String> {
         self.supervisor.set_permission_mode(thread_id, mode).map_err(|err| err.to_string())
+    }
+
+    fn mcp_status(&self, thread: &ThreadId) -> Result<Vec<McpServerStatus>, String> {
+        self.supervisor.mcp_status(thread).map_err(|err| err.to_string())
+    }
+
+    fn reconnect_mcp(&self, thread: &ThreadId, name: &str) -> Result<(), String> {
+        self.supervisor.reconnect_mcp(thread, name).map_err(|err| err.to_string())
     }
 
     fn compact(&self, thread_id: &ThreadId) -> Result<(), String> {
