@@ -35,6 +35,8 @@ pub(crate) use crate::ui::toggle_switch;
 
 const DEFAULT_PORT: u16 = 17_475;
 const LISTEN_WAIT: Duration = Duration::from_secs(5);
+const STARTUP_ADDRESS_WAIT: Duration = Duration::from_secs(30);
+const ADDRESS_RETRY_INTERVAL: Duration = Duration::from_millis(250);
 
 struct Server {
     stop: Arc<AtomicBool>,
@@ -107,6 +109,7 @@ impl Default for ConnectionPreferences {
 
 enum ServerTransition {
     Starting {
+        autostart: bool,
         stop: Arc<AtomicBool>,
         serve: Arc<ServeProcess>,
         result: mpsc::Receiver<Result<StartedServer, String>>,
@@ -419,6 +422,9 @@ impl Settings {
     pub(crate) fn set_autostart(&mut self, enabled: bool) {
         self.connection.enabled = enabled;
         self.save_connection();
+        if !enabled && matches!(&self.server_transition, Some(ServerTransition::Starting { autostart: true, .. })) {
+            self.stop_background();
+        }
     }
 
     fn restart_with(&mut self, supervisor: Supervisor) {
@@ -444,7 +450,8 @@ impl Settings {
 
     pub(crate) fn restore_connection(&mut self, supervisor: Supervisor) {
         if self.connection.enabled {
-            if let Err(error) = self.start(supervisor) {
+            let port = if cfg!(test) { 0 } else { DEFAULT_PORT };
+            if let Err(error) = self.start_with_port(supervisor, port, STARTUP_ADDRESS_WAIT) {
                 self.listen_error = Some(error);
             }
         }
@@ -461,10 +468,10 @@ impl Settings {
     }
 
     pub fn start(&mut self, supervisor: Supervisor) -> Result<(), String> {
-        self.start_with_port(supervisor, if cfg!(test) { 0 } else { DEFAULT_PORT })
+        self.start_with_port(supervisor, if cfg!(test) { 0 } else { DEFAULT_PORT }, Duration::ZERO)
     }
 
-    fn start_with_port(&mut self, supervisor: Supervisor, port: u16) -> Result<(), String> {
+    fn start_with_port(&mut self, supervisor: Supervisor, port: u16, address_wait: Duration) -> Result<(), String> {
         if self.server_transition.is_some() {
             if !self.server_toggle_on() {
                 self.restart_after_stop = Some(supervisor);
@@ -487,11 +494,10 @@ impl Settings {
         std::thread::Builder::new().name("share-start".into()).spawn(move || {
             let _span = hisyocode_core::dlog::slow("server.start");
             let started = (|| {
-                let ips = hisyocode_core::sys::listen_ips();
-                let selected = select_address(&ips, address.as_deref());
-                let host = server_host(lan, &ips, selected)
-                    .filter(|host| !lan || *host != "127.0.0.1")
-                    .ok_or("選んだ IP が使えません")?;
+                let (ips, selected) = wait_for_listen_ips(
+                    lan, address.as_deref(), address_wait, &worker_stop, hisyocode_core::sys::listen_ips,
+                )?;
+                let host = server_host(lan, &ips, selected).ok_or("選んだ IP が使えません")?;
                 let bind = format!("{host}:{port}");
                 // Discover the local HTTPS identity even if the sharing UI has never opened.
                 // The HTTP handler still requires this exact host on its loopback listener.
@@ -522,7 +528,9 @@ impl Settings {
         self.listen_error = None;
         self.phone_error = None;
         self.status = "起動中…".into();
-        self.server_transition = Some(ServerTransition::Starting { stop, serve, result });
+        self.server_transition = Some(ServerTransition::Starting {
+            autostart: !address_wait.is_zero(), stop, serve, result,
+        });
         Ok(())
     }
 
@@ -594,11 +602,11 @@ impl Settings {
 
     pub(crate) fn poll_server(&mut self) -> bool {
         match self.server_transition.take() {
-            Some(ServerTransition::Starting { stop, serve, result }) => {
+            Some(ServerTransition::Starting { autostart, stop, serve, result }) => {
                 let outcome = match result.try_recv() {
                     Ok(outcome) => outcome,
                     Err(mpsc::TryRecvError::Empty) => {
-                        self.server_transition = Some(ServerTransition::Starting { stop, serve, result });
+                        self.server_transition = Some(ServerTransition::Starting { autostart, stop, serve, result });
                         return false;
                     }
                     Err(mpsc::TryRecvError::Disconnected) => Err("接続サーバーを起動できませんでした".into()),
@@ -775,10 +783,36 @@ fn server_host(lan: bool, ips: &[String], selected: usize) -> Option<&str> {
 }
 
 fn select_address(ips: &[String], preferred: Option<&str>) -> usize {
+    if let Some(preferred) = preferred.filter(|ip| is_tailscale_ip(ip)) {
+        // A saved tailnet address must not silently switch to the local network at login.
+        return ips.iter().position(|ip| ip == preferred).unwrap_or(ips.len());
+    }
     ips.iter().position(|ip| Some(ip.as_str()) == preferred)
         .or_else(|| ips.iter().position(|ip| is_tailscale_ip(ip)))
         .or_else(|| ips.iter().position(|ip| !is_tailscale_ip(ip)))
         .unwrap_or(0)
+}
+
+fn wait_for_listen_ips(
+    lan: bool, preferred: Option<&str>, wait: Duration, stop: &AtomicBool,
+    mut read_ips: impl FnMut() -> Vec<String>,
+) -> Result<(Vec<String>, usize), &'static str> {
+    let deadline = Instant::now() + wait;
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            return Err("接続サーバーを停止しました");
+        }
+        let ips = read_ips();
+        let selected = select_address(&ips, preferred);
+        if server_host(lan, &ips, selected).is_some_and(|host| !lan || host != "127.0.0.1") {
+            return Ok((ips, selected));
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("選んだ IP が使えません");
+        }
+        std::thread::sleep(ADDRESS_RETRY_INTERVAL.min(remaining));
+    }
 }
 
 fn is_tailscale_ip(ip: &str) -> bool {
@@ -4059,7 +4093,7 @@ mod tests {
             root.settings.select_page(Page::Connection);
             root.settings.lan = true;
             root.settings.phone_requested = true;
-            root.settings.start_with_port(Supervisor::new(vec![]), port).unwrap();
+            root.settings.start_with_port(Supervisor::new(vec![]), port, Duration::ZERO).unwrap();
             root
         });
         cx.simulate_resize(gpui::size(px(1200.), px(760.)));
@@ -4618,6 +4652,82 @@ mod tests {
     }
 
     #[test]
+    fn startup_waits_for_tailnet_instead_of_using_available_lan() {
+        let mut snapshots = [
+            vec!["192.168.0.11".into()],
+            vec!["192.168.0.11".into(), "100.100.0.1".into()],
+        ].into_iter();
+        let stop = AtomicBool::new(false);
+        let (ips, selected) = wait_for_listen_ips(
+            true, Some("100.100.0.1"), STARTUP_ADDRESS_WAIT, &stop,
+            || snapshots.next().expect("read beyond the first available tailnet address"),
+        ).unwrap();
+        assert_eq!(ips[selected], "100.100.0.1");
+        assert_eq!(snapshots.next(), None);
+    }
+
+    #[test]
+    fn startup_recovers_when_any_address_appears_without_a_preference() {
+        let mut snapshots = [vec![], vec!["192.168.0.11".into()]].into_iter();
+        let stop = AtomicBool::new(false);
+        let (ips, selected) = wait_for_listen_ips(
+            true, None, STARTUP_ADDRESS_WAIT, &stop,
+            || snapshots.next().expect("read beyond the first available address"),
+        ).unwrap();
+        assert_eq!(ips[selected], "192.168.0.11");
+        assert_eq!(snapshots.next(), None);
+    }
+
+    #[test]
+    fn no_available_address_times_out_without_falling_back_from_tailnet() {
+        let mut reads = 0;
+        let stop = AtomicBool::new(false);
+        let result = wait_for_listen_ips(
+            true, Some("100.100.0.1"), Duration::ZERO, &stop,
+            || { reads += 1; vec!["192.168.0.11".into()] },
+        );
+        assert_eq!(result, Err("選んだ IP が使えません"));
+        assert_eq!(reads, 1, "manual start does not retry");
+    }
+
+    #[test]
+    fn startup_wait_stops_without_reading_again() {
+        let mut reads = 0;
+        let stop = AtomicBool::new(false);
+        let result = wait_for_listen_ips(true, None, STARTUP_ADDRESS_WAIT, &stop, || {
+            reads += 1;
+            stop.store(true, Ordering::SeqCst);
+            vec![]
+        });
+        assert_eq!(result, Err("接続サーバーを停止しました"));
+        assert_eq!(reads, 1);
+    }
+
+    #[test]
+    fn loopback_autostart_does_not_wait_for_the_preferred_address() {
+        let stop = AtomicBool::new(false);
+        let (ips, selected) = wait_for_listen_ips(
+            false, Some("100.100.0.1"), STARTUP_ADDRESS_WAIT, &stop, Vec::new,
+        ).unwrap();
+        assert_eq!(server_host(false, &ips, selected), Some("127.0.0.1"));
+    }
+
+    #[test]
+    fn disabling_autostart_cancels_only_the_pending_automatic_start() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut settings = Settings::with_pairing_file(temp.path().join("pairing"));
+        for automatic in [true, false] {
+            let stop = Arc::new(AtomicBool::new(false));
+            let (_worker, result) = mpsc::channel();
+            settings.server_transition = Some(ServerTransition::Starting {
+                autostart: automatic, stop: stop.clone(), serve: Arc::default(), result,
+            });
+            settings.set_autostart(false);
+            assert_eq!(stop.load(Ordering::SeqCst), automatic);
+        }
+    }
+
+    #[test]
     fn select_lan_restarts_server_with_the_new_address() {
         let temp = tempfile::tempdir().unwrap();
         let mut s = Settings::with_pairing_file(temp.path().join("pairing"));
@@ -4653,7 +4763,9 @@ mod tests {
         let mut settings = Settings::with_pairing_file(temp.path().join("pairing"));
         let stop = Arc::new(AtomicBool::new(false));
         let (started, result) = mpsc::channel();
-        settings.server_transition = Some(ServerTransition::Starting { stop: stop.clone(), serve: Arc::default(), result });
+        settings.server_transition = Some(ServerTransition::Starting {
+            autostart: false, stop: stop.clone(), serve: Arc::default(), result,
+        });
         settings.stop_background();
         assert!(stop.load(Ordering::SeqCst));
         started.send(Ok(StartedServer {
