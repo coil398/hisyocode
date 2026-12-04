@@ -14,13 +14,11 @@ jobs:
     if: github.event_name == 'push'
     runs-on: ${{ matrix.os }}
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
         include:
           - { os: ubuntu-latest, script: scripts/dist-linux.sh, asset: hisyocode-linux-x86_64.tar.gz }
           - { os: ubuntu-24.04-arm, script: scripts/dist-linux.sh, asset: hisyocode-linux-arm64.tar.gz }
-          - { os: macos-latest, script: scripts/dist-mac.sh, asset: hisyocode-macos-arm64.zip }
-          - { os: macos-15-intel, script: scripts/dist-mac.sh, asset: hisyocode-macos-x86_64.zip }
           - { os: windows-latest, script: scripts/dist-windows.sh, asset: hisyocode-windows-x86_64.zip }
           - { os: windows-11-arm, script: scripts/dist-windows.sh, asset: hisyocode-windows-arm64.zip }
     steps:
@@ -29,24 +27,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev libfontconfig1-dev libfreetype-dev libx11-xcb-dev libxcb1-dev libssl-dev pkg-config clang libzstd-dev libwebkit2gtk-4.1-dev libasound2-dev
-      - if: runner.os == 'macOS'
-        run: brew install librsvg
-      - if: runner.os == 'macOS'
-        name: 署名鍵を取り込む
-        env:
-          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
-          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
-          HISYOCODE_CODESIGN_IDENTITY: ${{ secrets.HISYOCODE_CODESIGN_IDENTITY }}
-        run: |
-          keychain=$RUNNER_TEMP/release.keychain-db
-          printf '%s' "$MACOS_CERT_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
-          security create-keychain -p "$MACOS_CERT_PASSWORD" "$keychain"
-          security set-keychain-settings -lut 3600 "$keychain"
-          security unlock-keychain -p "$MACOS_CERT_PASSWORD" "$keychain"
-          security import "$RUNNER_TEMP/cert.p12" -k "$keychain" -P "$MACOS_CERT_PASSWORD" -T /usr/bin/codesign
-          security set-key-partition-list -S apple-tool:,apple: -s -k "$MACOS_CERT_PASSWORD" "$keychain"
-          security list-keychains -d user -s "$keychain" login.keychain
-          echo "HISYOCODE_CODESIGN_IDENTITY=$HISYOCODE_CODESIGN_IDENTITY" >> "$GITHUB_ENV"
       - run: ${{ matrix.script }}
         shell: bash
       - uses: actions/upload-artifact@v4
@@ -61,21 +41,17 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
-      - working-directory: dist
-        run: sha256sum hisyocode-* > SHA256SUMS
       - env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
-        run: |
-          flags=()
-          [[ $TAG == *-* ]] && flags+=(--prerelease)
-          gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --title "$TAG" --generate-notes "${flags[@]}"
+        run: scripts/release-upload.sh "$TAG" dist/hisyocode-*
   packaging:
-    if: ${{ !cancelled() && (github.event_name == 'workflow_dispatch' || needs.release.result == 'success') && !contains(github.event.inputs.tag || github.ref_name, '-') }}
+    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && !contains(github.event.inputs.tag, '-') }}
     needs: release
     runs-on: ubuntu-latest
     env:

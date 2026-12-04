@@ -16,12 +16,24 @@ static INIT: extern "C" fn() = init;
 
 extern "C" fn init() {
     let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-    let temp = env::temp_dir();
-    #[cfg(not(windows))]
-    let temp = fs::canonicalize(temp).unwrap();
+    let temp = fs::canonicalize(env::temp_dir()).unwrap();
     #[cfg(windows)]
-    // Keep Windows temp paths absolute without the verbatim prefix that external Git rejects.
-    let temp = std::path::absolute(temp).unwrap();
+    let temp = {
+        use std::path::{Component, Prefix};
+
+        // External Git rejects the verbatim prefix added by canonicalize.
+        match temp.components().next() {
+            Some(Component::Prefix(prefix)) => match prefix.kind() {
+                Prefix::VerbatimDisk(disk) => {
+                    let mut path = PathBuf::from(format!("{}:\\", char::from(disk)));
+                    path.extend(temp.components().skip(2));
+                    path
+                }
+                _ => temp,
+            },
+            _ => temp,
+        }
+    };
     let root = temp.join(format!("hisyocode-test-{}-{stamp}", std::process::id()));
     fs::create_dir(&root).expect("create test sandbox");
     ROOT.set(root).unwrap();

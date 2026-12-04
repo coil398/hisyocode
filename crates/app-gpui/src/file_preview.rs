@@ -165,6 +165,7 @@ impl PreviewTarget {
             std::io::ErrorKind::NotFound => "ファイルがありません",
             _ => "ファイルを開けません",
         })?;
+        let path = hisyocode_core::checkpoint::strip_verbatim(path);
         if path.is_dir() {
             return Ok(Self::Directory(path));
         }

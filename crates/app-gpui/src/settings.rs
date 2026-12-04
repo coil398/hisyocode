@@ -4049,7 +4049,9 @@ mod tests {
 
     #[gpui::test]
     fn phone_bind_failure_clears_preparing_and_shows_port_error(cx: &mut gpui::TestAppContext) {
-        let occupied = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+        let ips = hisyocode_core::sys::listen_ips();
+        let host = server_host(true, &ips, select_address(&ips, None)).unwrap();
+        let occupied = std::net::TcpListener::bind((host, 0)).unwrap();
         let port = occupied.local_addr().unwrap().port();
         let temp = tempfile::tempdir().unwrap();
         let (view, cx) = cx.add_window_view(|_, _| {
@@ -4058,6 +4060,7 @@ mod tests {
             root.settings.open = true;
             root.settings.select_page(Page::Connection);
             root.settings.lan = true;
+            root.settings.connection.address = Some(host.into());
             root.settings.phone_requested = true;
             root.settings.start_with_port(Supervisor::new(vec![]), port).unwrap();
             root

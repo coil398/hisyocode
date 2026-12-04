@@ -3243,7 +3243,8 @@ mod tests {
         };
         let mut shell = open();
         shell.resize(101, 37).unwrap();
-        shell.write(b"pwd; stty size; sh -c 'echo shell_pid=$PPID'\r").unwrap();
+        // Start the results on a fresh line after any interactive shell controls.
+        shell.write(b"printf '\\n'; pwd; stty size; sh -c 'echo shell_pid=$PPID'\r").unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         let mut output = Vec::new();
         let pid = loop {
@@ -3267,7 +3268,7 @@ mod tests {
         }
 
         let mut shell = open();
-        shell.write(b"echo terminal-finished; exit\r").unwrap();
+        shell.write(b"printf '\\nterminal-finished\\n'; exit\r").unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         let mut output = Vec::new();
         loop {

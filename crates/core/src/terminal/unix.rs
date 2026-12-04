@@ -14,10 +14,9 @@ use super::ShellIo;
 use super::shells::ShellChoice;
 
 pub struct UnixPty {
-    master: File,
+    master: Option<File>,
     child: Option<Child>,
     exit_code: Option<i32>,
-    closed: bool,
 }
 
 impl UnixPty {
@@ -65,27 +64,25 @@ impl UnixPty {
         let child = command.spawn()
             .map_err(|err| super::spawn_failure(&err, &launch.program, launch.cwd.as_deref(), shell))?;
         Ok(Self {
-            master,
+            master: Some(master),
             child: Some(child),
             exit_code: None,
-            closed: false,
         })
     }
 }
 
 impl ShellIo for UnixPty {
     fn resize(&mut self, cols: u16, rows: u16) -> Result<(), String> {
-        set_size(self.master.as_raw_fd(), cols, rows)
+        let master = self.master.as_ref().ok_or("closed")?;
+        set_size(master.as_raw_fd(), cols, rows)
     }
 
     fn write(&mut self, bytes: &[u8]) -> Result<(), String> {
-        if self.closed {
-            return Err("closed".into());
-        }
+        let master = self.master.as_mut().ok_or("closed")?;
         let mut written = 0;
-        let fd = self.master.as_raw_fd();
+        let fd = master.as_raw_fd();
         while written < bytes.len() {
-            match self.master.write(&bytes[written..]) {
+            match master.write(&bytes[written..]) {
                 Ok(0) => return Err("pty write returned 0".into()),
                 Ok(n) => written += n,
                 Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -111,11 +108,9 @@ impl ShellIo for UnixPty {
     }
 
     fn read(&mut self) -> Result<Vec<u8>, String> {
-        if self.closed {
-            return Err("closed".into());
-        }
+        let master = self.master.as_mut().ok_or("closed")?;
         let mut buf = [0u8; 4096];
-        match self.master.read(&mut buf) {
+        match master.read(&mut buf) {
             Ok(0) => Ok(Vec::new()),
             Ok(n) => Ok(buf[..n].to_vec()),
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => Ok(Vec::new()),
@@ -140,10 +135,9 @@ impl ShellIo for UnixPty {
     }
 
     fn close(&mut self) -> Result<(), String> {
-        if self.closed {
+        let Some(master) = self.master.take() else {
             return Ok(());
-        }
-        self.closed = true;
+        };
         if let Some(mut child) = self.child.take() {
             let pid = child.id() as libc::pid_t;
             if pid > 0 {
@@ -152,6 +146,8 @@ impl ShellIo for UnixPty {
                 }
             }
             let _ = child.kill();
+            // macOS can hold the child in exit until the PTY output is drained or the master closes.
+            drop(master);
             let _ = child.wait();
         }
         Ok(())

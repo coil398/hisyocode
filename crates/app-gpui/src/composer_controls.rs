@@ -1543,7 +1543,7 @@ impl RootView {
                             hisyocode_core::account_profiles::launch_choice_from(
                                 &self.frame_data().defaults.clone(),
                                 &self.fill.prefs,
-                                &hisyocode_core::account_profiles::last_launches(&hisyocode_core::sys::home_dir()),
+                                &hisyocode_core::account_profiles::last_launches(&self.refresh_home()),
                                 row.provider.as_str(),
                                 &location,
                             )
@@ -1944,7 +1944,7 @@ impl RootView {
 
     fn fresh_claude_account(&self) -> Option<String> {
         self.new_thread.remote.is_none().then(|| hisyocode_core::account_profiles::last_claude(
-            &hisyocode_core::sys::home_dir(), &self.composer_location(),
+            &self.refresh_home(), &self.composer_location(),
         )).flatten()
     }
 
@@ -1972,7 +1972,7 @@ impl RootView {
                 if let Some(provider) = provider {
                     self.new_thread.account_profile = hisyocode_core::account_profiles::launch_choice_from(
                         &defaults, &self.fill.prefs,
-                        &hisyocode_core::account_profiles::last_launches(&hisyocode_core::sys::home_dir()),
+                        &hisyocode_core::account_profiles::last_launches(&self.refresh_home()),
                         provider.as_str(), &self.composer_location(),
                     );
                 }
@@ -2451,7 +2451,7 @@ impl RootView {
                 let workspace = launch.workspace;
                 if root.desktop_services && request.params.location == Location::Native {
                     hisyocode_core::account_profiles::remember_launch(
-                        &hisyocode_core::sys::home_dir(),
+                        &root.refresh_home(),
                         &request.provider.0,
                         &request.params.location,
                         request.params.account_profile.as_deref(),
@@ -2939,8 +2939,11 @@ mod tests {
     fn provider_switch_restores_saved_account_for_the_selected_provider() {
         use hisyocode_core::ui_prefs::NewThreadChoice;
 
-        let home = hisyocode_core::sys::home_dir();
-        let mut root = RootView::with_sessions(vec![]);
+        let home = tempfile::tempdir().unwrap();
+        let mut root = RootView::with_startup(
+            vec![], Default::default(), Settings::with_pairing_file(home.path().join(".hisyocode/pairing")),
+        );
+        root.load_phone_test_home(home.path().to_path_buf());
         root.live = fake_live();
         root.live.providers.push(hisyocode_core::agent::ProviderInfo {
             id: ProviderId("claude".into()),
@@ -2962,22 +2965,23 @@ mod tests {
             ..Default::default()
         });
         root.open_new_thread().unwrap();
-        root.new_thread.cwd = home.display().to_string();
+        assert_eq!(root.new_thread.account_profile.as_deref(), Some("work"));
+        root.new_thread.cwd = home.path().display().to_string();
         catalog(&mut root, "claude", Location::Native, vec![model("opus", "Opus", true)]);
         catalog(&mut root, "codex", Location::Native, vec![model("gpt", "GPT", true)]);
         root.open_model_picker();
 
-        root.activate_model_row(0, PickerRow::Model(ModelRow {
+        assert!(root.activate_model_row(0, PickerRow::Model(ModelRow {
             provider: ProviderId("claude".into()),
             model: model("opus", "Opus", true),
             favorite: false,
-        }));
+        })));
         assert_eq!(root.new_thread.account_profile, None);
-        root.activate_model_row(0, PickerRow::Model(ModelRow {
+        assert!(root.activate_model_row(0, PickerRow::Model(ModelRow {
             provider: ProviderId("codex".into()),
             model: model("gpt", "GPT", true),
             favorite: false,
-        }));
+        })));
         assert_eq!(root.new_thread.account_profile.as_deref(), Some("work"));
     }
 

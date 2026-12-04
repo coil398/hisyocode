@@ -2668,7 +2668,12 @@ mod tests {
         let base = std::env::temp_dir().join(format!("hisyocode-presets-{}", std::process::id()));
         let (home, project) = (base.join("home"), base.join("project"));
         std::fs::create_dir_all(&project).unwrap();
-        let action = project_actions::add(&project, "待機", "sleep", vec!["30".into()]).unwrap();
+        let (program, args) = if cfg!(windows) {
+            ("cmd.exe", vec!["/D".into(), "/C".into(), "exit".into(), "0".into()])
+        } else {
+            ("true", vec![])
+        };
+        let action = project_actions::add(&project, "登録コマンド", program, args).unwrap();
         project_actions::set_when(&project, &action.id, Some("terminal")).unwrap();
 
         let mut root = RootView::with_sessions(Vec::new());
@@ -2684,8 +2689,24 @@ mod tests {
         let panel = &root.project_terminals.projects[&key];
         assert_eq!(panel.tabs.len(), 2);
         assert_eq!(panel.active, 1);
-        root.wait_for_terminal_test(|root| root.visible_project_terminal().is_some_and(|(_, tab)| tab.title == "待機"));
+        root.wait_for_terminal_test(|root| root.visible_project_terminal().is_some_and(|(_, tab)| tab.title == "登録コマンド"));
         assert_eq!(project_actions::permission(&home, &root.terminal_project().unwrap()), Ok(Some(true)));
+
+        // Windows holds each process's working directory until the process exits.
+        let exited = |root: &RootView| root.visible_project_terminal().is_some_and(|(_, tab)| {
+            tab.grid.rows.iter().any(|row| {
+                let text: String = row.iter()
+                    .filter(|cell| !cell.flags.intersects(TerminalFlags::WIDE_CHAR_SPACER | TerminalFlags::LEADING_WIDE_CHAR_SPACER))
+                    .map(|cell| cell.text)
+                    .collect();
+                text.trim_end() == "終了しました（コード 0）"
+            })
+        });
+        root.wait_for_terminal_test(exited);
+        let panel = root.project_terminals.projects.get_mut(&key).unwrap();
+        panel.active = 0;
+        panel.tabs[0].worker.send(Command::Write(b"exit 0\r".to_vec()));
+        root.wait_for_terminal_test(exited);
         std::fs::remove_dir_all(&base).unwrap();
     }
 
