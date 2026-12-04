@@ -163,7 +163,7 @@ pub(super) fn parse_cursor_usage(body: &Value) -> Vec<RateWindow> {
     let Some(plan) = body.get("planUsage").filter(|plan| plan.is_object()) else { return Vec::new() };
     let total = number(plan.get("totalPercentUsed")).or_else(|| {
         let limit = number(plan.get("limit")).filter(|limit| *limit > 0.)?;
-        Some(number(plan.get("includedSpend"))? / limit * 100.)
+        Some(number(plan.get("includedSpend")).unwrap_or(0.) / limit * 100.)
     });
     let resets_at_ms = number(body.get("billingCycleEnd")).filter(|end| *end > 0.).map(|end| end as u64);
     [
@@ -232,6 +232,8 @@ mod tests {
         assert_eq!(windows.len(), 1);
         assert_eq!(windows[0].used_percent, 25.);
         assert_eq!(windows[0].resets_at_ms, None);
+        let unused = parse_cursor_usage(&json!({"planUsage": {"limit": 2000.0}}));
+        assert_eq!(unused[0].used_percent, 0.);
         assert!(parse_cursor_usage(&json!({"planUsage": {"limit": 0}})).is_empty());
         assert!(parse_cursor_usage(&json!({})).is_empty());
     }

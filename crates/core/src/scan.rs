@@ -3349,10 +3349,15 @@ fn agent_from_sql_row(row: &rusqlite::Row<'_>, cols: &[String], now: u128) -> Op
                 serde_json::from_str::<Value>(&m)
                     .ok()
                     .and_then(|v| {
-                        v.get("id")
+                        let id = v
+                            .get("id")
                             .or_else(|| v.get("modelID"))
-                            .and_then(|x| x.as_str())
-                            .map(String::from)
+                            .and_then(|x| x.as_str())?;
+                        // Go のモデルは枠の判定に使うので提供元を付ける
+                        Some(match v.get("providerID").and_then(|x| x.as_str()) {
+                            Some("opencode-go") => format!("opencode-go/{id}"),
+                            _ => id.to_string(),
+                        })
                     })
                     .unwrap_or(m)
             })

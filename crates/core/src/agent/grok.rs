@@ -46,16 +46,16 @@ pub(super) fn probe_rate_limits(location: &Location) -> Result<Option<RateLimitS
 /// `x.ai/billing` の応答（`config` は camelCase）から、今の期間の使用率を読む。
 fn parse_billing(billing: &Value) -> Vec<RateWindow> {
     let Some(config) = billing.get("config").filter(|config| config.is_object()) else { return Vec::new() };
-    let cents = |name: &str| config.pointer(&format!("/{name}/val")).and_then(Value::as_f64).unwrap_or(0.);
+    let cents = |name: &str| config.pointer(&format!("/{name}/val")).and_then(Value::as_f64);
     let percent = config.get("creditUsagePercent").and_then(Value::as_f64).or_else(|| {
-        let limit = cents("monthlyLimit");
-        (limit > 0.).then(|| cents("used") / limit * 100.)
+        let limit = cents("monthlyLimit").filter(|limit| *limit > 0.)?;
+        Some(cents("used")? / limit * 100.)
     });
     let Some(percent) = percent else { return Vec::new() };
     let kind = config.pointer("/currentPeriod/type").and_then(Value::as_str);
     let (label, window_minutes) = match kind {
         Some(kind) if kind.contains("WEEKLY") => ("7d", Some(10_080)),
-        Some(kind) if !kind.contains("MONTHLY") => ("使用量", None),
+        Some(kind) if !kind.contains("MONTHLY") => return Vec::new(),
         _ => ("Monthly", None),
     };
     let resets_at_ms = config
@@ -178,6 +178,8 @@ mod tests {
         assert_eq!((legacy[0].label.as_str(), legacy[0].used_percent), ("Monthly", 25.));
         assert!(legacy[0].resets_at_ms.is_some());
 
+        assert!(parse_billing(&json!({"config": {"monthlyLimit": {"val": 2000}}})).is_empty());
+        assert!(parse_billing(&json!({"config": {"creditUsagePercent": 10, "currentPeriod": {"type": "USAGE_PERIOD_TYPE_DAILY"}}})).is_empty());
         assert!(parse_billing(&json!({"config": {}})).is_empty());
         assert!(parse_billing(&json!({})).is_empty());
     }
