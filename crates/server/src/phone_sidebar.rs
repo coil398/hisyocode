@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::sync::{mpsc, Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-use hisyocode_core::{agent::location::Location, session::Session, threads::ThreadKey};
+use hisyocode_core::{agent::location::Location, session::{PermissionMode, Session}, threads::ThreadKey};
 use serde::Serialize;
 
 #[derive(Clone, Default)]
@@ -18,6 +18,7 @@ struct State {
 pub enum Edit {
     Rename(String),
     Archive,
+    Permission(PermissionMode),
 }
 
 struct EditRequest {

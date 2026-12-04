@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use hisyocode_core::agent::{
     location::Location, ApprovalKind, SessionStatus, Supervisor, ThreadId, ThreadInfo,
 };
-use hisyocode_core::session::{Session, SessionId, TurnItem, TurnStatus};
+use hisyocode_core::session::{PermissionMode, Session, SessionId, TurnItem, TurnStatus};
 use hisyocode_core::terminal::ProjectDirectory;
 use hisyocode_core::tool_view;
 use hisyocode_core::threads::{MetaStore, Placement, ThreadKey};
@@ -33,6 +33,7 @@ pub(crate) const PHONE_WRITES: &[&str] = &[
     "phone.commit",
     "phone.start",
     "phone.send",
+    "phone.setPermission",
     "phone.approve",
     "phone.interrupt",
     "phone.rename",
@@ -148,9 +149,12 @@ struct Detail {
     can_send_now: bool,
     can_interrupt: bool,
     can_send: bool,
+    prefer_steer: bool,
     model: Option<String>,
     effort: Option<String>,
-    permission_mode: hisyocode_core::session::PermissionMode,
+    permission_mode: PermissionMode,
+    permissions: Vec<PermissionMode>,
+    permission_labels: BTreeMap<PermissionMode, &'static str>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     archived: bool,
 }
@@ -460,7 +464,7 @@ impl Phone {
             }
             "phone.queueRemove" | "phone.queueNow" => self.edit_queue(backend, home, &method, &body),
             "phone.detail" | "phone.diff" | "phone.read" | "phone.send" | "phone.approve"
-            | "phone.interrupt" | "phone.rename" | "phone.archive" | "phone.turnDiff" => {
+            | "phone.interrupt" | "phone.rename" | "phone.archive" | "phone.turnDiff" | "phone.setPermission" => {
                 if method == "phone.approve" {
                     self.scanned = None;
                 }
@@ -854,6 +858,8 @@ impl Phone {
                     .collect();
                 let caps =
                     live.and_then(|row| backend.supervisor()?.provider_capabilities(&row.provider));
+                let provider_id = provider(&session);
+                let (permissions, permission_labels) = permission_options(&provider_id);
                 let mut thread = summary(&session, &meta, &reads, &self.titles, live);
                 if let Some(row) = row {
                     thread.title.clone_from(&row.title);
@@ -885,14 +891,15 @@ impl Phone {
                             .supervisor()
                             .and_then(|supervisor| {
                                 supervisor.provider_capabilities(
-                                    &hisyocode_core::agent::ProviderId(provider(&session)),
+                                    &hisyocode_core::agent::ProviderId(provider_id.clone()),
                                 )
                             })
                             .is_some_and(|caps| caps.resume)
                         || matches!(
-                            provider(&session).as_str(),
+                            provider_id.as_str(),
                             "codex" | "claude" | "opencode" | "grok" | "cursor" | "devin"
                         )),
+                    prefer_steer: hisyocode_core::ui_prefs::load(home).prefer_steer,
                     model: session.model.model,
                     effort: session.model.effort.as_ref().map(|effort| match effort {
                         hisyocode_core::session::ReasoningEffort::Minimal => "minimal".into(),
@@ -904,37 +911,62 @@ impl Phone {
                     }),
                     permission_mode: meta.threads.get(&key)
                         .and_then(|thread| thread.permission_mode.clone())
-                        .unwrap_or(hisyocode_core::session::PermissionMode::Supervised),
+                        .unwrap_or(PermissionMode::Supervised),
+                    permissions,
+                    permission_labels,
                     archived,
                 };
                 Ok(json!(detail))
             }
             "phone.diff" => diff(&session, body.get("path").and_then(Value::as_str)),
             "phone.turnDiff" => turn_diff(&session, &body),
-            "phone.rename" | "phone.archive" => {
-                let edit = if method == "phone.rename" {
-                    let title = body
-                        .get("title")
-                        .and_then(Value::as_str)
-                        .ok_or("名前を入力してください")?
-                        .trim();
-                    if title.is_empty() {
-                        return Err("名前を入力してください".into());
+            "phone.rename" | "phone.archive" | "phone.setPermission" => {
+                let edit = match method {
+                    "phone.rename" => {
+                        let title = body
+                            .get("title")
+                            .and_then(Value::as_str)
+                            .ok_or("名前を入力してください")?
+                            .trim();
+                        if title.is_empty() {
+                            return Err("名前を入力してください".into());
+                        }
+                        Edit::Rename(title.into())
                     }
-                    Edit::Rename(title.into())
-                } else {
-                    Edit::Archive
+                    "phone.setPermission" => {
+                        let (permissions, _) = permission_options(&provider(&session));
+                        let mode = decode(body["mode"].clone()).ok()
+                            .filter(|mode| permissions.contains(mode))
+                            .ok_or("この承認方法は選べません")?;
+                        Edit::Permission(mode)
+                    }
+                    _ => Edit::Archive,
+                };
+                let permission = match &edit {
+                    Edit::Permission(mode) => Some(mode.clone()),
+                    _ => None,
                 };
                 if let Some(sidebar) = backend.phone_sidebar() {
                     sidebar.edit(key, edit)?;
                 } else {
                     let mut meta = meta;
-                    let mutation = match edit {
-                        Edit::Rename(title) => crate::MutationKind::Rename(title),
-                        Edit::Archive => crate::MutationKind::Archive,
-                    };
-                    crate::apply(&mut meta, key, backend.now_ms(), mutation);
+                    let now = backend.now_ms();
+                    match edit {
+                        Edit::Rename(title) => { crate::apply(&mut meta, key, now, crate::MutationKind::Rename(title)); }
+                        Edit::Archive => { crate::apply(&mut meta, key, now, crate::MutationKind::Archive); }
+                        Edit::Permission(mode) => {
+                            let thread = meta.threads.entry(key).or_default();
+                            thread.permission_mode = Some(mode);
+                            thread.changed_at = now;
+                        }
+                    }
                     backend.save_threads(&meta).map_err(str::to_owned)?;
+                }
+                if let (Some(mode), Some(row)) = (permission, live.filter(|row| !row.status.is_exited())) {
+                    let supervisor = backend.supervisor().ok_or("承認方法を適用できませんでした")?;
+                    let result = supervisor.set_permission_mode(&row.thread_id, &mode).map_err(|error| error.to_string());
+                    hisyocode_core::dlog::ok_err("phone.setPermission.live", &result);
+                    result?;
                 }
                 Ok(ok())
             }
@@ -1279,6 +1311,14 @@ fn snapshot_repo(cwd: &Path, location: &Location) -> Option<PathBuf> {
     checkpoint::git_context(&local)?.worktree
 }
 
+fn permission_options(provider: &str) -> (Vec<PermissionMode>, BTreeMap<PermissionMode, &'static str>) {
+    let permissions = mode_filter::allowed(mode_filter::declared_for(provider).as_deref());
+    let labels = permissions.iter().map(|mode| {
+        (mode.clone(), hisyocode_core::settings_catalog::provider_permission_text(Some(provider), mode).0)
+    }).collect();
+    (permissions, labels)
+}
+
 fn phone_options(backend: &impl Backend, home: &Path, body: &Value) -> Result<Value, String> {
     let supervisor = backend.supervisor().ok_or("起動できません")?;
     let launch = body.get("cwd").and_then(Value::as_str).map(|cwd| {
@@ -1303,10 +1343,7 @@ fn phone_options(backend: &impl Backend, home: &Path, body: &Value) -> Result<Va
             project.is_none_or(|project| providers.is_enabled(project, &row.id.0))
         }))
         .map(|row| {
-            let permissions = mode_filter::allowed(mode_filter::declared_for(&row.id.0).as_deref());
-            let permission_labels: BTreeMap<_, _> = permissions.iter().map(|mode| {
-                (mode, hisyocode_core::settings_catalog::provider_permission_text(Some(&row.id.0), mode).0)
-            }).collect();
+            let (permissions, permission_labels) = permission_options(&row.id.0);
             let mut option = json!({
                 "id": row.id,
                 "images": row.capabilities.images,
@@ -2115,6 +2152,52 @@ mod tests {
     }
 
     #[test]
+    fn phone_set_permission_saves_only_modes_allowed_by_the_provider() {
+        let home = tempfile::tempdir().unwrap();
+        let mut backend = MemoryBackend::new();
+        let session = fixture_session("hisyocode/1", "スレッド", AgentKind::Claude);
+        let key = ThreadKey::of(&session);
+        backend.insert_session(session);
+        let mut backend = Loopback::new(backend);
+        let mut phone = Phone::default();
+
+        let changed = call(&mut phone, &mut backend, home.path(), "phone.setPermission",
+            json!({ "key": key, "mode": "FullAccess" }));
+        assert_eq!(changed, json_ok("phone.setPermission".into(), ok()));
+        let rejected = call(&mut phone, &mut backend, home.path(), "phone.setPermission",
+            json!({ "key": key, "mode": "AutoReview" }));
+        assert_eq!(rejected.error.as_deref(), Some("この承認方法は選べません"));
+
+        let detail = call(&mut phone, &mut backend, home.path(), "phone.detail", json!({ "key": key }));
+        assert_eq!(detail.body.unwrap()["permissionMode"], "FullAccess");
+    }
+
+    #[test]
+    fn phone_detail_includes_provider_permissions_and_prefer_steer() {
+        let home = tempfile::tempdir().unwrap();
+        let mut backend = MemoryBackend::new();
+        let session = fixture_session("hisyocode/1", "スレッド", AgentKind::Claude);
+        let key = ThreadKey::of(&session);
+        backend.insert_session(session);
+        let mut backend = Loopback::new(backend);
+        let mut phone = Phone::default();
+
+        let detail = call(&mut phone, &mut backend, home.path(), "phone.detail", json!({ "key": key }))
+            .body.unwrap();
+        assert_eq!(detail["permissions"], json!(["Supervised", "AutoEdits", "Auto", "FullAccess"]));
+        assert_eq!(detail["permissionLabels"]["FullAccess"], "確認なし");
+        assert_eq!(detail["preferSteer"], false);
+
+        hisyocode_core::ui_prefs::save(home.path(), &hisyocode_core::ui_prefs::UiPrefs {
+            prefer_steer: true,
+            ..Default::default()
+        }).unwrap();
+        let detail = call(&mut phone, &mut backend, home.path(), "phone.detail", json!({ "key": key }))
+            .body.unwrap();
+        assert_eq!(detail["preferSteer"], true);
+    }
+
+    #[test]
     fn overlap_respects_the_sessions_wsl_distribution() {
         let mut row = session();
         row.cwd = Some(PathBuf::from("/work/project/subdir"));
@@ -2595,10 +2678,17 @@ mod tests {
             "diff": json_ok("phone.diff".into(), vec![diff]),
             "noModelUpdate": json_ok("agent.models".into(), Option::<ModelCatalog>::None),
         });
-        let expected: Value = serde_json::from_str(include_str!(
+        let mut expected: Value = serde_json::from_str(include_str!(
             "../../../phone/HisyocodeKit/Tests/HisyocodeKitTests/Fixtures/contract.json"
         ))
         .unwrap();
+        let detail = &mut expected["detail"]["body"];
+        detail["permissions"] = json!(["Supervised", "AutoEdits", "AutoReview", "Auto", "FullAccess"]);
+        detail["permissionLabels"] = json!({
+            "Supervised": "毎回確認", "AutoEdits": "編集は自動", "AutoReview": "自動審査",
+            "Auto": "自動判定", "FullAccess": "確認なし",
+        });
+        detail["preferSteer"] = json!(false);
         assert_eq!(actual, expected);
     }
 

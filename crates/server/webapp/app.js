@@ -763,6 +763,12 @@ function applyDetail(detail, fresh = true) {
   show("prompt", detail.canSend);
   show("photo-button", detail.supportsImages);
   show("choose-model", detail.canSend);
+  const permissions = detail.permissions || [];
+  show("thread-permission-label", permissions.length > 1);
+  renderValue("thread-permission", [detail.thread.key, permissions, detail.permissionLabels, detail.permissionMode], select => {
+    select.replaceChildren(...permissions.map(mode =>
+      new Option(detail.permissionLabels?.[mode] || mode, mode, false, mode === detail.permissionMode)));
+  });
   updateComposer();
   drawTurns();
   drawActivity(detail);
@@ -1176,6 +1182,27 @@ async function act(control, method, fields, onSuccess) {
   }
 }
 
+async function changeThreadPermission(event) {
+  const select = event.currentTarget;
+  const route = state.route;
+  const previousMode = state.detail?.permissionMode;
+  select.disabled = true;
+  try {
+    await rpc("phone.setPermission", { ...state.target, mode: select.value });
+    if (state.route === route) errorMessage(null);
+    restartRefresh();
+  } catch (error) {
+    if (state.route === route && state.detail) {
+      select.value = previousMode;
+      if (select.selectedIndex < 0) select.selectedIndex = 0;
+      if (state.detail.permissionMode !== previousMode) delete select.dataset.content;
+    }
+    handleError(error);
+  } finally {
+    select.disabled = false;
+  }
+}
+
 async function olderTurns() {
   const control = $("older");
   const before = (state.earlier[0] || state.detail.turns[0]).index;
@@ -1245,7 +1272,7 @@ async function send() {
   const text = promptText($("prompt"));
   const files = Array.from($("photos").files);
   if (!text.trim() && files.length === 0) return;
-  const now = state.detail.canInterrupt && state.detail.canSendNow;
+  const now = state.detail.preferSteer && state.detail.canInterrupt && state.detail.canSendNow;
   const fields = state.target;
   const route = state.route;
   const { model, effort } = turnOptions.get(route) || {};
@@ -1762,6 +1789,7 @@ $("initial-photos").addEventListener("change", () => {
   updateLaunchDraft();
 });
 $("choose-model").addEventListener("click", () => openModel(false));
+$("thread-permission").addEventListener("change", changeThreadPermission);
 $("new-thread").addEventListener("click", () => openModel(true));
 $("empty-new-thread").addEventListener("click", () => openModel(true));
 $("launch-model-button").addEventListener("click", () => $("launch-model").showModal());

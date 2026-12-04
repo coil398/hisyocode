@@ -580,7 +580,8 @@ pub(super) fn project_sections(
 impl RootView {
     pub(super) fn apply_phone_sidebar_edits(&mut self) -> bool {
         use hisyocode_server::phone_sidebar::Edit;
-        self.settings.phone_sidebar.apply_edits(|key, edit| {
+        let phone_sidebar = self.settings.phone_sidebar.clone();
+        phone_sidebar.apply_edits(|key, edit| {
             if self.list.index_of(&key).is_none() || threads::is_deleted(self.sidebar.store.threads.get(&key)) {
                 return Err("スレッドが見つかりません".into());
             }
@@ -591,6 +592,10 @@ impl RootView {
                     Ok(())
                 }
                 Edit::Archive => self.sidebar.archive(&self.list.sessions, &key),
+                Edit::Permission(mode) => {
+                    self.save_thread_permission(key, mode);
+                    Ok(())
+                }
             }
         })
     }

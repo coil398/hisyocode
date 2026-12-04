@@ -91,6 +91,11 @@
             </button>
             <input type="file" id="photos" accept="image/*" multiple hidden>
             <span class="spacer"></span>
+            <label id="thread-permission-label" class="select-control chip" for="thread-permission" hidden>
+              <svg class="icon select-leading" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-shield"></use></svg>
+              <select id="thread-permission" aria-label="承認方法"></select>
+              <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-chevron-down"></use></svg>
+            </label>
             <button type="button" id="choose-model" class="quiet model-control" hidden>モデル</button>
             <button type="button" id="interrupt" class="icon-button send-button" aria-label="停止" title="停止" hidden>
               <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-square"></use></svg>
