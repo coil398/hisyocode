@@ -9,11 +9,16 @@ use gpui::{
     AvailableSpace, Bounds, ClickEvent, Context, Pixels, Point, Window, canvas, div, point, px, rgb, size,
 };
 use hisyocode_core::agent::{Capabilities, ProviderId, StartParams, ThreadId};
+use hisyocode_core::agent::location::Location;
+use hisyocode_core::account_profiles::AccountHome;
 use hisyocode_core::handoff::{self, Budget};
 use hisyocode_core::session::{Session, TurnItem};
+use hisyocode_core::terminal::ShellChoice;
+use hisyocode_core::thread_details::{EnvEdit, ShellSyntax};
 use hisyocode_core::threads::{AutoSettle, Placement, ThreadKey};
 use hisyocode_core::tool_view;
 
+use super::project_terminal::ProjectTarget;
 use super::{PendingConfirm, RootView, SidebarContext, Theme, keys};
 
 type MenuAction = (&'static str, &'static str);
@@ -107,7 +112,7 @@ impl RootView {
                 menu.primary.insert(3, ("thread.retitle", "タイトルを生成し直す"));
             }
             menu.other.push(("thread.mention", "スレッドの参照を入力"));
-            if self.resume_command(key, false).is_some() {
+            if self.resumable(key) {
                 menu.other.push(("thread.openTerminal", "端末で会話を続ける"));
             }
             if let Some(cwd) = self.sidebar_session(key).and_then(|session| session.cwd.as_deref()) {
@@ -146,33 +151,63 @@ impl RootView {
         menu
     }
 
-    /// 公式 CLI で会話を再開するコマンド。他の PC の会話と、既定以外のアカウントの会話にはない。
-    pub(super) fn resume_command(&self, key: &ThreadKey, with_cwd: bool) -> Option<String> {
-        if key.0.starts_with('@') {
-            return None;
-        }
-        let session = self.sidebar_session(key)?;
-        if self.thread_account_profile(session).is_some() {
-            return None;
-        }
-        let cwd = session.cwd.as_deref().filter(|_| with_cwd);
+    /// 公式 CLI で再開できる会話か。他の PC の会話は含めない。
+    pub(super) fn resumable(&self, key: &ThreadKey) -> bool {
+        !key.0.starts_with('@')
+            && self.sidebar_session(key).is_some_and(|session| {
+                hisyocode_core::thread_details::resume_command(
+                    session.agent.runtime_name(), "", None, ShellSyntax::Posix, &EnvEdit::default(),
+                ).is_some()
+            })
+    }
+
+    /// 公式 CLI で会話を再開するコマンド。`shell` の書式で、アカウントごとの環境変数を付ける。
+    /// `shell` がなければ、新しい端末の既定のシェルに合わせる。
+    pub(super) fn resume_command(&self, key: &ThreadKey, with_cwd: bool, shell: Option<&ShellChoice>) -> Result<String, String> {
+        let session = self.sidebar_session(key).filter(|_| self.resumable(key)).ok_or("この AI は CLI で再開できません")?;
         let home = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
+        let runtime = session.agent.runtime_name();
+        let (syntax, location) = match shell {
+            Some(shell) => (ShellSyntax::of(shell), shell.location.clone()),
+            // コピーは会話を動かした場所の端末で使う。WSL の会話は Linux のシェル。
+            None => match self.live.session_location(session) {
+                location @ Location::Wsl { .. } => (ShellSyntax::Posix, location),
+                Location::Native => (ShellSyntax::default_for(&home), Location::Native),
+            },
+        };
+        let account = match self.live.thread_info(&session.id.0) {
+            Some(info) => info.account_profile.clone(),
+            None => self.saved_account_profile(&session.id.0),
+        };
+        let env = match account {
+            Some(name) => AccountHome::for_location(&home, &location)?.resolve(runtime, &name)?.terminal_env(runtime),
+            None => EnvEdit::default(),
+        };
+        let cwd = session.cwd.as_deref().filter(|_| with_cwd);
         let native = hisyocode_core::event_replay::native_session_id(&home, &session.id.0);
         hisyocode_core::thread_details::resume_command(
-            session.agent.runtime_name(),
-            native.as_deref().unwrap_or(&session.id.0),
-            cwd,
-            cfg!(windows),
-        )
+            runtime, native.as_deref().unwrap_or(&session.id.0), cwd, syntax, &env,
+        ).ok_or_else(|| "この AI は CLI で再開できません".into())
     }
 
     /// 会話の作業フォルダーで新しい端末を開き、再開コマンドを実行する。
     pub(super) fn continue_in_terminal(&mut self, key: &ThreadKey) -> Result<(), String> {
-        // 端末は作業フォルダーで開くので、移動は付けない。
-        let command = self.resume_command(key, false).ok_or("この AI は CLI で再開できません")?;
+        if !self.resumable(key) {
+            return Err("この AI は CLI で再開できません".into());
+        }
         if self.displayed_key().as_ref() != Some(key) {
             self.select_key(key);
         }
+        // 端末は作業フォルダーで開くので、移動は付けない。開く端末のシェルの書式で組む。
+        let preferred = hisyocode_core::terminal::default_shell(
+            &self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir),
+        );
+        let shell = match self.terminal_tab_project()? {
+            Some(ProjectTarget::Local(project)) => Some(project.shell_with(preferred.as_deref())?),
+            Some(ProjectTarget::Remote { .. }) => None,
+            None => Some(hisyocode_core::terminal::home_shell(preferred.as_deref())?.0),
+        };
+        let command = self.resume_command(key, false, shell.as_ref())?;
         self.open_terminal_command(command)
     }
 
@@ -188,7 +223,7 @@ impl RootView {
         if session.cwd.is_some() {
             items.push(("copy.cwd", "作業フォルダーのパス"));
         }
-        if self.resume_command(key, true).is_some() {
+        if self.resumable(key) {
             items.push(("copy.resume", "CLI の再開コマンド"));
         }
         let links = hisyocode_core::thread_details::thread_urls(session).len();
@@ -209,9 +244,8 @@ impl RootView {
             "copy.title" => Ok((self.presented_title(session).to_string(), "タイトルをコピーしました")),
             "copy.ref" => Ok((hisyocode_core::thread_ref::format_mention(&key.0), "スレッド参照をコピーしました")),
             "copy.id" => Ok((session.id.0.clone(), "セッション ID をコピーしました")),
-            "copy.resume" => self.resume_command(key, true)
-                .map(|command| (command, "再開コマンドをコピーしました"))
-                .ok_or_else(|| "この AI は CLI で再開できません".into()),
+            "copy.resume" => self.resume_command(key, true, None)
+                .map(|command| (command, "再開コマンドをコピーしました")),
             "copy.cwd" => session.cwd.as_ref()
                 .map(|cwd| (cwd.display().to_string(), "作業フォルダーのパスをコピーしました"))
                 .ok_or_else(|| "作業フォルダーがありません".into()),
@@ -913,7 +947,49 @@ mod tests {
                 account_profile: None, thread_id: id.clone(), agent, cwd: None, location: None, title: None,
                 native_session_id: Some("native-123".into()), model: None, parent: None, side_session: false,
             }).unwrap();
-            assert_eq!(root.resume_command(&key, false).as_deref(), Some("codex resume native-123"));
+            assert_eq!(root.resume_command(&key, false, None).as_deref(), Ok("codex resume native-123"));
+        });
+    }
+
+    #[gpui::test]
+    fn resume_command_carries_the_account_folder(cx: &mut gpui::TestAppContext) {
+        let home = tempfile::tempdir().unwrap();
+        let view = cx.new(|_| {
+            let mut root = RootView::with_sessions(vec![
+                super::super::tests::session("h-account", "会話", TurnStatus::Completed),
+            ]);
+            root.term_base = Some(home.path().to_owned());
+            root
+        });
+        view.read_with(cx, |root, _| {
+            let key = ThreadKey::of(&root.list.sessions[0]);
+            let id = root.list.sessions[0].id.0.clone();
+            let agent = root.list.sessions[0].agent.runtime_name().to_owned();
+            let account = AccountHome::for_location(home.path(), &Location::Native).unwrap();
+            let folder = account.create("codex", "work").unwrap().host;
+            hisyocode_core::event_replay::save_meta(home.path(), &hisyocode_core::event_replay::ThreadMeta {
+                account_profile: Some("work".into()), thread_id: id, agent, cwd: None, location: None, title: None,
+                native_session_id: Some("native-9".into()), model: None, parent: None, side_session: false,
+            }).unwrap();
+            assert!(root.resumable(&key));
+            let shell = |program: &str| ShellChoice {
+                id: program.into(), label: program.into(), program: program.into(), args: Vec::new(), location: Location::Native,
+            };
+            let folder = folder.to_str().unwrap();
+            const FLAGS_CMD: &str = "-c \"cli_auth_credentials_store=file\" -c \"model_provider=openai\"";
+            const FLAGS: &str = "-c 'cli_auth_credentials_store=file' -c 'model_provider=openai'";
+            assert_eq!(
+                root.resume_command(&key, false, Some(&shell("/bin/bash"))).unwrap(),
+                format!("env CODEX_HOME='{folder}' codex {FLAGS} resume native-9"),
+            );
+            assert_eq!(
+                root.resume_command(&key, false, Some(&shell("pwsh.exe"))).unwrap(),
+                format!("& {{ $o = @{{ 'CODEX_HOME' = $env:CODEX_HOME }}; $env:CODEX_HOME = '{folder}'; try {{ codex {FLAGS} resume native-9 }} finally {{ $env:CODEX_HOME = $o['CODEX_HOME'] }} }}"),
+            );
+            assert_eq!(
+                root.resume_command(&key, false, Some(&shell("cmd.exe"))).unwrap(),
+                format!("cmd /c \"set \"CODEX_HOME={folder}\" && codex {FLAGS_CMD} resume native-9\""),
+            );
         });
     }
 

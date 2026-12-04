@@ -40,6 +40,7 @@ cask "hisyocode" do
   auto_updates true
 
   app "hisyocode.app"
+  binary "#{appdir}/hisyocode.app/Contents/MacOS/hisyocode"
 end
 RUBY
 

@@ -406,7 +406,7 @@ impl RootView {
         self.project_terminals.fullscreen.is_some()
     }
 
-    fn terminal_tab_project(&self) -> Result<Option<ProjectTarget>, String> {
+    pub(super) fn terminal_tab_project(&self) -> Result<Option<ProjectTarget>, String> {
         if let Some(full) = &self.project_terminals.fullscreen {
             return Ok(full.project.clone());
         }

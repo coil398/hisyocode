@@ -8,6 +8,7 @@ mod mac_notify;
 pub mod agent;
 pub mod bridge;
 pub mod checkpoint;
+pub mod cli;
 pub mod checkpoints;
 pub mod diff_comments;
 pub mod dlog;

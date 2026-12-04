@@ -12,6 +12,10 @@ static STOP: AtomicBool = AtomicBool::new(false);
 
 fn main() {
     hisyocode_core::dlog::install_panic_hook();
+    let args: Vec<String> = env::args().skip(1).collect();
+    if let Some(code) = hisyocode_core::cli::dispatch(&args) {
+        std::process::exit(code);
+    }
     let stop = install_ctrl_stop();
     if let Err(err) = serve(stop) {
         eprintln!("{err}");

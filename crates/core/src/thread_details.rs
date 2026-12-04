@@ -24,34 +24,133 @@ pub fn browser_url(input: &str) -> Option<String> {
     .then(|| address)
 }
 
-/// 公式 CLI でその会話を再開するコマンド。作業フォルダーに移ってから呼ぶ形にする。
-pub fn resume_command(runtime: &str, session_id: &str, cwd: Option<&Path>, windows_host: bool) -> Option<String> {
+/// 再開コマンドを打ち込む端末のシェルの書式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShellSyntax {
+    /// bash / zsh / sh。WSL のシェルもここに含める。
+    Posix,
+    Fish,
+    Pwsh,
+    Cmd,
+}
+
+impl ShellSyntax {
+    pub fn of(shell: &crate::terminal::ShellChoice) -> Self {
+        let program = shell.program.rsplit(['/', '\\']).next().unwrap_or_default().to_ascii_lowercase();
+        let program = program.strip_suffix(".exe").unwrap_or(&program);
+        match program {
+            "fish" => Self::Fish,
+            "pwsh" => Self::Pwsh,
+            "cmd" => Self::Cmd,
+            _ => Self::Posix,
+        }
+    }
+
+    /// 端末を選ばないときに使う、実行ホストの既定のシェルの書式。
+    pub fn host_default() -> Self {
+        if cfg!(windows) { Self::Pwsh } else { Self::Posix }
+    }
+
+    /// 新しい端末で使うシェルの書式。既定のシェルを決めていなければ、並びの先頭に合わせる。
+    pub fn default_for(home: &Path) -> Self {
+        let preferred = crate::terminal::default_shell(home);
+        let shells = crate::terminal::home_shells();
+        preferred
+            .and_then(|id| shells.iter().find(|shell| shell.id == id))
+            .or(shells.first())
+            .map_or_else(Self::host_default, Self::of)
+    }
+
+    fn quote(self, text: &str) -> String {
+        match self {
+            Self::Posix | Self::Fish => crate::provider_login::shell_quote(text),
+            Self::Pwsh => format!("'{}'", text.replace('\'', "''")),
+            Self::Cmd => format!("\"{text}\""),
+        }
+    }
+}
+
+/// 再開コマンドの前に整える環境変数。アカウントごとの設定フォルダーなど。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EnvEdit {
+    pub set: Vec<(String, String)>,
+    pub unset: Vec<String>,
+    /// CLI の起動引数に足す設定。コマンド名の直後に置く。
+    pub flags: Vec<String>,
+}
+
+/// 公式 CLI でその会話を再開するコマンド。`env` は端末のシェルの書式で `command` の前に付ける。
+/// `cwd` があれば作業フォルダーへ移ってから呼ぶ形にする。
+pub fn resume_command(
+    runtime: &str,
+    session_id: &str,
+    cwd: Option<&Path>,
+    syntax: ShellSyntax,
+    env: &EnvEdit,
+) -> Option<String> {
     let quote = |text: &str| {
         if !text.is_empty() && text.chars().all(|ch| ch.is_ascii_alphanumeric() || "._-/:".contains(ch)) {
             text.to_owned()
         } else {
-            crate::provider_login::shell_quote(text)
+            syntax.quote(text)
         }
     };
     let id = quote(session_id);
+    let flags: String = env.flags.iter().map(|flag| format!(" {}", quote(flag))).collect();
     let command = match runtime {
-        "claude" => format!("claude --resume {id}"),
-        "codex" => format!("codex resume {id}"),
-        "opencode" => format!("opencode --session {id}"),
-        "cursor" => format!("cursor-agent --resume {id}"),
+        "claude" => format!("claude{flags} --resume {id}"),
+        "codex" => format!("codex{flags} resume {id}"),
+        "opencode" => format!("opencode{flags} --session {id}"),
+        "cursor" => format!("cursor-agent{flags} --resume {id}"),
         _ => return None,
     };
-    Some(match cwd {
-        Some(cwd) => {
-            let cwd = cwd.to_string_lossy();
-            if windows_host && !cwd.starts_with('/') {
-                format!("cd \"{cwd}\"; {command}")
+    let (mut parts, join) = (Vec::new(), if syntax == ShellSyntax::Pwsh { "; " } else { " && " });
+    if let Some(cwd) = cwd {
+        let cwd = cwd.to_string_lossy();
+        parts.push(match syntax {
+            ShellSyntax::Cmd => format!("cd /d {}", syntax.quote(&cwd)),
+            _ => format!("cd {}", quote(&cwd)),
+        });
+    }
+    match syntax {
+        ShellSyntax::Posix | ShellSyntax::Fish => {
+            if env.set.is_empty() && env.unset.is_empty() {
+                parts.push(command);
             } else {
-                format!("cd {} && {command}", quote(&cwd))
+                let mut words = vec!["env".to_owned()];
+                words.extend(env.unset.iter().flat_map(|name| ["-u".to_owned(), name.clone()]));
+                words.extend(env.set.iter().map(|(name, value)| format!("{name}={}", syntax.quote(value))));
+                words.push(command);
+                parts.push(words.join(" "));
             }
         }
-        None => command,
-    })
+        ShellSyntax::Pwsh => {
+            if env.set.is_empty() && env.unset.is_empty() {
+                parts.push(command);
+            } else {
+                let names: Vec<&str> =
+                    env.unset.iter().chain(env.set.iter().map(|(name, _)| name)).map(String::as_str).collect();
+                let saved: Vec<String> = names.iter().map(|name| format!("'{name}' = $env:{name}")).collect();
+                let restore: Vec<String> = names.iter().map(|name| format!("$env:{name} = $o['{name}']")).collect();
+                let mut body = vec![format!("$o = @{{ {} }}", saved.join("; "))];
+                body.extend(env.unset.iter().map(|name| format!("$env:{name} = $null")));
+                body.extend(env.set.iter().map(|(name, value)| format!("$env:{name} = {}", syntax.quote(value))));
+                body.push(format!("try {{ {command} }} finally {{ {} }}", restore.join("; ")));
+                parts.push(format!("& {{ {} }}", body.join("; ")));
+            }
+        }
+        ShellSyntax::Cmd => {
+            if env.set.is_empty() && env.unset.is_empty() {
+                parts.push(command);
+            } else {
+                let mut words: Vec<String> = env.unset.iter().map(|name| format!("set \"{name}=\"")).collect();
+                words.extend(env.set.iter().map(|(name, value)| format!("set \"{name}={value}\"")));
+                words.push(command);
+                parts.push(format!("cmd /c \"{}\"", words.join(" && ")));
+            }
+        }
+    }
+    Some(parts.join(join))
 }
 
 pub fn thread_urls(session: &Session) -> Vec<String> {
@@ -188,22 +287,80 @@ mod tests {
     use super::*;
     use crate::session::{Session, Turn, TurnStatus};
 
+    fn edit() -> EnvEdit {
+        EnvEdit {
+            set: vec![("CLAUDE_CONFIG_DIR".into(), "/home/me/it's".into())],
+            unset: vec!["ANTHROPIC_API_KEY".into()],
+            flags: Vec::new(),
+        }
+    }
+
     #[test]
-    fn resume_command_quotes_the_folder_for_the_host_shell() {
+    fn resume_command_quotes_the_folder_for_the_shell() {
         let win = std::path::Path::new("C:\\Users\\me\\my proj");
+        let none = EnvEdit::default();
         assert_eq!(
-            resume_command("claude", "abc", Some(win), true).as_deref(),
-            Some("cd \"C:\\Users\\me\\my proj\"; claude --resume abc")
+            resume_command("claude", "abc", Some(win), ShellSyntax::Pwsh, &none).as_deref(),
+            Some("cd 'C:\\Users\\me\\my proj'; claude --resume abc")
+        );
+        assert_eq!(
+            resume_command("claude", "abc", Some(win), ShellSyntax::Cmd, &none).as_deref(),
+            Some("cd /d \"C:\\Users\\me\\my proj\" && claude --resume abc")
         );
         let unix = std::path::Path::new("/home/me/my proj");
+        for syntax in [ShellSyntax::Posix, ShellSyntax::Fish] {
+            assert_eq!(
+                resume_command("claude", "abc", Some(unix), syntax, &none).as_deref(),
+                Some("cd '/home/me/my proj' && claude --resume abc")
+            );
+        }
+        assert_eq!(resume_command("claude", "abc", None, ShellSyntax::Posix, &none).as_deref(), Some("claude --resume abc"));
+    }
+
+    #[test]
+    fn resume_command_sets_the_account_environment_in_each_shell() {
+        let cwd = std::path::Path::new("/w");
+        let at = |syntax, cwd| resume_command("claude", "abc", cwd, syntax, &edit()).unwrap();
+        for syntax in [ShellSyntax::Posix, ShellSyntax::Fish] {
+            assert_eq!(
+                at(syntax, Some(cwd)),
+                "cd /w && env -u ANTHROPIC_API_KEY CLAUDE_CONFIG_DIR='/home/me/it'\\''s' claude --resume abc"
+            );
+        }
         assert_eq!(
-            resume_command("claude", "abc", Some(unix), true).as_deref(),
-            Some("cd '/home/me/my proj' && claude --resume abc")
+            at(ShellSyntax::Pwsh, None),
+            "& { $o = @{ 'ANTHROPIC_API_KEY' = $env:ANTHROPIC_API_KEY; 'CLAUDE_CONFIG_DIR' = $env:CLAUDE_CONFIG_DIR }; $env:ANTHROPIC_API_KEY = $null; $env:CLAUDE_CONFIG_DIR = '/home/me/it''s'; try { claude --resume abc } finally { $env:ANTHROPIC_API_KEY = $o['ANTHROPIC_API_KEY']; $env:CLAUDE_CONFIG_DIR = $o['CLAUDE_CONFIG_DIR'] } }"
         );
         assert_eq!(
-            resume_command("claude", "abc", Some(unix), false).as_deref(),
-            Some("cd '/home/me/my proj' && claude --resume abc")
+            at(ShellSyntax::Cmd, Some(cwd)),
+            "cd /d \"/w\" && cmd /c \"set \"ANTHROPIC_API_KEY=\" && set \"CLAUDE_CONFIG_DIR=/home/me/it's\" && claude --resume abc\""
         );
+    }
+
+    #[test]
+    fn codex_flags_follow_the_command_name() {
+        let env = EnvEdit { flags: vec!["-c".into(), "a=\"b\"".into()], ..EnvEdit::default() };
+        assert_eq!(
+            resume_command("codex", "abc", None, ShellSyntax::Posix, &env).as_deref(),
+            Some("codex -c 'a=\"b\"' resume abc")
+        );
+    }
+
+    #[test]
+    fn shell_syntax_follows_the_shell_program() {
+        let shell = |program: &str| crate::terminal::ShellChoice {
+            id: String::new(), label: String::new(), program: program.into(), args: Vec::new(),
+            location: crate::agent::location::Location::Native,
+        };
+        for (program, syntax) in [
+            ("/bin/zsh", ShellSyntax::Posix),
+            ("/usr/bin/fish", ShellSyntax::Fish),
+            ("pwsh.exe", ShellSyntax::Pwsh),
+            ("C:\\Windows\\System32\\cmd.exe", ShellSyntax::Cmd),
+            ("wsl.exe", ShellSyntax::Posix),
+        ] {
+            assert_eq!(ShellSyntax::of(&shell(program)), syntax, "{program}");
+        }
     }
 
     fn session(items: Vec<TurnItem>) -> Session {
