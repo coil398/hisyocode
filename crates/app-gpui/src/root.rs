@@ -11316,7 +11316,11 @@ mod tests {
             root
         });
         let draw = |cx: &mut gpui::VisualTestContext| cx.update(crate::ui_diagnostics::draw_for_bounds);
-        let clock = cx.executor();
+        // 縮小と拡大の動きは実時間で進むので、終わったことにしてから次を押す。
+        let settle = |cx: &mut gpui::VisualTestContext| {
+            view.update(cx, |root, _| root.thread_info_animation_started = None);
+            draw(cx);
+        };
         let click = |cx: &mut gpui::VisualTestContext, selector| {
             let point = cx.debug_bounds(selector).unwrap_or_else(|| panic!("missing {selector}; card={:?}, pill={:?}",
                 cx.debug_bounds("thread-info-float-card"), cx.debug_bounds("thread-info-pill"))).center();
@@ -11335,14 +11339,10 @@ mod tests {
         click(cx, "thread-info-collapse");
         assert!(cx.debug_bounds("thread-info-pill").is_some());
         view.read_with(cx, |root, _| assert!(root.fill.prefs.thread_info.collapsed));
-        clock.advance_clock(Duration::from_millis(240));
-        std::thread::sleep(Duration::from_millis(240));
-        draw(cx);
+        settle(cx);
         click(cx, "thread-info-pill");
         view.read_with(cx, |root, _| assert!(!root.fill.prefs.thread_info.collapsed));
-        clock.advance_clock(Duration::from_millis(240));
-        std::thread::sleep(Duration::from_millis(240));
-        draw(cx);
+        settle(cx);
         assert!(cx.debug_bounds("thread-info-float-card").is_some());
         cx.simulate_keystrokes("escape");
         draw(cx);
@@ -11382,9 +11382,7 @@ mod tests {
         cx.simulate_keystrokes("escape");
         draw(cx);
         click(cx, "thread-info-collapse");
-        clock.advance_clock(Duration::from_millis(240));
-        std::thread::sleep(Duration::from_millis(240));
-        draw(cx);
+        settle(cx);
         view.read_with(cx, |root, _| assert!(root.fill.prefs.thread_info.collapsed));
         view.update(cx, |root, _| drop(root.state_writer.take()));
         let saved = hisyocode_core::ui_prefs::load(&home).thread_info;
