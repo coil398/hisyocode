@@ -6190,6 +6190,9 @@ impl RootView {
         if pending.command == "github.rerun" {
             return self.confirm_github_rerun();
         }
+        if pending.command == "github.merge" {
+            return self.confirm_github_merge();
+        }
         if pending.command == "thread.rollback" {
             let key = pending.thread_keys.first().ok_or("未選択")?;
             if self.displayed_key().as_ref() != Some(key) {

@@ -31,7 +31,7 @@ pub fn timestamp_ms(iso: &str) -> Option<u64> {
 
 const ISSUE_FIELDS: &str = "number,title,labels,author,updatedAt,url,state";
 const PR_FIELDS: &str = "number,title,headRefName,author,reviewDecision,statusCheckRollup,url,isCrossRepository,isDraft,updatedAt,additions,deletions,changedFiles,baseRefName,state";
-const PR_DETAIL_FIELDS: &str = "number,title,headRefName,author,reviewDecision,statusCheckRollup,url,isCrossRepository,body,changedFiles,reviews,comments,isDraft,updatedAt,additions,deletions,baseRefName,state,createdAt,labels,reviewRequests,latestReviews,commits";
+const PR_DETAIL_FIELDS: &str = "number,title,headRefName,author,reviewDecision,statusCheckRollup,url,isCrossRepository,body,changedFiles,reviews,comments,isDraft,updatedAt,additions,deletions,baseRefName,state,createdAt,labels,reviewRequests,latestReviews,commits,headRefOid";
 const RUN_FIELDS: &str =
     "databaseId,workflowName,status,conclusion,headBranch,event,createdAt,startedAt,updatedAt,url";
 
@@ -272,6 +272,25 @@ pub struct Comment {
     pub path: Option<String>,
     #[serde(default)]
     pub line: Option<u64>,
+    #[serde(default)]
+    pub reaction_groups: Vec<ReactionGroup>,
+}
+
+#[derive(Debug, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReactionGroup {
+    /// THUMBS_UP / THUMBS_DOWN / LAUGH / HOORAY / CONFUSED / HEART / ROCKET / EYES
+    #[serde(default)]
+    pub content: String,
+    #[serde(default)]
+    pub users: ReactionUsers,
+}
+
+#[derive(Debug, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReactionUsers {
+    #[serde(default)]
+    pub total_count: u64,
 }
 
 #[derive(Debug, Default, PartialEq, Deserialize)]
@@ -432,6 +451,8 @@ impl Pull {
 pub struct PullDetail {
     #[serde(flatten)]
     pub pull: Pull,
+    #[serde(default)]
+    pub head_ref_oid: String,
     pub body: String,
     pub comments: Vec<Comment>,
     pub reviews: Vec<Comment>,
@@ -750,6 +771,27 @@ impl Reaction {
             Self::Heart => "HEART",
             Self::Hooray => "HOORAY",
             Self::Eyes => "EYES",
+        }
+    }
+
+    pub const ALL: [Reaction; 4] = [Self::ThumbsUp, Self::Heart, Self::Hooray, Self::Eyes];
+
+    pub fn emoji(self) -> &'static str {
+        match self {
+            Self::ThumbsUp => "👍",
+            Self::Heart => "❤️",
+            Self::Hooray => "🎉",
+            Self::Eyes => "👀",
+        }
+    }
+
+    pub fn from_api(content: &str) -> Option<Self> {
+        match content {
+            "THUMBS_UP" => Some(Self::ThumbsUp),
+            "HEART" => Some(Self::Heart),
+            "HOORAY" => Some(Self::Hooray),
+            "EYES" => Some(Self::Eyes),
+            _ => None,
         }
     }
 }
@@ -1445,13 +1487,14 @@ mod tests {
             "number": 7,
             "title": "PR title",
             "headRefName": "feature",
+            "headRefOid": "deadbeef",
             "author": {"login": "author"},
             "reviewDecision": "APPROVED",
             "statusCheckRollup": [],
             "url": "https://github.com/org/repo/pull/7",
             "isCrossRepository": false,
             "body": "PR body",
-            "comments": [],
+            "comments": [{"body": "Nice", "reactionGroups": [{"content": "THUMBS_UP", "users": {"totalCount": 3}}]}],
             "reviews": [],
             "createdAt": "2026-12-01T10:00:00Z",
             "labels": [{"name": "bug"}],
@@ -1471,6 +1514,9 @@ mod tests {
             panic!("expected pull")
         };
         assert_eq!(detail.pull.number, 7);
+        assert_eq!(detail.head_ref_oid, "deadbeef");
+        assert_eq!(detail.comments[0].reaction_groups[0].content, "THUMBS_UP");
+        assert_eq!(detail.comments[0].reaction_groups[0].users.total_count, 3);
         assert_eq!(detail.created_at, "2026-12-01T10:00:00Z");
         assert_eq!(detail.labels[0].name, "bug");
         assert_eq!(detail.review_requests[0].login, "alice");
@@ -1499,10 +1545,22 @@ mod tests {
             panic!("expected pull")
         };
         assert_eq!(detail.created_at, "");
+        assert_eq!(detail.head_ref_oid, "");
+        assert!(detail.comments.is_empty());
         assert!(detail.labels.is_empty());
         assert!(detail.review_requests.is_empty());
         assert!(detail.latest_reviews.is_empty());
         assert!(detail.commits.is_empty());
+    }
+
+    #[test]
+    fn reaction_api_mapping_covers_supported_reactions() {
+        assert_eq!(Reaction::ALL.map(Reaction::emoji), ["👍", "❤️", "🎉", "👀"]);
+        assert_eq!(Reaction::from_api("THUMBS_UP"), Some(Reaction::ThumbsUp));
+        assert_eq!(Reaction::from_api("HEART"), Some(Reaction::Heart));
+        assert_eq!(Reaction::from_api("HOORAY"), Some(Reaction::Hooray));
+        assert_eq!(Reaction::from_api("EYES"), Some(Reaction::Eyes));
+        assert_eq!(Reaction::from_api("THUMBS_DOWN"), None);
     }
 
     #[test]

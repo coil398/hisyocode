@@ -248,23 +248,34 @@ pub fn parse_view(raw: &str) -> Result<PrView, String> {
 }
 
 pub fn review(cwd: &Path, action: ReviewAction, body: &str) -> Result<String, String> {
+    review_inner(cwd, None, action, body)
+}
+
+pub fn review_number(cwd: &Path, number: u64, action: ReviewAction, body: &str) -> Result<String, String> {
+    review_inner(cwd, Some(number), action, body)
+}
+
+fn review_inner(cwd: &Path, number: Option<u64>, action: ReviewAction, body: &str) -> Result<String, String> {
     if !cwd.is_dir() {
         return Err("フォルダがありません".into());
     }
-    let mut args = vec!["pr", "review"];
+    let mut args = vec!["pr".to_owned(), "review".to_owned()];
+    if let Some(number) = number {
+        args.push(number.to_string());
+    }
     match action {
-        ReviewAction::Approve => args.push("--approve"),
-        ReviewAction::RequestChanges => args.push("--request-changes"),
-        ReviewAction::Comment => args.push("--comment"),
+        ReviewAction::Approve => args.push("--approve".into()),
+        ReviewAction::RequestChanges => args.push("--request-changes".into()),
+        ReviewAction::Comment => args.push("--comment".into()),
     }
     let body = body.trim();
     if !body.is_empty() {
-        args.push("--body");
-        args.push(body);
+        args.push("--body".into());
+        args.push(body.into());
     } else if matches!(action, ReviewAction::Comment | ReviewAction::RequestChanges) {
         return Err("コメントを入力してください".into());
     }
-    finish(run(cwd, &args), "レビューしました", "レビューできません")
+    finish(run_owned(cwd, &args), "レビューしました", "レビューできません")
 }
 
 /// AI の共著者が使うメールアドレス。名前は見ない。
@@ -316,23 +327,46 @@ fn pr_commits(raw: &str) -> Result<Vec<(String, String)>, String> {
 /// 確認済みのときだけ呼ぶ。`--auto` は付けない。
 /// `strip_ai` のスカッシュでは、コミットメッセージから AI の共著者行を外した本文で確定する。
 pub fn merge(cwd: &Path, method: MergeMethod, expected_head: &str, strip_ai: bool) -> Result<String, String> {
+    merge_inner(cwd, None, method, expected_head, strip_ai)
+}
+
+pub fn merge_number(cwd: &Path, number: u64, method: MergeMethod, expected_head: &str, strip_ai: bool) -> Result<String, String> {
+    merge_inner(cwd, Some(number), method, expected_head, strip_ai)
+}
+
+fn merge_args(number: Option<u64>, method: MergeMethod, expected_head: &str) -> Vec<String> {
+    let mut args = vec!["pr".into(), "merge".into()];
+    if let Some(number) = number {
+        args.push(number.to_string());
+    }
+    args.push(method.flag().into());
+    args.extend(["--match-head-commit".into(), expected_head.into()]);
+    args
+}
+
+fn merge_inner(cwd: &Path, number: Option<u64>, method: MergeMethod, expected_head: &str, strip_ai: bool) -> Result<String, String> {
     if !cwd.is_dir() {
         return Err("フォルダがありません".into());
     }
-    let mut args = vec!["pr", "merge", method.flag(), "--match-head-commit", expected_head];
+    let mut args = merge_args(number, method, expected_head);
     let body;
     if strip_ai && method == MergeMethod::Squash {
-        let out = run(cwd, &["pr", "view", "--json", "commits"])?;
+        let mut view_args = vec!["pr".to_owned(), "view".to_owned()];
+        if let Some(number) = number {
+            view_args.push(number.to_string());
+        }
+        view_args.extend(["--json".into(), "commits".into()]);
+        let out = run_owned(cwd, &view_args)?;
         if !out.status.success() {
             let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
             return Err(if err.is_empty() { "PR がありません".into() } else { err });
         }
         body = squash_body(&pr_commits(&String::from_utf8_lossy(&out.stdout))?);
         if let Some(body) = &body {
-            args.extend(["--body", body]);
+            args.extend(["--body".into(), body.clone()]);
         }
     }
-    finish(run(cwd, &args), "マージしました", "マージできません")
+    finish(run_owned(cwd, &args), "マージしました", "マージできません")
 }
 
 pub fn status(cwd: &Path, number: Option<u64>) -> Result<PrStatus, String> {
@@ -717,6 +751,18 @@ mod tests {
             "コメントを入力してください"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_args_put_optional_number_before_flags() {
+        assert_eq!(
+            merge_args(Some(42), MergeMethod::Squash, "abc"),
+            ["pr", "merge", "42", "--squash", "--match-head-commit", "abc"]
+        );
+        assert_eq!(
+            merge_args(None, MergeMethod::Merge, "def"),
+            ["pr", "merge", "--merge", "--match-head-commit", "def"]
+        );
     }
 
     #[test]

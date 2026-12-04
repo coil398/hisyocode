@@ -11,7 +11,7 @@ use gpui::{
 use hisyocode_core::agent::location::Location;
 use hisyocode_core::githost::GitHost;
 use hisyocode_core::github::{self, Comment, Data, IssueFilter, Pull, Query, Repository, Run};
-use hisyocode_core::pr_open::CheckState;
+use hisyocode_core::pr_open::{CheckState, MergeMethod, ReviewAction};
 use hisyocode_core::terminal::ProjectDirectory;
 
 use super::link_menu::{with_link_actions, LinkItem};
@@ -226,6 +226,9 @@ pub(super) struct GithubPanel {
     runs_on_branch: bool,
     pub(super) refresh_now: bool,
     rerun: Option<(Repository, u64)>,
+    merge: Option<(Repository, u64, MergeMethod, String)>,
+    merge_menu: bool,
+    reaction_menu: Option<String>,
     pub(super) editing: Option<&'static str>,
     drafts: HashMap<&'static str, String>,
     compose: Option<Compose>,
@@ -1132,6 +1135,54 @@ impl RootView {
         })
     }
 
+    fn ask_github_merge(
+        &mut self,
+        repo: Repository,
+        number: u64,
+        method: MergeMethod,
+        title: &str,
+        base: &str,
+        head: String,
+    ) {
+        let method_name = match method {
+            MergeMethod::Merge => "マージ",
+            MergeMethod::Squash => "スカッシュしてマージ",
+            MergeMethod::Rebase => "リベースしてマージ",
+        };
+        let short_head: String = head.chars().take(7).collect();
+        self.github.merge = Some((repo, number, method, head));
+        self.pending_confirm = Some(PendingConfirm {
+            command: "github.merge".into(),
+            title: "PR をマージ".into(),
+            detail: format!("PR #{number}「{title}」を {base} へ{method_name}\nHEAD {short_head}"),
+            thread_keys: Vec::new(),
+        });
+    }
+
+    pub(super) fn confirm_github_merge(&mut self) -> Result<(), String> {
+        let (repo, number, method, head) = self
+            .github
+            .merge
+            .take()
+            .ok_or("マージする PR がありません")?;
+        let cwd = repo.project.cwd.clone();
+        let strip_ai = self.fill.prefs.strip_ai_coauthors;
+        self.queue_remote(move || {
+            hisyocode_core::pr_open::merge_number(&cwd, number, method, &head, strip_ai)?;
+            Ok(Box::new(move |root| {
+                if let Some(cache) = root.github.cache.get_mut(&RepoKey::from(&repo)) {
+                    for query in [Query::Pulls, Query::Pull(number)] {
+                        if let Some(cached) = cache.get_mut(&query) {
+                            cached.refresh.started = None;
+                        }
+                    }
+                }
+                root.fill.note("マージしました");
+                Ok(())
+            }))
+        })
+    }
+
     pub(super) fn render_github_pr_status(
         &self,
         theme: Theme,
@@ -1293,6 +1344,87 @@ impl RootView {
                                 .child(format!("{count} 件")),
                         )
                     })
+                })
+                .when(pull_tab.is_some_and(|(number, _)| {
+                    repo.host == GitHost::GitHub
+                        && state.cached(&Query::Pull(number)).and_then(|cached| cached.data.as_ref()).is_some_and(|data| {
+                            matches!(data, Data::Pull(detail) if detail.pull.state.eq_ignore_ascii_case("OPEN") || detail.pull.state.is_empty())
+                        })
+                }), |bar| {
+                    let (number, _) = pull_tab.expect("pull tab was checked");
+                    let Some(Cached { data: Some(Data::Pull(pull)), .. }) = state.cached(&Query::Pull(number)) else {
+                        return bar;
+                    };
+                    let cwd = repo.project.cwd.clone();
+                    let approve = icon_label_button(
+                        "github-pr-approve",
+                        "承認",
+                        Icon::Check,
+                        ButtonVariant::Secondary,
+                        None,
+                        theme,
+                    )
+                    .debug_selector(|| "github-pr-approve".into())
+                    .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                        let cwd = cwd.clone();
+                        root.run_github(
+                            move || hisyocode_core::pr_open::review_number(&cwd, number, ReviewAction::Approve, ""),
+                            |root, _| {
+                                root.fill.note("承認しました");
+                                root.github.refresh_now = true;
+                            },
+                            cx,
+                        );
+                    }));
+                    let merge_open = state.merge_menu;
+                    let merge_repo = repo.clone();
+                    let head_ref_oid = pull.head_ref_oid.clone();
+                    let title = pull.pull.title.clone();
+                    let base = pull.pull.base_ref_name.clone();
+                    let menu = icon_label_button(
+                        "github-pr-merge",
+                        "マージ",
+                        Icon::GitMerge,
+                        ButtonVariant::Primary,
+                        None,
+                        theme,
+                    )
+                        .child(ui::icon(Icon::ChevronDown, px(14.), theme.fg[1]))
+                        .debug_selector(|| "github-pr-merge".into())
+                        .relative()
+                        .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
+                            root.github.merge_menu = !root.github.merge_menu;
+                            cx.notify();
+                        }));
+                    let methods = [
+                        (MergeMethod::Merge, "マージ"),
+                        (MergeMethod::Squash, "スカッシュしてマージ"),
+                        (MergeMethod::Rebase, "リベースしてマージ"),
+                    ];
+                    let menu = menu.when(merge_open, |menu| menu.child(ui::trigger_popover(
+                        gpui::Corner::TopRight,
+                        ui::popover_surface(theme).id("github-pr-merge-menu")
+                            .w(theme::MENU_W_MIN).p(theme::SP_1).flex().flex_col()
+                            .children(methods.into_iter().map(|(method, label)| {
+                                let repo = merge_repo.clone();
+                                let head = head_ref_oid.clone();
+                                let title = title.clone();
+                                let base = base.clone();
+                                ui::menu_row(gpui::SharedString::from(format!("github-pr-merge-method-{label}")), None, label, false, true, theme)
+                                    .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                                        cx.stop_propagation();
+                                        root.github.merge_menu = false;
+                                        if head.is_empty() {
+                                            root.last_error = Some("PR の HEAD を確認できません".into());
+                                        } else {
+                                            root.ask_github_merge(repo.clone(), number, method, &title, &base, head.clone());
+                                        }
+                                        cx.notify();
+                                    }))
+                            })),
+                        None,
+                    )));
+                    bar.child(approve).child(menu)
                 })
                 .child(
                     icon_label_button(
@@ -1953,7 +2085,7 @@ impl RootView {
                     .when_some(description, |panel, content| {
                         panel.child(content).child(div().h(px(1.)).bg(rgb(theme.line)))
                     })
-                    .child(render_activity(detail, repo, &self.github.avatars, self.sidebar.now_ms, theme, is_github.then_some(&mut *cx)))
+                    .child(render_activity(detail, repo, &self.github.avatars, self.sidebar.now_ms, theme, self.github.reaction_menu.as_deref(), is_github.then_some(&mut *cx)))
                     .when_some(detail.inline.as_ref(), |panel, result| match result {
                         Ok(_) => panel,
                         Err(error) => {
@@ -3769,7 +3901,7 @@ fn comments_with_avatars(
         .pt(theme::SP_2)
         .child(activity_heading(section, comments.len(), theme))
         .children(comments.iter().enumerate().map(|(index, comment)| {
-            comment_card(section, index, comment, host, avatars, now_ms, theme, react.as_deref_mut())
+            comment_card(section, index, comment, host, avatars, now_ms, theme, None, react.as_deref_mut())
         }))
 }
 
@@ -3779,6 +3911,7 @@ fn render_activity(
     avatars: &HashMap<String, Avatar>,
     now_ms: u64,
     theme: Theme,
+    reaction_menu: Option<&str>,
     mut react: Option<&mut Context<RootView>>,
 ) -> Div {
     let items = activity(detail);
@@ -3824,7 +3957,7 @@ fn render_activity(
             Activity::Comment(comment) => {
                 let current = comment_index;
                 comment_index += 1;
-                comment_card("アクティビティ", current, comment, host, avatars, now_ms, theme, react.as_deref_mut())
+                comment_card("アクティビティ", current, comment, host, avatars, now_ms, theme, reaction_menu, react.as_deref_mut())
             }
         }))
 }
@@ -3846,6 +3979,7 @@ fn comment_card(
     avatars: &HashMap<String, Avatar>,
     now_ms: u64,
     theme: Theme,
+    reaction_menu: Option<&str>,
     mut react: Option<&mut Context<RootView>>,
 ) -> gpui::Stateful<Div> {
     let author = user(comment.author.as_ref());
@@ -3878,23 +4012,77 @@ fn comment_card(
                 &comment.body, theme, &format!("github-comment-body-{section}-{index}"),
             ))
         ))
-        .when_some(comment.reaction_id().map(str::to_owned).zip(react.as_deref_mut()), |card, (subject, cx)| {
-            card.child(actions().px(theme::SP_3).pb(theme::SP_2).children(
-                [
-                    (github::Reaction::ThumbsUp, "賛成"),
-                    (github::Reaction::Heart, "ハート"),
-                    (github::Reaction::Hooray, "喜び"),
-                    (github::Reaction::Eyes, "確認"),
-                ].map(|(reaction, label)| {
+        .when(comment.reaction_groups.iter().any(|group| group.users.total_count > 0) || (comment.reaction_id().is_some() && react.is_some()), |card| {
+            let subject = comment.reaction_id().map(str::to_owned);
+            let key = format!("{section}-{index}");
+            let menu_open = reaction_menu == Some(key.as_str());
+            let mut row = div().flex().items_center().gap(theme::SP_1).px(theme::SP_3).pb(theme::SP_2);
+            for group in comment.reaction_groups.iter().filter(|group| group.users.total_count > 0) {
+                let content = group.content.as_str();
+                let reaction = github::Reaction::from_api(content);
+                let emoji = reaction.map_or_else(|| match content {
+                    "LAUGH" => "😄",
+                    "ROCKET" => "🚀",
+                    "THUMBS_DOWN" => "👎",
+                    "CONFUSED" => "😕",
+                    _ => "",
+                }, github::Reaction::emoji);
+                let id = format!("github-react-{section}-{index}-{content}");
+                let pill = div().id(gpui::SharedString::from(id.clone()))
+                    .flex().items_center().gap(theme::SP_1).rounded(theme::R_FULL)
+                    .border_1().border_color(rgb(theme.line)).px(theme::SP_1_5)
+                    .text_size(theme::TEXT_MICRO).text_color(rgb(theme.fg[1]))
+                    .debug_selector(move || id.clone())
+                    .child(emoji.to_owned()).child(group.users.total_count.to_string());
+                row = if let (Some(reaction), Some(subject), Some(cx)) = (reaction, subject.as_ref(), react.as_deref_mut()) {
                     let subject = subject.clone();
-                    ui::compact_button(
-                        gpui::SharedString::from(format!("github-react-{section}-{index}-{label}")),
-                        label, ButtonVariant::Ghost, false, true, theme,
-                    ).on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
-                        root.react_to(subject.clone(), reaction, cx);
-                    }))
-                }),
-            ))
+                    row.child(pill.cursor_pointer().hover(|pill| pill.bg(rgb(theme.bg[2])))
+                        .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                            root.react_to(subject.clone(), reaction, cx);
+                        })))
+                } else {
+                    row.child(pill)
+                };
+            }
+            if let (Some(subject), Some(cx)) = (subject, react.as_deref_mut()) {
+                let menu_button = ui::icon_button(
+                    gpui::SharedString::from(format!("github-react-add-{section}-{index}")),
+                    Icon::SmilePlus,
+                    "リアクション",
+                    ButtonVariant::Ghost,
+                    false,
+                    true,
+                    theme,
+                ).debug_selector(|| format!("github-react-add-{section}-{index}"))
+                    .relative()
+                    .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                        let menu_key = key.clone();
+                        root.github.reaction_menu = (root.github.reaction_menu.as_deref() != Some(menu_key.as_str())).then_some(menu_key);
+                        cx.notify();
+                    }));
+                let menu_button = menu_button.when(menu_open, |button| button.child(ui::trigger_popover(
+                    gpui::Corner::TopRight,
+                    ui::popover_surface(theme).id(gpui::SharedString::from(format!("github-react-menu-{section}-{index}")))
+                        .p(theme::SP_1).flex().items_center().gap(theme::SP_1)
+                        .children(github::Reaction::ALL.into_iter().enumerate().map(|(n, reaction)| {
+                            let subject = subject.clone();
+                            let id = format!("github-react-menu-{section}-{index}-{n}");
+                            let emoji = reaction.emoji();
+                            div().id(gpui::SharedString::from(id.clone())).debug_selector(move || id.clone())
+                                .cursor_pointer().rounded(theme::R_SM).px(theme::SP_1_5).py(theme::SP_1)
+                                .text_size(theme::TEXT_SM).hover(|item| item.bg(rgb(theme.bg[2])))
+                                .child(emoji.to_owned())
+                                .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    root.github.reaction_menu = None;
+                                    root.react_to(subject.clone(), reaction, cx);
+                                }))
+                        })),
+                    None,
+                )));
+                row = row.child(menu_button);
+            }
+            card.child(row)
         })
 }
 
@@ -3945,6 +4133,7 @@ mod tests {
                 is_cross_repository: false, is_draft: false, updated_at: String::new(),
                 additions: 0, deletions: 0, changed_files: 0, base_ref_name: String::new(), state: String::new(),
             },
+            head_ref_oid: String::new(),
             body: String::new(),
             comments: vec![Comment { created_at: Some("2026-01-01T12:00:00Z".into()), ..Default::default() }],
             reviews: Vec::new(),
@@ -4606,8 +4795,15 @@ mod tests {
                     },
                     data: Some(Data::Pull(github::PullDetail {
                         pull: sample_pr(),
+                        head_ref_oid: "0123456789abcdef".into(),
                         body: "## PR 本文\n\n**[`foo`](https://example.com)**".into(),
-                        comments: vec![sample_comment("コメント", None)],
+                        comments: vec![Comment {
+                            reaction_groups: vec![github::ReactionGroup {
+                                content: "THUMBS_UP".into(),
+                                users: github::ReactionUsers { total_count: 2 },
+                            }],
+                            ..sample_comment("コメント", None)
+                        }],
                         reviews: vec![sample_comment("レビュー", None)],
                         created_at: "2026-01-01T00:00:00Z".into(),
                         labels: Vec::new(),
@@ -4640,6 +4836,9 @@ mod tests {
             if width == 1400. {
                 assert!(cx.debug_bounds("github-pr-tab-files").is_some());
                 assert!(cx.debug_bounds("github-activity-created").is_some());
+                assert!(cx.debug_bounds("github-pr-approve").is_some());
+                assert!(cx.debug_bounds("github-pr-merge").is_some());
+                assert!(cx.debug_bounds("github-react-アクティビティ-0-THUMBS_UP").is_some());
             }
         }
 

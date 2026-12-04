@@ -194,6 +194,7 @@ fn gitea(service: &Service, authority: &str, path: &str, query: &Query) -> Resul
             }
             Data::Pull(PullDetail {
                 pull,
+                head_ref_oid: sha,
                 body: text(&value["body"]),
                 comments: list(get_json(service, &format!("{api}/issues/{n}/comments"))?).iter().map(gitea_comment).collect(),
                 reviews: list(get_json(service, &format!("{api}/pulls/{n}/reviews"))?)
@@ -357,6 +358,7 @@ fn bitbucket(path: &str, query: &Query) -> Result<Data, String> {
                 .partition(|comment| comment.path.is_some());
             Data::Pull(PullDetail {
                 pull,
+                head_ref_oid: String::new(),
                 body: text(&value["description"]),
                 comments,
                 reviews: Vec::new(),
