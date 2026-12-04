@@ -35,6 +35,7 @@ pub(crate) use crate::ui::toggle_switch;
 
 const DEFAULT_PORT: u16 = 17_475;
 const LISTEN_WAIT: Duration = Duration::from_secs(5);
+const LISTEN_RETRY_DELAY: Duration = if cfg!(test) { Duration::ZERO } else { Duration::from_secs(5) };
 
 struct Server {
     stop: Arc<AtomicBool>,
@@ -42,6 +43,7 @@ struct Server {
     share_codes: Option<hisyocode_server::ws::RelayClaimer<OsIssuer, CoreBackend>>,
     serve: Arc<ServeProcess>,
     https_origin: Option<String>,
+    _supervisor: Option<Supervisor>,
 }
 
 impl Server {
@@ -109,6 +111,8 @@ enum ServerTransition {
     Starting {
         stop: Arc<AtomicBool>,
         serve: Arc<ServeProcess>,
+        retry_supervisor: Supervisor,
+        port: u16,
         result: mpsc::Receiver<Result<StartedServer, String>>,
     },
     Stopping(mpsc::Receiver<()>),
@@ -146,6 +150,7 @@ pub struct Settings {
     compaction_details: bool,
     connection: ConnectionPreferences,
     restart_after_stop: Option<Supervisor>,
+    listen_retry: Option<(Instant, Supervisor, u16)>,
     link_url: Option<String>,
     port: Option<u16>,
     pub error: Option<String>,
@@ -262,6 +267,7 @@ impl Settings {
             compaction_details: false,
             connection,
             restart_after_stop: None,
+            listen_retry: None,
             link_url: None,
             port: None,
             error: None,
@@ -475,6 +481,7 @@ impl Settings {
             return Ok(());
         }
         let pairing_file = self.pairing_file.clone();
+        let worker_supervisor = supervisor.handle();
         let auth = self.mcp.auth.clone();
         let phone_sidebar = self.phone_sidebar.clone();
         let lan = self.lan;
@@ -500,7 +507,7 @@ impl Settings {
                         .map(|(_, tailnet)| tailnet.origin);
                     auth.set_https_origin(origin);
                 }
-                let mut started = start_server(bind, pairing_file, supervisor, auth, worker_stop.clone(),
+                let mut started = start_server(bind, pairing_file, worker_supervisor, auth, worker_stop.clone(),
                     worker_serve.clone(), lan, ips, selected, phone_sidebar)?;
                 if !cfg!(test) && lan && is_tailscale_ip(&started.ips[selected]) {
                     let outcome = if started.loopback {
@@ -522,7 +529,7 @@ impl Settings {
         self.listen_error = None;
         self.phone_error = None;
         self.status = "起動中…".into();
-        self.server_transition = Some(ServerTransition::Starting { stop, serve, result });
+        self.server_transition = Some(ServerTransition::Starting { stop, serve, retry_supervisor: supervisor, port, result });
         Ok(())
     }
 
@@ -540,6 +547,7 @@ impl Settings {
     }
 
     fn apply_started(&mut self, started: StartedServer) {
+        self.listen_retry = None;
         if started.loopback {
             self.offer_own_mcp(started.port);
         }
@@ -594,11 +602,11 @@ impl Settings {
 
     pub(crate) fn poll_server(&mut self) -> bool {
         match self.server_transition.take() {
-            Some(ServerTransition::Starting { stop, serve, result }) => {
+            Some(ServerTransition::Starting { stop, serve, retry_supervisor, port, result }) => {
                 let outcome = match result.try_recv() {
                     Ok(outcome) => outcome,
                     Err(mpsc::TryRecvError::Empty) => {
-                        self.server_transition = Some(ServerTransition::Starting { stop, serve, result });
+                        self.server_transition = Some(ServerTransition::Starting { stop, serve, retry_supervisor, port, result });
                         return false;
                     }
                     Err(mpsc::TryRecvError::Disconnected) => Err("接続サーバーを起動できませんでした".into()),
@@ -616,9 +624,15 @@ impl Settings {
                     }
                 } else {
                     match outcome {
-                        Ok(started) => self.apply_started(started),
+                        Ok(mut started) => {
+                            started.server._supervisor = Some(retry_supervisor);
+                            self.apply_started(started);
+                        }
                         Err(error) => {
                             self.status = "停止中".into();
+                            if error == port_in_use_message(port) {
+                                self.listen_retry = Some((Instant::now() + LISTEN_RETRY_DELAY, retry_supervisor, port));
+                            }
                             self.fail_listen(error);
                         }
                     }
@@ -634,6 +648,15 @@ impl Settings {
                 true
             }
             None => {
+                if self.server.is_none() {
+                    if self.listen_retry.as_ref().is_some_and(|(at, _, _)| Instant::now() >= *at) {
+                        let (_, supervisor, port) = self.listen_retry.take().unwrap();
+                        if let Err(error) = self.start_with_port(supervisor, port) {
+                            self.fail_listen(error);
+                        }
+                        return true;
+                    }
+                }
                 let Some(server) = &mut self.server else { return false };
                 if server.https_origin.is_some() && !server.serve.running() {
                     server.https_origin = None;
@@ -674,6 +697,7 @@ impl Settings {
     }
 
     pub(crate) fn stop_background(&mut self) {
+        self.listen_retry = None;
         self.restart_after_stop = None;
         self.phone_requested = false;
         self.stop_listener();
@@ -690,6 +714,7 @@ impl Settings {
     }
 
     fn stop_listener(&mut self) {
+        self.listen_retry = None;
         self.clear_share();
         if let Some(ServerTransition::Starting { stop, serve, .. }) = &self.server_transition {
             stop.store(true, Ordering::SeqCst);
@@ -701,6 +726,7 @@ impl Settings {
     }
 
     pub fn stop(&mut self) -> Result<(), String> {
+        self.listen_retry = None;
         if self.server_transition.is_some() {
             self.stop_background();
             return Ok(());
@@ -870,6 +896,10 @@ fn serve_port_in_use(config: &serde_json::Value, host_port: &str) -> bool {
         })
 }
 
+fn port_in_use_message(port: impl std::fmt::Display) -> String {
+    format!("ポート {port} は使用中です")
+}
+
 fn start_server(
     bind: String, pairing_file: PathBuf, supervisor: Supervisor,
     auth: hisyocode_server::mcp_auth::Authorization, stop: Arc<AtomicBool>,
@@ -900,7 +930,7 @@ fn start_server(
         if let Err(error) = outcome {
             hisyocode_core::dlog::err("connection.listen", error);
             let message = if error == "bind failed" {
-                format!("ポート {} は使用中です", bind.rsplit(':').next().unwrap_or("?"))
+                port_in_use_message(bind.rsplit(':').next().unwrap_or("?"))
             } else if error == "refused address" {
                 "選んだ IP が使えません".to_string()
             } else {
@@ -909,21 +939,19 @@ fn start_server(
             let _ = tx.send(Err(message));
         }
     });
-    let mut server = Server { stop, thread: Some(thread), share_codes: None, serve, https_origin: None };
     match listening.recv_timeout(LISTEN_WAIT) {
         Ok(Ok((addr, codes, loopback))) => {
+            let mut server = Server { stop, thread: Some(thread), share_codes: None, serve, https_origin: None, _supervisor: None };
             server.share_codes = Some(codes);
             Ok(StartedServer { server, addr: addr.to_string(), port: addr.port(), ips, selected_lan, loopback })
         }
         Ok(Err(error)) => {
-            if let Some(thread) = server.thread.take() {
-                let _ = thread.join();
-            }
-            server.serve.stop();
+            let _ = thread.join();
+            serve.stop();
             Err(error)
         }
         Err(_) => {
-            server.shutdown();
+            Server { stop, thread: Some(thread), share_codes: None, serve, https_origin: None, _supervisor: None }.shutdown();
             Err("接続サーバーを起動できませんでした".into())
         }
     }
@@ -4086,6 +4114,42 @@ mod tests {
         drop(occupied);
     }
 
+    #[test]
+    fn retries_listen_after_port_becomes_available_and_stop_clears_retry() {
+        let temp = tempfile::tempdir().unwrap();
+        let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = occupied.local_addr().unwrap().port();
+        let mut settings = Settings::with_pairing_file(temp.path().join("pairing"));
+        settings.lan = false;
+        settings.start_with_port(Supervisor::new(vec![]), port).unwrap();
+
+        let deadline = Instant::now() + LISTEN_WAIT;
+        while settings.server_transition.is_some() {
+            settings.poll_server();
+            assert!(Instant::now() < deadline, "bind failure did not reach settings");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(settings.listen_error.as_deref(), Some(port_in_use_message(port).as_str()));
+        assert!(settings.listen_retry.is_some());
+
+        drop(occupied);
+        settings.listen_retry.as_mut().unwrap().0 = Instant::now() - Duration::from_millis(1);
+        let deadline = Instant::now() + LISTEN_WAIT;
+        while !settings.is_running() {
+            settings.poll_server();
+            assert!(Instant::now() < deadline, "available port was not retried");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(settings.listen_port(), Some(port));
+        assert!(settings.listen_retry.is_none());
+
+        settings.stop().unwrap();
+        assert!(settings.listen_retry.is_none());
+        settings.poll_server();
+        assert!(!settings.is_running());
+        assert!(settings.server_transition.is_none());
+    }
+
     #[gpui::test]
     fn settings_qr_drops_a_finished_load_for_a_replaced_url(cx: &mut gpui::TestAppContext) {
         let temp = tempfile::tempdir().unwrap();
@@ -4630,7 +4694,7 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = Arc::clone(&stop);
         let thread = std::thread::spawn(move || while !thread_stop.load(Ordering::SeqCst) { std::thread::yield_now(); });
-        s.server = Some(Server { stop, thread: Some(thread), share_codes: None, serve: Arc::default(), https_origin: None });
+        s.server = Some(Server { stop, thread: Some(thread), share_codes: None, serve: Arc::default(), https_origin: None, _supervisor: None });
         s.select_lan(1, Supervisor::new(vec![]));
         assert_eq!(s.selected_lan, 1);
         assert!(matches!(s.server_transition, Some(ServerTransition::Stopping(_))));
@@ -4656,11 +4720,11 @@ mod tests {
         let mut settings = Settings::with_pairing_file(temp.path().join("pairing"));
         let stop = Arc::new(AtomicBool::new(false));
         let (started, result) = mpsc::channel();
-        settings.server_transition = Some(ServerTransition::Starting { stop: stop.clone(), serve: Arc::default(), result });
+        settings.server_transition = Some(ServerTransition::Starting { stop: stop.clone(), serve: Arc::default(), retry_supervisor: Supervisor::new(vec![]), port: 17475, result });
         settings.stop_background();
         assert!(stop.load(Ordering::SeqCst));
         started.send(Ok(StartedServer {
-            server: Server { stop, thread: None, share_codes: None, serve: Arc::default(), https_origin: None },
+            server: Server { stop, thread: None, share_codes: None, serve: Arc::default(), https_origin: None, _supervisor: None },
             addr: "127.0.0.1:17475".into(),
             port: 17475,
             ips: Vec::new(),

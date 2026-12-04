@@ -668,9 +668,13 @@ fn append_turn_item<E: ParentElement>(
                     .when(expanded, |note| note.child(div().pl_4().text_color(rgb(theme.fg[1]))
                         .child(stacked_text(decoded, theme, find_query)))));
             }
+            if mine && !pending && text.trim().is_empty() && attachments.is_empty() {
+                return body;
+            }
             let preview = message.is_none().then(|| crate::transcript_cache::plain_preview(text)).flatten();
             let message = message.or(preview.as_ref());
-            let short = attachments.len() <= 1 && message.is_some_and(|message| message.short);
+            let short = attachments.len() <= 1 && (message.is_some_and(|message| message.short)
+                || (mine && text.trim().is_empty()));
             // 会話を巻き戻す公式の手順があるプロバイダーだけ「ここから編集」を出す。
             let editable = mine && !pending && !session.id.0.starts_with('@')
                 && hisyocode_core::rollback::official_method(runtime_name(&session.agent)).is_some();
@@ -2556,5 +2560,22 @@ mod tool_filter_tests {
     fn reasoning_heading_uses_the_turn_status() {
         assert_eq!(reasoning_block_heading(true), "考え中");
         assert_eq!(reasoning_block_heading(false), "思考");
+    }
+
+    #[gpui::test]
+    fn empty_user_message_has_no_bubble_but_nonempty_message_does(cx: &mut gpui::TestAppContext) {
+        for (text, expected) in [(String::new(), false), ("そっちでやれよ".into(), true)] {
+            let (view, cx) = cx.add_window_view(move |_, _| {
+                let mut session = crate::root::test_session("empty-user-message", "会話", TurnStatus::Completed);
+                session.turns[0].items = vec![TurnItem::UserMessage { text }];
+                let mut root = crate::root::RootView::with_sessions(vec![session]);
+                root.list.select(0);
+                root
+            });
+            cx.simulate_resize(gpui::size(gpui::px(960.), gpui::px(720.)));
+            cx.update(crate::ui_diagnostics::draw_for_bounds);
+            assert_eq!(cx.debug_bounds("user-message-bubble").is_some(), expected);
+            drop(view);
+        }
     }
 }

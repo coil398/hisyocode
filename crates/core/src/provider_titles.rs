@@ -194,8 +194,10 @@ fn opencode_storage_title(data: &Path, id: &str) -> Option<String> {
         .ok()?
         .filter_map(Result::ok)
         .find_map(|project| {
-            let record: Value =
-                serde_json::from_reader(File::open(project.path().join(&file)).ok()?).ok()?;
+            let record: Value = serde_json::from_reader(BufReader::new(
+                File::open(project.path().join(&file)).ok()?,
+            ))
+            .ok()?;
             (record["id"].as_str() == Some(id)).then_some(())?;
             record["title"]
                 .as_str()
@@ -287,8 +289,10 @@ fn claude_desktop_title(home: &Path, id: &str) -> Option<String> {
                         })
                 })
                 .find_map(|entry| {
-                    let record: Value =
-                        serde_json::from_reader(File::open(entry.path()).ok()?).ok()?;
+                    let record: Value = serde_json::from_reader(BufReader::new(
+                        File::open(entry.path()).ok()?,
+                    ))
+                    .ok()?;
                     (record["cliSessionId"].as_str() == Some(id)
                         || record["sessionId"].as_str() == Some(id))
                     .then(|| record["title"].as_str().and_then(usable).map(str::to_owned))
@@ -298,8 +302,10 @@ fn claude_desktop_title(home: &Path, id: &str) -> Option<String> {
 }
 
 fn grok_title(dir: &Path) -> Option<String> {
-    let summary: Value =
-        serde_json::from_reader(File::open(dir.join("summary.json")).ok()?).ok()?;
+    let summary: Value = serde_json::from_reader(BufReader::new(
+        File::open(dir.join("summary.json")).ok()?,
+    ))
+    .ok()?;
     grok_summary_title(&summary).map(str::to_owned)
 }
 
