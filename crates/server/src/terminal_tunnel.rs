@@ -189,6 +189,18 @@ pub(crate) fn serve<S: Read + Write>(
             }
             socket.send(Message::binary(bytes)).map_err(socket_error)?;
         } else if shell.exit_code()?.is_some() {
+            // 空の読み出しの後に書いて終了した分を送ってから閉じる。
+            let mut rest = Vec::new();
+            loop {
+                let next = shell.read()?;
+                if next.is_empty() {
+                    break;
+                }
+                rest.extend(next);
+            }
+            if !rest.is_empty() {
+                socket.send(Message::binary(rest)).map_err(socket_error)?;
+            }
             socket
                 .close(Some(CloseFrame {
                     code: CloseCode::Normal,

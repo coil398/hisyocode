@@ -151,6 +151,9 @@ impl Phone {
                 shell.version += 1;
             }
             if shell.term.exit_code()?.is_some() {
+                while shell.term.poll_changed()? {
+                    shell.version += 1;
+                }
                 shell.term.finish_with_error("ターミナルを終了しました");
                 shell.version += 1;
             }

@@ -299,6 +299,11 @@ impl Worker {
                     if drained && backend.running() {
                         match backend.exit_code() {
                             Ok(Some(code)) => {
+                                // 空の読み出しの後に書いて終了した分を、閉じる前に読み切る。
+                                while matches!(backend.poll(), Ok(true)) {
+                                    view.dirty = true;
+                                    save_dirty = true;
+                                }
                                 if let Backend::Project(terminal) = &mut backend {
                                     terminal.announce_exit(code);
                                     view.dirty = true;
