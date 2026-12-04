@@ -2,7 +2,7 @@ use serde::{de::DeserializeOwned, Deserialize};
 
 use super::{
     cli_output, Comment, Data, Issue, IssueDetail, IssueFilter, Label, Pull, PullDetail, Query,
-    Repository, User, GITHUB_ACTIONS_ONLY,
+    Repository, Reviewer, User, GITHUB_ACTIONS_ONLY,
 };
 use crate::{agent::location::HostOs, githost, project_git, terminal::ProjectDirectory};
 
@@ -86,6 +86,12 @@ struct MergeRequest {
     target_branch: String,
     #[serde(default)]
     state: String,
+    #[serde(default)]
+    created_at: String,
+    #[serde(default)]
+    labels: Vec<String>,
+    #[serde(default)]
+    reviewers: Vec<Author>,
 }
 
 impl From<MergeRequest> for Pull {
@@ -257,6 +263,15 @@ fn read_project(
         Query::Pull(number) => {
             let endpoint = format!("{project}/merge_requests/{number}");
             let mut mr: MergeRequest = json(&api(&endpoint, &[], false)?)?;
+            let created_at = mr.created_at.clone();
+            let labels = mr.labels.iter().cloned().map(|name| Label { name }).collect();
+            let review_requests = mr
+                .reviewers
+                .iter()
+                .map(|reviewer| Reviewer {
+                    login: reviewer.username.clone(),
+                })
+                .collect();
             Data::Pull(PullDetail {
                 body: mr.description.take().unwrap_or_default(),
                 pull: mr.into(),
@@ -266,6 +281,11 @@ fn read_project(
                     true,
                 )?)?,
                 reviews: Vec::new(),
+                created_at,
+                labels,
+                review_requests,
+                latest_reviews: Vec::new(),
+                commits: Vec::new(),
                 inline: None,
             })
         }

@@ -218,6 +218,7 @@ impl RootView {
         let events = ui::segment_control("github-review-events", theme);
         div()
             .w_full()
+            .max_w(theme::CHAT_W + px(260.))
             .flex()
             .flex_col()
             .gap(theme::SP_3)
@@ -226,14 +227,7 @@ impl RootView {
             .child(
                 actions()
                     .items_center()
-                    .child(ui::section_heading("差分", theme))
                     .child(message(&format!("{} ファイル", files.len()), theme))
-                    .child(
-                        ui::compact_button("github-diff-back", "PR に戻る", ButtonVariant::Ghost, false, true, theme)
-                            .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
-                                root.show_github_detail(Query::Pull(number), cx);
-                            })),
-                    )
                     .when(only.is_some(), |bar| {
                         bar.child(
                             ui::compact_button("github-diff-all", "すべてのファイル", ButtonVariant::Secondary, false, true, theme)

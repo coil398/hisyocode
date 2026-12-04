@@ -1,9 +1,11 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{
-    div, px, rgb, AnyElement, ClickEvent, Context, Div, FontWeight, InteractiveText, MouseButton,
+    div, img, px, rgb, AnyElement, ClickEvent, Context, Div, FontWeight, InteractiveText, MouseButton,
     MouseDownEvent, ScrollHandle,
 };
 use hisyocode_core::agent::location::Location;
@@ -27,6 +29,122 @@ const REPOSITORY_INTERVAL: Duration = Duration::from_secs(15);
 const CACHE_ENTRIES: usize = 64;
 
 const JOB_LOG_PAGE_SIZE: usize = 80;
+
+#[derive(Clone, Debug)]
+pub(super) enum Avatar {
+    Loading,
+    Ready(PathBuf),
+    Failed,
+}
+
+enum Activity<'a> {
+    Created,
+    Commit(&'a github::Commit),
+    Comment(&'a Comment),
+}
+
+fn activity(detail: &github::PullDetail) -> Vec<Activity<'_>> {
+    let mut items = Vec::new();
+    if !detail.created_at.is_empty() {
+        items.push(Activity::Created);
+    }
+    items.extend(detail.commits.iter().map(Activity::Commit));
+    items.extend(detail.comments.iter().map(Activity::Comment));
+    items.extend(detail.reviews.iter().map(Activity::Comment));
+    if let Some(Ok(inline)) = &detail.inline {
+        items.extend(inline.iter().map(Activity::Comment));
+    }
+    items.sort_by(|left, right| {
+        let time = |item: &Activity<'_>| -> Option<String> {
+            match item {
+                Activity::Created => (!detail.created_at.is_empty()).then(|| detail.created_at.clone()),
+                Activity::Commit(commit) => (!commit.committed_date.is_empty()).then(|| commit.committed_date.clone()),
+                Activity::Comment(comment) => comment.created_at.as_deref().filter(|at| !at.is_empty()).map(str::to_owned),
+            }
+        };
+        time(left).cmp(&time(right))
+    });
+    items
+}
+
+fn avatar_logins(data: &Data) -> Vec<String> {
+    let mut logins = HashSet::new();
+    match data {
+        Data::Pull(detail) => {
+            if let Some(author) = &detail.pull.author { logins.insert(author.login.clone()); }
+            for comment in detail.comments.iter().chain(&detail.reviews).chain(detail.inline.iter().flat_map(|result| result.iter().flatten())) {
+                if let Some(author) = &comment.author { logins.insert(author.login.clone()); }
+            }
+            for review in &detail.latest_reviews {
+                if let Some(author) = &review.author { logins.insert(author.login.clone()); }
+            }
+            logins.extend(detail.review_requests.iter().map(|request| request.login.clone()));
+            logins.extend(detail.commits.iter().flat_map(|commit| commit.authors.iter().map(|author| author.login.clone())));
+        }
+        Data::Issue(detail) => {
+            if let Some(author) = &detail.author { logins.insert(author.login.clone()); }
+            logins.extend(detail.comments.iter().filter_map(|comment| comment.author.as_ref().map(|author| author.login.clone())));
+        }
+        _ => return Vec::new(),
+    }
+    logins.into_iter().filter(|login| !login.is_empty()).collect()
+}
+
+fn avatar_cache_dir() -> PathBuf {
+    hisyocode_core::dlog::dir()
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .join("cache/avatars")
+}
+
+fn fetch_avatar(host: &str, login: &str, path: &std::path::Path) -> Result<PathBuf, String> {
+    let result = (|| {
+        let client = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .map_err(|error| error.to_string())?;
+        let response = client
+            .get(format!("https://{host}/{login}.png?size=64"))
+            .send()
+            .and_then(reqwest::blocking::Response::error_for_status)
+            .map_err(|error| error.to_string())?;
+        let bytes = response.bytes().map_err(|error| error.to_string())?;
+        if bytes.is_empty() {
+            return Err("empty response body".into());
+        }
+        let parent = path.parent().ok_or_else(|| "cache path has no parent".to_owned())?;
+        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        let part = path.with_file_name(format!("{login}.png.part"));
+        fs::write(&part, &bytes).map_err(|error| error.to_string())?;
+        fs::rename(&part, path).map_err(|error| error.to_string())?;
+        Ok(path.to_path_buf())
+    })();
+    if let Err(error) = &result {
+        hisyocode_core::dlog::err("github.avatar", &format!("login={login} error={error}"));
+    }
+    result
+}
+
+fn avatar(login: &str, size: gpui::Pixels, state: Option<&Avatar>, theme: Theme) -> AnyElement {
+    match state {
+        Some(Avatar::Ready(path)) => img(path.clone())
+            .size(size)
+            .rounded_full()
+            .object_fit(gpui::ObjectFit::Cover)
+            .into_any_element(),
+        _ => div()
+            .size(size)
+            .rounded_full()
+            .bg(rgb(theme.bg[2]))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(theme::TEXT_MICRO)
+            .text_color(rgb(theme.fg[1]))
+            .child(login.chars().next().map_or(' ', |letter| letter.to_ascii_uppercase()).to_string())
+            .into_any_element(),
+    }
+}
 
 struct SelectedJob {
     id: u64,
@@ -97,6 +215,7 @@ pub(super) struct GithubPanel {
     discovery: Refresh,
     repository: Option<Result<Repository, String>>,
     cache: HashMap<RepoKey, HashMap<Query, Cached>>,
+    avatars: HashMap<String, Avatar>,
     tab: Option<PanelTab>,
     shown: Option<Query>,
     pub(super) detail: Option<Query>,
@@ -137,6 +256,30 @@ impl Compose {
 }
 
 impl GithubPanel {
+    fn fetch_avatars(&mut self, host: &str, logins: Vec<String>, cx: &mut Context<RootView>) {
+        for login in logins {
+            let key = format!("{host}/{login}");
+            if self.avatars.contains_key(&key) { continue; }
+            let path = avatar_cache_dir().join(host).join(format!("{login}.png"));
+            if path.is_file() {
+                self.avatars.insert(key, Avatar::Ready(path));
+                continue;
+            }
+            self.avatars.insert(key.clone(), Avatar::Loading);
+            let host = host.to_owned();
+            let request_login = login.clone();
+            cx.spawn(async move |view, cx| {
+                let result = cx.background_executor().spawn(async move {
+                    fetch_avatar(&host, &request_login, &path)
+                }).await;
+                let _ = view.update(cx, |root, cx| {
+                    root.github.avatars.insert(key, result.map_or(Avatar::Failed, Avatar::Ready));
+                    cx.notify();
+                });
+            }).detach();
+        }
+    }
+
     pub(super) fn draft(&self, key: &'static str) -> &str {
         self.drafts.get(key).map_or("", String::as_str)
     }
@@ -428,6 +571,11 @@ impl RootView {
         let previous_error = cached.error.take();
         let target = repo.clone();
         let request = query.clone();
+        let avatar_host = if repo.host == GitHost::GitHub {
+            repo.slug.split_once('/').map(|(host, _)| host.to_owned())
+        } else {
+            None
+        };
         cx.spawn(async move |view, cx| {
             let result = cx
                 .background_executor()
@@ -440,27 +588,32 @@ impl RootView {
                     .is_some_and(|repo| RepoKey::from(repo) == key)
                     && (root.github.shown.as_ref() == Some(&query)
                         || root.github.detail.as_ref() == Some(&query));
-                let Some(cached) = root
-                    .github
-                    .cache
-                    .get_mut(&key)
-                    .and_then(|queries| queries.get_mut(&query))
-                else {
-                    return;
-                };
-                cached.refresh.busy = false;
-                let changed = match result {
-                    Ok(data) => {
-                        let changed =
-                            previous_error.is_some() || cached.data.as_ref() != Some(&data);
-                        cached.data = Some(data);
-                        changed
+                let (changed, avatar_data) = {
+                    let Some(cached) = root
+                        .github
+                        .cache
+                        .get_mut(&key)
+                        .and_then(|queries| queries.get_mut(&query))
+                    else {
+                        return;
+                    };
+                    cached.refresh.busy = false;
+                    match result {
+                        Ok(data) => {
+                            let changed = previous_error.is_some() || cached.data.as_ref() != Some(&data);
+                            let logins = avatar_logins(&data);
+                            cached.data = Some(data);
+                            (changed, Some(logins))
+                        }
+                        Err(error) => {
+                            cached.error = Some(error);
+                            (true, None)
+                        }
                     }
-                    Err(error) => {
-                        cached.error = Some(error);
-                        true
-                    }
                 };
+                if let (Some(host), Some(logins)) = (avatar_host.as_deref(), avatar_data) {
+                    root.github.fetch_avatars(host, logins, cx);
+                }
                 if changed || visible {
                     cx.notify();
                 }
@@ -1054,6 +1207,11 @@ impl RootView {
             .job_log
             .as_ref()
             .filter(|_| matches!(detail, Some(Query::Run(_))));
+        let pull_tab = match detail {
+            Some(Query::Pull(number)) => Some((*number, true)),
+            Some(Query::PullDiff(number)) => Some((*number, false)),
+            _ => None,
+        };
         let log_query = job.map(|job| Query::JobLog(job.id));
         let key = log_query.as_ref().or(detail).unwrap_or(&list);
         let busy = state.cached(key).is_some_and(|cache| cache.refresh.busy)
@@ -1085,15 +1243,29 @@ impl RootView {
                                 root.github.compose = None;
                                 root.github.drafts.remove("compose");
                                 if root.github.job_log.take().is_none() {
-                                    root.github.detail = match root.github.detail {
-                                        Some(Query::PullDiff(number)) => Some(Query::Pull(number)),
-                                        _ => None,
-                                    };
+                                    root.github.detail = None;
                                 }
                                 cx.notify();
                             },
                         )),
                     )
+                })
+                .when_some(pull_tab, |bar, (number, selected_overview)| {
+                    let files_label = match state.cached(&Query::Pull(number)).and_then(|cache| cache.data.as_ref()) {
+                        Some(Data::Pull(detail)) => format!("変更内容 +{} −{}", detail.pull.additions, detail.pull.deletions),
+                        _ => "変更内容".to_owned(),
+                    };
+                    let tabs = ui::segment_control("github-pr-tabs", theme);
+                    bar.child(tabs.row([
+                        tabs.item("github-pr-tab-overview", "概要", selected_overview, true).debug_selector(|| "github-pr-tab-overview".into())
+                            .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                                root.show_github_detail(Query::Pull(number), cx);
+                            })),
+                        tabs.item("github-pr-tab-files", files_label, !selected_overview, true).debug_selector(|| "github-pr-tab-files".into())
+                            .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                                root.show_pull_diff(number, None, cx);
+                            })),
+                    ]))
                 })
                 .child(
                     single_line(
@@ -1473,12 +1645,14 @@ impl RootView {
                                     .text_color(rgb(theme.fg[2]))
                                     .child(format!("#{}", issue.number)),
                             )
-                            .when_some(user(issue.author.as_ref()), |row, author| {
+                            .when_some(issue.author.as_ref(), |row, author| {
                                 row.child(
                                     div()
+                                        .flex().items_center().gap(theme::SP_1_5)
+                                        .child(avatar(&author.login, px(20.), self.github.avatars.get(&format!("{}/{}", repo.slug.split_once('/').map_or("", |(host, _)| host), author.login)), theme))
                                         .text_size(theme::TEXT_XS)
                                         .text_color(rgb(theme.fg[1]))
-                                        .child(author.to_owned()),
+                                        .child(author.login.clone()),
                                 )
                             })
                             .when_some(updated.clone(), |row, (label, tip)| {
@@ -1607,12 +1781,14 @@ impl RootView {
                     .when_some(description, |panel, content| {
                         panel.child(content).child(div().h(px(1.)).bg(rgb(theme.line)))
                     })
-                    .child(comments(
+                    .child(comments_with_avatars(
                         "コメント",
                         &issue.comments.iter().collect::<Vec<_>>(),
                         self.sidebar.now_ms,
                         theme,
                         is_github.then_some(&mut *cx),
+                        repo.slug.split_once('/').map_or("", |(host, _)| host),
+                        &self.github.avatars,
                     ))
             }
             Data::Pull(detail) => {
@@ -1658,7 +1834,8 @@ impl RootView {
                     .collect::<Vec<_>>();
                 all_comments.sort_by_key(|comment| comment.created_at.as_deref());
                 div()
-                    .w_full().max_w(theme::CHAT_W).flex().flex_col().gap(theme::SP_4).pt(theme::SP_1).pb(theme::SP_4)
+                    .w_full().max_w(theme::CHAT_W + px(260.)).flex().flex_row().flex_wrap().items_start().gap(theme::SP_6).pt(theme::SP_1).pb(theme::SP_4)
+                    .child(div().flex_1().flex_basis(px(420.)).min_w_0().flex().flex_col().gap(theme::SP_4)
                     .child(div().flex().flex_wrap().items_center().gap(theme::SP_2)
                     .child(pull_state_badge(pr, theme))
                         .when_some(review_badge(pr, theme), |row, badge| row.child(badge))
@@ -1672,7 +1849,9 @@ impl RootView {
                         cx,
                     ))
                     .child(div().flex().flex_wrap().items_center().gap(theme::SP_1_5).text_size(theme::TEXT_XS).text_color(rgb(theme.fg[1]))
-                        .when_some(user(pr.author.as_ref()), |row, author| row.child(div().font_weight(FontWeight::MEDIUM).text_color(rgb(theme.fg[0])).child(author.to_owned())))
+                        .when_some(pr.author.as_ref(), |row, author| row.child(div().flex().items_center().gap(theme::SP_1_5)
+                            .child(avatar(&author.login, px(20.), self.github.avatars.get(&format!("{}/{}", repo.slug.split_once('/').map_or("", |(host, _)| host), author.login)), theme))
+                            .child(div().font_weight(FontWeight::MEDIUM).text_color(rgb(theme.fg[0])).child(author.login.clone()))))
                         .when_some(updated, |row, (label, tip)| row.child(div().id(("github-pr-detail-time", pr.number)).font_family(theme::font_mono()).text_color(rgb(theme.fg[2])).tooltip(theme::tooltip(tip)).child(label)))
                         .when(!pr.head_ref_name.is_empty() || !pr.base_ref_name.is_empty(), |row| row.child(div().text_color(rgb(theme.fg[2])).child("·")))
                         .when(!pr.head_ref_name.is_empty(), |row| row.child(div().font_family(theme::font_mono()).child(pr.head_ref_name.clone())))
@@ -1719,12 +1898,6 @@ impl RootView {
                                         cx.notify();
                                     },
                                 )),
-                            )
-                            .child(
-                                icon_label_button("github-pr-diff", "差分", Icon::FileDiff, ButtonVariant::Secondary, None, theme)
-                                    .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
-                                        root.show_pull_diff(number, None, cx);
-                                    })),
                             )
                             .child({
                                 let (title, body) = (pr.title.clone(), detail.body.clone());
@@ -1780,28 +1953,14 @@ impl RootView {
                     .when_some(description, |panel, content| {
                         panel.child(content).child(div().h(px(1.)).bg(rgb(theme.line)))
                     })
-                    .when(!pr.checks.is_empty(), |panel| panel.child(div().flex().flex_col().gap(theme::SP_2)
-                        .child(div().flex().items_center().justify_between().child(ui::section_heading("チェック", theme))
-                            .child(check_counts_badge(("github-pr-detail-checks", pr.number), pr.check_counts(), theme)))
-                        .child(div().rounded(theme::R_MD).border_1().border_color(rgb(theme.line)).bg(rgb(theme.card)).overflow_hidden()
-                            .children(sorted_checks(&pr.checks).into_iter().enumerate().map(|(index, check)| {
-                        let (symbol, color, label) = check_style(check.state, theme);
-                        let row = div().flex().items_center().justify_between().gap(theme::SP_2).px(theme::SP_3).py(theme::SP_2)
-                            .when(index > 0, |row| row.border_t_1().border_color(rgb(theme.line)))
-                            .child(div().flex().items_center().gap(theme::SP_2).min_w_0().child(check_glyph(symbol, color))
-                                .child(div().min_w_0().text_size(theme::TEXT_XS).text_color(rgb(theme.fg[0])).child(check.name.clone())))
-                            .child(div().text_size(theme::TEXT_MICRO).text_color(rgb(color)).flex_shrink_0().child(label));
-                        let url = check.url.clone();
-                        row.id(("github-check", index)).when(url.is_some(), |row| row.cursor_pointer().hover(|row| row.bg(rgb(theme.bg[2]))))
-                            .on_click(move |_, _, _| { if let Some(url) = url.as_deref().and_then(hisyocode_core::thread_details::browser_url) { let _ = hisyocode_core::sys::open_url(&url); } })
-                    })))))
-                    .child(comments("アクティビティ", &all_comments, self.sidebar.now_ms, theme, is_github.then_some(&mut *cx)))
+                    .child(render_activity(detail, repo, &self.github.avatars, self.sidebar.now_ms, theme, is_github.then_some(&mut *cx)))
                     .when_some(detail.inline.as_ref(), |panel, result| match result {
                         Ok(_) => panel,
                         Err(error) => {
                             panel.child(message(error, theme).text_color(rgb(theme.danger)))
                         }
-                    })
+                    }))
+                    .child(render_pull_side(detail, repo.slug.split_once('/').map_or("", |(host, _)| host), &self.github.avatars, theme))
             }
             Data::PullDiff(files) => {
                 let number = match self.github.detail {
@@ -2577,6 +2736,77 @@ fn pull_row(
             root.show_github_detail(Query::Pull(number), cx)
         }));
     with_link_actions(row, item, false, cx).into_any_element()
+}
+
+fn render_pull_side(detail: &github::PullDetail, host: &str, avatars: &HashMap<String, Avatar>, theme: Theme) -> Div {
+    let pr = &detail.pull;
+    let mut reviewed = Vec::new();
+    let mut latest_logins = Vec::new();
+    for review in &detail.latest_reviews {
+        if let Some(author) = review.author.as_ref() {
+            if !latest_logins.contains(&author.login) {
+                latest_logins.push(author.login.clone());
+            }
+            let (label, color) = match review.state.as_str() {
+                "APPROVED" => ("承認", theme.success),
+                "CHANGES_REQUESTED" => ("変更を依頼", theme.danger),
+                "COMMENTED" => ("コメント", theme.fg[2]),
+                "DISMISSED" => ("取り下げ", theme.fg[2]),
+                _ => ("", theme.fg[2]),
+            };
+            reviewed.push(div().flex().items_center().justify_between().gap(theme::SP_2)
+                .child(div().flex().items_center().gap(theme::SP_2).min_w_0().child(avatar(&author.login, px(18.), avatars.get(&format!("{host}/{}", author.login)), theme))
+                    .child(div().min_w_0().text_size(theme::TEXT_XS).text_color(rgb(theme.fg[0])).child(author.login.clone())))
+                .child(div().text_size(theme::TEXT_MICRO).text_color(rgb(color)).flex_shrink_0().child(label)));
+        }
+    }
+    for request in &detail.review_requests {
+        if !latest_logins.contains(&request.login) {
+            reviewed.push(div().flex().items_center().justify_between().gap(theme::SP_2)
+                .child(div().flex().items_center().gap(theme::SP_2).min_w_0().child(avatar(&request.login, px(18.), avatars.get(&format!("{host}/{}", request.login)), theme))
+                    .child(div().min_w_0().text_size(theme::TEXT_XS).text_color(rgb(theme.fg[0])).child(request.login.clone())))
+                .child(div().text_size(theme::TEXT_MICRO).text_color(rgb(theme.warn)).flex_shrink_0().child("依頼中")));
+        }
+    }
+    let checks = if pr.checks.is_empty() {
+        div().text_size(theme::TEXT_XS).text_color(rgb(theme.fg[2])).child("なし").into_any_element()
+    } else {
+        div().rounded(theme::R_MD).border_1().border_color(rgb(theme.line)).bg(rgb(theme.card)).overflow_hidden()
+            .children(sorted_checks(&pr.checks).into_iter().enumerate().map(|(index, check)| {
+                let (symbol, color, label) = check_style(check.state, theme);
+                let row = div().flex().items_center().justify_between().gap(theme::SP_2).px(theme::SP_3).py(theme::SP_2)
+                    .when(index > 0, |row| row.border_t_1().border_color(rgb(theme.line)))
+                    .child(div().flex().items_center().gap(theme::SP_2).min_w_0().child(check_glyph(symbol, color))
+                        .child(div().min_w_0().text_size(theme::TEXT_XS).text_color(rgb(theme.fg[0])).child(check.name.clone())))
+                    .child(div().text_size(theme::TEXT_MICRO).text_color(rgb(color)).flex_shrink_0().child(label));
+                let url = check.url.clone();
+                row.id(("github-check", index)).when(url.is_some(), |row| row.cursor_pointer().hover(|row| row.bg(rgb(theme.bg[2]))))
+                    .on_click(move |_, _, _| { if let Some(url) = url.as_deref().and_then(hisyocode_core::thread_details::browser_url) { let _ = hisyocode_core::sys::open_url(&url); } })
+            })).into_any_element()
+    };
+    let section_title = |title: &'static str| {
+        div().text_size(theme::TEXT_XS).text_color(rgb(theme.fg[2])).child(title)
+    };
+    let section = |title: &'static str, content: AnyElement| {
+        div().flex().flex_col().gap(theme::SP_2).child(section_title(title)).child(content)
+    };
+    div().w(px(220.)).flex_shrink_0().flex().flex_col().gap(theme::SP_3)
+        .child(section("レビュー担当", if reviewed.is_empty() {
+            div().text_size(theme::TEXT_XS).text_color(rgb(theme.fg[2])).child("なし").into_any_element()
+        } else {
+            div().flex().flex_col().gap(theme::SP_2).children(reviewed).into_any_element()
+        }))
+        .child(div().flex().flex_col().gap(theme::SP_2).border_t_1().border_color(rgb(theme.line)).pt(theme::SP_3)
+            .child(div().flex().items_center().justify_between().child(section_title("チェック"))
+                .child(check_counts_badge(("github-pr-side-checks", pr.number), pr.check_counts(), theme)))
+            .child(checks))
+        .child(div().flex().flex_col().gap(theme::SP_2).border_t_1().border_color(rgb(theme.line)).pt(theme::SP_3)
+            .child(section_title("ラベル"))
+            .child(if detail.labels.is_empty() {
+                div().text_size(theme::TEXT_XS).text_color(rgb(theme.fg[2])).child("なし").into_any_element()
+            } else {
+                div().flex().flex_wrap().gap(theme::SP_1).children(detail.labels.iter().map(|label| quiet_pill(&label.name, theme))).into_any_element()
+            }))
 }
 
 fn check_counts_badge(
@@ -3515,7 +3745,19 @@ pub(super) fn comments(
     comments: &[&Comment],
     now_ms: u64,
     theme: Theme,
+    react: Option<&mut Context<RootView>>,
+) -> Div {
+    comments_with_avatars(section, comments, now_ms, theme, react, "", &HashMap::new())
+}
+
+fn comments_with_avatars(
+    section: &str,
+    comments: &[&Comment],
+    now_ms: u64,
+    theme: Theme,
     mut react: Option<&mut Context<RootView>>,
+    host: &str,
+    avatars: &HashMap<String, Avatar>,
 ) -> Div {
     if comments.is_empty() {
         return crate::ui::empty_message(None, theme);
@@ -3525,144 +3767,135 @@ pub(super) fn comments(
         .flex_col()
         .gap(theme::SP_2)
         .pt(theme::SP_2)
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(theme::SP_2)
-                .child(
-                    div()
-                        .text_size(theme::TEXT_LG)
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(theme.fg[0]))
-                        .child(section.to_owned()),
-                )
-                .child(
-                    div()
-                        .text_size(theme::TEXT_MICRO)
-                        .font_family(theme::font_mono())
-                        .text_color(rgb(theme.fg[2]))
-                        .child(format!("{} 件", comments.len())),
-                ),
-        )
+        .child(activity_heading(section, comments.len(), theme))
         .children(comments.iter().enumerate().map(|(index, comment)| {
-            let author = user(comment.author.as_ref());
-            let at = comment
-                .created_at
-                .as_deref()
-                .and_then(|at| relative_time_label(at, now_ms));
-            let path = comment.path.as_ref().map(|path| {
-                comment
-                    .line
-                    .map_or_else(|| path.clone(), |line| format!("{path}:{line}"))
-            });
-            let has_header = author.is_some() || path.is_some() || at.is_some();
-            let mut header = div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(theme::SP_2)
-                .px(theme::SP_3)
-                .py(theme::SP_2)
-                .bg(rgb(theme.log))
-                .when(!comment.body.trim().is_empty(), |header| {
-                    header.border_b_1().border_color(rgb(theme.line))
-                });
-            let mut left = div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(theme::SP_2)
-                .min_w_0();
-            if let Some(author) = author {
-                left = left.child(
-                    div()
-                        .text_size(theme::TEXT_XS)
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(theme.fg[0]))
-                        .child(author.to_owned()),
-                );
-            }
-            if let Some(path) = path {
-                left = left.child(
-                    div()
-                        .rounded(theme::R_XS)
-                        .bg(rgb(theme.log))
-                        .border_1()
-                        .border_color(rgb(theme.line))
-                        .px(theme::SP_1)
-                        .text_size(theme::TEXT_MICRO)
-                        .font_family(theme::font_mono())
-                        .text_color(rgb(theme.fg[1]))
-                        .whitespace_nowrap()
-                        .child(path),
-                );
-            }
-            header = header
-                .child(left)
-                .when_some(at, |header, (time_label, tip)| {
-                    header.child(
-                        div()
-                            .id(gpui::SharedString::from(format!(
-                                "github-comment-time-{section}-{index}"
-                            )))
-                            .text_size(theme::TEXT_MICRO)
-                            .font_family(theme::font_mono())
-                            .text_color(rgb(theme.fg[2]))
-                            .whitespace_nowrap()
-                            .tooltip(theme::tooltip(tip))
-                            .child(time_label),
-                    )
-                });
-            div()
-                .id(gpui::SharedString::from(format!(
-                    "github-comment-{section}-{index}"
-                )))
-                .flex()
-                .flex_col()
-                .rounded(theme::R_MD)
-                .border_1()
-                .border_color(rgb(theme.line))
-                .bg(rgb(theme.card))
-                .overflow_hidden()
-                .when(has_header, |card| card.child(header))
-                .when(!comment.body.trim().is_empty(), |card| {
-                    card.child(div().p(theme::SP_3).children(markdown_body(
-                        &comment.body,
-                        theme,
-                        &format!("github-comment-body-{section}-{index}"),
-                    )))
-                })
-                .when_some(
-                    comment.reaction_id().map(str::to_owned).zip(react.as_deref_mut()),
-                    |card, (subject, cx)| {
-                        card.child(
-                            actions().px(theme::SP_3).pb(theme::SP_2).children(
-                                [
-                                    (github::Reaction::ThumbsUp, "賛成"),
-                                    (github::Reaction::Heart, "ハート"),
-                                    (github::Reaction::Hooray, "喜び"),
-                                    (github::Reaction::Eyes, "確認"),
-                                ]
-                                .map(|(reaction, label)| {
-                                    let subject = subject.clone();
-                                    ui::compact_button(
-                                        gpui::SharedString::from(format!("github-react-{section}-{index}-{label}")),
-                                        label,
-                                        ButtonVariant::Ghost,
-                                        false,
-                                        true,
-                                        theme,
-                                    )
-                                    .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
-                                        root.react_to(subject.clone(), reaction, cx);
-                                    }))
-                                }),
-                            ),
-                        )
-                    },
-                )
+            comment_card(section, index, comment, host, avatars, now_ms, theme, react.as_deref_mut())
         }))
+}
+
+fn render_activity(
+    detail: &github::PullDetail,
+    repo: &Repository,
+    avatars: &HashMap<String, Avatar>,
+    now_ms: u64,
+    theme: Theme,
+    mut react: Option<&mut Context<RootView>>,
+) -> Div {
+    let items = activity(detail);
+    let host = repo.slug.split_once('/').map_or("", |(host, _)| host);
+    let kind = if repo.host == GitHost::GitLab { "MR" } else { "PR" };
+    let mut comment_index = 0;
+    div().flex().flex_col().gap(theme::SP_2).pt(theme::SP_2)
+        .child(activity_heading("アクティビティ", items.len(), theme))
+        .children(items.iter().enumerate().map(|(index, item)| match item {
+            Activity::Created => {
+                let author = detail.pull.author.as_ref();
+                let time = relative_time_label(&detail.created_at, now_ms);
+                let mut row = div().id("github-activity-created").debug_selector(|| "github-activity-created".into())
+                    .flex().items_center().gap(theme::SP_2).px(theme::SP_3).py(theme::SP_1_5)
+                    .rounded(theme::R_MD).border_1().border_color(rgb(theme.line));
+                if let Some(author) = author {
+                    row = row.child(avatar(&author.login, px(16.), avatars.get(&format!("{host}/{}", author.login)), theme))
+                        .child(div().text_size(theme::TEXT_XS).font_weight(FontWeight::MEDIUM).text_color(rgb(theme.fg[0])).child(author.login.clone()));
+                }
+                row = row.child(div().flex_1().min_w_0().text_size(theme::TEXT_XS).text_color(rgb(theme.fg[1])).child(format!("がこの {kind} を作成しました")));
+                row.when_some(time, |row, (label, tip)| row.child(div().id("github-activity-created-time")
+                    .text_size(theme::TEXT_MICRO).font_family(theme::font_mono()).text_color(rgb(theme.fg[2]))
+                    .whitespace_nowrap().tooltip(theme::tooltip(tip)).child(label)))
+            }
+            Activity::Commit(commit) => {
+                let time = relative_time_label(&commit.committed_date, now_ms);
+                let author = commit.authors.first();
+                let short_oid: String = commit.oid.chars().take(7).collect();
+                let mut row = div().id(("github-activity-commit", index))
+                    .flex().items_center().gap(theme::SP_2).px(theme::SP_3).py(theme::SP_1_5)
+                    .rounded(theme::R_MD).border_1().border_color(rgb(theme.line))
+                    .child(theme::dot(theme.fg[2]));
+                if let Some(author) = author {
+                    row = row.child(avatar(&author.login, px(16.), avatars.get(&format!("{host}/{}", author.login)), theme));
+                }
+                row = row.child(div().flex_1().min_w_0().text_size(theme::TEXT_XS).text_color(rgb(theme.fg[0])).overflow_hidden().text_ellipsis().child(commit.message_headline.clone()));
+                row = row.child(div().flex().items_center().gap(theme::SP_2).flex_shrink_0()
+                    .child(div().font_family(theme::font_mono()).text_size(theme::TEXT_MICRO).text_color(rgb(theme.fg[2])).child(short_oid)));
+                row.when_some(time, |row, (label, tip)| row.child(div().id(("github-activity-commit-time", index)).text_size(theme::TEXT_MICRO)
+                    .font_family(theme::font_mono()).text_color(rgb(theme.fg[2])).whitespace_nowrap()
+                    .tooltip(theme::tooltip(tip)).child(label)))
+            }
+            Activity::Comment(comment) => {
+                let current = comment_index;
+                comment_index += 1;
+                comment_card("アクティビティ", current, comment, host, avatars, now_ms, theme, react.as_deref_mut())
+            }
+        }))
+}
+
+fn activity_heading(title: &str, count: usize, theme: Theme) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(theme::SP_2)
+        .child(div().text_size(theme::TEXT_LG).font_weight(FontWeight::SEMIBOLD).text_color(rgb(theme.fg[0])).child(title.to_owned()))
+        .child(div().text_size(theme::TEXT_MICRO).font_family(theme::font_mono()).text_color(rgb(theme.fg[2])).child(format!("{count} 件")))
+}
+
+fn comment_card(
+    section: &str,
+    index: usize,
+    comment: &Comment,
+    host: &str,
+    avatars: &HashMap<String, Avatar>,
+    now_ms: u64,
+    theme: Theme,
+    mut react: Option<&mut Context<RootView>>,
+) -> gpui::Stateful<Div> {
+    let author = user(comment.author.as_ref());
+    let author_avatar = comment.author.as_ref().map(|author| avatar(&author.login, px(20.), avatars.get(&format!("{host}/{}", author.login)), theme));
+    let at = comment.created_at.as_deref().and_then(|at| relative_time_label(at, now_ms));
+    let path = comment.path.as_ref().map(|path| comment.line.map_or_else(|| path.clone(), |line| format!("{path}:{line}")));
+    let has_header = author.is_some() || path.is_some() || at.is_some();
+    let mut left = div().flex().flex_wrap().items_center().gap(theme::SP_2).min_w_0();
+    if let Some(icon) = author_avatar { left = left.child(icon); }
+    if let Some(author) = author {
+        left = left.child(div().text_size(theme::TEXT_XS).font_weight(FontWeight::MEDIUM).text_color(rgb(theme.fg[0])).child(author.to_owned()));
+    }
+    if let Some(path) = path {
+        left = left.child(div().rounded(theme::R_XS).bg(rgb(theme.log)).border_1().border_color(rgb(theme.line)).px(theme::SP_1).text_size(theme::TEXT_MICRO).font_family(theme::font_mono()).text_color(rgb(theme.fg[1])).whitespace_nowrap().child(path));
+    }
+    let header = div()
+        .flex().items_center().justify_between().gap(theme::SP_2).px(theme::SP_3).pt(theme::SP_2_5)
+        .child(left)
+        .when_some(at, |header, (time_label, tip)| header.child(
+            div().id(gpui::SharedString::from(format!("github-comment-time-{section}-{index}")))
+                .text_size(theme::TEXT_MICRO).font_family(theme::font_mono()).text_color(rgb(theme.fg[2]))
+                .whitespace_nowrap().tooltip(theme::tooltip(tip)).child(time_label)
+        ));
+    div()
+        .id(gpui::SharedString::from(format!("github-comment-{section}-{index}")))
+        .flex().flex_col().rounded(theme::R_MD).border_1().border_color(rgb(theme.line)).bg(rgb(theme.card)).overflow_hidden()
+        .when(has_header, |card| card.child(header))
+        .when(!comment.body.trim().is_empty(), |card| card.child(
+            div().px(theme::SP_3).pb(theme::SP_3).pt(theme::SP_1_5).children(markdown_body(
+                &comment.body, theme, &format!("github-comment-body-{section}-{index}"),
+            ))
+        ))
+        .when_some(comment.reaction_id().map(str::to_owned).zip(react.as_deref_mut()), |card, (subject, cx)| {
+            card.child(actions().px(theme::SP_3).pb(theme::SP_2).children(
+                [
+                    (github::Reaction::ThumbsUp, "賛成"),
+                    (github::Reaction::Heart, "ハート"),
+                    (github::Reaction::Hooray, "喜び"),
+                    (github::Reaction::Eyes, "確認"),
+                ].map(|(reaction, label)| {
+                    let subject = subject.clone();
+                    ui::compact_button(
+                        gpui::SharedString::from(format!("github-react-{section}-{index}-{label}")),
+                        label, ButtonVariant::Ghost, false, true, theme,
+                    ).on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                        root.react_to(subject.clone(), reaction, cx);
+                    }))
+                }),
+            ))
+        })
 }
 
 #[cfg(test)]
@@ -3702,6 +3935,29 @@ impl RootView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn activity_sorts_created_comment_and_commit_by_time() {
+        let detail = github::PullDetail {
+            pull: Pull {
+                number: 1, title: "PR".into(), head_ref_name: "main".into(), author: None,
+                review_decision: None, checks: Vec::new(), url: String::new(),
+                is_cross_repository: false, is_draft: false, updated_at: String::new(),
+                additions: 0, deletions: 0, changed_files: 0, base_ref_name: String::new(), state: String::new(),
+            },
+            body: String::new(),
+            comments: vec![Comment { created_at: Some("2026-01-01T12:00:00Z".into()), ..Default::default() }],
+            reviews: Vec::new(),
+            created_at: "2026-01-01T00:00:00Z".into(),
+            labels: Vec::new(), review_requests: Vec::new(), latest_reviews: Vec::new(),
+            commits: vec![github::Commit { committed_date: "2026-01-02T00:00:00Z".into(), ..Default::default() }],
+            inline: None,
+        };
+        let items = activity(&detail);
+        assert!(matches!(items[0], Activity::Created));
+        assert!(matches!(items[1], Activity::Comment(_)));
+        assert!(matches!(items[2], Activity::Commit(_)));
+    }
 
     #[test]
     fn pull_number_in_repo_matches_github_and_gitlab_merge_requests() {
@@ -4353,6 +4609,16 @@ mod tests {
                         body: "## PR 本文\n\n**[`foo`](https://example.com)**".into(),
                         comments: vec![sample_comment("コメント", None)],
                         reviews: vec![sample_comment("レビュー", None)],
+                        created_at: "2026-01-01T00:00:00Z".into(),
+                        labels: Vec::new(),
+                        review_requests: Vec::new(),
+                        latest_reviews: Vec::new(),
+                        commits: vec![github::Commit {
+                            oid: "abcdef0123456789".into(),
+                            message_headline: "Add activity timeline".into(),
+                            committed_date: "2026-01-02T00:00:00Z".into(),
+                            authors: vec![github::User { login: "bob".into() }],
+                        }],
                         inline: Some(Ok(vec![sample_comment(
                             "差分コメント",
                             Some("src/main.rs"),
@@ -4371,6 +4637,10 @@ mod tests {
             cx.simulate_resize(gpui::size(gpui::px(width), gpui::px(760.)));
             draw(cx);
             assert!(cx.debug_bounds("github-pr-detail-18").is_some());
+            if width == 1400. {
+                assert!(cx.debug_bounds("github-pr-tab-files").is_some());
+                assert!(cx.debug_bounds("github-activity-created").is_some());
+            }
         }
 
         let info_chip = cx.debug_bounds("thread-info-chip").unwrap().center();

@@ -31,7 +31,7 @@ pub fn timestamp_ms(iso: &str) -> Option<u64> {
 
 const ISSUE_FIELDS: &str = "number,title,labels,author,updatedAt,url,state";
 const PR_FIELDS: &str = "number,title,headRefName,author,reviewDecision,statusCheckRollup,url,isCrossRepository,isDraft,updatedAt,additions,deletions,changedFiles,baseRefName,state";
-const PR_DETAIL_FIELDS: &str = "number,title,headRefName,author,reviewDecision,statusCheckRollup,url,isCrossRepository,body,changedFiles,reviews,comments,isDraft,updatedAt,additions,deletions,baseRefName,state";
+const PR_DETAIL_FIELDS: &str = "number,title,headRefName,author,reviewDecision,statusCheckRollup,url,isCrossRepository,body,changedFiles,reviews,comments,isDraft,updatedAt,additions,deletions,baseRefName,state,createdAt,labels,reviewRequests,latestReviews,commits";
 const RUN_FIELDS: &str =
     "databaseId,workflowName,status,conclusion,headBranch,event,createdAt,startedAt,updatedAt,url";
 
@@ -232,6 +232,7 @@ impl Query {
 
 #[derive(Debug, PartialEq, Deserialize)]
 pub struct User {
+    #[serde(default)]
     pub login: String,
 }
 
@@ -271,6 +272,36 @@ pub struct Comment {
     pub path: Option<String>,
     #[serde(default)]
     pub line: Option<u64>,
+}
+
+#[derive(Debug, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Reviewer {
+    /// User は login、Team は name（slug より読みやすい）を入れる。
+    #[serde(default, alias = "name")]
+    pub login: String,
+}
+
+#[derive(Debug, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Review {
+    pub author: Option<User>,
+    /// APPROVED / CHANGES_REQUESTED / COMMENTED / DISMISSED / PENDING
+    #[serde(default)]
+    pub state: String,
+}
+
+#[derive(Debug, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Commit {
+    #[serde(default)]
+    pub oid: String,
+    #[serde(default)]
+    pub message_headline: String,
+    #[serde(default)]
+    pub committed_date: String,
+    #[serde(default)]
+    pub authors: Vec<User>,
 }
 
 fn string_id<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
@@ -404,6 +435,16 @@ pub struct PullDetail {
     pub body: String,
     pub comments: Vec<Comment>,
     pub reviews: Vec<Comment>,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub labels: Vec<Label>,
+    #[serde(default)]
+    pub review_requests: Vec<Reviewer>,
+    #[serde(default)]
+    pub latest_reviews: Vec<Review>,
+    #[serde(default)]
+    pub commits: Vec<Commit>,
     #[serde(skip)]
     pub inline: Option<Result<Vec<Comment>, String>>,
 }
@@ -1396,6 +1437,72 @@ mod tests {
         assert!(!detail.body.is_empty());
         assert_eq!(detail.reviews.len(), 1);
         assert_eq!(detail.comments.len(), 1);
+    }
+
+    #[test]
+    fn parses_pull_detail_timeline_fields_and_defaults_legacy_json() {
+        let json = serde_json::json!({
+            "number": 7,
+            "title": "PR title",
+            "headRefName": "feature",
+            "author": {"login": "author"},
+            "reviewDecision": "APPROVED",
+            "statusCheckRollup": [],
+            "url": "https://github.com/org/repo/pull/7",
+            "isCrossRepository": false,
+            "body": "PR body",
+            "comments": [],
+            "reviews": [],
+            "createdAt": "2026-12-01T10:00:00Z",
+            "labels": [{"name": "bug"}],
+            "reviewRequests": [
+                {"__typename": "User", "login": "alice"},
+                {"__typename": "Team", "name": "core", "slug": "core"}
+            ],
+            "latestReviews": [{"author": {"login": "bob"}, "state": "APPROVED"}],
+            "commits": [{
+                "oid": "abc123",
+                "messageHeadline": "Fix the thing",
+                "committedDate": "2026-12-01T09:00:00Z",
+                "authors": [{"login": "carol", "name": "Carol", "email": "carol@example.com"}]
+            }]
+        });
+        let Data::Pull(detail) = parse(&Query::Pull(7), &serde_json::to_vec(&json).unwrap()).unwrap() else {
+            panic!("expected pull")
+        };
+        assert_eq!(detail.pull.number, 7);
+        assert_eq!(detail.created_at, "2026-12-01T10:00:00Z");
+        assert_eq!(detail.labels[0].name, "bug");
+        assert_eq!(detail.review_requests[0].login, "alice");
+        assert_eq!(detail.review_requests[1].login, "core");
+        assert_eq!(detail.latest_reviews[0].state, "APPROVED");
+        assert_eq!(detail.latest_reviews[0].author.as_ref().unwrap().login, "bob");
+        assert_eq!(detail.commits[0].oid, "abc123");
+        assert_eq!(detail.commits[0].message_headline, "Fix the thing");
+        assert_eq!(detail.commits[0].committed_date, "2026-12-01T09:00:00Z");
+        assert_eq!(detail.commits[0].authors[0].login, "carol");
+
+        let legacy = serde_json::json!({
+            "number": 8,
+            "title": "Old PR",
+            "headRefName": "main",
+            "author": null,
+            "reviewDecision": null,
+            "statusCheckRollup": [],
+            "url": "https://github.com/org/repo/pull/8",
+            "isCrossRepository": false,
+            "body": "",
+            "comments": [],
+            "reviews": []
+        });
+        let Data::Pull(detail) = parse(&Query::Pull(8), &serde_json::to_vec(&legacy).unwrap()).unwrap() else {
+            panic!("expected pull")
+        };
+        assert_eq!(detail.created_at, "");
+        assert!(detail.labels.is_empty());
+        assert!(detail.review_requests.is_empty());
+        assert!(detail.latest_reviews.is_empty());
+        assert!(detail.commits.is_empty());
     }
 
     #[test]

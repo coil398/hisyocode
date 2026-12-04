@@ -201,6 +201,16 @@ fn gitea(service: &Service, authority: &str, path: &str, query: &Query) -> Resul
                     .map(gitea_comment)
                     .filter(|review| !review.body.trim().is_empty())
                     .collect(),
+                created_at: text(&value["created_at"]),
+                labels: value["labels"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|label| Label { name: text(&label["name"]) })
+                    .collect(),
+                review_requests: Vec::new(),
+                latest_reviews: Vec::new(),
+                commits: Vec::new(),
                 inline: None,
             })
         }
@@ -350,6 +360,11 @@ fn bitbucket(path: &str, query: &Query) -> Result<Data, String> {
                 body: text(&value["description"]),
                 comments,
                 reviews: Vec::new(),
+                created_at: text(&value["created_on"]),
+                labels: Vec::new(),
+                review_requests: Vec::new(),
+                latest_reviews: Vec::new(),
+                commits: Vec::new(),
                 inline: Some(Ok(inline)),
             })
         }
