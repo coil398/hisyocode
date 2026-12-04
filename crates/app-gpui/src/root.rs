@@ -11344,7 +11344,11 @@ mod tests {
         let popover = cx.debug_bounds("thread-info-popover").unwrap();
         assert!(popover.contains(&toggle.center()), "toggle={toggle:?}, popover={popover:?}");
         click(cx, "thread-info-toggle-visible");
-        assert!(!hisyocode_core::ui_prefs::load(&home).thread_info.visible);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while hisyocode_core::ui_prefs::load(&home).thread_info.visible {
+            assert!(std::time::Instant::now() < deadline, "thread info visibility was not saved");
+            std::thread::sleep(Duration::from_millis(10));
+        }
         view.read_with(cx, |root, _| {
             assert!(!root.show_thread_info_card(false));
             assert!(!root.thread_info_items_open);

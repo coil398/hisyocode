@@ -134,8 +134,9 @@ pub fn write_response_headers(
         head.push_str(&format!("{key}: {value}\r\n"));
     }
     head.push_str("\r\n");
-    stream.write_all(head.as_bytes()).map_err(|_| "io")?;
-    stream.write_all(body).map_err(|_| "io")?;
+    let mut response = head.into_bytes();
+    response.extend_from_slice(body);
+    stream.write_all(&response).map_err(|_| "io")?;
     stream.flush().map_err(|_| "io")
 }
 
