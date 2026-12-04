@@ -130,6 +130,9 @@ fn refresh_tailnet(root: &mut RootView, generation: Option<u64>, cx: &mut Contex
                 mcp.tailnet = detected;
                 cx.notify();
             }
+            if !cfg!(test) {
+                root.settings.maybe_start_late_tailnet(cx);
+            }
         });
     })
     .detach();
@@ -420,6 +423,7 @@ pub(crate) fn element(
                 } else {
                     ip.clone()
                 };
+                let address = ip.clone();
                 control_button(
                     format!("mcp-ip-{index}"),
                     label,
@@ -428,7 +432,7 @@ pub(crate) fn element(
                 )
                 .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
                     if let Some(supervisor) = root.live.supervisor_handle() {
-                        root.settings.select_lan(index, supervisor);
+                        root.settings.select_lan_address(&address, supervisor);
                     }
                     cx.notify();
                 }))

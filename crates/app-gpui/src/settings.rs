@@ -37,6 +37,8 @@ const DEFAULT_PORT: u16 = 17_475;
 const LISTEN_WAIT: Duration = Duration::from_secs(5);
 const STARTUP_ADDRESS_WAIT: Duration = Duration::from_secs(30);
 const ADDRESS_RETRY_INTERVAL: Duration = Duration::from_millis(250);
+const NETWORK_PROBE_INTERVAL: Duration = Duration::from_secs(5);
+const LISTEN_ADDRESS_UNAVAILABLE: &str = "選んだ IP が使えません";
 
 struct Server {
     stop: Arc<AtomicBool>,
@@ -44,6 +46,9 @@ struct Server {
     share_codes: Option<hisyocode_server::ws::RelayClaimer<OsIssuer, CoreBackend>>,
     serve: Arc<ServeProcess>,
     https_origin: Option<String>,
+    has_loopback: bool,
+    late_serve_attempt: Option<(String, String)>,
+    late_serve_starting: bool,
 }
 
 impl Server {
@@ -70,7 +75,6 @@ struct StartedServer {
     port: u16,
     ips: Vec<String>,
     selected_lan: usize,
-    loopback: bool,
 }
 
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -148,7 +152,10 @@ pub struct Settings {
     connection_details: bool,
     compaction_details: bool,
     connection: ConnectionPreferences,
-    restart_after_stop: Option<Supervisor>,
+    restart_after_stop: Option<(Supervisor, bool)>,
+    network_probe_running: bool,
+    network_probe_after: Option<Instant>,
+    resume_when_address_ready: bool,
     link_url: Option<String>,
     port: Option<u16>,
     pub error: Option<String>,
@@ -265,6 +272,9 @@ impl Settings {
             compaction_details: false,
             connection,
             restart_after_stop: None,
+            network_probe_running: false,
+            network_probe_after: None,
+            resume_when_address_ready: false,
             link_url: None,
             port: None,
             error: None,
@@ -377,6 +387,48 @@ impl Settings {
         self.selected_lan = select_address(&self.lan_ips, self.connection.address.as_deref());
     }
 
+    fn begin_network_probe(&mut self, now: Instant) -> bool {
+        if !self.lan || self.server_transition.is_some() || self.network_probe_running
+            || self.network_probe_after.is_some_and(|after| now < after)
+        {
+            return false;
+        }
+        self.network_probe_running = true;
+        true
+    }
+
+    fn finish_network_probe(
+        &mut self, ips: Vec<String>, supervisor: Option<Supervisor>,
+    ) -> bool {
+        self.network_probe_running = false;
+        self.network_probe_after = Some(Instant::now() + NETWORK_PROBE_INTERVAL);
+        if !self.lan || self.server_transition.is_some() {
+            return false;
+        }
+        let active_ip = self.addr.as_deref()
+            .and_then(|addr| addr.parse::<std::net::SocketAddr>().ok())
+            .map(|addr| addr.ip().to_string());
+        let (selected, action) = network_selection(
+            &ips, self.connection.address.as_deref(), active_ip.as_deref(),
+            self.connection.enabled, self.resume_when_address_ready,
+        );
+        let changed = self.lan_ips != ips || self.selected_lan != selected;
+        self.lan_ips = ips;
+        self.selected_lan = selected;
+        let Some(supervisor) = supervisor else { return changed };
+        match action {
+            NetworkAction::Keep => changed,
+            NetworkAction::Resume => {
+                self.restore_connection(supervisor);
+                true
+            }
+            NetworkAction::Rebind => {
+                self.restart_with(supervisor, true);
+                true
+            }
+        }
+    }
+
     pub fn share_host(&self) -> Option<String> {
         if !self.lan {
             return Some("127.0.0.1".into());
@@ -386,6 +438,12 @@ impl Settings {
 
     pub fn listen_port(&self) -> Option<u16> {
         self.port
+    }
+
+    pub(crate) fn select_lan_address(&mut self, ip: &str, supervisor: Supervisor) {
+        if let Some(index) = self.lan_ips.iter().position(|candidate| candidate == ip) {
+            self.select_lan(index, supervisor);
+        }
     }
 
     pub fn select_lan(&mut self, index: usize, supervisor: Supervisor) {
@@ -400,11 +458,12 @@ impl Settings {
         self.connection.address = self.lan_ips.get(index).cloned();
         self.error = None;
         self.save_connection();
-        if changed { self.restart_with(supervisor); }
+        if changed { self.restart_with(supervisor, false); }
     }
 
     pub fn toggle_lan(&mut self, supervisor: Supervisor) {
         self.lan = !self.lan;
+        self.resume_when_address_ready = false;
         if !self.lan {
             self.phone_requested = false;
         }
@@ -416,20 +475,25 @@ impl Settings {
             self.error = None;
         }
         self.save_connection();
-        self.restart_with(supervisor);
+        self.restart_with(supervisor, false);
     }
 
     pub(crate) fn set_autostart(&mut self, enabled: bool) {
         self.connection.enabled = enabled;
         self.save_connection();
-        if !enabled && matches!(&self.server_transition, Some(ServerTransition::Starting { autostart: true, .. })) {
-            self.stop_background();
+        if !enabled {
+            self.resume_when_address_ready = false;
+            if matches!(&self.server_transition, Some(ServerTransition::Starting { autostart: true, .. }))
+                || self.restart_after_stop.as_ref().is_some_and(|(_, automatic)| *automatic)
+            {
+                self.stop_background();
+            }
         }
     }
 
-    fn restart_with(&mut self, supervisor: Supervisor) {
+    fn restart_with(&mut self, supervisor: Supervisor, automatic: bool) {
         if self.is_running() || self.server_transition.is_some() {
-            self.restart_after_stop = Some(supervisor);
+            self.restart_after_stop = Some((supervisor, automatic));
             self.stop_listener();
         }
     }
@@ -474,13 +538,14 @@ impl Settings {
     fn start_with_port(&mut self, supervisor: Supervisor, port: u16, address_wait: Duration) -> Result<(), String> {
         if self.server_transition.is_some() {
             if !self.server_toggle_on() {
-                self.restart_after_stop = Some(supervisor);
+                self.restart_after_stop = Some((supervisor, !address_wait.is_zero()));
             }
             return Ok(());
         }
         if self.is_running() {
             return Ok(());
         }
+        self.resume_when_address_ready = false;
         let pairing_file = self.pairing_file.clone();
         let auth = self.mcp.auth.clone();
         let phone_sidebar = self.phone_sidebar.clone();
@@ -497,7 +562,7 @@ impl Settings {
                 let (ips, selected) = wait_for_listen_ips(
                     lan, address.as_deref(), address_wait, &worker_stop, hisyocode_core::sys::listen_ips,
                 )?;
-                let host = server_host(lan, &ips, selected).ok_or("選んだ IP が使えません")?;
+                let host = server_host(lan, &ips, selected).ok_or(LISTEN_ADDRESS_UNAVAILABLE)?;
                 let bind = format!("{host}:{port}");
                 // Discover the local HTTPS identity even if the sharing UI has never opened.
                 // The HTTP handler still requires this exact host on its loopback listener.
@@ -509,8 +574,8 @@ impl Settings {
                 let mut started = start_server(bind, pairing_file, supervisor, auth, worker_stop.clone(),
                     worker_serve.clone(), lan, ips, selected, phone_sidebar)?;
                 if !cfg!(test) && lan && is_tailscale_ip(&started.ips[selected]) {
-                    let outcome = if started.loopback {
-                        worker_serve.start(&started.ips[selected], started.port, &worker_stop)
+                    let outcome = if started.server.has_loopback {
+                        worker_serve.start(&started.ips[selected], None, started.port, &worker_stop)
                     } else {
                         Err("ループバックで接続サーバーを起動できませんでした".into())
                     };
@@ -547,8 +612,56 @@ impl Settings {
         Ok(())
     }
 
+    pub(crate) fn maybe_start_late_tailnet(&mut self, cx: &mut Context<RootView>) {
+        if !self.lan || self.connection.address.is_some() || self.server_transition.is_some() {
+            return;
+        }
+        let Some((addr, port)) = self.addr.as_ref().zip(self.port) else { return };
+        let Ok(addr) = addr.parse::<std::net::SocketAddr>() else { return };
+        let active_ip = addr.ip().to_string();
+        if addr.ip().is_loopback() || addr.ip().is_unspecified() || is_tailscale_ip(&active_ip)
+            || !self.lan_ips.contains(&active_ip)
+        {
+            return; // Tailscale で始まった待ち受けは、通常の起動処理で Serve を起動する。
+        }
+        let Some(server) = self.server.as_mut() else { return };
+        if !server.has_loopback || server.late_serve_starting || server.https_origin.is_some() {
+            return;
+        }
+        let Some(tailnet) = self.mcp.tailnet.as_ref() else {
+            server.late_serve_attempt = None;
+            return;
+        };
+        let Some(ip) = tailnet.ip.as_ref().filter(|ip| tailnet.https_enabled && is_tailscale_ip(ip)) else { return };
+        let attempt = (ip.clone(), tailnet.origin.clone());
+        if server.late_serve_attempt.as_ref() == Some(&attempt) {
+            return;
+        }
+        server.late_serve_attempt = Some(attempt.clone());
+        server.late_serve_starting = true;
+        let serve = server.serve.clone();
+        let stop = server.stop.clone();
+        cx.spawn(async move |this, cx| {
+            let (serve, outcome) = cx.background_executor().spawn(async move {
+                // 通常の起動と同じ 443/Funnel の確認を通す。既存ルートは変更しない。
+                let outcome = serve.start(&attempt.0, Some(&attempt.1), port, &stop);
+                hisyocode_core::dlog::ok_err("phone.serve.start", &outcome);
+                (serve, outcome)
+            }).await;
+            let _ = this.update(cx, |root, cx| {
+                if let Some(server) = &mut root.settings.server {
+                    if Arc::ptr_eq(&server.serve, &serve) && !server.stop.load(Ordering::SeqCst) {
+                        server.late_serve_starting = false;
+                        server.https_origin = outcome.ok();
+                        cx.notify();
+                    }
+                }
+            });
+        }).detach();
+    }
+
     fn apply_started(&mut self, started: StartedServer) {
-        if started.loopback {
+        if started.server.has_loopback {
             self.offer_own_mcp(started.port);
         }
         self.error = None;
@@ -627,6 +740,8 @@ impl Settings {
                         Ok(started) => self.apply_started(started),
                         Err(error) => {
                             self.status = "停止中".into();
+                            self.resume_when_address_ready = autostart && self.connection.enabled
+                                && error == LISTEN_ADDRESS_UNAVAILABLE;
                             self.fail_listen(error);
                         }
                     }
@@ -661,8 +776,10 @@ impl Settings {
 
     fn finish_stop(&mut self) {
         self.status = "停止中".into();
-        if let Some(supervisor) = self.restart_after_stop.take() {
-            if let Err(error) = self.start(supervisor) {
+        if let Some((supervisor, automatic)) = self.restart_after_stop.take() {
+            if automatic {
+                self.restore_connection(supervisor);
+            } else if let Err(error) = self.start(supervisor) {
                 self.fail_listen(error);
             }
         }
@@ -683,6 +800,7 @@ impl Settings {
 
     pub(crate) fn stop_background(&mut self) {
         self.restart_after_stop = None;
+        self.resume_when_address_ready = false;
         self.phone_requested = false;
         self.stop_listener();
     }
@@ -709,6 +827,7 @@ impl Settings {
     }
 
     pub fn stop(&mut self) -> Result<(), String> {
+        self.resume_when_address_ready = false;
         if self.server_transition.is_some() {
             self.stop_background();
             return Ok(());
@@ -778,6 +897,55 @@ impl Settings {
     }
 }
 
+pub(crate) fn poll_listen_ips(root: &mut RootView, cx: &mut Context<RootView>) {
+    if !root.settings.begin_network_probe(Instant::now()) {
+        return;
+    }
+    cx.spawn(async move |this, cx| {
+        let ips = cx.background_executor().spawn(async {
+            hisyocode_core::sys::listen_ips()
+        }).await;
+        let _ = this.update(cx, |root, cx| {
+            if root.settings.finish_network_probe(ips, root.live.supervisor_handle()) {
+                cx.notify();
+            }
+        });
+    })
+    .detach();
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum NetworkAction {
+    Keep,
+    Resume,
+    Rebind,
+}
+
+fn network_selection(
+    ips: &[String], preferred: Option<&str>, active: Option<&str>,
+    autostart: bool, resume_when_ready: bool,
+) -> (usize, NetworkAction) {
+    let candidate = select_address(ips, preferred);
+    let eligible = ips.get(candidate).is_some_and(|ip| ip != "127.0.0.1");
+    if let Some(active) = active {
+        if let Some(index) = ips.iter().position(|ip| ip == active) {
+            // 新しい IP が増えても、今つながっているアドレスはそのまま使う。
+            return (index, NetworkAction::Keep);
+        }
+        if preferred.is_none() && autostart && eligible && active != "0.0.0.0" && active != "127.0.0.1" {
+            return (ips.len(), NetworkAction::Rebind);
+        }
+        // 差し替え先がない間はループバックを維持し、未接続の IP を表示しない。
+        return (ips.len(), NetworkAction::Keep);
+    }
+    let action = if autostart && resume_when_ready && eligible {
+        NetworkAction::Resume
+    } else {
+        NetworkAction::Keep
+    };
+    (candidate, action)
+}
+
 fn server_host(lan: bool, ips: &[String], selected: usize) -> Option<&str> {
     if lan { ips.get(selected).map(String::as_str) } else { Some("127.0.0.1") }
 }
@@ -809,7 +977,7 @@ fn wait_for_listen_ips(
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return Err("選んだ IP が使えません");
+            return Err(LISTEN_ADDRESS_UNAVAILABLE);
         }
         std::thread::sleep(ADDRESS_RETRY_INTERVAL.min(remaining));
     }
@@ -826,10 +994,12 @@ fn is_tailscale_ip(ip: &str) -> bool {
 struct ServeProcess(Mutex<Option<Child>>);
 
 impl ServeProcess {
-    fn start(&self, ip: &str, port: u16, stop: &AtomicBool) -> Result<String, String> {
+    fn start(&self, ip: &str, expected_origin: Option<&str>, port: u16, stop: &AtomicBool) -> Result<String, String> {
         let (cli, tailnet) = crate::mcp_settings::detect_tailnet()
             .ok_or("Tailscale CLI または接続情報がありません")?;
-        if !tailnet.https_enabled || tailnet.ip.as_deref() != Some(ip) {
+        if !tailnet.https_enabled || tailnet.ip.as_deref() != Some(ip)
+            || expected_origin.is_some_and(|expected| expected != tailnet.origin)
+        {
             return Err("選択したアドレスで Tailscale の HTTPS を使えません".into());
         }
         let status = hisyocode_core::sys::cmd(&cli).args(["serve", "status", "--json"])
@@ -936,18 +1106,22 @@ fn start_server(
             let message = if error == "bind failed" {
                 format!("ポート {} は使用中です", bind.rsplit(':').next().unwrap_or("?"))
             } else if error == "refused address" {
-                "選んだ IP が使えません".to_string()
+                LISTEN_ADDRESS_UNAVAILABLE.to_string()
             } else {
                 "接続サーバーを起動できませんでした".to_string()
             };
             let _ = tx.send(Err(message));
         }
     });
-    let mut server = Server { stop, thread: Some(thread), share_codes: None, serve, https_origin: None };
+    let mut server = Server {
+        stop, thread: Some(thread), share_codes: None, serve, https_origin: None,
+        has_loopback: false, late_serve_attempt: None, late_serve_starting: false,
+    };
     match listening.recv_timeout(LISTEN_WAIT) {
         Ok(Ok((addr, codes, loopback))) => {
             server.share_codes = Some(codes);
-            Ok(StartedServer { server, addr: addr.to_string(), port: addr.port(), ips, selected_lan, loopback })
+            server.has_loopback = loopback;
+            Ok(StartedServer { server, addr: addr.to_string(), port: addr.port(), ips, selected_lan })
         }
         Ok(Err(error)) => {
             if let Some(thread) = server.thread.take() {
@@ -3575,12 +3749,13 @@ fn lan_ip_row(settings: &Settings, theme: Theme, cx: &mut Context<crate::root::R
     div().id("settings-lan-ips").flex().flex_wrap().justify_end().gap_1()
         .children(settings.lan_ips.iter().enumerate().map(|(index, ip)| {
             let id = SharedString::from(format!("settings-lan-ip-{index}"));
+            let address = ip.clone();
             crate::ui::compact_button(id.clone(), ip.clone(), crate::ui::ButtonVariant::Secondary,
                 index == settings.selected_lan, settings.lan, theme)
                 .debug_selector(move || id.to_string())
                 .when(settings.lan, |button| button.tab_index(1).on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
                     if let Some(supervisor) = this.live.supervisor_handle() {
-                        this.settings.select_lan(index, supervisor);
+                        this.settings.select_lan_address(&address, supervisor);
                     }
                     cx.notify();
                 })))
@@ -4652,6 +4827,69 @@ mod tests {
     }
 
     #[test]
+    fn adding_tailnet_keeps_healthy_lan_listener() {
+        let ips = vec!["100.100.0.1".into(), "192.168.0.11".into()];
+        assert_eq!(
+            network_selection(&ips, None, Some("192.168.0.11"), true, false),
+            (1, NetworkAction::Keep),
+        );
+    }
+
+    #[test]
+    fn automatic_listener_rebinds_only_when_it_loses_its_address_and_has_a_replacement() {
+        let ips = vec!["192.168.0.12".into()];
+        assert_eq!(
+            network_selection(&ips, None, Some("192.168.0.11"), true, false),
+            (ips.len(), NetworkAction::Rebind),
+        );
+        assert_eq!(
+            network_selection(&[], None, Some("192.168.0.11"), true, false),
+            (0, NetworkAction::Keep),
+        );
+        assert_eq!(
+            network_selection(&ips, None, Some("192.168.0.11"), false, false),
+            (ips.len(), NetworkAction::Keep),
+        );
+    }
+
+    #[test]
+    fn pinned_tailnet_does_not_move_to_lan_when_it_disappears() {
+        let ips = vec!["192.168.0.11".into()];
+        let preferred = Some("100.100.0.1");
+        assert_eq!(
+            network_selection(&ips, preferred, preferred, true, false),
+            (ips.len(), NetworkAction::Keep),
+        );
+        assert_eq!(
+            network_selection(&ips, preferred, None, true, true),
+            (ips.len(), NetworkAction::Keep),
+        );
+        let ips = vec!["192.168.0.11".into(), "100.100.0.1".into()];
+        assert_eq!(network_selection(&ips, preferred, None, true, true), (1, NetworkAction::Resume));
+    }
+
+    #[test]
+    fn late_address_only_resumes_an_armed_autostart() {
+        let ips = vec!["192.168.0.11".into()];
+        assert_eq!(network_selection(&[], None, None, true, true), (0, NetworkAction::Keep));
+        assert_eq!(network_selection(&ips, None, None, true, true), (0, NetworkAction::Resume));
+        assert_eq!(network_selection(&ips, None, None, true, false), (0, NetworkAction::Keep));
+        assert_eq!(network_selection(&ips, None, None, false, true), (0, NetworkAction::Keep));
+    }
+
+    #[test]
+    fn manual_stop_clears_late_recovery() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut settings = Settings::with_pairing_file(temp.path().join("pairing"));
+        settings.resume_when_address_ready = true;
+        settings.stop_background();
+        assert!(!settings.resume_when_address_ready);
+        settings.resume_when_address_ready = true;
+        settings.set_autostart(false);
+        assert!(!settings.resume_when_address_ready);
+    }
+
+    #[test]
     fn startup_waits_for_tailnet_instead_of_using_available_lan() {
         let mut snapshots = [
             vec!["192.168.0.11".into()],
@@ -4737,7 +4975,10 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = Arc::clone(&stop);
         let thread = std::thread::spawn(move || while !thread_stop.load(Ordering::SeqCst) { std::thread::yield_now(); });
-        s.server = Some(Server { stop, thread: Some(thread), share_codes: None, serve: Arc::default(), https_origin: None });
+        s.server = Some(Server {
+            stop, thread: Some(thread), share_codes: None, serve: Arc::default(), https_origin: None,
+            has_loopback: false, late_serve_attempt: None, late_serve_starting: false,
+        });
         s.select_lan(1, Supervisor::new(vec![]));
         assert_eq!(s.selected_lan, 1);
         assert!(matches!(s.server_transition, Some(ServerTransition::Stopping(_))));
@@ -4769,12 +5010,14 @@ mod tests {
         settings.stop_background();
         assert!(stop.load(Ordering::SeqCst));
         started.send(Ok(StartedServer {
-            server: Server { stop, thread: None, share_codes: None, serve: Arc::default(), https_origin: None },
+            server: Server {
+                stop, thread: None, share_codes: None, serve: Arc::default(), https_origin: None,
+                has_loopback: true, late_serve_attempt: None, late_serve_starting: false,
+            },
             addr: "127.0.0.1:17475".into(),
             port: 17475,
             ips: Vec::new(),
             selected_lan: 0,
-            loopback: true,
         })).ok().unwrap();
         assert!(settings.poll_server());
         assert!(!settings.is_running());

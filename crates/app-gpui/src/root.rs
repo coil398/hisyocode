@@ -10596,11 +10596,14 @@ fn start_refresh_tick(window: &mut Window, cx: &mut Context<RootView>) {
                 {
                     root.notify_composer(cx);
                 }
-                if root.settings.is_running() {
-                    root.settings.mcp.pending = root.settings.mcp.auth.pending(std::time::SystemTime::now()).into_iter().next();
-                    if !cfg!(test) && root.settings.lan {
+                if !cfg!(test) && root.settings.lan {
+                    crate::settings::poll_listen_ips(root, cx);
+                    if root.settings.is_running() {
                         crate::mcp_settings::poll_tailnet(root, cx);
                     }
+                }
+                if root.settings.is_running() {
+                    root.settings.mcp.pending = root.settings.mcp.auth.pending(std::time::SystemTime::now()).into_iter().next();
                 }
                 root.running_actions.retain(|_, child| !matches!(child.try_wait(), Ok(Some(_))));
                 if active {
