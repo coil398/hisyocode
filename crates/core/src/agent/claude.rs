@@ -32,9 +32,9 @@
 //!
 //! ## steer
 //!
-//! `steer` は未対応（`Unsupported`）。init の capabilities に
-//! `msg_lifecycle_v1` があり、実行中のユーザ入力はキューと読むのが自然だが、
-//! ターン中の入力が steer になることは箱でも文書でも確認していない。
+//! `steer` は未対応のまま。作業中に送った文は CLI が預かり、実行中のターンへ取り込む。
+//! フォアグラウンドで動いているツールがあれば `background_tasks` でバックグラウンドへ回し、
+//! 待たずに取り込ませる（Claude Code 2.1.336 で確認）。
 //!
 //! ## 未検証（サインイン済みアカウントが要る）
 //!
@@ -42,7 +42,7 @@
 //! 実応答。箱では未認証の init / 合成 assistant / 認証失敗の result、および
 //! 無効な `--resume` が init 無しの error result になることまでを確認した。
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -168,6 +168,9 @@ struct LiveState {
     queued_turns: VecDeque<SubmittedTurn>,
     stream_messages: HashMap<Option<String>, String>,
     task_ids: HashMap<String, String>,
+    foreground_tools: Vec<(String, String)>,
+    waiting_prompts: HashSet<String>,
+    backgrounded_tools: HashSet<String>,
     agent_tools: HashMap<String, bool>,
     /// The mode hisyocode asked for, spelled as Claude's wire value.
     permission: &'static str,
@@ -337,7 +340,12 @@ impl ClaudeLive {
             uuid,
         };
         if state.turn.is_some() {
+            state.waiting_prompts.insert(turn.uuid.clone());
             state.queued_turns.push_back(turn);
+            let foreground = std::mem::take(&mut state.foreground_tools);
+            for (_, tool_use_id) in foreground {
+                write_background_tasks(&self.proc, &mut state, &tool_use_id);
+            }
             return Ok(());
         }
         state.turn = Some(turn);
@@ -870,6 +878,9 @@ fn start_live(
         queued_turns: VecDeque::new(),
         stream_messages: HashMap::new(),
         task_ids: HashMap::new(),
+        foreground_tools: Vec::new(),
+        waiting_prompts: HashSet::new(),
+        backgrounded_tools: HashSet::new(),
         agent_tools: HashMap::new(),
         permission: permission_wire(&params.permission_mode),
         permission_restored: false,
@@ -1085,6 +1096,55 @@ fn restore_permission(value: &Value, proc: &ChildProc, state: &Arc<Mutex<LiveSta
     let _ = write_json(proc, &request);
 }
 
+fn write_background_tasks(proc: &ChildProc, state: &mut LiveState, tool_use_id: &str) {
+    if !state.backgrounded_tools.insert(tool_use_id.into()) {
+        return;
+    }
+    let id = format!("hisyocode-{}", state.next_control.fetch_add(1, Ordering::Relaxed));
+    let request = json!({"type": "control_request", "request_id": id,
+        "request": {"subtype": "background_tasks", "tool_use_id": tool_use_id}});
+    crate::dlog::kv("claude.detach", &[("tool", tool_use_id)]);
+    let _ = write_json(proc, &request);
+}
+
+fn handle_background_task(value: &Value, proc: &ChildProc, state: &Arc<Mutex<LiveState>>) {
+    let Some(subtype) = value["subtype"].as_str() else { return };
+    let mut st = lock(state);
+    match subtype {
+        "task_started" => {
+            let (Some(task_id), Some(tool_use_id)) = (value["task_id"].as_str(), value["tool_use_id"].as_str()) else {
+                return;
+            };
+            if value["is_backgrounded"] == true || value["ambient"] == true
+                || value["parent_task_id"].is_string()
+                || value["spawn_depth"].as_u64().is_some_and(|depth| depth > 1)
+            {
+                return;
+            }
+            if !st.waiting_prompts.is_empty() {
+                write_background_tasks(proc, &mut st, tool_use_id);
+            } else if !st.foreground_tools.iter().any(|(id, _)| id == task_id) {
+                st.foreground_tools.push((task_id.into(), tool_use_id.into()));
+            }
+        }
+        "task_notification" => {
+            if let Some(tool_use_id) = value["tool_use_id"].as_str() {
+                st.foreground_tools.retain(|(_, id)| id != tool_use_id);
+            }
+        }
+        "task_updated" => {
+            let remove = value.pointer("/patch/is_backgrounded").and_then(Value::as_bool) == Some(true)
+                || value.pointer("/patch/status").and_then(Value::as_str).is_some_and(|status| status != "running");
+            if remove {
+                if let Some(task_id) = value["task_id"].as_str() {
+                    st.foreground_tools.retain(|(id, _)| id != task_id);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 pub fn permission_flag(mode: &PermissionMode) -> Option<&'static str> {
     match mode {
         PermissionMode::Supervised | PermissionMode::AutoReview => None,
@@ -1151,6 +1211,9 @@ fn handle_command_lifecycle(value: &Value, state: &Arc<Mutex<LiveState>>, events
     };
     let mut st = lock(state);
     st.lifecycle = true;
+    if matches!(phase, "started" | "completed" | "cancelled") {
+        st.waiting_prompts.remove(uuid);
+    }
     if phase != "started" || st.turn.as_ref().is_some_and(|turn| turn.uuid == uuid) {
         return;
     }
@@ -1221,6 +1284,9 @@ fn pump(
                 let (unexpected, fatal_seen, message) = {
                     let mut st = lock(&state);
                     st.control_replies.clear();
+                    st.foreground_tools.clear();
+                    st.waiting_prompts.clear();
+                    st.backgrounded_tools.clear();
                     let unexpected = !st.stopped;
                     let fatal_seen = st.fatal_seen;
                     let message = if unexpected {
@@ -1273,6 +1339,7 @@ fn handle_line(
     match typ {
         "system" => {
             restore_permission(value, proc, state);
+            handle_background_task(value, proc, state);
             handle_system(value, state, events)
         }
         "attachment" => emit_hook_contexts(value, &lock(state), events),
@@ -1583,6 +1650,11 @@ fn publish_commands(state: &mut LiveState, commands: Vec<SlashCommand>, events: 
 fn handle_result(value: &Value, state: &Arc<Mutex<LiveState>>, events: &Sender<AgentEvent>) {
     let (started, interrupt_requested) = {
         let mut state = lock(state);
+        state.foreground_tools.clear();
+        state.backgrounded_tools.clear();
+        if !state.lifecycle {
+            state.waiting_prompts.clear();
+        }
         let requested = state.interrupt_requested;
         state.interrupt_requested = false;
         (state.started, requested)
@@ -2678,6 +2750,9 @@ fn replay(lines: &str) -> (Vec<AgentEvent>, Arc<Mutex<LiveState>>) {
         queued_turns: VecDeque::new(),
         stream_messages: HashMap::new(),
         task_ids: HashMap::new(),
+        foreground_tools: Vec::new(),
+        waiting_prompts: HashSet::new(),
+        backgrounded_tools: HashSet::new(),
         agent_tools: HashMap::new(),
         permission: "default",
         permission_restored: false,
@@ -3627,6 +3702,19 @@ if mode == "absorb":
     life(second["uuid"], "completed")
     out({"type": "result", "subtype": "success", "session_id": "s-1", "is_error": False, "user_message_uuids": [first["uuid"], second["uuid"]]})
     life(first["uuid"], "completed")
+elif mode == "detach":
+    out({"type": "assistant", "session_id": "s-1", "message": {"id": "a1", "role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "sleep 40"}}]}})
+    out({"type": "system", "subtype": "task_started", "task_id": "task1", "tool_use_id": "t1", "task_type": "local_bash", "is_backgrounded": False})
+    second = read(); life(second["uuid"], "queued")
+    control = read()
+    assert control["request"]["subtype"] == "background_tasks" and control["request"]["tool_use_id"] == "t1"
+    out({"type": "system", "subtype": "task_updated", "task_id": "task1", "patch": {"is_backgrounded": True}})
+    out({"type": "user", "session_id": "s-1", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "moved to background"}]}})
+    life(second["uuid"], "started")
+    out({"type": "assistant", "session_id": "s-1", "message": {"id": "a2", "role": "assistant", "content": [{"type": "text", "text": "both answered"}]}})
+    life(second["uuid"], "completed")
+    out({"type": "result", "subtype": "success", "session_id": "s-1", "is_error": False, "user_message_uuids": [first["uuid"], second["uuid"]]})
+    life(first["uuid"], "completed")
 else:
     out({"type": "stream_event", "session_id": "s-1", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "long"}}})
     second = read(); life(second["uuid"], "queued")
@@ -3821,6 +3909,25 @@ out({"type":"result","subtype":"success","is_error":False,"user_message_uuids":[
         assert!(matches!(events.last(), Some(AgentEvent::Status { status: RunStatus::Idle })), "{events:?}");
         let wire: Vec<Value> = fs::read_to_string(&log).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
         assert_eq!(wire[1]["uuid"], json!(send_id));
+        assert!(!wire.iter().any(|line| line.pointer("/request/subtype").and_then(Value::as_str) == Some("background_tasks")));
+        let _ = live.stop();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn follow_up_backgrounds_a_running_foreground_tool_before_cli_reads_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("stdin.jsonl");
+        let (tx, rx) = mpsc::channel();
+        let live = start_live_for_test(follow_up_claude(&log, "detach"), sample_start("/tmp/example"), tx).unwrap();
+        live.send("first").unwrap();
+        recv_until(&rx, Duration::from_secs(5), |e| matches!(e, AgentEvent::Item { kind: ItemKind::UserMessage, .. }));
+        live.send("follow-up").unwrap();
+        let events = until_idle(&rx, 1);
+        assert!(user_texts(&events).iter().any(|(_, text)| text == "follow-up"));
+        let wire: Vec<Value> = fs::read_to_string(&log).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        let request = wire.iter().find(|line| line.pointer("/request/subtype").and_then(Value::as_str) == Some("background_tasks")).expect("background request");
+        assert_eq!(request.pointer("/request/tool_use_id").and_then(Value::as_str), Some("t1"));
         let _ = live.stop();
     }
 
