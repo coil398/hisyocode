@@ -10620,7 +10620,7 @@ fn start_refresh_tick(window: &mut Window, cx: &mut Context<RootView>) {
                     root.sync_github(cx);
                 }
                 if ticks == 1 || ticks % 10 == 0 {
-                    use hisyocode_server::phone_sidebar::{DesktopSettings, ProviderSettingStatus};
+                    use hisyocode_server::phone_sidebar::{DesktopSettings, ProviderSettingStatus, UsageSettingStatus};
                     let providers = root.settings.provider_status.iter().map(|(_, status)| ProviderSettingStatus {
                         provider: status.provider.clone(), location: status.location.clone(),
                         installed: status.installed, version: status.version.clone(), auth: status.auth,
@@ -10631,8 +10631,14 @@ fn start_refresh_tick(window: &mut Window, cx: &mut Context<RootView>) {
                             *running_servers.entry(project.clone()).or_insert(0usize) += 1;
                         }
                     }
+                    let usage = root.saved_usage_summary().map(|summary| UsageSettingStatus {
+                        tokens: summary.total.token_count(), cost_usd: summary.total.cost,
+                        estimated: summary.total.estimated,
+                    });
+                    let custom_themes = crate::custom_theme::all().into_iter()
+                        .map(|preset| preset.label().to_owned()).collect();
                     root.settings.phone_sidebar.publish_settings(DesktopSettings {
-                        providers, resources: root.mcp_resource_status(), running_servers,
+                        providers, resources: root.mcp_resource_status(), usage, custom_themes, running_servers,
                     });
                 }
                 if ticks % 10 == 0 {

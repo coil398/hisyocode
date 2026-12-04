@@ -128,6 +128,8 @@ fn enrich(
             })),
             "resources" => Some(json!({"supported":hisyocode_core::resources::Sampler::SUPPORTED,
                 "last_sample":live.as_ref().and_then(|d| d.resources.as_ref())})),
+            "usage" => live.as_ref().and_then(|desktop| desktop.usage.as_ref()).map(|usage| json!(usage)),
+            "custom-theme" => live.as_ref().map(|desktop| json!({"themes":desktop.custom_themes})),
             "history" => {
                 let usage = hisyocode_core::event_replay::usage(home);
                 Some(json!({"files":usage.files,"bytes":usage.bytes}))

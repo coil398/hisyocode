@@ -33,6 +33,8 @@ struct EditRequest {
 pub struct DesktopSettings {
     pub providers: Vec<ProviderSettingStatus>,
     pub resources: Option<ResourceSettingStatus>,
+    pub usage: Option<UsageSettingStatus>,
+    pub custom_themes: Vec<String>,
     pub running_servers: std::collections::BTreeMap<PathBuf, usize>,
 }
 
@@ -43,6 +45,13 @@ pub struct ProviderSettingStatus {
     pub installed: Option<bool>,
     pub version: Option<String>,
     pub auth: hisyocode_core::provider_status::AuthState,
+}
+
+#[derive(Serialize)]
+pub struct UsageSettingStatus {
+    pub tokens: u64,
+    pub cost_usd: Option<f64>,
+    pub estimated: bool,
 }
 
 #[derive(Serialize)]

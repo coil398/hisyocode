@@ -510,6 +510,9 @@ impl Snapshot<'_> {
                         "project.identity" | "project-providers" if aggregate => {
                             ("group", ReadOnly, Value::Null, None)
                         }
+                        "plugins-custom" if !aggregate => {
+                            ("status", DesktopOnly, json!({"count":0}), Some(STATUS))
+                        }
                         "provider-defaults" | "plugins-custom" if aggregate => {
                             ("group", ReadOnly, Value::Null, None)
                         }
