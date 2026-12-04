@@ -148,6 +148,7 @@ struct LiveState {
     native_id: Option<String>,
     pending: HashMap<String, PendingApproval>,
     control_replies: HashMap<String, Sender<Result<(), AgentError>>>,
+    model_scoped_limits: Vec<RateWindow>,
     unknown: AtomicU64,
     stopped: bool,
     next_control: AtomicU64,
@@ -846,6 +847,7 @@ fn start_live(
         native_id: None,
         pending: HashMap::new(),
         control_replies: HashMap::new(),
+        model_scoped_limits: Vec::new(),
         unknown: AtomicU64::new(0),
         stopped: false,
         next_control: AtomicU64::new(1),
@@ -1277,8 +1279,11 @@ fn handle_line(
         "assistant" => handle_assistant(value, state, events),
         "user" => emit_mapped(map_user_tool_result(value, state), state, events),
         "stream_event" => handle_stream(value, state, events),
-        "result" => handle_result(value, state, events),
-        "rate_limit_event" => emit_mapped(map_rate_limits(value), state, events),
+        "result" => {
+            handle_result(value, state, events);
+            request_usage(proc, state);
+        }
+        "rate_limit_event" => emit_mapped(with_model_scoped(map_rate_limits(value), state), state, events),
         "command_lifecycle" => handle_command_lifecycle(value, state, events),
         "control_request" => handle_control_request(value, proc, state, events),
         "control_cancel_request" => {
@@ -1292,6 +1297,9 @@ fn handle_line(
             }
         }
         "control_response" => {
+            if handle_usage_response(value, state, events) {
+                return;
+            }
             if let Some(id) = value.pointer("/response/request_id").and_then(Value::as_str) {
                 if let Some(reply) = lock(state).control_replies.remove(id) {
                     let response = &value["response"];
@@ -2095,6 +2103,101 @@ fn map_stream_event(value: &Value, state: &Arc<Mutex<LiveState>>) -> Mapped {
     })
 }
 
+const USAGE_REQUEST_PREFIX: &str = "hisyocode-usage-";
+
+/// ターン完了後に使用量を問い合わせる。応答は `handle_usage_response` が受ける。
+fn request_usage(proc: &Arc<ChildProc>, state: &Arc<Mutex<LiveState>>) {
+    let n = lock(state).next_control.fetch_add(1, Ordering::Relaxed);
+    let command = json!({
+        "type": "control_request",
+        "request_id": format!("{USAGE_REQUEST_PREFIX}{n}"),
+        "request": {"subtype": "get_usage", "skip_behaviors": true},
+    });
+    let _ = write_json(proc, &command);
+}
+
+/// `get_usage` の応答なら使用量を流して true を返す。それ以外は false。
+fn handle_usage_response(value: &Value, state: &Arc<Mutex<LiveState>>, events: &Sender<AgentEvent>) -> bool {
+    let is_usage = value
+        .pointer("/response/request_id")
+        .and_then(Value::as_str)
+        .is_some_and(|id| id.starts_with(USAGE_REQUEST_PREFIX));
+    if !is_usage {
+        return false;
+    }
+    if value.pointer("/response/subtype").and_then(Value::as_str) != Some("success") {
+        return true;
+    }
+    let Some(response) = value.pointer("/response/response") else {
+        return true;
+    };
+    let limits = response.get("rate_limits");
+    let mut windows = Vec::new();
+    for (key, label) in [("five_hour", "5h"), ("seven_day", "7d")] {
+        if let Some(w) = usage_window(limits.and_then(|l| l.get(key)), label) {
+            windows.push(w);
+        }
+    }
+    let mut scoped = Vec::new();
+    if let Some(items) = limits.and_then(|l| l.get("model_scoped")).and_then(Value::as_array) {
+        for item in items {
+            let Some(name) = item.get("display_name").and_then(Value::as_str) else {
+                continue;
+            };
+            if let Some(w) = usage_window(Some(item), &format!("{name} 週間")) {
+                scoped.push(w);
+            }
+        }
+    }
+    windows.extend(scoped.iter().cloned());
+    lock(state).model_scoped_limits = scoped;
+    if windows.is_empty() {
+        return true;
+    }
+    let plan = response
+        .get("subscription_type")
+        .and_then(Value::as_str)
+        .filter(|p| !p.is_empty())
+        .map(str::to_string);
+    let _ = events.send(AgentEvent::RateLimits {
+        snapshot: RateLimitSnapshot { windows, plan },
+    });
+    true
+}
+
+/// `get_usage` の窓。utilization は 0-100 のパーセント。
+fn usage_window(value: Option<&Value>, label: &str) -> Option<RateWindow> {
+    let value = value?;
+    let used = value
+        .get("utilization_precise")
+        .and_then(Value::as_f64)
+        .or_else(|| value.get("utilization").and_then(Value::as_f64))?;
+    let used_percent = if used.is_finite() { used.clamp(0.0, 1000.0) as f32 } else { 0.0 };
+    Some(RateWindow {
+        label: label.to_string(),
+        used_percent,
+        window_minutes: Some(if label == "5h" { 300 } else { 10080 }),
+        resets_at_ms: value
+            .get("resets_at")
+            .and_then(Value::as_str)
+            .and_then(crate::scan::datetime_ms),
+    })
+}
+
+/// `get_usage` で得たモデル別の週間枠を、`rate_limit_event` の snapshot に引き継ぐ。
+/// 同じ枠の `7d-overage` は重複するので落とす。
+fn with_model_scoped(mapped: Mapped, state: &Arc<Mutex<LiveState>>) -> Mapped {
+    let Mapped::Event(AgentEvent::RateLimits { mut snapshot }) = mapped else {
+        return mapped;
+    };
+    let scoped = lock(state).model_scoped_limits.clone();
+    if !scoped.is_empty() {
+        snapshot.windows.retain(|w| w.label != "7d-overage");
+        snapshot.windows.extend(scoped);
+    }
+    Mapped::Event(AgentEvent::RateLimits { snapshot })
+}
+
 /// `rate_limit_info` の形は Claude Code 2.1.280 のバイナリ内 zod 定義に合わせた。
 /// サインイン済みの実イベントは未検証。
 fn map_rate_limits(value: &Value) -> Mapped {
@@ -2555,6 +2658,7 @@ fn replay(lines: &str) -> (Vec<AgentEvent>, Arc<Mutex<LiveState>>) {
         native_id: None,
         pending: HashMap::new(),
         control_replies: HashMap::new(),
+        model_scoped_limits: Vec::new(),
         unknown: AtomicU64::new(0),
         stopped: false,
         next_control: AtomicU64::new(1),
@@ -2601,7 +2705,7 @@ fn replay_line(value: &Value, state: &Arc<Mutex<LiveState>>, events: &Sender<Age
         "user" => emit_mapped(map_user_tool_result(value, state), state, events),
         "stream_event" => handle_stream(value, state, events),
         "result" => handle_result(value, state, events),
-        "rate_limit_event" => emit_mapped(map_rate_limits(value), state, events),
+        "rate_limit_event" => emit_mapped(with_model_scoped(map_rate_limits(value), state), state, events),
         "command_lifecycle" => handle_command_lifecycle(value, state, events),
         "control_cancel_request" => {
             if let Some(id) = control_cancel_id(value) {
@@ -2611,7 +2715,10 @@ fn replay_line(value: &Value, state: &Arc<Mutex<LiveState>>, events: &Sender<Age
                 });
             }
         }
-        "control_request" | "control_response" | "keep_alive" => {}
+        "control_response" => {
+            handle_usage_response(value, state, events);
+        }
+        "control_request" | "keep_alive" => {}
         _ => {
             lock(state).unknown.fetch_add(1, Ordering::Relaxed);
         }
@@ -3128,6 +3235,58 @@ mod tests {
             }
         ));
         assert!(!lock(&state).interrupt_requested);
+    }
+
+    #[test]
+    fn get_usage_response_emits_weekly_and_model_scoped_windows() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let state = replay("").1;
+        let response = json!({"type":"control_response","response":{"subtype":"success","request_id":"hisyocode-usage-3","response":{
+            "subscription_type":"max","rate_limits_available":true,
+            "rate_limits":{"five_hour":null,
+                "seven_day":{"utilization":42,"utilization_precise":41.1,"resets_at":"2026-12-06T10:00:00.458429+00:00"},
+                "model_scoped":[{"display_name":"Fable","utilization":22,"utilization_precise":22,"resets_at":"2026-12-06T10:00:00.458572+00:00"},
+                                {"display_name":"X","utilization":null}]}}}});
+        assert!(handle_usage_response(&response, &state, &tx));
+        drop(tx);
+        let events: Vec<AgentEvent> = rx.iter().collect();
+        match &events[..] {
+            [AgentEvent::RateLimits { snapshot }] => {
+                assert_eq!(snapshot.plan.as_deref(), Some("max"));
+                assert_eq!(snapshot.windows.len(), 2);
+                assert_eq!(snapshot.windows[0].label, "7d");
+                assert!((snapshot.windows[0].used_percent - 41.1).abs() < 0.01);
+                assert_eq!(snapshot.windows[0].window_minutes, Some(10080));
+                assert!(snapshot.windows[0].resets_at_ms.is_some());
+                assert_eq!(snapshot.windows[1].label, "Fable 週間");
+                assert!((snapshot.windows[1].used_percent - 22.0).abs() < 0.01);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(lock(&state).model_scoped_limits.len(), 1);
+        assert_eq!(lock(&state).unknown.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn rate_limit_event_keeps_model_scoped_window_and_drops_overage() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let state = replay("").1;
+        let usage = json!({"type":"control_response","response":{"subtype":"success","request_id":"hisyocode-usage-1","response":{
+            "rate_limits":{"seven_day":null,"model_scoped":[{"display_name":"Fable","utilization":22}]}}}});
+        replay_line(&usage, &state, &tx);
+        let event = json!({"type":"rate_limit_event","rate_limit_info":{"status":"allowed","unifiedWindows":{
+            "seven_day":{"utilization":0.1,"resetsAt":1_700_086_400},
+            "seven_day_overage_included":{"utilization":0.2,"resetsAt":1_700_086_400}}}});
+        replay_line(&event, &state, &tx);
+        drop(tx);
+        let events: Vec<AgentEvent> = rx.iter().collect();
+        match events.last() {
+            Some(AgentEvent::RateLimits { snapshot }) => {
+                let labels: Vec<&str> = snapshot.windows.iter().map(|w| w.label.as_str()).collect();
+                assert_eq!(labels, ["7d", "Fable 週間"]);
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]
@@ -3749,7 +3908,7 @@ for line in sys.stdin:
         recv_until(&rx, Duration::from_secs(5), |e| matches!(e, AgentEvent::TurnCompleted { .. }));
         assert_eq!(live.native_session_id().as_deref(), Some("slow-1"));
         let sent: Vec<Value> = fs::read_to_string(&log).unwrap().lines()
-            .map(|line| serde_json::from_str(line).unwrap()).collect();
+            .map(|line| serde_json::from_str(line).unwrap()).filter(|v: &Value| v["request"]["subtype"] != "get_usage").collect();
         assert_eq!(sent.len(), 1, "{sent:?}");
         assert_eq!(sent[0]["type"], "user");
         let _ = live.stop();
@@ -3907,7 +4066,7 @@ for line in sys.stdin:
             )
         });
         let wire: Vec<Value> = fs::read_to_string(&log).unwrap().lines()
-            .map(|line| serde_json::from_str(line).unwrap()).collect();
+            .map(|line| serde_json::from_str(line).unwrap()).filter(|v: &Value| v["request"]["subtype"] != "get_usage").collect();
         assert_eq!(wire[2]["request"], json!({"subtype":"set_permission_mode","mode":"acceptEdits"}));
         assert_eq!(wire[3]["request"], json!({"subtype":"set_model","model":"sonnet"}));
         assert_eq!(wire[4]["request"], json!({"subtype":"apply_flag_settings","settings":{"effortLevel":"high","ultracode":true}}));
@@ -3935,7 +4094,8 @@ for line in sys.stdin:
                         object.remove("uuid");
                     }
                     value
-                }).collect();
+                })
+                .filter(|v: &Value| v["request"]["subtype"] != "get_usage").collect();
             if wire.iter().any(|line| *line == user_message("unchanged")) || std::time::Instant::now() >= deadline {
                 break wire;
             }
