@@ -373,6 +373,8 @@ struct PromptTurn {
     requests: Vec<u64>,
     outcome: Option<TurnOutcome>,
     cancel_done: Option<Sender<()>>,
+    /// OpenCode: ターン開始前の記録の末尾（OpenCode の時計）。これより後のメッセージがこのターンの分。
+    usage_baseline: Option<u64>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -395,6 +397,8 @@ struct LiveState {
     config: SessionConfig,
     commands: Option<(String, Vec<SlashCommand>)>,
     builtin_compact: bool,
+    /// OpenCode: 次のターンの区切り。セッションを開くときと前のターンの終わりに読み、送信では読まない。
+    next_usage_baseline: Option<u64>,
 }
 
 struct AcpConnection {
@@ -602,6 +606,7 @@ impl AcpConnection {
             config: SessionConfig::default(),
             commands: None,
             builtin_compact: profile.id == "opencode",
+            next_usage_baseline: None,
         }));
         let pump_rpc = Arc::clone(&rpc);
         let pump_state = Arc::clone(&state);
@@ -609,9 +614,10 @@ impl AcpConnection {
         let retired = Arc::new(AtomicBool::new(false));
         let pump_retired = Arc::clone(&retired);
         let agy_location = (profile.id == "agy").then(|| params.location.clone());
+        let opencode_location = (profile.id == "opencode").then(|| params.location.clone());
         let pump = thread::Builder::new()
             .name(format!("{}-acp-pump", profile.id))
-            .spawn(move || pump(incoming, pump_rpc, pump_state, pump_events, pump_retired, agy_location))
+            .spawn(move || pump(incoming, pump_rpc, pump_state, pump_events, pump_retired, agy_location, opencode_location))
             .map_err(|error| rpc.failed_start(AgentError::Io { message: error.to_string() }))?;
 
         let images = match handshake(&rpc, &state, params, cwd, profile, events) {
@@ -732,8 +738,16 @@ fn handshake(
     }
     apply_permission_mode(rpc, state, &session_id, &params.permission_mode, events)?;
     apply_session_options(rpc, state, &session_id, params.model.as_deref(), params.effort.as_deref())?;
+    let usage_baseline = if profile.id != "opencode" {
+        None
+    } else if resume.is_some() {
+        crate::scan::opencode_usage_baseline(&crate::sys::home_dir(), &params.location, &session_id)
+    } else {
+        Some(0)
+    };
 
     let mut state = lock(state);
+    state.next_usage_baseline = usage_baseline;
     if state.status == ConnectionStatus::Closed {
         return Err(AgentError::NotRunning);
     }
@@ -883,9 +897,7 @@ impl AcpLive {
         }
 
         let mut state = lock(&connection.state);
-        if state.stopped || connection.retired.load(Ordering::Acquire)
-            || (is_steer && state.turn.is_none())
-        {
+        if state.stopped || connection.retired.load(Ordering::Acquire) || (is_steer && state.turn.is_none()) {
             return Err(AgentError::NotRunning);
         }
         let request = connection.rpc.request_stream(
@@ -904,6 +916,7 @@ impl AcpLive {
                 requests: vec![request],
                 outcome: None,
                 cancel_done: None,
+                usage_baseline: state.next_usage_baseline.take(),
             });
             let _ = self.events.send(AgentEvent::TurnStarted { turn_id: turn_id.clone() });
             turn_id
@@ -970,6 +983,45 @@ impl AcpConnection {
             let _ = pump.join();
         }
     }
+}
+
+/// OpenCode の ACP は使用量を返さないので、ターンの終わりに OpenCode の記録から読んで履歴へ残す。
+/// 状態のロックは持たずに呼ぶ。読めたときは次のターンの区切りも返す。
+fn read_opencode_usage(
+    location: &Location, native_id: &str, baseline: Option<u64>,
+) -> (Vec<crate::session::ReportedUsage>, Option<u64>) {
+    #[cfg(test)]
+    {
+        let gate = USAGE_READ_GATE.lock().unwrap_or_else(|error| error.into_inner())
+            .take_if(|(id, _, _)| id == native_id);
+        if let Some((_, started, release)) = gate {
+            let _ = started.send(());
+            let _ = release.recv();
+        }
+    }
+    match crate::scan::opencode_turn_usage(&crate::sys::home_dir(), location, native_id, baseline) {
+        Ok(read) => (read.records, read.last_message_ms),
+        Err(error) => {
+            dlog::err("agent.opencode.usage", &format!("session={native_id} {error}"));
+            (Vec::new(), None)
+        }
+    }
+}
+
+/// テストで OpenCode の記録の読み込みを止めておくための、セッション単位の一回きりの門。
+#[cfg(test)]
+static USAGE_READ_GATE: Mutex<Option<(String, Sender<()>, Receiver<()>)>> = Mutex::new(None);
+
+fn send_opencode_usage(records: Vec<crate::session::ReportedUsage>, events: &Sender<AgentEvent>) {
+    if records.is_empty() {
+        return;
+    }
+    let mut total = crate::session::TokenUsage::default();
+    for record in &records {
+        total.add(&record.usage);
+    }
+    let _ = events.send(AgentEvent::Usage { usage: total });
+    let _ = events.send(AgentEvent::ReportedUsage { records });
 }
 
 fn finish_turn(state: &mut LiveState, events: &Sender<AgentEvent>, outcome: Option<TurnOutcome>) {
@@ -1067,6 +1119,7 @@ fn pump(
     events: Sender<AgentEvent>,
     retired: Arc<AtomicBool>,
     agy_location: Option<location::Location>,
+    opencode_location: Option<location::Location>,
 ) {
     for item in incoming {
         if retired.load(Ordering::Acquire) {
@@ -1100,13 +1153,15 @@ fn pump(
                 }
             },
             Incoming::Response { id, result } => {
-                let mut state = lock(&state);
+                let shared = &state;
+                let mut state = lock(shared);
                 if state.loading.as_ref().is_some_and(|(loading, _)| *loading == id) {
                     if let Some((_, reply)) = state.loading.take() {
                         let _ = reply.send(result);
                     }
                     continue;
                 }
+                let native_id = state.native_id.clone();
                 let Some(turn) = &mut state.turn else { continue };
                 if !turn.requests.contains(&id) {
                     continue;
@@ -1128,6 +1183,20 @@ fn pump(
                     });
                 }
                 if turn.requests.is_empty() {
+                    let report = opencode_location.as_ref().zip(native_id).map(|(location, native_id)| {
+                        (location, native_id, turn.usage_baseline)
+                    });
+                    if let Some((location, native_id, baseline)) = report {
+                        // 記録を読むあいだはロックを手放す。割り込み送信が入ったらターンは続き、終わりにまた読む。
+                        drop(state);
+                        let (records, next_baseline) = read_opencode_usage(location, &native_id, baseline);
+                        state = lock(shared);
+                        if state.turn.as_ref().is_none_or(|turn| !turn.requests.is_empty()) {
+                            continue;
+                        }
+                        state.next_usage_baseline = next_baseline;
+                        send_opencode_usage(records, &events);
+                    }
                     finish_turn(&mut state, &events, None);
                 }
             }
@@ -1748,6 +1817,7 @@ fn map_session_update_for_test(params: &Value) -> Vec<AgentEvent> {
         config: SessionConfig::default(),
         commands: None,
         builtin_compact: false,
+        next_usage_baseline: None,
     }));
     handle_update(params, &state, &tx);
     drop(tx);
@@ -2427,6 +2497,154 @@ mod tests {
             tx,
         ).unwrap();
         (live, rx)
+    }
+
+    /// OpenCode の記録（opencode.db）は HOME の一つしかないので、これを使うテストは直列にする。
+    static OPENCODE_DB_TESTS: Mutex<()> = Mutex::new(());
+
+    #[cfg(unix)]
+    fn opencode_db(rows: &[(&str, &str, i64, &str)]) -> PathBuf {
+        let path = crate::provider_paths::ProviderPaths::native(&crate::sys::home_dir())
+            .opencode_databases().remove(0);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let _ = fs::remove_file(&path);
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);",
+        ).unwrap();
+        for (id, session, at, data) in rows {
+            insert_opencode_message(&conn, id, session, *at, data);
+        }
+        path
+    }
+
+    #[cfg(unix)]
+    fn insert_opencode_message(conn: &rusqlite::Connection, id: &str, session: &str, at: i64, data: &str) {
+        conn.execute(
+            "INSERT INTO message (id, session_id, time_created, time_updated, data) VALUES (?1, ?2, ?3, ?3, ?4)",
+            rusqlite::params![id, session, at, data],
+        ).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn opencode_assistant(input: u64, output: u64) -> String {
+        json!({"role": "assistant", "modelID": "m", "cost": 0.5,
+            "tokens": {"input": input, "output": output, "reasoning": 0, "cache": {"read": 0, "write": 0}}}).to_string()
+    }
+
+    #[cfg(unix)]
+    fn resume_opencode(session: &str) -> (Box<dyn Live>, Receiver<AgentEvent>) {
+        let (tx, rx) = mpsc::channel();
+        let mut params = sample_start("/tmp/example");
+        params.resume_native_id = Some(session.into());
+        let live = start_live_for_test(
+            launch_mock(false, None), params, "/tmp/example".into(), test_profile(true), tx,
+        ).unwrap();
+        recv_until(&rx, Duration::from_secs(5), |event| matches!(event, AgentEvent::Started { .. }));
+        (live, rx)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn opencode_usage_is_sent_before_the_turn_completes() {
+        let _db = OPENCODE_DB_TESTS.lock().unwrap_or_else(|error| error.into_inner());
+        let session = "ses_usage_order";
+        let path = opencode_db(&[("m1", session, 100, &opencode_assistant(999, 999))]);
+        let (live, rx) = resume_opencode(session);
+        // 記録側の時計は hisyocode の時計と無関係で、区切りより後のものだけがこのターンの分になる。
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        insert_opencode_message(&conn, "m2", session, 100, &opencode_assistant(7, 3));
+        insert_opencode_message(&conn, "m3", session, 101, &opencode_assistant(5, 2));
+        live.send("finish immediately").unwrap();
+        let mut seen = Vec::new();
+        loop {
+            let event = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let done = matches!(event, AgentEvent::TurnCompleted { .. });
+            seen.push(event);
+            if done {
+                break;
+            }
+        }
+        let usage = seen.iter().position(|event| matches!(event, AgentEvent::Usage { .. })).unwrap();
+        let reported = seen.iter().position(|event| matches!(event, AgentEvent::ReportedUsage { .. })).unwrap();
+        assert!(usage < reported && reported < seen.len() - 1);
+        let AgentEvent::Usage { usage } = &seen[usage] else { unreachable!() };
+        assert_eq!((usage.input, usage.output), (5, 2));
+        let AgentEvent::ReportedUsage { records } = &seen[reported] else { unreachable!() };
+        assert_eq!(records.len(), 1);
+
+        // 次のターンの区切りは前のターンの終わりに読んだ時刻になり、同じ分を二度数えない。
+        recv_until(&rx, Duration::from_secs(5), |event| matches!(event, AgentEvent::Status { status: RunStatus::Idle }));
+        insert_opencode_message(&conn, "m4", session, 102, &opencode_assistant(11, 1));
+        live.send("finish immediately").unwrap();
+        let usage = recv_until(&rx, Duration::from_secs(5), |event| matches!(event, AgentEvent::Usage { .. }));
+        assert!(matches!(usage, AgentEvent::Usage { usage } if (usage.input, usage.output) == (11, 1)));
+        recv_until(&rx, Duration::from_secs(5), |event| matches!(event, AgentEvent::TurnCompleted { .. }));
+        live.stop().unwrap();
+        let _ = fs::remove_file(path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn opencode_usage_is_skipped_when_the_boundary_cannot_be_read() {
+        let _db = OPENCODE_DB_TESTS.lock().unwrap_or_else(|error| error.into_inner());
+        let session = "ses_usage_unreadable";
+        let path = opencode_db(&[]);
+        fs::write(&path, "not a sqlite database").unwrap();
+        let (live, rx) = resume_opencode(session);
+        let _ = fs::remove_file(&path);
+        let path = opencode_db(&[("m1", session, 1, &opencode_assistant(5, 5))]);
+        live.send("finish immediately").unwrap();
+        let mut seen = Vec::new();
+        loop {
+            let event = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let done = matches!(event, AgentEvent::TurnCompleted { .. });
+            seen.push(event);
+            if done {
+                break;
+            }
+        }
+        assert!(!seen.iter().any(|event| matches!(event, AgentEvent::Usage { .. } | AgentEvent::ReportedUsage { .. })));
+
+        // そのターンの終わりに区切りが読み直され、次のターンからは使用量が出る。
+        recv_until(&rx, Duration::from_secs(5), |event| matches!(event, AgentEvent::Status { status: RunStatus::Idle }));
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        insert_opencode_message(&conn, "m2", session, 2, &opencode_assistant(4, 1));
+        live.send("finish immediately").unwrap();
+        let usage = recv_until(&rx, Duration::from_secs(5), |event| matches!(event, AgentEvent::Usage { .. }));
+        assert!(matches!(usage, AgentEvent::Usage { usage } if (usage.input, usage.output) == (4, 1)));
+        live.stop().unwrap();
+        let _ = fs::remove_file(path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn opencode_steer_is_accepted_while_the_turn_reads_its_usage() {
+        let _db = OPENCODE_DB_TESTS.lock().unwrap_or_else(|error| error.into_inner());
+        let session = "ses_usage_steer";
+        let path = opencode_db(&[("m1", session, 100, &opencode_assistant(1, 1))]);
+        let (live, rx) = resume_opencode(session);
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        *USAGE_READ_GATE.lock().unwrap() = Some((session.into(), started_tx, release_rx));
+        live.send("finish immediately").unwrap();
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        // 記録を読んでいるあいだも画面は実行中のままで、割り込み送信は断られず同じターンに入る。
+        live.steer("keep going").unwrap();
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        insert_opencode_message(&conn, "m2", session, 101, &opencode_assistant(6, 2));
+        release_tx.send(()).unwrap();
+        recv_until(&rx, Duration::from_secs(5), |event| matches!(
+            event, AgentEvent::Item { kind: ItemKind::UserMessage, text, .. } if text == "keep going"
+        ));
+        recv_until(&rx, Duration::from_secs(5), |event| matches!(event, AgentEvent::Approval { .. }));
+        assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
+        live.interrupt().unwrap();
+        let usage = recv_until(&rx, Duration::from_secs(5), |event| matches!(event, AgentEvent::Usage { .. }));
+        assert!(matches!(usage, AgentEvent::Usage { usage } if (usage.input, usage.output) == (6, 2)));
+        recv_until(&rx, Duration::from_secs(5), |event| matches!(event, AgentEvent::TurnCompleted { .. }));
+        live.stop().unwrap();
+        let _ = fs::remove_file(path);
     }
 
     #[cfg(unix)]

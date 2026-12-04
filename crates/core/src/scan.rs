@@ -4271,6 +4271,102 @@ pub fn complete_opencode_usage(home: &Path, session: &mut crate::session::Sessio
     Ok(())
 }
 
+/// OpenCode の記録にあるそのセッションの最後のメッセージの時刻（OpenCode 側の時計）。
+/// ターンの前後を hisyocode の時計と比べないための区切りで、読めないときは `None`。
+pub fn opencode_usage_baseline(
+    home: &Path,
+    location: &crate::agent::location::Location,
+    native_id: &str,
+) -> Option<u64> {
+    opencode_turn_usage(home, location, native_id, None).ok()?.last_message_ms
+}
+
+/// ターンの終わりに OpenCode の記録から読んだ分。
+pub struct OpenCodeTurnUsage {
+    pub records: Vec<crate::session::ReportedUsage>,
+    /// 読んだ時点の最後のメッセージの時刻。次のターンの区切りで、全部の記録を読めたときだけ入る。
+    pub last_message_ms: Option<u64>,
+}
+
+/// OpenCode の記録から、`since_ms` より後の assistant メッセージごとの使用量を読む。
+/// `since_ms` が `None` のときは使用量を読まず、最後のメッセージの時刻だけを返す。
+/// 費用は OpenCode が計上した（0 より大きい）ものだけを渡し、それ以外は料金表で見積もる。
+pub fn opencode_turn_usage(
+    home: &Path,
+    location: &crate::agent::location::Location,
+    native_id: &str,
+    since_ms: Option<u64>,
+) -> Result<OpenCodeTurnUsage, String> {
+    let paths = crate::provider_paths::ProviderPaths::resolve(home, location)
+        .map_err(|error| error.to_string())?;
+    let mut records = Vec::new();
+    let mut last = None;
+    let mut error = None;
+    for path in paths.opencode_databases().into_iter().filter(|path| path.is_file()) {
+        let read = open_scan_db(&path).and_then(|db| {
+            let newest: Option<i64> = db.conn.query_row(
+                "SELECT MAX(time_created) FROM message WHERE session_id = ?1", [native_id], |row| row.get(0),
+            )?;
+            let found = match since_ms {
+                Some(since) if records.is_empty() => opencode_message_records(&db.conn, native_id, since)?,
+                _ => Vec::new(),
+            };
+            Ok((newest, found))
+        });
+        match read {
+            Ok((newest, found)) => {
+                last = last.max(newest.map(|at| at.max(0) as u64));
+                if records.is_empty() {
+                    records = found;
+                }
+            }
+            Err(err) => error = Some(err.to_string()),
+        }
+    }
+    match error {
+        Some(error) if records.is_empty() => Err(error),
+        Some(_) => Ok(OpenCodeTurnUsage { records, last_message_ms: None }),
+        None => Ok(OpenCodeTurnUsage { records, last_message_ms: Some(last.unwrap_or(0)) }),
+    }
+}
+
+fn opencode_message_records(
+    conn: &rusqlite::Connection,
+    native_id: &str,
+    since_ms: u64,
+) -> rusqlite::Result<Vec<crate::session::ReportedUsage>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, data FROM message WHERE session_id = ?1 AND time_created > ?2 ORDER BY time_created, id",
+    )?;
+    let mut rows = stmt.query(rusqlite::params![native_id, since_ms as i64])?;
+    let mut records = Vec::new();
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        let data: String = row.get(1)?;
+        let Ok(message) = serde_json::from_str::<Value>(&data) else { continue };
+        if message.get("role").and_then(Value::as_str) != Some("assistant") {
+            continue;
+        }
+        let Some(usage) = opencode_message_usage(&message).filter(|usage| *usage != TokenUsage::default()) else {
+            continue;
+        };
+        let Some(model) = message.get("modelID").and_then(Value::as_str).filter(|model| !model.is_empty()) else {
+            continue;
+        };
+        let cost_usd = message.get("cost").and_then(Value::as_f64)
+            .filter(|cost| cost.is_finite() && *cost > 0.)
+            .and_then(serde_json::Number::from_f64);
+        records.push(crate::session::ReportedUsage {
+            request: Some((id, String::new())),
+            model: model.to_owned(),
+            usage,
+            cost_usd,
+            service_tier: None,
+        });
+    }
+    Ok(records)
+}
+
 /// Fill usage omitted by ACP from messages for a single owned OpenCode session.
 pub fn read_opencode_usage(path: &Path, session: &mut crate::session::Session) -> rusqlite::Result<()> {
     let db = open_scan_db(path)?;
@@ -9659,5 +9755,36 @@ mod tests {
         );
         assert_eq!(human_text("{not json} hello"), "{not json} hello");
     }
+    #[test]
+    fn opencode_turn_records_keep_priced_assistant_messages_in_the_turn() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);",
+        ).unwrap();
+        let rows = [
+            ("m0", "ses", 900, r#"{"role":"assistant","modelID":"old","cost":9,"tokens":{"input":9,"output":9,"reasoning":0,"cache":{"read":0,"write":0}}}"#),
+            ("m1", "ses", 1_000, r#"{"role":"user"}"#),
+            ("m2", "ses", 1_001, r#"{"role":"assistant","modelID":"kimi-k2","providerID":"opencode-go","cost":0.25,"tokens":{"input":100,"output":20,"reasoning":5,"cache":{"read":40,"write":3}}}"#),
+            ("m3", "ses", 1_002, r#"{"role":"assistant","modelID":"free","cost":0,"tokens":{"input":7,"output":1,"reasoning":0,"cache":{"read":0,"write":0}}}"#),
+            ("m4", "ses", 1_003, r#"{"role":"assistant","modelID":"failed","cost":0,"tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},"error":{"name":"APIError"}}"#),
+            ("m5", "other", 1_004, r#"{"role":"assistant","modelID":"other","cost":1,"tokens":{"input":1,"output":1}}"#),
+        ];
+        for (id, session, at, data) in rows {
+            conn.execute(
+                "INSERT INTO message VALUES (?1, ?2, ?3, ?3, ?4)",
+                rusqlite::params![id, session, at, data],
+            ).unwrap();
+        }
+        let records = opencode_message_records(&conn, "ses", 1_000).unwrap();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].model, "kimi-k2");
+        assert_eq!(
+            records[0].usage,
+            TokenUsage { input: 100, cached_input: 40, cache_write: 3, output: 20, reasoning: 5 }
+        );
+        assert_eq!(records[0].cost_usd.as_ref().and_then(serde_json::Number::as_f64), Some(0.25));
+        assert_eq!(records[0].request, Some(("m2".into(), String::new())));
+        assert_eq!(records[1].model, "free");
+        assert_eq!(records[1].cost_usd, None);
+    }
 }
-
