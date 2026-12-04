@@ -632,6 +632,7 @@ mod tests {
                     &self.auth,
                     None,
                     None,
+                    None,
                     || self.now(),
                     || true,
                 );
@@ -1212,6 +1213,13 @@ mod tests {
             }
         }
         assert!(settings.iter().all(|row| row["access"] != "writable"));
+        let full_inventory = rpc(&full, "hisyocode_settings_list", json!({}));
+        let values = &full_inventory["structuredContent"];
+        let full_settings = values["settings"].as_array().unwrap();
+        let writable = full_settings.iter().filter(|row| row["access"] == "writable").count();
+        eprintln!("settings: {} rows, {writable} writable; {}", full_settings.len(), values["coverage"]);
+        assert!(writable >= 30);
+        assert!(full_settings.iter().any(|row| row["id"] == "mcp" && row["value"]["running"] == true));
         assert!(settings.iter().any(|row| row["id"] == "project.identity" && row["access"] == "requires_workspace"));
         assert!(!list.to_string().contains(&full));
         assert!(!list.to_string().contains(&read));
