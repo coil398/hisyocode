@@ -926,7 +926,7 @@ mod tests {
 
         let second = dir.path().join("second.png");
         std::fs::copy(&path, &second).unwrap();
-        let second = second.canonicalize().unwrap();
+        let second = hisyocode_core::checkpoint::strip_verbatim(second.canonicalize().unwrap());
         open(cx, &path);
         cx.simulate_mouse_down(margin, MouseButton::Left, gpui::Modifiers::default());
         open(cx, &second);
@@ -1188,7 +1188,7 @@ mod tests {
         let file = folder.join("before-after.jpg");
         std::fs::write(&file, b"stub image").unwrap();
         assert!(matches!(PreviewTarget::load(&folder), Ok(PreviewTarget::Directory(path))
-            if path == folder.canonicalize().unwrap()));
+            if path == hisyocode_core::checkpoint::strip_verbatim(folder.canonicalize().unwrap())));
         assert!(matches!(PreviewTarget::load(&file), Ok(PreviewTarget::File(preview))
             if preview.file.kind == Kind::Image));
     }
@@ -1217,7 +1217,7 @@ mod tests {
             root.new_thread.location = super::super::Location::Wsl { distro: "Debian".into() };
             assert!(root.file_tab_scope() != ubuntu);
             root.new_thread.location = super::super::Location::Native;
-            assert_eq!(root.file_view().unwrap().path, path.canonicalize().unwrap());
+            assert_eq!(root.file_view().unwrap().path, hisyocode_core::checkpoint::strip_verbatim(path.canonicalize().unwrap()));
         });
     }
 

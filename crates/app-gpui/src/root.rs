@@ -13320,7 +13320,7 @@ mod tests {
         let dir = std::env::temp_dir();
         let path = dir.join("markdown-link-target.rs");
         std::fs::write(&path, (1..=180).map(|i| format!("// line {i}\n")).collect::<String>()).unwrap();
-        let expected_path = path.canonicalize().unwrap();
+        let expected_path = hisyocode_core::checkpoint::strip_verbatim(path.canonicalize().unwrap());
         let (view, cx) = cx.add_window_view(|_, _| {
             let mut session = session("file-link", "リンク", TurnStatus::Completed);
             session.cwd = Some(dir);
