@@ -30,7 +30,7 @@ impl PrStatus {
         let passed = self.checks.iter().filter(|c| c.state == CheckState::Passed).count();
         let pending = self.checks.iter().filter(|c| c.state == CheckState::Pending).count();
         let failed: Vec<_> = self.checks.iter().filter(|c| c.state == CheckState::Failed).map(|c| c.name.as_str()).collect();
-        let mut lines = vec![format!("PR #{} {}", self.number, self.title), format!("通った {passed} / 待ち {pending} / 落ちた {}", failed.len())];
+        let mut lines = vec![format!("PR #{} {}", self.number, self.title), format!("通った {passed} / 実行中 {pending} / 落ちた {}", failed.len())];
         if !failed.is_empty() { lines.push(format!("落ちた: {}", failed.join(", "))); }
         if let Some(review) = self.review_decision.as_deref().and_then(review_label) { lines.push(format!("レビュー: {review}")); }
         lines.join("\n")
@@ -38,7 +38,7 @@ impl PrStatus {
 }
 
 fn review_label(value: &str) -> Option<&'static str> {
-    match value { "APPROVED" => Some("承認"), "CHANGES_REQUESTED" => Some("修正依頼"), "REVIEW_REQUIRED" => Some("レビュー待ち"), _ => None }
+    match value { "APPROVED" => Some("承認"), "CHANGES_REQUESTED" => Some("修正依頼"), "REVIEW_REQUIRED" => Some("レビューが必要"), _ => None }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -117,7 +117,7 @@ pub fn create_in(
 ) -> Result<String, String> {
     let title = title.trim();
     if title.is_empty() {
-        return Err("タイトルが空".into());
+        return Err("タイトルを入力してください".into());
     }
     let mut args = vec!["pr", "create", "--title", title, "--body", body];
     if let Some(base) = options.base.as_deref().map(str::trim).filter(|base| !base.is_empty()) {
@@ -395,7 +395,7 @@ pub fn failed_logs(cwd: &Path, number: Option<u64>, tail_lines: usize) -> Result
     for id in ids {
         let id = id.to_string();
         let out = run(cwd, &["run", "view", &id, "--log-failed"])?;
-        let body = finish(Ok(out), "ログが空", "ログを取れません")?;
+        let body = finish(Ok(out), "ログがありません", "ログを取れません")?;
         let lines: Vec<_> = body.lines().collect();
         sections.push(format!("--- run {} ---\n{}", id, lines[lines.len().saturating_sub(tail_lines)..].join("\n")));
     }
@@ -673,7 +673,7 @@ mod tests {
     #[test]
     fn empty_title_or_missing_dir_is_refused() {
         let dir = tmp();
-        assert_eq!(create(&dir, "", "body").unwrap_err(), "タイトルが空");
+        assert_eq!(create(&dir, "", "body").unwrap_err(), "タイトルを入力してください");
         assert_eq!(
             create(Path::new("/tmp/example-missing-hisyocode-pr"), "t", "").unwrap_err(),
             "フォルダがありません"
@@ -741,7 +741,7 @@ mod tests {
         let parsed = parse_status(raw).unwrap();
         assert_eq!(parsed.checks.iter().map(|c| c.state).collect::<Vec<_>>(), vec![CheckState::Passed, CheckState::Pending, CheckState::Failed, CheckState::Pending]);
         assert_eq!(parsed.checks[0].run_id, Some(123));
-        assert_eq!(parsed.summary(), "PR #12 CI\n通った 1 / 待ち 2 / 落ちた 1\n落ちた: guard\nレビュー: 承認");
+        assert_eq!(parsed.summary(), "PR #12 CI\n通った 1 / 実行中 2 / 落ちた 1\n落ちた: guard\nレビュー: 承認");
         assert_eq!(parse_run_id("https://github.com/o/r/actions/runs/8/job/4"), Some(8));
     }
 

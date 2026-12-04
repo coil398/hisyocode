@@ -9,11 +9,15 @@ use serde_json::Value;
 use crate::agent::location::Location;
 use crate::agent::{AgentEvent, LocatedLimit, ProviderId, RateWindow, ThreadEvent, UsageState};
 use crate::event_replay::{self, ThreadMeta};
+
 use crate::model_prefs::ModelPrefs;
 use crate::session::{Session, Timestamp, TokenUsage, Turn};
 use crate::subagents::agy;
 use crate::threads::ThreadKey;
 use crate::usage::{self, PriceSource, UsageQuote};
+
+/// モデル名が記録されていない使用量の集計キー。画面には出さず「その他」に置き換える。
+pub const UNKNOWN_MODEL: &str = "不明";
 
 const DAY_SECONDS: i64 = 86_400;
 
@@ -54,7 +58,7 @@ impl UsageRecord {
     pub fn quote(
         &self, provider: &str, thread_tier: Option<&str>, prefs: &ModelPrefs, rates: Option<&Value>,
     ) -> Option<UsageQuote> {
-        let model = self.model.as_deref().unwrap_or("不明");
+        let model = self.model.as_deref().unwrap_or(UNKNOWN_MODEL);
         let tokens = self.cost_basis.as_ref().unwrap_or(&self.usage);
         if is_agy(provider) {
             let usd = usage::price_litellm(rates?, model, tokens)?;
@@ -337,7 +341,6 @@ pub struct Totals {
     pub estimated: bool,
     pub unpriced: bool,
     pub thread_tier_estimated: bool,
-    pub unknown_tier: bool,
 }
 
 impl Totals {
@@ -347,19 +350,13 @@ impl Totals {
             self.cost = Some(self.cost.unwrap_or_default() + quote.usd);
             self.estimated |= quote.source != PriceSource::Reported;
             self.thread_tier_estimated |= quote.source == PriceSource::TableThreadTier;
-            self.unknown_tier |= quote.source == PriceSource::TableUnknownTier;
         } else {
             self.unpriced = true;
         }
     }
 
     pub fn tier_note(&self) -> Option<&'static str> {
-        match (self.thread_tier_estimated, self.unknown_tier) {
-            (true, true) => Some("スレッド区分で概算 · 料金区分不明"),
-            (true, false) => Some("スレッド区分で概算"),
-            (false, true) => Some("料金区分不明"),
-            (false, false) => None,
-        }
+        self.thread_tier_estimated.then_some("スレッド区分で概算")
     }
 
     pub fn cached(&self) -> u64 {
@@ -420,7 +417,7 @@ impl ModelSummary {
         }
         self.total.add(tokens, quote);
         self.models
-            .entry(model.unwrap_or("不明").to_owned())
+            .entry(model.unwrap_or(UNKNOWN_MODEL).to_owned())
             .or_default()
             .add(tokens, quote);
     }
@@ -473,7 +470,7 @@ impl UsageReport {
                 if !(start..end).contains(&day) {
                     continue;
                 }
-                let model = record.model.as_deref().unwrap_or("不明");
+                let model = record.model.as_deref().unwrap_or(UNKNOWN_MODEL);
                 let quote = record.quote(thread.provider, thread.tier, prefs, rates);
                 let day = &mut report.days[(day - start) as usize];
                 day.total.add(&record.usage, quote);
@@ -647,6 +644,5 @@ mod tests {
         assert_eq!(report.total, breakdown.total);
         assert_eq!(report.total.cost, Some(6.25));
         assert_eq!(report.total.tier_note(), Some("スレッド区分で概算"));
-        assert!(replayed.totals("claude", None, &prefs, Some(&rates)).unknown_tier);
     }
 }

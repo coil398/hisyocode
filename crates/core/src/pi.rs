@@ -176,7 +176,7 @@ pub fn run(append: &str, user: &str, model: &str, provider: &str) -> Result<Stri
     args.push(user.into());
     let raw = spawn(&home, &path, &args)?;
     if raw.trim().is_empty() {
-        return Err("pi が空を返しました".into());
+        return Err("pi から応答がありませんでした".into());
     }
     let _ = fs::write(home.join(".pi/session"), "1");
     Ok(extract(&raw))
@@ -228,7 +228,7 @@ fn run_pi(cmd: &mut std::process::Command, timeout: Duration) -> Result<String, 
     if !stdout.trim().is_empty() {
         Ok(stdout.trim().to_owned())
     } else if status.success() {
-        Err("pi が空を返しました".into())
+        Err("pi から応答がありませんでした".into())
     } else {
         Err(stderr.map_err(|e| e.to_string())?.trim().to_owned())
     }

@@ -418,7 +418,7 @@ pub fn briefing() -> Result<String, String> {
     let n = fleet.len();
     let run = fleet.iter().filter(|s| s.status == "running").count();
     let wait = fleet.iter().filter(|s| s.status == "waiting").count();
-    let text = format!("朝のブリーフィングを書いて。エージェント{n} 実行中{run} 待ち{wait}。短く。");
+    let text = format!("朝のブリーフィングを書いて。エージェント{n} 実行中{run} 要対応{wait}。短く。");
     let reply = crate::secretary::ask(text, serde_json::to_string(&fleet).unwrap_or_default(), false, vec![])?.text;
     let path = crate::secretary::home_dir()
         .join("memories/journal")

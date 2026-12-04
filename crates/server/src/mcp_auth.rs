@@ -38,7 +38,7 @@ impl Scope {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Read => "読み取りのみ",
+            Self::Read => "読み取り",
             Self::Supervised => "操作（承認は手動）",
             Self::Full => "すべて許可",
         }

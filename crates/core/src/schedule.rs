@@ -58,7 +58,7 @@ fn next_id(list: &JobList) -> String {
 pub fn add(project: &Path, action_id: &str, every_mins: u32, now_ms: u64) -> Result<Job, String> {
     let action_id = action_id.trim();
     if action_id.is_empty() {
-        return Err("アクションが空".into());
+        return Err("アクションを入力してください".into());
     }
     if every_mins == 0 {
         return Err("間隔が不正".into());
@@ -166,7 +166,7 @@ mod tests {
     #[test]
     fn rejects_bad_input() {
         let dir = tmp();
-        assert_eq!(add(&dir, "", 10, 0).unwrap_err(), "アクションが空");
+        assert_eq!(add(&dir, "", 10, 0).unwrap_err(), "アクションを入力してください");
         assert_eq!(add(&dir, "a1", 0, 0).unwrap_err(), "間隔が不正");
         let _ = fs::remove_dir_all(&dir);
     }

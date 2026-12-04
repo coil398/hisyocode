@@ -192,7 +192,7 @@ async function run() {
         case "phone.settings": result = settings; break;
         case "phone.options": result = [{
           id: "codex", images: true, permissions: ["Supervised", "AutoEdits"],
-          permissionLabels: { Supervised: "毎回確認", AutoEdits: "編集のみ自動" },
+          permissionLabels: { Supervised: "毎回確認", AutoEdits: "編集は自動" },
         }]; break;
         case "agent.models": result = models; break;
         default: result = {};

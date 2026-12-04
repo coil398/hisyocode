@@ -461,7 +461,7 @@ impl Live for ClaudeLive {
         let objective = objective.trim();
         if objective.is_empty() {
             return Err(AgentError::Rejected {
-                message: "目標が空".into(),
+                message: "目標を入力してください".into(),
             });
         }
         self.send(&format!("/goal {objective}"))

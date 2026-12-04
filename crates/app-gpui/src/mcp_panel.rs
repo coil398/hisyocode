@@ -144,7 +144,7 @@ impl RootView {
         let rows = match &state.rows {
             None => return empty("読み込み中…"),
             Some(Err(error)) => return empty(error),
-            Some(Ok(rows)) if rows.is_empty() => return empty("MCP サーバーはありません"),
+            Some(Ok(rows)) if rows.is_empty() => return ui::empty_message(None, theme).into_any_element(),
             Some(Ok(rows)) => rows,
         };
         let mut body = panel_scroll("session-mcp").gap(theme::SP_1);

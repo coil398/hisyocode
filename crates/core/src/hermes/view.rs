@@ -26,7 +26,7 @@ impl SessionRow {
             id: string(&wire["session_id"]).or_else(|| string(&wire["id"]))?,
             title: string(&wire["title"])
                 .or_else(|| string(&wire["preview"]))
-                .unwrap_or_else(|| "タイトルなし".into()),
+                .unwrap_or_else(|| "無題".into()),
             source: string(&wire["source"]).unwrap_or_default(),
             activity: ["last_active_at", "last_active", "updated_at", "started_at"]
                 .iter()
@@ -55,7 +55,7 @@ impl SessionRow {
             "slack" => "Slack",
             "whatsapp" => "WhatsApp",
             "acp" => "ACP",
-            "" => "経路不明",
+            "" => "その他",
             other => other,
         }
     }

@@ -135,7 +135,7 @@ fn cli(bin: &str, model: &str, prompt: &str) -> Result<String, String> {
     }
     let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if stdout.is_empty() {
-        return Err(format!("{bin} が空"));
+        return Err(format!("{bin} から出力がありませんでした"));
     }
     Ok(stdout)
 }

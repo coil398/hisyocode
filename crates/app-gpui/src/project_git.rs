@@ -473,7 +473,7 @@ impl RootView {
     pub(super) fn create_branch(&mut self) -> Result<(), String> {
         let name = self.palette_query();
         if name.is_empty() {
-            return Err("ブランチ名が空".into());
+            return Err("ブランチ名を入力してください".into());
         }
         self.change_branch(name, true)
     }

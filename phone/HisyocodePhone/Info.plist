@@ -7,7 +7,7 @@
     <key>NSLocalNetworkUsageDescription</key>
     <string>同じネットワークの hisyocode に接続します。</string>
     <key>NSUserNotificationsUsageDescription</key>
-    <string>スレッドの完了、失敗、承認待ちを通知します。</string>
+    <string>スレッドの完了、失敗、要対応を通知します。</string>
     <key>NSAppTransportSecurity</key>
     <dict>
         <key>NSAllowsArbitraryLoads</key>

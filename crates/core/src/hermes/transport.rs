@@ -214,7 +214,7 @@ impl Connection {
             .find(|word| {
                 word.starts_with('v') && word.as_bytes().get(1).is_some_and(u8::is_ascii_digit)
             })
-            .unwrap_or("バージョン不明")
+            .unwrap_or("—")
             .to_owned();
 
         let mut issuer = RemoteCommand::start(config, "gateway tickets --serve --json")?;

@@ -255,7 +255,7 @@ private struct GitView: View {
                 if !state.repository {
                     Text("Git のフォルダではありません").foregroundStyle(.secondary)
                 } else {
-                    Section(state.branch ?? "ブランチなし") {
+                    Section(state.branch ?? "ブランチ") {
                         if let pr = state.pr {
                             if let url = URL(string: pr.url) {
                                 Link("#\(pr.number) \(pr.title)", destination: url)

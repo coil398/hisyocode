@@ -510,7 +510,7 @@ impl LivePanel {
 
     pub fn resume(&mut self) -> Result<ThreadId, String> {
         if self.resume_native_id.is_empty() {
-            let err = "再開 ID が空".to_string();
+            let err = "再開 ID を入力してください".to_string();
             self.last_error = Some(err.clone());
             return Err(err);
         }
@@ -1291,7 +1291,7 @@ pub(crate) mod tests {
     #[test]
     fn resume_without_id_is_invalid() {
         let mut panel = ready_panel();
-        assert_eq!(panel.resume(), Err("再開 ID が空".into()));
+        assert_eq!(panel.resume(), Err("再開 ID を入力してください".into()));
     }
 
     #[test]

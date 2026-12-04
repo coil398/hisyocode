@@ -27,7 +27,7 @@ pub fn list(cwd: &Path) -> Result<String, String> {
 pub fn create(cwd: &Path, title: &str, body: &str) -> Result<String, String> {
     let title = title.trim();
     if title.is_empty() {
-        return Err("タイトルが空".into());
+        return Err("タイトルを入力してください".into());
     }
     if !cwd.is_dir() {
         return Err("フォルダがありません".into());
@@ -69,7 +69,7 @@ mod tests {
 
     #[test]
     fn rejects_empty_title_and_missing_dir() {
-        assert_eq!(create(Path::new("."), "", "x").unwrap_err(), "タイトルが空");
+        assert_eq!(create(Path::new("."), "", "x").unwrap_err(), "タイトルを入力してください");
         let missing = std::env::temp_dir().join("hisyocode-no-such-issue-dir");
         let _ = fs::remove_dir_all(&missing);
         assert_eq!(create(&missing, "t", "").unwrap_err(), "フォルダがありません");

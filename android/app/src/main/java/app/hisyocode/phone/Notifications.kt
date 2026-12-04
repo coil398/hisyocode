@@ -20,7 +20,7 @@ import java.util.concurrent.TimeUnit
 private const val CHANNEL = "threads"
 private const val WORK = "poll"
 
-/** 完了・失敗・承認待ちを定期的に確かめて通知する。更新間隔は Android が決める。 */
+/** 完了・失敗・要対応を定期的に確かめて通知する。更新間隔は Android が決める。 */
 class PollWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
     override suspend fun doWork(): Result {
         val store = Store(applicationContext)

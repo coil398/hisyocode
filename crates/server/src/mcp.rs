@@ -47,7 +47,7 @@ const TOOLS: [Tool; 9] = [
     },
     Tool {
         name: "thread_read",
-        description: "スレッドの状態、承認待ち、会話を読む。offset がなければ直近のターンを返す。",
+        description: "スレッドの状態、要対応の承認・質問、会話を読む。offset がなければ直近のターンを返す。",
         scope: Scope::Read,
     },
     Tool {
@@ -62,7 +62,7 @@ const TOOLS: [Tool; 9] = [
     },
     Tool {
         name: "thread_wait",
-        description: "ターン終了または承認・質問まで待ち、after_seq より後のイベントを読む。",
+        description: "ターン終了または承認・質問まで待機し、after_seq より後のイベントを読む。",
         scope: Scope::Read,
     },
     Tool {

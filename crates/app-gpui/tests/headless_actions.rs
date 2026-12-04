@@ -406,8 +406,8 @@ fn pr_create_refuses_empty_title(cx: &mut TestAppContext) {
         model.open_folder_path(&project).unwrap();
         model.palette.query.clear();
         let err = model.dispatch("pr.create").unwrap_err();
-        assert_eq!(err, "タイトルが空");
-        assert_eq!(model.last_error.as_deref(), Some("タイトルが空"));
+        assert_eq!(err, "タイトルを入力してください");
+        assert_eq!(model.last_error.as_deref(), Some("タイトルを入力してください"));
     });
 }
 
@@ -516,7 +516,7 @@ fn schedule_issues_and_probe(cx: &mut TestAppContext) {
         model.open_folder_path(&folder).unwrap();
         model.palette.query.clear();
         let err = model.dispatch("issue.create").unwrap_err();
-        assert_eq!(err, "タイトルが空");
+        assert_eq!(err, "タイトルを入力してください");
         model.dispatch("providers.probe").unwrap();
         let probes = model.last_probes.as_deref().unwrap();
         assert!(probes.contains("手動導入"), "{probes}");
@@ -1128,7 +1128,7 @@ fn real_machine_review_fixes(cx: &mut TestAppContext) {
         let diff = model.fill.status.clone().unwrap();
         assert!(diff.contains("README.md +2 -2"), "{diff}");
         model.dispatch("composer.cyclePermission").unwrap();
-        assert_eq!(model.fill.status.as_deref(), Some("承認方法: 編集のみ自動"));
+        assert_eq!(model.fill.status.as_deref(), Some("承認方法: 編集は自動"));
 
         // 観察中のスレッドのやり直しは理由を出す。
         let err = model.dispatch("thread.restart").unwrap_err();
@@ -1205,7 +1205,7 @@ fn gaps_announcements_are_state_driven_and_hidden_from_the_panel(cx: &mut TestAp
     let now = 10_000_000;
     let (view, cx) = cx.add_window_view(|_window, _cx| {
         use hisyocode_core::session::{ApprovalKind, ApprovalRequest};
-        let mut waiting = session("waiting", "承認待ち", "/tmp/demo/app".into(), false);
+        let mut waiting = session("waiting", "要対応", "/tmp/demo/app".into(), false);
         waiting.turns[0].status = TurnStatus::WaitingApproval;
         waiting.pending_approvals.push(ApprovalRequest {
             kind: ApprovalKind::Command,
@@ -1325,13 +1325,13 @@ fn gaps_permission_levels_follow_the_provider(cx: &mut TestAppContext) {
             .unwrap();
         model.list.select(at);
         let summary = model.permission_summary();
-        assert_eq!(summary, "選べる承認方法: 毎回確認 / 編集のみ自動 / 自動審査 / 自動判定 / 確認なし");
+        assert_eq!(summary, "選べる承認方法: 毎回確認 / 編集は自動 / 自動審査 / 自動判定 / 確認なし");
         let mut seen = Vec::new();
         for _ in 0..5 {
             model.dispatch("composer.cyclePermission").unwrap();
             seen.push(hisyocode::composer::permission_label(Some("codex"), &model.current_permission()));
         }
-        assert_eq!(seen, vec!["編集のみ自動", "自動審査", "自動判定", "確認なし", "毎回確認"]);
+        assert_eq!(seen, vec!["編集は自動", "自動審査", "自動判定", "確認なし", "毎回確認"]);
         assert_eq!(model.fill.status.as_deref(), Some("承認方法: 毎回確認"));
         // 宣言の無いプロバイダーは監督のみ。偽装しない。
         let other = model
@@ -1425,8 +1425,8 @@ fn gaps_external_tools_succeed_when_present(cx: &mut TestAppContext) {
 case "$1 $2" in
   "pr create") echo "https://example.invalid/pull/7" ;;
   "pr view") echo '{{"number":7,"title":"誤字を直す","baseRefName":"main","headRefName":"fix","headRefOid":"0123456789abcdef","url":"https://example.invalid/pull/7","state":"OPEN","reviewDecision":"REVIEW_REQUIRED","statusCheckRollup":[{{"__typename":"CheckRun","name":"cargo (ubuntu)","status":"COMPLETED","conclusion":"FAILURE","detailsUrl":"https://github.com/o/r/actions/runs/77/job/1"}}]}}' ;;
-  "pr review") echo "レビュー済み" ;;
-  "pr merge") echo "マージ済み" ;;
+  "pr review") echo "レビューしました" ;;
+  "pr merge") echo "マージしました" ;;
   "pr list") echo '[{{"number":7,"title":"A","baseRefName":"main","headRefName":"a","url":"u","state":"OPEN"}},{{"number":8,"title":"B","baseRefName":"a","headRefName":"b","url":"u","state":"OPEN"}}]' ;;
   "run view") echo 'failed log line one'; echo 'failed log line two' ;;
   "run rerun") echo 'rerun started' ;;
@@ -1469,7 +1469,7 @@ esac"#,
         model.palette.query = "approve".into();
         model.composer.draft = "lgtm".into();
         model.dispatch("pr.review").unwrap();
-        assert_eq!(model.fill.status.as_deref(), Some("レビュー済み"));
+        assert_eq!(model.fill.status.as_deref(), Some("レビューしました"));
         model.palette.query = "squash".into();
         model.dispatch("pr.merge").unwrap();
         let confirm = model.pending_confirm.clone().expect("確認が出る");
@@ -1477,7 +1477,7 @@ esac"#,
         // 確認の前はマージを呼ばない。
         assert!(!std::fs::read_to_string(&log).unwrap().contains("pr merge"));
         model.dispatch("pr.merge.confirm").unwrap();
-        assert_eq!(model.fill.status.as_deref(), Some("マージ済み"));
+        assert_eq!(model.fill.status.as_deref(), Some("マージしました"));
         assert!(model.pending_confirm.is_none());
         let calls = std::fs::read_to_string(&log).unwrap();
         assert!(calls.contains("pr merge --squash --match-head-commit 0123456789abcdef"), "{calls}");

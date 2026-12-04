@@ -3429,7 +3429,7 @@ impl RootView {
     fn selected_queue_item(&self) -> Result<&QueueItem, &'static str> {
         let items = self.queue_items();
         let item = self.queue_selected.as_ref().and_then(|id| items.iter().find(|item| &item.id == id))
-            .or_else(|| items.first()).ok_or("キューが空")?;
+            .or_else(|| items.first()).ok_or("キューに項目がありません")?;
         if self.refresh.queue_sending_id() == Some(item.id.as_str()) {
             return Err("送信中");
         }
@@ -3487,7 +3487,7 @@ impl RootView {
             .iter()
             .find(|item| item.id == id)
             .cloned()
-            .ok_or_else(|| "キューが空".to_string())?;
+            .ok_or_else(|| "キューに項目がありません".to_string())?;
         if self.queue_editing.as_ref().is_some_and(|edit| edit.id == id) {
             self.focus_composer();
             return Ok(());
@@ -3581,7 +3581,7 @@ impl RootView {
                 return self.try_start_queue_send(&key).map(|_| ());
             }
             if let Some(thread) = thread {
-                let item = self.queue_items().first().cloned().ok_or("キューが空")?;
+                let item = self.queue_items().first().cloned().ok_or("キューに項目がありません")?;
                 let supervisor = self.live.supervisor_handle().ok_or("このスレッドはアプリから操作できません")?;
                 if queue_mid_turn_prompt(&supervisor, &thread) {
                     let item = self.queue.remove(&id).map_err(str::to_owned)?;
@@ -5505,7 +5505,7 @@ impl RootView {
     fn open_file_from_palette(&mut self) -> Result<(), String> {
         let raw = self.palette_query();
         if raw.is_empty() {
-            return Err("パスが空".into());
+            return Err("パスを入力してください".into());
         }
         let path = std::path::Path::new(&raw);
         if self.palette.open && self.palette.argument.is_some_and(|(id, _)| id == "file.open") {
@@ -5594,7 +5594,7 @@ impl RootView {
             None => (query, String::new()),
         };
         if url.is_empty() {
-            return Err("URL が空".into());
+            return Err("URLを入力してください".into());
         }
         let cwd = self.active_cwd();
         self.manual_command("git.clone", move || {
@@ -5603,7 +5603,7 @@ impl RootView {
                     .rsplit('/').next().unwrap_or("repo");
                 let base = hisyocode_core::plugins::load_config(&hisyocode_core::sys::home_dir())
                     .clone_path.filter(|value| !value.trim().is_empty()).map(std::path::PathBuf::from)
-                    .or(cwd).ok_or("複製先が空")?;
+                    .or(cwd).ok_or("複製先を入力してください")?;
                 base.join(name)
             } else {
                 std::path::PathBuf::from(dest)
@@ -5690,7 +5690,7 @@ impl RootView {
         let project = self.terminal_project()?;
         let (spec, body) = match raw.split_once(char::is_whitespace) {
             Some((spec, body)) => (spec, body.trim()),
-            None => return Err("本文が空".into()),
+            None => return Err("本文を入力してください".into()),
         };
         let (file, line) = spec.rsplit_once(':').ok_or_else(|| "行番号を確認".to_string())?;
         let line: u32 = line.parse().map_err(|_| "行番号を確認".to_string())?;
@@ -5932,7 +5932,7 @@ impl RootView {
 
     fn reply_review_thread(&mut self) -> Result<(), String> {
         let (index, body) = self.review_thread_input()?;
-        if body.is_empty() { return Err("返信が空".into()); }
+        if body.is_empty() { return Err("返信を入力してください".into()); }
         let cwd = self.review_threads_cwd()?;
         let id = self.last_review_threads[index].id.clone();
         self.manual_command("gh.review.reply", move || {
@@ -5976,7 +5976,7 @@ impl RootView {
 
     fn rename_selected(&mut self, title: String) -> Result<(), String> {
         if title.trim().is_empty() {
-            return Err("タイトルが空".into());
+            return Err("タイトルを入力してください".into());
         }
         if let Some((remote, thread)) = self.selected_remote() {
             let agent = remote.agent();

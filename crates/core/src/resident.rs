@@ -67,11 +67,10 @@ impl Status {
         if !self.registered {
             return "常駐: 未登録".into();
         }
-        let kind = self.kind.map(Kind::label).unwrap_or("不明");
-        if self.applied {
-            format!("常駐: 有効（{kind}）")
-        } else {
-            format!("常駐: 停止中（{kind}）")
+        let state = if self.applied { "有効" } else { "停止中" };
+        match self.kind {
+            Some(kind) => format!("常駐: {state}（{}）", kind.label()),
+            None => format!("常駐: {state}"),
         }
     }
 }
@@ -306,7 +305,7 @@ pub fn install_kind(home: &Path, spec: &Spec, kind: Kind) -> Result<Status, Stri
         return Err("hisyocode-server が見つかりません".into());
     }
     if spec.bind.trim().is_empty() {
-        return Err("待ち受けが空".into());
+        return Err("待ち受けを入力してください".into());
     }
     let text = render(kind, spec);
     let path = unit_path(home, kind);

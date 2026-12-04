@@ -2069,7 +2069,7 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                 .into_any_element()
         }
         "custom-theme" => {
-            let swatches = crate::custom_theme::ACCENTS.map(|(label, accent)| {
+            let swatches = crate::theme::ACCENTS.map(|(label, accent)| {
                 ui::compact_button(
                     SharedString::from(format!("settings-custom-theme-{label}")),
                     label,
@@ -2301,7 +2301,7 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                     .filter(|latest| version.is_some_and(|installed| is_newer(latest, installed)));
                 any_outdated |= latest.is_some();
                 let verb = match update.map(|row| row.progress) {
-                    Some(UpdateProgress::Queued) => "順番待ち",
+                    Some(UpdateProgress::Queued) => "待機中",
                     Some(UpdateProgress::Running) => "更新中…",
                     _ => "更新",
                 };

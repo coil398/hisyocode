@@ -48,7 +48,7 @@ pub fn save(project: &Path, repos: &ProjectRepos) -> Result<(), String> {
 fn normalize(project: &Path, raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err("パスが空".into());
+        return Err("パスを入力してください".into());
     }
     let path = PathBuf::from(trimmed);
     let path = if path.is_absolute() {
@@ -95,7 +95,7 @@ pub fn remove_root(project: &Path, raw: &str) -> Result<ProjectRepos, String> {
 pub fn add_exclude(project: &Path, pattern: &str) -> Result<ProjectRepos, String> {
     let pattern = pattern.trim();
     if pattern.is_empty() {
-        return Err("除外が空".into());
+        return Err("除外を入力してください".into());
     }
     let mut repos = load(project);
     if !repos.exclude.iter().any(|item| item == pattern) {

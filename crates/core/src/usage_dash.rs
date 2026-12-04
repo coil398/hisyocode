@@ -2,7 +2,7 @@
 
 use crate::session::Session;
 use crate::usage::{format_tokens, format_usd};
-use crate::usage_history::{ModelSummary, Totals};
+use crate::usage_history::{ModelSummary, Totals, UNKNOWN_MODEL};
 
 pub fn by_model(sessions: &[Session]) -> ModelSummary {
     let mut summary = ModelSummary::default();
@@ -19,15 +19,13 @@ pub fn format(summary: &ModelSummary, model_label: impl Fn(&str) -> String) -> S
     }
     let mut lines = vec!["モデル別".to_owned()];
     for (model, totals) in &summary.models {
-        lines.push(format!("{} · {}", model_label(model), counts(totals)));
+        let label = if model == UNKNOWN_MODEL { "その他".to_owned() } else { model_label(model) };
+        lines.push(format!("{} · {}", label, counts(totals)));
     }
     let total = &summary.total;
     let mut line = format!("合計 · {}", counts(total));
-    if total.estimated {
+    if total.estimated || (total.unpriced && total.cost.is_some()) {
         line.push_str(" · 概算");
-    }
-    if total.unpriced && total.cost.is_some() {
-        line.push_str(" · コスト一部不明");
     }
     lines.push(line);
     lines.join("\n")
@@ -110,8 +108,8 @@ mod tests {
             "gemini · 入力 0 · キャッシュ 7.7M · 出力 0 · $1.25\n",
             "opus · 入力 34.9k · キャッシュ 4 · 出力 4\n",
             "sonnet · 入力 2 · キャッシュ 2 · 出力 4\n",
-            "不明 · 入力 7 · キャッシュ 2 · 出力 0\n",
-            "合計 · 入力 34.9k · キャッシュ 7.7M · 出力 8 · $1.25 · 概算 · コスト一部不明",
+            "その他 · 入力 7 · キャッシュ 2 · 出力 0\n",
+            "合計 · 入力 34.9k · キャッシュ 7.7M · 出力 8 · $1.25 · 概算",
         ));
     }
 }

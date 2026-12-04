@@ -6636,7 +6636,7 @@ fn parse_jsonl(path: &Path, runtime: &str, modified: u128, now: u128, full: bool
     let mut hb = heartbeat_from(&beats, now);
     pulse_heartbeat(&mut hb, beat, now);
     let task = if pending {
-        format!("承認待ち · {}", clip(&permit.as_ref().map(|p| p.title.as_str()).unwrap_or(""), 60))
+        format!("要対応 · {}", clip(&permit.as_ref().map(|p| p.title.as_str()).unwrap_or(""), 60))
     } else if last_text.trim().is_empty() {
         if status == "running" {
             "動作中".into()

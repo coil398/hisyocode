@@ -2351,7 +2351,7 @@ mod tests {
                             if (sends.length === 1) {
                                 const reply = await (await route.fetch()).json();
                                 assert.equal(reply.body.queued, false);
-                                return route.fulfill({ json: { id, error: "応答待ちがタイムアウト" } });
+                                return route.fulfill({ json: { id, error: "応答がタイムアウトしました" } });
                             }
                         }
                         return route.continue();
@@ -2372,7 +2372,7 @@ mod tests {
                     const send = page.locator("#send");
                     await prompt.fill("もう一件");
                     await send.click();
-                    await page.getByText("応答待ちがタイムアウト").waitFor();
+                    await page.getByText("応答がタイムアウトしました").waitFor();
                     assert.equal(await prompt.innerText(), "もう一件");
                     await send.click();
                     await page.waitForFunction(() => !document.querySelector("#prompt").innerText);

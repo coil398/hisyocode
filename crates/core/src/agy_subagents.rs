@@ -724,7 +724,7 @@ impl WorkerProgress {
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
-                let model = response_model.unwrap_or("モデル不明").to_owned();
+                let model = response_model.unwrap_or("—").to_owned();
                 let lower = model.to_ascii_lowercase();
                 let role = if lower.contains("orchestrator") {
                     WorkerRole::Planner

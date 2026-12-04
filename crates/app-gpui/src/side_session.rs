@@ -696,7 +696,7 @@ impl RootView {
                 vec![crate::ui::menu_row("side-model-loading", None, "読み込み中", false, false, theme)]
             } else if list.models.is_empty() {
                 vec![crate::ui::menu_row("side-model-failure", None,
-                    list.failure_label().unwrap_or_else(|| "モデル一覧が空".into()), false, false, theme)]
+                    list.failure_label().unwrap_or_else(|| "モデル一覧を取得できませんでした".into()), false, false, theme)]
             } else {
                 list.models.iter().enumerate().map(|(index, model)| {
                     let id = model.id.clone();

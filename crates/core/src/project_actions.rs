@@ -75,10 +75,10 @@ pub fn add(project: &Path, label: &str, program: &str, args: Vec<String>) -> Res
     let label = label.trim();
     let program = program.trim();
     if label.is_empty() {
-        return Err("名前が空".into());
+        return Err("名前を入力してください".into());
     }
     if program.is_empty() {
-        return Err("コマンドが空".into());
+        return Err("コマンドを入力してください".into());
     }
     if program.contains('/') || program.contains('\\') {
         // 絶対・相対パスは許可。空や制御文字だけ拒む。

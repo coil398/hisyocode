@@ -59,7 +59,7 @@ pub fn set(home: &Path, key: &str, value: &str) -> Result<EnvSettings, String> {
 
 pub fn format(settings: &EnvSettings) -> String {
     let name = if settings.env_name.trim().is_empty() {
-        "（名前なし）"
+        "（無題）"
     } else {
         settings.env_name.as_str()
     };

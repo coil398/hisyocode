@@ -71,10 +71,10 @@ pub fn add(home: &Path, cwd: &Path, file: &str, line: u32, body: &str) -> Result
     let file = file.trim();
     let body = body.trim();
     if file.is_empty() {
-        return Err("ファイルが空".into());
+        return Err("ファイルを入力してください".into());
     }
     if body.is_empty() {
-        return Err("本文が空".into());
+        return Err("本文を入力してください".into());
     }
     if line == 0 {
         return Err("行が不正".into());

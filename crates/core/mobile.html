@@ -223,7 +223,7 @@ function paintList() {
       <div class="task">${esc(a.task || "—")}</div>
       ${a.goal ? `<div class="goal">ゴール ${esc(a.goal)}</div>` : ""}
       ${a.permit && a.permit.kind ? `<div class="goal">承認 ${esc(a.permit.title)}</div>` : ""}
-    </li>`).join("") || `<p class="hint">開いている席なし</p>`;
+    </li>`).join("") || "";
   el.querySelectorAll("li").forEach((n) => n.onclick = () => openSeat(n.dataset.id));
   document.getElementById("stat").textContent = mains.length ? mains.length + " 席" : "";
 }
@@ -259,7 +259,7 @@ async function openSeat(id) {
     <div class="bubble ${t.role === "user" ? "user" : ""}">
       <div class="who">${t.role === "user" ? "あなた" : "AI"}</div>
       ${esc(t.text || "")}
-    </div>`).join("") || "<p class='hint'>履歴なし</p>";
+    </div>`).join("") || "";
   document.getElementById("dbody").querySelectorAll("[data-a]").forEach((b) => {
     b.onclick = async () => {
       try {

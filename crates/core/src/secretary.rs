@@ -549,7 +549,7 @@ fn run_llm(prompt: &str) -> Result<String, String> {
         "grok" => vec!["grok"],
         _ => vec!["grok", "claude", "codex"],
     };
-    let mut last = "ランタイムなし".to_string();
+    let mut last = "ランタイムがありません".to_string();
     for bin in order {
         if !has_bin(bin) {
             continue;
@@ -589,7 +589,7 @@ fn run_llm(prompt: &str) -> Result<String, String> {
         };
         match zsh(&cmd) {
             Ok(s) if !s.trim().is_empty() => return Ok(s.trim().to_string()),
-            Ok(_) => last = format!("{bin} が空を返しました"),
+            Ok(_) => last = format!("{bin} から応答がありませんでした"),
             Err(e) => last = e,
         }
     }

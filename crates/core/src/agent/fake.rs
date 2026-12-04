@@ -216,7 +216,7 @@ impl Live for FakeLive {
         let objective = objective.trim();
         if objective.is_empty() {
             return Err(AgentError::Rejected {
-                message: "目標が空".into(),
+                message: "目標を入力してください".into(),
             });
         }
         self.record(FakeOp::Goal(objective.to_string()));
@@ -243,7 +243,7 @@ impl Live for FakeLive {
         let name = name.trim();
         if name.is_empty() {
             return Err(AgentError::Rejected {
-                message: "タイトルが空".into(),
+                message: "タイトルを入力してください".into(),
             });
         }
         self.record(FakeOp::SetName(name.to_string()));
