@@ -22,14 +22,14 @@ jobs:
           - { os: windows-latest, script: scripts/dist-windows.sh, asset: hisyocode-windows-x86_64.zip }
           - { os: windows-11-arm, script: scripts/dist-windows.sh, asset: hisyocode-windows-arm64.zip }
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev libfontconfig1-dev libfreetype-dev libx11-xcb-dev libxcb1-dev libssl-dev pkg-config clang libzstd-dev libwebkit2gtk-4.1-dev libasound2-dev
       - run: ${{ matrix.script }}
         shell: bash
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.asset }}
           path: target/dist/${{ matrix.asset }}
@@ -41,8 +41,8 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
@@ -57,13 +57,13 @@ jobs:
     env:
       TAG: ${{ github.event.inputs.tag || github.ref_name }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern SHA256SUMS --dir "$RUNNER_TEMP"
           scripts/packaging.sh "$TAG" "$RUNNER_TEMP/SHA256SUMS" packaging
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: packaging
           path: packaging
@@ -75,9 +75,9 @@ jobs:
       TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
     steps:
       - if: env.TOKEN != ''
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
       - if: env.TOKEN != ''
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: packaging
           path: packaging
@@ -93,9 +93,9 @@ jobs:
       TOKEN: ${{ secrets.SCOOP_BUCKET_TOKEN }}
     steps:
       - if: env.TOKEN != ''
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
       - if: env.TOKEN != ''
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: packaging
           path: packaging
@@ -111,9 +111,9 @@ jobs:
       TOKEN: ${{ secrets.NIX_REPO_TOKEN }}
     steps:
       - if: env.TOKEN != ''
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
       - if: env.TOKEN != ''
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: packaging
           path: packaging
@@ -129,9 +129,9 @@ jobs:
       TOKEN: ${{ secrets.WINGET_TOKEN }}
     steps:
       - if: env.TOKEN != ''
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
       - if: env.TOKEN != ''
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: packaging
           path: packaging
@@ -148,7 +148,7 @@ jobs:
       KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
     steps:
       - if: env.KEY != ''
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: packaging
           path: packaging
