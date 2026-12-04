@@ -4278,37 +4278,56 @@ pub fn opencode_usage_baseline(
     location: &crate::agent::location::Location,
     native_id: &str,
 ) -> Option<u64> {
-    let paths = crate::provider_paths::ProviderPaths::resolve(home, location).ok()?;
-    let mut baseline = None;
-    for path in paths.opencode_databases().into_iter().filter(|path| path.is_file()) {
-        let db = open_scan_db(&path).ok()?;
-        let last: Option<i64> = db.conn
-            .query_row("SELECT MAX(time_created) FROM message WHERE session_id = ?1", [native_id], |row| row.get(0))
-            .ok()?;
-        baseline = baseline.max(last.map(|last| last.max(0) as u64));
-    }
-    Some(baseline.unwrap_or(0))
+    opencode_turn_usage(home, location, native_id, None).ok()?.last_message_ms
+}
+
+/// ターンの終わりに OpenCode の記録から読んだ分。
+pub struct OpenCodeTurnUsage {
+    pub records: Vec<crate::session::ReportedUsage>,
+    /// 読んだ時点の最後のメッセージの時刻。次のターンの区切りで、全部の記録を読めたときだけ入る。
+    pub last_message_ms: Option<u64>,
 }
 
 /// OpenCode の記録から、`since_ms` より後の assistant メッセージごとの使用量を読む。
+/// `since_ms` が `None` のときは使用量を読まず、最後のメッセージの時刻だけを返す。
 /// 費用は OpenCode が計上した（0 より大きい）ものだけを渡し、それ以外は料金表で見積もる。
 pub fn opencode_turn_usage(
     home: &Path,
     location: &crate::agent::location::Location,
     native_id: &str,
-    since_ms: u64,
-) -> Result<Vec<crate::session::ReportedUsage>, String> {
+    since_ms: Option<u64>,
+) -> Result<OpenCodeTurnUsage, String> {
     let paths = crate::provider_paths::ProviderPaths::resolve(home, location)
         .map_err(|error| error.to_string())?;
+    let mut records = Vec::new();
+    let mut last = None;
     let mut error = None;
     for path in paths.opencode_databases().into_iter().filter(|path| path.is_file()) {
-        match open_scan_db(&path).and_then(|db| opencode_message_records(&db.conn, native_id, since_ms)) {
-            Ok(records) if !records.is_empty() => return Ok(records),
-            Ok(_) => {}
+        let read = open_scan_db(&path).and_then(|db| {
+            let newest: Option<i64> = db.conn.query_row(
+                "SELECT MAX(time_created) FROM message WHERE session_id = ?1", [native_id], |row| row.get(0),
+            )?;
+            let found = match since_ms {
+                Some(since) if records.is_empty() => opencode_message_records(&db.conn, native_id, since)?,
+                _ => Vec::new(),
+            };
+            Ok((newest, found))
+        });
+        match read {
+            Ok((newest, found)) => {
+                last = last.max(newest.map(|at| at.max(0) as u64));
+                if records.is_empty() {
+                    records = found;
+                }
+            }
             Err(err) => error = Some(err.to_string()),
         }
     }
-    error.map_or(Ok(Vec::new()), Err)
+    match error {
+        Some(error) if records.is_empty() => Err(error),
+        Some(_) => Ok(OpenCodeTurnUsage { records, last_message_ms: None }),
+        None => Ok(OpenCodeTurnUsage { records, last_message_ms: Some(last.unwrap_or(0)) }),
+    }
 }
 
 fn opencode_message_records(
@@ -4357,7 +4376,7 @@ pub fn read_opencode_usage(path: &Path, session: &mut crate::session::Session) -
 fn opencode_usage_from(conn: &rusqlite::Connection, session: &mut crate::session::Session) -> rusqlite::Result<()> {
     let mut stmt = conn.prepare(
         "SELECT time_created, data FROM message WHERE session_id = ?1
-         AND (?2 IS NULL OR time_created > ?2)
+         AND (?2 IS NULL OR time_created >= ?2)
          AND (?3 IS NULL OR time_created <= ?3)
          ORDER BY time_created",
     )?;
