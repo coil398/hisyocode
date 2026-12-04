@@ -120,11 +120,12 @@ fn refresh_tailnet(root: &mut RootView, generation: Option<u64>, cx: &mut Contex
             detect_tailnet().map(|(_, tailnet)| tailnet)
         }).await;
         let _ = this.update(cx, |root, cx| {
+            let lan = root.settings.lan;
             let mcp = &mut root.settings.mcp;
             mcp.tailnet_check.finish(detected.is_some(), Instant::now());
-            // ローカルの Tailscale が確認できたときだけ、その HTTPS 名を許可する。
+            // 外部接続を受け付ける状態でローカルの Tailscale が確認できたときだけ許可する。
             // 既存の Serve 設定や MCP の認証は変更しない。
-            mcp.auth.set_https_origin(detected.as_ref().map(|tailnet| tailnet.origin.clone()));
+            mcp.auth.set_https_origin(detected.as_ref().filter(|_| lan).map(|tailnet| tailnet.origin.clone()));
             if mcp.tailnet != detected {
                 mcp.tailnet = detected;
                 cx.notify();

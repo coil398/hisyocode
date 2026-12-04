@@ -502,8 +502,8 @@ impl Settings {
                 // Discover the local HTTPS identity even if the sharing UI has never opened.
                 // The HTTP handler still requires this exact host on its loopback listener.
                 if !cfg!(test) {
-                    let origin = crate::mcp_settings::detect_tailnet()
-                        .map(|(_, tailnet)| tailnet.origin);
+                    let origin = lan.then(crate::mcp_settings::detect_tailnet)
+                        .flatten().map(|(_, tailnet)| tailnet.origin);
                     auth.set_https_origin(origin);
                 }
                 let mut started = start_server(bind, pairing_file, supervisor, auth, worker_stop.clone(),
