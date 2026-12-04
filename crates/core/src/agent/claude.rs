@@ -184,13 +184,18 @@ struct SubmittedTurn {
     id: String,
     text: String,
     send_id: Option<String>,
+    images: Vec<PathBuf>,
     /// The `uuid` sent with the prompt. Claude echoes it in `command_lifecycle`.
     uuid: String,
 }
 
 impl SubmittedTurn {
-    fn user_item(&self, turn_id: &str) -> AgentEvent {
-        AgentEvent::Item {
+    fn publish_user(&self, turn_id: &str, events: &Sender<AgentEvent>) {
+        // Replay associates images immediately before a user item with that item.
+        for path in &self.images {
+            let _ = events.send(AgentEvent::Attachment { path: path.clone() });
+        }
+        let _ = events.send(AgentEvent::Item {
             turn_id: turn_id.to_owned(),
             item_id: self.send_id.as_ref().map_or_else(
                 || format!("{}-user", self.id),
@@ -201,7 +206,7 @@ impl SubmittedTurn {
             text: bound(&self.text, ITEM_TEXT_MAX_BYTES),
             exit_code: None,
             outcome: None,
-        }
+        });
     }
 }
 
@@ -209,7 +214,7 @@ impl LiveState {
     fn publish_turn(&self, events: &Sender<AgentEvent>) {
         if let Some(turn) = &self.turn {
             let _ = events.send(AgentEvent::TurnStarted { turn_id: turn.id.clone() });
-            let _ = events.send(turn.user_item(&turn.id));
+            turn.publish_user(&turn.id, events);
         }
     }
 }
@@ -316,7 +321,7 @@ fn add_auto_compact_arg(args: &mut Vec<String>, on: bool) {
 }
 
 impl ClaudeLive {
-    fn submit(&self, message: Value, text: &str, send_id: Option<String>) -> Result<(), AgentError> {
+    fn submit(&self, message: Value, text: &str, send_id: Option<String>, images: Vec<PathBuf>) -> Result<(), AgentError> {
         let mut state = lock(&self.state);
         if state.stopped {
             return Err(AgentError::NotRunning);
@@ -337,6 +342,7 @@ impl ClaudeLive {
             id: format!("claude-{}-{sequence}", crate::agent::supervisor::now_ms()),
             text: text.into(),
             send_id,
+            images,
             uuid,
         };
         if state.turn.is_some() {
@@ -426,9 +432,11 @@ impl Live for ClaudeLive {
 
     fn supports_images(&self) -> bool { true }
 
+    fn publishes_prompt_attachments(&self) -> bool { true }
+
     fn send(&self, text: &str) -> Result<(), AgentError> {
         let _guard = lock(&self.prompt_gate);
-        self.submit(user_message(text), text, None)
+        self.submit(user_message(text), text, None, Vec::new())
     }
 
     fn send_prompt(&self, parts: &[super::PromptPart]) -> Result<(), AgentError> {
@@ -460,7 +468,11 @@ impl Live for ClaudeLive {
             *ultracode = next;
         }
         self.sync_auto_compact(options.auto_compact);
-        self.submit(message, &text, options.send_id.clone())
+        let images = parts.iter().filter_map(|part| match part {
+            super::PromptPart::LocalImage { path } => Some(path.clone()),
+            _ => None,
+        }).collect();
+        self.submit(message, &text, options.send_id.clone(), images)
     }
 
     fn set_goal(&self, objective: &str) -> Result<(), AgentError> {
@@ -1223,7 +1235,7 @@ fn handle_command_lifecycle(value: &Value, state: &Arc<Mutex<LiveState>>, events
     let Some(taken) = st.queued_turns.remove(position) else { return };
     match &st.turn {
         Some(current) if st.started => {
-            let _ = events.send(taken.user_item(&current.id));
+            taken.publish_user(&current.id, events);
         }
         _ => {
             st.turn = Some(taken);
@@ -1727,7 +1739,7 @@ fn handle_result(value: &Value, state: &Arc<Mutex<LiveState>>, events: &Sender<A
         while index < state.queued_turns.len() {
             if completed.contains(state.queued_turns[index].uuid.as_str()) {
                 let queued = state.queued_turns.remove(index).expect("queued turn exists");
-                let _ = events.send(queued.user_item(&turn_id));
+                queued.publish_user(&turn_id, events);
             } else { index += 1; }
         }
     }
@@ -1754,7 +1766,7 @@ fn auth_failure_message(state: &LiveState, message: &str) -> String {
 fn finish_queued_turns(state: &mut LiveState, events: &Sender<AgentEvent>) {
     for turn in state.queued_turns.drain(..) {
         let _ = events.send(AgentEvent::TurnStarted { turn_id: turn.id.clone() });
-        let _ = events.send(turn.user_item(&turn.id));
+        turn.publish_user(&turn.id, events);
         let _ = events.send(AgentEvent::TurnCompleted {
             turn_id: turn.id,
             outcome: TurnOutcome::Failed { message: "Claude が終了したため、このメッセージは届いていません。もう一度送ってください。".into() },
@@ -3005,7 +3017,7 @@ mod tests {
     #[test]
     fn repeated_claude_init_does_not_start_the_active_turn_again() {
         let (_, state) = replay(r#"{"type":"system","subtype":"init","session_id":"session"}"#);
-        lock(&state).turn = Some(SubmittedTurn { id: "existing-turn".into(), text: "question".into(), send_id: None, uuid: "existing-uuid".into() });
+        lock(&state).turn = Some(SubmittedTurn { id: "existing-turn".into(), text: "question".into(), send_id: None, images: Vec::new(), uuid: "existing-uuid".into() });
         let (tx, rx) = mpsc::channel();
         handle_system(&json!({"type":"system","subtype":"init","session_id":"session"}), &state, &tx);
         assert!(rx.try_recv().is_err());
@@ -3894,8 +3906,13 @@ out({"type":"result","subtype":"success","is_error":False,"user_message_uuids":[
         live.send("first").unwrap();
         recv_until(&rx, Duration::from_secs(5), |e| matches!(e, AgentEvent::Item { kind: ItemKind::UserMessage, .. }));
         let send_id = uuid::Uuid::new_v4().to_string();
+        let image = dir.path().join("prompt.png");
+        fs::write(&image, b"image").unwrap();
         live.send_prompt_with_options(
-            &[super::super::PromptPart::Text("follow-up".into())],
+            &[
+                super::super::PromptPart::Text("follow-up".into()),
+                super::super::PromptPart::LocalImage { path: image.clone() },
+            ],
             &super::super::TurnOptions { send_id: Some(send_id.clone()), ..Default::default() },
         ).unwrap();
         let events = until_idle(&rx, 1);
@@ -3904,6 +3921,8 @@ out({"type":"result","subtype":"success","is_error":False,"user_message_uuids":[
         let answer = events.iter().position(|e| matches!(e, AgentEvent::Item { kind: ItemKind::AgentMessage, text, .. } if text.contains("both answered"))).expect("answer");
         let completed = events.iter().position(|e| matches!(e, AgentEvent::TurnCompleted { .. })).unwrap();
         assert!(follow.0 < answer && answer < completed, "{events:?}");
+        assert!(matches!(&events[follow.0 - 1], AgentEvent::Attachment { path } if path == &image));
+        assert_eq!(events.iter().filter(|event| matches!(event, AgentEvent::Attachment { .. })).count(), 1);
         assert!(matches!(&events[follow.0], AgentEvent::Item { item_id, .. } if item_id.ends_with(&send_id)));
         assert!(!events[completed..].iter().any(|e| matches!(e, AgentEvent::TurnStarted { .. })), "{events:?}");
         assert!(matches!(events.last(), Some(AgentEvent::Status { status: RunStatus::Idle })), "{events:?}");

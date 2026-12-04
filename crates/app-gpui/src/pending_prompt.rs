@@ -385,10 +385,12 @@ mod tests {
         ];
         let key = ThreadKey::of(&session);
         let mut root = RootView::with_sessions(vec![session.clone()]);
-        let pending = root.show_pending_prompt(&key, "follow-up", &[], false);
+        let image = PathBuf::from("/tmp/follow-up.png");
+        let pending = root.show_pending_prompt(&key, "follow-up", std::slice::from_ref(&image), false);
         let send_id = root.track_pending_send(&key, pending).expect("Claude send id");
+        session.turns[0].items.push(TurnItem::Attachment { path: image.clone() });
         session.turns[0].items.push(TurnItem::UserMessage { text: "follow-up".into() });
-        session.turns[0].user_message_sends.insert(2, send_id);
+        session.turns[0].user_message_sends.insert(3, send_id);
         session.turns[0].items.push(TurnItem::AssistantMessage { text: "answer".into() });
         let prompts = root.pending_prompts.get_mut(&key).unwrap();
         let mut rows = crate::session_list::transcript_rows(&session, false, None, None);
@@ -396,7 +398,8 @@ mod tests {
         assert!(prompts.is_empty());
         assert!(!rows.iter().any(|row| matches!(row, TranscriptRow::Pending(_))), "{rows:?}");
         let at = |item| rows.iter().position(|row| *row == TranscriptRow::Item(0, item)).unwrap();
-        assert!(at(2) < at(3), "{rows:?}");
+        assert!(at(3) < at(4), "{rows:?}");
+        assert_eq!(user_message_attachments(&session.turns[0], 3), vec![image]);
     }
 
     #[test]

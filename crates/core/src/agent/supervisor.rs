@@ -437,9 +437,11 @@ impl Supervisor {
         }) {
             self.record_prompt_title(thread_id, text);
         }
-        for part in parts {
-            if let super::PromptPart::LocalImage { path } = part {
-                deliver(&self.inner, thread_id, &provider, AgentEvent::Attachment { path: path.clone() });
+        if !live.publishes_prompt_attachments() {
+            for part in parts {
+                if let super::PromptPart::LocalImage { path } = part {
+                    deliver(&self.inner, thread_id, &provider, AgentEvent::Attachment { path: path.clone() });
+                }
             }
         }
         Ok(())

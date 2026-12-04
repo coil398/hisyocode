@@ -650,6 +650,8 @@ pub trait Live: Send + Sync {
     fn process_ids(&self) -> Option<(u32, Option<u32>)> { None }
     fn native_session_id(&self) -> Option<String>;
     fn supports_images(&self) -> bool { false }
+    /// The provider publishes prompt attachments together with the corresponding user item.
+    fn publishes_prompt_attachments(&self) -> bool { false }
     /// ターンを始める。
     fn send(&self, text: &str) -> Result<(), AgentError>;
     /// 本文とローカル画像。未対応の画像は `Unsupported`。
