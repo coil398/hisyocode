@@ -130,8 +130,8 @@ impl Compose {
     fn hint(&self) -> &'static str {
         match self {
             Self::IssueComment(_) => "コメントを入力",
-            Self::IssueLabels(_) => "ラベル（外すときは -名前）",
-            Self::IssueAssignees(_) => "担当（外すときは -名前）",
+            Self::IssueLabels(_) => "ラベル",
+            Self::IssueAssignees(_) => "担当",
         }
     }
 }

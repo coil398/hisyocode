@@ -371,7 +371,7 @@ impl Theme {
             ("弱い文字", self.fg[2]),
             ("アクセント", self.accent),
             ("実行中", self.success),
-            ("要確認", self.warn),
+            ("要対応", self.warn),
             ("エラー", self.danger),
             ("応答中", self.info),
             ("待機", self.idle),

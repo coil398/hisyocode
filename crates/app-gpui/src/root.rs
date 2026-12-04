@@ -2878,7 +2878,7 @@ impl RootView {
             let (detail, can_remove) = match status {
                 Ok(Some(status)) => {
                     let branch = status.branch.as_deref().unwrap_or("detached HEAD");
-                    let changed = if status.dirty { "\n未コミットのファイルあり" } else { "" };
+                    let changed = if status.dirty { "\n未コミットのファイルがあります" } else { "" };
                     let in_use = Self::child_worktree_in_use(&supervisor, &project);
                     let busy = if in_use { "\nエージェントが作業中" } else { "" };
                     (format!("{path}\nブランチ {branch}{changed}{busy}"), !status.dirty && !in_use)

@@ -245,7 +245,7 @@ fn token_request(service: &Service, client: &Client, grant: &[(&str, &str)]) -> 
 
 /// ブラウザで許可を受け、トークンを保存する。やめるときは先に `oauth::reset_listen` を呼ぶ。
 pub fn login(service: &Service) -> Result<(), String> {
-    let client = client(service).ok_or("クライアント ID が未設定です")?;
+    let client = client(service).ok_or("クライアント ID を入力してください")?;
     if oauth::listen_canceled() {
         return Err("やめました".into());
     }

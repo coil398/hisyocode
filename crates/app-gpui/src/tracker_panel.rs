@@ -142,6 +142,7 @@ impl RootView {
                         root.github.refresh_now = true;
                         root.fill.note("つながりました");
                     }
+                    Err(error) if error == "やめました" => {}
                     Err(error) => root.last_error = Some(error),
                 }
                 cx.notify();
