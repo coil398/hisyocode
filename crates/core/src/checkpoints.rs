@@ -431,6 +431,7 @@ mod tests {
                 model: None,
                 effort: None,
                 service_tier: None,
+                provider: None,
             },
             turns,
             pending_approvals: Vec::new(),

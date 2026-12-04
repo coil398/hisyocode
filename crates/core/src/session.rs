@@ -105,6 +105,8 @@ pub struct ModelSelection {
     pub model: Option<String>,
     pub effort: Option<ReasoningEffort>,
     pub service_tier: Option<String>,
+    #[serde(default)]
+    pub provider: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -441,6 +443,7 @@ pub fn from_agent(agent: &Agent) -> Session {
             model: nonempty(&agent.model),
             effort: agent.codex.effort.clone().or(agent.claude.effort.clone()),
             service_tier: None,
+            provider: nonempty(&agent.provider),
         },
         turns: turns_from(agent),
         pending_approvals: approvals(&agent.permit),
@@ -2471,8 +2474,8 @@ mod tests {
         .unwrap();
         conn.execute(
             "INSERT INTO session (id,project_id,parent_id,slug,directory,title,version,time_created,time_updated,model,tokens_input,tokens_output,tokens_cache_read)
-             VALUES ('ses_sub','p','ses_main','otter','/proj/x','調査','1',?1,?1,'kimi',10,5,0)",
-            [created],
+             VALUES ('ses_sub','p','ses_main','otter','/proj/x','調査','1',?1,?1,?2,10,5,0)",
+            rusqlite::params![created, r#"{"id":"kimi-k2","providerID":"opencode-go"}"#],
         )
         .unwrap();
         conn.execute(
@@ -2511,7 +2514,8 @@ mod tests {
         assert_eq!(sub_session.id, SessionId("ses_sub".into()));
         assert_eq!(sub_session.agent, AgentKind::OpenCode);
         assert_eq!(sub_session.parent, Some(SessionId("ses_main".into())));
-        assert_eq!(sub_session.model.model.as_deref(), Some("kimi"));
+        assert_eq!(sub_session.model.model.as_deref(), Some("kimi-k2"));
+        assert_eq!(sub_session.model.provider.as_deref(), Some("opencode-go"));
         assert_eq!(sub_session.turns.len(), 1);
         assert!(sub_session.turns[0].items.is_empty());
         assert_eq!(sub_session.turns[0].status, TurnStatus::Completed);

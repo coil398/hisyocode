@@ -447,6 +447,7 @@ pub(crate) fn fixture_session(
             model: None,
             effort: None,
             service_tier: None,
+            provider: None,
         },
         turns: Vec::new(),
         pending_approvals: Vec::new(),

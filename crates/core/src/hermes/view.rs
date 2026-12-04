@@ -419,6 +419,7 @@ impl Detail {
                 model: row.and_then(|row| row.model.clone()),
                 effort: None,
                 service_tier: None,
+                provider: None,
             },
             turns,
             pending_approvals: Vec::new(),

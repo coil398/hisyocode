@@ -66,6 +66,7 @@ mod tests {
                 model: model.map(|value| value.into()),
                 effort: None,
                 service_tier: None,
+                provider: None,
             },
             turns: Vec::new(),
             pending_approvals: Vec::new(),

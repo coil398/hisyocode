@@ -1,7 +1,8 @@
 //! プロバイダプロセスを所有するための境界。
 //!
 //! 使用量とレート制限は、この Supervisor が所有するプロバイダプロセス自身が
-//! 発したイベントだけを記録する。他のツールの認証ファイルや資格情報は読まない。
+//! 発したイベントを記録する。OpenCode Go と Cursor の利用枠だけは、CLI が保存した
+//! ログイン情報を読み取り専用で使い、各社の公開 API から取る（`limit_probe`）。
 
 mod fake;
 pub mod delegate;
@@ -13,6 +14,7 @@ pub(crate) mod windows_job;
 pub mod rpc;
 mod prompt;
 mod supervisor;
+mod limit_probe;
 pub mod codex;
 pub mod claude;
 mod claude_commands;

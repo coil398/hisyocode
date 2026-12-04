@@ -128,6 +128,7 @@ fn session_detail_shows_usage_and_approvals(cx: &mut TestAppContext) {
         model: Some("gpt-5".into()),
         effort: Some(ReasoningEffort::High),
         service_tier: Some("priority".into()),
+        provider: None,
     };
     session.usage = TokenUsage {
         input: 100,
@@ -341,6 +342,7 @@ fn fixture_session_with_items(
             model: None,
             effort: None,
             service_tier: None,
+            provider: None,
         },
         turns: vec![Turn {
             index: 0,

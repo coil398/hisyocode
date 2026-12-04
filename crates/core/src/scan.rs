@@ -170,6 +170,9 @@ pub struct Agent {
     pub status: String,
     pub runtime: String,
     pub model: String,
+    /// モデルの提供元。OpenCode だけが埋める。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub provider: String,
     pub task: String,
     pub last_event: String,
     pub started_at: u64,
@@ -2109,6 +2112,7 @@ fn parse_sai_run(path: &Path, modified: u128, now: u128) -> Option<Agent> {
         status: status.into(),
         runtime: "sai".into(),
         model,
+        provider: String::new(),
         task: clip(task, 80),
         last_event: clip(last, 100),
         started_at: created,
@@ -3068,6 +3072,7 @@ fn scan_cursor_store(path: &Path, runtime: &str, modified: u128, now: u128) -> O
         status: "idle".into(),
         runtime: runtime.into(),
         model,
+        provider: String::new(),
         task: "—".into(),
         last_event: "—".into(),
         started_at: created,
@@ -3333,6 +3338,8 @@ fn agent_from_sql_row(row: &rusqlite::Row<'_>, cols: &[String], now: u128) -> Op
     };
     token_stats.fill();
     let parent = sql_str(row, cols, &["parent_id", "parent_session_id"]).unwrap_or_default();
+    let model_raw = sql_str(row, cols, &["model"]);
+    let model_json = model_raw.as_deref().and_then(|m| serde_json::from_str::<Value>(m).ok());
     Some(Agent {
         id: format!("opencode:{id}"),
         name: title.clone(),
@@ -3344,19 +3351,17 @@ fn agent_from_sql_row(row: &rusqlite::Row<'_>, cols: &[String], now: u128) -> Op
         status: "idle".into(),
         runtime: "opencode".into(),
         // model カラムは {"id":"deepseek-v4-flash","providerID":..} の JSON
-        model: sql_str(row, cols, &["model"])
-            .map(|m| {
-                serde_json::from_str::<Value>(&m)
-                    .ok()
-                    .and_then(|v| {
-                        v.get("id")
-                            .or_else(|| v.get("modelID"))
-                            .and_then(|x| x.as_str())
-                            .map(String::from)
-                    })
-                    .unwrap_or(m)
-            })
+        model: model_json
+            .as_ref()
+            .and_then(|v| v.get("id").or_else(|| v.get("modelID")).and_then(|x| x.as_str()))
+            .map(String::from)
+            .or(model_raw.clone())
             .unwrap_or_default(),
+        provider: model_json
+            .as_ref()
+            .and_then(|v| v.get("providerID").and_then(|x| x.as_str()))
+            .unwrap_or_default()
+            .into(),
         task: "—".into(),
         last_event: "—".into(),
         started_at: created,
@@ -3759,6 +3764,7 @@ fn devin_build_agents(
             status: status.into(),
             runtime: "devin".into(),
             model: r.model,
+            provider: String::new(),
             task: clip(&ev, 80),
             last_event: clip(&ev, 100),
             started_at: r.created,
@@ -6670,6 +6676,7 @@ fn parse_jsonl(path: &Path, runtime: &str, modified: u128, now: u128, full: bool
         status: status.into(),
         runtime: runtime.into(),
         model,
+        provider: String::new(),
         task: task.clone(),
         last_event,
         started_at: if first_ts == u64::MAX { modified as u64 } else { first_ts },
@@ -7423,6 +7430,7 @@ fn parse_hisyocode(raw: &str, path: &Path, now: u128) -> Option<Agent> {
         status: status.into(),
         runtime: runtime.into(),
         model: v.get("model").and_then(|x| x.as_str()).unwrap_or("").into(),
+        provider: String::new(),
         task: v.get("task").and_then(|x| x.as_str()).unwrap_or("—").into(),
         last_event: v
             .get("lastEvent")
@@ -7514,6 +7522,7 @@ fn parse_loose_json(raw: &str, path: &Path, runtime: &str, modified: u128, now: 
         },
         runtime: runtime.into(),
         model: v.get("model").and_then(|x| x.as_str()).unwrap_or("").into(),
+        provider: String::new(),
         task: clip(last, 80),
         last_event: clip(last, 100),
         started_at: parse_time(v.get("createdAt").or(v.pointer("/time/created"))).unwrap_or(updated),
@@ -8387,6 +8396,7 @@ mod tests {
             status: "waiting".into(),
             runtime: "codex".into(),
             model: model.into(),
+            provider: String::new(),
             task: String::new(),
             last_event: String::new(),
             started_at: started,
