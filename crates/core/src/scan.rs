@@ -9210,7 +9210,7 @@ mod tests {
         assert!(wal_path(&db).is_file());
         let pending = writer.transaction().unwrap();
         pending.execute(insert, ("bubbleId:desktop-only:a-answer", r#"{"type":2,"text":"uncommitted answer"}"#)).unwrap();
-        let projects = home.path().join(".cursor/projects");
+        let projects = home.path().join(".cursor").join("projects");
         fs::create_dir_all(&projects).unwrap();
         let jsonl = projects.join("duplicate.jsonl");
         fs::write(&jsonl, r#"{"sessionId":"duplicate","type":"user","message":{"role":"user","content":"existing JSONL conversation"}}"#).unwrap();

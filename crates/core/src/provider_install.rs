@@ -80,9 +80,20 @@ mod tests {
     #[test]
     fn installs_with_the_official_package_then_logs_in() {
         let spec = launch(ProviderLogin::Codex, &Location::Native, Path::new("/tmp")).unwrap();
-        let script = spec.args.last().unwrap();
-        assert!(script.starts_with("npm install -g @openai/codex && "), "{script}");
-        assert!(script.contains("login"), "{script}");
+        let login = provider_login::login_cmd(ProviderLogin::Codex);
+        if cfg!(windows) {
+            assert_eq!(spec.program, "cmd");
+            assert_eq!(spec.args, [
+                "/C", "npm", "install", "-g", "@openai/codex", "&&", login.program.as_str(), "login",
+            ]);
+        } else {
+            assert_eq!(spec.program, "sh");
+            let script = format!(
+                "npm install -g @openai/codex && {} 'login'",
+                provider_login::shell_quote(&login.program),
+            );
+            assert_eq!(spec.args, ["-c", &script]);
+        }
         assert!(installable(ProviderLogin::Claude, &Location::Native));
         assert!(!installable(ProviderLogin::Grok, &Location::Native));
         assert!(launch(ProviderLogin::Grok, &Location::Native, Path::new("/tmp")).is_err());

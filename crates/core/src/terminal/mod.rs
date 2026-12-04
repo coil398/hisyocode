@@ -365,18 +365,21 @@ mod tests {
 
     #[test]
     fn spawn_failures_say_what_happened_and_keep_the_original_after_a_newline() {
-        let missing = std::env::temp_dir().join("hisyocode-no-such-folder");
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("hisyocode-no-such-folder");
+        let original = std::fs::metadata(&missing).unwrap_err();
+        let program = if cfg!(windows) { "cmd.exe" } else { "/bin/sh" };
         let choice = ShellChoice {
-            id: "sh".into(),
-            label: "sh".into(),
-            program: "/bin/sh".into(),
+            id: program.into(),
+            label: program.into(),
+            program: program.into(),
             args: Vec::new(),
             location: crate::agent::location::Location::Native,
         };
         let error = spawn_shell(&choice, Some(&missing), HostOs::current(), &[]).err().unwrap();
         let (summary, detail) = error.split_once('\n').unwrap();
         assert_eq!(summary, "フォルダが見つかりませんでした。別のフォルダを選んでください");
-        assert!(detail.contains("No such file or directory"), "{detail}");
+        assert_eq!(detail, format!("{original}: {program} {}", missing.display()));
         let denied = spawn_failure(&std::io::ErrorKind::PermissionDenied.into(), "/bin/x", None, true);
         let command = spawn_failure(&std::io::ErrorKind::NotFound.into(), "pnpm", None, false);
         assert!(command.starts_with("コマンドが見つかりませんでした。設定の「プロジェクト」でコマンドを確認してください\n"));

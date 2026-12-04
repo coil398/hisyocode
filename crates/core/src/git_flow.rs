@@ -565,6 +565,7 @@ mod tests {
     #[test]
     fn conflicting_cherry_pick_can_be_continued_or_aborted() {
         let (dir, project) = repo();
+        run_git(dir.path(), &["config", "core.autocrlf", "false"]);
         commit(dir.path(), "a.txt", "base\n", "base");
         run_git(dir.path(), &["switch", "-q", "-c", "topic"]);
         commit(dir.path(), "a.txt", "topic\n", "topic edit");

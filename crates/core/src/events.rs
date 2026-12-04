@@ -510,7 +510,16 @@ mod tests {
     #[test]
     fn io_errors_name_the_cause() {
         use std::io::{Error, ErrorKind};
-        assert_eq!(io(Error::from_raw_os_error(28)), FULL); // ENOSPC
+        #[cfg(unix)]
+        assert_eq!(io(Error::from_raw_os_error(libc::ENOSPC)), FULL);
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Foundation::{ERROR_DISK_FULL, ERROR_HANDLE_DISK_FULL};
+
+            for code in [ERROR_DISK_FULL, ERROR_HANDLE_DISK_FULL] {
+                assert_eq!(io(Error::from_raw_os_error(code as i32)), FULL);
+            }
+        }
         assert_eq!(io(Error::from(ErrorKind::PermissionDenied)), DENIED);
         assert_eq!(io(Error::from(ErrorKind::ReadOnlyFilesystem)), READ_ONLY);
         assert_eq!(io(Error::from(ErrorKind::Other)), OTHER);
