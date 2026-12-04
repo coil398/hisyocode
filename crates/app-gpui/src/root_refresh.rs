@@ -1237,6 +1237,9 @@ impl RootView {
                     if root.refresh.frame.phone_settings_revision != frame.phone_settings_revision {
                         let old_awake = root.fill.prefs.keep_awake;
                         let old_sound = root.fill.prefs.notify_sound.clone();
+                        let old_motion = root.fill.prefs.reduced_motion;
+                        let fonts_changed = root.fill.prefs.body_font != shared.prefs.body_font
+                            || root.fill.prefs.code_font != shared.prefs.code_font;
                         shared_changed |= hisyocode_core::settings_catalog::sync_mcp_ui_prefs(
                             &mut root.fill.prefs, &shared.prefs,
                         );
@@ -1245,6 +1248,16 @@ impl RootView {
                         }
                         if old_awake != root.fill.prefs.keep_awake {
                             root.sync_keep_awake();
+                        }
+                        if old_motion != root.fill.prefs.reduced_motion {
+                            let system = cx.try_global::<crate::theme::MotionPreference>()
+                                .is_some_and(|preference| preference.system);
+                            cx.set_global(crate::theme::MotionPreference {
+                                system, setting: root.fill.prefs.reduced_motion,
+                            });
+                        }
+                        if fonts_changed {
+                            crate::theme::remeasure_text_rows(&root.detail_list, 1.);
                         }
                     } else {
                         shared_changed |= root.fill.prefs.show_working != shared.prefs.show_working;
