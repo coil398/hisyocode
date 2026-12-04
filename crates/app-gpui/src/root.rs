@@ -10619,6 +10619,22 @@ fn start_refresh_tick(window: &mut Window, cx: &mut Context<RootView>) {
                     }
                     root.sync_github(cx);
                 }
+                if ticks == 1 || ticks % 10 == 0 {
+                    use hisyocode_server::phone_sidebar::{DesktopSettings, ProviderSettingStatus};
+                    let providers = root.settings.provider_status.iter().map(|(_, status)| ProviderSettingStatus {
+                        provider: status.provider.clone(), location: status.location.clone(),
+                        installed: status.installed, version: status.version.clone(), auth: status.auth,
+                    }).collect();
+                    let mut running_servers = BTreeMap::new();
+                    for (project, _) in root.running_actions.keys() {
+                        if let Some(project) = project {
+                            *running_servers.entry(project.clone()).or_insert(0usize) += 1;
+                        }
+                    }
+                    root.settings.phone_sidebar.publish_settings(DesktopSettings {
+                        providers, resources: root.mcp_resource_status(), running_servers,
+                    });
+                }
                 if ticks % 10 == 0 {
                     root.refresh_schedule_background(cx);
                 }

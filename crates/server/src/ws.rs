@@ -464,7 +464,7 @@ where
     };
     if crate::mcp_http::handles(&request.path) {
         crate::mcp_http::serve(&mut stream, &request, peer, &shared.mcp_auth,
-            shared.supervisor.as_ref(), shared.remotes.as_ref(), || (shared.clock)(), || !stop.load(Ordering::Relaxed));
+            shared.supervisor.as_ref(), shared.remotes.as_ref(), shared.phone_sidebar.as_ref(), || (shared.clock)(), || !stop.load(Ordering::Relaxed));
         return;
     }
     if !request.is_websocket_upgrade() {

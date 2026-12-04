@@ -1,5 +1,8 @@
 //! 設定のカテゴリ、行、共有設定の値と保存先。
 
+mod mcp;
+pub use mcp::{McpField, McpAccess, sync_mcp_ui_prefs};
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Page {
     #[default]

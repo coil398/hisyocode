@@ -34,7 +34,7 @@ struct Tool {
     scope: Scope,
 }
 
-const TOOLS: [Tool; 9] = [
+const TOOLS: [Tool; 11] = [
     Tool {
         name: "workspace_list",
         description: "ワークスペースと実行場所を一覧する。",
@@ -73,6 +73,16 @@ const TOOLS: [Tool; 9] = [
     Tool {
         name: "approval_respond",
         description: "承認リクエストへの判断、または質問への回答を送る。「すべて許可」権限が必要。",
+        scope: Scope::Full,
+    },
+    Tool {
+        name: "settings_list",
+        description: "設定画面のカテゴリ、項目 ID、現在値、安全に変更できる範囲を読む。認証情報は返さない。",
+        scope: Scope::Read,
+    },
+    Tool {
+        name: "settings_set",
+        description: "指定した設定を変更して値を読み直す。settings_list の writable 項目のみ。「すべて許可」権限が必要。",
         scope: Scope::Full,
     },
     Tool {
@@ -139,6 +149,17 @@ fn schema(name: &str) -> Value {
             }),
             &["thread_id", "approval_id"][..],
         ),
+        "settings_list" => (
+            json!({"category":{"type":"string","description":"設定カテゴリ ID。省略時は全カテゴリ"},
+                "id":{"type":"string","description":"完全一致の設定項目 ID"},
+                "workspace":{"type":"integer","minimum":1,"description":"workspace_list にあるこの PC のワークスペース ID"}}),
+            &[][..],
+        ),
+        "settings_set" => (
+            json!({"id":{"type":"string"}, "value":{"description":"settings_list の型と選択肢に合わせる"},
+                "workspace":{"type":"integer","minimum":1,"description":"フォルダ設定の対象。省略時はユーザー設定"}}),
+            &["id", "value"][..],
+        ),
         "providers_list" => (
             json!({"remote":{"type":"string","description":"workspace_list の computers にある ID"}}),
             &[][..],
@@ -158,6 +179,7 @@ pub(crate) fn rpc(
     scope: Scope,
     body: &[u8],
     remotes: Option<&RemoteCall>,
+    settings: crate::mcp_settings::Context<'_>,
     headers: Option<(Option<&str>, Option<&str>, Option<&str>)>,
     active: impl Fn() -> bool,
 ) -> Option<(u16, Value)> {
@@ -253,6 +275,8 @@ pub(crate) fn rpc(
                 Err("権限がありません".into())
             } else if !args.is_object() {
                 Err("引数を確認".into())
+            } else if matches!(tool.name, "settings_list" | "settings_set") {
+                crate::mcp_settings::call(home, tool.name, scope, args, active, settings)
             } else if let Some(supervisor) = supervisor {
                 call_external(supervisor, home, scope, tool.name, args, remotes, active)
             } else {
@@ -414,6 +438,9 @@ pub(crate) fn call_linked(
         .ok_or("ツールが見つかりません")?;
     if request.scope < tool.scope || !active() {
         return Err("権限がありません".into());
+    }
+    if matches!(tool.name, "settings_list" | "settings_set") {
+        return Err("設定は対象 PC の MCP に直接接続して操作します".into());
     }
     call(
         supervisor,
