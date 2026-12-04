@@ -383,7 +383,6 @@ impl RootView {
 
     pub(super) fn fresh_worktree(&self) -> bool {
         !self.terminal_remote()
-            && self.new_thread.workspace.is_none()
             && self.new_thread.worktree.unwrap_or_else(|| self.resolved_features().auto_worktree)
             && self.project_git.branches.as_ref().is_some_and(|b| b.has_head)
             && self.project_git.project.as_ref() == self.project_target().ok().as_ref()
@@ -518,16 +517,18 @@ impl RootView {
                 }))
             .when(branches.changed > 0, |row| row.child(div().id("branch-change-count").flex_shrink_0()
                 .text_color(rgb(theme.fg[1])).child(format!("変更 {} 件", branches.changed))))
-            .when(self.new_thread.open && !self.terminal_remote() && self.new_thread.workspace.is_none() && branches.has_head, |row| row
-                .children([("この場所で", false), ("新しい worktree", true)].map(|(label, mode)| {
-                    toolbar_button(("workspace-mode", usize::from(mode)), label, label, theme)
-                        .when(mode == worktree, |button| button.text_color(rgb(theme.accent)))
-                        .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
-                            root.new_thread.worktree = Some(mode);
-                            root.project_git.picker = false;
-                            cx.notify();
-                        }))
-                })))
+            .when(self.new_thread.open && !self.terminal_remote() && branches.has_head, |row| row
+                .child({
+                    let modes = crate::ui::segment_control("workspace-mode", theme);
+                    modes.row([("この場所で", false), ("新しい worktree", true)].map(|(label, mode)| {
+                        modes.item(("workspace-mode", usize::from(mode)), label, mode == worktree, true)
+                            .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                                root.new_thread.worktree = Some(mode);
+                                root.project_git.picker = false;
+                                cx.notify();
+                            }))
+                    }))
+                }))
             .when_some(self.new_thread.worktree_branch.as_ref().filter(|_| worktree), |row, name| {
                 row.child(crate::theme::single_line(name.clone()).text_color(rgb(theme.fg[1])))
             })
