@@ -34,9 +34,11 @@ impl Defaults {
         if let Some(choice) = self.providers.get(id) {
             return choice.clone();
         }
-        let found = !self.model.is_empty() && models.entries.iter().any(|entry| {
-            entry.provider.eq_ignore_ascii_case(id) && entry.models.iter().any(|model| model.matches_id(&self.model))
-        });
+        let provider = crate::provider_login::from_name(id);
+        let found = !self.model.is_empty() && provider.is_some_and(|provider| models.entries.iter().any(|entry| {
+            crate::provider_login::from_name(&entry.provider) == Some(provider)
+                && entry.models.iter().any(|model| model.matches_id(&self.model))
+        }));
         if found {
             ProviderDefaults { model: Some(self.model.clone()), effort: Some(self.effort.clone()), account: None }
         } else {
@@ -131,5 +133,28 @@ mod tests {
         assert_eq!(loaded.model, "opus");
         assert_eq!(loaded.service_tier, "flex");
         let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn provider_defaults_match_antigravity_alias() {
+        let defaults = Defaults {
+            model: "gemini-4-carbon".into(),
+            ..Defaults::default()
+        };
+        let catalog = crate::model_catalog::ModelCatalog {
+            entries: vec![crate::model_catalog::ModelList {
+                provider: "Antigravity".into(),
+                location: crate::agent::location::Location::Native,
+                state: crate::model_catalog::ModelState::Ready,
+                failure: None,
+                fetched_at_ms: Some(1),
+                models: vec![crate::model_catalog::Model {
+                    id: "gemini-4-carbon".into(),
+                    ..Default::default()
+                }],
+            }],
+            ..Default::default()
+        };
+        assert_eq!(defaults.provider("agy", &catalog).model.as_deref(), Some("gemini-4-carbon"));
     }
 }

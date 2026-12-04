@@ -14,6 +14,7 @@ const providers = {
   cursor: "Cursor", grok: "Grok", devin: "Devin", agy: "Antigravity",
 };
 const providerName = id => providers[id] || id;
+const providerId = name => ({ antigravity: "agy", "cursor-agent": "cursor" })[name.toLowerCase()] || name.toLowerCase();
 const revoked = new Error("接続が解除されました");
 const pairingFailed = "PC につながりません。共有 URL と PC の接続サーバーを確認してください";
 const unreachable = new Error(pairingFailed);
@@ -1441,15 +1442,18 @@ function fillModels(model, effort) {
   const provider = picker.project ? $("provider").value : picker.thread.provider;
   const location = (picker.project || picker.thread).location;
   picker.models = picker.catalog?.entries.find(row =>
-    row.provider.toLowerCase() === provider.toLowerCase() && row.location.type === location.type &&
+    providerId(row.provider) === providerId(provider) && row.location.type === location.type &&
     row.location.distro === location.distro)?.models || [];
   if (model && !picker.models.some(row => row.id === model)) {
     picker.models = [...picker.models, { id: model, name: model, efforts: effort ? [effort] : [] }];
   }
   const defaults = picker.project && picker.agents.find(row => row.id === provider)?.defaults;
   const saved = picker.project && !picker.source ? savedLaunchOptions(provider) : null;
+  const recent = picker.project && !picker.source ? picker.agents.find(row => row.id === provider)?.recent : null;
   if (model === undefined && saved && Object.hasOwn(saved, "model")) model = saved.model;
   if (effort === undefined && saved && Object.hasOwn(saved, "effort")) effort = saved.effort;
+  model ??= recent?.model;
+  effort ??= recent?.effort;
   model ??= defaults?.model;
   effort ??= defaults?.effort;
   $("model-name").replaceChildren(new Option("既定", ""), ...picker.models.map(row =>
@@ -1513,6 +1517,10 @@ async function openModel(fresh, source = null, spawnQuote = null, preferred = nu
       if (!installed.length) throw new Error("使えるエージェントがありません");
       const rememberedProvider = !source && savedLaunch().provider;
       if (installed.some(row => row.id === rememberedProvider)) $("provider").value = rememberedProvider;
+      else {
+        const recent = installed.find(row => row.recent);
+        if (recent) $("provider").value = recent.id;
+      }
       fillLaunchOptions();
       if (source && installed.some(row => row.id === source.thread.provider)) {
         $("provider").value = source.thread.provider;

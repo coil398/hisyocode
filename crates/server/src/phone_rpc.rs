@@ -1287,6 +1287,7 @@ fn phone_options(backend: &impl Backend, home: &Path, body: &Value) -> Result<Va
             hisyocode_core::defaults::load(home),
             hisyocode_core::model_catalog::snapshot(None).unwrap_or_default(),
             hisyocode_core::project_providers::ProjectProviders::load(home),
+            hisyocode_core::ui_prefs::load(home).new_thread,
         )
     });
     let location: Location = decode(body.get("location").cloned().unwrap_or_else(|| json!(Location::Native)))?;
@@ -1298,7 +1299,7 @@ fn phone_options(backend: &impl Backend, home: &Path, body: &Value) -> Result<Va
             row.availability,
             hisyocode_core::agent::Availability::Ready { .. }
         ))
-        .filter(|row| launch.as_ref().is_none_or(|(project, _, _, providers)| {
+        .filter(|row| launch.as_ref().is_none_or(|(project, _, _, providers, _)| {
             project.is_none_or(|project| providers.is_enabled(project, &row.id.0))
         }))
         .map(|row| {
@@ -1313,8 +1314,13 @@ fn phone_options(backend: &impl Backend, home: &Path, body: &Value) -> Result<Va
                 "permissions": permissions,
                 "permissionLabels": permission_labels,
             });
-            if let Some((_, defaults, models, _)) = &launch {
+            if let Some((_, defaults, models, _, recent)) = &launch {
                 option["defaults"] = json!(defaults.provider(&row.id.0, models));
+                if let Some(choice) = recent.as_ref().filter(|choice| {
+                    choice.provider.as_ref().is_some_and(|provider| provider == &row.id)
+                }) {
+                    option["recent"] = json!({ "model": choice.model, "effort": choice.effort });
+                }
                 if row.id.as_str() == "claude" {
                     option["lastAccount"] = json!(account_profiles::last_claude(home, &location));
                 } else {
@@ -2280,6 +2286,45 @@ mod tests {
         let id = ThreadId(started.body.unwrap()["threadId"].as_str().unwrap().into());
         let (_, params, _) = supervisor.start_meta(&id).unwrap();
         assert_eq!(params.account_profile, None);
+    }
+
+    #[test]
+    fn phone_options_include_recent_new_thread_choice_for_matching_provider() {
+        use hisyocode_core::agent::{FakeAdapter, FakeScript};
+        use std::sync::Arc;
+
+        let home = tempfile::tempdir().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let supervisor = Supervisor::new(vec![Arc::new(FakeAdapter::new(FakeScript::new(
+            "phone-test",
+        )))]);
+        let mut backend = MemoryBackend::with_supervisor(supervisor.handle());
+        let mut row = session();
+        row.cwd = Some(folder.path().to_owned());
+        backend.insert_session(row);
+        let mut backend = Loopback::new(backend);
+        let mut prefs = hisyocode_core::ui_prefs::UiPrefs::default();
+        prefs.new_thread = Some(hisyocode_core::ui_prefs::NewThreadChoice {
+            account_profile: None,
+            location: Location::Native,
+            remote: None,
+            provider: Some(hisyocode_core::agent::ProviderId("fake".into())),
+            model: Some("m1".into()),
+            effort: Some("high".into()),
+            service_tier: None,
+            ultracode: false,
+            permission: hisyocode_core::session::PermissionMode::Supervised,
+        });
+        hisyocode_core::ui_prefs::save(home.path(), &prefs).unwrap();
+
+        let result = call(
+            &mut Phone::default(),
+            &mut backend,
+            home.path(),
+            "phone.options",
+            json!({ "cwd": folder.path() }),
+        );
+        assert_eq!(result.body.unwrap()[0]["recent"], json!({ "model": "m1", "effort": "high" }));
     }
 
     #[test]
