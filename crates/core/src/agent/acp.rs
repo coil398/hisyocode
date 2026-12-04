@@ -373,6 +373,7 @@ struct PromptTurn {
     requests: Vec<u64>,
     outcome: Option<TurnOutcome>,
     cancel_done: Option<Sender<()>>,
+    started_ms: u64,
 }
 
 #[derive(PartialEq, Eq)]
@@ -609,9 +610,10 @@ impl AcpConnection {
         let retired = Arc::new(AtomicBool::new(false));
         let pump_retired = Arc::clone(&retired);
         let agy_location = (profile.id == "agy").then(|| params.location.clone());
+        let opencode_location = (profile.id == "opencode").then(|| params.location.clone());
         let pump = thread::Builder::new()
             .name(format!("{}-acp-pump", profile.id))
-            .spawn(move || pump(incoming, pump_rpc, pump_state, pump_events, pump_retired, agy_location))
+            .spawn(move || pump(incoming, pump_rpc, pump_state, pump_events, pump_retired, agy_location, opencode_location))
             .map_err(|error| rpc.failed_start(AgentError::Io { message: error.to_string() }))?;
 
         let images = match handshake(&rpc, &state, params, cwd, profile, events) {
@@ -904,6 +906,7 @@ impl AcpLive {
                 requests: vec![request],
                 outcome: None,
                 cancel_done: None,
+                started_ms: super::supervisor::now_ms(),
             });
             let _ = self.events.send(AgentEvent::TurnStarted { turn_id: turn_id.clone() });
             turn_id
@@ -970,6 +973,27 @@ impl AcpConnection {
             let _ = pump.join();
         }
     }
+}
+
+/// OpenCode の ACP は使用量を返さないので、ターンの終わりに OpenCode の記録から読んで履歴へ残す。
+fn report_opencode_usage(state: &LiveState, location: &Location, events: &Sender<AgentEvent>) {
+    let (Some(native_id), Some(turn)) = (state.native_id.as_deref(), state.turn.as_ref()) else { return };
+    let records = match crate::scan::opencode_turn_usage(&crate::sys::home_dir(), location, native_id, turn.started_ms) {
+        Ok(records) => records,
+        Err(error) => {
+            dlog::err("agent.opencode.usage", &format!("session={native_id} {error}"));
+            return;
+        }
+    };
+    if records.is_empty() {
+        return;
+    }
+    let mut total = crate::session::TokenUsage::default();
+    for record in &records {
+        total.add(&record.usage);
+    }
+    let _ = events.send(AgentEvent::Usage { usage: total });
+    let _ = events.send(AgentEvent::ReportedUsage { records });
 }
 
 fn finish_turn(state: &mut LiveState, events: &Sender<AgentEvent>, outcome: Option<TurnOutcome>) {
@@ -1067,6 +1091,7 @@ fn pump(
     events: Sender<AgentEvent>,
     retired: Arc<AtomicBool>,
     agy_location: Option<location::Location>,
+    opencode_location: Option<location::Location>,
 ) {
     for item in incoming {
         if retired.load(Ordering::Acquire) {
@@ -1128,6 +1153,9 @@ fn pump(
                     });
                 }
                 if turn.requests.is_empty() {
+                    if let Some(location) = &opencode_location {
+                        report_opencode_usage(&state, location, &events);
+                    }
                     finish_turn(&mut state, &events, None);
                 }
             }
