@@ -27,6 +27,7 @@ cargo workspace。
 | `crates/app-gpui` | `hisyocode` |
 | `crates/server` | `hisyocode-server` |
 | `crates/relay` | `hisyocode-relay` |
+| `crates/voice` | `hisyocode-voice` |
 
 `hisyocode` がデスクトップ。窓のタイトルは hisyocode。標準サイズは 960×720、最小は 720×480。左にスレッド一覧、右に詳細と会話、下に入力欄。上の ＋ で新規スレッド、検索または Ctrl+K でコマンドパレット。設定または Ctrl+, で設定を開き、左のカテゴリや検索から各項目を選ぶ。
 
@@ -36,7 +37,7 @@ cargo workspace。
 
 Rust は stable。gpui は新しい toolchain がいる。1.85 では足りない。Linux のビルド依存と、ディスプレイがないときの確認は [AI.md](./AI.md)。
 
-バージョンは [semver](https://semver.org/lang/ja/)。正本はルートの [Cargo.toml](./Cargo.toml) にある `[workspace.package] version`。今は `0.8.64`。0.x は追加も直しも基本 PATCH。まとまった機能だけ MINOR。変更履歴は [変更](./CHANGELOG.md)。
+バージョンは [semver](https://semver.org/lang/ja/)。正本はルートの [Cargo.toml](./Cargo.toml) にある `[workspace.package] version`。0.x は追加も直しも基本 PATCH。まとまった機能だけ MINOR。変更履歴は [変更](./CHANGELOG.md)。
 
 遠隔の待ち受けは IP とポートの HTTP。このサーバー自体は HTTPS に対応しない。HTTPS にするときは `tailscale serve` か、証明書を入れたプロキシを手前に置く。平文の HTTP は、この PC、LAN、tailnet のように信頼できるネットワークだけで使う。
 

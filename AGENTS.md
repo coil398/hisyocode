@@ -16,7 +16,7 @@ Claude / Codex / OpenCode / Cursor / Grok / Devin のエージェントを一覧
 ## 説明書（必須）
 
 人が読む: `crates/core/secretary-agent/skills/guide/docs/usage.md`  
-秘書が読む: `crates/core/secretary-agent/skills/guide/SKILL.md`（短い。1200字以内を目安）
+秘書が読む: `crates/core/secretary-agent/skills/guide/SKILL.md`（会話には本文の先頭 1200 字しか載らない）
 
 | コードの変化 | 説明書 |
 |---|---|
@@ -49,7 +49,7 @@ Claude / Codex / OpenCode / Cursor / Grok / Devin のエージェントを一覧
 
 ## 秘書
 
-スキルは `SKILL.md` が本文。`docs/` は人向け。ON のものだけ会話に載る。使い方スキルは `hisyocode-guide`。`hisyocode help` が説明書を出す。
+スキルは `SKILL.md` が本文。`docs/` は人向け。ON のものだけ会話に載る（1件の本文は先頭 1200 字、全部で 4000 字まで）。使い方スキルは `hisyocode-guide`。`hisyocode help` が説明書を出す。
 
 内部調査は `hisyocode inspect`。バグは調べて `hisyocode bug`（画面付き Issue。送り先は `feedback.rs` の `DEFAULT_REPO`）。エージェント操作は `hisyocode fleet|send|permit|whip`。
 
