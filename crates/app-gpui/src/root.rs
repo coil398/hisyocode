@@ -10624,7 +10624,7 @@ fn start_refresh_tick(window: &mut Window, cx: &mut Context<RootView>) {
                 }
                 if ticks == 1 || ticks % 10 == 0 {
                     use hisyocode_server::phone_sidebar::{DesktopSettings, ProviderSettingStatus, UsageSettingStatus};
-                    let providers = root.settings.provider_status.iter().map(|(_, status)| ProviderSettingStatus {
+                    let providers = root.settings.provider_status.iter().filter_map(|(_, _, status)| status.as_ref()).map(|status| ProviderSettingStatus {
                         provider: status.provider.clone(), location: status.location.clone(),
                         installed: status.installed, version: status.version.clone(), auth: status.auth,
                     }).collect();
