@@ -10598,6 +10598,9 @@ fn start_refresh_tick(window: &mut Window, cx: &mut Context<RootView>) {
                 }
                 if root.settings.is_running() {
                     root.settings.mcp.pending = root.settings.mcp.auth.pending(std::time::SystemTime::now()).into_iter().next();
+                    if !cfg!(test) {
+                        crate::mcp_settings::poll_tailnet(root, cx);
+                    }
                 }
                 root.running_actions.retain(|_, child| !matches!(child.try_wait(), Ok(Some(_))));
                 if active {
