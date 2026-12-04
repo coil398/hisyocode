@@ -669,8 +669,7 @@ impl RootView {
             .map(|session| self.presented_title(session).to_owned());
         let tooltip = match (on, title) {
             (true, Some(title)) => format!("開いているセッションを見る · {title}"),
-            (true, None) => "開いているセッションを見る · 開いているセッションがありません".into(),
-            (false, _) => "開いているセッションを見る".into(),
+            _ => "開いているセッションを見る".into(),
         };
         crate::ui::icon_button("side-session-watch", if on { Icon::Eye } else { Icon::EyeOff }, tooltip,
             ButtonVariant::Ghost, on, true, theme)

@@ -195,7 +195,7 @@ impl RootView {
                     )
                     .when(connecting, |bar| {
                         bar.child(
-                            ui::compact_button("service-connect-cancel", "やめる", ButtonVariant::Ghost, false, true, theme)
+                            ui::compact_button("service-connect-cancel", "キャンセル", ButtonVariant::Ghost, false, true, theme)
                                 .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
                                     hisyocode_core::oauth::cancel_listen();
                                     cx.notify();
