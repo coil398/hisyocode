@@ -61,7 +61,8 @@ main() {
         hisyocode-linux-x86_64.tar.gz
         hisyocode-linux-arm64.tar.gz
     )
-    local tmp_dir sums existing=false asset latest=true
+    local sums existing=false asset latest=true
+    tmp_dir=''
 
     printf 'release_upload.start tag=%s files=%s\n' "$tag" "${#files[@]}" >&2
     tmp_dir=$(mktemp -d)
