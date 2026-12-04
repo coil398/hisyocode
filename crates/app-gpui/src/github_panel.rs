@@ -2923,7 +2923,7 @@ pub(super) fn body(text: &str, theme: Theme, id_prefix: &str) -> Option<Div> {
 }
 
 fn markdown_body(text: &str, theme: Theme, id_prefix: &str) -> Option<Div> {
-    let visible = strip_html_comments(text);
+    let visible = html_to_markdown(&strip_html_comments(text));
     if session_list::markdown_visible_text(&visible)
         .trim()
         .is_empty()
@@ -2944,7 +2944,122 @@ fn markdown_body(text: &str, theme: Theme, id_prefix: &str) -> Option<Div> {
 
 #[cfg(test)]
 fn visible_markdown(text: &str) -> String {
-    session_list::markdown_visible_text(&strip_html_comments(text))
+    session_list::markdown_visible_text(&html_to_markdown(&strip_html_comments(text)))
+}
+
+fn html_to_markdown(source: &str) -> String {
+    use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+
+    let options = Options::ENABLE_TABLES
+        | Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_MATH;
+    let mut html_blocks = Vec::new();
+    let mut inline_html = Vec::new();
+    let mut block_start = None;
+    let mut block_depth = 0usize;
+
+    for (event, range) in Parser::new_ext(source, options).into_offset_iter() {
+        match event {
+            Event::Start(Tag::HtmlBlock) => {
+                if block_depth == 0 {
+                    block_start = Some(range.start);
+                }
+                block_depth += 1;
+            }
+            Event::End(TagEnd::HtmlBlock) => {
+                block_depth = block_depth.saturating_sub(1);
+                if block_depth == 0 {
+                    if let Some(start) = block_start.take() {
+                        html_blocks.push(start..range.end);
+                    }
+                }
+            }
+            Event::InlineHtml(_) if block_depth == 0 => inline_html.push(range),
+            _ => {}
+        }
+    }
+
+    if html_blocks.is_empty() && inline_html.is_empty() {
+        return source.to_owned();
+    }
+
+    let mut merged_blocks: Vec<std::ops::Range<usize>> = Vec::new();
+    for range in html_blocks {
+        if let Some(previous) = merged_blocks.last_mut() {
+            if source[previous.end..range.start].trim().is_empty() {
+                previous.end = range.end;
+                continue;
+            }
+        }
+        merged_blocks.push(range);
+    }
+
+    let mut replacements = Vec::new();
+    for range in &merged_blocks {
+        let html = &source[range.clone()];
+        if let Ok(markdown) = htmd::convert(html) {
+            replacements.push((range.clone(), format!("\n\n{}\n\n", markdown.trim())));
+        }
+    }
+    for range in inline_html {
+        if merged_blocks
+            .iter()
+            .any(|block| block.start <= range.start && range.end <= block.end)
+        {
+            continue;
+        }
+        replacements.push((range.clone(), inline_html_to_markdown(&source[range])));
+    }
+    replacements.sort_by_key(|(range, _)| range.start);
+
+    let mut output = String::with_capacity(source.len());
+    let mut cursor = 0;
+    for (range, replacement) in replacements {
+        if range.start < cursor {
+            continue;
+        }
+        output.push_str(&source[cursor..range.start]);
+        output.push_str(&replacement);
+        cursor = range.end;
+    }
+    output.push_str(&source[cursor..]);
+    output
+}
+
+fn inline_html_to_markdown(html: &str) -> String {
+    let mut output = String::new();
+    let mut rest = html;
+    while let Some(open) = rest.find('<') {
+        let Some(close_rel) = rest[open..].find('>') else {
+            break;
+        };
+        let close = open + close_rel + 1;
+        let tag = &rest[open..close];
+        match html_tag_name(tag).as_deref() {
+            Some("br") => output.push_str("  \n"),
+            Some("img") => {
+                if let Ok(markdown) = htmd::convert(tag) {
+                    output.push_str(markdown.trim());
+                }
+            }
+            _ => {}
+        }
+        rest = &rest[close..];
+    }
+    output
+}
+
+fn html_tag_name(tag: &str) -> Option<String> {
+    let mut inner = tag.strip_prefix('<')?.strip_suffix('>')?.trim_start();
+    if let Some(closing) = inner.strip_prefix('/') {
+        inner = closing.trim_start();
+    }
+    let name: String = inner
+        .chars()
+        .take_while(|character| character.is_ascii_alphanumeric())
+        .collect();
+    (!name.is_empty()).then(|| name.to_ascii_lowercase())
 }
 
 fn strip_html_comments(text: &str) -> String {
@@ -3681,6 +3796,70 @@ mod tests {
     fn markdown_hides_issue_template_instructions_and_keeps_fenced_code() {
         let text = "<!-- template\ncomment -->\n# Body\n```html\n<!-- code example -->\n```";
         assert_eq!(visible_markdown(text), "Body\n<!-- code example -->");
+    }
+
+    #[test]
+    fn github_markdown_converts_html_blocks_and_inline_html() {
+        let source = "Bumps [astral-sh/setup-uv](https://github.com/astral-sh/setup-uv) from 10.3.0 to 10.4.0.\n\n<details>\n<summary>Release notes</summary>\n<p><em>Sourced from <a href=\"https://github.com/astral-sh/setup-uv/releases\">astral-sh/setup-uv's releases</a>.</em></p>\n<blockquote>\n<h2>v10.4.0 New input <code>require-checksums</code></h2>\n<h2>Bug fixes</h2>\n<ul>\n<li>fix: resolve partial PEP 440 specifiers <a href=\"https://redirect.github.com/astral-sh/setup-uv/issues/1128\">#1128</a></li>\n</ul>\n</blockquote>\n</details>\n\n- ordinary Markdown list";
+        let markdown = html_to_markdown(source);
+        let document = crate::transcript_markdown::parse(&markdown);
+
+        for tag in ["<details>", "<p>", "<h2>", "<li>", "<a href", "<code>"] {
+            assert!(!document.plain.contains(tag), "unexpected {tag} in plain text");
+        }
+        for text in ["v10.4.0", "Bug fixes", "require-checksums", "#1128"] {
+            assert!(document.plain.contains(text), "missing {text} in plain text");
+        }
+        fn contains_heading(blocks: &[crate::transcript_markdown::Block], title: &str) -> bool {
+            blocks.iter().any(|block| match block {
+                crate::transcript_markdown::Block::Text { heading, lines } => {
+                    *heading > 0 && lines.iter().any(|line| line.text.contains(title))
+                }
+                crate::transcript_markdown::Block::Quote(blocks) => contains_heading(blocks, title),
+                crate::transcript_markdown::Block::List(items) => items
+                    .iter()
+                    .any(|item| contains_heading(&item.blocks, title)),
+                _ => false,
+            })
+        }
+        fn contains_list(blocks: &[crate::transcript_markdown::Block]) -> bool {
+            blocks.iter().any(|block| match block {
+                crate::transcript_markdown::Block::List(_) => true,
+                crate::transcript_markdown::Block::Quote(blocks) => contains_list(blocks),
+                _ => false,
+            })
+        }
+        assert!(contains_heading(&document.blocks, "Bug fixes"));
+        assert!(contains_list(&document.blocks));
+
+        for break_tag in ["<br>", "<br/>", "<br />", "<BR>"] {
+            let inline = crate::transcript_markdown::parse(&html_to_markdown(&format!(
+                "a{break_tag}b"
+            )));
+            assert!(
+                inline.plain.contains("a\nb"),
+                "expected hard break for {break_tag}: {:?}",
+                inline.plain
+            );
+        }
+        let inline = crate::transcript_markdown::parse(&html_to_markdown(
+            "<img src=\"https://example.com/x.png\" alt=\"shot\">",
+        ));
+        assert!(contains_image(&inline.blocks));
+
+        fn contains_image(blocks: &[crate::transcript_markdown::Block]) -> bool {
+            blocks.iter().any(|block| match block {
+                crate::transcript_markdown::Block::Images(images) => !images.is_empty(),
+                crate::transcript_markdown::Block::Quote(blocks) => contains_image(blocks),
+                crate::transcript_markdown::Block::List(items) => items
+                    .iter()
+                    .any(|item| contains_image(&item.blocks)),
+                _ => false,
+            })
+        }
+
+        let code = "`<div>`\n\n```html\n<div>literal</div>\n```";
+        assert_eq!(html_to_markdown(code), code);
     }
 
     #[test]
