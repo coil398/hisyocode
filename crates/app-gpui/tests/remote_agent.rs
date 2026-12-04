@@ -156,7 +156,6 @@ impl Drop for Fixture {
             Some(home) => std::env::set_var("HOME", home),
             None => std::env::remove_var("HOME"),
         }
-        std::fs::remove_dir_all(&self.home).unwrap();
     }
 }
 
