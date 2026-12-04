@@ -1822,14 +1822,19 @@ fn handle_assistant(value: &Value, state: &Arc<Mutex<LiveState>>, events: &Sende
     let Some(Value::Array(blocks)) = message.get("content") else {
         return;
     };
+    let synthetic_api_error = message.get("model").and_then(Value::as_str) == Some("<synthetic>")
+        && (value.get("error").is_some_and(|error| !error.is_null())
+            || value.get("isApiErrorMessage").and_then(Value::as_bool) == Some(true));
     let mut texts = Vec::new();
     let mut thoughts = Vec::new();
     let mut items = Vec::new();
     for block in blocks {
         match block.get("type").and_then(Value::as_str).unwrap_or("") {
             "text" => {
-                if let Some(t) = block.get("text").and_then(Value::as_str) {
-                    texts.push(t.to_string());
+                if !synthetic_api_error {
+                    if let Some(t) = block.get("text").and_then(Value::as_str) {
+                        texts.push(t.to_string());
+                    }
                 }
             }
             "thinking" => {
@@ -2644,12 +2649,12 @@ mod tests {
 
     fn sample_start(cwd: &str) -> StartParams {
         StartParams {
+            side_session: false,
             account_profile: None,
             cwd: PathBuf::from(cwd),
             additional_folders: Vec::new(),
             model: None,
             permission_mode: PermissionMode::Supervised,
-            side_session: false,
             initial_prompt: None,
             resume_native_id: None,
             service_tier: None,
@@ -3011,7 +3016,7 @@ mod tests {
                 status: RunStatus::Running
             }
         )));
-        assert!(events.iter().any(|e| matches!(
+        assert!(!events.iter().any(|e| matches!(
             e,
             AgentEvent::Item {
                 kind: ItemKind::AgentMessage,
@@ -3034,6 +3039,20 @@ mod tests {
             Some("5eb12930-1a45-4a7b-b53c-4049ad3c60f0")
         );
         assert!(!lock(&state).fatal_seen);
+    }
+
+    #[test]
+    fn synthetic_api_error_does_not_emit_agent_message() {
+        let input = concat!(
+            r#"{"type":"assistant","uuid":"synthetic-error","message":{"model":"<synthetic>","role":"assistant","content":[{"type":"text","text":"You've hit your 5-hour limit · resets 2:50am (Asia/Tokyo)"}]},"error":"rate_limit","isApiErrorMessage":true}"#,
+            "\n",
+            r#"{"type":"result","subtype":"error","is_error":true,"result":"You've hit your 5-hour limit · resets 2:50am (Asia/Tokyo)"}"#,
+        );
+        let (events, _) = replay(input);
+        assert!(!events.iter().any(|event| matches!(
+            event,
+            AgentEvent::Item { kind: ItemKind::AgentMessage, .. }
+        )));
     }
 
     #[test]

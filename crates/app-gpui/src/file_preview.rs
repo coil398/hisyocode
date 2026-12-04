@@ -6,9 +6,10 @@ use std::sync::Arc;
 
 use gpui::prelude::*;
 use gpui::{
-    div, img, list, px, rgb, uniform_list, AnyElement, ClickEvent, Context, HighlightStyle,
-    ListAlignment, ListHorizontalSizingBehavior, ListOffset, ListState, MouseButton, ObjectFit,
-    ScrollHandle, ScrollStrategy, SharedString, UniformListScrollHandle,
+    canvas, div, img, list, px, rgb, uniform_list, AnyElement, AvailableSpace, ClickEvent, Context,
+    HighlightStyle, ImageCacheProvider, ListAlignment, ListHorizontalSizingBehavior, ListOffset,
+    ListState, MouseButton, ObjectFit, ScrollHandle, ScrollStrategy, SharedString,
+    UniformListScrollHandle, Window,
 };
 use hisyocode_core::file_view::{self, Kind};
 use hisyocode_core::threads::ThreadKey;
@@ -545,11 +546,53 @@ impl RootView {
         let (blame, ai_marks) = if *remote { (None, None) } else { self.preview_git_marks(&file.path) };
         let view = cx.entity();
         let content = match file.kind {
-            Kind::Image => div()
-                .image_cache(crate::ui::file_image_cache(&file.path))
-                .size_full()
-                .child(img(file.path.clone()).size_full().object_fit(ObjectFit::Contain))
-                .into_any_element(),
+            Kind::Image => {
+                let area_id = ("file-preview-image-area", Rc::as_ptr(preview) as usize);
+                let preview = preview.clone();
+                let close = move |root: &mut Self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>| {
+                    if !root.active_file_preview().is_some_and(|active| Rc::ptr_eq(active, &preview)) {
+                        return;
+                    }
+                    root.close_active_file_tab();
+                    cx.stop_propagation();
+                    root.ensure_focus(cx).focus(window);
+                    cx.notify();
+                };
+                let mut cache = ui::file_image_cache(&file.path);
+                let resource = file.path.clone().into();
+                let button = ui::icon_button(
+                    "file-preview-image-close", ui::Icon::X, "閉じる",
+                    ui::ButtonVariant::Secondary, false, true, theme,
+                )
+                .debug_selector(|| "file-preview-image-close".into())
+                .absolute().top(theme::SP_2).right(theme::SP_2)
+                .on_click(cx.listener(close.clone()));
+                div().id(area_id)
+                    .debug_selector(|| "file-preview-image-area".into())
+                    .relative().flex_1().w_full().min_h_0()
+                    .on_click(cx.listener(close))
+                    .child(canvas(
+                        move |area, window, cx| {
+                            let image = cache.provide(window, cx).load(&resource, window, cx)
+                                .and_then(Result::ok);
+                            let bounds = image.as_ref().map_or(area, |image| {
+                                ObjectFit::Contain.get_bounds(area, image.size(0))
+                            });
+                            let mut picture = div().relative().w(bounds.size.width).h(bounds.size.height)
+                                .when_some(image, |picture, image| {
+                                    picture.occlude()
+                                        .debug_selector(|| "file-preview-image".into())
+                                        .child(img(image).size_full())
+                                })
+                                .child(button)
+                                .into_any_element();
+                            picture.prepaint_as_root(bounds.origin, bounds.size.map(AvailableSpace::Definite), window, cx);
+                            picture
+                        },
+                        |_, mut picture, window, cx| picture.paint(window, cx),
+                    ).absolute().inset_0())
+                    .into_any_element()
+            }
             Kind::Pdf => div().p_4().child(file.text.clone()).into_any_element(),
             Kind::Html | Kind::Text if is_prose(file) => {
                 let digits = lines.index.ranges.len().to_string().len();
@@ -838,6 +881,58 @@ impl Syntax {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn image_preview_closes_from_the_margin_and_image_close_button(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wide.png");
+        image::RgbImage::new(400, 100).save(&path).unwrap();
+        let (view, cx) = cx.add_window_view(|_, _| RootView::new());
+        cx.simulate_resize(gpui::size(px(1200.), px(800.)));
+
+        let open = |cx: &mut gpui::VisualTestContext, path: &Path| {
+            view.update(cx, |root, cx| {
+                root.load_file_view(path).unwrap();
+                root.sync_file_preview(cx);
+            });
+            for _ in 0..3 {
+                cx.run_until_parked();
+                cx.update(crate::ui_diagnostics::draw_for_bounds);
+            }
+        };
+        let open_tabs = |cx: &gpui::VisualTestContext| {
+            view.read_with(cx, |root, _| root.file_tabs[&root.file_tab_scope()].files.len())
+        };
+
+        open(cx, &path);
+        let area = cx.debug_bounds("file-preview-image-area").unwrap();
+        let image = cx.debug_bounds("file-preview-image").unwrap();
+        let close = cx.debug_bounds("file-preview-image-close").unwrap();
+        assert!(image.contains(&close.center()));
+        assert!(close.center().x > image.center().x && close.center().y < image.center().y);
+        cx.simulate_click(image.center(), gpui::Modifiers::default());
+        assert_eq!(open_tabs(cx), 1);
+
+        let margin = gpui::point(area.center().x, (area.top() + image.top()) / 2.);
+        assert!(area.contains(&margin) && !image.contains(&margin));
+        cx.simulate_click(margin, gpui::Modifiers::default());
+        assert_eq!(open_tabs(cx), 0);
+
+        open(cx, &path);
+        let close = cx.debug_bounds("file-preview-image-close").unwrap().center();
+        cx.simulate_click(close, gpui::Modifiers::default());
+        assert_eq!(open_tabs(cx), 0);
+
+        let second = dir.path().join("second.png");
+        std::fs::copy(&path, &second).unwrap();
+        let second = second.canonicalize().unwrap();
+        open(cx, &path);
+        cx.simulate_mouse_down(margin, MouseButton::Left, gpui::Modifiers::default());
+        open(cx, &second);
+        cx.simulate_mouse_up(margin, MouseButton::Left, gpui::Modifiers::default());
+        assert_eq!(open_tabs(cx), 2);
+        assert!(view.read_with(cx, |root, _| root.file_view().unwrap().path == second));
+    }
 
     #[gpui::test]
     fn file_tabs_switch_and_close_without_losing_the_conversation(cx: &mut gpui::TestAppContext) {

@@ -518,6 +518,7 @@ impl Composer {
         width: gpui::Pixels,
         focused: bool,
         images_supported: bool,
+        placeholder: &str,
         wysiwyg: bool,
         window: &gpui::Window,
         cx: &mut gpui::Context<crate::root::RootView>,
@@ -618,7 +619,7 @@ impl Composer {
                     .px(crate::theme::SP_3)
                     .when(self.attachments.is_empty() && self.reply.is_none(), |field| field.pt(crate::theme::SP_3))
                     .whitespace_normal()
-                    .child(crate::root::composer_input_field(input, &self.draft, wysiwyg, cx)
+                    .child(crate::root::composer_input_field(input, &self.draft, placeholder, wysiwyg, cx)
                         .max_h(input_height)),
                 crate::theme::MOTION_FAST,
             ))

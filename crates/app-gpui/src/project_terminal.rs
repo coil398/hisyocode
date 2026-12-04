@@ -1271,7 +1271,7 @@ impl RootView {
             )
             .when_some(self.last_error.clone().filter(|_| fullscreen), |body, error| body.child(self.render_terminal_error(error, theme, cx)))
             .child(self.render_terminal_panes(panel, tab.id, window, cx));
-        if crate::theme::reduce_motion(cx) || !window.is_window_active() {
+        if crate::theme::reduce_motion(cx) {
             body.into_any_element()
         } else {
             div()

@@ -1197,13 +1197,14 @@ pub(crate) fn input_field(
 pub(crate) fn composer_input_field(
     input: &TextInput,
     committed: &str,
+    placeholder: &str,
     wysiwyg: bool,
     cx: &mut Context<RootView>,
 ) -> Stateful<Div> {
     let secret = input.composer_secret.get();
     input_field_with_id(
         input, InputField::Composer, None, None, committed,
-        if secret { "秘密の値" } else { "指示を入力" }, wysiwyg && !secret, secret, cx,
+        if secret { "秘密の値" } else { placeholder }, wysiwyg && !secret, secret, cx,
     )
 }
 

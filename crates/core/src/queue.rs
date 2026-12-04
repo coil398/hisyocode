@@ -34,12 +34,29 @@ pub struct ThreadQueue {
     pub held: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoResume {
+    pub completed_at_ms: u64,
+    pub reset_at_ms: u64,
+    pub cancelled: bool,
+    #[serde(default)]
+    pub estimated: bool,
+}
+
+impl AutoResume {
+    pub fn resume_at_ms(&self) -> u64 {
+        self.reset_at_ms.saturating_add(60_000)
+    }
+}
+
 /// `base/.hisyocode/queue.json` の中身。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueueStore {
     pub version: u32,
     pub next_id: u64,
     pub threads: BTreeMap<ThreadKey, ThreadQueue>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub auto_resume: BTreeMap<ThreadKey, AutoResume>,
 }
 
 impl Default for QueueStore {
@@ -48,6 +65,7 @@ impl Default for QueueStore {
             version: 1,
             next_id: 0,
             threads: BTreeMap::new(),
+            auto_resume: BTreeMap::new(),
         }
     }
 }
@@ -253,6 +271,7 @@ impl QueueStore {
             version: 1,
             next_id: self.next_id,
             threads,
+            auto_resume: self.auto_resume.clone(),
         }
     }
 
@@ -659,6 +678,27 @@ mod tests {
         store.requeue_front(again);
         assert_eq!(ids(&store, &thread), vec![first.id, second.id]);
         assert!(store.threads[&thread].held);
+    }
+
+    #[test]
+    fn auto_resume_round_trip_and_legacy_json() {
+        let tmp = Tmp::new();
+        fs::create_dir_all(tmp.path().join(".hisyocode")).unwrap();
+        fs::write(queue_path(tmp.path()), r#"{"version":1,"next_id":0,"threads":{}}"#).unwrap();
+        let mut store = QueueStore::load(tmp.path()).unwrap();
+        assert!(store.auto_resume.is_empty());
+
+        fs::write(queue_path(tmp.path()), r#"{"version":1,"next_id":0,"threads":{},"auto_resume":{"claude/legacy":{"completed_at_ms":1,"reset_at_ms":2,"cancelled":false}}}"#).unwrap();
+        store = QueueStore::load(tmp.path()).unwrap();
+        assert!(!store.auto_resume[&key("claude/legacy")].estimated);
+
+        for (name, cancelled, estimated) in [("claude/active", false, false), ("claude/cancelled", true, true)] {
+            store.auto_resume.insert(key(name), AutoResume {
+                completed_at_ms: 11, reset_at_ms: 22, cancelled, estimated,
+            });
+        }
+        store.save(tmp.path()).unwrap();
+        assert_eq!(QueueStore::load(tmp.path()).unwrap(), store);
     }
 
     #[test]

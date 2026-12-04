@@ -7,6 +7,7 @@ use std::sync::Arc;
 use gpui::prelude::*;
 use gpui::{ClickEvent, Context, SharedString, Styled, Window, div, px, rgb};
 use hisyocode_core::event_replay;
+use hisyocode_core::queue::AutoResume;
 use hisyocode_core::threads::ThreadKey;
 use hisyocode_core::tool_view::{self, CommandStatus};
 use hisyocode_core::session::{
@@ -452,6 +453,7 @@ pub(crate) fn render_rows(
     plan: Option<&TranscriptPlan>,
     entrances: Option<(&BTreeMap<TranscriptAppearance, std::time::Instant>, bool)>,
     find_scroll: Option<gpui::ScrollHandle>,
+    auto_resume: Option<(&AutoResume, u64)>,
     cx: &mut Context<crate::root::RootView>,
 ) -> gpui::Div {
     let theme = crate::theme::Theme::current();
@@ -487,7 +489,8 @@ pub(crate) fn render_rows(
                 };
                 append_turn_item(div(), turn.index, index, item, attachments.as_deref().unwrap_or_default(),
                     theme, find_hit == Some(key), find_query, expanded, interrupted_message_index(turn) == Some(index),
-                    session, &markdown, document.as_deref(), false, turn.status.is_active(), cx)
+                    session, &markdown, document.as_deref(), false, turn.status.is_active(),
+                    auto_resume.filter(|_| *turn_index + 1 == session.turns.len()), cx)
             }
             TranscriptRow::Pending(id) => {
                 let prompt = pending.iter().find(|prompt| prompt.id == *id).expect("pending transcript row");
@@ -501,7 +504,7 @@ pub(crate) fn render_rows(
                     }).collect());
                 div().debug_selector(|| "pending-user-message".into()).child(append_turn_item(
                     div(), u32::MAX, *id, &prompt.item, &attachments, theme, false, None,
-                    expanded, false, session, &markdown, document.as_deref(), true, false, cx,
+                    expanded, false, session, &markdown, document.as_deref(), true, false, None, cx,
                 ))
             }
             TranscriptRow::Attachments { turn, range } => {
@@ -613,6 +616,27 @@ pub(super) fn interrupted_message_index(turn: &hisyocode_core::session::Turn) ->
         TurnItem::UserMessage { .. } | TurnItem::AssistantMessage { .. }))
 }
 
+pub(super) fn usage_limit_completed_at(session: &Session) -> Option<u64> {
+    let turn = session.turns.last()?;
+    (turn.status == TurnStatus::Failed(ErrorClass::UsageLimit)).then_some(turn.completed_at).flatten()
+}
+
+fn usage_reset_time(reset_at_ms: u64, now_ms: u64) -> String {
+    use hisyocode_core::sys::{local_clock, local_date};
+
+    let clock = local_clock(reset_at_ms);
+    let clock = &clock[..5];
+    let clock = clock.strip_prefix('0').unwrap_or(clock);
+    let date = local_date(reset_at_ms);
+    if date == local_date(now_ms) {
+        clock.to_owned()
+    } else {
+        let month = date[5..7].trim_start_matches('0');
+        let day = date[8..10].trim_start_matches('0');
+        format!("{month}/{day} {clock}")
+    }
+}
+
 fn append_turn_item<E: ParentElement>(
     body: E,
     turn: u32,
@@ -629,6 +653,7 @@ fn append_turn_item<E: ParentElement>(
     message: Option<&crate::transcript_cache::Message>,
     pending: bool,
     turn_active: bool,
+    auto_resume: Option<(&AutoResume, u64)>,
     cx: &mut Context<crate::root::RootView>,
 ) -> E {
     match item {
@@ -694,16 +719,42 @@ fn append_turn_item<E: ParentElement>(
         TurnItem::Error { class, message } => {
             let key = (turn, item_index);
             let open = hit || expanded.contains(&key);
-            let title = match class {
-                ErrorClass::UsageLimit => "利用上限に達しました。リセット後に再試行してください",
-                ErrorClass::Transport => "接続が切れました。接続先を確認してください",
-                ErrorClass::Permission => "操作を許可できません。権限を確認してください",
-                _ => "応答が止まりました。詳細を確認して再試行してください",
+            let auto_resume = auto_resume.filter(|_| *class == ErrorClass::UsageLimit);
+            let title: SharedString = match (class, auto_resume) {
+                (ErrorClass::UsageLimit, Some((entry, _))) if entry.estimated && entry.cancelled =>
+                    "利用上限に達しました。リセットされたら送り直してください".into(),
+                (ErrorClass::UsageLimit, Some((entry, now_ms))) if entry.estimated => {
+                    let resume_at_ms = entry.resume_at_ms();
+                    let resume = usage_reset_time(resume_at_ms, now_ms);
+                    let until = hisyocode_core::session::remaining_time(resume_at_ms, now_ms);
+                    format!("利用上限に達しました。{resume}（{until}）に再開を試します").into()
+                }
+                (ErrorClass::UsageLimit, Some((entry, now_ms))) => {
+                    let reset = usage_reset_time(entry.reset_at_ms, now_ms);
+                    let until = hisyocode_core::session::remaining_time(entry.reset_at_ms, now_ms);
+                    let action = if entry.cancelled { "リセットされます" } else { "自動で再開します" };
+                    format!("利用上限に達しました。{reset}（{until}）に{action}").into()
+                }
+                (ErrorClass::UsageLimit, None) => "利用上限に達しました。リセットされたら送り直してください".into(),
+                (ErrorClass::Transport, _) => "接続が切れました。接続先を確認してください".into(),
+                (ErrorClass::Permission, _) => "操作を許可できません。権限を確認してください".into(),
+                _ => "応答が止まりました。詳細を確認して再試行してください".into(),
             };
             let banner = crate::ui::error_banner_shell(theme)
                 .id(("transcript-error", item_index))
                 .debug_selector(|| "transcript-error".into())
                 .child(div().flex_1().min_w_0().child(title))
+                .when_some(auto_resume.filter(|(entry, _)| !entry.cancelled), |banner, (entry, _)| {
+                    let thread = ThreadKey::of(session);
+                    let completed_at_ms = entry.completed_at_ms;
+                    banner.child(crate::ui::compact_button(("cancel-auto-resume", item_index), "自動再開を止める",
+                        crate::ui::ButtonVariant::Ghost, false, true, theme)
+                        .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                            if root.cancel_auto_resume(&thread, completed_at_ms) {
+                                cx.notify();
+                            }
+                        })))
+                })
                 .when(!message.is_empty(), |banner| banner.child(
                     crate::ui::compact_button(("transcript-error-details", item_index), "詳細",
                         crate::ui::ButtonVariant::Ghost, open, true, theme)
