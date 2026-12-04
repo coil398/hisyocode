@@ -1,4 +1,5 @@
 use crate::{FontId, GlyphId, Pixels, PlatformTextSystem, Point, SharedString, Size, point, px};
+use crate::window::{clear_hash_map_and_shrink_to, clear_vec_and_shrink};
 use collections::FxHashMap;
 use parking_lot::{Mutex, RwLock, RwLockUpgradableReadGuard};
 use smallvec::SmallVec;
@@ -459,10 +460,7 @@ impl LineLayoutCache {
         let mut prev_frame = self.previous_frame.lock();
         let mut curr_frame = self.current_frame.write();
         std::mem::swap(&mut *prev_frame, &mut *curr_frame);
-        curr_frame.lines.clear();
-        curr_frame.wrapped_lines.clear();
-        curr_frame.used_lines.clear();
-        curr_frame.used_wrapped_lines.clear();
+        clear_frame_cache(&mut curr_frame, &prev_frame);
     }
 
     pub fn layout_wrapped_line<Text>(
@@ -589,6 +587,60 @@ impl LineLayoutCache {
             current_frame.used_lines.push(key);
             layout
         }
+    }
+}
+
+fn clear_frame_cache(frame: &mut FrameCache, retained_frame: &FrameCache) {
+    clear_hash_map_and_shrink_to(&mut frame.lines, retained_frame.lines.len());
+    clear_hash_map_and_shrink_to(
+        &mut frame.wrapped_lines,
+        retained_frame.wrapped_lines.len(),
+    );
+    clear_vec_and_shrink(&mut frame.used_lines);
+    clear_vec_and_shrink(&mut frame.used_wrapped_lines);
+}
+
+#[cfg(test)]
+mod retained_capacity_tests {
+    use super::*;
+
+    fn populate_frame(frame: &mut FrameCache, count: usize) {
+        for index in 0..count {
+            let key = Arc::new(CacheKey {
+                text: SharedString::from(index.to_string()),
+                font_size: px(12.),
+                runs: SmallVec::new(),
+                wrap_width: None,
+                force_width: None,
+            });
+            frame.lines.insert(key.clone(), Arc::new(LineLayout::default()));
+            frame.wrapped_lines.insert(
+                key,
+                Arc::new(WrappedLineLayout::default()),
+            );
+        }
+    }
+
+    #[test]
+    fn line_layout_maps_retain_capacity_while_in_use_and_shrink_after_drop() {
+        let mut cleared_frame = FrameCache::default();
+        cleared_frame.lines.reserve(32_768);
+        cleared_frame.wrapped_lines.reserve(32_768);
+        let mut live_frame = FrameCache::default();
+        populate_frame(&mut live_frame, 16_000);
+        let line_capacity = cleared_frame.lines.capacity();
+        let wrapped_capacity = cleared_frame.wrapped_lines.capacity();
+
+        clear_frame_cache(&mut cleared_frame, &live_frame);
+        assert_eq!(cleared_frame.lines.capacity(), line_capacity);
+        assert_eq!(cleared_frame.wrapped_lines.capacity(), wrapped_capacity);
+
+        live_frame.lines.clear();
+        live_frame.wrapped_lines.clear();
+        populate_frame(&mut live_frame, 100);
+        clear_frame_cache(&mut cleared_frame, &live_frame);
+        assert!(cleared_frame.lines.capacity() < line_capacity);
+        assert!(cleared_frame.wrapped_lines.capacity() < wrapped_capacity);
     }
 }
 

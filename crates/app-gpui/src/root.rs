@@ -200,6 +200,9 @@ pub(crate) mod plugin_host;
 #[path = "plugins_ui.rs"]
 mod plugins_ui;
 use refresh::RefreshState;
+#[cfg(feature = "bench")]
+#[path = "bench.rs"]
+pub mod bench;
 #[path = "app_update.rs"]
 mod app_update;
 #[path = "workspaces.rs"]
@@ -7608,9 +7611,10 @@ impl RootView {
                     let same = rows[first..].iter()
                         .take_while(|row| matches!(row.turn_pos(), candidate if candidate == pos || candidate == usize::MAX))
                         .position(|row| row.same_slot(previous));
+                    let keep_offset = same.is_some() || matches!(previous, session_list::TranscriptRow::History(_));
                     Some(gpui::ListOffset {
                         item_ix: first + same.unwrap_or(0) + 1,
-                        offset_in_item: same.map_or(px(0.), |_| top.offset_in_item),
+                        offset_in_item: if keep_offset { top.offset_in_item } else { px(0.) },
                     })
                 }).flatten();
                 let prefix = old.iter().zip(rows.iter()).take_while(|(a, b)| a.same_slot(b)).count();
@@ -10339,6 +10343,8 @@ impl RootView {
 }
 
 pub fn open(cx: &mut App) {
+    #[cfg(feature = "bench")]
+    bench::start_sampling(cx);
     hisyocode_core::dlog::start_background_writer();
     let monitor = ui_diagnostics::Monitor::start();
     let started = std::time::Instant::now();
@@ -10394,16 +10400,19 @@ struct StartupData {
 fn open_window(cx: &mut App, startup: StartupData, monitor: Arc<ui_diagnostics::Monitor>, started: Instant, started_at_ms: u64) {
     let _span = ui_diagnostics::span("startup");
     let bounds = Bounds::centered(None, size(px(960.0), px(720.0)), cx);
-    cx.open_window(
-        WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            window_min_size: Some(size(px(720.0), px(480.0))),
-            titlebar: Some(TitlebarOptions {
-                title: Some(hisyocode_core::app_name().into()),
-                ..Default::default()
-            }),
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        window_min_size: Some(size(px(720.0), px(480.0))),
+        titlebar: Some(TitlebarOptions {
+            title: Some(hisyocode_core::app_name().into()),
             ..Default::default()
-        },
+        }),
+        ..Default::default()
+    };
+    #[cfg(feature = "bench")]
+    let options = bench::window_options(options, cx);
+    cx.open_window(
+        options,
         move |window, cx| {
             cx.set_global(Theme::current());
             hisyocode_core::notify::set_sound(&startup.fill.prefs.notify_sound);
@@ -10502,7 +10511,10 @@ fn open_window(cx: &mut App, startup: StartupData, monitor: Arc<ui_diagnostics::
                 start_terminal_tick(window, monitor, cx);
                 root
             });
-            cx.new(|cx| TurnSpinnerWindow::new(root, cx))
+            let shell = cx.new(|cx| TurnSpinnerWindow::new(root, cx));
+            #[cfg(feature = "bench")]
+            bench::attach(&shell, window, cx);
+            shell
         },
     )
     .unwrap();

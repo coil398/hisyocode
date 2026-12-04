@@ -6,6 +6,11 @@
 mod test_home;
 
 fn main() {
+    #[cfg(feature = "bench")]
+    if hisyocode::root::bench::prepare() {
+        hisyocode_core::dlog::install_panic_hook();
+        return run_app();
+    }
     #[cfg(target_os = "macos")]
     restore_macos_cli_path();
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -23,6 +28,10 @@ fn main() {
     if let Some(path) = open_cwd_from_args(std::env::args().skip(1)) {
         unsafe { std::env::set_var("HISYOCODE_OPEN_CWD", path) };
     }
+    run_app();
+}
+
+fn run_app() {
     gpui::Application::new()
         .with_assets(hisyocode::ui::IconAssets)
         .run(|cx| {

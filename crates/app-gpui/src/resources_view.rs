@@ -17,6 +17,14 @@ const HISTORY: Duration = Duration::from_secs(5 * 60);
 const MEMORY_COOLDOWN: Duration = Duration::from_secs(120);
 const MEMORY_FLOOR: u64 = 256 * 1024 * 1024;
 
+#[cfg(any(target_os = "macos", test))]
+const HEAP_RELEASE_INTERVAL: Duration = Duration::from_secs(60);
+
+#[cfg(any(target_os = "macos", test))]
+fn heap_release_due(last_release: Option<Instant>, at: Instant) -> bool {
+    last_release.is_none_or(|last| at.saturating_duration_since(last) >= HEAP_RELEASE_INTERVAL)
+}
+
 #[derive(Default)]
 struct MemoryPressure {
     started: Option<Instant>,
@@ -56,6 +64,17 @@ fn trimming_uses_settled_memory_threshold_and_limits_repeats() {
     assert_eq!(pressure.threshold(high + MEMORY_COOLDOWN, 400 * mib), Some(300 * mib));
 }
 
+#[cfg(test)]
+#[test]
+fn heap_release_runs_after_sixty_seconds() {
+    let start = Instant::now();
+    assert!(!heap_release_due(
+        Some(start),
+        start + HEAP_RELEASE_INTERVAL - Duration::from_secs(1)
+    ));
+    assert!(heap_release_due(Some(start), start + HEAP_RELEASE_INTERVAL));
+}
+
 #[derive(Default)]
 pub(super) struct ResourcesView {
     sample: Option<Sample>,
@@ -63,6 +82,8 @@ pub(super) struct ResourcesView {
     button_hovered: bool,
     card_hovered: bool,
     pressure: MemoryPressure,
+    #[cfg(target_os = "macos")]
+    last_heap_release: Option<Instant>,
     sampler: Option<(Sampler, Supervisor)>,
     last_sample: Option<Instant>,
     received: u32,
@@ -136,6 +157,17 @@ impl ResourcesView {
     pub(super) fn close_card(&mut self) {
         self.button_hovered = false;
         self.card_hovered = false;
+    }
+}
+
+#[cfg(feature = "bench")]
+impl ResourcesView {
+    /// Whether a sample exists, and how many host chart points the detail page draws.
+    pub(super) fn bench_chart(&self) -> (bool, usize) {
+        (
+            self.sample.is_some(),
+            self.history.get(&None).map_or(0, VecDeque::len),
+        )
     }
 }
 
@@ -216,11 +248,19 @@ impl RootView {
                 .await;
             let (sample, disk) = sample;
             let _ = root.update(cx, |root, cx| {
+                #[cfg(target_os = "macos")]
+                if heap_release_due(root.resources.last_heap_release, Instant::now()) {
+                    root.resources.last_heap_release = Some(Instant::now());
+                    cx.background_executor().spawn(async move {
+                        hisyocode_core::resources::release_unused_heap();
+                    }).detach();
+                }
                 root.resources.sampler = Some((sampler, supervisor));
                 let (footer, detail) = root.resources_visible();
                 let before = footer.then(|| root.resources.compact_text());
                 if let Some(rss) = sample.host.processes.iter()
-                    .find(|process| matches!(process.owner, Owner::App)).and_then(|process| process.usage.memory)
+                    .find(|process| matches!(process.owner, Owner::App))
+                    .and_then(|process| process.usage.resident.or(process.usage.memory))
                 {
                     if let Some(limit) = root.resources.pressure.threshold(sample.host.at, rss) {
                         root.release_memory_pressure(rss, limit, cx);
@@ -295,11 +335,20 @@ impl RootView {
         let usage = self.trim_usage_report();
         let trim_history = self.trim_history_cache();
         let agy = self.usage_page.agy.clone();
-        cx.background_executor().spawn(async move {
+        cx.spawn(async move |root, cx| {
             let started = Instant::now();
-            let owned = trim_history();
-            let agy = agy.lock().unwrap().trim(4);
-            hisyocode_core::resources::release_unused_heap();
+            let (owned, agy) = cx.background_executor().spawn(async move {
+                let owned = trim_history();
+                let agy = agy.lock().unwrap().trim(4);
+                hisyocode_core::resources::release_unused_heap();
+                (owned, agy)
+            }).await;
+            let _ = root.update(cx, |_root, _| {
+                #[cfg(target_os = "macos")]
+                {
+                    _root.resources.last_heap_release = Some(Instant::now());
+                }
+            });
             hisyocode_core::dlog::kv("app.memory.trim", &[
                 ("rss_bytes", &rss.to_string()), ("threshold_bytes", &limit.to_string()),
                 ("markdown", &markdown.to_string()), ("github", &github.to_string()),

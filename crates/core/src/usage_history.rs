@@ -4,7 +4,6 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use crate::agent::location::Location;
 use crate::agent::{AgentEvent, LocatedLimit, ProviderId, RateWindow, ThreadEvent, UsageState};
@@ -14,7 +13,7 @@ use crate::model_prefs::ModelPrefs;
 use crate::session::{Session, Timestamp, TokenUsage, Turn};
 use crate::subagents::agy;
 use crate::threads::ThreadKey;
-use crate::usage::{self, PriceSource, UsageQuote};
+use crate::usage::{self, PriceSource, Rates, UsageQuote};
 
 /// モデル名が記録されていない使用量の集計キー。画面には出さず「その他」に置き換える。
 pub const UNKNOWN_MODEL: &str = "不明";
@@ -56,7 +55,7 @@ impl UsageRecord {
     }
 
     pub fn quote(
-        &self, provider: &str, thread_tier: Option<&str>, prefs: &ModelPrefs, rates: Option<&Value>,
+        &self, provider: &str, thread_tier: Option<&str>, prefs: &ModelPrefs, rates: Option<&Rates>,
     ) -> Option<UsageQuote> {
         let model = self.model.as_deref().unwrap_or(UNKNOWN_MODEL);
         let tokens = self.cost_basis.as_ref().unwrap_or(&self.usage);
@@ -105,7 +104,7 @@ pub struct ThreadBreakdown {
 }
 
 impl ThreadBreakdown {
-    pub fn from_session(session: &Session, provider: &str, prefs: &ModelPrefs, rates: Option<&Value>) -> Self {
+    pub fn from_session(session: &Session, provider: &str, prefs: &ModelPrefs, rates: Option<&Rates>) -> Self {
         let mut breakdown = Self::default();
         for turn in &session.turns {
             for record in UsageRecord::for_turn(turn, session.model.model.as_deref(), 0) {
@@ -115,7 +114,7 @@ impl ThreadBreakdown {
         breakdown
     }
 
-    fn add(&mut self, record: &UsageRecord, provider: &str, tier: Option<&str>, prefs: &ModelPrefs, rates: Option<&Value>) {
+    fn add(&mut self, record: &UsageRecord, provider: &str, tier: Option<&str>, prefs: &ModelPrefs, rates: Option<&Rates>) {
         self.add_quote(record, record.quote(provider, tier, prefs, rates));
     }
 
@@ -147,7 +146,7 @@ impl ThreadUsage {
         Self { records, limits: None }
     }
 
-    pub fn breakdown(&self, provider: &str, tier: Option<&str>, prefs: &ModelPrefs, rates: Option<&Value>) -> ThreadBreakdown {
+    pub fn breakdown(&self, provider: &str, tier: Option<&str>, prefs: &ModelPrefs, rates: Option<&Rates>) -> ThreadBreakdown {
         let mut breakdown = ThreadBreakdown::default();
         for record in &self.records {
             breakdown.add(record, provider, tier, prefs, rates);
@@ -164,7 +163,7 @@ impl ThreadUsage {
     }
 
     pub fn totals(
-        &self, provider: &str, tier: Option<&str>, prefs: &ModelPrefs, rates: Option<&Value>,
+        &self, provider: &str, tier: Option<&str>, prefs: &ModelPrefs, rates: Option<&Rates>,
     ) -> Totals {
         let mut totals = Totals::default();
         for record in &self.records {
@@ -399,7 +398,7 @@ impl ModelSummary {
     pub fn collect<'a>(
         threads: impl IntoIterator<Item = UsageThread<'a>>,
         prefs: &ModelPrefs,
-        rates: Option<&Value>,
+        rates: Option<&Rates>,
     ) -> Self {
         let mut summary = Self::default();
         for thread in threads {
@@ -447,7 +446,7 @@ impl UsageReport {
         now_ms: Timestamp,
         utc_offset: impl Fn(Timestamp) -> Option<i32>,
         prefs: &ModelPrefs,
-        rates: Option<&Value>,
+        rates: Option<&Rates>,
     ) -> Result<Self, Timestamp> {
         let day_at = |at_ms| local_day(at_ms, utc_offset(at_ms)).ok_or(at_ms);
         let end = day_at(now_ms)? + 1;
@@ -594,10 +593,10 @@ mod tests {
         let agent = crate::scan::parsers::parse_jsonl(&path, "claude", now.into(), now.into()).unwrap();
         let session = crate::session::from_agent(&agent);
         let prefs = ModelPrefs::default();
-        let rates = json!({"claude-test": {
+        let rates: Rates = serde_json::from_value(json!({"claude-test": {
             "input_cost_per_token": 0.125, "output_cost_per_token": 0.25,
             "provider_specific_entry": {"fast": 2}
-        }});
+        }})).unwrap();
         let usage = ThreadUsage::from_session(&session);
         assert_eq!(usage.records.len(), 3);
         assert_eq!(usage.records[0].usage.input, 10);

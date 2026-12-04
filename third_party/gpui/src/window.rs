@@ -55,6 +55,42 @@ use std::{
     },
     time::{Duration, Instant},
 };
+
+pub(crate) const RETAINED_CAPACITY_SHRINK_FACTOR: usize = 4;
+pub(crate) const RETAINED_CAPACITY_MIN_BYTES: usize = 256 * 1024;
+pub(crate) const RETAINED_CAPACITY_SHRINK_AFTER_CLEARS: usize = 60;
+const RETAINED_CAPACITY_MIN_ELEMENTS: usize = 8;
+
+pub(crate) fn clear_vec_and_shrink<T>(values: &mut Vec<T>) {
+    let len = values.len();
+    let capacity = values.capacity();
+    values.clear();
+    if capacity.saturating_mul(std::mem::size_of::<T>()) > RETAINED_CAPACITY_MIN_BYTES
+        && capacity > RETAINED_CAPACITY_SHRINK_FACTOR.saturating_mul(len)
+    {
+        values.shrink_to(len.saturating_mul(2).max(RETAINED_CAPACITY_MIN_ELEMENTS));
+    }
+}
+
+pub(crate) fn clear_hash_map_and_shrink<K: Eq + std::hash::Hash, V, S: std::hash::BuildHasher>(
+    values: &mut std::collections::HashMap<K, V, S>,
+) {
+    let len = values.len();
+    clear_hash_map_and_shrink_to(values, len);
+}
+
+pub(crate) fn clear_hash_map_and_shrink_to<K: Eq + std::hash::Hash, V, S: std::hash::BuildHasher>(
+    values: &mut std::collections::HashMap<K, V, S>,
+    retained_len: usize,
+) {
+    let capacity = values.capacity();
+    values.clear();
+    if capacity.saturating_mul(std::mem::size_of::<(K, V)>()) > RETAINED_CAPACITY_MIN_BYTES
+        && capacity > RETAINED_CAPACITY_SHRINK_FACTOR.saturating_mul(retained_len)
+    {
+        values.shrink_to(retained_len.saturating_mul(2).max(RETAINED_CAPACITY_MIN_ELEMENTS));
+    }
+}
 use util::post_inc;
 use util::{ResultExt, measure};
 use uuid::Uuid;
@@ -747,27 +783,27 @@ impl Frame {
         }
     }
 
-    pub(crate) fn clear(&mut self) {
-        self.element_states.clear();
-        self.accessed_element_states.clear();
-        self.mouse_listeners.clear();
+    pub(crate) fn clear(&mut self, retained_element_state_count: usize) {
+        clear_hash_map_and_shrink_to(&mut self.element_states, retained_element_state_count);
+        clear_vec_and_shrink(&mut self.accessed_element_states);
+        clear_vec_and_shrink(&mut self.mouse_listeners);
         self.dispatch_tree.clear();
         self.scene.clear();
-        self.surface_motions.clear();
-        self.control_motions.clear();
-        self.input_handlers.clear();
-        self.tooltip_requests.clear();
-        self.cursor_styles.clear();
-        self.hitboxes.clear();
-        self.window_control_hitboxes.clear();
-        self.deferred_draws.clear();
+        clear_vec_and_shrink(&mut self.surface_motions);
+        clear_vec_and_shrink(&mut self.control_motions);
+        clear_vec_and_shrink(&mut self.input_handlers);
+        clear_vec_and_shrink(&mut self.tooltip_requests);
+        clear_vec_and_shrink(&mut self.cursor_styles);
+        clear_vec_and_shrink(&mut self.hitboxes);
+        clear_vec_and_shrink(&mut self.window_control_hitboxes);
+        clear_vec_and_shrink(&mut self.deferred_draws);
         self.tab_stops.clear();
         self.focus = None;
 
         #[cfg(any(feature = "inspector", debug_assertions))]
         {
-            self.next_inspector_instance_ids.clear();
-            self.inspector_hitboxes.clear();
+            clear_hash_map_and_shrink(&mut self.next_inspector_instance_ids);
+            clear_hash_map_and_shrink(&mut self.inspector_hitboxes);
         }
     }
 
@@ -1995,7 +2031,8 @@ impl Window {
         let previous_focus_path = self.rendered_frame.focus_path();
         let previous_window_active = self.rendered_frame.window_active;
         mem::swap(&mut self.rendered_frame, &mut self.next_frame);
-        self.next_frame.clear();
+        self.next_frame
+            .clear(self.rendered_frame.element_states.len());
         let current_focus_path = self.rendered_frame.focus_path();
         let current_window_active = self.rendered_frame.window_active;
 
@@ -5251,5 +5288,71 @@ pub fn outline(
         border_widths: (1.).into(),
         border_color: border_color.into(),
         border_style,
+    }
+}
+
+#[cfg(test)]
+mod retained_capacity_tests {
+    use super::*;
+
+    #[test]
+    fn large_sparse_vec_shrinks_to_twice_its_length() {
+        let mut values = Vec::<u8>::with_capacity(512 * 1024);
+        values.extend(0..100);
+        clear_vec_and_shrink(&mut values);
+        assert!(values.capacity() <= 200);
+    }
+
+    #[test]
+    fn large_vec_is_retained_while_still_in_use() {
+        let mut values = Vec::<u8>::with_capacity(512 * 1024);
+        values.resize(200_000, 1);
+        let capacity = values.capacity();
+        clear_vec_and_shrink(&mut values);
+        assert_eq!(values.capacity(), capacity);
+    }
+
+    #[test]
+    fn small_vec_capacity_is_not_touched() {
+        let mut values = Vec::<u8>::with_capacity(RETAINED_CAPACITY_MIN_BYTES);
+        let capacity = values.capacity();
+        clear_vec_and_shrink(&mut values);
+        assert_eq!(values.capacity(), capacity);
+    }
+
+    #[test]
+    fn sparse_map_shrinks_but_in_use_map_does_not() {
+        let mut values = std::collections::HashMap::with_capacity(32_768);
+        values.extend((0..16_000).map(|i| (i, i)));
+        let in_use_capacity = values.capacity();
+        clear_hash_map_and_shrink(&mut values);
+        assert_eq!(values.capacity(), in_use_capacity);
+
+        values.extend((0..100).map(|i| (i, i)));
+        clear_hash_map_and_shrink(&mut values);
+        assert!(values.capacity() < in_use_capacity);
+
+        let mut small = std::collections::HashMap::<u8, u8>::with_capacity(32_768);
+        let small_capacity = small.capacity();
+        assert!(small_capacity * std::mem::size_of::<(u8, u8)>() <= RETAINED_CAPACITY_MIN_BYTES);
+        clear_hash_map_and_shrink(&mut small);
+        assert_eq!(small.capacity(), small_capacity);
+    }
+
+    #[test]
+    fn moved_map_capacity_tracks_live_frame_usage() {
+        let mut stale_frame = std::collections::HashMap::with_capacity(32_768);
+        stale_frame.extend((0..100).map(|i| (i, i)));
+        let mut live_frame = std::collections::HashMap::with_capacity(32_768);
+        live_frame.extend((0..16_000).map(|i| (i, i)));
+        let capacity = stale_frame.capacity();
+
+        clear_hash_map_and_shrink_to(&mut stale_frame, live_frame.len());
+        assert_eq!(stale_frame.capacity(), capacity);
+
+        live_frame.clear();
+        live_frame.extend((0..100).map(|i| (i, i)));
+        clear_hash_map_and_shrink_to(&mut stale_frame, live_frame.len());
+        assert!(stale_frame.capacity() < capacity);
     }
 }

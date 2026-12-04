@@ -1,4 +1,5 @@
 use crate::{Bounds, Half};
+use crate::window::clear_vec_and_shrink;
 use std::{
     cmp,
     fmt::Debug,
@@ -28,8 +29,8 @@ where
 {
     pub fn clear(&mut self) {
         self.root = None;
-        self.nodes.clear();
-        self.stack.clear();
+        clear_vec_and_shrink(&mut self.nodes);
+        clear_vec_and_shrink(&mut self.stack);
     }
 
     pub fn insert(&mut self, new_bounds: Bounds<U>) -> u32 {
@@ -241,6 +242,34 @@ mod tests {
     use super::*;
     use crate::{Bounds, Point, Size};
     use rand::{Rng, SeedableRng};
+
+    #[test]
+    fn retained_nodes_are_kept_while_in_use_and_shrunk_after_drop() {
+        let bounds = Bounds {
+            origin: Point { x: 0.0, y: 0.0 },
+            size: Size {
+                width: 1.0,
+                height: 1.0,
+            },
+        };
+        let mut tree = BoundsTree::<f32>::default();
+        tree.nodes.reserve(32_768);
+        tree.nodes.extend((0..16_000).map(|i| Node::Leaf {
+            bounds,
+            order: i,
+        }));
+        let retained_capacity = tree.nodes.capacity();
+
+        tree.clear();
+        assert_eq!(tree.nodes.capacity(), retained_capacity);
+
+        tree.nodes.extend((0..100).map(|i| Node::Leaf {
+            bounds,
+            order: i,
+        }));
+        tree.clear();
+        assert!(tree.nodes.capacity() < retained_capacity);
+    }
 
     #[test]
     fn test_insert() {

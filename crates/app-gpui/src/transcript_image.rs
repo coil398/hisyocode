@@ -1,14 +1,15 @@
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
+    hash::{DefaultHasher, Hash, Hasher},
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
 
 use gpui::{
-    canvas, div, img, point, prelude::*, px, rgb, size, AnyElement,
-    Bounds, ClickEvent, ClipboardItem, Context, Corners, Div, Global, ObjectFit, Pixels,
-    RenderImage, StyledImage, WeakEntity, Window,
+    canvas, div, img, point, prelude::*, px, rgb, size, AnyElement, Bounds, ClickEvent,
+    ClipboardItem, Context, Corners, Div, Global, ObjectFit, Pixels, RenderImage, StyledImage,
+    WeakEntity, Window,
 };
 use hisyocode_core::conversation_image::{ConversationImage, Format, ImageContext, ImageSource};
 use hisyocode_core::threads::ThreadKey;
@@ -20,19 +21,86 @@ use crate::{
 };
 
 const THUMBNAIL_BYTES: usize = 24 * 1024 * 1024;
+const THUMBNAIL_ENTRIES: usize = 96;
+const DIMENSION_ENTRIES: usize = 4096;
 const DECODE_JOBS: usize = 2;
 const LIGHTBOX_VIEWPORT_RATIO: f32 = 0.9;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DecodeSize {
+    Thumbnail(u32, u32),
+    Full,
+}
+
+impl DecodeSize {
+    fn limits(self) -> (u32, u32) {
+        match self {
+            Self::Thumbnail(width, height) => (width, height),
+            Self::Full => (2560, 2560),
+        }
+    }
+}
 
 #[derive(Clone)]
 struct Request {
     image: ConversationImage,
     context: Arc<ImageContext>,
-    full: bool,
+    size: DecodeSize,
+    source_key: u64,
+}
+
+impl Request {
+    fn new(image: ConversationImage, context: Arc<ImageContext>, size: DecodeSize) -> Self {
+        // The dimensions table does not retain source strings, which can contain embedded images.
+        let mut source = DefaultHasher::new();
+        match &image.source {
+            ImageSource::Base64(data) => {
+                0u8.hash(&mut source);
+                data.len().hash(&mut source);
+                if data.len() <= 32 {
+                    data.as_bytes().hash(&mut source);
+                } else {
+                    let bytes = data.as_bytes();
+                    let last = bytes.len() - 32;
+                    for sample in 0..16 {
+                        let start = (sample * last) / 15;
+                        bytes[start..start + 32].hash(&mut source);
+                    }
+                }
+            }
+            ImageSource::Reference(reference) => {
+                1u8.hash(&mut source);
+                reference.hash(&mut source);
+            }
+            ImageSource::Stored(path) => {
+                2u8.hash(&mut source);
+                path.hash(&mut source);
+            }
+        }
+        context.cwd.hash(&mut source);
+        if let hisyocode_core::agent::location::Location::Wsl { distro } = &context.location {
+            distro.hash(&mut source);
+        }
+        Self {
+            image,
+            context,
+            size,
+            source_key: source.finish(),
+        }
+    }
+
+    fn embedded_source_bytes(&self) -> usize {
+        match &self.image.source {
+            ImageSource::Base64(data) => data.len(),
+            _ => 0,
+        }
+    }
 }
 
 impl PartialEq for Request {
     fn eq(&self, other: &Self) -> bool {
-        self.full == other.full
+        self.size == other.size
+            && self.source_key == other.source_key
             && same_source(&self.image.source, &other.image.source)
             && (Arc::ptr_eq(&self.context, &other.context)
                 || (self.context.cwd == other.context.cwd
@@ -65,13 +133,200 @@ impl State {
     }
 }
 
+struct Entry {
+    request: Request,
+    state: State,
+    visible_in: u64,
+}
+
+struct Dimensions {
+    original: (u32, u32),
+    last_seen: u64,
+}
+
 #[derive(Default)]
 struct Cache {
-    entries: VecDeque<(Request, State)>,
+    entries: VecDeque<Entry>,
+    dimensions: HashMap<u64, Dimensions>,
+    frame: u64,
+    finishing_frame: bool,
     pending: usize,
+    full_pending: usize,
     bytes: usize,
+    #[cfg(any(test, feature = "bench"))]
+    bench: ImageBenchStats,
+    #[cfg(feature = "bench")]
+    image_ids: HashMap<u64, usize>,
+    #[cfg(feature = "bench")]
+    painted_heights: HashMap<(u64, bool), f32>,
+    #[cfg(feature = "bench")]
+    events: Vec<ImageEvent>,
 }
 impl Global for Cache {}
+
+impl Cache {
+    fn remember_dimensions(&mut self, source: u64, original: (u32, u32)) {
+        self.dimensions.insert(
+            source,
+            Dimensions {
+                original,
+                last_seen: self.frame,
+            },
+        );
+        if self.dimensions.len() > DIMENSION_ENTRIES {
+            if let Some((&oldest, _)) = self
+                .dimensions
+                .iter()
+                .filter(|&(&key, _)| key != source)
+                .min_by_key(|(_, dimensions)| dimensions.last_seen)
+            {
+                self.dimensions.remove(&oldest);
+            }
+        }
+    }
+
+    fn trim(&mut self, window: &mut Window) {
+        let mut thumbnails = self
+            .entries
+            .iter()
+            .filter(|entry| entry.request.size != DecodeSize::Full)
+            .count();
+        while self.bytes > THUMBNAIL_BYTES || thumbnails > THUMBNAIL_ENTRIES {
+            let Some(index) = self.entries.iter().position(|entry| {
+                entry.request.size != DecodeSize::Full
+                    && entry.visible_in != self.frame
+                    && !matches!(entry.state, State::Pending)
+            }) else {
+                break;
+            };
+            let entry = self.entries.remove(index).unwrap();
+            thumbnails -= 1;
+            self.bytes -= entry.state.bytes() + entry.request.embedded_source_bytes();
+            #[cfg(any(test, feature = "bench"))]
+            {
+                self.bench.evictions += 1;
+            }
+            #[cfg(feature = "bench")]
+            self.record(
+                entry.request.source_key,
+                ImageEventKind::Evicted {
+                    visible: entry.visible_in == self.frame,
+                },
+            );
+            if let State::Ready(image, _) = entry.state {
+                let _ = window.drop_image(image);
+            }
+        }
+    }
+}
+
+fn begin_thumbnail_frame(window: &Window, cx: &mut gpui::App) {
+    // Thumbnail drawing is limited to the cached conversation view; each frame sees all visible images before eviction.
+    let cache = cx.default_global::<Cache>();
+    if cache.finishing_frame {
+        return;
+    }
+    cache.frame += 1;
+    cache.finishing_frame = true;
+    // Effects run after the draw, once every thumbnail canvas has seen the viewport.
+    window.defer(cx, |window, cx| {
+        let cache = cx.global_mut::<Cache>();
+        cache.finishing_frame = false;
+        cache.trim(window);
+    });
+}
+
+#[cfg(any(test, feature = "bench"))]
+#[derive(Clone, Copy, Default)]
+#[cfg_attr(feature = "bench", derive(serde::Serialize))]
+pub(crate) struct ImageBenchStats {
+    pub decodes: u64,
+    pub evictions: u64,
+    #[cfg(feature = "bench")]
+    pub requests: u64,
+    #[cfg(feature = "bench")]
+    pub not_ready: u64,
+    #[cfg(feature = "bench")]
+    pub entries: usize,
+    #[cfg(feature = "bench")]
+    pub bytes: usize,
+    #[cfg(feature = "bench")]
+    pub pending: usize,
+    #[cfg(feature = "bench")]
+    #[serde(skip)]
+    pub event_count: usize,
+}
+
+#[cfg(feature = "bench")]
+pub(crate) fn bench_stats(cx: &gpui::App) -> ImageBenchStats {
+    cx.try_global::<Cache>()
+        .map_or_else(ImageBenchStats::default, |cache| ImageBenchStats {
+            entries: cache.entries.len(),
+            bytes: cache.bytes,
+            pending: cache.pending,
+            event_count: cache.events.len(),
+            ..cache.bench
+        })
+}
+
+#[cfg(feature = "bench")]
+#[derive(Clone, serde::Serialize)]
+pub(crate) struct ImageEvent {
+    elapsed_ms: f64,
+    id: usize,
+    #[serde(flatten)]
+    kind: ImageEventKind,
+}
+
+#[cfg(feature = "bench")]
+#[derive(Clone, serde::Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum ImageEventKind {
+    DecodeStarted,
+    DecodeFinished { ready: bool },
+    Evicted { visible: bool },
+    HeightChanged { before_pt: f32, after_pt: f32 },
+}
+
+#[cfg(feature = "bench")]
+impl Cache {
+    fn image_id(&mut self, source: u64) -> usize {
+        let next = self.image_ids.len() + 1;
+        *self.image_ids.entry(source).or_insert(next)
+    }
+
+    fn record(&mut self, source: u64, kind: ImageEventKind) {
+        if let Some(elapsed_ms) = crate::root::bench::sample_time_ms() {
+            let id = self.image_id(source);
+            self.events.push(ImageEvent {
+                elapsed_ms,
+                id,
+                kind,
+            });
+        }
+    }
+
+    fn record_height(&mut self, source: u64, multiple: bool, after_pt: f32) {
+        self.image_id(source);
+        if let Some(before_pt) = self.painted_heights.insert((source, multiple), after_pt) {
+            if before_pt != after_pt {
+                self.record(
+                    source,
+                    ImageEventKind::HeightChanged {
+                        before_pt,
+                        after_pt,
+                    },
+                );
+            }
+        }
+    }
+}
+
+#[cfg(feature = "bench")]
+pub(crate) fn bench_events(cx: &gpui::App, start: usize) -> Vec<ImageEvent> {
+    cx.try_global::<Cache>()
+        .map_or_else(Vec::new, |cache| cache.events[start..].to_vec())
+}
 
 #[derive(Clone)]
 pub(crate) struct Gallery {
@@ -93,12 +348,12 @@ impl Gallery {
         }
     }
 
-    fn request(&self, index: usize, full: bool) -> Request {
-        Request {
-            image: self.images[index].clone(),
-            context: self.context.clone(),
-            full,
-        }
+    fn full_request(&self, index: usize) -> Request {
+        Request::new(
+            self.images[index].clone(),
+            self.context.clone(),
+            DecodeSize::Full,
+        )
     }
 
     pub(crate) fn thumbnails(&self, root: WeakEntity<RootView>, theme: Theme, id: &str) -> Div {
@@ -115,10 +370,10 @@ impl Gallery {
                 .map(|row| {
                     div().flex().gap(theme::SP_2).w_full().min_w_0().children(
                         row.iter().copied().map(|index| {
-                            let request = self.request(index, false);
+                            let image = self.images[index].clone();
                             let open = root.clone();
                             let gallery = gallery.clone();
-                            let label = request.image.label.clone();
+                            let label = image.label.clone();
                             div()
                                 .id(gpui::SharedString::from(format!("{id}-image-{index}")))
                                 .debug_selector(|| "transcript-image-thumbnail".into())
@@ -132,7 +387,8 @@ impl Gallery {
                                     });
                                 })
                                 .child(Thumbnail {
-                                    request,
+                                    image,
+                                    context: self.context.clone(),
                                     root: root.clone(),
                                     theme,
                                     multiple: columns > 1,
@@ -145,25 +401,59 @@ impl Gallery {
 }
 
 struct Thumbnail {
-    request: Request,
+    image: ConversationImage,
+    context: Arc<ImageContext>,
     root: WeakEntity<RootView>,
     theme: Theme,
     multiple: bool,
 }
 
+fn thumbnail_extent(multiple: bool) -> (f32, f32) {
+    if multiple {
+        (210., 220.)
+    } else {
+        (510., 360.)
+    }
+}
+
+fn thumbnail_size(multiple: bool, scale: f32) -> DecodeSize {
+    let (width, height) = thumbnail_extent(multiple);
+    DecodeSize::Thumbnail((width * scale) as u32, (height * scale) as u32)
+}
+
+fn thumbnail_height(original: Option<(u32, u32)>, multiple: bool) -> Pixels {
+    let (target_width, max_height) = thumbnail_extent(multiple);
+    px(
+        original.map_or(if multiple { 144. } else { 200. }, |(width, height)| {
+            (height as f32 * (target_width / width as f32).min(1.)).clamp(68., max_height)
+        }),
+    )
+}
+
 impl gpui::RenderOnce for Thumbnail {
-    fn render(self, _window: &mut Window, cx: &mut gpui::App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut gpui::App) -> impl IntoElement {
         let Self {
-            request,
+            image,
+            context,
             root,
             theme,
             multiple,
         } = self;
-        let state = cached(&request, cx);
-        if matches!(state, Some(State::Failed)) {
+        let request = Request::new(
+            image,
+            context,
+            thumbnail_size(multiple, window.scale_factor()),
+        );
+        let original = cx
+            .try_global::<Cache>()
+            .and_then(|cache| cache.dimensions.get(&request.source_key))
+            .map(|dimensions| dimensions.original);
+        let height = thumbnail_height(original, multiple);
+        if matches!(cached(&request, cx), Some(State::Failed)) {
+            let visible_request = request.clone();
             return div()
                 .w_full()
-                .h(px(32.))
+                .h(if original.is_some() { height } else { px(32.) })
                 .rounded(theme::R_CARD)
                 .border_1()
                 .border_color(rgb(theme.line))
@@ -173,19 +463,35 @@ impl gpui::RenderOnce for Thumbnail {
                 .text_color(rgb(theme.fg[1]))
                 .text_size(theme::TEXT_XS)
                 .truncate()
-                .child(request.image.filename());
+                .child(request.image.filename())
+                .relative()
+                .child(
+                    canvas(
+                        move |bounds, window, cx| {
+                            if !bounds.intersects(&window.content_mask().bounds) {
+                                return None;
+                            }
+                            begin_thumbnail_frame(window, cx);
+                            let cache = cx.global_mut::<Cache>();
+                            let frame = cache.frame;
+                            if let Some(entry) = cache.entries.iter_mut().find(|entry| entry.request == visible_request) {
+                                entry.visible_in = frame;
+                            }
+                            #[cfg(feature = "bench")]
+                            {
+                                cache.bench.requests += 1;
+                                cache.bench.not_ready += 1;
+                            }
+                            Some(())
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .inset_0(),
+                );
         }
-        let height = match &state {
-            Some(State::Ready(image, _)) => {
-                let original = image.size(0);
-                let width = u32::from(original.width).max(1) as f32;
-                let height = u32::from(original.height) as f32;
-                let target_width = if multiple { 210. } else { 510. };
-                px((height * (target_width / width).min(1.))
-                    .clamp(68., if multiple { 220. } else { 360. }))
-            }
-            _ => px(if multiple { 144. } else { 200. }),
-        };
+        #[cfg(feature = "bench")]
+        let source = request.source_key;
         div().h(height).w_full().cursor_pointer().child(
             canvas(
                 move |bounds, window, cx| {
@@ -198,9 +504,17 @@ impl gpui::RenderOnce for Thumbnail {
                         _ => Some(None),
                     }
                 },
-                move |bounds, state, window, _| {
+                move |bounds, state, window, _cx| {
                     let Some(state) = state else { return };
-                    let bounds = state.as_ref().map_or(bounds, |image| fitted(bounds, image));
+                    #[cfg(feature = "bench")]
+                    {
+                        let cache = _cx.global_mut::<Cache>();
+                        cache.bench.requests += 1;
+                        cache.bench.not_ready += u64::from(state.is_none());
+                        cache.record_height(source, multiple, f32::from(bounds.size.height));
+                    }
+                    let bounds =
+                        original.map_or(bounds, |original| fitted(bounds, original, multiple));
                     let corners = Corners::all(theme::R_CARD);
                     window.paint_quad(gpui::quad(
                         bounds,
@@ -234,11 +548,11 @@ impl gpui::IntoElement for Thumbnail {
     }
 }
 
-fn fitted(bounds: Bounds<Pixels>, image: &RenderImage) -> Bounds<Pixels> {
-    let natural = image.size(0);
-    let width = u32::from(natural.width).max(1) as f32;
-    let height = u32::from(natural.height).max(1) as f32;
-    let scale = (f32::from(bounds.size.width) / width)
+fn fitted(bounds: Bounds<Pixels>, original: (u32, u32), multiple: bool) -> Bounds<Pixels> {
+    let width = original.0 as f32;
+    let height = original.1 as f32;
+    let max_width = thumbnail_extent(multiple).0;
+    let scale = (f32::from(bounds.size.width).min(max_width) / width)
         .min(f32::from(bounds.size.height) / height)
         .min(1.);
     let extent = size(px(width * scale), px(height * scale));
@@ -253,8 +567,25 @@ fn cached(request: &Request, cx: &gpui::App) -> Option<State> {
         .entries
         .iter()
         .rev()
-        .find(|(previous, _)| previous == request)
-        .map(|(_, state)| state.clone())
+        .find(|entry| &entry.request == request)
+        .map(|entry| entry.state.clone())
+}
+
+fn decode_image(request: &Request) -> Option<(Arc<RenderImage>, Option<(u32, u32)>)> {
+    let _timer = hisyocode_core::dlog::slow("transcript.image.decode");
+    let loaded = request.image.load(&request.context)?;
+    let original = (request.size != DecodeSize::Full)
+        .then(|| loaded.dimensions())
+        .flatten();
+    let (width, height) = request.size.limits();
+    let mut pixels = loaded.decode(width, height)?.into_rgba8();
+    for pixel in pixels.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+    }
+    Some((
+        Arc::new(RenderImage::new([image::Frame::new(pixels)])),
+        original,
+    ))
 }
 
 fn request_image(
@@ -263,71 +594,91 @@ fn request_image(
     window: &mut Window,
     cx: &mut gpui::App,
 ) -> Option<State> {
+    let thumbnail = request.size != DecodeSize::Full;
+    if thumbnail {
+        begin_thumbnail_frame(window, cx);
+    }
     let cache = cx.default_global::<Cache>();
+    let visible_in = if thumbnail { cache.frame } else { 0 };
+    if thumbnail {
+        if let Some(dimensions) = cache.dimensions.get_mut(&request.source_key) {
+            dimensions.last_seen = visible_in;
+        }
+    }
     if let Some(index) = cache
         .entries
         .iter()
-        .rposition(|(previous, _)| previous == &request)
+        .rposition(|entry| entry.request == request)
     {
-        let entry = cache.entries.remove(index)?;
-        let state = entry.1.clone();
+        let mut entry = cache.entries.remove(index)?;
+        entry.visible_in = visible_in;
+        let state = entry.state.clone();
         cache.entries.push_back(entry);
         return Some(state);
     }
-    if cache.pending >= DECODE_JOBS {
+    if (thumbnail && cache.pending >= DECODE_JOBS) || (!thumbnail && cache.full_pending >= 1) {
         return None;
     }
-    cache.pending += 1;
-    cache.entries.push_back((request.clone(), State::Pending));
+    #[cfg(any(test, feature = "bench"))]
+    {
+        cache.bench.decodes += 1;
+    }
+    #[cfg(feature = "bench")]
+    cache.record(request.source_key, ImageEventKind::DecodeStarted);
+    if thumbnail {
+        cache.pending += 1;
+    } else {
+        cache.full_pending += 1;
+    }
+    if thumbnail {
+        cache.bytes += request.embedded_source_bytes();
+    }
+    cache.entries.push_back(Entry {
+        request: request.clone(),
+        state: State::Pending,
+        visible_in,
+    });
     window.defer(cx, move |window, cx| {
         let handle = window.window_handle();
         let job = cx.background_executor().spawn({
             let request = request.clone();
-            async move {
-                let _timer = hisyocode_core::dlog::slow("transcript.image.decode");
-                let loaded = request.image.load(&request.context)?;
-                let (width, height) = if request.full {
-                    (2560, 2560)
-                } else {
-                    (1280, 720)
-                };
-                let mut pixels = loaded.decode(width, height)?.into_rgba8();
-                for pixel in pixels.chunks_exact_mut(4) {
-                    pixel.swap(0, 2);
-                }
-                Some(Arc::new(RenderImage::new([image::Frame::new(pixels)])))
-            }
+            async move { decode_image(&request) }
         });
         cx.spawn(async move |cx| {
-            let image = job.await;
+            let decoded = job.await;
             let _ = handle.update(cx, |_, window, cx| {
-                let state = image.map_or(State::Failed, |image| {
-                    State::Ready(image, cx.background_executor().now())
-                });
+                let (state, original) = match decoded {
+                    Some((image, original)) => (
+                        State::Ready(image, cx.background_executor().now()),
+                        original,
+                    ),
+                    None => (State::Failed, None),
+                };
                 let cache = cx.global_mut::<Cache>();
-                cache.pending -= 1;
-                if let Some(index) = cache.entries.iter().position(|(key, _)| key == &request) {
-                    cache.bytes += (!request.full).then(|| state.bytes()).unwrap_or_default();
-                    cache.entries[index].1 = state;
+                if thumbnail {
+                    cache.pending -= 1;
+                } else {
+                    cache.full_pending -= 1;
                 }
-                let mut dropped = Vec::new();
-                while cache.bytes > THUMBNAIL_BYTES || cache.entries.len() > 96 {
-                    let Some(index) = cache
-                        .entries
-                        .iter()
-                        .position(|(key, state)| !key.full && !matches!(state, State::Pending))
-                    else {
-                        break;
-                    };
-                    if let Some((_, old)) = cache.entries.remove(index) {
-                        cache.bytes -= old.bytes();
-                        if let State::Ready(image, _) = old {
-                            dropped.push(image);
-                        }
+                #[cfg(feature = "bench")]
+                cache.record(
+                    request.source_key,
+                    ImageEventKind::DecodeFinished {
+                        ready: matches!(state, State::Ready(..)),
+                    },
+                );
+                if let Some(original) = original {
+                    cache.remember_dimensions(request.source_key, original);
+                }
+                if let Some(entry) = cache
+                    .entries
+                    .iter_mut()
+                    .find(|entry| entry.request == request)
+                {
+                    if thumbnail {
+                        cache.bytes += state.bytes();
                     }
-                }
-                for image in dropped {
-                    let _ = window.drop_image(image);
+                    entry.state = state;
                 }
                 let _ = root.update(cx, |_, cx| cx.notify());
                 window.refresh();
@@ -375,7 +726,7 @@ impl RootView {
 
     pub(crate) fn close_image(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(lightbox) = self.lightbox.take() {
-            release_full(&lightbox.gallery.request(lightbox.index, true), window, cx);
+            release_full(&lightbox.gallery.full_request(lightbox.index), window, cx);
             self.ensure_focus(cx).focus(window);
         }
         cx.notify();
@@ -390,7 +741,7 @@ impl RootView {
             .saturating_add_signed(step)
             .min(lightbox.gallery.images.len() - 1);
         if index != lightbox.index {
-            release_full(&lightbox.gallery.request(lightbox.index, true), window, cx);
+            release_full(&lightbox.gallery.full_request(lightbox.index), window, cx);
             lightbox.index = index;
             cx.notify();
         }
@@ -436,7 +787,7 @@ impl RootView {
         let theme = Theme::DARK;
         let toolbar_height = theme::TOPBAR_H.to_pixels(window.rem_size());
         let vertical_margin = toolbar_height * 2.;
-        let request = lightbox.gallery.request(lightbox.index, true);
+        let request = lightbox.gallery.full_request(lightbox.index);
         let cached = cached(&request, cx);
         let can_act = matches!(cached, Some(State::Ready(..)));
         let content: AnyElement = match cached {
@@ -445,7 +796,8 @@ impl RootView {
                 let natural = image.size(0).map(|side| u32::from(side).max(1) as f32);
                 let available_width = view.width * LIGHTBOX_VIEWPORT_RATIO;
                 let available_height = (view.height - vertical_margin)
-                    .min(view.height * LIGHTBOX_VIEWPORT_RATIO).max(px(0.));
+                    .min(view.height * LIGHTBOX_VIEWPORT_RATIO)
+                    .max(px(0.));
                 let scale = (f32::from(available_width) / natural.width)
                     .min(f32::from(available_height) / natural.height);
                 let width = px(natural.width * scale);
@@ -460,7 +812,12 @@ impl RootView {
                     .flex()
                     .justify_center()
                     .items_center()
-                    .child(ui::timed_appearance(picture, ready_at, theme::MOTION_POP, theme::MOTION_SHIFT))
+                    .child(ui::timed_appearance(
+                        picture,
+                        ready_at,
+                        theme::MOTION_POP,
+                        theme::MOTION_SHIFT,
+                    ))
                     .into_any_element()
             }
             Some(State::Failed) => div()
@@ -686,8 +1043,12 @@ impl RootView {
 
 fn release_full(request: &Request, window: &mut Window, cx: &mut gpui::App) {
     let cache = cx.default_global::<Cache>();
-    if let Some(index) = cache.entries.iter().position(|(key, _)| key == request) {
-        if let Some((_, State::Ready(image, _))) = cache.entries.remove(index) {
+    if let Some(index) = cache
+        .entries
+        .iter()
+        .position(|entry| &entry.request == request)
+    {
+        if let State::Ready(image, _) = cache.entries.remove(index).unwrap().state {
             let _ = window.drop_image(image);
         }
     }
@@ -719,4 +1080,412 @@ fn save_temporary(bytes: &[u8], format: Format) -> Option<PathBuf> {
     let path = dir.join(format!("{}.{}", uuid::Uuid::new_v4(), format.extension()));
     std::fs::write(&path, bytes).ok()?;
     Some(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{AppContext, Render, TestAppContext};
+
+    #[test]
+    fn base64_source_key_samples_content_and_is_stable_across_arcs() {
+        let context = Arc::new(ImageContext {
+            cwd: None,
+            location: Default::default(),
+        });
+        let contents = "a".repeat(4096);
+        let request = |contents: String, context: Arc<ImageContext>| {
+            Request::new(
+                ConversationImage {
+                    label: "image".into(),
+                    source: ImageSource::Base64(contents.into()),
+                },
+                context,
+                DecodeSize::Full,
+            )
+        };
+        let first = request(contents.clone(), context.clone());
+        let same = request(contents.clone(), context.clone());
+        let mut changed = contents.into_bytes();
+        changed[2180] = b'b';
+        let different = request(String::from_utf8(changed).unwrap(), context);
+
+        assert_eq!(first.source_key, same.source_key);
+        assert_ne!(first.source_key, different.source_key);
+    }
+
+    struct TestGallery {
+        images: Vec<ConversationImage>,
+        context: Arc<ImageContext>,
+        root: WeakEntity<RootView>,
+        visible: usize,
+    }
+
+    impl Render for TestGallery {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            begin_thumbnail_frame(window, cx);
+            div()
+                .size_full()
+                .children(self.images.iter().take(self.visible).enumerate().map(
+                    |(index, image)| {
+                        div()
+                            .id(index)
+                            .debug_selector(move || format!("image-{index}"))
+                            .absolute()
+                            .left(px((index % 4) as f32 * 510.))
+                            .top(px((index / 4) as f32 * 360.))
+                            .w(px(510.))
+                            .child(Thumbnail {
+                                image: image.clone(),
+                                context: self.context.clone(),
+                                root: self.root.clone(),
+                                theme: Theme::DARK,
+                                multiple: false,
+                            })
+                    },
+                ))
+        }
+    }
+
+    fn write_png(dir: &Path, name: &str, width: u32, height: u32) -> ConversationImage {
+        image::RgbImage::new(width, height)
+            .save(dir.join(name))
+            .unwrap();
+        ConversationImage::reference(name, "")
+    }
+
+    #[gpui::test]
+    fn keeps_visible_thumbnails_over_budget_then_evicts_oldest_offscreen(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let context = Arc::new(ImageContext {
+            cwd: Some(dir.path().to_owned()),
+            location: Default::default(),
+        });
+        let tall = write_png(dir.path(), "tall.png", 410, 1020);
+        let wide = write_png(dir.path(), "wide.png", 1020, 720);
+        let mut images = vec![tall, wide];
+        for index in 2..10 {
+            let name = format!("wide-{index}.png");
+            std::fs::copy(dir.path().join("wide.png"), dir.path().join(&name)).unwrap();
+            images.push(ConversationImage::reference(&name, ""));
+        }
+        let root = cx.new(|_| RootView::new());
+        let request = Request::new(
+            images[0].clone(),
+            context.clone(),
+            thumbnail_size(false, 2.),
+        );
+        let (gallery, cx) = cx.add_window_view(|_, _| TestGallery {
+            images: images.clone(),
+            context,
+            root: root.downgrade(),
+            visible: 0,
+        });
+        cx.simulate_resize(size(px(2040.), px(1080.)));
+        gallery.update(cx, |gallery, cx| {
+            gallery.visible = gallery.images.len();
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        let assert_ready = |cache: &Cache| {
+            assert!(cache.bytes > THUMBNAIL_BYTES);
+            assert_eq!(cache.entries.len(), 10);
+            assert!(cache
+                .entries
+                .iter()
+                .all(|entry| matches!(entry.state, State::Ready(..))));
+            assert_eq!(cache.bench.decodes, 10);
+            assert_eq!(cache.bench.evictions, 0);
+        };
+        cx.update(|_, cx| assert_ready(cx.global::<Cache>()));
+        let height = cx.debug_bounds("image-0").unwrap().size.height;
+        assert_eq!(height, px(360.));
+        for _ in 0..3 {
+            gallery.update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+        }
+        cx.update(|_, cx| assert_ready(cx.global::<Cache>()));
+
+        gallery.update(cx, |gallery, cx| {
+            gallery.visible = 0;
+            cx.notify();
+        });
+        cx.update(|_, cx| {
+            let cache = cx.global::<Cache>();
+            assert!(cache.bytes <= THUMBNAIL_BYTES);
+            assert_eq!(cache.bench.evictions, 2);
+            let remaining = cache.entries.iter().map(|entry| &entry.request.image);
+            assert!(remaining.eq(&images[2..]));
+            assert_eq!(
+                thumbnail_height(Some(cache.dimensions[&request.source_key].original), false),
+                height
+            );
+        });
+
+        gallery.update(cx, |gallery, cx| {
+            gallery.visible = 1;
+            cx.notify();
+        });
+        assert_eq!(cx.debug_bounds("image-0").unwrap().size.height, height);
+        cx.run_until_parked();
+        assert_eq!(cx.debug_bounds("image-0").unwrap().size.height, height);
+        cx.update(|_, cx| assert!(matches!(cached(&request, cx), Some(State::Ready(..)))));
+    }
+
+    #[gpui::test]
+    fn keeps_visible_failed_thumbnail_over_budget_without_redecoding(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let context = Arc::new(ImageContext {
+            cwd: Some(dir.path().to_owned()),
+            location: Default::default(),
+        });
+        let failed = ConversationImage::reference("missing.png", "unavailable");
+        let mut images = vec![failed.clone()];
+        for index in 0..10 {
+            let name = format!("wide-{index}.png");
+            if index == 0 {
+                write_png(dir.path(), &name, 1020, 720);
+            } else {
+                std::fs::copy(dir.path().join("wide-0.png"), dir.path().join(&name)).unwrap();
+            }
+            images.push(ConversationImage::reference(&name, ""));
+        }
+        let failed_request = Request::new(
+            failed,
+            context.clone(),
+            thumbnail_size(false, 2.),
+        );
+        let root = cx.new(|_| RootView::new());
+        let (gallery, cx) = cx.add_window_view(|_, _| TestGallery {
+            images,
+            context,
+            root: root.downgrade(),
+            visible: 0,
+        });
+        cx.simulate_resize(size(px(2040.), px(1080.)));
+        gallery.update(cx, |gallery, cx| {
+            gallery.visible = gallery.images.len();
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        let assert_stable = |cache: &Cache| {
+            assert!(cache.bytes > THUMBNAIL_BYTES);
+            assert_eq!(cache.entries.len(), 11);
+            assert_eq!(cache.bench.decodes, 11);
+            assert_eq!(cache.bench.evictions, 0);
+            #[cfg(feature = "bench")]
+            assert!(cache.bench.requests >= 11 && cache.bench.not_ready >= 1);
+            let entry = cache
+                .entries
+                .iter()
+                .find(|entry| entry.request == failed_request)
+                .unwrap();
+            assert!(matches!(entry.state, State::Failed));
+            assert_eq!(entry.visible_in, cache.frame);
+        };
+        cx.update(|_, cx| assert_stable(cx.global::<Cache>()));
+
+        for _ in 0..3 {
+            gallery.update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+            cx.update(|_, cx| assert_stable(cx.global::<Cache>()));
+        }
+    }
+
+    #[gpui::test]
+    fn keeps_visible_thumbnails_ready_when_root_draws_without_transcript(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let context = Arc::new(ImageContext {
+            cwd: Some(dir.path().to_owned()),
+            location: Default::default(),
+        });
+        let first = write_png(dir.path(), "visible.png", 1020, 720);
+        let mut images = vec![first];
+        for index in 1..10 {
+            let name = format!("visible-{index}.png");
+            std::fs::copy(dir.path().join("visible.png"), dir.path().join(&name)).unwrap();
+            images.push(ConversationImage::reference(&name, ""));
+        }
+        let root = cx.new(|_| RootView::new());
+        let request = Request::new(
+            images[0].clone(),
+            context.clone(),
+            thumbnail_size(false, 2.),
+        );
+        let (_gallery, cx) = cx.add_window_view(|_, _| TestGallery {
+            images,
+            context,
+            root: root.downgrade(),
+            visible: 10,
+        });
+        cx.simulate_resize(size(px(2040.), px(1080.)));
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let cache = cx.global::<Cache>();
+            assert!(cache.bytes > THUMBNAIL_BYTES);
+            assert!(cache.entries.iter().all(|entry| matches!(entry.state, State::Ready(..))));
+            assert_eq!(cache.bench.evictions, 0);
+        });
+
+        let (_, cx) = cx.add_window_view(|_, _| RootView::with_sessions(Vec::new()));
+        cx.update(|window, cx| window.draw(cx).clear());
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let cache = cx.global::<Cache>();
+            assert_eq!(cache.bench.evictions, 0);
+            assert!(matches!(cached(&request, cx), Some(State::Ready(..))));
+        });
+    }
+
+    #[gpui::test]
+    fn counts_embedded_source_bytes_with_thumbnail_pixels(cx: &mut TestAppContext) {
+        use base64::Engine as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let context = Arc::new(ImageContext {
+            cwd: Some(dir.path().to_owned()),
+            location: Default::default(),
+        });
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbImage::new(2, 3)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let encoded = base64::engine::general_purpose::STANDARD.encode(png.get_ref());
+        let image = ConversationImage::reference(
+            &format!("data:image/png;base64,{encoded}"),
+            "embedded",
+        );
+        let root = cx.new(|_| RootView::new());
+        let source_bytes = encoded.len();
+        let (_gallery, cx) = cx.add_window_view(|_, _| TestGallery {
+            images: vec![image.clone()],
+            context,
+            root: root.downgrade(),
+            visible: 1,
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let cache = cx.global::<Cache>();
+            let state = &cache
+                .entries
+                .iter()
+                .find(|entry| entry.request.image == image)
+                .unwrap()
+                .state;
+            assert!(matches!(state, State::Ready(..)));
+            assert_eq!(cache.bytes, state.bytes() + source_bytes);
+        });
+    }
+
+    #[gpui::test]
+    fn decodes_to_the_display_pixel_limits_without_enlarging(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let context = Arc::new(ImageContext {
+            cwd: Some(dir.path().to_owned()),
+            location: Default::default(),
+        });
+        let large = write_png(dir.path(), "large.png", 1600, 1600);
+        let small = write_png(dir.path(), "small.png", 90, 80);
+        let cx = cx.add_empty_window();
+        cx.update(|window, _| {
+            let scale = window.scale_factor();
+            for multiple in [false, true] {
+                let limits = thumbnail_size(multiple, scale);
+                let (max_width, max_height) = thumbnail_extent(multiple);
+                assert!(
+                    limits.limits() == ((max_width * scale) as u32, (max_height * scale) as u32)
+                );
+                let request = Request::new(large.clone(), context.clone(), limits);
+                let (decoded, original) = decode_image(&request).unwrap();
+                assert_eq!(original, Some((1600, 1600)));
+                let decoded_size = decoded.size(0);
+                assert_eq!(
+                    u32::from(decoded_size.width),
+                    (max_width.min(max_height) * scale) as u32
+                );
+                assert_eq!(decoded_size.height, decoded_size.width);
+                let other_scale =
+                    Request::new(large.clone(), context.clone(), thumbnail_size(multiple, 1.));
+                assert!(request != other_scale);
+                assert_eq!(request.source_key, other_scale.source_key);
+                let small = Request::new(small.clone(), context.clone(), limits);
+                let (decoded, original) = decode_image(&small).unwrap();
+                assert_eq!(decoded.size(0).map(u32::from), size(90, 80));
+                let bounds =
+                    gpui::bounds(point(px(0.), px(0.)), size(px(max_width), px(max_height)));
+                let fitted = fitted(bounds, original.unwrap(), multiple);
+                assert_eq!(fitted.size, size(px(90.), px(80.)));
+                assert_eq!(fitted.center().y, bounds.center().y);
+            }
+        });
+    }
+
+    #[gpui::test]
+    fn full_decode_has_a_slot_while_thumbnail_slots_are_full(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let context = Arc::new(ImageContext {
+            cwd: Some(dir.path().to_owned()),
+            location: Default::default(),
+        });
+        let thumbnails = [
+            write_png(dir.path(), "thumbnail-1.png", 20, 20),
+            write_png(dir.path(), "thumbnail-2.png", 20, 20),
+        ];
+        let full = write_png(dir.path(), "full.png", 40, 40);
+        let root = cx.new(|_| RootView::new());
+        let cx = cx.add_empty_window();
+
+        cx.update(|window, cx| {
+            for image in thumbnails {
+                let request = Request::new(
+                    image,
+                    context.clone(),
+                    thumbnail_size(false, window.scale_factor()),
+                );
+                assert!(matches!(
+                    request_image(request, root.downgrade(), window, cx),
+                    Some(State::Pending)
+                ));
+            }
+            let request = Request::new(full, context, DecodeSize::Full);
+            assert!(matches!(
+                request_image(request, root.downgrade(), window, cx),
+                Some(State::Pending)
+            ));
+
+            let cache = cx.global::<Cache>();
+            assert_eq!(cache.pending, DECODE_JOBS);
+            assert_eq!(cache.full_pending, 1);
+        });
+    }
+
+    #[gpui::test]
+    fn only_one_full_decode_can_use_the_lightbox_slot(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let context = Arc::new(ImageContext {
+            cwd: Some(dir.path().to_owned()),
+            location: Default::default(),
+        });
+        let first = write_png(dir.path(), "full-1.png", 40, 40);
+        let second = write_png(dir.path(), "full-2.png", 40, 40);
+        let root = cx.new(|_| RootView::new());
+        let cx = cx.add_empty_window();
+
+        cx.update(|window, cx| {
+            let first = Request::new(first, context.clone(), DecodeSize::Full);
+            let second = Request::new(second, context, DecodeSize::Full);
+            assert!(matches!(
+                request_image(first, root.downgrade(), window, cx),
+                Some(State::Pending)
+            ));
+            assert!(request_image(second, root.downgrade(), window, cx).is_none());
+
+            let cache = cx.global::<Cache>();
+            assert_eq!(cache.full_pending, 1);
+            assert_eq!(cache.entries.len(), 1);
+            assert_eq!(cache.bench.decodes, 1);
+        });
+    }
 }

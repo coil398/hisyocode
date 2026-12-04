@@ -8,6 +8,9 @@ license.workspace = true
 name = "hisyocode"
 path = "src/main.rs"
 
+[features]
+bench = []
+
 [dependencies]
 base64 = "0.22"
 image = { version = "0.25", default-features = false, features = ["bmp", "png"] }

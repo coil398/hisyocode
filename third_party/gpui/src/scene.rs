@@ -8,6 +8,7 @@ use crate::{
     AtlasTextureId, AtlasTile, Background, Bounds, ContentMask, Corners, Edges, Hsla, Pixels,
     Point, Radians, ScaledPixels, Size, bounds_tree::BoundsTree, point,
 };
+use crate::window::clear_vec_and_shrink;
 use std::{
     fmt::Debug,
     iter::Peekable,
@@ -36,16 +37,16 @@ pub(crate) struct Scene {
 
 impl Scene {
     pub fn clear(&mut self) {
-        self.paint_operations.clear();
+        clear_vec_and_shrink(&mut self.paint_operations);
         self.primitive_bounds.clear();
-        self.layer_stack.clear();
-        self.paths.clear();
-        self.shadows.clear();
-        self.quads.clear();
-        self.underlines.clear();
-        self.monochrome_sprites.clear();
-        self.polychrome_sprites.clear();
-        self.surfaces.clear();
+        clear_vec_and_shrink(&mut self.layer_stack);
+        clear_vec_and_shrink(&mut self.paths);
+        clear_vec_and_shrink(&mut self.shadows);
+        clear_vec_and_shrink(&mut self.quads);
+        clear_vec_and_shrink(&mut self.underlines);
+        clear_vec_and_shrink(&mut self.monochrome_sprites);
+        clear_vec_and_shrink(&mut self.polychrome_sprites);
+        clear_vec_and_shrink(&mut self.surfaces);
     }
 
     pub fn len(&self) -> usize {

@@ -4,12 +4,11 @@ use hisyocode_core::event_replay::ThreadMeta;
 use hisyocode_core::model_prefs::{ModelPrefs, ModelPrice};
 use hisyocode_core::session::TokenUsage;
 use hisyocode_core::threads::ThreadKey;
-use hisyocode_core::usage::{quote_usage, PriceSource};
+use hisyocode_core::usage::{quote_usage, PriceSource, Rates};
 use hisyocode_core::usage_history::{
     day_label, from_events, inherited_prefix, limit_display, merge_limit, AgyCache, LimitCache, ModelSummary,
     Project, ThreadUsage, UsageReport, UsageThread,
 };
-use serde_json::Value;
 
 const NOW: u64 = 1_795_953_600_000;
 
@@ -73,12 +72,12 @@ fn antigravity_parent_and_subagent_count_by_thread_day_and_model() {
     }).to_string()).unwrap();
     let key = ThreadKey("other:agy/h-parent".into());
     let project = project("ws", "Project");
-    let table = serde_json::json!({
+    let table: Rates = serde_json::from_value(serde_json::json!({
         "gemini/gemini-fixture": {
             "input_cost_per_token": 0.0001, "output_cost_per_token": 0.0002,
             "cache_read_input_token_cost": 0.00001
         }
-    });
+    })).unwrap();
     let mut prefs = ModelPrefs::default();
     prefs.prices.insert("agy-unpriced".into(), ModelPrice {
         input: "1000".into(), output: "2000".into(), cache_read: None, cache_write: None,
@@ -127,7 +126,7 @@ fn load_fixture(name: &str) -> (ThreadMeta, Vec<ThreadEvent>) {
     (meta, events)
 }
 
-fn rates() -> Value {
+fn rates() -> Rates {
     serde_json::from_str(include_str!("fixtures/usage/rates.json")).unwrap()
 }
 

@@ -2,6 +2,10 @@ use crate::{
     AbsoluteLength, App, Bounds, DefiniteLength, Edges, Length, Pixels, Point, Size, Style, Window,
     point, size,
 };
+use crate::window::{
+    RETAINED_CAPACITY_MIN_BYTES, RETAINED_CAPACITY_SHRINK_AFTER_CLEARS,
+    RETAINED_CAPACITY_SHRINK_FACTOR, clear_hash_map_and_shrink,
+};
 use collections::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use stacksafe::{StackSafe, stacksafe};
@@ -10,7 +14,8 @@ use taffy::{
     TaffyTree, TraversePartialTree as _,
     geometry::{Point as TaffyPoint, Rect as TaffyRect, Size as TaffySize},
     style::AvailableSpace as TaffyAvailableSpace,
-    tree::NodeId,
+    tree::{Cache, Layout, NodeId},
+    Style as TaffyStyle,
 };
 
 type NodeMeasureFn = StackSafe<
@@ -31,6 +36,8 @@ pub struct TaffyLayoutEngine {
     taffy: TaffyTree<NodeContext>,
     absolute_layout_bounds: FxHashMap<LayoutId, Bounds<Pixels>>,
     computed_layouts: FxHashSet<LayoutId>,
+    peak_node_count: usize,
+    shrink_candidate_clears: usize,
 }
 
 const EXPECT_MESSAGE: &str = "we should avoid taffy layout errors by construction if possible";
@@ -43,13 +50,45 @@ impl TaffyLayoutEngine {
             taffy,
             absolute_layout_bounds: FxHashMap::default(),
             computed_layouts: FxHashSet::default(),
+            peak_node_count: 0,
+            shrink_candidate_clears: 0,
         }
     }
 
     pub fn clear(&mut self) {
-        self.taffy.clear();
-        self.absolute_layout_bounds.clear();
+        let node_count = self.taffy.total_node_count();
+        self.peak_node_count = self.peak_node_count.max(node_count);
+        let should_shrink = self.peak_node_count
+            > RETAINED_CAPACITY_SHRINK_FACTOR.saturating_mul(node_count)
+            && self
+                .peak_node_count
+                .saturating_mul(estimated_bytes_per_node())
+                > RETAINED_CAPACITY_MIN_BYTES;
+        if should_shrink {
+            self.shrink_candidate_clears = self.shrink_candidate_clears.saturating_add(1);
+            if self.shrink_candidate_clears >= RETAINED_CAPACITY_SHRINK_AFTER_CLEARS {
+                let capacity = node_count.saturating_mul(2).max(8);
+                self.taffy = TaffyTree::with_capacity(capacity);
+                self.taffy.enable_rounding();
+                self.peak_node_count = capacity;
+                self.shrink_candidate_clears = 0;
+            } else {
+                self.taffy.clear();
+            }
+        } else {
+            self.shrink_candidate_clears = 0;
+            self.taffy.clear();
+        }
+        clear_hash_map_and_shrink(&mut self.absolute_layout_bounds);
+        let set_len = self.computed_layouts.len();
+        let set_capacity = self.computed_layouts.capacity();
         self.computed_layouts.clear();
+        if set_capacity.saturating_mul(std::mem::size_of::<LayoutId>())
+            > RETAINED_CAPACITY_MIN_BYTES
+            && set_capacity > RETAINED_CAPACITY_SHRINK_FACTOR.saturating_mul(set_len)
+        {
+            self.computed_layouts.shrink_to(set_len.saturating_mul(2).max(8));
+        }
     }
 
     pub fn request_layout(
@@ -255,6 +294,101 @@ impl TaffyLayoutEngine {
         self.absolute_layout_bounds.insert(id, bounds);
 
         bounds
+    }
+}
+
+fn estimated_bytes_per_node() -> usize {
+    std::mem::size_of::<TaffyStyle>()
+        .saturating_add(2 * std::mem::size_of::<Layout>())
+        .saturating_add(std::mem::size_of::<Cache>())
+}
+
+#[cfg(test)]
+mod retained_capacity_tests {
+    use super::*;
+
+    fn add_nodes(engine: &mut TaffyLayoutEngine, count: usize) {
+        for _ in 0..count {
+            engine.taffy.new_leaf(TaffyStyle::default()).unwrap();
+        }
+    }
+
+    fn should_shrink_taffy(peak_node_count: usize, node_count: usize) -> bool {
+        peak_node_count > RETAINED_CAPACITY_SHRINK_FACTOR.saturating_mul(node_count)
+            && peak_node_count.saturating_mul(estimated_bytes_per_node())
+                > RETAINED_CAPACITY_MIN_BYTES
+    }
+
+    #[test]
+    fn taffy_capacity_is_retained_while_usage_stays_high() {
+        let used = 10_000;
+        assert!(!should_shrink_taffy(used, used));
+        assert!(!should_shrink_taffy(used, used - 1));
+    }
+
+    #[test]
+    fn taffy_capacity_shrinks_after_usage_drops() {
+        let peak = 10_000;
+        assert!(should_shrink_taffy(peak, 100));
+    }
+
+    #[test]
+    fn alternating_light_and_heavy_clears_do_not_rebuild_taffy() {
+        let mut engine = TaffyLayoutEngine::new();
+        add_nodes(&mut engine, 10_000);
+        engine.clear();
+        let peak_node_count = engine.peak_node_count;
+
+        for _ in 0..RETAINED_CAPACITY_SHRINK_AFTER_CLEARS {
+            add_nodes(&mut engine, 100);
+            engine.clear();
+            assert_eq!(engine.peak_node_count, peak_node_count);
+            assert_eq!(engine.shrink_candidate_clears, 1);
+
+            add_nodes(&mut engine, 3_000);
+            engine.clear();
+            assert_eq!(engine.peak_node_count, peak_node_count);
+            assert_eq!(engine.shrink_candidate_clears, 0);
+        }
+    }
+
+    #[test]
+    fn taffy_rebuilds_after_sixty_consecutive_small_clears() {
+        let mut engine = TaffyLayoutEngine::new();
+        add_nodes(&mut engine, 10_000);
+        engine.clear();
+        let peak_node_count = engine.peak_node_count;
+
+        for _ in 1..RETAINED_CAPACITY_SHRINK_AFTER_CLEARS {
+            add_nodes(&mut engine, 100);
+            engine.clear();
+            assert_eq!(engine.peak_node_count, peak_node_count);
+        }
+
+        add_nodes(&mut engine, 100);
+        engine.clear();
+        assert_eq!(engine.peak_node_count, 200);
+        assert_eq!(engine.shrink_candidate_clears, 0);
+    }
+
+    #[test]
+    fn taffy_can_shrink_again_after_rebuild_capacity_is_reduced() {
+        let mut engine = TaffyLayoutEngine::new();
+        add_nodes(&mut engine, 10_000);
+        engine.clear();
+
+        for _ in 0..RETAINED_CAPACITY_SHRINK_AFTER_CLEARS {
+            add_nodes(&mut engine, 2_000);
+            engine.clear();
+        }
+        assert_eq!(engine.peak_node_count, 4_000);
+
+        for _ in 0..RETAINED_CAPACITY_SHRINK_AFTER_CLEARS {
+            add_nodes(&mut engine, 800);
+            engine.clear();
+        }
+        assert_eq!(engine.peak_node_count, 1_600);
+        assert_eq!(engine.shrink_candidate_clears, 0);
     }
 }
 

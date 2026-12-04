@@ -529,7 +529,7 @@ impl LoadedImage {
         image::ImageReader::with_format(std::io::Cursor::new(self.bytes.as_slice()), format)
     }
 
-    fn dimensions(&self) -> Option<(u32, u32)> {
+    pub fn dimensions(&self) -> Option<(u32, u32)> {
         let (width, height) = self.reader().into_dimensions().ok()?;
         (width > 0 && height > 0 && width <= 8192 && height <= 8192).then_some((width, height))
     }

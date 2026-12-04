@@ -32,6 +32,7 @@ pub struct AgentProcess {
 pub struct Usage {
     pub cpu: Option<f64>,
     pub memory: Option<u64>,
+    pub resident: Option<u64>,
     pub private_memory: Option<u64>,
     pub gpu: Option<f64>,
     pub gpu_memory: Option<u64>,
@@ -48,6 +49,7 @@ impl std::iter::Sum for Usage {
         iter.fold(Self::default(), |a, b| Self {
             cpu: add(a.cpu, b.cpu),
             memory: add(a.memory, b.memory),
+            resident: add(a.resident, b.resident),
             private_memory: add(a.private_memory, b.private_memory),
             gpu: add(a.gpu, b.gpu),
             gpu_memory: add(a.gpu_memory, b.gpu_memory),
@@ -84,11 +86,18 @@ pub struct Sample {
     pub guests: Vec<std::sync::Arc<Domain>>,
 }
 
-/// Return free glibc heap pages after releasing rebuildable caches.
+/// Return free heap pages on Linux and macOS after releasing rebuildable caches.
 pub fn release_unused_heap() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     unsafe {
         libc::malloc_trim(0);
+    }
+    #[cfg(target_os = "macos")]
+    unsafe {
+        extern "C" {
+            fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
+        }
+        malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
     }
 }
 

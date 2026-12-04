@@ -54,6 +54,7 @@ use crate::{
     Keystroke, ModifiersChangedEvent, Window,
 };
 use collections::FxHashMap;
+use crate::window::{clear_hash_map_and_shrink, clear_vec_and_shrink};
 use smallvec::SmallVec;
 use std::{
     any::{Any, TypeId},
@@ -150,12 +151,12 @@ impl DispatchTree {
     }
 
     pub fn clear(&mut self) {
-        self.node_stack.clear();
-        self.context_stack.clear();
-        self.view_stack.clear();
-        self.nodes.clear();
-        self.focusable_node_ids.clear();
-        self.view_node_ids.clear();
+        clear_vec_and_shrink(&mut self.node_stack);
+        clear_vec_and_shrink(&mut self.context_stack);
+        clear_vec_and_shrink(&mut self.view_stack);
+        clear_vec_and_shrink(&mut self.nodes);
+        clear_hash_map_and_shrink(&mut self.focusable_node_ids);
+        clear_hash_map_and_shrink(&mut self.view_node_ids);
     }
 
     pub fn len(&self) -> usize {

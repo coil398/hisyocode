@@ -178,8 +178,7 @@ impl<'a> MarkdownView<'a> {
                 .children(
                     lines
                         .iter()
-                        .enumerate()
-                        .map(|(i, line)| self.line(i, line, selection, None)),
+                        .map(|line| self.line(line, selection, None)),
                 ),
             Block::Quote(blocks) => div()
                 .bg(rgb(theme.bg[2]))
@@ -211,7 +210,7 @@ impl<'a> MarkdownView<'a> {
             .child(div().id(("md-block", id)).child(content))
     }
 
-    fn line(&self, id: usize, line: &Arc<Line>, selection: &SelectableText, code: Option<Arc<str>>) -> gpui::Stateful<Div> {
+    fn line(&self, line: &Arc<Line>, selection: &SelectableText, code: Option<Arc<str>>) -> Div {
         let theme = self.theme;
         let span = selection.span(line.offset..line.offset + line.text.len());
         let links = line.links.iter().map(|(range, target)| {
@@ -223,7 +222,7 @@ impl<'a> MarkdownView<'a> {
         if let Some(code) = &code {
             span.record_code(code.clone());
         }
-        div().id(("md-line", id)).debug_selector(|| "transcript-prose-line".into())
+        div().debug_selector(|| "transcript-prose-line".into())
             .min_w_0().child(Prose::rich(
             RichText {
                 line: line.clone(),
@@ -347,8 +346,7 @@ impl<'a> MarkdownView<'a> {
                         .children(
                             lines
                                 .iter()
-                                .enumerate()
-                                .map(|(i, line)| self.line(i, line, selection, Some(text.clone()))),
+                                .map(|line| self.line(line, selection, Some(text.clone()))),
                         ),
                 ),
             );
@@ -426,7 +424,7 @@ impl<'a> MarkdownView<'a> {
                                         .when(!numeric[j] && *alignment == Alignment::Center, |cell| {
                                             cell.justify_center()
                                         })
-                                        .child(self.line(i * align.len() + j, cell, selection, None))
+                                        .child(self.line(cell, selection, None))
                                 },
                             ))
                     })),

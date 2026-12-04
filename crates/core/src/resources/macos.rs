@@ -130,6 +130,7 @@ pub(super) fn sample(
         .into_iter()
         .map(|(pid, owner)| {
             let (born, ticks, rss) = stats[&pid];
+            let memory = process_footprint(pid).unwrap_or(rss);
             let cpu_pct = timebase
                 .and_then(|(numer, denom)| cpu_nanos(ticks, numer, denom))
                 .and_then(|nanos| cpu.process(pid, born, nanos, system));
@@ -139,7 +140,8 @@ pub(super) fn sample(
                 owner,
                 usage: Usage {
                     cpu: cpu_pct,
-                    memory: Some(rss),
+                    memory: Some(memory),
+                    resident: Some(rss),
                     ..Usage::default()
                 },
             }
@@ -157,6 +159,19 @@ pub(super) fn sample(
         },
         guests: Vec::new(),
     }
+}
+
+#[cfg(target_os = "macos")]
+fn process_footprint(pid: u32) -> Option<u64> {
+    let mut usage = MaybeUninit::<libc::rusage_info_v2>::uninit();
+    let result = unsafe {
+        libc::proc_pid_rusage(
+            pid as libc::c_int,
+            libc::RUSAGE_INFO_V2,
+            usage.as_mut_ptr().cast(),
+        )
+    };
+    (result == 0).then(|| unsafe { usage.assume_init().ri_phys_footprint })
 }
 
 #[derive(Default)]

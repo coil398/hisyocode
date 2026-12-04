@@ -3,8 +3,264 @@
 use crate::agent::RateWindow;
 use crate::model_prefs::ModelPrefs;
 use crate::session::{ReportedUsage, TokenUsage};
+use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::ser::SerializeMap;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::collections::HashMap;
 use serde_json::Value;
+use std::fmt;
 use std::path::{Path, PathBuf};
+
+/// LiteLLM の公開料金表から、料金計算に必要な値だけを保持する。
+#[derive(Default, Debug, PartialEq)]
+pub struct Rates {
+    models: Vec<(String, ModelRates)>,
+    model_index: HashMap<String, usize>,
+    aliases: HashMap<String, Option<usize>>,
+    fields: Vec<Box<str>>,
+    field_index: HashMap<Box<str>, u32>,
+}
+
+#[derive(Clone, Default, Debug, PartialEq)]
+struct ModelRates {
+    prices: Vec<(u32, f64)>,
+    fast: Option<f64>,
+}
+
+#[derive(Default)]
+struct ParsedModelRates { is_object: bool, prices: Vec<(String, f64)>, fast: Option<f64> }
+
+impl Rates {
+    pub fn has_rates(&self) -> bool {
+        self.models.iter().any(|(_, entry)| self.field_value(entry, "input_cost_per_token").is_some()
+            && self.field_value(entry, "output_cost_per_token").is_some())
+    }
+
+    fn intern(&mut self, field: &str) -> u32 {
+        if let Some(&index) = self.field_index.get(field) { return index; }
+        let index = self.fields.len() as u32;
+        let field: Box<str> = field.into();
+        self.field_index.insert(field.clone(), index);
+        self.fields.push(field);
+        index
+    }
+
+    fn field_value<'a>(&'a self, entry: &'a ModelRates, field: &str) -> Option<f64> {
+        let index = *self.field_index.get(field)?;
+        entry.prices.iter().find_map(|(key, value)| (*key == index).then_some(*value))
+    }
+
+    fn model(&self, model: &str) -> Option<&ModelRates> {
+        let key = model.trim().to_ascii_lowercase();
+        let key = key.split('[').next().unwrap_or(&key);
+        let maker = if key.starts_with("claude-") { "anthropic" }
+            else if key.starts_with("gpt-") || key.contains("codex") { "openai" }
+            else if key.starts_with("grok-") { "xai" }
+            else { "" };
+        self.model_index.get(key)
+            .or_else(|| (!maker.is_empty()).then(|| self.model_index.get(&format!("{maker}/{key}"))).flatten())
+            .or_else(|| self.aliases.get(key).and_then(Option::as_ref))
+            .and_then(|index| self.models.get(*index).map(|(_, entry)| entry))
+    }
+
+    fn price_entry(&self, entry: &ModelRates, usage: &TokenUsage) -> Option<f64> {
+        self.price_entry_with_overrides(entry, usage, &[])
+    }
+
+    fn price_entry_with_overrides(&self, entry: &ModelRates, usage: &TokenUsage, overrides: &[(String, f64)]) -> Option<f64> {
+        let field_value = |field: &str| overrides.iter().find_map(|(name, value)| (name == field).then_some(*value))
+            .or_else(|| self.field_value(entry, field));
+        let base_input = field_value("input_cost_per_token")?;
+        let base_output = field_value("output_cost_per_token")?;
+        let prompt = usage.input.saturating_add(usage.cached_input).saturating_add(usage.cache_write);
+        let tier = entry.prices.iter().filter_map(|(index, _)| {
+            let name = self.fields.get(*index as usize)?;
+            let threshold = name.strip_prefix("input_cost_per_token_above_")?.strip_suffix("k_tokens")?.parse::<u64>().ok()?;
+            let tokens = threshold.checked_mul(1_000)?;
+            (prompt > tokens).then_some((tokens, threshold))
+        }).max_by_key(|(tokens, _)| *tokens);
+        let (input, output, read, write) = if let Some((_, threshold)) = tier {
+            let suffix = format!("above_{threshold}k_tokens");
+            let input = field_value(&format!("input_cost_per_token_{suffix}")).unwrap_or(base_input);
+            let output = field_value(&format!("output_cost_per_token_{suffix}")).unwrap_or(base_output);
+            let read = field_value(&format!("cache_read_input_token_cost_{suffix}")).unwrap_or_else(|| {
+                if base_input > 0.0 { input * field_value("cache_read_input_token_cost").unwrap_or(base_input) / base_input } else { input }
+            });
+            let write = field_value(&format!("cache_creation_input_token_cost_{suffix}")).unwrap_or_else(|| {
+                if base_input > 0.0 { input * field_value("cache_creation_input_token_cost").unwrap_or(base_input) / base_input } else { input }
+            });
+            (input, output, read, write)
+        } else {
+            (base_input, base_output,
+                field_value("cache_read_input_token_cost").unwrap_or(base_input),
+                field_value("cache_creation_input_token_cost").unwrap_or(base_input))
+        };
+        Some(usage.input as f64 * input + usage.cached_input as f64 * read + usage.cache_write as f64 * write + usage.output as f64 * output)
+    }
+}
+
+impl<'de> Deserialize<'de> for Rates {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct RatesVisitor;
+        impl<'de> Visitor<'de> for RatesVisitor {
+            type Value = Rates;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("a LiteLLM model rate map") }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Rates, A::Error> {
+                let mut rates = Rates::default();
+                while let Some(name) = map.next_key::<String>()? {
+                    let index = rates.models.len();
+                    let parsed = map.next_value::<ParsedModelRates>()?;
+                    if !parsed.is_object { continue; }
+                    let entry = ModelRates {
+                        prices: parsed.prices.into_iter().map(|(field, value)| (rates.intern(&field), value)).collect(),
+                        fast: parsed.fast,
+                    };
+                    let lower = name.to_ascii_lowercase();
+                    rates.model_index.insert(lower.clone(), index);
+                    let alias = lower.rsplit('/').next().unwrap_or(&lower).to_owned();
+                    rates.aliases.entry(alias).and_modify(|candidate| *candidate = None).or_insert(Some(index));
+                    rates.models.push((name, entry));
+                }
+                Ok(rates)
+            }
+        }
+        deserializer.deserialize_map(RatesVisitor)
+    }
+}
+
+impl<'de> Deserialize<'de> for ParsedModelRates {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct EntryVisitor;
+        impl<'de> Visitor<'de> for EntryVisitor {
+            type Value = ParsedModelRates;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("a model rate entry") }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<ParsedModelRates, A::Error> {
+                let mut entry = ParsedModelRates { is_object: true, ..ParsedModelRates::default() };
+                while let Some(name) = map.next_key::<String>()? {
+                    if is_rate_field(&name) {
+                        let value = map.next_value::<IgnoredNumber>()?.0;
+                        if let Some(value) = value {
+                            entry.prices.push((name, value));
+                        }
+                    } else if name == "provider_specific_entry" {
+                        entry.fast = map.next_value::<ProviderRates>()?.fast;
+                    } else { map.next_value::<IgnoredAny>()?; }
+                }
+                Ok(entry)
+            }
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> { Ok(ParsedModelRates::default()) }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> { Ok(ParsedModelRates::default()) }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> { Ok(ParsedModelRates::default()) }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> { Ok(ParsedModelRates::default()) }
+            fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> { Ok(ParsedModelRates::default()) }
+            fn visit_string<E: serde::de::Error>(self, _: String) -> Result<Self::Value, E> { Ok(ParsedModelRates::default()) }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> { Ok(ParsedModelRates::default()) }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(ParsedModelRates::default())
+            }
+        }
+        deserializer.deserialize_any(EntryVisitor)
+    }
+}
+
+fn is_rate_field(name: &str) -> bool {
+    ["input_cost_per_token", "output_cost_per_token", "cache_read_input_token_cost", "cache_creation_input_token_cost"]
+        .iter().any(|prefix| name.starts_with(prefix))
+}
+
+#[derive(Default)]
+struct ProviderRates { fast: Option<f64> }
+
+struct IgnoredNumber(Option<f64>);
+
+impl<'de> Deserialize<'de> for IgnoredNumber {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct NumberVisitor;
+        impl<'de> Visitor<'de> for NumberVisitor {
+            type Value = IgnoredNumber;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("a number or ignored value") }
+            fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<Self::Value, E> { Ok(IgnoredNumber(Some(value as f64))) }
+            fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<Self::Value, E> { Ok(IgnoredNumber(Some(value as f64))) }
+            fn visit_f64<E: serde::de::Error>(self, value: f64) -> Result<Self::Value, E> { Ok(IgnoredNumber(Some(value))) }
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> { Ok(IgnoredNumber(None)) }
+            fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> { Ok(IgnoredNumber(None)) }
+            fn visit_string<E: serde::de::Error>(self, _: String) -> Result<Self::Value, E> { Ok(IgnoredNumber(None)) }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> { Ok(IgnoredNumber(None)) }
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> { Ok(IgnoredNumber(None)) }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(IgnoredNumber(None))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(IgnoredNumber(None))
+            }
+        }
+        deserializer.deserialize_any(NumberVisitor)
+    }
+}
+
+impl<'de> Deserialize<'de> for ProviderRates {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ProviderVisitor;
+        impl<'de> Visitor<'de> for ProviderVisitor {
+            type Value = ProviderRates;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("provider-specific rates") }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<ProviderRates, A::Error> {
+                let mut result = ProviderRates::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    if key == "fast" {
+                        result.fast = map.next_value::<IgnoredNumber>()?.0;
+                    } else { map.next_value::<IgnoredAny>()?; }
+                }
+                Ok(result)
+            }
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> { Ok(ProviderRates::default()) }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> { Ok(ProviderRates::default()) }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> { Ok(ProviderRates::default()) }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> { Ok(ProviderRates::default()) }
+            fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> { Ok(ProviderRates::default()) }
+            fn visit_string<E: serde::de::Error>(self, _: String) -> Result<Self::Value, E> { Ok(ProviderRates::default()) }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> { Ok(ProviderRates::default()) }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(ProviderRates::default())
+            }
+        }
+        deserializer.deserialize_any(ProviderVisitor)
+    }
+}
+
+impl Serialize for Rates {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut models = serializer.serialize_map(Some(self.models.len()))?;
+        for (name, entry) in &self.models { models.serialize_entry(name, &SerializedModelRates { entry, fields: &self.fields })?; }
+        models.end()
+    }
+}
+
+struct SerializedModelRates<'a> { entry: &'a ModelRates, fields: &'a [Box<str>] }
+
+impl Serialize for SerializedModelRates<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut fields = serializer.serialize_map(Some(self.entry.prices.len() + usize::from(self.entry.fast.is_some())))?;
+        for (index, value) in &self.entry.prices {
+            if let Some(name) = self.fields.get(*index as usize) { fields.serialize_entry(name.as_ref(), value)?; }
+        }
+        if let Some(fast) = self.entry.fast { fields.serialize_entry("provider_specific_entry", &FastRate(fast))?; }
+        fields.end()
+    }
+}
+
+struct FastRate(f64);
+impl Serialize for FastRate {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut entry = serializer.serialize_map(Some(1))?;
+        entry.serialize_entry("fast", &self.0)?;
+        entry.end()
+    }
+}
 
 pub fn format_tokens(value: u64) -> String {
     const UNITS: [&str; 4] = ["k", "M", "B", "T"];
@@ -444,7 +700,7 @@ pub fn pace_of(used_percent: f64, elapsed_share: f64) -> &'static str {
 }
 
 pub fn price_usage(
-    document: Option<&Value>,
+    document: Option<&Rates>,
     model: &str,
     usage: &TokenUsage,
     tier: Option<&str>,
@@ -470,7 +726,7 @@ pub enum PriceSource {
 }
 
 pub fn quote_usage(
-    document: Option<&Value>,
+    document: Option<&Rates>,
     model: &str,
     usage: &TokenUsage,
     tier: Option<&str>,
@@ -524,80 +780,32 @@ pub fn turn_usage_parts<'a>(
         .chain(residual)
 }
 
-pub fn price_litellm(document: &serde_json::Value, model: &str, usage: &crate::session::TokenUsage) -> Option<f64> {
-    price_litellm_rates(litellm_rates(document, model)?, usage)
+pub fn price_litellm(document: &Rates, model: &str, usage: &crate::session::TokenUsage) -> Option<f64> {
+    document.price_entry(document.model(model)?, usage)
 }
-
-fn litellm_rates<'a>(document: &'a Value, model: &str) -> Option<&'a serde_json::Map<String, Value>> {
-    let key = model.trim().to_ascii_lowercase();
-    let key = key.split('[').next().unwrap_or(&key);
-    let models = document.as_object()?;
-    let maker = if key.starts_with("claude-") { "anthropic" }
-        else if key.starts_with("gpt-") || key.contains("codex") { "openai" }
-        else if key.starts_with("grok-") { "xai" }
-        else { "" };
-    models.get(key)
-        .or_else(|| (!maker.is_empty()).then(|| models.get(&format!("{maker}/{key}"))).flatten())
-        .or_else(|| {
-            let aliases: Vec<_> = models.iter().filter(|(name, _)| {
-                name.rsplit('/').next().is_some_and(|bare| bare.eq_ignore_ascii_case(key))
-            }).collect();
-            (aliases.len() == 1).then(|| aliases[0].1)
-        })?.as_object()
-}
-
-fn price_litellm_rates(entry: &serde_json::Map<String, Value>, usage: &TokenUsage) -> Option<f64> {
-    let base_input = entry.get("input_cost_per_token")?.as_f64()?;
-    let base_output = entry.get("output_cost_per_token")?.as_f64()?;
-    let prompt = usage.input.saturating_add(usage.cached_input).saturating_add(usage.cache_write);
-    let tier = entry.keys().filter_map(|name| {
-        let threshold = name.strip_prefix("input_cost_per_token_above_")?.strip_suffix("k_tokens")?.parse::<u64>().ok()?;
-        let tokens = threshold.checked_mul(1_000)?;
-        (prompt > tokens).then_some((tokens, threshold))
-    }).max_by_key(|(tokens, _)| *tokens);
-    // 段階の値が無ければ基本料金、キャッシュの値が無ければ入力料金を使う。
-    let (input_rate, output_rate, cache_read_rate, cache_write_rate) = if let Some((_, threshold)) = tier {
-        let suffix = format!("above_{threshold}k_tokens");
-        let input = entry.get(&format!("input_cost_per_token_{suffix}")).and_then(serde_json::Value::as_f64).unwrap_or(base_input);
-        let output = entry.get(&format!("output_cost_per_token_{suffix}")).and_then(serde_json::Value::as_f64).unwrap_or(base_output);
-        let read = entry.get(&format!("cache_read_input_token_cost_{suffix}")).and_then(serde_json::Value::as_f64)
-            .unwrap_or_else(|| if base_input > 0.0 { input * entry.get("cache_read_input_token_cost").and_then(serde_json::Value::as_f64).unwrap_or(base_input) / base_input } else { input });
-        let write = entry.get(&format!("cache_creation_input_token_cost_{suffix}")).and_then(serde_json::Value::as_f64)
-            .unwrap_or_else(|| if base_input > 0.0 { input * entry.get("cache_creation_input_token_cost").and_then(serde_json::Value::as_f64).unwrap_or(base_input) / base_input } else { input });
-        (input, output, read, write)
-    } else {
-        (
-            base_input,
-            base_output,
-            entry.get("cache_read_input_token_cost").and_then(serde_json::Value::as_f64).unwrap_or(base_input),
-            entry.get("cache_creation_input_token_cost").and_then(serde_json::Value::as_f64).unwrap_or(base_input),
-        )
-    };
-    Some(
-        usage.input as f64 * input_rate
-            + usage.cached_input as f64 * cache_read_rate
-            + usage.cache_write as f64 * cache_write_rate
-            + usage.output as f64 * output_rate,
-    )
-}
-
-pub fn price_litellm_tier(document: &serde_json::Value, model: &str, usage: &crate::session::TokenUsage, tier: Option<&str>) -> Option<f64> {
+pub fn price_litellm_tier(document: &Rates, model: &str, usage: &crate::session::TokenUsage, tier: Option<&str>) -> Option<f64> {
     let Some(tier) = tier.filter(|tier| matches!(*tier, "fast" | "priority" | "ultrafast")) else { return price_litellm(document, model, usage) };
     let suffix = if tier == "ultrafast" { "_ultrafast" } else { "_priority" };
-    let mut rates = litellm_rates(document, model)?.clone();
+    let rates = document.model(model)?;
     let fields = ["input_cost_per_token", "output_cost_per_token", "cache_read_input_token_cost", "cache_creation_input_token_cost"];
-    let multiplier = if tier == "fast" || tier == "priority" { rates.get("provider_specific_entry").and_then(|v| v.get("fast")).and_then(serde_json::Value::as_f64) } else { None };
+    let multiplier = if tier == "fast" || tier == "priority" { rates.fast } else { None };
     if multiplier.is_none() && !fields[..2].iter().all(|field| {
-        rates.get(&format!("{field}{suffix}")).and_then(Value::as_f64).is_some()
+        document.field_value(rates, &format!("{field}{suffix}")).is_some()
     }) {
         return None;
     }
+    let mut overrides = Vec::new();
     for field in fields {
         let specific = format!("{field}{suffix}");
-        if let Some(value) = rates.get(&specific).cloned() { rates.insert(field.into(), value); }
-        else if let (Some(base), Some(multiple)) = (rates.get(field).and_then(serde_json::Value::as_f64), multiplier) { rates.insert(field.into(), serde_json::json!(base * multiple)); }
+        let value = document.field_value(rates, &specific).or_else(|| {
+            let base = document.field_value(rates, field)?;
+            Some(base * multiplier?)
+        });
+        if let Some(value) = value {
+            overrides.push((field.to_owned(), value));
+        }
     }
-    price_litellm_rates(&rates, usage)
+    document.price_entry_with_overrides(rates, usage, &overrides)
 }
 
 #[cfg(test)]
@@ -758,13 +966,13 @@ mod tests {
         let prefs: ModelPrefs = serde_json::from_value(serde_json::json!({"prices": {
             "example-model": {"input":"2", "output":"8", "cacheRead":"0.5", "cacheWrite":"3"}
         }})).unwrap();
-        let table = serde_json::json!({"example-model": {
+        let table: Rates = serde_json::from_value(serde_json::json!({"example-model": {
             "input_cost_per_token": 1e-6,
             "output_cost_per_token": 5e-6,
             "input_cost_per_token_above_100k_tokens": 2e-6,
             "input_cost_per_token_ultrafast": 4e-6,
             "provider_specific_entry": {"fast": 2.0}
-        }});
+        }})).unwrap();
         let usage = TokenUsage {
             input: 1_000_000, cached_input: 1_000_000, cache_write: 1_000_000,
             output: 1_000_000, reasoning: 500_000,
@@ -804,14 +1012,14 @@ mod tests {
 
     #[test]
     fn prices_litellm_rates_and_leaves_unknown_models_unpriced() {
-        let table = serde_json::json!({
+        let table: Rates = serde_json::from_value(serde_json::json!({
             "anthropic/claude-sonnet": {
                 "input_cost_per_token": 0.000003,
                 "output_cost_per_token": 0.000015,
                 "cache_read_input_token_cost": 0.0000003,
                 "cache_creation_input_token_cost": 0.00000375
             }
-        });
+        })).unwrap();
         let usage = crate::session::TokenUsage { input: 100, cached_input: 50, cache_write: 10, output: 20, reasoning: 5 };
         assert!((price_litellm(&table, "claude-sonnet", &usage).unwrap() - 0.0006525).abs() < 1e-9);
         assert_eq!(price_litellm(&table, "unknown-model", &usage), None);
@@ -819,34 +1027,49 @@ mod tests {
 
     #[test]
     fn prices_prompt_with_litellm_context_tier() {
-        let table = serde_json::json!({
+        let table: Rates = serde_json::from_value(serde_json::json!({
             "openai/gpt-example": {
                 "input_cost_per_token": 0.000001,
                 "output_cost_per_token": 0.000002,
                 "input_cost_per_token_above_100k_tokens": 0.000003,
                 "output_cost_per_token_above_100k_tokens": 0.000006
             }
-        });
+        })).unwrap();
         let usage = crate::session::TokenUsage { input: 100_001, cached_input: 0, cache_write: 0, output: 0, reasoning: 0 };
         assert!((price_litellm(&table, "gpt-example", &usage).unwrap() - 0.300003).abs() < 1e-9);
     }
 
     #[test]
     fn prices_priority_and_ultrafast_rates() {
-        let table = serde_json::json!({"anthropic/claude-fast": {
+        let table: Rates = serde_json::from_value(serde_json::json!({"anthropic/claude-fast": {
             "input_cost_per_token": 1e-6,
             "output_cost_per_token": 2e-6,
             "provider_specific_entry": {"fast": 2.0},
             "input_cost_per_token_ultrafast": 4e-6,
             "output_cost_per_token_ultrafast": 8e-6
-        }});
+        }})).unwrap();
         let usage = crate::session::TokenUsage { input: 10, cached_input: 0, cache_write: 0, output: 10, reasoning: 0 };
         assert!((price_litellm_tier(&table, "claude-fast", &usage, Some("priority")).unwrap() - 0.00006).abs() < 1e-12);
         assert!((price_litellm_tier(&table, "claude-fast", &usage, Some("ultrafast")).unwrap() - 0.00012).abs() < 1e-12);
         assert!((price_litellm_tier(&table, "claude-fast", &usage, Some("standard")).unwrap() - 0.00003).abs() < 1e-12);
-        let standard_only = serde_json::json!({"claude-fast": {
+        let standard_only: Rates = serde_json::from_value(serde_json::json!({"claude-fast": {
             "input_cost_per_token": 1e-6, "output_cost_per_token": 2e-6,
-        }});
+        }})).unwrap();
         assert_eq!(price_litellm_tier(&standard_only, "claude-fast", &usage, Some("fast")), None);
     }
+
+    #[test]
+    fn prices_priority_when_base_cache_read_field_is_absent() {
+        let table: Rates = serde_json::from_value(serde_json::json!({"anthropic/claude-priority": {
+            "input_cost_per_token": 1e-6,
+            "output_cost_per_token": 2e-6,
+            "input_cost_per_token_priority": 3e-6,
+            "output_cost_per_token_priority": 4e-6,
+            "cache_read_input_token_cost_priority": 0.5e-6
+        }})).unwrap();
+        let usage = TokenUsage { input: 10, cached_input: 10, cache_write: 0, output: 10, reasoning: 0 };
+        assert!((price_litellm_tier(&table, "claude-priority", &usage, Some("priority")).unwrap() - 75e-6).abs() < 1e-12);
+    }
+
+
 }

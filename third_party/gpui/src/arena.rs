@@ -6,6 +6,7 @@ use std::{
     ptr::{self, NonNull},
     rc::Rc,
 };
+use crate::window::{RETAINED_CAPACITY_SHRINK_AFTER_CLEARS, RETAINED_CAPACITY_SHRINK_FACTOR};
 
 struct ArenaElement {
     value: *mut u8,
@@ -75,6 +76,7 @@ pub struct Arena {
     valid: Rc<Cell<bool>>,
     current_chunk_index: usize,
     chunk_size: NonZeroUsize,
+    shrink_candidate_clears: usize,
 }
 
 impl Drop for Arena {
@@ -92,6 +94,7 @@ impl Arena {
             valid: Rc::new(Cell::new(true)),
             current_chunk_index: 0,
             chunk_size,
+            shrink_candidate_clears: 0,
         }
     }
 
@@ -103,10 +106,22 @@ impl Arena {
         self.valid.set(false);
         self.valid = Rc::new(Cell::new(true));
         self.elements.clear();
+        let used_chunk_count = self.current_chunk_index + 1;
         for chunk_index in 0..=self.current_chunk_index {
             self.chunks[chunk_index].reset();
         }
         self.current_chunk_index = 0;
+        if self.chunks.len()
+            > RETAINED_CAPACITY_SHRINK_FACTOR.saturating_mul(used_chunk_count)
+        {
+            self.shrink_candidate_clears = self.shrink_candidate_clears.saturating_add(1);
+            if self.shrink_candidate_clears >= RETAINED_CAPACITY_SHRINK_AFTER_CLEARS {
+                self.chunks.truncate(used_chunk_count.saturating_mul(2).max(1));
+                self.shrink_candidate_clears = 0;
+            }
+        } else {
+            self.shrink_candidate_clears = 0;
+        }
     }
 
     #[inline(always)]
@@ -285,5 +300,54 @@ mod tests {
 
         arena.clear();
         let _read_value = *value;
+    }
+
+    #[test]
+    fn test_arena_releases_unused_chunks_after_small_frames() {
+        let mut arena = Arena::new(8);
+        for _ in 0..16 {
+            arena.alloc(|| [0u8; 8]);
+        }
+        let peak_chunks = arena.chunks.len();
+        assert!(peak_chunks > 1);
+
+        arena.clear();
+        arena.alloc(|| 1u8);
+        arena.clear();
+        arena.alloc(|| 2u8);
+        arena.clear();
+
+        assert_eq!(arena.chunks.len(), peak_chunks);
+        for _ in 2..RETAINED_CAPACITY_SHRINK_AFTER_CLEARS {
+            arena.alloc(|| 1u8);
+            arena.clear();
+        }
+
+        assert!(arena.chunks.len() < peak_chunks);
+        assert_eq!(arena.chunks.len(), 2);
+    }
+
+    #[test]
+    fn alternating_light_and_heavy_clears_do_not_shrink_chunks() {
+        let mut arena = Arena::new(8);
+        for _ in 0..16 {
+            arena.alloc(|| [0u8; 8]);
+        }
+        arena.clear();
+        let peak_chunks = arena.chunks.len();
+
+        for _ in 0..RETAINED_CAPACITY_SHRINK_AFTER_CLEARS {
+            arena.alloc(|| 1u8);
+            arena.clear();
+            assert_eq!(arena.chunks.len(), peak_chunks);
+            assert_eq!(arena.shrink_candidate_clears, 1);
+            for _ in 0..16 {
+                arena.alloc(|| [0u8; 8]);
+            }
+            arena.clear();
+        }
+
+        assert_eq!(arena.chunks.len(), peak_chunks);
+        assert_eq!(arena.shrink_candidate_clears, 0);
     }
 }

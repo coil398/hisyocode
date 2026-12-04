@@ -3678,6 +3678,79 @@ mod owned_watch_tests {
     }
 
     #[gpui::test]
+    fn loading_a_history_placeholder_keeps_the_offset_into_its_turn(cx: &mut gpui::TestAppContext) {
+        use hisyocode_core::agent::TurnOutcome;
+        let clock = cx.executor();
+        let home = tempfile::tempdir().unwrap();
+        let id = ThreadId("h-history-offset".into());
+        for turn in 0..40 {
+            let turn_id = format!("turn-{turn}");
+            let events = [
+                AgentEvent::TurnStarted { turn_id: turn_id.clone() },
+                AgentEvent::Item {
+                    turn_id: turn_id.clone(), item_id: "prompt".into(), phase: ItemPhase::Completed,
+                    kind: ItemKind::UserMessage, text: format!("offset-fixture-{turn}"),
+                    exit_code: None, outcome: None,
+                },
+                AgentEvent::TurnCompleted { turn_id, outcome: TurnOutcome::Completed },
+            ];
+            for (index, event) in events.into_iter().enumerate() {
+                let seq = turn * 3 + index as u64 + 1;
+                event_replay::append(home.path(), &ThreadEvent {
+                    thread_id: id.clone(), seq, at_ms: seq, event,
+                }).unwrap();
+            }
+        }
+        let watcher = OwnedWatcher::start(home.path().to_owned(), None).unwrap();
+        let list = watcher.results.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(list.sessions);
+            root.list.select(0);
+            root.desktop_services = true;
+            root.refresh.home = Some(home.path().to_owned());
+            root.refresh.owned_watcher = Some(watcher);
+            root
+        });
+        cx.simulate_resize(gpui::size(px(960.), px(720.)));
+        let settle = |cx: &mut gpui::VisualTestContext| {
+            for _ in 0..4 {
+                cx.update(|window, cx| window.draw(cx).clear());
+                cx.run_until_parked();
+                clock.advance_clock(Duration::from_millis(40));
+                cx.run_until_parked();
+            }
+        };
+        settle(cx);
+
+        let (turn, placeholder_ix) = view.read_with(cx, |root, _| {
+            root.detail_rows.iter().enumerate()
+                .find_map(|(index, row)| match row {
+                    session_list::TranscriptRow::History(turn) => Some((*turn, index)),
+                    _ => None,
+                })
+                .expect("transcript should contain an unloaded history placeholder")
+        });
+        view.update(cx, |root, cx| {
+            root.detail_list.scroll_to(gpui::ListOffset {
+                item_ix: placeholder_ix + 1,
+                offset_in_item: px(20.),
+            });
+            cx.notify();
+        });
+        settle(cx);
+
+        view.read_with(cx, |root, _| {
+            assert!(!root.history_stubs().unwrap().contains_key(&turn));
+            let top = root.detail_list.logical_scroll_top();
+            let row = &root.detail_rows[top.item_ix - 1];
+            assert_eq!(row.turn_pos(), turn);
+            assert_eq!(row, &session_list::TranscriptRow::Item(turn, 0));
+            assert!((f32::from(top.offset_in_item) - 20.).abs() <= 1.,
+                "expected to keep a 20pt turn offset, got {}pt", f32::from(top.offset_in_item));
+        });
+    }
+
+    #[gpui::test]
     fn owned_history_loads_old_turns_visible_above_short_recent_turns(cx: &mut gpui::TestAppContext) {
         use hisyocode_core::agent::TurnOutcome;
         let clock = cx.executor();

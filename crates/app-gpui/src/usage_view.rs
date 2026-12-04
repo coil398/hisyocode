@@ -178,7 +178,7 @@ struct ReportInputs {
     opencode: BTreeMap<ThreadKey, (TokenUsage, ModelSelection)>,
     remote: Vec<Source>,
     prefs: model_prefs::ModelPrefs,
-    rates: Option<Arc<serde_json::Value>>,
+    rates: Option<Arc<hisyocode_core::usage::Rates>>,
     day: Option<i64>,
     // The day stays the same while a future-dated receipt becomes reportable.
     at_ms: u64,
@@ -195,7 +195,10 @@ impl ReportInputs {
             && self.opencode == next.opencode
             && self.remote == next.remote
             && self.prefs == next.prefs
-            && self.rates == next.rates
+            && match (&self.rates, &next.rates) {
+                (Some(rates), Some(next_rates)) if Arc::ptr_eq(rates, next_rates) => true,
+                _ => self.rates == next.rates,
+            }
     }
 }
 
@@ -2662,7 +2665,7 @@ mod limit_tests {
         assert!(!previous.matches(&inputs(20_000, 9)));
         assert!(!previous.matches(&inputs(20_001, 11)));
         let mut changed = inputs(20_000, 19);
-        changed.rates = Some(Arc::new(serde_json::json!({"model": 1})));
+        changed.rates = Some(Arc::new(serde_json::from_value(serde_json::json!({})).unwrap()));
         assert!(!previous.matches(&changed));
     }
 

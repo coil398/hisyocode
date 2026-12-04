@@ -376,7 +376,7 @@ impl Reader {
         native_id: &str,
         calls: &[Call],
         index: &Index,
-        rates: Option<&serde_json::Value>,
+        rates: Option<&crate::usage::Rates>,
     ) -> Vec<Child> {
         let started = Instant::now();
         let location = parent.location.clone().unwrap_or_default();
@@ -681,7 +681,7 @@ impl Reader {
     fn transcript(
         &mut self,
         candidate: &Candidate,
-        rates: Option<&serde_json::Value>,
+        rates: Option<&crate::usage::Rates>,
         prefs: &crate::model_prefs::ModelPrefs,
     ) -> Option<Child> {
         let file = fs::metadata(&candidate.source.path)
