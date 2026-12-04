@@ -4670,6 +4670,7 @@ impl RootView {
         let (selected, archived, status) = (*selected, *archived, *status);
         let session = self.sidebar_session(key);
         let unread = self.unread.thread(key);
+        let pinned = self.sidebar.store.threads.get(key).is_some_and(|meta| meta.pin.is_some());
         let title = session.map(|session| self.presented_title(session)).unwrap_or_else(|| {
             key.0.rsplit(':').next().unwrap_or(&key.0)
         }).to_owned();
@@ -4779,6 +4780,10 @@ impl RootView {
                         .font_weight(if unread { gpui::FontWeight::SEMIBOLD }
                             else if selected { gpui::FontWeight::MEDIUM }
                             else { gpui::FontWeight::NORMAL }))
+                    .when(pinned, |line| line.child(div().id("thread-pinned").flex_shrink_0()
+                        .debug_selector(|| format!("thread-pinned-{}", key.0))
+                        .tooltip(crate::theme::tooltip("ピン留め"))
+                        .child(crate::ui::favorite_icon(true, px(12.), theme.warn))))
                     .children(toggle)
                     .when_some(trailing, |line, trailing| line.child(div().flex_shrink_0().whitespace_nowrap()
                         .text_size(crate::theme::TEXT_MICRO).text_color(rgb(theme.fg[1])).child(trailing))))
