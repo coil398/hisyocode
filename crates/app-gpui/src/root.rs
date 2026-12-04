@@ -7773,7 +7773,7 @@ impl RootView {
         let location = self.live.session_location(session);
         let provider = session_list::runtime_name(&session.agent);
         // OpenCode の利用枠は Go だけ。Go 以外のモデルのスレッドには出さない。
-        if provider == "opencode" && !session.model.model.as_deref().is_some_and(|model| model.starts_with("opencode-go/")) {
+        if provider == "opencode" && session.model.provider.as_deref() != Some("opencode-go") {
             return None;
         }
         self.usage_page.thread_limit(None, &self.live, &location, provider, self.thread_account_profile(session))
@@ -13395,6 +13395,7 @@ mod tests {
                 model: None,
                 effort: None,
                 service_tier: None,
+                provider: None,
             },
             turns: Vec::new(),
             pending_approvals: Vec::new(),

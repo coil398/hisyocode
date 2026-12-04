@@ -165,11 +165,14 @@ pub(super) fn parse_cursor_usage(body: &Value) -> Vec<RateWindow> {
         let limit = number(plan.get("limit")).filter(|limit| *limit > 0.)?;
         Some(number(plan.get("includedSpend")).unwrap_or(0.) / limit * 100.)
     });
+    // 枠があるプランでは、省かれた内訳は 0% として扱う
+    let has_limit = total.is_some();
+    let breakdown = |key: &str| number(plan.get(key)).or(has_limit.then_some(0.));
     let resets_at_ms = number(body.get("billingCycleEnd")).filter(|end| *end > 0.).map(|end| end as u64);
     [
         (total, "Monthly"),
-        (number(plan.get("autoPercentUsed")), "Auto 月間"),
-        (number(plan.get("apiPercentUsed")), "API 月間"),
+        (breakdown("autoPercentUsed"), "Auto 月間"),
+        (breakdown("apiPercentUsed"), "API 月間"),
     ]
     .into_iter()
     .filter_map(|(percent, label)| {
@@ -229,11 +232,13 @@ mod tests {
     fn cursor_usage_falls_back_to_spend_over_limit_and_hides_absent_values() {
         let body = json!({"planUsage": {"includedSpend": 500.0, "limit": 2000.0}});
         let windows = parse_cursor_usage(&body);
-        assert_eq!(windows.len(), 1);
-        assert_eq!(windows[0].used_percent, 25.);
+        assert_eq!(windows.iter().map(|w| (w.label.as_str(), w.used_percent)).collect::<Vec<_>>(),
+            [("Monthly", 25.), ("Auto 月間", 0.), ("API 月間", 0.)]);
         assert_eq!(windows[0].resets_at_ms, None);
         let unused = parse_cursor_usage(&json!({"planUsage": {"limit": 2000.0}}));
         assert_eq!(unused[0].used_percent, 0.);
+        assert_eq!(unused.iter().map(|w| (w.label.as_str(), w.used_percent)).collect::<Vec<_>>(),
+            [("Monthly", 0.), ("Auto 月間", 0.), ("API 月間", 0.)]);
         assert!(parse_cursor_usage(&json!({"planUsage": {"limit": 0}})).is_empty());
         assert!(parse_cursor_usage(&json!({})).is_empty());
     }

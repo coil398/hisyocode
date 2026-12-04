@@ -80,6 +80,7 @@ mod tests {
                 model: None,
                 effort: None,
                 service_tier: None,
+                provider: None,
             },
             turns: vec![
                 Turn {

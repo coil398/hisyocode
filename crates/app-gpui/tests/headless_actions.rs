@@ -216,6 +216,7 @@ fn session(id: &str, title: &str, cwd: PathBuf, limited: bool) -> Session {
             model: None,
             effort: None,
             service_tier: None,
+            provider: None,
         },
         turns: vec![turn],
         pending_approvals: Vec::new(),
