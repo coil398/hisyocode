@@ -32,6 +32,7 @@ pub use shells::{
 /// 5000 行 / 8MiB で切る。
 pub const MAX_LINES: usize = 5_000;
 pub const MAX_BYTES: usize = 8 * 1024 * 1024;
+const MAX_POLL_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TerminalSnapshot {
@@ -204,11 +205,16 @@ impl Terminal {
 
     pub fn poll_changed(&mut self) -> Result<bool, String> {
         if let Some(io) = self.io.as_mut() {
-            let bytes = io.read()?;
-            if !bytes.is_empty() {
+            let mut read = 0;
+            while read < MAX_POLL_BYTES {
+                let bytes = io.read()?;
+                if bytes.is_empty() {
+                    break;
+                }
                 self.buffer.push_bytes(&bytes);
-                return Ok(true);
+                read += bytes.len();
             }
+            return Ok(read > 0);
         }
         Ok(false)
     }

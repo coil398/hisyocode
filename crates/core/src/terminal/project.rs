@@ -246,9 +246,16 @@ impl ProjectTerminal {
         let Some(io) = &mut self.io else {
             return Ok(false);
         };
-        let bytes = io.read()?;
-        let mut changed = !bytes.is_empty();
-        self.parser.advance(&mut self.term, &bytes);
+        let mut read = 0;
+        while read < super::MAX_POLL_BYTES {
+            let bytes = io.read()?;
+            if bytes.is_empty() {
+                break;
+            }
+            read += bytes.len();
+            self.parser.advance(&mut self.term, &bytes);
+        }
+        let mut changed = read > 0;
         if changed && self.search.is_some() {
             self.search_stale = true;
         }
@@ -627,6 +634,42 @@ mod tests {
         let calls = calls.lock().unwrap();
         assert_eq!(calls.resize, [(96, 18)]);
         assert_eq!(calls.written, "\x1b[8;18;96t\x1b[1;1R\x1b[200~日本語\n次の行\x1b[201~".as_bytes());
+    }
+
+    #[test]
+    fn poll_reads_multiple_pty_chunks_until_empty() {
+        use std::sync::{Arc, Mutex};
+
+        struct ChunkedSpy {
+            input: Vec<u8>,
+            remaining: Arc<Mutex<usize>>,
+        }
+        impl ShellIo for ChunkedSpy {
+            fn read(&mut self) -> Result<Vec<u8>, String> {
+                let len = self.input.len().min(4096);
+                let bytes: Vec<_> = self.input.drain(..len).collect();
+                *self.remaining.lock().unwrap() = self.input.len();
+                Ok(bytes)
+            }
+            fn write(&mut self, _data: &[u8]) -> Result<(), String> {
+                Ok(())
+            }
+            fn close(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let mut input = vec![b'x'; 20 * 1024];
+        input.extend_from_slice(b"\r\nFINAL\r\n");
+        let remaining = Arc::new(Mutex::new(input.len()));
+        let mut terminal = ProjectTerminal::new(Box::new(ChunkedSpy {
+            input,
+            remaining: remaining.clone(),
+        }));
+
+        assert!(terminal.poll_changed().unwrap());
+        assert!(terminal.text().contains("FINAL"));
+        assert_eq!(*remaining.lock().unwrap(), 0);
     }
 
     #[test]
