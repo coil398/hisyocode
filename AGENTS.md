@@ -1,14 +1,14 @@
 # hisyocode
 
-Claude / Codex / OpenCode / Cursor / Grok / Devin のエージェントを一覧する Tauri 2 アプリ。秘書が常駐する。
+Claude / Codex / OpenCode / Cursor / Grok / Devin のエージェントを一覧する GPUI のデスクトップアプリ（macOS / Linux / Windows）。秘書が常駐する。
 
-このファイルは実装するエージェント向けの約束。セットアップと起動は `AI.md`。秘書ホームは `src-tauri/secretary-agent/AGENTS.md`。
+このファイルは実装するエージェント向けの約束。セットアップと起動は `AI.md`。秘書ホームは `crates/core/secretary-agent/AGENTS.md`。
 
 ## やるとき
 
 1. ユーザーの日本語をそのまま意図にする。短く直す。メニュー名を発明しない
 2. 機能を足す・変える・消すなら **同じターンで説明書を直す**。後回しにしない
-3. **同じターンでバージョンを上げる**。普通は `npm run ver patch`。まとまった機能だけ `npm run ver minor`。CHANGELOG の `-` を中身に書き換える。ファイル4つを手でずらさない
+3. **同じターンでバージョンを上げる**（「スタック」の節のバージョンの段落）。CHANGELOG の先頭に版と日付の節を足し、変更を箇条書きで書く
 4. デモデータは出さない。本物のセッションを読む
 5. 関係ないリファクタをしない
 6. ユーザーの操作（送信・起動・再開）を止める制約を勝手に足さない。ロック、「すでに起動している」のような拒否、二重起動防止など。万一の事故を防ぐより操作を通す。どうしても要りそうなら実装する前に聞く
@@ -16,7 +16,7 @@ Claude / Codex / OpenCode / Cursor / Grok / Devin のエージェントを一覧
 ## 説明書（必須）
 
 人が読む: `crates/core/secretary-agent/skills/guide/docs/usage.md`  
-秘書が読む: `src-tauri/secretary-agent/skills/guide/SKILL.md`（短い。1200字以内を目安）
+秘書が読む: `crates/core/secretary-agent/skills/guide/SKILL.md`（短い。1200字以内を目安）
 
 | コードの変化 | 説明書 |
 |---|---|
@@ -30,12 +30,12 @@ Claude / Codex / OpenCode / Cursor / Grok / Devin のエージェントを一覧
 
 ## スタック
 
-- フロント: React / Vite / Tailwind。`src/components/hisyocode/`
-- ネイティブ: Tauri 2。`src-tauri/src/`
-- 秘書ランタイム: Pi。ホーム `~/.hisyocode/home`。種は `src-tauri/secretary-agent/`
-- 設定: `~/.hisyocode/` と sqlite。ウィジェットは `widgets.json`
+- 画面: GPUI。パッチ版を `third_party/gpui` に置き、変更点は `third_party/gpui/PATCHED.md` に書く。画面のコードは `crates/app-gpui/src/`
+- 中身: `crates/core/src/`（エージェントのスキャン、秘書、設定、OS ごとの処理）。スマホ・ウェブ版の接続先は `crates/server`
+- 秘書ランタイム: Pi。ホーム `~/.hisyocode/home`。種は `crates/core/secretary-agent/`
+- 設定: `~/.hisyocode/` と sqlite
 
-バージョンは semver。`package.json` `Cargo.toml` `tauri.conf.json` `src/lib/hisyocode/version.ts` を揃える。**出す前に必ず上げる**。`npm run ver patch|minor`。0.x は 1.0 まで自由。追加も直しも基本 PATCH。大きい機能だけ MINOR。勝手に 1.0 にしない。`check:rust` が揃っているか見る。
+バージョンは semver。正本は `Cargo.toml` の `[workspace.package]` の `version`。上げたら `cargo check -p hisyocode` などを一度走らせ、`Cargo.lock` の hisyocode 系のパッケージも同じ版にそろえる。並行する別のセッションも版を上げて push するので、push する直前の `origin/main` の次の版にする。**出す前に必ず上げる**。0.x は 1.0 まで自由。追加も直しも基本 PATCH。大きい機能だけ MINOR。勝手に 1.0 にしない。
 
 ## 日本語
 
@@ -43,15 +43,9 @@ Claude / Codex / OpenCode / Cursor / Grok / Devin のエージェントを一覧
 
 ## エージェント
 
-スキャンは `src-tauri/src/scan.rs`。名前にシステムプロンプト（`skills_instructions` 等）を出さない。サブの終了はユーザーがフラグを付ける。トークンはホバーで内訳と概算。
+スキャンは `crates/core/src/scan.rs`。名前にシステムプロンプト（`skills_instructions` 等）を出さない。サブの終了はユーザーがフラグを付ける。トークンはホバーで内訳と概算。
 
 クラウドは OAuth。Google / Notion / Slack も OAuth。クライアントIDが要るものは案内を番号付きで。
-
-## ウィジェット
-
-右レール。DnD で並べ替え。新しいカードは `CATALOG` と rust の `ALL` の両方。設定はカード内の歯車を優先。
-
-リンクはアプリ内ミニブラウザ。⌘/Ctrl クリックだけ外。
 
 ## 秘書
 
@@ -73,7 +67,7 @@ Claude / Codex / OpenCode / Cursor / Grok / Devin のエージェントを一覧
 
 ## 検証
 
-出す前に `npx tsc --noEmit` と `npm run check:rust`。rust の cargo は glib 等が無い環境では `SKIP_CARGO=1`。Linux のローカル sysroot を使うなら `source scripts/linux-sysroot-env.sh` で glib 判定と cargo が通る。実機は `npx tauri dev`（macOS / Linux）。OS ごとの差は `src-tauri/src/sys.rs` に寄せる。古い dev が残っていても 8480 は起動スクリプトが空ける。
+出す前に `cargo test -p hisyocode` と `cargo test -p hisyocode-core`。実機は `cargo run -p hisyocode`。メモリや描画まわりを変えたら、macOS で `scripts/bench-memory.sh` を回して5つの判定と使用量を見る（`--compare` で版どうしを並べる）。OS ごとの差は `crates/core/src/sys.rs` に寄せる。
 
 ヘッドレス実機は `xvfb-run` だけでは足りない。**`env -u WAYLAND_DISPLAY` も不十分**: GTK は `$XDG_RUNTIME_DIR`(`WSLg` なら `/mnt/wslg/runtime-dir`) 配下の `wayland-0` ソケットを変数なしで自動発見して実画面に繋ぐ。DBus も同じく `/run/user/UID/bus` を自動発見する。確実に隔離するには `GDK_BACKEND=x11 XDG_RUNTIME_DIR=/tmp/空dir DBUS_SESSION_BUS_ADDRESS=/dev/null DISPLAY=:99 XAUTHORITY=<xvfbのクッキー> HISYOCODE_NO_BANNER=1` を全部指定する。Xvfb を自分で立てるなら `Xvfb :99 -screen 0 1600x1000x24` を認証なしで起動すれば XAUTHORITY は要らない。マウスとキーは隔離した Xvfb の窓へ外から送る。`halt`/`permit` は実端末にキーを書くので QA では実行しない。窓が載ったかは `DISPLAY=:99 xwininfo -root -children` で確認できる。
 
