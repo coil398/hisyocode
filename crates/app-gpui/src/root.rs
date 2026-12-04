@@ -10923,6 +10923,7 @@ mod tests {
             });
             let mut root = RootView::with_sessions(vec![row]);
             root.list.select(0);
+            root.fill.prefs.claude_auto_compact = true;
             root.live.usage = vec![(ProviderId("claude".into()), None, UsageState::Known {
                 snapshot: RateLimitSnapshot {
                     windows: vec![
@@ -11334,7 +11335,11 @@ mod tests {
         click(cx, "thread-info-collapse");
         assert!(cx.debug_bounds("thread-info-pill").is_some());
         view.read_with(cx, |root, _| assert!(root.fill.prefs.thread_info.collapsed));
+        clock.advance_clock(Duration::from_millis(240));
+        std::thread::sleep(Duration::from_millis(240));
+        draw(cx);
         click(cx, "thread-info-pill");
+        view.read_with(cx, |root, _| assert!(!root.fill.prefs.thread_info.collapsed));
         clock.advance_clock(Duration::from_millis(240));
         std::thread::sleep(Duration::from_millis(240));
         draw(cx);
@@ -11576,6 +11581,8 @@ mod tests {
                 has_head: true,
                 root: std::env::temp_dir(),
             });
+            // 時間経過の読み直しで差し替えたブランチを上書きさせない。
+            root.project_git.reading = true;
             cx.notify();
         });
         let click = |cx: &mut gpui::VisualTestContext, selector| {

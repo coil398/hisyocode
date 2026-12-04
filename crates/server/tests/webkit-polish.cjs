@@ -235,7 +235,7 @@ async function run() {
           const response = await route.fetch();
           const result = await response.json();
           result.body.thread.status = detailStatus;
-          delete result.body.thread.statusLabel;
+          result.body.thread.statusLabel = "失敗";
           return route.fulfill({ response, json: result });
         }
         if (connecting) await firstList;

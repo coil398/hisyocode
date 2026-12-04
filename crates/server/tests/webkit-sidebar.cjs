@@ -28,12 +28,21 @@ function rows(page) {
   ]));
 }
 
+// Playwright の待ちと往復を含めないよう、一覧の行を描いた時刻をページの中で記録する。
+function recordListPaint(selector) {
+  window.listPainted = new Promise(resolve => {
+    const tick = () => document.querySelector(selector)?.offsetParent
+      ? requestAnimationFrame(() => resolve(performance.now()))
+      : requestAnimationFrame(tick);
+    requestAnimationFrame(tick);
+  });
+}
+
 async function listTime(page) {
   return page.evaluate(async () => {
-    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-    const now = performance.now();
+    const painted = await window.listPainted;
     const paired = performance.getEntriesByName(location.origin + "/pair").at(-1);
-    return { navigation: Math.round(now), paired: paired ? Math.round(now - paired.responseEnd) : null };
+    return { navigation: Math.round(painted), paired: paired ? Math.round(painted - paired.responseEnd) : null };
   });
 }
 
@@ -44,6 +53,7 @@ async function main() {
       ...devices["iPhone 13"], viewport: { width: 390, height: 844 }, colorScheme: "dark",
     });
     const page = await context.newPage();
+    await page.addInitScript(recordListPaint, chat);
     page.setDefaultTimeout(8000);
     const errors = [];
     page.on("pageerror", error => errors.push(error.message));
@@ -118,7 +128,9 @@ async function main() {
         const quote = await page.locator("#initial-prompt").innerText();
         await page.locator("#initial-prompt").fill(`${quote}\n続きを確認してください`);
         await spawnScreenshot(page, `new-thread-setup-${theme}`);
+        const source = await page.evaluate(() => location.hash);
         await page.locator("#model-submit").click();
+        await page.waitForFunction(source => location.hash !== source, source);
         await page.locator("#compose").waitFor({ state: "visible" });
         await page.locator("#prompt").waitFor({ state: "visible" });
         assert.match(await page.locator("#prompt").innerText(), /^> /);
