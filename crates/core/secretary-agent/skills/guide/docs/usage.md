@@ -67,7 +67,7 @@ Claude の自動圧縮は、入力欄の「…」→「Claude の自動圧縮」
 
 終了コードは、返答が取れたら 0、失敗・許可の要求・時間切れなら 2、接続や引数の誤りなら 1。承認の操作はアプリか、秘書ホームの `hisyocode permit` で行う。接続先は `~/.hisyocode/mcp-endpoint.json`（接続サーバーの停止で消える）。
 
-`hisyocode` が PATH に入るのは、Linux のパッケージ（AUR）、Scoop、Homebrew cask、`scripts/install-mac.sh`（`~/.local/bin` にリンク）で入れたとき。それ以外は `.app` の `Contents/MacOS/hisyocode` のように本体を直接呼ぶ。秘書の AI からは、秘書ホームの `~/.hisyocode/home/bin/hisyocode`（Python スクリプト）が先に呼ばれる。同じ `run`・`say`・`wait` に加えて、`hisyocode threads`（一覧）、`hisyocode read スレッドID`（読み取り）、`hisyocode stop スレッドID`（停止）がある。スクリプトを直接呼ぶときは `python3 ~/.hisyocode/home/bin/hisyocode run …`（Windows は `python`）。
+`hisyocode` が PATH に入るのは、Linux のパッケージ（AUR）、Scoop、Homebrew cask、`scripts/install-mac.sh`（`~/.local/bin` にリンク。`~/.local/bin` が PATH に入っているとき）で入れたとき。それ以外は `.app` の `Contents/MacOS/hisyocode` のように本体を直接呼ぶ。Windows の本体 `hisyocode.exe` は画面用で、cmd や PowerShell から直接呼ぶと待たずにプロンプトへ戻り、終了コードも取れない。Windows の端末では、同じ `run`・`say`・`wait` を受ける `hisyocode-server.exe`（Scoop の bin に入る）を使う。秘書の AI からは、秘書ホームの `~/.hisyocode/home/bin/hisyocode`（Python スクリプト）が先に呼ばれる。同じ `run`・`say`・`wait` に加えて、`hisyocode threads`（一覧）、`hisyocode read スレッドID`（読み取り）、`hisyocode stop スレッドID`（停止）がある。スクリプトを直接呼ぶときは `python3 ~/.hisyocode/home/bin/hisyocode run …`（Windows は `python`）。
 
 ## キー
 
@@ -434,7 +434,7 @@ Android で「QR を読む」を押し、PC の「設定」→「スマホ・他
 
 ## ターミナル
 
-会話を公式 CLI で続けるには、スレッドの「…」→「端末で会話を続ける」か、パレットの「端末で会話を続ける」を使う。会話の作業フォルダーで新しい端末タブが開き、再開コマンドが走る。コマンドだけ欲しいときは「…」→「コピー」→「CLI の再開コマンド」。Claude、Codex、OpenCode、Cursor の会話で使える。他の PC の会話では出ない。既定以外のアカウントの会話では、そのアカウントの設定フォルダー（`CLAUDE_CONFIG_DIR`、`CODEX_HOME`）を、開く端末のシェル（bash・zsh・fish・PowerShell・cmd）の書式で再開コマンドの前に付ける。コピーは新しい端末の既定のシェルの書式。
+会話を公式 CLI で続けるには、スレッドの「…」→「端末で会話を続ける」か、パレットの「端末で会話を続ける」を使う。会話の作業フォルダーで新しい端末タブが開き、再開コマンドが走る。コマンドだけ欲しいときは「…」→「コピー」→「CLI の再開コマンド」。Claude、Codex、OpenCode、Cursor の会話で使える。他の PC の会話では出ない。既定以外のアカウントの会話では、そのアカウントの設定フォルダー（`CLAUDE_CONFIG_DIR`、`CODEX_HOME`）を、開く端末のシェル（bash・zsh・fish・PowerShell・cmd）の書式で再開コマンドの前に付ける。コピーは、ネイティブの会話なら新しい端末の既定のシェル（決めていなければ並びの先頭）の書式。環境の指定はそのコマンドの間だけ効き、貼り付けたシェルには残らない。
 
 アプリ内のターミナルは会話ヘッダーの端末アイコン、Ctrl+\`（macOS は Cmd+\`）、パレットの「ターミナル」で表示を切り替える。新しいスレッドでも、フォルダを選んだら開ける。つないだ PC を選ぶと、その PC の作業フォルダでシェルが起動する。
 

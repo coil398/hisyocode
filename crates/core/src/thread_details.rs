@@ -125,14 +125,29 @@ pub fn resume_command(
             }
         }
         ShellSyntax::Pwsh => {
-            parts.extend(env.unset.iter().map(|name| format!("$env:{name} = $null")));
-            parts.extend(env.set.iter().map(|(name, value)| format!("$env:{name} = {}", syntax.quote(value))));
-            parts.push(command);
+            if env.set.is_empty() && env.unset.is_empty() {
+                parts.push(command);
+            } else {
+                let names: Vec<&str> =
+                    env.unset.iter().chain(env.set.iter().map(|(name, _)| name)).map(String::as_str).collect();
+                let saved: Vec<String> = names.iter().map(|name| format!("'{name}' = $env:{name}")).collect();
+                let restore: Vec<String> = names.iter().map(|name| format!("$env:{name} = $o['{name}']")).collect();
+                let mut body = vec![format!("$o = @{{ {} }}", saved.join("; "))];
+                body.extend(env.unset.iter().map(|name| format!("$env:{name} = $null")));
+                body.extend(env.set.iter().map(|(name, value)| format!("$env:{name} = {}", syntax.quote(value))));
+                body.push(format!("try {{ {command} }} finally {{ {} }}", restore.join("; ")));
+                parts.push(format!("& {{ {} }}", body.join("; ")));
+            }
         }
         ShellSyntax::Cmd => {
-            parts.extend(env.unset.iter().map(|name| format!("set \"{name}=\"")));
-            parts.extend(env.set.iter().map(|(name, value)| format!("set \"{name}={value}\"")));
-            parts.push(command);
+            if env.set.is_empty() && env.unset.is_empty() {
+                parts.push(command);
+            } else {
+                let mut words: Vec<String> = env.unset.iter().map(|name| format!("set \"{name}=\"")).collect();
+                words.extend(env.set.iter().map(|(name, value)| format!("set \"{name}={value}\"")));
+                words.push(command);
+                parts.push(format!("cmd /c \"{}\"", words.join(" && ")));
+            }
         }
     }
     Some(parts.join(join))
@@ -314,11 +329,11 @@ mod tests {
         }
         assert_eq!(
             at(ShellSyntax::Pwsh, None),
-            "$env:ANTHROPIC_API_KEY = $null; $env:CLAUDE_CONFIG_DIR = '/home/me/it''s'; claude --resume abc"
+            "& { $o = @{ 'ANTHROPIC_API_KEY' = $env:ANTHROPIC_API_KEY; 'CLAUDE_CONFIG_DIR' = $env:CLAUDE_CONFIG_DIR }; $env:ANTHROPIC_API_KEY = $null; $env:CLAUDE_CONFIG_DIR = '/home/me/it''s'; try { claude --resume abc } finally { $env:ANTHROPIC_API_KEY = $o['ANTHROPIC_API_KEY']; $env:CLAUDE_CONFIG_DIR = $o['CLAUDE_CONFIG_DIR'] } }"
         );
         assert_eq!(
             at(ShellSyntax::Cmd, Some(cwd)),
-            "cd /d \"/w\" && set \"ANTHROPIC_API_KEY=\" && set \"CLAUDE_CONFIG_DIR=/home/me/it's\" && claude --resume abc"
+            "cd /d \"/w\" && cmd /c \"set \"ANTHROPIC_API_KEY=\" && set \"CLAUDE_CONFIG_DIR=/home/me/it's\" && claude --resume abc\""
         );
     }
 
