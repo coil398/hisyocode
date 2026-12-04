@@ -373,7 +373,9 @@ struct PromptTurn {
     requests: Vec<u64>,
     outcome: Option<TurnOutcome>,
     cancel_done: Option<Sender<()>>,
-    started_ms: u64,
+    /// OpenCode: ターン開始前の記録の末尾（OpenCode の時計）。これより後のメッセージがこのターンの分。
+    usage_baseline: Option<u64>,
+    finishing: bool,
 }
 
 #[derive(PartialEq, Eq)]
@@ -884,9 +886,14 @@ impl AcpLive {
             )?;
         }
 
+        let usage_baseline = if is_steer || self.profile.id != "opencode" {
+            None
+        } else {
+            crate::scan::opencode_usage_baseline(&crate::sys::home_dir(), &self.params.location, &session_id)
+        };
         let mut state = lock(&connection.state);
         if state.stopped || connection.retired.load(Ordering::Acquire)
-            || (is_steer && state.turn.is_none())
+            || (is_steer && !state.turn.as_ref().is_some_and(|turn| !turn.finishing))
         {
             return Err(AgentError::NotRunning);
         }
@@ -906,7 +913,8 @@ impl AcpLive {
                 requests: vec![request],
                 outcome: None,
                 cancel_done: None,
-                started_ms: super::supervisor::now_ms(),
+                usage_baseline,
+                finishing: false,
             });
             let _ = self.events.send(AgentEvent::TurnStarted { turn_id: turn_id.clone() });
             turn_id
@@ -976,9 +984,10 @@ impl AcpConnection {
 }
 
 /// OpenCode の ACP は使用量を返さないので、ターンの終わりに OpenCode の記録から読んで履歴へ残す。
-fn report_opencode_usage(state: &LiveState, location: &Location, events: &Sender<AgentEvent>) {
-    let (Some(native_id), Some(turn)) = (state.native_id.as_deref(), state.turn.as_ref()) else { return };
-    let records = match crate::scan::opencode_turn_usage(&crate::sys::home_dir(), location, native_id, turn.started_ms) {
+fn report_opencode_usage(
+    location: &Location, native_id: &str, baseline: u64, events: &Sender<AgentEvent>,
+) {
+    let records = match crate::scan::opencode_turn_usage(&crate::sys::home_dir(), location, native_id, baseline) {
         Ok(records) => records,
         Err(error) => {
             dlog::err("agent.opencode.usage", &format!("session={native_id} {error}"));
@@ -1125,13 +1134,15 @@ fn pump(
                 }
             },
             Incoming::Response { id, result } => {
-                let mut state = lock(&state);
+                let shared = &state;
+                let mut state = lock(shared);
                 if state.loading.as_ref().is_some_and(|(loading, _)| *loading == id) {
                     if let Some((_, reply)) = state.loading.take() {
                         let _ = reply.send(result);
                     }
                     continue;
                 }
+                let native_id = state.native_id.clone();
                 let Some(turn) = &mut state.turn else { continue };
                 if !turn.requests.contains(&id) {
                     continue;
@@ -1153,8 +1164,15 @@ fn pump(
                     });
                 }
                 if turn.requests.is_empty() {
-                    if let Some(location) = &opencode_location {
-                        report_opencode_usage(&state, location, &events);
+                    let report = opencode_location.as_ref().and_then(|location| {
+                        let baseline = turn.usage_baseline?;
+                        turn.finishing = true;
+                        Some((location, native_id?, baseline))
+                    });
+                    if let Some((location, native_id, baseline)) = report {
+                        drop(state);
+                        report_opencode_usage(location, &native_id, baseline, &events);
+                        state = lock(shared);
                     }
                     finish_turn(&mut state, &events, None);
                 }

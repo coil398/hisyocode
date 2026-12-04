@@ -4271,7 +4271,26 @@ pub fn complete_opencode_usage(home: &Path, session: &mut crate::session::Sessio
     Ok(())
 }
 
-/// OpenCode の記録から、`since_ms` 以降の assistant メッセージごとの使用量を読む。
+/// OpenCode の記録にあるそのセッションの最後のメッセージの時刻（OpenCode 側の時計）。
+/// ターンの前後を hisyocode の時計と比べないための区切りで、読めないときは `None`。
+pub fn opencode_usage_baseline(
+    home: &Path,
+    location: &crate::agent::location::Location,
+    native_id: &str,
+) -> Option<u64> {
+    let paths = crate::provider_paths::ProviderPaths::resolve(home, location).ok()?;
+    let mut baseline = None;
+    for path in paths.opencode_databases().into_iter().filter(|path| path.is_file()) {
+        let db = open_scan_db(&path).ok()?;
+        let last: Option<i64> = db.conn
+            .query_row("SELECT MAX(time_created) FROM message WHERE session_id = ?1", [native_id], |row| row.get(0))
+            .ok()?;
+        baseline = baseline.max(last.map(|last| last.max(0) as u64));
+    }
+    Some(baseline.unwrap_or(0))
+}
+
+/// OpenCode の記録から、`since_ms` より後の assistant メッセージごとの使用量を読む。
 /// 費用は OpenCode が計上した（0 より大きい）ものだけを渡し、それ以外は料金表で見積もる。
 pub fn opencode_turn_usage(
     home: &Path,
@@ -4298,7 +4317,7 @@ fn opencode_message_records(
     since_ms: u64,
 ) -> rusqlite::Result<Vec<crate::session::ReportedUsage>> {
     let mut stmt = conn.prepare(
-        "SELECT id, data FROM message WHERE session_id = ?1 AND time_created >= ?2 ORDER BY time_created, id",
+        "SELECT id, data FROM message WHERE session_id = ?1 AND time_created > ?2 ORDER BY time_created, id",
     )?;
     let mut rows = stmt.query(rusqlite::params![native_id, since_ms as i64])?;
     let mut records = Vec::new();
@@ -4338,7 +4357,7 @@ pub fn read_opencode_usage(path: &Path, session: &mut crate::session::Session) -
 fn opencode_usage_from(conn: &rusqlite::Connection, session: &mut crate::session::Session) -> rusqlite::Result<()> {
     let mut stmt = conn.prepare(
         "SELECT time_created, data FROM message WHERE session_id = ?1
-         AND (?2 IS NULL OR time_created >= ?2)
+         AND (?2 IS NULL OR time_created > ?2)
          AND (?3 IS NULL OR time_created <= ?3)
          ORDER BY time_created",
     )?;
