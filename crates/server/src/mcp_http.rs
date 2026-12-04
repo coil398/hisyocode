@@ -978,7 +978,7 @@ mod tests {
                 .as_array()
                 .unwrap()
                 .len(),
-            8
+            9
         );
         let wrong_resource = client.request(
             "POST",
@@ -1238,6 +1238,21 @@ mod tests {
         }
         assert_eq!(rpc(&full, "hisyocode_settings_list", json!({"remote":"unrequested"}))["isError"], true);
         assert_eq!(rpc(&full, "hisyocode_settings_list", json!({"workspace":9999}))["isError"], true);
+        let folder = home.join("project");
+        std::fs::create_dir(&folder).unwrap();
+        let mut workspaces = hisyocode_core::workspaces::Workspaces::default();
+        workspaces.put(hisyocode_core::workspaces::Workspace {
+            name: "Project".into(), folder: folder.to_string_lossy().into_owned(), ..Default::default()
+        });
+        workspaces.save(&home).unwrap();
+        let result = rpc(&full, "hisyocode_settings_set", json!({
+            "workspace":1,"id":"features.toggleAutoWorktree","value":true,
+        }));
+        assert_eq!(result["structuredContent"]["setting"]["value"], true);
+        let read_back = rpc(&read, "hisyocode_settings_list", json!({"id":"features.toggleAutoWorktree"}));
+        assert_eq!(read_back["structuredContent"]["settings"][0]["value"], false);
+        let invalid = rpc(&full, "hisyocode_settings_set", json!({"workspace":1,"id":"text-size","value":"small"}));
+        assert_eq!(invalid["isError"], true);
     }
 
     #[test]
