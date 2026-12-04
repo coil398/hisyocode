@@ -582,7 +582,9 @@ impl RootView {
         use hisyocode_server::phone_sidebar::Edit;
         let phone_sidebar = self.settings.phone_sidebar.clone();
         phone_sidebar.apply_edits(|key, edit| {
-            if self.list.index_of(&key).is_none() || threads::is_deleted(self.sidebar.store.threads.get(&key)) {
+            if !matches!(&edit, Edit::LastPermission { .. })
+                && (self.list.index_of(&key).is_none() || threads::is_deleted(self.sidebar.store.threads.get(&key)))
+            {
                 return Err("スレッドが見つかりません".into());
             }
             match edit {
@@ -592,8 +594,13 @@ impl RootView {
                     Ok(())
                 }
                 Edit::Archive => self.sidebar.archive(&self.list.sessions, &key),
-                Edit::Permission(mode) => {
+                Edit::Permission { provider, mode } => {
+                    self.remember_permission(Some(ProviderId(provider)), &mode);
                     self.save_thread_permission(key, mode);
+                    Ok(())
+                }
+                Edit::LastPermission { provider, mode } => {
+                    self.remember_permission(Some(ProviderId(provider)), &mode);
                     Ok(())
                 }
             }

@@ -1094,7 +1094,7 @@ impl RootView {
     }
 
     /// 選んだ承認方法を、そのプロバイダーの新規スレッドの初期値として覚える。
-    fn remember_permission(&mut self, provider: Option<ProviderId>, mode: &PermissionMode) {
+    pub(super) fn remember_permission(&mut self, provider: Option<ProviderId>, mode: &PermissionMode) {
         let Some(provider) = provider else { return; };
         if self.fill.prefs.remember_permission(provider.as_str(), mode.clone()) && self.desktop_services {
             if let Err(error) = self.save_ui_preferences() {

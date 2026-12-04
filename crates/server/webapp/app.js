@@ -1453,9 +1453,9 @@ function fillLaunchOptions() {
   const modes = agent?.permissions || [];
   $("permission").replaceChildren(...modes.map(mode =>
     new Option(agent?.permissionLabels?.[mode] || mode, mode)));
-  const permissionMode = saved && modes.includes(saved.permissionMode)
-    ? saved.permissionMode : agent?.defaultPermission;
-  if (modes.includes(permissionMode)) $("permission").value = permissionMode;
+  const permissionMode = [picker.source ? undefined : agent?.lastPermission,
+    saved?.permissionMode, agent?.defaultPermission].find(mode => modes.includes(mode));
+  if (permissionMode !== undefined) $("permission").value = permissionMode;
   show("permission-label", modes.length > 0);
   show("initial-photo-button", Boolean(agent?.images));
   if (!agent?.images) {

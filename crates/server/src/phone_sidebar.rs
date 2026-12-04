@@ -18,7 +18,8 @@ struct State {
 pub enum Edit {
     Rename(String),
     Archive,
-    Permission(PermissionMode),
+    Permission { provider: String, mode: PermissionMode },
+    LastPermission { provider: String, mode: PermissionMode },
 }
 
 struct EditRequest {

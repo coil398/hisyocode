@@ -426,8 +426,12 @@ summary::-webkit-details-marker { display: none; }
   pointer-events: none;
 }
 .composer-actions, .actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-1); }
+.composer-actions { flex-wrap: nowrap; }
 .composer-actions .spacer { flex: 1; }
 .composer-actions > button { padding-inline: var(--sp-2); font-size: var(--text-xs); }
+#thread-permission-label { flex: none; }
+#thread-permission { font-size: var(--text-xs); font-weight: 500; }
+#choose-model { min-width: 0; }
 .model-control {
   display: inline-flex;
   align-items: center;
@@ -626,7 +630,11 @@ dialog.sheet:not(.new-thread)::before {
 .new-thread #model-title { grid-column: 2; text-align: center; }
 .new-thread #model-submit span { display: none; }
 .new-thread #model-submit .icon { display: block; }
-.new-thread #model-form { margin-block-start: auto; padding-block: var(--sp-2) 0; }
+.new-thread #model-form {
+  grid-template-columns: minmax(0, 1fr);
+  margin-block-start: auto;
+  padding-block: var(--sp-2) 0;
+}
 .new-thread #launch-context {
   display: flex;
   align-items: center;
@@ -643,9 +651,10 @@ dialog.sheet:not(.new-thread)::before {
   padding-inline: calc(var(--icon-meta) + var(--sp-2) * 2) calc(var(--icon-meta) + var(--sp-2));
 }
 .select-control .select-leading { inset-inline: var(--sp-2) auto; }
-.new-thread .model-actions { display: flex; align-items: center; gap: var(--sp-1); }
-#launch-model-button { min-width: 0; margin-inline-start: auto; }
-.new-thread #model-submit { display: grid; place-items: center; }
+.new-thread .model-actions { display: flex; align-items: center; justify-content: flex-end; gap: var(--sp-1); }
+#initial-photo-button { margin-inline-end: auto; }
+#launch-model-button { min-width: 0; }
+.new-thread #model-submit { display: grid; place-items: center; flex: none; }
 .new-thread #model-submit:enabled { background: transparent; }
 .new-thread #model-submit:disabled { border-color: transparent; background: none; }
 

@@ -9,7 +9,7 @@ use hisyocode_core::session::{PermissionMode, Session, SessionId, TurnItem, Turn
 use hisyocode_core::terminal::ProjectDirectory;
 use hisyocode_core::tool_view;
 use hisyocode_core::threads::{MetaStore, Placement, ThreadKey};
-use hisyocode_core::ui_prefs::ThreadReads;
+use hisyocode_core::ui_prefs::{self, ThreadReads};
 use hisyocode_core::{
     account_profiles, checkpoint, mode_filter, project_files, project_git, project_meta,
 };
@@ -453,7 +453,7 @@ impl Phone {
                     json!(self.projects(&meta, &reads, &project_meta::load(home), &live))
                 })
             }
-            "phone.start" => self.start(backend, home, body, sidebar.as_deref()),
+            "phone.start" => self.start(backend, home, body, sidebar.as_deref(), kind == DeviceKind::Web),
             "phone.options" => phone_options(backend, home, &body),
             "phone.settings" | "phone.setSetting" => {
                 if sidebar.is_none() { self.refresh(backend); }
@@ -636,6 +636,7 @@ impl Phone {
 
     fn start(
         &mut self, backend: &impl Backend, home: &Path, body: Value, sidebar: Option<&SidebarSnapshot>,
+        web_device: bool,
     ) -> Result<Value, String> {
         let account_given = body.get("accountProfile").is_some();
         let parts: Vec<AgentPromptPart> = body
@@ -730,6 +731,19 @@ impl Phone {
             self.record_snapshot(session_id, snapshot, result.is_ok());
             if let Err(error) = result {
                 started["sendError"] = json!(error);
+            }
+        }
+        if web_device {
+            let mode = incoming.permission_mode;
+            let result = if let Some(desktop) = backend.phone_sidebar() {
+                decode(started["threadId"].clone()).and_then(|id| {
+                    desktop.edit(ThreadKey(id), Edit::LastPermission { provider: launch_provider, mode })
+                })
+            } else {
+                remember_permission(home, &launch_provider, mode)
+            };
+            if let Err(error) = result {
+                hisyocode_core::dlog::err("phone.start.remember_permission", &error);
             }
         }
         Ok(started)
@@ -934,16 +948,17 @@ impl Phone {
                         Edit::Rename(title.into())
                     }
                     "phone.setPermission" => {
-                        let (permissions, _) = permission_options(&provider(&session));
+                        let provider = provider(&session);
+                        let (permissions, _) = permission_options(&provider);
                         let mode = decode(body["mode"].clone()).ok()
                             .filter(|mode| permissions.contains(mode))
                             .ok_or("この承認方法は選べません")?;
-                        Edit::Permission(mode)
+                        Edit::Permission { provider, mode }
                     }
                     _ => Edit::Archive,
                 };
                 let permission = match &edit {
-                    Edit::Permission(mode) => Some(mode.clone()),
+                    Edit::Permission { mode, .. } => Some(mode.clone()),
                     _ => None,
                 };
                 if let Some(sidebar) = backend.phone_sidebar() {
@@ -951,16 +966,29 @@ impl Phone {
                 } else {
                     let mut meta = meta;
                     let now = backend.now_ms();
-                    match edit {
-                        Edit::Rename(title) => { crate::apply(&mut meta, key, now, crate::MutationKind::Rename(title)); }
-                        Edit::Archive => { crate::apply(&mut meta, key, now, crate::MutationKind::Archive); }
-                        Edit::Permission(mode) => {
+                    let remembered = match edit {
+                        Edit::Rename(title) => {
+                            crate::apply(&mut meta, key, now, crate::MutationKind::Rename(title));
+                            None
+                        }
+                        Edit::Archive => {
+                            crate::apply(&mut meta, key, now, crate::MutationKind::Archive);
+                            None
+                        }
+                        Edit::Permission { provider, mode } => {
                             let thread = meta.threads.entry(key).or_default();
-                            thread.permission_mode = Some(mode);
+                            thread.permission_mode = Some(mode.clone());
                             thread.changed_at = now;
+                            Some((provider, mode))
+                        }
+                        Edit::LastPermission { .. } => unreachable!(),
+                    };
+                    backend.save_threads(&meta).map_err(str::to_owned)?;
+                    if let Some((provider, mode)) = remembered {
+                        if let Err(error) = remember_permission(home, &provider, mode) {
+                            hisyocode_core::dlog::err("phone.setPermission.remember_permission", &error);
                         }
                     }
-                    backend.save_threads(&meta).map_err(str::to_owned)?;
                 }
                 if let (Some(mode), Some(row)) = (permission, live.filter(|row| !row.status.is_exited())) {
                     let supervisor = backend.supervisor().ok_or("承認方法を適用できませんでした")?;
@@ -1319,15 +1347,24 @@ fn permission_options(provider: &str) -> (Vec<PermissionMode>, BTreeMap<Permissi
     (permissions, labels)
 }
 
+fn remember_permission(home: &Path, provider: &str, mode: PermissionMode) -> Result<(), String> {
+    let mut prefs = ui_prefs::load(home);
+    if prefs.remember_permission(provider, mode) {
+        ui_prefs::save(home, &prefs)?;
+    }
+    Ok(())
+}
+
 fn phone_options(backend: &impl Backend, home: &Path, body: &Value) -> Result<Value, String> {
     let supervisor = backend.supervisor().ok_or("起動できません")?;
+    let prefs = ui_prefs::load(home);
     let launch = body.get("cwd").and_then(Value::as_str).map(|cwd| {
         (
             Path::new(cwd).file_name().and_then(|name| name.to_str()),
             hisyocode_core::defaults::load(home),
             hisyocode_core::model_catalog::snapshot(None).unwrap_or_default(),
             hisyocode_core::project_providers::ProjectProviders::load(home),
-            hisyocode_core::ui_prefs::load(home).new_thread,
+            prefs.new_thread.as_ref(),
         )
     });
     let location: Location = decode(body.get("location").cloned().unwrap_or_else(|| json!(Location::Native)))?;
@@ -1351,9 +1388,12 @@ fn phone_options(backend: &impl Backend, home: &Path, body: &Value) -> Result<Va
                 "permissions": permissions,
                 "permissionLabels": permission_labels,
             });
+            if let Some(mode) = prefs.last_permission(&row.id.0) {
+                option["lastPermission"] = json!(mode);
+            }
             if let Some((_, defaults, models, _, recent)) = &launch {
                 option["defaults"] = json!(defaults.provider(&row.id.0, models));
-                if let Some(choice) = recent.as_ref().filter(|choice| {
+                if let Some(choice) = recent.filter(|choice| {
                     choice.provider.as_ref().is_some_and(|provider| provider == &row.id)
                 }) {
                     option["recent"] = json!({ "model": choice.model, "effort": choice.effort });
@@ -2170,6 +2210,7 @@ mod tests {
 
         let detail = call(&mut phone, &mut backend, home.path(), "phone.detail", json!({ "key": key }));
         assert_eq!(detail.body.unwrap()["permissionMode"], "FullAccess");
+        assert_eq!(ui_prefs::load(home.path()).last_permission("claude"), Some(PermissionMode::FullAccess));
     }
 
     #[test]
@@ -2343,8 +2384,15 @@ mod tests {
             "parts": [{ "type": "text", "text": "最初のメッセージ" }],
         });
         assert!(!account_profiles::supported("fake"));
-        let started = call(&mut phone, &mut backend, home.path(), "phone.start", body.clone());
+        let started = phone.call_for_device(
+            &mut backend,
+            home.path(),
+            "fixture-device",
+            RpcRequest { id: "start".into(), method: "phone.start".into(), body },
+            DeviceKind::Web,
+        );
         assert!(started.error.is_none(), "{:?}", started.error);
+        assert_eq!(ui_prefs::load(home.path()).last_permission("fake"), Some(PermissionMode::Supervised));
         let started = started.body.unwrap();
         assert!(started.get("sendError").is_none());
         let id = ThreadId(started["threadId"].as_str().unwrap().into());
@@ -2408,6 +2456,18 @@ mod tests {
             json!({ "cwd": folder.path() }),
         );
         assert_eq!(result.body.unwrap()[0]["recent"], json!({ "model": "m1", "effort": "high" }));
+
+        prefs.new_thread = None;
+        assert!(prefs.remember_permission("fake", PermissionMode::Supervised));
+        ui_prefs::save(home.path(), &prefs).unwrap();
+        let result = call(
+            &mut Phone::default(),
+            &mut backend,
+            home.path(),
+            "phone.options",
+            json!({ "cwd": folder.path() }),
+        );
+        assert_eq!(result.body.unwrap()[0]["lastPermission"], "Supervised");
     }
 
     #[test]
