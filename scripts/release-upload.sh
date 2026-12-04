@@ -11,7 +11,7 @@ merge_checksums() {
     local line old_name
     local tmp
 
-    for file in "${files[@]}"; do
+    for file in ${files[@]+"${files[@]}"}; do
         names+=("$(basename "$file")")
     done
 
@@ -21,7 +21,7 @@ merge_checksums() {
             old_name=${line#*  }
             [[ $old_name != "$line" ]] || continue
             local replaced=false
-            for basename in "${names[@]}"; do
+            for basename in ${names[@]+"${names[@]}"}; do
                 if [[ $old_name == "$basename" ]]; then
                     replaced=true
                     break
@@ -31,7 +31,7 @@ merge_checksums() {
         done < "$old_sums"
     fi
 
-    for file in "${files[@]}"; do
+    for file in ${files[@]+"${files[@]}"}; do
         basename=$(basename "$file")
         if command -v sha256sum >/dev/null 2>&1; then
             hash=$(sha256sum -- "$file")
@@ -71,7 +71,7 @@ main() {
         existing=true
     else
         [[ $tag == *-* ]] && flags+=(--prerelease)
-        gh release create "$tag" --repo "$repo" --title "$tag" --generate-notes --latest=false "${flags[@]}"
+        gh release create "$tag" --repo "$repo" --title "$tag" --generate-notes --latest=false ${flags[@]+"${flags[@]}"}
     fi
     printf 'release_upload.release_created=%s\n' "$([[ $existing == true ]] && printf false || printf true)" >&2
 
@@ -85,8 +85,8 @@ main() {
         gh release download "$tag" --repo "$repo" --pattern SHA256SUMS --dir "$tmp_dir"
         mv "$tmp_dir/SHA256SUMS" "$old_sums"
     fi
-    merge_checksums "$old_sums" "$sums" "${files[@]}"
-    gh release upload "$tag" "${files[@]}" "$sums" --repo "$repo" --clobber
+    merge_checksums "$old_sums" "$sums" ${files[@]+"${files[@]}"}
+    gh release upload "$tag" ${files[@]+"${files[@]}"} "$sums" --repo "$repo" --clobber
     printf 'release_upload.uploaded=%s\n' "$((${#files[@]} + 1))" >&2
 
     release_assets=$(gh release view "$tag" --repo "$repo" --json assets --jq '.assets[].name')
