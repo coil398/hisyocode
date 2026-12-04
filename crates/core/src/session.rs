@@ -1707,6 +1707,9 @@ mod tests {
             (r#","isApiErrorMessage":true,"error":"server_error""#, "API Error: 500", ErrorClass::Provider),
             (r#","isApiErrorMessage":true"#, "API Error: Connection error.", ErrorClass::Transport),
             (r#","isApiErrorMessage":true"#, "Claude usage limit reached", ErrorClass::UsageLimit),
+            (r#","isApiErrorMessage":true"#, "You've hit your session limit · resets 12:30am (Asia/Tokyo)", ErrorClass::UsageLimit),
+            (r#","isApiErrorMessage":true"#, "You've hit your 5-hour limit · resets 12:30am (Asia/Tokyo)", ErrorClass::UsageLimit),
+            (r#","isApiErrorMessage":true"#, "You've hit your weekly limit · resets Oct 22, 2:50am (Asia/Tokyo)", ErrorClass::UsageLimit),
             (r#","isApiErrorMessage":true,"error":"unknown""#, "API Error: overloaded", ErrorClass::Provider),
         ];
         for (index, (extra, text, want)) in cases.into_iter().enumerate() {

@@ -1184,10 +1184,11 @@ pub(crate) fn input_field(
 pub(crate) fn composer_input_field(
     input: &TextInput,
     committed: &str,
+    placeholder: &str,
     wysiwyg: bool,
     cx: &mut Context<RootView>,
 ) -> Stateful<Div> {
-    input_field_with_id(input, InputField::Composer, None, None, committed, "指示を入力", wysiwyg, cx)
+    input_field_with_id(input, InputField::Composer, None, None, committed, placeholder, wysiwyg, cx)
 }
 
 pub(crate) fn terminal_input_field(

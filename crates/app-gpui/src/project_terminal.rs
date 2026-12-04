@@ -1015,7 +1015,7 @@ impl RootView {
                     )),
             )
             .child(self.render_terminal_grid(tab, window, cx));
-        if crate::theme::reduce_motion(cx) || !window.is_window_active() {
+        if crate::theme::reduce_motion(cx) {
             body.into_any_element()
         } else {
             div()

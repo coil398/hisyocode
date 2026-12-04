@@ -5726,6 +5726,7 @@ pub(crate) fn classify_error(message: &str) -> ErrorClass {
     let lower = message.to_ascii_lowercase();
     if lower.contains("usage limit")
         || lower.contains("usage_limit")
+        || (lower.contains("hit your") && lower.contains("limit"))
         || lower.contains("rate limit")
         || lower.contains("rate_limit")
         || lower.contains("too many requests")
@@ -8056,6 +8057,17 @@ pub(crate) mod parsers {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn claude_hit_your_limit_messages_are_usage_limits() {
+        for message in [
+            "You've hit your session limit · resets 12:30am (Asia/Tokyo)",
+            "You've hit your 5-hour limit · resets 12:30am (Asia/Tokyo)",
+            "You've hit your weekly limit · resets Oct 22, 2:50am (Asia/Tokyo)",
+        ] {
+            assert_eq!(classify_error(message), ErrorClass::UsageLimit, "{message}");
+        }
+    }
 
     #[cfg(unix)]
     #[test]

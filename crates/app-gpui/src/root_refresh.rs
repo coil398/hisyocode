@@ -151,6 +151,7 @@ pub(super) struct PendingQueueSend {
 enum QueueTarget {
     Running(ThreadId),
     Idle(Option<ThreadId>),
+    SavedAutoResume(usize),
 }
 
 impl RefreshState {
@@ -2049,9 +2050,102 @@ impl RootView {
         changed
     }
 
+    fn update_auto_resumes(&mut self, now_ms: u64) -> bool {
+        let mut changed = false;
+        for session in &self.list.sessions {
+            let Some(completed_at_ms) = session_list::usage_limit_completed_at(session)
+                .filter(|&completed_at_ms| completed_at_ms >= self.started_at_ms)
+            else { continue };
+            let key = ThreadKey::of(session);
+            if threads::is_deleted(self.sidebar.store.threads.get(&key))
+                || self.queue.auto_resume.get(&key).is_some_and(|entry| entry.completed_at_ms == completed_at_ms)
+                || self.auto_resume_finished.contains(&(key.clone(), completed_at_ms))
+            {
+                continue;
+            }
+            let reset_at_ms = self.local_thread_limit(session).and_then(|limit| {
+                limit.snapshot.windows.iter()
+                    .filter(|window| window.used_percent >= 100.0)
+                    .filter_map(|window| window.resets_at_ms)
+                    .filter(|&reset| reset > completed_at_ms)
+                    .max()
+            });
+            let message_reset_at_ms = session.turns.last()
+                .and_then(|turn| turn.items.iter().rev().find_map(|item| match item {
+                    TurnItem::Error { class: ErrorClass::UsageLimit, message } => Some(message),
+                    _ => None,
+                }))
+                .and_then(|message| hisyocode_core::limit_actions::reset_from_message(message))
+                .filter(|&reset| reset > completed_at_ms);
+            let (reset_at_ms, estimated) = match reset_at_ms.or(message_reset_at_ms) {
+                Some(reset_at_ms) => (reset_at_ms, false),
+                None if now_ms < completed_at_ms.saturating_add(60_000) => continue,
+                None => (completed_at_ms.saturating_add(29 * 60_000), true),
+            };
+            hisyocode_core::dlog::kv("queue.auto_resume", &[
+                ("thread", &key.0), ("completed_at_ms", &completed_at_ms.to_string()),
+                ("reset_at_ms", &reset_at_ms.to_string()),
+                ("estimated", if estimated { "true" } else { "false" }), ("result", "scheduled"),
+            ]);
+            self.queue.auto_resume.insert(key, AutoResume { completed_at_ms, reset_at_ms, cancelled: false, estimated });
+            changed = true;
+        }
+
+        let due: Vec<_> = self.queue.auto_resume.iter()
+            .filter(|(_, entry)| now_ms >= entry.resume_at_ms())
+            .map(|(key, entry)| (key.clone(), *entry))
+            .collect();
+        for (key, entry) in due {
+            let session = self.list.index_of(&key).map(|index| &self.list.sessions[index]);
+            let result = if entry.cancelled {
+                "expired_cancelled"
+            } else if session.is_none() && self.desktop_services && self.refresh.revision == 0 {
+                continue;
+            } else if session.and_then(session_list::usage_limit_completed_at) != Some(entry.completed_at_ms)
+                || threads::is_deleted(self.sidebar.store.threads.get(&key))
+            {
+                "turn_changed"
+            } else if self.thread_send_pending(&key) || self.recent_sent_prompts.contains_key(&key)
+                || self.local_thread_state(session).is_some_and(|(_, status)| queue_thread_busy(status))
+            {
+                // 手動送信の結果が一覧のターンに反映されるまで待つ。
+                continue;
+            } else {
+                let head = self.queue.threads.get(&key).and_then(|queue| queue.items.first());
+                let (id, result) = if let Some(head) = head {
+                    (head.id.clone(), "queued_prompt")
+                } else {
+                    match self.queue.enqueue(key.clone(), "続き", now_ms) {
+                        Ok(item) => (item.id, "queued_continue"),
+                        Err(error) => {
+                            hisyocode_core::dlog::kv("queue.auto_resume", &[
+                                ("thread", &key.0), ("result", "enqueue_failed"), ("reason", error),
+                            ]);
+                            continue;
+                        }
+                    }
+                };
+                self.queue.resume(&key);
+                self.auto_resume_queue_head.insert(key.clone(), id);
+                result
+            };
+            hisyocode_core::dlog::kv("queue.auto_resume", &[
+                ("thread", &key.0), ("completed_at_ms", &entry.completed_at_ms.to_string()), ("result", result),
+            ]);
+            self.queue.auto_resume.remove(&key);
+            self.auto_resume_finished.insert((key, entry.completed_at_ms));
+            changed = true;
+        }
+        if changed {
+            self.persist_queue();
+        }
+        changed
+    }
+
     pub(super) fn flush_queue_background(&mut self, cx: &mut Context<Self>) {
         let _span = ui_diagnostics::span("queue.flush");
-        if self.poll_agent_jobs() {
+        let jobs_changed = self.poll_agent_jobs();
+        if self.update_auto_resumes(self.sidebar.now_ms) || jobs_changed {
             cx.notify();
         }
         self.refresh.queue_flush_skips.retain(|key, (id, _)| {
@@ -2072,7 +2166,13 @@ impl RootView {
         }
     }
 
-    fn queue_target(&self, key: &ThreadKey) -> Result<QueueTarget, &'static str> {
+    fn queue_target(&self, item: &QueueItem) -> Result<QueueTarget, &'static str> {
+        let key = &item.thread;
+        if self.queue.auto_resume.get(key).is_some_and(|entry| self.sidebar.now_ms < entry.resume_at_ms())
+            && self.queue_send_now_item.get(key) != Some(&item.id)
+        {
+            return Err("usage_limit");
+        }
         if self.project_git.switching {
             return Err("branch_switch");
         }
@@ -2088,18 +2188,22 @@ impl RootView {
         if self.thread_send_pending(key) {
             return Err("send_in_flight");
         }
-        let session = self.list.index_of(key).map(|index| &self.list.sessions[index])
-            .ok_or("session_missing")?;
+        let index = self.list.index_of(key).ok_or("session_missing")?;
+        let session = &self.list.sessions[index];
         let live = self.local_thread_state(Some(session));
         let id = live.as_ref().map_or(session.id.0.as_str(), |(id, _)| id.0.as_str());
         if self.thread_controls.keys().any(|(thread, _)| thread == id) {
             return Err("thread_control");
         }
+        let selected = self.queue_key().as_ref() == Some(key);
         match live {
             Some((id, status)) if queue_thread_busy(status) => Ok(QueueTarget::Running(id)),
             Some((id, SessionStatus::Idle)) => Ok(QueueTarget::Idle(Some(id))),
-            _ if self.queue_key().as_ref() != Some(key) => Err("disconnected_unselected"),
-            None if self.is_selected_busy() => Err("history_busy"),
+            None if selected && self.is_selected_busy() => Err("history_busy"),
+            None | Some((_, SessionStatus::Exited { .. })) if self.auto_resume_queue_head.get(key) == Some(&item.id) => {
+                Ok(QueueTarget::SavedAutoResume(index))
+            }
+            _ if !selected => Err("disconnected_unselected"),
             _ => Ok(QueueTarget::Idle(None)),
         }
     }
@@ -2113,7 +2217,7 @@ impl RootView {
             return Ok(false);
         };
         let target = self.live.supervisor_handle().ok_or("supervisor_missing")
-            .and_then(|supervisor| self.queue_target(key).map(|target| (supervisor, target)));
+            .and_then(|supervisor| self.queue_target(&item).map(|target| (supervisor, target)));
         let (supervisor, target) = match target {
             Ok(target) => {
                 self.refresh.queue_flush_skips.remove(key);
@@ -2139,20 +2243,18 @@ impl RootView {
                 let pending = steer.then(|| self.show_pending_prompt(key, &item.text, &item.images, item.front)).flatten();
                 (ThreadJob::spawn("queue.force", move || force_queued_prompt(&supervisor, &thread, &item, action)), pending)
             }
-            target @ (QueueTarget::Running(_) | QueueTarget::Idle(_)) => {
-                let (thread, running) = match target {
-                    QueueTarget::Running(thread) => (Some(thread), true),
-                    QueueTarget::Idle(thread) => (thread, false),
-                };
+            target => {
+                let running = matches!(target, QueueTarget::Running(_));
                 let item = if running {
                     let Some(item) = self.next_queued_prompt(key, ThreadState::Busy) else { return Ok(false) };
                     item
                 } else {
                     item.clone()
                 };
-                let target = match thread {
-                    Some(thread) => Ok(LocalSendTarget::Active(thread)),
-                    None => self.local_send_target(&item.text),
+                let target = match target {
+                    QueueTarget::Running(thread) | QueueTarget::Idle(Some(thread)) => Ok(LocalSendTarget::Active(thread)),
+                    QueueTarget::Idle(None) => self.local_send_target(&item.text),
+                    QueueTarget::SavedAutoResume(index) => Ok(self.saved_send_target(&self.list.sessions[index])),
                 };
                 let pending = self.show_pending_prompt(key, &item.text, &item.images, item.front);
                 let job = target.and_then(|target| {
@@ -2245,6 +2347,142 @@ mod queue_tests {
     const THREAD: &str = "h-queued-agy";
     const MESSAGE: &str = "queued message";
 
+    fn usage_limited_session(id: &str, completed_at_ms: u64) -> Session {
+        let mut session = super::super::test_session(id, "usage limit", TurnStatus::Failed(ErrorClass::UsageLimit));
+        session.agent = AgentKind::Claude;
+        session.turns[0].completed_at = Some(completed_at_ms);
+        session
+    }
+
+    fn set_usage_windows(root: &mut RootView, windows: &[(f32, Option<u64>)]) {
+        use hisyocode_core::agent::{RateLimitSnapshot, RateWindow, UsageState};
+
+        root.live.usage = vec![(ProviderId("claude".into()), None, UsageState::Known {
+            snapshot: RateLimitSnapshot {
+                plan: None,
+                windows: windows.iter().map(|&(used_percent, resets_at_ms)| RateWindow {
+                    label: "test".into(), used_percent, window_minutes: None, resets_at_ms,
+                }).collect(),
+            },
+            at_ms: root.sidebar.now_ms,
+        })];
+    }
+
+    #[test]
+    fn auto_resume_waits_for_a_full_window_and_uses_the_latest_reset() {
+        let session = usage_limited_session("recent", 200);
+        let key = ThreadKey::of(&session);
+        let mut root = RootView::with_sessions(vec![session, usage_limited_session("old", 99)]);
+        root.started_at_ms = 100;
+        assert!(!root.update_auto_resumes(200));
+
+        set_usage_windows(&mut root, &[(100.0, None), (100.0, Some(200)), (98.0, Some(400))]);
+        assert!(!root.update_auto_resumes(200));
+        assert!(root.queue.auto_resume.is_empty());
+
+        set_usage_windows(&mut root, &[(100.0, Some(400)), (101.0, Some(500)), (99.0, Some(600))]);
+        assert!(root.update_auto_resumes(201));
+        assert_eq!(root.queue.auto_resume.len(), 1);
+        let entry = root.queue.auto_resume[&key];
+        assert_eq!(entry.completed_at_ms, 200);
+        assert_eq!(entry.resume_at_ms(), 60_500);
+        assert!(!entry.estimated);
+        assert!(!root.update_auto_resumes(202));
+    }
+
+    #[test]
+    fn auto_resume_estimates_reset_after_waiting_for_usage_window() {
+        let session = usage_limited_session("recent", 200);
+        let key = ThreadKey::of(&session);
+        let mut root = RootView::with_sessions(vec![session]);
+        root.started_at_ms = 100;
+
+        assert!(!root.update_auto_resumes(60_199));
+        assert!(root.queue.auto_resume.is_empty());
+
+        assert!(root.update_auto_resumes(60_200));
+        let entry = root.queue.auto_resume[&key];
+        assert!(entry.estimated);
+        assert_eq!(entry.resume_at_ms(), 200 + 30 * 60_000);
+    }
+
+    #[test]
+    fn auto_resume_uses_codex_reset_time_from_usage_limit_error() {
+        let mut session = usage_limited_session("codex", 200);
+        session.agent = AgentKind::Codex;
+        session.turns[0].items.push(TurnItem::Error {
+            class: ErrorClass::UsageLimit,
+            message: "You’ve hit your usage limit. Visit https://chatgpt.com/settings/usage to purchase more credits or try again at Oct 25th, 2026 5:41 AM.".into(),
+        });
+        let key = ThreadKey::of(&session);
+        let mut root = RootView::with_sessions(vec![session]);
+        root.started_at_ms = 100;
+
+        assert!(root.update_auto_resumes(201));
+        let entry = root.queue.auto_resume[&key];
+        assert!(!entry.estimated);
+        assert!(entry.reset_at_ms > entry.completed_at_ms);
+        assert_eq!(entry.reset_at_ms, hisyocode_core::limit_actions::reset_from_message(
+            "You’ve hit your usage limit. Visit https://chatgpt.com/settings/usage to purchase more credits or try again at Oct 25th, 2026 5:41 AM."
+        ).unwrap());
+    }
+
+    #[test]
+    fn auto_resume_fires_once_and_preserves_queued_text() {
+        let mut root = RootView::with_sessions(["empty", "queued", "changed", "cancelled"].into_iter()
+            .map(|id| usage_limited_session(id, 200)).collect());
+        root.started_at_ms = 100;
+        let keys: Vec<_> = root.list.sessions.iter().map(ThreadKey::of).collect();
+        let [empty, queued, changed, cancelled] = keys.as_slice() else { unreachable!() };
+        let item = root.queue.enqueue(queued.clone(), MESSAGE, 200).unwrap();
+        root.queue.hold(queued);
+        set_usage_windows(&mut root, &[(100.0, Some(500))]);
+        assert!(root.update_auto_resumes(200));
+        assert!(root.cancel_auto_resume(cancelled, 200));
+        let mut next = super::super::test_session("changed", "new turn", TurnStatus::Running).turns.remove(0);
+        next.index = 1;
+        root.list.sessions[2].turns.push(next);
+
+        assert!(!root.update_auto_resumes(60_499));
+        assert!(root.queue.list(empty).is_empty());
+        assert!(root.update_auto_resumes(60_500));
+        assert_eq!(root.queue.list(empty)[0].text, "続き");
+        assert_eq!(root.queue.next_to_send(queued, ThreadState::Idle), Some(item));
+        assert!(root.queue.list(changed).is_empty());
+        assert!(root.queue.list(cancelled).is_empty());
+        assert!(root.queue.auto_resume.is_empty());
+        assert!(!root.update_auto_resumes(60_501));
+        assert_eq!(root.queue.list(empty).len(), 1);
+    }
+
+    #[gpui::test]
+    fn usage_limit_pauses_background_queue_but_send_now_still_sends(cx: &mut gpui::TestAppContext) {
+        let (mut root, key, events) = queued_root(TurnStatus::Failed(ErrorClass::UsageLimit));
+        resume(&root);
+        root.list.sessions[0].turns[0].completed_at = Some(200);
+        root.sidebar.now_ms = 300;
+        root.queue.auto_resume.insert(key.clone(), AutoResume {
+            completed_at_ms: 200, reset_at_ms: 500, cancelled: false, estimated: false,
+        });
+        let item = root.queue.enqueue(key.clone(), MESSAGE, 200).unwrap();
+        let view = cx.new(|_| root);
+        view.update(cx, |root, cx| {
+            root.flush_queue_background(cx);
+            assert_eq!(root.refresh.queue_flush_skips.get(&key), Some(&(item.id.clone(), "usage_limit")));
+            assert!(root.refresh.queue_sending.is_none());
+
+            assert!(root.cancel_auto_resume(&key, 200));
+            root.flush_queue_background(cx);
+            assert!(root.refresh.queue_sending.is_none());
+
+            root.dispatch("queue.sendNow").unwrap();
+            assert_eq!(root.refresh.queue_sending_id(), Some(item.id.as_str()));
+            wait_agent_jobs(root);
+            assert!(root.queue.list(&key).is_empty());
+        });
+        expect_prompt(&events);
+    }
+
     fn queued_root(status: TurnStatus) -> (RootView, ThreadKey, mpsc::Receiver<AgentEvent>) {
         queued_root_with(status, false)
     }
@@ -2326,6 +2564,50 @@ mod queue_tests {
     fn expect_prompt(events: &mpsc::Receiver<AgentEvent>) {
         expect_event(events, |event| matches!(event,
             AgentEvent::Item { kind: ItemKind::UserMessage, text, .. } if text == MESSAGE));
+    }
+
+    #[gpui::test]
+    fn auto_resume_reconnects_an_unselected_saved_thread_after_startup(cx: &mut gpui::TestAppContext) {
+        let home = tempfile::tempdir().unwrap();
+        let (mut root, key, events) = queued_root(TurnStatus::Failed(ErrorClass::UsageLimit));
+        let mut session = root.list.sessions.remove(0);
+        session.turns[0].completed_at = Some(200);
+        root.list = session_list::SessionList::new(Vec::new());
+        root.term_base = Some(home.path().to_owned());
+        event_replay::persist(home.path(), &ThreadEvent {
+            thread_id: ThreadId(THREAD.into()), seq: 1, at_ms: 100,
+            event: AgentEvent::Started { native_session_id: "native-agy".into(), model: "test".into() },
+        }, Some(&MetaHint {
+            agent: "agy".into(), cwd: Some(home.path().display().to_string()), ..Default::default()
+        })).unwrap();
+        let mut saved = QueueStore::default();
+        saved.enqueue(key.clone(), MESSAGE, 200).unwrap();
+        saved.auto_resume.insert(key.clone(), AutoResume { completed_at_ms: 200, reset_at_ms: 500, cancelled: false, estimated: false });
+        saved.save(home.path()).unwrap();
+        root.start_state_writer(home.path().to_owned());
+        root.started_at_ms = 60_000;
+        root.sidebar.now_ms = 60_500;
+
+        let view = cx.new(|_| root);
+        view.update(cx, |root, cx| {
+            root.flush_queue_background(cx);
+            assert!(root.queue.auto_resume.contains_key(&key));
+            assert!(root.queue.threads[&key].held);
+
+            root.list.push(session);
+            root.refresh.revision = 1;
+            root.flush_queue_background(cx);
+            assert!(root.selected_key().is_none());
+            assert!(root.queue.auto_resume.is_empty());
+            assert!(root.refresh.queue_sending.is_some());
+            wait_agent_jobs(root);
+            assert!(root.queue.list(&key).is_empty());
+            root.state_writer.take();
+        });
+        expect_prompt(&events);
+        let saved = QueueStore::load(home.path()).unwrap();
+        assert!(saved.auto_resume.is_empty());
+        assert!(saved.list(&key).is_empty());
     }
 
     #[gpui::test]
@@ -2528,7 +2810,7 @@ mod queue_tests {
         });
         wait_agent_jobs(&mut root);
         assert!(root.queue.list(&key).is_empty());
-        assert!(root.queue_send_now_held.is_empty());
+        assert!(root.queue_send_now_item.is_empty());
     }
 
     #[test]
