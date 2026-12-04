@@ -6,13 +6,14 @@
 //!
 //! - 承認方法は ACP のセッション設定と承認応答で適用する。
 //! - モデルと推論の強さは ACP セッションの選択肢を使う。
+//! - 作業中の送信は `sendNow` で動いているコマンドをバックグラウンドに回して受け取る。
 //! - fork と利用上限イベントは ACP に無いので false。
 //!
 //! 認証は利用者が `grok login` で済ませる。認証ファイルは読まない。
 //! 利用枠は ACP 拡張 `x.ai/billing`（ワイヤ上は `_x.ai/billing`）を `grok agent` に問い合わせる。
 //! 応答の形は xai-org/grok-build のソースに合わせた。実アカウントでの応答は未検証。
 
-use super::acp::{AcpAdapter, AcpProfile};
+use super::acp::{AcpAdapter, AcpProfile, AcpSteer};
 use super::location::Location;
 use super::{
     Adapter, AgentError, Availability, Capabilities, Live, ProviderId, RateLimitSnapshot, RateWindow, StartParams,
@@ -28,7 +29,7 @@ pub fn profile() -> AcpProfile {
     AcpProfile {
         id: "grok",
         program: "grok",
-        steer: false,
+        steer: AcpSteer::SendNow,
         resume_method: Some("session/resume"),
         images: true,
         fork: false,
@@ -142,7 +143,7 @@ mod tests {
         let caps = a.capabilities();
         assert_eq!(a.id().as_str(), "grok");
         assert!(caps.resume && caps.approvals && caps.interrupt);
-        assert!(!caps.fork && !caps.rate_limits && !caps.steer);
+        assert!(!caps.fork && !caps.rate_limits && caps.steer);
     }
 
     #[test]

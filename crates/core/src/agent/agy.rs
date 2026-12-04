@@ -20,7 +20,7 @@
 //!
 //! 認証は利用者が `agy` または `agy acp --login` で済ませる。認証ファイルは読まない。
 
-use super::acp::{AcpAdapter, AcpProfile};
+use super::acp::{AcpAdapter, AcpProfile, AcpSteer};
 use super::{Adapter, AgentError, Availability, Capabilities, Live, ProviderId, StartParams};
 use std::sync::mpsc::Sender;
 
@@ -28,7 +28,7 @@ pub fn profile() -> AcpProfile {
     AcpProfile {
         id: "agy",
         program: "agy",
-        steer: true,
+        steer: AcpSteer::Prompt,
         resume_method: Some("session/resume"),
         images: true,
         fork: false,

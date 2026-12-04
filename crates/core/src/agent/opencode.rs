@@ -6,8 +6,7 @@
 //! 公式に書かれた能力:
 //! - `session/load` / `session/resume` / `session/close` / `session/list` / `session/delete`
 //! - 追加フォルダは `additionalDirectories` でセッションの作成・再開時に渡す。
-//! - プロンプトは同時に 1 つ。実行中の 2 つ目の `session/prompt` はエラーになるため
-//!   `steer` は未対応。
+//! - 作業中の送信は `_session/steering` 拡張で次のステップに注入する。
 //! - 承認の選択肢は `allow_once` / `allow_always` / `reject_once`。
 //! - モデルと effort は、セッション応答の `configOptions` に ID が出たときだけ
 //!   `session/set_config_option` で渡す（ドキュメント上の ID は `model` と `effort`）。
@@ -17,7 +16,7 @@
 //!
 //! 認証は `opencode auth login` を利用者が先に済ませる。認証ファイルは読まない。
 
-use super::acp::{AcpAdapter, AcpProfile};
+use super::acp::{AcpAdapter, AcpProfile, AcpSteer};
 use super::{Adapter, AgentError, Availability, Capabilities, Live, ProviderId, StartParams};
 use std::sync::mpsc::Sender;
 
@@ -29,7 +28,7 @@ pub fn profile() -> AcpProfile {
     AcpProfile {
         id: "opencode",
         program: "opencode",
-        steer: false,
+        steer: AcpSteer::Extension("_session/steering"),
         resume_method: Some("session/resume"),
         images: true,
         fork: false,
@@ -91,7 +90,7 @@ mod tests {
         assert!(caps.interrupt);
         assert!(caps.approvals);
         assert!(caps.models);
-        assert!(!caps.steer);
+        assert!(caps.steer);
         assert!(!caps.fork);
         assert!(!caps.rate_limits);
         assert_eq!(OpenCodeAdapter::new().id().as_str(), "opencode");

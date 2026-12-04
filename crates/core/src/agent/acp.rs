@@ -45,13 +45,14 @@ const STOP_GRACE: Duration = Duration::from_secs(2);
 const CANCEL_TIMEOUT: Duration = Duration::from_secs(4);
 const AUTH_REQUIRED: i64 = -32000;
 const ACP_VERSION: u64 = 1;
+static NEXT_STEER_ITEM: AtomicU64 = AtomicU64::new(1);
 
 /// 一つの ACP プロバイダの起動と、公式ドキュメントに書かれた能力。
 #[derive(Debug, Clone)]
 pub struct AcpProfile {
     pub id: &'static str,
     pub program: &'static str,
-    pub steer: bool,
+    pub steer: AcpSteer,
     pub resume_method: Option<&'static str>,
     pub images: bool,
     /// 公式 ACP v1 に method が無いので、現状は常に false。
@@ -63,6 +64,14 @@ pub struct AcpProfile {
     pub args: fn(&StartParams) -> Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AcpSteer {
+    None,
+    Prompt,
+    SendNow,
+    Extension(&'static str),
+}
+
 pub struct AcpAdapter {
     profile: AcpProfile,
 }
@@ -72,7 +81,7 @@ impl AcpAdapter {
         Self::new(AcpProfile {
             id: "cursor",
             program: "cursor-agent",
-            steer: false,
+            steer: AcpSteer::None,
             resume_method: Some("session/load"),
             images: true,
             fork: false,
@@ -91,7 +100,7 @@ impl AcpAdapter {
         Self::new(AcpProfile {
             id: "devin",
             program: "devin",
-            steer: false,
+            steer: AcpSteer::Prompt,
             resume_method: Some("session/load"),
             images: true,
             fork: false,
@@ -117,7 +126,7 @@ impl AcpAdapter {
         Self::new(AcpProfile {
             id: crate::acp_agents::interned(&agent.id),
             program: crate::acp_agents::interned(&agent.command),
-            steer: false,
+            steer: AcpSteer::None,
             resume_method: Some("session/load"),
             images: false,
             fork: false,
@@ -138,7 +147,7 @@ impl Adapter for AcpAdapter {
             resume: self.profile.resume_method.is_some(),
             images: self.profile.images,
             fork: self.profile.fork,
-            steer: self.profile.steer,
+            steer: self.profile.steer != AcpSteer::None,
             interrupt: true,
             rollback: false,
             subagents: false,
@@ -449,7 +458,7 @@ impl Live for AcpLive {
 
     fn send_prompt_with_options(&self, parts: &[PromptPart], options: &super::TurnOptions) -> Result<(), AgentError> {
         let images = self.supports_images();
-        self.submit_blocks_with_options(&acp_blocks(parts, images)?, false, options)
+        self.submit_blocks_with_options(&acp_blocks(parts, images)?, false, options, None)
     }
 
     fn set_goal(&self, objective: &str) -> Result<(), AgentError> {
@@ -477,11 +486,16 @@ impl Live for AcpLive {
     }
 
     fn steer_prompt(&self, parts: &[PromptPart]) -> Result<(), AgentError> {
-        if !self.profile.steer {
-            return Err(AgentError::Unsupported { op: "steer".into() });
-        }
         let images = self.supports_images();
-        self.submit_blocks(&acp_blocks(parts, images)?, true)
+        let blocks = acp_blocks(parts, images)?;
+        match self.profile.steer {
+            AcpSteer::None => Err(AgentError::Unsupported { op: "steer".into() }),
+            AcpSteer::Prompt => self.submit_blocks(&blocks, true),
+            AcpSteer::SendNow => self.submit_blocks_with_options(
+                &blocks, true, &super::TurnOptions::default(), Some(json!({"sendNow": true})),
+            ),
+            AcpSteer::Extension(method) => self.steer_extension(method, &blocks),
+        }
     }
 
     fn interrupt(&self) -> Result<(), AgentError> {
@@ -868,11 +882,11 @@ impl AcpLive {
     }
 
     fn submit_blocks(&self, blocks: &[Value], is_steer: bool) -> Result<(), AgentError> {
-        self.submit_blocks_with_options(blocks, is_steer, &super::TurnOptions::default())
+        self.submit_blocks_with_options(blocks, is_steer, &super::TurnOptions::default(), None)
     }
 
     fn submit_blocks_with_options(
-        &self, blocks: &[Value], is_steer: bool, options: &super::TurnOptions,
+        &self, blocks: &[Value], is_steer: bool, options: &super::TurnOptions, meta: Option<Value>,
     ) -> Result<(), AgentError> {
         let _gate = self.prompt_gate.lock().unwrap_or_else(|error| error.into_inner());
         let connection = self.connection_after_control();
@@ -900,9 +914,13 @@ impl AcpLive {
         if state.stopped || connection.retired.load(Ordering::Acquire) || (is_steer && state.turn.is_none()) {
             return Err(AgentError::NotRunning);
         }
+        let mut params = json!({ "sessionId": session_id, "prompt": blocks });
+        if let Some(meta) = meta {
+            params["_meta"] = meta;
+        }
         let request = connection.rpc.request_stream(
             "session/prompt",
-            json!({ "sessionId": session_id, "prompt": blocks }),
+            params,
         ).map_err(map_rpc)?;
         let turn_id = if let Some(turn) = &mut state.turn {
             turn.requests.push(request);
@@ -940,6 +958,37 @@ impl AcpLive {
             let _ = self.events.send(AgentEvent::Status { status: RunStatus::Running });
         }
         Ok(())
+    }
+
+    fn steer_extension(&self, method: &str, blocks: &[Value]) -> Result<(), AgentError> {
+        let _gate = self.prompt_gate.lock().unwrap_or_else(|error| error.into_inner());
+        let connection = self.connection_after_control();
+        let (session_id, turn_id) = {
+            let state = lock(&connection.state);
+            if state.stopped || connection.retired.load(Ordering::Acquire) || state.turn.is_none() {
+                return Err(AgentError::NotRunning);
+            }
+            (
+                state.native_id.clone().ok_or(AgentError::NotRunning)?,
+                state.turn.as_ref().ok_or(AgentError::NotRunning)?.id.clone(),
+            )
+        };
+        let result = connection.rpc.request(
+            method, json!({ "sessionId": session_id, "prompt": blocks }), SESSION_TIMEOUT,
+        ).map_err(|error| match error {
+            RpcError::Remote { code: -32601, .. } => AgentError::Unsupported { op: "steer".into() },
+            error => map_rpc(error),
+        })?;
+        match result.get("outcome").and_then(Value::as_str) {
+            Some("injected") => {
+                emit_user_prompt(&self.events, &turn_id, blocks, format!(
+                    "steer-{}", NEXT_STEER_ITEM.fetch_add(1, Ordering::Relaxed),
+                ));
+                Ok(())
+            }
+            Some("promptRequired") => Err(AgentError::NotRunning),
+            _ => Err(AgentError::Protocol { message: "invalid steering response".into() }),
+        }
     }
 }
 
@@ -1034,6 +1083,20 @@ fn finish_turn(state: &mut LiveState, events: &Sender<AgentEvent>, outcome: Opti
     let _ = events.send(AgentEvent::Status { status: RunStatus::Idle });
     if let Some(done) = turn.cancel_done {
         let _ = done.send(());
+    }
+}
+
+fn emit_user_prompt(events: &Sender<AgentEvent>, turn_id: &str, blocks: &[Value], item_id: String) {
+    let text = blocks.iter()
+        .filter(|block| block.get("type").and_then(Value::as_str) == Some("text"))
+        .filter_map(|block| block.get("text").and_then(Value::as_str))
+        .collect::<Vec<_>>().join("\n");
+    if !text.is_empty() {
+        let _ = events.send(AgentEvent::Item {
+            turn_id: turn_id.to_owned(), item_id, phase: ItemPhase::Completed,
+            kind: ItemKind::UserMessage, text: bound(&text, ITEM_TEXT_MAX_BYTES),
+            exit_code: None, outcome: None,
+        });
     }
 }
 
@@ -1176,11 +1239,15 @@ fn pump(
                         }
                     }
                     turn.outcome = Some(outcome);
-                } else if let TurnOutcome::Failed { message } = outcome {
-                    let _ = events.send(AgentEvent::Error {
-                        message: format!("割り込み送信に失敗: {message}"),
-                        fatal: false,
-                    });
+                } else {
+                    match outcome {
+                        TurnOutcome::Failed { message } => {
+                            let _ = events.send(AgentEvent::Error {
+                                message: format!("割り込み送信に失敗: {message}"), fatal: false,
+                            });
+                        }
+                        outcome => turn.outcome = Some(outcome),
+                    }
                 }
                 if turn.requests.is_empty() {
                     let report = opencode_location.as_ref().zip(native_id).map(|(location, native_id)| {
@@ -1911,7 +1978,7 @@ mod tests {
         AcpProfile {
             id: "opencode",
             program: "opencode",
-            steer,
+            steer: if steer { AcpSteer::Prompt } else { AcpSteer::None },
             resume_method: Some("session/resume"),
             images: true,
             fork: false,
@@ -2153,6 +2220,50 @@ mod tests {
             args: vec!["-u".into(), script.to_string()],
             cwd: None,
             env,
+        }
+    }
+
+    #[cfg(unix)]
+    fn launch_steering_mock(mode: &str, log: &Path) -> LaunchSpec {
+        let script = r#"
+import json, os, sys
+log = os.environ['MOCK_LOG']
+mode = os.environ['ACP_STEER_MODE']
+active = None
+def read(): return json.loads(sys.stdin.readline())
+def send(value):
+    sys.stdout.write(json.dumps({'jsonrpc':'2.0', **value}, separators=(',',':'))+'\n'); sys.stdout.flush()
+def ok(msg, result): send({'id':msg['id'], 'result':result})
+while True:
+    msg = read()
+    with open(log, 'a') as f: f.write(json.dumps(msg)+'\n')
+    method, params = msg.get('method'), msg.get('params') or {}
+    if method == 'initialize': ok(msg, {'protocolVersion':1,'agentCapabilities':{'loadSession':True,'promptCapabilities':{'image':True}},'authMethods':[]})
+    elif method == 'session/new': ok(msg, {'sessionId':'sess-steer'})
+    elif method == 'session/prompt':
+        if active is None: active = msg['id']
+        else:
+            ok({'id':active}, {'stopReason':'cancelled'})
+            ok(msg, {'stopReason':'end_turn'})
+            active = None
+    elif method == '_session/steering':
+        ok(msg, {'outcome':'promptRequired' if mode == 'required' else 'injected'})
+        if active is not None:
+            ok({'id':active}, {'stopReason':'end_turn'})
+            active = None
+    elif method == 'session/cancel':
+        if active is not None: ok({'id':active}, {'stopReason':'cancelled'}); active = None
+    elif method == 'session/close': ok(msg, {})
+    elif 'id' in msg: send({'id':msg['id'],'error':{'code':-32601,'message':'method not found'}})
+"#;
+        LaunchSpec {
+            program: "python3".into(),
+            args: vec!["-u".into(), "-c".into(), script.into()],
+            cwd: None,
+            env: vec![
+                ("MOCK_LOG".into(), log.to_string_lossy().into()),
+                ("ACP_STEER_MODE".into(), mode.into()),
+            ],
         }
     }
 
@@ -2813,5 +2924,68 @@ mod tests {
         });
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), AgentEvent::Status { status: RunStatus::Idle });
         live.stop().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mock_acp_send_now_cancels_the_first_response_but_completes_the_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("rpc.jsonl");
+        let (tx, rx) = mpsc::channel();
+        let mut profile = test_profile(false);
+        profile.steer = AcpSteer::SendNow;
+        let live = start_live_for_test(
+            launch_steering_mock("send_now", &log), sample_start("/tmp/example"),
+            "/tmp/example".into(), profile, tx,
+        ).unwrap();
+        live.send("work").unwrap();
+        live.steer("change direction").unwrap();
+        let completed = recv_until(&rx, Duration::from_secs(5), |event| matches!(event, AgentEvent::TurnCompleted { .. }));
+        assert_eq!(completed, AgentEvent::TurnCompleted {
+            turn_id: "turn-1".into(), outcome: TurnOutcome::Completed,
+        });
+        let wire: Vec<Value> = fs::read_to_string(log).unwrap().lines()
+            .map(|line| serde_json::from_str(line).unwrap()).collect();
+        let prompts: Vec<_> = wire.iter().filter(|row| row["method"] == "session/prompt").collect();
+        assert_eq!(prompts.len(), 2);
+        assert_eq!(prompts[1]["params"]["_meta"]["sendNow"], true);
+        live.stop().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mock_acp_extension_steering_injects_prompt_and_handles_prompt_required() {
+        for (mode, expected) in [("injected", Ok(())), ("required", Err(AgentError::NotRunning))] {
+            let dir = tempfile::tempdir().unwrap();
+            let log = dir.path().join("rpc.jsonl");
+            let (tx, rx) = mpsc::channel();
+            let mut profile = test_profile(false);
+            profile.steer = AcpSteer::Extension("_session/steering");
+            let live = start_live_for_test(
+                launch_steering_mock(mode, &log), sample_start("/tmp/example"),
+                "/tmp/example".into(), profile, tx,
+            ).unwrap();
+            live.send("work").unwrap();
+            assert_eq!(live.steer("continue with this").map(|_| ()), expected);
+            let mut seen = Vec::new();
+            loop {
+                let event = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                let completed = matches!(event, AgentEvent::TurnCompleted { .. });
+                seen.push(event);
+                if completed { break; }
+            }
+            assert!(seen.iter().any(|event| matches!(event,
+                AgentEvent::Item { kind: ItemKind::UserMessage, text, .. } if text == "continue with this"
+            )) == (mode == "injected"));
+            assert!(seen.iter().any(|event| matches!(event,
+                AgentEvent::TurnCompleted { outcome: TurnOutcome::Completed, .. }
+            )));
+            let wire: Vec<Value> = fs::read_to_string(log).unwrap().lines()
+                .map(|line| serde_json::from_str(line).unwrap()).collect();
+            let request = wire.iter().find(|row| row["method"] == "_session/steering").unwrap();
+            assert_eq!(request["params"]["sessionId"], "sess-steer");
+            assert_eq!(request["params"]["prompt"], json!([{"type":"text","text":"continue with this"}]));
+            live.stop().unwrap();
+        }
     }
 }
