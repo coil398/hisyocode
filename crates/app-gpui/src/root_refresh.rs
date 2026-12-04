@@ -2929,7 +2929,7 @@ mod queue_tests {
         root.list.select(0);
         root.live = LivePanel::without_refresh(Box::new(crate::live::LocalAgent::new(vec![
             Arc::new(AcpAdapter::new(AcpProfile {
-                id: "acp-test", program: "env", steer: false,
+                id: "acp-test", program: "env", steer: hisyocode_core::agent::acp::AcpSteer::None,
                 resume_method: Some("session/load"), images: false, fork: false, rate_limits: false, fixed_args: Vec::new(),
                 args: |params| vec![
                     format!("MOCK_LOG={}", params.cwd.join("wire.jsonl").display()),
