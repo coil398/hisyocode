@@ -9,7 +9,7 @@ use super::*;
 use crate::composer::{permission_description, permission_label};
 use crate::theme::{
     CONTROL_H, CONTROL_SM_H, MENU_W_MAX, MOTION_FAST, R_FULL, SP_1, SP_1_5, SP_2,
-    SP_3, SP_4, TEXT_SM, TEXT_TITLE, WIDE_W,
+    SP_3, SP_4, SP_HALF, TEXT_SM, TEXT_TITLE, WIDE_W,
 };
 use crate::ui::trigger_popover;
 
@@ -281,6 +281,8 @@ impl RootView {
                             Icon::ListOrdered, false),
                         (self.claude_auto_compact_available(), "composer.toggleAutoCompact",
                             "Claude の自動圧縮", Icon::Minimize2, self.fill.prefs.claude_auto_compact),
+                        (!self.composer_secret() && !self.composer.prompt_stashes().is_empty(),
+                            "composer.stashes", "退避した下書き", Icon::ArrowUp, false),
                         (true, "composer.toggleWysiwyg", "書式を表示", Icon::Eye, self.fill.prefs.composer_wysiwyg),
                         (true, "voice.toggle", if self.voice.recording() { "音声入力を止める" } else { "音声入力を開始" }, Icon::MessageSquare, self.voice.recording()),
                     ];
@@ -398,25 +400,89 @@ impl RootView {
                     })),
                 )
             })
-            .child(
-                crate::ui::command_icon_button(
+            .child(div().relative().flex_shrink_0()
+                .child(crate::ui::command_icon_button(
                     "stash-btn",
                     if restore_stash { Icon::ArrowUp } else { Icon::ArrowDown },
                     if restore_stash {
-                        "退避した入力を戻す"
+                        if self.composer.prompt_stashes().len() > 1 {
+                            format!("退避した下書き（{} 件）", self.composer.prompt_stashes().len())
+                        } else {
+                            "退避した入力を戻す".into()
+                        }
                     } else {
-                        "入力を退避"
+                        "入力を退避".into()
                     },
                     "composer.stash",
                     ButtonVariant::Ghost, restore_stash, true, theme,
                 )
+                .debug_selector(|| "stash-btn".into())
                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                    let _ = this.dispatch("composer.stash");
+                    if !this.composer_secret() && !this.composer_has_prompt() && this.composer.prompt_stashes().len() > 1 {
+                        this.toggle_composer_menu(ComposerMenu::Stashes);
+                    } else {
+                        let _ = this.dispatch("composer.stash");
+                    }
                     this.ensure_focus(cx).focus(window);
                     cx.notify();
-                })),
-            )
+                })))
+                .on_mouse_down(gpui::MouseButton::Right, cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| {
+                    if !this.composer_secret() && (!this.composer.prompt_stashes().is_empty() || this.composer_has_prompt()) {
+                        this.toggle_composer_menu(ComposerMenu::Stashes);
+                        cx.notify();
+                    }
+                }))
+                .when(self.composer_menu == Some(ComposerMenu::Stashes), |trigger| {
+                    trigger.child(self.composer_popover(Corner::BottomRight, self.render_stash_popover(has_prompt, theme, cx)))
+                }))
             .child(self.render_composer_send(ready, pending, theme, cx))
+    }
+
+    fn render_stash_popover(&self, has_prompt: bool, theme: Theme, cx: &mut Context<RootView>) -> gpui::Stateful<gpui::Div> {
+        let mut rows = Vec::new();
+        if has_prompt {
+            rows.push(crate::ui::menu_row("composer-stash-current", Some(Icon::ArrowDown), "今の下書きを退避", false, true, theme)
+                .flex_shrink_0()
+                .on_click(cx.listener(|root, _: &ClickEvent, window, cx| root.activate_from_button("composer.stash", window, cx))));
+        }
+        for (index, stash) in self.composer.prompt_stashes().iter().enumerate() {
+            let preview = if stash.draft.trim().is_empty() {
+                "添付のみ".to_owned()
+            } else {
+                let folded = stash.draft.lines().map(str::trim).filter(|line| !line.is_empty()).collect::<Vec<_>>().join(" ");
+                let mut chars = folded.chars();
+                let text: String = chars.by_ref().take(60).collect();
+                if chars.next().is_some() { format!("{text}…") } else { text }
+            };
+            let attachment_summary = if stash.attachments.is_empty() {
+                None
+            } else {
+                let names = stash.attachments.iter().take(2).map(|attachment| attachment.path.file_name().and_then(|name| name.to_str()).unwrap_or("添付").to_owned()).collect::<Vec<_>>();
+                let more = stash.attachments.len().saturating_sub(names.len());
+                Some(format!("添付 {} 件 · {}{}", stash.attachments.len(), names.join("、"), if more > 0 { format!("、ほか {more} 件") } else { String::new() }))
+            };
+            let item_id = format!("composer-stash-item-{index}");
+            let delete_id = format!("composer-stash-delete-{index}");
+            rows.push(crate::ui::menu_row_shell(("composer-stash-item", index), true, theme)
+                .debug_selector(move || item_id.clone())
+                .flex_shrink_0().min_w_0().gap(SP_1)
+                .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                    let _ = root.restore_composer_stash(index);
+                    cx.notify();
+                }))
+                .child(div().flex().flex_col().flex_1().min_w_0()
+                    .child(crate::theme::single_line(preview).text_size(TEXT_SM).text_color(rgb(theme.fg[0])))
+                    .when_some(attachment_summary, |row, summary| row.child(div().text_size(crate::theme::TEXT_MICRO).text_color(rgb(theme.fg[2])).child(summary))))
+                .child(icon_button(("composer-stash-delete", index), Icon::X, "削除", ButtonVariant::Ghost, false, true, theme)
+                    .debug_selector(move || delete_id.clone())
+                    .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                        root.remove_composer_stash(index);
+                        cx.notify();
+                    }))));
+        }
+        popup_surface("composer-stashes-menu", theme).debug_selector(|| "composer-stashes-menu".into())
+            .w(px(320.)).max_h(px(320.)).p(SP_1).flex().flex_col().gap(SP_HALF).overflow_y_scroll().children(rows)
     }
 
     fn render_composer_send(

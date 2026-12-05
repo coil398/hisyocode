@@ -1773,8 +1773,25 @@ impl RootView {
                 self.focus_effort_picker();
                 Ok(())
             }
-            "composer.stash" if !self.composer_secret() => self.composer.stash_prompt(),
-            "composer.restoreStash" => self.composer.restore_stash(),
+            "composer.stash" if !self.composer_secret() => {
+                self.composer.stash_prompt()?;
+                self.reset_composer_input();
+                self.persist_thread_drafts();
+                Ok(())
+            }
+            "composer.restoreStash" if !self.composer_secret() => {
+                self.composer.restore_stash()?;
+                self.reset_composer_input();
+                self.persist_thread_drafts();
+                Ok(())
+            }
+            "composer.stashes" if !self.composer_secret() => {
+                if self.composer.prompt_stashes().is_empty() && !self.composer_has_prompt() {
+                    return Err("退避した入力がありません".into());
+                }
+                self.toggle_composer_menu(ComposerMenu::Stashes);
+                Ok(())
+            }
             "composer.cite" => self.cite_current(),
             "composer.cycleSendMode" => {
                 self.composer.cycle_send_mode();
@@ -2129,6 +2146,9 @@ impl RootView {
             }
             "focus.next" => {
                 if self.apply_highlighted_completion() {
+                    return Ok(());
+                }
+                if self.apply_next_suggestion() {
                     return Ok(());
                 }
                 self.cycle_focus()
@@ -4151,7 +4171,6 @@ impl RootView {
         self.composer.set_draft("");
         self.composer.attachments.clear();
         self.composer.attachment_epoch += 1;
-        self.composer.drop_prompt_stash();
     }
 
     /// 秘密の値を聞かれている間は、送信欄を伏せ字にして下書きに残さない。
@@ -4761,6 +4780,31 @@ fn list_loading_indicator(theme: Theme) -> impl IntoElement {
 }
 
 impl RootView {
+    pub(super) fn restore_composer_stash(&mut self, index: usize) -> Result<(), String> {
+        if self.composer_secret() {
+            self.composer_menu = None;
+            return Err("秘密の入力中は退避を使えません".into());
+        }
+        self.composer.restore_stash_at(index)?;
+        self.reset_composer_input();
+        self.persist_thread_drafts();
+        self.focus_composer();
+        Ok(())
+    }
+
+    pub(super) fn remove_composer_stash(&mut self, index: usize) {
+        if self.composer_secret() {
+            self.composer_menu = None;
+            return;
+        }
+        if self.composer.remove_stash_at(index) {
+            self.persist_thread_drafts();
+            if self.composer.prompt_stashes().is_empty() {
+                self.focus_composer();
+            }
+        }
+    }
+
     pub(crate) fn ensure_focus(&mut self, cx: &mut Context<Self>) -> FocusHandle {
         self.focus_handle
             .get_or_insert_with(|| cx.focus_handle())
@@ -6792,6 +6836,22 @@ impl RootView {
         self.insert_chip(&text);
         self.palette.close();
         Ok(())
+    }
+
+    pub(super) fn suggestion_keys_active(&self) -> bool {
+        self.slash_keys_active() && !self.new_thread.open && !self.is_composing()
+            && self.composer.draft.is_empty() && !self.suggestions.is_empty()
+            && self.completion_items().is_empty()
+    }
+
+    pub(super) fn apply_next_suggestion(&mut self) -> bool {
+        if !self.suggestion_keys_active() {
+            return false;
+        }
+        let text = self.suggestions[0].clone();
+        let len = text.len();
+        self.commit_input(InputField::Composer, text, len);
+        true
     }
 
     fn report_issues(&mut self, (cwd, text): (std::path::PathBuf, String)) -> Result<(), String> {
@@ -9256,14 +9316,20 @@ impl RootView {
             .pb(crate::theme::SP_1)
             .children(self.suggestions.clone().into_iter().enumerate().map(|(index, text)| {
                 let command_index = index + 1;
-                div()
+                let mut chip = div()
                     .id(SharedString::from(format!("suggest-{index}")))
                     .occlude()
                     .px_2()
                     .rounded(crate::theme::R_SM)
                     .bg(rgb(theme.bg[2]))
-                    .text_color(rgb(theme.fg[1]))
-                    .child(SharedString::from(text))
+                    .text_color(rgb(theme.fg[1]));
+                chip = if index == 0 && self.suggestion_keys_active() {
+                    chip.child(div().flex().items_center().gap(crate::theme::SP_1)
+                        .child(SharedString::from(text)).child(crate::ui::kbd_badge("Tab", theme)))
+                } else {
+                    chip.child(SharedString::from(text))
+                };
+                chip
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.palette.query = command_index.to_string();
                         let _ = this.dispatch("prompt.use");
@@ -10817,6 +10883,8 @@ pub(crate) fn assert_displayed_transcript_find(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn cache_compaction_progress_is_active_only() {
         let mut session = session("compact-status", "圧縮", TurnStatus::Running);
@@ -10827,6 +10895,115 @@ mod tests {
         session.turns[0].status = TurnStatus::Running;
         session.turns[0].items = vec![TurnItem::Reasoning { text: "確認する".into() }];
         assert_eq!(TurnProgress::from_turn(&session.turns[0]).activity.as_ref(), "考え中…");
+    }
+
+    #[gpui::test]
+    fn suggestion_keys_insert_only_into_an_empty_existing_composer(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = root_with_slash_commands(
+                session("suggestions", "提案", TurnStatus::Completed), Vec::new(),
+            );
+            root.open_new_thread().unwrap();
+            root.focus = Focus::Composer;
+            root
+        });
+        cx.simulate_resize(size(px(960.), px(720.)));
+        cx.update(|window, cx| window.draw(cx).clear());
+        view.update(cx, |root, cx| {
+            root.new_thread.open = false;
+            root.suggestions = vec!["状況を確認".into(), "進捗を教えて".into()];
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear());
+        let composer_bounds = cx.debug_bounds("composer").unwrap();
+        let composer_input = gpui::point(composer_bounds.center().x, composer_bounds.top() + px(30.));
+        cx.simulate_click(composer_input, gpui::Modifiers::default());
+        view.read_with(cx, |root, _| {
+            assert!(root.suggestion_keys_active(), "active={} new_thread={} composing={} draft={:?} suggestions={} completions={}",
+                root.slash_keys_active(), root.new_thread.open, root.is_composing(), root.composer.draft,
+                root.suggestions.len(), root.completion_items().len());
+        });
+
+        cx.simulate_keystrokes("tab");
+        view.read_with(cx, |root, _| {
+            assert_eq!(root.composer.draft, "状況を確認");
+            assert_eq!(root.focus, Focus::Composer);
+            assert!(root.queue.threads.is_empty());
+        });
+        cx.simulate_input(" よろしく");
+        view.read_with(cx, |root, _| assert_eq!(root.composer.draft, "状況を確認 よろしく"));
+
+        cx.simulate_keystrokes("tab");
+        view.read_with(cx, |root, _| {
+            assert_eq!(root.composer.draft, "状況を確認 よろしく");
+            assert_eq!(root.focus, Focus::List);
+        });
+
+        view.update(cx, |root, cx| {
+            root.focus = Focus::Composer;
+            root.composer.set_draft("");
+            cx.notify();
+        });
+        let composer_bounds = cx.debug_bounds("composer").unwrap();
+        let composer_input = gpui::point(composer_bounds.center().x, composer_bounds.top() + px(30.));
+        cx.simulate_click(composer_input, gpui::Modifiers::default());
+        cx.simulate_keystrokes("right");
+        view.read_with(cx, |root, _| {
+            assert_eq!(root.composer.draft, "状況を確認");
+            assert_eq!(root.focus, Focus::Composer);
+        });
+        cx.simulate_input(" よろしく");
+        view.read_with(cx, |root, _| assert_eq!(root.composer.draft, "状況を確認 よろしく"));
+
+        view.update(cx, |root, cx| {
+            root.focus = Focus::Composer;
+            root.composer.set_draft("");
+            root.new_thread.open = true;
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear());
+        let composer_bounds = cx.debug_bounds("composer").unwrap();
+        let composer_input = gpui::point(composer_bounds.center().x, composer_bounds.top() + px(30.));
+        cx.simulate_click(composer_input, gpui::Modifiers::default());
+        cx.simulate_keystrokes("tab");
+        view.read_with(cx, |root, _| {
+            assert_eq!(root.suggestions.len(), 2);
+            assert!(root.composer.draft.is_empty());
+        });
+        view.update(cx, |root, cx| {
+            root.focus = Focus::Composer;
+            cx.notify();
+        });
+        let composer_bounds = cx.debug_bounds("composer").unwrap();
+        let composer_input = gpui::point(composer_bounds.center().x, composer_bounds.top() + px(30.));
+        cx.simulate_click(composer_input, gpui::Modifiers::default());
+        cx.simulate_keystrokes("right");
+        view.read_with(cx, |root, _| {
+            assert_eq!(root.suggestions.len(), 2);
+            assert!(root.composer.draft.is_empty());
+        });
+
+        view.update(cx, |root, cx| {
+            root.new_thread.open = false;
+            root.suggestions.clear();
+            root.focus = Focus::Composer;
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear());
+        let composer_bounds = cx.debug_bounds("composer").unwrap();
+        let composer_input = gpui::point(composer_bounds.center().x, composer_bounds.top() + px(30.));
+        cx.simulate_click(composer_input, gpui::Modifiers::default());
+        cx.simulate_keystrokes("tab");
+        view.read_with(cx, |root, _| assert!(root.composer.draft.is_empty()));
+        view.update(cx, |root, cx| {
+            root.focus = Focus::Composer;
+            cx.notify();
+        });
+        let composer_bounds = cx.debug_bounds("composer").unwrap();
+        let composer_input = gpui::point(composer_bounds.center().x, composer_bounds.top() + px(30.));
+        cx.simulate_click(composer_input, gpui::Modifiers::default());
+        cx.simulate_keystrokes("right");
+        view.read_with(cx, |root, _| assert!(root.composer.draft.is_empty()));
     }
 
     #[gpui::test]
@@ -13553,7 +13730,6 @@ mod tests {
         assert_eq!(root.active_login_terminal.as_deref(), Some(key));
     }
 
-    use super::*;
     use hisyocode_core::session::{
         AgentKind, ModelSelection, Session, SessionId, TokenUsage, Turn, TurnItem, TurnStatus,
     };
@@ -14827,6 +15003,8 @@ mod tests {
 
     #[gpui::test]
     fn skipping_a_secret_question_clears_the_typed_value(cx: &mut gpui::TestAppContext) {
+        let home = tempfile::tempdir().unwrap();
+        let home_path = home.path().to_path_buf();
         let adapter = QuestionAdapter(RecordedAnswers::default(), true);
         let (view, cx) = cx.add_window_view(move |_, _| {
             let mut live = LivePanel::new(Box::new(crate::live::LocalAgent::new(vec![Arc::new(adapter)])));
@@ -14840,14 +15018,48 @@ mod tests {
             let mut root = RootView::with_sessions(vec![session(&id.0, "質問", TurnStatus::WaitingApproval)]);
             root.live = live;
             root.list.select(0);
+            root.start_draft_store(&home_path);
+            root.composer.set_prompt_stashes(vec![
+                PromptStash { draft: "保存した下書き A".into(), attachments: Vec::new() },
+                PromptStash { draft: "保存した下書き B".into(), attachments: Vec::new() },
+            ]);
+            root.persist_thread_drafts();
             root
         });
+        cx.simulate_resize(size(px(960.), px(700.)));
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        let stash_button = cx.debug_bounds("stash-btn").expect("退避ボタン");
+        cx.simulate_click(stash_button.center(), gpui::Modifiers::default());
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        view.read_with(cx, |root, _| {
+            assert!(root.composer_secret());
+            assert!(root.composer_menu.is_none());
+            assert_eq!(root.composer.prompt_stashes().len(), 2);
+        });
+        let actions = cx.debug_bounds("composer-actions").expect("入力欄の操作");
+        cx.simulate_click(actions.center(), gpui::Modifiers::default());
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        assert!(cx.debug_bounds("composer-actions-menu").is_some());
+        assert!(cx.debug_bounds("composer.stashes").is_none());
         view.update(cx, |root, _| {
             assert!(root.composer_secret());
+            root.composer_menu = Some(ComposerMenu::Stashes);
+            assert_eq!(root.restore_composer_stash(0), Err("秘密の入力中は退避を使えません".into()));
+            assert!(root.composer_menu.is_none());
+            root.composer_menu = Some(ComposerMenu::Stashes);
+            root.remove_composer_stash(0);
+            assert!(root.composer_menu.is_none());
+            assert_eq!(root.composer.prompt_stashes().len(), 2);
             root.composer.set_draft("sk-secret-value");
             root.decide_current_approval("deny").unwrap();
             assert!(root.composer.draft.is_empty());
+            assert_eq!(root.composer.prompt_stashes().len(), 2);
+            drop(root.take_draft_flush());
         });
+        let saved: Vec<serde_json::Value> = serde_json::from_slice(
+            &std::fs::read(home.path().join(".hisyocode/prompt-stashes.json")).unwrap(),
+        ).unwrap();
+        assert_eq!(saved.len(), 2);
     }
 
     #[gpui::test]
@@ -15748,6 +15960,72 @@ mod tests {
             let items = root.queue.list(&key);
             assert_eq!(items.len(), 2);
             assert_eq!(items[1].text, "あとで見る（改）");
+        });
+    }
+
+    #[gpui::test]
+    fn composer_stash_menu_restores_swaps_and_deletes_items(cx: &mut gpui::TestAppContext) {
+        let home = tempfile::tempdir().unwrap();
+        let attachment_path = home.path().join("note.txt");
+        std::fs::write(&attachment_path, "添付内容").unwrap();
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(vec![session("stash-menu", "退避", TurnStatus::Completed)]);
+            root.list.select(0);
+            root.focus = Focus::Composer;
+            root.composer.set_draft("一つ目の本文");
+            root.composer.attach(&attachment_path).unwrap();
+            root.dispatch("composer.stash").unwrap();
+            root.composer.set_draft("二つ目の本文");
+            root.composer.attach(&attachment_path).unwrap();
+            root.dispatch("composer.stash").unwrap();
+            root
+        });
+        let draw = |cx: &mut gpui::VisualTestContext| cx.update(|window, cx| window.draw(cx).clear());
+        cx.simulate_resize(size(px(960.), px(640.)));
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        let stash_button = cx.debug_bounds("stash-btn").unwrap();
+        cx.simulate_click(stash_button.center(), gpui::Modifiers::default());
+        draw(cx);
+        assert!(cx.debug_bounds("composer-stashes-menu").is_some());
+        let second_item = cx.debug_bounds("composer-stash-item-1").unwrap();
+        cx.simulate_click(second_item.center(), gpui::Modifiers::default());
+        draw(cx);
+        view.read_with(cx, |root, _| {
+            assert_eq!(root.composer.draft, "一つ目の本文");
+            assert_eq!(root.composer.attachments[0].path, attachment_path);
+            assert_eq!(root.composer.prompt_stashes().len(), 1);
+        });
+
+        view.update(cx, |root, cx| {
+            root.composer.set_draft("いま編集中");
+            root.dispatch("composer.stash").unwrap();
+            root.composer.set_draft("別の編集中");
+            root.dispatch("composer.stashes").unwrap();
+            cx.notify();
+        });
+        draw(cx);
+        let second_item = cx.debug_bounds("composer-stash-item-1").unwrap();
+        cx.simulate_click(second_item.center(), gpui::Modifiers::default());
+        draw(cx);
+        view.read_with(cx, |root, _| {
+            assert_eq!(root.composer.draft, "二つ目の本文");
+            assert_eq!(root.composer.prompt_stashes()[0].draft, "別の編集中");
+            assert_eq!(root.composer.prompt_stashes()[1].draft, "いま編集中");
+        });
+
+        view.update(cx, |root, cx| {
+            root.composer.set_draft("");
+            root.composer.attachments.clear();
+            root.dispatch("composer.stashes").unwrap();
+            cx.notify();
+        });
+        draw(cx);
+        let delete = cx.debug_bounds("composer-stash-delete-0").unwrap();
+        cx.simulate_click(delete.center(), gpui::Modifiers::default());
+        draw(cx);
+        view.read_with(cx, |root, _| {
+            assert_eq!(root.composer.prompt_stashes().len(), 1);
+            assert_eq!(root.composer.prompt_stashes()[0].draft, "いま編集中");
         });
     }
 

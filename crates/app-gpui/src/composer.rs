@@ -9,6 +9,7 @@ use crate::theme::Theme;
 use hisyocode_core::session::{PermissionMode, ReasoningEffort};
 
 const HISTORY_CAP: usize = 50;
+const MAX_PROMPT_STASHES: usize = 20;
 const ATTACH_MAX_BYTES: u64 = 10 * 1024 * 1024;
 /// これ以上の貼り付けは入力欄に入れず、ファイルにして添える。
 const LONG_PASTE_CHARS: usize = 2000;
@@ -125,7 +126,7 @@ pub struct Composer {
     history: Vec<String>,
     history_index: Option<usize>,
     stash: Option<String>,
-    prompt_stash: Option<PromptStash>,
+    prompt_stashes: Vec<PromptStash>,
     pub(crate) attachment_epoch: u64,
     pub(super) top: std::rc::Rc<std::cell::Cell<Option<gpui::Pixels>>>,
     pub(super) notice_top: std::rc::Rc<std::cell::Cell<Option<gpui::Pixels>>>,
@@ -146,7 +147,7 @@ impl Default for Composer {
             history: Vec::new(),
             history_index: None,
             stash: None,
-            prompt_stash: None,
+            prompt_stashes: Vec::new(),
             attachment_epoch: 0,
             top: Default::default(),
             notice_top: Default::default(),
@@ -429,12 +430,21 @@ impl Composer {
         }
     }
 
-    pub fn drop_prompt_stash(&mut self) {
-        self.prompt_stash = None;
+    pub fn has_prompt_stash(&self) -> bool {
+        !self.prompt_stashes.is_empty()
     }
 
-    pub fn has_prompt_stash(&self) -> bool {
-        self.prompt_stash.is_some()
+    pub fn prompt_stashes(&self) -> &[PromptStash] {
+        &self.prompt_stashes
+    }
+
+    pub fn take_prompt_stashes(&mut self) -> Vec<PromptStash> {
+        std::mem::take(&mut self.prompt_stashes)
+    }
+
+    pub fn set_prompt_stashes(&mut self, mut stashes: Vec<PromptStash>) {
+        stashes.truncate(MAX_PROMPT_STASHES);
+        self.prompt_stashes = stashes;
     }
 
     /// 入力中の文を退避して空にする。空で退避があるときは戻す。
@@ -443,10 +453,11 @@ impl Composer {
         if !has_draft {
             return self.restore_stash();
         }
-        self.prompt_stash = Some(PromptStash {
+        self.prompt_stashes.insert(0, PromptStash {
             draft: self.draft.clone(),
             attachments: self.attachments.clone(),
         });
+        self.prompt_stashes.truncate(MAX_PROMPT_STASHES);
         self.draft.clear();
         self.attachments.clear();
         self.attachment_epoch += 1;
@@ -473,20 +484,35 @@ impl Composer {
     }
 
     pub fn restore_stash(&mut self) -> Result<(), String> {
-        let Some(stashed) = self.prompt_stash.take() else {
+        self.restore_stash_at(0)
+    }
+
+    pub fn restore_stash_at(&mut self, index: usize) -> Result<(), String> {
+        if index >= self.prompt_stashes.len() {
             return Err("退避した入力がありません".into());
-        };
+        }
+        let stashed = self.prompt_stashes.remove(index);
         if !self.draft.trim().is_empty() || !self.attachments.is_empty() {
-            self.prompt_stash = Some(PromptStash {
+            self.prompt_stashes.insert(0, PromptStash {
                 draft: self.draft.clone(),
                 attachments: self.attachments.clone(),
             });
+            self.prompt_stashes.truncate(MAX_PROMPT_STASHES);
         }
         self.draft = stashed.draft;
         self.attachments = stashed.attachments;
         self.attachment_epoch += 1;
         self.history_index = None;
         Ok(())
+    }
+
+    pub fn remove_stash_at(&mut self, index: usize) -> bool {
+        if index < self.prompt_stashes.len() {
+            self.prompt_stashes.remove(index);
+            true
+        } else {
+            false
+        }
     }
 
     pub fn cite(&mut self, text: &str) {
@@ -885,7 +911,36 @@ mod tests {
         composer.set_draft("別の文");
         composer.restore_stash().unwrap();
         assert_eq!(composer.draft, "新しい");
-        assert_eq!(composer.prompt_stash.as_ref().map(|item| item.draft.as_str()), Some("別の文"));
+        assert_eq!(composer.prompt_stashes()[0].draft, "別の文");
+    }
+
+    #[test]
+    fn stashes_restore_by_index_swap_and_remove() {
+        let mut composer = Composer::new();
+        composer.set_draft("一つ目");
+        composer.stash_prompt().unwrap();
+        composer.set_draft("二つ目");
+        composer.stash_prompt().unwrap();
+        composer.set_draft("現在");
+        composer.restore_stash_at(1).unwrap();
+        assert_eq!(composer.draft, "一つ目");
+        assert_eq!(composer.prompt_stashes()[0].draft, "現在");
+        assert_eq!(composer.prompt_stashes()[1].draft, "二つ目");
+        assert!(composer.remove_stash_at(1));
+        assert!(!composer.remove_stash_at(9));
+        assert_eq!(composer.prompt_stashes().len(), 1);
+    }
+
+    #[test]
+    fn prompt_stashes_are_limited_to_twenty() {
+        let mut composer = Composer::new();
+        for index in 0..25 {
+            composer.set_draft(format!("下書き {index}"));
+            composer.stash_prompt().unwrap();
+        }
+        assert_eq!(composer.prompt_stashes().len(), 20);
+        assert_eq!(composer.prompt_stashes()[0].draft, "下書き 24");
+        assert_eq!(composer.prompt_stashes()[19].draft, "下書き 5");
     }
 
     #[test]

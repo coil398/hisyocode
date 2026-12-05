@@ -36,6 +36,7 @@ pub(super) enum ComposerMenu {
     Folder,
     WorkspaceFolders,
     Location,
+    Stashes,
 }
 
 #[derive(Default)]
@@ -2020,6 +2021,7 @@ impl RootView {
             // 下書きはスレッドごとに入れ替えるので、ここでは設定だけを戻す。
             previous.set_draft(std::mem::take(&mut self.composer.draft));
             previous.attachments = std::mem::take(&mut self.composer.attachments);
+            previous.set_prompt_stashes(self.composer.take_prompt_stashes());
             self.composer = previous;
         }
         self.new_thread.open = false;
@@ -3637,10 +3639,13 @@ mod tests {
         root.handle_key("ctrl-n").unwrap();
         assert!(root.displayed_key().is_none());
         assert!(root.composer.draft.is_empty());
+        root.composer.set_draft("新規の退避");
+        root.dispatch("composer.stash").unwrap();
         root.type_text("新規の下書き");
         root.handle_key("escape").unwrap();
         assert_eq!(root.displayed_key(), previous);
         assert_eq!(root.composer.draft, "前の下書き");
+        assert_eq!(root.composer.prompt_stashes()[0].draft, "新規の退避");
     }
 
     #[test]

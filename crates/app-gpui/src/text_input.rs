@@ -2271,6 +2271,10 @@ impl RootView {
                 && (*field != InputField::Composer || self.focus == Focus::Composer
                     || matches!(stroke, "ctrl-v" | "cmd-v"))
         }) else { return false };
+        if field == InputField::Composer && stroke == "right" && self.apply_next_suggestion() {
+            cx.notify();
+            return true;
+        }
         if context_key {
             let (text, selection, _) = self.current_input(field);
             if let Some(input) = self.text_input.painted.as_ref().filter(|input| input.field == field && input.text.as_ref() == text) {

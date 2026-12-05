@@ -277,6 +277,7 @@ pub fn commands() -> &'static [(&'static str, &'static str)] {
         ("find.prev", "前の一致"),
         ("composer.stash", "入力を退避"),
         ("composer.restoreStash", "退避した入力を戻す"),
+        ("composer.stashes", "退避した下書き一覧"),
         ("composer.cite", "選択中の発言を引用"),
         ("composer.cycleSendMode", "送信方法を切り替え"),
         ("composer.sendAndNew", "送って新規スレッド"),

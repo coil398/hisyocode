@@ -40,9 +40,20 @@ struct SavedDraft {
 }
 
 type DraftFile = BTreeMap<String, SavedDraft>;
+type StashFile = Vec<SavedDraft>;
+
+#[derive(Clone)]
+struct DraftSave {
+    drafts: DraftFile,
+    stashes: StashFile,
+}
 
 fn drafts_path(home: &Path) -> PathBuf {
     home.join(".hisyocode").join("drafts.json")
+}
+
+fn stashes_path(home: &Path) -> PathBuf {
+    home.join(".hisyocode").join("prompt-stashes.json")
 }
 
 fn load_drafts(home: &Path) -> DraftFile {
@@ -57,6 +68,21 @@ fn save_drafts(home: &Path, drafts: &DraftFile) -> Result<(), String> {
     let dir = dest.parent().ok_or_else(|| "保存先がありません".to_string())?;
     hisyocode_core::events::ensure_dir(dir).map_err(str::to_owned)?;
     let bytes = serde_json::to_vec_pretty(drafts).map_err(|e| e.to_string())?;
+    hisyocode_core::events::save_atomic(dir, &dest, &bytes).map_err(str::to_owned)
+}
+
+fn load_stashes(home: &Path) -> StashFile {
+    std::fs::read_to_string(stashes_path(home))
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn save_stashes(home: &Path, stashes: &StashFile) -> Result<(), String> {
+    let dest = stashes_path(home);
+    let dir = dest.parent().ok_or_else(|| "保存先がありません".to_string())?;
+    hisyocode_core::events::ensure_dir(dir).map_err(str::to_owned)?;
+    let bytes = serde_json::to_vec_pretty(stashes).map_err(|e| e.to_string())?;
     hisyocode_core::events::save_atomic(dir, &dest, &bytes).map_err(str::to_owned)
 }
 
@@ -84,22 +110,31 @@ fn prompt_stash(saved: SavedDraft) -> PromptStash {
 
 /// 下書きを書き出す専用スレッド。打鍵ごとに最新だけを書く。
 struct DraftWriter {
-    sender: Option<mpsc::Sender<DraftFile>>,
+    sender: Option<mpsc::Sender<DraftSave>>,
     worker: Option<std::thread::JoinHandle<()>>,
 }
 
 impl DraftWriter {
-    fn start(home: PathBuf) -> Self {
-        let (sender, receiver) = mpsc::channel::<DraftFile>();
+    fn start(home: PathBuf, mut written: DraftSave) -> Self {
+        let (sender, receiver) = mpsc::channel::<DraftSave>();
         let worker = std::thread::Builder::new()
             .name("draft-writer".into())
             .spawn(move || {
-                while let Ok(mut drafts) = receiver.recv() {
+                while let Ok(mut save) = receiver.recv() {
                     while let Ok(newer) = receiver.try_recv() {
-                        drafts = newer;
+                        save = newer;
                     }
-                    if let Err(error) = save_drafts(&home, &drafts) {
-                        hisyocode_core::dlog::err("drafts.save", &error);
+                    if save.drafts != written.drafts {
+                        if let Err(error) = save_drafts(&home, &save.drafts) {
+                            hisyocode_core::dlog::err("drafts.save", &error);
+                        }
+                        written.drafts = save.drafts;
+                    }
+                    if save.stashes != written.stashes {
+                        if let Err(error) = save_stashes(&home, &save.stashes) {
+                            hisyocode_core::dlog::err("prompt_stashes.save", &error);
+                        }
+                        written.stashes = save.stashes;
                     }
                 }
             })
@@ -124,6 +159,7 @@ pub(crate) struct ThreadDrafts {
     saved: BTreeMap<DraftSlot, PromptStash>,
     writer: Option<DraftWriter>,
     written: DraftFile,
+    written_stashes: StashFile,
 }
 
 /// アプリを閉じるときに書き残しを待つための持ち手。
@@ -140,12 +176,16 @@ impl RootView {
     /// 前回の下書きを読み戻し、以後は変わるたびにディスクへ書く。
     pub(super) fn start_draft_store(&mut self, home: &Path) {
         let file = load_drafts(home);
+        let stashes = load_stashes(home);
+        self.composer.set_prompt_stashes(stashes.iter().cloned().map(prompt_stash)
+            .filter(|stash| !stash.draft.trim().is_empty() || !stash.attachments.is_empty()).collect());
         for (raw, saved) in file.clone() {
             let Some(slot) = DraftSlot::from_file_key(&raw) else { continue };
             self.thread_drafts.saved.entry(slot).or_insert_with(|| prompt_stash(saved));
         }
-        self.thread_drafts.written = file;
-        self.thread_drafts.writer = Some(DraftWriter::start(home.to_path_buf()));
+        self.thread_drafts.written = file.clone();
+        self.thread_drafts.written_stashes = stashes.clone();
+        self.thread_drafts.writer = Some(DraftWriter::start(home.to_path_buf(), DraftSave { drafts: file, stashes }));
         if self.thread_drafts.owner.is_none() {
             if let Some(slot) = self.displayed_draft_slot() {
                 self.take_first_owner(slot);
@@ -180,13 +220,15 @@ impl RootView {
                 }
             }
         }
-        if file == self.thread_drafts.written {
+        let stashes: StashFile = self.composer.prompt_stashes().iter().filter_map(saved_draft).collect();
+        if file == self.thread_drafts.written && stashes == self.thread_drafts.written_stashes {
             return;
         }
         if let Some(sender) = &writer.sender {
-            let _ = sender.send(file.clone());
+            let _ = sender.send(DraftSave { drafts: file.clone(), stashes: stashes.clone() });
         }
         self.thread_drafts.written = file;
+        self.thread_drafts.written_stashes = stashes;
     }
 
     /// 持ち主が決まっていない送信欄を初めて持たせる。空なら保存してあった下書きを出す。
@@ -278,6 +320,44 @@ mod tests {
         restored.composer.set_draft("");
         drop(restored.take_draft_flush());
         assert!(!load_drafts(home.path()).contains_key("fresh"));
+    }
+
+    #[test]
+    fn prompt_stashes_survive_a_restart_with_attachments() {
+        let home = tempfile::tempdir().unwrap();
+        let attachment = home.path().join("note.txt");
+        std::fs::write(&attachment, "添付").unwrap();
+        let mut root = RootView::with_sessions(Vec::new());
+        root.start_draft_store(home.path());
+        root.composer.set_draft("一つ目");
+        root.composer.attach(&attachment).unwrap();
+        root.composer.stash_prompt().unwrap();
+        root.composer.set_draft("二つ目");
+        root.composer.stash_prompt().unwrap();
+        root.persist_thread_drafts();
+        drop(root.take_draft_flush());
+
+        let mut restored = RootView::with_sessions(Vec::new());
+        restored.start_draft_store(home.path());
+        assert_eq!(restored.composer.prompt_stashes().len(), 2);
+        assert_eq!(restored.composer.prompt_stashes()[0].draft, "二つ目");
+        assert_eq!(restored.composer.prompt_stashes()[1].draft, "一つ目");
+        assert_eq!(restored.composer.prompt_stashes()[1].attachments[0].path, attachment);
+        drop(restored.take_draft_flush());
+    }
+
+    #[test]
+    fn missing_attachment_only_stash_is_removed_when_loading() {
+        let home = tempfile::tempdir().unwrap();
+        let path = stashes_path(home.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, r#"[{"text":"","attachments":["/missing/attachment.txt"]}]"#).unwrap();
+        let mut root = RootView::with_sessions(Vec::new());
+        root.start_draft_store(home.path());
+        assert!(root.composer.prompt_stashes().is_empty());
+        root.persist_thread_drafts();
+        drop(root.take_draft_flush());
+        assert_eq!(load_stashes(home.path()), Vec::new());
     }
 
     #[test]
