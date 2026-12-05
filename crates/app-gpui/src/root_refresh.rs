@@ -83,7 +83,7 @@ pub(super) struct RefreshState {
     window: Range<usize>,
     window_follows_tail: bool,
     history_selected: bool,
-    palette_history: Option<(u64, u64)>,
+    palette_history: Option<(u64, u64, u64)>,
     prices: Arc<Mutex<crate::usage_pricing::PriceMemo>>,
     remote_prices: Arc<Mutex<crate::usage_pricing::PriceMemo>>,
     remote_price_busy: bool,
@@ -730,28 +730,29 @@ impl RootView {
         if !self.palette.open || self.palette.argument.is_some() {
             return;
         }
-        if self.refresh.palette_history.is_some_and(|(generation, revision)|
-            generation == self.palette.generation && revision != self.refresh.revision)
+        if self.refresh.palette_history.is_some_and(|(generation, revision, unread_revision)|
+            generation == self.palette.generation && (revision != self.refresh.revision || unread_revision != self.unread.revision))
         {
             self.palette.invalidate_search();
         }
         let generation = self.palette.generation;
         let revision = self.refresh.revision;
-        if self.refresh.palette_history == Some((generation, revision)) {
+        let unread_revision = self.unread.revision;
+        if self.refresh.palette_history == Some((generation, revision, unread_revision)) {
             return;
         }
-        self.refresh.palette_history = Some((generation, revision));
+        self.refresh.palette_history = Some((generation, revision, unread_revision));
         let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.palette.cancelled = Some(cancelled.clone());
         self.palette.job = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(std::time::Duration::from_millis(40)).await;
-            let Ok(Some((query, threads_only, sessions, now_ms, store, home, shortcut_focus))) = this.update(cx, |root, _| {
-                if !root.palette.open || root.palette.generation != generation || root.refresh.revision != revision {
+            let Ok(Some((query, threads_only, sessions, now_ms, store, unread, home, shortcut_focus))) = this.update(cx, |root, _| {
+                if !root.palette.open || root.palette.generation != generation || root.refresh.revision != revision || root.unread.revision != unread_revision {
                     return None;
                 }
                 Some((
                     root.palette.query.clone(), root.palette.threads_only, root.list.sessions.clone(),
-                    root.sidebar.now_ms, root.sidebar.store.clone(),
+                    root.sidebar.now_ms, root.sidebar.store.clone(), root.unread.threads().clone(),
                     root.owned_history_home().filter(|_| !root.palette.query.trim().is_empty()).map(Path::to_owned),
                     root.palette.shortcut_focus,
                 ))
@@ -759,12 +760,12 @@ impl RootView {
             let archived = home.is_some();
             let worker = cx.background_executor().clone();
             let (items, shortcuts, inputs) = worker.spawn(async move {
-                let mut items = crate::palette::collect_with(&query, &sessions, now_ms, Some(&store), |_| None);
+                let mut items = crate::palette::collect_with_unread_state(&query, &sessions, now_ms, Some(&store), &unread, |_| None);
                 if threads_only {
                     items.retain(|item| item.thread_key.is_some());
                 }
                 let shortcuts = shortcut_focus.map(keys::shortcut_labels);
-                (items, shortcuts, (query, sessions, store, home))
+                (items, shortcuts, (query, sessions, store, unread, home))
             }).await;
             let applied = this.update(cx, |root, cx| {
                 if root.refresh.revision == revision && root.palette.apply(generation, items) {
@@ -782,11 +783,11 @@ impl RootView {
             if !archived || !applied {
                 return;
             }
-            let (query, sessions, store, home) = inputs;
+            let (query, sessions, store, unread, home) = inputs;
             let items = worker.spawn(async move {
                 let _span = hisyocode_core::dlog::slow("palette.history");
                 let home = home.expect("archived palette search has a home");
-                let mut items = crate::palette::collect_with(&query, &sessions, now_ms, Some(&store), |session| {
+                let mut items = crate::palette::collect_with_unread_state(&query, &sessions, now_ms, Some(&store), &unread, |session| {
                     if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
                         return None;
                     }

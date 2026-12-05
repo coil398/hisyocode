@@ -1,4 +1,5 @@
 use super::plugin_host::NativePlugin;
+use std::collections::BTreeSet;
 use super::sidebar_reorder::{drag_handle, reorder_target, SidebarItem};
 use super::{
     disclosure_icon, dispatch_icon_button, input_field, Focus, InputField, RootView, Theme,
@@ -15,6 +16,7 @@ use hisyocode_core::hermes::{
 use hisyocode_core::session::Session;
 use hisyocode_core::sidebar_plugins::SidebarBlock;
 use hisyocode_core::threads::ThreadKey;
+use hisyocode_core::notify::Kind;
 
 const ID: &str = "hermes";
 const LOGO: ProviderAsset = ProviderAsset {
@@ -118,6 +120,7 @@ pub(crate) struct HermesPanel {
     create_selection: Option<(Option<ThreadKey>, u64)>,
     pub(super) approval_answer_pending: bool,
     answers: Vec<String>,
+    completed_pushed: BTreeSet<String>,
 }
 
 struct HermesTranscript {
@@ -212,6 +215,13 @@ impl HermesPanel {
         self.rows.iter().map(|row| hermes_key(&row.id))
     }
 
+    pub(super) fn waiting_keys(&self) -> Vec<hisyocode_core::threads::ThreadKey> {
+        let visible = hermes::filter_rows(&self.rows, &self.config.source_filter);
+        let mut ids: Vec<_> = visible.iter().filter(|row| row.waiting).map(|row| row.id.clone()).collect();
+        ids.sort();
+        ids.into_iter().map(|id| hermes_key(&id)).collect()
+    }
+
     pub(super) fn title(&self, id: &str) -> &str {
         self.row(id).map_or("Hermes", |row| row.title.as_str())
     }
@@ -291,6 +301,24 @@ impl HermesPanel {
                 Some(ApprovalKind::UserInput { .. })
             )
     }
+}
+
+fn terminal_activity(kind: hisyocode_core::notify::Kind) -> bool {
+    matches!(kind, hisyocode_core::notify::Kind::Completed | hisyocode_core::notify::Kind::Approval
+        | hisyocode_core::notify::Kind::Question | hisyocode_core::notify::Kind::Failed)
+}
+
+fn listing_completion(
+    row: &SessionRow, old: Option<&SessionRow>,
+    completed_pushed: &mut BTreeSet<String>, pushed_terminal: &BTreeSet<String>,
+) -> bool {
+    if row.running {
+        completed_pushed.remove(&row.id);
+        return false;
+    }
+    old.is_some_and(|old| old.running)
+        && !completed_pushed.remove(&row.id)
+        && !pushed_terminal.contains(&row.id)
 }
 
 struct HermesInputSpec<'a> {
@@ -493,6 +521,10 @@ impl RootView {
         }
         let mut refresh_metadata = false;
         let mut activity = Vec::new();
+        let pushed_terminal: BTreeSet<String> = updates.iter().filter_map(|update| match update {
+            Update::Activity { id, activity } if terminal_activity(activity.kind) => Some(id.clone()),
+            _ => None,
+        }).collect();
         for update in updates {
             match update {
                 Update::Status(status) => {
@@ -509,18 +541,28 @@ impl RootView {
                     let previous: std::collections::HashMap<_, _> = self.hermes.rows.iter()
                         .map(|row| (row.id.as_str(), row)).collect();
                     let changes = rows.iter().filter_map(|row| {
+                        let key = hermes_key(&row.id);
+                        if row.running { self.hermes.completed_pushed.remove(&row.id); }
+                        if pushed_terminal.contains(&row.id) { return None; }
                         let old = previous.get(row.id.as_str());
+                        let completed = !row.running && old.is_some_and(|old| old.running)
+                            && listing_completion(row, old.copied(), &mut self.hermes.completed_pushed, &pushed_terminal);
                         let transition = old.is_some_and(|old| {
-                            row.waiting && !old.waiting || !row.running && old.running
+                            row.waiting && !old.waiting || completed
                         });
                         let committed = row.waiting || !row.running;
                         if !transition && (!committed || old.is_some_and(|old| row.activity <= old.activity)) {
                             return None;
                         }
-                        let kind = if row.waiting { Kind::Approval } else { Kind::Completed };
+                        let question = self.hermes.detail.as_ref()
+                            .filter(|detail| detail.session.id.0 == row.id)
+                            .and_then(|detail| detail.prompt.as_ref())
+                            .is_some_and(|prompt| matches!(prompt.request(0).kind, ApprovalKind::UserInput { .. }));
+                        let kind = if row.waiting && question { Kind::Question }
+                            else if row.waiting { Kind::Approval } else { Kind::Completed };
                         let at = if transition { super::unread::now_ms() } else { row.activity };
                         let marker = (at != 0).then_some(Activity { at, seq: 0, kind });
-                        Some((hermes_key(&row.id), marker, row.title.clone()))
+                        Some((key, marker, row.title.clone()))
                     }).collect::<Vec<_>>();
                     // Gateway push events have richer completion and failure information.
                     self.observe_thread_activity(std::mem::take(&mut activity), false, cx);
@@ -532,6 +574,7 @@ impl RootView {
                     refresh_metadata = true;
                 }
                 Update::Activity { id, activity: marker } => {
+                    if marker.kind == Kind::Completed { self.hermes.completed_pushed.insert(id.clone()); }
                     let title = self.hermes.row(&id).map_or_else(|| "Hermes".to_owned(), |row| row.title.clone());
                     activity.push((hermes_key(&id), Some(marker), title));
                 }
@@ -1768,6 +1811,31 @@ impl RootView {
         if self.hermes.create_selection.take() == Some((self.displayed_key(), self.selection_revision)) {
             self.last_error = self.select_hermes(id, Some(generation)).err();
         }
+    }
+}
+
+#[cfg(test)]
+mod completion_dedup_tests {
+    use super::*;
+
+    fn row(running: bool) -> SessionRow {
+        SessionRow { id: "s".into(), title: "s".into(), source: "gui".into(), activity: 1,
+            running, waiting: false, tool_activity: None, model: None }
+    }
+
+    #[test]
+    fn push_and_listing_deduplicate_per_turn_and_reset_for_next_turn() {
+        let mut completed_pushed = BTreeSet::from(["s".to_owned()]);
+        let pushed_terminal = BTreeSet::from(["s".to_owned()]);
+        assert!(pushed_terminal.contains("s"));
+        assert!(!completed_pushed.is_empty());
+        let empty = BTreeSet::new();
+        assert!(!listing_completion(&row(false), Some(&row(true)), &mut completed_pushed, &empty));
+        assert!(completed_pushed.is_empty());
+
+        listing_completion(&row(true), Some(&row(false)), &mut completed_pushed, &empty);
+        assert!(completed_pushed.is_empty());
+        assert!(listing_completion(&row(false), Some(&row(true)), &mut completed_pushed, &empty));
     }
 }
 

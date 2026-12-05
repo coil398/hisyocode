@@ -630,7 +630,7 @@ fn sound_for(kind: &str) -> Option<String> {
         "none" => None,
         "" => Some(
             match kind {
-                "permit" => "Glass",
+                "permit" | "question" => "Glass",
                 "error" => "Basso",
                 "whip" => "Purr",
                 "update" => "Submarine",

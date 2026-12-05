@@ -1,6 +1,6 @@
 //! コマンドパレット。コマンドとスレッド検索を同じ入力で絞る。
 
-use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+use std::{collections::BTreeSet, sync::{Arc, atomic::{AtomicBool, Ordering}}};
 
 use gpui::prelude::*;
 use gpui::{ClickEvent, Context, div, px, rgb};
@@ -231,6 +231,9 @@ pub fn commands() -> &'static [(&'static str, &'static str)] {
         ("remote.unlink", "他の PC を外す"),
         ("thread.prev", "前のスレッド"),
         ("thread.next", "次のスレッド"),
+        ("thread.nextAttention", "次の要対応へ移る"),
+        ("sidebar.unreadOnly", "未読だけを表示"),
+        ("thread.markAllRead", "すべて既読にする"),
         ("thread.back", "直前に見たスレッドへ戻る"),
         ("thread.forward", "見た順に進む"),
         ("thread.renameInline", "一覧で名前を書き換える"),
@@ -584,6 +587,20 @@ pub(crate) fn collect_with(
     query: &str, sessions: &[Session], now_ms: u64, store: Option<&MetaStore>,
     load: impl Fn(&Session) -> Option<Session>,
 ) -> Vec<PaletteItem> {
+    collect_with_unread(query, sessions, now_ms, store, BTreeSet::new(), load)
+}
+
+pub(crate) fn collect_with_unread_state(query: &str, sessions: &[Session], now_ms: u64,
+    store: Option<&MetaStore>, unread: &BTreeSet<ThreadKey>, load: impl Fn(&Session) -> Option<Session>,
+) -> Vec<PaletteItem> {
+    collect_with_unread(query, sessions, now_ms, store, unread.clone(), load)
+}
+
+fn collect_with_unread(
+    query: &str, sessions: &[Session], now_ms: u64, store: Option<&MetaStore>,
+    unread_keys: BTreeSet<ThreadKey>,
+    load: impl Fn(&Session) -> Option<Session>,
+) -> Vec<PaletteItem> {
     let _span = hisyocode_core::dlog::slow("palette.search");
     let needle = query.trim().to_lowercase();
     for (command, label) in [("remote.link", "他の PC をつなぐ"), ("remote.unlink", "他の PC を外す")] {
@@ -642,7 +659,7 @@ pub(crate) fn collect_with(
             }));
         }
     } else {
-        let status_filter = matches!(needle.as_str(), "要対応" | "実行中" | "完了").then_some(needle.as_str());
+        let status_filter = matches!(needle.as_str(), "要対応" | "実行中" | "完了" | "未読").then_some(needle.as_str());
         let results = search::search_in_with(sessions, &Query::parse(query), &Recents::default(), now_ms, store, load);
         let by_id = sessions_by_key.iter().filter(|(key, session)| {
             match_rank(&key.0, &needle).is_some()
@@ -657,8 +674,11 @@ pub(crate) fn collect_with(
             if !seen.insert(key.clone()) {
                 return None;
             }
+            if status_filter == Some("未読") && !unread_keys.contains(&key) {
+                return None;
+            }
             let status = session_list::rollup_status(&key, &children, &own_status);
-            if status_filter.is_some_and(|filter| status.label() != filter) {
+            if status_filter.is_some_and(|filter| filter != "未読" && status.label() != filter) {
                 return None;
             }
             Some((status, key))
@@ -720,6 +740,19 @@ mod tests {
             started_at: None,
             updated_at: Some(1),
         }
+    }
+
+    #[test]
+    fn unread_search_offers_unread_sidebar_filter() {
+        let row = session("unread", "未読の会話", "message");
+        let other = session("read-other", "既読の会話", "message");
+        let key = ThreadKey::of(&row);
+        // This set is the in-memory state; no read-state file is written for the test.
+        let unread = BTreeSet::from([key.clone()]);
+        let items = collect_with_unread_state("未読", &[row, other], 0, None, &unread, |_| None);
+        assert!(items.iter().any(|item| item.command.as_deref() == Some("sidebar.unreadOnly")));
+        assert!(items.iter().any(|item| item.thread_key.as_ref() == Some(&key)));
+        assert!(!items.iter().any(|item| item.thread_key.as_ref().is_some_and(|thread| thread.0.contains("read-other"))));
     }
 
     #[gpui::test]

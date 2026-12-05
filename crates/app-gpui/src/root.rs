@@ -168,7 +168,7 @@ fn thread_scoped_command(command: &str) -> bool {
         || (command.starts_with("thread.")
             && !matches!(command, "thread.new" | "thread.newClose" | "thread.select" | "thread.undo" | "thread.settleRange"))
             && !command.starts_with("thread.goto")
-            && !matches!(command, "thread.prev" | "thread.next" | "thread.back" | "thread.forward")
+            && !matches!(command, "thread.prev" | "thread.next" | "thread.nextAttention" | "thread.back" | "thread.forward")
 }
 
 fn log_queue_send(item: &QueueItem, result: &str) {
@@ -1688,6 +1688,17 @@ impl RootView {
                 self.fill.prefs.hibernate = !self.fill.prefs.hibernate;
                 self.save_ui_preferences()
             }
+            "notify.toggleApproval" => { self.fill.prefs.notify.approval = !self.fill.prefs.notify.approval; self.save_ui_preferences() }
+            "notify.toggleQuestion" => { self.fill.prefs.notify.question = !self.fill.prefs.notify.question; self.save_ui_preferences() }
+            "notify.toggleFailed" => { self.fill.prefs.notify.failed = !self.fill.prefs.notify.failed; self.save_ui_preferences() }
+            "notify.completed.otherThread" | "notify.completed.always" | "notify.completed.off" => {
+                self.fill.prefs.notify.completed = match command {
+                    "notify.completed.always" => hisyocode_core::ui_prefs::CompletedNotify::Always,
+                    "notify.completed.off" => hisyocode_core::ui_prefs::CompletedNotify::Off,
+                    _ => hisyocode_core::ui_prefs::CompletedNotify::OtherThread,
+                };
+                self.save_ui_preferences()
+            }
             "settings.decreaseHibernate" | "settings.increaseHibernate" => {
                 self.fill.prefs.hibernate_minutes = hisyocode_core::ui_prefs::step_hibernate_minutes(
                     self.fill.prefs.hibernate_minutes, command == "settings.increaseHibernate",
@@ -2124,6 +2135,19 @@ impl RootView {
                 self.step_thread(1);
                 Ok(())
             }
+            "thread.nextAttention" => {
+                self.next_attention();
+                Ok(())
+            }
+            "sidebar.unreadOnly" => {
+                self.sidebar_filter.unread_only = !self.sidebar_filter.unread_only;
+                Ok(())
+            }
+            "thread.markAllRead" => {
+                let keys: Vec<_> = self.unread.threads().iter().cloned().collect();
+                self.mark_all_read(&keys);
+                Ok(())
+            }
             "thread.back" => {
                 self.step_thread_history(-1);
                 Ok(())
@@ -2475,6 +2499,61 @@ impl RootView {
         };
         self.select_key(&keys[next as usize]);
         self.marked.clear();
+    }
+
+    fn next_attention(&mut self) {
+        let mut candidates = Vec::<ThreadKey>::new();
+        let mut seen = std::collections::BTreeSet::new();
+        fn append_tree(key: &ThreadKey, children: &BTreeMap<ThreadKey, Vec<ThreadKey>>, ordered: &mut Vec<ThreadKey>) {
+            ordered.push(key.clone());
+            if let Some(kids) = children.get(key) {
+                for child in kids { append_tree(child, children, ordered); }
+            }
+        }
+        let index = self.compute_sidebar_index();
+        let mut ordered = Vec::new();
+        for (_, _, keys) in &index.layout.0 {
+            for key in keys.iter().filter(|key| !index.layout.1.contains_key(*key)) {
+                append_tree(key, &index.layout.2, &mut ordered);
+            }
+        }
+        for key in ordered.iter().filter(|key| !key.0.starts_with('@')) {
+            let meta = self.sidebar.store.threads.get(key);
+            if threads::is_deleted(meta) || threads::is_archived(meta)
+                || matches!(meta.map(|meta| meta.placement), Some(threads::Placement::Snoozed { until }) if until > self.sidebar.now_ms) { continue; }
+            if self.sidebar_session(key).is_some_and(|session| matches!(self.local_row_status(session), RowStatus::Attention(_)))
+                && seen.insert(key.clone()) { candidates.push(key.clone()); }
+        }
+        for remote in &self.remotes {
+            for key in ordered.iter().filter(|key| key.0.starts_with(&format!("@{}:", remote.remote.id))) {
+                let Some(thread) = remote.panel.threads.iter().find(|thread| remote.key(&thread.thread_id) == *key) else { continue };
+                let meta = self.sidebar.store.threads.get(key);
+                if threads::is_deleted(meta) || threads::is_archived(meta)
+                    || matches!(meta.map(|meta| meta.placement), Some(threads::Placement::Snoozed { until }) if until > self.sidebar.now_ms) { continue; }
+                if matches!(remote.thread_status(&thread.thread_id), RowStatus::Attention(_)) && seen.insert(key.clone()) {
+                    candidates.push(key.clone());
+                }
+            }
+        }
+        candidates.extend(self.hermes.waiting_keys());
+        if candidates.is_empty() {
+            self.fill.note("要対応の会話はありません");
+            return;
+        }
+        let current = self.displayed_key().and_then(|key| candidates.iter().position(|candidate| candidate == &key));
+        let next = current.map_or(0, |index| (index + 1) % candidates.len());
+        let key = candidates[next].clone();
+        if self.settings.open { let _ = self.dispatch("settings.close"); }
+        self.usage_page.open = false;
+        self.palette.close();
+        if self.file_preview_visible() { self.show_conversation(); }
+        if let Some(id) = key.0.strip_prefix("hermes:") {
+            let _ = self.select_hermes(id.to_owned(), None);
+        } else {
+            self.reveal_thread_in_sidebar(&key, true);
+            self.select_key(&key);
+            self.show_conversation();
+        }
     }
 
     pub fn select_key(&mut self, key: &ThreadKey) {
@@ -10899,6 +10978,93 @@ mod tests {
     use super::*;
 
     #[test]
+    fn next_attention_selects_attention_and_reports_empty_list() {
+        let waiting = session("attention", "要対応", TurnStatus::WaitingApproval);
+        let key = ThreadKey::of(&waiting);
+        let mut root = RootView::with_sessions(vec![waiting]);
+        root.next_attention();
+        assert_eq!(root.displayed_key(), Some(key));
+        let mut empty = RootView::with_sessions(Vec::new());
+        empty.next_attention();
+        assert_eq!(empty.fill.status.as_deref(), Some("要対応の会話はありません"));
+    }
+
+    #[test]
+    fn next_attention_cycles_through_local_threads_in_sidebar_order() {
+        let sessions = vec![
+            session("attention-a", "要対応 A", TurnStatus::WaitingApproval),
+            session("attention-b", "要対応 B", TurnStatus::WaitingApproval),
+        ];
+        let mut root = RootView::with_sessions(sessions);
+        let expected: Vec<_> = root.compute_sidebar_index().layout.0.into_iter()
+            .flat_map(|(_, _, keys)| keys)
+            .filter(|key| root.sidebar_session(key).is_some_and(|row| matches!(root.local_row_status(row), RowStatus::Attention(_))))
+            .collect();
+        assert_eq!(expected.len(), 2);
+
+        root.next_attention();
+        assert_eq!(root.displayed_key(), Some(expected[0].clone()));
+        root.next_attention();
+        assert_eq!(root.displayed_key(), Some(expected[1].clone()));
+        root.next_attention();
+        assert_eq!(root.displayed_key(), Some(expected[0].clone()));
+    }
+
+    #[test]
+    fn next_attention_opens_collapsed_parent_for_waiting_child() {
+        let parent = session("attention-parent", "親", TurnStatus::Completed);
+        let mut child = session("attention-child", "子", TurnStatus::WaitingApproval);
+        child.parent = Some(parent.id.clone());
+        let parent_key = ThreadKey::of(&parent);
+        let child_key = ThreadKey::of(&child);
+        let mut root = RootView::with_sessions(vec![parent, child]);
+        root.open_children.insert(parent_key.clone(), false);
+
+        root.next_attention();
+
+        assert_eq!(root.displayed_key(), Some(child_key));
+        assert_eq!(root.open_children.get(&parent_key), Some(&true));
+    }
+
+    #[test]
+    fn next_attention_skips_archived_and_snoozed_threads() {
+        let archived = session("attention-archived", "保管", TurnStatus::WaitingApproval);
+        let snoozed = session("attention-snoozed", "スヌーズ", TurnStatus::WaitingApproval);
+        let active = session("attention-active", "対応", TurnStatus::WaitingApproval);
+        let archived_key = ThreadKey::of(&archived);
+        let snoozed_key = ThreadKey::of(&snoozed);
+        let active_key = ThreadKey::of(&active);
+        let mut root = RootView::with_sessions(vec![archived, snoozed, active]);
+        let now = root.sidebar.now_ms;
+        root.sidebar.store.archive(archived_key, now);
+        root.sidebar.store.snooze(snoozed_key, now + 60_000, now);
+
+        root.next_attention();
+
+        assert_eq!(root.displayed_key(), Some(active_key));
+    }
+
+    #[test]
+    fn next_attention_visits_remote_pc_waiting_for_approval() {
+        let mut root = RootView::with_sessions(Vec::new());
+        root.set_remotes(vec![hisyocode_core::links::Remote {
+            id: "laptop".into(), name: "Laptop".into(), origin: "http://127.0.0.1:1".into(), token: String::new(),
+        }]);
+        let thread = ThreadId("remote-waiting".into());
+        root.remotes[0].panel.threads.push(hisyocode_core::agent::ThreadInfo {
+            thread_id: thread.clone(), provider: hisyocode_core::agent::ProviderId("codex".into()),
+            account_profile: None, native_session_id: None,
+            status: hisyocode_core::agent::SessionStatus::WaitingApproval, pending_approvals_count: 1,
+            started_at_ms: 1, location: Location::Native, supports_images: false,
+            prompt_title: None, available_commands: None,
+        });
+
+        root.next_attention();
+
+        assert_eq!(root.remote_selected.as_ref(), Some(&("laptop".into(), thread)));
+    }
+
+    #[test]
     fn cache_compaction_progress_is_active_only() {
         let mut session = session("compact-status", "圧縮", TurnStatus::Running);
         session.turns[0].items.push(TurnItem::Notice { text: "送信前に圧縮".into() });
@@ -14425,7 +14591,7 @@ mod tests {
             root.settings.open = true;
             root
         });
-        cx.simulate_resize(size(px(960.), px(900.)));
+        cx.simulate_resize(size(px(960.), px(1200.)));
         let draw = |cx: &mut gpui::VisualTestContext| cx.update(crate::ui_diagnostics::draw_for_bounds);
         draw(cx);
         let toggle = cx.debug_bounds("workspace.toggleGrouping").unwrap();
@@ -14753,6 +14919,11 @@ mod tests {
         assert_eq!(shown.len(), 1);
         root.clear_sidebar_filter();
         assert_eq!(root.visible_sidebar_keys().len(), 2);
+        let unread_key = ThreadKey::of(&root.list.sessions[1]);
+        root.mark_thread_unread(&unread_key, true);
+        root.sidebar_filter.unread_only = true;
+        assert_eq!(root.visible_sidebar_keys(), [unread_key.clone()]);
+        root.sidebar_filter.unread_only = false;
         root.begin_thread_rename().unwrap();
         assert_eq!(root.focus, Focus::ThreadRename);
         root.thread_rename.as_mut().unwrap().text = "renamed".into();

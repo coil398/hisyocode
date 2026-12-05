@@ -376,6 +376,13 @@ fn gateway_dialogue_handles_paging_prompt_events_and_approvals() {
     assert!(live.iter().any(|item| matches!(item, crate::session::TurnItem::Command { output:Some(output), .. } if output == "done")));
     assert!(live.iter().any(|item| matches!(item, crate::session::TurnItem::AssistantMessage { text } if text == "final")));
 
+    let request_kinds: Vec<_> = receiver.try_iter().filter_map(|update| match update {
+        Update::Activity { activity, .. } => Some(activity.kind),
+        _ => None,
+    }).collect();
+    assert!(request_kinds.iter().filter(|kind| **kind == crate::notify::Kind::Approval).count() >= 2);
+    assert!(request_kinds.iter().filter(|kind| **kind == crate::notify::Kind::Question).count() >= 2);
+
     peer.action(Action::Create { generation: 2 }, &mut selected).unwrap();
     assert_eq!(selected, Some(("new".into(), 2)));
     let mut created = false;

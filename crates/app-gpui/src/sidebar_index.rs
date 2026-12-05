@@ -154,6 +154,7 @@ pub(super) struct SidebarRequest {
     meta: threads::MetaStore,
     expired_snoozes: usize,
     fresh_workspaces: BTreeMap<ThreadKey, u64>,
+    unread: BTreeSet<ThreadKey>,
 }
 
 impl SidebarRequest {
@@ -178,6 +179,7 @@ impl SidebarRequest {
             project_order: root.fill.sidebar.project_order.clone(),
             meta: root.sidebar.store.clone(),
             expired_snoozes,
+            unread: if root.sidebar_filter.unread_only { root.unread.threads().clone() } else { BTreeSet::new() },
             fresh_workspaces: root
                 .fresh_launches
                 .iter()
@@ -463,7 +465,8 @@ fn apply_filter(
                 by_key.get(*key).copied(),
                 request.meta.threads.get(*key),
                 statuses.get(key),
-            )
+            ) && (!request.filter.unread_only || request.unread.contains(key)
+                || children.get(key).is_some_and(|kids| kids.iter().any(|kid| request.unread.contains(kid))))
         })
         .cloned()
         .collect();

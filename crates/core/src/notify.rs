@@ -1,7 +1,7 @@
 //! OS ローカル通知。外部サービスや APNs は使わない。
 //! `features.notify` がオフなら送らない。試験は sink を差し込む。
 
-use crate::agent::{AgentEvent, DeltaStream, ItemKind, RunStatus, ThreadEvent, TurnOutcome};
+use crate::agent::{AgentEvent, ApprovalKind, DeltaStream, ItemKind, RunStatus, ThreadEvent, TurnOutcome};
 use crate::session::TurnStatus;
 use std::sync::Mutex;
 
@@ -48,6 +48,7 @@ pub enum Kind {
     Completed,
     Failed,
     Approval,
+    Question,
     Other,
 }
 
@@ -69,8 +70,11 @@ impl Activity {
             AgentEvent::TurnCompleted { outcome: TurnOutcome::Failed { .. }, .. }
             | AgentEvent::Error { fatal: true, .. } => Kind::Failed,
             AgentEvent::Exited { code: Some(code) } if *code != 0 => Kind::Failed,
-            AgentEvent::Approval { .. }
-            | AgentEvent::Status { status: RunStatus::WaitingApproval } => Kind::Approval,
+            AgentEvent::Approval { request } => match &request.kind {
+                ApprovalKind::UserInput { .. } => Kind::Question,
+                _ => Kind::Approval,
+            },
+            AgentEvent::Status { status: RunStatus::WaitingApproval } => Kind::Approval,
             AgentEvent::Delta { stream: DeltaStream::Message, text, .. }
             | AgentEvent::Item { kind: ItemKind::AgentMessage, text, .. } if !text.is_empty() => Kind::Other,
             _ => return None,
@@ -85,6 +89,7 @@ impl Kind {
             Kind::Completed => "done",
             Kind::Failed => "error",
             Kind::Approval => "permit",
+            Kind::Question => "question",
             Kind::Other => "info",
         }
     }
@@ -93,6 +98,7 @@ impl Kind {
         match self {
             Kind::Completed => "完了",
             Kind::Failed | Kind::Approval => "要対応",
+            Kind::Question => "質問",
             Kind::Other => "通知",
         }
     }
@@ -225,5 +231,20 @@ mod tests {
             Some(Kind::Approval)
         );
         assert_eq!(kind_from_status(&TurnStatus::Running), None);
+    }
+
+    #[test]
+    fn user_input_approval_is_a_question_notification() {
+        let event = ThreadEvent {
+            thread_id: crate::agent::ThreadId("thread".into()),
+            seq: 2,
+            at_ms: 10,
+            event: AgentEvent::Approval { request: crate::agent::ApprovalRequest {
+                id: "approval".into(), turn_id: "turn".into(), item_id: None,
+                kind: ApprovalKind::UserInput { prompt: "質問".into(), questions: Vec::new() },
+                detail: None, reason: None, diff: None,
+            } },
+        };
+        assert_eq!(Activity::from_event(&event).unwrap().kind, Kind::Question);
     }
 }

@@ -890,7 +890,8 @@ impl<'a, T> Peer<'a, T> {
                             Some("failed" | "error") => Some(Kind::Failed),
                             _ => Some(Kind::Completed),
                         },
-                        "approval.request" | "clarify.request" => Some(Kind::Approval),
+                        "approval.request" => Some(Kind::Approval),
+                        "clarify.request" => Some(Kind::Question),
                         _ => None,
                     };
                     if let Some(kind) = activity {
@@ -919,7 +920,11 @@ impl<'a, T> Peer<'a, T> {
                         self.detail_dirty = true;
                         self.refresh_list = true;
                         let session = detail.id.clone();
-                        self.activity(&session, crate::notify::Kind::Approval);
+                        self.activity(&session, if method.starts_with("clarify") {
+                            crate::notify::Kind::Question
+                        } else {
+                            crate::notify::Kind::Approval
+                        });
                         return Ok(());
                     }
                 }

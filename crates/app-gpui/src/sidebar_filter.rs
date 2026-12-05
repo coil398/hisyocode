@@ -49,6 +49,7 @@ pub(crate) struct SidebarFilter {
     pub host: Option<String>,
     pub status: Option<FilterStatus>,
     pub label: Option<String>,
+    pub unread_only: bool,
 }
 
 /// スレッドのキーから、所属する PC を返す。ローカルは `local`。
@@ -64,6 +65,7 @@ impl SidebarFilter {
             || self.host.is_some()
             || self.status.is_some()
             || self.label.is_some()
+            || self.unread_only
     }
 
     pub fn matches(&self, key: &ThreadKey, session: Option<&Session>, meta: Option<&ThreadMeta>, status: RowStatus) -> bool {
@@ -260,7 +262,7 @@ impl RootView {
         let filter_button = ui::trigger_icon_button(
             "sidebar-filter-menu", Icon::ListFilter, "絞り込み",
             menu == Some(SidebarMenu::Filter) || filter.project.is_some() || filter.agent.is_some()
-                || filter.host.is_some() || filter.status.is_some() || filter.label.is_some(),
+                || filter.host.is_some() || filter.status.is_some() || filter.label.is_some() || filter.unread_only,
             theme,
         )
             .debug_selector(|| "sidebar-filter-menu".into())
@@ -360,6 +362,9 @@ impl RootView {
         if let Some(label) = &filter.label {
             chips.push((label.clone(), |filter| filter.label = None));
         }
+        if filter.unread_only {
+            chips.push(("未読".into(), |filter| filter.unread_only = false));
+        }
         chips
     }
 
@@ -402,7 +407,7 @@ impl RootView {
                     Box::new(move |filter| filter.host = (filter.host.as_deref() != Some(value.as_str())).then(|| value.clone())))
             }));
         }
-        surface = surface.child(group("状態")).children(FilterStatus::ALL.into_iter().map(|status| {
+        surface = surface.child(group("状態")).child(row("filter-unread".into(), "未読のみ".into(), filter.unread_only, Box::new(|filter| filter.unread_only = !filter.unread_only))).children(FilterStatus::ALL.into_iter().map(|status| {
             row(format!("filter-status-{status:?}"), status.label().to_owned(), filter.status == Some(status),
                 Box::new(move |filter| filter.status = (filter.status != Some(status)).then_some(status)))
         }));

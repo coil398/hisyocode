@@ -254,8 +254,51 @@ impl Default for ThreadInfoCard {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompletedNotify {
+    #[default]
+    OtherThread,
+    Always,
+    Off,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NotifyPrefs {
+    pub completed: CompletedNotify,
+    pub approval: bool,
+    pub question: bool,
+    pub failed: bool,
+}
+
+impl Default for NotifyPrefs {
+    fn default() -> Self {
+        Self { completed: CompletedNotify::OtherThread, approval: true, question: true, failed: true }
+    }
+}
+
+impl NotifyPrefs {
+    pub fn allows(&self, kind: crate::notify::Kind, seen: bool) -> bool {
+        use crate::notify::Kind;
+        match kind {
+            Kind::Completed => match self.completed {
+                CompletedNotify::Always => true,
+                CompletedNotify::OtherThread => !seen,
+                CompletedNotify::Off => false,
+            },
+            Kind::Approval => self.approval && !seen,
+            Kind::Question => self.question && !seen,
+            Kind::Failed => self.failed && !seen,
+            Kind::Other => !seen,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UiPrefs {
+    #[serde(default)]
+    pub notify: NotifyPrefs,
     #[serde(default)]
     pub text_size: TextSize,
     #[serde(default)]
@@ -353,6 +396,7 @@ pub struct UiPrefs {
 impl Default for UiPrefs {
     fn default() -> Self {
         Self {
+            notify: NotifyPrefs::default(),
             text_size: TextSize::default(),
             chat_width: ChatWidth::default(),
             body_font: String::new(),
@@ -573,6 +617,40 @@ impl ThreadReads {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notification_preferences_default_round_trip_and_allow_by_kind() {
+        use crate::notify::Kind;
+        let mut prefs = NotifyPrefs::default();
+        assert_eq!(prefs.completed, CompletedNotify::OtherThread);
+        assert!(prefs.approval && prefs.question && prefs.failed);
+        assert!(prefs.allows(Kind::Completed, false));
+        assert!(!prefs.allows(Kind::Completed, true));
+        assert!(prefs.allows(Kind::Approval, false));
+        assert!(!prefs.allows(Kind::Approval, true));
+        assert!(prefs.allows(Kind::Question, false));
+        assert!(!prefs.allows(Kind::Question, true));
+        assert!(prefs.allows(Kind::Failed, false));
+        assert!(!prefs.allows(Kind::Failed, true));
+        assert!(prefs.allows(Kind::Other, false));
+        assert!(!prefs.allows(Kind::Other, true));
+        prefs.completed = CompletedNotify::Always;
+        assert!(prefs.allows(Kind::Completed, true));
+        prefs.completed = CompletedNotify::Off;
+        assert!(!prefs.allows(Kind::Completed, false));
+        prefs.completed = CompletedNotify::OtherThread;
+        prefs.approval = false;
+        prefs.question = false;
+        prefs.failed = false;
+        assert!(!prefs.allows(Kind::Approval, false));
+        assert!(!prefs.allows(Kind::Question, false));
+        assert!(!prefs.allows(Kind::Failed, false));
+        let encoded = serde_json::to_vec(&prefs).unwrap();
+        assert_eq!(serde_json::from_slice::<NotifyPrefs>(&encoded).unwrap(), prefs);
+        let mut ui = UiPrefs::default();
+        ui.notify = prefs;
+        assert_eq!(serde_json::from_str::<UiPrefs>(&serde_json::to_string(&ui).unwrap()).unwrap(), ui);
+    }
 
     fn tmp() -> PathBuf {
         let path = std::env::temp_dir().join(format!(

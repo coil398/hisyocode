@@ -887,7 +887,9 @@ impl LivePanel {
                 continue;
             }
             let kind = match &thread.status {
-                SessionStatus::WaitingApproval => Some(Kind::Approval),
+                SessionStatus::WaitingApproval => Some(if self.pending.iter().any(|(id, request)| {
+                    id == &thread.thread_id && matches!(&request.kind, ApprovalKind::UserInput { .. })
+                }) { Kind::Question } else { Kind::Approval }),
                 SessionStatus::Exited { code: Some(code) } if *code != 0 => Some(Kind::Failed),
                 SessionStatus::Exited { .. } => Some(Kind::Completed),
                 _ => None,
@@ -907,7 +909,8 @@ impl LivePanel {
                 let status = self.threads.iter().find(|info| info.thread_id == *thread)
                     .map(|info| self.thread_status(info)).unwrap_or_else(|| self.pending_status(thread).unwrap());
                 let body = format!("{prefix}{} · {}", status.text(), approval_line(request));
-                self.notices.push((Kind::Approval, body));
+                let kind = if matches!(&request.kind, ApprovalKind::UserInput { .. }) { Kind::Question } else { Kind::Approval };
+                self.notices.push((kind, body));
             }
         }
         self.last_status = current_status;

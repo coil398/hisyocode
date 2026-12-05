@@ -100,6 +100,8 @@ pub fn default_bindings() -> &'static [Binding] {
         Binding { keys: "cmd-[", command: "thread.prev" },
         Binding { keys: "ctrl-]", command: "thread.next" },
         Binding { keys: "cmd-]", command: "thread.next" },
+        Binding { keys: "ctrl-shift-n", command: "thread.nextAttention" },
+        Binding { keys: "cmd-shift-n", command: "thread.nextAttention" },
         Binding { keys: "ctrl-alt-[", command: "thread.back" },
         Binding { keys: "cmd-alt-[", command: "thread.back" },
         Binding { keys: "ctrl-alt-]", command: "thread.forward" },

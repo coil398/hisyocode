@@ -2196,6 +2196,21 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                     .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| root.set_reduced_motion(setting, cx)))
             })).into_any_element()
         }
+        "notify-completed" => {
+            use hisyocode_core::ui_prefs::CompletedNotify;
+            let choices = crate::ui::segment_control("settings-notify-completed", theme);
+            choices.row([
+                (CompletedNotify::OtherThread, "別の会話のとき", "notify.completed.otherThread"),
+                (CompletedNotify::Always, "いつも", "notify.completed.always"),
+                (CompletedNotify::Off, "オフ", "notify.completed.off"),
+            ].map(|(value, label, command)| choices.item(command, label, root.fill.prefs.notify.completed == value, true)
+                .debug_selector(move || command.into())
+                .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| { let _ = root.dispatch(command); cx.notify(); }))))
+                .into_any_element()
+        }
+        "notify.toggleApproval" => toggle(cx, id, label, root.fill.prefs.notify.approval, theme, id).into_any_element(),
+        "notify.toggleQuestion" => toggle(cx, id, label, root.fill.prefs.notify.question, theme, id).into_any_element(),
+        "notify.toggleFailed" => toggle(cx, id, label, root.fill.prefs.notify.failed, theme, id).into_any_element(),
         "notify-sound" => {
             let choices = crate::ui::segment_control("settings-notify-sound", theme);
             choices.row(hisyocode_core::notify::sound_choices().iter().map(|&(value, label)| {
@@ -3964,6 +3979,28 @@ mod tests {
     }
 
     #[gpui::test]
+    fn notification_controls_render_and_update_preferences(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(Vec::new());
+            root.settings.open = true;
+            root
+        });
+        cx.simulate_resize(gpui::size(px(1100.), px(1200.)));
+        cx.update(|window, cx| window.draw(cx).clear());
+        for selector in ["notify.completed.otherThread", "notify.completed.always", "notify.completed.off",
+            "notify.toggleApproval", "notify.toggleQuestion", "notify.toggleFailed"] {
+            assert!(cx.debug_bounds(selector).is_some(), "{selector}");
+        }
+        let target = cx.debug_bounds("notify.completed.always").unwrap().center();
+        cx.simulate_click(target, gpui::Modifiers::default());
+        view.read_with(cx, |root, _| assert_eq!(root.fill.prefs.notify.completed, hisyocode_core::ui_prefs::CompletedNotify::Always));
+        cx.update(|window, cx| window.draw(cx).clear());
+        let target = cx.debug_bounds("notify.toggleQuestion").unwrap().center();
+        cx.simulate_click(target, gpui::Modifiers::default());
+        view.read_with(cx, |root, _| assert!(!root.fill.prefs.notify.question));
+    }
+
+    #[gpui::test]
     fn connection_switches_keep_bounds_and_apply_independently_when_running(cx: &mut gpui::TestAppContext) {
         let temp = tempfile::tempdir().unwrap();
         let (view, cx) = cx.add_window_view(|_, _| {
@@ -4456,6 +4493,10 @@ mod tests {
                     "settings.toggleResources",
                     "os-notify",
                     "notify-sound",
+                    "notify-completed",
+                    "notify.toggleApproval",
+                    "notify.toggleQuestion",
+                    "notify.toggleFailed",
                     "workspace.toggleGrouping",
                     "default-permission",
                     "features.toggleAutoWorktree",

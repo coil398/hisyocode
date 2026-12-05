@@ -9,6 +9,24 @@ use serde::Deserialize;
 
 use super::{RootView, SidebarContext};
 
+fn notification_kind(
+    prefs: &hisyocode_core::ui_prefs::NotifyPrefs,
+    activity: Option<Activity>,
+    previous: Option<(u64, u64)>,
+    started_at: u64,
+    is_new: bool,
+    initial: bool,
+    seen: bool,
+    became_unread: Option<Kind>,
+) -> Option<Kind> {
+    let fresh = !initial && activity.is_some_and(|activity| Some(activity.marker()) > previous)
+        && !(is_new && activity.is_some_and(|activity| activity.at <= started_at));
+    let always_completed = fresh && activity.is_some_and(|activity| activity.kind == Kind::Completed)
+        && prefs.completed == hisyocode_core::ui_prefs::CompletedNotify::Always;
+    became_unread.or(always_completed.then_some(Kind::Completed))
+        .filter(|kind| prefs.allows(*kind, seen))
+}
+
 #[derive(Clone, PartialEq, Eq)]
 enum Visible {
     Thread(ThreadKey),
@@ -299,7 +317,10 @@ impl RootView {
         let mut notices = Vec::new();
         for (key, activity, title) in changes {
             let seen = visible.as_ref() == Some(&key);
-            if let Some(kind) = self.unread.observe(key.clone(), activity, initial, seen) {
+            let previous = self.unread.threads.0.get(&key).and_then(|read| read.observed);
+            let is_new = !self.unread.threads.0.contains_key(&key);
+            let kind = self.unread.observe(key.clone(), activity, initial, seen);
+            if let Some(kind) = notification_kind(&self.fill.prefs.notify, activity, previous, self.unread.started_at, is_new, initial, seen, kind) {
                 let muted = self.workspaces.muted_threads.contains(&key)
                     || self.workspace_for_key(&key).is_some_and(|workspace| self.workspaces.muted.contains(&workspace.id))
                     || self.group_muted(&key);
@@ -506,6 +527,28 @@ mod tests {
     }
 
     #[test]
+    fn completed_and_attention_notifications_follow_preferences_and_seen_state() {
+        let activity = completed(20, 3);
+        let mut prefs = hisyocode_core::ui_prefs::NotifyPrefs::default();
+        assert_eq!(notification_kind(&prefs, activity, Some((10, 2)), 0, false, false, true, None), None);
+        assert_eq!(notification_kind(&prefs, activity, Some((10, 2)), 0, false, false, false, Some(Kind::Completed)), Some(Kind::Completed));
+        prefs.completed = hisyocode_core::ui_prefs::CompletedNotify::Always;
+        assert_eq!(notification_kind(&prefs, activity, Some((10, 2)), 0, false, false, true, None), Some(Kind::Completed));
+        let second_turn = completed(30, 5);
+        assert_eq!(notification_kind(&prefs, second_turn, Some((20, 3)), 0, false, false, true, None), Some(Kind::Completed));
+        assert_eq!(notification_kind(&prefs, completed(9, 1), None, 10, true, false, false, None), None);
+        assert_eq!(notification_kind(&prefs, completed(21, 5), Some((20, 3)), 0, false, false, true, None), Some(Kind::Completed));
+        prefs.completed = hisyocode_core::ui_prefs::CompletedNotify::Off;
+        assert_eq!(notification_kind(&prefs, activity, Some((10, 2)), 0, false, false, false, Some(Kind::Completed)), None);
+        let mut prefs = hisyocode_core::ui_prefs::NotifyPrefs { approval: false, question: false, failed: false, ..Default::default() };
+        for kind in [Kind::Approval, Kind::Question, Kind::Failed] {
+            assert_eq!(notification_kind(&prefs, None, None, 0, false, false, false, Some(kind)), None);
+        }
+        prefs.approval = true;
+        assert_eq!(notification_kind(&prefs, None, None, 0, false, false, true, Some(Kind::Approval)), None);
+    }
+
+    #[test]
     fn background_completion_notifies_once_per_transition() {
         let key = ThreadKey("codex/thread".into());
         let mut reads = Unread::new(ThreadReads::default(), 10);
@@ -530,6 +573,37 @@ mod tests {
         post_notices(false, &mut sink, next.map(|kind| (kind, "会話".into())));
         assert!(reads.thread(&key));
         assert_eq!(sink.posts.len(), 1);
+    }
+
+    #[test]
+    fn hermes_push_and_listing_completion_notify_once_and_old_completion_is_silent() {
+        let key = ThreadKey("hermes/session".into());
+        let mut reads = Unread::new(ThreadReads::default(), 10);
+        let prefs = hisyocode_core::ui_prefs::NotifyPrefs {
+            completed: hisyocode_core::ui_prefs::CompletedNotify::Always,
+            ..Default::default()
+        };
+        let mut sink = notify::MemSink::default();
+        for activity in [completed(20, 4), completed(21, 0)] {
+            let previous = reads.threads.0.get(&key).and_then(|read| read.observed);
+            let is_new = !reads.threads.0.contains_key(&key);
+            let became_unread = reads.observe(key.clone(), activity, false, false);
+            let notice = notification_kind(
+                &prefs, activity, previous, reads.started_at, is_new,
+                false, false, became_unread,
+            ).map(|kind| (kind, "Hermes".into()));
+            post_notices(true, &mut sink, notice);
+        }
+        assert_eq!(sink.posts, [(Kind::Completed, "Hermes".into()), (Kind::Completed, "Hermes".into())]);
+
+        let old = completed(9, 3);
+        let key = ThreadKey("hermes/old".into());
+        let mut reads = Unread::new(ThreadReads::default(), 10);
+        let is_new = !reads.threads.0.contains_key(&key);
+        let previous = reads.threads.0.get(&key).and_then(|read| read.observed);
+        let became_unread = reads.observe(key, old, false, false);
+        assert_eq!(became_unread, None);
+        assert_eq!(notification_kind(&prefs, old, previous, reads.started_at, is_new, false, false, became_unread), None);
     }
 
     #[test]
