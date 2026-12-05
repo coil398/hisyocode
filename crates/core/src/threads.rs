@@ -683,6 +683,11 @@ pub fn sections_sorted(
 
 /// 作業フォルダの末尾。無いときは「その他」。
 pub fn project_label(session: &Session) -> String {
+    if session.cwd.as_ref().is_some_and(|cwd| {
+        crate::worktrees::is_scratch_path_str(&cwd.to_string_lossy())
+    }) {
+        return "一時作業".into();
+    }
     session
         .cwd
         .as_ref()
@@ -1956,6 +1961,13 @@ mod tests {
         assert_eq!(groups[2].1, vec![key_of(AgentKind::Claude, "loose")]);
         assert_eq!(project_label(&sessions[0]), "docs");
         assert_eq!(project_label(&sessions[3]), "その他");
+    }
+
+    #[test]
+    fn scratch_project_label_is_shared() {
+        let mut session = bare(AgentKind::Claude, "scratch");
+        session.cwd = Some(PathBuf::from("/home/user/.hisyocode/scratch/h-thread"));
+        assert_eq!(project_label(&session), "一時作業");
     }
 
     #[test]

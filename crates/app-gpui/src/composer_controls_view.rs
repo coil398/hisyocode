@@ -185,7 +185,7 @@ impl RootView {
         let ready = app_slash || has_prompt && !pending
             && (!self.new_composer()
                 || (!self.fresh_starting
-                    && !self.new_thread.cwd.trim().is_empty()
+                    && (!self.new_thread.cwd.trim().is_empty() || self.can_start_scratch_thread())
                     && self.composer_provider().is_some()));
         let restore_stash = !has_prompt && self.composer.has_prompt_stash();
         let provider = self.composer_provider();
@@ -1164,7 +1164,7 @@ impl RootView {
             }))
     }
 
-    fn recent_folders(&self) -> Vec<String> {
+    pub(super) fn recent_folders(&self) -> Vec<String> {
         let location = self.folder_browser_location();
         let remote_id = self.folder_browser_remote();
         let remote = remote_id.and_then(|id| self.remotes.iter().find(|remote| remote.remote.id == id));
@@ -1190,8 +1190,14 @@ impl RootView {
         };
         sessions
             .sort_by_key(|session| std::cmp::Reverse(session.updated_at.or(session.started_at)));
-        let mut recent = self.recent_folders.folders(&location, remote_id).to_vec();
+        let mut recent: Vec<_> = self.recent_folders.folders(&location, remote_id).iter()
+            .filter(|folder| !hisyocode_core::worktrees::is_scratch_path_str(folder))
+            .cloned()
+            .collect();
         for folder in sessions.iter().filter_map(|session| session.cwd.as_ref()) {
+            if hisyocode_core::worktrees::is_scratch_path_str(&folder.display().to_string()) {
+                continue;
+            }
             if recent.len() == 10 {
                 break;
             }
@@ -1281,9 +1287,10 @@ impl RootView {
         let current = folder.directory();
         let rows: Vec<_> = folder.rows(&self.picker.query).into_iter().cloned().collect();
         let has_rows = !folder.loading() && !rows.is_empty();
+        let has_scratch_option = id == "fresh-folder-browser" && self.can_start_scratch_thread();
         let list_height = max_height.map(|height| {
             let recent_height = if recent.is_empty() { 0. } else { 24. + 32. * recent.len().min(4) as f32 };
-            (height - px(160. + recent_height)).clamp(px(32.), px(360.))
+            (height - px(160. + recent_height + if has_scratch_option { 32. } else { 0. })).clamp(px(32.), px(360.))
         });
         let message = if folder.loading() {
             Some("読み込み中…")
@@ -1328,6 +1335,15 @@ impl RootView {
                 "パスを入力して Enter",
                 theme,
                 cx,
+            ))
+            .when(has_scratch_option, |menu| menu.child(
+                crate::ui::menu_row("fresh-folder-scratch", Some(Icon::MessageSquare), "フォルダなしで始める", self.new_thread.cwd.trim().is_empty(), true, theme)
+                    .flex_shrink_0().debug_selector(|| "fresh-folder-scratch".into()).cursor_pointer()
+                    .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
+                        root.set_fresh_folder(String::new());
+                        root.focus_composer();
+                        cx.notify();
+                    })),
             ))
             .when(!recent.is_empty(), |menu| menu
                 .child(div().flex_shrink_0().child(subdued("最近のフォルダ", theme)))
@@ -1517,7 +1533,19 @@ impl RootView {
     pub(in crate::root) fn render_fresh_context(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::current();
         let folder = self.new_thread.cwd.trim();
-        let folder_display = if folder.is_empty() { "フォルダを選んでください".into() } else { workspaces::folder_name(folder) };
+        let can_start_scratch = self.can_start_scratch_thread();
+        let folder_display = if folder.is_empty() {
+            if can_start_scratch { "フォルダなし".into() } else { "フォルダを選んでください".into() }
+        } else {
+            workspaces::folder_name(folder)
+        };
+        let folder_tooltip = if folder.is_empty() && can_start_scratch {
+            "フォルダなし".to_owned()
+        } else if folder.is_empty() {
+            "フォルダを選んでください".to_owned()
+        } else {
+            folder.to_owned()
+        };
         let folder_label = format!("fresh-folder-label-{folder_display}");
         let location = self.composer_location_label();
         let folder_anchor = self.folder_anchor.clone();
@@ -1548,7 +1576,7 @@ impl RootView {
                         .h(CONTROL_SM_H).px(SP_2).min_w_0()
                         .max_w(crate::theme::MENU_W_MIN)
                         .debug_selector(|| "fresh-folder".into())
-                        .tooltip(crate::theme::tooltip(if folder.is_empty() { "フォルダを選んでください" } else { folder }.to_owned()))
+                        .tooltip(crate::theme::tooltip(folder_tooltip))
                         .child(icon(Icon::Folder, SP_4, theme.fg[1]))
                         .child(chip_label(folder_display))
                         .child(icon(Icon::ChevronDown, SP_3, theme.fg[1]))

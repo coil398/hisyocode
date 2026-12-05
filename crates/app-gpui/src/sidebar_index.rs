@@ -510,12 +510,13 @@ impl SidebarRequest {
             }
         }
         let path = cwd.map(|path| path.to_string_lossy()).unwrap_or_default();
+        let scratch = hisyocode_core::worktrees::is_scratch_path_str(&path);
         let mut name = if path.is_empty() {
             "その他".into()
         } else {
             folder_name(&path)
         };
-        if self.mode == ListMode::Project && remote.is_none() {
+        if !scratch && self.mode == ListMode::Project && remote.is_none() {
             name = project_meta::label(
                 cwd.and_then(|cwd| project_meta::get(&self.projects, cwd)),
                 &name,
@@ -536,7 +537,11 @@ impl SidebarRequest {
             Location::Wsl { distro } => format!("wsl:{}", folder_key_part(distro)),
         };
         let trimmed = path.trim_end_matches(['/', '\\']);
-        let path = folder_key_part(if trimmed.is_empty() { &path } else { trimmed });
+        let path = if hisyocode_core::worktrees::is_scratch_path_str(&path) {
+            folder_key_part("scratch")
+        } else {
+            folder_key_part(if trimmed.is_empty() { &path } else { trimmed })
+        };
         (format!("folder:{host}:{location}:{path}"), name)
     }
 }
@@ -684,6 +689,9 @@ impl RootView {
         }).filter_map(|session| Some((session.cwd.as_deref()?, self.live.session_location(session))))
             .chain(projects.projects.iter().map(|project| (std::path::Path::new(&project.path), Location::Native)))
             .filter_map(|(cwd, location)| {
+                if hisyocode_core::worktrees::is_scratch_path_str(&cwd.to_string_lossy()) {
+                    return None;
+                }
                 let meta = project_meta::get(projects, cwd);
                 if meta.is_some_and(|meta| meta.archived) {
                     return None;
@@ -959,6 +967,22 @@ mod phone_tests {
         let approval = root.list.index_of(&ThreadKey("codex/h-approval".into())).unwrap();
         root.list.sessions[approval].turns[0].status = TurnStatus::WaitingApproval;
         root
+    }
+
+    #[test]
+    fn phone_launch_projects_exclude_scratch_sessions_and_projects() {
+        let home = tempfile::tempdir().unwrap();
+        let mut root = fixture(home.path());
+        let scratch = home.path().join(".hisyocode/scratch/thread-1");
+        std::fs::create_dir_all(&scratch).unwrap();
+        let session = root.list.sessions.iter_mut().find(|session| session.id.0 == "h-main").unwrap();
+        session.cwd = Some(scratch.clone());
+        project_meta::set_name(home.path(), &scratch, "一時作業").unwrap();
+        root.refresh.frame.projects = project_meta::load(home.path());
+
+        let snapshot = root.phone_sidebar_snapshot(&root.compute_sidebar_index());
+        assert!(snapshot.projects.iter().any(|project| project.cwd == Path::new("/projects/docs")));
+        assert!(snapshot.projects.iter().all(|project| !project.cwd.starts_with(&scratch)));
     }
 
     fn desktop_rows(root: &RootView) -> Value {

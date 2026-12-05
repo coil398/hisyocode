@@ -104,6 +104,16 @@ pub fn create_scratch(hisyocode_base: &Path, id: &str) -> Result<PathBuf, Worksp
     Ok(dest)
 }
 
+/// OS に依存しない形式で、会話専用 scratch ディレクトリのパスか判定する。
+pub fn is_scratch_path_str(path: &str) -> bool {
+    let parts: Vec<_> = path.trim_end_matches(['/', '\\']).split(['/', '\\']).collect();
+    parts.len() >= 3
+        && parts[parts.len() - 3] == ".hisyocode"
+        && parts[parts.len() - 2] == "scratch"
+        && !parts[parts.len() - 1].is_empty()
+        && !matches!(parts[parts.len() - 1], "." | "..")
+}
+
 /// 管理下のパスだけ消す。worktree は `git worktree remove`。自動では呼ばない。
 pub fn remove_managed(hisyocode_base: &Path, path: &Path) -> Result<(), WorkspaceError> {
     let path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
@@ -259,6 +269,19 @@ mod tests {
         assert!(!wt.exists());
         remove_managed(&base.0, &scratch).unwrap();
         assert!(!scratch.exists());
+    }
+
+    #[test]
+    fn identifies_scratch_paths_in_posix_and_windows_forms() {
+        assert!(is_scratch_path_str("/home/user/.hisyocode/scratch/thread-1"));
+        assert!(is_scratch_path_str("/home/user/.hisyocode/scratch/thread-1/"));
+        assert!(is_scratch_path_str(r"C:\Users\user\.hisyocode\scratch\thread-1"));
+        assert!(is_scratch_path_str(r"C:/Users/user/.hisyocode/scratch/thread-1/"));
+        assert!(!is_scratch_path_str("/home/user/.hisyocode/worktrees/thread-1"));
+        assert!(!is_scratch_path_str(".hisyocode/scratch"));
+        assert!(!is_scratch_path_str("/home/user/.hisyocode/scratch/.."));
+        assert!(!is_scratch_path_str("/home/user/.hisyocode/scratch/."));
+        assert!(!is_scratch_path_str("/home/user/.hisyocode/scratch/"));
     }
 
     #[test]

@@ -1492,8 +1492,10 @@ function fillModels(model, effort) {
 async function openModel(fresh, source = null, spawnQuote = null, preferred = null) {
   if (!state.online || $("model").open) return;
   const projects = fresh ? state.sidebar.projects : [];
-  const project = source ? projects.find(row => row.cwd === source.thread.cwd &&
-    JSON.stringify(row.location) === JSON.stringify(source.thread.location)) : preferred || projects[0];
+  const project = source
+    ? (projects.find(row => row.cwd === source.thread.cwd &&
+      JSON.stringify(row.location) === JSON.stringify(source.thread.location)) || preferred || projects[0])
+    : preferred || projects[0];
   if (fresh && !project) return;
   const next = {
     project, thread: state.detail?.thread, current: project ? "" : state.detail?.model,

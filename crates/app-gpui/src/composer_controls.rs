@@ -1896,6 +1896,9 @@ impl RootView {
             self.list.selected_session().and_then(|session| session.cwd.as_ref())
                 .map_or_else(|| self.live.cwd.clone(), |path| path.display().to_string())
         };
+        if hisyocode_core::worktrees::is_scratch_path_str(&cwd) {
+            cwd.clear();
+        }
         let prefs = &self.fill.prefs;
         let saved = prefs.new_thread.as_ref();
         let last_place = saved.map(|last| (last.remote.as_deref(), &last.location))
@@ -1907,7 +1910,10 @@ impl RootView {
                 location = place.clone();
                 remote_id = host.map(str::to_owned);
                 use_saved_model = saved.is_some();
-                if let Some(last) = prefs.last_folder.as_ref().filter(|last| last.remote.as_deref() == host && &last.location == place) {
+                if let Some(last) = prefs.last_folder.as_ref().filter(|last| {
+                    last.remote.as_deref() == host && &last.location == place
+                        && !hisyocode_core::worktrees::is_scratch_path_str(&last.cwd)
+                }) {
                     cwd.clone_from(&last.cwd);
                 }
             }
@@ -2059,7 +2065,9 @@ impl RootView {
     }
 
     fn remember_fresh_folder(&mut self) {
-        if self.new_thread.cwd.trim().is_empty() {
+        if self.new_thread.cwd.trim().is_empty()
+            || hisyocode_core::worktrees::is_scratch_path_str(&self.new_thread.cwd)
+        {
             return;
         }
         let folder = hisyocode_core::ui_prefs::FolderChoice {
@@ -2243,7 +2251,7 @@ impl RootView {
 
     fn fresh_start_params(&self) -> Result<(ProviderId, StartParams), String> {
         let cwd = self.new_thread.cwd.trim();
-        if cwd.is_empty() {
+        if cwd.is_empty() && !self.can_start_scratch_thread() {
             return Err("フォルダを選んでください".into());
         }
         if self.new_thread.remote.is_some()
@@ -2274,8 +2282,8 @@ impl RootView {
                         && hisyocode_core::account_profiles::supported(provider.as_str())
                 })
             },
-            cwd: PathBuf::from(cwd),
-            additional_folders: self.composer_additional_folders(&provider, cwd),
+            cwd: if cwd.is_empty() { PathBuf::new() } else { PathBuf::from(cwd) },
+            additional_folders: if cwd.is_empty() { Vec::new() } else { self.composer_additional_folders(&provider, cwd) },
             model,
             permission_mode: permission,
             initial_prompt: None,
@@ -2292,6 +2300,10 @@ impl RootView {
         Ok((provider, params))
     }
 
+    pub(crate) fn can_start_scratch_thread(&self) -> bool {
+        self.new_thread.remote.is_none() && matches!(self.composer_location(), Location::Native)
+    }
+
     pub(crate) fn send_fresh_thread(&mut self, open_new: bool) -> Result<(), String> {
         self.composer.message()?;
         // 前の送信でスレッドを開始している途中。下書きは残し、エラーにはしない。
@@ -2301,7 +2313,7 @@ impl RootView {
         if self.project_git.switching {
             return Err("ブランチを切り替え中".into());
         }
-        let (provider, params) = self.fresh_start_params()?;
+        let (provider, mut params) = self.fresh_start_params()?;
         self.remember_fresh_choice();
         let workspace = self.new_thread.workspace;
         let draft = self.composer.draft.clone();
@@ -2366,6 +2378,16 @@ impl RootView {
         };
         let supervisor = self.live.supervisor_handle().ok_or("スレッドを開始できません")?;
         let id = supervisor.reserve_thread_id();
+        if params.cwd.as_os_str().is_empty() {
+            let base = self.refresh_home().join(".hisyocode");
+            params.cwd = match hisyocode_core::worktrees::create_scratch(&base, &id.0) {
+                Ok(path) => path,
+                Err(error) => {
+                    hisyocode_core::dlog::err("worktrees.scratch", &error.to_string());
+                    return Err("作業場所を作れませんでした".into());
+                }
+            };
+        }
         let meta = Self::fresh_thread_meta(&id, &provider, &params);
         let mut preview = hisyocode_core::event_replay::session_from_events(&id.0, Some(&meta), &[]);
         preview.started_at = Some(self.sidebar.now_ms);
@@ -3565,6 +3587,48 @@ mod tests {
     }
 
     #[test]
+    fn wsl_fresh_thread_still_requires_a_folder() {
+        let mut root = RootView::with_sessions(Vec::new());
+        root.live = fake_live();
+        root.open_new_thread().unwrap();
+        root.set_fresh_location(None, Location::Wsl { distro: "Ubuntu".into() });
+        assert_eq!(root.fresh_start_params().unwrap_err(), "フォルダを選んでください");
+    }
+
+    #[test]
+    fn remote_fresh_thread_still_requires_a_folder() {
+        let mut root = RootView::with_sessions(Vec::new());
+        root.live = fake_live();
+        root.open_new_thread().unwrap();
+        root.new_thread.remote = Some("pc".into());
+        assert_eq!(root.fresh_start_params().unwrap_err(), "フォルダを選んでください");
+    }
+
+    #[test]
+    fn prepare_fresh_context_ignores_a_saved_scratch_folder() {
+        let mut root = RootView::with_sessions(Vec::new());
+        root.live = fake_live();
+        root.fill.prefs.last_folder = Some(hisyocode_core::ui_prefs::FolderChoice {
+            cwd: "/home/user/.hisyocode/scratch/h-thread".into(),
+            location: Location::Native,
+            remote: None,
+        });
+        root.open_new_thread().unwrap();
+        assert!(root.new_thread.cwd.is_empty());
+    }
+
+    #[test]
+    fn quoted_scratch_message_opens_with_no_folder() {
+        let mut session = super::super::test_session("scratch-source", "Source", hisyocode_core::session::TurnStatus::Completed);
+        session.cwd = Some(PathBuf::from("/home/user/.hisyocode/scratch/h-thread"));
+        let mut root = RootView::with_sessions(vec![session]);
+        root.list.select(0);
+        root.open_new_thread_from_message("引用").unwrap();
+        assert!(root.new_thread.cwd.is_empty());
+        assert_eq!(root.fill.prefs.last_folder, None);
+    }
+
+    #[test]
     fn new_thread_restores_the_last_folder_and_distro_after_reload() {
         let scratch = hisyocode_core::sys::home_dir();
         let home = scratch.join(format!("folder-choice-{}", std::process::id()));
@@ -3901,6 +3965,14 @@ mod tests {
             assert_eq!(params.cwd, outside);
             assert!(params.additional_folders.is_empty());
         });
+        click(cx, "fresh-folder");
+        click(cx, "fresh-folder-scratch");
+        view.update(cx, |root, _| {
+            assert!(root.new_thread.cwd.is_empty());
+            assert_eq!(root.new_thread.workspace, None);
+        });
+        cx.update(|window, cx| window.draw(cx).clear());
+        assert!(cx.debug_bounds("fresh-folder-label-フォルダなし").is_some());
         std::fs::remove_dir_all(temp).unwrap();
     }
 
@@ -3987,7 +4059,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn local_fresh_send_shows_preview_then_hands_off_the_same_selected_thread(cx: &mut gpui::TestAppContext) {
+    fn local_scratch_fresh_send_shows_preview_then_hands_off_the_same_selected_thread(cx: &mut gpui::TestAppContext) {
         use hisyocode_core::agent::{Adapter, AgentError, AgentEvent, FakeAdapter, ItemKind, Live, PromptPart};
         use std::sync::{Arc, mpsc};
         use std::time::Duration;
@@ -4027,14 +4099,15 @@ mod tests {
                 Arc::new(QueueAdapter(FakeAdapter::new(script))),
             ])));
             root.open_new_thread().unwrap();
-            root.set_fresh_folder(std::env::temp_dir().display().to_string());
+            root.new_thread.cwd.clear();
+            root.fill.prefs.last_folder = None;
             root.composer.set_draft("最初の質問");
             root.composer.attach(&image).unwrap();
             root.remember_fresh_choice();
             root.desktop_services = true;
             root
         });
-        let (key, supervisor) = view.update(cx, |root, cx| {
+        let (key, supervisor, scratch_path) = view.update(cx, |root, cx| {
             root.dispatch("composer.send").unwrap();
             let key = root.displayed_key().unwrap();
             assert!(!root.new_thread.open);
@@ -4044,13 +4117,23 @@ mod tests {
             assert!(root.composer.attachments.is_empty());
             let session = root.transcript_session().unwrap();
             assert_eq!(session.title.as_deref(), Some("最初の質問"));
+            let scratch_path = session.cwd.as_ref().unwrap().clone();
+            assert!(hisyocode_core::worktrees::is_scratch_path_str(&scratch_path.display().to_string()));
+            assert!(scratch_path.is_dir());
+            assert_eq!(root.fill.prefs.last_folder, None);
+            assert!(root.recent_folders().is_empty());
+            assert_eq!(workspaces::folder_name(&scratch_path.display().to_string()), "一時作業");
+            let (group, label) = super::super::sidebar_index::SidebarRequest::capture(root)
+                .group(&key, Some(session), &Location::Native, None);
+            assert_eq!(group, "folder:local:native:scratch");
+            assert_eq!(label, "一時作業");
             let prompt = &root.pending_prompts[&key][0];
             assert!(matches!(&prompt.item, TurnItem::UserMessage { text } if text == "最初の質問"));
             assert_eq!(prompt.images, [image]);
             let supervisor = root.live.supervisor_handle().unwrap();
             assert!(supervisor.list().is_empty());
             cx.notify();
-            (key, supervisor)
+            (key, supervisor, scratch_path)
         });
         cx.update(crate::ui_diagnostics::draw_for_bounds);
         assert!(cx.debug_bounds("fresh-starting").is_some());
@@ -4084,6 +4167,7 @@ mod tests {
             let info = supervisor.list().pop().unwrap();
             assert_eq!(root.displayed_key().as_ref(), Some(&key));
             assert_eq!(root.transcript_session().unwrap().id.0, info.thread_id.0);
+            assert_eq!(PathBuf::from(&root.live.cwd), scratch_path);
             assert_eq!(root.list.sessions.len(), 1);
             assert!(root.fresh_launches[&key].sent());
             root.live.refresh();
@@ -4102,6 +4186,21 @@ mod tests {
         });
         cx.update(crate::ui_diagnostics::draw_for_bounds);
         assert!(cx.debug_bounds("user-message-bubble").is_some());
+        let second_scratch = view.update(cx, |root, _| {
+            root.open_new_thread().unwrap();
+            assert!(root.new_thread.cwd.is_empty());
+            assert_eq!(root.fill.prefs.last_folder, None);
+            root.composer.set_draft("別の相談");
+            root.dispatch("composer.send").unwrap();
+            let path = root.transcript_session().unwrap().cwd.as_ref().unwrap().clone();
+            assert!(hisyocode_core::worktrees::is_scratch_path_str(&path.display().to_string()));
+            assert_ne!(path, scratch_path);
+            assert!(path.is_dir());
+            assert_eq!(root.fill.prefs.last_folder, None);
+            path
+        });
+        std::fs::remove_dir_all(scratch_path).unwrap();
+        std::fs::remove_dir_all(second_scratch).unwrap();
     }
 
     #[gpui::test]

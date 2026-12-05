@@ -3879,6 +3879,11 @@ impl RootView {
             .and_then(|session| session.cwd.as_ref())
             .or_else(|| self.list.selected_session().and_then(|session| session.cwd.as_ref()))
             .map(|cwd| cwd.display().to_string()).ok_or("フォルダがありません")?;
+        let cwd = if hisyocode_core::worktrees::is_scratch_path_str(&cwd) {
+            String::new()
+        } else {
+            cwd
+        };
         let workspace = self.current_workspace().cloned();
         let model = self.current_model_id();
         let effort = self.chosen_effort();
@@ -8405,8 +8410,12 @@ impl RootView {
                 .child(thread_info_value(cx, "thread-account", &account, crate::theme::single_line(account.clone())))))
             .when_some(cwd.filter(|_| folder_visible), |panel, cwd| {
                 let path = cwd.to_string_lossy().into_owned();
-                let folder = cwd.file_name().map(|name| name.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| display_path(cwd));
+                let folder = if hisyocode_core::worktrees::is_scratch_path_str(&cwd.to_string_lossy()) {
+                    "一時作業".to_owned()
+                } else {
+                    cwd.file_name().map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| display_path(cwd))
+                };
                 panel.child(div().flex().min_w_0().items_center().justify_between()
                     .gap(crate::theme::SP_2)
                     .child(thread_header_context(cx, "chip-cwd", "フォルダ", folder, path, theme))
@@ -9829,6 +9838,9 @@ fn approval_command_label(command: &str) -> String {
 }
 
 fn project_label_path(path: &str) -> String {
+    if hisyocode_core::worktrees::is_scratch_path_str(path) {
+        return "一時作業".into();
+    }
     std::path::Path::new(path)
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())

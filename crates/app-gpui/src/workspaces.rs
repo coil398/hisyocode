@@ -801,6 +801,9 @@ impl RootView {
 }
 
 pub(super) fn folder_name(path: &str) -> String {
+    if hisyocode_core::worktrees::is_scratch_path_str(path) {
+        return "一時作業".into();
+    }
     path.trim_end_matches(['/', '\\'])
         .rsplit(['/', '\\'])
         .next()
