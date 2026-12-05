@@ -55,12 +55,13 @@ pub fn parse_slash(text: &str) -> Option<SlashOp> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppSlash {
-    Mcp, Model, Status, Hooks, Permissions, Resume, New, Diff, Rename, Exit, Help, Usage, Fork,
+    Mcp, Model, Status, Hooks, Permissions, Resume, New, Diff, Rename, Exit, Help, Usage, Fork, Fast,
 }
 
 pub const APP_SLASH_COMMANDS: &[(&str, &str, AppSlash)] = &[
     ("mcp", "MCP サーバーを管理", AppSlash::Mcp),
     ("model", "モデルを選択", AppSlash::Model),
+    ("fast", "速度を切り替え", AppSlash::Fast),
     ("status", "スレッド情報を表示", AppSlash::Status),
     ("hooks", "フックを表示", AppSlash::Hooks),
     ("permissions", "承認方法を選択", AppSlash::Permissions),
@@ -95,7 +96,7 @@ pub fn app_slash<'a>(
     };
     if (has_thread && provider != Some("claude")
         && advertised.iter().any(|command| command.name.trim_start_matches('/') == name))
-        || (provider == Some("claude") && (action == AppSlash::Usage
+        || (provider == Some("claude") && (action == AppSlash::Usage || action == AppSlash::Fast
             || (action == AppSlash::Model && !args.is_empty())))
     {
         return AppSlashRoute::Provider;
@@ -189,6 +190,10 @@ mod tests {
         assert_eq!(app_slash("/cost", Some("claude"), &[], true), Provider);
         assert_eq!(app_slash("/cost", Some("codex"), &[], false), App(AppSlash::Usage, ""));
         assert_eq!(app_slash("/model", Some("claude"), &[], false), App(AppSlash::Model, ""));
+        assert_eq!(app_slash("/fast ultrafast", Some("codex"), &[], true), App(AppSlash::Fast, "ultrafast"));
+        assert_eq!(app_slash("/fast", Some("claude"), &[], true), Provider);
+        assert_eq!(app_slash("/fast", Some("codex"), &[], false), App(AppSlash::Fast, ""));
+        assert_eq!(app_slash("/fast", None, &[], false), App(AppSlash::Fast, ""));
         assert_eq!(app_slash("/model sonnet", Some("claude"), &[], true), Provider);
         assert_eq!(app_slash("/model sonnet", Some("codex"), &[], true), App(AppSlash::Model, "sonnet"));
         assert_eq!(app_slash("/rename 新しい 名前", Some("codex"), &[], true), App(AppSlash::Rename, "新しい 名前"));

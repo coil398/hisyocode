@@ -39,7 +39,19 @@ pub struct ModelPrefs {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub favorites: Vec<FavoriteModel>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent: Vec<FavoriteModel>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     visibility: Vec<(FavoriteModel, bool)>,
+}
+
+pub const RECENT_MODEL_LIMIT: usize = 8;
+
+pub fn record_recent(home: &Path, target: FavoriteModel) -> Result<(), String> {
+    let mut prefs = load_from(home);
+    prefs.recent.retain(|item| item != &target);
+    prefs.recent.insert(0, target);
+    prefs.recent.truncate(RECENT_MODEL_LIMIT);
+    save_to(home, &prefs)
 }
 
 impl ModelPrefs {
@@ -232,6 +244,22 @@ mod tests {
         assert_eq!(prefs.prices["demo"].output, "5");
         assert!(set_price(&home, "demo", "x", "1", None, None).is_err());
         let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn record_recent_moves_deduplicates_caps_and_round_trips_json() {
+        use crate::agent::{location::Location, ProviderId};
+        let home = temp();
+        let target = |n: usize| FavoriteModel { remote: None, location: Location::Native, provider: ProviderId("codex".into()), model: format!("m{n}") };
+        for n in 0..RECENT_MODEL_LIMIT { record_recent(&home, target(n)).unwrap(); }
+        record_recent(&home, target(3)).unwrap();
+        let prefs = load_from(&home);
+        assert_eq!(prefs.recent.len(), RECENT_MODEL_LIMIT);
+        assert_eq!(prefs.recent[0], target(3));
+        assert_eq!(prefs.recent.iter().filter(|item| **item == target(3)).count(), 1);
+        let decoded: ModelPrefs = serde_json::from_slice(&serde_json::to_vec(&prefs).unwrap()).unwrap();
+        assert_eq!(decoded.recent, prefs.recent);
+        let _ = fs::remove_dir_all(home);
     }
 
     #[test]

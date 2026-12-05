@@ -104,6 +104,8 @@ struct ModelRow {
     provider: ProviderId,
     model: Model,
     favorite: bool,
+    recent_rank: Option<usize>,
+    recent_order_rank: Option<usize>,
 }
 
 #[derive(Clone)]
@@ -144,6 +146,9 @@ pub(super) struct Picker {
     folder: FolderBrowser,
     workspace_folder_scroll: ScrollHandle,
     auto_favorites: bool,
+    recent: bool,
+    recent_order: Vec<FavoriteModel>,
+    recent_order_loaded: bool,
     focus_effort_pending: bool,
     model_source: Option<ModelRowsSource>,
     input_generation: u64,
@@ -178,6 +183,8 @@ struct ModelFilter {
     tab: Option<ProviderId>,
     favorites: bool,
     auto_favorites: bool,
+    recent: bool,
+    recent_order: Vec<FavoriteModel>,
     query: String,
     expanded: BTreeSet<String>,
 }
@@ -218,6 +225,8 @@ impl ModelFilter {
                 provider: tab.id.clone(),
                 model: model.clone(),
                 favorite: prefs.favorites.contains(&target(&model.id)),
+                recent_rank: prefs.recent.iter().position(|item| item == &target(&model.id)),
+                recent_order_rank: self.recent_order.iter().position(|item| item == &target(&model.id)),
             })
             .collect()
     }
@@ -237,15 +246,20 @@ impl ModelFilter {
                 .map(PickerRow::Model).collect();
             return (favorites, rows);
         }
+        if self.recent {
+            let mut rows: Vec<_> = self.tabs.iter().flat_map(visible).filter(|row| row.recent_order_rank.is_some()).collect();
+            rows.sort_by_key(|row| row.recent_order_rank.unwrap_or(usize::MAX));
+            return (favorites, rows.into_iter().map(PickerRow::Model).collect());
+        }
         let Some(tab) = self.tabs.iter().find(|entry| Some(&entry.id) == self.tab.as_ref()) else {
             return (favorites, Vec::new());
         };
         let mut rows = visible(tab);
-        rows.sort_by_key(|row| !row.favorite);
+        rows.sort_by_key(|row| (!row.favorite, row.recent_order_rank.unwrap_or(usize::MAX)));
         let mut groups: Vec<(String, Vec<ModelRow>)> = Vec::new();
         let mut ungrouped = Vec::new();
         for row in rows {
-            if let Some(group) = model_group(&row.model, &row.provider).filter(|_| !row.favorite) {
+            if let Some(group) = model_group(&row.model, &row.provider).filter(|_| !row.favorite && row.recent_order_rank.is_none()) {
                 if let Some((_, models)) = groups.iter_mut().find(|(name, _)| name == group) {
                     models.push(row);
                 } else {
@@ -344,7 +358,7 @@ fn search_score(row: &ModelRow, query: &str) -> Option<i32> {
             .min()?;
         total += score;
     }
-    Some(if row.favorite { total - 24 } else { total })
+    Some(total)
 }
 
 fn ranked_models(rows: Vec<ModelRow>, query: &str) -> Vec<ModelRow> {
@@ -360,7 +374,11 @@ fn ranked_models(rows: Vec<ModelRow>, query: &str) -> Vec<ModelRow> {
         .into_iter()
         .filter_map(|row| Some((search_score(&row, &query)?, row)))
         .collect();
-    matches.sort_by_key(|(score, row)| (*score, !row.favorite));
+    matches.sort_by_key(|(score, row)| (
+        *score,
+        if row.favorite { 0 } else if row.recent_order_rank.is_some() { 1 } else { 2 },
+        row.recent_order_rank.unwrap_or(usize::MAX),
+    ));
     matches.into_iter().map(|(_, row)| row).collect()
 }
 
@@ -968,6 +986,29 @@ impl RootView {
         }
     }
 
+    pub(super) fn toggle_or_set_fast_speed(&mut self, args: &str) -> Result<(), String> {
+        let model = self.current_model().ok_or("モデルを選んでください")?;
+        if model.service_tiers.is_empty() { return Err("このモデルは速度の切り替えに対応していません".into()); }
+        let current = self.chosen_speed().unwrap_or(CodexSpeed::Normal);
+        let next = match args.trim() {
+            "" => if current == CodexSpeed::Normal {
+                if model.service_tiers.contains(&CodexSpeed::Priority) { CodexSpeed::Priority }
+                else if model.service_tiers.contains(&CodexSpeed::Ultrafast) { CodexSpeed::Ultrafast }
+                else { return Err("このモデルは速度の切り替えに対応していません".into()); }
+            } else { CodexSpeed::Normal },
+            "normal" | "off" => CodexSpeed::Normal,
+            "fast" | "on" => CodexSpeed::Priority,
+            "ultrafast" => CodexSpeed::Ultrafast,
+            _ => return Err("速度は normal / fast / ultrafast から選んでください".into()),
+        };
+        if next != CodexSpeed::Normal && !model.service_tiers.contains(&next) { return Err("この速度はこのモデルで使えません".into()); }
+        if self.new_composer() { self.composer.service_tier = Some(next); }
+        else if let Some(key) = self.displayed_key() { self.save_thread_speed(key, next); }
+        if self.new_composer() { self.remember_fresh_choice(); }
+        self.fill.note(match next { CodexSpeed::Normal => "速度を通常にしました", CodexSpeed::Ultrafast => "速度を超高速にしました", _ => "速度を高速にしました" });
+        Ok(())
+    }
+
     fn fresh_speed(&self) -> Option<CodexSpeed> {
         if self.composer_provider()?.as_str() != "codex" { return None }
         let model = self.current_model()?;
@@ -1183,6 +1224,8 @@ impl RootView {
             tab: self.picker.tab.clone().or_else(|| self.composer_provider()),
             favorites: self.picker.favorites,
             auto_favorites: self.picker.auto_favorites,
+            recent: self.picker.recent,
+            recent_order: self.picker.recent_order.clone(),
             query: self.picker.query.clone(),
             expanded: self.picker.expanded.clone(),
         }
@@ -1368,11 +1411,16 @@ impl RootView {
     }
 
     pub(super) fn sync_model_picker(&mut self, cx: &mut Context<Self>) {
-        let Some(source) = self.model_rows_source() else {
+        let Some(mut source) = self.model_rows_source() else {
             self.picker.model_job = None;
             self.picker.model_source = None;
             return;
         };
+        if !self.picker.recent_order_loaded {
+            self.picker.recent_order = source.prefs.recent.clone();
+            self.picker.recent_order_loaded = true;
+            source.filter.recent_order = self.picker.recent_order.clone();
+        }
         if self.picker.model_source.as_ref() == Some(&source) {
             return;
         }
@@ -1455,6 +1503,10 @@ impl RootView {
         self.composer_menu = Some(menu);
         self.picker = Picker::default();
         if menu == ComposerMenu::Model {
+            if let Some((_, prefs)) = self.frame_data().model_prefs.as_ref() {
+                self.picker.recent_order = prefs.recent.clone();
+                self.picker.recent_order_loaded = true;
+            }
             self.picker.tab = self.composer_provider();
             self.settings.data_generation += 1;
             self.picker.auto_favorites = self.new_composer();
@@ -1487,6 +1539,7 @@ impl RootView {
         self.picker.input_generation += 1;
         self.picker.auto_favorites = false;
         self.picker.favorites = provider.is_none();
+        self.picker.recent = false;
         self.picker.tab = provider;
         self.picker.query.clear();
         self.picker.highlight = None;
@@ -1524,6 +1577,7 @@ impl RootView {
                     .effort_or_default(self.chosen_effort().as_deref())
                     .map(str::to_owned);
                 let model_id = row.model.id;
+                let recent = self.scoped_model(&row.provider, &model_id);
                 if self.new_composer() {
                     if self.new_thread.provider.as_ref() != Some(&row.provider) {
                         if let Some(provider) = self.new_thread.provider.as_ref() {
@@ -1576,6 +1630,19 @@ impl RootView {
                         options.effort = effort;
                     }
                 }
+                let mut next = self.frame_data().model_prefs.as_ref().map(|(_, prefs)| (**prefs).clone())
+                    .or_else(|| self.term_base.as_ref().map(|home| hisyocode_core::model_prefs::load_from(home)))
+                    .unwrap_or_default();
+                next.recent.retain(|item| item != &recent);
+                next.recent.insert(0, recent.clone());
+                next.recent.truncate(hisyocode_core::model_prefs::RECENT_MODEL_LIMIT);
+                if let Some(home) = self.term_base.as_ref() {
+                    if let Err(err) = hisyocode_core::model_prefs::record_recent(home, recent) {
+                        hisyocode_core::dlog::err("model_prefs.recent", &err);
+                    }
+                }
+                self.refresh.frame.model_prefs = Some((self.settings.data_generation, Arc::new(next)));
+                self.picker.model_source = self.model_rows_source();
             }
         }
         self.picker.highlight = Some(index);
@@ -3024,12 +3091,16 @@ mod tests {
             provider: ProviderId("claude".into()),
             model: model("opus", "Opus", true),
             favorite: false,
+            recent_rank: None,
+            recent_order_rank: None,
         })));
         assert_eq!(root.new_thread.account_profile, None);
         assert!(root.activate_model_row(0, PickerRow::Model(ModelRow {
             provider: ProviderId("codex".into()),
             model: model("gpt", "GPT", true),
             favorite: false,
+            recent_rank: None,
+            recent_order_rank: None,
         })));
         assert_eq!(root.new_thread.account_profile.as_deref(), Some("work"));
     }
@@ -3228,17 +3299,23 @@ mod tests {
             ModelRow {
                 provider: ProviderId("opencode".into()),
                 model: model("openai/gpt-6-mini", "GPT 6 Mini", false),
-                favorite: false,
+                favorite: true,
+            recent_rank: None,
+            recent_order_rank: None,
             },
             ModelRow {
                 provider: ProviderId("codex".into()),
                 model: model("gpt-6", "GPT 6", true),
                 favorite: false,
+            recent_rank: None,
+            recent_order_rank: None,
             },
             ModelRow {
                 provider: ProviderId("opencode".into()),
                 model: model("anthropic/sonnet", "Sonnet", true),
                 favorite: false,
+            recent_rank: None,
+            recent_order_rank: None,
             },
         ];
         let ids = |query| {
@@ -3290,6 +3367,8 @@ mod tests {
                 provider: opencode,
                 model: model("openai/gpt-6", "GPT 6", false),
                 favorite: false,
+            recent_rank: None,
+            recent_order_rank: None,
             }),
         ];
         assert_eq!(jump_row(&rows, 1), Some(1));
@@ -3590,6 +3669,61 @@ mod tests {
         );
         root.browse_provider(None);
         assert_eq!(ids(root.picker_rows(&tabs, &prefs)), ["gpt-6-fast"]);
+    }
+
+    #[test]
+    fn recent_models_are_ranked_and_the_recent_tab_filters_to_recent_models() {
+        let mut root = RootView::with_sessions(vec![]);
+        root.live = fake_live();
+        root.open_new_thread().unwrap();
+        let provider = ProviderId("codex".into());
+        catalog(&mut root, "codex", Location::Native, vec![model("a", "A", false), model("b", "B", false)]);
+        root.toggle_composer_menu(ComposerMenu::Model);
+        root.browse_provider(Some(provider.clone()));
+        let a = root.scoped_model(&provider, "a");
+        let b = root.scoped_model(&provider, "b");
+        let mut prefs = ModelPrefs::default();
+        prefs.recent = vec![b, a.clone()];
+        root.picker.recent_order = prefs.recent.clone();
+        let ids = |rows: Vec<PickerRow>| rows.into_iter().filter_map(|row| match row { PickerRow::Model(row) => Some(row.model.id), _ => None }).collect::<Vec<_>>();
+        assert_eq!(ids(root.picker_rows(&root.composer_provider_tabs(), &prefs)), ["b", "a"]);
+        root.picker.recent = true;
+        assert_eq!(ids(root.picker_rows(&root.composer_provider_tabs(), &prefs)), ["b", "a"]);
+        let row = root.picker_rows(&root.composer_provider_tabs(), &prefs).into_iter().find_map(|row| match row {
+            PickerRow::Model(row) if row.model.id == "a" => Some(row), _ => None,
+        }).unwrap();
+        assert!(root.activate_model_row(0, PickerRow::Model(row)));
+        assert_eq!(root.frame_data().model_prefs.as_ref().unwrap().1.recent[0], a);
+    }
+
+    #[test]
+    fn fast_toggle_sets_and_rejects_unsupported_tiers() {
+        let mut root = RootView::with_sessions(vec![]);
+        root.live = fake_live();
+        root.open_new_thread().unwrap();
+        let mut fast_model = model("gpt", "GPT", true);
+        fast_model.service_tiers = vec![CodexSpeed::Priority, CodexSpeed::Ultrafast];
+        catalog(&mut root, "codex", Location::Native, vec![fast_model]);
+        root.new_thread.provider = Some(ProviderId("codex".into()));
+        root.composer.set_model(Some("gpt".into()));
+        root.toggle_or_set_fast_speed("").unwrap();
+        assert_eq!(root.composer.service_tier, Some(CodexSpeed::Priority));
+        root.toggle_or_set_fast_speed("off").unwrap();
+        assert_eq!(root.composer.service_tier, Some(CodexSpeed::Normal));
+        root.toggle_or_set_fast_speed("fast").unwrap();
+        assert_eq!(root.composer.service_tier, Some(CodexSpeed::Priority));
+        root.toggle_or_set_fast_speed("ultrafast").unwrap();
+        assert_eq!(root.composer.service_tier, Some(CodexSpeed::Ultrafast));
+        root.dispatch_inner("composer.toggleFast").unwrap();
+        assert_eq!(root.composer.service_tier, Some(CodexSpeed::Normal));
+        let mut unsupported = RootView::with_sessions(vec![]);
+        unsupported.live = fake_live();
+        unsupported.open_new_thread().unwrap();
+        catalog(&mut unsupported, "codex", Location::Native, vec![model("slow", "Slow", true)]);
+        unsupported.new_thread.provider = Some(ProviderId("codex".into()));
+        unsupported.composer.set_model(Some("slow".into()));
+        let error = unsupported.toggle_or_set_fast_speed("").unwrap_err();
+        assert!(error.contains("対応していません"), "{error}");
     }
 
     #[test]
@@ -4017,7 +4151,7 @@ mod tests {
         catalog(&mut root, "devin", Location::Native, vec![model.clone()]);
         root.open_new_thread().unwrap();
         root.set_fresh_folder(std::env::temp_dir().display().to_string());
-        let row = ModelRow { provider: provider.clone(), model, favorite: false };
+        let row = ModelRow { provider: provider.clone(), model, favorite: false, recent_rank: None, recent_order_rank: None };
         root.pick_model_effort(0, &row, 0);
         let (selected_provider, params) = root.fresh_start_params().unwrap();
         assert_eq!(selected_provider, provider);

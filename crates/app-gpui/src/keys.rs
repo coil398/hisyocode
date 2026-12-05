@@ -253,12 +253,16 @@ pub fn lookup_in_for(home: &Path, keys: &str, focus: &str) -> Option<String> {
 
 pub(crate) fn assigned_command<'a>(user: &'a UserKeys, keys: &str, focus: &str) -> Option<&'a str> {
     let normalized = normalize(keys);
+    let has_user_binding = user.bindings.iter().any(|binding| normalize(&binding.keys) == normalized);
     if let Some(binding) = user.bindings.iter().find(|binding| {
         normalize(&binding.keys) == normalized
             && (focus.is_empty()
                 || hisyocode_core::keybindings::when_matches(binding.when.as_deref(), focus))
     }) {
         return (!binding.command.trim().is_empty()).then_some(binding.command.as_str());
+    }
+    if has_user_binding {
+        return None;
     }
     if user.unassign.iter().any(|item| normalize(item) == normalized) {
         return None;
@@ -345,7 +349,7 @@ pub(crate) fn bind_replacing(
     }
     let mut user = load(home);
     let mut when = None;
-    let previous = previous.map(normalize).filter(|previous| *previous != keys);
+    let previous = previous.map(normalize).filter(|previous| !previous.is_empty() && *previous != keys);
     if let Some(previous) = &previous {
         if let Some(index) = user
             .bindings
@@ -370,9 +374,7 @@ pub(crate) fn bind_replacing(
         .find(|binding| normalize(&binding.keys) == keys)
     {
         binding.command = command.to_string();
-        if previous.is_some() {
-            binding.when = when;
-        }
+        binding.when = when;
     } else {
         user.bindings.push(UserBinding {
             keys,
@@ -410,6 +412,11 @@ pub(crate) struct SettingsBinding {
     pub shortcut: String,
     pub command: Option<String>,
     pub label: String,
+    pub when: Option<String>,
+}
+
+pub(crate) fn when_label(when: &str) -> &'static str {
+    match when { "list" => "一覧", "composer" => "入力欄", "palette" => "パレット", "settings" => "設定", "find" => "検索", "terminal" => "端末", _ => "いつでも" }
 }
 
 pub(crate) fn display_groups(
@@ -439,6 +446,7 @@ pub(crate) fn display_groups(
                 shortcut: display_key(keys),
                 command: Some(command.to_owned()),
                 label: command_label(command, true),
+                when: user.bindings.iter().find(|b| normalize(&b.keys) == normalize(keys) && b.command == command).and_then(|b| b.when.clone()),
             });
     }
     for keys in user.unassign {
@@ -450,15 +458,42 @@ pub(crate) fn display_groups(
                 keys,
                 command: None,
                 label: String::new(),
+                when: None,
             });
     }
+    for (command, label) in [
+        ("composer.locationPicker", "実行場所を選択"),
+        ("composer.permissionPicker", "承認方法を選択"),
+        ("git.branchPicker", "ブランチを選択"),
+        ("composer.toggleFast", "速度を切り替え"),
+    ] {
+        if !user.bindings.iter().any(|binding| binding.command == command)
+            && !defaults_for_this_os().iter().any(|binding| binding.command == command)
+        {
+            groups.entry(binding_category(command)).or_default().push(SettingsBinding {
+                keys: String::new(), shortcut: "未設定".into(), command: Some(command.into()),
+                label: label.into(), when: None,
+            });
+        }
+    }
     groups
+}
+
+pub(crate) fn set_binding_when(home: &Path, keys: &str, command: &str, when: Option<String>) -> Result<UserKeys, String> {
+    let mut user = load(home);
+    let normalized = normalize(keys);
+    let found = user.bindings.iter_mut().find(|b| normalize(&b.keys) == normalized && b.command == command);
+    if let Some(binding) = found { binding.when = when; }
+    else if !normalized.is_empty() { user.bindings.push(UserBinding { keys: normalized, command: command.to_owned(), when }); }
+    save(home, &user)?;
+    Ok(user)
 }
 
 fn binding_category(command: &str) -> &'static str {
     match command.split('.').next().unwrap_or_default() {
         "thread" => "スレッド",
         "composer" => "入力欄",
+        "git" => "Git",
         "approval" => "承認",
         "terminal" => "端末",
         "file" | "files" => "ファイル",
@@ -642,6 +677,29 @@ mod tests {
         assert_eq!(lookup_in(&home, "ctrl-k").as_deref(), Some("settings.open"));
         reset(&home).unwrap();
         assert_eq!(lookup_in(&home, "ctrl-k").as_deref(), Some("palette.open"));
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn recommended_commands_and_when_survive_assignment_and_replacement() {
+        let home = std::env::temp_dir().join(format!("hisyocode-keys-when-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        fs::create_dir_all(&home).unwrap();
+        let groups = display_groups(&home);
+        for command in ["composer.locationPicker", "composer.permissionPicker", "git.branchPicker", "composer.toggleFast"] {
+            assert!(groups.values().flatten().any(|row| row.command.as_deref() == Some(command) && row.keys.is_empty() && row.shortcut == "未設定"));
+        }
+        bind_replacing(&home, "ctrl-alt-l", "composer.locationPicker", Some("")).unwrap();
+        set_binding_when(&home, "ctrl-alt-l", "composer.locationPicker", Some("composer".into())).unwrap();
+        assert_eq!(lookup_in_for(&home, "ctrl-alt-l", "composer").as_deref(), Some("composer.locationPicker"));
+        assert_eq!(lookup_in_for(&home, "ctrl-alt-l", "list"), None);
+        bind_replacing(&home, "ctrl-alt-b", "composer.locationPicker", Some("ctrl-alt-l")).unwrap();
+        assert_eq!(load(&home).bindings.iter().find(|b| normalize(&b.keys) == normalize("ctrl-alt-b")).unwrap().when.as_deref(), Some("composer"));
+        set_binding_when(&home, "ctrl-p", "thread.pin", Some("composer".into())).unwrap();
+        assert_eq!(lookup_in_for(&home, "ctrl-p", "composer").as_deref(), Some("thread.pin"));
+        assert_eq!(lookup_in_for(&home, "ctrl-p", "list"), None);
+        bind_replacing(&home, "ctrl-p", "thread.unpin", Some("")).unwrap();
+        assert_eq!(load(&home).bindings.iter().find(|b| normalize(&b.keys) == normalize("ctrl-p")).unwrap().when, None);
         let _ = fs::remove_dir_all(&home);
     }
 }

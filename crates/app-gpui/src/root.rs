@@ -1799,6 +1799,24 @@ impl RootView {
             }
             "composer.cyclePermission" => self.cycle_allowed_permission(),
             "composer.cycleEffort" => self.cycle_picker_effort(),
+            "composer.toggleFast" => self.toggle_or_set_fast_speed(""),
+            "composer.locationPicker" => {
+                if !self.new_composer() { self.open_new_thread()?; }
+                self.toggle_composer_menu(ComposerMenu::Location);
+                Ok(())
+            }
+            "composer.permissionPicker" => { self.toggle_composer_menu(ComposerMenu::Approval); Ok(()) },
+            "git.branchPicker" => {
+                let Some(project) = self.project_git.project.as_ref() else { return Err("Git リポジトリがありません".into()); };
+                let has_repo = match project {
+                    project_terminal::ProjectTarget::Local(project) => hisyocode_core::project_git::branches(project).ok().flatten().is_some(),
+                    project_terminal::ProjectTarget::Remote { .. } => self.project_git.branches.is_some(),
+                };
+                if !has_repo { return Err("Git リポジトリがありません".into()); }
+                self.project_git.picker = true;
+                if !self.new_composer() { self.thread_info_open = true; }
+                Ok(())
+            }
             "composer.modelPicker" if self.focus != Focus::Terminal => {
                 self.open_model_picker();
                 Ok(())
@@ -3224,6 +3242,7 @@ impl RootView {
                 AppSlash::Hooks => { self.show_panel_tab(PanelTab::Hooks); Ok(()) }
                 AppSlash::Diff => { self.show_panel_tab(PanelTab::Diff); Ok(()) }
                 AppSlash::Model => self.dispatch_inner("composer.modelPicker"),
+                AppSlash::Fast => self.toggle_or_set_fast_speed(&args),
                 AppSlash::Status => self.dispatch_inner("detail.info"),
                 AppSlash::Permissions => {
                     self.focus_composer();
@@ -11119,6 +11138,25 @@ pub(crate) fn assert_displayed_transcript_find(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn picker_commands_open_their_composer_and_git_surfaces() {
+        let mut root = RootView::with_sessions(vec![]);
+        root.open_new_thread().unwrap();
+        root.dispatch_inner("composer.locationPicker").unwrap();
+        assert_eq!(root.composer_menu, Some(ComposerMenu::Location));
+        root.dispatch_inner("composer.permissionPicker").unwrap();
+        assert_eq!(root.composer_menu, Some(ComposerMenu::Approval));
+        let directory = tempfile::tempdir().unwrap();
+        assert!(std::process::Command::new("git").args(["init", "-q"]).current_dir(directory.path()).status().unwrap().success());
+        root.project_git.project = Some(project_terminal::ProjectTarget::Local(
+            hisyocode_core::terminal::ProjectDirectory::new(directory.path(), Location::Native).unwrap(),
+        ));
+        root.dispatch_inner("git.branchPicker").unwrap();
+        assert!(root.project_git.picker);
+        root.project_git.project = None;
+        assert_eq!(root.dispatch_inner("git.branchPicker"), Err("Git リポジトリがありません".into()));
+    }
 
     #[test]
     fn next_attention_selects_attention_and_reports_empty_list() {

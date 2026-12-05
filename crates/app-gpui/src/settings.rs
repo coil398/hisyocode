@@ -2630,7 +2630,8 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                             let id = format!("settings-key-{category}-{index}");
                             let keys = binding.keys.clone();
                             let command = binding.command.clone();
-                            let can_unassign = command.is_some();
+                            let when = binding.when.clone();
+                            let can_unassign = command.is_some() && !keys.is_empty();
                             let actions =
                                 [("keys.bind", "変更"), ("keys.unassign", "割り当てを外す")]
                                     .into_iter()
@@ -2675,15 +2676,47 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                             setting_row(
                                 binding.label.clone(),
                                 "",
-                                settings_menu(
-                                    &id,
-                                    &binding.shortcut,
-                                    ui::kbd_badge(binding.shortcut.clone(), theme),
-                                    actions,
-                                    settings,
-                                    theme,
-                                    cx,
-                                ),
+                                div().flex().items_center().gap_1()
+                                    .when(command.is_some() && !keys.is_empty(), |controls| {
+                                        let command = command.clone().unwrap_or_default();
+                                        let keys = keys.clone();
+                                        let selected_when = when.clone();
+                                        let choices = [
+                                            (None, "いつでも"), (Some("list"), "一覧"),
+                                            (Some("composer"), "入力欄"), (Some("palette"), "パレット"),
+                                            (Some("settings"), "設定"), (Some("find"), "検索"),
+                                            (Some("terminal"), "端末"),
+                                        ];
+                                        let rows = choices.into_iter().enumerate().map(|(index, (value, label))| {
+                                            let selected = value.map(str::to_owned) == selected_when;
+                                            let keys = keys.clone();
+                                            let command = command.clone();
+                                            let value = value.map(str::to_owned);
+                                            ui::menu_row(("binding-when", index), None, label, selected, true, theme)
+                                                .debug_selector(move || format!("binding-when-{label}"))
+                                                .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
+                                                    root.last_error = crate::keys::set_binding_when(&hisyocode_core::sys::home_dir(), &keys, &command, value.clone()).err();
+                                                    root.settings.menu = None;
+                                                    root.settings.data_generation += 1;
+                                                    root.refresh_frame(cx);
+                                                    cx.notify();
+                                                })).into_any_element()
+                                        }).collect();
+                                        controls.child(settings_menu(
+                                            &format!("{id}-when"), "適用条件",
+                                            div().flex().items_center().gap_1()
+                                                .text_size(theme::TEXT_SM)
+                                                .text_color(rgb(theme.fg[1]))
+                                                .child(when.as_deref().map(crate::keys::when_label).unwrap_or("いつでも"))
+                                                .child(ui::icon(ui::Icon::ChevronDown, px(12.), theme.fg[1])),
+                                            rows, settings, theme, cx,
+                                        ))
+                                    })
+                                    .child(settings_menu(
+                                        &id, &binding.shortcut,
+                                        ui::kbd_badge(binding.shortcut.clone(), theme),
+                                        actions, settings, theme, cx,
+                                    )),
                                 theme,
                             )
                             .when(index + 1 < bindings.len(), |row| {
@@ -3961,7 +3994,7 @@ mod tests {
 
     #[gpui::test]
     fn keys_are_visible_and_actions_belong_to_the_selected_shortcut(cx: &mut gpui::TestAppContext) {
-        let (_, cx) = cx.add_window_view(|_, _| {
+        let (view, cx) = cx.add_window_view(|_, _| {
             let mut root = RootView::with_sessions(Vec::new());
             root.settings.open = true;
             root.settings.select_page(Page::Keys);
@@ -3971,11 +4004,29 @@ mod tests {
         cx.update(|window, cx| window.draw(cx).clear());
         cx.run_until_parked();
         cx.update(|window, cx| window.draw(cx).clear());
+        let home = hisyocode_core::sys::home_dir();
+        let first_thread_command = crate::keys::display_groups(&home)["スレッド"][0].command.clone().unwrap();
+        let when_trigger = cx.debug_bounds("settings-key-スレッド-0-when").unwrap().center();
+        cx.simulate_click(when_trigger, gpui::Modifiers::default());
+        cx.update(|window, cx| window.draw(cx).clear());
+        let composer_when = cx.debug_bounds("binding-when-入力欄").unwrap().center();
+        cx.simulate_click(composer_when, gpui::Modifiers::default());
+        cx.update(|window, cx| window.draw(cx).clear());
+        assert_eq!(crate::keys::load(&home).bindings.iter().find(|binding| binding.command == first_thread_command).and_then(|binding| binding.when.as_deref()), Some("composer"), "{:?}", crate::keys::load(&home).bindings);
         let key = cx.debug_bounds("settings-key-スレッド-0").unwrap().center();
         assert!(cx.debug_bounds("keys.bind").is_none());
         cx.simulate_click(key, gpui::Modifiers::default());
         cx.update(|window, cx| window.draw(cx).clear());
         assert!(cx.debug_bounds("keys.bind").is_some());
+        let unassigned = cx.debug_bounds("settings-key-Git-0").unwrap().center();
+        cx.simulate_click(unassigned, gpui::Modifiers::default());
+        cx.update(|window, cx| window.draw(cx).clear());
+        let assign = cx.debug_bounds("keys.bind").unwrap().center();
+        cx.simulate_click(assign, gpui::Modifiers::default());
+        view.read_with(cx, |root, _| {
+            assert_eq!(root.settings.key_edit.as_ref().map(|(keys, command)| (keys.as_str(), command.as_str())), Some(("", "git.branchPicker")));
+            assert_eq!(root.palette.argument.map(|(command, _)| command), Some("keys.replace"));
+        });
     }
 
     #[gpui::test]

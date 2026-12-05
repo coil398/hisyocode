@@ -664,7 +664,12 @@ impl RootView {
                 jump_row(&rows, index).map(|row| (row, keys::plus(&index.to_string())))
             })
             .collect();
-        let show_provider = searching || self.picker.favorites;
+        let has_recent = self.frame_data().model_prefs.as_ref().is_some_and(|(_, prefs)| {
+            let remote = self.composer_remote().map(|remote| remote.remote.id.clone());
+            let location = self.composer_location();
+            prefs.recent.iter().any(|item| item.remote == remote && item.location == location)
+        });
+        let show_provider = searching || self.picker.favorites || self.picker.recent;
         let current_rows = rows.clone();
         let list = uniform_list(
             "picker-models",
@@ -793,11 +798,26 @@ impl RootView {
                                             cx.notify();
                                         })),
                                 )
+                                .when(has_recent, |rail| rail.child(
+                                    crate::ui::menu_row("picker-recent", None, "最近", self.picker.recent, true, theme)
+                                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                            this.picker.input_generation += 1;
+                                            this.picker.auto_favorites = false;
+                                            this.picker.favorites = false;
+                                            this.picker.recent = true;
+                                            this.picker.tab = None;
+                                            this.picker.query.clear();
+                                            this.picker.highlight = None;
+                                            this.picker.focus = PickerFocus::Search;
+                                            this.picker.scroll.scroll_to_item(0, gpui::ScrollStrategy::Top);
+                                            cx.notify();
+                                        }))
+                                ))
                                 .child(div().h(px(1.)).flex_shrink_0().bg(rgb(theme.line)))
                                 .children(tabs.iter().filter(|entry| !entry.missing).cloned().map(|entry| {
                                     let id = entry.id;
                                     let selected = entry.disabled.is_none()
-                                        && !self.picker.favorites && tab.as_ref() == Some(&id);
+                                        && !self.picker.favorites && !self.picker.recent && tab.as_ref() == Some(&id);
                                     let label = crate::live::provider_label(id.as_str());
                                     crate::ui::menu_row_shell(SharedString::from(format!("picker-{}", id.0)),
                                         entry.disabled.is_none(), theme).flex_shrink_0().min_w_0()
@@ -964,6 +984,7 @@ impl RootView {
                             .when(item.model.is_default, |row| {
                                 row.child(subdued("既定", theme))
                             })
+                            .when(item.recent_rank.is_some(), |row| row.child(subdued("最近", theme)))
                             .when(current, |row| {
                                 row.child(div().text_color(rgb(theme.fg[0])).child(crate::ui::icon(Icon::Check, px(14.), theme.fg[0])))
                             })
