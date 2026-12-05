@@ -8,6 +8,8 @@ use crate::agent::location::{self, HostOs, Location};
 use crate::terminal::ProjectDirectory;
 
 const SEARCH_LIMIT: usize = 20_000;
+const CONTENT_HIT_LIMIT: usize = 200;
+const CONTENT_FILE_SIZE_LIMIT: u64 = 1024 * 1024;
 const HIDDEN_DIRS: [&str; 5] = ["node_modules", "target", ".venv", "dist", "build"];
 
 pub fn filesystem_root(project: &ProjectDirectory) -> Result<PathBuf, String> {
@@ -120,6 +122,105 @@ pub fn index(root: &Path, show_excluded: bool) -> SearchIndex {
     }
     index.capped = walker.next().is_some();
     index
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContentHit {
+    pub path: PathBuf,
+    pub line: usize,
+    pub snippet: String,
+}
+
+#[derive(Default, Clone, Debug, PartialEq, Eq)]
+pub struct ContentSearch {
+    pub hits: Vec<ContentHit>,
+    pub hits_capped: bool,
+    pub files_capped: bool,
+}
+
+fn lower_char(ch: char) -> std::char::ToLowercase {
+    ch.to_lowercase()
+}
+
+pub fn search_content(root: &Path, query: &str, show_excluded: bool) -> ContentSearch {
+    let needle: String = query.trim().chars().flat_map(lower_char).collect();
+    if needle.is_empty() {
+        return ContentSearch::default();
+    }
+
+    let mut result = ContentSearch::default();
+    let mut walker = walkdir::WalkDir::new(root)
+        .min_depth(1)
+        .sort_by_file_name()
+        .into_iter();
+    let mut visited_files = 0;
+    loop {
+        let Some(entry) = walker.next() else {
+            return result;
+        };
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(err) => {
+                crate::dlog::err("project_files.search_content.entry", &err.to_string());
+                continue;
+            }
+        };
+        let kind = entry.file_type();
+        if !show_excluded && hidden(&entry.file_name().to_string_lossy(), kind.is_dir()) {
+            if kind.is_dir() {
+                walker.skip_current_dir();
+            }
+            continue;
+        }
+        if !(kind.is_file() || (kind.is_symlink() && entry.path().is_file())) {
+            continue;
+        }
+        if visited_files == SEARCH_LIMIT {
+            result.files_capped = true;
+            return result;
+        }
+        visited_files += 1;
+        let Ok(metadata) = fs::metadata(entry.path()) else { continue };
+        if metadata.len() > CONTENT_FILE_SIZE_LIMIT {
+            continue;
+        }
+        let Ok(bytes) = fs::read(entry.path()) else { continue };
+        if bytes.contains(&0) {
+            continue;
+        }
+        let Ok(contents) = String::from_utf8(bytes) else { continue };
+        let relative = entry.path().strip_prefix(root).expect("entry under walk root");
+        for (line_index, line_text) in contents.lines().enumerate() {
+            let trimmed = line_text.trim();
+            let chars: Vec<char> = trimmed.chars().collect();
+            let mut lowered = String::new();
+            let mut orig_index = Vec::new();
+            for (index, ch) in chars.iter().enumerate() {
+                for lower in lower_char(*ch) {
+                    lowered.push(lower);
+                    orig_index.push(index);
+                }
+            }
+            let Some(match_byte) = lowered.find(&needle) else { continue };
+            if result.hits.len() == CONTENT_HIT_LIMIT {
+                result.hits_capped = true;
+                return result;
+            }
+            let lower_char_idx = lowered[..match_byte].chars().count();
+            let orig_start = orig_index.get(lower_char_idx).copied().unwrap_or(0);
+            let start = orig_start.saturating_sub(40).min(chars.len());
+            let end = (start + 120).min(chars.len());
+            let mut snippet = String::new();
+            if start > 0 { snippet.push('…'); }
+            snippet.extend(chars[start..end].iter());
+            if end < chars.len() { snippet.push('…'); }
+            result.hits.push(ContentHit {
+                path: relative.to_owned(),
+                line: line_index + 1,
+                snippet,
+            });
+        }
+    }
 }
 
 pub fn relative_label(path: &Path) -> String {
@@ -376,5 +477,92 @@ mod tests {
             ranked_paths(&files, " ReAdMe "),
             ["README", "src/readme.txt", "readme/guide.md", "r-e-a-d-m-e",].map(PathBuf::from)
         );
+    }
+
+    #[test]
+    fn content_search_matches_lines_case_insensitively_and_skips_excluded_files() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir_all(root.path().join("node_modules")).unwrap();
+        fs::create_dir_all(root.path().join(".hidden-dir")).unwrap();
+        fs::write(root.path().join("visible.txt"), "first\n  Needle here  \nNEEDLE again\n").unwrap();
+        fs::write(root.path().join(".secret"), "needle\n").unwrap();
+        fs::write(root.path().join("node_modules/dependency.txt"), "needle\n").unwrap();
+        fs::write(root.path().join(".hidden-dir/file.txt"), "needle\n").unwrap();
+
+        let visible = search_content(root.path(), " Needle ", false);
+        assert_eq!(visible.hits.len(), 2);
+        assert_eq!(visible.hits[0].path, Path::new("visible.txt"));
+        assert_eq!(visible.hits[0].line, 2);
+        assert_eq!(visible.hits[0].snippet, "Needle here");
+        assert_eq!(visible.hits[1].line, 3);
+        assert!(!visible.hits_capped);
+        assert!(!visible.files_capped);
+
+        let all = search_content(root.path(), "needle", true);
+        assert_eq!(all.hits.len(), 5);
+        assert!(all.hits.iter().any(|hit| hit.path == Path::new(".secret")));
+        assert!(all.hits.iter().any(|hit| hit.path == Path::new("node_modules/dependency.txt")));
+        assert!(all.hits.iter().any(|hit| hit.path == Path::new(".hidden-dir/file.txt")));
+    }
+
+    #[test]
+    fn content_search_skips_binary_and_large_files_and_caps_results() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("binary.txt"), b"needle\0needle").unwrap();
+        let mut large = vec![b'x'; CONTENT_FILE_SIZE_LIMIT as usize + 1];
+        large.extend_from_slice(b"needle");
+        fs::write(root.path().join("large.txt"), large).unwrap();
+        for index in 0..201 {
+            fs::write(root.path().join(format!("{index:03}.txt")), "needle\n").unwrap();
+        }
+
+        let result = search_content(root.path(), "needle", true);
+        assert_eq!(result.hits.len(), CONTENT_HIT_LIMIT);
+        assert!(result.hits_capped);
+        assert!(!result.files_capped);
+        assert!(result.hits.iter().all(|hit| hit.path != Path::new("binary.txt")));
+        assert!(result.hits.iter().all(|hit| hit.path != Path::new("large.txt")));
+        assert!(search_content(root.path(), "  ", true).hits.is_empty());
+    }
+
+    #[test]
+    fn content_search_snippet_includes_late_match_and_marks_file_limit_only_when_more_entries_exist() {
+        let root = tempfile::tempdir().unwrap();
+        let line = format!("{}NEEDLE{}", "前".repeat(150), "後".repeat(150));
+        fs::write(root.path().join("long.txt"), &line).unwrap();
+        let result = search_content(root.path(), "needle", false);
+        assert!(result.hits[0].snippet.contains("NEEDLE"));
+        assert!(result.hits[0].snippet.starts_with('…'));
+        assert!(result.hits[0].snippet.ends_with('…'));
+        assert!(!result.files_capped);
+    }
+
+    #[test]
+    fn content_search_handles_lowercase_expansion_before_match() {
+        let root = tempfile::tempdir().unwrap();
+        for (name, line) in [
+            ("short.txt", format!("{}x", "İ".repeat(50))),
+            ("long.txt", format!("{}target_word", "İ".repeat(100))),
+        ] {
+            fs::write(root.path().join(name), line).unwrap();
+        }
+
+        let short = search_content(root.path(), "x", true);
+        assert!(short.hits.iter().any(|hit| hit.snippet.contains('x')));
+        let long = search_content(root.path(), "target_word", true);
+        assert!(long.hits.iter().any(|hit| hit.snippet.contains("target_word")));
+    }
+
+    #[test]
+    fn content_search_marks_file_limit_only_when_an_additional_entry_exists() {
+        for (count, expected) in [(SEARCH_LIMIT, false), (SEARCH_LIMIT + 1, true)] {
+            let root = tempfile::tempdir().unwrap();
+            for index in 0..count {
+                fs::write(root.path().join(format!("{index:05}.txt")), "no match\n").unwrap();
+            }
+            let result = search_content(root.path(), "needle", false);
+            assert_eq!(result.files_capped, expected, "entry count {count}");
+            assert!(!result.hits_capped);
+        }
     }
 }

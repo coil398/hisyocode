@@ -101,8 +101,14 @@ fn prompt_stash(saved: SavedDraft) -> PromptStash {
         .attachments
         .into_iter()
         .filter_map(|path| {
-            let bytes = std::fs::metadata(&path).ok()?.len();
-            Some(Attachment { path, bytes })
+            let meta = std::fs::metadata(&path).ok()?;
+            if meta.is_dir() {
+                Some(Attachment { path, bytes: 0, is_dir: true })
+            } else if meta.is_file() {
+                Some(Attachment { path, bytes: meta.len(), is_dir: false })
+            } else {
+                None
+            }
         })
         .collect();
     PromptStash { draft: saved.text, attachments }
@@ -343,6 +349,27 @@ mod tests {
         assert_eq!(restored.composer.prompt_stashes()[0].draft, "二つ目");
         assert_eq!(restored.composer.prompt_stashes()[1].draft, "一つ目");
         assert_eq!(restored.composer.prompt_stashes()[1].attachments[0].path, attachment);
+        drop(restored.take_draft_flush());
+    }
+
+    #[test]
+    fn prompt_stashes_restore_folder_attachments() {
+        let home = tempfile::tempdir().unwrap();
+        let folder = home.path().join("folder.png");
+        std::fs::create_dir(&folder).unwrap();
+        let mut root = RootView::with_sessions(Vec::new());
+        root.start_draft_store(home.path());
+        root.composer.attach(&folder).unwrap();
+        root.composer.stash_prompt().unwrap();
+        root.persist_thread_drafts();
+        drop(root.take_draft_flush());
+
+        let mut restored = RootView::with_sessions(Vec::new());
+        restored.start_draft_store(home.path());
+        let attachment = &restored.composer.prompt_stashes()[0].attachments[0];
+        assert_eq!(attachment.path, folder);
+        assert!(attachment.is_dir);
+        assert!(!attachment.is_image());
         drop(restored.take_draft_flush());
     }
 

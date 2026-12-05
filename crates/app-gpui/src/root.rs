@@ -3638,9 +3638,10 @@ impl RootView {
             attachments: std::mem::take(&mut self.composer.attachments),
         };
         self.composer.set_draft(item.text);
-        self.composer.attachments = item.images.into_iter().map(|path| Attachment {
-            bytes: path.metadata().map_or(0, |meta| meta.len()),
-            path,
+        self.composer.attachments = item.images.into_iter().map(|path| {
+            let meta = path.metadata().ok();
+            let is_dir = meta.as_ref().is_some_and(|meta| meta.is_dir());
+            Attachment { path, bytes: if is_dir { 0 } else { meta.map_or(0, |meta| meta.len()) }, is_dir }
         }).collect();
         self.queue_editing = Some(QueueEdit { key: item.thread, id, previous });
         self.focus_composer();
@@ -14865,7 +14866,7 @@ mod tests {
         root.finish_remote_composer(sent_to.clone(), "sent", &[], true).unwrap();
         assert_eq!(root.composer.draft, "sent");
         root.list.select(0);
-        root.composer.attachments.push(Attachment { path: "later.png".into(), bytes: 1 });
+        root.composer.attachments.push(Attachment { path: "later.png".into(), bytes: 1, is_dir: false });
         root.finish_remote_composer(sent_to, "sent", &[], true).unwrap();
         assert_eq!(root.composer.attachments.len(), 1);
         assert!(!root.new_thread.open);

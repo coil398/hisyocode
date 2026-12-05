@@ -245,7 +245,7 @@ impl RootView {
         self.load_file_view_at(&path, line)
     }
 
-    fn load_file_view_at(&mut self, path: &Path, line: Option<usize>) -> Result<(), String> {
+    pub(super) fn load_file_view_at(&mut self, path: &Path, line: Option<usize>) -> Result<(), String> {
         let path = std::path::absolute(path).map_err(|err| err.to_string())?;
         self.queue_file_preview(PreviewSource::Local(path), line, None);
         Ok(())

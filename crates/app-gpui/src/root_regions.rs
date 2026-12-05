@@ -240,7 +240,6 @@ impl RootView {
                 self.focus == Focus::Composer
                     && window.is_window_active()
                     && self.composer_menu.is_none(),
-                self.composer_supports_images(),
                 if self.composer_answers_question() { "ほかの答えを入力" } else { "指示を入力" },
                 self.fill.prefs.composer_wysiwyg,
                 window,

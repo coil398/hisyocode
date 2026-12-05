@@ -11,7 +11,7 @@ use gpui::{
     MouseButton, MouseMoveEvent, Pixels, ScrollStrategy,
     UniformListScrollHandle, Window,
 };
-use hisyocode_core::project_files::{self, Entry, GitFiles, GitStatus, SearchIndex};
+use hisyocode_core::project_files::{self, ContentHit, Entry, GitFiles, GitStatus, SearchIndex};
 use hisyocode_core::terminal::ProjectDirectory;
 use hisyocode_core::watch::ProjectWatcher;
 
@@ -46,6 +46,11 @@ struct Tree {
     watcher: Option<ProjectWatcher>,
     watch_initialized: bool,
     query: String,
+    search_mode: FileSearchMode,
+    content_hits: Arc<Vec<ContentHit>>,
+    content_capped: bool,
+    content_files_capped: bool,
+    selected_hit: Option<usize>,
     index: Option<Result<Arc<SearchIndex>, String>>,
     rows: Arc<Vec<Entry>>,
     rank_generation: u64,
@@ -57,6 +62,13 @@ struct Tree {
     busy: bool,
     refresh: bool,
     sync_watches: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum FileSearchMode {
+    #[default]
+    Names,
+    Content,
 }
 
 impl Tree {
@@ -75,6 +87,11 @@ impl Tree {
             watcher: None,
             watch_initialized: false,
             query: String::new(),
+            search_mode: FileSearchMode::default(),
+            content_hits: Arc::default(),
+            content_capped: false,
+            content_files_capped: false,
+            selected_hit: None,
             index: None,
             rows: Arc::default(),
             rank_generation: 0,
@@ -93,9 +110,17 @@ impl Tree {
         !self.query.trim().is_empty()
     }
 
+    fn content_searching(&self) -> bool {
+        self.search_mode == FileSearchMode::Content && matches!(self.project, FileProject::Local(_))
+    }
+
     fn update_rows(&mut self) {
         self.rank_generation += 1;
         self.rank_job = None;
+        self.content_hits = Arc::default();
+        self.content_capped = false;
+        self.content_files_capped = false;
+        self.selected_hit = None;
         self.rank_dirty = self.filtering();
         if self.rank_dirty {
             self.rows = Arc::default();
@@ -104,6 +129,21 @@ impl Tree {
             append_rows(Path::new(""), &self.listings, &mut rows);
             self.apply_rows(rows);
         }
+    }
+
+    fn refresh_content_search(&mut self) {
+        self.rank_generation += 1;
+        self.rank_job = None;
+        self.rank_dirty = self.content_searching() && self.filtering();
+    }
+
+    fn apply_content_search(&mut self, result: project_files::ContentSearch) {
+        let previous = self.selected_hit.and_then(|index| self.content_hits.get(index)).map(|hit| (hit.path.clone(), hit.line));
+        self.content_hits = Arc::new(result.hits);
+        self.content_capped = result.hits_capped;
+        self.content_files_capped = result.files_capped;
+        self.selected_hit = previous.and_then(|(path, line)| self.content_hits.iter().position(|hit| hit.path == path && hit.line == line))
+            .or_else(|| (!self.content_hits.is_empty()).then_some(0));
     }
 
     fn apply_rows(&mut self, rows: Vec<Entry>) {
@@ -324,7 +364,7 @@ impl RootView {
             .filter(|path| refresh || !tree.listings.contains_key(*path))
             .cloned()
             .collect();
-        let search = tree.filtering() && (refresh || tree.index.is_none());
+        let search = !tree.content_searching() && tree.filtering() && (refresh || tree.index.is_none());
         if needed.is_empty() && !search && !refresh && !tree.sync_watches {
             return;
         }
@@ -510,7 +550,11 @@ impl RootView {
                 for path in missing {
                     tree.collapse(&path);
                 }
-                tree.update_rows();
+                if tree.content_searching() {
+                    tree.refresh_content_search();
+                } else {
+                    tree.update_rows();
+                }
                 cx.notify();
             });
         })
@@ -523,6 +567,34 @@ impl RootView {
             return;
         }
         let (id, generation) = (tree.id, tree.rank_generation);
+        if tree.content_searching() {
+            let Some(root_path) = tree.root.as_ref().ok().and_then(Option::as_ref).cloned() else {
+                tree.content_hits = Arc::default();
+                tree.content_capped = false;
+                tree.content_files_capped = false;
+                tree.rank_job = None;
+                return;
+            };
+            let query = tree.query.clone();
+            let show_excluded = self.fill.prefs.show_hidden_files;
+            tree.rank_job = Some(cx.spawn(async move |root, cx| {
+                let worker = cx.background_executor().clone();
+                worker.timer(Duration::from_millis(80)).await;
+                let result = worker.spawn(async move {
+                    project_files::search_content(&root_path, &query, show_excluded)
+                }).await;
+                let _ = root.update(cx, |root, cx| {
+                    if !root.current_project_file_rows(id, generation) {
+                        return;
+                    }
+                    let tree = root.project_files.active.as_mut().expect("current project file rows");
+                    tree.apply_content_search(result);
+                    tree.rank_job = None;
+                    cx.notify();
+                });
+            }));
+            return;
+        }
         let (listings, index, query) = (tree.listings.clone(), tree.index.clone(), tree.query.clone());
         tree.rank_job = Some(cx.spawn(async move |root, cx| {
             let worker = cx.background_executor().clone();
@@ -626,6 +698,32 @@ impl RootView {
         }
         let tree = self.project_files.active.as_mut().expect("current project file panel");
         tree.menu = None;
+        if tree.content_searching() && tree.filtering() {
+            let count = tree.content_hits.len();
+            match stroke {
+                "up" => {
+                    if count > 0 {
+                        let selected = tree.selected_hit.unwrap_or(0).saturating_sub(1);
+                        tree.selected_hit = Some(selected);
+                        tree.scroll.scroll_to_item(selected, ScrollStrategy::Center);
+                    }
+                    return Some(Ok(()));
+                }
+                "down" => {
+                    if count > 0 {
+                        let selected = tree.selected_hit.unwrap_or(0).saturating_add(1).min(count - 1);
+                        tree.selected_hit = Some(selected);
+                        tree.scroll.scroll_to_item(selected, ScrollStrategy::Center);
+                    }
+                    return Some(Ok(()));
+                }
+                "enter" => {
+                    let hit = tree.selected_hit.and_then(|index| tree.content_hits.get(index)).cloned();
+                    return Some(hit.map_or(Ok(()), |hit| self.open_project_file_hit(&hit.path, hit.line)));
+                }
+                _ => return Some(Ok(())),
+            }
+        }
         let index = tree
             .rows
             .iter()
@@ -704,6 +802,24 @@ impl RootView {
         Ok(())
     }
 
+    fn open_project_file_hit(&mut self, path: &Path, line: usize) -> Result<(), String> {
+        let tree = self.project_files.active.as_ref().ok_or("ファイル一覧がありません")?;
+        let root = tree.root.as_ref().map_err(Clone::clone)?.as_ref().ok_or("作業フォルダがありません")?;
+        let full_path = root.join(path);
+        self.load_file_view_at(&full_path, Some(line))
+    }
+
+    fn insert_project_file_hit(&mut self, hit: &ContentHit, cx: &mut Context<Self>) {
+        let reference = format!("{}:{}", project_files::relative_label(&hit.path), hit.line);
+        if self.displaying_web_plugin() {
+            if let Some(id) = self.plugins.selected.clone() {
+                self.insert_link_to_web_plugin(&id, &reference, None, cx);
+            }
+        } else {
+            self.insert_chip(&reference);
+        }
+    }
+
     fn show_file_menu(&mut self, path: PathBuf) {
         if let Some(tree) = &mut self.project_files.active {
             tree.menu = (tree.menu.as_ref() != Some(&path)).then(|| path.clone());
@@ -743,6 +859,17 @@ impl RootView {
         }
     }
 
+    fn set_project_file_search_mode(&mut self, mode: FileSearchMode, cx: &mut Context<Self>) {
+        if let Some(tree) = &mut self.project_files.active {
+            if tree.search_mode != mode {
+                tree.search_mode = mode;
+                tree.update_rows();
+            }
+        }
+        self.sync_project_file_rank(cx);
+        cx.notify();
+    }
+
     pub(super) fn render_project_files(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::current();
         let mut contents = div().flex().flex_col().flex_1().min_w_0().min_h_0();
@@ -750,6 +877,9 @@ impl RootView {
             let rows = tree.rows.clone();
             let id = tree.id;
             let generation = tree.rank_generation;
+            let local = matches!(tree.project, FileProject::Local(_));
+            let content_mode = tree.search_mode == FileSearchMode::Content;
+            let showing_hits = tree.content_searching() && tree.filtering();
             let shown_hidden = self.fill.prefs.show_hidden_files;
             let error = tree
                 .root
@@ -768,7 +898,7 @@ impl RootView {
                         .and_then(|path| tree.listings.get(path))
                         .and_then(|result| result.as_ref().err().map(String::as_str))
                 });
-            let message = (error.is_none() && rows.is_empty()
+            let message = (error.is_none() && !showing_hits && rows.is_empty()
                 && (tree.busy || tree.rank_dirty || tree.rank_job.is_some())).then_some("読み込み中…");
             contents = contents
                 .child(
@@ -783,7 +913,7 @@ impl RootView {
                                 &self.text_input,
                                 InputField::FileFilter,
                                 &tree.query,
-                                "ファイルを絞り込む",
+                                if content_mode { "ファイルの中身を検索" } else { "ファイルを絞り込む" },
                                 cx,
                             )
                             .flex_1().min_w_0(),
@@ -801,7 +931,9 @@ impl RootView {
                                 this.fill.prefs.show_hidden_files = !this.fill.prefs.show_hidden_files;
                                 if let Some(tree) = &mut this.project_files.active {
                                     tree.refresh = true;
+                                    tree.update_rows();
                                 }
+                                this.sync_project_file_rank(cx);
                                 this.save_right_panel();
                                 cx.notify();
                             })),
@@ -821,6 +953,23 @@ impl RootView {
                             cx.notify();
                         })),
                 )
+                .when(local, |contents| {
+                    let modes = ui::segment_control("project-files-search-mode", theme);
+                    contents.child(div().px(theme::SP_3).pb(theme::SP_2).flex_shrink_0().child(
+                        modes.row([
+                            modes.item("project-files-mode-names", "名前", !content_mode, true)
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    this.set_project_file_search_mode(FileSearchMode::Names, cx);
+                                })),
+                            modes.item("project-files-mode-content", "中身", content_mode, true)
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    this.set_project_file_search_mode(FileSearchMode::Content, cx);
+                                })),
+                        ]),
+                    ))
+                })
                 .when_some(error, |contents, error| {
                     contents.child(div().px(theme::SP_3).pb(theme::SP_2).child(
                         ui::error_banner_shell(theme).id("project-files-error")
@@ -829,7 +978,32 @@ impl RootView {
                 .when_some(message, |contents, message| {
                     contents.child(ui::empty_message(Some(message.into()), theme))
                 })
-                .child(
+                .when(showing_hits && tree.content_hits.is_empty() && (tree.rank_dirty || tree.rank_job.is_some()), |contents| {
+                    contents.child(ui::empty_message(Some("検索中…".into()), theme))
+                })
+                .when(showing_hits && !tree.rank_dirty && tree.rank_job.is_none() && tree.content_hits.is_empty(), |contents| {
+                    contents.child(ui::empty_message(Some("一致する行はありません".into()), theme))
+                })
+                .when(showing_hits && !tree.content_hits.is_empty(), |contents| {
+                    let hits = tree.content_hits.clone();
+                    contents.child(uniform_list(
+                        ("project-file-hits", id),
+                        hits.len(),
+                        cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                            if !this.project_files.active.as_ref().is_some_and(|tree| tree.id == id && tree.rank_generation == generation) {
+                                return Vec::new();
+                            }
+                            range.filter_map(|index| hits.get(index).map(|hit| this.render_project_file_hit(index, hit, cx))).collect()
+                        }),
+                    ).track_scroll(tree.scroll.clone()).flex_1().w_full().min_h_0())
+                })
+                .when(showing_hits && tree.content_capped, |contents| {
+                    contents.child(div().px(theme::SP_3).py(theme::SP_1).text_size(theme::TEXT_XS).text_color(rgb(theme.fg[2])).child("最初の 200 件を表示"))
+                })
+                .when(showing_hits && tree.content_files_capped, |contents| {
+                    contents.child(div().px(theme::SP_3).py(theme::SP_1).text_size(theme::TEXT_XS).text_color(rgb(theme.fg[2])).child("探索の上限（2 万件）まで検索"))
+                })
+                .when(!showing_hits, |contents| contents.child(
                     uniform_list(
                         ("project-file-rows", id),
                         rows.len(),
@@ -849,9 +1023,9 @@ impl RootView {
                     .flex_1()
                     .w_full()
                     .min_h_0(),
-                )
+                ))
                 .when(
-                    tree.filtering() && tree.index.as_ref().is_some_and(|index| index.as_ref().is_ok_and(|index| index.capped)),
+                    !tree.content_searching() && tree.filtering() && tree.index.as_ref().is_some_and(|index| index.as_ref().is_ok_and(|index| index.capped)),
                     |contents| {
                         contents.child(
                             div()
@@ -968,6 +1142,54 @@ impl RootView {
                     return;
                 }
                 this.last_error = this.activate_project_file(entry.clone()).err();
+                this.ensure_focus(cx).focus(window);
+                cx.notify();
+            }))
+    }
+
+    fn render_project_file_hit(
+        &self,
+        index: usize,
+        hit: &ContentHit,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let theme = Theme::current();
+        let tree = self.project_files.active.as_ref().expect("file panel hits");
+        let (id, generation) = (tree.id, tree.rank_generation);
+        let hit = hit.clone();
+        let selected = tree.selected_hit == Some(index);
+        let label = format!("{}:{}", project_files::relative_label(&hit.path), hit.line);
+        ui::button_shell(("project-file-hit", index), ButtonVariant::Ghost, false, true, theme)
+            .debug_selector(move || format!("project-file-hit-{index}"))
+            .w_full().min_w_0().h(theme::text_units(46.)).px(theme::SP_3).py(theme::SP_1_5)
+            .flex().items_center().gap(theme::SP_2)
+            .when(selected, |row| row.bg(rgb(theme.bg[2])))
+            .child(div().flex_1().min_w_0().flex().flex_col().gap(theme::SP_HALF)
+                .child(theme::single_line(label).text_size(theme::TEXT_XS).text_color(rgb(theme.fg[0])))
+                .child(theme::single_line(hit.snippet.clone()).text_size(theme::TEXT_MICRO).text_color(rgb(theme.fg[2]))))
+            .child(ui::icon_button(
+                ("project-file-hit-insert", index),
+                Icon::Plus,
+                "入力欄に参照を追加",
+                ButtonVariant::Ghost,
+                false,
+                true,
+                theme,
+            ).debug_selector(move || format!("project-file-hit-insert-{index}"))
+                .on_click(cx.listener({
+                    let insert_hit = hit.clone();
+                    move |this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    if this.current_project_file_rows(id, generation) {
+                        this.insert_project_file_hit(&insert_hit, cx);
+                        cx.notify();
+                    }
+                }})))
+            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                if !this.current_project_file_rows(id, generation) {
+                    return;
+                }
+                this.last_error = this.open_project_file_hit(&hit.path, hit.line).err();
                 this.ensure_focus(cx).focus(window);
                 cx.notify();
             }))
@@ -1141,6 +1363,77 @@ mod tests {
             let tree = root.project_files.active.as_ref().unwrap();
             let ordered: Vec<_> = tree.rows.iter().map(|entry| entry.path.as_path()).collect();
             assert_eq!(ordered, [Path::new("second.rs"), Path::new("src/second.rs"), Path::new("a-second.rs")]);
+        });
+    }
+
+    #[gpui::test]
+    fn project_file_content_search_opens_line_and_inserts_reference(cx: &mut gpui::TestAppContext) {
+        use super::super::tests::session;
+        use hisyocode_core::session::TurnStatus;
+
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("notes.txt"), "first line\nDistinctive needle here\nlast line\n").unwrap();
+        std::fs::write(home.path().join("other.txt"), "needle second\n").unwrap();
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            let mut row = session("content-search", "本文検索", TurnStatus::Completed);
+            row.cwd = Some(home.path().to_path_buf());
+            let mut root = RootView::with_sessions(vec![row]);
+            root.list.select(0);
+            root.show_panel_tab(PanelTab::Files);
+            root.focus_file_filter();
+            root.sync_project_files(cx);
+            root
+        });
+        cx.simulate_resize(gpui::size(px(1400.), px(900.)));
+        view.update(cx, |root, cx| {
+            root.set_project_file_search_mode(FileSearchMode::Content, cx);
+            root.set_project_file_query("needle".into());
+            root.sync_project_file_rank(cx);
+        });
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(80));
+        cx.run_until_parked();
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        assert!(cx.debug_bounds("project-file-hit-0").is_some());
+        let first = cx.debug_bounds("project-file-hit-0").unwrap();
+        let second = cx.debug_bounds("project-file-hit-1").unwrap();
+        assert!(first.size.height >= px(46.));
+        assert!(second.origin.y >= first.bottom());
+
+        view.update(cx, |root, cx| {
+            let tree = root.project_files.active.as_mut().unwrap();
+            assert_eq!(tree.content_hits.len(), 2);
+            tree.selected_hit = Some(1);
+            tree.refresh_content_search();
+            assert_eq!(tree.content_hits.len(), 2);
+            assert_eq!(tree.selected_hit, Some(1));
+            root.sync_project_file_rank(cx);
+        });
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(80));
+        cx.run_until_parked();
+        view.read_with(cx, |root, _| {
+            let tree = root.project_files.active.as_ref().unwrap();
+            assert_eq!(tree.selected_hit, Some(1));
+            assert_eq!(tree.content_hits[1].path, Path::new("other.txt"));
+        });
+
+        let hit = cx.debug_bounds("project-file-hit-0").unwrap().center();
+        cx.simulate_click(hit, gpui::Modifiers::default());
+        for _ in 0..3 {
+            cx.run_until_parked();
+            cx.update(crate::ui_diagnostics::draw_for_bounds);
+        }
+        assert!(cx.debug_bounds("file-preview-target").is_some());
+        view.read_with(cx, |root, _| {
+            assert_eq!(root.file_view().unwrap().path, home.path().join("notes.txt"));
+            assert!(root.file_view().unwrap().text.contains("Distinctive needle here"));
+        });
+
+        let insert = cx.debug_bounds("project-file-hit-insert-0").unwrap().center();
+        cx.simulate_click(insert, gpui::Modifiers::default());
+        view.read_with(cx, |root, _| {
+            assert!(root.composer.draft.contains("notes.txt:2"));
         });
     }
 

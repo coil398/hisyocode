@@ -190,9 +190,9 @@ impl RootView {
         let restore_stash = !has_prompt && self.composer.has_prompt_stash();
         let provider = self.composer_provider();
         let attach_hint = if provider.is_some() && !self.composer_supports_images() {
-            hisyocode_core::agent::IMAGE_UNSUPPORTED
+            "ファイル・フォルダを添付（画像は未対応）"
         } else {
-            "添付"
+            "ファイル・フォルダを添付"
         };
         let provider_label = provider
             .as_ref()
@@ -236,9 +236,9 @@ impl RootView {
                         this.ensure_focus(cx).focus(window);
                         let paths = cx.prompt_for_paths(gpui::PathPromptOptions {
                             files: true,
-                            directories: false,
+                            directories: true,
                             multiple: true,
-                            prompt: Some("ファイルを添付".into()),
+                            prompt: Some("ファイルやフォルダを添付".into()),
                         });
                         let target = this.attachment_target();
                         let id = this.attachment_jobs.begin(target);

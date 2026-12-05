@@ -523,7 +523,7 @@ impl RootView {
     fn check_attachment_paths(paths: Vec<PathBuf>, images_supported: bool, dropped: bool) -> AttachmentResult {
         let _span = hisyocode_core::dlog::slow("composer.attach.paths");
         let mut result = AttachmentResult { clear_error: dropped, ..Default::default() };
-        for path in paths.iter().filter(|path| !dropped || crate::composer::is_image(path)) {
+        for path in paths.iter() {
             match Attachment::read(path, images_supported) {
                 Ok(attachment) => result.attachments.push(attachment),
                 Err(error) => result.error = Some(error),
@@ -532,9 +532,10 @@ impl RootView {
         result
     }
 
-    pub(crate) fn attach_dropped_images(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+    pub(crate) fn attach_dropped_paths(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
         let paths = paths.to_vec();
-        self.schedule_attachment(cx, move || Self::check_attachment_paths(paths, true, true));
+        let images_supported = self.composer_supports_images();
+        self.schedule_attachment(cx, move || Self::check_attachment_paths(paths, images_supported, true));
     }
 
     pub(super) fn attach_recording(&mut self, path: PathBuf, cx: &mut Context<Self>) {
@@ -2690,6 +2691,30 @@ mod tests {
     use hisyocode_core::agent::FakeScript;
     use hisyocode_core::model_catalog::{ModelList, ModelState};
 
+    #[test]
+    fn dropped_images_files_and_folders_follow_provider_support() {
+        let home = tempfile::tempdir().unwrap();
+        let image = home.path().join("image.png");
+        let pdf = home.path().join("document.pdf");
+        let folder = home.path().join("folder");
+        std::fs::write(&image, b"image").unwrap();
+        std::fs::write(&pdf, b"pdf").unwrap();
+        std::fs::create_dir(&folder).unwrap();
+        let paths = vec![image.clone(), pdf.clone(), folder.clone()];
+
+        let supported = RootView::check_attachment_paths(paths.clone(), true, true);
+        assert_eq!(supported.attachments.len(), 3);
+        assert!(supported.error.is_none());
+        assert_eq!(supported.attachments.iter().map(|item| item.path.clone()).collect::<Vec<_>>(), paths);
+        assert!(supported.attachments[2].is_dir);
+
+        let unsupported = RootView::check_attachment_paths(vec![image.clone(), pdf.clone(), folder.clone()], false, true);
+        assert_eq!(unsupported.attachments.len(), 2);
+        assert_eq!(unsupported.attachments.iter().map(|item| item.path.clone()).collect::<Vec<_>>(), [pdf, folder]);
+        assert!(unsupported.attachments[1].is_dir);
+        assert_eq!(unsupported.error.as_deref(), Some(hisyocode_core::agent::IMAGE_UNSUPPORTED));
+    }
+
     fn complete_model_picker_fixture(root: &mut RootView, prefs: ModelPrefs) {
         root.refresh.frame.model_prefs = Some((root.settings.data_generation, Arc::new(prefs)));
         let source = root.model_rows_source().unwrap();
@@ -2705,7 +2730,7 @@ mod tests {
             location: Location::Native, remote: None, epoch, queue_edit: None,
         };
         let make = |name: &str| AttachmentResult {
-            attachments: vec![Attachment { path: name.into(), bytes: 1 }],
+            attachments: vec![Attachment { path: name.into(), bytes: 1, is_dir: false }],
             ..Default::default()
         };
         let mut jobs = AttachmentJobs::default();
@@ -3721,7 +3746,7 @@ mod tests {
         ]);
         let a = ThreadKey::of(&root.list.sessions[0]);
         let b = ThreadKey::of(&root.list.sessions[1]);
-        let image = Attachment { path: PathBuf::from("/tmp/a.png"), bytes: 1 };
+        let image = Attachment { path: PathBuf::from("/tmp/a.png"), bytes: 1, is_dir: false };
         root.select_key(&a);
         root.type_text("Aの下書き");
         root.composer.attachments.push(image.clone());

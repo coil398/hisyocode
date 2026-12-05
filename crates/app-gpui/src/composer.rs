@@ -33,22 +33,28 @@ pub(crate) fn is_long_paste(text: &str) -> bool {
 pub struct Attachment {
     pub path: PathBuf,
     pub bytes: u64,
+    pub is_dir: bool,
 }
 
 impl Attachment {
+    pub fn is_image(&self) -> bool { !self.is_dir && is_image(&self.path) }
+
+    pub fn delivery_label(&self) -> &'static str {
+        if self.is_image() { "画像" } else if self.is_dir { "フォルダ参照" } else { "パス参照" }
+    }
+
     pub(crate) fn read(path: &Path, images_supported: bool) -> Result<Self, String> {
-        if !images_supported && is_image(path) {
-            return Err(hisyocode_core::agent::IMAGE_UNSUPPORTED.into());
-        }
         let meta = std::fs::metadata(path).map_err(|_| "添付ファイルがありません".to_string())?;
-        if !meta.is_file() {
-            return Err("ファイル以外は添付できません".into());
+        if meta.is_dir() {
+            return Ok(Self { path: path.to_path_buf(), bytes: 0, is_dir: true });
         }
+        if !meta.is_file() { return Err("ファイルまたはフォルダ以外は添付できません".into()); }
+        if !images_supported && is_image(path) { return Err(hisyocode_core::agent::IMAGE_UNSUPPORTED.into()); }
         let bytes = meta.len();
         if bytes > ATTACH_MAX_BYTES {
             return Err("添付が大きすぎます".into());
         }
-        Ok(Self { path: path.to_path_buf(), bytes })
+        Ok(Self { path: path.to_path_buf(), bytes, is_dir: false })
     }
 
     /// 添付用の文字ファイルを `~/.hisyocode/attachments/<一意の名前>/<name>` に書く。`name` は添付の表示名になる。
@@ -71,7 +77,7 @@ impl Attachment {
         std::fs::create_dir_all(&dir).map_err(|err| err.to_string())?;
         let path = dir.join(name.trim());
         std::fs::write(&path, text).map_err(|err| err.to_string())?;
-        Ok(Self { path, bytes: text.len() as u64 })
+        Ok(Self { path, bytes: text.len() as u64, is_dir: false })
     }
 
     pub(crate) fn save_image(
@@ -100,7 +106,7 @@ impl Attachment {
         hisyocode_core::dlog::kv("composer.clipboard_image", &[
             ("format", extension), ("bytes", &bytes.len().to_string()),
         ]);
-        Ok(Self { path, bytes: bytes.len() as u64 })
+        Ok(Self { path, bytes: bytes.len() as u64, is_dir: false })
     }
 }
 
@@ -274,15 +280,15 @@ impl Composer {
     pub(crate) fn prompt_text(&self) -> String {
         let mut text = self.reply_quote();
         text.push_str(&self.draft);
-        append_paths(&mut text, "添付:", self.attachments.iter().filter(|attachment| !is_image(&attachment.path)));
+        append_paths(&mut text, "添付:", self.attachments.iter().filter(|attachment| !attachment.is_image()));
         text
     }
 
     /// 添付のパスだけを並べた文。添付が無ければ空。
     pub(crate) fn attachment_text(&self) -> String {
         let mut out = String::new();
-        append_paths(&mut out, "添付:", self.attachments.iter().filter(|item| !is_image(&item.path)));
-        append_paths(&mut out, "添付画像:", self.attachments.iter().filter(|item| is_image(&item.path)));
+        append_paths(&mut out, "添付:", self.attachments.iter().filter(|item| !item.is_image()));
+        append_paths(&mut out, "添付画像:", self.attachments.iter().filter(|item| item.is_image()));
         out
     }
 
@@ -300,8 +306,8 @@ impl Composer {
             out.push_str(text);
             out.push_str("\n\n");
         }
-        append_paths(&mut out, "添付:", self.attachments.iter().filter(|item| !is_image(&item.path)));
-        append_paths(&mut out, "添付画像:", self.attachments.iter().filter(|item| is_image(&item.path)));
+        append_paths(&mut out, "添付:", self.attachments.iter().filter(|item| !item.is_image()));
+        append_paths(&mut out, "添付画像:", self.attachments.iter().filter(|item| item.is_image()));
         Ok(out)
     }
 
@@ -359,7 +365,7 @@ impl Composer {
     pub fn image_paths(&self) -> Vec<PathBuf> {
         self.attachments
             .iter()
-            .filter(|item| is_image(&item.path))
+            .filter(|item| item.is_image())
             .map(|item| item.path.clone())
             .collect()
     }
@@ -543,7 +549,6 @@ impl Composer {
         toolbar: impl IntoElement,
         width: gpui::Pixels,
         focused: bool,
-        images_supported: bool,
         placeholder: &str,
         wysiwyg: bool,
         window: &gpui::Window,
@@ -570,21 +575,17 @@ impl Composer {
             .drag_over::<crate::root::DragLink>(move |style, _, _, _| {
                 style.border_color(rgb(theme.ring))
             })
+            .drag_over::<gpui::ExternalPaths>(move |style, _, _, _| style.border_color(rgb(theme.ring)))
             .can_drop(move |value, _, _| {
                 value.downcast_ref::<crate::root::DragLink>().is_some()
-                    || (images_supported
-                        && value
-                            .downcast_ref::<gpui::ExternalPaths>()
-                            .is_some_and(|paths| paths.paths().iter().any(|path| is_image(path))))
+                    || value.downcast_ref::<gpui::ExternalPaths>().is_some()
             })
             .on_drop(cx.listener(|root, link: &crate::root::DragLink, window, cx| {
                 root.insert_link_to_composer(&link.text, window, cx);
                 cx.notify();
             }))
             .on_drop(cx.listener(|root, paths: &gpui::ExternalPaths, _, cx| {
-                if root.composer_supports_images() {
-                    root.attach_dropped_images(paths.paths(), cx);
-                }
+                root.attach_dropped_paths(paths.paths(), cx);
                 root.focus_composer();
                 cx.notify();
             }))
@@ -612,22 +613,36 @@ impl Composer {
                     .children(self.attachments.iter().enumerate().map(|(index, item)| {
                         let path = item.path.clone();
                         let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned();
-                        let image = is_image(&path);
+                        let image = item.is_image();
+                        let is_dir = item.is_dir;
+                        let tooltip = if image {
+                            "画像として送信 · クリックで書き込み".to_string()
+                        } else if is_dir {
+                            format!("フォルダのパスを参照として送信 · {}", path.display())
+                        } else {
+                            format!("ファイルのパスを参照として送信 · {}", path.display())
+                        };
                         let open_path = path.clone();
                         div().when(image, |chip| chip.image_cache(crate::ui::file_image_cache(&path)))
                             .id(("composer-attachment", index)).flex().items_center().gap_1()
                             .h(px(36.)).max_w(px(200.)).px_1().rounded(crate::theme::R_SM)
                             .bg(rgb(theme.bg[2])).text_size(crate::theme::TEXT_MICRO)
+                            .debug_selector(move || format!("composer-attachment-{index}"))
+                            .tooltip(crate::theme::tooltip(tooltip))
                             .when(image, |chip| chip.child(
                                 div().id(("composer-attachment-open", index)).flex_shrink_0().cursor_pointer()
                                     .debug_selector(|| "composer-attachment-open".into())
-                                    .tooltip(crate::theme::tooltip("画像に書き込む"))
+                                    .tooltip(crate::theme::tooltip("画像として送信 · クリックで書き込み"))
                                     .on_click(cx.listener(move |root, _: &gpui::ClickEvent, window, cx| {
                                         root.open_annotation(&open_path, window, cx);
                                     }))
                                     .child(gpui::img(path.clone()).size(px(28.))
                                         .object_fit(gpui::ObjectFit::Contain))))
+                            .when(!image, |chip| chip.child(crate::ui::icon(
+                                if is_dir { crate::ui::Icon::Folder } else { crate::ui::Icon::File }, px(14.), theme.fg[1])))
                             .child(crate::theme::single_line(name))
+                            .when(!image, |chip| chip.child(div().text_size(crate::theme::TEXT_MICRO)
+                                .text_color(rgb(theme.fg[2])).child("参照")))
                             .child(crate::ui::icon_close_button(("remove-attachment", index), "添付を外す", theme)
                                 .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
                                     root.composer.detach(&path);
@@ -758,13 +773,34 @@ mod tests {
     }
 
     #[test]
-    fn attach_rejects_missing_and_dir() {
+    fn attach_accepts_files_and_folders_with_correct_delivery_types() {
         let mut composer = Composer::new();
         assert_eq!(
             composer.attach("/tmp/example-missing-hisyocode-attach"),
             Err("添付ファイルがありません".into())
         );
-        assert_eq!(composer.attach(std::env::temp_dir()), Err("ファイル以外は添付できません".into()));
+        let dir = std::env::temp_dir().join(format!("hisyocode-folder-{}.png", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pdf = temp_file("document.pdf", b"pdf");
+        let image = temp_file("photo.png", b"png");
+        composer.attach(&dir).unwrap();
+        composer.attach(&pdf).unwrap();
+        composer.attach(&image).unwrap();
+        assert!(composer.attachments[0].is_dir);
+        assert!(!composer.attachments[0].is_image());
+        assert_eq!(composer.attachments[0].delivery_label(), "フォルダ参照");
+        assert!(!composer.attachments[1].is_dir);
+        assert!(!composer.attachments[1].is_image());
+        assert_eq!(composer.attachments[1].delivery_label(), "パス参照");
+        assert!(composer.attachments[2].is_image());
+        assert_eq!(composer.attachments[2].delivery_label(), "画像");
+        assert!(composer.prompt_text().contains(&format!("添付:\n{}", dir.display())));
+        assert!(composer.prompt_text().contains(&pdf.display().to_string()));
+        assert!(!composer.prompt_text().contains(&image.display().to_string()));
+        assert_eq!(composer.image_paths(), [image.clone()]);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_file(&pdf);
+        let _ = std::fs::remove_file(&image);
     }
 
     #[test]
@@ -849,15 +885,17 @@ mod tests {
         let home = std::env::temp_dir();
         let image = gpui::Image::from_bytes(gpui::ImageFormat::Png, vec![1, 2, 3]);
         let file = temp_file("provider-note.txt", b"text");
+        let image_path = temp_file("provider-shot.png", b"png");
         let hint = hisyocode_core::agent::IMAGE_UNSUPPORTED;
         let mut composer = Composer::new();
         assert_eq!(Attachment::save_image(&home, image.format, image.bytes, false), Err(hint.into()));
-        assert_eq!(Attachment::read(Path::new("shot.png"), false), Err(hint.into()));
+        assert_eq!(Attachment::read(&image_path, false), Err(hint.into()));
         assert!(composer.attachments.is_empty());
         composer.apply_attachment(Attachment::read(&file, false).unwrap());
         assert!(composer.image_paths().is_empty());
         assert!(composer.prompt_text().contains("provider-note.txt"));
         std::fs::remove_file(file).unwrap();
+        std::fs::remove_file(image_path).unwrap();
     }
 
     #[test]
