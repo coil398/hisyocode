@@ -295,7 +295,25 @@ impl NotifyPrefs {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorktreeCleanupPrefs {
+    /// 会話をアーカイブしたときに管理下の worktree を保管して片づける。
+    pub archive_on_thread_archive: bool,
+    /// 終わった会話の worktree を残す最大件数。0 は無制限。
+    pub max_kept: u32,
+    /// 終わった会話の worktree を残す日数。0 は無制限。
+    pub max_age_days: u32,
+}
+
+impl Default for WorktreeCleanupPrefs {
+    fn default() -> Self {
+        Self { archive_on_thread_archive: true, max_kept: 10, max_age_days: 7 }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct UiPrefs {
     #[serde(default)]
     pub notify: NotifyPrefs,
@@ -366,6 +384,7 @@ pub struct UiPrefs {
     pub storage_auto_cleanup: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storage_cleanup_at: Option<u64>,
+    pub worktree_cleanup: WorktreeCleanupPrefs,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_folder: Option<FolderChoice>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -423,6 +442,7 @@ impl Default for UiPrefs {
             usage_tab: UsageTab::default(),
             storage_auto_cleanup: true,
             storage_cleanup_at: None,
+            worktree_cleanup: WorktreeCleanupPrefs::default(),
             last_folder: None,
             new_thread: None,
             side: SideChoice::default(),
@@ -500,6 +520,12 @@ pub fn load(home: &Path) -> UiPrefs {
         return UiPrefs::default();
     };
     serde_json::from_str(&raw).unwrap_or_default()
+}
+
+pub fn set_worktree_cleanup(home: &Path, value: WorktreeCleanupPrefs) -> Result<(), String> {
+    let mut prefs = load(home);
+    prefs.worktree_cleanup = value;
+    save(home, &prefs)
 }
 
 pub fn save(home: &Path, prefs: &UiPrefs) -> Result<(), String> {
@@ -734,6 +760,19 @@ mod tests {
         assert!(!loaded.storage_auto_cleanup);
         assert_eq!(loaded.storage_cleanup_at, Some(1234));
         let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn worktree_cleanup_defaults_and_round_trips() {
+        let home = tmp();
+        let defaults = WorktreeCleanupPrefs { archive_on_thread_archive: true, max_kept: 10, max_age_days: 7 };
+        assert_eq!(load(&home).worktree_cleanup, defaults);
+        let old: UiPrefs = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.worktree_cleanup, defaults);
+        let updated = WorktreeCleanupPrefs { archive_on_thread_archive: false, max_kept: 0, max_age_days: 30 };
+        set_worktree_cleanup(&home, updated).unwrap();
+        assert_eq!(load(&home).worktree_cleanup, updated);
+        fs::remove_dir_all(home).unwrap();
     }
 
     #[test]

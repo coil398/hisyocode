@@ -1979,6 +1979,28 @@ fn storage_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootVie
         .into_any_element()
 }
 
+fn worktree_cleanup_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView>) -> gpui::AnyElement {
+    let prefs = root.fill.prefs.worktree_cleanup;
+    let count = root.archived_worktrees.len();
+    let limit_label = |value, unit| if value == 0 { "無制限".to_owned() } else { format!("{value} {unit}") };
+    let toggle_label = "アーカイブ時に worktree を保管して片づける";
+    let toggle = ui::toggle_switch("worktree-cleanup-toggle", toggle_label, prefs.archive_on_thread_archive, theme)
+        .on_click(cx.listener(|root, _: &gpui::ClickEvent, _, cx| {
+            root.last_error = root.dispatch("worktree.cleanup.toggle").err();
+            cx.notify();
+        }));
+    div().id("settings-row-worktree-cleanup").debug_selector(|| "settings-row-worktree-cleanup".into())
+        .flex().flex_col().py_2().gap_1()
+        .child(row.1)
+        .child(setting_row(toggle_label, "", toggle, theme))
+        .child(setting_row("残す件数", "", crate::root::command_button(cx, "worktree.cleanup.count", &limit_label(prefs.max_kept, "件"), theme), theme))
+        .child(setting_row("残す日数", "", crate::root::command_button(cx, "worktree.cleanup.age", &limit_label(prefs.max_age_days, "日"), theme), theme))
+        .child(div().flex().flex_wrap().items_center().justify_between().gap_2()
+            .when(count > 0, |row| row.child(hint(format!("保管中の worktree {count} 件"), theme)))
+            .child(crate::root::command_button(cx, "worktree.cleanup", "古い worktree を整理", theme)))
+        .into_any_element()
+}
+
 fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView>) -> gpui::AnyElement {
     use hisyocode_core::settings_catalog;
     let Row(id, label, description) = row;
@@ -1988,6 +2010,7 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
     if id == "plugins-visibility" { return root.render_plugins_visibility_settings(row, theme, cx); }
     if id == "plugins-position" { return root.render_plugins_position_settings(row, theme, cx); }
     if id == "plugins-custom" { return root.render_custom_plugins_settings(theme, cx); }
+    if id == "worktree-cleanup" { return worktree_cleanup_row(root, row, theme, cx); }
     if id == "storage.organize" { return storage_row(root, row, theme, cx); }
     if id == "phone-pair" { return phone_pairing_row(root, row, theme, cx).into_any_element(); }
     if id == "phone-devices" { return phone_device_rows(root, theme, cx).into_any_element(); }
@@ -4561,6 +4584,37 @@ mod tests {
         assert_eq!(seen, ["基本", "AI と拡張", "端末と外部連携", "管理"]);
     }
 
+    #[gpui::test]
+    fn settings_worktree_cleanup_controls_cycle_and_save(cx: &mut gpui::TestAppContext) {
+        let home = tempfile::tempdir().unwrap();
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::new();
+            root.set_worktree_test_home(home.path());
+            root.fill.prefs.worktree_cleanup = Default::default();
+            root.settings.open = true;
+            root.settings.select_page(Page::Data);
+            root
+        });
+        cx.simulate_resize(gpui::size(px(1100.), px(1200.)));
+        for selector in ["worktree-cleanup-toggle", "worktree.cleanup.count", "worktree.cleanup.age"] {
+            cx.update(|window, cx| window.draw(cx).clear());
+            let target = cx.debug_bounds(selector).unwrap().center();
+            cx.simulate_click(target, gpui::Modifiers::default());
+        }
+        view.update(cx, |root, _| {
+            let prefs = root.fill.prefs.worktree_cleanup;
+            assert!(!prefs.archive_on_thread_archive);
+            assert_eq!(prefs.max_kept, 20);
+            assert_eq!(prefs.max_age_days, 14);
+            assert_eq!(hisyocode_core::ui_prefs::load(home.path()).worktree_cleanup, prefs);
+            root.dispatch("worktree.cleanup.count").unwrap();
+            root.dispatch("worktree.cleanup.age").unwrap();
+            root.dispatch("worktree.cleanup.age").unwrap();
+            assert_eq!(root.fill.prefs.worktree_cleanup.max_kept, 0);
+            assert_eq!(root.fill.prefs.worktree_cleanup.max_age_days, 0);
+        });
+    }
+
     #[test]
     fn settings_ids_belong_to_exactly_one_page() {
         let expected: &[(Page, &[&str])] = &[
@@ -4640,7 +4694,7 @@ mod tests {
                 "login-startup", "phone-apns", "phone-pair", "phone-devices", "link-url", "linked-pcs",
             ]),
             (Page::Sharing, &["mcp"]),
-            (Page::Data, &["history", "thread.export", "usage", "storage.organize"]),
+            (Page::Data, &["history", "thread.export", "usage", "storage.organize", "worktree-cleanup"]),
             (Page::Resources, &["resources"]),
             (Page::About, &["version", "update-channel", "update-apply", "log-path", "diagnostics.export"]),
         ];

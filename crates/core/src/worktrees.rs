@@ -1,9 +1,11 @@
 //! worktree と scratch の作成。場所は `~/.hisyocode/worktrees/<repo>/<branch>` と
-//! `~/.hisyocode/scratch/<id>`。settle では消さない。削除は手動だけ。
+//! `~/.hisyocode/scratch/<id>`。会話の worktree は保管してから整理する。
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::path::Component;
+
+use crate::{agent::location::Location, ui_prefs::WorktreeCleanupPrefs};
 
 pub fn worktree_include_path(repo: &Path) -> PathBuf { repo.join(".worktreeinclude") }
 
@@ -39,17 +41,23 @@ pub fn remove_worktree_include(repo: &Path, pattern: &str) -> Result<Vec<String>
 }
 
 pub fn copy_worktree_includes(repo: &Path, dest: &Path) -> Result<Vec<PathBuf>, String> {
-    let include = worktree_include_path(repo); if !include.exists() { return Ok(Vec::new()); }
-    let patterns = load_worktree_include(repo);
+    let include = match fs::read_to_string(worktree_include_path(repo)) {
+        Ok(include) => include,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(err.to_string()),
+    };
+    let patterns: Vec<_> = include.lines().map(str::trim).filter(|line| !line.is_empty() && !line.starts_with('#')).collect();
     let mut candidates = std::collections::BTreeSet::new();
     let repo_arg = repo.to_string_lossy().into_owned();
     let output = crate::sys::cmd("git").args(["-C", repo_arg.as_str(), "ls-files", "--others", "-z"]).output().map_err(|e| e.to_string())?;
     if !output.status.success() { return Err(String::from_utf8_lossy(&output.stderr).into_owned()); }
     candidates.extend(output.stdout.split(|b| *b == 0).filter(|v| !v.is_empty()).map(|v| String::from_utf8_lossy(v).into_owned()));
-    let root = fs::canonicalize(repo).map_err(|e| e.to_string())?; let mut copied = Vec::new();
+    let root = fs::canonicalize(repo).map_err(|e| e.to_string())?;
+    let dest_root = fs::canonicalize(dest).map_err(|e| e.to_string())?;
+    let mut copies = Vec::new();
     for raw in candidates {
         let included = patterns.iter().fold(false, |included, pattern| {
-            let (negated, pattern) = pattern.strip_prefix('!').map_or((false, pattern.as_str()), |p| (true, p));
+            let (negated, pattern) = pattern.strip_prefix('!').map_or((false, *pattern), |p| (true, p));
             let matched = glob_match(pattern, &raw);
             if matched { !negated } else { included }
         });
@@ -58,11 +66,51 @@ pub fn copy_worktree_includes(repo: &Path, dest: &Path) -> Result<Vec<PathBuf>, 
         if rel.components().any(|c| !matches!(c, Component::Normal(_))) || rel.components().next().is_some_and(|c| c.as_os_str() == ".git") { continue; }
         let src = repo.join(&rel); let canonical = match fs::canonicalize(&src) { Ok(p) if p.starts_with(&root) => p, _ => continue };
         if !canonical.is_file() { continue; }
-        let target = dest.join(&rel); if target.exists() { continue; }
-        if let Some(parent) = target.parent() { fs::create_dir_all(parent).map_err(|e| e.to_string())?; }
-        fs::copy(canonical, &target).map_err(|e| e.to_string())?; copied.push(rel);
+        let target = dest_root.join(&rel);
+        for path in target.ancestors().take_while(|path| *path != dest_root) {
+            match fs::symlink_metadata(path) {
+                Ok(metadata) if metadata.file_type().is_symlink() => {
+                    let resolved = fs::canonicalize(path).map_err(|e| e.to_string())?;
+                    if !resolved.starts_with(&dest_root) {
+                        return Err(format!("コピー先が worktree の外を指しています: {}", path.display()));
+                    }
+                }
+                Ok(_) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err.to_string()),
+            }
+        }
+        if !target.exists() { copies.push((rel, canonical, target)); }
+    }
+    let mut copied = Vec::new();
+    let result = (|| -> std::io::Result<()> {
+        for (rel, source, target) in copies {
+            let mut input = fs::File::open(source)?;
+            fs::create_dir_all(target.parent().unwrap())?;
+            let mut output = match fs::OpenOptions::new().write(true).create_new(true).open(target) {
+                Ok(output) => output,
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err),
+            };
+            copied.push(rel);
+            std::io::copy(&mut input, &mut output)?;
+            output.set_permissions(input.metadata()?.permissions())?;
+        }
+        Ok(())
+    })();
+    if let Err(error) = result {
+        rollback_include_copies(&dest_root, &copied);
+        return Err(error.to_string());
     }
     Ok(copied)
+}
+
+fn rollback_include_copies(dest: &Path, copied: &[PathBuf]) {
+    for rel in copied {
+        if let Err(err) = fs::remove_file(dest.join(rel)) {
+            crate::dlog::err("worktree.includes.rollback", &err.to_string());
+        }
+    }
 }
 
 fn glob_match(pattern: &str, value: &str) -> bool {
@@ -263,7 +311,7 @@ pub fn is_scratch_path_str(path: &str) -> bool {
         && !matches!(parts[parts.len() - 1], "." | "..")
 }
 
-/// 管理下のパスだけ消す。worktree は `git worktree remove`。自動では呼ばない。
+/// 管理下のパスだけ消す。worktree は `git worktree remove`。
 pub fn remove_managed(hisyocode_base: &Path, path: &Path) -> Result<(), WorkspaceError> {
     let path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let base = fs::canonicalize(hisyocode_base).unwrap_or_else(|_| hisyocode_base.to_path_buf());
@@ -334,18 +382,452 @@ fn branch_component(name: &str) -> Result<String, WorkspaceError> {
 }
 
 fn git(cwd: &Path, args: &[&str]) -> Result<String, WorkspaceError> {
+    git_output(cwd, args).map(|bytes| String::from_utf8_lossy(&bytes).trim().to_string()).map_err(WorkspaceError::Git)
+}
+
+fn git_output(cwd: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
     let output = crate::sys::cmd("git")
         .args(args)
         .current_dir(cwd)
         .env("GIT_TERMINAL_PROMPT", "0")
         .output()
-        .map_err(|err| WorkspaceError::Git(err.to_string()))?;
+        .map_err(|err| err.to_string())?;
     if !output.status.success() {
-        return Err(WorkspaceError::Git(
-            String::from_utf8_lossy(&output.stderr).trim().to_string(),
-        ));
+        return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
     }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    Ok(output.stdout)
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct ArchivedWorktree {
+    pub thread_id: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared_thread_ids: Vec<String>,
+    pub worktree_path: PathBuf,
+    pub main_repo: PathBuf,
+    pub branch: Option<String>,
+    pub head_commit: Option<String>,
+    pub snapshot_ref: Option<String>,
+    pub snapshot_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staged_commit: Option<String>,
+    pub had_changes: bool,
+    pub changed_files: Vec<String>,
+    pub archived_at_ms: u64,
+    pub location: Location,
+}
+
+fn archive_dir(home: &Path) -> PathBuf {
+    home.join(".hisyocode/worktree-archives")
+}
+
+fn archive_key(thread_id: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(thread_id.as_bytes()))
+}
+
+fn read_archive(path: &Path) -> Option<ArchivedWorktree> {
+    serde_json::from_slice(&fs::read(path).ok()?).ok()
+}
+
+pub fn load_archived_worktree(home: &Path, thread_id: &str) -> Option<ArchivedWorktree> {
+    read_archive(&archive_dir(home).join(format!("{}.json", archive_key(thread_id))))
+        .filter(|record| record.thread_id == thread_id)
+}
+
+pub fn list_archived_worktrees(home: &Path) -> Vec<ArchivedWorktree> {
+    let Ok(entries) = fs::read_dir(archive_dir(home)) else { return Vec::new() };
+    entries.flatten().filter_map(|entry| {
+        let path = entry.path();
+        if path.extension()?.to_str()? != "json" { return None; }
+        let record = read_archive(&path)?;
+        (path.file_stem()?.to_str()? == archive_key(&record.thread_id)).then_some(record)
+    }).collect()
+}
+
+/// 復元先がまだなくても、既存の親ディレクトリにある symlink は解決する。
+fn normalized_path(path: &Path) -> PathBuf {
+    if let Ok(path) = fs::canonicalize(path) { return crate::checkpoint::strip_verbatim(path); }
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) if !parent.as_os_str().is_empty() => normalized_path(parent).join(name),
+        _ => crate::checkpoint::strip_verbatim(path.to_path_buf()),
+    }
+}
+
+fn has_worktree_components(root: &Path, path: &Path) -> bool {
+    path.strip_prefix(root).ok().is_some_and(|relative| {
+        let mut parts = relative.components();
+        matches!(parts.next(), Some(Component::Normal(_)))
+            && matches!(parts.next(), Some(Component::Normal(_)))
+            && parts.next().is_none()
+    })
+}
+
+pub fn is_managed_worktree_path(hisyocode_base: &Path, path: &Path) -> bool {
+    let root = normalized_path(hisyocode_base).join("worktrees");
+    has_worktree_components(&root, &normalized_path(path))
+        && !path.components().any(|part| part == Component::ParentDir)
+}
+
+pub fn managed_worktree_root(hisyocode_base: &Path, path: &Path, location: &Location) -> Option<PathBuf> {
+    if !local_location(location) { return None; }
+    let root = normalized_path(hisyocode_base).join("worktrees");
+    normalized_path(path).ancestors().find(|path| has_worktree_components(&root, path)).map(Path::to_owned)
+}
+
+fn local_location(location: &Location) -> bool {
+    match location {
+        Location::Native => true,
+        Location::Wsl { distro } => cfg!(target_os = "linux")
+            && std::env::var("WSL_DISTRO_NAME").is_ok_and(|current| current.eq_ignore_ascii_case(distro)),
+    }
+}
+
+fn linked_repo(path: &Path) -> Result<Option<PathBuf>, WorkspaceError> {
+    let top = git(path, &["rev-parse", "--show-toplevel"])?;
+    let git_dir = git(path, &["rev-parse", "--git-dir"])?;
+    let common_dir = git(path, &["rev-parse", "--git-common-dir"])?;
+    let common_dir = resolve_git_path(path, &common_dir);
+    if resolve_git_path(path, &top) != path || resolve_git_path(path, &git_dir) == common_dir {
+        return Ok(None);
+    }
+    Ok(common_dir.parent().map(Path::to_owned))
+}
+
+fn reject_nested_git_repositories(worktree: &Path) -> Result<(), String> {
+    let mut pending = vec![worktree.to_owned()];
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(&dir).map_err(|err| err.to_string())? {
+            let entry = entry.map_err(|err| err.to_string())?;
+            if entry.file_name() == ".git" {
+                if dir != worktree {
+                    return Err("入れ子の Git リポジトリがあるため保管を中止しました".into());
+                }
+                continue;
+            }
+            if entry.file_type().map_err(|err| err.to_string())?.is_dir() {
+                let path = entry.path();
+                if path.join("HEAD").is_file() && path.join("objects").is_dir() && path.join("refs").is_dir() {
+                    return Err("入れ子の Git リポジトリがあるため保管を中止しました".into());
+                }
+                pending.push(path);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn worktree_git_operation(path: &Path) -> Result<bool, String> {
+    let git_path = |name: &str| git(path, &["rev-parse", "--path-format=absolute", "--git-path", name]).map(PathBuf::from).map_err(|err| err.to_string());
+    for name in ["MERGE_HEAD", "REBASE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG", "rebase-merge", "rebase-apply", "sequencer"] {
+        if git_path(name)?.exists() { return Ok(true); }
+    }
+    Ok(false)
+}
+
+pub fn archive_worktree(home: &Path, thread_id: &str, worktree_path: &Path, location: &Location, now_ms: u64) -> Result<Option<ArchivedWorktree>, String> {
+    archive_worktree_if(home, thread_id, worktree_path, location, now_ms, || true)
+}
+
+pub fn archive_worktree_if(
+    home: &Path, thread_id: &str, worktree_path: &Path, location: &Location, now_ms: u64,
+    still_eligible: impl FnOnce() -> bool,
+) -> Result<Option<ArchivedWorktree>, String> {
+    archive_worktree_for_threads_if(home, thread_id, worktree_path, location, now_ms, Vec::new(), still_eligible)
+}
+
+pub fn archive_worktree_for_threads_if(
+    home: &Path, thread_id: &str, worktree_path: &Path, location: &Location, now_ms: u64,
+    shared_thread_ids: Vec<String>, still_eligible: impl FnOnce() -> bool,
+) -> Result<Option<ArchivedWorktree>, String> {
+    let base = home.join(".hisyocode");
+    if !local_location(location) || !worktree_path.is_dir() || !is_managed_worktree_path(&base, worktree_path) {
+        return Ok(None);
+    }
+    let worktree_path = normalized_path(worktree_path);
+    let Ok(Some(main_repo)) = linked_repo(&worktree_path) else { return Ok(None) };
+    let archive_key = archive_key(thread_id);
+    let dir = archive_dir(home);
+    let dest = dir.join(format!("{archive_key}.json"));
+    if dest.exists() {
+        return Err("この会話の worktree は保管されています".into());
+    }
+    let branch = git(&worktree_path, &["branch", "--show-current"]).map_err(|err| err.to_string())?;
+    reject_nested_git_repositories(&worktree_path)?;
+    if worktree_git_operation(&worktree_path)? {
+        return Err("Git の操作途中のため保管を中止しました".into());
+    }
+    crate::events::ensure_dir(&dir).map_err(str::to_owned)?;
+    let snapshot = crate::checkpoint::save_worktree_archive(&worktree_path, &archive_key)?;
+    let mut removal_started = false;
+    let save = (|| {
+        let mut changed_files = std::collections::BTreeSet::new();
+        for commit in snapshot.staged_commit.iter().chain(std::iter::once(&snapshot.commit)) {
+            let names = git_output(&worktree_path, &["diff-tree", "--root", "-r", "--no-renames", "--no-commit-id", "--name-only", "-z", commit])?;
+            changed_files.extend(names.split(|byte| *byte == 0).filter(|name| !name.is_empty())
+                .map(|name| String::from_utf8_lossy(name).into_owned()));
+        }
+        let record = ArchivedWorktree {
+            thread_id: thread_id.into(), shared_thread_ids, worktree_path, main_repo: main_repo.clone(),
+            branch: (!branch.is_empty()).then_some(branch), head_commit: snapshot.head_commit.clone(),
+            snapshot_ref: Some(snapshot.git_ref.clone()), snapshot_commit: Some(snapshot.commit.clone()),
+            staged_commit: snapshot.staged_commit.clone(),
+            had_changes: snapshot.had_changes, changed_files: changed_files.into_iter().collect(),
+            archived_at_ms: now_ms, location: location.clone(),
+        };
+        let bytes = serde_json::to_vec_pretty(&record).map_err(|err| err.to_string())?;
+        crate::events::save_atomic(&dir, &dest, &bytes).map_err(str::to_owned)?;
+        if !still_eligible() { return Ok(None) }
+        let current_head = git(&record.worktree_path, &["rev-parse", "--verify", "HEAD"]).ok();
+        if current_head != record.head_commit
+            || crate::checkpoint::worktree_tree(&record.worktree_path, current_head.as_deref(), true)? != snapshot.worktree_tree
+            || crate::checkpoint::index_tree(&record.worktree_path)? != snapshot.index_tree
+        {
+            return Err("保管中に worktree の変更を検出したため、削除を中止しました".into());
+        }
+        removal_started = true;
+        remove_managed(&base, &record.worktree_path).map_err(|err| err.to_string())?;
+        Ok(Some(record))
+    })();
+    if !removal_started {
+        if let Err(err) = fs::remove_file(&dest) {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                return Err(err.to_string());
+            }
+        }
+        crate::checkpoint::delete_worktree_archive(&main_repo, &snapshot.git_ref)?;
+    }
+    save
+}
+
+#[derive(Clone, Debug)]
+pub struct WorktreeCandidate {
+    pub thread_id: String,
+    pub worktree_path: PathBuf,
+    pub location: Location,
+    pub last_activity_ms: u64,
+    pub eligible: bool,
+    pub protected: bool,
+}
+
+pub fn select_worktrees_to_archive(candidates: &[WorktreeCandidate], prefs: WorktreeCleanupPrefs, now_ms: u64, hisyocode_base: &Path) -> Vec<WorktreeCandidate> {
+    use std::collections::{BTreeMap, BTreeSet};
+    let mut blocked = BTreeSet::new();
+    let mut newest: BTreeMap<PathBuf, &WorktreeCandidate> = BTreeMap::new();
+    for candidate in candidates {
+        if !local_location(&candidate.location) || !is_managed_worktree_path(hisyocode_base, &candidate.worktree_path) {
+            continue;
+        }
+        let path = normalized_path(&candidate.worktree_path);
+        if candidate.protected || !candidate.eligible {
+            blocked.insert(path);
+        } else {
+            let kept = newest.entry(path).or_insert(candidate);
+            if (candidate.last_activity_ms, &candidate.thread_id) > (kept.last_activity_ms, &kept.thread_id) {
+                *kept = candidate;
+            }
+        }
+    }
+    let mut ranked: Vec<_> = newest.into_iter().filter_map(|(path, candidate)| (!blocked.contains(&path)).then_some(candidate)).collect();
+    ranked.sort_by_key(|c| (std::cmp::Reverse(c.last_activity_ms), &c.thread_id));
+    ranked.into_iter().enumerate().filter_map(|(rank, c)| {
+        let too_old = prefs.max_age_days > 0 && now_ms.saturating_sub(c.last_activity_ms) >= u64::from(prefs.max_age_days) * 86_400_000;
+        let over_limit = prefs.max_kept > 0 && rank >= prefs.max_kept as usize;
+        (too_old || over_limit).then(|| c.clone())
+    }).collect()
+}
+
+pub fn prune_worktrees(home: &Path, candidates: &[WorktreeCandidate], prefs: WorktreeCleanupPrefs, now_ms: u64) -> Vec<Result<ArchivedWorktree, String>> {
+    let base = home.join(".hisyocode");
+    select_worktrees_to_archive(candidates, prefs, now_ms, &base).into_iter().filter_map(|candidate| {
+        let path = normalized_path(&candidate.worktree_path);
+        let shared: std::collections::BTreeSet<_> = candidates.iter().filter(|other| {
+                other.thread_id != candidate.thread_id
+                    && managed_worktree_root(&base, &other.worktree_path, &other.location).as_ref() == Some(&path)
+            }).map(|other| other.thread_id.clone()).collect();
+        archive_worktree_for_threads_if(home, &candidate.thread_id, &path, &candidate.location, now_ms, shared.into_iter().collect(), || true).transpose()
+    }).collect()
+}
+
+pub fn archived_worktree_diff_path(home: &Path, thread_id: &str) -> PathBuf {
+    archive_dir(home).join(format!("{}.diff", archive_key(thread_id)))
+}
+
+pub fn write_archived_worktree_diff(home: &Path, record: &ArchivedWorktree) -> Result<PathBuf, String> {
+    let dir = archive_dir(home);
+    let dest = archived_worktree_diff_path(home, &record.thread_id);
+    let mut bytes = format!("保管した worktree\nブランチ: {}\nコミット: {}\n\n",
+        record.branch.as_deref().unwrap_or("detached"), record.head_commit.as_deref().unwrap_or("—")).into_bytes();
+    if let Some(snapshot) = record.snapshot_commit.as_deref().filter(|_| record.had_changes) {
+        let head = record.head_commit.as_deref();
+        let staged = record.staged_commit.as_deref();
+        let layers = [(head, staged, "ステージした変更"), (staged.or(head), Some(snapshot), "作業コピーの変更")];
+        for (base, commit, label) in layers {
+            let Some(commit) = commit else { continue };
+            if staged.is_some() { bytes.extend(format!("{label}\n").as_bytes()); }
+            if let Some(base) = base {
+                bytes.extend(git_output(&record.main_repo, &["diff", "--no-color", "--no-ext-diff", "--stat", base, commit, "--"])?);
+                bytes.push(b'\n');
+                bytes.extend(git_output(&record.main_repo, &["diff", "--no-color", "--no-ext-diff", base, commit, "--"])?);
+            } else {
+                bytes.extend(git_output(&record.main_repo, &["show", "--no-color", "--no-ext-diff", "--stat", "--patch", commit, "--"])?);
+            }
+            bytes.push(b'\n');
+        }
+    } else {
+        bytes.extend("残っていた変更はありません\n".as_bytes());
+    }
+    crate::events::ensure_dir(&dir).map_err(str::to_owned)?;
+    crate::events::save_atomic(&dir, &dest, &bytes).map_err(str::to_owned)?;
+    Ok(dest)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct RestoredWorktree {
+    pub path: PathBuf,
+    pub detached_at_archived_head: bool,
+}
+
+pub fn restore_archived_worktree(home: &Path, thread_id: &str) -> Result<RestoredWorktree, String> {
+    let record = load_archived_worktree(home, thread_id).ok_or("保管した worktree はありません")?;
+    let dest = &record.worktree_path;
+    if !record.main_repo.is_dir() || !local_location(&record.location)
+        || !is_managed_worktree_path(&home.join(".hisyocode"), dest)
+    {
+        return Err("worktree の復元先を確認できませんでした".into());
+    }
+    let repo = normalized_path(&record.main_repo);
+    let dest = normalized_path(dest);
+    let branch = record.branch.as_deref();
+    let head = record.head_commit.as_deref();
+    let snapshot = record.snapshot_commit.as_deref();
+    let staged = record.staged_commit.as_deref();
+    if record.had_changes && snapshot.is_none() {
+        return Err("保管した変更が見つかりませんでした".into());
+    }
+    if let Some(snapshot) = snapshot {
+        git(&repo, &["cat-file", "-e", &format!("{snapshot}^{{commit}}")])
+            .map_err(|error| error.to_string())?;
+    }
+    let dest_arg = dest.to_str().ok_or("worktree の復元先を確認できませんでした")?;
+    let mut already_applied = false;
+    let mut detached_at_archived_head = false;
+    if dest.exists() {
+        let repo_matches = linked_repo(&dest).ok().flatten().as_ref() == Some(&repo);
+        let current_branch = git(&dest, &["branch", "--show-current"]).map_err(|err| err.to_string())?;
+        let detached = current_branch.is_empty();
+        detached_at_archived_head = branch.is_some() && detached && head.is_some();
+        let fallback_branch = format!("hisyocode-restore-{}", archive_key(thread_id));
+        let fallback_branch_matches = current_branch == fallback_branch
+            || current_branch.strip_prefix(&format!("{fallback_branch}-"))
+                .is_some_and(|suffix| suffix.parse::<u32>().is_ok_and(|number| number > 0));
+        let branch_matches = detached || current_branch == branch.unwrap_or("")
+            || (head.is_none() && fallback_branch_matches);
+        let expected_head = if detached { head.or(snapshot) } else { head };
+        let head_matches = git(&dest, &["rev-parse", "--verify", "HEAD"]).ok().as_deref() == expected_head;
+        if !repo_matches || !branch_matches || !head_matches {
+            return Err("復元先に別の worktree があります".into());
+        }
+        if !git_output(&dest, &["status", "--porcelain", "-z", "--untracked-files=all"])?.is_empty() {
+            if let Some(snapshot) = snapshot.filter(|_| record.had_changes) {
+                let index_tree = if head.is_none() {
+                    if let Some(staged) = staged { crate::checkpoint::commit_tree_id(&dest, staged)? }
+                    else { git(&dest, &["hash-object", "-t", "tree", "--stdin"]).map_err(|err| err.to_string())? }
+                } else {
+                    crate::checkpoint::commit_tree_id(&dest, staged.or(head).unwrap_or(snapshot))?
+                };
+                already_applied = crate::checkpoint::index_tree(&dest)? == index_tree
+                    && crate::checkpoint::worktree_tree(&dest, head, true)? == crate::checkpoint::commit_tree_id(&dest, snapshot)?;
+            }
+            if !already_applied {
+                return Err("復元先の worktree に変更があります".into());
+            }
+        }
+    } else {
+        let args = if let (Some(branch), Some(head)) = (branch, head) {
+            let branch_ref = format!("refs/heads/{branch}");
+            if let Ok(tip) = git(&repo, &["rev-parse", "--verify", "--quiet", &branch_ref]) {
+                if head != tip {
+                    detached_at_archived_head = true;
+                    vec!["worktree", "add", "--detach", "--", dest_arg, head]
+                } else {
+                    vec!["worktree", "add", "--", dest_arg, branch]
+                }
+            } else {
+                vec!["worktree", "add", "-b", branch, "--", dest_arg, head]
+            }
+        } else {
+            vec!["worktree", "add", "--detach", "--", dest_arg, head.or(snapshot).ok_or("復元するコミットがありません")?]
+        };
+        git(&repo, &args).map_err(|err| err.to_string())?;
+        if let Some(expected) = head {
+            if git(&dest, &["rev-parse", "--verify", "HEAD"]).map_err(|err| err.to_string())? != expected {
+                return Err("復元先に別の worktree があります".into());
+            }
+        }
+    }
+    if let Some(snapshot) = snapshot.filter(|_| record.had_changes && !already_applied) {
+        if let Some(staged) = staged {
+            // HEAD と snapshot のパスを使って作業コピーの削除も反映してから、実インデックスを戻す。
+            let snapshot_tree = crate::checkpoint::commit_tree_id(&dest, snapshot)?;
+            let checkout_tree = if let Some(head) = head {
+                crate::checkpoint::commit_tree_id(&dest, head)?
+            } else {
+                crate::checkpoint::worktree_tree(&dest, None, true)?
+            };
+            if checkout_tree != snapshot_tree {
+                git(&dest, &["restore", "--source", snapshot, "--worktree", "--", ":"]).map_err(|err| err.to_string())?;
+            }
+            git(&dest, &["read-tree", "--reset", staged]).map_err(|err| err.to_string())?;
+        } else {
+            git(&dest, &["restore", "--source", snapshot, "--worktree", "--staged", "--", ":"]).map_err(|err| err.to_string())?;
+            if head.is_some() {
+                git(&dest, &["reset", "--mixed", "HEAD"]).map_err(|err| err.to_string())?;
+            }
+        }
+    }
+    if head.is_none() {
+        let branch = branch.map(str::to_owned).unwrap_or_else(|| format!("hisyocode-restore-{}", archive_key(thread_id)));
+        let mut branch_ref = format!("refs/heads/{branch}");
+        if git(&repo, &["show-ref", "--verify", "--quiet", &branch_ref]).is_ok() {
+            branch_ref = format!("refs/heads/hisyocode-restore-{}", archive_key(thread_id));
+            let mut suffix = 0;
+            while git(&repo, &["show-ref", "--verify", "--quiet", &branch_ref]).is_ok() {
+                suffix += 1;
+                branch_ref = format!("refs/heads/hisyocode-restore-{}-{suffix}", archive_key(thread_id));
+            }
+        }
+        git(&dest, &["symbolic-ref", "HEAD", &branch_ref]).map_err(|err| err.to_string())?;
+        if let Some(staged) = staged {
+            git(&dest, &["read-tree", "--reset", staged]).map_err(|err| err.to_string())?;
+        } else {
+            git(&dest, &["read-tree", "--empty"]).map_err(|err| err.to_string())?;
+        }
+    }
+    let copied = copy_worktree_includes(&record.main_repo, &dest)?;
+    let cleanup = (|| {
+        if let Err(err) = fs::remove_file(archived_worktree_diff_path(home, thread_id)) {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                return Err(err.to_string());
+            }
+        }
+        if let Some(git_ref) = &record.snapshot_ref {
+            crate::checkpoint::delete_worktree_archive(&repo, git_ref)?;
+        }
+        let metadata = archive_dir(home).join(format!("{}.json", archive_key(thread_id)));
+        if let Err(err) = fs::remove_file(metadata) {
+            if let (Some(git_ref), Some(commit)) = (&record.snapshot_ref, snapshot) {
+                git(&repo, &["update-ref", git_ref, commit]).map_err(|rollback| format!("{err} / {rollback}"))?;
+            }
+            return Err(err.to_string());
+        }
+        Ok(())
+    })();
+    if let Err(error) = cleanup {
+        rollback_include_copies(&dest, &copied);
+        return Err(error);
+    }
+    Ok(RestoredWorktree { path: dest, detached_at_archived_head })
 }
 
 #[cfg(test)]
@@ -394,6 +876,510 @@ mod tests {
             ],
         )
         .unwrap();
+    }
+
+    fn archive_repo(home: &Path) -> PathBuf {
+        let repo = home.join("repo");
+        fs::create_dir(&repo).unwrap();
+        init_repo(&repo);
+        repo
+    }
+
+    #[test]
+    fn archives_and_restores_worktree_changes_without_ignored_files() {
+        let tmp = Tmp::new("worktree-archive");
+        let home = &tmp.0;
+        let repo = archive_repo(home);
+        fs::write(repo.join(".gitignore"), "local.env\nignored_dir/\n").unwrap();
+        git(&repo, &["add", ".gitignore"]).unwrap();
+        git(&repo, &["-c", "user.name=test", "-c", "user.email=test@example.org", "commit", "-m", "ignore local files"]).unwrap();
+        fs::write(repo.join(".worktreeinclude"), "local.env\n").unwrap();
+        let path = create_worktree(&repo, "topic", &home.join(".hisyocode")).unwrap();
+        let head = git(&path, &["rev-parse", "HEAD"]).unwrap();
+        fs::write(path.join("a.txt"), "modified\n").unwrap();
+        fs::write(path.join("new file.txt"), "untracked\n").unwrap();
+        fs::write(path.join("local.env"), "worktree-only\n").unwrap();
+        fs::create_dir(path.join("ignored_dir")).unwrap();
+        fs::write(path.join("ignored_dir/build.bin"), "ignored\n").unwrap();
+        let id = "codex/archive/a";
+        let record = archive_worktree(home, id, &path, &Location::Native, 123).unwrap().unwrap();
+        let reference = record.snapshot_ref.as_deref().unwrap();
+        assert!(reference.starts_with("refs/hisyocode/worktree-archive/"));
+        assert_eq!(git(&repo, &["rev-parse", reference]).unwrap(), record.snapshot_commit.as_deref().unwrap());
+        assert_eq!(git(&repo, &["rev-parse", "HEAD"]).unwrap(), head);
+        assert_eq!(record.changed_files, ["a.txt", "new file.txt"]);
+        assert_eq!(git(&repo, &["ls-tree", "-r", "--name-only", reference]).unwrap(), ".gitignore\na.txt\nnew file.txt");
+        assert_eq!(load_archived_worktree(home, id), Some(record.clone()));
+        assert_eq!(list_archived_worktrees(home), [record.clone()]);
+        assert!(!path.exists());
+        let diff_path = write_archived_worktree_diff(home, &record).unwrap();
+        let diff = fs::read_to_string(&diff_path).unwrap();
+        assert!(diff.contains("+modified") && diff.contains("+untracked"));
+        assert!(!diff.contains("local.env") && !diff.contains("ignored_dir"));
+
+        fs::write(repo.join("local.env"), "from main repo\n").unwrap();
+        let restored = restore_archived_worktree(home, id).unwrap();
+        assert_eq!(restored.path, normalized_path(&path));
+        assert!(!restored.detached_at_archived_head);
+        assert_eq!(git(&path, &["branch", "--show-current"]).unwrap(), "topic");
+        assert_eq!(git(&path, &["rev-parse", "HEAD"]).unwrap(), head);
+        assert_eq!(git(&path, &["diff", "--cached"]).unwrap(), "");
+        assert!(git(&path, &["status", "--short"]).unwrap().contains("?? \"new file.txt\""));
+        assert_eq!(fs::read_to_string(path.join("a.txt")).unwrap(), "modified\n");
+        assert_eq!(fs::read_to_string(path.join("new file.txt")).unwrap(), "untracked\n");
+        assert_eq!(fs::read_to_string(path.join("local.env")).unwrap(), "from main repo\n");
+        assert!(!path.join("ignored_dir").exists());
+        assert!(!diff_path.exists());
+        assert!(load_archived_worktree(home, id).is_none());
+        assert!(git(&repo, &["show-ref", "--verify", reference]).is_err());
+    }
+
+    #[test]
+    fn worktree_archive_does_not_replace_existing_snapshot() {
+        let tmp = Tmp::new("worktree-archive-existing");
+        let home = &tmp.0;
+        let repo = archive_repo(home);
+        let path = create_worktree(&repo, "topic", &home.join(".hisyocode")).unwrap();
+        fs::write(path.join("a.txt"), "first change").unwrap();
+        let snapshot = crate::checkpoint::save_worktree_archive(&path, &archive_key("thread")).unwrap();
+        fs::write(path.join("a.txt"), "second change").unwrap();
+        assert_eq!(archive_worktree(home, "thread", &path, &Location::Native, 0).unwrap_err(), "すでに保管したスナップショットがあります");
+        assert_eq!(git(&repo, &["rev-parse", &snapshot.git_ref]).unwrap(), snapshot.commit);
+        assert_eq!(git(&repo, &["show", &format!("{}:a.txt", snapshot.commit)]).unwrap(), "first change");
+        assert_eq!(fs::read_to_string(path.join("a.txt")).unwrap(), "second change");
+        assert!(list_archived_worktrees(home).is_empty());
+    }
+
+    #[test]
+    fn worktree_archive_remove_failure_keeps_restorable_snapshot() {
+        let tmp = Tmp::new("worktree-archive-locked");
+        let home = &tmp.0;
+        let repo = archive_repo(home);
+        let path = create_worktree(&repo, "topic", &home.join(".hisyocode")).unwrap();
+        let path_arg = path.to_str().unwrap();
+        fs::write(path.join("missing.txt"), "recover me").unwrap();
+        let error = archive_worktree_if(home, "thread", &path, &Location::Native, 0, || {
+            git(&repo, &["worktree", "lock", path_arg]).unwrap();
+            true
+        }).unwrap_err();
+        assert!(error.contains("locked"), "{error}");
+        let record = load_archived_worktree(home, "thread").unwrap();
+        let reference = record.snapshot_ref.as_deref().unwrap();
+        let snapshot = record.snapshot_commit.as_deref().unwrap();
+        assert_eq!(git(&repo, &["rev-parse", reference]).unwrap(), snapshot);
+        assert!(archive_worktree(home, "thread", &path, &Location::Native, 1).is_err());
+        assert_eq!(git(&repo, &["rev-parse", reference]).unwrap(), snapshot);
+        git(&repo, &["worktree", "unlock", path_arg]).unwrap();
+        fs::remove_file(path.join("missing.txt")).unwrap();
+        assert_eq!(restore_archived_worktree(home, "thread").unwrap().path, normalized_path(&path));
+        assert_eq!(fs::read_to_string(path.join("missing.txt")).unwrap(), "recover me");
+    }
+
+    #[test]
+    fn worktree_restore_uses_archived_head_when_branch_advances() {
+        let tmp = Tmp::new("worktree-restore-advanced");
+        let home = &tmp.0;
+        let repo = archive_repo(home);
+        let path = create_worktree(&repo, "topic", &home.join(".hisyocode")).unwrap();
+        fs::write(path.join("a.txt"), "archived change\n").unwrap();
+        let record = archive_worktree(home, "thread", &path, &Location::Native, 0).unwrap().unwrap();
+        git(&repo, &["switch", "topic"]).unwrap();
+        fs::write(repo.join("later.txt"), "new commit\n").unwrap();
+        git(&repo, &["add", "later.txt"]).unwrap();
+        git(&repo, &["-c", "user.name=test", "-c", "user.email=test@example.org", "commit", "-m", "advance branch"]).unwrap();
+        let tip = git(&repo, &["rev-parse", "HEAD"]).unwrap();
+        git(&repo, &["switch", "main"]).unwrap();
+
+        // 同じブランチ名でも先端が違う既存 worktree へは復元しない。
+        git(&repo, &["worktree", "add", "--", path.to_str().unwrap(), "topic"]).unwrap();
+        assert!(restore_archived_worktree(home, "thread").is_err());
+        assert_eq!(git(&path, &["status", "--short"]).unwrap(), "");
+        assert_eq!(git(&path, &["rev-parse", "HEAD"]).unwrap(), tip);
+        remove_managed(&home.join(".hisyocode"), &path).unwrap();
+
+        let restored = restore_archived_worktree(home, "thread").unwrap();
+        assert!(restored.detached_at_archived_head);
+        assert_eq!(git(&path, &["branch", "--show-current"]).unwrap(), "");
+        assert_eq!(git(&path, &["rev-parse", "HEAD"]).unwrap(), record.head_commit.unwrap());
+        assert_eq!(git(&path, &["status", "--short"]).unwrap(), "M a.txt");
+        assert_eq!(fs::read_to_string(path.join("a.txt")).unwrap(), "archived change\n");
+        assert_eq!(git(&repo, &["rev-parse", "refs/heads/topic"]).unwrap(), tip);
+    }
+
+    #[test]
+    fn worktree_restore_retries_cleanup_after_snapshot_is_applied() {
+        let tmp = Tmp::new("worktree-restore-retry");
+        let home = &tmp.0;
+        let repo = archive_repo(home);
+        let path = create_worktree(&repo, "topic", &home.join(".hisyocode")).unwrap();
+        fs::write(path.join("new.txt"), "archived change").unwrap();
+        let record = archive_worktree(home, "thread", &path, &Location::Native, 0).unwrap().unwrap();
+        let reference = record.snapshot_ref.as_deref().unwrap();
+        let diff = archived_worktree_diff_path(home, "thread");
+        fs::create_dir(&diff).unwrap();
+        assert!(restore_archived_worktree(home, "thread").is_err());
+        assert_eq!(fs::read_to_string(path.join("new.txt")).unwrap(), "archived change");
+        assert_eq!(load_archived_worktree(home, "thread"), Some(record.clone()));
+        fs::remove_dir(&diff).unwrap();
+        write_archived_worktree_diff(home, &record).unwrap();
+        fs::write(path.join("new.txt"), "independent change").unwrap();
+        assert_eq!(restore_archived_worktree(home, "thread").unwrap_err(), "復元先の worktree に変更があります");
+        assert_eq!(fs::read_to_string(path.join("new.txt")).unwrap(), "independent change");
+        fs::write(path.join("new.txt"), "archived change").unwrap();
+        assert_eq!(restore_archived_worktree(home, "thread").unwrap().path, normalized_path(&path));
+        assert!(load_archived_worktree(home, "thread").is_none());
+        assert!(git(&repo, &["rev-parse", "--verify", reference]).is_err());
+        assert!(!diff.exists());
+    }
+
+    #[test]
+    fn worktree_archive_restores_changes_only_in_the_index() {
+        let tmp = Tmp::new("archive-index");
+        let home = &tmp.0;
+        let repo = archive_repo(home);
+        let path = create_worktree(&repo, "topic", &home.join(".hisyocode")).unwrap();
+        let head = git(&path, &["rev-parse", "HEAD"]).unwrap();
+        fs::write(path.join("a.txt"), "only staged").unwrap();
+        git(&path, &["add", "a.txt"]).unwrap();
+        fs::write(path.join("a.txt"), "one").unwrap();
+        let status = git(&path, &["status", "--porcelain"]).unwrap();
+        let record = archive_worktree(home, "thread", &path, &Location::Native, 0).unwrap().unwrap();
+        let staged = record.staged_commit.as_deref().unwrap();
+        let snapshot = record.snapshot_commit.as_deref().unwrap();
+        assert_eq!(git(&repo, &["rev-parse", &format!("{snapshot}^")]).unwrap(), staged);
+        assert!(record.had_changes);
+        assert_eq!(record.changed_files, ["a.txt"]);
+        let diff = fs::read_to_string(write_archived_worktree_diff(home, &record).unwrap()).unwrap();
+        assert!(diff.contains("+only staged") && diff.contains("+one"));
+
+        restore_archived_worktree(home, "thread").unwrap();
+        assert_eq!(git(&path, &["status", "--porcelain"]).unwrap(), status);
+        assert_eq!(git(&path, &["show", ":a.txt"]).unwrap(), "only staged");
+        assert_eq!(fs::read_to_string(path.join("a.txt")).unwrap(), "one");
+        assert_eq!(git(&path, &["rev-parse", "HEAD"]).unwrap(), head);
+        assert_eq!(git(&path, &["branch", "--show-current"]).unwrap(), "topic");
+    }
+
+    #[test]
+    fn worktree_archive_restores_both_versions_of_force_added_ignored_file() {
+        let tmp = Tmp::new("archive-force-added");
+        let home = &tmp.0;
+        let repo = archive_repo(home);
+        fs::write(repo.join(".git/info/exclude"), "ignored.txt\n").unwrap();
+        let path = create_worktree(&repo, "topic", &home.join(".hisyocode")).unwrap();
+        fs::write(path.join("ignored.txt"), "staged").unwrap();
+        git(&path, &["add", "-f", "ignored.txt"]).unwrap();
+        fs::write(path.join("ignored.txt"), "worktree").unwrap();
+        archive_worktree(home, "thread", &path, &Location::Native, 0).unwrap().unwrap();
+        restore_archived_worktree(home, "thread").unwrap();
+        assert_eq!(git(&path, &["show", ":ignored.txt"]).unwrap(), "staged");
+        assert_eq!(fs::read_to_string(path.join("ignored.txt")).unwrap(), "worktree");
+    }
+
+    #[test]
+    fn worktree_archive_rolls_back_when_protection_changes_after_snapshot() {
+        for edit_index in [false, true] {
+            let tmp = Tmp::new("archive-edit");
+            let home = &tmp.0;
+            let repo = archive_repo(home);
+            let path = create_worktree(&repo, "topic", &home.join(".hisyocode")).unwrap();
+            fs::write(path.join("a.txt"), "snapshot").unwrap();
+            let result = archive_worktree_if(home, "thread", &path, &Location::Native, 0, || {
+                if edit_index {
+                    git(&path, &["add", "a.txt"]).unwrap();
+                } else {
+                    fs::write(path.join("a.txt"), "new edit").unwrap();
+                }
+                false
+            }).unwrap();
+            assert!(result.is_none());
+            if edit_index {
+                assert_eq!(git(&path, &["show", ":a.txt"]).unwrap(), "snapshot");
+            } else {
+                assert_eq!(fs::read_to_string(path.join("a.txt")).unwrap(), "new edit");
+            }
+            assert!(list_archived_worktrees(home).is_empty());
+            assert!(git(&repo, &["for-each-ref", "refs/hisyocode/worktree-archive"]).unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn worktree_archive_cancels_when_files_or_index_change_after_snapshot() {
+        for edit_index in [false, true] {
+            let tmp = Tmp::new("archive-change-during-check");
+            let home = &tmp.0;
+            let repo = archive_repo(home);
+            let path = create_worktree(&repo, "topic", &home.join(".hisyocode")).unwrap();
+            fs::write(path.join("a.txt"), "snapshot").unwrap();
+            let result = archive_worktree_if(home, "thread", &path, &Location::Native, 0, || {
+                if edit_index {
+                    fs::write(path.join("a.txt"), "index edit").unwrap();
+                    git(&path, &["add", "a.txt"]).unwrap();
+                } else {
+                    fs::write(path.join("a.txt"), "worktree edit").unwrap();
+                }
+                true
+            }).unwrap_err();
+            assert_eq!(result, "保管中に worktree の変更を検出したため、削除を中止しました");
+            assert!(path.exists());
+            if edit_index { assert_eq!(git(&path, &["show", ":a.txt"]).unwrap(), "index edit"); }
+            assert_eq!(fs::read_to_string(path.join("a.txt")).unwrap(), if edit_index { "index edit" } else { "worktree edit" });
+            assert!(load_archived_worktree(home, "thread").is_none());
+            assert!(git(&repo, &["for-each-ref", "refs/hisyocode/worktree-archive"]).unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn worktree_archive_refuses_repository_inside_ignored_directory() {
+        let tmp = Tmp::new("archive-ignored-repo");
+        let home = &tmp.0;
+        let repo = archive_repo(home);
+        let path = create_worktree(&repo, "topic", &home.join(".hisyocode")).unwrap();
+        fs::write(path.join(".gitignore"), "ignored_sub/\n").unwrap();
+        let nested = path.join("ignored_sub");
+        fs::create_dir(&nested).unwrap();
+        git(&nested, &["init", "--bare"]).unwrap();
+        assert!(git(&path, &["check-ignore", "ignored_sub"]).is_ok());
+        let error = archive_worktree(home, "thread", &path, &Location::Native, 0).unwrap_err();
+        assert_eq!(error, "入れ子の Git リポジトリがあるため保管を中止しました");
+        assert!(nested.join("HEAD").is_file());
+        assert!(nested.join("objects").is_dir());
+        assert!(list_archived_worktrees(home).is_empty());
+        assert!(git(&repo, &["for-each-ref", "refs/hisyocode/worktree-archive"]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn worktree_archive_refuses_during_merge_even_after_conflict_resolution() {
+        let tmp = Tmp::new("archive-merge-operation");
+        let home = &tmp.0;
+        let repo = archive_repo(home);
+        let path = create_worktree(&repo, "topic", &home.join(".hisyocode")).unwrap();
+        git(&path, &["checkout", "-b", "merge-source"]).unwrap();
+        fs::write(path.join("a.txt"), "source").unwrap();
+        git(&path, &["add", "a.txt"]).unwrap();
+        git(&path, &["-c", "user.name=hisyocode", "-c", "user.email=hisyocode@localhost", "commit", "-m", "source"]).unwrap();
+        git(&path, &["checkout", "topic"]).unwrap();
+        fs::write(path.join("a.txt"), "target").unwrap();
+        git(&path, &["add", "a.txt"]).unwrap();
+        git(&path, &["-c", "user.name=hisyocode", "-c", "user.email=hisyocode@localhost", "commit", "-m", "target"]).unwrap();
+        assert!(git(&path, &["-c", "user.name=hisyocode", "-c", "user.email=hisyocode@localhost", "merge", "--no-ff", "--no-commit", "merge-source"]).is_err());
+        assert!(path.join(".git").is_file());
+        let merge_head = PathBuf::from(git(&path, &["rev-parse", "--path-format=absolute", "--git-path", "MERGE_HEAD"]).unwrap());
+        assert!(merge_head.exists());
+        fs::write(path.join("a.txt"), "resolved").unwrap();
+        git(&path, &["add", "a.txt"]).unwrap();
+
+        assert_eq!(archive_worktree(home, "thread", &path, &Location::Native, 0).unwrap_err(), "Git の操作途中のため保管を中止しました");
+        assert!(merge_head.exists());
+        assert_eq!(fs::read_to_string(path.join("a.txt")).unwrap(), "resolved");
+        assert!(list_archived_worktrees(home).is_empty());
+    }
+
+    #[test]
+    fn worktree_archive_refuses_during_sequencer_operation() {
+        let tmp = Tmp::new("archive-sequencer-operation");
+        let home = &tmp.0;
+        let repo = archive_repo(home);
+        let path = create_worktree(&repo, "topic", &home.join(".hisyocode")).unwrap();
+        let sequencer = PathBuf::from(git(&path, &["rev-parse", "--path-format=absolute", "--git-path", "sequencer/todo"]).unwrap());
+        fs::create_dir_all(sequencer.parent().unwrap()).unwrap();
+        fs::write(&sequencer, "pick deadbeef commit\n").unwrap();
+        assert_eq!(archive_worktree(home, "thread", &path, &Location::Native, 0).unwrap_err(), "Git の操作途中のため保管を中止しました");
+        assert!(sequencer.is_file());
+        assert!(list_archived_worktrees(home).is_empty());
+        assert!(git(&repo, &["for-each-ref", "refs/hisyocode/worktree-archive"]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn worktree_restore_retains_archive_when_includes_fail_and_allows_retry() {
+        let tmp = Tmp::new("restore-includes-retry");
+        let home = &tmp.0;
+        let repo = archive_repo(home);
+        let path = create_worktree(&repo, "topic", &home.join(".hisyocode")).unwrap();
+        fs::write(path.join("a.txt"), "staged change").unwrap();
+        git(&path, &["add", "a.txt"]).unwrap();
+        fs::write(path.join("a.txt"), "unstaged change").unwrap();
+        let record = archive_worktree(home, "thread", &path, &Location::Native, 0).unwrap().unwrap();
+        let reference = record.snapshot_ref.as_deref().unwrap();
+        let include = worktree_include_path(&repo);
+        fs::create_dir(&include).unwrap();
+        assert!(restore_archived_worktree(home, "thread").is_err());
+        assert_eq!(load_archived_worktree(home, "thread"), Some(record.clone()));
+        assert_eq!(git(&repo, &["rev-parse", reference]).unwrap(), record.snapshot_commit.as_deref().unwrap());
+        assert_eq!(git(&path, &["show", ":a.txt"]).unwrap(), "staged change");
+        assert_eq!(fs::read_to_string(path.join("a.txt")).unwrap(), "unstaged change");
+
+        fs::remove_dir(&include).unwrap();
+        fs::write(&include, "example.env\n").unwrap();
+        fs::write(repo.join("example.env"), "copy me").unwrap();
+        restore_archived_worktree(home, "thread").unwrap();
+        assert_eq!(fs::read_to_string(path.join("example.env")).unwrap(), "copy me");
+        assert_eq!(git(&path, &["show", ":a.txt"]).unwrap(), "staged change");
+        assert_eq!(fs::read_to_string(path.join("a.txt")).unwrap(), "unstaged change");
+        assert!(load_archived_worktree(home, "thread").is_none());
+        assert!(git(&repo, &["rev-parse", "--verify", reference]).is_err());
+    }
+
+    #[test]
+    fn worktree_restore_retries_includes_without_an_archived_head() {
+        let tmp = Tmp::new("restore-unborn-retry");
+        let home = &tmp.0;
+        let repo = archive_repo(home);
+        let path = create_worktree(&repo, "topic", &home.join(".hisyocode")).unwrap();
+        git(&path, &["update-ref", "-d", "HEAD"]).unwrap();
+        git(&path, &["read-tree", "--empty"]).unwrap();
+        fs::remove_file(path.join("a.txt")).unwrap();
+        fs::write(path.join("new.txt"), "staged").unwrap();
+        git(&path, &["add", "new.txt"]).unwrap();
+        fs::write(path.join("new.txt"), "worktree").unwrap();
+        let record = archive_worktree(home, "thread", &path, &Location::Native, 0).unwrap().unwrap();
+        assert!(record.head_commit.is_none());
+        let include = worktree_include_path(&repo);
+        fs::create_dir(&include).unwrap();
+        assert!(restore_archived_worktree(home, "thread").is_err());
+        assert_eq!(load_archived_worktree(home, "thread"), Some(record));
+        fs::remove_dir(&include).unwrap();
+        restore_archived_worktree(home, "thread").unwrap();
+        assert_eq!(git(&path, &["show", ":new.txt"]).unwrap(), "staged");
+        assert_eq!(fs::read_to_string(path.join("new.txt")).unwrap(), "worktree");
+    }
+
+    #[test]
+    fn worktree_restore_retries_unborn_archive_after_fallback_branch_collision() {
+        let tmp = Tmp::new("restore-unborn-fallback-retry");
+        let home = &tmp.0;
+        let repo = archive_repo(home);
+        let path = create_worktree(&repo, "topic", &home.join(".hisyocode")).unwrap();
+        git(&path, &["update-ref", "-d", "HEAD"]).unwrap();
+        git(&path, &["read-tree", "--empty"]).unwrap();
+        fs::remove_file(path.join("a.txt")).unwrap();
+        fs::write(path.join("new.txt"), "unborn contents").unwrap();
+        git(&path, &["add", "new.txt"]).unwrap();
+        archive_worktree(home, "thread", &path, &Location::Native, 0).unwrap().unwrap();
+
+        git(&repo, &["switch", "-c", "topic"]).unwrap();
+        fs::write(repo.join("later.txt"), "collision commit").unwrap();
+        git(&repo, &["add", "later.txt"]).unwrap();
+        git(&repo, &["-c", "user.name=hisyocode", "-c", "user.email=hisyocode@localhost", "commit", "-m", "collision"]).unwrap();
+        let include = worktree_include_path(&repo);
+        fs::create_dir(&include).unwrap();
+        assert!(restore_archived_worktree(home, "thread").is_err());
+        assert!(path.exists());
+        assert!(load_archived_worktree(home, "thread").is_some());
+        fs::remove_dir(&include).unwrap();
+        restore_archived_worktree(home, "thread").unwrap();
+        assert_eq!(git(&path, &["branch", "--show-current"]).unwrap(), format!("hisyocode-restore-{}", archive_key("thread")));
+        assert_eq!(git(&path, &["show", ":new.txt"]).unwrap(), "unborn contents");
+    }
+
+    #[test]
+    fn worktree_restore_keeps_untracked_files_untracked_without_initial_commit() {
+        let tmp = Tmp::new("restore-unborn-untracked");
+        let home = &tmp.0;
+        let repo = archive_repo(home);
+        let path = create_worktree(&repo, "topic", &home.join(".hisyocode")).unwrap();
+        git(&path, &["update-ref", "-d", "HEAD"]).unwrap();
+        git(&path, &["read-tree", "--empty"]).unwrap();
+        fs::remove_file(path.join("a.txt")).unwrap();
+        fs::write(path.join("new.txt"), "untracked").unwrap();
+        let record = archive_worktree(home, "thread", &path, &Location::Native, 0).unwrap().unwrap();
+        assert!(record.head_commit.is_none());
+        let include = worktree_include_path(&repo);
+        fs::create_dir(&include).unwrap();
+        assert!(restore_archived_worktree(home, "thread").is_err());
+        assert_eq!(load_archived_worktree(home, "thread"), Some(record));
+        assert_eq!(git(&path, &["status", "--porcelain"]).unwrap(), "?? new.txt");
+        assert_eq!(fs::read_to_string(path.join("new.txt")).unwrap(), "untracked");
+        assert_eq!(git(&path, &["symbolic-ref", "--short", "HEAD"]).unwrap(), "topic");
+        fs::remove_dir(&include).unwrap();
+        fs::write(&include, "").unwrap();
+        restore_archived_worktree(home, "thread").unwrap();
+        assert!(load_archived_worktree(home, "thread").is_none());
+        assert_eq!(git(&path, &["status", "--porcelain"]).unwrap(), "?? new.txt");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worktree_includes_reject_destination_symlink_outside_worktree() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = Tmp::new("include-destination");
+        let home = &tmp.0;
+        let repo = archive_repo(home);
+        let dest = create_worktree(&repo, "topic", &home.join(".hisyocode")).unwrap();
+        let outside = home.join("outside");
+        fs::create_dir(&outside).unwrap();
+        symlink(&outside, dest.join("config")).unwrap();
+        fs::create_dir_all(repo.join("config/nested")).unwrap();
+        fs::write(repo.join("config/nested/settings"), "private").unwrap();
+        fs::write(worktree_include_path(&repo), "config/\n").unwrap();
+        let error = copy_worktree_includes(&repo, &dest).unwrap_err();
+        assert!(error.contains("worktree の外"));
+        assert!(!outside.join("nested").exists());
+    }
+
+    #[test]
+    fn worktree_archive_keeps_files_when_protection_changes_after_snapshot() {
+        let tmp = Tmp::new("worktree-archive-protected");
+        let home = &tmp.0;
+        let repo = home.join("repo");
+        fs::create_dir(&repo).unwrap();
+        init_repo(&repo);
+        let path = create_worktree(&repo, "topic", &home.join(".hisyocode")).unwrap();
+        fs::write(path.join("unfinished.txt"), "keep").unwrap();
+        let records = archive_worktree_if(home, "thread", &path, &Location::Native, 0, || {
+            assert!(!git(&repo, &["for-each-ref", "refs/hisyocode/worktree-archive"]).unwrap().is_empty());
+            false
+        }).unwrap();
+        assert!(records.is_none());
+        assert_eq!(fs::read_to_string(path.join("unfinished.txt")).unwrap(), "keep");
+        assert!(list_archived_worktrees(home).is_empty());
+        assert!(git(&repo, &["for-each-ref", "refs/hisyocode/worktree-archive"]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn archive_leaves_unmanaged_and_nonlinked_repositories_alone() {
+        let tmp = Tmp::new("worktree-unmanaged");
+        let home = &tmp.0;
+        for path in [home.join("external"), home.join(".hisyocode/worktrees/repo/standalone")] {
+            fs::create_dir_all(&path).unwrap();
+            init_repo(&path);
+            assert_eq!(archive_worktree(home, "thread", &path, &Location::Native, 0).unwrap(), None);
+            assert!(path.join("a.txt").is_file());
+        }
+        assert!(list_archived_worktrees(home).is_empty());
+    }
+
+    #[test]
+    fn cleanup_ranks_old_worktrees_after_excluding_shared_protected_paths() {
+        let tmp = Tmp::new("worktree-candidates");
+        let base = tmp.0.join(".hisyocode");
+        let day = 86_400_000;
+        let make = |id: &str, path: &str, day_number, eligible, protected| WorktreeCandidate {
+            thread_id: id.into(), worktree_path: base.join("worktrees/repo").join(path),
+            location: Location::Native, last_activity_ms: day_number * day, eligible, protected,
+        };
+        let candidates = [
+            make("running", "running", 1, true, true),
+            make("shared-running", "running", 2, true, false),
+            make("pin", "pin", 1, true, true),
+            make("shared-pin", "pin", 2, true, false),
+            make("selected", "selected", 1, true, true),
+            make("active", "active", 1, false, false),
+            make("shared-active", "active", 2, true, false),
+            make("fresh", "fresh", 10, true, false),
+            make("older-duplicate", "fresh", 1, true, false),
+            make("over-count", "over-count", 9, true, false),
+            make("over-age", "over-age", 3, true, false),
+            make("unmanaged", "too/deep", 1, true, false),
+        ];
+        let ids = |max_kept, max_age_days| select_worktrees_to_archive(&candidates, WorktreeCleanupPrefs {
+            archive_on_thread_archive: false, max_kept, max_age_days,
+        }, 10 * day, &base).into_iter().map(|c| c.thread_id).collect::<Vec<_>>();
+        assert_eq!(ids(0, 7), ["over-age"]);
+        assert_eq!(ids(1, 0), ["over-count", "over-age"]);
+        assert_eq!(ids(1, 7), ["over-count", "over-age"]);
+        assert!(ids(0, 0).is_empty());
     }
 
     #[test]

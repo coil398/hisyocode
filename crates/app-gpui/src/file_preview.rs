@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::io::Read;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -132,6 +133,7 @@ pub(super) struct PreviewLoading {
     scope: Option<FileTabScope>,
     requests: VecDeque<PreviewRequest>,
     in_flight_palette: Option<u64>,
+    in_flight_archive: bool,
     generation: u64,
     job: Option<gpui::Task<()>>,
 }
@@ -170,6 +172,19 @@ impl PreviewTarget {
             return Ok(Self::Directory(path));
         }
         file_view::load(&path).map(|file| Self::File(LoadedPreview::prepare(file)))
+    }
+
+    fn load_archive_diff(path: &Path) -> Result<Self, String> {
+        let mut bytes = Vec::new();
+        std::fs::File::open(path).map_err(|err| err.to_string())?
+            .take(file_view::MAX_BYTES + 1).read_to_end(&mut bytes).map_err(|err| err.to_string())?;
+        let truncated = bytes.len() as u64 > file_view::MAX_BYTES;
+        bytes.truncate(file_view::MAX_BYTES as usize);
+        let mut text = String::from_utf8_lossy(&bytes).into_owned();
+        if truncated {
+            text.push_str("\n\n差分が大きいため、先頭だけ表示しています。書き出したファイルに差分全体があります。\n");
+        }
+        Ok(Self::File(LoadedPreview::prepare(file_view::TextFile { path: path.to_owned(), text, kind: Kind::Text })))
     }
 }
 
@@ -295,8 +310,37 @@ impl RootView {
             && (pending.job.is_some() || !pending.requests.is_empty())
     }
 
+    pub(super) fn archived_worktree_in_panel(&self) -> bool {
+        self.displayed_key().and_then(|key| self.archived_worktree_previews.get(&key)).is_some_and(|path| {
+            self.file_view().is_some_and(|file| file.path == *path)
+                || self.preview_loading.in_flight_archive
+                || self.preview_loading.requests.iter().any(|request| matches!(&request.source, PreviewSource::Local(p) if p == path))
+        })
+    }
+
+    pub(super) fn close_archived_worktree_preview(&mut self, path: &Path) {
+        let displaying = self.file_view().is_some_and(|file| file.path == path);
+        if self.preview_loading.in_flight_archive
+            && self.displayed_key().and_then(|key| self.archived_worktree_previews.get(&key)).is_some_and(|file| file == path)
+        {
+            self.cancel_file_preview();
+        } else {
+            self.preview_loading.requests.retain(|request| !matches!(&request.source, PreviewSource::Local(file) if file == path));
+        }
+        self.archived_worktree_previews.retain(|_, file| file != path);
+        for tabs in self.file_tabs.values_mut() {
+            if let Some(index) = tabs.files.iter().position(|preview| !preview.remote && preview.file.path == path) {
+                tabs.close(index);
+            }
+        }
+        if displaying {
+            self.clear_readonly_selection();
+            self.context_menu = None;
+        }
+    }
+
     pub(super) fn file_preview_visible(&self) -> bool {
-        self.file_preview_pending() || self.file_view().is_some()
+        (self.file_preview_pending() || self.file_view().is_some()) && !self.archived_worktree_in_panel()
     }
 
     pub(super) fn sync_file_preview(&mut self, cx: &mut Context<Self>) {
@@ -310,6 +354,7 @@ impl RootView {
         }
         if !self.preview_palette_current(self.preview_loading.in_flight_palette) {
             self.preview_loading.in_flight_palette = None;
+            self.preview_loading.in_flight_archive = false;
             self.preview_loading.job = None;
         }
         if self.preview_loading.job.is_some() {
@@ -328,11 +373,15 @@ impl RootView {
         };
         let agent = remote.as_ref().and_then(|source| self.panel_remote_agent(source));
         let generation = self.preview_loading.generation;
+        let archive_preview = self.displayed_key().and_then(|key| self.archived_worktree_previews.get(&key))
+            .is_some_and(|path| matches!(&source, PreviewSource::Local(p) if p == path));
         self.preview_loading.in_flight_palette = palette;
+        self.preview_loading.in_flight_archive = archive_preview;
         self.preview_loading.job = Some(cx.spawn(async move |root, cx| {
             let worker = cx.background_executor().clone();
             let target = worker.spawn(async move {
                 match source {
+                    PreviewSource::Local(path) if archive_preview => PreviewTarget::load_archive_diff(&path),
                     PreviewSource::Local(path) => PreviewTarget::load(&path),
                     PreviewSource::Remote(source, path) => {
                         let file = agent.ok_or("つないだ PC が見つかりません")?.project_file(&source.thread, &path)?;
@@ -370,6 +419,7 @@ impl RootView {
                 if current(root) {
                     root.preview_loading.job = None;
                     root.preview_loading.in_flight_palette = None;
+                    root.preview_loading.in_flight_archive = false;
                     if root.preview_palette_current(palette)
                         && remote.as_ref().is_none_or(|source| root.panel_remote_thread().as_ref() == Some(source))
                     {
@@ -386,6 +436,7 @@ impl RootView {
                         }
                     }
                     root.sync_file_preview(cx);
+                    if archive_preview { root.notify_right_panel(cx); }
                     cx.notify();
                 }
             });

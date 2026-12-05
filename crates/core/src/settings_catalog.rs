@@ -256,7 +256,7 @@ impl Page {
                 ),
                 Group::Settings(
                     "保存領域",
-                    &[Row("storage.organize", "ストレージ", "")],
+                    &[Row("storage.organize", "ストレージ", ""), Row("worktree-cleanup", "worktree の整理", "")],
                 ),
             ],
             Self::About => &[Group::Settings(

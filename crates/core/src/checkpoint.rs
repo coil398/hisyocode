@@ -74,25 +74,111 @@ pub fn turn_patch(
 }
 
 fn save_at(repo: &Path, git_ref: String, message: String) -> Result<CheckpointRef, String> {
-    // 一時 index にだけ worktree を載せる。GIT_INDEX_FILE はこの3呼び出しだけ。
-    let index = TempIndex::create(repo);
     let parent = head_commit(repo);
-    if parent.is_some() {
-        git_index(repo, &index.path, &["read-tree", "HEAD"])?;
-    }
-    git_index(repo, &index.path, &["add", "-A"])?;
-    let tree = git_index(repo, &index.path, &["write-tree"])?;
-    let mut args = vec!["commit-tree".to_string(), tree];
-    if let Some(parent) = parent {
-        args.push("-p".into());
-        args.push(parent);
-    }
-    args.push("-m".into());
-    args.push(message);
-    let owned: Vec<&str> = args.iter().map(String::as_str).collect();
-    let commit = git(repo, &owned)?;
+    let tree = worktree_tree(repo, parent.as_deref(), false)?;
+    let commit = commit_tree(repo, &tree, parent.as_deref(), &message)?;
     git(repo, &["update-ref", &git_ref, &commit])?;
     Ok(CheckpointRef { git_ref, commit })
+}
+
+fn commit_tree(repo: &Path, tree: &str, parent: Option<&str>, message: &str) -> Result<String, String> {
+    let mut args = vec!["commit-tree", tree];
+    if let Some(parent) = parent {
+        args.extend(["-p", parent]);
+    }
+    args.extend(["-m", message]);
+    git(repo, &args)
+}
+
+pub(crate) fn commit_tree_id(repo: &Path, commit: &str) -> Result<String, String> {
+    git(repo, &["rev-parse", &format!("{commit}^{{tree}}")])
+}
+
+pub(crate) fn index_tree(repo: &Path) -> Result<String, String> {
+    git(repo, &["write-tree"])
+}
+
+pub(crate) fn worktree_tree(repo: &Path, head: Option<&str>, archive: bool) -> Result<String, String> {
+    let index = TempIndex::create(repo);
+    if let Some(head) = head {
+        git_index(repo, &index.path, &["read-tree", head])?;
+    }
+    if archive {
+        // 強制追加された無視ファイルも、一時インデックスでは追跡対象にする。
+        let args = ["ls-files", "--stage", "--cached", "--ignored", "--exclude-standard", "-z"];
+        let entries = git_output(&args, git_command(repo, &args, None).output())?;
+        if !entries.is_empty() {
+            use std::io::Write;
+            use std::process::Stdio;
+
+            let args = ["update-index", "-z", "--index-info"];
+            let mut child = git_command(repo, &args, Some(&index.path))
+                .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
+                .spawn().map_err(|err| err.to_string())?;
+            let written = child.stdin.take().unwrap().write_all(&entries);
+            git_output(&args, child.wait_with_output())?;
+            written.map_err(|err| err.to_string())?;
+        }
+    }
+    git_index(repo, &index.path, &["add", "-A"])?;
+    if archive {
+        let entries = git_index(repo, &index.path, &["ls-files", "--stage"])?;
+        if entries.lines().any(|entry| entry.starts_with("160000 ")) {
+            return Err("サブモジュールや入れ子の Git リポジトリを含む worktree は保管できません".into());
+        }
+    }
+    git_index(repo, &index.path, &["write-tree"])
+}
+
+const WORKTREE_ARCHIVE_PREFIX: &str = "refs/hisyocode/worktree-archive/";
+const ARCHIVE_EXISTS: &str = "すでに保管したスナップショットがあります";
+
+fn worktree_archive_exists(repo: &Path, git_ref: &str) -> bool {
+    git(repo, &["rev-parse", "--verify", "--quiet", git_ref]).is_ok()
+}
+
+#[derive(Debug)]
+pub struct WorktreeArchiveSnapshot {
+    pub git_ref: String,
+    pub commit: String,
+    pub(crate) head_commit: Option<String>,
+    pub staged_commit: Option<String>,
+    pub worktree_tree: String,
+    pub index_tree: String,
+    pub had_changes: bool,
+}
+
+pub fn save_worktree_archive(repo: &Path, id: &str) -> Result<WorktreeArchiveSnapshot, String> {
+    let git_ref = format!("{WORKTREE_ARCHIVE_PREFIX}{}", sanitize_segment(id));
+    if worktree_archive_exists(repo, &git_ref) {
+        return Err(ARCHIVE_EXISTS.into());
+    }
+    let head_commit = head_commit(repo);
+    let head = head_commit.as_deref();
+    let head_tree = match head {
+        Some(head) => commit_tree_id(repo, head)?,
+        None => git_index(repo, &TempIndex::create(repo).path, &["write-tree"])?,
+    };
+    let index_tree = index_tree(repo)?;
+    let worktree_tree = worktree_tree(repo, head, true)?;
+    let staged_commit = (index_tree != head_tree)
+        .then(|| commit_tree(repo, &index_tree, head, "hisyocode worktree archive index"))
+        .transpose()?;
+    let commit = commit_tree(repo, &worktree_tree, staged_commit.as_deref().or(head), "hisyocode worktree archive")?;
+    // ref がまだないときだけ作成する。
+    if let Err(error) = git(repo, &["update-ref", &git_ref, &commit, ""]) {
+        return Err(if worktree_archive_exists(repo, &git_ref) { ARCHIVE_EXISTS.into() } else { error });
+    }
+    let had_changes = worktree_tree != head_tree || staged_commit.is_some();
+    Ok(WorktreeArchiveSnapshot { git_ref, commit, head_commit, staged_commit, worktree_tree, index_tree, had_changes })
+}
+
+pub fn delete_worktree_archive(repo: &Path, git_ref: &str) -> Result<(), String> {
+    if !git_ref.starts_with(WORKTREE_ARCHIVE_PREFIX) {
+        return Err("worktree の保管先を確認できませんでした".into());
+    }
+    git(repo, &["update-ref", "-d", git_ref])?;
+    Ok(())
 }
 
 /// 復元前の安全用。ターン番号とは別の ref。
@@ -378,6 +464,11 @@ fn git_index(repo: &Path, index: &Path, args: &[&str]) -> Result<String, String>
 }
 
 fn git_at(repo: &Path, args: &[&str], index: Option<&Path>) -> Result<String, String> {
+    let output = git_output(args, git_command(repo, args, index).output())?;
+    Ok(String::from_utf8_lossy(&output).trim().to_string())
+}
+
+fn git_command(repo: &Path, args: &[&str], index: Option<&Path>) -> std::process::Command {
     let mut command = crate::sys::cmd("git");
     command
         .arg("-c")
@@ -394,13 +485,17 @@ fn git_at(repo: &Path, args: &[&str], index: Option<&Path>) -> Result<String, St
     if let Some(index) = index {
         command.env("GIT_INDEX_FILE", strip_verbatim(index.to_path_buf()));
     }
-    let output = command.output().map_err(|err| format!("git: {err}"))?;
+    command
+}
+
+fn git_output(args: &[&str], output: std::io::Result<std::process::Output>) -> Result<Vec<u8>, String> {
+    let output = output.map_err(|err| format!("git: {err}"))?;
     if !output.status.success() {
         let err = String::from_utf8_lossy(&output.stderr);
         let name = args.first().copied().unwrap_or("git");
         return Err(format!("git {name}: {}", err.trim()));
     }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    Ok(output.stdout)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -530,6 +625,17 @@ mod tests {
         fs::write(repo.join("b.txt"), "beta\n").unwrap();
         let turn1 = save(repo, &session, 1).unwrap();
         (tmp, head, turn0, turn1)
+    }
+
+    #[test]
+    fn checkpoint_worktree_archive_rejects_existing_ref() {
+        let (tmp, _, _, _) = two_turns();
+        let repo = tmp.path();
+        let snapshot = save_worktree_archive(repo, "thread").unwrap();
+        fs::write(repo.join("a.txt"), "later change").unwrap();
+        assert_eq!(save_worktree_archive(repo, "thread").unwrap_err(), ARCHIVE_EXISTS);
+        assert_eq!(sh(repo, &["rev-parse", "--verify", &snapshot.git_ref]), snapshot.commit);
+        assert_eq!(sh(repo, &["show", &format!("{}:a.txt", snapshot.commit)]), "two\nthree");
     }
 
     #[test]

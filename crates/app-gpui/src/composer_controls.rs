@@ -2609,6 +2609,30 @@ impl RootView {
         }
     }
 
+    pub(super) fn render_archived_worktree_banner(&self, cx: &mut Context<Self>) -> Option<gpui::Stateful<gpui::Div>> {
+        let record = self.archived_worktree_for_key(&self.displayed_key()?)?;
+        let theme = Theme::current();
+        let label = if record.had_changes {
+            format!("保管した worktree（変更 {} 件）", record.changed_files.len())
+        } else {
+            "保管した worktree".into()
+        };
+        let mut banner = crate::ui::popover_surface(theme).id("archived-worktree")
+            .flex().flex_wrap().items_center().gap_2().px_2().py_1().text_size(crate::theme::TEXT_SM)
+            .child(label);
+        for (id, label, command) in [
+            ("archived-worktree-diff", "変更を見る", "worktree.showArchivedDiff"),
+            ("archived-worktree-restore", "worktree を復元", "worktree.restore"),
+        ] {
+            banner = banner.child(crate::ui::compact_button(id, label, crate::ui::ButtonVariant::Secondary, false, true, theme)
+                .debug_selector(move || id.into())
+                .on_click(cx.listener(move |root, _: &gpui::ClickEvent, window, cx| {
+                    root.activate_from_button(command, window, cx);
+                })));
+        }
+        Some(banner)
+    }
+
     pub(super) fn render_fresh_launch_status(&self, cx: &mut Context<Self>) -> Option<gpui::Stateful<gpui::Div>> {
         let launch = self.fresh_launches.get(&self.displayed_key()?)?;
         let theme = Theme::current();

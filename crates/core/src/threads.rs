@@ -746,7 +746,7 @@ pub fn project_groups_sorted(
 }
 
 /// 期限切れ、失敗、未処理の承認、settle より新しい `updated_at` は Active。
-fn resolved(session: &Session, meta: Option<&ThreadMeta>, now: Timestamp) -> Placement {
+pub fn resolved(session: &Session, meta: Option<&ThreadMeta>, now: Timestamp) -> Placement {
     let fallback = ThreadMeta::default();
     let placement = effective_placement(meta.unwrap_or(&fallback), now);
     match placement {

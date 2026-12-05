@@ -601,7 +601,7 @@ impl RootView {
                     self.sidebar.persist_title_change(undo);
                     Ok(())
                 }
-                Edit::Archive => self.sidebar.archive(&self.list.sessions, &key),
+                Edit::Archive => self.archive_keys(&[key]),
                 Edit::Permission { provider, mode } => {
                     self.remember_permission(Some(ProviderId(provider)), &mode);
                     self.save_thread_permission(key, mode);
@@ -1014,6 +1014,56 @@ mod phone_tests {
                 hisyocode_core::agent::FakeAdapter::new(script),
             )]),
         }, Arc::new(|| SystemTime::UNIX_EPOCH + Duration::from_millis(NOW))).unwrap()
+    }
+
+    #[test]
+    fn sidebar_phone_archive_automatically_archives_managed_worktree() {
+        let home = tempfile::tempdir().unwrap();
+        let repo = home.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        for args in [
+            &["init", "-b", "main"][..],
+            &["-c", "user.name=test", "-c", "user.email=test@example.org", "commit", "--allow-empty", "-m", "init"],
+        ] {
+            let output = hisyocode_core::sys::cmd("git").args(args).current_dir(&repo).output().unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        }
+        let path = hisyocode_core::worktrees::create_worktree(&repo, "phone", &home.path().join(".hisyocode")).unwrap();
+        std::fs::write(path.join("change.txt"), "phone archive").unwrap();
+        write_chat(home.path(), "h-worktree", "codex", path.to_str().unwrap(), 1, NOW - 1_000);
+        let mut root = fixture(home.path());
+        root.set_worktree_test_home(home.path());
+        root.sidebar = crate::sidebar::Sidebar::load_from(home.path().into());
+        root.fill.prefs.worktree_cleanup.archive_on_thread_archive = true;
+        let server = server(&root, home.path());
+        let origin = format!("http://{}", server.local_addr());
+        let qr = server.relay_claimer().issue_phone_invite().url(&origin);
+        let client = reqwest::blocking::Client::builder().timeout(Duration::from_secs(5)).build().unwrap();
+        let response = client.post(format!("{origin}/pair"))
+            .header("origin", &origin)
+            .header("x-hisyocode-token-scope", "phone")
+            .header("x-hisyocode-pairing-code", qr.split_once("#k=").unwrap().1)
+            .header("x-hisyocode-device-name", "Safari")
+            .header("content-length", "0")
+            .send().unwrap().error_for_status().unwrap();
+        let cookie = response.headers()["set-cookie"].to_str().unwrap().split(';').next().unwrap().to_owned();
+        let key = "codex/h-worktree";
+        let rpc = std::thread::spawn(move || {
+            let frame = json!({ "id": "archive", "method": "phone.archive", "body": { "key": key } });
+            let response = client.post(format!("{origin}/phone")).header("origin", &origin)
+                .header("cookie", cookie).header("content-type", "application/json")
+                .body(frame.to_string()).send().unwrap().error_for_status().unwrap().text().unwrap();
+            serde_json::from_str::<Value>(&response).unwrap()
+        });
+        while !rpc.is_finished() {
+            root.apply_phone_sidebar_edits();
+            std::thread::park_timeout(Duration::from_millis(1));
+        }
+        let response = rpc.join().unwrap();
+        assert!(response.get("error").is_none_or(Value::is_null), "{response}");
+        assert!(!path.exists());
+        let record = hisyocode_core::worktrees::load_archived_worktree(home.path(), key).unwrap();
+        assert_eq!(record.changed_files, ["change.txt"]);
     }
 
     #[test]

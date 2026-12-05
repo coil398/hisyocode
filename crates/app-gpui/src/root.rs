@@ -1,8 +1,8 @@
 use crate::ui_diagnostics;
 use std::cell::OnceCell;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
@@ -24,6 +24,7 @@ use project_terminal::{is_terminal_only, ActionStart};
 use hisyocode_core::threads::{self, ThreadKey};
 use hisyocode_core::usage_history::{ThreadBreakdown, Totals};
 use hisyocode_core::ui_prefs::ThreadInfoItem;
+use hisyocode_core::worktrees::{self, ArchivedWorktree, WorktreeCandidate};
 
 use crate::composer::{Attachment, Composer, PromptStash};
 use crate::find::FindBar;
@@ -510,6 +511,26 @@ impl TurnProgress {
     }
 }
 
+type WorktreePaths = Vec<(std::path::PathBuf, Location)>;
+
+struct WorktreeCandidates {
+    primary: Vec<WorktreeCandidate>,
+    protected_threads: HashSet<ThreadId>,
+    protected_folders: WorktreePaths,
+}
+
+enum WorktreeCheck {
+    Archive {
+        manual: Option<ThreadKey>,
+        archived: Option<ThreadKey>,
+        reply: mpsc::Sender<Option<WorktreeCandidates>>,
+    },
+    Restore {
+        key: ThreadKey,
+        reply: mpsc::Sender<(WorktreePaths, HashSet<ThreadId>)>,
+    },
+}
+
 pub struct RootView {
     fork_dialog: Option<ForkDialog>,
     fork_dialog_thread: Option<ThreadKey>,
@@ -560,6 +581,10 @@ pub struct RootView {
     pub(crate) hermes: hermes::HermesPanel,
     pub(crate) plugins: plugins_ui::PluginsPanel,
     remote_job: Option<RemoteJob>,
+    pub(crate) archived_worktrees: BTreeMap<String, ArchivedWorktree>,
+    archived_worktree_previews: BTreeMap<ThreadKey, std::path::PathBuf>,
+    worktree_checks: (mpsc::Sender<WorktreeCheck>, mpsc::Receiver<WorktreeCheck>),
+    deferred_worktree_archives: BTreeSet<ThreadKey>,
     local_jobs: Vec<(&'static str, RemoteJob)>,
     manual_jobs: VecDeque<(&'static str, RemoteJob)>,
     manual_job_busy: bool,
@@ -928,6 +953,10 @@ impl RootView {
             hermes: hermes::HermesPanel::new(),
             plugins: plugins_ui::PluginsPanel::new(),
             remote_job: None,
+            archived_worktrees: BTreeMap::new(),
+            archived_worktree_previews: BTreeMap::new(),
+            worktree_checks: mpsc::channel(),
+            deferred_worktree_archives: BTreeSet::new(),
             local_jobs: Vec::new(),
             manual_jobs: VecDeque::new(),
             manual_job_busy: false,
@@ -2106,6 +2135,11 @@ impl RootView {
             "thread.unsettle" => self.with_selected_key(|root, key| root.sidebar.unsettle(&root.list.sessions, &key)),
             "thread.snooze" => self.snooze_keys(&self.action_keys()),
             "thread.wake" => self.with_selected_key(|root, key| root.sidebar.wake(&root.list.sessions, &key)),
+            "worktree.archive" => self.archive_selected_worktree(),
+            "worktree.showArchivedDiff" => self.show_archived_worktree_diff(),
+            "worktree.restore" => self.restore_selected_worktree(),
+            "worktree.cleanup" => self.queue_worktree_archive(None, false),
+            "worktree.cleanup.toggle" | "worktree.cleanup.count" | "worktree.cleanup.age" => self.update_worktree_cleanup(command),
             "thread.archive" => self.archive_keys(&self.action_keys()),
             "thread.unarchive" => self.with_selected_key(|root, key| root.sidebar.unarchive(&root.list.sessions, &key)),
             "thread.delete" => self.delete_keys(&self.action_keys()),
@@ -4619,6 +4653,9 @@ impl RootView {
                     root.fill.announce(hisyocode_core::announce::error(&error));
                     root.last_error = Some(error);
                 }
+                if matches!(name, "worktree.showArchivedDiff" | "worktree.restore") {
+                    root.notify_right_panel(cx);
+                }
                 if name.starts_with("thread.") || name == "events.rollback" {
                     root.refresh_live(cx);
                 }
@@ -6902,7 +6939,326 @@ impl RootView {
             self.sidebar.archive_many(&self.list.sessions, keys)
         };
         self.marked.clear();
-        result
+        result?;
+        self.archive_thread_worktrees(keys)
+    }
+
+    fn auto_archive_threads(&mut self) {
+        let keys = self.sidebar.auto_archive(&self.list.sessions);
+        if let Err(error) = self.archive_thread_worktrees(&keys) {
+            self.last_error = Some(error);
+        }
+    }
+
+    fn is_archived_thread(&self, key: &ThreadKey) -> bool {
+        self.sidebar.store.threads.get(key).is_some_and(|meta| matches!(meta.placement, threads::Placement::Archived { .. }))
+    }
+
+    fn archive_thread_worktrees(&mut self, keys: &[ThreadKey]) -> Result<(), String> {
+        if !self.fill.prefs.worktree_cleanup.archive_on_thread_archive { return Ok(()); }
+        let keys: Vec<_> = keys.iter().filter(|key| self.is_archived_thread(key)).cloned().collect();
+        if keys.is_empty() { return Ok(()); }
+        if let Some(key) = self.displayed_key().filter(|key| keys.contains(key)) {
+            let root = self.worktree_home().join(".hisyocode/worktrees");
+            if self.sidebar_session(&key).and_then(|session| session.cwd.as_ref())
+                .is_some_and(|path| hisyocode_core::checkpoint::strip_verbatim(path.clone()).starts_with(&root))
+            {
+                self.deferred_worktree_archives.insert(key);
+            }
+        }
+        self.queue_worktree_archive(Some(keys), false)
+    }
+
+    fn update_worktree_cleanup(&mut self, command: &str) -> Result<(), String> {
+        fn next(current: u32, values: &[u32]) -> u32 {
+            values.iter().position(|value| *value == current)
+                .map_or(values[0], |index| values[(index + 1) % values.len()])
+        }
+        let mut prefs = self.fill.prefs.worktree_cleanup;
+        match command {
+            "worktree.cleanup.toggle" => prefs.archive_on_thread_archive = !prefs.archive_on_thread_archive,
+            "worktree.cleanup.count" => prefs.max_kept = next(prefs.max_kept, &[5, 10, 20, 0]),
+            _ => prefs.max_age_days = next(prefs.max_age_days, &[3, 7, 14, 30, 0]),
+        }
+        let home = self.worktree_home();
+        self.save_state_file("worktree.cleanup.preferences", move || hisyocode_core::ui_prefs::set_worktree_cleanup(&home, prefs))?;
+        self.fill.prefs.worktree_cleanup = prefs;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_worktree_test_home(&mut self, home: &std::path::Path) {
+        self.term_base = Some(home.to_owned());
+    }
+
+    fn worktree_home(&self) -> std::path::PathBuf {
+        self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir)
+    }
+
+    fn reload_archived_worktrees(&mut self, records: Vec<ArchivedWorktree>) {
+        self.archived_worktrees = records.into_iter().map(|record| (record.thread_id.clone(), record)).collect();
+    }
+
+    pub(super) fn archived_worktree_for_key(&self, key: &ThreadKey) -> Option<&ArchivedWorktree> {
+        self.archived_worktrees.get(&key.0).or_else(|| {
+            self.archived_worktrees.values().filter(|record| record.shared_thread_ids.contains(&key.0))
+                .max_by_key(|record| (record.archived_at_ms, &record.thread_id))
+        })
+    }
+
+    fn worktree_session_busy(&self, session: &Session, key: &ThreadKey) -> bool {
+        self.thread_send_pending(key) || self.fresh_launch_waiting(key)
+            || !session.pending_approvals.is_empty()
+            || matches!(self.local_row_status(session), RowStatus::Running | RowStatus::Attention(session_list::AttentionReason::Pending { .. }))
+            || self.local_thread_state(Some(session)).is_some_and(|(_, status)| queue_thread_busy(status))
+    }
+
+    fn supervisor_worktree_id(&self, session: &Session) -> ThreadId {
+        self.live.thread_info(&session.id.0).map_or_else(|| ThreadId(session.id.0.clone()), |thread| thread.thread_id.clone())
+    }
+
+    fn managed_worktrees_in_use(
+        base: &std::path::Path, supervisor: &hisyocode_core::agent::Supervisor, protected: &HashSet<ThreadId>,
+    ) -> BTreeSet<std::path::PathBuf> {
+        let mut paths = BTreeSet::new();
+        for thread in supervisor.list().into_iter().filter(|thread| queue_thread_busy(thread.status) || protected.contains(&thread.thread_id)) {
+            let Some((_, params, _)) = supervisor.start_meta(&thread.thread_id) else { continue };
+            let folders = std::iter::once(params.cwd.as_path())
+                .chain(params.additional_folders.iter().map(std::path::Path::new));
+            paths.extend(folders.filter_map(|path| worktrees::managed_worktree_root(base, path, &params.location)));
+        }
+        paths
+    }
+
+    fn saved_worktree_folders(&self, session: &Session, key: &ThreadKey) -> impl Iterator<Item = (std::path::PathBuf, Location)> + '_ {
+        self.workspaces.threads.get(key).and_then(|id| self.workspaces.get(*id))
+            .filter(|workspace| workspace.remote.is_none()
+                && hisyocode_core::workspaces::supports_additional_folders(session.agent.runtime_name()))
+            .into_iter().flat_map(|workspace| workspace.folders().map(|folder| (folder.into(), workspace.location.clone())))
+    }
+
+    fn worktree_candidates(&self, manual: Option<&ThreadKey>) -> WorktreeCandidates {
+        let selected = self.displayed_key();
+        let mut protected_threads = HashSet::new();
+        let mut protected_folders = Vec::new();
+        let primary = self.list.sessions.iter().filter_map(|session| {
+            let key = ThreadKey::of(session);
+            let meta = self.sidebar.store.threads.get(&key);
+            let placement = threads::resolved(session, meta, self.sidebar.now_ms);
+            let eligible = manual == Some(&key) || matches!(placement, threads::Placement::Archived { .. } | threads::Placement::Settled { .. });
+            let protected = self.worktree_session_busy(session, &key) || meta.is_some_and(|meta| meta.pin.is_some())
+                || (selected.as_ref() == Some(&key) && manual != Some(&key));
+            if protected || !eligible {
+                protected_threads.insert(self.supervisor_worktree_id(session));
+                protected_folders.extend(self.saved_worktree_folders(session, &key));
+            }
+            Some(WorktreeCandidate {
+                worktree_path: session.cwd.clone()?,
+                location: self.live.session_location(session),
+                last_activity_ms: session.updated_at.or(session.started_at)
+                    .or(meta.map(|meta| meta.changed_at)).unwrap_or(self.sidebar.now_ms),
+                eligible, protected, thread_id: key.0,
+            })
+        }).collect();
+        WorktreeCandidates { primary, protected_threads, protected_folders }
+    }
+
+    fn worktrees_in_use_for_restore(&self, key: &ThreadKey) -> (WorktreePaths, HashSet<ThreadId>) {
+        let mut threads_in_use = HashSet::new();
+        let mut paths = Vec::new();
+        for session in &self.list.sessions {
+            let other = ThreadKey::of(session);
+            let meta = self.sidebar.store.threads.get(&other);
+            let other_active = &other != key
+                && (matches!(threads::resolved(session, meta, self.sidebar.now_ms), threads::Placement::Active | threads::Placement::Snoozed { .. })
+                    || meta.is_some_and(|meta| meta.pin.is_some()));
+            if !other_active && !self.worktree_session_busy(session, &other) { continue; }
+            threads_in_use.insert(self.supervisor_worktree_id(session));
+            paths.extend(self.saved_worktree_folders(session, &other));
+            if let Some(cwd) = &session.cwd {
+                paths.push((cwd.clone(), self.live.session_location(session)));
+            }
+        }
+        (paths, threads_in_use)
+    }
+
+    fn drive_worktree_checks(&mut self) {
+        if !self.deferred_worktree_archives.is_empty() {
+            let selected = self.displayed_key();
+            let due: Vec<_> = self.deferred_worktree_archives.iter()
+                .filter(|key| selected.as_ref() != Some(key)).cloned().collect();
+            self.deferred_worktree_archives.retain(|key| selected.as_ref() == Some(key));
+            if let Err(error) = self.archive_thread_worktrees(&due) {
+                self.last_error = Some(error);
+            }
+        }
+        for check in self.worktree_checks.1.try_iter() {
+            match check {
+                WorktreeCheck::Archive { manual, archived, reply } => {
+                    let candidates = archived.as_ref().is_none_or(|key| self.is_archived_thread(key)
+                        && self.fill.prefs.worktree_cleanup.archive_on_thread_archive)
+                        .then(|| self.worktree_candidates(manual.as_ref()));
+                    let _ = reply.send(candidates);
+                }
+                WorktreeCheck::Restore { key, reply } => {
+                    let _ = reply.send(self.worktrees_in_use_for_restore(&key));
+                }
+            }
+        }
+    }
+
+    fn queue_worktree_archive(&mut self, keys: Option<Vec<ThreadKey>>, manual: bool) -> Result<(), String> {
+        let home = self.worktree_home();
+        let base = home.join(".hisyocode");
+        let manual_key = if manual { keys.as_ref().and_then(|keys| keys.first()).cloned() } else { None };
+        let mut candidates = self.worktree_candidates(manual_key.as_ref());
+        if let Some(keys) = &keys {
+            let has_target = candidates.primary.iter().any(|c| c.eligible && !c.protected
+                && keys.iter().any(|key| key.0 == c.thread_id));
+            if !has_target {
+                return if manual { Err("保管できる worktree はありません".into()) } else { Ok(()) };
+            }
+        }
+        let prefs = self.fill.prefs.worktree_cleanup;
+        let now = self.sidebar.now_ms;
+        let cleanup = keys.is_none();
+        let checks = self.desktop_services.then(|| self.worktree_checks.0.clone());
+        let supervisor = self.live.supervisor_handle();
+        let command = if cleanup { "worktree.cleanup" } else { "worktree.archive" };
+        self.serial_command(command, move || {
+            let resolve_paths = |candidates: &mut WorktreeCandidates| {
+                // 起動直後で会話一覧にまだないスレッドも、作業先から保護する。
+                let mut in_use = supervisor.as_ref().map_or_else(BTreeSet::new, |supervisor| {
+                    Self::managed_worktrees_in_use(&base, supervisor, &candidates.protected_threads)
+                });
+                in_use.extend(candidates.protected_folders.iter().filter_map(|(folder, location)| {
+                    worktrees::managed_worktree_root(&base, folder, location)
+                }));
+                candidates.primary.retain_mut(|candidate| {
+                    let Some(path) = worktrees::managed_worktree_root(&base, &candidate.worktree_path, &candidate.location) else { return false };
+                    candidate.protected |= in_use.contains(&path);
+                    candidate.worktree_path = path;
+                    candidate.worktree_path.is_dir()
+                });
+            };
+            resolve_paths(&mut candidates);
+            let candidates = candidates.primary;
+            let targets = if let Some(keys) = keys {
+                let blocked: BTreeSet<_> = candidates.iter().filter(|c| c.protected || !c.eligible)
+                    .map(|c| &c.worktree_path).collect();
+                let mut handled = BTreeSet::new();
+                keys.iter().filter_map(|key| {
+                    let c = candidates.iter().find(|c| c.thread_id == key.0 && c.eligible && !c.protected)?;
+                    (!blocked.contains(&c.worktree_path) && handled.insert(&c.worktree_path)).then(|| c.clone())
+                }).collect()
+            } else {
+                worktrees::select_worktrees_to_archive(&candidates, prefs, now, &base)
+            };
+            let results = targets.iter().filter_map(|c| {
+                let shared = candidates.iter().filter(|item| item.worktree_path == c.worktree_path && item.thread_id != c.thread_id)
+                    .map(|item| item.thread_id.clone()).collect();
+                worktrees::archive_worktree_for_threads_if(&home, &c.thread_id, &c.worktree_path, &c.location, now, shared, || {
+                    // スナップショットの作成中に会話を開いたり作業を再開した場合も保護する。
+                    let mut latest;
+                    let current = if let Some(checks) = &checks {
+                        let (reply, result) = mpsc::channel();
+                        let archived = (!cleanup && !manual).then(|| ThreadKey(c.thread_id.clone()));
+                        if checks.send(WorktreeCheck::Archive { manual: manual_key.clone(), archived, reply }).is_err() { return false; }
+                        let Ok(Some(value)) = result.recv() else { return false };
+                        latest = value;
+                        resolve_paths(&mut latest);
+                        &latest.primary
+                    } else {
+                        &candidates
+                    };
+                    let mut owner_present = false;
+                    for item in current.iter().filter(|item| item.worktree_path == c.worktree_path) {
+                        if item.protected || !item.eligible { return false; }
+                        if item.thread_id == c.thread_id {
+                            owner_present = true;
+                        }
+                    }
+                    owner_present
+                }).transpose()
+            }).collect::<Vec<_>>();
+            Ok((results, worktrees::list_archived_worktrees(&home)))
+        }, move |root, result| {
+            let (results, records) = result?;
+            root.reload_archived_worktrees(records);
+            let count = results.iter().filter(|result| result.is_ok()).count();
+            if cleanup || count != 0 {
+                root.fill.note(format!("worktree を {count} 件保管して片づけました"));
+            }
+            let mut errors = results.into_iter().filter_map(Result::err);
+            if let Some(error) = errors.next() {
+                return Err(format!("worktree を {} 件保管できませんでした\n{error}", errors.count() + 1));
+            }
+            if manual && count == 0 { return Err("保管できる worktree はありません".into()); }
+            Ok(())
+        })
+    }
+
+    fn archive_selected_worktree(&mut self) -> Result<(), String> {
+        let key = self.displayed_key().ok_or("会話が選ばれていません")?;
+        self.queue_worktree_archive(Some(vec![key]), true)
+    }
+
+    fn show_archived_worktree_diff(&mut self) -> Result<(), String> {
+        let key = self.displayed_key().ok_or("保管した worktree はありません")?;
+        let thread_id = self.archived_worktree_for_key(&key).ok_or("保管した worktree はありません")?.thread_id.clone();
+        let home = self.worktree_home();
+        self.manual_command("worktree.showArchivedDiff",
+            move || {
+                let record = worktrees::load_archived_worktree(&home, &thread_id).ok_or("保管した worktree はありません")?;
+                worktrees::write_archived_worktree_diff(&home, &record)
+            },
+            move |root, path| {
+                root.load_file_view(&path)?;
+                root.archived_worktree_previews.insert(key, path);
+                root.show_panel_tab(right_panel::PanelTab::Diff);
+                Ok(())
+            })
+    }
+
+    fn restore_selected_worktree(&mut self) -> Result<(), String> {
+        let key = self.displayed_key().ok_or("保管した worktree はありません")?;
+        let record = self.archived_worktree_for_key(&key).ok_or("保管した worktree はありません")?.clone();
+        let home = self.worktree_home();
+        let base = home.join(".hisyocode");
+        let checks = self.desktop_services.then(|| self.worktree_checks.0.clone());
+        let in_use = checks.is_none().then(|| self.worktrees_in_use_for_restore(&key));
+        let supervisor = self.live.supervisor_handle();
+        self.serial_command("worktree.restore", move || {
+            let (paths, protected_threads) = if let Some(checks) = checks {
+                let (reply, result) = mpsc::channel();
+                let error = "worktree を使用中の会話を確認できませんでした";
+                checks.send(WorktreeCheck::Restore { key, reply }).map_err(|_| error)?;
+                result.recv().map_err(|_| error)?
+            } else {
+                in_use.unwrap()
+            };
+            if paths.iter().any(|(cwd, location)| worktrees::managed_worktree_root(&base, cwd, location).as_ref() == Some(&record.worktree_path))
+                || supervisor.as_ref().is_some_and(|supervisor| {
+                    Self::managed_worktrees_in_use(&base, supervisor, &protected_threads).contains(&record.worktree_path)
+                })
+            {
+                return Err("worktree を使用中の会話があります".into());
+            }
+            let restored = worktrees::restore_archived_worktree(&home, &record.thread_id)
+                .map_err(|error| format!("worktree を復元できませんでした\n{error}"))?;
+            let diff_path = worktrees::archived_worktree_diff_path(&home, &record.thread_id);
+            Ok((restored, diff_path, worktrees::list_archived_worktrees(&home)))
+        }, |root, result| {
+            let (restored, diff_path, records) = result?;
+            root.reload_archived_worktrees(records);
+            root.close_archived_worktree_preview(&diff_path);
+            root.fill.note(if restored.detached_at_archived_head {
+                "元のブランチが進んでいたため、保管時のコミットで worktree を復元しました"
+            } else {
+                "worktree を復元しました"
+            });
+            Ok(())
+        })
     }
 
     pub(super) fn snooze_keys(&mut self, keys: &[ThreadKey]) -> Result<(), String> {
@@ -10488,7 +10844,7 @@ impl Render for RootView {
                             )))
                         .when(!self.new_thread.open, |chat| chat
                         .child(self.render_thread_header(&sidebar_layout.statuses, px(content_width), &header_data, window, cx))
-                        .children(self.render_file_tabs(pane_title.as_deref(), cx))
+                        .when(!self.archived_worktree_in_panel(), |chat| chat.children(self.render_file_tabs(pane_title.as_deref(), cx)))
                         .child(
                             div().flex().flex_col().flex_1().min_h_0()
                                 .child({
@@ -10550,6 +10906,7 @@ impl Render for RootView {
                                         .when(!file_open, |stack| stack
                                             .children(self.render_turn_progress())
                                             .children(self.render_fresh_launch_status(cx))
+                                            .children(self.render_archived_worktree_banner(cx))
                                             .children(self.render_acp_reconnect())))
                                 }),
                         )
@@ -10830,7 +11187,8 @@ pub fn open(cx: &mut App) {
             projects: project_meta::load(&home), queue: QueueStore::load(&home),
             providers: ProjectProviders::load(&home), live: LivePanel::desktop(),
             unread: unread::Unread::new(unread::ThreadReads::load(&home), started_at),
-            features: hisyocode_core::extra::get_in(&home), home,
+            features: hisyocode_core::extra::get_in(&home),
+            archived_worktrees: worktrees::list_archived_worktrees(&home), home,
         }
     });
     cx.spawn(async move |cx| {
@@ -10840,6 +11198,7 @@ pub fn open(cx: &mut App) {
 }
 
 struct StartupData {
+    archived_worktrees: Vec<ArchivedWorktree>,
     home: std::path::PathBuf,
     fill: crate::fill::FillState,
     pairing_file: std::path::PathBuf,
@@ -10909,6 +11268,7 @@ fn open_window(cx: &mut App, startup: StartupData, monitor: Arc<ui_diagnostics::
                 let home = startup.home;
                 root.project_terminals = startup.project_terminals;
                 root.term_base = Some(home.clone());
+                root.reload_archived_worktrees(startup.archived_worktrees);
                 root.ops.load_resume(&home);
                 root.unread = startup.unread;
                 root.unread.focused = window.is_window_active();
@@ -11121,6 +11481,7 @@ fn start_terminal_tick(window: &mut Window, monitor: std::sync::Arc<ui_diagnosti
                     root.refresh_live(cx);
                     cx.notify();
                 }
+                root.drive_worktree_checks();
                 root.poll_state_save(cx);
                 if root.settings.poll_server() {
                     cx.notify();
@@ -16192,6 +16553,219 @@ mod tests {
         let key = ThreadKey::of(&root.list.sessions[0]);
         root.sidebar.drop_keys(&root.list.sessions, &[key.clone()], crate::sidebar::DropTarget::Section("pinned".into())).unwrap();
         assert_eq!(root.sidebar.sections(&root.list.sessions).pinned, vec![key]);
+    }
+
+    fn worktree_archive_repo(home: &std::path::Path) -> std::path::PathBuf {
+        let repo = home.join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        for args in [
+            &["init", "-b", "main"][..],
+            &["-c", "user.name=test", "-c", "user.email=test@example.org", "commit", "--allow-empty", "-m", "init"],
+        ] {
+            let result = hisyocode_core::sys::cmd("git").args(args).current_dir(&repo).output().unwrap();
+            assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        }
+        repo
+    }
+
+    #[gpui::test]
+    fn thread_actions_archive_shared_worktree_is_visible_only_to_recorded_threads(cx: &mut gpui::TestAppContext) {
+        let home = tempfile::tempdir().unwrap();
+        let repo = worktree_archive_repo(home.path());
+        let path = worktrees::create_worktree(&repo, "topic", &home.path().join(".hisyocode")).unwrap();
+        std::fs::write(path.join("work.txt"), "unfinished change\n").unwrap();
+        let mut archived = session("archive-worktree", "作業", TurnStatus::Completed);
+        archived.cwd = Some(path.clone());
+        let key = ThreadKey::of(&archived);
+        let mut shared = session("shared-archive-worktree", "同じ worktree の会話", TurnStatus::Completed);
+        shared.cwd = Some(path.join("subfolder"));
+        let shared_key = ThreadKey::of(&shared);
+        let other = session("another-worktree-thread", "別の会話", TurnStatus::Completed);
+        let other_key = ThreadKey::of(&other);
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(vec![archived, shared, other]);
+            root.term_base = Some(home.path().into());
+            root.sidebar = Sidebar::load_from(home.path().into());
+            root.fill.prefs.worktree_cleanup = Default::default();
+            root
+        });
+        view.update(cx, |root, cx| {
+            root.sidebar.store.archive(shared_key.clone(), 0);
+            root.select_key(&key);
+            root.archive_keys(std::slice::from_ref(&key)).unwrap();
+            assert!(path.exists());
+            root.select_key(&other_key);
+            root.drive_worktree_checks();
+            assert!(!path.exists());
+            let record = &root.archived_worktrees[&key.0];
+            assert!(record.had_changes);
+            assert_eq!(record.shared_thread_ids, [shared_key.0.clone()]);
+            let recreated = worktrees::create_worktree(&repo, "topic", &home.path().join(".hisyocode")).unwrap();
+            let mut newcomer = session("reused-path", "新しい会話", TurnStatus::Completed);
+            newcomer.cwd = Some(recreated.clone());
+            let newcomer_key = ThreadKey::of(&newcomer);
+            root.list.sessions.push(newcomer);
+            root.select_key(&newcomer_key);
+            assert_eq!(root.displayed_key(), Some(newcomer_key));
+            assert!(root.render_archived_worktree_banner(cx).is_none());
+            root.select_key(&shared_key);
+            assert_eq!(root.dispatch("worktree.restore").unwrap_err(), "worktree を使用中の会話があります");
+            assert!(!recreated.join("work.txt").exists());
+            worktrees::remove_managed(&home.path().join(".hisyocode"), &recreated).unwrap();
+            root.list.sessions.pop();
+            root.select_key(&shared_key);
+            assert_eq!(root.displayed_key(), Some(shared_key.clone()));
+            assert!(root.render_archived_worktree_banner(cx).is_some());
+            root.dispatch("worktree.showArchivedDiff").unwrap();
+            root.sync_file_preview(cx);
+        });
+        cx.run_until_parked();
+        view.update(cx, |root, cx| {
+            assert_eq!(root.panel_tab(), Some(right_panel::PanelTab::Diff));
+            assert!(root.archived_worktree_in_panel());
+            assert!(root.file_view().unwrap().text.contains("+unfinished change"));
+            let diff = root.file_view().unwrap().path.clone();
+            assert!(diff.exists());
+            root.dispatch("worktree.restore").unwrap();
+            assert!(root.archived_worktrees.is_empty());
+            assert!(root.archived_worktree_previews.is_empty());
+            assert!(!root.archived_worktree_in_panel());
+            assert!(root.file_view().is_none());
+            assert!(!diff.exists());
+            assert!(root.render_archived_worktree_banner(cx).is_none());
+            assert_eq!(root.fill.status.as_deref(), Some("worktree を復元しました"));
+        });
+        assert_eq!(std::fs::read_to_string(path.join("work.txt")).unwrap(), "unfinished change\n");
+    }
+
+    #[test]
+    fn thread_actions_archive_restore_refuses_worktree_in_use_by_snoozed_thread() {
+        let home = tempfile::tempdir().unwrap();
+        let repo = worktree_archive_repo(home.path());
+        let base = home.path().join(".hisyocode");
+        let path = worktrees::create_worktree(&repo, "topic", &base).unwrap();
+        std::fs::write(path.join("work.txt"), "archived change").unwrap();
+        let mut archived = session("archive-worktree", "作業", TurnStatus::Completed);
+        archived.cwd = Some(path.clone());
+        let key = ThreadKey::of(&archived);
+        let record = worktrees::archive_worktree(home.path(), &key.0, &path, &Location::Native, 0).unwrap().unwrap();
+        let path = worktrees::create_worktree(&repo, "topic", &base).unwrap();
+        let mut other = session("active-thread", "使用中", TurnStatus::Completed);
+        other.cwd = Some(path.join("subfolder"));
+        let other_key = ThreadKey::of(&other);
+        let mut root = RootView::with_sessions(vec![archived, other]);
+        root.term_base = Some(home.path().into());
+        root.sidebar = Sidebar::load_from(home.path().into());
+        root.sidebar.store.snooze(other_key, root.sidebar.now_ms + 60_000, root.sidebar.now_ms);
+        root.sidebar.store.archive(key.clone(), 0);
+        root.reload_archived_worktrees(vec![record.clone()]);
+        root.select_key(&key);
+        assert_eq!(root.dispatch("worktree.restore").unwrap_err(), "worktree を使用中の会話があります");
+        assert!(!path.join("work.txt").exists());
+        assert_eq!(worktrees::load_archived_worktree(home.path(), &key.0), Some(record));
+    }
+
+    #[test]
+    fn thread_actions_worktree_cleanup_keeps_settled_thread_with_new_activity() {
+        let home = tempfile::tempdir().unwrap();
+        let repo = worktree_archive_repo(home.path());
+        let path = worktrees::create_worktree(&repo, "topic", &home.path().join(".hisyocode")).unwrap();
+        let mut resumed = session("resumed", "作業", TurnStatus::Completed);
+        resumed.cwd = Some(path.clone());
+        resumed.updated_at = Some(21);
+        let key = ThreadKey::of(&resumed);
+        let mut root = RootView::with_sessions(vec![resumed]);
+        root.term_base = Some(home.path().into());
+        root.sidebar = Sidebar::load_from(home.path().into());
+        root.sidebar.now_ms = 10 * 86_400_000;
+        root.sidebar.store.settle(key.clone(), 20);
+        assert!(root.sidebar.sections(&root.list.sessions).active.contains(&key));
+        root.dispatch("worktree.cleanup").unwrap();
+        assert!(path.is_dir());
+        assert!(worktrees::list_archived_worktrees(home.path()).is_empty());
+    }
+
+    #[test]
+    fn thread_actions_worktree_cleanup_protects_idle_threads_additional_folder() {
+        use hisyocode_core::agent::{FakeScript, StartParams};
+
+        let home = tempfile::tempdir().unwrap();
+        let repo = worktree_archive_repo(home.path());
+        let base = home.path().join(".hisyocode");
+        let shared = worktrees::create_worktree(&repo, "shared", &base).unwrap();
+        let saved = worktrees::create_worktree(&repo, "saved", &base).unwrap();
+        let unused = worktrees::create_worktree(&repo, "unused", &base).unwrap();
+        let mut root = RootView::new();
+        root.live = LivePanel::fake(FakeScript::new("shared-folder"));
+        let supervisor = root.live.supervisor_handle().unwrap();
+        let thread = supervisor.start(&ProviderId("fake".into()), StartParams {
+            cwd: repo.clone(), additional_folders: vec![shared.to_str().unwrap().into()],
+            side_session: false, account_profile: None, model: None, effort: None,
+            permission_mode: hisyocode_core::session::PermissionMode::Supervised,
+            initial_prompt: None, resume_native_id: None, fork_from_native_id: None,
+            service_tier: None, location: Location::Native,
+        }).unwrap();
+        assert!(!queue_thread_busy(supervisor.status(&thread).unwrap()));
+        root.workspaces.put(hisyocode_core::workspaces::Workspace {
+            folder: repo.to_str().unwrap().into(), additional_folders: vec![saved.to_str().unwrap().into()],
+            ..Default::default()
+        });
+        let sessions: Vec<_> = [
+            ("shared", shared.clone()), ("saved", saved.clone()), ("unused", unused.clone()),
+            (&thread.0, repo.clone()), ("saved-workspace-thread", repo),
+        ].into_iter().map(|(id, path)| {
+                let mut thread = session(id, id, TurnStatus::Completed);
+                thread.cwd = Some(path);
+                thread
+            }).collect();
+        let keys: Vec<_> = sessions.iter().map(ThreadKey::of).collect();
+        root.list = SessionList::new(sessions);
+        root.term_base = Some(home.path().into());
+        root.sidebar = Sidebar::load_from(home.path().into());
+        root.sidebar.now_ms = 10 * 86_400_000;
+        for key in &keys[..3] {
+            root.sidebar.store.archive(key.clone(), 20);
+        }
+        root.sidebar.store.pin(keys[3].clone(), 20);
+        root.workspaces.threads.insert(keys[4].clone(), 1);
+        root.dispatch("worktree.cleanup").unwrap();
+        assert!(shared.is_dir() && saved.is_dir());
+        assert!(!unused.exists());
+        assert!(worktrees::load_archived_worktree(home.path(), &keys[0].0).is_none());
+    }
+
+    #[test]
+    fn thread_actions_worktree_cleanup_keeps_pinned_and_shared_active_worktrees() {
+        let home = tempfile::tempdir().unwrap();
+        let repo = worktree_archive_repo(home.path());
+        let base = home.path().join(".hisyocode");
+        let pinned = worktrees::create_worktree(&repo, "pin", &base).unwrap();
+        let old = worktrees::create_worktree(&repo, "old", &base).unwrap();
+        let shared = worktrees::create_worktree(&repo, "shared", &base).unwrap();
+        std::fs::create_dir(shared.join("subfolder")).unwrap();
+        let sessions: Vec<_> = [
+            ("pinned", pinned.clone()), ("archived", old.clone()),
+            ("active", shared.join("subfolder")), ("archived-shared", shared.clone()),
+        ].into_iter().map(|(id, path)| {
+            let mut thread = session(id, id, TurnStatus::Completed);
+            thread.cwd = Some(path);
+            thread
+        }).collect();
+        let keys: Vec<_> = sessions.iter().map(ThreadKey::of).collect();
+        let mut root = RootView::with_sessions(sessions);
+        root.term_base = Some(home.path().into());
+        root.sidebar = Sidebar::load_from(home.path().into());
+        root.fill.prefs.worktree_cleanup = Default::default();
+        root.sidebar.now_ms = 10 * 86_400_000;
+        for index in [0, 1, 3] {
+            root.sidebar.store.archive(keys[index].clone(), 20);
+        }
+        root.sidebar.store.pin(keys[0].clone(), 20);
+        root.dispatch("worktree.cleanup").unwrap();
+        assert!(pinned.is_dir() && shared.is_dir());
+        assert!(!old.exists());
+        assert_eq!(root.archived_worktrees.keys().collect::<Vec<_>>(), [&keys[1].0]);
+        assert_eq!(root.fill.status.as_deref(), Some("worktree を 1 件保管して片づけました"));
     }
 
     #[test]

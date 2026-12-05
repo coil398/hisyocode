@@ -1262,7 +1262,7 @@ impl RootView {
                 };
                 if features.auto_archive {
                     root.sidebar.sync_clock();
-                    root.sidebar.auto_archive(&root.list.sessions);
+                    root.auto_archive_threads();
                 }
                 if changed {
                     root.refresh_suggestions();
@@ -1996,7 +1996,7 @@ impl RootView {
                     enabled: features.auto_archive,
                     idle_hours: features.auto_archive_hours,
                 };
-                root.sidebar.auto_archive(&root.list.sessions);
+                root.auto_archive_threads();
                 cx.notify();
             });
         })

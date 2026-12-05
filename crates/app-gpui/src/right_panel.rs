@@ -459,6 +459,7 @@ impl RootView {
         });
         let body = match tab {
             PanelTab::Files => self.render_project_files(cx),
+            PanelTab::Diff if self.archived_worktree_in_panel() => self.render_file_view(cx),
             PanelTab::Diff => self.render_diff_panel(cx),
             PanelTab::Browser => self.render_browser_tab(theme, cx),
             PanelTab::Artifacts => self.render_artifacts_tab(theme, cx),

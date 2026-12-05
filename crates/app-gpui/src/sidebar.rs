@@ -241,15 +241,16 @@ impl Sidebar {
         self.persist_undos(undos, ops);
     }
 
-    pub fn auto_archive(&mut self, sessions: &[Session]) {
+    pub fn auto_archive(&mut self, sessions: &[Session]) -> Vec<ThreadKey> {
         let due = threads::due_for_archive(sessions, &self.store, self.auto_archive, self.now_ms);
         let mut undos = Vec::new();
         let mut ops = Vec::new();
-        for key in due {
+        for key in &due {
             ops.push(PendingOp::Archive { key: key.clone() });
-            undos.push(self.store.archive(key, self.now_ms));
+            undos.push(self.store.archive(key.clone(), self.now_ms));
         }
         self.persist_undos(undos, ops);
+        due
     }
 
     pub fn pin(&mut self, sessions: &[Session], key: &ThreadKey) -> Result<(), String> {
