@@ -1122,6 +1122,8 @@ pub(crate) struct PanelData {
     repositories: Vec<hisyocode_core::project_repos::RepoEntry>,
     comment_lines: Vec<String>,
     project_actions: Vec<hisyocode_core::project_actions::ProjectAction>,
+    worktree_includes: Vec<String>,
+    worktree_include_exists: bool,
     actions_allowed: bool,
     schedule_lines: String,
     service: hisyocode_core::resident::Status,
@@ -1139,6 +1141,8 @@ impl Default for PanelData {
             repositories: Vec::new(),
             comment_lines: Vec::new(),
             project_actions: Vec::new(),
+            worktree_includes: Vec::new(),
+            worktree_include_exists: false,
             actions_allowed: false,
             schedule_lines: String::new(),
             service: hisyocode_core::resident::Status::unregistered(),
@@ -1196,6 +1200,8 @@ impl PanelData {
             data.actions_allowed = request.action_project.as_ref()
                 .is_some_and(|project| project_actions::permission(home, project) == Ok(Some(true)));
             data.project_actions = project_actions::load(cwd).actions;
+            data.worktree_includes = hisyocode_core::worktrees::load_worktree_include(cwd);
+            data.worktree_include_exists = hisyocode_core::worktrees::worktree_include_path(cwd).exists();
             data.schedule_lines = schedule::load(cwd).jobs.iter()
                 .map(|job| format!("{} {} {}分", job.id, job.action_id, job.every_mins))
                 .collect::<Vec<_>>().join(" / ");
@@ -1503,7 +1509,7 @@ fn row_available(root: &RootView, row: SettingsRow) -> bool {
         "phone-devices" => !data.phone_devices.as_ref().is_ok_and(Vec::is_empty),
         "login-startup" => data.service_supported,
         "update-channel" | "update-apply" => hisyocode_core::release_update::supported(),
-        "project.identity" | "repository" | "project-actions" | "schedule" | "issues" | "settings.resetProject" =>
+        "project.identity" | "repository" | "project-actions" | "worktree-include" | "schedule" | "issues" | "settings.resetProject" =>
             root.settings_project_path().is_some(),
         "diff-comments" => project_loaded && !data.comment_lines.is_empty(),
         "running-servers" => !root.running_server_ids().is_empty(),
@@ -3227,7 +3233,7 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                                 .collect();
                                 setting_row(
                                     action.label.clone(),
-                                    "",
+                                    match action.when.as_deref() { Some("settle") => "完了時に実行", Some("terminal") => "端末を開いたときに実行", Some("worktree") => "worktree 作成時に実行", _ => "" },
                                     settings_menu(
                                         &format!("project-action-{index}"),
                                         "アクションの操作",
@@ -3243,6 +3249,18 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                         ));
             }
             commands(cx, &[("action.add", "追加")], theme).into_any_element()
+        }
+        "worktree-include" => {
+            if data.project_cwd.is_some() {
+                details = details.children(data.worktree_includes.iter().cloned().map(|pattern| {
+                    setting_row(pattern.clone(), "", value_button(cx, "worktree.removeInclude", "削除", pattern, theme), theme)
+                }));
+                if data.worktree_include_exists {
+                    commands(cx, &[("worktree.addInclude", "追加"), ("worktree.openInclude", "ファイルを開く")], theme).into_any_element()
+                } else {
+                    commands(cx, &[("worktree.addInclude", "追加")], theme).into_any_element()
+                }
+            } else { div().into_any_element() }
         }
         "running-servers" => {
             details = details.children(root.running_server_ids().into_iter().map(|id| {
@@ -3851,6 +3869,23 @@ fn phone_device_description(name: &str, kind: Option<DeviceKind>, last_seen: Opt
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn project_panel_data_loads_worktree_includes_and_action_timing() {
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::write(repo.path().join(".worktreeinclude"), ".env\n").unwrap();
+        std::fs::write(repo.path().join(".hisyocode-actions.json"), "").unwrap();
+        let action = hisyocode_core::project_actions::add(repo.path(), "準備", "true", vec![]).unwrap();
+        hisyocode_core::project_actions::set_when(repo.path(), &action.id, Some("worktree")).unwrap();
+        let data = PanelData::load(&repo.path().join("home"), PanelRequest {
+            generation: 1, page: Page::Project, cwd: Some(repo.path().to_owned()),
+            action_project: Some(hisyocode_core::terminal::ProjectDirectory::new(repo.path(), hisyocode_core::agent::location::Location::Native).unwrap()),
+            share_url: None, data_revision: (0, 0, 0),
+        }, Arc::new(ModelPrefs::default()), String::new(), None, None);
+        assert_eq!(data.worktree_includes, [".env"]);
+        assert!(data.worktree_include_exists);
+        assert_eq!(data.project_actions[0].when.as_deref(), Some("worktree"));
+    }
 
     #[gpui::test]
     fn settings_page_centers_column_and_aligns_title_error_banner_and_body(cx: &mut gpui::TestAppContext) {
@@ -4583,7 +4618,7 @@ mod tests {
                     "compact-threshold",
                 ],
             ),
-            (Page::Project, &["project.identity", "project-providers", "repository", "diff-comments", "project-actions", "running-servers", "schedule", "issues", "settings.resetProject"]),
+            (Page::Project, &["project.identity", "project-providers", "repository", "diff-comments", "project-actions", "worktree-include", "running-servers", "schedule", "issues", "settings.resetProject"]),
             (Page::Keys, &["keys.list", "keys.reset"]),
             (
                 Page::Providers,

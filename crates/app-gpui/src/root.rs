@@ -619,6 +619,7 @@ pub struct RootView {
     pub focus: Focus,
     pub marked: Vec<ThreadKey>,
     pub last_error: Option<String>,
+    pub(crate) last_worktree_setup_failure: Option<hisyocode_core::worktrees::WorktreeSetupFailure>,
     /// スレッドに対する操作のエラー。そのスレッドを表示している間だけ出す。
     pub thread_errors: BTreeMap<ThreadKey, String>,
     expanded_error: Option<String>,
@@ -984,6 +985,7 @@ impl RootView {
             focus: Focus::Composer,
             marked: Vec::new(),
             last_error: None,
+            last_worktree_setup_failure: None,
             thread_errors: BTreeMap::new(),
             expanded_error: None,
             login_terminals: BTreeMap::new(),
@@ -2061,6 +2063,10 @@ impl RootView {
             "providers.probe" => self.probe_providers(),
             "action.start" => self.start_project_action(),
             "action.setWhen" => self.set_action_when(),
+            "worktree.addInclude" => self.add_worktree_include(),
+            "worktree.removeInclude" => self.remove_worktree_include(),
+            "worktree.openInclude" => self.open_worktree_include(),
+            "worktree.openSetupError" => self.open_last_worktree_setup_failure(),
             "schedule.add" => self.add_schedule(),
             "schedule.remove" => self.remove_schedule(),
             "project.setName" => self.set_project_name(),
@@ -2977,16 +2983,21 @@ impl RootView {
         let location = self.live.session_location(selected);
         let parent = self.live.thread_info(&selected.id.0).filter(|thread| !thread.status.is_exited())
             .map(|thread| thread.thread_id.clone());
+        let home = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
         let resume = parent.is_none().then(|| (
-            self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir),
             session_list::session_metadata(selected), self.session_permission(selected),
         ));
+        let key = self.displayed_key();
+        let active_cwd = self.active_cwd();
+        let generation = self.selection_revision;
+        let palette = (self.palette.open, self.palette.argument, self.palette.query.clone());
         let client = self.live.client();
-        self.manual_command("thread.delegate", move || {
-            use hisyocode_core::agent::delegate::{DelegateRequest, WorktreeChoice};
-            let parent = if let Some((home, session, permission)) = resume {
+        use hisyocode_core::agent::delegate::{DelegateError, DelegateRequest, WorktreeChoice};
+        self.serial_command("thread.delegate", move || {
+            let supervisor = client.supervisor_handle();
+            let parent = if let Some((session, permission)) = resume {
                 let id = ThreadId(session.id.0.clone());
-                if client.supervisor_handle().and_then(|supervisor| supervisor.status(&id)).is_some_and(|status| !status.is_exited()) {
+                if supervisor.as_ref().and_then(|supervisor| supervisor.status(&id)).is_some_and(|status| !status.is_exited()) {
                     id
                 } else {
                     LivePanel::resume_session_in(client.as_ref(), &home, &session, &Default::default(), permission)?
@@ -2994,15 +3005,33 @@ impl RootView {
             } else {
                 parent.expect("existing delegation parent")
             };
-            let delegated = client.delegate(DelegateRequest {
+            let request = DelegateRequest {
                 parent, provider: provider_id, task, model, location, cwd,
                 worktree: use_worktree.then_some(WorktreeChoice { branch }),
-            })?;
-            Ok(format!("子スレッドを始めました: {}（{}）", delegated.child.0,
-                delegated.branch.unwrap_or_else(|| delegated.cwd.display().to_string())))
-        }, |root, text| {
+            };
+            Ok(match supervisor {
+                Some(supervisor) => delegate::delegate_detailed_in(&home, &supervisor, request),
+                None => client.delegate(request).map_err(DelegateError::Message),
+            })
+        }, move |root, result| {
+            let result = result.and_then(|delegated| delegated.map_err(|error| match error {
+                DelegateError::Message(message) => message,
+                DelegateError::WorktreeSetup(failure) => {
+                    let message = failure.summary.clone();
+                    root.last_worktree_setup_failure = Some(failure);
+                    message
+                }
+            }));
+            if root.selection_revision != generation || root.displayed_key() != key || root.active_cwd() != active_cwd
+                || (root.palette.open && (root.palette.open, root.palette.argument, &root.palette.query)
+                    != (palette.0, palette.1, &palette.2))
+            {
+                return Ok(());
+            }
+            let delegated = result?;
             if !root.desktop_services { root.live.refresh(); }
-            root.fill.note(text);
+            root.fill.note(format!("子スレッドを始めました: {}（{}）", delegated.child.0,
+                delegated.branch.unwrap_or_else(|| delegated.cwd.display().to_string())));
             Ok(())
         })
     }
@@ -7139,6 +7168,44 @@ impl RootView {
         Ok(())
     }
 
+    fn add_worktree_include(&mut self) -> Result<(), String> {
+        let repo = project_actions::config_root(&self.action_project()?)?;
+        let pattern = self.palette_query();
+        let saved_repo = repo.clone(); let saved_pattern = pattern.clone();
+        self.save_state_file("worktree.include.add", move || hisyocode_core::worktrees::add_worktree_include(&saved_repo, &saved_pattern).map(|_| ()))?;
+        self.settings.data_generation += 1;
+        self.palette.close();
+        Ok(())
+    }
+
+    fn remove_worktree_include(&mut self) -> Result<(), String> {
+        let repo = project_actions::config_root(&self.action_project()?)?;
+        let pattern = self.palette_query();
+        let saved_repo = repo.clone(); let saved_pattern = pattern.clone();
+        self.save_state_file("worktree.include.remove", move || hisyocode_core::worktrees::remove_worktree_include(&saved_repo, &saved_pattern).map(|_| ()))?;
+        self.settings.data_generation += 1;
+        self.palette.close();
+        Ok(())
+    }
+
+    pub(crate) fn open_worktree_setup_failure(&mut self, failure: &hisyocode_core::worktrees::WorktreeSetupFailure) -> Result<(), String> {
+        if let Some(path) = failure.log_path.as_ref().filter(|path| path.exists()) { self.load_file_view(path) }
+        else { Err(failure.detail.clone()) }
+    }
+
+    fn open_last_worktree_setup_failure(&mut self) -> Result<(), String> {
+        let Some(failure) = self.last_worktree_setup_failure.clone() else { return Err("worktree 準備の失敗はありません".into()); };
+        let result = self.open_worktree_setup_failure(&failure); self.palette.close(); result
+    }
+
+    fn open_worktree_include(&mut self) -> Result<(), String> {
+        let repo = project_actions::config_root(&self.action_project()?)?;
+        let path = hisyocode_core::worktrees::worktree_include_path(&repo);
+        self.load_file_view(&path)?;
+        self.palette.close();
+        Ok(())
+    }
+
     fn add_schedule(&mut self) -> Result<(), String> {
         let cwd = project_actions::config_root(&self.action_project()?)?;
         let query = self.palette_query();
@@ -10482,7 +10549,7 @@ impl Render for RootView {
                                                 self.render_approval_dock(cx), crate::theme::MOTION_BASE)))
                                         .when(!file_open, |stack| stack
                                             .children(self.render_turn_progress())
-                                            .children(self.render_fresh_launch_status())
+                                            .children(self.render_fresh_launch_status(cx))
                                             .children(self.render_acp_reconnect())))
                                 }),
                         )

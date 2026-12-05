@@ -277,6 +277,7 @@ impl Page {
                     Row("repository", "リポジトリ", ""),
                     Row("diff-comments", "差分コメント", ""),
                     Row("project-actions", "アクション", ""),
+                    Row("worktree-include", "worktree コピー対象", ""),
                     Row("running-servers", "起動中のサーバー", ""),
                     Row("schedule", "定期実行", ""),
                     Row("issues", "Issue", ""),

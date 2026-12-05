@@ -3,6 +3,137 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::path::Component;
+
+pub fn worktree_include_path(repo: &Path) -> PathBuf { repo.join(".worktreeinclude") }
+
+pub fn load_worktree_include(repo: &Path) -> Vec<String> {
+    fs::read_to_string(worktree_include_path(repo)).unwrap_or_default().lines()
+        .map(str::trim).filter(|line| !line.is_empty() && !line.starts_with('#')).map(str::to_owned).collect()
+}
+
+fn valid_include_pattern(pattern: &str) -> bool {
+    !pattern.trim().is_empty() && !pattern.chars().any(char::is_control)
+        && !pattern.starts_with('/') && !pattern.starts_with('\\')
+        && !pattern.split(['/', '\\']).any(|part| part == "..")
+}
+
+fn include_lines(repo: &Path) -> Vec<String> {
+    fs::read_to_string(worktree_include_path(repo)).unwrap_or_default().lines().map(str::to_owned).collect()
+}
+
+pub fn add_worktree_include(repo: &Path, pattern: &str) -> Result<Vec<String>, String> {
+    if !valid_include_pattern(pattern) { return Err("コピー対象のパターンが不正です".into()); }
+    let pattern = pattern.trim(); let mut lines = include_lines(repo);
+    if !lines.iter().any(|line| line.trim() == pattern) { lines.push(pattern.to_owned()); }
+    fs::write(worktree_include_path(repo), format!("{}\n", lines.join("\n"))).map_err(|e| e.to_string())?;
+    Ok(load_worktree_include(repo))
+}
+
+pub fn remove_worktree_include(repo: &Path, pattern: &str) -> Result<Vec<String>, String> {
+    let mut lines = include_lines(repo); lines.retain(|line| line.trim() != pattern);
+    let path = worktree_include_path(repo);
+    if lines.is_empty() { match fs::remove_file(path) { Ok(()) => {}, Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}, Err(e) => return Err(e.to_string()) } }
+    else { fs::write(path, format!("{}\n", lines.join("\n"))).map_err(|e| e.to_string())?; }
+    Ok(load_worktree_include(repo))
+}
+
+pub fn copy_worktree_includes(repo: &Path, dest: &Path) -> Result<Vec<PathBuf>, String> {
+    let include = worktree_include_path(repo); if !include.exists() { return Ok(Vec::new()); }
+    let patterns = load_worktree_include(repo);
+    let mut candidates = std::collections::BTreeSet::new();
+    let repo_arg = repo.to_string_lossy().into_owned();
+    let output = crate::sys::cmd("git").args(["-C", repo_arg.as_str(), "ls-files", "--others", "-z"]).output().map_err(|e| e.to_string())?;
+    if !output.status.success() { return Err(String::from_utf8_lossy(&output.stderr).into_owned()); }
+    candidates.extend(output.stdout.split(|b| *b == 0).filter(|v| !v.is_empty()).map(|v| String::from_utf8_lossy(v).into_owned()));
+    let root = fs::canonicalize(repo).map_err(|e| e.to_string())?; let mut copied = Vec::new();
+    for raw in candidates {
+        let included = patterns.iter().fold(false, |included, pattern| {
+            let (negated, pattern) = pattern.strip_prefix('!').map_or((false, pattern.as_str()), |p| (true, p));
+            let matched = glob_match(pattern, &raw);
+            if matched { !negated } else { included }
+        });
+        if !included { continue; }
+        let rel = PathBuf::from(&raw);
+        if rel.components().any(|c| !matches!(c, Component::Normal(_))) || rel.components().next().is_some_and(|c| c.as_os_str() == ".git") { continue; }
+        let src = repo.join(&rel); let canonical = match fs::canonicalize(&src) { Ok(p) if p.starts_with(&root) => p, _ => continue };
+        if !canonical.is_file() { continue; }
+        let target = dest.join(&rel); if target.exists() { continue; }
+        if let Some(parent) = target.parent() { fs::create_dir_all(parent).map_err(|e| e.to_string())?; }
+        fs::copy(canonical, &target).map_err(|e| e.to_string())?; copied.push(rel);
+    }
+    Ok(copied)
+}
+
+fn glob_match(pattern: &str, value: &str) -> bool {
+    fn matches(p: &[u8], v: &[u8]) -> bool {
+        if p.is_empty() { return v.is_empty(); }
+        if p.starts_with(b"**") {
+            let rest = &p[2..];
+            return matches(rest, v) || (!v.is_empty() && matches(p, &v[1..]));
+        }
+        if p[0] == b'*' {
+            return matches(&p[1..], v) || (!v.is_empty() && v[0] != b'/' && matches(p, &v[1..]));
+        }
+        !v.is_empty() && (p[0] == b'?' && v[0] != b'/' || p[0] == v[0]) && matches(&p[1..], &v[1..])
+    }
+    let anchored = pattern.starts_with('/');
+    let directory = pattern.ends_with('/');
+    let pattern = pattern.trim_start_matches('/').trim_end_matches('/');
+    if directory {
+        return value.contains('/') && value.starts_with(&format!("{pattern}/"));
+    }
+    if anchored || pattern.contains('/') { matches(pattern.as_bytes(), value.as_bytes()) }
+    else { value.split('/').any(|part| matches(pattern.as_bytes(), part.as_bytes())) }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorktreeSetupReport { pub copied_files: Vec<PathBuf>, pub ran_actions: Vec<crate::project_actions::ActionOutput> }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorktreeSetupFailure { pub step: String, pub summary: String, pub detail: String, pub worktree_path: PathBuf, pub action_cwd: PathBuf, pub source_cwd: PathBuf, pub main_repo_cwd: PathBuf, pub exit_code: Option<i32>, pub stdout: String, pub stderr: String, pub log_path: Option<PathBuf> }
+impl std::fmt::Display for WorktreeSetupFailure { fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(&self.summary) } }
+
+pub fn run_worktree_setup(home: &Path, source: &crate::terminal::ProjectDirectory, worktree: &crate::terminal::ProjectDirectory) -> Result<WorktreeSetupReport, WorktreeSetupFailure> {
+    run_worktree_setup_with_roots(home, source, source, worktree, worktree)
+}
+
+pub fn run_worktree_setup_with_roots(home: &Path, source: &crate::terminal::ProjectDirectory, main_repo: &crate::terminal::ProjectDirectory, worktree_root: &crate::terminal::ProjectDirectory, action_target: &crate::terminal::ProjectDirectory) -> Result<WorktreeSetupReport, WorktreeSetupFailure> {
+    let fail = |step: &str, summary: String, detail: String| {
+        let log_dir = home.join(".hisyocode/worktree-setup"); let _ = fs::create_dir_all(&log_dir);
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let log_path = log_dir.join(format!("{stamp}-{}.log", std::process::id()));
+        let saved = fs::write(&log_path, &detail).is_ok();
+        WorktreeSetupFailure { step: step.into(), summary, detail, worktree_path: worktree_root.cwd.clone(), action_cwd: action_target.cwd.clone(), source_cwd: source.cwd.clone(), main_repo_cwd: main_repo.cwd.clone(), exit_code: None, stdout: String::new(), stderr: String::new(), log_path: saved.then_some(log_path) }
+    };
+    let source_root = crate::project_actions::config_root(source).map_err(|e| fail("copy", "worktree の準備に失敗しました: コピー対象".into(), e))?;
+    let dest_root = crate::project_actions::config_root(worktree_root).map_err(|e| fail("copy", "worktree の準備に失敗しました: コピー対象".into(), e))?;
+    let main_root = crate::project_actions::config_root(main_repo).map_err(|e| fail("copy", "worktree の準備に失敗しました: コピー対象".into(), e))?;
+    let mut copied_files = copy_worktree_includes(&main_root, &dest_root).map_err(|e| fail("copy", "worktree の準備に失敗しました: コピー対象".into(), e))?;
+    if source_root != main_root {
+        let action_root = crate::project_actions::config_root(action_target).map_err(|e| fail("copy", "worktree の準備に失敗しました: コピー対象".into(), e))?;
+        copied_files.extend(copy_worktree_includes(&source_root, &action_root).map_err(|e| fail("copy", "worktree の準備に失敗しました: コピー対象".into(), e))?);
+    }
+    let source_actions = crate::project_actions::for_when(&crate::project_actions::load(&source_root), "worktree");
+    let (actions, permitted, action_dir) = if !source_actions.is_empty() {
+        (source_actions, crate::project_actions::permission(home, source) == Ok(Some(true)), action_target.clone())
+    } else {
+        let actions = crate::project_actions::for_when(&crate::project_actions::load(&main_root), "worktree");
+        let action_dir = worktree_root.clone();
+        (actions, crate::project_actions::permission(home, main_repo) == Ok(Some(true)), action_dir)
+    };
+    let mut ran_actions = Vec::new();
+    if !actions.is_empty() && permitted {
+        for action in actions {
+            let result = crate::project_actions::run_action_full(&action_dir, &action);
+            match result {
+                Ok(out) if out.status == 0 => ran_actions.push(out),
+                Ok(out) => { let detail = format!("step: {}\ncommand: {} {:?}\ncwd: {}\nexit: {}\nstdout:\n{}\nstderr:\n{}", action.label, action.program, action.args, action_dir.cwd.display(), out.status, out.stdout, out.stderr); let mut failure = fail("action", format!("worktree の準備に失敗しました: {}（終了コード {}）", action.label, out.status), detail); failure.exit_code = Some(out.status); failure.stdout = out.stdout; failure.stderr = out.stderr; return Err(failure); }
+                Err(err) => { let detail = format!("step: {}\ncommand: {} {:?}\ncwd: {}\nerror: {}", action.label, action.program, action.args, action_dir.cwd.display(), err); return Err(fail("action", format!("worktree の準備に失敗しました: {}", action.label), detail)); }
+            }
+        }
+    }
+    Ok(WorktreeSetupReport { copied_files, ran_actions })
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkspaceError {
@@ -263,6 +394,115 @@ mod tests {
             ],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn include_copy_matches_untracked_and_ignored_without_overwriting_or_following_symlinks() {
+        let tmp = Tmp::new("include");
+        let repo = tmp.0.join("repo");
+        let dest = tmp.0.join("dest");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&dest).unwrap();
+        init_repo(&repo);
+        fs::write(repo.join(".gitignore"), ".env\n*.local\n").unwrap();
+        git(&repo, &["add", ".gitignore"]).unwrap();
+        git(&repo, &["-c", "user.name=test", "-c", "user.email=test@example.org", "commit", "-m", "ignore"]).unwrap();
+        fs::write(repo.join(".worktreeinclude"), ".env\nnested/certs/\n*.local\n!skip.local\ntracked.txt\n.git/config\noutside-link\n").unwrap();
+        fs::create_dir_all(repo.join("nested/certs")).unwrap();
+        fs::write(repo.join(".env"), "secret").unwrap();
+        fs::write(dest.join(".env"), "keep-existing").unwrap();
+        fs::write(repo.join("nested/certs/key.pem"), "cert").unwrap();
+        fs::write(repo.join("keep.local"), "local").unwrap();
+        fs::write(repo.join("skip.local"), "skip").unwrap();
+        fs::write(repo.join("tracked.txt"), "source").unwrap();
+        git(&repo, &["add", "tracked.txt"]).unwrap();
+        git(&repo, &["-c", "user.name=test", "-c", "user.email=test@example.org", "commit", "-m", "tracked"]).unwrap();
+        fs::write(dest.join("tracked.txt"), "existing").unwrap();
+        #[cfg(unix)] {
+            use std::os::unix::fs::symlink;
+            symlink("/etc/passwd", repo.join("outside-link")).unwrap();
+        }
+        let copied = copy_worktree_includes(&repo, &dest).unwrap();
+        assert!(!copied.contains(&PathBuf::from(".env")));
+        assert!(copied.contains(&PathBuf::from("nested/certs/key.pem")));
+        assert!(copied.contains(&PathBuf::from("keep.local")));
+        assert!(!copied.contains(&PathBuf::from("skip.local")));
+        assert_eq!(fs::read_to_string(dest.join("tracked.txt")).unwrap(), "existing");
+        assert_eq!(fs::read_to_string(dest.join(".env")).unwrap(), "keep-existing");
+        assert!(!dest.join(".git/config").exists());
+        #[cfg(unix)] assert!(!dest.join("outside-link").exists());
+    }
+
+    #[test]
+    fn include_globs_respect_root_slashes_directories_and_single_star_boundaries() {
+        assert!(!glob_match("config/*.json", "config/a/b.json"));
+        assert!(glob_match("config/**/*.json", "config/a/b.json"));
+        assert!(!glob_match("certs/", "certs"));
+        assert!(glob_match("certs/", "certs/key.pem"));
+        assert!(glob_match("/.env", ".env"));
+        assert!(!glob_match("/.env", "sub/.env"));
+    }
+
+    #[test]
+    fn include_editing_preserves_comments_and_rejects_escaping_patterns() {
+        let tmp = Tmp::new("include-edit");
+        fs::write(worktree_include_path(&tmp.0), "# keep\n.env\n").unwrap();
+        add_worktree_include(&tmp.0, "*.local").unwrap();
+        assert!(fs::read_to_string(worktree_include_path(&tmp.0)).unwrap().starts_with("# keep\n"));
+        remove_worktree_include(&tmp.0, ".env").unwrap();
+        assert_eq!(fs::read_to_string(worktree_include_path(&tmp.0)).unwrap(), "# keep\n*.local\n");
+        for invalid in ["", "..", "../secret", "/secret"] { assert!(add_worktree_include(&tmp.0, invalid).is_err()); }
+    }
+
+    #[test]
+    fn setup_skips_unapproved_actions_then_runs_approved_actions_in_order() {
+        let tmp = Tmp::new("setup-actions");
+        let repo = tmp.0.join("repo"); let dest = tmp.0.join("dest");
+        fs::create_dir_all(&repo).unwrap(); fs::create_dir_all(&dest).unwrap(); init_repo(&repo);
+        let first = crate::project_actions::add(&repo, "first", "sh", vec!["-c".into(), "echo first >> order".into()]).unwrap();
+        crate::project_actions::set_when(&repo, &first.id, Some("worktree")).unwrap();
+        let second = crate::project_actions::add(&repo, "second", "sh", vec!["-c".into(), "echo second >> order".into()]).unwrap();
+        crate::project_actions::set_when(&repo, &second.id, Some("worktree")).unwrap();
+        let source = crate::terminal::ProjectDirectory::new(&repo, crate::agent::location::Location::Native).unwrap();
+        let worktree = crate::terminal::ProjectDirectory::new(&dest, crate::agent::location::Location::Native).unwrap();
+        run_worktree_setup(&tmp.0, &source, &worktree).unwrap();
+        assert!(!dest.join("order").exists());
+        crate::project_actions::set_permission(&tmp.0, &source, true).unwrap();
+        run_worktree_setup(&tmp.0, &source, &worktree).unwrap();
+        assert_eq!(fs::read_to_string(dest.join("order")).unwrap(), "first\nsecond\n");
+    }
+
+    #[test]
+    fn setup_failure_keeps_command_output_and_saved_log_and_stops_later_actions() {
+        let tmp = Tmp::new("setup-failure");
+        let repo = tmp.0.join("repo"); let dest = tmp.0.join("dest");
+        fs::create_dir_all(&repo).unwrap(); fs::create_dir_all(&dest).unwrap(); init_repo(&repo);
+        for (label, command) in [("fail", "echo out; echo err >&2; exit 7"), ("later", "touch later")] {
+            let action = crate::project_actions::add(&repo, label, "sh", vec!["-c".into(), command.into()]).unwrap();
+            crate::project_actions::set_when(&repo, &action.id, Some("worktree")).unwrap();
+        }
+        let source = crate::terminal::ProjectDirectory::new(&repo, crate::agent::location::Location::Native).unwrap();
+        let worktree = crate::terminal::ProjectDirectory::new(&dest, crate::agent::location::Location::Native).unwrap();
+        crate::project_actions::set_permission(&tmp.0, &source, true).unwrap();
+        let failure = run_worktree_setup(&tmp.0, &source, &worktree).unwrap_err();
+        assert_eq!(failure.exit_code, Some(7)); assert!(failure.stdout.contains("out")); assert!(failure.stderr.contains("err"));
+        let log = failure.log_path.unwrap(); assert!(log.is_file()); assert_eq!(fs::read_to_string(log).unwrap(), failure.detail);
+        assert!(!dest.join("later").exists());
+    }
+
+    #[test]
+    fn setup_failure_log_preserves_root_cause_after_long_output() {
+        let tmp = Tmp::new("setup-long-failure");
+        let repo = tmp.0.join("repo"); let dest = tmp.0.join("dest");
+        fs::create_dir_all(&repo).unwrap(); fs::create_dir_all(&dest).unwrap(); init_repo(&repo);
+        let action = crate::project_actions::add(&repo, "fail", "sh", vec!["-c".into(), "head -c 6000 /dev/zero | tr '\\0' x; printf ROOT_CAUSE_MARKER; exit 9".into()]).unwrap();
+        crate::project_actions::set_when(&repo, &action.id, Some("worktree")).unwrap();
+        let source = crate::terminal::ProjectDirectory::new(&repo, crate::agent::location::Location::Native).unwrap();
+        let worktree = crate::terminal::ProjectDirectory::new(&dest, crate::agent::location::Location::Native).unwrap();
+        crate::project_actions::set_permission(&tmp.0, &source, true).unwrap();
+        let failure = run_worktree_setup(&tmp.0, &source, &worktree).unwrap_err();
+        let log = fs::read_to_string(failure.log_path.unwrap()).unwrap();
+        assert!(log.contains("ROOT_CAUSE_MARKER"));
     }
 
     #[test]

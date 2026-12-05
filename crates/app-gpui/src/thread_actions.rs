@@ -678,6 +678,8 @@ impl RootView {
         let title = format!("{}（分岐）", self.presented_title(&session));
         let permission = self.current_permission();
         let client = self.live.client();
+        let setup_failure = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let setup_failure_work = setup_failure.clone();
         let work = move || {
             use hisyocode_core::agent::SessionStatus;
             let supervisor = client.supervisor_handle();
@@ -704,10 +706,15 @@ impl RootView {
                 .or_else(|| session.location.clone())
                 .unwrap_or(project.location);
             let (worktree_path, worktree_created) = if let Some(options) = worktree {
-                let (path, _, created) = hisyocode_core::agent::delegate::prepare_worktree_in_checked(
-                    &home.join(".hisyocode"), &location, &source_cwd, &title, options.branch, options.base.as_deref(),
-                )?;
-                (Some(path), created)
+                match hisyocode_core::agent::delegate::prepare_worktree_with_setup_in(&home, &location, &source_cwd, &title, options.branch, options.base.as_deref()) {
+                    Ok((path, _, created, _)) => (Some(path), created),
+                    Err(hisyocode_core::agent::delegate::WorktreePrepareError::Create(error)) => return Err(error),
+                    Err(hisyocode_core::agent::delegate::WorktreePrepareError::Setup(failure)) => {
+                        *setup_failure_work.lock().unwrap() = Some(failure.clone());
+                        if let Err(cleanup) = cleanup_fork_worktree(&location, &failure.worktree_path, &home.join(".hisyocode")) { return Err(format!("{}（worktree の後始末にも失敗しました: {cleanup}）", failure.summary)); }
+                        return Err(failure.summary);
+                    }
+                }
             } else { (None, false) };
             let path = worktree_path.clone().unwrap_or(source_cwd.clone());
             let cleanup_error = |error: String| {
@@ -786,7 +793,7 @@ impl RootView {
             let current = root.selection_revision == generation && root.displayed_key() == target;
             let (meta, session, parent): (hisyocode_core::event_replay::ThreadMeta, _, _) = match result {
                 Ok(result) => result,
-                Err(error) if current => return Err(error),
+                Err(error) if current => { if let Some(failure) = setup_failure.lock().unwrap().clone() { root.last_worktree_setup_failure = Some(failure); } return Err(error) },
                 Err(_) => return Ok(()),
             };
             if !root.desktop_services {
@@ -1403,5 +1410,111 @@ mod tests {
         })).is_err());
         assert!(worktree.is_dir());
         assert_eq!(std::fs::read_to_string(worktree.join("keep.txt")).unwrap(), "keep");
+    }
+
+    #[test]
+    fn failed_fork_worktree_setup_keeps_failure_log_and_removes_new_worktree() {
+        let repo = git_repo();
+        let home = tempfile::tempdir().unwrap();
+        let project = hisyocode_core::terminal::ProjectDirectory::new(repo.path(), Location::Native).unwrap();
+        hisyocode_core::project_actions::add(repo.path(), "失敗", "sh", vec!["-c".into(), "exit 7".into()]).unwrap();
+        let action = hisyocode_core::project_actions::load(repo.path()).actions.into_iter().next().unwrap();
+        hisyocode_core::project_actions::set_when(repo.path(), &action.id, Some("worktree")).unwrap();
+        hisyocode_core::project_actions::set_permission(home.path(), &project, true).unwrap();
+        let mut row = super::super::tests::session("missing-parent", "Parent", TurnStatus::Completed);
+        row.cwd = Some(repo.path().to_owned());
+        row.location = Some(Location::Native);
+        let mut root = RootView::with_sessions(vec![row]);
+        root.list.select(0);
+        root.term_base = Some(home.path().to_owned());
+        root.live = crate::live::LivePanel::empty();
+        assert!(root.dispatch("thread.forkWorktree").is_err());
+        let failure = root.last_worktree_setup_failure.as_ref().unwrap();
+        let log_path = failure.log_path.clone().unwrap();
+        assert!(log_path.is_file());
+        assert!(!failure.worktree_path.exists());
+        root.dispatch("worktree.openSetupError").unwrap();
+        assert!(log_path.is_file());
+    }
+
+    #[test]
+    fn failed_fork_worktree_setup_from_subfolder_removes_root_and_keeps_log() {
+        let repo = git_repo();
+        let sub = repo.path().join("packages/app");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("tracked"), "tracked").unwrap();
+        for args in [&["add", "packages/app"][..], &["commit", "-qm", "add subfolder"][..]] {
+            assert!(std::process::Command::new("git").current_dir(repo.path()).args(args).status().unwrap().success());
+        }
+        let home = tempfile::tempdir().unwrap();
+        let project = hisyocode_core::terminal::ProjectDirectory::new(repo.path(), Location::Native).unwrap();
+        let action = hisyocode_core::project_actions::add(
+            repo.path(), "準備エラー", "sh", vec!["-c".into(), "touch partial; echo setup-broken >&2; exit 7".into()],
+        ).unwrap();
+        hisyocode_core::project_actions::set_when(repo.path(), &action.id, Some("worktree")).unwrap();
+        hisyocode_core::project_actions::set_permission(home.path(), &project, true).unwrap();
+        let mut row = super::super::tests::session("fork-subfolder", "Parent", TurnStatus::Completed);
+        row.cwd = Some(sub);
+        row.location = Some(Location::Native);
+        let mut root = RootView::with_sessions(vec![row]);
+        root.list.select(0);
+        root.term_base = Some(home.path().to_owned());
+        root.live = crate::live::LivePanel::empty();
+
+        let branch = "fork-subfolder-test";
+        let error = root.fork_thread_with_options(Some(ForkWorktreeOptions {
+            branch: Some(branch.into()), base: None,
+        })).unwrap_err();
+        let failure = root.last_worktree_setup_failure.as_ref().unwrap();
+        assert_eq!(error, failure.summary);
+        assert_eq!(failure.exit_code, Some(7));
+        let expected = hisyocode_core::worktrees::worktree_path(
+            &home.path().join(".hisyocode"), &hisyocode_core::worktrees::repo_name(repo.path()).unwrap(), branch,
+        ).unwrap();
+        assert_eq!(failure.worktree_path, expected);
+        assert!(!expected.exists());
+        let log = std::fs::read_to_string(failure.log_path.as_ref().unwrap()).unwrap();
+        assert!(log.lines().any(|line| line == format!("cwd: {}", expected.display())));
+        assert!(log.contains("stderr:\nsetup-broken"));
+        root.dispatch("worktree.openSetupError").unwrap();
+    }
+
+    #[test]
+    fn delegate_worktree_setup_failure_can_be_opened_from_palette() {
+        use hisyocode_core::agent::FakeScript;
+        use hisyocode_core::session::PermissionMode;
+        let repo = git_repo();
+        let home = tempfile::tempdir().unwrap();
+        let project = hisyocode_core::terminal::ProjectDirectory::new(repo.path(), Location::Native).unwrap();
+        let action = hisyocode_core::project_actions::add(
+            repo.path(), "子スレッドの準備エラー", "sh", vec!["-c".into(), "exit 7".into()],
+        ).unwrap();
+        hisyocode_core::project_actions::set_when(repo.path(), &action.id, Some("worktree")).unwrap();
+        hisyocode_core::project_actions::set_permission(home.path(), &project, true).unwrap();
+        let mut script = FakeScript::new("native-delegate");
+        script.provider_id = Some("codex".into());
+        let mut live = crate::live::LivePanel::fake(script);
+        let parent = live.client().start(&ProviderId("codex".into()), StartParams {
+            side_session: false, account_profile: None, cwd: repo.path().to_owned(), additional_folders: Vec::new(),
+            model: None, permission_mode: PermissionMode::Supervised, initial_prompt: None, resume_native_id: None,
+            fork_from_native_id: None, service_tier: None, effort: None, location: Location::Native,
+        }).unwrap();
+        live.refresh();
+        let mut row = super::super::tests::session(&parent.0, "Parent", TurnStatus::Completed);
+        row.cwd = Some(repo.path().to_owned());
+        row.location = Some(Location::Native);
+        let mut root = RootView::with_sessions(vec![row]);
+        root.list.select(0);
+        root.term_base = Some(home.path().to_owned());
+        root.live = live;
+        root.composer.draft = "codex wt=delegate-setup-test task".into();
+
+        let error = root.dispatch("thread.delegate").unwrap_err();
+        let failure = root.last_worktree_setup_failure.as_ref().unwrap();
+        assert_eq!(error, failure.summary);
+        assert_eq!(failure.exit_code, Some(7));
+        assert!(failure.log_path.as_ref().unwrap().is_file());
+        root.dispatch("worktree.openSetupError").unwrap();
+        assert!(root.file_preview_visible());
     }
 }

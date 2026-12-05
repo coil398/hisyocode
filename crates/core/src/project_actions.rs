@@ -15,8 +15,7 @@ pub struct ProjectAction {
     pub program: String,
     #[serde(default)]
     pub args: Vec<String>,
-    /// `settle` のとき、スレッド完了に連動して実行する。`terminal` のとき、
-    /// そのフォルダで最初にターミナルを開いたときにタブで起動する。
+    /// `settle` はスレッド完了時、`terminal` は初回ターミナル起動時、`worktree` は作成時に実行する。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub when: Option<String>,
 }
@@ -107,8 +106,8 @@ pub fn set_when(project: &Path, id: &str, when: Option<&str>) -> Result<ProjectA
     };
     let value = when.map(str::trim).filter(|s| !s.is_empty()).map(|s| s.to_string());
     if let Some(raw) = &value {
-        if !matches!(raw.as_str(), "settle" | "terminal") {
-            return Err("タイミングは settle か terminal を指定してください".into());
+        if !matches!(raw.as_str(), "settle" | "terminal" | "worktree") {
+            return Err("タイミングは settle、terminal、worktree を指定してください".into());
         }
     }
     action.when = value;
@@ -207,6 +206,10 @@ fn command(project: &ProjectDirectory, action: &ProjectAction) -> Result<std::pr
 pub fn run(project: &ProjectDirectory, id_or_label: &str) -> Result<ActionOutput, String> {
     let list = load(&config_root(project)?);
     let action = find(&list, id_or_label).ok_or("アクションがありません")?;
+    run_action(project, action)
+}
+
+pub fn run_action(project: &ProjectDirectory, action: &ProjectAction) -> Result<ActionOutput, String> {
     let mut cmd = command(project, action)?;
     let out = cmd.output().map_err(|e| format!("起動できません: {e}"))?;
     Ok(ActionOutput {
@@ -214,6 +217,17 @@ pub fn run(project: &ProjectDirectory, id_or_label: &str) -> Result<ActionOutput
         status: out.status.code().unwrap_or(-1),
         stdout: truncate(&String::from_utf8_lossy(&out.stdout)),
         stderr: truncate(&String::from_utf8_lossy(&out.stderr)),
+    })
+}
+
+pub fn run_action_full(project: &ProjectDirectory, action: &ProjectAction) -> Result<ActionOutput, String> {
+    let mut cmd = command(project, action)?;
+    let out = cmd.output().map_err(|e| format!("起動できません: {e}"))?;
+    Ok(ActionOutput {
+        id: action.id.clone(),
+        status: out.status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
     })
 }
 
@@ -265,6 +279,29 @@ mod tests {
         remove(&project, "a1").unwrap();
         assert!(load(&project).actions.is_empty());
         let _ = fs::remove_dir_all(&project);
+    }
+
+    #[test]
+    fn worktree_timing_can_be_saved_and_selected() {
+        let project = temp();
+        let action = add(&project, "setup", "echo", vec!["ready".into()]).unwrap();
+        let action = set_when(&project, &action.id, Some("worktree")).unwrap();
+        assert_eq!(action.when.as_deref(), Some("worktree"));
+        assert_eq!(for_when(&load(&project), "worktree"), vec![action]);
+        fs::remove_dir_all(project).unwrap();
+    }
+
+    #[test]
+    fn run_action_uses_target_worktree_cwd_with_source_action() {
+        let source = temp();
+        let target = temp();
+        add(&source, "cwd", "pwd", vec![]).unwrap();
+        let action = load(&source).actions.remove(0);
+        let output = run_action(&ProjectDirectory::new(&target, Location::Native).unwrap(), &action).unwrap();
+        assert_eq!(output.status, 0);
+        assert_eq!(output.stdout.trim(), target.to_string_lossy());
+        fs::remove_dir_all(source).unwrap();
+        fs::remove_dir_all(target).unwrap();
     }
 
     #[test]

@@ -34,9 +34,22 @@ pub struct Delegated {
     pub branch: Option<String>,
 }
 
+#[derive(Debug)]
+pub enum DelegateError { Message(String), WorktreeSetup(crate::worktrees::WorktreeSetupFailure) }
+impl std::fmt::Display for DelegateError { fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { match self { Self::Message(s) => f.write_str(s), Self::WorktreeSetup(failure) => f.write_str(&failure.summary) } } }
+impl From<String> for DelegateError { fn from(value: String) -> Self { Self::Message(value) } }
+
 pub fn delegate(sup: &Supervisor, req: DelegateRequest) -> Result<Delegated, String> {
+    delegate_detailed(sup, req).map_err(|e| e.to_string())
+}
+
+pub fn delegate_detailed(sup: &Supervisor, req: DelegateRequest) -> Result<Delegated, DelegateError> {
+    delegate_detailed_in(&crate::sys::home_dir(), sup, req)
+}
+
+pub fn delegate_detailed_in(home: &Path, sup: &Supervisor, req: DelegateRequest) -> Result<Delegated, DelegateError> {
     let parent_id = req.parent.clone();
-    delegate_with_wait(sup, req, move |rx| loop {
+    delegate_with_wait(home, sup, req, move |rx| loop {
         match rx.recv_timeout(Duration::from_secs(60)) {
             Ok(ev) if ev.thread_id != parent_id => continue,
             Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => return true,
@@ -46,14 +59,35 @@ pub fn delegate(sup: &Supervisor, req: DelegateRequest) -> Result<Delegated, Str
 }
 
 fn delegate_with_wait(
+    home: &Path,
     sup: &Supervisor,
     req: DelegateRequest,
     mut wait_for_parent_event: impl FnMut(&mpsc::Receiver<ThreadEvent>) -> bool + Send + 'static,
-) -> Result<Delegated, String> {
+) -> Result<Delegated, DelegateError> {
     let parent_info = sup.list().into_iter().find(|t| t.thread_id == req.parent)
         .ok_or_else(|| "親スレッドが見つかりません".to_string())?;
     let (cwd, branch) = if let Some(choice) = req.worktree {
-        let (cwd, branch) = prepare_worktree(&req.location, &req.cwd, &req.task, choice.branch, None)?;
+        let (cwd, branch, _, _) = match prepare_worktree_with_setup_in(home, &req.location, &req.cwd, &req.task, choice.branch, None) {
+            Ok(prepared) => prepared,
+            Err(WorktreePrepareError::Create(message)) => return Err(DelegateError::Message(message)),
+            Err(WorktreePrepareError::Setup(mut failure)) => {
+                let cleanup = if matches!((HostOs::current(), &req.location), (HostOs::Windows, Location::Wsl { .. })) {
+                    ProjectDirectory::new(&failure.worktree_path, req.location.clone())
+                        .and_then(|project| worktree_base(&req.location).and_then(|base| {
+                            let (_, common, top) = read_child_worktree(&project, &base)?.ok_or("worktree が見つかりません")?;
+                            let repo = ProjectDirectory::new(&common, req.location.clone())?;
+                            let top = top.to_str().ok_or("worktree のパスを読めません")?;
+                            git(&repo, &["worktree", "remove", "--force", "--", top]).map(drop)
+                        }))
+                } else {
+                    crate::worktrees::remove_managed(&home.join(".hisyocode"), &failure.worktree_path).map_err(|err| err.to_string())
+                };
+                if let Err(cleanup) = cleanup {
+                    failure.summary = format!("{}（worktree の後始末にも失敗しました: {cleanup}）", failure.summary);
+                }
+                return Err(DelegateError::WorktreeSetup(failure));
+            }
+        };
         (cwd, Some(branch))
     } else { (req.cwd.clone(), None) };
     let parent_params = sup.start_meta(&req.parent);
@@ -129,7 +163,7 @@ pub fn prepare_worktree(
     branch: Option<String>,
     base: Option<&str>,
 ) -> Result<(PathBuf, String), String> {
-    prepare_worktree_in_checked(&crate::sys::home_dir().join(".hisyocode"), location, cwd, task, branch, base).map(|(path, branch, _)| (path, branch))
+    prepare_worktree_in(&crate::sys::home_dir().join(".hisyocode"), location, cwd, task, branch, base)
 }
 
 pub fn prepare_worktree_in(
@@ -140,7 +174,59 @@ pub fn prepare_worktree_in(
     branch: Option<String>,
     base: Option<&str>,
 ) -> Result<(PathBuf, String), String> {
-    prepare_worktree_in_checked(hisyocode_dir, location, cwd, task, branch, base).map(|(path, branch, _)| (path, branch))
+    let home = hisyocode_dir.parent().unwrap_or(hisyocode_dir);
+    prepare_worktree_with_setup_in(home, location, cwd, task, branch, base).map(|(path, branch, _, _)| (path, branch)).map_err(|e| e.to_string())
+}
+
+#[derive(Debug)]
+pub enum WorktreePrepareError { Create(String), Setup(crate::worktrees::WorktreeSetupFailure) }
+impl std::fmt::Display for WorktreePrepareError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { match self { Self::Create(e) => f.write_str(e), Self::Setup(e) => write!(f, "{e}") } }
+}
+impl From<String> for WorktreePrepareError { fn from(value: String) -> Self { Self::Create(value) } }
+
+pub fn prepare_worktree_with_setup_in(home: &Path, location: &Location, cwd: &Path, task: &str, branch: Option<String>, base: Option<&str>) -> Result<(PathBuf, String, bool, Option<crate::worktrees::WorktreeSetupReport>), WorktreePrepareError> {
+    let hisyocode_dir = home.join(".hisyocode");
+    let prepared = if matches!((HostOs::current(), location), (HostOs::Windows, Location::Wsl { .. })) {
+        None
+    } else {
+        let worktree_root = git_root(cwd).map_err(WorktreePrepareError::Create)?;
+        let git_dir = git_metadata_dir(cwd, "--git-dir").map_err(WorktreePrepareError::Create)?;
+        let common_dir = git_metadata_dir(cwd, "--git-common-dir").map_err(WorktreePrepareError::Create)?;
+        let main_repo = if git_dir != common_dir { common_dir.parent().ok_or_else(|| WorktreePrepareError::Create("git common dir に親がありません".into()))?.to_path_buf() } else { worktree_root.clone() };
+        let prefix = git_output(cwd, "--show-prefix").map_err(WorktreePrepareError::Create)?;
+        let rel = prefix.trim_end_matches(['\r', '\n', '/']);
+        Some((worktree_root, main_repo, PathBuf::from(rel)))
+    };
+    let (dir, branch, created) = prepare_worktree_in_checked(&hisyocode_dir, location, cwd, task, branch, base).map_err(WorktreePrepareError::Create)?;
+    let report = if created {
+        let (source, main_repo, root, target) = if matches!((HostOs::current(), location), (HostOs::Windows, Location::Wsl { .. })) {
+            let source = ProjectDirectory::new(cwd, location.clone()).map_err(WorktreePrepareError::Create)?;
+            let target = ProjectDirectory::new(&dir, location.clone()).map_err(WorktreePrepareError::Create)?;
+            (source.clone(), source, target.clone(), Ok(target))
+        } else {
+            let (_, main_repo, rel_subdir) = prepared.as_ref().ok_or_else(|| WorktreePrepareError::Create("Git パスを解決できません".into()))?;
+            let source_cwd = if rel_subdir.as_os_str().is_empty() { main_repo.clone() } else { main_repo.join(rel_subdir) };
+            let target_cwd = if rel_subdir.as_os_str().is_empty() { dir.clone() } else { dir.join(rel_subdir) };
+            (ProjectDirectory::new(&source_cwd, location.clone()).map_err(WorktreePrepareError::Create)?, ProjectDirectory::new(main_repo, location.clone()).map_err(WorktreePrepareError::Create)?, ProjectDirectory::new(&dir, location.clone()).map_err(WorktreePrepareError::Create)?, ProjectDirectory::new(&target_cwd, location.clone()))
+        };
+        let (source, main_repo, root, target) = (source, main_repo, root, target.map_err(WorktreePrepareError::Create)?);
+        Some(crate::worktrees::run_worktree_setup_with_roots(home, &source, &main_repo, &root, &target).map_err(WorktreePrepareError::Setup)?)
+    } else { None };
+    Ok((dir, branch, created, report))
+}
+
+fn git_output(cwd: &Path, arg: &str) -> Result<String, String> {
+    let output = crate::sys::cmd("git").args(["-C", &cwd.to_string_lossy(), "rev-parse", arg]).output().map_err(|e| e.to_string())?;
+    if !output.status.success() { return Err(String::from_utf8_lossy(&output.stderr).into_owned()); }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn git_metadata_dir(cwd: &Path, arg: &str) -> Result<PathBuf, String> {
+    let output = crate::sys::cmd("git").args(["-C", &cwd.to_string_lossy(), "rev-parse", arg]).output().map_err(|e| e.to_string())?;
+    if !output.status.success() { return Err(String::from_utf8_lossy(&output.stderr).into_owned()); }
+    let path = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+    std::fs::canonicalize(if path.is_absolute() { path } else { cwd.join(path) }).map(crate::checkpoint::strip_verbatim).map_err(|e| e.to_string())
 }
 
 pub fn prepare_worktree_in_checked(
@@ -437,7 +523,7 @@ mod tests {
         let (waiting_tx, waiting_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
         let mut release_rx = Some(release_rx);
-        delegate_with_wait(&sup, DelegateRequest { parent: parent.clone(), provider: ProviderId("fake".into()), task: "task".into(), model: None, location: Location::Native, cwd: std::env::temp_dir(), worktree: None }, move |rx| {
+        delegate_with_wait(&std::env::temp_dir(), &sup, DelegateRequest { parent: parent.clone(), provider: ProviderId("fake".into()), task: "task".into(), model: None, location: Location::Native, cwd: std::env::temp_dir(), worktree: None }, move |rx| {
             if let Some(release) = release_rx.take() {
                 waiting_tx.send(()).unwrap();
                 release.recv_timeout(deadline).unwrap();
@@ -484,6 +570,135 @@ mod tests {
         assert!(git(&["branch", &first]).status.success());
         assert_eq!(unique_branch(&path, &first), format!("{first}-1"));
         std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn worktree_setup_runs_only_for_a_new_worktree() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| crate::sys::cmd("git").args(args).output().unwrap();
+        assert!(git(&["-C", repo.to_str().unwrap(), "init", "-q", "-b", "main"]).status.success());
+        assert!(git(&["-C", repo.to_str().unwrap(), "-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-qm", "initial", "--allow-empty"]).status.success());
+        std::fs::write(repo.join(".worktreeinclude"), "included.txt\n").unwrap();
+        std::fs::write(repo.join("included.txt"), "copied").unwrap();
+        let action = crate::project_actions::add(&repo, "mark", "sh", vec!["-c".into(), "touch action-ran".into()]).unwrap();
+        crate::project_actions::set_when(&repo, &action.id, Some("worktree")).unwrap();
+        let source = ProjectDirectory::new(&repo, Location::Native).unwrap();
+        crate::project_actions::set_permission(tmp.path(), &source, true).unwrap();
+
+        let (worktree, _, created, report) = prepare_worktree_with_setup_in(tmp.path(), &Location::Native, &repo, "task", Some("issue-61-test".into()), None).unwrap();
+        assert!(created);
+        assert_eq!(report.unwrap().copied_files, vec![PathBuf::from("included.txt")]);
+        assert!(worktree.join("action-ran").exists());
+        std::fs::remove_file(worktree.join("action-ran")).unwrap();
+        std::fs::remove_file(worktree.join("included.txt")).unwrap();
+
+        let (reused, _, created, report) = prepare_worktree_with_setup_in(tmp.path(), &Location::Native, &repo, "task", Some("issue-61-test".into()), None).unwrap();
+        assert!(!created);
+        assert!(report.is_none());
+        assert!(!reused.join("action-ran").exists());
+        assert!(!reused.join("included.txt").exists());
+    }
+
+    #[test]
+    fn setup_from_linked_worktree_uses_main_checkout_includes_and_permission() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo"); std::fs::create_dir_all(&repo).unwrap();
+        let git = |cwd: &Path, args: &[&str]| crate::sys::cmd("git").args(["-C", cwd.to_str().unwrap()]).args(args).output().unwrap();
+        assert!(git(&repo, &["init", "-q", "-b", "main"]).status.success());
+        assert!(git(&repo, &["config", "user.name", "Test"]).status.success()); assert!(git(&repo, &["config", "user.email", "test@example.org"]).status.success());
+        std::fs::write(repo.join("tracked"), "tracked").unwrap(); assert!(git(&repo, &["add", "tracked"]).status.success()); assert!(git(&repo, &["commit", "-qm", "init"]).status.success());
+        std::fs::write(repo.join(".worktreeinclude"), "included.txt\n").unwrap(); std::fs::write(repo.join("included.txt"), "included").unwrap();
+        let action = crate::project_actions::add(&repo, "main-action", "sh", vec!["-c".into(), "touch main-action-ran".into()]).unwrap();
+        crate::project_actions::set_when(&repo, &action.id, Some("worktree")).unwrap();
+        let source = ProjectDirectory::new(&repo, Location::Native).unwrap(); crate::project_actions::set_permission(tmp.path(), &source, true).unwrap();
+        let linked = crate::worktrees::create_worktree(&repo, "linked", &tmp.path().join(".hisyocode")).unwrap();
+        let (new, _, _, report) = prepare_worktree_with_setup_in(tmp.path(), &Location::Native, &linked, "task", Some("from-linked".into()), None).unwrap();
+        assert!(report.unwrap().copied_files.contains(&PathBuf::from("included.txt")));
+        assert_eq!(std::fs::read_to_string(new.join("included.txt")).unwrap(), "included");
+        assert!(new.join("main-action-ran").exists());
+    }
+
+    fn monorepo(home: &Path) -> (PathBuf, PathBuf) {
+        let repo = home.join("repo");
+        let sub = repo.join("packages/app");
+        std::fs::create_dir_all(&sub).unwrap();
+        let git = |args: &[&str]| crate::sys::cmd("git").args(["-C", repo.to_str().unwrap()]).args(args).output().unwrap();
+        assert!(git(&["init", "-q", "-b", "main"]).status.success());
+        assert!(git(&["config", "user.name", "Test"]).status.success()); assert!(git(&["config", "user.email", "test@example.org"]).status.success());
+        std::fs::write(sub.join("tracked"), "tracked").unwrap(); assert!(git(&["add", "."]).status.success()); assert!(git(&["commit", "-qm", "init"]).status.success());
+        (repo, sub)
+    }
+
+    #[test]
+    fn setup_from_monorepo_subfolder_uses_its_action_and_permission_and_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_, sub) = monorepo(tmp.path());
+        let action = crate::project_actions::add(&sub, "sub-action", "sh", vec!["-c".into(), "pwd > action-cwd".into()]).unwrap();
+        crate::project_actions::set_when(&sub, &action.id, Some("worktree")).unwrap();
+        let source = ProjectDirectory::new(&sub, Location::Native).unwrap(); crate::project_actions::set_permission(tmp.path(), &source, true).unwrap();
+        let (new, _, _, _) = prepare_worktree_with_setup_in(tmp.path(), &Location::Native, &sub, "task", Some("from-subfolder".into()), None).unwrap();
+        let target = new.join("packages/app");
+        assert_eq!(std::fs::read_to_string(target.join("action-cwd")).unwrap().trim(), target.to_string_lossy());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn setup_through_repo_and_subfolder_symlinks_copies_includes_and_runs_action() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, sub) = monorepo(tmp.path());
+        let repo_link = tmp.path().join("repo-link");
+        let sub_link = tmp.path().join("sub-link");
+        symlink(&repo, &repo_link).unwrap();
+        symlink(&sub, &sub_link).unwrap();
+        std::fs::write(repo.join(".worktreeinclude"), "root-only.txt\n").unwrap();
+        std::fs::write(repo.join("root-only.txt"), "root").unwrap();
+        std::fs::write(sub.join(".worktreeinclude"), "sub-only.txt\n").unwrap();
+        std::fs::write(sub.join("sub-only.txt"), "subfolder").unwrap();
+        let action = crate::project_actions::add(&sub, "sub-action", "sh", vec!["-c".into(), "cat sub-only.txt > action-ran".into()]).unwrap();
+        crate::project_actions::set_when(&sub, &action.id, Some("worktree")).unwrap();
+        let source = ProjectDirectory::new(&sub, Location::Native).unwrap();
+        crate::project_actions::set_permission(tmp.path(), &source, true).unwrap();
+
+        for (cwd, branch) in [(repo_link.join("packages/app"), "via-repo"), (sub_link, "via-subfolder")] {
+            let (worktree, _, created, report) = prepare_worktree_with_setup_in(
+                tmp.path(), &Location::Native, &cwd, "task", Some(branch.into()), None,
+            ).unwrap();
+            assert!(created);
+            assert_eq!(report.unwrap().ran_actions.len(), 1);
+            assert_eq!(std::fs::read_to_string(worktree.join("root-only.txt")).unwrap(), "root");
+            let target = worktree.join("packages/app");
+            assert_eq!(std::fs::read_to_string(target.join("sub-only.txt")).unwrap(), "subfolder");
+            assert_eq!(std::fs::read_to_string(target.join("action-ran")).unwrap(), "subfolder");
+            assert!(!worktree.join("sub-only.txt").exists());
+        }
+    }
+
+    #[test]
+    fn delegate_detailed_in_returns_worktree_setup_failure_with_log() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, _) = monorepo(tmp.path());
+        let action = crate::project_actions::add(&repo, "fail setup", "sh", vec!["-c".into(), "echo setup-broken >&2; exit 7".into()]).unwrap();
+        crate::project_actions::set_when(&repo, &action.id, Some("worktree")).unwrap();
+        let source = ProjectDirectory::new(&repo, Location::Native).unwrap();
+        crate::project_actions::set_permission(tmp.path(), &source, true).unwrap();
+        let adapter = Arc::new(super::super::FakeAdapter::new(super::super::FakeScript::new("fake")));
+        let sup = Supervisor::new(vec![adapter]);
+        let parent = start_parent(&sup);
+        let error = delegate_detailed_in(tmp.path(), &sup, DelegateRequest {
+            parent, provider: ProviderId("fake".into()), task: "task".into(), model: None,
+            location: Location::Native, cwd: repo, worktree: Some(WorktreeChoice { branch: Some("fail-setup".into()) }),
+        }).unwrap_err();
+        let DelegateError::WorktreeSetup(failure) = error else { panic!("unexpected error: {error:?}") };
+        assert_eq!(failure.exit_code, Some(7));
+        assert!(!failure.worktree_path.exists());
+        let log = failure.log_path.unwrap();
+        assert!(log.starts_with(tmp.path().join(".hisyocode/worktree-setup")));
+        assert!(std::fs::read_to_string(log).unwrap().contains("stderr:\nsetup-broken"));
+        assert_eq!(sup.list().len(), 1);
     }
 
     #[test]

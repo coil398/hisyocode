@@ -61,8 +61,14 @@ pub(super) struct FreshThread {
 struct FreshLaunchRequest {
     provider: ProviderId,
     params: StartParams,
-    worktree: Option<(hisyocode_core::terminal::ProjectDirectory, Option<String>, Option<String>)>,
+    worktree: Option<FreshWorktree>,
     started: bool,
+}
+
+#[derive(Clone)]
+enum FreshWorktree {
+    Create { project: hisyocode_core::terminal::ProjectDirectory, branch: Option<String>, base: Option<String> },
+    RetrySetup { source: hisyocode_core::terminal::ProjectDirectory, main_repo: hisyocode_core::terminal::ProjectDirectory, worktree_root: hisyocode_core::terminal::ProjectDirectory, action_target: hisyocode_core::terminal::ProjectDirectory },
 }
 
 pub(super) struct FreshLaunch {
@@ -76,6 +82,7 @@ enum FreshLaunchState {
     Sent,
     Failed {
         error: String,
+        setup_failure: Option<hisyocode_core::worktrees::WorktreeSetupFailure>,
         draft: Option<PromptStash>,
         request: Box<FreshLaunchRequest>,
     },
@@ -2440,7 +2447,7 @@ impl RootView {
             let project = self.terminal_project()?;
             let branch = self.new_thread.worktree_branch.clone();
             let base = self.new_thread.worktree_base.clone();
-            Some((project, branch, base))
+            Some(FreshWorktree::Create { project, branch, base })
         } else {
             None
         };
@@ -2507,20 +2514,33 @@ impl RootView {
             ..TurnOptions::default()
         };
         let client = self.live.client();
+        let home = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
         let job = move || -> Result<RemoteCompletion, String> {
             let result = (|| {
-                if let Some((project, branch, base)) = &request.worktree {
-                    request.params.cwd = hisyocode_core::agent::delegate::prepare_worktree(
-                        &project.location, &project.cwd, &draft.draft, branch.clone(), base.as_deref(),
-                    )?.0;
-                    request.worktree = None;
+                if let Some(worktree) = request.worktree.clone() {
+                    match worktree {
+                        FreshWorktree::Create { project, branch, base } => match hisyocode_core::agent::delegate::prepare_worktree_with_setup_in(&home, &project.location, &project.cwd, &draft.draft, branch, base.as_deref()) {
+                            Ok((dir, _, _, _)) => { request.params.cwd = dir; request.worktree = None; }
+                            Err(hisyocode_core::agent::delegate::WorktreePrepareError::Setup(failure)) => {
+                                request.params.cwd = failure.worktree_path.clone();
+                                let source = hisyocode_core::terminal::ProjectDirectory::new(&failure.source_cwd, project.location.clone()).ok();
+                                request.worktree = hisyocode_core::terminal::ProjectDirectory::new(&failure.worktree_path, project.location.clone()).ok().and_then(|worktree_root| source.and_then(|source| hisyocode_core::terminal::ProjectDirectory::new(&failure.action_cwd, project.location.clone()).ok().and_then(|action_target| hisyocode_core::terminal::ProjectDirectory::new(&failure.main_repo_cwd, project.location.clone()).ok().map(|main_repo| FreshWorktree::RetrySetup { source, main_repo, worktree_root, action_target }))));
+                                let error = failure.summary.clone(); return Err((error, Some(failure)));
+                            }
+                            Err(hisyocode_core::agent::delegate::WorktreePrepareError::Create(error)) => return Err((error, None)),
+                        },
+                        FreshWorktree::RetrySetup { source, main_repo, worktree_root, action_target } => match hisyocode_core::worktrees::run_worktree_setup_with_roots(&home, &source, &main_repo, &worktree_root, &action_target) {
+                            Ok(_) => { request.params.cwd = worktree_root.cwd.clone(); request.worktree = None; }
+                            Err(failure) => { let error = failure.summary.clone(); request.worktree = Some(FreshWorktree::RetrySetup { source, main_repo, worktree_root, action_target }); return Err((error, Some(failure))); }
+                        },
+                    }
                 }
                 if !request.started {
                     supervisor.start_reserved(&request.provider, request.params.clone(), id.clone())
-                        .map_err(|error| error.to_string())?;
+                        .map_err(|error| (error.to_string(), None))?;
                     request.started = true;
                 }
-                LivePanel::send_input_with_options(client.as_ref(), &id, &text, &images, &options)
+                LivePanel::send_input_with_options(client.as_ref(), &id, &text, &images, &options).map_err(|error| (error, None))
             })();
             hisyocode_core::dlog::kv("agent.fresh.launch", &[
                 ("thread", &id.0), ("provider", &request.provider.0),
@@ -2529,10 +2549,11 @@ impl RootView {
             Ok(Box::new(move |root| {
                 let selected = root.displayed_key().as_ref() == Some(&key);
                 let launch = root.fresh_launches.get_mut(&key).unwrap();
-                if let Err(error) = result {
+                if let Err((error, setup_failure)) = result {
                     hisyocode_core::dlog::err("agent.fresh.launch", &format!("thread={} {error}", id.0));
                     root.fill.announce(hisyocode_core::announce::error(&error));
-                    launch.state = FreshLaunchState::Failed { error, draft: Some(draft), request: Box::new(request) };
+                    if let Some(failure) = &setup_failure { root.last_worktree_setup_failure = Some(failure.clone()); }
+                    launch.state = FreshLaunchState::Failed { error, setup_failure, draft: Some(draft), request: Box::new(request) };
                     root.remove_pending_prompt(&key, pending);
                     if selected {
                         root.restore_failed_fresh_draft(&key);
@@ -2588,16 +2609,21 @@ impl RootView {
         }
     }
 
-    pub(super) fn render_fresh_launch_status(&self) -> Option<gpui::Stateful<gpui::Div>> {
+    pub(super) fn render_fresh_launch_status(&self, cx: &mut Context<Self>) -> Option<gpui::Stateful<gpui::Div>> {
         let launch = self.fresh_launches.get(&self.displayed_key()?)?;
         let theme = Theme::current();
         match &launch.state {
             FreshLaunchState::Starting => Some(div().id("fresh-starting")
                 .debug_selector(|| "fresh-starting".into()).py_1()
                 .text_size(crate::theme::TEXT_XS).text_color(rgb(theme.fg[1])).child("開始中…")),
-            FreshLaunchState::Failed { error, .. } => Some(crate::ui::error_banner_shell(theme)
-                .id("fresh-start-error").debug_selector(|| "fresh-start-error".into())
-                .text_color(rgb(theme.danger)).child(error.clone())),
+            FreshLaunchState::Failed { error, setup_failure: Some(failure), .. } => {
+                let failure = std::sync::Arc::new(failure.clone());
+                Some(crate::ui::error_banner_shell(theme)
+                    .id("fresh-start-error").debug_selector(|| "fresh-start-error".into())
+                    .text_color(rgb(theme.danger)).child(error.clone()).child(crate::ui::compact_button("fresh-start-open-error", "原因を開く", crate::ui::ButtonVariant::Ghost, false, true, theme).debug_selector(|| "fresh-start-open-error".into()).on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| { root.last_error = root.open_worktree_setup_failure(&failure).err(); cx.notify(); }))))
+            },
+            FreshLaunchState::Failed { error, setup_failure: None, .. } => Some(crate::ui::error_banner_shell(theme)
+                .id("fresh-start-error").debug_selector(|| "fresh-start-error".into()).text_color(rgb(theme.danger)).child(error.clone())),
             FreshLaunchState::Sent => None,
         }
     }
@@ -2757,6 +2783,41 @@ mod tests {
     static CLAUDE_ACCOUNT_CHOICE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     use hisyocode_core::agent::FakeScript;
     use hisyocode_core::model_catalog::{ModelList, ModelState};
+
+    #[test]
+    fn worktree_setup_failure_can_be_retried_after_the_action_is_fixed() {
+        let repo = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git").args(args).current_dir(repo.path()).output().unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Test"]);
+        std::fs::write(repo.path().join("README"), "test").unwrap();
+        std::fs::write(repo.path().join(".env"), "secret").unwrap();
+        std::fs::write(repo.path().join(".worktreeinclude"), ".env\n").unwrap();
+        git(&["add", "README", ".worktreeinclude"]);
+        git(&["commit", "-qm", "initial"]);
+        let project = hisyocode_core::terminal::ProjectDirectory::new(repo.path(), hisyocode_core::agent::location::Location::Native).unwrap();
+        let action = hisyocode_core::project_actions::add(repo.path(), "準備", "sh", vec!["-c".into(), format!("test ! -f '{}/.fail'", repo.path().display())]).unwrap();
+        hisyocode_core::project_actions::set_when(repo.path(), &action.id, Some("worktree")).unwrap();
+        hisyocode_core::project_actions::set_permission(home.path(), &project, true).unwrap();
+        std::fs::write(repo.path().join(".fail"), "fail").unwrap();
+        let failure = hisyocode_core::agent::delegate::prepare_worktree_with_setup_in(
+            home.path(), &project.location, repo.path(), "retry", Some("retry".into()), None,
+        ).unwrap_err();
+        let hisyocode_core::agent::delegate::WorktreePrepareError::Setup(failure) = failure else { panic!("setup action should fail") };
+        let worktree = failure.worktree_path;
+        assert_eq!(std::fs::read_to_string(worktree.join(".env")).unwrap(), "secret");
+        std::fs::remove_file(repo.path().join(".fail")).unwrap();
+        let worktree_project = hisyocode_core::terminal::ProjectDirectory::new(&worktree, project.location.clone()).unwrap();
+        hisyocode_core::worktrees::run_worktree_setup(home.path(), &project, &worktree_project).unwrap();
+        assert_eq!(std::fs::read_to_string(worktree.join(".env")).unwrap(), "secret");
+        assert!(worktree.is_dir());
+        let _ = hisyocode_core::worktrees::remove_managed(&home.path().join(".hisyocode"), &worktree);
+    }
 
     #[test]
     fn dropped_images_files_and_folders_follow_provider_support() {
@@ -4341,7 +4402,7 @@ mod tests {
             super::refresh::wait_agent_jobs(root);
             assert!(root.queue.list(&key).is_empty());
             assert_eq!(root.displayed_key().as_ref(), Some(&key));
-            assert!(root.render_fresh_launch_status().is_none());
+            assert!(root.fresh_launches.get(&key).is_some_and(|launch| launch.sent()));
         });
         cx.update(crate::ui_diagnostics::draw_for_bounds);
         assert!(cx.debug_bounds("user-message-bubble").is_some());
