@@ -51,6 +51,29 @@ fn cli_home(home: &Path, location: &Location, provider: &str, name: Option<&str>
     }
 }
 
+/// Copy a Claude transcript into the project directory used by a fork in another cwd.
+pub fn copy_claude_conversation_to_cwd(
+    home: &Path, location: &Location, account_profile: Option<&str>, source_cwd: &Path,
+    target_cwd: &Path, native_id: &str,
+) -> Result<(), String> {
+    if source_cwd == target_cwd { return Ok(()); }
+    let cli = cli_home(home, location, "claude", account_profile)?;
+    let projects = cli.join("projects");
+    let source_raw = location::location_cwd(&source_cwd.to_string_lossy(), location, HostOs::current()).ok();
+    let file = crate::agent::claude::transcript_path(&projects, source_raw.as_deref(), native_id)
+        .ok_or("Claude の会話ファイルが見つかりません")?;
+    let target_raw = location::location_cwd(&target_cwd.to_string_lossy(), location, HostOs::current())
+        .map_err(|err| err.to_string())?;
+    let project = crate::agent::claude::encode_project_dir(&target_raw);
+    let folder = projects.join(project);
+    let mut plan = Vec::new();
+    plan_copy_with_conflict(&file, &folder.join(format!("{native_id}.jsonl")), &mut plan, "写し先に別の会話の記録があります")?;
+    let side = file.with_extension("");
+    if side.is_dir() { plan_copy_with_conflict(&side, &folder.join(native_id), &mut plan, "写し先に別の会話の記録があります")?; }
+    for (from, to) in plan { copy_file(&from, &to).map_err(|err| format!("会話の記録を写せません ({err})"))?; }
+    Ok(())
+}
+
 pub(crate) fn copy_between(
     provider: &str,
     source: &Path,
@@ -153,12 +176,16 @@ fn head(path: &Path) -> io::Result<String> {
 
 /// Check every file before writing anything.
 fn plan_copy(source: &Path, target: &Path, plan: &mut Vec<(PathBuf, PathBuf)>) -> Result<(), String> {
+    plan_copy_with_conflict(source, target, plan, "写し先のアカウントに別の会話の記録があります")
+}
+
+fn plan_copy_with_conflict(source: &Path, target: &Path, plan: &mut Vec<(PathBuf, PathBuf)>, conflict: &str) -> Result<(), String> {
     let unreadable = |err: io::Error| format!("会話の記録を読めません ({err})");
     let metadata = fs::symlink_metadata(source).map_err(unreadable)?;
     if metadata.is_dir() {
         for entry in fs::read_dir(source).map_err(unreadable)? {
             let entry = entry.map_err(unreadable)?;
-            plan_copy(&entry.path(), &target.join(entry.file_name()), plan)?;
+            plan_copy_with_conflict(&entry.path(), &target.join(entry.file_name()), plan, conflict)?;
         }
         return Ok(());
     }
@@ -174,7 +201,7 @@ fn plan_copy(source: &Path, target: &Path, plan: &mut Vec<(PathBuf, PathBuf)>) -
                 plan.push((source.to_owned(), target.to_owned()));
             }
         }
-        Ok(_) => return Err("写し先のアカウントに別の会話の記録があります".into()),
+        Ok(_) => return Err(conflict.into()),
     }
     Ok(())
 }
@@ -262,6 +289,21 @@ mod tests {
         let missing = Conversation { native_id: "00000000-0000-0000-0000-000000000000", ..conversation };
         assert_eq!(copy_conversation(home, &missing, None, Some("work")).unwrap_err(), "Claude の会話ファイルが見つかりません");
         assert!(copy_conversation(home, &conversation, None, Some("missing")).is_err());
+    }
+
+    #[test]
+    fn claude_conversation_copies_to_worktree_project_and_keeps_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let source = home.join(".claude/projects/-work-app");
+        write(&source.join(format!("{ID}.jsonl")), "conversation\n");
+        write(&source.join(ID).join("subagents/agent.jsonl"), "side\n");
+        copy_claude_conversation_to_cwd(home, &Location::Native, None,
+            Path::new("/work/app"), Path::new("/work/app-wt"), ID).unwrap();
+        let target = home.join(".claude/projects/-work-app-wt");
+        assert_eq!(fs::read_to_string(target.join(format!("{ID}.jsonl"))).unwrap(), "conversation\n");
+        assert_eq!(fs::read_to_string(target.join(ID).join("subagents/agent.jsonl")).unwrap(), "side\n");
+        assert_eq!(fs::read_to_string(source.join(format!("{ID}.jsonl"))).unwrap(), "conversation\n");
     }
 
     #[test]

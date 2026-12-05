@@ -55,7 +55,7 @@ pub fn parse_slash(text: &str) -> Option<SlashOp> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppSlash {
-    Mcp, Model, Status, Hooks, Permissions, Resume, New, Diff, Rename, Exit, Help, Usage,
+    Mcp, Model, Status, Hooks, Permissions, Resume, New, Diff, Rename, Exit, Help, Usage, Fork,
 }
 
 pub const APP_SLASH_COMMANDS: &[(&str, &str, AppSlash)] = &[
@@ -67,6 +67,7 @@ pub const APP_SLASH_COMMANDS: &[(&str, &str, AppSlash)] = &[
     ("approvals", "承認方法を選択", AppSlash::Permissions),
     ("resume", "スレッドを検索", AppSlash::Resume),
     ("new", "新規スレッドを開く", AppSlash::New),
+    ("fork", "会話をフォーク", AppSlash::Fork),
     ("diff", "差分を表示", AppSlash::Diff),
     ("rename", "会話名を変更", AppSlash::Rename),
     ("exit", "セッションを終了", AppSlash::Exit),
@@ -99,7 +100,7 @@ pub fn app_slash<'a>(
     {
         return AppSlashRoute::Provider;
     }
-    if !has_thread && matches!(action, AppSlash::Status | AppSlash::Rename | AppSlash::Exit | AppSlash::Diff) {
+    if !has_thread && matches!(action, AppSlash::Status | AppSlash::Rename | AppSlash::Exit | AppSlash::Diff | AppSlash::Fork) {
         return AppSlashRoute::NeedsThread;
     }
     AppSlashRoute::App(action, args)
@@ -191,7 +192,11 @@ mod tests {
         assert_eq!(app_slash("/model sonnet", Some("claude"), &[], true), Provider);
         assert_eq!(app_slash("/model sonnet", Some("codex"), &[], true), App(AppSlash::Model, "sonnet"));
         assert_eq!(app_slash("/rename 新しい 名前", Some("codex"), &[], true), App(AppSlash::Rename, "新しい 名前"));
-        for command in ["/status", "/rename", "/exit", "/diff"] {
+        assert_eq!(app_slash("/fork", Some("codex"), &[], false), NeedsThread);
+        assert_eq!(app_slash("/fork", Some("codex"), &[], true), App(AppSlash::Fork, ""));
+        assert_eq!(app_slash("/fork worktree feature", Some("codex"), &[], true), App(AppSlash::Fork, "worktree feature"));
+        assert_eq!(app_slash("/fork", Some("codex"), &[super::super::SlashCommand { name: "/fork".into(), description: String::new() }], true), Provider);
+        for command in ["/status", "/rename", "/exit", "/diff", "/fork"] {
             assert_eq!(app_slash(command, Some("codex"), &[], false), NeedsThread);
         }
         for command in ["/compact", "/clear", "/goal", "/context"] {

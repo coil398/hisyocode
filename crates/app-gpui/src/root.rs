@@ -320,6 +320,7 @@ pub enum Focus {
     Side,
     SidebarFilter,
     ThreadRename,
+    ForkBranch,
 }
 
 impl Focus {
@@ -335,6 +336,7 @@ impl Focus {
             Self::Find => "find",
             Self::Side => "side",
             Self::SidebarFilter | Self::ThreadRename => "list",
+            Self::ForkBranch => "composer",
         }
     }
 }
@@ -509,6 +511,8 @@ impl TurnProgress {
 }
 
 pub struct RootView {
+    fork_dialog: Option<ForkDialog>,
+    fork_dialog_thread: Option<ThreadKey>,
     turn_spinner: Option<TurnSpinner>,
     live_durations: Option<live_duration::LiveDurations>,
     window_regions: Option<WindowRegions>,
@@ -701,6 +705,16 @@ pub struct RootView {
     pub last_rollback: Option<String>,
     pub last_compact: Option<String>,
     pub fill: crate::fill::FillState,
+}
+
+#[derive(Clone, Debug)]
+struct ForkDialog {
+    use_worktree: bool,
+    branch: String,
+    git_available: bool,
+    current_branch: Option<String>,
+    base_branch: Option<String>,
+    branches: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -900,6 +914,8 @@ impl RootView {
             composer.send_mode = "steer".into();
         }
         Self {
+            fork_dialog: None,
+            fork_dialog_thread: None,
             turn_spinner: None,
             live_durations: None,
             title: hisyocode_core::app_name().into(),
@@ -1180,6 +1196,13 @@ impl RootView {
 
     pub fn handle_key(&mut self, keystroke: &str) -> Result<(), String> {
         let normalized = keys::normalize(keystroke);
+        if self.fork_dialog.is_some() {
+            return match normalized.as_str() {
+                "escape" => { self.fork_dialog = None; self.fork_dialog_thread = None; self.focus_composer(); Ok(()) }
+                "enter" => self.confirm_fork_dialog(),
+                _ => Err("unbound".into()),
+            };
+        }
         if let Some(pending) = &self.pending_confirm {
             return match normalized.as_str() {
                 "enter" if !confirm_is_destructive(&pending.command) => self.dispatch("confirm"),
@@ -1919,6 +1942,8 @@ impl RootView {
             "thread.export" => self.export_thread(false),
             "thread.exportMessages" => self.export_thread(true),
             "thread.fork" => self.fork_thread(),
+            "thread.forkWorktree" => self.fork_thread_with_options(Some(thread_actions::ForkWorktreeOptions::default())),
+            "thread.forkChoose" => self.open_fork_dialog(),
             "thread.compact" => self.compact_thread(),
             "pr.review" => self.review_pull_request(),
             "pr.merge" => self.request_merge_pull_request(),
@@ -2183,7 +2208,7 @@ impl RootView {
                     return self.cycle_allowed_permission();
                 }
                 self.focus = match self.focus {
-                    Focus::Composer | Focus::Terminal | Focus::TerminalSearch | Focus::LoginTerminal | Focus::Settings | Focus::Find | Focus::Side | Focus::SidebarFilter | Focus::ThreadRename => Focus::List,
+                    Focus::Composer | Focus::Terminal | Focus::TerminalSearch | Focus::LoginTerminal | Focus::Settings | Focus::Find | Focus::Side | Focus::SidebarFilter | Focus::ThreadRename | Focus::ForkBranch => Focus::List,
                     Focus::List | Focus::Palette | Focus::Files | Focus::FileFilter | Focus::BrowserAddress | Focus::DeviceText | Focus::IssueSearch | Focus::GithubDraft | Focus::HermesPanel => Focus::Composer,
                 };
                 Ok(())
@@ -2557,6 +2582,11 @@ impl RootView {
     }
 
     pub fn select_key(&mut self, key: &ThreadKey) {
+        if self.fork_dialog.is_some() && self.fork_dialog_thread.as_ref().is_some_and(|thread| thread != key) {
+            self.fork_dialog = None;
+            self.fork_dialog_thread = None;
+            if self.focus == Focus::ForkBranch { self.focus = Focus::List; }
+        }
         if !self.history_navigating {
             self.record_thread_history(key);
         }
@@ -3186,7 +3216,7 @@ impl RootView {
             AppSlashRoute::App(action, args) => (action, args.to_owned()),
         };
         Some(self.composer.take_sent().and_then(|_| {
-            if self.empty_composer() && action != AppSlash::New {
+            if self.empty_composer() && !matches!(action, AppSlash::New | AppSlash::Fork) {
                 self.open_new_thread()?;
             }
             match action {
@@ -3202,6 +3232,11 @@ impl RootView {
                 }
                 AppSlash::Resume => self.dispatch_inner("palette.searchThreads"),
                 AppSlash::New => self.dispatch_inner("thread.new"),
+                AppSlash::Fork if args.is_empty() => self.open_fork_dialog(),
+                AppSlash::Fork if args == "here" || args == "local" => self.fork_thread(),
+                AppSlash::Fork if args == "worktree" => self.fork_thread_with_options(Some(thread_actions::ForkWorktreeOptions::default())),
+                AppSlash::Fork if args.starts_with("worktree ") => self.fork_thread_with_options(Some(thread_actions::ForkWorktreeOptions { branch: Some(args[9..].trim().to_owned()).filter(|s| !s.is_empty()), base: None })),
+                AppSlash::Fork => Err("「/fork」または「/fork worktree [ブランチ名]」を入力してください".into()),
                 AppSlash::Rename if args.is_empty() && self.remote_selected.is_some() => {
                     self.dispatch_inner("palette.open")?;
                     self.palette.argument = crate::palette::argument_prompt("thread.rename");
@@ -3214,6 +3249,66 @@ impl RootView {
                 AppSlash::Usage => self.dispatch_inner("usage.open"),
             }
         }))
+    }
+
+    fn open_fork_dialog(&mut self) -> Result<(), String> {
+        if self.remote_selected.is_some() || self.displaying_hermes() || self.displaying_web_plugin() {
+            return Err("ローカルの会話を選んでください".into());
+        }
+        let session = self.list.selected_snapshot().ok_or("会話を選んでください")?;
+        if session.id.0.starts_with('@') || session.id.0.starts_with("hermes:") {
+            return Err("ローカルの会話を選んでください".into());
+        }
+        let cwd = session.cwd.as_deref().ok_or("作業フォルダがありません")?;
+        let location = session.location.clone().unwrap_or_default();
+        let project = hisyocode_core::terminal::ProjectDirectory::new(cwd, location)?;
+        let branches = self.project_git.branches.as_ref().filter(|branches| branches.root == project.cwd)
+            .map(|branches| (branches.has_head, branches.current.clone(), branches.local.clone()))
+            .or_else(|| hisyocode_core::project_git::branches(&project).ok().flatten()
+                .map(|branches| (branches.has_head, branches.current, branches.local)));
+        let (git_available, current_branch, branch_names) = branches
+            .unwrap_or_else(|| (false, None, Vec::new()));
+        self.fork_dialog = Some(ForkDialog {
+            use_worktree: git_available,
+            branch: String::new(),
+            git_available,
+            base_branch: current_branch.clone(),
+            current_branch,
+            branches: branch_names,
+        });
+        self.fork_dialog_thread = self.displayed_key();
+        self.focus = if git_available { Focus::ForkBranch } else { Focus::Composer };
+        Ok(())
+    }
+
+    fn confirm_fork_dialog(&mut self) -> Result<(), String> {
+        let dialog = self.fork_dialog.take().ok_or("フォーク先を選んでください")?;
+        self.focus_composer();
+        let target = self.fork_dialog_thread.take();
+        if target.as_ref().is_some_and(|thread| self.displayed_key().as_ref() != Some(thread)) { return Ok(()); }
+        let options = Self::fork_worktree_options(&dialog);
+        self.fork_thread_with_options(options)
+    }
+
+    fn fork_worktree_options(dialog: &ForkDialog) -> Option<thread_actions::ForkWorktreeOptions> {
+        dialog.use_worktree.then(|| thread_actions::ForkWorktreeOptions {
+            branch: (!dialog.branch.trim().is_empty()).then(|| dialog.branch.trim().to_owned()),
+            base: dialog.base_branch.as_ref().map(|name| format!("refs/heads/{name}")),
+        })
+    }
+
+    fn set_fork_location(&mut self, use_worktree: bool) {
+        if let Some(dialog) = &mut self.fork_dialog {
+            dialog.use_worktree = use_worktree && dialog.git_available;
+        }
+    }
+
+    fn set_fork_base(&mut self, branch: String) {
+        if let Some(dialog) = &mut self.fork_dialog {
+            if dialog.branches.iter().any(|name| name == &branch) {
+                dialog.base_branch = Some(branch);
+            }
+        }
     }
 
     fn send_composer(&mut self) -> Result<(), String> {
@@ -4147,6 +4242,9 @@ impl RootView {
     }
 
     fn select_remote(&mut self, remote_id: String, thread: ThreadId) {
+        self.fork_dialog = None;
+        self.fork_dialog_thread = None;
+        if self.focus == Focus::ForkBranch { self.focus = Focus::List; }
         self.claim_thread_draft();
         self.reopen_unread_item();
         if self.remote_selected.as_ref().is_none_or(|(id, selected)| *id != remote_id || *selected != thread) {
@@ -10443,6 +10541,7 @@ impl Render for RootView {
             .child(self.render_workspace_editor(window, cx))
             .child(self.render_sidebar_context(window, cx))
             .child(self.render_confirm(cx))
+            .child(self.render_fork_dialog(cx))
             .when(self.palette.open, |parent| {
                 self.palette.queue_send_action = Some(self.selected_queue_item().ok()
                     .and_then(|item| self.queue_send_plan(item).ok())
@@ -10484,6 +10583,50 @@ fn confirm_is_destructive(command: &str) -> bool {
 }
 
 impl RootView {
+    fn render_fork_dialog(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::current();
+        if let Some(dialog) = &self.fork_dialog {
+            let location_tabs = crate::ui::segment_control("fork-location", theme);
+            div().id("fork-dialog").absolute().inset_0().flex().items_center().justify_center()
+                .child(crate::ui::scrim("fork-dialog-scrim", theme).absolute().inset_0().occlude()
+                    .on_mouse_down(gpui::MouseButton::Left, cx.listener(|root, _, _, cx| { root.fork_dialog = None; root.fork_dialog_thread = None; root.focus_composer(); cx.notify(); })))
+                .child(crate::ui::modal_surface(theme).id("fork-dialog-body").w(crate::theme::SHEET_W)
+                    .rounded(crate::theme::R_LG).p(crate::theme::SP_4).gap_3()
+                    .on_mouse_down(gpui::MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()))
+                    .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.stop_propagation()))
+                    .child(div().text_size(crate::theme::TEXT_BASE).font_weight(gpui::FontWeight::SEMIBOLD).child("会話をフォーク"))
+                    .child(location_tabs.row([
+                        location_tabs.item("fork-here", "この場所で", !dialog.use_worktree, true)
+                            .on_click(cx.listener(|root, _: &ClickEvent, _, cx| { root.set_fork_location(false); cx.notify(); })),
+                        location_tabs.item("fork-worktree", "新しい worktree", dialog.use_worktree, dialog.git_available)
+                            .on_click(cx.listener(|root, _: &ClickEvent, _, cx| { root.set_fork_location(true); cx.notify(); })),
+                    ]))
+                    .when(dialog.use_worktree, |body| body
+                        .child(input_field(&self.text_input, InputField::ForkBranch, &dialog.branch, "空欄なら自動で付けます", cx))
+                        .child(div().flex().items_center().gap_1().child(format!("起点ブランチ（現在: {}）", dialog.current_branch.as_deref().unwrap_or("不明")))
+                            .children(dialog.branches.iter().enumerate().map(|(index, name)| {
+                                let selected = dialog.base_branch.as_deref() == Some(name.as_str());
+                                let name_for_click = name.clone();
+                                crate::ui::button_shell(("fork-base", index),
+                                    if selected { crate::ui::ButtonVariant::Secondary } else { crate::ui::ButtonVariant::Ghost },
+                                    false, true, theme)
+                                    .child(name.clone())
+                                    .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                                        root.set_fork_base(name_for_click.clone());
+                                        cx.notify();
+                                    }))
+                            }))))
+                    .child(div().flex().justify_end().gap_2().mt_2()
+                        .child(crate::ui::button_shell("fork-cancel", crate::ui::ButtonVariant::Ghost, false, true, theme)
+                            .child("キャンセル").on_click(cx.listener(|root, _: &ClickEvent, _, cx| { root.fork_dialog = None; root.fork_dialog_thread = None; root.focus_composer(); cx.notify(); })))
+                        .child(crate::ui::button_shell("fork-confirm", crate::ui::ButtonVariant::Primary, false, true, theme)
+                            .child("フォーク").on_click(cx.listener(|root, _: &ClickEvent, _, cx| { root.last_error = root.confirm_fork_dialog().err(); cx.notify(); }))))
+                )
+        } else {
+            div().id("fork-dialog-empty")
+        }
+    }
+
     fn render_confirm(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::current();
         if let Some(pending) = &self.pending_confirm {

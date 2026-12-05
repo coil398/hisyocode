@@ -382,6 +382,7 @@ pub(crate) enum InputField {
     GithubDraft(&'static str),
     SidebarFilter,
     ThreadRename,
+    ForkBranch,
     Side,
     Terminal,
     TerminalSearch,
@@ -1413,7 +1414,11 @@ fn input_field_with_id(
 
 impl RootView {
     pub(super) fn input_target(&self) -> Option<InputField> {
-        if self.palette.open {
+        if self.fork_dialog.as_ref().is_some_and(|dialog| dialog.use_worktree) {
+            Some(InputField::ForkBranch)
+        } else if self.fork_dialog.is_some() {
+            None
+        } else if self.palette.open {
             Some(InputField::Palette)
         } else if self.settings.open {
             if self.focus == Focus::LoginTerminal && self.active_login_terminal_ref().is_some() {
@@ -1717,6 +1722,7 @@ impl RootView {
             InputField::GithubDraft(key) => self.github.draft(key),
             InputField::SidebarFilter => &self.sidebar_filter.text,
             InputField::ThreadRename => self.thread_rename.as_ref().map_or("", |rename| rename.text.as_str()),
+            InputField::ForkBranch => self.fork_dialog.as_ref().map_or("", |dialog| dialog.branch.as_str()),
             InputField::TerminalSearch => self.project_terminals.search.as_ref().map_or("", |search| search.query.as_str()),
             InputField::Side => &self.side.draft,
             InputField::BrowserAddress => &self.right_panel.address,
@@ -1974,6 +1980,9 @@ impl RootView {
                     rename.text = text;
                 }
             }
+            InputField::ForkBranch => {
+                if let Some(dialog) = &mut self.fork_dialog { dialog.branch = text; }
+            }
             InputField::TerminalSearch => self.set_terminal_search_query(text),
             InputField::Side => self.side.draft = text,
             InputField::Folder | InputField::Model => self.set_picker_query(text),
@@ -2027,6 +2036,7 @@ impl RootView {
             InputField::GithubDraft(key) => self.focus_github_draft(key),
             InputField::SidebarFilter => self.focus = Focus::SidebarFilter,
             InputField::ThreadRename => self.focus = Focus::ThreadRename,
+            InputField::ForkBranch => self.focus = Focus::ForkBranch,
             InputField::TerminalSearch => self.focus = Focus::TerminalSearch,
             InputField::Side => self.focus = Focus::Side,
             InputField::BrowserAddress => self.focus = Focus::BrowserAddress,
@@ -3595,6 +3605,7 @@ mod tests {
             InputField::Palette,
             InputField::Find,
             InputField::Model,
+            InputField::ForkBranch,
             InputField::Folder,
         ] {
             cx.update(|window, cx| {
@@ -3608,6 +3619,15 @@ mod tests {
                             root.new_thread.cwd = "/existing".into();
                             root.open_folder_picker();
                         }
+                        InputField::ForkBranch => {
+                            root.fork_dialog = Some(super::super::ForkDialog {
+                                use_worktree: true, branch: String::new(), git_available: true,
+                                current_branch: Some("main".into()), base_branch: Some("main".into()),
+                                branches: vec!["main".into()],
+                            });
+                            root.focus = Focus::ForkBranch;
+                            root.ensure_focus(cx).focus(window);
+                        }
                         _ => unreachable!(),
                     }
                     cx.notify();
@@ -3619,6 +3639,9 @@ mod tests {
                 assert_eq!(root.committed_input(field), "x");
                 assert!(root.composer.draft.is_empty());
             });
+            if field == InputField::ForkBranch {
+                view.update(cx, |root, _| root.fork_dialog = None);
+            }
         }
         let mut input = ElementInputHandler::new(Bounds::default(), view.clone());
         cx.update(|window, cx| {

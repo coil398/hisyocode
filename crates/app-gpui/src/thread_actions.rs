@@ -23,6 +23,21 @@ use super::{PendingConfirm, RootView, SidebarContext, Theme, keys};
 
 type MenuAction = (&'static str, &'static str);
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct ForkWorktreeOptions {
+    pub branch: Option<String>,
+    pub base: Option<String>,
+}
+
+fn cleanup_fork_worktree(location: &Location, path: &Path, base: &Path) -> Result<(), String> {
+    if matches!(location, Location::Wsl { .. }) {
+        let project = hisyocode_core::terminal::ProjectDirectory { cwd: path.to_owned(), location: location.clone() };
+        hisyocode_core::agent::delegate::remove_child_worktree(&project)
+    } else {
+        hisyocode_core::worktrees::remove_managed(base, path).map_err(|error| error.to_string())
+    }
+}
+
 const MENU_WIDTH: Pixels = px(252.);
 const SUBMENU_GAP: Pixels = px(4.);
 
@@ -84,6 +99,7 @@ impl RootView {
                 ("thread.settle", "完了にする")
             });
             menu.primary.push(("thread.fork", "会話をフォーク"));
+            menu.primary.push(("thread.forkWorktree", "新しい worktree でフォーク"));
             if self.marked.len() > 1 && self.marked.contains(key) {
                 menu.other.push(("thread.settleRange", "選択を完了にする"));
             }
@@ -636,8 +652,20 @@ impl RootView {
     }
 
     pub(super) fn fork_thread(&mut self) -> Result<(), String> {
+        self.fork_thread_with_options(None)
+    }
+
+    pub(super) fn fork_thread_with_options(&mut self, worktree: Option<ForkWorktreeOptions>) -> Result<(), String> {
         let project = self.terminal_project()?;
         let session = self.list.selected_snapshot().ok_or("未選択")?;
+        if worktree.is_some() {
+            let cwd = session.cwd.as_deref().ok_or("作業フォルダがありません")?;
+            let location = session.location.clone().unwrap_or_else(|| project.location.clone());
+            let source = hisyocode_core::terminal::ProjectDirectory::new(cwd, location)?;
+            if !hisyocode_core::project_git::branches(&source)?.is_some_and(|branches| branches.has_head) {
+                return Err("Git リポジトリがありません".into());
+            }
+        }
         let provider = session_provider(&session);
         let home = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
         let history_home = self.owned_history_target(&session).map(std::path::Path::to_owned);
@@ -666,12 +694,33 @@ impl RootView {
             let account_profile = supervisor.as_ref().and_then(|sup| sup.start_meta(&ThreadId(parent.clone())))
                 .and_then(|(_, params, _)| params.account_profile)
                 .or_else(|| saved.as_ref().and_then(|meta| meta.account_profile.clone()));
+            if caps.fork && native_id.is_none() {
+                return Err("会話 ID がありません".into());
+            }
             let model = session.model.model.clone();
-            let path = session.cwd.clone().unwrap_or(project.cwd);
+            let source_cwd = session.cwd.clone().unwrap_or(project.cwd);
             let location = live.map(|info| info.location)
                 .or_else(|| saved.and_then(|meta| meta.location))
                 .or_else(|| session.location.clone())
                 .unwrap_or(project.location);
+            let (worktree_path, worktree_created) = if let Some(options) = worktree {
+                let (path, _, created) = hisyocode_core::agent::delegate::prepare_worktree_in_checked(
+                    &home.join(".hisyocode"), &location, &source_cwd, &title, options.branch, options.base.as_deref(),
+                )?;
+                (Some(path), created)
+            } else { (None, false) };
+            let path = worktree_path.clone().unwrap_or(source_cwd.clone());
+            let cleanup_error = |error: String| {
+                if worktree_created {
+                    let Some(path) = &worktree_path else { return error; };
+                    if let Err(cleanup) = cleanup_fork_worktree(
+                        &location, path, &home.join(".hisyocode"),
+                    ) {
+                        return format!("{error}（worktree の後始末にも失敗しました: {cleanup}）");
+                    }
+                }
+                error
+            };
             let mut params = StartParams {
                 side_session: false,
                 account_profile: account_profile.clone(),
@@ -683,14 +732,44 @@ impl RootView {
                 super::session_list::load_thread(&home, &parent, supervisor.as_ref()));
             let plan = handoff::plan(full.as_ref().unwrap_or(&session), &provider.0, caps, Budget::default());
             let thread = if caps.fork {
-                params.fork_from_native_id = Some(native_id.ok_or("会話 ID がありません")?);
-                let supervisor = supervisor.as_ref().ok_or("会話をフォークできません")?;
-                let history = hisyocode_core::event_replay::fork_history(&home, &session)?;
-                supervisor.fork_owned(&provider, params, ThreadId(parent.clone()), title.clone(), history)
-                    .map_err(|error| error.to_string())?
+                let Some(native_id) = native_id else { return Err(cleanup_error("会話 ID がありません".into())); };
+                if worktree_path.is_some() && provider.0 == "claude" {
+                    let cli_home = if let Some(profile) = account_profile.as_deref() {
+                        match AccountHome::for_location(&home, &location).and_then(|accounts| accounts.resolve("claude", profile)) {
+                            Ok(paths) => paths.host,
+                            Err(error) => return Err(cleanup_error(error)),
+                        }
+                    } else {
+                        match hisyocode_core::provider_paths::ProviderPaths::resolve(&home, &location) {
+                            Ok(paths) => paths.claude().to_owned(),
+                            Err(error) => return Err(cleanup_error(error.to_string())),
+                        }
+                    };
+                    let transcript = hisyocode_core::agent::claude::transcript_path(
+                        &cli_home.join("projects"), Some(&source_cwd.to_string_lossy()), &native_id,
+                    );
+                    if transcript.is_some() {
+                        if let Err(error) = hisyocode_core::account_transfer::copy_claude_conversation_to_cwd(
+                            &home, &location, account_profile.as_deref(), &source_cwd, &path, &native_id,
+                        ) { return Err(cleanup_error(error)); }
+                    }
+                }
+                params.fork_from_native_id = Some(native_id);
+                let Some(supervisor) = supervisor.as_ref() else { return Err(cleanup_error("会話をフォークできません".into())); };
+                let history = match hisyocode_core::event_replay::fork_history(&home, &session) {
+                    Ok(history) => history,
+                    Err(error) => return Err(cleanup_error(error)),
+                };
+                match supervisor.fork_owned(&provider, params, ThreadId(parent.clone()), title.clone(), history) {
+                    Ok(thread) => thread,
+                    Err(error) => return Err(cleanup_error(error.to_string())),
+                }
             } else {
                 params.initial_prompt = plan.initial_prompt;
-                client.start(&provider, params)?
+                match client.start(&provider, params) {
+                    Ok(thread) => thread,
+                    Err(error) => return Err(cleanup_error(error)),
+                }
             };
             let native_session_id = supervisor.as_ref()
                 .and_then(|supervisor| supervisor.start_meta(&thread)).and_then(|(_, _, native)| native);
@@ -713,7 +792,10 @@ impl RootView {
             if !root.desktop_services {
                 root.live.refresh();
             }
-            let session = session.unwrap_or_else(|| root.provisional_session(&meta));
+            let mut session = session.unwrap_or_else(|| root.provisional_session(&meta));
+            if session.cwd.is_none() {
+                session.cwd = meta.cwd.as_deref().map(PathBuf::from);
+            }
             let key = ThreadKey::of(&session);
             if root.list.index_of(&key).is_none() {
                 root.provisional_owned.insert(meta.thread_id.clone(), meta);
@@ -843,7 +925,24 @@ fn session_provider(session: &hisyocode_core::session::Session) -> ProviderId {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::root::InputField;
     use hisyocode_core::session::TurnStatus;
+
+    fn git_repo() -> tempfile::TempDir {
+        let repo = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git").args(args).current_dir(repo.path()).output().unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Test"]);
+        std::fs::write(repo.path().join("README"), "test").unwrap();
+        git(&["add", "README"]);
+        git(&["commit", "-qm", "initial"]);
+        git(&["branch", "other"]);
+        repo
+    }
 
     #[test]
     fn markdown_export_keeps_attachments_and_tool_results_in_item_order() {
@@ -1112,7 +1211,7 @@ mod tests {
         let choices = root.thread_menu_items(&target);
         assert_eq!(choices.primary.iter().map(|item| item.0).collect::<Vec<_>>(), [
             "thread.markUnread", "thread.mute", "thread.rename", "thread.retitle", "thread.addLabel", "thread.pin", "thread.archive",
-            "thread.settle", "thread.fork", "thread.rollback", "thread.delete",
+            "thread.settle", "thread.fork", "thread.forkWorktree", "thread.rollback", "thread.delete",
         ]);
         root.run_thread_menu_action(&target, "thread.markUnread").unwrap();
         assert!(root.unread.thread(&target));
@@ -1152,5 +1251,157 @@ mod tests {
         assert_eq!(root.pending_confirm.take().unwrap().thread_keys, vec![target.clone()]);
         root.run_thread_menu_action(&target, "thread.delete").unwrap();
         assert!(matches!(root.sidebar.store.threads[&target].placement, Placement::Deleted { .. }));
+    }
+
+    #[test]
+    fn fork_dialog_reads_git_branches_and_handles_branch_input_and_escape() {
+        let repo = git_repo();
+        let mut row = super::super::tests::session("fork-dialog", "Test", TurnStatus::Completed);
+        row.cwd = Some(repo.path().to_owned());
+        row.location = Some(Location::Native);
+        let mut root = RootView::with_sessions(vec![row]);
+        root.list.select(0);
+        root.dispatch("thread.forkChoose").unwrap();
+        let dialog = root.fork_dialog.as_ref().unwrap();
+        assert!(dialog.git_available && dialog.use_worktree);
+        assert!(dialog.branches.contains(&"other".to_owned()));
+        root.insert_input(InputField::ForkBranch, "feature-test");
+        assert_eq!(root.fork_dialog.as_ref().unwrap().branch, "feature-test");
+        root.set_fork_location(false);
+        assert!(!root.fork_dialog.as_ref().unwrap().use_worktree);
+        root.set_fork_location(true);
+        assert!(root.fork_dialog.as_ref().unwrap().use_worktree);
+        root.set_fork_base("other".into());
+        assert_eq!(root.fork_dialog.as_ref().unwrap().base_branch.as_deref(), Some("other"));
+        assert_eq!(RootView::fork_worktree_options(root.fork_dialog.as_ref().unwrap()), Some(ForkWorktreeOptions {
+            branch: Some("feature-test".into()), base: Some("refs/heads/other".into()),
+        }));
+        root.handle_key("escape").unwrap();
+        assert!(root.fork_dialog.is_none());
+    }
+
+    #[test]
+    fn fork_dialog_and_worktree_action_handle_non_git_folder() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut row = super::super::tests::session("fork-nongit", "Test", TurnStatus::Completed);
+        row.cwd = Some(folder.path().to_owned());
+        row.location = Some(Location::Native);
+        let mut root = RootView::with_sessions(vec![row]);
+        root.list.select(0);
+        assert_eq!(root.dispatch("thread.forkWorktree"), Err("Git リポジトリがありません".into()));
+        root.open_fork_dialog().unwrap();
+        let dialog = root.fork_dialog.as_ref().unwrap();
+        assert!(!dialog.git_available);
+        assert!(!dialog.use_worktree);
+        assert!(root.confirm_fork_dialog().is_err());
+        assert!(root.fork_dialog.is_none());
+    }
+
+    #[test]
+    fn fork_dialog_closes_on_thread_switch_and_ignores_stale_confirmation() {
+        let repo = git_repo();
+        let mut first = super::super::tests::session("fork-first", "First", TurnStatus::Completed);
+        first.cwd = Some(repo.path().to_owned());
+        first.location = Some(Location::Native);
+        let mut second = super::super::tests::session("fork-second", "Second", TurnStatus::Completed);
+        second.cwd = Some(repo.path().to_owned());
+        second.location = Some(Location::Native);
+        let mut root = RootView::with_sessions(vec![first, second]);
+        root.list.select(0);
+        root.open_fork_dialog().unwrap();
+        root.select_key(&ThreadKey("codex/fork-second".into()));
+        assert!(root.fork_dialog.is_none());
+
+        root.list.select(0);
+        root.open_fork_dialog().unwrap();
+        root.list.select(1);
+        assert!(root.confirm_fork_dialog().is_ok());
+    }
+
+    #[test]
+    fn fork_worktree_failure_cleanup_removes_only_the_managed_path() {
+        let base = tempfile::tempdir().unwrap();
+        let worktree = base.path().join("worktrees/repo/fork");
+        std::fs::create_dir_all(&worktree).unwrap();
+        std::fs::write(worktree.join("partial"), "created").unwrap();
+        cleanup_fork_worktree(&Location::Native, &worktree, base.path()).unwrap();
+        assert!(!worktree.exists());
+        let outside = base.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        assert!(cleanup_fork_worktree(&Location::Native, &outside, base.path()).is_err());
+        assert!(outside.exists());
+    }
+
+    #[test]
+    fn fork_worktree_starts_in_new_worktree_and_keeps_parent_cwd() {
+        use hisyocode_core::agent::{FakeScript, ProviderId, StartParams};
+        use hisyocode_core::session::PermissionMode;
+        let repo = git_repo();
+        let home = tempfile::tempdir().unwrap();
+        let mut script = FakeScript::new("native-fork");
+        script.provider_id = Some("codex".into());
+        let live = crate::live::LivePanel::fake(script);
+        let parent = live.client().start(&ProviderId("codex".into()), StartParams {
+            side_session: false, account_profile: None, cwd: repo.path().to_owned(), additional_folders: Vec::new(),
+            model: None, permission_mode: PermissionMode::Supervised, initial_prompt: None, resume_native_id: None,
+            fork_from_native_id: None, service_tier: None, effort: None, location: Location::Native,
+        }).unwrap();
+        let mut live = live;
+        live.refresh();
+        let mut row = super::super::tests::session(&parent.0, "Parent", TurnStatus::Completed);
+        row.cwd = Some(repo.path().to_owned());
+        row.location = Some(Location::Native);
+        let mut root = RootView::with_sessions(vec![row]);
+        root.list.select(0);
+        root.term_base = Some(home.path().to_owned());
+        root.live = live;
+        root.dispatch("thread.forkWorktree").unwrap();
+        let fork = root.list.sessions.iter().find(|session| session.id.0 != parent.0).unwrap();
+        let cwd = fork.cwd.as_ref().unwrap();
+        assert_ne!(cwd, repo.path());
+        assert!(cwd.join("README").is_file());
+        assert_eq!(root.list.sessions.iter().find(|session| session.id.0 == parent.0).unwrap().cwd.as_deref(), Some(repo.path()));
+    }
+
+    #[test]
+    fn failed_fork_removes_the_worktree_created_for_that_attempt() {
+        let repo = git_repo();
+        let home = tempfile::tempdir().unwrap();
+        let mut row = super::super::tests::session("missing-parent", "Parent", TurnStatus::Completed);
+        row.cwd = Some(repo.path().to_owned());
+        row.location = Some(Location::Native);
+        let mut root = RootView::with_sessions(vec![row]);
+        root.list.select(0);
+        root.term_base = Some(home.path().to_owned());
+        root.live = crate::live::LivePanel::empty();
+        assert!(root.dispatch("thread.forkWorktree").is_err());
+        let managed = home.path().join(".hisyocode/worktrees");
+        assert!(!managed.exists() || std::fs::read_dir(managed).unwrap().all(|repo| {
+            std::fs::read_dir(repo.unwrap().path()).unwrap().next().is_none()
+        }));
+    }
+
+    #[test]
+    fn failed_fork_preserves_reused_worktree_and_untracked_files() {
+        let repo = git_repo();
+        let home = tempfile::tempdir().unwrap();
+        let base = home.path().join(".hisyocode");
+        let (worktree, _, created) = hisyocode_core::agent::delegate::prepare_worktree_in_checked(
+            &base, &Location::Native, repo.path(), "Parent", Some("already-there".into()), None,
+        ).unwrap();
+        assert!(created);
+        std::fs::write(worktree.join("keep.txt"), "keep").unwrap();
+        let mut row = super::super::tests::session("missing-parent", "Parent", TurnStatus::Completed);
+        row.cwd = Some(repo.path().to_owned());
+        row.location = Some(Location::Native);
+        let mut root = RootView::with_sessions(vec![row]);
+        root.list.select(0);
+        root.term_base = Some(home.path().to_owned());
+        root.live = crate::live::LivePanel::empty();
+        assert!(root.fork_thread_with_options(Some(ForkWorktreeOptions {
+            branch: Some("already-there".into()), base: None,
+        })).is_err());
+        assert!(worktree.is_dir());
+        assert_eq!(std::fs::read_to_string(worktree.join("keep.txt")).unwrap(), "keep");
     }
 }

@@ -773,12 +773,15 @@ fn last_effort(bytes: &[u8], partial_head: bool) -> Option<String> {
     None
 }
 
-pub(crate) fn transcript_path(projects: &std::path::Path, cwd: Option<&str>, id: &str) -> Option<PathBuf> {
+pub fn encode_project_dir(cwd: &str) -> String {
+    cwd.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect()
+}
+
+pub fn transcript_path(projects: &std::path::Path, cwd: Option<&str>, id: &str) -> Option<PathBuf> {
     uuid::Uuid::parse_str(id).ok()?;
     let filename = format!("{id}.jsonl");
     if let Some(cwd) = cwd {
-        let project: String = cwd.chars()
-            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+        let project = encode_project_dir(cwd);
         let path = projects.join(project).join(&filename);
         if path.is_file() {
             return Some(path);

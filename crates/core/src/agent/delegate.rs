@@ -129,6 +129,28 @@ pub fn prepare_worktree(
     branch: Option<String>,
     base: Option<&str>,
 ) -> Result<(PathBuf, String), String> {
+    prepare_worktree_in_checked(&crate::sys::home_dir().join(".hisyocode"), location, cwd, task, branch, base).map(|(path, branch, _)| (path, branch))
+}
+
+pub fn prepare_worktree_in(
+    hisyocode_dir: &Path,
+    location: &Location,
+    cwd: &Path,
+    task: &str,
+    branch: Option<String>,
+    base: Option<&str>,
+) -> Result<(PathBuf, String), String> {
+    prepare_worktree_in_checked(hisyocode_dir, location, cwd, task, branch, base).map(|(path, branch, _)| (path, branch))
+}
+
+pub fn prepare_worktree_in_checked(
+    hisyocode_dir: &Path,
+    location: &Location,
+    cwd: &Path,
+    task: &str,
+    branch: Option<String>,
+    base: Option<&str>,
+) -> Result<(PathBuf, String, bool), String> {
     if let Location::Wsl { distro } = location {
         if HostOs::current() == HostOs::Windows {
             return create_wsl_worktree(distro, cwd, task, branch, base);
@@ -137,12 +159,11 @@ pub fn prepare_worktree(
             return Err(format!("この PC から WSL の {distro} を開けません"));
         }
     }
-    let home = crate::sys::home_dir().join(".hisyocode");
     let repo = git_root(cwd)?;
     let branch = branch.unwrap_or_else(|| unique_branch(&repo, &branch_base(task)));
-    let dir = crate::worktrees::create_worktree_from(&repo, &branch, &home, base)
+    let (dir, created) = crate::worktrees::create_worktree_from_checked(&repo, &branch, hisyocode_dir, base)
         .map_err(|e| e.to_string())?;
-    Ok((dir, branch))
+    Ok((dir, branch, created))
 }
 
 #[derive(Debug)]
@@ -288,7 +309,7 @@ fn wsl_worktree_path(home: &str, repo: &Path, branch: &str) -> Result<PathBuf, S
     Ok(PathBuf::from(path.to_string_lossy().replace('\\', "/")))
 }
 
-fn create_wsl_worktree(distro: &str, cwd: &Path, task: &str, branch: Option<String>, base: Option<&str>) -> Result<(PathBuf, String), String> {
+fn create_wsl_worktree(distro: &str, cwd: &Path, task: &str, branch: Option<String>, base: Option<&str>) -> Result<(PathBuf, String, bool), String> {
     location::validate_distro(distro).map_err(|e| e.to_string())?;
     let location = Location::Wsl { distro: distro.to_string() };
     let cwd = location::location_cwd(&cwd.to_string_lossy(), &location, HostOs::current()).map_err(|e| e.to_string())?;
@@ -307,6 +328,7 @@ fn create_wsl_worktree(distro: &str, cwd: &Path, task: &str, branch: Option<Stri
     let dest = wsl_worktree_path(&home, Path::new(&root), &branch)?;
     let dest_s = dest.to_string_lossy().to_string();
     let exists = location::capture_wsl(&["-d".into(), distro.into(), "--exec".into(), "test".into(), "-d".into(), dest_s.clone()]).is_ok();
+    let created = !exists;
     if exists {
         check_wsl_worktree(&root, &dest_s, &branch, |args| {
             let bytes = location::capture_wsl(&wsl_git_argv(distro, args)).map_err(|e| e.to_string())?;
@@ -322,7 +344,7 @@ fn create_wsl_worktree(distro: &str, cwd: &Path, task: &str, branch: Option<Stri
         }
         location::capture_wsl(&args).map_err(|e| e.to_string())?;
     }
-    Ok((dest, branch))
+    Ok((dest, branch, created))
 }
 
 fn check_wsl_worktree(
