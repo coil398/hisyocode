@@ -70,6 +70,7 @@ pub(super) enum Command {
     Hover(Option<(usize, usize)>),
     OpenLink(usize, usize),
     Persist(PathBuf),
+    PersistProject { home: PathBuf, key: String },
     Poll,
     Close,
 }
@@ -223,7 +224,11 @@ impl Worker {
         let mut view = View::default();
         let mut drawing = false;
         let mut home: Option<PathBuf> = None;
+        let mut project_save: Option<(PathBuf, String)> = None;
         let mut save_dirty = true;
+        let mut project_dirty = false;
+        let mut project_save_at = None;
+        let mut project_interacted = false;
         let mut login_read_error = None;
         let mut search = false;
         let mut posted_search = None;
@@ -263,6 +268,12 @@ impl Worker {
                         Ok(changed) => {
                             view.dirty |= changed;
                             save_dirty |= changed;
+                            if changed && project_save.is_some() && project_interacted && matches!(backend, Backend::Project(_)) {
+                                project_dirty = true;
+                                if project_save_at.is_none() {
+                                    project_save_at = Some(Instant::now() + Duration::from_secs(2));
+                                }
+                            }
                             login_read_error = None;
                         }
                         Err(error) => match &mut backend {
@@ -293,6 +304,26 @@ impl Worker {
                             }
                         }
                     }
+                    if project_dirty && project_save_at.is_some_and(|at| Instant::now() >= at) {
+                        if let (Some((home, key)), Backend::Project(terminal)) = (&project_save, &backend) {
+                            if !terminal.is_alt_screen() {
+                                let text = terminal.text();
+                                let _save = self.saves.lock().unwrap_or_else(|error| error.into_inner());
+                                match hisyocode_core::terminal::save_project_scrollback(home, key, &text) {
+                                    Ok(()) => project_dirty = false,
+                                    Err(error) => {
+                                        dlog::err("terminal.worker.project_save", &error);
+                                        project_dirty = false;
+                                    }
+                                }
+                                project_save_at = None;
+                            }
+                        }
+                    }
+                    if !backend.running() && matches!(&backend, Backend::Project(terminal) if terminal.is_alt_screen()) {
+                        project_dirty = false;
+                        project_save_at = None;
+                    }
                     if search {
                         self.post_search(&backend, &mut posted_search, search_invalid);
                     }
@@ -321,7 +352,7 @@ impl Worker {
                             _ => {}
                         }
                     }
-                    next_poll = (backend.running() || home.is_some() && save_dirty)
+                    next_poll = (backend.running() || home.is_some() && save_dirty || project_dirty)
                         .then(|| Instant::now() + interval);
                 }
                 Command::Draw => drawing = true,
@@ -334,14 +365,17 @@ impl Worker {
                 }
                 Command::Cite(destination, fallback) => {
                     let _span = dlog::slow("terminal.worker.excerpt");
-                    let text = match &backend {
-                        Backend::Project(terminal) => terminal.text(),
-                        Backend::Login(terminal) => display_lines(&terminal.snapshot().lines)
-                            .map(|(line, _)| line)
-                            .collect::<Vec<_>>()
-                            .join("\n"),
+                    let result = match &backend {
+                        Backend::Project(terminal) => match terminal.selection().filter(|selected| !selected.trim().is_empty()) {
+                            Some(selected) => excerpt_selected(&selected),
+                            None => excerpt_tail(&terminal.text(), &fallback),
+                        },
+                        Backend::Login(terminal) => {
+                            let text = display_lines(&terminal.snapshot().lines).map(|(line, _)| line).collect::<Vec<_>>().join("\n");
+                            excerpt_tail(&text, &fallback)
+                        }
                     };
-                    self.post(Event::Excerpt((destination, excerpt(&text, &fallback))));
+                    self.post(Event::Excerpt((destination, result)));
                 }
                 Command::Search(query, options) => {
                     let Backend::Project(terminal) = &mut backend else { continue };
@@ -383,8 +417,12 @@ impl Worker {
                         next_poll = Some(Instant::now());
                     }
                 }
+                Command::PersistProject { home, key } => { project_save = Some((home, key)); }
                 command => {
                     let _span = dlog::slow("terminal.worker.input");
+                    if matches!(command, Command::Key(_) | Command::Write(_) | Command::Paste(_)) && project_save.is_some() {
+                        project_interacted = true;
+                    }
                     view.dirty |= matches!(backend, Backend::Project(_));
                     if let Err(error) = backend.input(command) {
                         self.post(Event::Error(error));
@@ -394,6 +432,16 @@ impl Worker {
         }
 
         let _span = dlog::slow("terminal.worker.close");
+        if project_interacted {
+            if let (Some((home, key)), Backend::Project(terminal)) = (&project_save, &backend) {
+                let _save = self.saves.lock().unwrap_or_else(|error| error.into_inner());
+                if !terminal.is_alt_screen() {
+                    if let Err(error) = hisyocode_core::terminal::save_project_scrollback(home, key, &terminal.text()) {
+                        dlog::err("terminal.worker.project_save", &error);
+                    }
+                }
+            }
+        }
         self.post(Event::Closed(backend.close()));
     }
 }
@@ -408,6 +456,26 @@ pub(super) fn excerpt(text: &str, fallback: &str) -> Result<String, String> {
         return Err("端末の出力がありません".into());
     }
     Ok(hisyocode_core::context_chips::terminal_excerpt(text, 240))
+}
+
+fn excerpt_tail(text: &str, fallback: &str) -> Result<String, String> {
+    let text = text.trim_end();
+    let truncated = text.chars().count() > 240;
+    let mut tail: String = text.chars().rev().take(240).collect::<String>().chars().rev().collect();
+    if truncated {
+        if let Some(newline) = tail.find('\n') {
+            if newline > 0 { tail.drain(..=newline); }
+        }
+    }
+    excerpt(&tail, fallback)
+}
+
+fn excerpt_selected(text: &str) -> Result<String, String> {
+    let cleaned: String = text.trim().chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\t')).collect();
+    if cleaned.trim().is_empty() { return Err("端末の出力がありません".into()); }
+    let mut selected: String = cleaned.chars().take(8_000).collect();
+    if cleaned.chars().count() > 8_000 { selected.push_str("\n…（後略）"); }
+    Ok(format!("端末抜粋:\n{selected}"))
 }
 
 pub(super) enum Backend {
@@ -716,6 +784,156 @@ mod tests {
     use hisyocode_core::terminal::{MemoryShell, ShellIo, MAX_LINES};
 
     const WAIT: Duration = Duration::from_secs(5);
+
+    fn destination() -> CitationDestination {
+        CitationDestination { thread: None, remote: None, fresh: false, project: None }
+    }
+
+    #[test]
+    fn cite_uses_selected_text_and_falls_back_to_recent_output() {
+        let workers = Workers::default();
+        let worker = workers.start(Target::Panel(None, 0), || {
+            let shell = MemoryShell { incoming: b"first line\r\nselected phrase\r\nlast line".to_vec(), ..Default::default() };
+            Ok((Backend::Project(Box::new(ProjectTerminal::new(Box::new(shell)))), None))
+        }).unwrap();
+        worker.send(Command::Poll);
+        worker.send(Command::Select(1, 0, false, false));
+        worker.send(Command::Select(1, 14, true, true));
+        worker.send(Command::Cite(destination(), String::new()));
+        loop {
+            if let Event::Excerpt((_, result)) = workers.events.recv_timeout(WAIT).unwrap().event {
+                assert_eq!(result.unwrap(), "端末抜粋:\nselected phrase");
+                break;
+            }
+        }
+        worker.close();
+        let _ = workers.events.recv_timeout(WAIT);
+        let mut worker = workers.start(Target::Panel(None, 1), || {
+            let shell = MemoryShell { incoming: b"first line\r\nselected phrase\r\nlast line".to_vec(), ..Default::default() };
+            Ok((Backend::Project(Box::new(ProjectTerminal::new(Box::new(shell)))), None))
+        }).unwrap();
+        worker.send(Command::Poll);
+        worker.draw();
+        loop { if matches!(workers.events.recv_timeout(WAIT).unwrap().event, Event::Frame(_)) { break; } }
+        worker.send(Command::Cite(destination(), String::new()));
+        loop {
+            if let Event::Excerpt((_, result)) = workers.events.recv_timeout(WAIT).unwrap().event {
+                let text = result.unwrap();
+                assert!(text.contains("first line"));
+                assert!(text.contains("last line"));
+                break;
+            }
+        }
+        worker.close();
+    }
+
+    #[test]
+    fn cite_uses_recent_tail_and_keeps_long_selection_intact() {
+        let output = format!("old-start\r\n{}", "z".repeat(300));
+        let workers = Workers::default();
+        let mut worker = workers.start(Target::Panel(None, 2), move || {
+            let shell = MemoryShell { incoming: output.into_bytes(), ..Default::default() };
+            Ok((Backend::Project(Box::new(ProjectTerminal::new(Box::new(shell)))), None))
+        }).unwrap();
+        worker.send(Command::Poll);
+        worker.draw();
+        loop { if matches!(workers.events.recv_timeout(WAIT).unwrap().event, Event::Frame(_)) { break; } }
+        worker.send(Command::Cite(destination(), String::new()));
+        loop {
+            if let Event::Excerpt((_, result)) = workers.events.recv_timeout(WAIT).unwrap().event {
+                let text = result.unwrap();
+                assert!(!text.contains("old-start"));
+                assert!(text.contains(&"z".repeat(200)));
+                break;
+            }
+        }
+        worker.close();
+        let _ = workers.events.recv_timeout(WAIT);
+
+        let selected = "x".repeat(300);
+        let output = format!("old-start\r\n{selected}");
+        let workers = Workers::default();
+        let mut worker = workers.start(Target::Panel(None, 3), move || {
+            let shell = MemoryShell { incoming: output.into_bytes(), ..Default::default() };
+            Ok((Backend::Project(Box::new(ProjectTerminal::new(Box::new(shell)))), None))
+        }).unwrap();
+        worker.send(Command::Poll);
+        worker.draw();
+        loop { if matches!(workers.events.recv_timeout(WAIT).unwrap().event, Event::Frame(_)) { break; } }
+        worker.send(Command::Select(1, 0, false, false));
+        worker.send(Command::Select(4, 59, true, true));
+        worker.send(Command::Cite(destination(), String::new()));
+        loop {
+            if let Event::Excerpt((_, result)) = workers.events.recv_timeout(WAIT).unwrap().event {
+                let text = result.unwrap();
+                assert!(!text.contains("old-start"));
+                assert!(text.contains(&selected));
+                break;
+            }
+        }
+        worker.close();
+    }
+
+    #[test]
+    fn project_worker_persists_output_on_close_for_next_terminal_restore() {
+        let home = tempfile::tempdir().unwrap();
+        let workers = Workers::default();
+        let mut worker = workers.start(Target::Panel(Some("project-key".into()), 0), || {
+            let shell = MemoryShell { incoming: b"restored output".to_vec(), ..Default::default() };
+            Ok((Backend::Project(Box::new(ProjectTerminal::new(Box::new(shell)))), None))
+        }).unwrap();
+        worker.send(Command::PersistProject { home: home.path().into(), key: "project-key".into() });
+        worker.send(Command::Write(b"run\r".to_vec()));
+        worker.send(Command::Poll);
+        worker.draw();
+        loop {
+            if matches!(workers.events.recv_timeout(WAIT).unwrap().event, Event::Frame(_)) { break; }
+        }
+        worker.close();
+        assert!(matches!(workers.events.recv_timeout(WAIT).unwrap().event, Event::Closed(Ok(()))));
+        let saved = hisyocode_core::terminal::load_project_scrollback(home.path(), "project-key").unwrap();
+        let mut terminal = ProjectTerminal::new(Box::new(MemoryShell::default()));
+        terminal.restore_scrollback(&saved);
+        assert!(terminal.text().contains("restored output"));
+    }
+
+    #[test]
+    fn prompt_without_user_input_keeps_previous_scrollback_unchanged() {
+        let home = tempfile::tempdir().unwrap();
+        hisyocode_core::terminal::save_project_scrollback(home.path(), "project-key", "--- 前回の出力 ---\nprompt$ ").unwrap();
+        let original = hisyocode_core::terminal::load_project_scrollback(home.path(), "project-key").unwrap();
+        let workers = Workers::default();
+        let mut worker = workers.start(Target::Panel(Some("project-key".into()), 0), || {
+            let shell = MemoryShell { incoming: b"prompt$ ".to_vec(), ..Default::default() };
+            Ok((Backend::Project(Box::new(ProjectTerminal::new(Box::new(shell)))), None))
+        }).unwrap();
+        worker.send(Command::PersistProject { home: home.path().into(), key: "project-key".into() });
+        worker.send(Command::Poll);
+        worker.draw();
+        loop { if matches!(workers.events.recv_timeout(WAIT).unwrap().event, Event::Frame(_)) { break; } }
+        worker.close();
+        let _ = workers.events.recv_timeout(WAIT);
+        assert_eq!(hisyocode_core::terminal::load_project_scrollback(home.path(), "project-key").as_deref(), Some(original.as_str()));
+    }
+
+    #[test]
+    fn alt_screen_output_does_not_replace_project_scrollback() {
+        let home = tempfile::tempdir().unwrap();
+        hisyocode_core::terminal::save_project_scrollback(home.path(), "project-key", "previous output").unwrap();
+        let workers = Workers::default();
+        let mut worker = workers.start(Target::Panel(Some("project-key".into()), 0), || {
+            let shell = MemoryShell { incoming: b"\x1b[?1049hfull screen".to_vec(), ..Default::default() };
+            Ok((Backend::Project(Box::new(ProjectTerminal::new(Box::new(shell)))), None))
+        }).unwrap();
+        worker.send(Command::PersistProject { home: home.path().into(), key: "project-key".into() });
+        worker.send(Command::Write(b"input\r".to_vec()));
+        worker.send(Command::Poll);
+        worker.draw();
+        loop { if matches!(workers.events.recv_timeout(WAIT).unwrap().event, Event::Frame(_)) { break; } }
+        worker.close();
+        let _ = workers.events.recv_timeout(WAIT);
+        assert_eq!(hisyocode_core::terminal::load_project_scrollback(home.path(), "project-key").as_deref(), Some("previous output"));
+    }
 
     #[test]
     fn exited_project_shell_releases_the_pty_and_keeps_its_last_output() {

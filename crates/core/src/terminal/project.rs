@@ -329,6 +329,22 @@ impl ProjectTerminal {
         )
     }
 
+    /// 前回の出力を安全な文字列として初期バッファへ戻す。
+    pub fn restore_scrollback(&mut self, saved: &str) {
+        let saved = saved.trim_end_matches(|c: char| c.is_whitespace());
+        let saved = saved.trim_end_matches("--- 前回の出力 ---").trim_end();
+        if saved.trim().is_empty() { return; }
+        let safe: String = saved.chars().filter(|c| !c.is_control() || matches!(c, '\r' | '\n' | '\t')).collect();
+        if safe.trim().is_empty() { return; }
+        let normalized = safe.replace('\r', "").replace('\n', "\r\n");
+        self.parser.advance(&mut self.term, normalized.as_bytes());
+        self.parser.advance(&mut self.term, "\r\n--- 前回の出力 ---\r\n".as_bytes());
+    }
+
+    pub fn is_alt_screen(&self) -> bool {
+        self.term.mode().contains(TermMode::ALT_SCREEN)
+    }
+
     pub fn selection(&self) -> Option<String> {
         self.term.selection_to_string()
     }
@@ -519,9 +535,96 @@ impl ProjectTerminal {
     }
 }
 
+pub fn save_project_scrollback(home: &Path, project_key: &str, text: &str) -> Result<(), String> {
+    use std::{fs, io};
+    let (dir, dest) = scrollback_path(home, project_key);
+    let mut lines: Vec<&str> = text.lines().collect();
+    while lines.last().is_some_and(|line| line.trim().is_empty()) { lines.pop(); }
+    if lines.is_empty() { return Ok(()); }
+    let mut output = lines.join("\n");
+    while output.ends_with("--- 前回の出力 ---") { output.truncate(output.trim_end_matches("--- 前回の出力 ---").trim_end().len()); }
+    let mut lines: Vec<&str> = output.lines().collect();
+    if lines.len() > 500 { lines.drain(..lines.len() - 500); }
+    output = lines.join("\n");
+    while output.len() > 64 * 1024 {
+        if let Some(pos) = output.find('\n') { output.drain(..=pos); }
+        else { let mut boundary = output.len() - (64 * 1024); while !output.is_char_boundary(boundary) { boundary += 1; } output.drain(..boundary); }
+    }
+    if output.trim().is_empty() { return Ok(()); }
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    crate::events::save_atomic(&dir, &dest, output.as_bytes()).map_err(|e| io::Error::other(e).to_string())
+}
+
+pub fn load_project_scrollback(home: &Path, project_key: &str) -> Option<String> {
+    let (_, path) = scrollback_path(home, project_key);
+    let text = std::fs::read_to_string(path).ok()?;
+    (!text.trim().is_empty()).then_some(text)
+}
+
+fn scrollback_path(home: &Path, project_key: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+    use std::hash::Hasher;
+    struct Stable(u64);
+    impl Hasher for Stable { fn finish(&self) -> u64 { self.0 } fn write(&mut self, bytes: &[u8]) { for byte in bytes { self.0 = (self.0 ^ u64::from(*byte)).wrapping_mul(0x100000001b3); } } }
+    let mut hash = Stable(0xcbf29ce484222325); hash.write(project_key.as_bytes());
+    let dir = home.join(".hisyocode/terminal-scrollback");
+    let path = dir.join(format!("{:016x}.txt", hash.finish()));
+    (dir, path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn project_scrollback_roundtrip_preserves_existing_on_empty_and_trims_limits() {
+        let home = tempfile::tempdir().unwrap();
+        save_project_scrollback(home.path(), "../日本語", "one\ntwo\n").unwrap();
+        assert_eq!(load_project_scrollback(home.path(), "../日本語").as_deref(), Some("one\ntwo"));
+        save_project_scrollback(home.path(), "../日本語", "\n  \n").unwrap();
+        assert_eq!(load_project_scrollback(home.path(), "../日本語").as_deref(), Some("one\ntwo"));
+        let long = (0..600).map(|n| format!("行{n}")).collect::<Vec<_>>().join("\n");
+        save_project_scrollback(home.path(), "../日本語", &long).unwrap();
+        let saved = load_project_scrollback(home.path(), "../日本語").unwrap();
+        assert!(saved.lines().count() <= 500);
+        assert!(saved.len() <= 64 * 1024);
+        save_project_scrollback(home.path(), "bytes", &"日".repeat(30_000)).unwrap();
+        let saved = load_project_scrollback(home.path(), "bytes").unwrap();
+        assert!(saved.len() <= 64 * 1024);
+        assert!(std::str::from_utf8(saved.as_bytes()).is_ok());
+    }
+
+    #[test]
+    fn restored_scrollback_is_safe_searchable_and_does_not_duplicate_separator() {
+        let mut terminal = ProjectTerminal::new(Box::new(super::super::MemoryShell::default()));
+        terminal.restore_scrollback("以前の日本語\x1b[31m\u{7}表示\r\n--- 前回の出力 ---\r\n");
+        let text = terminal.text();
+        assert!(text.contains("以前の日本語[31m表示"), "{text:?}");
+        assert!(text.contains("--- 前回の出力 ---"));
+        assert!(!text.contains('\u{1b}'));
+        assert!(!text.contains('\u{7}'));
+        assert_eq!(text.matches("--- 前回の出力 ---").count(), 1);
+        terminal.set_search("以前の日本語", SearchOptions::default()).unwrap();
+        assert_eq!(terminal.search_status().map(|(_, count)| count), Some(1));
+    }
+
+    #[test]
+    fn saved_multiline_scrollback_restores_each_line_at_column_zero() {
+        let home = tempfile::tempdir().unwrap();
+        save_project_scrollback(home.path(), "project", "one\ntwo\nthree").unwrap();
+        let saved = load_project_scrollback(home.path(), "project").unwrap();
+        let mut terminal = ProjectTerminal::new(Box::new(super::super::MemoryShell::default()));
+        terminal.restore_scrollback(&saved);
+        let text = terminal.text();
+        let lines: Vec<_> = text.lines().map(str::trim_end).filter(|line| !line.is_empty()).collect();
+        assert_eq!(lines, ["one", "two", "three", "--- 前回の出力 ---"]);
+    }
+
+    #[test]
+    fn alt_screen_state_is_reported() {
+        let mut terminal = ProjectTerminal::new(Box::new(super::super::MemoryShell { incoming: b"\x1b[?1049h".to_vec(), ..Default::default() }));
+        terminal.poll_changed().unwrap();
+        assert!(terminal.is_alt_screen());
+    }
 
     #[test]
     fn ansi_updates_cells_attributes_and_cursor_across_reads() {

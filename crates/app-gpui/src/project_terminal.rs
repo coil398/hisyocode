@@ -123,6 +123,10 @@ struct Panel {
     split: Option<Split>,
 }
 
+fn should_restore_project_scrollback(panel: Option<&Panel>) -> bool {
+    panel.is_none_or(|panel| panel.tabs.is_empty())
+}
+
 /// 並べて表示する二つ目のタブ。`vertical` は上下、そうでなければ左右。
 struct Split {
     id: usize,
@@ -252,10 +256,10 @@ pub(super) struct PendingLogin {
 
 #[derive(PartialEq, Eq)]
 pub(super) struct CitationDestination {
-    thread: Option<hisyocode_core::threads::ThreadKey>,
-    remote: Option<(String, super::ThreadId)>,
-    fresh: bool,
-    project: Option<String>,
+    pub(super) thread: Option<hisyocode_core::threads::ThreadKey>,
+    pub(super) remote: Option<(String, super::ThreadId)>,
+    pub(super) fresh: bool,
+    pub(super) project: Option<String>,
 }
 
 impl ProjectTerminals {
@@ -707,7 +711,12 @@ impl RootView {
     ) -> Result<(), String> {
         let key = project.as_ref().map(ProjectTarget::key);
         let id = self.terminal_workers.id();
-        let home = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
+        let persisted_home = self.term_base.clone();
+        let home = persisted_home.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
+        let restore_first_tab = should_restore_project_scrollback(self.project_terminals.panel(key.as_deref()));
+        let restore_key = key.clone().filter(|_| matches!(&launch, TabLaunch::Shell(_)) && restore_first_tab);
+        let persist_project = restore_key.clone().zip(persisted_home.clone());
+        let restore_home = persisted_home.clone();
         let project_wsl = HostOs::current() == HostOs::Windows
             && matches!(&project, Some(ProjectTarget::Local(project)) if matches!(project.location, Location::Wsl { .. }));
         let worker = self.terminal_workers.start(Target::Panel(key.clone(), id), move || {
@@ -728,7 +737,11 @@ impl RootView {
                 }
                 (Some(ProjectTarget::Remote { directory, agent, .. }), _) => {
                     let (io, title) = agent.open_terminal(&directory)?;
-                    return Ok((Backend::Project(Box::new(ProjectTerminal::new(io))), Some(Started::Project(title, false))));
+                    let mut terminal = ProjectTerminal::new(io);
+                    if let (Some(home), Some(key)) = (&restore_home, &restore_key) {
+                        if let Some(saved) = hisyocode_core::terminal::load_project_scrollback(home, key) { terminal.restore_scrollback(&saved); }
+                    }
+                    return Ok((Backend::Project(Box::new(terminal)), Some(Started::Project(title, false))));
                 }
                 (None, TabLaunch::Action(_)) => return Err("フォルダを選んでください".into()),
                 (None, _) => hisyocode_core::terminal::home_shell(preferred.as_deref())?,
@@ -740,8 +753,15 @@ impl RootView {
             } else {
                 choice.id
             };
-            Ok((Backend::Project(Box::new(ProjectTerminal::new(io))), Some(Started::Project(title, wsl))))
+            let mut terminal = ProjectTerminal::new(io);
+            if let (Some(home), Some(key)) = (&restore_home, &restore_key) {
+                if let Some(saved) = hisyocode_core::terminal::load_project_scrollback(home, key) { terminal.restore_scrollback(&saved); }
+            }
+            Ok((Backend::Project(Box::new(terminal)), Some(Started::Project(title, wsl))))
         })?;
+        if let Some((key, home)) = persist_project {
+            worker.send(Command::PersistProject { home, key });
+        }
         let panel = match key {
             Some(key) => self.project_terminals.projects.entry(key).or_default(),
             None => &mut self.project_terminals.independent,
@@ -2304,6 +2324,18 @@ mod tests {
 
     use super::*;
     use super::super::terminal_worker::Workers;
+
+    #[test]
+    fn project_scrollback_restores_only_for_first_tab() {
+        assert!(should_restore_project_scrollback(None));
+        let panel = Panel::default();
+        assert!(should_restore_project_scrollback(Some(&panel)));
+        let mut workers = Workers::default();
+        let mut panel = Panel::default();
+        push_test_tab(&mut workers, &mut panel, "k", "first", MemoryShell::default());
+        assert!(!should_restore_project_scrollback(Some(&panel)));
+        for tab in panel.tabs.drain(..) { tab.worker.close(); }
+    }
 
     fn push_test_tab(workers: &mut Workers, panel: &mut Panel, key: &str, title: &str, shell: impl ShellIo + Send + 'static) {
         let id = workers.id();

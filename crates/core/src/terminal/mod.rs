@@ -20,7 +20,7 @@ use crate::agent::location::HostOs;
 
 pub use links::{find_link, LinkMatch, TerminalLink};
 pub use persist::{SavedTerminal, load, persist_path, save};
-pub use project::{LinkHit, ProjectDirectory, ProjectTerminal, SearchOptions};
+pub use project::{load_project_scrollback, save_project_scrollback, LinkHit, ProjectDirectory, ProjectTerminal, SearchOptions};
 pub use render::{display_lines, TerminalStyle};
 pub use alacritty_terminal::term::TermMode as TerminalMode;
 pub use alacritty_terminal::term::cell::Flags as TerminalFlags;
