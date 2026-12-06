@@ -11,7 +11,10 @@ use gpui::{
 use hisyocode_core::agent::location::Location;
 use hisyocode_core::githost::GitHost;
 use hisyocode_core::github::{self, AutoMergeState, AutoMergeStatus, Comment, Data, IssueFilter, Pull, PullFilter, Query, Repository, Run, SelectedCheckFix, SelectedReviewFix};
-use hisyocode_core::pr_open::{Check, CheckState, MergeMethod, ReviewAction};
+use hisyocode_core::pr_open::{
+    self, Check, CheckState, MergeMethod, PrStack, ReviewAction, StackAction, StackMergeTarget,
+    StackRebaseTarget, StackRunReport, StackStepStatus,
+};
 use hisyocode_core::terminal::ProjectDirectory;
 
 use super::link_menu::{with_link_actions, LinkItem};
@@ -28,11 +31,15 @@ const HEADER_REFRESH_INTERVAL: Duration = Duration::from_secs(120);
 const REPOSITORY_INTERVAL: Duration = Duration::from_secs(15);
 const CACHE_ENTRIES: usize = 64;
 
-const PULL_FILTERS: [(PullFilter, &str); 3] = [
+const PULL_FILTERS: [(PullFilter, &str); 4] = [
     (PullFilter::Open, "すべて"),
     (PullFilter::ReviewRequested, "レビュー依頼"),
     (PullFilter::Mine, "自分の PR"),
+    (PullFilter::Stack, "スタック"),
 ];
+
+pub(super) const STACK_REBASE_CONFIRM: &str = "github.stack-rebase";
+pub(super) const STACK_MERGE_CONFIRM: &str = "github.stack-merge";
 
 const JOB_LOG_PAGE_SIZE: usize = 80;
 
@@ -309,6 +316,83 @@ const MERGE_METHODS: [(MergeMethod, &str); 3] = [
     (MergeMethod::Rebase, "リベース"),
 ];
 
+#[derive(Clone, Copy)]
+enum StackCommand {
+    Rebase,
+    Merge(MergeMethod),
+}
+
+impl StackCommand {
+    fn command(self) -> &'static str {
+        match self {
+            Self::Rebase => STACK_REBASE_CONFIRM,
+            Self::Merge(_) => STACK_MERGE_CONFIRM,
+        }
+    }
+
+    fn busy_label(self) -> &'static str {
+        match self {
+            Self::Rebase => "リベース中…",
+            Self::Merge(_) => "マージ中…",
+        }
+    }
+}
+
+struct StackRequest {
+    repo: Repository,
+    stack: PrStack,
+    command: StackCommand,
+    revision: u64,
+}
+
+impl StackRequest {
+    fn run(&self, strip_ai: bool) -> Result<StackRunReport, String> {
+        match self.command {
+            StackCommand::Rebase => {
+                if RepoKey::from(&github::repository(&self.repo.project)?) != RepoKey::from(&self.repo) {
+                    return Err("対象のリポジトリが変わりました".into());
+                }
+                let nodes: Vec<_> = self.stack.nodes.iter().map(|node| StackRebaseTarget {
+                    number: node.pr.number,
+                    title: node.pr.title.clone(),
+                    head: node.pr.head_ref_name.clone(),
+                    base: node.pr.base_ref_name.clone(),
+                    expected_head_sha: node.pr.head_ref_oid.clone(),
+                    parent_base: self.stack.nodes.iter().find(|parent| Some(parent.pr.number) == node.parent_number)
+                        .map(|parent| parent.pr.base_ref_name.clone()),
+                }).collect();
+                pr_open::rebase_stack_in(&self.repo.project, &nodes, Some(&self.repo.slug))
+            }
+            StackCommand::Merge(method) => {
+                let nodes: Vec<_> = self.stack.nodes.iter().map(|node| StackMergeTarget {
+                    number: node.pr.number,
+                    title: node.pr.title.clone(),
+                    head: node.pr.head_ref_name.clone(),
+                    base: node.pr.base_ref_name.clone(),
+                    expected_head_sha: node.pr.head_ref_oid.clone(),
+                }).collect();
+                Ok(pr_open::merge_stack_in(&self.repo.project, &nodes, method, strip_ai, Some(&self.repo.slug)))
+            }
+        }
+    }
+}
+
+fn same_stack_members(a: &PrStack, b: &PrStack) -> bool {
+    a.nodes.iter().map(|node| node.pr.number).eq(b.nodes.iter().map(|node| node.pr.number))
+}
+
+fn stack_status_text(status: &StackStepStatus) -> String {
+    match status {
+        StackStepStatus::Rebased => "リベースしました".into(),
+        StackStepStatus::UpToDate => "最新".into(),
+        StackStepStatus::Merged => "マージしました".into(),
+        StackStepStatus::AlreadyMerged => "すでにマージされています".into(),
+        StackStepStatus::Conflict { message, .. } => format!("競合で停止しました。{message}"),
+        StackStepStatus::Failed(message) => format!("処理できませんでした。{message}"),
+        StackStepStatus::Skipped(message) => format!("スキップしました。{message}"),
+    }
+}
+
 #[derive(Default)]
 pub(super) struct GithubPanel {
     source: Option<ProjectDirectory>,
@@ -331,6 +415,11 @@ pub(super) struct GithubPanel {
     rerun: Option<(Repository, u64)>,
     merge: Option<(Repository, u64, MergeMethod, String)>,
     merge_menu: bool,
+    stack_confirm: Option<StackRequest>,
+    stack_jobs: Vec<StackRequest>,
+    stack_busy: HashMap<RepoKey, StackCommand>,
+    stack_methods: HashMap<PullKey, MergeMethod>,
+    stack_results: HashMap<PullKey, (PrStack, Result<StackRunReport, String>)>,
     fix_selection: HashMap<PullKey, FixSelection>,
     fix_busy: bool,
     fix_generation: u64,
@@ -619,7 +708,10 @@ impl RootView {
         self.github.fix_busy = false;
         self.github.branch_fix_owner = None;
         self.github.auto_merge_confirm = None;
-        if self.pending_confirm.as_ref().is_some_and(|pending| pending.command == AUTO_MERGE_CONFIRM) {
+        self.github.stack_confirm = None;
+        if self.pending_confirm.as_ref().is_some_and(|pending|
+            matches!(pending.command.as_str(), AUTO_MERGE_CONFIRM | STACK_REBASE_CONFIRM | STACK_MERGE_CONFIRM))
+        {
             self.pending_confirm = None;
         }
     }
@@ -1640,6 +1732,240 @@ impl RootView {
         })
     }
 
+    fn ask_github_stack(&mut self, repo: Repository, stack: PrStack, command: StackCommand) {
+        let mut lines = vec![repo.slug.clone()];
+        lines.extend(stack.nodes.iter().enumerate().map(|(index, node)| {
+            format!("{}. #{} {}", index + 1, node.pr.number, node.pr.title)
+        }));
+        let title = match command {
+            StackCommand::Rebase => {
+                lines.push("--force-with-lease でリモートのブランチを更新します。".into());
+                "順にリベース"
+            }
+            StackCommand::Merge(method) => {
+                let label = MERGE_METHODS.iter().find(|(choice, _)| *choice == method).unwrap().1;
+                lines.push(format!("マージ方式  {label}"));
+                "順にマージ"
+            }
+        };
+        self.github.stack_confirm = Some(StackRequest { repo, stack, command, revision: self.selection_revision });
+        self.pending_confirm = Some(PendingConfirm {
+            command: command.command().into(),
+            title: title.into(),
+            detail: lines.join("\n"),
+            thread_keys: Vec::new(),
+        });
+    }
+
+    pub(super) fn confirm_github_stack(&mut self) -> Result<(), String> {
+        let request = self.github.stack_confirm.take().ok_or("操作するスタックがありません")?;
+        if request.revision != self.selection_revision || self.github.repo() != Some(&request.repo) {
+            return Err("対象のリポジトリが変わりました".into());
+        }
+        let repo = RepoKey::from(&request.repo);
+        if self.github.stack_busy.contains_key(&repo) {
+            return Err("このリポジトリのスタック操作を実行中です".into());
+        }
+        self.github.stack_busy.insert(repo, request.command);
+        self.github.stack_jobs.push(request);
+        Ok(())
+    }
+
+    pub(super) fn drive_github_stacks(&mut self, cx: &mut Context<Self>) {
+        for request in std::mem::take(&mut self.github.stack_jobs) {
+            let strip_ai = self.fill.prefs.strip_ai_coauthors;
+            cx.spawn(async move |view, cx| {
+                let (request, result) = cx.background_executor().spawn(async move {
+                    let started = Instant::now();
+                    let _span = hisyocode_core::dlog::slow(request.command.command());
+                    let result = request.run(strip_ai);
+                    hisyocode_core::dlog::kv(request.command.command(), &[
+                        ("repo", &request.repo.slug),
+                        ("root_pr", &request.stack.nodes[0].pr.number.to_string()),
+                        ("count", &request.stack.nodes.len().to_string()),
+                        ("result", match &result {
+                            Ok(report) if report.cleanup_error.is_some() => "cleanup_failed",
+                            Ok(report) if report.steps.iter().any(|step| matches!(step.status, StackStepStatus::Failed(_) | StackStepStatus::Conflict { .. })) => "stopped",
+                            Ok(_) => "ok",
+                            Err(_) => "failed",
+                        }),
+                        ("ms", &started.elapsed().as_millis().to_string()),
+                    ]);
+                    (request, result)
+                }).await;
+                let _ = view.update(cx, |root, cx| {
+                    root.finish_github_stack(request, result);
+                    cx.notify();
+                });
+            }).detach();
+        }
+    }
+
+    fn finish_github_stack(&mut self, request: StackRequest, result: Result<StackRunReport, String>) {
+        let key = RepoKey::from(&request.repo);
+        self.github.stack_busy.remove(&key);
+        for node in &request.stack.nodes {
+            self.github.invalidate_pulls(&key, Some(node.pr.number));
+        }
+        if self.github.repo().is_some_and(|repo| RepoKey::from(repo) == key) {
+            self.github.refresh_now = true;
+        }
+        let error = match &result {
+            Ok(report) => {
+                let error = report.steps.iter().find_map(|step| match &step.status {
+                    StackStepStatus::Conflict { .. } | StackStepStatus::Failed(_) => {
+                        Some(format!("PR #{}  {}", step.number, stack_status_text(&step.status)))
+                    }
+                    _ => None,
+                }).or_else(|| report.cleanup_error.clone());
+                if error.is_none() {
+                    self.fill.note(match report.action {
+                        StackAction::Rebase => "スタックのリベースが完了しました",
+                        StackAction::Merge => "スタックのマージが完了しました",
+                    });
+                }
+                error
+            }
+            Err(error) => Some(error.clone()),
+        };
+        self.github.stack_results.insert((key, request.stack.nodes[0].pr.number), (request.stack, result));
+        if let Some(error) = error {
+            self.fill.announce(hisyocode_core::announce::error(&error));
+            self.last_error = Some(error);
+        }
+    }
+
+    fn render_pr_stacks(&self, pulls: &[Pull], repo: &Repository, theme: Theme, cx: &mut Context<Self>) -> Div {
+        let key = RepoKey::from(repo);
+        let stacks = pr_open::build_stacks(pulls);
+        let mut list = div().flex().flex_col().gap(theme::SP_3)
+            .when_some(self.github.stack_busy.get(&key), |list, command| {
+                list.child(message(command.busy_label(), theme).id("github-stack-busy")
+                    .debug_selector(|| "github-stack-busy".into()))
+            });
+        if stacks.is_empty() {
+            list = list.child(message("つながった PR はありません", theme));
+        }
+        for stack in &stacks {
+            let result = self.github.stack_results.get(&(key.clone(), stack.nodes[0].pr.number))
+                .filter(|(old, _)| same_stack_members(old, stack));
+            list = list.child(self.render_pr_stack(stack, repo, result, true, theme, cx));
+        }
+        let mut history: Vec<_> = self.github.stack_results.iter()
+            .filter(|((repo, _), (old, _))| *repo == key && !stacks.iter().any(|stack| same_stack_members(old, stack)))
+            .collect();
+        history.sort_by_key(|((_, number), _)| *number);
+        for (_, result) in history {
+            list = list.child(self.render_pr_stack(&result.0, repo, Some(result), false, theme, cx));
+        }
+        list
+    }
+
+    fn render_pr_stack(
+        &self, stack: &PrStack, repo: &Repository, result: Option<&(PrStack, Result<StackRunReport, String>)>, actionable: bool,
+        theme: Theme, cx: &mut Context<Self>,
+    ) -> Div {
+        let key = RepoKey::from(repo);
+        let number = stack.nodes[0].pr.number;
+        let enabled = !self.github.stack_busy.contains_key(&key);
+        let report = result.and_then(|(_, result)| result.as_ref().ok());
+        let error = result.and_then(|(_, result)| match result {
+            Ok(report) => report.cleanup_error.as_ref(),
+            Err(error) => Some(error),
+        });
+        let card_id = if actionable { "github-stack" } else { "github-stack-history" };
+        let mut card = div().id((card_id, number)).debug_selector(move || format!("{card_id}-{number}"))
+            .flex().flex_col().gap(theme::SP_2)
+            .px(theme::SP_3).py(theme::SP_2).rounded(theme::R_MD).border_1()
+            .border_color(rgb(theme.line)).bg(rgb(theme.card))
+            .child(div().text_size(theme::TEXT_SM).font_weight(FontWeight::SEMIBOLD).child(stack.root_base.clone()))
+            .when_some(error, |card, error| {
+                card.child(ui::error_banner_shell(theme).child(error.clone()))
+            });
+        for (index, node) in stack.nodes.iter().enumerate() {
+            let status = report.and_then(|report| report.steps.get(index)).map(|step| &step.status);
+            let pr = &node.pr;
+            let number = pr.number;
+            let counts = pr.check_counts();
+            let conflict = actionable && (pr.has_conflict()
+                || (matches!(status, Some(StackStepStatus::Conflict { .. }))
+                    && result.is_some_and(|(old, _)| {
+                        let previous = &old.nodes[index].pr;
+                        previous.head_ref_oid == pr.head_ref_oid && previous.state == pr.state
+                            && previous.base_ref_name == pr.base_ref_name
+                            && previous.mergeable == pr.mergeable && previous.merge_state_status == pr.merge_state_status
+                    })));
+            let selector = format!("github-stack-pr-{number}");
+            let title = div().id(("github-stack-pr", number)).debug_selector(move || selector.clone())
+                .cursor_pointer().hover(|row| row.text_color(rgb(theme.accent)))
+                .child(format!("{}. #{} {}", index + 1, number, pr.title))
+                .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| root.show_github_detail(Query::Pull(number), cx)));
+            let title = with_link_actions(title, pull_item(repo, pr), false, cx);
+            let branches = div().id(("github-stack-branches", number))
+                .child(format!("{} → {}", pr.head_ref_name, pr.base_ref_name))
+                .when(!pr.head_ref_oid.is_empty(), |branches| {
+                    branches.tooltip(theme::tooltip(format!("HEAD {}", pr.head_ref_oid)))
+                });
+            let meta = div().flex().flex_wrap().items_center().gap(theme::SP_2)
+                .child(branches)
+                .when(counts.total() > 0, |row| row.child(check_counts_badge(("github-stack-checks", number), counts, theme)
+                    .debug_selector(move || format!("github-stack-checks-{number}"))))
+                .children(review_badge(pr, theme))
+                .when(pr.is_draft, |row| row.child(quiet_pill("ドラフト", theme)))
+                .when(conflict, |row| row.child(div().id(("github-stack-conflict", number))
+                    .debug_selector(move || format!("github-stack-conflict-{number}"))
+                    .child(state_badge("競合", theme.danger, theme))));
+            card = card.child(div().flex().flex_col().gap(theme::SP_1).pl(theme::SP_3 * node.depth.min(6) as f32)
+                .text_size(theme::TEXT_SM).child(title)
+                .child(meta.text_size(theme::TEXT_XS).text_color(rgb(theme.fg[1])))
+                .when_some(status, |row, status| row.child(div().id(("github-stack-result", number))
+                    .debug_selector(move || format!("github-stack-result-{number}"))
+                    .text_size(theme::TEXT_XS).whitespace_normal()
+                    .text_color(rgb(if matches!(status, StackStepStatus::Conflict { .. } | StackStepStatus::Failed(_)) {
+                        theme.danger
+                    } else { theme.fg[1] }))
+                    .child(stack_status_text(status))
+                    .when_some(match status {
+                        StackStepStatus::Conflict { files, .. } => Some(files),
+                        _ => None,
+                    }, |result, files| result.children(files.iter().enumerate().map(|(index, file)| {
+                        div().id(("github-stack-conflict-file", index)).child(file.clone())
+                            .debug_selector(move || format!("github-stack-conflict-file-{number}-{index}"))
+                    }))))));
+        }
+        if actionable {
+            let selection_key = (key, number);
+            let method = self.github.stack_methods.get(&selection_key).copied().unwrap_or(MergeMethod::Merge);
+            let choices = ui::segment_control(("github-stack-methods", number), theme);
+            card = card.child(choices.row(MERGE_METHODS.map(|(choice, label)| {
+                let key = selection_key.clone();
+                choices.item(label, label, method == choice, enabled)
+                    .debug_selector(move || format!("github-stack-method-{number}-{choice:?}"))
+                    .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                        root.github.stack_methods.insert(key.clone(), choice);
+                        cx.notify();
+                    }))
+            })));
+            let operations = [
+                ("github-stack-rebase", "順にリベース", StackCommand::Rebase),
+                ("github-stack-merge", "順にマージ", StackCommand::Merge(method)),
+            ];
+            card = card.child(actions().children(operations.map(|(id, label, command)| {
+                let repo = repo.clone();
+                let stack = stack.clone();
+                ui::compact_button((id, number), label, ButtonVariant::Secondary, false, enabled, theme)
+                    .debug_selector(move || format!("{id}-{number}"))
+                    .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                        if !root.github.stack_busy.contains_key(&RepoKey::from(&repo)) {
+                            root.ask_github_stack(repo.clone(), stack.clone(), command);
+                            cx.notify();
+                        }
+                    }))
+            })));
+        }
+        div().child(card)
+    }
+
     fn ask_github_merge(
         &mut self,
         repo: Repository,
@@ -1998,7 +2324,7 @@ impl RootView {
                     }));
                     let merge_open = state.merge_menu;
                     let merge_repo = repo.clone();
-                    let head_ref_oid = pull.head_ref_oid.clone();
+                    let head_ref_oid = pull.pull.head_ref_oid.clone();
                     let title = pull.pull.title.clone();
                     let base = pull.pull.base_ref_name.clone();
                     let menu = icon_label_button(
@@ -2072,7 +2398,7 @@ impl RootView {
                 PanelTab::Issue => panel = panel.child(self.render_issue_filters(theme, cx)),
                 PanelTab::Pull if repo.host == GitHost::GitHub => {
                     panel = panel.child(self.render_pull_filters(theme, cx));
-                    if repo.branch.is_some() {
+                    if repo.branch.is_some() && state.pull_filter != PullFilter::Stack {
                         panel = panel.child(self.render_pr_form(theme, cx));
                     }
                 }
@@ -2109,7 +2435,7 @@ impl RootView {
             );
         }
         if let Some(data) = cached.and_then(|cached| cached.data.as_ref()) {
-            let data = self.render_github_data(data, repo, theme, cx).flex_shrink_0();
+            let data = self.render_github_data(key, data, repo, theme, cx).flex_shrink_0();
             scroll = scroll.child(if detail.is_some() && job.is_none() {
                 div().w_full().flex().justify_center().child(data).into_any_element()
             } else {
@@ -2319,6 +2645,7 @@ impl RootView {
 
     fn render_github_data(
         &self,
+        query: &Query,
         data: &Data,
         repo: &Repository,
         theme: Theme,
@@ -2337,6 +2664,9 @@ impl RootView {
                     .collect(),
                 theme,
             ),
+            Data::Pulls(pulls) if *query == Query::Pulls(PullFilter::Stack) => {
+                self.render_pr_stacks(pulls, repo, theme, cx)
+            }
             Data::Pulls(pulls) => {
                 let pinned = self.github.pinned_pull(repo, pulls);
                 let mut rows = Vec::new();
@@ -4959,6 +5289,160 @@ mod tests {
     }
 
     #[gpui::test]
+    fn github_stack_filter_renders_dependency_order_and_conflict(cx: &mut gpui::TestAppContext) {
+        let cwd = tempfile::tempdir().unwrap();
+        let (_, cx) = cx.add_window_view(|_, _| {
+            let mut root = pull_panel_test_root(cwd.path());
+            seed_stack_panel(&mut root);
+            root
+        });
+        cx.simulate_resize(gpui::size(px(1600.), px(1350.)));
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        let filter = cx.debug_bounds("github-pull-filter-Stack").unwrap().center();
+        cx.simulate_click(filter, gpui::Modifiers::default());
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        let parent = cx.debug_bounds("github-stack-pr-10").unwrap().origin;
+        let child = cx.debug_bounds("github-stack-pr-11").unwrap().origin;
+        let grandchild = cx.debug_bounds("github-stack-pr-12").unwrap().origin;
+        assert!(parent.y < child.y && child.y < grandchild.y);
+        assert!(parent.x < child.x && child.x < grandchild.x);
+        assert!(cx.debug_bounds("github-stack-checks-11").is_some());
+        assert!(cx.debug_bounds("github-stack-conflict-11").is_some());
+        assert!(cx.debug_bounds("github-stack-conflict-10").is_none());
+    }
+
+    #[gpui::test]
+    fn github_stack_confirms_order_and_keeps_conflict_results_after_switch(cx: &mut gpui::TestAppContext) {
+        let cwd = tempfile::tempdir().unwrap();
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let session = |id: &str| {
+                let mut session = super::super::tests::session(id, "PR", hisyocode_core::session::TurnStatus::Completed);
+                session.cwd = Some(cwd.path().to_owned());
+                session
+            };
+            let mut root = RootView::with_sessions(vec![session("first"), session("second")]);
+            root.list.select(0);
+            seed_stack_panel(&mut root);
+            root.github.pull_filter = PullFilter::Stack;
+            root.github.shown = Some(Query::Pulls(PullFilter::Stack));
+            root
+        });
+        cx.simulate_resize(gpui::size(px(1600.), px(1350.)));
+        let draw = |cx: &mut gpui::VisualTestContext| cx.update(crate::ui_diagnostics::draw_for_bounds);
+        let click = |cx: &mut gpui::VisualTestContext, selector: &'static str| {
+            let point = cx.debug_bounds(selector).unwrap_or_else(|| panic!("missing {selector}")).center();
+            cx.simulate_click(point, gpui::Modifiers::default());
+        };
+        let assert_confirm = |root: &mut RootView, command, detail: &str| {
+            let pending = root.pending_confirm.as_ref().unwrap();
+            assert_eq!(pending.command, command);
+            assert!(pending.detail.contains("github.com/example/project"));
+            assert!(pending.detail.contains("1. #10 Parent\n2. #11 Child\n3. #12 Grandchild"));
+            assert!(pending.detail.contains(detail));
+            root.handle_key("enter").unwrap();
+            assert!(root.pending_confirm.is_some());
+            assert!(root.github.stack_jobs.is_empty());
+        };
+
+        draw(cx);
+        click(cx, "github-stack-rebase-10");
+        view.update(cx, |root, _| {
+            assert_confirm(root, STACK_REBASE_CONFIRM, "--force-with-lease");
+            let current = root.displayed_key().unwrap();
+            let other = root.list.sessions.iter().map(super::super::ThreadKey::of).find(|key| *key != current).unwrap();
+            root.select_key(&other);
+            assert!(root.pending_confirm.is_none());
+            assert!(root.github.stack_confirm.is_none());
+        });
+        draw(cx);
+
+        click(cx, "github-stack-method-10-Squash");
+        draw(cx);
+        click(cx, "github-stack-merge-10");
+        view.update(cx, |root, _| assert_confirm(root, STACK_MERGE_CONFIRM, "スカッシュ"));
+        draw(cx);
+        click(cx, "confirm-no");
+        draw(cx);
+        click(cx, "github-stack-rebase-10");
+        draw(cx);
+        click(cx, "confirm-yes");
+        draw(cx);
+        assert!(cx.debug_bounds("github-stack-busy").is_some());
+        view.update(cx, |root, cx| {
+            let request = root.github.stack_jobs.pop().unwrap();
+            let key = RepoKey::from(&request.repo);
+            assert!(root.github.stack_busy.contains_key(&key));
+            root.github.stack_confirm = Some(StackRequest {
+                repo: request.repo.clone(), stack: request.stack.clone(),
+                command: request.command, revision: request.revision,
+            });
+            assert_eq!(root.confirm_github_stack(), Err("このリポジトリのスタック操作を実行中です".into()));
+            assert!(root.github.stack_jobs.is_empty());
+            let current = root.displayed_key().unwrap();
+            let other = root.list.sessions.iter().map(super::super::ThreadKey::of).find(|key| *key != current).unwrap();
+            root.select_key(&other);
+            assert!(root.github.stack_busy.contains_key(&key));
+            let steps = request.stack.nodes.iter().zip([
+                StackStepStatus::Rebased,
+                StackStepStatus::Conflict { files: vec!["src/conflict.rs".into()], message: "ベースブランチと競合しています".into() },
+                StackStepStatus::Skipped("前の PR で競合したため中止しました".into()),
+            ]).map(|(node, status)| pr_open::StackStepOutcome {
+                number: node.pr.number, title: node.pr.title.clone(), status,
+            }).collect();
+            root.finish_github_stack(request, Ok(StackRunReport { action: StackAction::Rebase, steps, cleanup_error: None }));
+            assert!(!root.github.stack_busy.contains_key(&key));
+            assert!(root.last_error.as_ref().unwrap().contains("PR #11  競合で停止しました"));
+            assert!(root.github.cache[&key][&Query::Pulls(PullFilter::Stack)].refresh.started.is_none());
+            assert!(root.github.cache[&key][&Query::Pull(11)].refresh.started.is_none());
+            cx.notify();
+        });
+        draw(cx);
+        for selector in ["github-stack-result-10", "github-stack-result-11", "github-stack-result-12", "github-stack-conflict-file-11-0"] {
+            assert!(cx.debug_bounds(selector).is_some(), "{selector}");
+        }
+
+        // Completed or retargeted PRs can disappear from a refreshed open list.
+        view.update(cx, |root, cx| {
+            let key = RepoKey::from(root.github.repo().unwrap());
+            root.github.cache.get_mut(&key).unwrap().get_mut(&Query::Pulls(PullFilter::Stack)).unwrap()
+                .data = Some(Data::Pulls(Vec::new()));
+            cx.notify();
+        });
+        draw(cx);
+        // GPUI retains old debug bounds, so look for the newly rendered history card.
+        assert!(cx.debug_bounds("github-stack-history-10").is_some());
+        assert!(cx.debug_bounds("github-stack-result-11").is_some());
+    }
+
+    fn seed_stack_panel(root: &mut RootView) {
+        let repo = seed_ci_fix_panel(root, ci_fix_detail());
+        root.github.detail = None;
+        let pull = |number, title: &str, head: &str, base: &str| {
+            let mut pr = ci_fix_detail().pull;
+            pr.number = number;
+            pr.title = title.into();
+            pr.head_ref_name = head.into();
+            pr.base_ref_name = base.into();
+            pr.head_ref_oid = format!("sha-{number}");
+            pr
+        };
+        let mut child = pull(11, "Child", "child", "parent");
+        child.merge_state_status = "DIRTY".into();
+        child.is_draft = true;
+        let cache = root.github.cache.get_mut(&RepoKey::from(&repo)).unwrap();
+        cache.insert(Query::Pulls(PullFilter::Stack), Cached {
+            refresh: Refresh { started: Some(Instant::now()), busy: true },
+            data: Some(Data::Pulls(vec![pull(12, "Grandchild", "grandchild", "child"), child,
+                pull(10, "Parent", "parent", "main")])),
+            ..Default::default()
+        });
+        cache.insert(Query::Pull(11), Cached {
+            refresh: Refresh { started: Some(Instant::now()), busy: true },
+            ..Default::default()
+        });
+    }
+
+    #[gpui::test]
     fn github_pull_thread_opens_main_checkout_with_excerpt(cx: &mut gpui::TestAppContext) {
         let cwd = tempfile::tempdir().unwrap();
         let git = |args: &[&str]| {
@@ -5230,13 +5714,12 @@ mod tests {
     fn activity_sorts_created_comment_and_commit_by_time() {
         let detail = github::PullDetail {
             pull: Pull {
-                number: 1, title: "PR".into(), head_ref_name: "main".into(), author: None,
+                number: 1, title: "PR".into(), head_ref_name: "main".into(), head_ref_oid: String::new(), author: None,
                 review_decision: None, checks: Vec::new(), url: String::new(),
                 is_cross_repository: false, is_draft: false, updated_at: String::new(),
                 additions: 0, deletions: 0, changed_files: 0, base_ref_name: String::new(), state: String::new(),
                 auto_merge: None, merge_state_status: String::new(), mergeable: String::new(), merged_at: None,
             },
-            head_ref_oid: String::new(),
             body: String::new(),
             comments: vec![Comment { created_at: Some("2026-01-01T12:00:00Z".into()), ..Default::default() }],
             reviews: Vec::new(),
@@ -5520,6 +6003,7 @@ mod tests {
         fn sample_pr() -> Pull {
             Pull {
                 number: 18,
+                head_ref_oid: "0123456789abcdef".into(),
                 title: "右クリック対応".into(),
                 head_ref_name: "main".into(),
                 author: Some(github::User {
@@ -5899,7 +6383,6 @@ mod tests {
                     },
                     data: Some(Data::Pull(github::PullDetail {
                         pull: sample_pr(),
-                        head_ref_oid: "0123456789abcdef".into(),
                         body: "## PR 本文\n\n**[`foo`](https://example.com)**".into(),
                         comments: vec![Comment {
                             reaction_groups: vec![github::ReactionGroup {

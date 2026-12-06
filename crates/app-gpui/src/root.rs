@@ -7018,6 +7018,9 @@ impl RootView {
         if pending.command == github_panel::AUTO_MERGE_CONFIRM {
             return self.confirm_github_auto_merge();
         }
+        if matches!(pending.command.as_str(), github_panel::STACK_REBASE_CONFIRM | github_panel::STACK_MERGE_CONFIRM) {
+            return self.confirm_github_stack();
+        }
         if pending.command == "github.merge" {
             return self.confirm_github_merge();
         }
@@ -11602,7 +11605,8 @@ fn confirm_is_destructive(command: &str) -> bool {
 }
 
 fn confirm_ignores_enter(command: &str) -> bool {
-    confirm_is_destructive(command) || command == github_panel::AUTO_MERGE_CONFIRM
+    confirm_is_destructive(command) || matches!(command,
+        github_panel::AUTO_MERGE_CONFIRM | github_panel::STACK_REBASE_CONFIRM | github_panel::STACK_MERGE_CONFIRM)
 }
 
 impl RootView {
@@ -11793,7 +11797,8 @@ impl RootView {
                 .items_center()
                 .justify_center()
                 .child(crate::ui::scrim("confirm-scrim-motion", theme).absolute().inset_0()
-                    .when(matches!(pending.command.as_str(), project_git::DISCARD_CONFIRM | github_panel::AUTO_MERGE_CONFIRM), |scrim| scrim.occlude()))
+                    .when(matches!(pending.command.as_str(), project_git::DISCARD_CONFIRM | github_panel::AUTO_MERGE_CONFIRM
+                        | github_panel::STACK_REBASE_CONFIRM | github_panel::STACK_MERGE_CONFIRM), |scrim| scrim.occlude()))
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                     let _ = this.dispatch("palette.close");
                     cx.notify();
@@ -11813,7 +11818,7 @@ impl RootView {
                         )
                         .child(div().id(if pending.command == "storage.cleanup" { "storage-cleanup-detail" } else { "confirm-detail" })
                             .text_color(rgb(theme.fg[1]))
-                            .when(pending.command == "storage.cleanup", |detail|
+                            .when(matches!(pending.command.as_str(), "storage.cleanup" | github_panel::STACK_REBASE_CONFIRM | github_panel::STACK_MERGE_CONFIRM), |detail|
                                 detail.max_h(px(280.)).overflow_y_scroll())
                             .child(SharedString::from(pending.detail.clone())))
                         .child({
@@ -12137,6 +12142,7 @@ fn start_refresh_tick(window: &mut Window, cx: &mut Context<RootView>) {
                     root.refresh_live(cx);
                 }
                 root.drive_remotes(started, cx);
+                root.drive_github_stacks(cx);
                 root.prune_approval_answers();
                 root.drop_closed_secret_input();
                 root.drive_hermes(cx);

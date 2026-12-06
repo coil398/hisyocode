@@ -104,6 +104,7 @@ fn gitea_pull(value: &Value) -> Pull {
         number: number(&value["number"]),
         title: text(&value["title"]),
         head_ref_name: text(&value["head"]["ref"]),
+        head_ref_oid: text(&value["head"]["sha"]),
         author: user(&value["user"], &["login"]),
         review_decision: None,
         checks: Vec::new(),
@@ -198,7 +199,6 @@ fn gitea(service: &Service, authority: &str, path: &str, query: &Query) -> Resul
             }
             Data::Pull(PullDetail {
                 pull,
-                head_ref_oid: sha,
                 body: text(&value["body"]),
                 comments: list(get_json(service, &format!("{api}/issues/{n}/comments"))?).iter().map(gitea_comment).collect(),
                 reviews: list(get_json(service, &format!("{api}/pulls/{n}/reviews"))?)
@@ -251,6 +251,7 @@ fn bitbucket_pull(value: &Value) -> Pull {
         number: number(&value["id"]),
         title: text(&value["title"]),
         head_ref_name: text(&value["source"]["branch"]["name"]),
+        head_ref_oid: String::new(),
         author: bitbucket_user(&value["author"]),
         review_decision: None,
         checks: Vec::new(),
@@ -366,7 +367,6 @@ fn bitbucket(path: &str, query: &Query) -> Result<Data, String> {
                 .partition(|comment| comment.path.is_some());
             Data::Pull(PullDetail {
                 pull,
-                head_ref_oid: String::new(),
                 body: text(&value["description"]),
                 comments,
                 reviews: Vec::new(),

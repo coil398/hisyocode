@@ -102,6 +102,7 @@ impl From<MergeRequest> for Pull {
             number: mr.iid,
             title: mr.title,
             head_ref_name: mr.source_branch,
+            head_ref_oid: mr.sha,
             author: mr.author.map(User::from),
             review_decision: None,
             checks: Vec::new(),
@@ -270,7 +271,6 @@ fn read_project(
             let endpoint = format!("{project}/merge_requests/{number}");
             let mut mr: MergeRequest = json(&api(&endpoint, &[], false)?)?;
             let created_at = mr.created_at.clone();
-            let head_ref_oid = mr.sha.clone();
             let labels = mr.labels.iter().cloned().map(|name| Label { name }).collect();
             let review_requests = mr
                 .reviewers
@@ -281,7 +281,6 @@ fn read_project(
                 .collect();
             Data::Pull(PullDetail {
                 body: mr.description.take().unwrap_or_default(),
-                head_ref_oid,
                 pull: mr.into(),
                 comments: comments(&api(
                     &format!("{endpoint}/notes"),

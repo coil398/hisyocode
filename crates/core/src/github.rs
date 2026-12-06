@@ -31,6 +31,7 @@ pub fn timestamp_ms(iso: &str) -> Option<u64> {
 
 const ISSUE_FIELDS: &str = "number,title,labels,author,updatedAt,url,state";
 const PR_FIELDS: &str = "number,title,headRefName,author,reviewDecision,statusCheckRollup,url,isCrossRepository,isDraft,updatedAt,additions,deletions,changedFiles,baseRefName,state,autoMergeRequest,mergedAt";
+const PR_STACK_FIELDS: &str = "number,title,headRefName,author,reviewDecision,statusCheckRollup,url,isCrossRepository,isDraft,baseRefName,state,headRefOid,mergeable,mergeStateStatus";
 const PR_DETAIL_FIELDS: &str = "number,title,headRefName,author,reviewDecision,statusCheckRollup,url,isCrossRepository,body,changedFiles,reviews,comments,isDraft,updatedAt,additions,deletions,baseRefName,state,createdAt,labels,reviewRequests,latestReviews,commits,headRefOid,autoMergeRequest,mergeStateStatus,mergeable,mergedAt";
 const RUN_FIELDS: &str =
     "databaseId,workflowName,status,conclusion,headBranch,event,createdAt,startedAt,updatedAt,url";
@@ -74,7 +75,7 @@ pub fn repository(project: &ProjectDirectory) -> Result<Repository, String> {
     })
 }
 
-fn origin_repository(
+pub(crate) fn origin_repository(
     origin: &str,
     configured_gitlab: impl FnOnce(&str) -> bool,
 ) -> Option<(GitHost, String)> {
@@ -89,6 +90,9 @@ fn origin_repository(
         (host, path)
     } else {
         let (address, path) = origin.split_once(':')?;
+        if address.contains('/') {
+            return None;
+        }
         (address.rsplit('@').next()?, path)
     };
     let bare_host = host.split(':').next()?.to_ascii_lowercase();
@@ -147,6 +151,7 @@ pub enum PullFilter {
     Open,
     ReviewRequested,
     Mine,
+    Stack,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -185,13 +190,19 @@ impl Query {
                 ]
             }
             Self::Pulls(filter) => {
-                let mut args = vec!["pr", "list", "--state", "open", "--limit", "30"];
+                let (limit, fields) = if *filter == PullFilter::Stack {
+                    // gh paginates up to this limit. A truncated list can hide a stack parent.
+                    ("2147483647", PR_STACK_FIELDS)
+                } else {
+                    ("30", PR_FIELDS)
+                };
+                let mut args = vec!["pr", "list", "--state", "open", "--limit", limit];
                 match filter {
-                    PullFilter::Open => {}
+                    PullFilter::Open | PullFilter::Stack => {}
                     PullFilter::ReviewRequested => args.extend(["--search", "review-requested:@me"]),
                     PullFilter::Mine => args.extend(["--author", "@me"]),
                 }
-                args.extend(["--json", PR_FIELDS]);
+                args.extend(["--json", fields]);
                 args
             }
             Self::BranchPull(_) => vec!["pr", "list", "--state", "open", "--json", PR_FIELDS],
@@ -245,7 +256,7 @@ impl Query {
     }
 }
 
-#[derive(Debug, PartialEq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct User {
     #[serde(default)]
     pub login: String,
@@ -386,7 +397,7 @@ impl CheckCounts {
     }
 }
 
-#[derive(Debug, PartialEq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AutoMergeRequest {
     #[serde(default)]
@@ -418,12 +429,14 @@ pub struct AutoMergeStatus {
     pub conditions: Vec<String>,
 }
 
-#[derive(Debug, PartialEq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Pull {
     pub number: u64,
     pub title: String,
     pub head_ref_name: String,
+    #[serde(default)]
+    pub head_ref_oid: String,
     pub author: Option<User>,
     pub review_decision: Option<String>,
     #[serde(rename = "statusCheckRollup", deserialize_with = "checks")]
@@ -459,6 +472,10 @@ fn checks<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<Check
 }
 
 impl Pull {
+    pub fn has_conflict(&self) -> bool {
+        self.mergeable == "CONFLICTING" || self.merge_state_status == "DIRTY"
+    }
+
     pub fn merge_result(&self) -> Option<AutoMergeState> {
         if self.state == "MERGED" || self.merged_at.is_some() {
             Some(AutoMergeState::Merged)
@@ -520,8 +537,6 @@ impl Pull {
 pub struct PullDetail {
     #[serde(flatten)]
     pub pull: Pull,
-    #[serde(default)]
-    pub head_ref_oid: String,
     pub body: String,
     pub comments: Vec<Comment>,
     pub reviews: Vec<Comment>,
@@ -555,7 +570,7 @@ impl PullDetail {
                 Some("CHANGES_REQUESTED") => conditions.push("変更を依頼されています".into()),
                 _ => {}
             }
-            if pull.mergeable == "CONFLICTING" || pull.merge_state_status == "DIRTY" {
+            if pull.has_conflict() {
                 conditions.push("競合があります".into());
             }
             if pull.merge_state_status == "BEHIND" {
@@ -1758,6 +1773,26 @@ esac
     }
 
     #[test]
+    fn stack_query_reads_head_and_conflict_with_legacy_defaults() {
+        let query = Query::Pulls(PullFilter::Stack);
+        let args = query.args();
+        assert_eq!(&args[..4], ["pr", "list", "--state", "open"]);
+        let fields = args.last().unwrap().split(',').collect::<Vec<_>>();
+        assert!(["headRefOid", "mergeable", "mergeStateStatus", "statusCheckRollup"]
+            .into_iter().all(|field| fields.contains(&field)));
+        let Data::Pulls(plain) = parse(&query, PR_LIST).unwrap() else { panic!("missing PR list") };
+        assert_eq!(plain[0].head_ref_oid, "");
+        assert!(!plain[0].has_conflict());
+        let Data::Pulls(stacked) = parse(&query, br#"[{
+            "number": 42, "title": "Child", "headRefName": "two", "baseRefName": "one", "url": "",
+            "isCrossRepository": false, "statusCheckRollup": [], "headRefOid": "abc",
+            "mergeable": "MERGEABLE", "mergeStateStatus": "DIRTY"
+        }]"#).unwrap() else { panic!("missing PR list") };
+        assert_eq!(stacked[0].head_ref_oid, "abc");
+        assert!(stacked[0].has_conflict());
+    }
+
+    #[test]
     fn pull_filters_build_gh_list_arguments() {
         for (filter, flags) in [
             (PullFilter::Open, &[][..]),
@@ -2032,7 +2067,7 @@ esac
             panic!("expected pull")
         };
         assert_eq!(detail.pull.number, 7);
-        assert_eq!(detail.head_ref_oid, "deadbeef");
+        assert_eq!(detail.pull.head_ref_oid, "deadbeef");
         assert_eq!(detail.comments[0].reaction_groups[0].content, "THUMBS_UP");
         assert_eq!(detail.comments[0].reaction_groups[0].users.total_count, 3);
         assert_eq!(detail.created_at, "2026-12-01T10:00:00Z");
@@ -2063,7 +2098,7 @@ esac
             panic!("expected pull")
         };
         assert_eq!(detail.created_at, "");
-        assert_eq!(detail.head_ref_oid, "");
+        assert_eq!(detail.pull.head_ref_oid, "");
         assert!(detail.comments.is_empty());
         assert!(detail.labels.is_empty());
         assert!(detail.review_requests.is_empty());
@@ -2252,6 +2287,16 @@ esac
         assert!(
             origin_repository("https://github.com/coil398/hisyocode/extra", |_| false).is_none()
         );
+    }
+
+    #[test]
+    fn ignores_local_origin_paths_with_git_hosts_and_colons() {
+        for origin in [
+            "/tmp/github.com:owner/repo",
+            "dir/user@github.com:owner/repo",
+        ] {
+            assert!(origin_repository(origin, |_| false).is_none(), "{origin}");
+        }
     }
 
     #[test]

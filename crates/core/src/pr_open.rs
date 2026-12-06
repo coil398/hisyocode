@@ -1,6 +1,11 @@
-//! `gh` があれば PR を作る・レビューする・マージする。スタックは扱わない。トークンは読まない。
+//! `gh` があれば PR を作る・レビューする・マージする。トークンは読まない。
 
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
+
+use crate::github::Pull;
+use crate::project_git::{git, project_output};
+use crate::terminal::ProjectDirectory;
 use std::process::Output;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -331,11 +336,15 @@ pub fn merge(cwd: &Path, method: MergeMethod, expected_head: &str, strip_ai: boo
 }
 
 pub fn merge_in(project: &crate::terminal::ProjectDirectory, method: MergeMethod, expected_head: &str, strip_ai: bool) -> Result<String, String> {
-    merge_inner(project, None, method, expected_head, strip_ai)
+    merge_inner(project, None, method, expected_head, strip_ai, None)
 }
 
 pub fn merge_number(cwd: &Path, number: u64, method: MergeMethod, expected_head: &str, strip_ai: bool) -> Result<String, String> {
-    merge_inner(&crate::terminal::ProjectDirectory::new(cwd, Default::default())?, Some(number), method, expected_head, strip_ai)
+    merge_number_in(&ProjectDirectory::new(cwd, Default::default())?, number, method, expected_head, strip_ai, None)
+}
+
+pub fn merge_number_in(project: &ProjectDirectory, number: u64, method: MergeMethod, expected_head: &str, strip_ai: bool, repo: Option<&str>) -> Result<String, String> {
+    merge_inner(project, Some(number), method, expected_head, strip_ai, repo)
 }
 
 pub fn enable_auto_merge_in(project: &crate::terminal::ProjectDirectory, number: u64, method: MergeMethod) -> Result<String, String> {
@@ -374,8 +383,14 @@ fn merge_args(number: Option<u64>, method: MergeMethod, expected_head: &str) -> 
     args
 }
 
-fn merge_inner(project: &crate::terminal::ProjectDirectory, number: Option<u64>, method: MergeMethod, expected_head: &str, strip_ai: bool) -> Result<String, String> {
-    let run = |args: &[String]| run_project(project, &args.iter().map(String::as_str).collect::<Vec<_>>());
+fn merge_inner(project: &crate::terminal::ProjectDirectory, number: Option<u64>, method: MergeMethod, expected_head: &str, strip_ai: bool, repo: Option<&str>) -> Result<String, String> {
+    let run = |args: &[String]| {
+        let mut args: Vec<_> = args.iter().map(String::as_str).collect();
+        if let Some(repo) = repo {
+            args.extend(["--repo", repo]);
+        }
+        run_project(project, &args)
+    };
     let mut args = merge_args(number, method, expected_head);
     let body;
     if strip_ai && method == MergeMethod::Squash {
@@ -510,6 +525,495 @@ pub struct StackPr {
     pub head: String,
     pub url: String,
     pub state: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PrStack {
+    pub root_base: String,
+    pub nodes: Vec<StackNode>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct StackNode {
+    pub pr: Pull,
+    pub depth: usize,
+    pub parent_number: Option<u64>,
+}
+
+pub fn build_stacks(pulls: &[Pull]) -> Vec<PrStack> {
+    let pulls: BTreeMap<_, _> = pulls.iter()
+        .filter(|pr| !pr.is_cross_repository && !pr.head_ref_name.is_empty() && !pr.base_ref_name.is_empty())
+        .map(|pr| (pr.number, pr)).collect();
+    let mut by_head = HashMap::new();
+    for pr in pulls.values() {
+        by_head.entry(pr.head_ref_name.as_str()).and_modify(|number| *number = None).or_insert(Some(pr.number));
+    }
+    let mut children = HashMap::<u64, Vec<u64>>::new();
+    let mut roots = Vec::new();
+    for pr in pulls.values() {
+        if by_head[pr.head_ref_name.as_str()].is_none() {
+            continue;
+        }
+        match by_head.get(pr.base_ref_name.as_str()) {
+            Some(Some(parent)) => children.entry(*parent).or_default().push(pr.number),
+            None => roots.push(pr.number),
+            Some(None) => {}
+        }
+    }
+    let mut visited = HashSet::new();
+    let mut stacks = Vec::new();
+    // Components without a root are cycles and have no valid execution order.
+    for root in roots {
+        let mut pending = vec![(root, 0, None)];
+        let mut nodes = Vec::new();
+        while let Some((number, depth, parent_number)) = pending.pop() {
+            if !visited.insert(number) {
+                continue;
+            }
+            nodes.push(StackNode { pr: pulls[&number].clone(), depth, parent_number });
+            if let Some(children) = children.get(&number) {
+                pending.extend(children.iter().rev().map(|&child| (child, depth + 1, Some(number))));
+            }
+        }
+        if nodes.len() > 1 {
+            stacks.push(PrStack { root_base: pulls[&root].base_ref_name.clone(), nodes });
+        }
+    }
+    stacks
+}
+
+#[derive(Clone, Debug)]
+pub struct StackRebaseTarget {
+    pub number: u64,
+    pub title: String,
+    pub head: String,
+    pub base: String,
+    pub parent_base: Option<String>,
+    pub expected_head_sha: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct StackMergeTarget {
+    pub number: u64,
+    pub title: String,
+    pub head: String,
+    pub base: String,
+    pub expected_head_sha: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StackAction {
+    Rebase,
+    Merge,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StackStepStatus {
+    Rebased,
+    UpToDate,
+    Merged,
+    AlreadyMerged,
+    Conflict { files: Vec<String>, message: String },
+    Failed(String),
+    Skipped(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StackStepOutcome {
+    pub number: u64,
+    pub title: String,
+    pub status: StackStepStatus,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StackRunReport {
+    pub action: StackAction,
+    pub steps: Vec<StackStepOutcome>,
+    pub cleanup_error: Option<String>,
+}
+
+fn run_stack<'a, T: 'a>(
+    action: StackAction,
+    nodes: impl IntoIterator<Item = (u64, &'a str, &'a T)>,
+    mut run: impl FnMut(&T) -> Result<StackStepStatus, String>,
+) -> StackRunReport {
+    let mut stop: Option<&str> = None;
+    let steps = nodes.into_iter().map(|(number, title, node)| {
+        let status = match stop {
+            Some(message) => StackStepStatus::Skipped(message.into()),
+            None => run(node).unwrap_or_else(StackStepStatus::Failed),
+        };
+        let outcome = match &status {
+            StackStepStatus::Conflict { .. } => {
+                stop = Some("前の PR で競合したため中止しました");
+                "conflict"
+            }
+            StackStepStatus::Failed(_) => {
+                stop = Some("前の PR で失敗したため中止しました");
+                "failed"
+            }
+            StackStepStatus::Skipped(_) => "skipped",
+            StackStepStatus::UpToDate | StackStepStatus::AlreadyMerged => "unchanged",
+            StackStepStatus::Rebased | StackStepStatus::Merged => "updated",
+        };
+        crate::dlog::kv("github.stack.step", &[
+            ("action", match action { StackAction::Rebase => "rebase", StackAction::Merge => "merge" }),
+            ("pr", &number.to_string()),
+            ("result", outcome),
+        ]);
+        StackStepOutcome { number, title: title.into(), status }
+    }).collect();
+    StackRunReport { action, steps, cleanup_error: None }
+}
+
+fn git_line(project: &ProjectDirectory, args: &[&str]) -> Result<String, String> {
+    git(project, args).map(|out| String::from_utf8_lossy(&out).trim_end_matches(['\r', '\n']).into())
+}
+
+fn branch_name(project: &ProjectDirectory, name: &str) -> Result<(), String> {
+    if name.starts_with('-') || git(project, &["check-ref-format", &format!("refs/heads/{name}")]).is_err() {
+        return Err("ブランチ名が正しくありません".into());
+    }
+    Ok(())
+}
+
+fn stack_push_url(project: &ProjectDirectory) -> Result<String, String> {
+    let urls = git_line(project, &["remote", "get-url", "--push", "--all", "origin"])?;
+    let mut urls = urls.lines();
+    let url = urls.next().filter(|url| !url.is_empty());
+    match (url, urls.next()) {
+        (Some(url), None) => Ok(url.into()),
+        _ => Err("origin のプッシュ先を1つに特定できませんでした".into()),
+    }
+}
+
+fn is_ancestor(project: &ProjectDirectory, ancestor: &str, descendant: &str) -> Result<bool, String> {
+    match project_output(project, "git", &["merge-base", "--is-ancestor", ancestor, descendant])?.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err("ブランチの履歴を確認できませんでした".into()),
+    }
+}
+
+pub fn rebase_stack_in(project: &ProjectDirectory, nodes: &[StackRebaseTarget], repo: Option<&str>) -> Result<StackRunReport, String> {
+    let root = git(project, &["rev-parse", "--show-toplevel"])?;
+    let root = crate::project_files::git_path(root.strip_suffix(b"\n").unwrap_or(&root));
+    let project = ProjectDirectory::new(&root, project.location.clone())?;
+    let mut branches = std::collections::BTreeSet::new();
+    for node in nodes {
+        branch_name(&project, &node.head)?;
+        branch_name(&project, &node.base)?;
+        branches.extend([node.head.as_str(), node.base.as_str()]);
+    }
+    if nodes.is_empty() {
+        return Ok(StackRunReport { action: StackAction::Rebase, steps: Vec::new(), cleanup_error: None });
+    }
+    let push_url = stack_push_url(&project)?;
+    if let Some(expected_slug) = repo {
+        let destination = crate::github::origin_repository(&push_url, |_| false);
+        if !destination.is_some_and(|(host, slug)| host == crate::githost::GitHost::GitHub && slug == expected_slug) {
+            return Err("origin のプッシュ先が対象のリポジトリと一致しません".into());
+        }
+    }
+    let original = git_line(&project, &["rev-parse", "--verify", "HEAD"])?;
+    let refs: Vec<_> = branches.into_iter().map(|branch| format!("+refs/heads/{branch}:refs/remotes/origin/{branch}")).collect();
+    let mut fetch = vec!["fetch", "--no-tags", "--no-prune", "--no-prune-tags", "--refmap=", "origin"];
+    fetch.extend(refs.iter().map(String::as_str));
+    git(&project, &fetch)?;
+
+    // Keep the user's HEAD, index and files (including ignored files) in their own worktree.
+    let common = git_line(&project, &["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
+    let common = ProjectDirectory::new(Path::new(&common), project.location.clone())?;
+    let temporary = tempfile::Builder::new().prefix("hisyocode-stack-")
+        .tempdir_in(crate::project_files::filesystem_root(&common)?)
+        .map_err(|e| e.to_string())?;
+    let worktree = ProjectDirectory::new(
+        &common.cwd.join(temporary.path().file_name().unwrap()),
+        project.location.clone(),
+    )?;
+    let path = worktree.cwd.to_string_lossy();
+    if let Err(error) = git(&project, &["worktree", "add", "--detach", &path, &original]) {
+        if let Err(cleanup_error) = git(&project, &["worktree", "remove", "--force", &path]) {
+            let path = temporary.keep();
+            return Err(format!("{error}\nリベース用の作業ツリーを片づけられませんでした。{}\n{cleanup_error}", path.display()));
+        }
+        return Err(error);
+    }
+    let mut rewritten = HashMap::new();
+    let mut report = run_stack(
+        StackAction::Rebase,
+        nodes.iter().map(|node| (node.number, node.title.as_str(), node)),
+        |node| rebase_stack_step(&project, &worktree, node, repo, &push_url, &mut rewritten),
+    );
+    if let Err(error) = git(&project, &["worktree", "remove", "--force", &path]) {
+        let path = temporary.keep();
+        report.cleanup_error = Some(format!("リベース用の作業ツリーを片づけられませんでした。{}
+{error}", path.display()));
+    }
+    Ok(report)
+}
+
+fn rebase_stack_step(
+    project: &ProjectDirectory,
+    worktree: &ProjectDirectory,
+    node: &StackRebaseTarget,
+    repo: Option<&str>,
+    push_url: &str,
+    rewritten: &mut HashMap<String, (String, String)>,
+) -> Result<StackStepStatus, String> {
+    if let Some(repo) = repo {
+        let (_, pr) = stack_pull_view(project, Some(repo), node.number, &node.head, STACK_VIEW_FIELDS)?;
+        if pr.state != "OPEN" {
+            return Err(format!("クローズされています（現在のベース: `{}`）", pr.base_ref_name));
+        }
+        if pr.base_ref_name != node.base {
+            return Err("ベースブランチが変わりました".into());
+        }
+        if !node.expected_head_sha.is_empty() && pr.head_ref_oid != node.expected_head_sha {
+            return Err("PR の HEAD が変わりました".into());
+        }
+    }
+    let head = format!("refs/remotes/origin/{}", node.head);
+    let base = format!("refs/remotes/origin/{}", node.base);
+    let local = format!("refs/heads/{}", node.head);
+    let old_head = git_line(worktree, &["rev-parse", "--verify", &head])?;
+    if !node.expected_head_sha.is_empty() && old_head != node.expected_head_sha {
+        return Err("PR の HEAD が変わりました".into());
+    }
+    let verify_local = project_output(worktree, "git", &["show-ref", "--verify", "--quiet", &local])?;
+    match verify_local.status.code() {
+        Some(0) => {
+            let count = git_line(worktree, &["rev-list", "--count", &format!("{old_head}..{local}")])?;
+            if count != "0" {
+                let log = git_line(worktree, &["log", "-g", "--format=%H", &head])?;
+                let mut previously_pushed = false;
+                for oid in log.lines() {
+                    if is_ancestor(worktree, &local, oid)? {
+                        previously_pushed = true;
+                        break;
+                    }
+                }
+                if !previously_pushed {
+                    return Err("ローカルに未送信のコミットがあります".into());
+                }
+            }
+        }
+        Some(1) => {}
+        _ => return Err("ローカルブランチを確認できませんでした".into()),
+    }
+    let (parent_old, new_base) = match rewritten.get(&node.base) {
+        Some((old, new)) => (old.clone(), new.clone()),
+        None => {
+            let oid = git_line(worktree, &["rev-parse", "--verify", &base])?;
+            (oid.clone(), oid)
+        }
+    };
+    let old_base = if node.parent_base.is_none() {
+        parent_old
+    } else if is_ancestor(worktree, &parent_old, &old_head)? {
+        let log = git_line(worktree, &["log", "-g", "--format=%H", &base])?;
+        for entry in log.lines() {
+            if entry != parent_old
+                && is_ancestor(worktree, &parent_old, entry)?
+                && is_ancestor(worktree, entry, &old_head)?
+            {
+                return Err("親ブランチが巻き戻されているため分岐点を確認できませんでした".into());
+            }
+        }
+        parent_old
+    } else {
+        let uncertain_fork = "親ブランチの履歴が書き換わっているため分岐点を確認できませんでした";
+        let fork = project_output(worktree, "git", &["merge-base", "--fork-point", &base, &old_head])?;
+        match fork.status.code() {
+            Some(0) => {
+                let oid = String::from_utf8_lossy(&fork.stdout);
+                let oid = oid.trim();
+                if oid.is_empty() || !is_ancestor(worktree, oid, &old_head)? {
+                    return Err(uncertain_fork.into());
+                }
+                oid.to_owned()
+            }
+            Some(1) => return Err(uncertain_fork.into()),
+            _ => return Err("親ブランチとの分岐点を確認できませんでした".into()),
+        }
+    };
+    if is_ancestor(worktree, &new_base, &old_head)? {
+        return Ok(StackStepStatus::UpToDate);
+    }
+    if git_line(worktree, &["rev-list", "--merges", "--count", &format!("{old_base}..{old_head}")])? != "0" {
+        return Err("マージコミットを含むため自動でリベースできませんでした".into());
+    }
+
+    git(worktree, &["checkout", "--detach", &old_head])?;
+    let result = git(worktree, &["-c", "rebase.updateRefs=false", "rebase", "--no-autostash", "--onto", &new_base, &old_base]);
+    if let Err(message) = result {
+        let files = git(worktree, &["diff", "--name-only", "--diff-filter=U", "-z"]);
+        if let Ok(files) = files.as_ref() {
+            let files: Vec<_> = files.split(|&byte| byte == 0).filter(|file| !file.is_empty())
+                .map(|file| String::from_utf8_lossy(file).into_owned()).collect();
+            if !files.is_empty() {
+                let aborted = git(worktree, &["rebase", "--abort"]);
+                let message = match aborted {
+                    Ok(_) => "ベースブランチと競合しています".into(),
+                    Err(error) => format!("リベースを中止できませんでした: {error}"),
+                };
+                return Ok(StackStepStatus::Conflict { files, message });
+            }
+        }
+        return Err(message);
+    }
+    let new_head = git_line(worktree, &["rev-parse", "--verify", "HEAD"])?;
+    if stack_push_url(project)? != push_url {
+        return Err("origin のプッシュ先が変わりました".into());
+    }
+    // Push through origin to record each successful rewrite in its tracking reflog.
+    git(project, &["push", "--no-follow-tags", &format!("--force-with-lease={local}:{old_head}"), "origin", &format!("{new_head}:{local}")])?;
+    rewritten.insert(node.head.clone(), (old_head, new_head));
+    Ok(StackStepStatus::Rebased)
+}
+
+const STACK_VIEW_FIELDS: &str =
+    "number,title,url,state,headRefOid,headRefName,baseRefName,reviewDecision,statusCheckRollup,mergeable,mergeStateStatus,isDraft,isCrossRepository";
+
+fn stack_gh(project: &ProjectDirectory, repo: Option<&str>, args: &[&str], failure: &str) -> Result<String, String> {
+    let mut args = args.to_vec();
+    if let Some(repo) = repo {
+        args.extend(["--repo", repo]);
+    }
+    finish(run_project(project, &args), "", failure)
+}
+
+fn stack_pull_view(
+    project: &ProjectDirectory, repo: Option<&str>, number: u64, head: &str, fields: &str,
+) -> Result<(String, Pull), String> {
+    let raw = stack_gh(project, repo, &["pr", "view", &number.to_string(), "--json", fields], "PR を確認できませんでした")?;
+    let pr: Pull = serde_json::from_str(&raw).map_err(|_| "PR の情報を読めませんでした")?;
+    if pr.number != number || pr.is_cross_repository || pr.head_ref_name != head {
+        return Err("PR のブランチが変わりました".into());
+    }
+    Ok((raw, pr))
+}
+
+pub fn merge_stack_in(
+    project: &ProjectDirectory,
+    nodes: &[StackMergeTarget],
+    method: MergeMethod,
+    strip_ai: bool,
+    repo: Option<&str>,
+) -> StackRunReport {
+    let include_commits = strip_ai && method == MergeMethod::Squash;
+    let merge_fields = if include_commits { format!("{STACK_VIEW_FIELDS},commits") } else { STACK_VIEW_FIELDS.into() };
+    let mut merged_bases = HashMap::<String, String>::new();
+    run_stack(StackAction::Merge, nodes.iter().map(|node| (node.number, node.title.as_str(), node)), |node| {
+        let number = node.number.to_string();
+        let view = |fields| stack_pull_view(project, repo, node.number, &node.head, fields);
+        let expected = &node.expected_head_sha;
+        let head_matches = |pr: &Pull| expected.is_empty() || pr.head_ref_oid == *expected;
+        let verify_open = |pr: &Pull| {
+            if pr.state == "CLOSED" {
+                return Err(format!("クローズされています（現在のベース: `{}`）", pr.base_ref_name));
+            }
+            if pr.state != "OPEN" {
+                return Err("PR の状態が変わりました".into());
+            }
+            if pr.head_ref_oid.is_empty() || !head_matches(pr) {
+                return Err("PR の HEAD が変わりました".into());
+            }
+            Ok(())
+        };
+        let new_base = merged_bases.get(&node.base);
+        let target_base = new_base.unwrap_or(&node.base);
+        let (mut raw, mut pr) = view(&merge_fields)?;
+        if pr.state == "MERGED" {
+            if pr.base_ref_name != *target_base || !head_matches(&pr) {
+                return Err(format!("予定と異なる状態でマージされています（ベース: `{}`）", pr.base_ref_name));
+            }
+            merged_bases.insert(node.head.clone(), pr.base_ref_name);
+            return Ok(StackStepStatus::AlreadyMerged);
+        }
+        verify_open(&pr)?;
+        let mut base_updated = None;
+        let result = (|| {
+            if pr.base_ref_name != *target_base {
+                if new_base.is_none() || pr.base_ref_name != node.base {
+                    return Err("ベースブランチが変わりました".into());
+                }
+                stack_gh(project, repo, &["pr", "edit", &number, "--base", target_base], "ベースを変更できませんでした")?;
+                base_updated = Some(target_base);
+                for attempt in 0..=3 {
+                    if attempt > 0 {
+                        #[cfg(not(test))]
+                        std::thread::sleep(std::time::Duration::from_millis(350));
+                    }
+                    (raw, pr) = view(&merge_fields)?;
+                    verify_open(&pr)?;
+                    if pr.base_ref_name != *target_base {
+                        return Err("ベースブランチが変わりました".into());
+                    }
+                    if pr.mergeable != "UNKNOWN" && pr.merge_state_status != "UNKNOWN" {
+                        break;
+                    }
+                    if attempt == 3 {
+                        return Err("マージ可能か確認できませんでした".into());
+                    }
+                }
+            }
+            if pr.is_draft {
+                return Err("ドラフトのままです".into());
+            }
+            if pr.has_conflict() {
+                return Ok(StackStepStatus::Conflict { files: Vec::new(), message: "ベースブランチと競合しています".into() });
+            }
+            let counts = pr.check_counts();
+            if counts.failed > 0 {
+                return Err("失敗したチェックがあります".into());
+            }
+            if counts.pending > 0 {
+                return Err("チェックが実行中です".into());
+            }
+            if matches!(pr.merge_state_status.as_str(), "BLOCKED" | "BEHIND") {
+                return Err("ブランチ保護やチェックの条件を満たしていません".into());
+            }
+            let expected_head = if expected.is_empty() { &pr.head_ref_oid } else { expected };
+            let mut args = merge_args(Some(node.number), method, expected_head);
+            if include_commits {
+                if let Some(body) = squash_body(&pr_commits(&raw)?) {
+                    args.extend(["--body".into(), body]);
+                }
+            }
+            let args: Vec<_> = args.iter().map(String::as_str).collect();
+            stack_gh(project, repo, &args, "マージできませんでした")?;
+            let (_, merged) = view(STACK_VIEW_FIELDS)
+                .map_err(|_| "マージ要求は送信しましたが、完了を確認できませんでした".to_string())?;
+            match merged.state.as_str() {
+                "OPEN" => return Err("マージキューに入ったか、完了を確認できませんでした".into()),
+                "CLOSED" => return Err(format!("クローズされています（現在のベース: `{}`）", merged.base_ref_name)),
+                "MERGED" if merged.head_ref_oid != *expected_head => {
+                    return Err("確認した HEAD と異なるコミットがマージされました".into());
+                }
+                "MERGED" if merged.base_ref_name != *target_base => {
+                    return Err(format!("想定と異なるベース（`{}`）へマージされました", merged.base_ref_name));
+                }
+                "MERGED" => {}
+                _ => return Err("マージ要求は送信しましたが、完了を確認できませんでした".into()),
+            }
+            Ok(StackStepStatus::Merged)
+        })();
+        if matches!(result, Ok(StackStepStatus::Merged)) {
+            merged_bases.insert(node.head.clone(), target_base.clone());
+            return result;
+        }
+        if let Some(base) = base_updated {
+            return match result {
+                Err(error) => Err(format!("ベースを `{base}` に変更しました。{error}")),
+                Ok(StackStepStatus::Conflict { files, message }) => Ok(StackStepStatus::Conflict {
+                    files, message: format!("ベースを `{base}` に変更しました。{message}"),
+                }),
+                status => status,
+            };
+        }
+        result
+    })
 }
 
 pub fn list_stack(cwd: &Path) -> Result<Vec<Vec<StackPr>>, String> {
@@ -701,6 +1205,501 @@ fn finish(got: Result<Output, String>, ok: &str, fail: &str) -> Result<String, S
 
 #[cfg(test)]
 mod tests {
+    fn stack_pull(number: u64, head: &str, base: &str, fork: bool) -> Pull {
+        serde_json::from_value(serde_json::json!({
+            "number": number, "title": format!("PR {number}"), "headRefName": head, "baseRefName": base,
+            "url": format!("https://github.com/o/r/pull/{number}"), "isCrossRepository": fork,
+            "statusCheckRollup": [], "state": "OPEN",
+        })).unwrap()
+    }
+
+    #[test]
+    fn build_stacks_orders_chains_and_branches() {
+        let root = stack_pull(1, "one", "main", false);
+        let child = stack_pull(2, "two", "one", false);
+        let chain = build_stacks(&[stack_pull(3, "three", "two", false), child.clone(), root.clone()]);
+        assert_eq!(chain.len(), 1);
+        assert_eq!(chain[0].root_base, "main");
+        let order = |stack: &PrStack| stack.nodes.iter()
+            .map(|node| (node.pr.number, node.depth, node.parent_number)).collect::<Vec<_>>();
+        assert_eq!(order(&chain[0]), [(1, 0, None), (2, 1, Some(1)), (3, 2, Some(2))]);
+        let branches = build_stacks(&[stack_pull(3, "three", "one", false), child, root]);
+        assert_eq!(branches.len(), 1);
+        assert_eq!(order(&branches[0]), [(1, 0, None), (2, 1, Some(1)), (3, 1, Some(1))]);
+    }
+
+    #[test]
+    fn build_stacks_excludes_cycles_singletons_and_forks() {
+        let stacks = build_stacks(&[
+            stack_pull(1, "one", "two", false),
+            stack_pull(2, "two", "one", false),
+            stack_pull(3, "three", "two", false),
+            stack_pull(4, "four", "main", false),
+            stack_pull(5, "five", "four", true),
+            stack_pull(6, "six", "five", false),
+            stack_pull(7, "seven", "main", false),
+            stack_pull(8, "eight", "seven", false),
+        ]);
+        assert_eq!(stacks.len(), 1);
+        assert_eq!(stacks[0].nodes.iter().map(|node| node.pr.number).collect::<Vec<_>>(), [7, 8]);
+    }
+
+    struct RebaseFixture {
+        _directory: tempfile::TempDir,
+        project: ProjectDirectory,
+        nodes: Vec<StackRebaseTarget>,
+    }
+
+    impl RebaseFixture {
+        fn new(conflict: bool) -> Self {
+            let directory = tempfile::tempdir().unwrap();
+            let project = ProjectDirectory::new(directory.path(), Default::default()).unwrap();
+            let git = |args: &[&str]| git_line(&project, args).unwrap();
+            git(&["init", "-b", "main", "work"]);
+            git(&["init", "--bare", "remote.git"]);
+            let project = ProjectDirectory::new(&directory.path().join("work"), Default::default()).unwrap();
+            let git = |args: &[&str]| git_line(&project, args).unwrap();
+            git(&["config", "user.email", "test@example.org"]);
+            git(&["config", "user.name", "Stack test"]);
+            git(&["remote", "add", "origin", "../remote.git"]);
+            let commit = |file: &str, content: &str, message: &str| {
+                fs::write(project.cwd.join(file), content).unwrap();
+                git(&["add", "--", file]);
+                git(&["commit", "-m", message]);
+            };
+            commit("shared", "initial\n", "main before stack");
+            git(&["checkout", "-b", "feat-1"]);
+            commit("parent", "parent\n", "parent PR");
+            git(&["checkout", "-b", "feat-2"]);
+            if conflict {
+                commit("shared", "child change\n", "child PR");
+                git(&["checkout", "-b", "feat-3"]);
+                commit("third", "third\n", "third PR");
+            } else {
+                commit("child", "child\n", "child PR");
+            }
+            git(&["checkout", "main"]);
+            git(&["push", "--all", "origin"]);
+            commit("shared", "main change\n", "main after stack");
+            git(&["push", "origin", "main"]);
+            git(&["checkout", "-b", "work-in-progress"]);
+
+            let mut nodes = vec![
+                StackRebaseTarget { number: 1, title: "Parent".into(), head: "feat-1".into(), base: "main".into(), parent_base: None, expected_head_sha: String::new() },
+                StackRebaseTarget { number: 2, title: "Child".into(), head: "feat-2".into(), base: "feat-1".into(), parent_base: Some("main".into()), expected_head_sha: String::new() },
+            ];
+            if conflict {
+                nodes.push(StackRebaseTarget { number: 3, title: "Third".into(), head: "feat-3".into(),
+                    base: "feat-2".into(), parent_base: Some("feat-1".into()), expected_head_sha: String::new() });
+            }
+            Self { _directory: directory, project, nodes }
+        }
+
+        fn git(&self, args: &[&str]) -> String {
+            git_line(&self.project, args).unwrap()
+        }
+    }
+
+    #[test]
+    fn rebase_stack_pushes_the_parent_then_only_the_child_commits() {
+        let repo = RebaseFixture::new(false);
+        let original = repo.git(&["rev-parse", "HEAD", "feat-1", "feat-2"]);
+        let report = rebase_stack_in(&repo.project, &repo.nodes, None).unwrap();
+        assert_eq!(report.steps.iter().map(|step| &step.status).collect::<Vec<_>>(),
+            [&StackStepStatus::Rebased, &StackStepStatus::Rebased]);
+        assert_eq!(repo.git(&["branch", "--show-current"]), "work-in-progress");
+        assert_eq!(repo.git(&["rev-parse", "HEAD", "feat-1", "feat-2"]), original);
+        assert_eq!(repo.git(&["log", "--format=%s", "origin/main..origin/feat-2"]), "child PR\nparent PR");
+        assert_eq!(repo.git(&["rev-parse", "origin/feat-2^"]), repo.git(&["rev-parse", "origin/feat-1"]));
+        assert_eq!(repo.git(&["rev-parse", "origin/feat-1^"]), repo.git(&["rev-parse", "origin/main"]));
+        let heads = repo.git(&["ls-remote", "--heads", "origin"]);
+        for &name in &["feat-1", "feat-2"] {
+            assert!(heads.contains(&format!("{}\trefs/heads/{name}", repo.git(&["rev-parse", &format!("origin/{name}")]))));
+        }
+        assert_eq!(repo.git(&["worktree", "list", "--porcelain"]).matches("worktree ").count(), 1);
+        assert!(repo.git(&["status", "--porcelain"]).is_empty());
+    }
+
+    #[test]
+    fn rebase_stack_aborts_child_conflict_and_keeps_detached_head() {
+        let repo = RebaseFixture::new(true);
+        repo.git(&["checkout", "--detach"]);
+        let original = repo.git(&["rev-parse", "HEAD"]);
+        let child = repo.git(&["ls-remote", "--heads", "origin", "feat-2", "feat-3"]);
+        let report = rebase_stack_in(&repo.project, &repo.nodes, None).unwrap();
+        assert_eq!(report.steps[0].status, StackStepStatus::Rebased);
+        assert!(matches!(&report.steps[1].status, StackStepStatus::Conflict { files, .. } if files == &["shared"]));
+        assert_eq!(report.steps[2].status, StackStepStatus::Skipped("前の PR で競合したため中止しました".into()));
+        assert_eq!(repo.git(&["ls-remote", "--heads", "origin", "feat-2", "feat-3"]), child);
+        assert_eq!(repo.git(&["rev-parse", "origin/feat-1^"]), repo.git(&["rev-parse", "origin/main"]));
+        assert_eq!(repo.git(&["rev-parse", "HEAD"]), original);
+        assert!(repo.git(&["branch", "--show-current"]).is_empty());
+        assert_eq!(repo.git(&["worktree", "list", "--porcelain"]).matches("worktree ").count(), 1);
+        assert!(repo.git(&["status", "--porcelain"]).is_empty());
+    }
+
+    #[test]
+    fn rebase_stack_keeps_dirty_worktree_and_in_progress_merge() {
+        let repo = RebaseFixture::new(false);
+        let original = repo.git(&["rev-parse", "HEAD", "feat-1", "feat-2"]);
+        fs::write(repo.project.cwd.join("shared"), "staged\n").unwrap();
+        repo.git(&["add", "--", "shared"]);
+        fs::write(repo.project.cwd.join("shared"), "unstaged\n").unwrap();
+        let git_dir = repo.git(&["rev-parse", "--absolute-git-dir"]);
+        let merge_head = Path::new(&git_dir).join("MERGE_HEAD");
+        let merging = format!("{}\n", repo.git(&["rev-parse", "feat-1"]));
+        fs::write(&merge_head, &merging).unwrap();
+
+        let report = rebase_stack_in(&repo.project, &repo.nodes, None).unwrap();
+        assert!(report.steps.iter().all(|step| step.status == StackStepStatus::Rebased), "{report:?}");
+        assert_eq!(repo.git(&["rev-parse", "HEAD", "feat-1", "feat-2"]), original);
+        assert_eq!(repo.git(&["branch", "--show-current"]), "work-in-progress");
+        assert_eq!(repo.git(&["show", ":shared"]), "staged");
+        assert_eq!(fs::read_to_string(repo.project.cwd.join("shared")).unwrap(), "unstaged\n");
+        assert_eq!(fs::read_to_string(merge_head).unwrap(), merging);
+    }
+
+    #[test]
+    fn rebase_stack_can_repeat_until_local_branch_has_unpushed_commits() {
+        let repo = RebaseFixture::new(false);
+        let local = repo.git(&["rev-parse", "feat-1", "feat-2"]);
+        let first = rebase_stack_in(&repo.project, &repo.nodes, None).unwrap();
+        assert!(first.steps.iter().all(|step| step.status == StackStepStatus::Rebased), "{first:?}");
+        repo.git(&["checkout", "main"]);
+        repo.git(&["commit", "--allow-empty", "-m", "main after first rebase"]);
+        repo.git(&["push", "origin", "main"]);
+        let second = rebase_stack_in(&repo.project, &repo.nodes, None).unwrap();
+        assert!(second.steps.iter().all(|step| step.status == StackStepStatus::Rebased), "{second:?}");
+        assert_eq!(repo.git(&["rev-parse", "feat-1", "feat-2"]), local);
+        assert_eq!(repo.git(&["log", "--format=%s", "origin/main..origin/feat-2"]), "child PR\nparent PR");
+
+        let remote = repo.git(&["ls-remote", "--heads", "origin"]);
+        repo.git(&["checkout", "feat-1"]);
+        repo.git(&["commit", "--allow-empty", "-m", "local work"]);
+        let local_head = repo.git(&["rev-parse", "HEAD"]);
+        let report = rebase_stack_in(&repo.project, &repo.nodes, None).unwrap();
+        assert_eq!(report.steps[0].status, StackStepStatus::Failed("ローカルに未送信のコミットがあります".into()));
+        assert!(matches!(report.steps[1].status, StackStepStatus::Skipped(_)));
+        assert_eq!(repo.git(&["rev-parse", "HEAD"]), local_head);
+        assert_eq!(repo.git(&["ls-remote", "--heads", "origin"]), remote);
+    }
+
+    #[test]
+    fn rebase_stack_uses_the_child_fork_after_parent_review_commits() {
+        let repo = RebaseFixture::new(false);
+        repo.git(&["checkout", "feat-1"]);
+        fs::write(repo.project.cwd.join("review"), "review change\n").unwrap();
+        repo.git(&["add", "--", "review"]);
+        repo.git(&["commit", "-m", "parent review"]);
+        repo.git(&["push", "origin", "feat-1"]);
+        repo.git(&["checkout", "main"]);
+        repo.git(&["commit", "--allow-empty", "-m", "main after review"]);
+        repo.git(&["push", "origin", "main"]);
+
+        let report = rebase_stack_in(&repo.project, &repo.nodes, None).unwrap();
+        assert!(report.steps.iter().all(|step| step.status == StackStepStatus::Rebased), "{report:?}");
+        assert_eq!(repo.git(&["log", "--format=%s", "origin/main..origin/feat-1"]), "parent review\nparent PR");
+        assert_eq!(repo.git(&["log", "--format=%s", "origin/feat-1..origin/feat-2"]), "child PR");
+        assert_eq!(repo.git(&["rev-parse", "origin/feat-2^"]), repo.git(&["rev-parse", "origin/feat-1"]));
+    }
+
+    #[test]
+    fn rebase_stack_stops_before_replaying_a_rolled_back_parent_commit() {
+        let repo = RebaseFixture::new(false);
+        repo.git(&["checkout", "feat-1"]);
+        fs::write(repo.project.cwd.join("withdrawn"), "withdrawn change\n").unwrap();
+        repo.git(&["add", "--", "withdrawn"]);
+        repo.git(&["commit", "-m", "withdrawn parent change"]);
+        repo.git(&["push", "origin", "feat-1"]);
+        repo.git(&["checkout", "feat-2"]);
+        repo.git(&["rebase", "feat-1"]);
+        repo.git(&["push", "--force", "origin", "feat-2"]);
+        repo.git(&["branch", "-f", "feat-1", "feat-1^"]);
+        repo.git(&["push", "--force", "origin", "feat-1"]);
+        repo.git(&["checkout", "main"]);
+        repo.git(&["commit", "--allow-empty", "-m", "main after rollback"]);
+        repo.git(&["push", "origin", "main"]);
+
+        let child = repo.git(&["ls-remote", "--heads", "origin", "feat-2"]);
+        let report = rebase_stack_in(&repo.project, &repo.nodes, None).unwrap();
+        assert_eq!(report.steps[0].status, StackStepStatus::Rebased);
+        assert_eq!(report.steps[1].status, StackStepStatus::Failed(
+            "親ブランチが巻き戻されているため分岐点を確認できませんでした".into()));
+        assert_eq!(repo.git(&["log", "--format=%s", "origin/main..origin/feat-1"]), "parent PR");
+        assert_eq!(repo.git(&["ls-remote", "--heads", "origin", "feat-2"]), child);
+    }
+
+    #[test]
+    fn rebase_stack_stops_when_rewritten_parent_cannot_identify_child_fork() {
+        for rewrite_in_run in [true, false] {
+            let repo = RebaseFixture::new(false);
+            repo.git(&["checkout", "--detach", "feat-1"]);
+            if !rewrite_in_run {
+                repo.git(&["rebase", "main"]);
+            }
+            repo.git(&["commit", "--amend", "-m", "amended parent"]);
+            repo.git(&["push", "--force", "origin", "HEAD:refs/heads/feat-1"]);
+            // With the old tip unavailable, there is no trustworthy cut point for the child.
+            repo.git(&["reflog", "expire", "--expire=all", "refs/remotes/origin/feat-1"]);
+            repo.git(&["branch", "-f", "feat-1", "HEAD"]);
+            let child = repo.git(&["ls-remote", "--heads", "origin", "feat-2"]);
+            let report = rebase_stack_in(&repo.project, &repo.nodes, None).unwrap();
+            assert_eq!(report.steps[0].status,
+                if rewrite_in_run { StackStepStatus::Rebased } else { StackStepStatus::UpToDate });
+            assert_eq!(report.steps[1].status, StackStepStatus::Failed(
+                "親ブランチの履歴が書き換わっているため分岐点を確認できませんでした".into()));
+            assert_eq!(repo.git(&["ls-remote", "--heads", "origin", "feat-2"]), child);
+        }
+    }
+
+    #[test]
+    fn rebase_stack_stops_before_flattening_merge_commits() {
+        let repo = RebaseFixture::new(false);
+        repo.git(&["checkout", "-b", "side", "feat-1^"]);
+        fs::write(repo.project.cwd.join("side"), "side\n").unwrap();
+        repo.git(&["add", "--", "side"]);
+        repo.git(&["commit", "-m", "side change"]);
+        repo.git(&["checkout", "feat-1"]);
+        repo.git(&["merge", "--no-ff", "--no-edit", "side"]);
+        repo.git(&["push", "origin", "feat-1"]);
+        let remote = repo.git(&["ls-remote", "--heads", "origin"]);
+        let report = rebase_stack_in(&repo.project, &repo.nodes, None).unwrap();
+        assert_eq!(report.steps[0].status, StackStepStatus::Failed("マージコミットを含むため自動でリベースできませんでした".into()));
+        assert!(matches!(report.steps[1].status, StackStepStatus::Skipped(_)));
+        assert_eq!(repo.git(&["ls-remote", "--heads", "origin"]), remote);
+    }
+
+    #[test]
+    fn rebase_stack_fetch_keeps_local_tags_and_unrelated_refs() {
+        let repo = RebaseFixture::new(false);
+        repo.git(&["config", "fetch.prune", "true"]);
+        repo.git(&["config", "fetch.pruneTags", "true"]);
+        repo.git(&["tag", "local-only"]);
+        repo.git(&["update-ref", "refs/remotes/origin/unrelated", "HEAD"]);
+        let refs = repo.git(&["rev-parse", "refs/tags/local-only", "refs/remotes/origin/unrelated"]);
+        let report = rebase_stack_in(&repo.project, &repo.nodes, None).unwrap();
+        assert!(report.steps.iter().all(|step| step.status == StackStepStatus::Rebased), "{report:?}");
+        assert_eq!(repo.git(&["rev-parse", "refs/tags/local-only", "refs/remotes/origin/unrelated"]), refs);
+    }
+
+    #[test]
+    fn rebase_stack_does_not_push_local_annotated_tags() {
+        let repo = RebaseFixture::new(false);
+        repo.git(&["config", "push.followTags", "true"]);
+        repo.git(&["tag", "-a", "local-only", "-m", "local tag", "main"]);
+        let tag = repo.git(&["rev-parse", "refs/tags/local-only"]);
+
+        let report = rebase_stack_in(&repo.project, &repo.nodes, None).unwrap();
+        assert!(report.steps.iter().all(|step| step.status == StackStepStatus::Rebased), "{report:?}");
+        assert!(repo.git(&["ls-remote", "--tags", "origin"]).is_empty());
+        assert_eq!(repo.git(&["rev-parse", "refs/tags/local-only"]), tag);
+    }
+
+    #[test]
+    fn rebase_stack_rejects_invalid_refs_push_destinations_and_fetched_head() {
+        let mut repo = RebaseFixture::new(false);
+        let mut invalid = repo.nodes.clone();
+        invalid[0].head = "../bad".into();
+        assert!(rebase_stack_in(&repo.project, &invalid, None).unwrap_err().contains("ブランチ名"));
+
+        let remote = repo.git(&["ls-remote", "--heads", "origin"]);
+        repo.git(&["remote", "set-url", "--push", "origin", "git@github.com:other/repo.git"]);
+        assert!(rebase_stack_in(&repo.project, &repo.nodes, Some("github.com/o/r")).unwrap_err().contains("一致しません"));
+        repo.git(&["remote", "set-url", "--add", "--push", "origin", "../remote.git"]);
+        assert!(rebase_stack_in(&repo.project, &repo.nodes, None).unwrap_err().contains("1つに特定できませんでした"));
+        repo.git(&["config", "--unset-all", "remote.origin.pushurl"]);
+
+        repo.nodes[0].expected_head_sha = repo.git(&["rev-parse", "main"]);
+        let report = rebase_stack_in(&repo.project, &repo.nodes, None).unwrap();
+        assert_eq!(report.steps[0].status, StackStepStatus::Failed("PR の HEAD が変わりました".into()));
+        assert_eq!(repo.git(&["ls-remote", "--heads", "origin"]), remote);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rebase_stack_lease_preserves_a_remote_update_during_rebase() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let repo = RebaseFixture::new(false);
+        let main = repo.git(&["rev-parse", "main"]);
+        let hooks = repo.project.cwd.join(".git/hooks");
+        fs::create_dir_all(&hooks).unwrap();
+        let hook = hooks.join("pre-rebase");
+        fs::write(&hook, format!(r#"#!/bin/sh
+common=$(git rev-parse --path-format=absolute --git-common-dir) || exit 1
+git --git-dir="$common/../../remote.git" update-ref refs/heads/feat-1 {main}
+"#)).unwrap();
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        repo.git(&["config", "core.hooksPath", hooks.to_str().unwrap()]);
+
+        let report = rebase_stack_in(&repo.project, &repo.nodes, None).unwrap();
+        assert!(matches!(&report.steps[0].status, StackStepStatus::Failed(message) if message.contains("stale info")));
+        assert!(matches!(report.steps[1].status, StackStepStatus::Skipped(_)));
+        assert_eq!(repo.git(&["ls-remote", "--heads", "origin", "feat-1"]), format!("{main}\trefs/heads/feat-1"));
+        assert_eq!(repo.git(&["branch", "--show-current"]), "work-in-progress");
+    }
+
+    #[test]
+    fn rebase_stack_reports_up_to_date_when_base_is_already_an_ancestor() {
+        let repo = RebaseFixture::new(false);
+        repo.git(&["push", "--force", "origin", "feat-1:refs/heads/main"]);
+        let previous = repo.git(&["ls-remote", "--heads", "origin"]);
+        let report = rebase_stack_in(&repo.project, &repo.nodes, None).unwrap();
+        assert!(report.steps.iter().all(|step| step.status == StackStepStatus::UpToDate));
+        assert_eq!(repo.git(&["ls-remote", "--heads", "origin"]), previous);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn merge_stack_retargets_children_then_stops_on_conflict_or_checks() {
+        use std::os::unix::fs::PermissionsExt;
+        const CHILD: &str = "HISYOCODE_TEST_STACK_MERGE_MODE";
+        if let Ok(mode) = std::env::var(CHILD) {
+            let cwd = std::env::current_dir().unwrap();
+            let project = ProjectDirectory::new(&cwd, Default::default()).unwrap();
+            let mut nodes = vec![
+                StackMergeTarget { number: 1, title: "Parent".into(), head: "feat-1".into(), base: "main".into(), expected_head_sha: "parent-oid".into() },
+                StackMergeTarget { number: 2, title: "Child".into(), head: "feat-2".into(), base: "feat-1".into(), expected_head_sha: "old-child-oid".into() },
+            ];
+            if matches!(mode.as_str(), "conflict" | "failed" | "pending") {
+                nodes.push(StackMergeTarget { number: 3, title: "Third".into(),
+                    head: "feat-3".into(), base: "feat-2".into(), expected_head_sha: "third-oid".into() });
+            }
+            let report = merge_stack_in(&project, &nodes, MergeMethod::Squash, mode == "strip", Some("github.com/o/r"));
+            let parent_error = match mode.as_str() {
+                "changed" => Some("PR の HEAD が変わりました"),
+                "queued" => Some("マージキューに入ったか、完了を確認できませんでした"),
+                "unverified" => Some("マージ要求は送信しましたが、完了を確認できませんでした"),
+                "wrong-result-base" => Some("想定と異なるベース（`other`）へマージされました"),
+                "wrong-result-head" => Some("確認した HEAD と異なるコミットがマージされました"),
+                "closed-result" => Some("クローズされています（現在のベース: `other`）"),
+                "already-other-base" => Some("予定と異なる状態でマージされています（ベース: `other`）"),
+                "already-other-head" => Some("予定と異なる状態でマージされています（ベース: `main`）"),
+                _ => None,
+            };
+            if let Some(error) = parent_error {
+                assert_eq!(report.steps[0].status, StackStepStatus::Failed(error.into()));
+                assert!(matches!(report.steps[1].status, StackStepStatus::Skipped(_)));
+                assert!(!cwd.join("retargeted").exists());
+                assert_eq!(cwd.join("merged-1").exists(),
+                    matches!(mode.as_str(), "queued" | "unverified" | "wrong-result-base" | "wrong-result-head" | "closed-result"));
+                assert!(!cwd.join("unexpected").exists());
+                return;
+            }
+            assert_eq!(report.steps[0].status,
+                if mode == "already" { StackStepStatus::AlreadyMerged } else { StackStepStatus::Merged });
+            let partial = |message| StackStepStatus::Failed(format!("ベースを `main` に変更しました。{message}"));
+            let child_status = match mode.as_str() {
+                "ok" | "already" | "retry" | "strip" => StackStepStatus::Merged,
+                "conflict" => StackStepStatus::Conflict {
+                    files: Vec::new(),
+                    message: "ベースを `main` に変更しました。ベースブランチと競合しています".into(),
+                },
+                "failed" => partial("失敗したチェックがあります"),
+                "pending" => partial("チェックが実行中です"),
+                "unknown" => partial("マージ可能か確認できませんでした"),
+                "blocked" | "behind" => partial("ブランチ保護やチェックの条件を満たしていません"),
+                "edit-head-changed" => partial("PR の HEAD が変わりました"),
+                "child-changed" => StackStepStatus::Failed("PR の HEAD が変わりました".into()),
+                "child-closed" => StackStepStatus::Failed("クローズされています（現在のベース: `feat-1`）".into()),
+                _ => panic!("unknown fixture"),
+            };
+            assert_eq!(report.steps[1].status, child_status, "{report:?}");
+            assert_eq!(cwd.join("retargeted").exists(), !matches!(mode.as_str(), "child-changed" | "child-closed"));
+            assert_eq!(cwd.join("merged-2").exists(), child_status == StackStepStatus::Merged);
+            if mode == "retry" {
+                assert!(cwd.join("recalculated").exists());
+            }
+            if mode == "unknown" {
+                assert_eq!(fs::read_to_string(cwd.join("retries")).unwrap().lines().count(), 4);
+            }
+            if nodes.len() == 3 {
+                assert!(matches!(report.steps[2].status, StackStepStatus::Skipped(_)));
+                assert!(!cwd.join("merged-2").exists());
+            }
+            assert!(!cwd.join("unexpected").exists());
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("gh");
+        fs::write(&fake, r#"#!/bin/sh
+mode="$HISYOCODE_TEST_STACK_MERGE_MODE"
+case "$*" in *" --repo github.com/o/r") ;; *) exit 20 ;; esac
+state=OPEN
+checks='[]'
+mergeable=MERGEABLE
+merge_status=CLEAN
+case "$2:$3" in
+  view:1)
+    base=main; head=parent-oid
+    case "$mode" in
+      changed) head=new-parent-oid ;;
+      already) state=MERGED ;;
+      already-other-base) state=MERGED; base=other ;;
+      already-other-head) state=MERGED; head=new-parent-oid ;;
+    esac
+    if [ -f merged-1 ]; then
+      case "$mode" in
+        queued) ;;
+        unverified) exit 1 ;;
+        wrong-result-base) state=MERGED; base=other ;;
+        wrong-result-head) state=MERGED; head=new-parent-oid ;;
+        closed-result) state=CLOSED; base=other ;;
+        *) state=MERGED ;;
+      esac
+    fi ;;
+  view:2)
+    base=feat-1; head=old-child-oid
+    case "$mode" in
+      child-changed) head=new-child-oid ;;
+      child-closed) state=CLOSED ;;
+    esac
+    if [ -f retargeted ]; then
+      base=main
+      case "$mode" in
+        conflict) merge_status=DIRTY ;;
+        failed) checks='[{"name":"CI","status":"COMPLETED","conclusion":"FAILURE"}]' ;;
+        pending) checks='[{"name":"CI","status":"IN_PROGRESS"}]' ;;
+        blocked) merge_status=BLOCKED ;;
+        behind) merge_status=BEHIND ;;
+        edit-head-changed) head=new-child-oid ;;
+        retry)
+          if [ ! -f recalculated ]; then merge_status=UNKNOWN; touch recalculated; fi ;;
+        unknown) mergeable=UNKNOWN; echo view >> retries ;;
+      esac
+    fi
+    if [ -f merged-2 ]; then state=MERGED; fi ;;
+  merge:1|merge:2)
+    if [ "$3" = 1 ]; then head=parent-oid; else head=old-child-oid; fi
+    [ "$4 $5 $6" = "--squash --match-head-commit $head" ] || exit 21
+    if [ "$mode" = strip ]; then [ "$7 $8" = "--body Keep this" ] || exit 21; fi
+    touch "merged-$3"; exit ;;
+  edit:2) [ "$4 $5" = "--base main" ] || exit 21; touch retargeted; exit ;;
+  *) touch unexpected; exit 22 ;;
+esac
+commits=
+case "$5" in
+  *,commits) commits=',"commits":[{"messageHeadline":"PR","messageBody":"Keep this\n\nCo-Authored-By: Claude <noreply@anthropic.com>"}]' ;;
+  commits) touch unexpected; exit 22 ;;
+esac
+printf '{"number":%s,"title":"PR","url":"","state":"%s","headRefOid":"%s","headRefName":"feat-%s","baseRefName":"%s","mergeable":"%s","mergeStateStatus":"%s","statusCheckRollup":%s,"isCrossRepository":false%s}\n' "$3" "$state" "$head" "$3" "$base" "$mergeable" "$merge_status" "$checks" "$commits"
+"#).unwrap();
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+        for mode in [
+            "ok", "already", "conflict", "failed", "pending", "changed", "queued", "strip", "unverified",
+            "wrong-result-base", "wrong-result-head", "closed-result", "already-other-base", "already-other-head", "child-changed", "child-closed",
+            "edit-head-changed", "retry", "unknown", "blocked", "behind",
+        ] {
+            let project = dir.path().join(mode);
+            fs::create_dir(&project).unwrap();
+            let output = crate::sys::cmd(std::env::current_exe().unwrap())
+                .args(["--exact", "pr_open::tests::merge_stack_retargets_children_then_stops_on_conflict_or_checks"])
+                .env(CHILD, mode).env("HISYOCODE_GH", &fake).current_dir(project).output().unwrap();
+            assert!(output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{mode}: {}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        }
+    }
+
     #[test]
     fn squash_body_drops_only_ai_coauthors() {
         let message = "本文\n\nCo-Authored-By: Claude Sonnet <noreply@anthropic.com>\nCo-authored-by: Hanako <hanako@example.com>\nCo-authored-by: copilot[bot] <x[bot]@users.noreply.github.com>\nCo-authored-by: Claude Tanaka <claude@example.com>";
@@ -812,7 +1811,7 @@ case "$*" in
 esac
 "#).unwrap();
         fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
+        let output = crate::sys::cmd(std::env::current_exe().unwrap())
             .args(["--exact", "pr_open::tests::auto_merge_commands_use_the_project_and_report_gh_errors"])
             .env(CHILD, &dir).env("HISYOCODE_GH", fake)
             .output().unwrap();
