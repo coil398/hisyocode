@@ -29,6 +29,9 @@ pub enum PromptPart {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SlashOp {
     Goal { objective: String },
+    GoalPause,
+    GoalResume,
+    GoalClear,
     Compact,
     /// 所有スレッドで新しいプロバイダセッションを始める。プロバイダへ `/clear` は送らない。
     Clear,
@@ -45,8 +48,12 @@ pub fn parse_slash(text: &str) -> Option<SlashOp> {
     }
     if let Some(rest) = text.strip_prefix("/goal") {
         if rest.is_empty() || rest.starts_with(char::is_whitespace) {
-            return Some(SlashOp::Goal {
-                objective: rest.trim().to_string(),
+            let objective = rest.trim();
+            return Some(match objective.to_ascii_lowercase().as_str() {
+                "pause" => SlashOp::GoalPause,
+                "resume" => SlashOp::GoalResume,
+                "clear" => SlashOp::GoalClear,
+                _ => SlashOp::Goal { objective: objective.to_string() },
             });
         }
     }
@@ -179,6 +186,9 @@ mod tests {
                 objective: String::new()
             })
         );
+        assert_eq!(parse_slash("/goal PaUsE"), Some(SlashOp::GoalPause));
+        assert_eq!(parse_slash("/goal resume"), Some(SlashOp::GoalResume));
+        assert_eq!(parse_slash("/goal clear"), Some(SlashOp::GoalClear));
         assert!(parse_slash("/goals").is_none());
         assert!(parse_slash("please /compact").is_none());
         assert!(parse_slash("hello").is_none());

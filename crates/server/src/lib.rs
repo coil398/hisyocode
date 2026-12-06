@@ -71,6 +71,9 @@ pub(crate) const RPC_METHODS: &[&str] = &[
     "agent.setPermissionMode",
     "agent.answerInput",
     "agent.setGoal",
+    "agent.pauseGoal",
+    "agent.resumeGoal",
+    "agent.clearGoal",
     "agent.compact",
     "agent.compactAfterCacheExpiry",
     "agent.revert",
@@ -185,6 +188,9 @@ impl<B: Backend> Loopback<B> {
             | "agent.setPermissionMode"
             | "agent.answerInput"
             | "agent.setGoal"
+            | "agent.pauseGoal"
+            | "agent.resumeGoal"
+            | "agent.clearGoal"
             | "agent.compact"
             | "agent.compactAfterCacheExpiry"
             | "agent.revert"
@@ -1060,6 +1066,9 @@ mod tests {
                 "agent.setPermissionMode",
                 "agent.answerInput",
                 "agent.setGoal",
+                "agent.pauseGoal",
+                "agent.resumeGoal",
+                "agent.clearGoal",
                 "agent.compact",
                 "agent.compactAfterCacheExpiry",
                 "agent.revert",

@@ -90,6 +90,8 @@ pub struct Capabilities {
     /// 作業中に送った文をアダプタが預かり、止めずに作業中のターンへ取り込む。
     #[serde(default)]
     pub mid_turn_prompt: bool,
+    #[serde(default)]
+    pub goal_pause: bool,
 }
 
 impl Capabilities {
@@ -106,6 +108,7 @@ impl Capabilities {
             models: true,
             images: true,
             mid_turn_prompt: true,
+            goal_pause: false,
         }
     }
 
@@ -122,6 +125,7 @@ impl Capabilities {
             models: false,
             images: false,
             mid_turn_prompt: false,
+            goal_pause: false,
         }
     }
 }
@@ -443,6 +447,8 @@ pub struct SlashCommand {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AgentEvent {
+    GoalUpdated { goal: crate::session::ThreadGoal },
+    GoalCleared,
     Started {
         native_session_id: String,
         model: String,
@@ -701,6 +707,15 @@ pub trait Live: Send + Sync {
     }
     fn set_goal(&self, _objective: &str) -> Result<(), AgentError> {
         Err(AgentError::Unsupported { op: "goal".into() })
+    }
+    fn pause_goal(&self) -> Result<(), AgentError> {
+        Err(AgentError::Unsupported { op: "pause goal".into() })
+    }
+    fn resume_goal(&self) -> Result<(), AgentError> {
+        Err(AgentError::Unsupported { op: "resume goal".into() })
+    }
+    fn clear_goal(&self) -> Result<(), AgentError> {
+        Err(AgentError::Unsupported { op: "clear goal".into() })
     }
     fn set_permission_mode(&self, _mode: &PermissionMode) -> Result<(), AgentError> {
         Err(AgentError::Unsupported { op: "permission mode".into() })

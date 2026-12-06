@@ -464,6 +464,18 @@ impl Supervisor {
         self.running(thread_id)?.set_goal(objective)
     }
 
+    pub fn pause_goal(&self, thread_id: &ThreadId) -> Result<(), AgentError> {
+        self.running(thread_id)?.pause_goal()
+    }
+
+    pub fn resume_goal(&self, thread_id: &ThreadId) -> Result<(), AgentError> {
+        self.running(thread_id)?.resume_goal()
+    }
+
+    pub fn clear_goal(&self, thread_id: &ThreadId) -> Result<(), AgentError> {
+        self.running(thread_id)?.clear_goal()
+    }
+
     pub fn mcp_status(&self, thread: &ThreadId) -> Result<Vec<super::McpServerStatus>, AgentError> {
         self.running(thread)?.mcp_status()
     }

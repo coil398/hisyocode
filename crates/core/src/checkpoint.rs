@@ -1542,6 +1542,7 @@ mod tests {
                 reasoning: 0,
             },
             context: None,
+            goal: None,
             context_updated_at: None,
             started_at: None,
             updated_at: None,

@@ -92,6 +92,7 @@ impl Adapter for CodexAdapter {
             models: true,
             images: true,
             mid_turn_prompt: false,
+            goal_pause: true,
         }
     }
 
@@ -261,13 +262,22 @@ impl Live for CodexLive {
                 message: "目標を入力してください".into(),
             });
         }
-        let thread_id = self.thread_id()?;
-        self.rpc
-            .request_until_closed(
-                "thread/goal/set",
-                serde_json::json!({ "threadId": thread_id, "objective": objective }),
-            )
-            .map_err(map_rpc)?;
+        self.update_goal(json!({ "threadId": self.thread_id()?, "objective": objective, "origin": "user" }))
+    }
+
+    fn pause_goal(&self) -> Result<(), AgentError> {
+        self.update_goal(json!({ "threadId": self.thread_id()?, "status": "paused", "origin": "user" }))
+    }
+
+    fn resume_goal(&self) -> Result<(), AgentError> {
+        self.update_goal(json!({ "threadId": self.thread_id()?, "status": "active", "origin": "user" }))
+    }
+
+    fn clear_goal(&self) -> Result<(), AgentError> {
+        self.rpc.request_until_closed(
+            "thread/goal/clear", json!({ "threadId": self.thread_id()?, "origin": "user" }),
+        ).map_err(map_rpc)?;
+        let _ = self.events.send(AgentEvent::GoalCleared);
         Ok(())
     }
 
@@ -411,6 +421,14 @@ impl Drop for CodexLive {
 }
 
 impl CodexLive {
+    fn update_goal(&self, body: Value) -> Result<(), AgentError> {
+        let reply = self.rpc.request_until_closed("thread/goal/set", body).map_err(map_rpc)?;
+        if let Some(event) = goal_updated(&reply) {
+            let _ = self.events.send(event);
+        }
+        Ok(())
+    }
+
     fn ids_for_turn(&self) -> Result<(String, String), AgentError> {
         let state = lock(&self.state);
         if state.stopped {
@@ -571,6 +589,22 @@ fn start_live(
 
     if let Some(title) = native_id.name {
         let _ = events.send(AgentEvent::Title { title });
+    }
+
+    if params.resume_native_id.is_some() {
+        match rpc.request("thread/goal/get", json!({ "threadId": native_id.id }), INIT_TIMEOUT) {
+            Ok(reply) => {
+                let event = if reply.get("goal").is_some_and(Value::is_null) {
+                    Some(AgentEvent::GoalCleared)
+                } else {
+                    goal_updated(&reply)
+                };
+                if let Some(event) = event {
+                    let _ = events.send(event);
+                }
+            }
+            Err(_) => crate::dlog::kv("codex.goal.get_failed", &[("thread", &native_id.id)]),
+        }
     }
 
     let state = Arc::new(Mutex::new(LiveState {
@@ -995,8 +1029,15 @@ fn map_hook(method: &str, params: &Value) -> Mapped {
     }
 }
 
+fn goal_updated(body: &Value) -> Option<AgentEvent> {
+    let goal = serde_json::from_value(body.get("goal")?.clone()).ok()?;
+    Some(AgentEvent::GoalUpdated { goal })
+}
+
 fn map_notification(method: &str, params: &Value) -> Mapped {
     match method {
+        "thread/goal/updated" => goal_updated(params).map_or(Mapped::Ignore, Mapped::Event),
+        "thread/goal/cleared" => Mapped::Event(AgentEvent::GoalCleared),
         "turn/started" => {
             let turn_id = turn_id_of(params).unwrap_or_default();
             if turn_id.is_empty() {
@@ -2633,6 +2674,55 @@ mod tests {
                 return event;
             }
         }
+    }
+
+    #[test]
+    fn goal_notifications_decode_status_and_progress() {
+        use crate::session::{GoalStatus, ThreadGoal};
+        let body = json!({ "threadId": "thread-1", "goal": {
+            "objective": "ship the recap", "status": "budgetLimited", "tokensUsed": 250,
+            "tokenBudget": 1000, "timeUsedSeconds": 20, "createdAt": 1, "updatedAt": 2
+        } });
+        assert!(matches!(map_notification("thread/goal/updated", &body), Mapped::Event(AgentEvent::GoalUpdated {
+            goal: ThreadGoal { objective, status: GoalStatus::BudgetLimited, tokens_used: 250, token_budget: Some(1000), time_used_seconds: 20 },
+        }) if objective == "ship the recap"));
+        assert!(matches!(map_notification("thread/goal/cleared", &json!({"threadId": "thread-1"})), Mapped::Event(AgentEvent::GoalCleared)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn goal_operations_send_user_origin_and_publish_results() {
+        use crate::session::GoalStatus;
+        let dir = tempfile::tempdir().unwrap();
+        let mut spec = launch_mock();
+        spec.env.push(("MOCK_LOG".into(), dir.path().join("wire.jsonl").to_string_lossy().into()));
+        spec.env.push(("MOCK_GOAL_ONLY".into(), "1".into()));
+        let rpc = Arc::new(RpcClient::spawn(&spec, WireStyle::Lite).unwrap());
+        handshake(&rpc).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let live = CodexLive {
+            rpc,
+            state: Arc::new(Mutex::new(LiveState {
+                native_id: Some("thread-1".into()), current_turn: None, pending: HashMap::new(),
+                decisions: HashMap::new(), unknown: AtomicU64::new(0), stopped: false,
+                permission_mode: None, file_changes: HashMap::new(),
+            })),
+            current_model: Mutex::new("gpt-test".into()), tier_catalog: TierCatalog::default(),
+            effort: None, location: Location::Native, events: tx,
+        };
+        for (op, expected) in [
+            (live.set_goal("ship the recap"), GoalStatus::Active),
+            (live.pause_goal(), GoalStatus::Paused),
+            (live.resume_goal(), GoalStatus::Active),
+        ] {
+            op.unwrap();
+            let event = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(matches!(event, AgentEvent::GoalUpdated { goal }
+                if goal.objective == "ship the recap" && goal.status == expected && goal.tokens_used == 250));
+        }
+        live.clear_goal().unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), AgentEvent::GoalCleared);
+        live.stop().unwrap();
     }
 
     #[cfg(unix)]

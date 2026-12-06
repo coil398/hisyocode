@@ -579,6 +579,7 @@ impl ReplayState {
                 pending_approvals: Vec::new(),
                 usage: TokenUsage::default(),
                 context: None,
+                goal: None,
                 context_updated_at: None,
                 started_at: None,
                 updated_at: None,
@@ -654,6 +655,7 @@ impl ReplayState {
             pending_approvals: self.pending.values().cloned().collect(),
             usage: session.usage.clone(),
             context: session.context.clone(),
+            goal: session.goal.clone(),
             context_updated_at: session.context_updated_at,
             started_at: session.started_at,
             updated_at: session.updated_at,
@@ -743,7 +745,7 @@ impl ReplayState {
         } = self;
         let Session {
             agent, title, title_from_provider, model: ModelSelection { model, .. }, started_at, updated_at, context,
-            context_updated_at, turns, usage: total_usage, ..
+            context_updated_at, turns, usage: total_usage, goal, ..
         } = session;
         let is_claude = *agent == AgentKind::Claude;
         started_at.get_or_insert(ev.at_ms);
@@ -756,6 +758,8 @@ impl ReplayState {
             }
         }
         match &ev.event {
+            AgentEvent::GoalUpdated { goal: updated } => *goal = Some(updated.clone()),
+            AgentEvent::GoalCleared => *goal = None,
             AgentEvent::Started {
                 native_session_id,
                 model: ev_model,
@@ -771,6 +775,9 @@ impl ReplayState {
                 *last_started = None;
                 *legacy_claude_turn = None;
                 if !native_session_id.is_empty() {
+                    if *native_from_event && native.as_deref() != Some(native_session_id.as_str()) {
+                        *goal = None;
+                    }
                     *native = Some(native_session_id.clone());
                     *native_from_event = true;
                 }
@@ -1944,6 +1951,7 @@ pub fn merge_sessions(scanned: Vec<Session>, owned: Vec<Session>) -> Vec<Session
             let existing = &mut out[index];
             let same_id = existing.id == session.id;
             let owned_status = session.turns.last().map(|turn| turn.status.clone());
+            existing.goal = session.goal;
             if session.parent.is_some() {
                 existing.parent = session.parent;
             }
@@ -2529,6 +2537,24 @@ mod tests {
         dir
     }
 
+    #[test]
+    fn goal_replay_updates_and_clears_the_session_and_header() {
+        use crate::session::{GoalStatus, ThreadGoal};
+        let goal = ThreadGoal {
+            objective: "ship the recap".into(), status: GoalStatus::Paused,
+            tokens_used: 250, token_budget: Some(1000), time_used_seconds: 20,
+        };
+        let updated = ev(1, AgentEvent::GoalUpdated { goal: goal.clone() });
+        let cleared = ev(2, AgentEvent::GoalCleared);
+        let mut state = ReplayState::new("h-1", None);
+        state.apply(&updated, None, None);
+        assert_eq!(state.header().goal.as_ref(), Some(&goal));
+        assert_eq!(session_from_events("h-1", None, &[updated.clone()]).goal, Some(goal));
+        state.apply(&cleared, None, None);
+        assert!(state.header().goal.is_none());
+        assert!(session_from_events("h-1", None, &[updated, cleared]).goal.is_none());
+    }
+
     fn ev(seq: u64, event: AgentEvent) -> ThreadEvent {
         ThreadEvent {
             thread_id: ThreadId("h-1".into()),
@@ -3012,6 +3038,7 @@ mod tests {
                 reasoning: 0,
             },
             context: None,
+            goal: None,
             context_updated_at: None,
             started_at: None,
             updated_at: None,

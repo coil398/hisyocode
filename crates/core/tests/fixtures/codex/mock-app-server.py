@@ -39,6 +39,25 @@ msg = read()
 assert msg["method"] == "initialized"
 
 thread_id = "thread-1"
+if os.environ.get("MOCK_GOAL_ONLY"):
+    expected = [
+        ("thread/goal/set", {"objective": "ship the recap"}, "active"),
+        ("thread/goal/set", {"status": "paused"}, "paused"),
+        ("thread/goal/set", {"status": "active"}, "active"),
+        ("thread/goal/clear", {}, None),
+    ]
+    for method, fields, status in expected:
+        msg = read()
+        assert msg["method"] == method
+        assert msg["params"] == {"threadId": thread_id, "origin": "user", **fields}
+        result = {} if status is None else {"goal": {
+            "objective": "ship the recap", "status": status, "tokensUsed": 250,
+            "tokenBudget": 1000, "timeUsedSeconds": 20, "createdAt": 1, "updatedAt": 2,
+        }}
+        send({"id": msg["id"], "result": result})
+    sys.stdin.read()
+    sys.exit(0)
+
 pending = None
 while True:
     msg = read()

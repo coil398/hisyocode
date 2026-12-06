@@ -315,6 +315,11 @@ impl Composer {
     pub fn slash_query(&self) -> Option<&str> {
         let draft = self.draft.trim_start();
         let rest = draft.strip_prefix('/')?;
+        if let Some(arg) = rest.strip_prefix("goal ") {
+            if ["pause", "resume", "clear"].iter().any(|name| name.starts_with(arg)) {
+                return Some(rest);
+            }
+        }
         if rest.contains(char::is_whitespace) {
             return None;
         }
@@ -335,7 +340,11 @@ impl Composer {
     pub fn apply_slash(&mut self, command: &str) {
         let trimmed = self.draft.trim_start();
         let prefix_len = self.draft.len() - trimmed.len();
-        let rest = trimmed.find(char::is_whitespace).map(|index| trimmed[index..].trim_start()).unwrap_or("");
+        let rest = if self.slash_query().is_some_and(|query| query.contains(char::is_whitespace)) {
+            ""
+        } else {
+            trimmed.find(char::is_whitespace).map(|index| trimmed[index..].trim_start()).unwrap_or("")
+        };
         let mut next = command.trim().to_string();
         if !rest.is_empty() {
             next.push(' ');
@@ -925,6 +934,10 @@ mod tests {
         assert_eq!(composer.slash_completions(&commands).count(), 2);
         composer.set_draft("/gui");
         assert_eq!(composer.slash_completions(&commands).collect::<Vec<_>>(), [("/guide".into(), "手順".into())]);
+        composer.set_draft("/goal pa");
+        composer.apply_slash("/goal pause");
+        assert_eq!(composer.draft, "/goal pause ");
+        composer.set_draft("/gui");
         composer.apply_slash("/guide");
         assert_eq!(composer.draft, "/guide ");
         composer.set_draft("/レビュー");

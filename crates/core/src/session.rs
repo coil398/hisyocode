@@ -70,8 +70,41 @@ impl AgentKind {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum GoalStatus {
+    Active,
+    Paused,
+    Blocked,
+    #[serde(alias = "usage_limited")]
+    UsageLimited,
+    #[serde(alias = "budget_limited")]
+    BudgetLimited,
+    Complete,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadGoal {
+    pub objective: String,
+    pub status: GoalStatus,
+    #[serde(default, alias = "tokensUsed")]
+    pub tokens_used: u64,
+    #[serde(default, alias = "tokenBudget", skip_serializing_if = "Option::is_none")]
+    pub token_budget: Option<u64>,
+    #[serde(default, alias = "timeUsedSeconds")]
+    pub time_used_seconds: u64,
+}
+
+impl ThreadGoal {
+    pub(crate) fn active(objective: String) -> Self {
+        Self { objective, status: GoalStatus::Active, tokens_used: 0, token_budget: None, time_used_seconds: 0 }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Session {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal: Option<ThreadGoal>,
     pub id: SessionId,
     pub agent: AgentKind,
     pub title: Option<String>,
@@ -430,6 +463,7 @@ pub struct CheckpointRef {
 /// scan が埋めた項目を移す。git と checkpoint は空。service tier はログから読まない。
 pub fn from_agent(agent: &Agent) -> Session {
     Session {
+        goal: agent.thread_goal.clone(),
         id: session_id(agent),
         agent: agent_kind(&agent.runtime),
         title: nonempty(&agent.name),

@@ -63,6 +63,9 @@ pub trait AgentClient: Send + Sync {
         &self, thread_id: &ThreadId, parts: &[PromptPart], options: &hisyocode_core::agent::TurnOptions,
     ) -> Result<(), String>;
     fn set_goal(&self, thread_id: &ThreadId, objective: &str) -> Result<(), String>;
+    fn pause_goal(&self, thread_id: &ThreadId) -> Result<(), String>;
+    fn resume_goal(&self, thread_id: &ThreadId) -> Result<(), String>;
+    fn clear_goal(&self, thread_id: &ThreadId) -> Result<(), String>;
     fn set_permission_mode(&self, thread_id: &ThreadId, mode: &PermissionMode) -> Result<(), String>;
     fn mcp_status(&self, _thread: &ThreadId) -> Result<Vec<McpServerStatus>, String> {
         Err(hisyocode_core::agent::AgentError::Unsupported { op: "mcp status".into() }.to_string())
@@ -171,6 +174,18 @@ impl AgentClient for LocalAgent {
         self.supervisor
             .set_goal(thread_id, objective)
             .map_err(|err| err.to_string())
+    }
+
+    fn pause_goal(&self, thread_id: &ThreadId) -> Result<(), String> {
+        self.supervisor.pause_goal(thread_id).map_err(|err| err.to_string())
+    }
+
+    fn resume_goal(&self, thread_id: &ThreadId) -> Result<(), String> {
+        self.supervisor.resume_goal(thread_id).map_err(|err| err.to_string())
+    }
+
+    fn clear_goal(&self, thread_id: &ThreadId) -> Result<(), String> {
+        self.supervisor.clear_goal(thread_id).map_err(|err| err.to_string())
     }
 
     fn set_permission_mode(&self, thread_id: &ThreadId, mode: &PermissionMode) -> Result<(), String> {
@@ -648,10 +663,23 @@ impl LivePanel {
                 SlashOp::Compact => client.compact(thread_id),
                 SlashOp::Goal { objective } => client.set_goal(thread_id, &objective),
                 SlashOp::Clear => client.clear(thread_id),
+                SlashOp::GoalPause if Self::supports_goal_pause(client, thread_id)? => client.pause_goal(thread_id),
+                SlashOp::GoalResume if Self::supports_goal_pause(client, thread_id)? => client.resume_goal(thread_id),
+                SlashOp::GoalClear if Self::supports_goal_pause(client, thread_id)? => client.clear_goal(thread_id),
+                SlashOp::GoalPause => client.set_goal(thread_id, "pause"),
+                SlashOp::GoalResume => client.set_goal(thread_id, "resume"),
+                SlashOp::GoalClear => client.set_goal(thread_id, "clear"),
             }
         } else {
             client.send_prompt_with_options(thread_id, &Self::prompt_parts(text, images), options)
         }
+    }
+
+    fn supports_goal_pause(client: &dyn AgentClient, thread_id: &ThreadId) -> Result<bool, String> {
+        let Some(thread) = client.list()?.into_iter().find(|thread| &thread.thread_id == thread_id) else {
+            return Ok(false);
+        };
+        Ok(client.providers()?.iter().any(|provider| provider.id == thread.provider && provider.capabilities.goal_pause))
     }
 
     pub(crate) fn send_existing_input(
@@ -1341,6 +1369,65 @@ pub(crate) mod tests {
         panel.select_thread(0);
         panel.draft.clear();
         assert_eq!(panel.send(), Err("空".into()));
+    }
+
+    #[test]
+    fn goal_slash_routes_to_owned_client_and_preserves_objective() {
+        use hisyocode_core::session::GoalStatus;
+        let mut script = script();
+        script.capabilities.goal_pause = true;
+        let mut panel = LivePanel::fake(script);
+        panel.cwd = "/tmp/example".into();
+        let id = panel.start().unwrap();
+        wait_native(&mut panel);
+        panel.select_thread(0);
+        for text in ["/goal ship the recap", "/goal pause", "/goal resume", "/goal clear"] {
+            panel.draft = text.into();
+            panel.send().unwrap();
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let window = panel.events_since(&id, 0).unwrap();
+            if window.events.iter().any(|event| matches!(event.event, AgentEvent::GoalCleared)) {
+                let statuses: Vec<_> = window.events.iter().filter_map(|event| match &event.event {
+                    AgentEvent::GoalUpdated { goal } => {
+                        assert_eq!(goal.objective, "ship the recap");
+                        Some(goal.status)
+                    }
+                    _ => None,
+                }).collect();
+                assert_eq!(statuses, [GoalStatus::Active, GoalStatus::Paused, GoalStatus::Active]);
+                break;
+            }
+            assert!(Instant::now() < deadline, "goal clear event missing");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn claude_goal_clear_slash_uses_set_goal() {
+        let mut script = script();
+        script.provider_id = Some("claude".into());
+        script.capabilities.goal_pause = false;
+        let mut panel = LivePanel::fake(script);
+        panel.cwd = "/tmp/example".into();
+        let id = panel.start().unwrap();
+        wait_native(&mut panel);
+        panel.select_thread(0);
+        panel.draft = "/goal clear".into();
+        panel.send().expect("Claude accepts /goal clear through set_goal");
+        assert!(panel.draft.is_empty());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let window = panel.events_since(&id, 0).unwrap();
+            if window.events.iter().any(|event| {
+                matches!(&event.event, AgentEvent::GoalUpdated { goal } if goal.objective == "clear")
+            }) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "set_goal did not receive clear");
+            thread::sleep(Duration::from_millis(5));
+        }
     }
 
     #[test]

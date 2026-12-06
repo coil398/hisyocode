@@ -198,6 +198,57 @@ fn force_queued_prompt(
     }
 }
 
+#[derive(Clone, Copy)]
+enum GoalAction {
+    Pause,
+    Resume,
+    Clear,
+}
+
+impl GoalAction {
+    fn from_slash(text: &str) -> Option<Self> {
+        match parse_slash(text)? {
+            SlashOp::GoalPause => Some(Self::Pause),
+            SlashOp::GoalResume => Some(Self::Resume),
+            SlashOp::GoalClear => Some(Self::Clear),
+            _ => None,
+        }
+    }
+
+    fn command(self) -> &'static str {
+        match self {
+            Self::Pause => "thread.goalPause",
+            Self::Resume => "thread.goalResume",
+            Self::Clear => "thread.goalClear",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Pause => "一時停止",
+            Self::Resume => "再開",
+            Self::Clear => "解除",
+        }
+    }
+
+    fn notice(self) -> String {
+        format!("目標を{}しました", self.label())
+    }
+
+    fn error(self, error: &str) -> String {
+        format!("目標を{}できませんでした（{error}）", self.label())
+    }
+
+    fn run(self, client: &dyn crate::live::AgentClient, thread: &ThreadId) -> Result<(), String> {
+        let result = match self {
+            Self::Pause => client.pause_goal(thread),
+            Self::Resume => client.resume_goal(thread),
+            Self::Clear => client.clear_goal(thread),
+        };
+        result.map_err(|error| self.error(&error))
+    }
+}
+
 /// 表示中のスレッドへの操作。失敗はそのスレッドを開いている間だけ出す。
 fn thread_scoped_command(command: &str) -> bool {
     matches!(command, "composer.send" | "composer.sendAndNew" | "composer.steer" | "composer.cyclePermission"
@@ -2101,6 +2152,9 @@ impl RootView {
             "thread.forkWorktree" => self.fork_thread_with_options(Some(thread_actions::ForkWorktreeOptions::default())),
             "thread.forkChoose" => self.open_fork_dialog(),
             "thread.compact" => self.compact_thread(),
+            "thread.goalPause" => self.change_thread_goal(GoalAction::Pause, None),
+            "thread.goalResume" => self.change_thread_goal(GoalAction::Resume, None),
+            "thread.goalClear" => self.change_thread_goal(GoalAction::Clear, None),
             "pr.review" => self.review_pull_request(),
             "pr.merge" => self.request_merge_pull_request(),
             "pr.merge.confirm" => self.confirm_pending(),
@@ -3773,6 +3827,9 @@ impl RootView {
         self.composer.message()?;
         let images = self.composer_images()?;
         let draft = self.composer.draft.clone();
+        if let Some(action) = GoalAction::from_slash(&draft).filter(|_| self.goal_thread().is_some()) {
+            return self.send_goal_action(action, open_new);
+        }
         let text = if parse_slash(&draft).is_some() { draft } else { self.composer.prompt_text() };
         // 開始・再接続中に送った文はキューで預かる。
         let waiting = self.selected_key().is_some_and(|key| {
@@ -4758,6 +4815,9 @@ impl RootView {
     }
 
     fn send_remote(&mut self, open_new: bool) -> Result<(), String> {
+        if let Some(action) = GoalAction::from_slash(&self.composer.draft).filter(|_| self.goal_thread().is_some()) {
+            return self.send_goal_action(action, open_new);
+        }
         let (remote, thread) = self.selected_remote().ok_or("未選択")?;
         let agent = remote.agent();
         let thread = thread.clone();
@@ -5207,6 +5267,17 @@ impl RootView {
             _ => &[],
         });
         let mut commands = base.to_vec();
+        if provider == Some("codex") || self.goal_thread().is_some() {
+            for (name, description) in [
+                ("goal pause", "目標を一時停止"),
+                ("goal resume", "目標を再開"),
+                ("goal clear", "目標を解除"),
+            ] {
+                if !commands.iter().any(|command| command.name.trim_start_matches('/') == name) {
+                    commands.push(SlashCommand { name: name.into(), description: description.into() });
+                }
+            }
+        }
         for &(name, description, _) in APP_SLASH_COMMANDS {
             if matches!(app_slash(&format!("/{name}"), provider, announced.unwrap_or_default(), !self.new_composer()), AppSlashRoute::Provider) {
                 continue;
@@ -7350,6 +7421,64 @@ impl RootView {
         })
     }
 
+    fn goal_thread(&self) -> Option<&ThreadInfo> {
+        self.displayed_key()?;
+        let thread = self.composer_command_thread()?;
+        let (running, providers) = if let Some((remote, _)) = self.selected_remote() {
+            (remote.connected() && !thread.status.is_exited(), &remote.panel.providers)
+        } else {
+            let running = self.local_thread_state(self.list.selected_session()).is_some_and(|(_, status)| !status.is_exited());
+            (running, &self.live.providers)
+        };
+        (running && providers.iter().any(|provider| provider.id == thread.provider && provider.capabilities.goal_pause))
+            .then_some(thread)
+    }
+
+    fn change_thread_goal(&mut self, action: GoalAction, composer: Option<(String, Vec<Attachment>, bool)>) -> Result<(), String> {
+        let thread = self.goal_thread().ok_or_else(|| action.error("起動中の対応スレッドを選んでください"))?.thread_id.clone();
+        let key = self.displayed_key();
+        let complete = move |root: &mut Self| {
+            if let Some(key) = &key {
+                root.thread_errors.remove(key);
+            }
+            if root.displayed_key() == key {
+                root.last_error = None;
+                root.fill.note(action.notice());
+                if let Some((draft, attachments, open_new)) = composer {
+                    root.finish_remote_composer(key, &draft, &attachments, open_new)?;
+                } else {
+                    root.palette.close();
+                }
+            }
+            Ok(())
+        };
+        if let Some((remote, _)) = self.selected_remote() {
+            let client = remote.agent();
+            return self.queue_remote(move || {
+                action.run(&client, &thread)?;
+                Ok(Box::new(complete))
+            });
+        }
+        let client = self.live.client();
+        self.serial_command(action.command(), move || action.run(client.as_ref(), &thread), move |root, result| {
+            match result {
+                Ok(()) => complete(root),
+                Err(error) => {
+                    root.fill.announce(hisyocode_core::announce::error(&error));
+                    root.last_error = Some(error);
+                    Ok(())
+                }
+            }
+        })
+    }
+
+    fn send_goal_action(&mut self, action: GoalAction, open_new: bool) -> Result<(), String> {
+        if !self.composer_images()?.is_empty() {
+            return Err("スラッシュ操作に画像は付けられません".into());
+        }
+        self.change_thread_goal(action, Some((self.composer.draft.clone(), self.composer.attachments.clone(), open_new)))
+    }
+
     fn compact_thread(&mut self) -> Result<(), String> {
         if let Some((remote, thread)) = self.selected_remote() {
             let agent = remote.agent();
@@ -9208,6 +9337,56 @@ impl RootView {
         };
         let usage = session.map(|session| self.thread_header_usage(session, remote, limits.as_ref().map(|limit| limit.snapshot)));
         ThreadHeaderData { session, remote, live, agent, limits, usage }
+    }
+
+    fn render_thread_goal(&self, cx: &mut Context<Self>) -> Option<gpui::Stateful<gpui::Div>> {
+        use crate::theme::{R_CHIP, SP_1, SP_2, SP_3, SP_4, SP_8, TEXT_XS};
+        use hisyocode_core::session::{duration_text, GoalStatus::*};
+        use hisyocode_core::usage::{format_context_tokens, used_percentage};
+        let goal = self.transcript_session()?.goal.as_ref()?;
+        let theme = Theme::current();
+        let (label, color, action) = match goal.status {
+            Active => ("目標を追跡中", theme.success, Some(GoalAction::Pause)),
+            Paused => ("一時停止中", theme.warn, Some(GoalAction::Resume)),
+            Blocked => ("停止中", theme.warn, Some(GoalAction::Resume)),
+            UsageLimited => ("利用枠で停止中", theme.warn, Some(GoalAction::Resume)),
+            BudgetLimited => ("上限で停止中", theme.warn, Some(GoalAction::Resume)),
+            Complete => ("目標を達成", theme.success, None),
+        };
+        let tokens = |value| format_context_tokens(Some(value));
+        let progress = used_percentage(goal.tokens_used, goal.token_budget);
+        let usage = if let Some(budget) = goal.token_budget {
+            let used_and_budget = format!("{} / {}", tokens(goal.tokens_used), tokens(budget));
+            Some(progress.map_or_else(|| used_and_budget.clone(), |percent| format!("{used_and_budget} ({percent:.0}%)")))
+        } else {
+            (goal.tokens_used > 0).then(|| format!("{} トークン", tokens(goal.tokens_used)))
+        };
+        let actions = self.goal_thread().is_some().then_some(action.into_iter().chain([GoalAction::Clear]));
+        let text = |id, value: String| {
+            crate::theme::single_line(value.clone()).flex_shrink_0().debug_selector(move || format!("{id}-{value}"))
+        };
+        Some(div().id("thread-goal-banner").debug_selector(|| "thread-goal-banner".into())
+            .flex().flex_wrap().items_center().gap(SP_2).px(SP_4).py(SP_1)
+            .flex_shrink_0().text_size(TEXT_XS).text_color(rgb(theme.fg[1])).bg(rgb(theme.bg[1]))
+            .child(text("thread-goal-status", label.into()).px(SP_2).rounded(R_CHIP)
+                .text_color(rgb(color)).bg(rgb(theme.bg[2])))
+            .child(div().id("thread-goal-objective").debug_selector(|| "thread-goal-objective".into())
+                .flex_1().min_w(SP_3).overflow_hidden()
+                .tooltip(crate::theme::tooltip(goal.objective.clone())).child(crate::theme::single_line(goal.objective.clone())))
+            .children(usage.map(|value| text("thread-goal-tokens", value)))
+            .children(progress.map(|percent| div().id("thread-goal-progress").debug_selector(|| "thread-goal-progress".into())
+                .flex_shrink_0().w(SP_8).h(px(3.)).rounded_full().bg(rgb(theme.line))
+                .child(div().h_full().w(gpui::relative((percent / 100.) as f32)).rounded_full().bg(rgb(color)))))
+            .children((goal.time_used_seconds > 0)
+                .then(|| text("thread-goal-time", duration_text(goal.time_used_seconds.saturating_mul(1000)))))
+            .children(actions.into_iter().flatten().map(|action| {
+                crate::ui::compact_button(action.command(), action.label(), crate::ui::ButtonVariant::Secondary, false, true, theme)
+                    .flex_shrink_0().debug_selector(move || action.command().into())
+                    .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                        root.last_error = root.dispatch(action.command()).err();
+                        cx.notify();
+                    }))
+            })))
     }
 
     fn render_thread_header(
@@ -11492,6 +11671,7 @@ impl Render for RootView {
                             )))
                         .when(!self.new_thread.open, |chat| chat
                         .child(self.render_thread_header(&sidebar_layout.statuses, px(content_width), &header_data, window, cx))
+                        .children(self.render_thread_goal(cx))
                         .when(!self.archived_worktree_in_panel(), |chat| chat.children(self.render_file_tabs(pane_title.as_deref(), cx)))
                         .child(
                             div().flex().flex_col().flex_1().min_h_0()
@@ -15528,6 +15708,7 @@ mod tests {
                 reasoning: 0,
             },
             context: None,
+            goal: None,
             context_updated_at: None,
             started_at: None,
             updated_at: Some(10),
@@ -18662,6 +18843,112 @@ mod tests {
             assert!(drawn.pixels().any(|pixel| pixel.0 != [255, 255, 255, 255]));
         });
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    fn goal_banner_shows_progress_and_controls_only_for_supported_running_threads(cx: &mut gpui::TestAppContext) {
+        use hisyocode_core::agent::{AgentEvent, FakeScript};
+        use hisyocode_core::session::{GoalStatus, ThreadGoal};
+        let goal = ThreadGoal {
+            objective: "配信準備を進める".into(), status: GoalStatus::Active,
+            tokens_used: 250, token_budget: Some(1000), time_used_seconds: 20,
+        };
+        let mut script = FakeScript::new("goal-native");
+        script.capabilities.goal_pause = true;
+        script.after_start.push(AgentEvent::GoalUpdated { goal });
+        let mut live = LivePanel::fake(script);
+        live.cwd = "/tmp/example".into();
+        let thread = live.start().unwrap();
+        let refresh_goal = |root: &mut RootView, thread: &ThreadId, status: Option<GoalStatus>| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                root.live.refresh();
+                let window = root.live.events_since(thread, 0).unwrap();
+                let goal = window.events.iter().rev().find_map(|event| match &event.event {
+                    AgentEvent::GoalUpdated { goal } => Some(Some(goal.clone())),
+                    AgentEvent::GoalCleared => Some(None),
+                    _ => None,
+                });
+                if let Some(goal) = goal.filter(|goal| goal.as_ref().map(|goal| goal.status) == status) {
+                    root.list.selected_session_mut().unwrap().goal = goal;
+                    break;
+                }
+                assert!(Instant::now() < deadline, "goal event missing for {status:?}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        live.providers[0].capabilities.goal_pause = false;
+        let session_id = thread.0.clone();
+        let (view, cx) = cx.add_window_view(move |_, _| {
+            let row = session(&session_id, "目標", TurnStatus::Running);
+            let mut root = RootView::with_sessions(vec![row]);
+            root.list.select(0);
+            root.live = live;
+            root
+        });
+        cx.simulate_resize(size(px(960.), px(640.)));
+        view.update(cx, |root, cx| { refresh_goal(root, &thread, Some(GoalStatus::Active)); cx.notify(); });
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        for selector in ["thread-goal-banner", "thread-goal-objective", "thread-goal-status-目標を追跡中",
+            "thread-goal-tokens-250 / 1k (25%)", "thread-goal-progress", "thread-goal-time-1 分未満"] {
+            assert!(cx.debug_bounds(selector).is_some(), "missing {selector}");
+        }
+
+        assert!(cx.debug_bounds("thread.goalPause").is_none());
+        assert!(cx.debug_bounds("thread.goalResume").is_none());
+        assert!(cx.debug_bounds("thread.goalClear").is_none());
+
+        view.update(cx, |root, cx| { root.live.providers[0].capabilities.goal_pause = true; cx.notify(); });
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        for (command, status) in [
+            ("thread.goalPause", Some(GoalStatus::Paused)),
+            ("thread.goalResume", Some(GoalStatus::Active)),
+            ("thread.goalClear", None),
+        ] {
+            let button = cx.debug_bounds(command).unwrap_or_else(|| panic!("missing {command}"));
+            cx.simulate_click(button.center(), gpui::Modifiers::default());
+            view.update(cx, |root, cx| { refresh_goal(root, &thread, status); cx.notify(); });
+            cx.update(crate::ui_diagnostics::draw_for_bounds);
+            if status == Some(GoalStatus::Paused) {
+                assert!(cx.debug_bounds("thread-goal-status-一時停止中").is_some());
+            }
+        }
+        view.update(cx, |root, cx| assert!(root.render_thread_goal(cx).is_none()));
+    }
+
+    #[gpui::test]
+    fn goal_banner_follows_replayed_updates_and_clear(cx: &mut gpui::TestAppContext) {
+        use hisyocode_core::agent::{AgentEvent, ThreadEvent};
+        use hisyocode_core::event_replay::{merge_sessions, session_from_events};
+        use hisyocode_core::session::{GoalStatus, ThreadGoal};
+
+        let id = "goal-replay";
+        let event = |seq, event| ThreadEvent { thread_id: ThreadId(id.into()), seq, at_ms: seq, event };
+        let goal = ThreadGoal {
+            objective: "配信準備を進める".into(), status: GoalStatus::Active,
+            tokens_used: 250, token_budget: Some(1000), time_used_seconds: 20,
+        };
+        let updated = event(1, AgentEvent::GoalUpdated { goal });
+        let cleared = event(2, AgentEvent::GoalCleared);
+        let scanned = session(id, "目標", TurnStatus::Completed);
+        let owned = session_from_events(id, None, std::slice::from_ref(&updated));
+        let rows = merge_sessions(vec![scanned], vec![owned]);
+        let (view, cx) = cx.add_window_view(move |_, _| {
+            let mut root = RootView::with_sessions(rows);
+            root.list.select(0);
+            root
+        });
+        cx.simulate_resize(size(px(960.), px(640.)));
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        assert!(cx.debug_bounds("thread-goal-banner").is_some());
+
+        view.update(cx, |root, cx| {
+            let previously_listed = root.list.selected_session().unwrap().clone();
+            let owned = session_from_events(id, None, &[updated, cleared]);
+            let row = merge_sessions(vec![previously_listed], vec![owned]).pop().unwrap();
+            root.list.set_detail(row);
+            assert!(root.render_thread_goal(cx).is_none());
+        });
     }
 
     #[gpui::test]

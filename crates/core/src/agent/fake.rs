@@ -56,6 +56,9 @@ pub(crate) enum FakeOp {
     },
     Stop,
     Goal(String),
+    PauseGoal,
+    ResumeGoal,
+    ClearGoal,
     Compact,
     Revert(String),
     SetName(String),
@@ -124,6 +127,12 @@ impl Adapter for FakeAdapter {
         if let Some(text) = initial_prompt.as_ref() {
             script.after_start.insert(0, AgentEvent::Item { turn_id: "initial".into(), item_id: "initial-user".into(), phase: super::ItemPhase::Completed, kind: super::ItemKind::UserMessage, text: text.clone(), exit_code: None, outcome: None });
         }
+        let live_events = events.clone();
+        let goal = script.after_start.iter().rev().find_map(|event| match event {
+            AgentEvent::GoalUpdated { goal } => Some(Some(goal.clone())),
+            AgentEvent::GoalCleared => Some(None),
+            _ => None,
+        }).flatten();
         let handle = std::thread::spawn(move || worker(script, events, cmd_rx, ready_tx));
         ready_rx.recv().map_err(|_| AgentError::Io {
             message: "fake worker exited before ready".to_string(),
@@ -134,6 +143,8 @@ impl Adapter for FakeAdapter {
             native_session_id: self.script.native_session_id.clone(),
             caps: self.script.capabilities,
             cmd_tx,
+            events: live_events,
+            goal: Mutex::new(goal),
             join: Mutex::new(Some(handle)),
             stopped: AtomicBool::new(false),
             calls: Arc::clone(&self.calls),
@@ -145,12 +156,27 @@ struct FakeLive {
     native_session_id: String,
     caps: Capabilities,
     cmd_tx: Sender<Cmd>,
+    events: Sender<AgentEvent>,
+    goal: Mutex<Option<crate::session::ThreadGoal>>,
     join: Mutex<Option<JoinHandle<()>>>,
     stopped: AtomicBool,
     calls: Arc<Mutex<Vec<FakeOp>>>,
 }
 
 impl FakeLive {
+    fn change_goal_status(&self, status: crate::session::GoalStatus, op: FakeOp) -> Result<(), AgentError> {
+        self.running()?;
+        if !self.caps.goal_pause {
+            return Err(AgentError::Unsupported { op: "change goal status".into() });
+        }
+        let mut current = self.goal.lock().unwrap_or_else(|e| e.into_inner());
+        let goal = current.as_mut().ok_or_else(|| AgentError::Rejected { message: "目標がありません".into() })?;
+        goal.status = status;
+        self.record(op);
+        let _ = self.events.send(AgentEvent::GoalUpdated { goal: goal.clone() });
+        Ok(())
+    }
+
     fn record(&self, op: FakeOp) {
         self.calls
             .lock()
@@ -219,7 +245,31 @@ impl Live for FakeLive {
                 message: "目標を入力してください".into(),
             });
         }
+        let goal = crate::session::ThreadGoal::active(objective.to_string());
+        let mut current = self.goal.lock().unwrap_or_else(|e| e.into_inner());
         self.record(FakeOp::Goal(objective.to_string()));
+        *current = Some(goal.clone());
+        let _ = self.events.send(AgentEvent::GoalUpdated { goal });
+        Ok(())
+    }
+
+    fn pause_goal(&self) -> Result<(), AgentError> {
+        self.change_goal_status(crate::session::GoalStatus::Paused, FakeOp::PauseGoal)
+    }
+
+    fn resume_goal(&self) -> Result<(), AgentError> {
+        self.change_goal_status(crate::session::GoalStatus::Active, FakeOp::ResumeGoal)
+    }
+
+    fn clear_goal(&self) -> Result<(), AgentError> {
+        self.running()?;
+        if !self.caps.goal_pause {
+            return Err(AgentError::Unsupported { op: "clear goal".into() });
+        }
+        let mut current = self.goal.lock().unwrap_or_else(|e| e.into_inner());
+        self.record(FakeOp::ClearGoal);
+        *current = None;
+        let _ = self.events.send(AgentEvent::GoalCleared);
         Ok(())
     }
 

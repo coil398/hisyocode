@@ -49,7 +49,7 @@ pub(super) fn session_metadata(session: &Session) -> Session {
         id: session.id.clone(), agent: session.agent.clone(), cwd: session.cwd.clone(),
         location: session.location.clone(), model: session.model.clone(), title: None, title_from_provider: false, git: None,
         parent: None, turns: Vec::new(), pending_approvals: Vec::new(), usage: Default::default(),
-        context: None, context_updated_at: None, started_at: None, updated_at: None,
+        goal: None, context: None, context_updated_at: None, started_at: None, updated_at: None,
     }
 }
 

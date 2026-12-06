@@ -107,6 +107,7 @@ impl Adapter for ClaudeAdapter {
             models: true,
             images: true,
             mid_turn_prompt: true,
+            goal_pause: false,
         }
     }
 

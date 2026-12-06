@@ -672,6 +672,9 @@ pub fn dispatch(
         "agent.setPermissionMode" => set_permission_mode(supervisor, id, body),
         "agent.answerInput" => answer_input(supervisor, id, body),
         "agent.setGoal" => set_goal(supervisor, id, body),
+        "agent.pauseGoal" => thread_op(supervisor, id, body, Supervisor::pause_goal),
+        "agent.resumeGoal" => thread_op(supervisor, id, body, Supervisor::resume_goal),
+        "agent.clearGoal" => thread_op(supervisor, id, body, Supervisor::clear_goal),
         "agent.compactAfterCacheExpiry" => {
             #[derive(Deserialize)]
             #[serde(rename_all = "camelCase")]
@@ -1428,6 +1431,48 @@ mod tests {
             "parentThreadId": "h-missing", "provider": "fake", "task": "確認"
         }));
         assert_eq!(response.error.as_deref(), Some("親スレッドが見つかりません"));
+    }
+
+    #[test]
+    fn goal_rpc_pauses_resumes_and_clears_owned_goal() {
+        use hisyocode_core::agent::{EventWindow, ThreadId};
+        use hisyocode_core::session::GoalStatus;
+        let mut fake = script();
+        fake.capabilities.goal_pause = true;
+        let supervisor = Supervisor::new(vec![Arc::new(FakeAdapter::new(fake))]);
+        let mut loopback = Loopback::new(MemoryBackend::with_supervisor(supervisor.handle()));
+        let created = loopback.call(request("start", "agent.start", start_body()));
+        let id = created.body.as_ref().unwrap()["threadId"].as_str().unwrap();
+        wait_native(&mut loopback, id);
+        let mut cursor = 0;
+        for (method, status) in [
+            ("agent.setGoal", Some(GoalStatus::Active)),
+            ("agent.pauseGoal", Some(GoalStatus::Paused)),
+            ("agent.resumeGoal", Some(GoalStatus::Active)),
+            ("agent.clearGoal", None),
+        ] {
+            let mut body = json!({"threadId": id});
+            if method == "agent.setGoal" {
+                body["objective"] = json!("ship the recap");
+            }
+            let response = loopback.call(request(method, method, body));
+            assert_eq!(response.error, None, "{response:?}");
+            assert_eq!(response.body, Some(json!({"ok": true})));
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                let EventWindow { events, .. } = supervisor.events_since(&ThreadId(id.into()), cursor).unwrap();
+                cursor = events.last().map_or(cursor, |event| event.seq);
+                if events.iter().any(|event| match &event.event {
+                    AgentEvent::GoalUpdated { goal } => Some(goal.status) == status && goal.objective == "ship the recap",
+                    AgentEvent::GoalCleared => status.is_none(),
+                    _ => false,
+                }) {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "missing goal event for {method}");
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
     }
 
     #[test]

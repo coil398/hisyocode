@@ -201,6 +201,8 @@ pub struct Agent {
     pub turns: Vec<Turn>,
     #[serde(default)]
     pub goal: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_goal: Option<crate::session::ThreadGoal>,
     #[serde(default)]
     pub permit: Permit,
     #[serde(default)]
@@ -2129,6 +2131,7 @@ fn parse_sai_run(path: &Path, modified: u128, now: u128) -> Option<Agent> {
         path: path.to_string_lossy().into(),
         turns,
         goal: String::new(),
+        thread_goal: None,
         permit: Permit::default(),
         parent_id: String::new(),
         agent_kind: String::new(),
@@ -3089,6 +3092,7 @@ fn scan_cursor_store(path: &Path, runtime: &str, modified: u128, now: u128) -> O
         path: path.to_string_lossy().into(),
         turns: vec![],
         goal: String::new(),
+        thread_goal: None,
         permit: Permit::default(),
         parent_id: String::new(),
         agent_kind: String::new(),
@@ -3378,6 +3382,7 @@ fn agent_from_sql_row(row: &rusqlite::Row<'_>, cols: &[String], now: u128) -> Op
         path: String::new(),
         turns: vec![],
         goal: String::new(),
+        thread_goal: None,
         permit: Permit::default(),
         parent_id: parent.clone(),
         agent_kind: if parent.is_empty() {
@@ -3781,6 +3786,7 @@ fn devin_build_agents(
             path: path.to_string_lossy().into(),
             turns: vec![],
             goal: String::new(),
+            thread_goal: None,
             permit: Permit::default(),
             parent_id: String::new(),
             agent_kind: agent_kind.into(),
@@ -6176,7 +6182,9 @@ fn parse_jsonl(path: &Path, runtime: &str, modified: u128, now: u128, full: bool
     let mut session_id = String::new();
     let mut beats: Vec<u64> = Vec::new();
     let mut pending_reason = String::new();
+    use crate::session::ThreadGoal;
     let mut goal = String::new();
+    let mut thread_goal = None;
     let mut permit: Option<Permit> = None;
     let mut parent_id = String::new();
     let mut agent_kind = String::new();
@@ -6361,8 +6369,16 @@ fn parse_jsonl(path: &Path, runtime: &str, modified: u128, now: u128, full: bool
             Some(Tok::Delta(t)) if !have_total => token_stats.add(&t),
             _ => {}
         }
-        if let Some(g) = extract_goal(&v) {
-            goal = g;
+        match extract_thread_goal(&v) {
+            Some(updated) => {
+                goal = updated.as_ref().map_or_else(String::new, goal_display_name);
+                thread_goal = updated;
+            }
+            None => {
+                if let Some(g) = extract_goal(&v) {
+                    goal = g;
+                }
+            }
         }
         if let Some(p) = extract_permit(&v) {
             permit = Some(p);
@@ -6465,10 +6481,33 @@ fn parse_jsonl(path: &Path, runtime: &str, modified: u128, now: u128, full: bool
         } else {
             human_text(&got.text)
         };
-        if role == Some("user") {
-            match parse_goal_cmd(&text) {
-                Some(GoalCmd::Set(s)) => goal = s.clone(),
-                Some(GoalCmd::Clear) => goal.clear(),
+        let codex = runtime == "codex";
+        if role == Some("user") && (!codex || text.trim().starts_with("/goal")) {
+            match parse_goal_cmd(&text, codex) {
+                Some(GoalCmd::Set(s)) => match thread_goal.as_ref() {
+                    Some(current) if codex && current.objective == s => goal = goal_display_name(current),
+                    _ => {
+                        if codex {
+                            thread_goal = Some(ThreadGoal::active(s.clone()));
+                        }
+                        goal = s;
+                    }
+                },
+                Some(GoalCmd::Clear) => {
+                    thread_goal = None;
+                    goal.clear();
+                }
+                Some(GoalCmd::Status(status)) => {
+                    if let Some(current) = thread_goal.as_mut() {
+                        current.status = status;
+                        goal = goal_display_name(current);
+                    } else if !goal.is_empty() {
+                        let mut current = ThreadGoal::active(goal.clone());
+                        current.status = status;
+                        goal = goal_display_name(&current);
+                        thread_goal = Some(current);
+                    }
+                }
                 None => {}
             }
         }
@@ -6794,6 +6833,7 @@ fn parse_jsonl(path: &Path, runtime: &str, modified: u128, now: u128, full: bool
         path: path.to_string_lossy().into(),
         turns,
         goal,
+        thread_goal,
         permit: permit.unwrap_or_default(),
         parent_id,
         agent_kind,
@@ -7197,19 +7237,24 @@ fn strip_wrapper(raw: &str) -> String {
 enum GoalCmd {
     Set(String),
     Clear,
+    Status(crate::session::GoalStatus),
 }
 
-fn parse_goal_cmd(text: &str) -> Option<GoalCmd> {
+fn parse_goal_cmd(text: &str, codex: bool) -> Option<GoalCmd> {
     let t = text.trim();
-    let rest = t
-        .strip_prefix("/goal")
-        .or_else(|| t.strip_prefix("goal "))
-        .map(str::trim)?;
+    let rest = t.strip_prefix("/goal").filter(|rest| rest.starts_with(char::is_whitespace))
+        .or_else(|| t.strip_prefix("goal ")).map(str::trim)?;
     if rest.is_empty() {
         return None;
     }
     let low = rest.to_ascii_lowercase();
-    if matches!(low.as_str(), "clear" | "stop" | "off" | "reset" | "none" | "cancel" | "pause") {
+    match low.as_str() {
+        "pause" if codex => return Some(GoalCmd::Status(crate::session::GoalStatus::Paused)),
+        "pause" => return Some(GoalCmd::Clear),
+        "resume" if codex => return Some(GoalCmd::Status(crate::session::GoalStatus::Active)),
+        _ => {}
+    }
+    if matches!(low.as_str(), "clear" | "stop" | "off" | "reset" | "none" | "cancel") {
         return Some(GoalCmd::Clear);
     }
     if let Some(s) = rest.strip_prefix("edit ") {
@@ -7324,31 +7369,33 @@ fn join_cmd(v: Option<&Value>) -> String {
     String::new()
 }
 
-fn extract_goal(v: &Value) -> Option<String> {
-    let typ = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
-    let inner = v.pointer("/payload/type").and_then(|x| x.as_str()).unwrap_or("");
-    if typ == "thread_goal_updated" || inner == "thread_goal_updated" {
-        let obj = v
-            .pointer("/payload/goal/objective")
-            .or(v.pointer("/goal/objective"))
-            .and_then(|x| x.as_str())
-            .unwrap_or("")
-            .trim();
-        if obj.is_empty() {
-            return None;
-        }
-        let st = v
-            .pointer("/payload/goal/status")
-            .or(v.pointer("/goal/status"))
-            .and_then(|x| x.as_str())
-            .unwrap_or("active");
-        return Some(match st {
-            "complete" => format!("完了 · {obj}"),
-            "paused" => format!("停止 · {obj}"),
-            "blocked" | "usageLimited" | "budgetLimited" => format!("停止 · {obj}"),
-            _ => obj.to_string(),
-        });
+fn extract_thread_goal(v: &Value) -> Option<Option<crate::session::ThreadGoal>> {
+    let has_type = |kind| v.get("type").and_then(Value::as_str) == Some(kind)
+        || v.pointer("/payload/type").and_then(Value::as_str) == Some(kind);
+    if has_type("thread_goal_cleared") {
+        return Some(None);
     }
+    if has_type("thread_goal_updated") {
+        let mut goal = v.pointer("/payload/goal").or(v.get("goal"))?.clone();
+        if let Some(fields) = goal.as_object_mut() {
+            fields.entry("status").or_insert_with(|| Value::String("active".into()));
+        }
+        return serde_json::from_value(goal).ok().map(Some);
+    }
+    None
+}
+
+fn goal_display_name(goal: &crate::session::ThreadGoal) -> String {
+    use crate::session::GoalStatus::*;
+    let objective = goal.objective.trim();
+    match goal.status {
+        Active => objective.to_string(),
+        Complete => format!("完了 · {objective}"),
+        Paused | Blocked | UsageLimited | BudgetLimited => format!("停止 · {objective}"),
+    }
+}
+
+fn extract_goal(v: &Value) -> Option<String> {
     for key in ["/goal", "/payload/goal", "/message/goal", "/goalCondition", "/payload/goalCondition"] {
         if let Some(s) = v.pointer(key).and_then(|x| x.as_str()) {
             let s = s.trim();
@@ -7550,6 +7597,7 @@ fn parse_hisyocode(raw: &str, path: &Path, now: u128) -> Option<Agent> {
         path: path.to_string_lossy().into(),
         turns: vec![],
         goal: v.get("goal").and_then(|x| x.as_str()).unwrap_or("").into(),
+        thread_goal: None,
         permit: Permit::default(),
         parent_id: String::new(),
         agent_kind: String::new(),
@@ -7636,6 +7684,7 @@ fn parse_loose_json(raw: &str, path: &Path, runtime: &str, modified: u128, now: 
         path: path.to_string_lossy().into(),
         turns: vec![],
         goal: String::new(),
+        thread_goal: None,
         permit: Permit::default(),
         parent_id: String::new(),
         agent_kind: String::new(),
@@ -8521,6 +8570,7 @@ mod tests {
             path: format!("{cwd}/{id}.jsonl"),
             turns: vec![],
             goal: String::new(),
+            thread_goal: None,
             permit: Permit::default(),
             parent_id: parent.into(),
             agent_kind: if model.contains("auto-review") { "サブ".into() } else { String::new() },
@@ -9529,6 +9579,60 @@ mod tests {
         let s = list_agent_from("name-tail", &lines);
         assert_eq!(s.name, "市況に銘柄を足せるようにする");
         assert!(!s.name.contains("早く"));
+    }
+
+    #[test]
+    fn codex_goal_scan_ignores_ordinary_user_text() {
+        let lines = r#"{"timestamp":"2026-08-24T13:00:00Z","type":"session_meta","payload":{"id":"t1","cwd":"/proj"}}
+{"timestamp":"2026-08-24T13:00:01Z","type":"event_msg","payload":{"type":"user_message","message":"goal is to finish"}}
+"#;
+        let agent = agent_from("goal-ordinary-text", lines);
+        assert!(crate::session::from_agent(&agent).goal.is_none());
+    }
+
+    #[test]
+    fn claude_goal_scan_treats_pause_as_clear() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_jsonl(dir.path(), "claude.jsonl", r#"{"type":"user","sessionId":"t1","timestamp":"2026-08-24T13:00:00Z","cwd":"/proj","message":{"role":"user","content":"/goal ship the recap"}}
+"#);
+        let scan_goal = || parse_jsonl(&path, "claude", 1, 1, true).unwrap().goal;
+        assert_eq!(scan_goal(), "ship the recap");
+        let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        writeln!(file, "{}", r#"{"type":"user","sessionId":"t1","timestamp":"2026-08-24T13:00:01Z","cwd":"/proj","message":{"role":"user","content":"/goal pause"}}"#).unwrap();
+        assert!(scan_goal().is_empty());
+    }
+
+    #[test]
+    fn codex_goal_scan_keeps_progress_and_applies_commands_and_clear() {
+        use crate::session::{from_agent, GoalStatus, ThreadGoal};
+        let lines = r#"{"timestamp":"2026-08-24T13:00:00Z","type":"session_meta","payload":{"id":"t1","cwd":"/proj"}}
+{"timestamp":"2026-08-24T13:00:02Z","type":"event_msg","payload":{"type":"thread_goal_updated","goal":{"objective":"ship the recap","status":"active","tokensUsed":250,"tokenBudget":1000,"timeUsedSeconds":20}}}
+"#;
+        let ordinary = r#"{"timestamp":"2026-08-24T13:00:03Z","type":"event_msg","payload":{"type":"user_message","message":"goal is to finish"}}
+"#;
+        let repeated = r#"{"timestamp":"2026-08-24T13:00:04Z","type":"event_msg","payload":{"type":"user_message","message":"/goal ship the recap"}}
+"#;
+        let active = ThreadGoal {
+            objective: "ship the recap".into(), status: GoalStatus::Active,
+            tokens_used: 250, token_budget: Some(1000), time_used_seconds: 20,
+        };
+        let s = agent_from("goal-progress-with-chat", &format!("{lines}{ordinary}"));
+        assert_eq!(from_agent(&s).goal.as_ref(), Some(&active));
+        let s = agent_from("goal-progress-with-repeat", &format!("{lines}{ordinary}{repeated}"));
+        assert_eq!(from_agent(&s).goal.as_ref(), Some(&active));
+        let commands = r#"{"timestamp":"2026-08-24T13:00:05Z","type":"event_msg","payload":{"type":"user_message","message":"/goal pause"}}
+"#;
+        let s = agent_from("goal-progress", &format!("{lines}{ordinary}{repeated}{commands}"));
+        assert_eq!(s.goal, "停止 · ship the recap");
+        assert_eq!(from_agent(&s).goal, Some(ThreadGoal {
+            objective: "ship the recap".into(), status: GoalStatus::Paused,
+            tokens_used: 250, token_budget: Some(1000), time_used_seconds: 20,
+        }));
+        let cleared = r#"{"timestamp":"2026-08-24T13:00:06Z","type":"event_msg","payload":{"type":"thread_goal_cleared"}}
+"#;
+        let s = agent_from("goal-cleared", &format!("{lines}{commands}{cleared}"));
+        assert!(s.goal.is_empty());
+        assert!(from_agent(&s).goal.is_none());
     }
 
     #[test]

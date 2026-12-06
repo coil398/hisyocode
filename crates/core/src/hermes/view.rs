@@ -425,6 +425,7 @@ impl Detail {
             pending_approvals: Vec::new(),
             usage: Default::default(),
             context: None,
+            goal: None,
             context_updated_at: None,
             started_at: None,
             updated_at: row.map(|row| row.activity),

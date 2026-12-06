@@ -155,6 +155,7 @@ impl Adapter for AcpAdapter {
             rate_limits: self.profile.rate_limits,
             models: true,
             mid_turn_prompt: false,
+            goal_pause: false,
         }
     }
 
