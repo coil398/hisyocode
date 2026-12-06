@@ -122,6 +122,7 @@ struct SessionRec {
     status: SessionStatus,
     pending: BTreeMap<String, super::ApprovalRequest>,
     prompt_title: Option<String>,
+    local_title: Option<String>,
     available_commands: Option<Vec<SlashCommand>>,
     started_at_ms: Timestamp,
     resumed_after: Option<u64>,
@@ -315,6 +316,7 @@ impl Supervisor {
                 }
             }
         }
+        let launch = crate::transfer::WorktreeLaunch::begin(&params);
         let location = params.location.clone();
         let stored = params.clone();
         let prompt_title = fork.as_ref().map(|(title, _)| title.clone())
@@ -359,6 +361,7 @@ impl Supervisor {
                 status: SessionStatus::Idle,
                 pending: BTreeMap::new(),
                 prompt_title,
+                local_title: None,
                 available_commands: None,
                 started_at_ms: now_ms(),
                 resumed_after,
@@ -370,6 +373,7 @@ impl Supervisor {
             });
             id
         };
+        launch.commit();
         let replayed = fork.is_some();
         if let Some((title, history)) = fork {
             for record in history {
@@ -610,10 +614,27 @@ impl Supervisor {
     }
 
     pub fn set_name(&self, thread_id: &ThreadId, name: &str) -> Result<(), AgentError> {
-        self.running(thread_id)?.set_name(name)?;
-        if let Some(session) = self.lock().sessions.iter_mut().find(|session| &session.thread_id == thread_id) {
-            session.prompt_title = (!name.trim().is_empty()).then(|| name.to_owned());
+        if name.trim().is_empty() {
+            return Err(AgentError::Rejected { message: "タイトルを入力してください".into() });
         }
+        let (provider, live) = {
+            let guard = self.lock();
+            let session = find(&guard.sessions, thread_id).ok_or_else(|| AgentError::NotFound {
+                what: thread_id.0.clone(),
+            })?;
+            let live = (!session.status.is_exited()).then(|| Arc::clone(&session.live));
+            (session.provider.clone(), live)
+        };
+        let local = match live.map(|live| live.set_name(name)) {
+            Some(Ok(())) => None,
+            None | Some(Err(AgentError::Unsupported { .. } | AgentError::NotRunning)) => Some(name.to_owned()),
+            Some(Err(error)) => return Err(error),
+        };
+        if let Some(session) = self.lock().sessions.iter_mut().find(|session| &session.thread_id == thread_id) {
+            session.local_title = local;
+        }
+        // Publish through the history subscriber so both replay and remote clients see the title.
+        deliver(&self.inner, thread_id, &provider, AgentEvent::Title { title: name.to_owned() });
         Ok(())
     }
 
@@ -1349,6 +1370,11 @@ fn accept(
             .sessions
             .iter_mut()
             .find(|session| &session.thread_id == thread_id)?;
+        if let AgentEvent::Title { title } = &event {
+            if session.local_title.as_ref().is_some_and(|local| local != title) {
+                return None;
+            }
+        }
         session.seq += 1;
         let stamped = ThreadEvent {
             thread_id: thread_id.clone(),
@@ -2234,6 +2260,24 @@ mod tests {
         fn stop(&self) -> Result<(), AgentError> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn supervisor_persists_the_handoff_title_when_the_provider_cannot_rename() {
+        let home = tempfile::tempdir().unwrap();
+        let provider = ProviderId("claude".into());
+        let sup = Supervisor::new(vec![Arc::new(Silent { id: provider.0.clone() })]);
+        crate::event_replay::persist_supervised(home.path().to_path_buf(), &sup);
+        let mut params = params();
+        params.initial_prompt = Some("会話と作業の続きを引き継ぎます".into());
+        let thread = sup.start(&provider, params).unwrap();
+        assert!(matches!(SilentLive.set_name("元の会話"), Err(AgentError::Unsupported { .. })));
+        sup.set_name(&thread, "元の会話").unwrap();
+        deliver(&sup.inner, &thread, &provider, AgentEvent::Title { title: "移動先の最初の入力".into() });
+        assert_eq!(sup.list()[0].prompt_title.as_deref(), Some("元の会話"));
+        let meta = crate::event_replay::load_meta(home.path(), &thread.0).unwrap();
+        assert_eq!(meta.title.as_deref(), Some("元の会話"));
+        assert_eq!(crate::event_replay::replay(home.path(), &thread.0).unwrap().title.as_deref(), Some("元の会話"));
     }
 
     #[test]

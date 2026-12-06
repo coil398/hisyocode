@@ -234,7 +234,7 @@ pub(crate) fn create_worktree_from_checked(
     branch: &str,
     hisyocode_base: &Path,
     start: Option<&str>,
-) -> Result<(PathBuf, bool), WorkspaceError> {
+) -> Result<(PathBuf, bool, bool), WorkspaceError> {
     create_worktree_from_internal(repo, branch, hisyocode_base, start)
 }
 
@@ -244,7 +244,7 @@ pub(crate) fn create_worktree_from(
     hisyocode_base: &Path,
     start: Option<&str>,
 ) -> Result<PathBuf, WorkspaceError> {
-    create_worktree_from_internal(repo, branch, hisyocode_base, start).map(|(path, _)| path)
+    create_worktree_from_internal(repo, branch, hisyocode_base, start).map(|(path, _, _)| path)
 }
 
 fn create_worktree_from_internal(
@@ -252,7 +252,7 @@ fn create_worktree_from_internal(
     branch: &str,
     hisyocode_base: &Path,
     start: Option<&str>,
-) -> Result<(PathBuf, bool), WorkspaceError> {
+) -> Result<(PathBuf, bool, bool), WorkspaceError> {
     let name = repo_name(repo)?;
     let dest = worktree_path(hisyocode_base, &name, branch)?;
     if dest.exists() {
@@ -276,7 +276,7 @@ fn create_worktree_from_internal(
                 dest.display()
             )));
         }
-        return Ok((dest, false));
+        return Ok((dest, false, false));
     }
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent).map_err(|err| WorkspaceError::Io(err.to_string()))?;
@@ -292,7 +292,7 @@ fn create_worktree_from_internal(
         git(repo, &args)
     };
     status?;
-    Ok((dest, true))
+    Ok((dest, true, !exists))
 }
 
 pub fn create_scratch(hisyocode_base: &Path, id: &str) -> Result<PathBuf, WorkspaceError> {
@@ -1514,11 +1514,12 @@ mod tests {
         fs::create_dir_all(&repo).unwrap();
         init_repo(&repo);
         let base = Tmp::new("checked-base");
-        let (path, created) = create_worktree_from_checked(&repo, "feature", &base.0, None).unwrap();
+        let (path, created, branch_created) = create_worktree_from_checked(&repo, "feature", &base.0, None).unwrap();
         assert!(created);
         fs::write(path.join("keep.txt"), "keep").unwrap();
-        let (reused, created) = create_worktree_from_checked(&repo, "feature", &base.0, None).unwrap();
+        let (reused, created, reused_branch_created) = create_worktree_from_checked(&repo, "feature", &base.0, None).unwrap();
         assert_eq!(path, reused);
+        assert!(branch_created && !reused_branch_created);
         assert!(!created);
         assert_eq!(fs::read_to_string(reused.join("keep.txt")).unwrap(), "keep");
     }

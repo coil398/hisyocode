@@ -235,7 +235,7 @@ impl RootView {
             .as_ref()
     }
 
-    fn provider_switch_snapshots(&self, chain: &SwitchChain) -> Vec<Option<Session>> {
+    pub(super) fn provider_switch_snapshots(&self, chain: &SwitchChain) -> Vec<Option<Session>> {
         chain.segments.iter().skip(1).map(|segment| self.sidebar_session(&segment.key).cloned()).collect()
     }
 
@@ -799,7 +799,7 @@ impl RootView {
     }
 }
 
-fn load_switch_segment(
+pub(super) fn load_switch_segment(
     home: &std::path::Path,
     supervisor: Option<&hisyocode_core::agent::Supervisor>,
     key: &ThreadKey,
@@ -808,7 +808,7 @@ fn load_switch_segment(
     session_list::load_thread(home, id, supervisor).filter(|session| &ThreadKey::of(session) == key)
 }
 
-fn compose_switch_history(
+pub(super) fn compose_switch_history(
     anchor: &Session,
     chain: Option<&SwitchChain>,
     snapshots: &[Option<Session>],

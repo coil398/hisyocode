@@ -186,6 +186,22 @@ impl std::fmt::Display for WorktreePrepareError {
 impl From<String> for WorktreePrepareError { fn from(value: String) -> Self { Self::Create(value) } }
 
 pub fn prepare_worktree_with_setup_in(home: &Path, location: &Location, cwd: &Path, task: &str, branch: Option<String>, base: Option<&str>) -> Result<(PathBuf, String, bool, Option<crate::worktrees::WorktreeSetupReport>), WorktreePrepareError> {
+    prepare_worktree_with_setup(home, location, cwd, task, branch, base, false)
+        .map(|(tree, report)| (tree.worktree_root, tree.branch, tree.created, report))
+}
+
+pub(crate) fn prepare_transfer_worktree(
+    home: &Path, project: &ProjectDirectory, title: &str, branch: Option<String>, base: Option<&str>,
+) -> Result<crate::transfer::CreatedWorktree, String> {
+    prepare_worktree_with_setup(home, &project.location, &project.cwd, title, branch, base, true)
+        .map(|(tree, _)| tree)
+        .map_err(|error| error.to_string())
+}
+
+fn prepare_worktree_with_setup(
+    home: &Path, location: &Location, cwd: &Path, task: &str, branch: Option<String>, base: Option<&str>,
+    cleanup_transfer: bool,
+) -> Result<(crate::transfer::CreatedWorktree, Option<crate::worktrees::WorktreeSetupReport>), WorktreePrepareError> {
     let hisyocode_dir = home.join(".hisyocode");
     let prepared = if matches!((HostOs::current(), location), (HostOs::Windows, Location::Wsl { .. })) {
         None
@@ -198,22 +214,70 @@ pub fn prepare_worktree_with_setup_in(home: &Path, location: &Location, cwd: &Pa
         let rel = prefix.trim_end_matches(['\r', '\n', '/']);
         Some((worktree_root, main_repo, PathBuf::from(rel)))
     };
-    let (dir, branch, created) = prepare_worktree_in_checked(&hisyocode_dir, location, cwd, task, branch, base).map_err(WorktreePrepareError::Create)?;
-    let report = if created {
+    let project = ProjectDirectory::new(cwd, location.clone()).map_err(WorktreePrepareError::Create)?;
+    let relative = if let Some((_, _, relative)) = &prepared {
+        relative.clone()
+    } else if cleanup_transfer {
+        let prefix = git(&project, &["rev-parse", "--show-prefix"]).map_err(WorktreePrepareError::Create)?;
+        git_path(prefix.strip_suffix(b"\n").unwrap_or(&prefix))
+    } else {
+        PathBuf::new()
+    };
+    let relative = relative
+        .to_str()
+        .ok_or_else(|| WorktreePrepareError::Create("Git パスを解決できません".into()))?
+        .trim_end_matches('/');
+    let (dir, branch, created, branch_created) = prepare_worktree_in_with_branch(&hisyocode_dir, location, cwd, task, branch, base).map_err(WorktreePrepareError::Create)?;
+    let worktree = ProjectDirectory::new(&dir, location.clone()).map_err(WorktreePrepareError::Create)?;
+    let target = ProjectDirectory::new(
+        &crate::transfer::join_location_path(&worktree.cwd, relative, location),
+        location.clone(),
+    )
+    .map_err(WorktreePrepareError::Create)?;
+    let transfer_cwd = if filesystem_root(&target).is_ok_and(|path| path.is_dir()) {
+        target.clone()
+    } else {
+        worktree.clone()
+    };
+    let setup = || {
+        if !created {
+            return Ok(None);
+        }
         let (source, main_repo, root, target) = if matches!((HostOs::current(), location), (HostOs::Windows, Location::Wsl { .. })) {
-            let source = ProjectDirectory::new(cwd, location.clone()).map_err(WorktreePrepareError::Create)?;
-            let target = ProjectDirectory::new(&dir, location.clone()).map_err(WorktreePrepareError::Create)?;
-            (source.clone(), source, target.clone(), Ok(target))
+            let target = if cleanup_transfer { transfer_cwd.clone() } else { worktree.clone() };
+            (project.clone(), project.clone(), worktree.clone(), Ok(target))
         } else {
             let (_, main_repo, rel_subdir) = prepared.as_ref().ok_or_else(|| WorktreePrepareError::Create("Git パスを解決できません".into()))?;
             let source_cwd = if rel_subdir.as_os_str().is_empty() { main_repo.clone() } else { main_repo.join(rel_subdir) };
-            let target_cwd = if rel_subdir.as_os_str().is_empty() { dir.clone() } else { dir.join(rel_subdir) };
-            (ProjectDirectory::new(&source_cwd, location.clone()).map_err(WorktreePrepareError::Create)?, ProjectDirectory::new(main_repo, location.clone()).map_err(WorktreePrepareError::Create)?, ProjectDirectory::new(&dir, location.clone()).map_err(WorktreePrepareError::Create)?, ProjectDirectory::new(&target_cwd, location.clone()))
+            let target = if cleanup_transfer { transfer_cwd.clone() } else { target };
+            (ProjectDirectory::new(&source_cwd, location.clone()).map_err(WorktreePrepareError::Create)?, ProjectDirectory::new(main_repo, location.clone()).map_err(WorktreePrepareError::Create)?, worktree.clone(), Ok(target))
         };
         let (source, main_repo, root, target) = (source, main_repo, root, target.map_err(WorktreePrepareError::Create)?);
-        Some(crate::worktrees::run_worktree_setup_with_roots(home, &source, &main_repo, &root, &target).map_err(WorktreePrepareError::Setup)?)
-    } else { None };
-    Ok((dir, branch, created, report))
+        crate::worktrees::run_worktree_setup_with_roots(home, &source, &main_repo, &root, &target)
+            .map(Some)
+            .map_err(WorktreePrepareError::Setup)
+    };
+    let report = setup().map_err(|error: WorktreePrepareError| {
+        if cleanup_transfer && created {
+            let cleanup = ProjectDirectory::new(cwd, location.clone()).and_then(|project| {
+                cleanup_transfer_worktree(home, &project, &dir, branch_created.then_some(branch.as_str()))
+            });
+            if let Err(cleanup) = cleanup {
+                return WorktreePrepareError::Create(format!(
+                    "{error}（worktree の後始末にも失敗しました: {cleanup}）"
+                ));
+            }
+        }
+        error
+    })?;
+    Ok((crate::transfer::CreatedWorktree {
+        worktree_root: dir,
+        cwd: transfer_cwd.cwd,
+        branch,
+        created,
+        branch_created,
+        relative_subdir: (!relative.is_empty()).then(|| relative.to_owned()),
+    }, report))
 }
 
 fn git_output(cwd: &Path, arg: &str) -> Result<String, String> {
@@ -237,6 +301,13 @@ pub fn prepare_worktree_in_checked(
     branch: Option<String>,
     base: Option<&str>,
 ) -> Result<(PathBuf, String, bool), String> {
+    prepare_worktree_in_with_branch(hisyocode_dir, location, cwd, task, branch, base)
+        .map(|(path, branch, created, _)| (path, branch, created))
+}
+
+fn prepare_worktree_in_with_branch(
+    hisyocode_dir: &Path, location: &Location, cwd: &Path, task: &str, branch: Option<String>, base: Option<&str>,
+) -> Result<(PathBuf, String, bool, bool), String> {
     if let Location::Wsl { distro } = location {
         if HostOs::current() == HostOs::Windows {
             return create_wsl_worktree(distro, cwd, task, branch, base);
@@ -247,9 +318,9 @@ pub fn prepare_worktree_in_checked(
     }
     let repo = git_root(cwd)?;
     let branch = branch.unwrap_or_else(|| unique_branch(&repo, &branch_base(task)));
-    let (dir, created) = crate::worktrees::create_worktree_from_checked(&repo, &branch, hisyocode_dir, base)
+    let (dir, created, branch_created) = crate::worktrees::create_worktree_from_checked(&repo, &branch, hisyocode_dir, base)
         .map_err(|e| e.to_string())?;
-    Ok((dir, branch, created))
+    Ok((dir, branch, created, branch_created))
 }
 
 #[derive(Debug)]
@@ -340,6 +411,38 @@ fn remove_child_worktree_in(project: &ProjectDirectory, base: &Path) -> Result<(
     git(&repo, &["worktree", "remove", "--", top]).map(drop)
 }
 
+/// Remove a linked worktree after a transfer failure, including files written by setup.
+pub(crate) fn cleanup_transfer_worktree(home: &Path, project: &ProjectDirectory, path: &Path, delete_branch: Option<&str>) -> Result<(), String> {
+    let base = if matches!((HostOs::current(), &project.location), (HostOs::Windows, Location::Wsl { .. })) {
+        worktree_base(&project.location)?
+    } else {
+        home.join(".hisyocode")
+    };
+    let target = ProjectDirectory::new(path, project.location.clone())?;
+    let outside = || "管理下の worktree を確認できませんでした".to_owned();
+    let (status, common, top) = read_child_worktree(&target, &base)?.ok_or_else(outside)?;
+    let source_common = git(project, &["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
+    let source_common = source_common.strip_suffix(b"\n").unwrap_or(&source_common);
+    let source_common = git_path(if cfg!(windows) { source_common.strip_suffix(b"\r").unwrap_or(source_common) } else { source_common });
+    let canonical = |path| filesystem_root(&ProjectDirectory::new(path, project.location.clone())?)?
+        .canonicalize().map_err(|error| error.to_string());
+    if canonical(&project.cwd)?.starts_with(canonical(&top)?) || canonical(&source_common)? != canonical(&common)? {
+        return Err(outside());
+    }
+    let repo = ProjectDirectory::new(&common, project.location.clone())?;
+    let top = top.to_str().ok_or("worktree のパスを読めませんでした")?;
+    if let Some(branch) = delete_branch {
+        if status.branch.as_deref() != Some(branch) {
+            return Err("worktree のブランチを確認できませんでした".into());
+        }
+    }
+    git(&repo, &["worktree", "remove", "--force", "--", top])?;
+    if let Some(branch) = delete_branch {
+        git(&repo, &["branch", "-D", "--", branch])?;
+    }
+    Ok(())
+}
+
 fn git_root(path: &Path) -> Result<PathBuf, String> {
     let out = crate::sys::cmd("git").args(["-C", &path.to_string_lossy(), "rev-parse", "--show-toplevel"]).output().map_err(|e| e.to_string())?;
     if !out.status.success() { return Err("git リポジトリが見つかりません".into()); }
@@ -395,7 +498,7 @@ fn wsl_worktree_path(home: &str, repo: &Path, branch: &str) -> Result<PathBuf, S
     Ok(PathBuf::from(path.to_string_lossy().replace('\\', "/")))
 }
 
-fn create_wsl_worktree(distro: &str, cwd: &Path, task: &str, branch: Option<String>, base: Option<&str>) -> Result<(PathBuf, String, bool), String> {
+fn create_wsl_worktree(distro: &str, cwd: &Path, task: &str, branch: Option<String>, base: Option<&str>) -> Result<(PathBuf, String, bool, bool), String> {
     location::validate_distro(distro).map_err(|e| e.to_string())?;
     let location = Location::Wsl { distro: distro.to_string() };
     let cwd = location::location_cwd(&cwd.to_string_lossy(), &location, HostOs::current()).map_err(|e| e.to_string())?;
@@ -415,7 +518,9 @@ fn create_wsl_worktree(distro: &str, cwd: &Path, task: &str, branch: Option<Stri
     let dest_s = dest.to_string_lossy().to_string();
     let exists = location::capture_wsl(&["-d".into(), distro.into(), "--exec".into(), "test".into(), "-d".into(), dest_s.clone()]).is_ok();
     let created = !exists;
+    let branch_created;
     if exists {
+        branch_created = false;
         check_wsl_worktree(&root, &dest_s, &branch, |args| {
             let bytes = location::capture_wsl(&wsl_git_argv(distro, args)).map_err(|e| e.to_string())?;
             Ok(location::decode_wsl_text(&bytes).trim_end().to_owned())
@@ -425,12 +530,13 @@ fn create_wsl_worktree(distro: &str, cwd: &Path, task: &str, branch: Option<Stri
         location::capture_wsl(&["-d".into(), distro.into(), "--exec".into(), "mkdir".into(), "-p".into(), parent]).map_err(|e| e.to_string())?;
         let exists = wsl_branch_exists(distro, &root, &branch);
         let mut args = wsl_worktree_add_argv(distro, &root, &dest_s, &branch, exists);
-        if !exists {
+        branch_created = !exists;
+        if branch_created {
             args.extend(base.map(str::to_owned));
         }
         location::capture_wsl(&args).map_err(|e| e.to_string())?;
     }
-    Ok((dest, branch, created))
+    Ok((dest, branch, created, branch_created))
 }
 
 fn check_wsl_worktree(

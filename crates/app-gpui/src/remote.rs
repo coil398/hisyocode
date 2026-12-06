@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -22,6 +23,7 @@ use hisyocode_core::session::Session;
 use hisyocode_core::terminal::ShellIo;
 use hisyocode_core::threads::ThreadKey;
 use hisyocode_core::usage_history::ThreadUsage;
+use hisyocode_core::transfer::{ApplyChangesReport, CreatedWorktree, WorkingTreeChanges, WorkingTreeSummary};
 use hisyocode_server::agent_rpc::{
     AgentEventCursor, AgentEventsResult, FolderListing, ProjectFile, ProjectFileListing, RemoteDirectory, SessionHooks, WorkerResult,
 };
@@ -33,6 +35,8 @@ use serde_json::{json, Value};
 use crate::live::{AgentClient, LivePanel};
 use crate::root::TurnProgress;
 
+const MAX_RPC_RESPONSE: u64 = 32 * 1024 * 1024;
+const RPC_RESPONSE_TOO_LARGE: &str = "接続先 PC の応答が大きすぎます";
 pub(super) const IO_TIMEOUT: Duration = Duration::from_secs(5);
 #[cfg(test)]
 pub(crate) static LINK_FIXTURES: Mutex<()> = Mutex::new(());
@@ -121,19 +125,28 @@ fn connect(origin: &str, timeout: Duration) -> Result<(&str, Box<dyn ReadWrite>)
     Ok((authority, Box::new(rustls::StreamOwned::new(connection, stream))))
 }
 
-fn read_response(stream: &mut (impl Read + Write + ?Sized), status_error: &str) -> Result<Value, String> {
+fn read_response(
+    stream: &mut (impl Read + Write + ?Sized),
+    status_error: &str,
+    response_limit: Option<u64>,
+) -> Result<Value, String> {
+    let read_limit = response_limit.map_or(u64::MAX, |limit| limit + 1);
     stream.flush().map_err(|e| e.to_string())?;
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
-    reader.read_line(&mut line).map_err(|e| e.to_string())?;
-    if line.split_ascii_whitespace().nth(1) != Some("200") {
+    reader.by_ref().take(read_limit).read_line(&mut line).map_err(|e| e.to_string())?;
+    if line.split_ascii_whitespace().nth(1) != Some("200")
+        || (response_limit.is_some() && !line.ends_with("\r\n"))
+    {
         return Err(status_error.into());
     }
     let mut length = None;
     let mut chunked = false;
     loop {
         line.clear();
-        if reader.read_line(&mut line).map_err(|e| e.to_string())? == 0 {
+        if reader.by_ref().take(read_limit).read_line(&mut line).map_err(|e| e.to_string())? == 0
+            || (response_limit.is_some() && !line.ends_with("\r\n"))
+        {
             return Err("応答を読めません".into());
         }
         if line == "\r\n" {
@@ -152,11 +165,17 @@ fn read_response(stream: &mut (impl Read + Write + ?Sized), status_error: &str) 
         // プロキシが分割した応答も、終端チャンクまで読めばよい。
         loop {
             line.clear();
-            reader.read_line(&mut line).map_err(|e| e.to_string())?;
+            reader.by_ref().take(read_limit).read_line(&mut line).map_err(|e| e.to_string())?;
+            if response_limit.is_some() && !line.ends_with("\r\n") {
+                return Err("応答を読めません".into());
+            }
             let size = line.trim_end().split(';').next().unwrap_or("");
             let size = u64::from_str_radix(size, 16).map_err(|_| "応答を読めません")?;
             if size == 0 {
                 break;
+            }
+            if response_limit.is_some_and(|limit| size > limit - body.len() as u64) {
+                return Err(RPC_RESPONSE_TOO_LARGE.into());
             }
             let bytes = reader.by_ref().take(size).read_to_end(&mut body)
                 .map_err(|e| e.to_string())?;
@@ -166,12 +185,18 @@ fn read_response(stream: &mut (impl Read + Write + ?Sized), status_error: &str) 
             }
         }
     } else if let Some(length) = length {
+        if response_limit.is_some_and(|limit| length > limit) {
+            return Err(RPC_RESPONSE_TOO_LARGE.into());
+        }
         let bytes = reader.take(length).read_to_end(&mut body).map_err(|e| e.to_string())?;
         if bytes as u64 != length {
             return Err("応答を読めません".into());
         }
     } else {
-        reader.read_to_end(&mut body).map_err(|e| e.to_string())?;
+        reader.take(read_limit).read_to_end(&mut body).map_err(|e| e.to_string())?;
+        if response_limit.is_some_and(|limit| body.len() as u64 > limit) {
+            return Err(RPC_RESPONSE_TOO_LARGE.into());
+        }
     }
     serde_json::from_slice(&body).map_err(|e| e.to_string())
 }
@@ -193,16 +218,109 @@ mod tests {
         assert_eq!(stream.peer_addr().unwrap(), listening);
     }
 
+    fn transfer_start_params(cwd: std::path::PathBuf) -> StartParams {
+        StartParams {
+            cwd,
+            permission_mode: hisyocode_core::session::PermissionMode::Supervised,
+            side_session: false,
+            account_profile: None,
+            additional_folders: Vec::new(),
+            model: None,
+            initial_prompt: None,
+            resume_native_id: None,
+            fork_from_native_id: None,
+            effort: None,
+            service_tier: None,
+            location: Location::Native,
+        }
+    }
+
+    #[test]
+    fn transfer_rpc_rejects_a_connection_failure_before_sending() {
+        let agent = RemoteAgent::new("http://127.0.0.1:0", "test");
+        let cwd = std::env::temp_dir();
+        let start = agent.start_for_transfer(
+            &ProviderId("codex".into()), transfer_start_params(cwd.clone()),
+        );
+        let create = agent.create_worktree(
+            &RemoteDirectory { cwd, location: Location::Native }, "test", None, None,
+        );
+        assert!(matches!(start, Err(RemoteStartError::Rejected(_))));
+        assert!(matches!(create, Err(RemoteStartError::Rejected(_))));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn transfer_rpc_rejects_a_path_that_cannot_be_serialized() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let agent = RemoteAgent::new("invalid-origin", "test");
+        let cwd = std::path::PathBuf::from(std::ffi::OsString::from_vec(vec![0xff]));
+        let start = agent.start_for_transfer(
+            &ProviderId("codex".into()), transfer_start_params(cwd.clone()),
+        );
+        let create = agent.create_worktree(
+            &RemoteDirectory { cwd, location: Location::Native }, "test", None, None,
+        );
+        assert!(matches!(start, Err(RemoteStartError::Rejected(error)) if error.contains("UTF-8")));
+        assert!(matches!(create, Err(RemoteStartError::Rejected(error)) if error.contains("UTF-8")));
+    }
+
+    #[test]
+    fn transfer_ui_rpc_read_timeout_leaves_start_outcome_uncertain() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let agent = RemoteAgent::new(format!("http://{}", listener.local_addr().unwrap()), "test");
+        std::thread::scope(|scope| {
+            let (done, finished) = std::sync::mpsc::channel();
+            let server = scope.spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                let mut request = [0; 64];
+                assert!(stream.read(&mut request).unwrap() > 0);
+                finished.recv().unwrap();
+            });
+            let result = agent.rpc_with_timeout::<Value>(
+                "agent.start", json!({}), Duration::from_millis(100), Some(MAX_RPC_RESPONSE),
+            );
+            done.send(()).unwrap();
+            server.join().unwrap();
+            assert!(matches!(result, Err(RemoteStartError::Uncertain(_))));
+        });
+    }
+
     #[test]
     fn https_origin_uses_port_443_by_default() {
         assert_eq!(origin_parts("https://h").unwrap(), ("https", "h", "h", 443));
     }
 
     #[test]
+    fn transfer_ui_rejects_oversize_rpc_responses() {
+        let oversized = MAX_RPC_RESPONSE + 1;
+        let responses = [
+            format!("HTTP/1.1 200 OK\r\nContent-Length: {oversized}\r\n\r\n").into_bytes(),
+            format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r\n{MAX_RPC_RESPONSE:x}\r\n").into_bytes(),
+            [b"HTTP/1.1 200 OK\r\n\r\n".as_slice(), &vec![b' '; oversized as usize]].concat(),
+        ];
+        for response in responses {
+            let mut stream = std::io::Cursor::new(response);
+            assert_eq!(read_response(&mut stream, "HTTP error", Some(MAX_RPC_RESPONSE)).unwrap_err(), RPC_RESPONSE_TOO_LARGE);
+        }
+    }
+
+    #[test]
+    fn normal_rpc_can_read_responses_larger_than_the_transfer_limit() {
+        let length = MAX_RPC_RESPONSE + 1;
+        let mut bytes = format!("HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n\r\n{{}}").into_bytes();
+        bytes.resize(bytes.len() + length as usize - 2, b' ');
+        let mut response = std::io::Cursor::new(bytes);
+        assert_eq!(read_response(&mut response, "HTTP error", None).unwrap(), json!({}));
+    }
+
+    #[test]
     fn reads_chunked_proxy_response() {
         let bytes = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\n{\"ok\r\n7\r\n\":true}\r\n0\r\n\r\n";
         let mut response = std::io::Cursor::new(bytes.to_vec());
-        assert_eq!(read_response(&mut response, "接続に失敗").unwrap(), json!({"ok":true}));
+        assert_eq!(read_response(&mut response, "接続に失敗", None).unwrap(), json!({"ok":true}));
     }
 
     #[cfg(target_os = "linux")]
@@ -705,12 +823,73 @@ pub struct RemoteAgent {
     token: String,
 }
 
+#[derive(Debug)]
+pub(super) enum RemoteStartError {
+    Rejected(String),
+    Uncertain(String),
+}
+
+impl From<String> for RemoteStartError {
+    fn from(error: String) -> Self {
+        Self::Uncertain(error)
+    }
+}
+
+impl RemoteStartError {
+    fn serialize(value: impl serde::Serialize) -> Result<Value, Self> {
+        serde_json::to_value(value).map_err(|error| Self::Rejected(error.to_string()))
+    }
+
+    fn into_message(self) -> String {
+        match self {
+            Self::Rejected(error) | Self::Uncertain(error) => error,
+        }
+    }
+}
+
 impl RemoteAgent {
     pub fn new(origin: impl Into<String>, token: impl Into<String>) -> Self {
         Self {
             origin: origin.into(),
             token: token.into(),
         }
+    }
+
+    pub(super) fn start_for_transfer(&self, provider: &ProviderId, params: StartParams) -> Result<ThreadId, RemoteStartError> {
+        self.start_with_timeout(provider, params, Duration::from_secs(60), Some(MAX_RPC_RESPONSE))
+    }
+
+    fn start_with_timeout(
+        &self, provider: &ProviderId, params: StartParams, timeout: Duration,
+        response_limit: Option<u64>,
+    ) -> Result<ThreadId, RemoteStartError> {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Started {
+            thread_id: ThreadId,
+        }
+        let mut args = json!({
+            "provider": provider.0,
+            "cwd": RemoteStartError::serialize(&params.cwd)?,
+            "additionalFolders": RemoteStartError::serialize(&params.additional_folders)?,
+            "accountProfile": params.account_profile,
+            "model": params.model,
+            "permissionMode": params.permission_mode,
+            "initialPrompt": params.initial_prompt,
+            "resumeNativeId": params.resume_native_id,
+            "forkFromNativeId": params.fork_from_native_id,
+            "effort": params.effort,
+            "location": params.location,
+        });
+        if provider.as_str() == "claude" && params.account_profile.is_none()
+            && params.resume_native_id.is_none() && params.fork_from_native_id.is_none() {
+            args.as_object_mut().unwrap().remove("accountProfile");
+        }
+        if let Some(speed) = params.service_tier.filter(|_| provider.as_str() == "codex") {
+            args["serviceTier"] = json!(speed);
+        }
+        let started: Started = self.rpc_with_timeout("agent.start", args, timeout, response_limit)?;
+        Ok(started.thread_id)
     }
 
     pub fn events_batch(
@@ -746,6 +925,50 @@ impl RemoteAgent {
         &self, project: &RemoteDirectory, diff: bool, patches: &[PatchRequest],
     ) -> Result<Option<Refresh>, String> {
         self.call("agent.projectGit", json!({"project": project, "op": "refresh", "diff": diff, "patches": patches}))
+    }
+
+    pub(super) fn changes_summary(&self, project: &RemoteDirectory) -> Result<Option<WorkingTreeSummary>, String> {
+        self.rpc_with_timeout(
+            "agent.projectGit", json!({"project": project, "op": "changesSummary"}),
+            Duration::from_secs(20), Some(MAX_RPC_RESPONSE),
+        ).map_err(RemoteStartError::into_message)
+    }
+
+    pub(super) fn same_working_tree(&self, project: &RemoteDirectory, other: &RemoteDirectory) -> Result<bool, String> {
+        self.call("agent.projectGit", json!({"project": project, "op": "sameWorkingTree", "other": other}))
+    }
+
+    pub(super) fn capture_changes(&self, project: &RemoteDirectory) -> Result<Option<WorkingTreeChanges>, String> {
+        self.rpc_with_timeout(
+            "agent.projectGit", json!({"project": project, "op": "captureChanges"}),
+            Duration::from_secs(45), Some(MAX_RPC_RESPONSE),
+        ).map_err(RemoteStartError::into_message)
+    }
+
+    pub(super) fn apply_changes(
+        &self, project: &RemoteDirectory, changes: &WorkingTreeChanges, resolve_subdir: Option<&str>,
+    ) -> Result<ApplyChangesReport, RemoteStartError> {
+        changes.check_json_size().map_err(RemoteStartError::Rejected)?;
+        self.rpc_with_timeout(
+            "agent.projectGit", json!({"project": RemoteStartError::serialize(project)?, "op": "applyChanges", "changes": changes, "resolveSubdir": resolve_subdir}),
+            Duration::from_secs(45), Some(MAX_RPC_RESPONSE),
+        )
+    }
+
+    pub(super) fn create_worktree(
+        &self, project: &RemoteDirectory, title: &str, branch: Option<&str>, base: Option<&str>,
+    ) -> Result<CreatedWorktree, RemoteStartError> {
+        self.rpc_with_timeout(
+            "agent.projectGit", json!({"project": RemoteStartError::serialize(project)?, "op": "createWorktree", "title": title, "branch": branch, "base": base}),
+            Duration::from_secs(180), Some(MAX_RPC_RESPONSE),
+        )
+    }
+
+    pub(super) fn cleanup_worktree(&self, project: &RemoteDirectory, path: &Path, delete_branch: Option<&str>) -> Result<(), String> {
+        self.rpc_with_timeout(
+            "agent.projectGit", json!({"project": project, "op": "cleanupWorktree", "path": path, "deleteBranch": delete_branch}),
+            Duration::from_secs(45), Some(MAX_RPC_RESPONSE),
+        ).map_err(RemoteStartError::into_message)
     }
 
     pub(super) fn project_patch(&self, project: &RemoteDirectory, path: &std::path::Path) -> Result<UntrackedPatch, String> {
@@ -792,17 +1015,30 @@ impl RemoteAgent {
         args: Value,
         timeout: Duration,
     ) -> Result<T, String> {
-        let (authority, mut stream) = connect(&self.origin, timeout)?;
+        self.rpc_with_timeout(method, args, timeout, None).map_err(RemoteStartError::into_message)
+    }
+
+    fn rpc_with_timeout<T: DeserializeOwned>(
+        &self,
+        method: &str,
+        args: Value,
+        timeout: Duration,
+        response_limit: Option<u64>,
+    ) -> Result<T, RemoteStartError> {
         let body = serde_json::to_vec(&hisyocode_server::RpcRequest { id: "1".into(), method: method.into(), body: args })
-            .map_err(|e| e.to_string())?;
+            .map_err(|error| RemoteStartError::Rejected(error.to_string()))?;
+        let (authority, mut stream) = connect(&self.origin, timeout).map_err(RemoteStartError::Rejected)?;
         write!(stream, "POST /rpc HTTP/1.1\r\nHost: {authority}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", self.token, body.len())
             .and_then(|_| stream.write_all(&body)).map_err(|e| e.to_string())?;
-        let payload = read_response(stream.as_mut(), "接続先が要求を受け付けません")?;
+        let payload = read_response(stream.as_mut(), "接続先が要求を受け付けません", response_limit)?;
         let response: hisyocode_server::RpcResponse = serde_json::from_value(payload).map_err(|e| e.to_string())?;
-        if let Some(error) = response.error {
-            return Err(if error == "invalid request" { "要求が無効".into() } else { error });
+        if response.id != "1" {
+            return Err(RemoteStartError::Uncertain("応答を要求と照合できませんでした".into()));
         }
-        serde_json::from_value(response.body.unwrap_or(Value::Null)).map_err(|e| e.to_string())
+        if let Some(error) = response.error {
+            return Err(RemoteStartError::Rejected(if error == "invalid request" { "要求が無効".into() } else { error }));
+        }
+        Ok(serde_json::from_value(response.body.unwrap_or(Value::Null)).map_err(|e| e.to_string())?)
     }
 
     pub(crate) fn mcp_call(id: &str, scope: hisyocode_server::mcp_auth::Scope, tool: &str, args: Value) -> Result<Value, String> {
@@ -847,6 +1083,7 @@ impl RemoteAgent {
         let value = read_response(
             stream.as_mut(),
             "リンクを発行できません（コードを確認）",
+            None,
         )?;
         value
             .get("ticket")
@@ -864,30 +1101,7 @@ impl AgentClient for RemoteAgent {
         Ok(self.host_and_locations()?.1)
     }
     fn start(&self, provider: &ProviderId, params: StartParams) -> Result<ThreadId, String> {
-        let mut args = json!({
-            "provider": provider.0,
-            "cwd": params.cwd,
-            "additionalFolders": params.additional_folders,
-            "accountProfile": params.account_profile,
-            "model": params.model,
-            "permissionMode": params.permission_mode,
-            "initialPrompt": params.initial_prompt,
-            "resumeNativeId": params.resume_native_id,
-            "forkFromNativeId": params.fork_from_native_id,
-            "effort": params.effort,
-            "location": params.location,
-        });
-        if provider.as_str() == "claude" && params.account_profile.is_none()
-            && params.resume_native_id.is_none() && params.fork_from_native_id.is_none() {
-            args.as_object_mut().unwrap().remove("accountProfile");
-        }
-        if let Some(speed) = params.service_tier.filter(|_| provider.as_str() == "codex") {
-            args["serviceTier"] = json!(speed);
-        }
-        self.call("agent.start", args).and_then(|v: Value| {
-            serde_json::from_value(v.get("threadId").cloned().unwrap_or(Value::Null))
-                .map_err(|e| e.to_string())
-        })
+        self.start_with_timeout(provider, params, IO_TIMEOUT, None).map_err(RemoteStartError::into_message)
     }
     fn delegate(
         &self,
@@ -1483,10 +1697,14 @@ impl RemotePanel {
     }
 
     pub fn location_label(&self, location: &hisyocode_core::agent::location::Location) -> String {
+        Self::location_label_for(&self.remote.name, location)
+    }
+
+    pub(super) fn location_label_for(name: &str, location: &hisyocode_core::agent::location::Location) -> String {
         use hisyocode_core::agent::location::Location;
         match location {
-            Location::Native => self.remote.name.clone(),
-            Location::Wsl { distro } => format!("{} · WSL {distro}", self.remote.name),
+            Location::Native => name.to_owned(),
+            Location::Wsl { distro } => format!("{name} · WSL {distro}"),
         }
     }
 
@@ -1544,6 +1762,10 @@ impl RemotePanel {
 
     pub fn refresh_models(&mut self) {
         self.refresh_models = true;
+    }
+
+    pub(super) fn poll_soon(&mut self) {
+        self.next_poll_ms = 0;
     }
 
     pub fn begin_poll(&mut self, now: u64, models_needed: bool) -> Option<RemotePoll> {

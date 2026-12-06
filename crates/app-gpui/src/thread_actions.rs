@@ -75,6 +75,9 @@ impl RootView {
             pr: Vec::new(),
             other: Vec::new(),
         };
+        if key.0.starts_with('@') {
+            menu.primary.push(("thread.transfer", "作業場所を移す"));
+        }
         if !key.0.starts_with('@') {
             let meta = self.sidebar.store.threads.get(key);
             let placement = meta.map_or(Placement::Active, |meta| meta.placement);
@@ -102,6 +105,7 @@ impl RootView {
             }
             menu.primary.push(("thread.fork", "会話をフォーク"));
             menu.primary.push(("thread.forkWorktree", "新しい worktree でフォーク"));
+            menu.primary.push(("thread.transfer", "作業場所を移す"));
             if self.marked.len() > 1 && self.marked.contains(key) {
                 menu.other.push(("thread.settleRange", "選択を完了にする"));
             }
@@ -743,25 +747,8 @@ impl RootView {
             let thread = if caps.fork {
                 let Some(native_id) = native_id else { return Err(cleanup_error("会話 ID がありません".into())); };
                 if worktree_path.is_some() && provider.0 == "claude" {
-                    let cli_home = if let Some(profile) = account_profile.as_deref() {
-                        match AccountHome::for_location(&home, &location).and_then(|accounts| accounts.resolve("claude", profile)) {
-                            Ok(paths) => paths.host,
-                            Err(error) => return Err(cleanup_error(error)),
-                        }
-                    } else {
-                        match hisyocode_core::provider_paths::ProviderPaths::resolve(&home, &location) {
-                            Ok(paths) => paths.claude().to_owned(),
-                            Err(error) => return Err(cleanup_error(error.to_string())),
-                        }
-                    };
-                    let transcript = hisyocode_core::agent::claude::transcript_path(
-                        &cli_home.join("projects"), Some(&source_cwd.to_string_lossy()), &native_id,
-                    );
-                    if transcript.is_some() {
-                        if let Err(error) = hisyocode_core::account_transfer::copy_claude_conversation_to_cwd(
-                            &home, &location, account_profile.as_deref(), &source_cwd, &path, &native_id,
-                        ) { return Err(cleanup_error(error)); }
-                    }
+                    copy_claude_fork_history(&home, &location, account_profile.as_deref(), &source_cwd, &path, &native_id)
+                        .map_err(cleanup_error)?;
                 }
                 params.fork_from_native_id = Some(native_id);
                 let Some(supervisor) = supervisor.as_ref() else { return Err(cleanup_error("会話をフォークできません".into())); };
@@ -927,7 +914,24 @@ fn thread_menu_row(id: &'static str, label: &'static str, theme: Theme) -> gpui:
             .text_color(rgb(if id == "thread.delete" { theme.danger } else { theme.fg[0] })))
 }
 
-fn session_provider(session: &hisyocode_core::session::Session) -> ProviderId {
+pub(super) fn copy_claude_fork_history(
+    home: &Path, location: &Location, account_profile: Option<&str>, source: &Path, target: &Path, native_id: &str,
+) -> Result<(), String> {
+    let cli_home = if let Some(profile) = account_profile {
+        AccountHome::for_location(home, location)?.resolve("claude", profile)?.host
+    } else {
+        hisyocode_core::provider_paths::ProviderPaths::resolve(home, location)
+            .map_err(|error| error.to_string())?.claude().to_owned()
+    };
+    if hisyocode_core::agent::claude::transcript_path(
+        &cli_home.join("projects"), Some(&source.to_string_lossy()), native_id,
+    ).is_some() {
+        hisyocode_core::account_transfer::copy_claude_conversation_to_cwd(home, location, account_profile, source, target, native_id)?;
+    }
+    Ok(())
+}
+
+pub(super) fn session_provider(session: &hisyocode_core::session::Session) -> ProviderId {
     ProviderId(crate::session_list::runtime_name(&session.agent).to_owned())
 }
 
@@ -1681,7 +1685,7 @@ mod tests {
             root.fill.prefs.right_panel.open = false;
             root
         });
-        cx.simulate_resize(size(px(1750.), px(900.)));
+        cx.simulate_resize(size(px(1750.), px(1000.)));
         cx.update(|window, cx| window.draw(cx).clear());
         let trigger = cx.debug_bounds("thread-actions").unwrap();
         cx.simulate_click(trigger.center(), gpui::Modifiers::default());
@@ -1705,7 +1709,8 @@ mod tests {
         let submenu = cx.debug_bounds("thread-submenu").unwrap();
         assert!(parent.right() + SUBMENU_GAP + submenu.size.width > px(1000.));
         assert_eq!(submenu.right() + SUBMENU_GAP, parent.left());
-        assert_eq!(submenu.top(), row.top());
+        assert_eq!(submenu.top(), row.top().min(px(900.) - submenu.size.height));
+        assert!(submenu.bottom() <= px(900.));
         assert!(submenu.left() >= px(0.));
         assert!(cx.debug_bounds("thread-submenu-chevron").is_some());
     }
@@ -1791,7 +1796,7 @@ mod tests {
         let choices = root.thread_menu_items(&target);
         assert_eq!(choices.primary.iter().map(|item| item.0).collect::<Vec<_>>(), [
             "thread.markUnread", "thread.mute", "thread.rename", "thread.retitle", "thread.addLabel", "thread.pin", "thread.archive",
-            "thread.settle", "thread.switchProvider", "thread.fork", "thread.forkWorktree", "thread.rollback", "thread.rollbackChoose", "thread.delete",
+            "thread.settle", "thread.switchProvider", "thread.fork", "thread.forkWorktree", "thread.transfer", "thread.rollback", "thread.rollbackChoose", "thread.delete",
         ]);
         root.run_thread_menu_action(&target, "thread.markUnread").unwrap();
         assert!(root.unread.thread(&target));

@@ -386,6 +386,7 @@ pub(crate) enum InputField {
     SidebarFilter,
     ThreadRename,
     ForkBranch,
+    Transfer(super::transfer_ui::TransferField),
     Side,
     Terminal,
     TerminalSearch,
@@ -1428,7 +1429,9 @@ fn input_field_with_id(
 
 impl RootView {
     pub(super) fn input_target(&self) -> Option<InputField> {
-        if self.rollback_dialog.is_some() {
+        if let Some(dialog) = &self.transfer_dialog {
+            Some(InputField::Transfer(dialog.field))
+        } else if self.rollback_dialog.is_some() {
             None
         } else if self.fork_dialog.as_ref().is_some_and(|dialog| dialog.use_worktree) {
             Some(InputField::ForkBranch)
@@ -1760,6 +1763,7 @@ impl RootView {
             InputField::GithubDraft(key) => self.github.draft(key),
             InputField::SidebarFilter => &self.sidebar_filter.text,
             InputField::ThreadRename => self.thread_rename.as_ref().map_or("", |rename| rename.text.as_str()),
+            InputField::Transfer(field) => self.transfer_dialog.as_ref().map_or("", |dialog| dialog.text(field)),
             InputField::ForkBranch => self.fork_dialog.as_ref().map_or("", |dialog| dialog.branch.as_str()),
             InputField::TerminalSearch => self.project_terminals.search.as_ref().map_or("", |search| search.query.as_str()),
             InputField::Side => &self.side.draft,
@@ -1776,7 +1780,7 @@ impl RootView {
         self.current_input(InputField::Composer).1.head.byte
     }
 
-    pub(super) fn current_input(&self, field: InputField) -> (&str, Selection, Option<Range<usize>>) {
+    fn current_input(&self, field: InputField) -> (&str, Selection, Option<Range<usize>>) {
         if let Some(value) = self.composition_for(Some(field)) {
             return (
                 &value.text,
@@ -2024,6 +2028,9 @@ impl RootView {
                     rename.text = text;
                 }
             }
+            InputField::Transfer(field) => {
+                if let Some(dialog) = &mut self.transfer_dialog { dialog.set_text(field, text); }
+            }
             InputField::ForkBranch => {
                 if let Some(dialog) = &mut self.fork_dialog { dialog.branch = text; }
             }
@@ -2095,6 +2102,9 @@ impl RootView {
             InputField::GithubDraft(key) => self.focus_github_draft(key),
             InputField::SidebarFilter => self.focus = Focus::SidebarFilter,
             InputField::ThreadRename => self.focus = Focus::ThreadRename,
+            InputField::Transfer(field) => {
+                if let Some(dialog) = self.transfer_dialog.as_mut() { dialog.field = field; }
+            }
             InputField::ForkBranch => self.focus = Focus::ForkBranch,
             InputField::TerminalSearch => self.focus = Focus::TerminalSearch,
             InputField::Side => self.focus = Focus::Side,

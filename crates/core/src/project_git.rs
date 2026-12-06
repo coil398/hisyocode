@@ -10,7 +10,11 @@ use crate::project_files::{filesystem_root, git_path, parse_porcelain, GitStatus
 use crate::terminal::ProjectDirectory;
 
 pub(crate) fn launch(project: &ProjectDirectory, program: &str, args: &[&str], host: HostOs) -> Result<LaunchSpec, String> {
-    let spec = CommandSpec {
+    launch_with_env(project, program, args, host, Vec::new())
+}
+
+fn launch_with_env(project: &ProjectDirectory, program: &str, args: &[&str], host: HostOs, env: Vec<(String, String)>) -> Result<LaunchSpec, String> {
+    let mut spec = CommandSpec {
         program: program.into(),
         args: args.iter().map(|arg| (*arg).to_owned()).collect(),
         cwd: Some(project.cwd.to_string_lossy().into_owned()),
@@ -20,6 +24,7 @@ pub(crate) fn launch(project: &ProjectDirectory, program: &str, args: &[&str], h
             ("GH_PROMPT_DISABLED".into(), "1".into()),
         ],
     };
+    spec.env.extend(env);
     let target = if host == HostOs::Windows { &project.location } else { &Location::Native };
     let mut launch = location::build_launch(target, &spec, host).map_err(|err| err.to_string())?;
     if matches!(target, Location::Native) {
@@ -38,9 +43,17 @@ pub(crate) fn project_output(project: &ProjectDirectory, program: &str, args: &[
 }
 
 pub(crate) fn project_command(project: &ProjectDirectory, program: &str, args: &[&str]) -> Result<Command, String> {
+    project_command_with_env(project, program, args, Vec::new())
+}
+
+fn project_command_with_env(project: &ProjectDirectory, program: &str, args: &[&str], env: Vec<(String, String)>) -> Result<Command, String> {
     // Also checks that the requested distro is local when running inside WSL.
     filesystem_root(project)?;
-    let launch = launch(project, program, args, HostOs::current())?;
+    let launch = if env.is_empty() {
+        launch(project, program, args, HostOs::current())?
+    } else {
+        launch_with_env(project, program, args, HostOs::current(), env)?
+    };
     let mut command = crate::sys::cmd(&launch.program);
     location::apply_to_command(&launch, &mut command);
     #[cfg(test)]
@@ -61,16 +74,63 @@ pub(crate) fn git(project: &ProjectDirectory, args: &[&str]) -> Result<Vec<u8>, 
     stdout(output(project, args)?, false)
 }
 
-fn git_with_stdin(project: &ProjectDirectory, args: &[&str], input: &[u8]) -> Result<Vec<u8>, String> {
-    let mut child = project_command(project, "git", args)?
-        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
+/// Return None if Git's stdout exceeds the byte budget.
+pub(crate) fn git_limited(
+    project: &ProjectDirectory, args: &[&str], remaining: usize, index: Option<&str>,
+) -> Result<Option<Vec<u8>>, String> {
+    let args: Vec<_> = ["--no-optional-locks"].into_iter().chain(args.iter().copied()).collect();
+    let env = index.into_iter().map(|index| ("GIT_INDEX_FILE".into(), index.into())).collect();
+    let mut child = project_command_with_env(project, "git", &args, env)?
+        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
+        .spawn().map_err(|error| error.to_string())?;
+    let mut stderr = child.stderr.take().unwrap();
+    std::thread::scope(|scope| {
+        let diagnostics = scope.spawn(move || {
+            let mut bytes = Vec::new();
+            stderr.read_to_end(&mut bytes).map(|_| bytes)
+        });
+        let mut bytes = Vec::new();
+        let mut stdout_pipe = child.stdout.take().unwrap().take(remaining as u64 + 1);
+        let read = stdout_pipe.read_to_end(&mut bytes);
+        drop(stdout_pipe);
+        if read.is_err() || bytes.len() > remaining {
+            let _ = child.kill();
+        }
+        let status = child.wait().map_err(|error| error.to_string())?;
+        let stderr = diagnostics.join().unwrap().map_err(|error| error.to_string())?;
+        read.map_err(|error| error.to_string())?;
+        if bytes.len() > remaining {
+            return Ok(None);
+        }
+        stdout(Output { status, stdout: bytes, stderr }, false).map(Some)
+    })
+}
+
+pub(crate) fn git_with_index(project: &ProjectDirectory, index: &str, args: &[&str], input: &[u8]) -> Result<Vec<u8>, String> {
+    let command = project_command_with_env(project, "git", args, vec![("GIT_INDEX_FILE".into(), index.into())])?;
+    stdout(command_input_output(command, input)?, false)
+}
+
+pub(crate) fn git_with_stdin(project: &ProjectDirectory, args: &[&str], input: &[u8]) -> Result<Vec<u8>, String> {
+    stdout(git_input_output(project, args, input)?, false)
+}
+
+pub(crate) fn git_input_output(project: &ProjectDirectory, args: &[&str], input: &[u8]) -> Result<Output, String> {
+    command_input_output(project_command(project, "git", args)?, input)
+}
+
+fn command_input_output(mut command: Command, input: &[u8]) -> Result<Output, String> {
+    let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
         .spawn().map_err(|err| err.to_string())?;
     let mut stdin = child.stdin.take().unwrap();
     std::thread::scope(|scope| {
         let writer = scope.spawn(move || stdin.write_all(input));
-        let data = stdout(child.wait_with_output().map_err(|err| err.to_string())?, false)?;
-        writer.join().unwrap().map_err(|err| err.to_string())?;
-        Ok(data)
+        let output = child.wait_with_output().map_err(|err| err.to_string())?;
+        let write = writer.join().unwrap();
+        if output.status.success() {
+            write.map_err(|err| err.to_string())?;
+        }
+        Ok(output)
     })
 }
 

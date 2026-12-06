@@ -3148,7 +3148,7 @@ mod tests {
     }
 
     #[test]
-    fn linked_project_git_reads_and_switches_the_host_checkout() {
+    fn agent_rpc_linked_project_git_reads_switches_and_transfers_the_host_checkout() {
         use hisyocode_core::agent::Supervisor;
         use hisyocode_core::project_git::{PatchUpdate, Refresh, UntrackedPatch};
         use serde_json::{json, Value};
@@ -3163,6 +3163,9 @@ mod tests {
             String::from_utf8(output.stdout).unwrap().trim().to_owned()
         };
         git(&["init", "-b", "main"]);
+        git(&["config", "core.hooksPath", ".git/hooks"]);
+        git(&["config", "core.autocrlf", "false"]);
+        git(&["config", "commit.gpgsign", "false"]);
         let tracked = repo.join("tracked.txt");
         std::fs::write(&tracked, "original\n").unwrap();
         git(&["add", "tracked.txt"]);
@@ -3177,7 +3180,7 @@ mod tests {
         let port = server.local_addr().port();
         let project = crate::agent_rpc::RemoteDirectory { cwd: cwd.clone(), location: Default::default() };
         let exchange = |token: &str, mut body: Value| {
-            body["project"] = json!(project);
+            if body.get("project").is_none() { body["project"] = json!(project); }
             let rpc = json!({"id": "git", "method": "agent.projectGit", "body": body}).to_string();
             http_exchange(port, &format!(
                 "POST /rpc HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\n\r\n{rpc}",
@@ -3189,6 +3192,46 @@ mod tests {
             assert_eq!(status, 200);
             serde_json::from_slice::<RpcResponse>(&response).unwrap()
         };
+        let source = project.clone();
+        let creation = call(json!({"op": "createWorktree", "title": "Transfer", "branch": "transfer", "base": "main"}));
+        assert_eq!(creation.error, None);
+        let tree: hisyocode_core::transfer::CreatedWorktree = serde_json::from_value(creation.body.unwrap()).unwrap();
+        assert!(tree.created);
+
+        let captured = call(json!({"op": "captureChanges"}));
+        assert_eq!(captured.error, None);
+        let changes: serde_json::Value = captured.body.unwrap();
+        assert_eq!(changes["tracked_files"], json!(["tracked.txt"]));
+        assert_eq!(changes["untracked_files"][0]["path"], "work/new.txt");
+        let same = call(json!({"op": "sameWorkingTree", "other": source}));
+        assert_eq!(same.error, None);
+        assert_eq!(same.body, Some(json!(true)));
+
+        let apply = json!({
+            "op": "applyChanges", "changes": changes, "project": {
+                "cwd": tree.worktree_root, "location": project.location,
+            },
+        });
+        assert_eq!(exchange("invalid-token", apply.clone()).0, 401);
+        let (status, applied) = exchange(&token, apply);
+        assert_eq!(status, 200);
+        let applied: RpcResponse = serde_json::from_slice(&applied).unwrap();
+        assert_eq!(applied.error, None);
+        assert_eq!(applied.body.unwrap()["applied_tracked"], 1);
+        assert_eq!(std::fs::read_to_string(tree.worktree_root.join("tracked.txt")).unwrap(), "staged\nunstaged\n");
+        assert_eq!(std::fs::read_to_string(tree.worktree_root.join("work/new.txt")).unwrap(), "new\n");
+        assert!(call(json!({"op": "cleanupWorktree", "path": repo})).error.is_some());
+        let (status, response) = exchange(&token, json!({
+            "op": "cleanupWorktree", "path": tree.worktree_root,
+            "project": { "cwd": tree.worktree_root, "location": project.location },
+        }));
+        assert_eq!(status, 200);
+        assert!(serde_json::from_slice::<RpcResponse>(&response).unwrap().error.is_some());
+        assert!(tree.worktree_root.join("work/new.txt").is_file());
+        assert_eq!(call(json!({"op": "cleanupWorktree", "path": tree.worktree_root})).error, None);
+        assert!(!tree.worktree_root.exists());
+        assert_eq!(std::fs::read_to_string(&tracked).unwrap(), "staged\nunstaged\n");
+
         let refresh = json!({"op": "refresh", "diff": true, "patches": []});
         assert_eq!(exchange("invalid-token", refresh.clone()).0, 401);
         let state: Refresh = serde_json::from_value(call(refresh).body.unwrap()).unwrap();

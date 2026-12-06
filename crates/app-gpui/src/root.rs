@@ -352,6 +352,8 @@ use terminal_worker::{Backend as TerminalBackend, Started as TerminalStarted, Wo
 mod right_panel;
 #[path = "fanout_ui.rs"]
 mod fanout_ui;
+#[path = "transfer_ui.rs"]
+mod transfer_ui;
 #[path = "plan_panel.rs"]
 mod plan_panel;
 use right_panel::{PanelTab, RightPanel};
@@ -640,6 +642,7 @@ enum WorktreeCheck {
 pub struct RootView {
     provider_switch: provider_switch_ui::ProviderSwitchUi,
     fork_dialog: Option<ForkDialog>,
+    transfer_dialog: Option<transfer_ui::TransferDialog>,
     fork_dialog_thread: Option<ThreadKey>,
     rollback_dialog: Option<RollbackDialog>,
     rollback_dialog_thread: Option<ThreadKey>,
@@ -1091,6 +1094,7 @@ impl RootView {
         Self {
             provider_switch: Default::default(),
             fork_dialog: None,
+            transfer_dialog: None,
             fork_dialog_thread: None,
             rollback_dialog: None,
             rollback_dialog_thread: None,
@@ -1402,6 +1406,9 @@ impl RootView {
                 "down" => self.select_rollback_entry((dialog.selected + 1).min(dialog.entries.len() - 1)),
                 _ => Ok(()),
             };
+        }
+        if self.transfer_dialog.is_some() {
+            return self.transfer_dialog_key(&normalized);
         }
         if self.fork_dialog.is_some() {
             return match normalized.as_str() {
@@ -2187,6 +2194,7 @@ impl RootView {
             "thread.rollbackChoose" => self.open_rollback_dialog(),
             "thread.export" => self.export_thread(false),
             "thread.exportMessages" => self.export_thread(true),
+            "thread.transfer" => self.open_transfer_dialog(),
             "thread.fork" => self.fork_thread(),
             "thread.forkWorktree" => self.fork_thread_with_options(Some(thread_actions::ForkWorktreeOptions::default())),
             "thread.switchProvider" => self.open_provider_switch_picker(),
@@ -2880,6 +2888,7 @@ impl RootView {
     pub fn select_key(&mut self, key: &ThreadKey) {
         let anchor = self.provider_switch.store.resolve_anchor(key);
         let key = &anchor;
+        self.close_transfer_on_selection(key);
         if self.displayed_key().as_ref() != Some(key) && self.provider_switch.dialog.is_some() {
             self.close_provider_switch_dialog();
         }
@@ -4675,6 +4684,7 @@ impl RootView {
     }
 
     fn select_remote(&mut self, remote_id: String, thread: ThreadId) {
+        self.close_transfer_on_selection(&ThreadKey(format!("@{remote_id}:{}", thread.0)));
         self.close_rollback_dialog();
         self.fork_dialog = None;
         self.fork_dialog_thread = None;
@@ -11483,6 +11493,7 @@ impl Render for RootView {
                 }
             }))
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if this.transfer_dialog.is_some() { return; }
                 if (this.focus == Focus::List || event.keystroke.key == "tab")
                     && !std::mem::replace(&mut this.keyboard_navigation, true)
                 {
@@ -11555,6 +11566,21 @@ impl Render for RootView {
                         cx.stop_propagation();
                     }
                     this.notify_text_input(input, cx);
+                    return;
+                }
+                if this.transfer_dialog.is_some() {
+                    let stroke = keystroke_label(&event.keystroke);
+                    if matches!(stroke.as_str(), "escape" | "enter" | "tab" | "shift-tab") {
+                        if !event.is_held {
+                            this.last_error = this.transfer_dialog_key(&stroke).err();
+                        }
+                    } else if !this.on_text_edit_key(&stroke, window, cx)
+                        && event.keystroke.key_char.as_deref().is_some_and(|text| !text.chars().any(char::is_control))
+                    {
+                        return;
+                    }
+                    cx.stop_propagation();
+                    cx.notify();
                     return;
                 }
                 let modifiers = event.keystroke.modifiers;
@@ -11835,6 +11861,7 @@ impl Render for RootView {
             .child(self.render_sidebar_context(window, cx))
             .child(self.render_confirm(cx))
             .child(self.render_fork_dialog(cx))
+            .children(self.render_transfer_dialog(cx))
             .children(self.render_fanout_dialog(cx))
             .children(self.render_fanout_comparison(cx))
             .children(self.render_provider_switch_dialog(cx))

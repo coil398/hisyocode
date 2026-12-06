@@ -19,7 +19,7 @@ use hisyocode_core::agent::{
     UsageState,
 };
 use hisyocode_core::session::PermissionMode;
-use hisyocode_core::{dlog, file_view, project_files, project_git, project_ports, session_hooks, session_prompts, subagents::agy};
+use hisyocode_core::{dlog, file_view, project_files, project_git, project_ports, session_hooks, session_prompts, subagents::agy, transfer};
 use hisyocode_core::terminal::ProjectDirectory;
 
 use crate::{fail, json_ok, RpcResponse};
@@ -196,6 +196,10 @@ impl RemoteDirectory {
 }
 
 pub(crate) fn linked_git(supervisor: Option<&Supervisor>, request: crate::RpcRequest) -> RpcResponse {
+    linked_git_in(supervisor, request, &hisyocode_core::sys::home_dir())
+}
+
+fn linked_git_in(supervisor: Option<&Supervisor>, request: crate::RpcRequest, home: &Path) -> RpcResponse {
     #[derive(Deserialize)]
     struct GitRequest {
         project: RemoteDirectory,
@@ -209,6 +213,16 @@ pub(crate) fn linked_git(supervisor: Option<&Supervisor>, request: crate::RpcReq
         Refresh { diff: bool, patches: Vec<project_git::PatchRequest> },
         Patch { path: PathBuf },
         Switch { name: String, create: bool },
+        CaptureChanges,
+        ChangesSummary,
+        SameWorkingTree { other: RemoteDirectory },
+        ApplyChanges {
+            changes: transfer::WorkingTreeChanges,
+            #[serde(rename = "resolveSubdir")]
+            resolve_subdir: Option<String>,
+        },
+        CreateWorktree { title: String, branch: Option<String>, base: Option<String> },
+        CleanupWorktree { path: PathBuf, #[serde(rename = "deleteBranch")] delete_branch: Option<String> },
     }
 
     let _span = dlog::slow("agent.projectGit");
@@ -241,6 +255,23 @@ pub(crate) fn linked_git(supervisor: Option<&Supervisor>, request: crate::RpcReq
                 let patch = project_git::untracked_patch(&repo, &path);
                 dlog::kv("agent.projectGit", &[("op", "patch"), ("ok", &patch.result.is_ok().to_string())]);
                 encode(patch)
+            }
+            GitOperation::CaptureChanges => encode(transfer::capture_working_tree_changes(&project)?),
+            GitOperation::ApplyChanges { changes, resolve_subdir } => {
+                encode(transfer::apply_changes_with_subdir(&project, &changes, resolve_subdir.as_deref())?)
+            }
+            GitOperation::ChangesSummary => encode(transfer::summarize_working_tree_changes(&project)?),
+            GitOperation::SameWorkingTree { other } => {
+                encode(transfer::same_working_tree(&project, &other.resolve()?)?)
+            }
+            GitOperation::CreateWorktree { title, branch, base } => {
+                let tree = transfer::create_worktree(home, &project, &title, branch, base.as_deref())?;
+                encode(tree)
+            }
+            GitOperation::CleanupWorktree { path, delete_branch } => {
+                let supervisor = supervisor.ok_or("スレッドに接続できません")?;
+                transfer::cleanup_worktree(home, Some(supervisor), &project, &path, delete_branch.as_deref())?;
+                encode(())
             }
             GitOperation::Switch { name, create } => {
                 let supervisor = supervisor.ok_or("スレッドに接続できません")?;
@@ -1068,6 +1099,7 @@ mod tests {
         AgentEvent, ApprovalKind, ApprovalRequest, FakeAdapter, FakeRule, FakeScript, RateLimitSnapshot,
         RateWindow, Supervisor,
     };
+    use hisyocode_core::transfer;
     use serde_json::{json, Value};
     use std::{fs, path::Path};
     use std::sync::Arc;
@@ -1080,6 +1112,113 @@ mod tests {
             method: method.into(),
             body,
         }
+    }
+
+    #[test]
+    fn transfer_git_rpc_summarizes_changes_and_only_deletes_new_branches() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        let sub = repo.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        let git = |args: &[&str]| {
+            let output = hisyocode_core::sys::cmd("git").current_dir(&repo).args(args).output().unwrap();
+            assert!(output.status.success(), "{args:?}: {}", String::from_utf8_lossy(&output.stderr));
+            output.stdout
+        };
+        git(&["init", "-b", "main"]);
+        git(&["config", "core.hooksPath", ".git/hooks"]);
+        git(&["config", "commit.gpgsign", "false"]);
+        fs::write(repo.join("tracked"), "base\n").unwrap();
+        fs::write(sub.join("kept"), "subfolder\n").unwrap();
+        git(&["add", "tracked", "sub/kept"]);
+        git(&["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "initial"]);
+        git(&["branch", "existing"]);
+        fs::write(repo.join("tracked"), "changed\n").unwrap();
+        fs::File::create(sub.join("large")).unwrap()
+            .set_len(hisyocode_core::transfer::MAX_TRANSFER_BYTES as u64 + 1).unwrap();
+        let supervisor = Supervisor::new(vec![Arc::new(FakeAdapter::new(script()))]);
+        let call = |mut body: Value| {
+            body["project"] = json!({"cwd": sub, "location": Location::Native});
+            super::linked_git_in(Some(&supervisor), request("git", "agent.projectGit", body), temp.path())
+        };
+
+        let summary = call(json!({"op": "changesSummary"}));
+        assert_eq!(summary.error, None);
+        let summary = summary.body.unwrap();
+        assert_eq!(summary["tracked_count"], 1);
+        assert_eq!(summary["untracked_count"], 1);
+        assert_eq!(summary["skipped_entries"], json!([]));
+        assert_eq!(summary["base_branch"], "main");
+        let same_tree = call(json!({"op": "sameWorkingTree", "other": {"cwd": repo, "location": Location::Native}}));
+        assert_eq!(same_tree.body, Some(json!(true)));
+
+        let (existing, _, _) = hisyocode_core::agent::delegate::prepare_worktree_in_checked(
+            &temp.path().join(".hisyocode"), &Location::Native, &repo, "existing", Some("protected".into()), None,
+        ).unwrap();
+        let reused = call(json!({"op": "createWorktree", "branch": "protected", "title": "transfer"}));
+        assert_eq!(reused.error, None);
+        assert_eq!(reused.body.unwrap()["created"], false);
+        let attempted = call(json!({"op": "cleanupWorktree", "path": existing, "deleteBranch": null}));
+        assert!(attempted.error.unwrap().contains("今回作成した worktree"));
+        assert!(existing.is_dir());
+
+        let created = call(json!({"op": "createWorktree", "branch": "started", "title": "transfer"}));
+        let started_tree: hisyocode_core::transfer::CreatedWorktree = serde_json::from_value(created.body.unwrap()).unwrap();
+        assert_eq!(started_tree.cwd, started_tree.worktree_root.join("sub"));
+        let started = super::start(&supervisor, "start".into(), json!({
+            "provider": "fake", "cwd": started_tree.cwd, "location": Location::Native
+        }), false);
+        assert_eq!(started.error, None);
+        let cleanup = call(json!({"op": "cleanupWorktree", "path": started_tree.worktree_root}));
+        assert!(cleanup.error.unwrap().contains("今回作成した worktree"));
+        assert!(started_tree.cwd.is_dir());
+
+        for (branch, branch_created) in [("new", true), ("existing", false)] {
+            let created = call(json!({"op": "createWorktree", "branch": branch, "title": "transfer"}));
+            assert_eq!(created.error, None);
+            let tree: hisyocode_core::transfer::CreatedWorktree = serde_json::from_value(created.body.unwrap()).unwrap();
+            assert_eq!(tree.branch_created, branch_created);
+            let attempted = call(json!({"op": "cleanupWorktree", "path": tree.worktree_root, "deleteBranch": "main"}));
+            assert!(attempted.error.is_some());
+            if !branch_created {
+                let protected = call(json!({"op": "cleanupWorktree", "path": tree.worktree_root, "deleteBranch": branch}));
+                assert!(protected.error.is_some());
+                assert!(tree.worktree_root.is_dir());
+            }
+            let cleanup = call(json!({
+                "op": "cleanupWorktree", "path": tree.worktree_root,
+                "deleteBranch": branch_created.then_some(branch),
+            }));
+            assert_eq!(cleanup.error, None);
+            assert!(!tree.worktree_root.is_dir());
+            assert_eq!(!git(&["branch", "--list", branch]).is_empty(), !branch_created);
+        }
+
+        fs::remove_file(sub.join("large")).unwrap();
+        let new_subdir = sub.join("new-app");
+        fs::create_dir(&new_subdir).unwrap();
+        fs::write(new_subdir.join("file"), "transferred").unwrap();
+        let call_at = |cwd: &Path, mut body: Value| {
+            body["project"] = json!({"cwd": cwd, "location": Location::Native});
+            super::linked_git_in(Some(&supervisor), request("git", "agent.projectGit", body), temp.path())
+        };
+        let changes = call_at(&new_subdir, json!({"op": "captureChanges"}));
+        assert_eq!(changes.error, None);
+        let created = call_at(&new_subdir, json!({
+            "op": "createWorktree", "title": "transfer", "branch": "new-app"
+        }));
+        assert_eq!(created.error, None);
+        let tree: transfer::CreatedWorktree = serde_json::from_value(created.body.unwrap()).unwrap();
+        assert_eq!(tree.relative_subdir.as_deref(), Some("sub/new-app"));
+        assert_eq!(tree.cwd, tree.worktree_root);
+        let applied = call_at(&tree.worktree_root, json!({
+            "op": "applyChanges", "changes": changes.body.unwrap(), "resolveSubdir": tree.relative_subdir
+        }));
+        assert_eq!(applied.error, None);
+        let report: transfer::ApplyChangesReport = serde_json::from_value(applied.body.unwrap()).unwrap();
+        let cwd = tree.worktree_root.join("sub/new-app");
+        assert_eq!(report.resolved_cwd.as_deref(), Some(cwd.as_path()));
+        assert_eq!(fs::read(cwd.join("file")).unwrap(), b"transferred");
     }
 
     fn script() -> FakeScript {

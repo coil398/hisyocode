@@ -29,6 +29,7 @@ pub mod instances;
 pub mod file_view;
 pub mod project_files;
 pub mod project_git;
+pub mod transfer;
 pub mod feedback;
 pub mod handoff;
 pub mod provider_switch;
