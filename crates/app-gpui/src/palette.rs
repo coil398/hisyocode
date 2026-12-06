@@ -31,6 +31,7 @@ pub struct Palette {
     pub items: Vec<PaletteItem>,
     pub(crate) threads_only: bool,
     pub(crate) argument: Option<(&'static str, &'static str)>,
+    pub(crate) argument_hint: Option<String>,
     pub(crate) generation: u64,
     pub(crate) job: Option<gpui::Task<()>>,
     pub(crate) search_complete: bool,
@@ -54,6 +55,7 @@ impl Palette {
         self.open = false;
         self.shortcut_focus = None;
         self.argument = None;
+        self.argument_hint = None;
         self.threads_only = false;
         self.queue_send_action = None;
         self.edit_query(String::new());
@@ -191,10 +193,10 @@ impl Palette {
                     query.child(ui::icon(Icon::Search, crate::theme::SP_4, theme.fg[1]).flex_shrink_0())
                 })
                 .child(input_field(input, InputField::Palette, &self.query,
-                    self.argument.map_or(
+                    self.argument_hint.as_deref().unwrap_or_else(|| self.argument.map_or(
                         if self.threads_only { "スレッドを検索" } else { "コマンドやスレッドを検索" },
                         |(_, hint)| hint,
-                    ), cx))
+                    )), cx))
                 .when(!self.query.is_empty(), |query| query.child(
                     crate::ui::icon_close_button("palette-query-clear", "検索をクリア", theme)
                         .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
@@ -336,6 +338,9 @@ pub fn commands() -> &'static [(&'static str, &'static str)] {
         ("git.createBranch", "新しいブランチ"),
         ("git.worktreeBase", "worktree の起点を指定"),
         ("diff.comment", "差分にコメント"),
+        ("diff.insertComments", "差分コメントを入力欄へまとめる"),
+        ("diff.sendComments", "差分コメントを AI にまとめて送る"),
+        ("diff.clearComments", "差分コメントをすべて消す"),
         ("diff.deleteComment", "差分コメントを消す"),
         ("action.add", "プロジェクトのアクションを足す"),
         ("action.run", "プロジェクトのアクションを実行"),
@@ -481,7 +486,7 @@ pub(crate) fn argument_prompt(id: &str) -> Option<(&'static str, &'static str)> 
         "pr.create" => Some(("pr.create", "PR のタイトルを入力")),
         "git.createBranch" => Some(("git.createBranch", "ブランチ名を入力")),
         "git.worktreeBase" => Some(("git.worktreeBase", "リモートブランチかコミットを入力")),
-        "diff.comment" => Some(("diff.comment", "ファイル:行 コメントを入力")),
+        "diff.comment" => Some(("diff.comment", "ファイル:行（または開始-終了） コメントを入力")),
         "diff.deleteComment" => Some(("diff.deleteComment", "差分コメントの ID を入力")),
         "remote.link" => Some(("remote.link", "接続先の URL")),
         "remote.unlink" => Some(("remote.unlink", "外す PC の名前を入力")),

@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use gpui::prelude::*;
 use crate::{theme, ui::{self, ButtonVariant, Icon}};
 use gpui::{AnyElement, ClickEvent, Context, ListAlignment, ListState, StyledText, div, list, px, rgb};
+use hisyocode_core::diff_comments::{self, CommentSide, DiffComment};
 use hisyocode_core::git_flow;
 use hisyocode_core::project_git::{self, Branches, FileDiff, PatchRequest, PatchUpdate, UntrackedPatch};
 use hisyocode_core::terminal::ProjectDirectory;
@@ -19,6 +20,29 @@ enum DiffTab {
     Turn,
     Branch,
     History,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct DiffCommentTarget {
+    pub project: ProjectDirectory,
+    pub path: PathBuf,
+    pub start_line: u32,
+    pub end_line: Option<u32>,
+    pub side: Option<CommentSide>,
+    pub excerpt: Option<String>,
+}
+
+pub(super) struct DiffLineAnchor {
+    pub path: PathBuf,
+    pub line: u32,
+    pub side: CommentSide,
+}
+
+fn side_line(line: &project_git::Line, side: CommentSide) -> Option<u32> {
+    match side {
+        CommentSide::Old => line.old,
+        CommentSide::New => line.new,
+    }
 }
 
 #[derive(Default)]
@@ -40,7 +64,9 @@ pub(super) struct ProjectGit {
     patches: HashMap<PathBuf, UntrackedPatch>,
     loading: HashSet<PathBuf>,
     list: DiffList,
-    comment: Option<(ProjectDirectory, PathBuf, u32)>,
+    comment: Option<DiffCommentTarget>,
+    comment_anchor: Option<(ProjectDirectory, DiffLineAnchor)>,
+    pub(super) comments_revision: u64,
     summary: Option<(DiffTab, String)>,
     pub(super) flow: GitFlow,
     selected_tab: Option<DiffTab>,
@@ -677,8 +703,97 @@ impl RootView {
                         .text_size(theme::TEXT_SM).text_color(rgb(theme.fg[1])).child(text.clone()),
                     theme::MOTION_FAST, px(0.)),
             ))
+            .when(!self.cached_diff_comments().is_empty(), |panel| panel.child(self.render_diff_comments(cx)))
             .child(if history { self.render_history(cx) } else { body })
             .into_any_element()
+    }
+
+    fn render_diff_comments(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = Theme::current();
+        let comments = self.cached_diff_comments();
+        div().id("diff-comments").px_2().py_1().border_b_1().border_color(rgb(theme.line))
+            .text_size(theme::TEXT_XS)
+            .child(div().flex().flex_wrap().items_center().gap_1()
+                .child(format!("コメント {} 件", comments.len()))
+                .children([
+                    ("diff.insertComments", "入力欄へ入れる"),
+                    ("diff.sendComments", "AI にまとめて送る"),
+                    ("diff.clearComments", "すべて消す"),
+                ].map(|(command, label)| super::command_button(cx, command, label, theme))))
+            .child(div().id("diff-comments-list").max_h(theme::SP_12 * 3.).overflow_y_scroll()
+                .children(comments.iter().map(|item| {
+                    let path = PathBuf::from(&item.file);
+                    let line = item.line as usize;
+                    let old = item.side == Some(CommentSide::Old);
+                    let label = diff_comments::location_label(item);
+                    div().id(gpui::SharedString::from(item.id.clone())).flex().items_start().gap_1()
+                        .child(ui::compact_button("diff-comment-location", label.clone(), ButtonVariant::Ghost, false, true, theme)
+                            .tooltip(theme::tooltip(label))
+                            .debug_selector({
+                                let id = item.id.clone();
+                                move || format!("diff-comment-location-{id}")
+                            })
+                            .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                                let result = if old {
+                                    root.terminal_project().map(|project| root.load_head_file_view(project, path.clone(), line))
+                                } else {
+                                    root.diff_comment_cwd().and_then(|cwd| root.load_file_view_at(&cwd.join(&path), Some(line)))
+                                };
+                                root.last_error = result.err();
+                                cx.notify();
+                            })))
+                        .child(div().flex_1().min_w_0().child(item.body.clone()))
+                        .child(Self::diff_comment_delete_button(item, cx))
+                })))
+            .into_any_element()
+    }
+
+    fn diff_comment_delete_button(item: &DiffComment, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let id = item.id.clone();
+        ui::icon_close_button("diff-comment-delete", "コメントを削除", Theme::current())
+            .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                root.last_error = root.command_with_value("diff.deleteComment", &id).err();
+                cx.notify();
+            }))
+    }
+
+    fn diff_line_number(
+        path: &Path, side: CommentSide, line: Option<u32>, enabled: bool, cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let theme = Theme::current();
+        let side_label = match side { CommentSide::Old => "old", CommentSide::New => "new" };
+        div().id((side_label, line.unwrap_or_default() as usize))
+            .w(px(36.)).pr_1().flex_shrink_0().text_right().text_color(rgb(theme.fg[1]))
+            .child(line.map(|n| n.to_string()).unwrap_or_default())
+            .when_some(line.filter(|_| enabled), |cell, line| {
+                let path = path.to_path_buf();
+                let selector = format!("diff-comment-{side_label}-{line}");
+                cell.cursor_pointer().debug_selector(move || selector.clone())
+                    .on_click(cx.listener(move |root, event: &ClickEvent, window, cx| {
+                        root.last_error = root.comment_at_diff_line(&path, line, side, event.modifiers().shift).err();
+                        root.ensure_focus(cx).focus(window);
+                        cx.notify();
+                    }))
+            })
+    }
+
+    fn inline_diff_comments(
+        comments: &[&DiffComment], old: Option<u32>, new: Option<u32>, cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let theme = Theme::current();
+        comments.iter().filter(|item| {
+            let terminal = match item.side {
+                Some(CommentSide::Old) => old,
+                _ => new,
+            };
+            terminal == Some(item.end_line.unwrap_or(item.line))
+        }).map(|item| {
+            div().id(gpui::SharedString::from(item.id.clone())).px_2().flex().items_start().gap_1()
+                .text_size(theme::TEXT_MICRO).text_color(rgb(theme.fg[1]))
+                .child(div().flex_1().min_w_0().child(item.body.clone()))
+                .child(Self::diff_comment_delete_button(item, cx))
+                .into_any_element()
+        }).collect()
     }
 
     fn render_file_diff(&self, index: usize, file: &FileDiff, count: usize, cx: &mut Context<Self>) -> AnyElement {
@@ -759,7 +874,13 @@ impl RootView {
             let colors = syntax.map_or_else(Vec::new, |syntax| syntax.highlights(&text, theme));
             StyledText::new(text).with_highlights(colors)
         };
-        let number = |value: Option<u32>| value.map(|n| n.to_string()).unwrap_or_default();
+        let comment_project = if commit.is_none() { self.terminal_project().ok() } else { None };
+        let comment_path = comment_project.as_ref().map(|project| self.diff_comment_path(project, &file.path));
+        let comments = comment_path.as_ref().map_or_else(Vec::new, |path| {
+            let label = hisyocode_core::project_files::relative_label(path);
+            self.cached_diff_comments().iter().filter(|item| item.file == label).collect()
+        });
+        let can_comment = comment_project.is_some();
         let tint = |mark: char| match mark {
             '+' => Some(Theme::mix(theme.success, theme.card, 13)),
             '-' => Some(Theme::mix(theme.danger, theme.card, 13)),
@@ -773,15 +894,17 @@ impl RootView {
                 let path = file.path.clone();
                 let target = lines.iter().find(|line| line.mark == '+').and_then(|line| line.new)
                     .or_else(|| lines.iter().find_map(|line| line.new))
-                    .or_else(|| lines.iter().find_map(|line| line.old));
+                    .map(|line| (line, CommentSide::New))
+                    .or_else(|| lines.iter().find_map(|line| line.old).map(|line| (line, CommentSide::Old)));
                 div().id(("diff-hunk", hunk_index))
                     .child(div().flex().items_center().gap_1().px_2().h(theme::DIFF_HUNK_H).bg(rgb(theme.bg[2]))
                         .text_color(rgb(theme.fg[1])).text_size(crate::theme::TEXT_XS)
                         .child(crate::theme::single_line(hunk.header.clone()).flex_1())
-                        .when_some(target.filter(|_| commit.is_none() && !self.terminal_remote()), |header, line| header.child(
+                        .when_some(target.filter(|_| can_comment), |header, (line, side)| header.child(
                             toolbar_button("diff-comment-hunk", "コメント", "差分にコメント", theme)
-                                .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
-                                    root.last_error = root.comment_at(path.clone(), line).err();
+                                .on_click(cx.listener(move |root, _: &ClickEvent, window, cx| {
+                                    root.last_error = root.comment_at_diff_line(&path, line, side, false).err();
+                                    root.ensure_focus(cx).focus(window);
                                     cx.notify();
                                 })))))
                     .child(if split {
@@ -789,13 +912,12 @@ impl RootView {
                             .font_family(crate::theme::font_mono())
                             .text_size(crate::theme::TEXT_XS)
                             .children(project_git::split_rows(lines).into_iter().map(|(left, right)| {
-                                let cell = |line: Option<&project_git::Line>, old: bool| {
+                                let mut cell = |line: Option<&project_git::Line>, side: CommentSide| {
+                                    let old = side == CommentSide::Old;
                                     div().flex().flex_1().min_w_0().h_full().overflow_hidden().whitespace_nowrap()
                                         .when_some(line.and_then(|line| tint(line.mark)), |cell, color| cell.bg(color))
                                         .when_some(line, |cell, line| cell
-                                            .child(div().w(px(36.)).pr_1().flex_shrink_0().text_right()
-                                                .text_color(rgb(theme.fg[1]))
-                                                .child(number(if old { line.old } else { line.new })))
+                                            .child(Self::diff_line_number(&file.path, side, side_line(line, side), can_comment, cx))
                                             .when(show_owner && !old, |cell| {
                                                 let owner = (line.mark == '+').then(|| flow.is_ai(&file.path, &line.text)).flatten();
                                                 cell.child(div().w(px(22.)).flex_shrink_0()
@@ -805,10 +927,13 @@ impl RootView {
                                             })
                                             .child(prepare(line)))
                                 };
-                                div().flex().w_full().h(theme::DIFF_LINE_H)
-                                    .child(cell(left, true))
+                                let row = div().flex().w_full().h(theme::DIFF_LINE_H)
+                                    .child(cell(left, CommentSide::Old))
                                     .child(div().w(px(1.)).h_full().flex_shrink_0().bg(rgb(theme.line)))
-                                    .child(cell(right, false))
+                                    .child(cell(right, CommentSide::New));
+                                div().child(row).children(Self::inline_diff_comments(
+                                    &comments, left.and_then(|line| line.old), right.and_then(|line| line.new), cx,
+                                ))
                             })).into_any_element()
                     } else {
                         div().id("diff-lines").overflow_x_scroll()
@@ -816,16 +941,17 @@ impl RootView {
                             .text_size(crate::theme::TEXT_XS)
                             .children(lines.iter().map(|line| {
                                 let owner = (line.mark == '+').then(|| flow.is_ai(&file.path, &line.text)).flatten();
-                                div().flex().items_center().h(theme::DIFF_LINE_H).whitespace_nowrap().min_w_full()
+                                let row = div().flex().items_center().h(theme::DIFF_LINE_H).whitespace_nowrap().min_w_full()
                                     .when_some(tint(line.mark), |row, color| row.bg(color))
-                                    .children([line.old, line.new].map(|n| div().w(px(36.)).pr_1().flex_shrink_0()
-                                        .text_right().text_color(rgb(theme.fg[1])).child(number(n))))
+                                    .child(Self::diff_line_number(&file.path, CommentSide::Old, line.old, can_comment, cx))
+                                    .child(Self::diff_line_number(&file.path, CommentSide::New, line.new, can_comment, cx))
                                     .when(show_owner, |row| row.child(div().w(px(22.)).flex_shrink_0()
                                         .text_size(crate::theme::TEXT_MICRO)
                                         .text_color(rgb(if owner == Some(true) { theme.accent } else { theme.fg[1] }))
                                         .children(owner.map(|ai| if ai { "AI" } else { "手" }))))
                                     .child(div().w(px(18.)).flex_shrink_0().child(line.mark.to_string()))
-                                    .child(prepare(line))
+                                    .child(prepare(line));
+                                div().child(row).children(Self::inline_diff_comments(&comments, line.old, line.new, cx))
                             })).into_any_element()
                     })
             }))
@@ -909,31 +1035,64 @@ impl RootView {
         self.load_file_view(&root.join(path))
     }
 
-    fn comment_at(&mut self, path: PathBuf, line: u32) -> Result<(), String> {
+    fn diff_comment_path(&self, project: &ProjectDirectory, path: &Path) -> PathBuf {
+        let Some(branches) = &self.project_git.branches else { return path.to_path_buf() };
+        let repo = &branches.root;
+        if let Ok(prefix) = repo.strip_prefix(&project.cwd) {
+            return prefix.join(path);
+        }
+        if let Ok(suffix) = project.cwd.strip_prefix(repo) {
+            if let Ok(relative) = path.strip_prefix(suffix) {
+                return relative.to_path_buf();
+            }
+            return suffix.components().map(|_| "..").collect::<PathBuf>().join(path);
+        }
+        path.to_path_buf()
+    }
+
+    fn comment_at_diff_line(&mut self, path: &Path, line: u32, side: CommentSide, shift: bool) -> Result<(), String> {
         let project = self.terminal_project()?;
-        self.edit_settings_key("diff.comment");
-        self.palette.argument = Some(("diff.comment", "コメントを入力"));
-        self.project_git.comment = Some((project, path, line));
+        let relative = self.diff_comment_path(&project, path);
+        self.comment_at_line(project, relative, line, side, shift, |root, start, end| {
+            let state = &root.project_git;
+            let patch = state.patches.get(path).and_then(|patch| patch.result.as_ref().ok())
+                .or_else(|| state.files.as_ref()?.as_ref().ok()?.iter().find(|file| file.path == path))?;
+            let excerpt = patch.hunks.iter().flat_map(|hunk| &hunk.lines)
+                .filter(|line| side_line(line, side).is_some_and(|line| (start..=end).contains(&line)))
+                .take(6).map(|line| &line.text[..line.text.floor_char_boundary(400)])
+                .collect::<Vec<_>>().join("\n");
+            Some(excerpt)
+        });
         Ok(())
+    }
+
+    pub(super) fn comment_at_line(
+        &mut self, project: ProjectDirectory, path: PathBuf, line: u32, side: CommentSide, shift: bool,
+        excerpt: impl FnOnce(&Self, u32, u32) -> Option<String>,
+    ) {
+        let anchor = self.project_git.comment_anchor.as_ref().filter(|(owner, anchor)| {
+            shift && owner == &project && anchor.path == path && anchor.side == side
+        });
+        let first = anchor.map_or(line, |(_, anchor)| anchor.line);
+        if anchor.is_none() {
+            self.project_git.comment_anchor = Some((project.clone(), DiffLineAnchor { path: path.clone(), line, side }));
+        }
+        let (start_line, end) = (first.min(line), first.max(line));
+        let end_line = (start_line != end).then_some(end);
+        let excerpt = excerpt(self, start_line, end);
+        let file = hisyocode_core::project_files::relative_label(&path);
+        let position = end_line.map_or_else(|| format!("{file}:{start_line}"), |end| format!("{file}:{start_line}-{end}"));
+        self.edit_settings_key("diff.comment");
+        self.palette.argument_hint = Some(format!("{position} へコメント"));
+        self.project_git.comment = Some(DiffCommentTarget { project, path, start_line, end_line, side: Some(side), excerpt });
     }
 
     pub(super) fn clear_diff_comment_target(&mut self) {
         self.project_git.comment = None;
     }
 
-    pub(super) fn save_hunk_comment(&self, body: &str) -> Option<Result<(), String>> {
-        let (project, path, line) = self.project_git.comment.as_ref()?;
-        Some((|| {
-            if self.terminal_project().as_ref() != Ok(project) {
-                return Err("作業場所が変わりました".into());
-            }
-            let path = hisyocode_core::project_files::relative_label(path);
-            let (project, line, body) = (project.clone(), *line, body.to_owned());
-            self.save_state_file("diff.comment.add", move || {
-                let cwd = hisyocode_core::project_files::filesystem_root(&project)?;
-                hisyocode_core::diff_comments::add(&hisyocode_core::sys::home_dir(), &cwd, &path, line, &body).map(|_| ())
-            })
-        })())
+    pub(super) fn diff_comment_target(&self) -> Option<&DiffCommentTarget> {
+        self.project_git.comment.as_ref()
     }
 }
 
@@ -941,6 +1100,120 @@ impl RootView {
 mod tests {
     use super::*;
     use hisyocode_core::session::TurnStatus;
+
+    #[gpui::test]
+    fn project_git_diff_comment_click_and_shift_save_range(cx: &mut gpui::TestAppContext) {
+        let home = tempfile::tempdir().unwrap();
+        let cwd = home.path().canonicalize().unwrap();
+        let path = PathBuf::from("src/a.rs");
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut session = super::super::tests::session("diff", "差分", TurnStatus::Completed);
+            session.cwd = Some(cwd.clone());
+            let mut root = RootView::with_sessions(vec![session]);
+            root.term_base = Some(cwd.clone());
+            root.list.select(0);
+            root.show_panel_tab(PanelTab::Diff);
+            root.project_git.project = root.project_target().ok();
+            root.project_git.last_read = Some(Instant::now());
+            root.project_git.set_files(Ok(vec![FileDiff {
+                path: path.clone(), deleted: false, untracked: false, added: 3, removed: 3,
+                summary: Vec::new(),
+                hunks: vec![project_git::Hunk {
+                    header: "@@ -8,3 +8,3 @@".into(),
+                    lines: (8..=10).map(|n| project_git::Line {
+                        old: Some(n), new: None, mark: '-', text: format!("old {n}"),
+                    }).chain((8..=10).map(|n| project_git::Line {
+                        old: None, new: Some(n), mark: '+', text: format!("new {n}"),
+                    })).collect(),
+                }],
+            }]), &mut Vec::new());
+            root
+        });
+        cx.simulate_resize(gpui::size(px(1440.), px(900.)));
+        for (split, side, first, first_selector, last_selector) in [
+            (false, "new", 10, "diff-comment-new-10", "diff-comment-new-8"),
+            (true, "old", 8, "diff-comment-old-8", "diff-comment-old-10"),
+        ] {
+            view.update(cx, |root, cx| {
+                root.fill.prefs.diff_split = split;
+                cx.notify();
+            });
+            cx.update(crate::ui_diagnostics::draw_for_bounds);
+            let click = |cx: &mut gpui::VisualTestContext, selector, shift| {
+                let row = cx.debug_bounds(selector).unwrap_or_else(|| panic!("missing {selector}"));
+                cx.simulate_click(row.center(), gpui::Modifiers { shift, ..Default::default() });
+                cx.update(crate::ui_diagnostics::draw_for_bounds);
+            };
+            click(cx, first_selector, false);
+            view.read_with(cx, |root, _| {
+                let target = root.diff_comment_target().unwrap();
+                assert_eq!((target.start_line, target.end_line), (first, None));
+            });
+            click(cx, last_selector, true);
+            view.update(cx, |root, _| {
+                let target = root.diff_comment_target().unwrap();
+                assert_eq!((target.start_line, target.end_line), (8, Some(10)));
+                assert_eq!(target.excerpt.as_deref(), Some(format!("{side} 8\n{side} 9\n{side} 10").as_str()));
+                assert_eq!(root.palette.argument_hint.as_deref(), Some("src/a.rs:8-10 へコメント"));
+                root.palette.query = format!("{side} のコメント");
+                root.dispatch("diff.comment").unwrap();
+            });
+        }
+        let comments = diff_comments::list(&cwd, &cwd);
+        assert_eq!(comments.len(), 2);
+        assert_eq!((comments[0].side, comments[1].side), (Some(CommentSide::New), Some(CommentSide::Old)));
+        assert_eq!(comments[1].end_line, Some(10));
+        assert_eq!(comments[1].excerpt.as_deref(), Some("old 8\nold 9\nold 10"));
+    }
+
+    #[gpui::test]
+    fn project_git_diff_comment_location_previews_deleted_and_renamed_files(cx: &mut gpui::TestAppContext) {
+        let home = tempfile::tempdir().unwrap();
+        let cwd = hisyocode_core::checkpoint::strip_verbatim(home.path().canonicalize().unwrap());
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git").args(args).current_dir(&cwd).output().unwrap();
+            assert!(output.status.success(), "{args:?}: {}", String::from_utf8_lossy(&output.stderr));
+        };
+        let original = "first\nsecond\nthird\n";
+        git(&["init", "-q"]);
+        std::fs::write(cwd.join("deleted.txt"), original).unwrap();
+        std::fs::write(cwd.join("old.txt"), "original name\ndifferent text\n").unwrap();
+        git(&["add", "--", "deleted.txt", "old.txt"]);
+        git(&["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "fixture"]);
+        std::fs::remove_file(cwd.join("deleted.txt")).unwrap();
+        git(&["mv", "--", "old.txt", "renamed.txt"]);
+
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::new();
+            root.term_base = Some(cwd.clone());
+            root.open_folder_path(&cwd).unwrap();
+            for file in ["deleted.txt", "renamed.txt"] {
+                diff_comments::add_range(&cwd, &cwd, file, 2, None, Some(CommentSide::Old), None, "確認").unwrap();
+            }
+            root.refresh.frame.comment_cwd = Some(cwd.clone());
+            root.refresh.frame.comments = diff_comments::list(&cwd, &cwd);
+            root.show_panel_tab(PanelTab::Diff);
+            root
+        });
+        cx.simulate_resize(gpui::size(px(1440.), px(900.)));
+        for (selector, path, text) in [
+            ("diff-comment-location-c1", "deleted.txt", original),
+            ("diff-comment-location-c2", "renamed.txt", "original name\ndifferent text\n"),
+        ] {
+            cx.update(crate::ui_diagnostics::draw_for_bounds);
+            let bounds = cx.debug_bounds(selector).unwrap();
+            cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+            view.update(cx, |root, cx| root.sync_file_preview(cx));
+            cx.run_until_parked();
+            cx.update(crate::ui_diagnostics::draw_for_bounds);
+            view.read_with(cx, |root, _| {
+                let file = root.file_view().unwrap_or_else(|| panic!("{:?}", root.last_error));
+                assert_eq!(file.path, cwd.join(path));
+                assert_eq!(file.text, text);
+            });
+            assert!(cx.debug_bounds("file-preview-target").is_some());
+        }
+    }
 
     #[test]
     fn returning_untracked_file_starts_closed() {

@@ -1196,7 +1196,7 @@ impl PanelData {
                 data.repositories = hisyocode_core::project_repos::list(cwd);
             }
             data.comment_lines = diff_comments::list(home, cwd).iter()
-                .map(|item| format!("{} {}:{} {}", item.id, item.file, item.line, item.body)).collect();
+                .map(|item| format!("{} {} {}", item.id, diff_comments::location_label(item), item.body)).collect();
             data.actions_allowed = request.action_project.as_ref()
                 .is_some_and(|project| project_actions::permission(home, project) == Ok(Some(true)));
             data.project_actions = project_actions::load(cwd).actions;

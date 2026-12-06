@@ -1,7 +1,7 @@
 //! Git commands and working-tree patches for the active project.
 
 use std::collections::{HashMap, HashSet};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
@@ -59,6 +59,47 @@ fn stdout(output: Output, change_is_success: bool) -> Result<Vec<u8>, String> {
 
 pub(crate) fn git(project: &ProjectDirectory, args: &[&str]) -> Result<Vec<u8>, String> {
     stdout(output(project, args)?, false)
+}
+
+pub fn head_file(project: &ProjectDirectory, path: &Path) -> Result<String, String> {
+    let object = format!("HEAD:./{}", crate::project_files::relative_label(path));
+    match read_head_blob(project, &object)? {
+        Some(text) => Ok(text),
+        None => {
+            let prefix = git(project, &["rev-parse", "--show-prefix"])?;
+            let mut destination = git_path(prefix.strip_suffix(b"\n").unwrap_or(&prefix));
+            for part in path.components() {
+                match part {
+                    std::path::Component::Normal(name) => destination.push(name),
+                    std::path::Component::ParentDir if destination.pop() => {}
+                    _ => return Err("変更前のファイルを開けませんでした".into()),
+                }
+            }
+            let renames = git(project, &["diff", "--name-status", "-z", "--find-renames", "--diff-filter=R", "HEAD", "--"])?;
+            let entries: Vec<_> = renames.split(|byte| *byte == 0).collect();
+            let previous = entries.chunks_exact(3).find_map(|entry| {
+                (entry[0].starts_with(b"R") && git_path(entry[2]) == destination).then(|| git_path(entry[1]))
+            }).ok_or("変更前のファイルを開けませんでした")?;
+            let object = format!("HEAD:{}", crate::project_files::relative_label(&previous));
+            read_head_blob(project, &object)?.ok_or_else(|| "変更前のファイルを開けませんでした".into())
+        }
+    }
+}
+
+fn read_head_blob(project: &ProjectDirectory, object: &str) -> Result<Option<String>, String> {
+    let mut child = project_command(project, "git", &["cat-file", "blob", object])?
+        .stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|error| error.to_string())?;
+    let mut bytes = Vec::new();
+    let read = child.stdout.take().expect("piped Git stdout").take(crate::file_view::MAX_BYTES + 1)
+        .read_to_end(&mut bytes);
+    let status = child.wait().map_err(|error| error.to_string())?;
+    read.map_err(|error| error.to_string())?;
+    if bytes.len() as u64 > crate::file_view::MAX_BYTES {
+        bytes.truncate(crate::file_view::MAX_BYTES as usize);
+    } else if !status.success() {
+        return Ok(None);
+    }
+    Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
 }
 
 #[derive(Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]

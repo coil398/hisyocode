@@ -47,11 +47,29 @@ pub(crate) use pending_prompt::PendingPrompt;
 #[path = "thread_drafts.rs"]
 mod thread_drafts;
 
+struct DiffCommentBatch {
+    cwd: std::path::PathBuf,
+    comments: Vec<hisyocode_core::diff_comments::DiffComment>,
+    started: Instant,
+}
+
+impl DiffCommentBatch {
+    fn log_result(&self, result: &str) {
+        hisyocode_core::dlog::kv("diff.comment.send", &[
+            ("cwd", &self.cwd.to_string_lossy()),
+            ("count", &self.comments.len().to_string()),
+            ("result", result),
+            ("ms", &self.started.elapsed().as_millis().to_string()),
+        ]);
+    }
+}
+
 struct ComposerSend {
     job: refresh::ThreadJob<(AcceptedPrompt, Option<String>)>,
-    draft: PromptStash,
+    draft: Option<PromptStash>,
     pending: Option<usize>,
     open_new: bool,
+    diff_comments: Option<DiffCommentBatch>,
 }
 
 struct AcceptedPrompt {
@@ -2116,6 +2134,9 @@ impl RootView {
             "git.worktreeBase" => self.set_worktree_base(),
             "diff.comment" => self.add_diff_comment(),
             "diff.deleteComment" => self.delete_diff_comment(),
+            "diff.insertComments" => self.insert_diff_comments(),
+            "diff.sendComments" => self.send_diff_comments(),
+            "diff.clearComments" => self.clear_diff_comments(),
             "action.add" => self.add_project_action(),
             "action.run" => self.run_project_action(),
             "action.stop" => self.stop_project_action(),
@@ -3692,7 +3713,7 @@ impl RootView {
         } else if self.composer.send_mode == "steer" && self.is_selected_busy() {
             return self.steer_composer(text, images, open_new);
         } else if self.desktop_services {
-            return self.schedule_local_send(text, images, open_new);
+            return self.schedule_local_send(text, images, open_new, None);
         } else {
             self.send_local_prompt(&text, &images, "composer_send", false)?;
             self.composer.take_sent()?;
@@ -3750,7 +3771,7 @@ impl RootView {
     }
 
     fn schedule_local_send(
-        &mut self, text: String, images: Vec<std::path::PathBuf>, open_new: bool,
+        &mut self, text: String, images: Vec<std::path::PathBuf>, open_new: bool, diff_comments: Option<DiffCommentBatch>,
     ) -> Result<(), String> {
         if self.project_git.switching {
             return Err("ブランチを切り替え中".into());
@@ -3763,11 +3784,16 @@ impl RootView {
         }
         let client = self.live.client();
         let mut options = self.composer_turn_options();
-        let draft = PromptStash {
-            draft: self.composer.draft.clone(),
-            attachments: self.composer.attachments.clone(),
+        let draft = if diff_comments.is_none() {
+            let draft = PromptStash {
+                draft: self.composer.draft.clone(),
+                attachments: self.composer.attachments.clone(),
+            };
+            self.composer.take_sent()?;
+            Some(draft)
+        } else {
+            None
         };
-        self.composer.take_sent()?;
         let pending = self.show_pending_prompt(&key, &text, &images, false);
         options.send_id = self.track_pending_send(&key, pending);
         let send_key = key.clone();
@@ -3785,11 +3811,11 @@ impl RootView {
             Ok(job) => job,
             Err(error) => {
                 self.remove_pending_prompt(&key, pending);
-                self.restore_sent_draft(draft);
+                if let Some(draft) = draft { self.restore_sent_draft(draft); }
                 return Err(error);
             }
         };
-        self.sending_threads.insert(key, ComposerSend { job, draft, pending, open_new });
+        self.sending_threads.insert(key, ComposerSend { job, draft, pending, open_new, diff_comments });
         Ok(())
     }
 
@@ -3801,14 +3827,27 @@ impl RootView {
             Ok(accepted) => accepted,
             Err(error) => {
                 self.remove_pending_prompt(&key, send.pending);
-                self.failed_send_drafts.insert(key, (send.draft, error));
-                self.restore_failed_send_draft();
+                if let Some(draft) = send.draft {
+                    self.failed_send_drafts.insert(key, (draft, error));
+                    self.restore_failed_send_draft();
+                } else if let Some(batch) = send.diff_comments {
+                    batch.log_result("failed");
+                    if let Err(error) = self.thread_failed(Some(key), error) {
+                        self.last_error = Some(error);
+                    }
+                }
                 return;
             }
         };
         // 送れたので、このスレッドの前の失敗は消す。
         self.thread_errors.remove(&key);
         self.recent_sent_prompts.insert(key, accepted);
+        if let Some(batch) = send.diff_comments {
+            if let Err(error) = self.complete_diff_comment_send(batch) {
+                self.last_error = Some(error);
+            }
+            return;
+        }
         if let Some(error) = compact_error.filter(|_| selected) {
             self.fill.note(error);
         }
@@ -6329,57 +6368,164 @@ impl RootView {
         hisyocode_core::project_files::filesystem_root(&project)
     }
 
-    fn add_diff_comment(&mut self) -> Result<(), String> {
-        let raw = self.palette_query();
-        if let Some(result) = self.save_hunk_comment(&raw) {
-            result?;
-            self.palette.close();
-            return Ok(());
+    fn cached_diff_comments(&self) -> &[hisyocode_core::diff_comments::DiffComment] {
+        let frame = self.frame_data();
+        if self.diff_comment_cwd().ok().as_ref() == frame.comment_cwd.as_ref() {
+            &frame.comments
+        } else {
+            &[]
         }
-        let project = self.terminal_project()?;
-        let (spec, body) = match raw.split_once(char::is_whitespace) {
-            Some((spec, body)) => (spec, body.trim()),
-            None => return Err("本文を入力してください".into()),
+    }
+
+    fn update_diff_comments(
+        &mut self, name: &'static str, cwd: std::path::PathBuf,
+        update: impl FnOnce(&std::path::Path, &std::path::Path) -> Result<(), String> + Send + 'static,
+        notice: Option<String>,
+    ) -> Result<(), String> {
+        let home = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
+        self.serial_command(name, move || {
+            update(&home, &cwd)?;
+            let comments = hisyocode_core::diff_comments::list(&home, &cwd);
+            Ok((cwd, comments))
+        }, move |root, result| {
+            let (cwd, comments) = result?;
+            root.project_git.comments_revision += 1;
+            root.settings.data_generation += 1;
+            if root.diff_comment_cwd().as_ref() == Ok(&cwd) {
+                root.refresh.frame.comment_cwd = Some(cwd);
+                root.refresh.frame.comments = comments;
+            }
+            if let Some(notice) = notice {
+                root.fill.note(notice);
+            }
+            Ok(())
+        })
+    }
+
+    fn add_diff_comment(&mut self) -> Result<(), String> {
+        use hisyocode_core::diff_comments;
+        let raw = self.palette_query();
+        let cwd = self.diff_comment_cwd()?;
+        let (file, line, end, side, excerpt, body) = if let Some(target) = self.diff_comment_target() {
+            if self.terminal_project().as_ref() != Ok(&target.project) {
+                return Err("作業場所が変わりました".into());
+            }
+            (hisyocode_core::project_files::relative_label(&target.path), target.start_line,
+                target.end_line, target.side, target.excerpt.clone(), raw)
+        } else {
+            let (spec, body) = raw.split_once(char::is_whitespace).ok_or("本文を入力してください")?;
+            let (file, range) = spec.rsplit_once(':').ok_or("行番号を確認してください")?;
+            let (line, end) = diff_comments::parse_line_range(range).map_err(|_| "行番号を確認してください")?;
+            (file.to_owned(), line, end, None, None, body.trim().to_owned())
         };
-        let (file, line) = spec.rsplit_once(':').ok_or_else(|| "行番号を確認".to_string())?;
-        let line: u32 = line.parse().map_err(|_| "行番号を確認".to_string())?;
-        let (file, body) = (file.to_owned(), body.to_owned());
-        self.save_state_file("diff.comment.add", move || {
-            let cwd = hisyocode_core::project_files::filesystem_root(&project)?;
-            hisyocode_core::diff_comments::add(&hisyocode_core::sys::home_dir(), &cwd, &file, line, &body).map(|_| ())
-        })?;
+        if body.trim().is_empty() {
+            return Err("本文を入力してください".into());
+        }
+        if file.trim().is_empty() {
+            return Err("ファイルを入力してください".into());
+        }
+        self.update_diff_comments("diff.comment.add", cwd, move |home, cwd| {
+            diff_comments::add_range(home, cwd, &file, line, end, side, excerpt.as_deref(), &body).map(|_| ())
+        }, None)?;
+        self.clear_diff_comment_target();
         self.palette.close();
         Ok(())
     }
 
     fn delete_diff_comment(&mut self) -> Result<(), String> {
-        let project = self.terminal_project()?;
+        let cwd = self.diff_comment_cwd()?;
         let id = self.palette_query();
-        self.save_state_file("diff.comment.remove", move || {
-            let cwd = hisyocode_core::project_files::filesystem_root(&project)?;
-            hisyocode_core::diff_comments::remove(&hisyocode_core::sys::home_dir(), &cwd, &id).map(|_| ())
-        })?;
+        self.update_diff_comments("diff.comment.remove", cwd, move |home, cwd| {
+            hisyocode_core::diff_comments::remove(home, cwd, &id)
+        }, None)?;
         self.palette.close();
         Ok(())
     }
 
-    pub fn diff_comment_lines(&self) -> Vec<String> {
-        let Ok(cwd) = self.diff_comment_cwd() else {
-            return Vec::new();
-        };
-        let format = |item: &hisyocode_core::diff_comments::DiffComment| {
-            format!("{} {}:{} {}", item.id, item.file, item.line, item.body)
-        };
+    fn clear_diff_comments(&mut self) -> Result<(), String> {
+        let cwd = self.diff_comment_cwd()?;
+        self.update_diff_comments("diff.comment.clear", cwd, |home, cwd| {
+            hisyocode_core::diff_comments::clear(home, cwd).map(|_| ())
+        }, None)?;
+        self.palette.close();
+        Ok(())
+    }
+
+    fn project_diff_comments(&self, cwd: &std::path::Path) -> Vec<hisyocode_core::diff_comments::DiffComment> {
         if self.desktop_services {
-            let frame = self.frame_data();
-            return if frame.comment_cwd.as_ref() == Some(&cwd) {
-                frame.comments.iter().map(format).collect()
-            } else {
-                Vec::new()
-            };
+            self.cached_diff_comments().to_vec()
+        } else {
+            let home = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
+            hisyocode_core::diff_comments::list(&home, cwd)
         }
-        hisyocode_core::diff_comments::list(&hisyocode_core::sys::home_dir(), &cwd)
-            .iter().map(format).collect()
+    }
+
+    pub fn diff_comment_lines(&self) -> Vec<String> {
+        let Ok(cwd) = self.diff_comment_cwd() else { return Vec::new() };
+        self.project_diff_comments(&cwd).iter().map(|item| {
+            format!("{} {} {}", item.id, hisyocode_core::diff_comments::location_label(item), item.body)
+        }).collect()
+    }
+
+    fn diff_comment_batch(&self) -> Result<(DiffCommentBatch, String), String> {
+        let cwd = self.diff_comment_cwd()?;
+        let comments = self.project_diff_comments(&cwd);
+        let prompt = hisyocode_core::diff_comments::format_batch_prompt(&comments).ok_or("コメントがありません")?;
+        Ok((DiffCommentBatch { cwd, comments, started: Instant::now() }, prompt))
+    }
+
+    fn insert_diff_comments(&mut self) -> Result<(), String> {
+        let (_, text) = self.diff_comment_batch()?;
+        let draft = if self.composer.draft.is_empty() {
+            text
+        } else {
+            format!("{}\n\n{text}", self.composer.draft)
+        };
+        self.composer.set_draft(draft);
+        self.reset_composer_input();
+        self.palette.close();
+        self.show_conversation();
+        self.focus_composer();
+        self.fill.note("コメントを入力欄へまとめました");
+        Ok(())
+    }
+
+    fn send_diff_comments(&mut self) -> Result<(), String> {
+        let (batch, text) = self.diff_comment_batch()?;
+        if !self.new_thread.open && (self.displaying_web_plugin() || self.displaying_hermes()
+            || self.showing_external_thread() || self.composer_answers_question())
+        {
+            return Err("この会話には送信できません".into());
+        }
+        batch.log_result("started");
+        self.palette.close();
+        if self.new_thread.open {
+            return self.send_fresh_diff_comments(batch, text);
+        }
+        let key = self.selected_key().ok_or("送信先がありません")?;
+        if self.fresh_launch_waiting(&key) {
+            return Err("この会話にはまだ送信できません".into());
+        }
+        if self.desktop_services {
+            self.schedule_local_send(text, Vec::new(), false, Some(batch))
+        } else {
+            self.send_local_prompt(&text, &[], "composer_send", false)
+                .inspect_err(|_| batch.log_result("failed"))?;
+            self.complete_diff_comment_send(batch)
+        }
+    }
+
+    fn complete_diff_comment_send(&mut self, batch: DiffCommentBatch) -> Result<(), String> {
+        batch.log_result("sent");
+        let DiffCommentBatch { cwd, comments, .. } = batch;
+        let notice = format!("コメント {} 件を送信しました", comments.len());
+        if self.refresh.frame.comment_cwd.as_ref() == Some(&cwd) {
+            self.refresh.frame.comments.retain(|comment| !comments.contains(comment));
+            self.project_git.comments_revision += 1;
+        }
+        self.update_diff_comments("diff.comment.sent", cwd, move |home, cwd| {
+            hisyocode_core::diff_comments::remove_sent(home, cwd, &comments)
+        }, Some(notice))
     }
 
     fn action_project(&self) -> Result<ProjectDirectory, String> {
@@ -10059,7 +10205,7 @@ impl RootView {
             {
                 chips.push((
                     format!("chip-comment-{index}"),
-                    format!("コメント {}:{}", comment.file, comment.line),
+                    format!("コメント {}", hisyocode_core::diff_comments::location_label(comment)),
                     comment.body.clone(),
                 ));
             }
@@ -11225,12 +11371,13 @@ impl Render for RootView {
                         .items_start()
                         .justify_center()
                         .pt(crate::theme::PALETTE_TOP)
-                        .child(crate::ui::scrim("palette-backdrop-motion", theme).absolute().inset_0()
-                            .child(div().id("palette-backdrop").absolute().inset_0().occlude()
-                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                    let _ = this.dispatch("palette.close");
-                                    cx.notify();
-                                }))))
+                        .when(self.diff_comment_target().is_none(), |layer| layer
+                            .child(crate::ui::scrim("palette-backdrop-motion", theme).absolute().inset_0()
+                                .child(div().id("palette-backdrop").absolute().inset_0().occlude()
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        let _ = this.dispatch("palette.close");
+                                        cx.notify();
+                                    })))))
                         .child(crate::ui::surface_motion("palette-motion", div().id("palette-hit").occlude().max_w_full()
                             .child(self.palette.element(&self.text_input, &self.palette_scroll, &self.palette_shortcuts,
                                 (viewport_height - crate::theme::PALETTE_TOP - px(64.)).clamp(px(120.), px(680.)),
@@ -11906,6 +12053,120 @@ pub(crate) fn assert_displayed_transcript_find(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diff_comment_batch_sends_once_to_existing_thread_and_keeps_comments_on_rejection() {
+        use hisyocode_core::agent::{AgentEvent, FakeScript, ItemKind};
+        use hisyocode_core::diff_comments;
+
+        let home = tempfile::tempdir().unwrap();
+        let cwd = home.path().join("project");
+        std::fs::create_dir(&cwd).unwrap();
+        let mut root = RootView::new();
+        root.term_base = Some(home.path().to_owned());
+        root.live = LivePanel::fake(FakeScript::new("review-existing"));
+        root.live.cwd = cwd.display().to_string();
+        let thread = root.live.start().unwrap();
+        let mut row = session(&thread.0, "既存", TurnStatus::Completed);
+        row.agent = AgentKind::Other("fake".into());
+        row.cwd = Some(cwd.clone());
+        root.list = SessionList::new(vec![row]);
+        root.list.select(0);
+        let key = root.selected_key().unwrap();
+        for (file, body) in [("src/b.rs", "確認"), ("src/a.rs", "修正")] {
+            root.command_with_value("diff.comment", &format!("{file}:8-12 {body}")).unwrap();
+        }
+        let comments = diff_comments::list(home.path(), &cwd);
+        let prompt = diff_comments::format_batch_prompt(&comments).unwrap();
+        root.composer.set_draft("別の下書き");
+        root.composer.reply = Some("別の引用".into());
+
+        let supervisor = root.live.supervisor_handle().unwrap();
+        let (sent, received) = std::sync::mpsc::channel();
+        let subscription = supervisor.subscribe(Arc::new(move |event| {
+            if let AgentEvent::Item { kind: ItemKind::UserMessage, text, .. } = &event.event {
+                sent.send((event.thread_id.clone(), text.clone())).unwrap();
+            }
+        }));
+
+        root.desktop_services = true;
+        let wait_for_send = |root: &mut RootView| {
+            let until = Instant::now() + Duration::from_secs(4);
+            loop {
+                if let Some(result) = root.poll_thread_send(&key) {
+                    break result;
+                }
+                assert!(Instant::now() < until, "送信結果がありません");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        root.turn_options.insert(key.clone(), TurnOptions { model: Some("unsupported".into()), ..Default::default() });
+        root.dispatch("diff.sendComments").unwrap();
+        assert!(!wait_for_send(&mut root));
+        assert!(root.shown_error().is_some());
+        assert!(root.manual_jobs.is_empty());
+        assert_eq!(diff_comments::list(home.path(), &cwd), comments);
+        assert_eq!(root.composer.draft, "別の下書き");
+        assert!(received.try_recv().is_err());
+
+        root.turn_options.remove(&key);
+        root.dispatch("diff.sendComments").unwrap();
+        assert!(wait_for_send(&mut root));
+        assert_eq!(received.recv_timeout(Duration::from_secs(4)).unwrap(), (thread, prompt));
+        let (_, persist) = root.manual_jobs.pop_front().unwrap();
+        persist().unwrap()(&mut root).unwrap();
+        assert!(received.try_recv().is_err());
+        assert!(root.cached_diff_comments().is_empty());
+        assert!(diff_comments::list(home.path(), &cwd).is_empty());
+        assert_eq!(root.composer.draft, "別の下書き");
+        assert_eq!(root.composer.reply.as_deref(), Some("別の引用"));
+        assert_eq!(root.fill.status.as_deref(), Some("コメント 2 件を送信しました"));
+        supervisor.unsubscribe(subscription);
+    }
+
+    #[test]
+    fn diff_comment_batch_starts_selected_provider_and_preserves_fresh_draft() {
+        use hisyocode_core::agent::{AgentEvent, FakeScript, ItemKind};
+        use hisyocode_core::diff_comments;
+
+        let home = tempfile::tempdir().unwrap();
+        let cwd = home.path().join("project");
+        std::fs::create_dir(&cwd).unwrap();
+        let mut root = RootView::new();
+        root.term_base = Some(home.path().to_owned());
+        let mut script = FakeScript::new("review-fresh");
+        script.provider_id = Some("codex".into());
+        root.live = LivePanel::fake(script);
+        root.open_folder_path(&cwd).unwrap();
+        root.new_thread.provider = Some(ProviderId("codex".into()));
+        root.new_thread.worktree = Some(false);
+        root.composer.set_draft("新規スレッドの下書き");
+
+        for file in ["a.rs", "b.rs"] {
+            root.command_with_value("diff.comment", &format!("{file}:4 確認")).unwrap();
+        }
+        let prompt = diff_comments::format_batch_prompt(&diff_comments::list(home.path(), &cwd)).unwrap();
+        let supervisor = root.live.supervisor_handle().unwrap();
+        let (sent, received) = std::sync::mpsc::channel();
+        let subscription = supervisor.subscribe(Arc::new(move |event| {
+            if let AgentEvent::Item { kind: ItemKind::UserMessage, text, .. } = &event.event {
+                sent.send((event.thread_id.clone(), text.clone())).unwrap();
+            }
+        }));
+        root.dispatch("diff.sendComments").unwrap();
+        let (thread, text) = received.recv_timeout(Duration::from_secs(4)).unwrap();
+        assert_eq!(text, prompt);
+        assert!(received.try_recv().is_err());
+        let selected = root.list.selected_session().unwrap();
+        assert_eq!(selected.id.0, thread.0);
+        assert_eq!(selected.cwd.as_deref(), Some(cwd.as_path()));
+        assert_eq!(selected.agent, AgentKind::Codex);
+        assert!(diff_comments::list(home.path(), &cwd).is_empty());
+        assert_eq!(root.fill.status.as_deref(), Some("コメント 2 件を送信しました"));
+        root.open_new_thread().unwrap();
+        assert_eq!(root.composer.draft, "新規スレッドの下書き");
+        supervisor.unsubscribe(subscription);
+    }
 
     #[test]
     fn picker_commands_open_their_composer_and_git_surfaces() {

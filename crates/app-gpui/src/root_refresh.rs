@@ -1090,7 +1090,9 @@ impl RootView {
             (false, _) => Duration::from_secs(60),
         };
         let now = cx.background_executor().now();
-        if self.refresh.frame_started.is_none_or(|started| now - started >= interval) {
+        if self.refresh.frame_started.is_none_or(|started| now - started >= interval)
+            || self.refresh.frame.comment_cwd != self.diff_comment_cwd().ok()
+        {
             self.refresh_frame(cx);
         }
     }
@@ -1117,10 +1119,9 @@ impl RootView {
             .collect();
         let title_folders: BTreeSet<_> = self.title_candidates()
             .map(|(session, _)| session.cwd.clone()).collect();
-        let comment_cwd = self
-            .list
-            .selected_session()
-            .and_then(|session| session.cwd.clone());
+        let comment_cwd = self.diff_comment_cwd().ok();
+        let comment_home = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
+        let comments_revision = self.project_git.comments_revision;
         let request = self.settings_request();
         let wants_models = request.is_some() || self.composer_menu == Some(ComposerMenu::Model);
         let prefs_generation = self.settings.data_generation;
@@ -1174,7 +1175,7 @@ impl RootView {
                     let projects = project_meta::load(&home);
                     let comments = comment_cwd
                         .as_deref()
-                        .map(|cwd| diff_comments::list(&home, cwd))
+                        .map(|cwd| diff_comments::list(&comment_home, cwd))
                         .unwrap_or_default();
                     let defaults = hisyocode_core::defaults::load(&home);
                     let accounts = if show_accounts {
@@ -1223,6 +1224,12 @@ impl RootView {
                 }
                 if root.refresh.project_revision != project_revision {
                     frame.projects = std::mem::take(&mut root.refresh.frame.projects);
+                }
+                if root.project_git.comments_revision != comments_revision
+                    || root.diff_comment_cwd().ok() != frame.comment_cwd
+                {
+                    frame.comment_cwd = root.refresh.frame.comment_cwd.clone();
+                    frame.comments = std::mem::take(&mut root.refresh.frame.comments);
                 }
                 let current = root.settings_request();
                 let same_view = match (&frame.settings.request, &current) {
@@ -2952,7 +2959,7 @@ mod queue_tests {
             location: Location::Native,
         }, thread.clone()).unwrap();
         root.composer.set_draft("ignore cancel");
-        root.schedule_local_send("ignore cancel".into(), Vec::new(), false).unwrap();
+        root.schedule_local_send("ignore cancel".into(), Vec::new(), false, None).unwrap();
         expect_event(&events, |event| matches!(event, AgentEvent::Delta { .. }));
         root.live.refresh();
         root.queue.enqueue(key.clone(), "finish immediately", 1).unwrap();
@@ -3084,8 +3091,8 @@ mod queue_tests {
         let (send_done, send_result) = mpsc::channel();
         root.sending_threads.insert(key.clone(), ComposerSend {
             job: ThreadJob(send_result),
-            draft: PromptStash { draft: String::new(), attachments: Vec::new() },
-            pending: None, open_new: false,
+            draft: Some(PromptStash { draft: String::new(), attachments: Vec::new() }),
+            pending: None, open_new: false, diff_comments: None,
         });
         root.refresh.reconnecting.insert(key.clone(), ThreadJob::spawn("test-reconnect", || {
             panic!("reconnect worker panicked");
@@ -3109,8 +3116,8 @@ mod queue_tests {
         let (send_done, send_result) = mpsc::channel();
         root.sending_threads.insert(key.clone(), ComposerSend {
             job: ThreadJob(send_result),
-            draft: PromptStash { draft: MESSAGE.into(), attachments: Vec::new() },
-            pending: None, open_new: false,
+            draft: Some(PromptStash { draft: MESSAGE.into(), attachments: Vec::new() }),
+            pending: None, open_new: false, diff_comments: None,
         });
         root.composer.set_draft("次の依頼");
         let (view, cx) = cx.add_window_view(|window, cx| {

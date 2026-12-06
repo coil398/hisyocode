@@ -66,6 +66,7 @@ impl FileTabs {
 
 struct FilePreview {
     remote: bool,
+    head: bool,
     file: file_view::TextFile,
     text: Arc<str>,
     lines: PreviewLines,
@@ -147,6 +148,7 @@ struct PreviewRequest {
 enum PreviewSource {
     Local(PathBuf),
     Remote(RemoteThread, String),
+    Head(hisyocode_core::terminal::ProjectDirectory, PathBuf),
 }
 
 struct LoadedPreview {
@@ -220,7 +222,7 @@ impl RootView {
     /// いま開いている手元のファイル。
     /// 表示中のローカルファイルと、読み込んだ本文の識別子。読み直すと変わる。
     pub(super) fn active_preview_path(&self) -> Option<(std::path::PathBuf, usize)> {
-        self.active_file_preview().filter(|preview| !preview.remote)
+        self.active_file_preview().filter(|preview| !preview.remote && !preview.head)
             .map(|preview| (preview.file.path.clone(), Arc::as_ptr(&preview.text).cast::<u8>() as usize))
     }
 
@@ -264,6 +266,12 @@ impl RootView {
         let path = std::path::absolute(path).map_err(|err| err.to_string())?;
         self.queue_file_preview(PreviewSource::Local(path), line, None);
         Ok(())
+    }
+
+    pub(super) fn load_head_file_view(
+        &mut self, project: hisyocode_core::terminal::ProjectDirectory, path: PathBuf, line: usize,
+    ) {
+        self.queue_file_preview(PreviewSource::Head(project, path), Some(line), None);
     }
 
     pub(super) fn load_file_view_from_palette(&mut self, path: &Path) -> Result<(), String> {
@@ -369,9 +377,10 @@ impl RootView {
         let PreviewRequest { source, line, palette } = request;
         let remote = match &source {
             PreviewSource::Remote(source, _) => Some(source.clone()),
-            PreviewSource::Local(_) => None,
+            PreviewSource::Local(_) | PreviewSource::Head(..) => None,
         };
         let agent = remote.as_ref().and_then(|source| self.panel_remote_agent(source));
+        let head = matches!(&source, PreviewSource::Head(..));
         let generation = self.preview_loading.generation;
         let archive_preview = self.displayed_key().and_then(|key| self.archived_worktree_previews.get(&key))
             .is_some_and(|path| matches!(&source, PreviewSource::Local(p) if p == path));
@@ -383,6 +392,11 @@ impl RootView {
                 match source {
                     PreviewSource::Local(path) if archive_preview => PreviewTarget::load_archive_diff(&path),
                     PreviewSource::Local(path) => PreviewTarget::load(&path),
+                    PreviewSource::Head(project, relative) => {
+                        let text = hisyocode_core::project_git::head_file(&project, &relative)?;
+                        let path = hisyocode_core::project_files::filesystem_root(&project)?.join(relative);
+                        Ok(PreviewTarget::File(LoadedPreview::prepare(file_view::TextFile { path, text, kind: Kind::Text })))
+                    }
                     PreviewSource::Remote(source, path) => {
                         let file = agent.ok_or("つないだ PC が見つかりません")?.project_file(&source.thread, &path)?;
                         Ok(PreviewTarget::File(LoadedPreview::prepare(file_view::TextFile {
@@ -425,7 +439,7 @@ impl RootView {
                     {
                         root.last_error = result.map(|preview| {
                             if let Some(preview) = preview {
-                                root.apply_file_preview(scope.clone(), preview, line, remote.is_some());
+                                root.apply_file_preview(scope.clone(), preview, line, remote.is_some(), head);
                             }
                         }).err();
                         if palette.is_some() && root.last_error.is_none() {
@@ -443,7 +457,7 @@ impl RootView {
         }));
     }
 
-    fn apply_file_preview(&mut self, scope: FileTabScope, loaded: LoadedPreview, line: Option<usize>, remote: bool) {
+    fn apply_file_preview(&mut self, scope: FileTabScope, loaded: LoadedPreview, line: Option<usize>, remote: bool, head: bool) {
         let LoadedPreview { file, text, index } = loaded;
         let target = line.map(|line| line.saturating_sub(1).min(index.ranges.len() - 1));
         let prose = is_prose(&file).then(|| ListState::new(index.ranges.len(), ListAlignment::Top, px(200.)));
@@ -456,8 +470,8 @@ impl RootView {
             }
         }
         let tabs = self.file_tabs.entry(scope).or_default();
-        let existing = tabs.files.iter().position(|preview| preview.remote == remote && preview.file.path == file.path);
-        let preview = Rc::new(FilePreview { remote, text, file, lines });
+        let existing = tabs.files.iter().position(|preview| preview.remote == remote && preview.head == head && preview.file.path == file.path);
+        let preview = Rc::new(FilePreview { remote, head, text, file, lines });
         let index = existing.unwrap_or(tabs.files.len());
         if existing.is_some() {
             tabs.files[index] = preview;
@@ -533,7 +547,9 @@ impl RootView {
             .children(tabs.files.iter().enumerate().map(|(index, preview)| {
                 let path = &preview.file.path;
                 let group: SharedString = format!("file-tab-{index}").into();
-                strip.item(("file-tab", index), file_name(path), active == Some(index), true)
+                let name = file_name(path);
+                let label = if preview.head { format!("{name} (変更前)") } else { name };
+                strip.item(("file-tab", index), label, active == Some(index), true)
                     .debug_selector({
                         let group = group.clone();
                         move || group.to_string()
@@ -576,6 +592,55 @@ impl RootView {
             .border_b_1().border_color(rgb(theme.line)))
     }
 
+    fn preview_comment_path(&self, preview: &FilePreview) -> Option<(hisyocode_core::terminal::ProjectDirectory, PathBuf)> {
+        if preview.remote || preview.head || !matches!(preview.file.kind, Kind::Text | Kind::Html) {
+            return None;
+        }
+        let project = self.terminal_project().ok()?;
+        let cwd = hisyocode_core::project_files::filesystem_root(&project).ok()?;
+        let path = preview.file.path.strip_prefix(cwd).ok()?.to_path_buf();
+        Some((project, path))
+    }
+
+    fn comment_at_preview_line(&mut self, index: usize, shift: bool) -> Result<(), String> {
+        let preview = self.active_file_preview().cloned().ok_or("ファイルがありません")?;
+        let (project, path) = self.preview_comment_path(&preview).ok_or("作業フォルダのファイルがありません")?;
+        if index >= preview.lines.index.ranges.len() {
+            return Err("指定した行がありません".into());
+        }
+        self.comment_at_line(project, path, (index + 1) as u32, hisyocode_core::diff_comments::CommentSide::New, shift,
+            |_, start, end| {
+                let ranges = &preview.lines.index.ranges;
+                let first = ranges[(start - 1) as usize].start;
+                let last = ranges[((end.min(start + 5) - 1) as usize).min(ranges.len() - 1)].end;
+                let text = &preview.text[first..last];
+                Some(text[..text.floor_char_boundary(400)].to_owned())
+            });
+        Ok(())
+    }
+
+    fn preview_line_number(
+        index: usize, digits: usize, can_comment: bool, preview: &Rc<FilePreview>, view: &gpui::Entity<Self>, theme: Theme,
+    ) -> gpui::Stateful<gpui::Div> {
+        div().id(("file-comment-line", index)).text_right().text_color(rgb(theme.fg[2]))
+            .w(theme::text_units((digits as f32 + 1.5) * 8.)).flex_shrink_0()
+            .child((index + 1).to_string())
+            .when(can_comment, |cell| {
+                let view = view.clone();
+                let preview = preview.clone();
+                cell.cursor_pointer().debug_selector(move || format!("file-comment-line-{}", index + 1))
+                    .on_click(move |event: &ClickEvent, window, cx| {
+                        view.update(cx, |root, cx| {
+                            if root.active_file_preview().is_some_and(|current| Rc::ptr_eq(current, &preview)) {
+                                root.last_error = root.comment_at_preview_line(index, event.modifiers().shift).err();
+                                root.ensure_focus(cx).focus(window);
+                                cx.notify();
+                            }
+                        });
+                    })
+            })
+    }
+
     pub(super) fn render_file_view(&self, cx: &mut Context<Self>) -> AnyElement {
         if self.file_preview_pending() {
             return div().id("file-view").debug_selector(|| "file-view".into())
@@ -584,19 +649,20 @@ impl RootView {
         let Some(preview) = self.active_file_preview() else {
             return div().into_any_element();
         };
-        let FilePreview { remote, file, text, lines } = preview.as_ref();
+        let FilePreview { remote, head, file, text, lines } = preview.as_ref();
         let theme = Theme::current();
         let path = file.path.display().to_string();
         let name = file_name(&file.path);
         let file_id: Arc<Path> = file.path.as_path().into();
         let path_selection = SelectableText::new(TextRegion::FileName(file_id.clone()), path.as_str().into(), None, cx);
-        let preview_name = path_selection.span(0..path.len()).atom(theme::single_line(
-            lines.target.map_or_else(|| name.clone(), |index| format!("{name}:{}", index + 1)),
-        )).id("file-preview-name").tooltip(theme::tooltip(path)).flex_1().min_w_0();
+        let mut label = lines.target.map_or_else(|| name.clone(), |index| format!("{name}:{}", index + 1));
+        if *head { label.push_str(" (変更前)"); }
+        let preview_name = path_selection.span(0..path.len()).atom(theme::single_line(label)).id("file-preview-name").tooltip(theme::tooltip(path)).flex_1().min_w_0();
         let preview_name = path_selection.with_context_menu(preview_name, None);
         let selection = SelectableText::new(TextRegion::File(file_id), text.clone(), None, cx);
-        let (blame, ai_marks) = if *remote { (None, None) } else { self.preview_git_marks(&file.path) };
+        let (blame, ai_marks) = if *remote || *head { (None, None) } else { self.preview_git_marks(&file.path) };
         let view = cx.entity();
+        let can_comment = self.preview_comment_path(preview).is_some();
         let content = match file.kind {
             Kind::Image => {
                 let area_id = ("file-preview-image-area", Rc::as_ptr(preview) as usize);
@@ -660,9 +726,7 @@ impl RootView {
                     div().flex().items_start().w_full().min_w_0().gap_3().pr_3()
                         .when(lines.target == Some(index), |row| row
                             .debug_selector(|| "file-preview-target".into()).bg(rgb(theme.bg[2])))
-                        .child(div().text_right().text_color(rgb(theme.fg[2]))
-                            .w(crate::theme::text_units((digits as f32 + 1.5) * 8.)).flex_shrink_0()
-                            .child((index + 1).to_string()))
+                        .child(Self::preview_line_number(index, digits, can_comment, &preview, &view, theme))
                         .child(if lines.index.fenced[index] {
                             div().id(("file-preview-code", index)).flex_1().min_w_0().overflow_x_scroll()
                                 .font_family(crate::theme::font_mono()).whitespace_nowrap()
@@ -733,14 +797,7 @@ impl RootView {
                                                 .text_size(crate::theme::TEXT_MICRO).text_color(rgb(theme.accent))
                                                 .children(ai.then_some("AI"))
                                         }))
-                                        .child(
-                                            div()
-                                                .text_right()
-                                                .text_color(rgb(theme.fg[2]))
-                                                .w(crate::theme::text_units((digits as f32 + 1.5) * 8.))
-                                                .flex_shrink_0()
-                                                .child((index + 1).to_string()),
-                                        )
+                                        .child(Self::preview_line_number(index, digits, can_comment, &preview, &view, theme))
                                         .child(selection.span(range).file_line(line, display, highlight)),
                                 )
                             })
@@ -788,7 +845,7 @@ impl RootView {
                     .border_b_1()
                     .border_color(rgb(theme.line))
                     .child(preview_name)
-                    .when(!remote && file.kind == Kind::Text, |header| header.child(
+                    .when(!remote && !head && file.kind == Kind::Text, |header| header.child(
                         toolbar_button("file-blame", "作者", "行ごとの作者を表示", theme)
                             .when(self.project_git.flow.blame_on, |button| button.text_color(rgb(theme.accent)))
                             .on_click(cx.listener(|root, _: &gpui::ClickEvent, _, cx| {
@@ -797,7 +854,7 @@ impl RootView {
                                 cx.notify();
                             }))))
                     .child(super::command_button(cx, "composer.citePreview", "プレビュー注釈を入れる", theme))
-                    .when(!remote, |header| header
+                    .when(!remote && !head, |header| header
                         .child(super::command_button(cx, "file.openEditor", "エディタで開く", theme))
                         .child(super::command_button(cx, "file.reveal", "場所を表示", theme)))
             )
@@ -933,6 +990,52 @@ impl Syntax {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn file_preview_diff_comment_click_and_shift_save(cx: &mut gpui::TestAppContext) {
+        use hisyocode_core::diff_comments::{self, CommentSide};
+
+        let home = tempfile::tempdir().unwrap();
+        let cwd = hisyocode_core::checkpoint::strip_verbatim(home.path().canonicalize().unwrap());
+        let path = cwd.join("example.rs");
+        std::fs::write(&path, "first\nsecond\nthird\n").unwrap();
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::new();
+            root.term_base = Some(cwd.clone());
+            root.open_folder_path(&cwd).unwrap();
+            root.load_file_view(&path).unwrap();
+            root
+        });
+        cx.simulate_resize(gpui::size(px(1200.), px(800.)));
+        view.update(cx, |root, cx| root.sync_file_preview(cx));
+        cx.run_until_parked();
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        let click = |cx: &mut gpui::VisualTestContext, selector, shift| {
+            let row = cx.debug_bounds(selector).unwrap_or_else(|| panic!("missing {selector}"));
+            cx.simulate_click(row.center(), gpui::Modifiers { shift, ..Default::default() });
+            cx.update(crate::ui_diagnostics::draw_for_bounds);
+        };
+        click(cx, "file-comment-line-3", false);
+        view.update(cx, |root, _| {
+            assert_eq!(root.palette.argument_hint.as_deref(), Some("example.rs:3 へコメント"));
+            root.palette.query = "単一行".into();
+            root.dispatch("diff.comment").unwrap();
+        });
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        click(cx, "file-comment-line-1", true);
+        view.update(cx, |root, _| {
+            assert_eq!(root.palette.argument_hint.as_deref(), Some("example.rs:1-3 へコメント"));
+            root.palette.query = "範囲".into();
+            root.dispatch("diff.comment").unwrap();
+        });
+        let comments = diff_comments::list(&cwd, &cwd);
+        assert_eq!(comments.len(), 2);
+        let single = &comments[0];
+        assert_eq!((single.line, single.end_line, single.side, single.excerpt.as_deref()),
+            (3, None, Some(CommentSide::New), Some("third")));
+        let range = &comments[1];
+        assert_eq!((range.line, range.end_line, range.excerpt.as_deref()), (1, Some(3), Some("first\nsecond\nthird")));
+    }
 
     #[gpui::test]
     fn image_preview_closes_from_the_margin_and_image_close_button(cx: &mut gpui::TestAppContext) {

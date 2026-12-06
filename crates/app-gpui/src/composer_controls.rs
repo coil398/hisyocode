@@ -2380,10 +2380,20 @@ impl RootView {
     }
 
     pub(crate) fn send_fresh_thread(&mut self, open_new: bool) -> Result<(), String> {
-        self.composer.message()?;
+        self.send_fresh_prompt(open_new, None)
+    }
+
+    pub(super) fn send_fresh_diff_comments(&mut self, batch: DiffCommentBatch, text: String) -> Result<(), String> {
+        self.send_fresh_prompt(false, Some((batch, text)))
+    }
+
+    fn send_fresh_prompt(&mut self, open_new: bool, batch: Option<(DiffCommentBatch, String)>) -> Result<(), String> {
+        if batch.is_none() {
+            self.composer.message()?;
+        }
         // 前の送信でスレッドを開始している途中。下書きは残し、エラーにはしない。
         if self.fresh_starting {
-            return Ok(());
+            return if batch.is_some() { Err("スレッドの開始中は送信できません".into()) } else { Ok(()) };
         }
         if self.project_git.switching {
             return Err("ブランチを切り替え中".into());
@@ -2391,15 +2401,21 @@ impl RootView {
         let (provider, mut params) = self.fresh_start_params()?;
         self.remember_fresh_choice();
         let workspace = self.new_thread.workspace;
-        let draft = self.composer.draft.clone();
-        let text = self.composer.prompt_text();
-        let attachments = self.composer.attachments.clone();
-        let images = self.composer_images()?;
-        if parse_slash(&draft).is_some() {
-            return Err("起動中のスレッドで使えます".into());
-        }
+        let (batch, text, images) = if let Some((batch, text)) = batch {
+            if self.new_thread.remote.is_some() || self.new_thread.cwd.trim().is_empty() {
+                return Err("この PC の作業フォルダを選んでください".into());
+            }
+            (Some(batch), text, Vec::new())
+        } else {
+            if parse_slash(&self.composer.draft).is_some() {
+                return Err("起動中のスレッドで使えます".into());
+            }
+            (None, self.composer.prompt_text(), self.composer_images()?)
+        };
         let ultracode = self.fresh_ultracode();
         if let Some(remote) = self.fresh_remote() {
+            let draft = self.composer.draft.clone();
+            let attachments = self.composer.attachments.clone();
             let agent = remote.agent();
             let remote_id = remote.remote.id.clone();
             self.queue_remote(move || {
@@ -2473,9 +2489,12 @@ impl RootView {
         }
         self.fresh_launches.insert(key.clone(), FreshLaunch { preview, workspace, state: FreshLaunchState::Starting });
         self.remember_fresh_folder();
+        if batch.is_some() {
+            self.claim_thread_draft();
+        }
         self.finish_fresh_thread();
         let request = FreshLaunchRequest { provider, params, worktree, started: false };
-        self.submit_local_fresh(key, supervisor, request, text, images, open_new)
+        self.submit_local_fresh(key, supervisor, request, text, images, open_new, batch)
     }
 
     pub(super) fn retry_local_fresh(&mut self, key: ThreadKey, open_new: bool) -> Result<(), String> {
@@ -2491,15 +2510,21 @@ impl RootView {
         let supervisor = self.live.supervisor_handle().ok_or("スレッドを開始できません")?;
         let text = self.composer.prompt_text();
         let images = self.composer_images()?;
-        self.submit_local_fresh(key, supervisor, request, text, images, open_new)
+        self.submit_local_fresh(key, supervisor, request, text, images, open_new, None)
     }
 
     fn submit_local_fresh(
         &mut self, key: ThreadKey, supervisor: hisyocode_core::agent::Supervisor,
         mut request: FreshLaunchRequest, text: String, images: Vec<PathBuf>, open_new: bool,
+        batch: Option<DiffCommentBatch>,
     ) -> Result<(), String> {
-        let draft = PromptStash { draft: self.composer.draft.clone(), attachments: self.composer.attachments.clone() };
-        self.composer.take_sent()?;
+        let draft = if batch.is_none() {
+            let draft = PromptStash { draft: self.composer.draft.clone(), attachments: self.composer.attachments.clone() };
+            self.composer.take_sent()?;
+            Some(draft)
+        } else {
+            None
+        };
         let launch = self.fresh_launches.get_mut(&key).unwrap();
         let id = ThreadId(launch.preview.id.0.clone());
         launch.preview.title = hisyocode_core::titles::from_prompt(&text);
@@ -2519,7 +2544,7 @@ impl RootView {
             let result = (|| {
                 if let Some(worktree) = request.worktree.clone() {
                     match worktree {
-                        FreshWorktree::Create { project, branch, base } => match hisyocode_core::agent::delegate::prepare_worktree_with_setup_in(&home, &project.location, &project.cwd, &draft.draft, branch, base.as_deref()) {
+                        FreshWorktree::Create { project, branch, base } => match hisyocode_core::agent::delegate::prepare_worktree_with_setup_in(&home, &project.location, &project.cwd, draft.as_ref().map_or(text.as_str(), |draft| &draft.draft), branch, base.as_deref()) {
                             Ok((dir, _, _, _)) => { request.params.cwd = dir; request.worktree = None; }
                             Err(hisyocode_core::agent::delegate::WorktreePrepareError::Setup(failure)) => {
                                 request.params.cwd = failure.worktree_path.clone();
@@ -2556,8 +2581,12 @@ impl RootView {
                     hisyocode_core::dlog::err("agent.fresh.launch", &format!("thread={} {error}", id.0));
                     root.fill.announce(hisyocode_core::announce::error(&error));
                     if let Some(failure) = &setup_failure { root.last_worktree_setup_failure = Some(failure.clone()); }
-                    launch.state = FreshLaunchState::Failed { error, setup_failure, draft: Some(draft), request: Box::new(request) };
+                    launch.state = FreshLaunchState::Failed { error: error.clone(), setup_failure, draft, request: Box::new(request) };
                     root.remove_pending_prompt(&key, pending);
+                    if let Some(batch) = batch {
+                        batch.log_result("failed");
+                        return if root.desktop_services { Ok(()) } else { Err(error) };
+                    }
                     if selected {
                         root.restore_failed_fresh_draft(&key);
                     }
@@ -2578,6 +2607,10 @@ impl RootView {
                     root.live.refresh();
                 }
                 root.refresh_provisional_owned();
+                if let Some(batch) = batch {
+                    root.complete_diff_comment_send(batch)?;
+                    return workspace_result;
+                }
                 root.fill.announce(hisyocode_core::announce::sent());
                 if selected && open_new && root.composer.draft.is_empty() && root.composer.attachments.is_empty() {
                     root.open_new_thread()?;

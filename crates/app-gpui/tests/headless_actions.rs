@@ -376,6 +376,29 @@ fn repo_init_and_project_repos(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn diff_comment_range_and_insert_batch(cx: &mut TestAppContext) {
+    let home = IsolatedHome::new();
+    let project = home.dir.join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let (view, cx) = cx.add_window_view(|_, _| RootView::new());
+    view.update(cx, |root, _| {
+        root.open_folder_path(&project).unwrap();
+        root.palette.query = "src/a.rs:10-14 修正".into();
+        root.dispatch("diff.comment").unwrap();
+        root.palette.query = "src/b.rs:7 確認".into();
+        root.dispatch("diff.comment").unwrap();
+        assert_eq!(root.diff_comment_lines(), ["c1 src/a.rs:10-14 修正", "c2 src/b.rs:7 確認"]);
+        root.composer.set_draft("書きかけ");
+        root.dispatch("diff.insertComments").unwrap();
+        assert!(root.composer.draft.starts_with("書きかけ\n\n次のコメント"));
+        assert!(root.composer.draft.contains("### src/a.rs:10-14\n修正"));
+        assert!(root.composer.draft.contains("### src/b.rs:7\n確認"));
+        assert_eq!(root.fill.status.as_deref(), Some("コメントを入力欄へまとめました"));
+        assert_eq!(root.diff_comment_lines().len(), 2);
+    });
+}
+
+#[gpui::test]
 fn diff_comment_and_project_action_run(cx: &mut TestAppContext) {
     let home = IsolatedHome::new();
     let project = home.dir.join("proj");
