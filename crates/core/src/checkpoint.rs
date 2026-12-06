@@ -1,9 +1,12 @@
 //! チェックポイントは hidden ref だけを書く。HEAD・ブランチ・index・worktree は動かさない。
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::agent::location::Location;
 use crate::session::{CheckpointRef, GitContext, Session, SessionId};
+use crate::terminal::ProjectDirectory;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiffStat {
@@ -29,6 +32,24 @@ pub fn save(repo: &Path, session: &SessionId, turn: u32) -> Result<CheckpointRef
     )
 }
 
+/// 履歴からターン番号を求めるのは linked worktree のときだけ。
+pub fn save_for_turn_if_worktree(
+    cwd: &Path, location: &Location, session: &SessionId, turn: impl FnOnce() -> Result<u32, String>,
+) {
+    let root = filesystem_cwd(cwd, Some(location));
+    if is_linked_worktree(&root) {
+        if let Err(error) = turn().and_then(|index| save(&root, session, index)) {
+            crate::dlog::err("checkpoint.turn.save", &format!("thread={} {error}", session.0));
+        }
+    }
+}
+
+fn filesystem_cwd<'a>(cwd: &'a Path, location: Option<&Location>) -> Cow<'a, Path> {
+    location.and_then(|loc| ProjectDirectory::new(cwd, loc.clone()).ok())
+        .and_then(|project| crate::project_files::filesystem_root(&project).ok())
+        .map_or(Cow::Borrowed(cwd), Cow::Owned)
+}
+
 pub fn save_turn_end(
     repo: &Path,
     session: &SessionId,
@@ -36,7 +57,7 @@ pub fn save_turn_end(
     started_at: u64,
     baseline: &CheckpointRef,
 ) -> Result<(), String> {
-    let reference = format!("{}-phone-{started_at}", ref_name(session, turn));
+    let reference = phone_turn_ref(session, turn, started_at);
     save_at(
         repo,
         format!("{reference}-end"),
@@ -60,7 +81,7 @@ pub fn turn_patch(
     started_at: u64,
     path: Option<&Path>,
 ) -> Result<Option<Vec<crate::project_git::FileDiff>>, String> {
-    let reference = format!("{}-phone-{started_at}", ref_name(session, turn));
+    let reference = phone_turn_ref(session, turn, started_at);
     let start = format!("{reference}-start");
     let end = format!("{reference}-end");
     let (Ok(from), Ok(to)) = (
@@ -71,6 +92,30 @@ pub fn turn_patch(
     };
     let project = crate::terminal::ProjectDirectory::new(repo, Default::default())?;
     crate::project_git::commit_diff(&project, &from, &to, path).map(Some)
+}
+
+fn phone_turn_ref(session: &SessionId, turn: u32, started_at: u64) -> String {
+    format!("{}-phone-{started_at}", ref_name(session, turn))
+}
+
+/// ログから再構築したターンに、送信前のファイル記録を載せる。
+pub fn load_turn_baselines(session: &mut Session) {
+    let Some(cwd) = session.cwd.as_deref() else { return; };
+    if !session.turns.iter().any(|turn| turn.checkpoint.is_none()) {
+        return;
+    }
+    let cwd = filesystem_cwd(cwd, session.location.as_ref());
+    let prefix = format!("refs/hisyocode/checkpoints/{}/", sanitize_segment(&session.id.0));
+    let Ok(refs) = git(&cwd, &["for-each-ref", "--format=%(refname) %(objectname)", &prefix]) else { return; };
+    let commits: std::collections::HashMap<_, _> = refs.lines().filter_map(|line| line.split_once(' ')).collect();
+    for turn in session.turns.iter_mut().filter(|turn| turn.checkpoint.is_none()) {
+        let standard = ref_name(&session.id, turn.index);
+        let phone = turn.started_at.map(|at| format!("{}-phone-{at}-start", standard));
+        turn.checkpoint = [standard].into_iter().chain(phone).find_map(|git_ref| {
+            let commit = (*commits.get(git_ref.as_str())?).into();
+            Some(CheckpointRef { git_ref, commit })
+        });
+    }
 }
 
 fn save_at(repo: &Path, git_ref: String, message: String) -> Result<CheckpointRef, String> {
@@ -234,24 +279,8 @@ fn normalize_git_path(cwd: &Path, raw: &str) -> String {
 /// HEAD とブランチは動かさない。復元前に安全用チェックポイントを取る。
 /// 既存の `save` は worktree を触らない。こちらは index と worktree を書き換える。
 pub fn restore_files(session: &mut Session, turn: u32) -> Result<RestoreReport, String> {
-    let restored = session
-        .turns
-        .iter()
-        .find(|item| item.index == turn)
-        .and_then(|item| item.checkpoint.clone())
-        .ok_or_else(|| format!("turn {turn} has no checkpoint"))?;
-    let cwd = session
-        .cwd
-        .as_deref()
-        .ok_or_else(|| "session has no cwd".to_string())?;
-    if !is_linked_worktree(cwd) {
-        return Err("file restore is only allowed on a worktree thread".into());
-    }
-    let ctx = git_context(cwd).ok_or_else(|| "cwd is not a git work tree".to_string())?;
-    let root = ctx
-        .worktree
-        .clone()
-        .ok_or_else(|| "git work tree has no root".to_string())?;
+    let (restored, ctx, root) = restore_target(session, turn)?;
+    let restored = restored.clone();
     let safety = save_safety(&root, &session.id)?;
     git(
         &root,
@@ -271,6 +300,36 @@ pub fn restore_files(session: &mut Session, turn: u32) -> Result<RestoreReport, 
     Ok(RestoreReport { safety, restored })
 }
 
+/// 現在の作業コピーから、指定ターンに戻すと変わるファイルを調べる。
+pub fn preview_restore_files(session: &Session, turn: u32) -> Result<Vec<DiffStat>, String> {
+    let (restored, _, root) = restore_target(session, turn)?;
+    let current = worktree_tree(&root, head_commit(&root).as_deref(), false)?;
+    diff_trees(&root, &current, &restored.commit)
+}
+
+fn restore_target(session: &Session, turn: u32) -> Result<(&CheckpointRef, GitContext, PathBuf), String> {
+    let restored = session
+        .turns
+        .iter()
+        .find(|item| item.index == turn)
+        .and_then(|item| item.checkpoint.as_ref())
+        .ok_or_else(|| format!("turn {turn} has no checkpoint"))?;
+    let cwd = session
+        .cwd
+        .as_deref()
+        .ok_or_else(|| "session has no cwd".to_string())?;
+    let cwd = filesystem_cwd(cwd, session.location.as_ref());
+    if !is_linked_worktree(&cwd) {
+        return Err("file restore is only allowed on a worktree thread".into());
+    }
+    let ctx = git_context(&cwd).ok_or_else(|| "cwd is not a git work tree".to_string())?;
+    let root = ctx
+        .worktree
+        .clone()
+        .ok_or_else(|| "git work tree has no root".to_string())?;
+    Ok((restored, ctx, root))
+}
+
 pub fn delete(repo: &Path, git_ref: &str) -> Result<(), String> {
     if !git_ref.starts_with("refs/hisyocode/checkpoints/") {
         return Err("ref is not a hisyocode checkpoint".into());
@@ -280,7 +339,11 @@ pub fn delete(repo: &Path, git_ref: &str) -> Result<(), String> {
 }
 
 pub fn diff(repo: &Path, from: &CheckpointRef, to: &CheckpointRef) -> Result<Vec<DiffStat>, String> {
-    let text = git(repo, &["diff", "--numstat", &from.commit, &to.commit])?;
+    diff_trees(repo, &from.commit, &to.commit)
+}
+
+fn diff_trees(repo: &Path, from: &str, to: &str) -> Result<Vec<DiffStat>, String> {
+    let text = git(repo, &["-c", "core.quotepath=false", "diff", "--numstat", from, to])?;
     let mut stats = Vec::new();
     for line in text.lines() {
         if line.is_empty() {
@@ -1069,6 +1132,97 @@ mod tests {
         let mut session = test_session(Some(wt), vec![completed(0)]);
         let err = restore_files(&mut session, 0).unwrap_err();
         assert_eq!(err, "turn 0 has no checkpoint");
+    }
+
+    #[test]
+    fn checkpoint_restore_preview_reads_dirty_worktree_without_changes() {
+        let tmp = repo_on_main("preview-worktree");
+        let wt = tmp.path().join("linked");
+        sh(tmp.path(), &["worktree", "add", "-b", "feat", &wt.to_string_lossy()]);
+        let mut session = test_session(Some(wt.clone()), vec![completed(0)]);
+        fs::write(wt.join("a.txt"), "checkpoint\n").unwrap();
+        attach(&mut session, 0).unwrap();
+        fs::write(wt.join("a.txt"), "staged\n").unwrap();
+        sh(&wt, &["add", "a.txt"]);
+        fs::write(wt.join("a.txt"), "dirty\nsecond line\n").unwrap();
+        fs::write(wt.join("untracked.txt"), "new\n").unwrap();
+        let index = sh(&wt, &["rev-parse", "--path-format=absolute", "--git-path", "index"]);
+        let index_before = fs::read(&index).unwrap();
+        let head = sh(&wt, &["rev-parse", "HEAD"]);
+        let refs = sh(&wt, &["show-ref"]);
+        let branch = sh(&wt, &["symbolic-ref", "HEAD"]);
+
+        assert_eq!(preview_restore_files(&session, 0).unwrap(), [
+            DiffStat { path: "a.txt".into(), additions: 1, deletions: 2 },
+            DiffStat { path: "untracked.txt".into(), additions: 0, deletions: 1 },
+        ]);
+        assert_eq!(fs::read_to_string(wt.join("a.txt")).unwrap(), "dirty\nsecond line\n");
+        assert_eq!(fs::read_to_string(wt.join("untracked.txt")).unwrap(), "new\n");
+        assert_eq!(fs::read(index).unwrap(), index_before);
+        assert_eq!(sh(&wt, &["rev-parse", "HEAD"]), head);
+        assert_eq!(sh(&wt, &["symbolic-ref", "HEAD"]), branch);
+        assert_eq!(sh(&wt, &["show-ref"]), refs);
+    }
+
+    #[test]
+    fn checkpoint_restore_preview_requires_a_checkpoint_and_linked_worktree() {
+        let tmp = repo_on_main("preview-unavailable");
+        let mut session = test_session(Some(tmp.path().to_owned()), vec![completed(0)]);
+        assert_eq!(preview_restore_files(&session, 0).unwrap_err(), "turn 0 has no checkpoint");
+        attach(&mut session, 0).unwrap();
+        assert_eq!(preview_restore_files(&session, 0).unwrap_err(), "file restore is only allowed on a worktree thread");
+    }
+
+    #[test]
+    fn checkpoint_loads_the_start_ref_for_the_logged_turn() {
+        let tmp = repo_on_main("preview-baseline");
+        let repo = tmp.path();
+        let mut session = test_session(Some(repo.to_owned()), vec![completed(0), completed(1)]);
+        let baseline = save_safety(repo, &session.id).unwrap();
+        fs::write(repo.join("a.txt"), "after").unwrap();
+        save_turn_end(repo, &session.id, 0, 10, &baseline).unwrap();
+        save_turn_end(repo, &session.id, 1, 20, &baseline).unwrap();
+        session.turns[0].started_at = Some(10);
+        session.turns[1].started_at = Some(30);
+
+        load_turn_baselines(&mut session);
+
+        let checkpoint = session.turns[0].checkpoint.as_ref().unwrap();
+        assert!(checkpoint.git_ref.ends_with("-start"));
+        assert_eq!(checkpoint.commit, baseline.commit);
+        assert!(session.turns[1].checkpoint.is_none());
+    }
+
+    #[test]
+    fn checkpoint_loads_standard_refs_without_turn_timestamps() {
+        let tmp = repo_on_main("standard-baseline");
+        let wt = tmp.path().join("linked");
+        sh(tmp.path(), &["worktree", "add", "-b", "feat", &wt.to_string_lossy()]);
+        let mut turn = completed(0);
+        turn.started_at = None;
+        let mut session = test_session(Some(wt.clone()), vec![turn]);
+        save_for_turn_if_worktree(tmp.path(), &Location::Native, &session.id, || {
+            panic!("main worktree should not record a turn")
+        });
+        assert!(sh(tmp.path(), &["for-each-ref", "refs/hisyocode"]).is_empty());
+        save_for_turn_if_worktree(&wt, &Location::Native, &session.id, || Ok(0));
+        load_turn_baselines(&mut session);
+        assert_eq!(session.turns[0].checkpoint.as_ref().unwrap().git_ref, ref_name(&session.id, 0));
+    }
+
+    #[test]
+    fn checkpoint_restore_preview_preserves_japanese_file_names() {
+        let tmp = repo_on_main("preview-japanese");
+        let wt = tmp.path().join("linked");
+        sh(tmp.path(), &["worktree", "add", "-b", "feat", &wt.to_string_lossy()]);
+        sh(&wt, &["config", "core.quotepath", "true"]);
+        let mut session = test_session(Some(wt.clone()), vec![completed(0)]);
+        fs::write(wt.join("日本語.txt"), "checkpoint\n").unwrap();
+        attach(&mut session, 0).unwrap();
+        fs::write(wt.join("日本語.txt"), "changed\n").unwrap();
+        assert_eq!(preview_restore_files(&session, 0).unwrap(), [
+            DiffStat { path: PathBuf::from("日本語.txt"), additions: 1, deletions: 1 },
+        ]);
     }
 
     #[test]

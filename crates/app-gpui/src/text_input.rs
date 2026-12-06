@@ -1414,7 +1414,9 @@ fn input_field_with_id(
 
 impl RootView {
     pub(super) fn input_target(&self) -> Option<InputField> {
-        if self.fork_dialog.as_ref().is_some_and(|dialog| dialog.use_worktree) {
+        if self.rollback_dialog.is_some() {
+            None
+        } else if self.fork_dialog.as_ref().is_some_and(|dialog| dialog.use_worktree) {
             Some(InputField::ForkBranch)
         } else if self.fork_dialog.is_some() {
             None

@@ -151,6 +151,7 @@ impl RootView {
         }
         menu.primary.push(("thread.rollback", "会話を巻き戻す"));
         if !key.0.starts_with('@') {
+            menu.primary.push(("thread.rollbackChoose", "前の発言を選んで戻す"));
             menu.primary.push(("thread.delete", "削除"));
         }
         let tools_open = self.displayed_key().as_ref() == Some(key) && self.expand_all_tools;
@@ -933,6 +934,7 @@ fn session_provider(session: &hisyocode_core::session::Session) -> ProviderId {
 mod tests {
     use super::*;
     use crate::root::InputField;
+    use super::super::{DiffStat, Focus, LivePanel, RollbackFilePreview, RollbackScope};
     use hisyocode_core::session::TurnStatus;
 
     fn git_repo() -> tempfile::TempDir {
@@ -949,6 +951,339 @@ mod tests {
         git(&["commit", "-qm", "initial"]);
         git(&["branch", "other"]);
         repo
+    }
+
+    fn rollback_fixture(provider: &str) -> (tempfile::TempDir, tempfile::TempDir, RootView) {
+        use hisyocode_core::agent::{AgentEvent, FakeScript, ItemKind, ItemPhase, StartParams, TurnOutcome};
+        use hisyocode_core::{checkpoint, event_replay};
+        let repo = git_repo();
+        let home = tempfile::tempdir().unwrap();
+        let worktree = repo.path().join("linked");
+        let output = std::process::Command::new("git").args(["worktree", "add", "-b", "rollback-test"])
+            .arg(&worktree).current_dir(repo.path()).output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let mut script = FakeScript::new("native-rollback");
+        script.provider_id = Some(provider.into());
+        script.capabilities.rollback = provider == "codex";
+        for (turn, text) in [("one", "最初の発言"), ("two", "途中の発言"), ("three", "最後の発言")] {
+            script.after_start.extend([
+                AgentEvent::TurnStarted { turn_id: turn.into() },
+                AgentEvent::Item {
+                    turn_id: turn.into(), item_id: format!("user-{turn}"), phase: ItemPhase::Completed,
+                    kind: ItemKind::UserMessage, text: text.into(), exit_code: None, outcome: None,
+                },
+                AgentEvent::TurnCompleted { turn_id: turn.into(), outcome: TurnOutcome::Completed },
+            ]);
+        }
+        let live = crate::live::LivePanel::fake(script);
+        let supervisor = live.supervisor_handle().unwrap();
+        event_replay::persist_supervised(home.path().to_owned(), &supervisor);
+        let id = live.client().start(&ProviderId(provider.into()), StartParams {
+            side_session: false, account_profile: None, cwd: worktree.clone(), additional_folders: Vec::new(),
+            model: None, permission_mode: hisyocode_core::session::PermissionMode::Supervised,
+            initial_prompt: None, resume_native_id: None,
+            fork_from_native_id: None, service_tier: None, effort: None, location: Location::Native,
+        }).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let row = loop {
+            if let Some(row) = crate::session_list::load_thread(home.path(), &id.0, Some(&supervisor))
+                .filter(|row| row.turns.len() == 3 && row.turns[2].status == TurnStatus::Completed)
+            {
+                break row;
+            }
+            assert!(std::time::Instant::now() < deadline, "fake conversation did not finish");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        std::fs::write(worktree.join("README"), "途中\n").unwrap();
+        let middle = checkpoint::save_safety(&worktree, &row.id).unwrap();
+        std::fs::write(worktree.join("README"), "現在\n").unwrap();
+        checkpoint::save_turn_end(&worktree, &row.id, 1, row.turns[1].started_at.unwrap(), &middle).unwrap();
+        let latest = checkpoint::save_safety(&worktree, &row.id).unwrap();
+        checkpoint::save_turn_end(&worktree, &row.id, 2, row.turns[2].started_at.unwrap(), &latest).unwrap();
+        let mut root = RootView::with_sessions(vec![row, super::super::tests::session("other", "別の会話", TurnStatus::Completed)]);
+        root.list.select(0);
+        root.term_base = Some(home.path().to_owned());
+        root.live = live;
+        (repo, home, root)
+    }
+
+    #[gpui::test]
+    fn rollback_dialog_updates_previews_and_ignores_stale_results(cx: &mut gpui::TestAppContext) {
+        let (_repo, _home, mut root) = rollback_fixture("codex");
+        root.dispatch("thread.rollbackChoose").unwrap();
+        let key = root.displayed_key().unwrap();
+        let old_generation = root.rollback_preview_generation;
+        let dialog = root.rollback_dialog.as_ref().unwrap();
+        assert_eq!(dialog.selected, 2);
+        assert_eq!(dialog.entries[dialog.selected].dropped_messages, ["自分: 最後の発言"]);
+        assert!(matches!(&dialog.file_preview, RollbackFilePreview::Ready { stats } if stats.is_empty()));
+
+        let (view, cx) = cx.add_window_view(|_, _| root);
+        cx.simulate_keystrokes("up");
+        view.update(cx, |root, _| {
+            let dialog = root.rollback_dialog.as_ref().unwrap();
+            assert_eq!(dialog.selected, 1);
+            assert_eq!(dialog.entries[dialog.selected].dropped_turns, 2);
+            assert_eq!(dialog.entries[dialog.selected].dropped_messages, ["自分: 途中の発言", "自分: 最後の発言"]);
+            root.apply_rollback_preview(&key, old_generation, 1, RollbackFilePreview::Unavailable("old generation".into()));
+            let generation = root.rollback_preview_generation;
+            root.apply_rollback_preview(&key, generation, 2, RollbackFilePreview::Unavailable("old turn".into()));
+            root.apply_rollback_preview(&ThreadKey("other".into()), generation, 1, RollbackFilePreview::Unavailable("other thread".into()));
+            assert!(matches!(&root.rollback_dialog.as_ref().unwrap().file_preview,
+                RollbackFilePreview::Ready { stats } if stats == &[DiffStat { path: "README".into(), additions: 1, deletions: 1 }]));
+        });
+        cx.simulate_keystrokes("up");
+        view.update(cx, |root, _| {
+            let dialog = root.rollback_dialog.as_ref().unwrap();
+            assert!(matches!(&dialog.file_preview, RollbackFilePreview::Unavailable(reason) if reason == "この発言にはファイルの記録がありません"));
+            assert_eq!(dialog.scope, Some(RollbackScope::ConversationOnly));
+        });
+        cx.simulate_keystrokes("escape");
+        view.update(cx, |root, cx| {
+            assert!(root.rollback_dialog.is_none());
+            root.dispatch("thread.rollbackChoose").unwrap();
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear());
+        let bounds = cx.debug_bounds("rollback-dialog-body");
+        // The scrim covers a sidebar row even when the dialog body is narrower.
+        assert!(bounds.is_some());
+        cx.simulate_click(gpui::point(px(10.), px(100.)), gpui::Modifiers::default());
+        view.update(cx, |root, _| {
+            assert!(root.rollback_dialog.is_none());
+            assert_eq!(root.displayed_key(), Some(key));
+            root.dispatch("thread.rollbackChoose").unwrap();
+            let other = ThreadKey::of(&root.list.sessions[1]);
+            root.select_key(&other);
+            assert!(root.rollback_dialog.is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn rollback_does_not_switch_explicit_file_scope_or_confirm_on_enter(cx: &mut gpui::TestAppContext) {
+        let (repo, home, mut root) = rollback_fixture("codex");
+        let id = root.list.selected_session().unwrap().id.0.clone();
+        root.open_rollback_dialog().unwrap();
+        let (view, cx) = cx.add_window_view(|_, _| root);
+        click_rollback_control(cx, "rollback-files");
+        cx.simulate_keystrokes("enter");
+        view.update(cx, |root, _| {
+            let dialog = root.rollback_dialog.as_ref().unwrap();
+            assert_eq!(dialog.executable_scope(), Some(RollbackScope::FilesOnly));
+            assert!(dialog.user_chose_scope);
+        });
+        cx.simulate_keystrokes("up up enter");
+        view.update(cx, |root, _| {
+            let dialog = root.rollback_dialog.as_ref().unwrap();
+            assert_eq!(dialog.selected, 0);
+            assert_eq!(dialog.scope, None);
+            assert_eq!(dialog.executable_scope(), None);
+        });
+        click_rollback_control(cx, "rollback-confirm");
+        assert_eq!(hisyocode_core::event_replay::turn_ids(home.path(), &id), ["one", "two", "three"]);
+        assert_eq!(std::fs::read_to_string(repo.path().join("linked/README")).unwrap(), "現在\n");
+        view.update(cx, |root, _| {
+            assert!(root.rollback_dialog.is_some());
+            assert!(root.last_rollback.is_none());
+        });
+    }
+
+    fn click_rollback_control(cx: &mut gpui::VisualTestContext, selector: &'static str) {
+        cx.update(|window, cx| window.draw(cx).clear());
+        let center = cx.debug_bounds(selector).unwrap().center();
+        cx.simulate_click(center, gpui::Modifiers::default());
+    }
+
+    #[gpui::test]
+    fn rollback_restores_desktop_worktree_checkpoints_from_first_and_second_send(cx: &mut gpui::TestAppContext) {
+        use hisyocode_core::agent::{
+            Adapter, AgentError, AgentEvent, ApprovalDecision, Availability, Capabilities,
+            ItemKind, ItemPhase, Live, StartParams, TurnOutcome,
+        };
+        use hisyocode_core::{checkpoint, event_replay, project_git};
+        use std::sync::{Arc, mpsc::Sender};
+        use std::time::{Duration, Instant};
+
+        struct WorktreeAdapter;
+        struct WorktreeLive { cwd: PathBuf, events: Sender<AgentEvent> }
+
+        impl Adapter for WorktreeAdapter {
+            fn id(&self) -> ProviderId { ProviderId("codex".into()) }
+            fn capabilities(&self) -> Capabilities { Capabilities::all() }
+            fn probe(&self) -> Availability { Availability::Ready { version: "test".into() } }
+            fn start(&self, params: StartParams, events: Sender<AgentEvent>) -> Result<Box<dyn Live>, AgentError> {
+                events.send(AgentEvent::Started { native_session_id: "native-checkpoint-test".into(), model: "fake".into() }).unwrap();
+                Ok(Box::new(WorktreeLive { cwd: params.cwd, events }))
+            }
+        }
+
+        impl Live for WorktreeLive {
+            fn native_session_id(&self) -> Option<String> { Some("native-checkpoint-test".into()) }
+            fn send(&self, text: &str) -> Result<(), AgentError> {
+                std::fs::write(self.cwd.join("local.txt"), format!("{text}\n")).unwrap();
+                for event in [
+                    AgentEvent::TurnStarted { turn_id: text.into() },
+                    AgentEvent::Item {
+                        turn_id: text.into(), item_id: format!("user-{text}"), phase: ItemPhase::Completed,
+                        kind: ItemKind::UserMessage, text: text.into(), exit_code: None, outcome: None,
+                    },
+                    AgentEvent::TurnCompleted { turn_id: text.into(), outcome: TurnOutcome::Completed },
+                ] {
+                    self.events.send(event).unwrap();
+                }
+                Ok(())
+            }
+            fn send_prompt_with_options(
+                &self, parts: &[hisyocode_core::agent::PromptPart], _: &hisyocode_core::agent::TurnOptions,
+            ) -> Result<(), AgentError> {
+                self.send_prompt(parts)
+            }
+            fn revert(&self, _: &str) -> Result<(), AgentError> { Ok(()) }
+            fn steer(&self, _: &str) -> Result<(), AgentError> { unreachable!() }
+            fn interrupt(&self) -> Result<(), AgentError> { unreachable!() }
+            fn respond(&self, _: &str, _: ApprovalDecision) -> Result<(), AgentError> { unreachable!() }
+            fn stop(&self) -> Result<(), AgentError> {
+                let _ = self.events.send(AgentEvent::Exited { code: Some(0) });
+                Ok(())
+            }
+        }
+
+        let repo = git_repo();
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(repo.path().join(".worktreeinclude"), "local.txt\n").unwrap();
+        std::fs::write(repo.path().join("local.txt"), "prepared\n").unwrap();
+        let mut root = RootView::with_sessions(Vec::new());
+        root.term_base = Some(home.path().to_owned());
+        root.live = LivePanel::new(Box::new(crate::live::LocalAgent::new(vec![Arc::new(WorktreeAdapter)])));
+        let supervisor = root.live.supervisor_handle().unwrap();
+        event_replay::persist_supervised(home.path().to_owned(), &supervisor);
+        root.open_new_thread().unwrap();
+        root.set_fresh_location(None, Location::Native);
+        root.set_fresh_folder(repo.path().display().to_string());
+        root.new_thread.provider = Some(ProviderId("codex".into()));
+        root.new_thread.worktree = Some(true);
+        root.new_thread.worktree_branch = Some("desktop-checkpoint-test".into());
+        root.project_git.project = Some(root.project_target().unwrap());
+        root.project_git.branches = project_git::branches(&root.terminal_project().unwrap()).unwrap();
+
+        root.desktop_services = true;
+        root.composer.set_draft("first");
+        root.dispatch("composer.send").unwrap();
+        let key = root.displayed_key().unwrap();
+        let (_, job) = root.local_jobs.pop().unwrap();
+        let finish = std::thread::spawn(job).join().unwrap().unwrap();
+        finish(&mut root).unwrap();
+        let thread = root.list.sessions[root.list.index_of(&key).unwrap()].id.clone();
+        let load_completed = |count: usize| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Some(session) = crate::session_list::load_thread(home.path(), &thread.0, Some(&supervisor))
+                    .filter(|session| session.turns.len() == count && session.turns[count - 1].status == TurnStatus::Completed)
+                {
+                    return session;
+                }
+                assert!(Instant::now() < deadline, "send did not record turn {count}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let first = load_completed(1);
+        let worktree = first.cwd.as_ref().unwrap();
+        assert!(checkpoint::is_linked_worktree(worktree));
+        let target = worktree.join("local.txt");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "first\n");
+
+        root.composer.set_draft("second");
+        root.dispatch("composer.send").unwrap();
+        super::super::refresh::wait_agent_jobs(&mut root);
+        let mut session = load_completed(2);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "second\n");
+        checkpoint::load_turn_baselines(&mut session);
+        for index in [0, 1] {
+            assert_eq!(session.turns[index].checkpoint.as_ref().unwrap().git_ref, checkpoint::ref_name(&thread, index as u32));
+            session.turns[index].checkpoint = None;
+        }
+        root.list.set_detail(session);
+        root.desktop_services = false;
+        root.open_rollback_dialog().unwrap();
+        let (view, cx) = cx.add_window_view(|_, _| root);
+        cx.simulate_keystrokes("up");
+        cx.update(|window, cx| window.draw(cx).clear());
+        assert!(cx.debug_bounds("rollback-file-changes").is_some());
+        view.update(cx, |root, _| {
+            let dialog = root.rollback_dialog.as_ref().unwrap();
+            assert_eq!(dialog.selected, 0);
+            assert!(dialog.entries[0].has_checkpoint);
+            assert!(matches!(&dialog.file_preview, RollbackFilePreview::Ready { stats }
+                if stats == &[DiffStat { path: "local.txt".into(), additions: 1, deletions: 1 }]));
+        });
+        click_rollback_control(cx, "rollback-files");
+        click_rollback_control(cx, "rollback-confirm");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "prepared\n");
+        assert_eq!(event_replay::turn_ids(home.path(), &thread.0), ["first", "second"]);
+
+        view.update(cx, |root, cx| { root.open_rollback_dialog().unwrap(); cx.notify(); });
+        cx.update(|window, cx| window.draw(cx).clear());
+        assert!(cx.debug_bounds("rollback-file-changes").is_some());
+        view.update(cx, |root, _| {
+            let dialog = root.rollback_dialog.as_ref().unwrap();
+            assert_eq!(dialog.selected, 1);
+            assert!(dialog.entries[1].has_checkpoint);
+            assert!(matches!(&dialog.file_preview, RollbackFilePreview::Ready { stats }
+                if stats == &[DiffStat { path: "local.txt".into(), additions: 1, deletions: 1 }]));
+        });
+        click_rollback_control(cx, "rollback-conversation-files");
+        click_rollback_control(cx, "rollback-confirm");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "first\n");
+        assert_eq!(event_replay::turn_ids(home.path(), &thread.0), ["first"]);
+    }
+
+    #[test]
+    fn rollback_conversation_only_preserves_worktree_files() {
+        let (repo, home, mut root) = rollback_fixture("codex");
+        let thread = root.list.selected_session().unwrap().id.0.clone();
+        root.dispatch("thread.rollbackChoose").unwrap();
+        root.handle_key("up").unwrap();
+        root.rollback_dialog.as_mut().unwrap().scope = Some(RollbackScope::ConversationOnly);
+        root.confirm_rollback_dialog().unwrap();
+        assert_eq!(hisyocode_core::event_replay::turn_ids(home.path(), &thread), ["one"]);
+        assert_eq!(root.list.selected_session().unwrap().turns.len(), 1);
+        assert_eq!(std::fs::read_to_string(repo.path().join("linked/README")).unwrap(), "現在\n");
+        assert_eq!(root.last_rollback.as_deref(), Some("会話を戻しました"));
+    }
+
+    #[test]
+    fn rollback_files_only_preserves_unsupported_provider_conversation() {
+        let (repo, home, mut root) = rollback_fixture("opencode");
+        let before = root.list.selected_session().unwrap().clone();
+        root.dispatch("thread.rollbackChoose").unwrap();
+        root.handle_key("up").unwrap();
+        let dialog = root.rollback_dialog.as_ref().unwrap();
+        assert!(!dialog.can_conversation);
+        assert_eq!(dialog.scope, Some(RollbackScope::FilesOnly));
+        root.confirm_rollback_dialog().unwrap();
+        assert_eq!(hisyocode_core::event_replay::turn_ids(home.path(), &before.id.0), ["one", "two", "three"]);
+        assert_eq!(root.list.selected_session(), Some(&before));
+        assert_eq!(std::fs::read_to_string(repo.path().join("linked/README")).unwrap(), "途中\n");
+        assert_eq!(root.last_rollback.as_deref(), Some("ファイルを戻しました"));
+    }
+
+    #[test]
+    fn rollback_conversation_and_files_refills_composer_after_success() {
+        let (repo, home, mut root) = rollback_fixture("codex");
+        let id = root.list.selected_session().unwrap().id.0.clone();
+        root.composer.set_draft("元の下書き");
+        root.dispatch("thread.rollbackChoose").unwrap();
+        root.handle_key("up").unwrap();
+        let dialog = root.rollback_dialog.as_mut().unwrap();
+        assert_eq!(dialog.scope, Some(RollbackScope::ConversationAndFiles));
+        assert!(!dialog.fill_composer);
+        dialog.fill_composer = true;
+        root.confirm_rollback_dialog().unwrap();
+        assert_eq!(hisyocode_core::event_replay::turn_ids(home.path(), &id), ["one"]);
+        assert_eq!(std::fs::read_to_string(repo.path().join("linked/README")).unwrap(), "途中\n");
+        assert_eq!(root.composer.draft, "途中の発言");
+        assert!(root.focus == Focus::Composer);
+        assert_eq!(root.last_rollback.as_deref(), Some("会話とファイルを戻しました"));
     }
 
     #[test]
@@ -1218,7 +1553,7 @@ mod tests {
         let choices = root.thread_menu_items(&target);
         assert_eq!(choices.primary.iter().map(|item| item.0).collect::<Vec<_>>(), [
             "thread.markUnread", "thread.mute", "thread.rename", "thread.retitle", "thread.addLabel", "thread.pin", "thread.archive",
-            "thread.settle", "thread.fork", "thread.forkWorktree", "thread.rollback", "thread.delete",
+            "thread.settle", "thread.fork", "thread.forkWorktree", "thread.rollback", "thread.rollbackChoose", "thread.delete",
         ]);
         root.run_thread_menu_action(&target, "thread.markUnread").unwrap();
         assert!(root.unread.thread(&target));

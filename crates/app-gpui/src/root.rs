@@ -15,6 +15,8 @@ use hisyocode_core::session::{AgentKind, ErrorClass, Session, TurnItem, TurnStat
 use hisyocode_core::agent::{parse_slash, ApprovalDecision, ApprovalKind, ApprovalRequest, Capabilities, ProviderId, SessionStatus, SlashCommand, SlashOp, StartParams, ThreadId, ThreadInfo, TurnOptions};
 use hisyocode_core::agent::delegate;
 use hisyocode_core::agent::location::Location;
+use hisyocode_core::checkpoint::DiffStat;
+use hisyocode_core::edit::{RollbackEntry, RollbackScope, available_scopes, rollback_entries};
 use hisyocode_core::links::{self, Remote};
 use hisyocode_core::model_catalog::{self, ModelCatalog};
 use hisyocode_core::model_prefs::{self, ModelPrefs};
@@ -60,7 +62,7 @@ struct AcceptedPrompt {
 const DUPLICATE_QUEUE_WINDOW: Duration = Duration::from_secs(3);
 
 enum LocalSendTarget {
-    Active(ThreadId),
+    Active { thread: ThreadId, home: std::path::PathBuf },
     Saved {
         home: std::path::PathBuf,
         session: Box<Session>,
@@ -73,18 +75,18 @@ impl LocalSendTarget {
         self, client: &dyn AgentClient, text: &str, images: &[std::path::PathBuf], options: TurnOptions,
         idle_cutoff_ms: Option<u64>, reason: &str,
     ) -> Result<(ThreadId, Option<String>), String> {
-        let (thread, options) = match self {
-            Self::Active(thread) => (thread, options),
+        let (thread, home, options) = match self {
+            Self::Active { thread, home } => (thread, home, options),
             Self::Saved { home, session, permission } => {
                 let result = LivePanel::resume_session_in(client, &home, &session, &options, permission);
                 hisyocode_core::dlog::kv("agent.resume", &[
                     ("thread", &session.id.0), ("provider", session_list::runtime_name(&session.agent)),
                     ("reason", reason), ("result", if result.is_ok() { "connected" } else { "failed" }),
                 ]);
-                (result?, TurnOptions { service_tier: options.service_tier, send_id: options.send_id, ..TurnOptions::default() })
+                (result?, home, TurnOptions { service_tier: options.service_tier, send_id: options.send_id, ..TurnOptions::default() })
             }
         };
-        let compact_error = LivePanel::send_existing_input(client, &thread, text, images, &options, idle_cutoff_ms)?;
+        let compact_error = LivePanel::send_existing_input(client, &thread, text, images, &options, idle_cutoff_ms, Some(&home))?;
         Ok((thread, compact_error))
     }
 }
@@ -534,6 +536,9 @@ enum WorktreeCheck {
 pub struct RootView {
     fork_dialog: Option<ForkDialog>,
     fork_dialog_thread: Option<ThreadKey>,
+    rollback_dialog: Option<RollbackDialog>,
+    rollback_dialog_thread: Option<ThreadKey>,
+    rollback_preview_generation: u64,
     turn_spinner: Option<TurnSpinner>,
     live_durations: Option<live_duration::LiveDurations>,
     window_regions: Option<WindowRegions>,
@@ -743,6 +748,36 @@ struct ForkDialog {
     branches: Vec<String>,
 }
 
+enum RollbackFilePreview {
+    Loading,
+    Ready { stats: Vec<DiffStat> },
+    Unavailable(String),
+}
+
+struct RollbackDialog {
+    session: Arc<Session>,
+    entries: Vec<RollbackEntry>,
+    selected: usize,
+    scope: Option<RollbackScope>,
+    user_chose_scope: bool,
+    can_conversation: bool,
+    conversation_reason: Option<String>,
+    file_preview: RollbackFilePreview,
+    fill_composer: bool,
+    provider: String,
+    scroll: gpui::ScrollHandle,
+}
+
+impl RollbackDialog {
+    fn scopes(&self) -> Vec<RollbackScope> {
+        available_scopes(self.can_conversation, matches!(self.file_preview, RollbackFilePreview::Ready { .. }))
+    }
+
+    fn executable_scope(&self) -> Option<RollbackScope> {
+        self.scope.filter(|scope| !matches!(self.file_preview, RollbackFilePreview::Loading) && self.scopes().contains(scope))
+    }
+}
+
 #[derive(Clone)]
 pub(crate) enum TranscriptRevision {
     Local(u64, u64),
@@ -942,6 +977,9 @@ impl RootView {
         Self {
             fork_dialog: None,
             fork_dialog_thread: None,
+            rollback_dialog: None,
+            rollback_dialog_thread: None,
+            rollback_preview_generation: 0,
             turn_spinner: None,
             live_durations: None,
             title: hisyocode_core::app_name().into(),
@@ -1227,6 +1265,14 @@ impl RootView {
 
     pub fn handle_key(&mut self, keystroke: &str) -> Result<(), String> {
         let normalized = keys::normalize(keystroke);
+        if let Some(dialog) = &self.rollback_dialog {
+            return match normalized.as_str() {
+                "escape" => { self.close_rollback_dialog(); self.focus_composer(); Ok(()) }
+                "up" => self.select_rollback_entry(dialog.selected.saturating_sub(1)),
+                "down" => self.select_rollback_entry((dialog.selected + 1).min(dialog.entries.len() - 1)),
+                _ => Ok(()),
+            };
+        }
         if self.fork_dialog.is_some() {
             return match normalized.as_str() {
                 "escape" => { self.fork_dialog = None; self.fork_dialog_thread = None; self.focus_composer(); Ok(()) }
@@ -1988,6 +2034,7 @@ impl RootView {
                 hisyocode_core::extra::step_archive_hours(self.refresh.frame.features.auto_archive_hours, true),
             ),
             "thread.rollback" => self.rollback_thread(),
+            "thread.rollbackChoose" => self.open_rollback_dialog(),
             "thread.export" => self.export_thread(false),
             "thread.exportMessages" => self.export_thread(true),
             "thread.fork" => self.fork_thread(),
@@ -2640,6 +2687,9 @@ impl RootView {
     }
 
     pub fn select_key(&mut self, key: &ThreadKey) {
+        if self.rollback_dialog_thread.as_ref().is_some_and(|thread| thread != key) {
+            self.close_rollback_dialog();
+        }
         if self.fork_dialog.is_some() && self.fork_dialog_thread.as_ref().is_some_and(|thread| thread != key) {
             self.fork_dialog = None;
             self.fork_dialog_thread = None;
@@ -2867,7 +2917,12 @@ impl RootView {
         self.composer.set_draft(got.text);
         self.focus = Focus::Composer;
         got.conversation?;
-        self.rollback_local_session(session, provider, Some(got.turn))
+        let scope = if session.turns.iter().any(|turn| turn.index == got.turn && turn.checkpoint.is_some()) {
+            RollbackScope::ConversationAndFiles
+        } else {
+            RollbackScope::ConversationOnly
+        };
+        self.rollback_local_session(session, provider, Some(got.turn), scope, "この発言から巻き戻しました", None)
     }
 
     fn commit_message_draft(&mut self) -> Result<(), String> {
@@ -3363,6 +3418,143 @@ impl RootView {
         Ok(())
     }
 
+    fn open_rollback_dialog(&mut self) -> Result<(), String> {
+        if self.remote_selected.is_some() || self.displaying_hermes() || self.displaying_web_plugin() {
+            return Err("ローカルの会話を選んでください".into());
+        }
+        let key = self.displayed_key().ok_or("会話を選んでください")?;
+        let session = self.list.selected_snapshot().ok_or("会話を選んでください")?;
+        if session.id.0.starts_with('@') || session.id.0.starts_with("hermes:") {
+            return Err("ローカルの会話を選んでください".into());
+        }
+        let provider = crate::session_list::runtime_name(&session.agent).to_string();
+        let caps = self.live.providers.iter().find(|row| row.id.0 == provider)
+            .map(|row| row.capabilities).unwrap_or_else(Capabilities::none);
+        let history_home = self.owned_history_target(&session).map(std::path::Path::to_owned);
+        let supervisor = self.live.supervisor_handle();
+        self.close_rollback_dialog();
+        self.rollback_dialog_thread = Some(key.clone());
+        let generation = self.rollback_preview_generation;
+        self.serial_command("rollback.history", move || {
+            let mut session = history_home.as_deref()
+                .and_then(|home| session_list::load_thread(home, &session.id.0, supervisor.as_ref()))
+                .map(Arc::new).unwrap_or(session);
+            hisyocode_core::checkpoint::load_turn_baselines(Arc::make_mut(&mut session));
+            let entries = rollback_entries(&session);
+            Ok((session, entries))
+        }, move |root, result| {
+            if !root.rollback_target_is_current(&key, generation) {
+                return Ok(());
+            }
+            let (session, entries) = result?;
+            let Some(selected) = entries.len().checked_sub(1) else {
+                root.close_rollback_dialog();
+                return Err("戻せる発言がありません".into());
+            };
+            let conversation_reason = hisyocode_core::rollback::conversation(caps, &provider).err();
+            let scroll = gpui::ScrollHandle::new();
+            scroll.scroll_to_item(selected);
+            root.rollback_dialog = Some(RollbackDialog {
+                session, entries, selected, scope: None, user_chose_scope: false,
+                can_conversation: conversation_reason.is_none(),
+                conversation_reason, file_preview: RollbackFilePreview::Loading,
+                fill_composer: false, provider, scroll,
+            });
+            root.focus = Focus::List;
+            root.load_rollback_preview()
+        })
+    }
+
+    fn close_rollback_dialog(&mut self) {
+        if self.rollback_dialog_thread.take().is_some() {
+            self.rollback_preview_generation += 1;
+        }
+        self.rollback_dialog = None;
+    }
+
+    fn rollback_target_is_current(&self, key: &ThreadKey, generation: u64) -> bool {
+        self.rollback_preview_generation == generation
+            && self.rollback_dialog_thread.as_ref() == Some(key)
+            && self.displayed_key().as_ref() == Some(key)
+    }
+
+    fn select_rollback_entry(&mut self, selected: usize) -> Result<(), String> {
+        let Some(dialog) = &mut self.rollback_dialog else { return Ok(()); };
+        if selected == dialog.selected {
+            return Ok(());
+        }
+        dialog.selected = selected;
+        dialog.scroll.scroll_to_item(selected);
+        self.load_rollback_preview()
+    }
+
+    fn load_rollback_preview(&mut self) -> Result<(), String> {
+        let Some(dialog) = &mut self.rollback_dialog else { return Ok(()); };
+        let Some(key) = self.rollback_dialog_thread.clone() else { return Ok(()); };
+        let entry = &dialog.entries[dialog.selected];
+        let turn = entry.turn;
+        self.rollback_preview_generation += 1;
+        let generation = self.rollback_preview_generation;
+        if !entry.has_checkpoint {
+            self.apply_rollback_preview(&key, generation, turn, RollbackFilePreview::Unavailable(
+                "この発言にはファイルの記録がありません".into(),
+            ));
+            return Ok(());
+        }
+        dialog.file_preview = RollbackFilePreview::Loading;
+        let session = dialog.session.clone();
+        self.serial_command("rollback.preview", move || {
+            Ok(match hisyocode_core::checkpoint::preview_restore_files(&session, turn) {
+                Ok(stats) => RollbackFilePreview::Ready { stats },
+                Err(error) => RollbackFilePreview::Unavailable(match error.as_str() {
+                    "file restore is only allowed on a worktree thread" => "ファイルを戻せるのは worktree の会話だけです".into(),
+                    "session has no cwd" => "作業フォルダがありません".into(),
+                    _ => format!("{error}（ファイルの変更を確認できませんでした）"),
+                }),
+            })
+        }, move |root, result| {
+            root.apply_rollback_preview(&key, generation, turn, result?);
+            Ok(())
+        })
+    }
+
+    fn apply_rollback_preview(&mut self, key: &ThreadKey, generation: u64, turn: u32, preview: RollbackFilePreview) {
+        if !self.rollback_target_is_current(key, generation) {
+            return;
+        }
+        let Some(dialog) = &mut self.rollback_dialog else { return; };
+        if dialog.entries[dialog.selected].turn != turn {
+            return;
+        }
+        dialog.file_preview = preview;
+        let scopes = dialog.scopes();
+        dialog.scope = if dialog.user_chose_scope {
+            dialog.scope.filter(|scope| scopes.contains(scope))
+        } else {
+            scopes.first().copied()
+        };
+    }
+
+    fn confirm_rollback_dialog(&mut self) -> Result<(), String> {
+        if self.rollback_dialog_thread != self.displayed_key() {
+            self.close_rollback_dialog();
+            return Ok(());
+        }
+        let Some(dialog) = &self.rollback_dialog else { return Ok(()); };
+        let Some(scope) = dialog.executable_scope() else { return Ok(()); };
+        let entry = &dialog.entries[dialog.selected];
+        let (session, provider, turn, draft) = (
+            (*dialog.session).clone(), dialog.provider.clone(), entry.turn, dialog.fill_composer.then(|| entry.text.clone()),
+        );
+        let message = match scope {
+            RollbackScope::ConversationAndFiles => "会話とファイルを戻しました",
+            RollbackScope::ConversationOnly => "会話を戻しました",
+            RollbackScope::FilesOnly => "ファイルを戻しました",
+        };
+        self.close_rollback_dialog();
+        self.rollback_local_session(session, provider, Some(turn), scope, message, draft)
+    }
+
     fn confirm_fork_dialog(&mut self) -> Result<(), String> {
         let dialog = self.fork_dialog.take().ok_or("フォーク先を選んでください")?;
         self.focus_composer();
@@ -3693,7 +3885,7 @@ impl RootView {
         }
         if let Some((thread, status)) = self.local_thread_state(session) {
             if !status.is_exited() {
-                return Ok(LocalSendTarget::Active(thread));
+                return Ok(self.active_send_target(thread));
             }
         }
         let session = session.ok_or("未選択")?;
@@ -3701,6 +3893,11 @@ impl RootView {
             return Err("この操作は起動中のプロバイダーにだけ送れます".into());
         }
         Ok(self.saved_send_target(session))
+    }
+
+    fn active_send_target(&self, thread: ThreadId) -> LocalSendTarget {
+        let home = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
+        LocalSendTarget::Active { thread, home }
     }
 
     fn saved_send_target(&self, session: &Session) -> LocalSendTarget {
@@ -4324,6 +4521,7 @@ impl RootView {
     }
 
     fn select_remote(&mut self, remote_id: String, thread: ThreadId) {
+        self.close_rollback_dialog();
         self.fork_dialog = None;
         self.fork_dialog_thread = None;
         if self.focus == Focus::ForkBranch { self.focus = Focus::List; }
@@ -4460,7 +4658,7 @@ impl RootView {
         let cutoff = self.cache_compact_cutoff(remote.session(&thread), input);
         self.queue_thread_remote(selected.clone(), move || {
             let input = if slash.is_some() { &draft } else { &text };
-            let compact_error = LivePanel::send_existing_input(&agent, &thread, input, &images, &options, cutoff)?;
+            let compact_error = LivePanel::send_existing_input(&agent, &thread, input, &images, &options, cutoff, None)?;
             Ok(Box::new(move |root| {
                 if let Some(key) = &selected {
                     root.thread_errors.remove(key);
@@ -6735,51 +6933,70 @@ impl RootView {
             .map(|row| row.capabilities)
             .unwrap_or_else(Capabilities::none);
         hisyocode_core::rollback::conversation(caps, &provider)?;
-        self.rollback_local_session(self.list.sessions[index].clone(), provider, None)
+        self.rollback_local_session(self.list.sessions[index].clone(), provider, None, RollbackScope::ConversationOnly, "最後のターンを巻き戻しました", None)
     }
 
-    fn rollback_local_session(&mut self, mut session: Session, provider: String, edit_turn: Option<u32>) -> Result<(), String> {
+    fn rollback_local_session(
+        &mut self, mut session: Session, provider: String, turn: Option<u32>, scope: RollbackScope,
+        message: &'static str, draft: Option<String>,
+    ) -> Result<(), String> {
         let home = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
         let session_id = Self::event_thread_id(&session);
         let permission = self.session_permission(&session);
         let key = ThreadKey::of(&session);
         let client = self.live.client();
         self.manual_command("events.rollback", move || {
-            let events = hisyocode_core::events::load(&home, &session_id)?;
-            let ids = hisyocode_core::event_replay::visible_turn_ids(&events, provider == "claude");
-            let before = match edit_turn {
-                Some(index) => hisyocode_core::edit::provider_turn(&session, index, &events),
-                None => ids.last().cloned(),
-            }.ok_or("巻き戻すターンがありません")?;
-            let pos = ids.iter().rposition(|id| id == &before).ok_or("巻き戻すターンがありません")?;
-            // Resolve the live instance when this operation reaches the head of the queue.
-            let threads = client.list()?;
-            let thread_id = match threads.iter().rev().find(|info| info.thread_id.0 == session_id
-                || info.native_session_id.as_deref() == Some(&session_id))
-            {
-                Some(info) if provider == "claude" || !info.status.is_exited() => info.thread_id.clone(),
-                _ => LivePanel::resume_session_in(client.as_ref(), &home, &session, &Default::default(), permission)?,
+            if scope != RollbackScope::FilesOnly {
+                let events = hisyocode_core::events::load(&home, &session_id)?;
+                let ids = hisyocode_core::event_replay::visible_turn_ids(&events, provider == "claude");
+                let before = match turn {
+                    Some(index) => hisyocode_core::edit::provider_turn(&session, index, &events),
+                    None => ids.last().cloned(),
+                }.ok_or("巻き戻すターンがありません")?;
+                let pos = ids.iter().rposition(|id| id == &before).ok_or("巻き戻すターンがありません")?;
+                // Resolve the live instance when this operation reaches the head of the queue.
+                let threads = client.list()?;
+                let thread_id = match threads.iter().rev().find(|info| info.thread_id.0 == session_id
+                    || info.native_session_id.as_deref() == Some(&session_id))
+                {
+                    Some(info) if provider == "claude" || !info.status.is_exited() => info.thread_id.clone(),
+                    _ => LivePanel::resume_session_in(client.as_ref(), &home, &session, &Default::default(), permission)?,
+                };
+                if provider == "claude" {
+                    // Claude's native resume operation removes one turn per call.
+                    for (done, id) in ids[pos..].iter().rev().enumerate() {
+                        client.revert(&thread_id, id).map_err(|error| if done == 0 { error } else {
+                            format!("{done} ターン巻き戻したところで止まりました: {error}")
+                        })?;
+                    }
+                } else { client.revert(&thread_id, &before)?; }
+            }
+            let restored = if scope == RollbackScope::ConversationOnly {
+                Ok(())
+            } else {
+                turn.ok_or_else(|| "戻せる発言がありません".to_string())
+                    .and_then(|index| hisyocode_core::checkpoint::restore_files(&mut session, index).map(|_| ()))
             };
-            if provider == "claude" {
-                // Claude's native resume operation removes one turn per call.
-                for (done, id) in ids[pos..].iter().rev().enumerate() {
-                    client.revert(&thread_id, id).map_err(|error| if done == 0 { error } else {
-                        format!("{done} ターン巻き戻したところで止まりました: {error}")
-                    })?;
-                }
-            } else { client.revert(&thread_id, &before)?; }
-            let restored = edit_turn.filter(|index| session.turns.iter().any(|t| t.index == *index && t.checkpoint.is_some()))
-                .map(|index| hisyocode_core::checkpoint::restore_files(&mut session, index));
-            let detail = session_list::load_thread(&home, &session_id, client.supervisor_handle().as_ref())
-                .ok_or("会話を巻き戻しました。履歴を読み直せません")?;
-            Ok((detail, restored.transpose()))
+            let detail = if scope == RollbackScope::FilesOnly {
+                None
+            } else {
+                Some(session_list::load_thread(&home, &session_id, client.supervisor_handle().as_ref())
+                    .ok_or("会話を巻き戻しました。履歴を読み直せません")?)
+            };
+            Ok((detail, restored))
         }, move |root, (detail, restored)| {
-            if let Some(index) = root.list.index_of(&key) {
+            if let Some((detail, index)) = detail.zip(root.list.index_of(&key)) {
                 root.list.sessions[index] = detail.clone();
                 root.list.set_detail(detail);
             }
-            restored.map_err(|error| format!("会話は巻き戻しました。ファイルを戻せません: {error}"))?;
-            let message = if edit_turn.is_some() { "この発言から巻き戻しました" } else { "最後のターンを巻き戻しました" };
+            restored.map_err(|error| match scope {
+                RollbackScope::FilesOnly => format!("{error}（ファイルを戻せませんでした）"),
+                _ => format!("会話は巻き戻しました。ファイルを戻せません: {error}"),
+            })?;
+            if let Some(text) = draft {
+                root.composer.set_draft(text);
+                root.focus_composer();
+            }
             root.last_rollback = Some(message.into());
             root.fill.note(message);
             root.palette.close();
@@ -10471,6 +10688,9 @@ fn project_label_path(path: &str) -> String {
 impl Render for RootView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let _span = ui_diagnostics::span("render.root");
+        if self.rollback_dialog_thread.as_ref().is_some_and(|key| self.displayed_key().as_ref() != Some(key)) {
+            self.close_rollback_dialog();
+        }
         self.persist_thread_drafts();
         window.set_paint_motion_enabled(!crate::theme::reduce_motion(cx));
         window.set_tooltip_show_delay(crate::theme::MOTION_DELAY_TOOLTIP);
@@ -10536,7 +10756,8 @@ impl Render for RootView {
         self.sync_folder_browser(cx);
         self.reset_tool_expansion_for_thread();
         let hide_hover = self.lightbox.is_some() || self.annotation.is_some() || self.settings.open || self.palette.open
-            || self.pending_confirm.is_some() || self.thread_actions_open || self.sidebar_context.is_some();
+            || self.pending_confirm.is_some() || self.rollback_dialog.is_some()
+            || self.thread_actions_open || self.sidebar_context.is_some();
         crate::theme::hide_hover_tooltips(cx, hide_hover);
         crate::theme::set_conversation_fonts(cx, &self.fill.prefs.body_font, &self.fill.prefs.code_font);
         crate::theme::set_open_triggers(cx, [
@@ -10566,7 +10787,7 @@ impl Render for RootView {
             annotation.focus(window);
         } else if let Some(lightbox) = &self.lightbox {
             lightbox.focus(window);
-        } else if std::mem::take(&mut self.settings.focus_nav) || window.focused(cx).is_none()
+        } else if std::mem::take(&mut self.settings.focus_nav) || window.focused(cx).is_none() || self.rollback_dialog.is_some()
             || (self.focus != Focus::List && self.focus != Focus::Settings && self.input_target().is_some())
         {
             focus.focus(window);
@@ -10652,7 +10873,12 @@ impl Render for RootView {
                     cx.notify();
                 }
                 let stroke = keystroke_label(&event.keystroke);
-                if this.annotation_key(&stroke, window, cx) || this.image_key(&stroke, window, cx) {
+                if this.rollback_dialog.is_some() {
+                    this.last_error = this.handle_key(&stroke).err();
+                    this.ensure_focus(cx).focus(window);
+                    cx.stop_propagation();
+                    cx.notify();
+                } else if this.annotation_key(&stroke, window, cx) || this.image_key(&stroke, window, cx) {
                     cx.stop_propagation();
                 } else if stroke == "escape" && cx.stop_active_drag(window) {
                     cx.stop_propagation();
@@ -10985,6 +11211,7 @@ impl Render for RootView {
             .child(self.render_sidebar_context(window, cx))
             .child(self.render_confirm(cx))
             .child(self.render_fork_dialog(cx))
+            .child(self.render_rollback_dialog(cx))
             .when(self.palette.open, |parent| {
                 self.palette.queue_send_action = Some(self.selected_queue_item().ok()
                     .and_then(|item| self.queue_send_plan(item).ok())
@@ -11068,6 +11295,119 @@ impl RootView {
         } else {
             div().id("fork-dialog-empty")
         }
+    }
+
+    fn render_rollback_dialog(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        use crate::ui::{ButtonVariant, button_shell};
+        use RollbackScope::*;
+        let Some(dialog) = &self.rollback_dialog else { return div().id("rollback-dialog-empty"); };
+        let theme = Theme::current();
+        let entry = &dialog.entries[dialog.selected];
+        let scopes = dialog.scopes();
+        let scope_segments = crate::ui::segment_control("rollback-scopes", theme);
+        let can_confirm = dialog.executable_scope().is_some();
+        let heading = |text: String| div().font_weight(gpui::FontWeight::SEMIBOLD).child(text);
+        let mut conversation = div().flex().flex_col().gap_1();
+        if dialog.scope == Some(FilesOnly) {
+            conversation = conversation.child("会話は残ります");
+        } else if dialog.can_conversation {
+            conversation = conversation.child(heading(format!("消える会話（{} ターン）", entry.dropped_turns)))
+                .children(entry.dropped_messages.iter().cloned().map(|text| div().child(text)));
+        }
+        if let Some(reason) = &dialog.conversation_reason {
+            conversation = conversation.child(reason.clone());
+        }
+        let mut files = div().flex().flex_col().gap_1();
+        match &dialog.file_preview {
+            RollbackFilePreview::Loading => files = files.child("変更を確認しています…"),
+            RollbackFilePreview::Unavailable(reason) => {
+                files = files.child(reason.clone());
+                if dialog.scope == Some(ConversationOnly) {
+                    files = files.child("ファイルは残ります");
+                }
+            }
+            RollbackFilePreview::Ready { .. } if dialog.scope == Some(ConversationOnly) => {
+                files = files.child("ファイルは残ります");
+            }
+            RollbackFilePreview::Ready { stats } if stats.is_empty() => {
+                files = files.child("ファイルに変更はありません");
+            }
+            RollbackFilePreview::Ready { stats } => {
+                files = files.child(heading(format!("戻る変更（{} ファイル）", stats.len()))
+                    .id("rollback-file-changes").debug_selector(|| "rollback-file-changes".into()))
+                    .children(stats.iter().map(|stat| div().child(format!(
+                        "{} (+{} -{})", stat.path.display(), stat.additions, stat.deletions,
+                    ))));
+            }
+        }
+        let close = cx.listener(|root, _: &ClickEvent, _, cx| {
+            root.close_rollback_dialog();
+            root.focus_composer();
+            cx.notify();
+        });
+
+        div().id("rollback-dialog").absolute().inset_0().p(crate::theme::SP_4).flex().items_center().justify_center()
+            .child(crate::ui::scrim("rollback-dialog-scrim-motion", theme).id("rollback-dialog-scrim")
+                .absolute().inset_0().occlude().on_click(close))
+            .child(crate::ui::modal_surface(theme).id("rollback-dialog-body").debug_selector(|| "rollback-dialog-body".into())
+                .occlude().w(crate::theme::SHEET_W)
+                .max_w_full().max_h_full().rounded(crate::theme::R_LG)
+                .on_mouse_down(gpui::MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()))
+                .child(heading("前の発言を選んで戻す".into()).text_size(crate::theme::TEXT_BASE))
+                .child(div().id("rollback-dialog-content").min_h_0().overflow_y_scroll().flex().flex_col().gap_3()
+                    .child(div().id("rollback-timeline").flex_none().max_h(px(180.)).overflow_y_scroll().track_scroll(&dialog.scroll)
+                        .flex().flex_col().gap_1()
+                        .children(dialog.entries.iter().enumerate().map(|(index, entry)| {
+                            button_shell(("rollback-entry", index), ButtonVariant::Secondary, index == dialog.selected, true, theme)
+                                .flex_none().justify_start()
+                                .child(div().flex_none().child(format!("{} ターン目", entry.turn + 1)))
+                                .child(div().min_w_0().flex_1().truncate().child(entry.summary.clone()))
+                                .when(entry.has_checkpoint, |row| row.child(div().flex_none().child("ファイル記録")))
+                                .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                                    root.last_error = root.select_rollback_entry(index).err();
+                                    cx.notify();
+                                }))
+                        })))
+                    .child(div().flex().child(scope_segments.row([
+                        (ConversationAndFiles, "rollback-conversation-files", "会話とファイル"),
+                        (ConversationOnly, "rollback-conversation", "会話だけ"),
+                        (FilesOnly, "rollback-files", "ファイルだけ"),
+                    ].into_iter().map(|(scope, id, label)| {
+                        let enabled = scopes.contains(&scope);
+                        scope_segments.item(id, label, dialog.scope == Some(scope), enabled)
+                            .debug_selector(move || id.into())
+                            .when(enabled, |button| button.on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                                if let Some(dialog) = &mut root.rollback_dialog {
+                                    dialog.scope = Some(scope);
+                                    dialog.user_chose_scope = true;
+                                }
+                                cx.notify();
+                            })))
+                    }))))
+                    .child(conversation)
+                    .child(files)
+                    .child(div().flex().items_center().gap_2()
+                        .child(crate::ui::toggle_switch("rollback-fill-composer", "選んだ発言を入力欄に戻す", dialog.fill_composer, theme)
+                            .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
+                                if let Some(dialog) = &mut root.rollback_dialog {
+                                    dialog.fill_composer = !dialog.fill_composer;
+                                }
+                                cx.notify();
+                            })))
+                        .child("選んだ発言を入力欄に戻す")))
+                .child(div().flex().justify_end().gap_2()
+                    .child(button_shell("rollback-cancel", ButtonVariant::Secondary, false, true, theme)
+                        .child("キャンセル").on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
+                            root.close_rollback_dialog();
+                            root.focus_composer();
+                            cx.notify();
+                        })))
+                    .child(button_shell("rollback-confirm", ButtonVariant::Danger, false, can_confirm, theme)
+                        .debug_selector(|| "rollback-confirm".into()).child("戻す")
+                        .when(can_confirm, |button| button.on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
+                            root.last_error = root.confirm_rollback_dialog().err();
+                            cx.notify();
+                        }))))))
     }
 
     fn render_confirm(&self, cx: &mut Context<Self>) -> impl IntoElement {

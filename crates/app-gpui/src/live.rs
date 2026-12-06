@@ -3,7 +3,7 @@
 //! メソッド形は server の `agent.*` RPC に合わせる。
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -15,7 +15,7 @@ use hisyocode_core::agent::{parse_slash, PromptPart, SlashOp,
     CodexAdapter, EventWindow, FakeAdapter, GrokAdapter, FakeScript, OpenCodeAdapter, ProviderId, ProviderInfo,
     McpServerStatus, SessionStatus, StartParams, Supervisor, ThreadId, ThreadInfo, TurnOutcome, UsageState,
 };
-use hisyocode_core::session::PermissionMode;
+use hisyocode_core::session::{PermissionMode, SessionId};
 use hisyocode_core::session::{ContextWindow, TokenUsage};
 
 fn wait_for_cache_compaction(
@@ -661,6 +661,7 @@ impl LivePanel {
         images: &[PathBuf],
         options: &hisyocode_core::agent::TurnOptions,
         idle_cutoff_ms: Option<u64>,
+        history_home: Option<&Path>,
     ) -> Result<Option<String>, String> {
         let compact_error = if let Some(cutoff) = idle_cutoff_ms {
             let started = Instant::now();
@@ -674,6 +675,9 @@ impl LivePanel {
         } else {
             None
         };
+        if let Some(home) = history_home.filter(|_| parse_slash(text).is_none()) {
+            Self::save_next_turn_baseline(client, home, thread_id);
+        }
         match Self::send_input_with_options(client, thread_id, text, images, options) {
             Ok(()) => Ok(compact_error),
             Err(error) => Err(match compact_error {
@@ -681,6 +685,20 @@ impl LivePanel {
                 None => error,
             }),
         }
+    }
+
+    fn save_next_turn_baseline(client: &dyn AgentClient, home: &Path, thread: &ThreadId) {
+        let Some(supervisor) = client.supervisor_handle() else { return };
+        if supervisor.status(thread) != Some(SessionStatus::Idle) {
+            return;
+        }
+        let Some((_, params, _)) = supervisor.start_meta(thread) else { return };
+        hisyocode_core::checkpoint::save_for_turn_if_worktree(
+            &params.cwd, &params.location, &SessionId(thread.0.clone()), || {
+                let session = hisyocode_core::event_replay::replay_with_supervisor(home, &thread.0, Some(&supervisor))?;
+                Ok(session.turns.last().map_or(0, |turn| turn.index.saturating_add(1)))
+            },
+        );
     }
 
     pub(crate) fn prompt_parts(text: &str, images: &[PathBuf]) -> Vec<PromptPart> {

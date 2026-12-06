@@ -2540,6 +2540,9 @@ impl RootView {
                         .map_err(|error| (error.to_string(), None))?;
                     request.started = true;
                 }
+                hisyocode_core::checkpoint::save_for_turn_if_worktree(
+                    &request.params.cwd, &request.params.location, &hisyocode_core::session::SessionId(id.0.clone()), || Ok(0),
+                );
                 LivePanel::send_input_with_options(client.as_ref(), &id, &text, &images, &options).map_err(|error| (error, None))
             })();
             hisyocode_core::dlog::kv("agent.fresh.launch", &[

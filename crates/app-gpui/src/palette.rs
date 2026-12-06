@@ -367,6 +367,7 @@ pub fn commands() -> &'static [(&'static str, &'static str)] {
         ("thread.forkWorktree", "新しい worktree でフォーク"),
         ("thread.forkChoose", "作業場所を選んでフォーク"),
         ("thread.rollback", "会話を巻き戻す"),
+        ("thread.rollbackChoose", "前の発言を選んで戻す"),
         ("thread.compact", "会話を圧縮する"),
         ("features.toggleAutoCompact", "コンテキスト使用率で自動圧縮を切り替え"),
         ("features.setCompactThreshold", "圧縮を始める使用率を設定"),

@@ -12,6 +12,80 @@ pub struct EditFromHere {
     pub conversation: Result<(), String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RollbackScope {
+    ConversationAndFiles,
+    ConversationOnly,
+    FilesOnly,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RollbackEntry {
+    pub turn: u32,
+    pub text: String,
+    pub summary: String,
+    pub dropped_turns: usize,
+    pub dropped_messages: Vec<String>,
+    pub has_checkpoint: bool,
+}
+
+pub fn rollback_entries(session: &Session) -> Vec<RollbackEntry> {
+    const MAX_MESSAGES: usize = 6;
+    let mut turns: Vec<_> = session.turns.iter().collect();
+    turns.sort_by_key(|turn| turn.index);
+    let mut messages = std::collections::VecDeque::with_capacity(MAX_MESSAGES);
+    let mut entries = Vec::new();
+    for (i, turn) in turns.into_iter().rev().enumerate() {
+        let mut user = None;
+        for item in turn.items.iter().rev() {
+            let (speaker, text) = match item {
+                TurnItem::UserMessage { text } if !text.trim().is_empty() => {
+                    user = Some(text);
+                    ("自分", text)
+                }
+                TurnItem::AssistantMessage { text } if !text.trim().is_empty() => ("AI", text),
+                _ => continue,
+            };
+            if messages.len() == MAX_MESSAGES {
+                messages.pop_back();
+            }
+            messages.push_front(format!("{speaker}: {}", rollback_summary(text)));
+        }
+        if let Some(text) = user {
+            entries.push(RollbackEntry {
+                turn: turn.index,
+                text: text.clone(),
+                summary: rollback_summary(text),
+                dropped_turns: i + 1,
+                dropped_messages: messages.iter().cloned().collect(),
+                has_checkpoint: turn.checkpoint.is_some(),
+            });
+        }
+    }
+    entries.reverse();
+    entries
+}
+
+fn rollback_summary(text: &str) -> String {
+    const MAX_CHARS: usize = 64;
+    let mut chars = text.split_whitespace().flat_map(|word| " ".chars().chain(word.chars())).skip(1);
+    let mut summary: String = chars.by_ref().take(MAX_CHARS).collect();
+    if chars.next().is_some() {
+        summary.push('…');
+    }
+    summary
+}
+
+pub fn available_scopes(can_conversation: bool, can_files: bool) -> Vec<RollbackScope> {
+    use RollbackScope::*;
+    match (can_conversation, can_files) {
+        (true, true) => vec![ConversationAndFiles, ConversationOnly, FilesOnly],
+        (true, false) => vec![ConversationOnly],
+        (false, true) => vec![FilesOnly],
+        (false, false) => Vec::new(),
+    }
+}
+
 /// `turn` のユーザー発話を取り出す。無ければそのターンより前の最後の発話。
 pub fn user_text(session: &Session, turn: u32) -> Result<(u32, String), String> {
     let mut last = None;
@@ -127,6 +201,45 @@ mod tests {
             started_at: None,
             updated_at: None,
         }
+    }
+
+    #[test]
+    fn rollback_entries_summarize_the_selected_turn_and_following_messages() {
+        let text = format!("  相談\n{}  ", "続".repeat(70));
+        let mut session = session_with(&text);
+        session.turns[0].items.push(TurnItem::AssistantMessage { text: "最初の返答".into() });
+        session.turns[1].items.insert(0, TurnItem::UserMessage { text: " \n ".into() });
+        let mut last = session.turns[0].clone();
+        last.index = 5;
+        last.checkpoint = Some(crate::session::CheckpointRef { git_ref: "ref".into(), commit: "commit".into() });
+        last.items = vec![TurnItem::UserMessage { text: "  次の話\nです ".into() }];
+        last.items.extend((0..8).map(|i| TurnItem::AssistantMessage { text: format!("返答 {i}") }));
+        session.turns.push(last);
+
+        let entries = rollback_entries(&session);
+        let summary = format!("相談 {}…", "続".repeat(61));
+        assert_eq!(entries, [
+            RollbackEntry {
+                turn: 0, text, summary: summary.clone(), dropped_turns: 3, has_checkpoint: false,
+                dropped_messages: [format!("自分: {summary}"), "AI: 最初の返答".into(), "AI: ok".into(),
+                    "自分: 次の話 です".into(), "AI: 返答 0".into(), "AI: 返答 1".into()].to_vec(),
+            },
+            RollbackEntry {
+                turn: 5, text: "  次の話\nです ".into(), summary: "次の話 です".into(), dropped_turns: 1,
+                has_checkpoint: true,
+                dropped_messages: std::iter::once("自分: 次の話 です".into())
+                    .chain((0..5).map(|i| format!("AI: 返答 {i}"))).collect(),
+            },
+        ]);
+    }
+
+    #[test]
+    fn rollback_available_scopes_cover_all_capabilities() {
+        use RollbackScope::*;
+        assert_eq!(available_scopes(true, true), [ConversationAndFiles, ConversationOnly, FilesOnly]);
+        assert_eq!(available_scopes(true, false), [ConversationOnly]);
+        assert_eq!(available_scopes(false, true), [FilesOnly]);
+        assert!(available_scopes(false, false).is_empty());
     }
 
     #[test]

@@ -2326,7 +2326,7 @@ impl RootView {
                     item.clone()
                 };
                 let target = match target {
-                    QueueTarget::Running(thread) | QueueTarget::Idle(Some(thread)) => Ok(LocalSendTarget::Active(thread)),
+                    QueueTarget::Running(thread) | QueueTarget::Idle(Some(thread)) => Ok(self.active_send_target(thread)),
                     QueueTarget::Idle(None) => self.local_send_target(&item.text),
                     QueueTarget::SavedAutoResume(index) => Ok(self.saved_send_target(&self.list.sessions[index])),
                 };
