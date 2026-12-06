@@ -261,7 +261,7 @@ impl RootView {
             return self.plugins.selected.as_ref().filter(|id| self.can_show_webview(id))
                 .map(|id| Visible::Web(id.clone()));
         }
-        self.displayed_key().map(Visible::Thread)
+        self.displayed_key().map(|key| Visible::Thread(self.provider_switch.store.resolve_anchor(&key)))
     }
 
     pub(super) fn sync_unread_visibility(&mut self, window: &Window) {
@@ -310,12 +310,20 @@ impl RootView {
         initial: bool,
         cx: &App,
     ) {
+        self.ensure_provider_switch_home();
         let visible = match self.visible_unread_item() {
             Some(Visible::Thread(key)) => Some(key),
             _ => None,
         };
         let mut notices = Vec::new();
         for (key, activity, title) in changes {
+            let anchor = self.provider_switch.store.resolve_anchor(&key);
+            let title = if anchor != key {
+                self.sidebar_session(&anchor).map_or(title, |session| self.presented_title(session).to_owned())
+            } else {
+                title
+            };
+            let key = anchor;
             let seen = visible.as_ref() == Some(&key);
             let previous = self.unread.threads.0.get(&key).and_then(|read| read.observed);
             let is_new = !self.unread.threads.0.contains_key(&key);
@@ -398,13 +406,15 @@ impl RootView {
     }
 
     pub(super) fn mark_thread_unread(&mut self, key: &ThreadKey, unread: bool) {
-        self.unread.mark(key, unread);
+        let anchor = self.provider_switch.store.resolve_anchor(key);
+        self.unread.mark(&anchor, unread);
         self.save_unread();
     }
 
     pub(super) fn mark_all_read(&mut self, keys: &[ThreadKey]) {
         for key in keys {
-            self.unread.mark(key, false);
+            let anchor = self.provider_switch.store.resolve_anchor(key);
+            self.unread.mark(&anchor, false);
         }
         self.save_unread();
     }

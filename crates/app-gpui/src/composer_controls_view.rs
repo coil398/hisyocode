@@ -667,7 +667,7 @@ impl RootView {
         };
         let active = self.composer_provider();
         let active_model = self.current_model_id();
-        let show_switch = self.new_composer() || self.live_model_options_supported();
+        let show_switch = self.new_composer() || self.live_model_options_supported() || self.can_switch_provider();
         let highlight = self.picker.highlight;
         let jump_labels: BTreeMap<_, _> = (1..=9)
             .filter_map(|index| {
@@ -1062,7 +1062,8 @@ impl RootView {
         let selected = row.model.effort_or_default(chosen.as_deref());
         let selected_ultracode = self.chosen_ultracode();
         let levels = &row.model.efforts;
-        let can_edit = self.new_composer() || self.live_model_options_supported();
+        let can_edit = self.new_composer() || self.live_model_options_supported()
+            || (self.can_switch_provider() && self.composer_provider().as_ref() != Some(&row.provider));
         div()
             .id("model-picker-effort")
             .w(px(146.))

@@ -316,6 +316,7 @@ impl SidebarIndex {
                     request.group(&key, Some(session), &location, None),
                 );
             }
+            let status = request.filter.switch_status(&key).unwrap_or(status);
             own.insert(key, status);
         }
         let insert_at = sections
@@ -420,6 +421,7 @@ impl SidebarIndex {
             Sidebar::section_label(ARCHIVE_SECTION).into(),
             local.archived,
         ));
+        crate::sidebar::hide_provider_segments(&request.filter.switch_hidden, &mut sections, &mut parents, &mut children);
         let filtered = request.filter.is_active().then(|| {
             let (mut sections, mut parents, mut children) = (sections.clone(), parents.clone(), children.clone());
             apply_filter(request, sessions, remotes, &statuses, &mut sections, &mut parents, &mut children);
@@ -681,8 +683,10 @@ impl RootView {
                 threads,
             });
         }
-        let sessions: Vec<_> = self.list.sessions.iter()
-            .filter(|session| !self.list.is_opened_external(&ThreadKey::of(session))).cloned().collect();
+        let sessions: Vec<_> = self.list.sessions.iter().filter(|session| {
+            let key = ThreadKey::of(session);
+            !self.list.is_opened_external(&key) && !self.sidebar_filter.switch_hidden.contains(&key)
+        }).cloned().collect();
         let projects = &self.refresh.frame.projects;
         let mut seen = BTreeSet::new();
         let launch = sessions.iter().filter(|session| {
@@ -857,6 +861,56 @@ mod phone_tests {
 
     const CHAT: &str = "codex/h-main";
     const NOW: u64 = 1_800_000_000_000;
+
+    #[gpui::test]
+    fn provider_switch_unread_and_phone_rows_belong_to_the_anchor(cx: &mut gpui::TestAppContext) {
+        use hisyocode_core::notify::{Activity, Kind};
+        use hisyocode_core::provider_switch::{SwitchChain, SwitchSegment};
+
+        let home = tempfile::tempdir().unwrap();
+        let anchor = super::super::tests::session("switch-anchor", "会話", TurnStatus::Completed);
+        let mut continuation = super::super::tests::session("switch-tail", "続き", TurnStatus::Completed);
+        continuation.agent = AgentKind::Claude;
+        let key = ThreadKey::of(&anchor);
+        let hidden = ThreadKey::of(&continuation);
+        let mut root = RootView::with_sessions(vec![anchor, continuation]);
+        root.term_base = Some(home.path().to_owned());
+        root.refresh.frame.features.notify = false;
+        root.list.select(0);
+        root.ensure_provider_switch_home();
+        root.provider_switch.store.chains.insert(key.clone(), SwitchChain {
+            anchor: key.clone(),
+            segments: [(&key, "codex"), (&hidden, "claude")].into_iter().map(|(key, provider)| {
+                SwitchSegment { key: key.clone(), provider: provider.into(), model: None, started_at: None }
+            }).collect(),
+            pending: None,
+        });
+        root.sync_provider_switch(None);
+        let (view, cx) = cx.add_window_view(move |_, _| root);
+        let completed = |seq| (hidden.clone(), Some(Activity { at: NOW, seq, kind: Kind::Completed }), "続き".into());
+        cx.deactivate_window();
+        view.update(cx, |root, cx| {
+            root.observe_thread_activity([completed(1)], false, cx);
+            assert!(root.unread.thread(&key));
+            assert!(!root.unread.thread(&hidden));
+            let index = root.compute_sidebar_index();
+            assert_eq!(index.unread(&root.unread).total, 1);
+            assert!(index.layout.0.iter().all(|(_, _, keys)| !keys.contains(&hidden)));
+            let phone = root.phone_sidebar_snapshot(&index);
+            assert!(!phone.sessions.iter().any(|session| ThreadKey::of(session) == hidden));
+            let rows = phone.sections.iter().flat_map(|section| &section.threads).collect::<Vec<_>>();
+            assert!(rows.iter().any(|row| row.key == key && row.unread));
+            assert!(rows.iter().all(|row| row.key != hidden));
+        });
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        cx.update(|window, cx| view.update(cx, |root, _| root.sync_unread_visibility(window)));
+        view.update(cx, |root, cx| {
+            root.observe_thread_activity([completed(2)], false, cx);
+            assert!(!root.unread.thread(&key));
+            assert_eq!(root.compute_sidebar_index().unread(&root.unread).total, 0);
+        });
+    }
 
     struct TestBackend {
         home: PathBuf,

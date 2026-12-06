@@ -384,6 +384,7 @@ pub fn commands() -> &'static [(&'static str, &'static str)] {
         ("git.login", "Git ホストへログイン"),
         ("thread.export", "会話を書き出す"),
         ("thread.exportMessages", "発言だけ書き出す"),
+        ("thread.switchProvider", "別の AI に替える"),
         ("thread.fork", "会話をフォーク"),
         ("thread.forkWorktree", "新しい worktree でフォーク"),
         ("thread.forkChoose", "作業場所を選んでフォーク"),

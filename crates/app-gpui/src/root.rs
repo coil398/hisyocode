@@ -96,6 +96,13 @@ struct AcceptedPrompt {
 const DUPLICATE_QUEUE_WINDOW: Duration = Duration::from_secs(3);
 
 enum LocalSendTarget {
+    SwitchProvider {
+        anchor: ThreadKey,
+        pending: Box<hisyocode_core::provider_switch::PendingSwitch>,
+        handoff_prompt: String,
+        params: Box<StartParams>,
+        finished: provider_switch_ui::SwitchAcknowledgements,
+    },
     Active { thread: ThreadId, home: std::path::PathBuf, folders: CheckpointFolders },
     Saved {
         home: std::path::PathBuf,
@@ -111,6 +118,8 @@ impl LocalSendTarget {
         idle_cutoff_ms: Option<u64>, reason: &str,
     ) -> Result<(ThreadId, Option<String>), String> {
         let (thread, home, options, folders) = match self {
+            Self::SwitchProvider { anchor, pending, handoff_prompt, params, finished } =>
+                return provider_switch_ui::send_provider_switch(client, anchor, *pending, &handoff_prompt, *params, finished, text, images, options),
             Self::Active { thread, home, folders } => (thread, home, options, folders),
             Self::Saved { home, session, permission, folders } => {
                 let result = LivePanel::resume_session_in(client, &home, &session, &options, permission);
@@ -270,6 +279,8 @@ fn log_queue_send(item: &QueueItem, result: &str) {
 pub(crate) mod refresh;
 #[path = "root_regions.rs"]
 mod root_regions;
+#[path = "provider_switch_ui.rs"]
+pub(crate) mod provider_switch_ui;
 use root_regions::WindowRegions;
 #[path = "sidebar_index.rs"]
 mod sidebar_index;
@@ -625,6 +636,7 @@ enum WorktreeCheck {
 }
 
 pub struct RootView {
+    provider_switch: provider_switch_ui::ProviderSwitchUi,
     fork_dialog: Option<ForkDialog>,
     fork_dialog_thread: Option<ThreadKey>,
     rollback_dialog: Option<RollbackDialog>,
@@ -1074,6 +1086,7 @@ impl RootView {
             composer.send_mode = "steer".into();
         }
         Self {
+            provider_switch: Default::default(),
             fork_dialog: None,
             fork_dialog_thread: None,
             rollback_dialog: None,
@@ -1367,6 +1380,13 @@ impl RootView {
 
     pub fn handle_key(&mut self, keystroke: &str) -> Result<(), String> {
         let normalized = keys::normalize(keystroke);
+        if self.provider_switch.dialog.is_some() {
+            return match normalized.as_str() {
+                "escape" => { self.close_provider_switch_dialog(); Ok(()) }
+                "enter" => self.confirm_provider_switch(),
+                _ => Ok(()),
+            };
+        }
         if let Some(dialog) = &self.rollback_dialog {
             return match normalized.as_str() {
                 "escape" => { self.close_rollback_dialog(); self.focus_composer(); Ok(()) }
@@ -2161,6 +2181,7 @@ impl RootView {
             "thread.exportMessages" => self.export_thread(true),
             "thread.fork" => self.fork_thread(),
             "thread.forkWorktree" => self.fork_thread_with_options(Some(thread_actions::ForkWorktreeOptions::default())),
+            "thread.switchProvider" => self.open_provider_switch_picker(),
             "thread.forkChoose" => self.open_fork_dialog(),
             "thread.compact" => self.compact_thread(),
             "thread.goalPause" => self.change_thread_goal(GoalAction::Pause, None),
@@ -2598,7 +2619,7 @@ impl RootView {
     }
 
     fn local_approval_thread(&self) -> Option<ThreadId> {
-        self.list.selected_session().and_then(|session| self.live.find_thread(&session.id.0))
+        self.list.selected_session().and_then(|session| self.live.find_thread(self.active_switch_thread_id(session)))
     }
 
     fn local_approvals(&self) -> impl Iterator<Item = &(ThreadId, ApprovalRequest)> {
@@ -2847,6 +2868,11 @@ impl RootView {
     }
 
     pub fn select_key(&mut self, key: &ThreadKey) {
+        let anchor = self.provider_switch.store.resolve_anchor(key);
+        let key = &anchor;
+        if self.displayed_key().as_ref() != Some(key) && self.provider_switch.dialog.is_some() {
+            self.close_provider_switch_dialog();
+        }
         if self.rollback_dialog_thread.as_ref().is_some_and(|thread| thread != key) {
             self.close_rollback_dialog();
         }
@@ -3020,6 +3046,7 @@ impl RootView {
             });
         }
         if let Some(session) = self.list.selected.and_then(|index| self.list.sessions.get(index)) {
+            let session = self.active_switch_session(session);
             let home = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
             let permission = self.session_permission(session);
             let session = session.clone();
@@ -3043,7 +3070,7 @@ impl RootView {
 
     fn select_local_control_target(&mut self) -> Result<(), String> {
         if let Some(session) = self.list.selected_session() {
-            let id = self.live.find_thread(&session.id.0).ok_or("このスレッドはアプリから操作できません")?;
+            let id = self.live.find_thread(self.active_switch_thread_id(session)).ok_or("このスレッドはアプリから操作できません")?;
             self.live.selected_thread = self.live.threads.iter().position(|thread| thread.thread_id == id);
         }
         self.live.selected_thread().map(|_| ()).ok_or_else(|| "未選択".into())
@@ -3851,12 +3878,13 @@ impl RootView {
         if self.showing_external_thread() {
             return Err("この会話には送信できません".into());
         }
-        if let Some(key) = self.selected_key().filter(|key| self.fresh_launch_failed(key)) {
+        if let Some(key) = self.selected_key().filter(|key| self.fresh_launch_failed(key) && self.pending_provider_switch().is_none()) {
             return self.retry_local_fresh(key, open_new);
         }
         self.composer.message()?;
         let images = self.composer_images()?;
         let draft = self.composer.draft.clone();
+        let switching = self.pending_provider_switch().is_some() && parse_slash(&draft).is_none();
         if let Some(action) = GoalAction::from_slash(&draft).filter(|_| self.goal_thread().is_some()) {
             return self.send_goal_action(action, open_new);
         }
@@ -3865,11 +3893,14 @@ impl RootView {
         let waiting = self.selected_key().is_some_and(|key| {
             self.refresh.reconnecting.contains_key(&key) || self.fresh_launch_waiting(&key)
         });
-        if waiting || (self.composer.send_mode == "queue" && self.is_selected_busy()) {
+        let busy = self.is_selected_busy();
+        if waiting || ((switching || self.composer.send_mode == "queue") && busy) {
             if !self.enqueue_draft(&text, images)? {
                 return Ok(());
             }
-        } else if self.composer.send_mode == "steer" && self.is_selected_busy() {
+        } else if switching {
+            return self.schedule_local_send(text, images, false, None);
+        } else if self.composer.send_mode == "steer" && busy {
             return self.steer_composer(text, images, open_new);
         } else if self.desktop_services {
             return self.schedule_local_send(text, images, open_new, None);
@@ -3937,7 +3968,8 @@ impl RootView {
         }
         let key = self.selected_key().ok_or("未選択")?;
         let target = self.local_send_target(&text)?;
-        let cutoff = self.cache_compact_cutoff(self.list.selected_session(), &text);
+        let session = self.list.selected_session().map(|session| self.active_switch_session(session));
+        let cutoff = self.cache_compact_cutoff(session, &text);
         if self.thread_send_pending(&key) {
             return Err("送信中".into());
         }
@@ -3998,6 +4030,7 @@ impl RootView {
                 return;
             }
         };
+        let switched = self.finish_provider_switch(&key);
         // 送れたので、このスレッドの前の失敗は消す。
         self.thread_errors.remove(&key);
         self.recent_sent_prompts.insert(key, accepted);
@@ -4010,7 +4043,7 @@ impl RootView {
         if let Some(error) = compact_error.filter(|_| selected) {
             self.fill.note(error);
         }
-        if selected && send.open_new && self.composer.draft.is_empty() && self.composer.attachments.is_empty() {
+        if selected && send.open_new && !switched && self.composer.draft.is_empty() && self.composer.attachments.is_empty() {
             if let Err(error) = self.open_new_thread() {
                 self.fill.announce(hisyocode_core::announce::error(&error));
                 self.last_error = Some(error);
@@ -4031,7 +4064,8 @@ impl RootView {
         }
         let mut options = self.composer_turn_options();
         let target = self.local_send_target(text)?;
-        let cutoff = if self.is_selected_busy() { None } else { self.cache_compact_cutoff(self.list.selected_session(), text) };
+        let session = self.list.selected_session().map(|session| self.active_switch_session(session));
+        let cutoff = if self.is_selected_busy() { None } else { self.cache_compact_cutoff(session, text) };
         let key = self.selected_key();
         let pending = key.as_ref().and_then(|key| self.show_pending_prompt(key, text, images, reveal));
         options.send_id = key.as_ref().and_then(|key| self.track_pending_send(key, pending));
@@ -4045,6 +4079,7 @@ impl RootView {
             self.fill.note(error);
         }
         if let Some(key) = key {
+            self.finish_provider_switch(&key);
             self.thread_errors.remove(&key);
             self.recent_sent_prompts.insert(key, AcceptedPrompt { text: text.into(), at: Instant::now() });
         }
@@ -4072,18 +4107,23 @@ impl RootView {
     }
 
     fn local_send_target(&self, text: &str) -> Result<LocalSendTarget, String> {
-        if self.selected_key().is_some_and(|key| self.refresh.reconnecting.contains_key(&key)) {
-            return Err("再接続中".into());
-        }
         let session = self.list.selected_session();
         if let Some(session) = session {
             if threads::is_deleted(self.sidebar.store.threads.get(&ThreadKey::of(session))) {
                 return Err("このスレッドは削除されています".into());
             }
         }
+        if let Some(session) = session {
+            if let Some(pending) = self.pending_provider_switch().filter(|_| parse_slash(text).is_none()) {
+                return self.provider_switch_target(session, pending);
+            }
+        }
+        if self.selected_key().is_some_and(|key| self.refresh.reconnecting.contains_key(&key)) {
+            return Err("再接続中".into());
+        }
         if let Some((thread, status)) = self.local_thread_state(session) {
             if !status.is_exited() {
-                return Ok(self.active_send_target(&session.map_or_else(|| ThreadKey(thread.0.clone()), ThreadKey::of), thread));
+                return Ok(self.active_send_target(&session.map_or_else(|| ThreadKey(thread.0.clone()), |session| self.active_switch_key(&ThreadKey::of(session)).clone()), thread));
             }
         }
         let session = session.ok_or("未選択")?;
@@ -4101,6 +4141,7 @@ impl RootView {
     }
 
     fn saved_send_target(&self, session: &Session) -> LocalSendTarget {
+        let session = self.active_switch_session(session);
         let home = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
         let permission = self.session_permission(session);
         let folders = session.cwd.as_deref()
@@ -4111,23 +4152,25 @@ impl RootView {
     }
 
     pub(crate) fn resume_owned_session(&mut self, session: &Session) -> Result<ThreadId, String> {
+        let anchor = self.provider_switch.store.resolve_anchor(&ThreadKey::of(session));
+        let session = self.active_switch_session(session).clone();
         let home = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
-        let permission = self.session_permission(session);
-        let options = self.thread_turn_options(&ThreadKey::of(session));
-        self.live.resume_session_with_options(&home, session, &options, permission)
+        let permission = self.session_permission(&session);
+        let options = self.thread_turn_options(&anchor);
+        self.live.resume_session_with_options(&home, &session, &options, permission)
     }
 
     fn local_thread_state(&self, session: Option<&Session>) -> Option<(ThreadId, SessionStatus)> {
         let supervisor = self.live.supervisor_handle();
         if let (Some(supervisor), Some(session)) = (&supervisor, session) {
-            let thread = ThreadId(session.id.0.clone());
+            let thread = ThreadId(self.active_switch_thread_id(session).to_owned());
             if let Some(status) = supervisor.status(&thread) {
                 return Some((thread, status));
             }
         }
         let current = session.map_or_else(
             || self.live.selected_thread(),
-            |session| self.live.thread_info(&session.id.0),
+            |session| self.live.thread_info(self.active_switch_thread_id(session)),
         )?;
         let status = match supervisor {
             Some(supervisor) => supervisor.status(&current.thread_id)?,
@@ -4144,7 +4187,7 @@ impl RootView {
         if let Some((_, status)) = self.local_thread_state(session) {
             return queue_thread_busy(status);
         }
-        let Some(session) = session else {
+        let Some(session) = session.map(|session| self.active_switch_session(session)) else {
             return false;
         };
         if !session.pending_approvals.is_empty() {
@@ -4340,6 +4383,9 @@ impl RootView {
         if !self.is_selected_busy() {
             return Ok((QueueSendAction::Send, None));
         }
+        if self.pending_provider_switch_for(key).is_some() && parse_slash(&item.text).is_none() {
+            return Ok((QueueSendAction::Wait, None));
+        }
         let thread = self.selected_owned_thread().ok_or("このスレッドはアプリから操作できません")?;
         if item.text.starts_with('/') {
             return Err("作業中はこの操作をすぐ送れません");
@@ -4482,6 +4528,7 @@ impl RootView {
         }
         match result {
             Ok(delivery @ (QueueDelivery::Sent(_) | QueueDelivery::Steered)) => {
+                self.finish_provider_switch(&item.thread);
                 self.thread_errors.remove(&item.thread);
                 self.recent_sent_prompts.insert(item.thread, AcceptedPrompt { text: item.text, at: Instant::now() });
                 if let QueueDelivery::Sent(Some(error)) = delivery {
@@ -5225,7 +5272,7 @@ impl RootView {
             return remote.panel.thread_info(id.as_str());
         }
         match self.list.selected_session() {
-            Some(session) => self.live.thread_info(&session.id.0),
+            Some(session) => self.live.thread_info(self.active_switch_thread_id(session)),
             None => self.live.selected_thread(),
         }
     }
@@ -5773,8 +5820,8 @@ impl RootView {
                         self.sidebar_scroll.scroll_to_item(item_index);
                     }
                     item_index += 1;
-                    let status = statuses.get(key);
-                    let subtitle = self.sidebar_thread_subtitle(key, self.sidebar_session(key), status);
+                    let status = self.sidebar_filter.switch_status(key).unwrap_or_else(|| statuses.get(key));
+                    let subtitle = self.sidebar_thread_subtitle(self.active_switch_key(key), self.sidebar_session(self.active_switch_key(key)), status);
                     let row_height = row_heights[usize::from(!subtitle.is_empty())];
                     let spec = SidebarThreadRow {
                         key: key.clone(), depth: *depth, kid_count: *kid_count, open: *open,
@@ -5942,8 +5989,9 @@ impl RootView {
     fn render_sidebar_thread(&self, spec: &SidebarThreadRow, theme: Theme, height: gpui::Pixels, opacity: f32, cx: &mut Context<Self>) -> gpui::AnyElement {
         let SidebarThreadRow { key, depth, kid_count, unread_children, open, selected, archived,
             status, subtitle } = spec;
-        let (selected, archived, status) = (*selected, *archived, *status);
+        let (selected, archived, status) = (*selected, *archived, self.sidebar_filter.switch_status(key).unwrap_or(*status));
         let session = self.sidebar_session(key);
+        let active = session.map(|session| self.active_switch_session(session));
         let unread = self.unread.thread(key);
         let pinned = self.sidebar.store.threads.get(key).is_some_and(|meta| meta.pin.is_some());
         let title = session.map(|session| self.presented_title(session)).unwrap_or_else(|| {
@@ -5995,7 +6043,7 @@ impl RootView {
         let trailing = match status {
             RowStatus::Running => {
                 let shimmer = opacity == 1. && self.can_paint_over_main_view() && !crate::theme::reduce_motion(cx);
-                let elapsed = session.and_then(session_list::active_turn_start).map(|at| {
+                let elapsed = active.and_then(session_list::active_turn_start).map(|at| {
                     live_duration::label_with_highlight(
                         self.visible_live_durations().filter(|_| opacity == 1.), at, live_duration::Format::Clock,
                         Some((theme.fg[1], theme.fg[0])),
@@ -6011,7 +6059,7 @@ impl RootView {
                     .child(label).into_any_element())
             }
             RowStatus::Attention(_) => Some(session_list::sidebar_attention(status, theme).into_any_element()),
-            RowStatus::Completed => session.and_then(session_list::sidebar_completed_at).map(|at|
+            RowStatus::Completed => active.and_then(session_list::sidebar_completed_at).map(|at|
                 crate::theme::single_line(hisyocode_core::session::relative_time(at, self.sidebar.now_ms))
                     .text_color(rgb(theme.fg[2]))
                     .debug_selector(|| format!("thread-completed-{}", key.0))
@@ -6049,9 +6097,9 @@ impl RootView {
                             .debug_selector(|| format!("thread-unread-{}", key.0)))))
                     .child(div().size(px(14.)).flex_shrink_0()
                         .debug_selector(|| format!("thread-provider-logo-{}", key.0))
-                        .children(session.and_then(|session| crate::ui::provider_logo(
-                            session_list::runtime_name(&session.agent), px(14.),
-                        ))))
+                        .children(self.sidebar_filter.switch_provider(key)
+                            .or_else(|| session.map(|session| session.agent.runtime_name()))
+                            .and_then(|provider| crate::ui::provider_logo(provider, px(14.)))))
                     .child(match rename_input {
                         Some(input) => input,
                         None => crate::theme::single_line(title.clone()).flex_1()
@@ -7526,7 +7574,7 @@ impl RootView {
             });
         }
         let session = self.list.selected_session().ok_or_else(|| "未選択".to_string())?;
-        let session_id = session.id.0.clone();
+        let session_id = self.active_switch_thread_id(session).to_owned();
         let Some(thread_id) = self.live.find_thread(&session_id) else {
             return Err("起動中のセッションだけで圧縮できます".into());
         };
@@ -8377,8 +8425,10 @@ impl RootView {
     }
 
     fn sidebar_layout(&self) -> SidebarLayout {
-        self.sidebar_layout_cache.as_ref().filter(|_| self.desktop_services)
-            .map_or_else(|| self.compute_sidebar_index().layout, |index| index.layout.clone())
+        let mut layout = self.sidebar_layout_cache.as_ref().filter(|_| self.desktop_services)
+            .map_or_else(|| self.compute_sidebar_index().layout, |index| index.layout.clone());
+        self.sidebar_filter.hide_provider_segments(&mut layout);
+        layout
     }
 
     fn section_open(&self, name: &str) -> bool {
@@ -8487,15 +8537,17 @@ impl RootView {
     }
 
     pub(crate) fn local_row_status(&self, session: &Session) -> RowStatus {
-        let stored = session_list::row_status(session);
-        let Some(thread) = self.live.thread_info(&session.id.0).filter(|thread| !thread.status.is_exited()) else {
-            if self.resources.stopped.contains_key(&session.id.0) {
+        let active = self.active_switch_session(session);
+        let stored = session_list::row_status(active);
+        let id = self.active_switch_thread_id(session);
+        let Some(thread) = self.live.thread_info(id).filter(|thread| !thread.status.is_exited()) else {
+            if self.resources.stopped.contains_key(id) {
                 return RowStatus::Attention(session_list::AttentionReason::Stopped);
             }
             return stored;
         };
         if thread.status == hisyocode_core::agent::SessionStatus::Idle
-            && matches!(session_list::last_turn_status(session), TurnStatus::Failed(_))
+            && matches!(session_list::last_turn_status(active), TurnStatus::Failed(_))
         {
             stored
         } else {
@@ -8726,7 +8778,7 @@ impl RootView {
         if let Some((remote, thread)) = self.selected_remote() {
             return remote.session(thread);
         }
-        self.list.selected_session()
+        self.provider_switch_transcript().map(|(session, _)| session.as_ref()).or_else(|| self.list.selected_session())
     }
 
     pub(crate) fn transcript_target(&self) -> Option<(ThreadKey, TranscriptRevision)> {
@@ -8736,6 +8788,8 @@ impl RootView {
             TranscriptRevision::Hermes(self.hermes.transcript_revision)
         } else if let Some((remote, thread)) = self.selected_remote() {
             TranscriptRevision::Snapshot(Arc::downgrade(&remote.session_ref(thread)?))
+        } else if let Some((session, _)) = self.provider_switch_transcript() {
+            TranscriptRevision::Snapshot(Arc::downgrade(session))
         } else {
             self.list.selected_session()?;
             self.list.selected_detail().map_or(
@@ -8752,7 +8806,7 @@ impl RootView {
         } else if let Some((remote, thread)) = self.selected_remote() {
             remote.session_ref(thread)
         } else {
-            self.list.selected_snapshot()
+            self.provider_switch_transcript().map(|(session, _)| session.clone()).or_else(|| self.list.selected_snapshot())
         }
     }
 
@@ -8794,14 +8848,14 @@ impl RootView {
         let hit = self.transcript_hit();
         let query = (self.find.open && !self.find.query.trim().is_empty())
             .then_some(self.find.query.as_str());
-        let key = ThreadKey::of(session);
+        let key = self.displayed_key().unwrap_or_else(|| ThreadKey::of(session));
         let pending = local.then(|| self.pending_prompts.get(&key))
             .flatten().map_or(&[][..], Vec::as_slice);
         let auto_resume = self.auto_resume_banner(&key, session).map(|entry| (entry, self.sidebar.now_ms));
         session_list::render_rows(
             session, rows, local, self.expand_all_tools, hit, query,
             &self.expanded_tools, &self.expanded_reasoning, &self.markdown_cache, pending, self.visible_live_durations(),
-            self.transcript_plan(session), Some((&self.transcript_entrances, self.detail_list_key.is_some())), find_scroll, auto_resume, cx,
+            self.transcript_plan(session), Some((&self.transcript_entrances, self.detail_list_key.is_some())), find_scroll, auto_resume, self.provider_switch_transcript().map(|(_, attributions)| attributions), cx,
         ).into_any_element()
     }
 
@@ -8817,10 +8871,11 @@ impl RootView {
         let Some(session) = self.transcript_session() else {
             return Vec::new();
         };
-        let thread_key = ThreadKey::of(session);
+        let thread_key = self.displayed_key().unwrap_or_else(|| ThreadKey::of(session));
         let auto_resume = self.auto_resume_banner(&thread_key, session);
         let cache = self.markdown_cache.borrow();
         let stubs = self.history_stubs();
+        let attributions = self.provider_switch_transcript().map(|(_, attributions)| attributions);
         let finding =
             self.find.open && !self.find.query.trim().is_empty();
         rows.iter()
@@ -8839,6 +8894,11 @@ impl RootView {
                         (hit == Some(key)).hash(&mut hasher);
                         finding.hash(&mut hasher);
                         self.expanded_tools.contains(&key).hash(&mut hasher);
+                        if let Some(attribution) = attributions.and_then(|turns| turns.get(*turn_index))
+                            .filter(|_| session_list::first_assistant_message(turn, *item_index))
+                        {
+                            (&attribution.provider, &attribution.model).hash(&mut hasher);
+                        }
                         match &turn.items[*item_index] {
                             TurnItem::UserMessage { text }
                             | TurnItem::AssistantMessage { text } => {
@@ -9017,11 +9077,13 @@ impl RootView {
             let plan = self.transcript_plan(session);
             let logs = self.selected_work_logs();
             plan.and_then(|plan| plan.default_rows(self.expand_all_tools, hit, logs)).unwrap_or_else(|| {
-                Arc::new(session_list::windowed_rows(session, self.expand_all_tools, hit, logs, self.history_stubs(), plan))
+                Arc::new(session_list::windowed_rows(session, self.expand_all_tools, hit, logs, self.provider_switch_transcript().is_none().then(|| self.history_stubs()).flatten(), plan))
             })
         });
+        let composed = self.provider_switch_transcript().map(|(session, _)| session.clone());
         if let Some((session, prompts)) = self.list.selected_session()
             .filter(|session| self.remote_selected.is_none() && key.as_ref() == Some(&ThreadKey::of(session)))
+            .map(|session| composed.as_deref().unwrap_or(session))
             .and_then(|session| self.pending_prompts.get_mut(key.as_ref()?).map(|prompts| (session, prompts)))
         {
             pending_prompt::reconcile_prompts(session, prompts, Arc::make_mut(&mut rows));
@@ -10547,6 +10609,7 @@ impl RootView {
     fn render_composer_notices(&self, width: gpui::Pixels, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::current();
         crate::ui::animated_height("composer-notice-height", width, div().flex().flex_col().min_w_0()
+            .children(self.provider_switch_banner(theme, cx))
             .when_some(self.sidebar.visible_toast(), |parent, toast| {
                 let revision = toast.revision;
                 let body = crate::ui::toast("undo-toast", theme)
@@ -11330,6 +11393,7 @@ fn project_label_path(path: &str) -> String {
 impl Render for RootView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let _span = ui_diagnostics::span("render.root");
+        self.sync_provider_switch(Some(cx));
         if self.rollback_dialog_thread.as_ref().is_some_and(|key| self.displayed_key().as_ref() != Some(key)) {
             self.close_rollback_dialog();
         }
@@ -11519,7 +11583,7 @@ impl Render for RootView {
                     cx.notify();
                 }
                 let stroke = keystroke_label(&event.keystroke);
-                if this.rollback_dialog.is_some() {
+                if this.rollback_dialog.is_some() || this.provider_switch.dialog.is_some() {
                     this.last_error = this.handle_key(&stroke).err();
                     this.ensure_focus(cx).focus(window);
                     cx.stop_propagation();
@@ -11858,6 +11922,7 @@ impl Render for RootView {
             .child(self.render_sidebar_context(window, cx))
             .child(self.render_confirm(cx))
             .child(self.render_fork_dialog(cx))
+            .children(self.render_provider_switch_dialog(cx))
             .child(self.render_rollback_dialog(cx))
             .when(self.palette.open, |parent| {
                 self.palette.queue_send_action = Some(self.selected_queue_item().ok()
@@ -12422,8 +12487,11 @@ fn start_refresh_tick(window: &mut Window, cx: &mut Context<RootView>) {
                     cx.notify();
                 }
                 root.drive_thread_titles(cx);
-                root.reconnect_selected_acp(cx);
+                if !root.reconnect_switched_selection() {
+                    root.reconnect_selected_acp(cx);
+                }
                 root.refresh_detail(cx);
+                root.sync_provider_switch(Some(cx));
                 if root.finish_thread_controls() {
                     cx.notify();
                 }

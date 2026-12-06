@@ -2255,7 +2255,7 @@ impl RootView {
         }
     }
 
-    fn queue_target(&self, item: &QueueItem) -> Result<QueueTarget, &'static str> {
+    fn queue_target(&self, item: &QueueItem) -> Result<(QueueTarget, Option<LocalSendTarget>), &'static str> {
         let key = &item.thread;
         if self.queue.auto_resume.get(key).is_some_and(|entry| self.sidebar.now_ms < entry.resume_at_ms())
             && self.queue_send_now_item.get(key) != Some(&item.id)
@@ -2285,16 +2285,30 @@ impl RootView {
             return Err("thread_control");
         }
         let selected = self.queue_key().as_ref() == Some(key);
-        match live {
-            Some((id, status)) if queue_thread_busy(status) => Ok(QueueTarget::Running(id)),
-            Some((id, SessionStatus::Idle)) => Ok(QueueTarget::Idle(Some(id))),
-            None if selected && self.is_selected_busy() => Err("history_busy"),
-            None | Some((_, SessionStatus::Exited { .. })) if self.auto_resume_queue_head.get(key) == Some(&item.id) => {
-                Ok(QueueTarget::SavedAutoResume(index))
+        if let Some(pending) = self.pending_provider_switch_for(key).filter(|_| parse_slash(&item.text).is_none()) {
+            let active = self.active_switch_session(session);
+            let busy = live.as_ref().map_or_else(
+                || !active.pending_approvals.is_empty()
+                    || matches!(session_list::last_turn_status(active), TurnStatus::Running | TurnStatus::WaitingApproval),
+                |(_, status)| matches!(status, SessionStatus::Running | SessionStatus::WaitingApproval),
+            );
+            if busy {
+                return Err("switch_waiting_for_idle");
             }
-            _ if !selected => Err("disconnected_unselected"),
-            _ => Ok(QueueTarget::Idle(None)),
+            let target = self.provider_switch_target(session, pending).map_err(|_| "switch_target_unavailable")?;
+            return Ok((QueueTarget::Idle(None), Some(target)));
         }
+        let target = match live {
+            Some((id, status)) if queue_thread_busy(status) => QueueTarget::Running(id),
+            Some((id, SessionStatus::Idle)) => QueueTarget::Idle(Some(id)),
+            None if selected && self.is_selected_busy() => return Err("history_busy"),
+            None | Some((_, SessionStatus::Exited { .. })) if self.auto_resume_queue_head.get(key) == Some(&item.id) => {
+                QueueTarget::SavedAutoResume(index)
+            }
+            _ if !selected => return Err("disconnected_unselected"),
+            _ => QueueTarget::Idle(None),
+        };
+        Ok((target, None))
     }
 
     pub(super) fn try_start_queue_send(&mut self, key: &ThreadKey) -> Result<bool, String> {
@@ -2307,7 +2321,7 @@ impl RootView {
         };
         let target = self.live.supervisor_handle().ok_or("supervisor_missing")
             .and_then(|supervisor| self.queue_target(&item).map(|target| (supervisor, target)));
-        let (supervisor, target) = match target {
+        let (supervisor, (target, switch_target)) = match target {
             Ok(target) => {
                 self.refresh.queue_flush_skips.remove(key);
                 target
@@ -2340,11 +2354,13 @@ impl RootView {
                 } else {
                     item.clone()
                 };
-                let target = match target {
-                    QueueTarget::Running(thread) | QueueTarget::Idle(Some(thread)) => Ok(self.active_send_target(key, thread)),
+                let target = switch_target.map_or_else(|| match target {
+                    QueueTarget::Running(thread) | QueueTarget::Idle(Some(thread)) => {
+                        Ok(self.active_send_target(self.active_switch_key(key), thread))
+                    }
                     QueueTarget::Idle(None) => self.local_send_target(&item.text),
                     QueueTarget::SavedAutoResume(index) => Ok(self.saved_send_target(&self.list.sessions[index])),
-                };
+                }, Ok);
                 let pending = self.show_pending_prompt(key, &item.text, &item.images, item.front);
                 let job = target.and_then(|target| {
                     let client = self.live.client();
@@ -2355,6 +2371,7 @@ impl RootView {
                     } else {
                         self.list.index_of(key).and_then(|index| self.list.sessions.get(index))
                     };
+                    let session = session.map(|session| self.active_switch_session(session));
                     let cutoff = if running { None } else { self.cache_compact_cutoff(session, &item.text) };
                     let (text, images) = (item.text.clone(), item.images.clone());
                     ThreadJob::spawn("queue.send", move || {

@@ -29,6 +29,8 @@ pub fn suggest(session: &Session) -> Option<String> {
 }
 
 pub fn from_prompt(text: &str) -> Option<String> {
+    let text = crate::plan_doc::strip_planning_prompt(text);
+    let text = crate::provider_switch::strip_handoff_prompt(&text);
     let collapsed: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if collapsed.is_empty() {
         return None;
@@ -502,6 +504,14 @@ fn title_edge(ch: char) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn provider_switch_titles_strip_full_handoff_and_plan_wrappers() {
+        let handoff = crate::provider_switch::wrap_handoff_prompt(&"a".repeat(16 * 1024), "続けてください");
+        let planned = crate::plan_doc::wrap_planning_prompt(&handoff);
+        assert_eq!(super::from_prompt(&handoff).as_deref(), Some("続けてください"));
+        assert_eq!(super::from_prompt(&planned).as_deref(), Some("続けてください"));
+    }
+
     use super::*;
 
     #[test]

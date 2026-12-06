@@ -122,13 +122,17 @@ impl RootView {
         for remote in &mut self.remotes {
             keys.extend(remote.panel.take_resolved_exit_plans().iter().map(|id| remote.key(id)));
         }
-        let changed = !keys.is_empty();
+        if keys.is_empty() {
+            return false;
+        }
+        self.ensure_provider_switch_home();
         for key in keys {
-            if let Err(error) = self.set_thread_plan_mode(&key, false) {
-                let _ = self.thread_failed(Some(key), error);
+            let anchor = self.provider_switch.store.resolve_anchor(&key);
+            if let Err(error) = self.set_thread_plan_mode(&anchor, false) {
+                let _ = self.thread_failed(Some(anchor), error);
             }
         }
-        changed
+        true
     }
 
     pub(super) fn sync_plan_panel(&mut self) {
@@ -319,13 +323,17 @@ impl RootView {
         };
         if !self.desktop_services {
             run()?;
+            self.finish_provider_switch(&key);
             self.live.refresh();
             return self.set_thread_plan_mode(&key, false);
         }
         self.local_jobs.push(("plan.start", Box::new(move || {
             let result = run();
             Ok(Box::new(move |root| {
-                result.and_then(|()| root.set_thread_plan_mode(&key, false))
+                result.and_then(|()| {
+                    root.finish_provider_switch(&key);
+                    root.set_thread_plan_mode(&key, false)
+                })
                     .or_else(|error| root.thread_failed(Some(key), error))
             }))
         })));

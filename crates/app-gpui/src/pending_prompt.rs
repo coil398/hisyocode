@@ -32,7 +32,7 @@ impl RootView {
         }
         let selected = self.displayed_key().as_ref() == Some(key);
         let session = if selected {
-            self.list.selected_session()
+            self.transcript_session()
         } else {
             self.list
                 .index_of(key)
@@ -42,9 +42,12 @@ impl RootView {
             .turns
             .last()
             .map_or((0, 0), |turn| (turn.index, turn.items.len()));
+        let claude = self.pending_provider_switch_for(key).map_or(
+            self.active_switch_session(session).agent == hisyocode_core::session::AgentKind::Claude,
+            |pending| pending.provider == "claude",
+        );
         let id = self.next_pending_prompt;
         self.next_pending_prompt += 1;
-        let claude = session.agent == hisyocode_core::session::AgentKind::Claude;
         let text = if text.trim().is_empty() {
             String::new()
         } else {

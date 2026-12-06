@@ -97,6 +97,9 @@ impl RootView {
             } else {
                 ("thread.settle", "完了にする")
             });
+            if self.list.index_of(key).is_some() && !self.list.is_opened_external(key) {
+                menu.primary.push(("thread.switchProvider", "別の AI に替える"));
+            }
             menu.primary.push(("thread.fork", "会話をフォーク"));
             menu.primary.push(("thread.forkWorktree", "新しい worktree でフォーク"));
             if self.marked.len() > 1 && self.marked.contains(key) {
@@ -170,7 +173,7 @@ impl RootView {
     /// 公式 CLI で再開できる会話か。他の PC の会話は含めない。
     pub(super) fn resumable(&self, key: &ThreadKey) -> bool {
         !key.0.starts_with('@')
-            && self.sidebar_session(key).is_some_and(|session| {
+            && self.sidebar_session(self.active_switch_key(key)).is_some_and(|session| {
                 hisyocode_core::thread_details::resume_command(
                     session.agent.runtime_name(), "", None, ShellSyntax::Posix, &EnvEdit::default(),
                 ).is_some()
@@ -180,7 +183,7 @@ impl RootView {
     /// 公式 CLI で会話を再開するコマンド。`shell` の書式で、アカウントごとの環境変数を付ける。
     /// `shell` がなければ、新しい端末の既定のシェルに合わせる。
     pub(super) fn resume_command(&self, key: &ThreadKey, with_cwd: bool, shell: Option<&ShellChoice>) -> Result<String, String> {
-        let session = self.sidebar_session(key).filter(|_| self.resumable(key)).ok_or("この AI は CLI で再開できません")?;
+        let session = self.sidebar_session(self.active_switch_key(key)).filter(|_| self.resumable(key)).ok_or("この AI は CLI で再開できません")?;
         let home = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
         let runtime = session.agent.runtime_name();
         let (syntax, location) = match shell {
@@ -218,7 +221,7 @@ impl RootView {
         let preferred = hisyocode_core::terminal::default_shell(
             &self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir),
         );
-        let session = self.sidebar_session(key).ok_or("会話を選んでください")?;
+        let session = self.sidebar_session(self.active_switch_key(key)).ok_or("会話を選んでください")?;
         let cwd = session.cwd.as_deref().ok_or("作業フォルダがありません")?;
         let project = Self::local_project(cwd, self.live.session_location(session))?;
         let shell = project.shell_with(preferred.as_deref())?;
@@ -1788,7 +1791,7 @@ mod tests {
         let choices = root.thread_menu_items(&target);
         assert_eq!(choices.primary.iter().map(|item| item.0).collect::<Vec<_>>(), [
             "thread.markUnread", "thread.mute", "thread.rename", "thread.retitle", "thread.addLabel", "thread.pin", "thread.archive",
-            "thread.settle", "thread.fork", "thread.forkWorktree", "thread.rollback", "thread.rollbackChoose", "thread.delete",
+            "thread.settle", "thread.switchProvider", "thread.fork", "thread.forkWorktree", "thread.rollback", "thread.rollbackChoose", "thread.delete",
         ]);
         root.run_thread_menu_action(&target, "thread.markUnread").unwrap();
         assert!(root.unread.thread(&target));

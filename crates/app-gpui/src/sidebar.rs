@@ -971,3 +971,22 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 }
+
+pub(crate) fn hide_provider_segments(
+    hidden: &std::collections::BTreeSet<ThreadKey>,
+    sections: &mut [(String, String, Vec<ThreadKey>)],
+    parents: &mut std::collections::BTreeMap<ThreadKey, ThreadKey>,
+    children: &mut std::collections::BTreeMap<ThreadKey, Vec<ThreadKey>>,
+) {
+    if hidden.is_empty() {
+        return;
+    }
+    for (_, _, keys) in sections {
+        keys.retain(|key| !hidden.contains(key));
+    }
+    parents.retain(|key, parent| !hidden.contains(key) && !hidden.contains(parent));
+    children.retain(|key, keys| {
+        keys.retain(|child| !hidden.contains(child));
+        !hidden.contains(key) && !keys.is_empty()
+    });
+}

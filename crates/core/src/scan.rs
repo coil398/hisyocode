@@ -7194,6 +7194,7 @@ fn strip_wrapper(raw: &str) -> String {
     for (open, close) in [
         ("<environment_context>", "</environment_context>"),
         ("<hisyocode_plan_mode>", "</hisyocode_plan_mode>"),
+        ("<hisyocode_handoff>", "</hisyocode_handoff>"),
         ("<skills_instructions>", "</skills_instructions>"),
         ("<permissions instructions>", "</permissions instructions>"),
         ("<permissions_instructions>", "</permissions_instructions>"),
@@ -9858,6 +9859,13 @@ mod tests {
         assert_eq!(urlencoding_decode("a%20b"), "a b");
         // user_query の閉じタグが先に来る壊れた入力でも落ちない
         let _ = strip_wrapper("</user_query>先に来る<user_query>中身");
+    }
+
+    #[test]
+    fn provider_switch_scan_strips_handoff_after_other_wrappers() {
+        let wrapped = crate::provider_switch::wrap_handoff_prompt("渡した履歴", "ユーザーの続き");
+        let planned = crate::plan_doc::wrap_planning_prompt(&wrapped);
+        assert_eq!(strip_wrapper(&planned), "ユーザーの続き");
     }
 
     #[test]

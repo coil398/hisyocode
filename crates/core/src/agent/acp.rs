@@ -1002,21 +1002,7 @@ impl AcpLive {
             let _ = self.events.send(AgentEvent::TurnStarted { turn_id: turn_id.clone() });
             turn_id
         };
-        let text = blocks.iter()
-            .filter(|block| block.get("type").and_then(Value::as_str) == Some("text"))
-            .filter_map(|block| block.get("text").and_then(Value::as_str))
-            .collect::<Vec<_>>().join("\n");
-        if !text.is_empty() {
-            let _ = self.events.send(AgentEvent::Item {
-                turn_id,
-                item_id: format!("prompt-{request}"),
-                phase: ItemPhase::Completed,
-                kind: ItemKind::UserMessage,
-                text: bound(&text, ITEM_TEXT_MAX_BYTES),
-                exit_code: None,
-                outcome: None,
-            });
-        }
+        emit_user_prompt(&self.events, &turn_id, blocks, format!("prompt-{request}"));
         if !is_steer {
             let _ = self.events.send(AgentEvent::Status { status: RunStatus::Running });
         }
@@ -1159,7 +1145,8 @@ fn emit_user_prompt(events: &Sender<AgentEvent>, turn_id: &str, blocks: &[Value]
     if !text.is_empty() {
         let _ = events.send(AgentEvent::Item {
             turn_id: turn_id.to_owned(), item_id, phase: ItemPhase::Completed,
-            kind: ItemKind::UserMessage, text: bound(&text, ITEM_TEXT_MAX_BYTES),
+            kind: ItemKind::UserMessage,
+            text: bound(&crate::provider_switch::strip_handoff_prompt(&text), ITEM_TEXT_MAX_BYTES),
             exit_code: None, outcome: None,
         });
     }
@@ -2064,6 +2051,28 @@ mod tests {
             fixed_args: Vec::new(),
             args: no_extra,
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn provider_switch_acp_records_only_the_user_text_and_sends_full_history() {
+        let home = tempfile::tempdir().unwrap();
+        let log = home.path().join("acp.jsonl");
+        let (tx, rx) = mpsc::channel();
+        let live = start_live_for_test(
+            launch_mock(false, Some(&log)), sample_start("/tmp/example"), "/tmp/example".into(), test_profile(false), tx,
+        ).unwrap();
+        let prompt = crate::provider_switch::wrap_handoff_prompt(&"a".repeat(16 * 1024), "続けてください");
+        live.send(&prompt).unwrap();
+        let event = recv_until(&rx, Duration::from_secs(5), |event| {
+            matches!(event, AgentEvent::Item { kind: ItemKind::UserMessage, .. })
+        });
+        assert!(matches!(event, AgentEvent::Item { text, .. } if text == "続けてください"));
+        recv_until(&rx, Duration::from_secs(5), |event| matches!(event, AgentEvent::Approval { .. }));
+        let sent = fs::read_to_string(log).unwrap().lines().map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .find(|row| row["method"] == "session/prompt").unwrap();
+        assert_eq!(sent["params"]["prompt"][0]["text"], prompt);
+        live.stop().unwrap();
     }
 
     #[test]

@@ -438,6 +438,11 @@ fn turn_parts(turn_index: usize, turn: &Turn) -> impl Iterator<Item = Transcript
     })
 }
 
+pub(super) fn first_assistant_message(turn: &Turn, index: usize) -> bool {
+    matches!(turn.items[index], TurnItem::AssistantMessage { .. })
+        && !turn.items[..index].iter().any(|item| matches!(item, TurnItem::AssistantMessage { .. }))
+}
+
 pub(crate) fn render_rows(
     session: &Session,
     rows: &[TranscriptRow],
@@ -454,6 +459,7 @@ pub(crate) fn render_rows(
     entrances: Option<(&BTreeMap<TranscriptAppearance, std::time::Instant>, bool)>,
     find_scroll: Option<gpui::ScrollHandle>,
     auto_resume: Option<(&AutoResume, u64)>,
+    turn_attributions: Option<&[hisyocode_core::provider_switch::TurnAttribution]>,
     cx: &mut Context<crate::root::RootView>,
 ) -> gpui::Div {
     let theme = crate::theme::Theme::current();
@@ -487,7 +493,13 @@ pub(crate) fn render_rows(
                     }
                     _ => (None, None),
                 };
-                append_turn_item(div(), turn.index, index, item, attachments.as_deref().unwrap_or_default(),
+                let attribution = turn_attributions.and_then(|attributions| attributions.get(*turn_index))
+                    .filter(|_| first_assistant_message(turn, index));
+                let row = div().when_some(attribution, |row, attribution| row.child(
+                    crate::root::provider_switch_ui::provider_badge(&attribution.provider, attribution.model.as_deref(), theme)
+                        .debug_selector(|| "turn-provider-badge".into()),
+                ));
+                append_turn_item(row, turn.index, index, item, attachments.as_deref().unwrap_or_default(),
                     theme, find_hit == Some(key), find_query, expanded, interrupted_message_index(turn) == Some(index),
                     session, &markdown, document.as_deref(), false, turn.status.is_active(),
                     auto_resume.filter(|_| *turn_index + 1 == session.turns.len()), cx)

@@ -1,6 +1,6 @@
 //! サイドバーの絞り込み・並び順・行の名前変更。
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use gpui::{div, prelude::*, ClickEvent, Context, Corner, SharedString, Window};
 use hisyocode_core::session::Session;
@@ -50,6 +50,8 @@ pub(crate) struct SidebarFilter {
     pub status: Option<FilterStatus>,
     pub label: Option<String>,
     pub unread_only: bool,
+    pub(super) switch_hidden: BTreeSet<ThreadKey>,
+    pub(super) switch_rows: BTreeMap<ThreadKey, (String, RowStatus)>,
 }
 
 /// スレッドのキーから、所属する PC を返す。ローカルは `local`。
@@ -59,6 +61,10 @@ pub(crate) fn host_of(key: &ThreadKey) -> &str {
 
 impl SidebarFilter {
     pub fn is_active(&self) -> bool {
+        !self.switch_hidden.is_empty() || self.has_filters()
+    }
+
+    fn has_filters(&self) -> bool {
         !self.text.trim().is_empty()
             || self.project.is_some()
             || self.agent.is_some()
@@ -68,7 +74,23 @@ impl SidebarFilter {
             || self.unread_only
     }
 
+    pub(super) fn hide_provider_segments(&self, layout: &mut super::SidebarLayout) {
+        crate::sidebar::hide_provider_segments(&self.switch_hidden, &mut layout.0, &mut layout.1, &mut layout.2);
+    }
+
+    pub(super) fn switch_status(&self, key: &ThreadKey) -> Option<RowStatus> {
+        self.switch_rows.get(key).map(|(_, status)| *status)
+    }
+
+    pub(super) fn switch_provider(&self, key: &ThreadKey) -> Option<&str> {
+        self.switch_rows.get(key).map(|(provider, _)| provider.as_str())
+    }
+
     pub fn matches(&self, key: &ThreadKey, session: Option<&Session>, meta: Option<&ThreadMeta>, status: RowStatus) -> bool {
+        if self.switch_hidden.contains(key) {
+            return false;
+        }
+        let status = self.switch_status(key).unwrap_or(status);
         if self.host.as_deref().is_some_and(|host| host != host_of(key)) {
             return false;
         }
@@ -82,7 +104,7 @@ impl SidebarFilter {
         if self.project.as_deref().is_some_and(|wanted| project.as_deref() != Some(wanted)) {
             return false;
         }
-        let agent = session.map(|session| session_list::runtime_name(&session.agent));
+        let agent = self.switch_provider(key).or_else(|| session.map(|session| session.agent.runtime_name()));
         if self.agent.as_deref().is_some_and(|wanted| agent != Some(wanted)) {
             return false;
         }
@@ -118,7 +140,11 @@ impl RootView {
     }
 
     pub(crate) fn clear_sidebar_filter(&mut self) {
-        self.sidebar_filter = SidebarFilter::default();
+        self.sidebar_filter = SidebarFilter {
+            switch_hidden: std::mem::take(&mut self.sidebar_filter.switch_hidden),
+            switch_rows: std::mem::take(&mut self.sidebar_filter.switch_rows),
+            ..SidebarFilter::default()
+        };
         self.sidebar_menu = None;
     }
 
@@ -138,12 +164,13 @@ impl RootView {
             hosts.insert(host_of(key).to_owned());
             if let Some(session) = session {
                 choices.projects.insert(hisyocode_core::threads::project_label(session));
-                choices.agents.insert(session_list::runtime_name(&session.agent).to_owned());
+                choices.agents.insert(self.sidebar_filter.switch_provider(key).unwrap_or_else(|| session.agent.runtime_name()).to_owned());
             }
         };
         for session in &self.list.sessions {
             let key = ThreadKey::of(session);
-            if !hisyocode_core::threads::is_deleted(self.sidebar.store.threads.get(&key)) {
+            if !self.sidebar_filter.switch_hidden.contains(&key)
+                && !hisyocode_core::threads::is_deleted(self.sidebar.store.threads.get(&key)) {
                 note(&key, Some(session));
             }
         }
@@ -244,7 +271,7 @@ impl RootView {
 
     pub(crate) fn render_sidebar_toolbar(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let filter = &self.sidebar_filter;
-        let active = filter.is_active();
+        let active = filter.has_filters();
         let menu = self.sidebar_menu;
         let focused = self.focus == Focus::SidebarFilter;
         let choices = (menu == Some(SidebarMenu::Filter)).then(|| self.sidebar_filter_choices());

@@ -31,6 +31,7 @@ pub mod project_files;
 pub mod project_git;
 pub mod feedback;
 pub mod handoff;
+pub mod provider_switch;
 pub mod issues;
 pub mod keybindings;
 pub mod markdown;

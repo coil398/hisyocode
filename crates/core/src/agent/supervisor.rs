@@ -1619,6 +1619,17 @@ mod tests {
     }
 
     #[test]
+    fn provider_switch_supervisor_records_only_the_user_title() {
+        let (_, supervisor) = boot(FakeScript::new("native-switch-title"));
+        let id = supervisor.start(&provider(), params()).unwrap();
+        let prompt = crate::provider_switch::wrap_handoff_prompt(&"a".repeat(16 * 1024), "続けてください");
+        let prompt = crate::plan_doc::wrap_planning_prompt(&prompt);
+        supervisor.send(&id, &prompt).unwrap();
+        let thread = supervisor.list().into_iter().find(|thread| thread.thread_id == id).unwrap();
+        assert_eq!(thread.prompt_title.as_deref(), Some("続けてください"));
+    }
+
+    #[test]
     fn start_send_events_are_gap_free() {
         let mut script = FakeScript::new("native-1");
         script.rules.push(FakeRule {

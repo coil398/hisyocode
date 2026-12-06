@@ -705,13 +705,18 @@ impl RootView {
                 .map(|thread| (thread.provider.clone(), thread.location.clone()));
         }
         if let Some(session) = self.list.selected_session() {
-            if let Some(thread) = self.live.thread_info(&session.id.0) {
+            let location = self.live.session_location(self.active_switch_session(session));
+            if let Some(pending) = self.pending_provider_switch() {
+                return Some((ProviderId(pending.provider.clone()), location));
+            }
+            if let Some(thread) = self.live.thread_info(self.active_switch_thread_id(session)) {
                 return Some((thread.provider.clone(), thread.location.clone()));
             }
-            return Some((
-                ProviderId(session_list::runtime_name(&session.agent).into()),
-                self.live.session_location(session),
-            ));
+            let key = ThreadKey::of(session);
+            let provider = self.provider_switch.store.active_segment(&key)
+                .filter(|segment| segment.key != key)
+                .map_or_else(|| session.agent.runtime_name().to_owned(), |segment| segment.provider.clone());
+            return Some((ProviderId(provider), location));
         }
         self.live
             .selected_thread()
@@ -740,7 +745,7 @@ impl RootView {
     fn composer_provider_tabs(&self) -> Vec<ProviderTab> {
         let remote = self.composer_remote();
         let panel = remote.map_or(&self.live, |remote| &remote.panel);
-        let lock = (!self.new_composer())
+        let lock = (!self.new_composer() && !self.can_switch_provider())
             .then(|| self.thread_provider_location())
             .flatten()
             .map(|(provider, _)| provider);
@@ -824,11 +829,11 @@ impl RootView {
     pub(crate) fn composer_supports_images(&self) -> bool {
         if self.displaying_hermes() || self.displaying_web_plugin() { return false; }
         let panel = self.composer_remote().map_or(&self.live, |remote| &remote.panel);
-        if !self.new_composer() {
+        if !self.new_composer() && self.pending_provider_switch().is_none() {
             let thread = if let Some((_, id)) = self.selected_remote() {
                 panel.thread_info(id.as_str())
             } else if let Some(session) = self.list.selected_session() {
-                panel.thread_info(&session.id.0)
+                panel.thread_info(self.active_switch_thread_id(session))
             } else {
                 panel.selected_thread()
             };
@@ -865,14 +870,17 @@ impl RootView {
 
     /// スレッドに送るときのオプション。承認方法はスレッドに保存した値を使う。
     pub(super) fn thread_turn_options(&self, key: &ThreadKey) -> TurnOptions {
+        let plan_mode = self.plan_mode_for_thread(key)
+            .or_else(|| self.turn_options.get(key).and_then(|options| options.plan_mode));
+        let key = self.active_switch_key(key);
         let mut options = self.turn_options.get(key).cloned().unwrap_or_default();
-        options.plan_mode = self.plan_mode_for_thread(key).or(options.plan_mode);
+        options.plan_mode = plan_mode;
         if let Some(meta) = self.sidebar.store.threads.get(key) {
             if !self.turn_options.contains_key(key) {
                 options.model = meta.model_override.clone();
                 options.effort = meta.effort.clone();
             }
-            if self.sidebar_session(key).is_some_and(|s| s.agent.runtime_name() == "codex") {
+            if key.0.starts_with("codex/") || self.sidebar_session(key).is_some_and(|s| s.agent.runtime_name() == "codex") {
                 options.service_tier = meta.service_tier;
             }
             options.ultracode = options.ultracode.or(meta.ultracode);
@@ -897,15 +905,24 @@ impl RootView {
         if self.new_composer() {
             return self.composer.model.clone();
         }
+        if let Some(pending) = self.pending_provider_switch() {
+            return pending.model.clone();
+        }
         self.composer_turn_options().model.or_else(|| {
             if let Some((remote, thread)) = self.selected_remote() {
                 return remote
                     .session(thread)
                     .and_then(|session| session.model.model.clone());
             }
-            self.list
-                .selected_session()
-                .and_then(|session| session.model.model.clone())
+            let session = self.list.selected_session()?;
+            let active = self.active_switch_session(session);
+            if std::ptr::eq(active, session) {
+                let key = ThreadKey::of(session);
+                if let Some(segment) = self.provider_switch.store.active_segment(&key).filter(|segment| segment.key != key) {
+                    return segment.model.clone();
+                }
+            }
+            active.model.model.clone()
         })
     }
 
@@ -938,6 +955,9 @@ impl RootView {
         if self.new_composer() {
             return self.composer.effort.as_ref().map(reasoning_effort_id);
         }
+        if let Some(pending) = self.pending_provider_switch() {
+            return pending.effort.clone();
+        }
         let options = self.composer_turn_options();
         options.effort.or_else(|| {
             if options.model.is_some() {
@@ -945,7 +965,7 @@ impl RootView {
             }
             let session = match self.selected_remote() {
                 Some((remote, id)) => remote.session(id),
-                None => self.list.selected_session(),
+                None => self.list.selected_session().map(|session| self.active_switch_session(session)),
             };
             let effort = session
                 .and_then(|session| session.model.effort.as_ref())
@@ -1013,7 +1033,9 @@ impl RootView {
         };
         if next != CodexSpeed::Normal && !model.service_tiers.contains(&next) { return Err("この速度はこのモデルで使えません".into()); }
         if self.new_composer() { self.composer.service_tier = Some(next); }
-        else if let Some(key) = self.displayed_key() { self.save_thread_speed(key, next); }
+        else if let Some(key) = self.displayed_key() {
+            self.save_thread_speed(self.active_switch_key(&key).clone(), next);
+        }
         if self.new_composer() { self.remember_fresh_choice(); }
         self.fill.note(match next { CodexSpeed::Normal => "速度を通常にしました", CodexSpeed::Ultrafast => "速度を超高速にしました", _ => "速度を高速にしました" });
         Ok(())
@@ -1044,7 +1066,7 @@ impl RootView {
                 self.composer.service_tier = Some(speed);
                 self.remember_fresh_choice();
             } else if let Some(key) = self.displayed_key() {
-                self.save_thread_speed(key, speed);
+                self.save_thread_speed(self.active_switch_key(&key).clone(), speed);
             }
         }
     }
@@ -1055,12 +1077,15 @@ impl RootView {
             self.remember_fresh_choice();
         } else if self.live_model_options_supported() {
             if let Some(key) = self.displayed_key() {
-                self.save_thread_ultracode(key, on);
+                self.save_thread_ultracode(self.active_switch_key(&key).clone(), on);
             }
         }
     }
 
     fn save_thread_ultracode(&mut self, key: ThreadKey, on: bool) {
+        if let Some(options) = self.turn_options.get_mut(&key) {
+            options.ultracode = Some(on);
+        }
         let meta = self.sidebar.store.threads.entry(key).or_default();
         if meta.ultracode != Some(on) {
             meta.ultracode = Some(on);
@@ -1086,7 +1111,8 @@ impl RootView {
             if let Some(session) = self.list.selected_session()
                 .filter(|session| self.displayed_key().as_ref() == Some(&ThreadKey::of(session)))
             {
-                return self.session_permission(session);
+                let permission = self.session_permission(self.active_switch_session(session));
+                return self.pending_provider_switch().map_or_else(|| permission.clone(), |pending| self.switch_permission(pending, permission.clone()));
             }
         }
         self.composer_turn_options().permission_mode.unwrap_or(PermissionMode::Supervised)
@@ -1119,12 +1145,17 @@ impl RootView {
         }
         let Some(key) = self.displayed_key() else { return; };
         let provider = self.composer_provider();
+        if self.pending_provider_switch().is_some() {
+            self.remember_permission(provider, &mode);
+            return;
+        }
+        let key = self.active_switch_key(&key).clone();
         let active = if let Some((remote, id)) = self.selected_remote() {
             remote.panel.thread_info(id.as_str())
                 .filter(|thread| !thread.status.is_exited())
                 .map(|thread| (remote.panel.client(), thread.thread_id.clone()))
         } else {
-            self.list.selected_session().and_then(|session| self.live.thread_info(&session.id.0))
+            self.list.selected_session().and_then(|session| self.live.thread_info(self.active_switch_thread_id(session)))
                 .filter(|thread| !thread.status.is_exited())
                 .map(|thread| (self.live.client(), thread.thread_id.clone()))
         };
@@ -1195,6 +1226,7 @@ impl RootView {
             self.composer.effort = Some(parse_reasoning_effort(effort));
             self.remember_fresh_choice();
         } else if let Some(key) = self.displayed_key() {
+            let key = self.active_switch_key(&key).clone();
             let model = self.thread_turn_options(&key).model;
             self.save_thread_model_effort(key.clone(), model.clone(), Some(effort.clone()));
             let options = self.turn_options.entry(key).or_default();
@@ -1577,15 +1609,23 @@ impl RootView {
                 {
                     return false;
                 }
+                if self.can_switch_provider() {
+                    let active = self.active_provider_id();
+                    if active.as_ref() != Some(&row.provider) {
+                        let effort = row.model.effort_or_default(self.chosen_effort().as_deref()).map(str::to_owned);
+                        self.last_error = self.open_provider_switch_dialog(row.provider, row.model.id, effort).err();
+                        return self.last_error.is_none();
+                    }
+                    if self.pending_provider_switch().is_some() {
+                        if let Err(error) = self.clear_provider_switch() {
+                            self.last_error = Some(error);
+                            return false;
+                        }
+                    }
+                }
                 let same = self.composer_provider().as_ref() == Some(&row.provider)
-                    && self
-                        .current_model_id()
-                        .as_deref()
-                        .map_or(row.model.is_default, |id| model_matches(&row.model, id));
-                let effort = row
-                    .model
-                    .effort_or_default(self.chosen_effort().as_deref())
-                    .map(str::to_owned);
+                    && self.current_model_id().as_deref().map_or(row.model.is_default, |id| model_matches(&row.model, id));
+                let effort = row.model.effort_or_default(self.chosen_effort().as_deref()).map(str::to_owned);
                 let model_id = row.model.id;
                 let recent = self.scoped_model(&row.provider, &model_id);
                 if self.new_composer() {
@@ -1634,6 +1674,7 @@ impl RootView {
                         return false;
                     }
                     if let Some(key) = self.displayed_key() {
+                        let key = self.active_switch_key(&key).clone();
                         self.save_thread_model_effort(key.clone(), Some(model_id.clone()), effort.clone());
                         let options = self.turn_options.entry(key).or_default();
                         options.model = Some(model_id);
@@ -1692,10 +1733,14 @@ impl RootView {
     }
 
     fn pick_model_effort(&mut self, row_index: usize, row: &ModelRow, effort_index: usize) {
-        if !self.new_composer() && !self.live_model_options_supported() {
+        let Some(effort) = row.model.efforts.get(effort_index) else { return };
+        if self.can_switch_provider() && self.active_provider_id().as_ref() != Some(&row.provider) {
+            self.last_error = self.open_provider_switch_dialog(row.provider.clone(), row.model.id.clone(), Some(effort.clone())).err();
             return;
         }
-        let Some(effort) = row.model.efforts.get(effort_index) else { return };
+        if !self.new_composer() && self.active_provider_id().as_ref().is_none_or(|id| !live_model_options(id.as_str())) {
+            return;
+        }
         if self.activate_model_row(row_index, PickerRow::Model(row.clone())) {
             self.set_effort(effort.clone());
             self.picker.focus = PickerFocus::Effort;
@@ -2757,6 +2802,23 @@ impl RootView {
         self.focus_composer();
     }
 
+    pub(super) fn open_provider_switch_picker(&mut self) -> Result<(), String> {
+        if !self.can_switch_provider() {
+            return Err("この会話では AI を替えられません".into());
+        }
+        self.palette.close();
+        if self.composer_menu != Some(ComposerMenu::Model) {
+            self.open_model_picker();
+        }
+        let current = self.composer_provider();
+        if let Some(tab) = self.composer_provider_tabs().into_iter()
+            .find(|tab| tab.disabled.is_none() && Some(&tab.id) != current.as_ref())
+        {
+            self.browse_provider(Some(tab.id));
+        }
+        Ok(())
+    }
+
     pub(crate) fn open_model_picker(&mut self) {
         self.toggle_composer_menu(ComposerMenu::Model);
     }
@@ -3571,6 +3633,32 @@ mod tests {
     }
 
     #[test]
+    fn provider_switch_picker_opens_confirmation_from_an_existing_local_thread() {
+        let home = tempfile::tempdir().unwrap();
+        let session = super::super::tests::session("base", "会話", hisyocode_core::session::TurnStatus::Completed);
+        let mut root = RootView::with_sessions(vec![session]);
+        root.term_base = Some(home.path().to_owned());
+        root.list.select(0);
+        root.live = fake_live();
+        let provider = ProviderId("claude".into());
+        let info = root.live.providers[0].clone();
+        root.live.providers.push(hisyocode_core::agent::ProviderInfo { id: provider.clone(), ..info });
+        catalog(&mut root, "claude", Location::Native, vec![model("sonnet", "Sonnet", true)]);
+
+        root.open_provider_switch_picker().unwrap();
+        assert_eq!(root.picker.tab.as_ref(), Some(&provider));
+        let rows = root.picker_rows(&root.composer_provider_tabs(), &ModelPrefs::default());
+        let (index, row) = rows.into_iter().enumerate()
+            .find(|(_, row)| matches!(row, PickerRow::Model(model) if model.provider == provider)).unwrap();
+        assert!(root.activate_model_row(index, row));
+        assert_eq!(root.composer_provider().unwrap().as_str(), "codex");
+        assert!(root.pending_provider_switch().is_none());
+        root.handle_key("enter").unwrap();
+        assert_eq!(root.composer_provider().as_ref(), Some(&provider));
+        assert_eq!(root.current_model_id().as_deref(), Some("sonnet"));
+    }
+
+    #[test]
     fn picker_previews_catalog_efforts_and_stays_open_when_selecting() {
         let mut root = RootView::with_sessions(vec![]);
         root.live = fake_live();
@@ -3862,6 +3950,66 @@ mod tests {
         unsupported.composer.set_model(Some("slow".into()));
         let error = unsupported.toggle_or_set_fast_speed("").unwrap_err();
         assert!(error.contains("対応していません"), "{error}");
+    }
+
+    #[test]
+    fn provider_switch_routes_composer_options_to_the_active_segment() {
+        use hisyocode_core::provider_switch::{SwitchChain, SwitchSegment};
+
+        let home = tempfile::tempdir().unwrap();
+        let anchor = super::super::tests::session("anchor", "会話", TurnStatus::Completed);
+        let key = ThreadKey::of(&anchor);
+        let mut root = RootView::with_sessions(vec![anchor.clone()]);
+        root.term_base = Some(home.path().into());
+        root.live = fake_live();
+        root.list.select(0);
+
+        let mut claude = anchor.clone();
+        claude.id.0 = "claude-segment".into();
+        claude.agent = AgentKind::Claude;
+        let claude_key = ThreadKey::of(&claude);
+        root.list.push(claude);
+        let segment = |key: &ThreadKey, provider: &str, model: Option<&str>| SwitchSegment {
+            key: key.clone(), provider: provider.into(), model: model.map(str::to_owned), started_at: None,
+        };
+        root.provider_switch.store.chains.insert(key.clone(), SwitchChain {
+            anchor: key.clone(),
+            segments: vec![segment(&key, "codex", None), segment(&claude_key, "claude", Some("opus"))],
+            pending: None,
+        });
+        root.turn_options.entry(claude_key.clone()).or_default().ultracode = Some(true);
+        root.set_ultracode(false);
+        assert!(!root.chosen_ultracode());
+        assert_eq!(root.thread_turn_options(&key).ultracode, Some(false));
+        root.set_ultracode(true);
+        assert!(root.chosen_ultracode());
+        assert_eq!(root.sidebar.store.threads[&claude_key].ultracode, Some(true));
+
+        let mut codex = anchor;
+        codex.id.0 = "codex-segment".into();
+        codex.model.model = Some("fast-model".into());
+        let codex_key = ThreadKey::of(&codex);
+        root.list.push(codex);
+        root.provider_switch.store.chains.get_mut(&key).unwrap().segments
+            .push(segment(&codex_key, "codex", Some("fast-model")));
+        let mut fast_model = model("fast-model", "GPT", true);
+        fast_model.service_tiers = vec![CodexSpeed::Priority, CodexSpeed::Ultrafast];
+        catalog(&mut root, "codex", Location::Native, vec![fast_model.clone()]);
+
+        root.composer.set_draft("/fast fast");
+        root.send_composer().unwrap();
+        assert_eq!(root.thread_turn_options(&key).service_tier, Some(CodexSpeed::Priority));
+        let row = ModelRow {
+            provider: ProviderId("codex".into()), model: fast_model, favorite: false,
+            recent_rank: None, recent_order_rank: None,
+        };
+        root.pick_speed(0, &row, CodexSpeed::Ultrafast);
+        assert_eq!(root.chosen_speed(), Some(CodexSpeed::Ultrafast));
+        assert_eq!(root.thread_turn_options(&key).service_tier, Some(CodexSpeed::Ultrafast));
+        assert_eq!(root.sidebar.store.threads[&codex_key].service_tier, Some(CodexSpeed::Ultrafast));
+        assert!(root.sidebar.store.threads.get(&key).is_none_or(|meta| {
+            meta.ultracode.is_none() && meta.service_tier.is_none()
+        }));
     }
 
     #[test]

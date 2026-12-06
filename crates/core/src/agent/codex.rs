@@ -1315,11 +1315,22 @@ fn item_result(typ: &str, item: &Value) -> (Option<i32>, Option<ItemOutcome>) {
     (exit_code, outcome)
 }
 
+#[cfg(test)]
+#[test]
+fn provider_switch_codex_live_user_item_removes_both_wrappers() {
+    let wrapped = crate::provider_switch::wrap_handoff_prompt("以前の履歴", "続けてください");
+    let planned = crate::plan_doc::wrap_planning_prompt(&wrapped);
+    let item = serde_json::json!({"content": [{"type": "text", "text": planned}]});
+    assert_eq!(item_kind_text("userMessage", &item), (ItemKind::UserMessage, "続けてください".into()));
+}
+
 fn item_kind_text(typ: &str, item: &Value) -> (ItemKind, String) {
     match typ {
         "userMessage" => (
             ItemKind::UserMessage,
-            crate::plan_doc::strip_planning_prompt(&join_user_content(item.get("content"))),
+            crate::provider_switch::strip_handoff_prompt(
+                &crate::plan_doc::strip_planning_prompt(&join_user_content(item.get("content"))),
+            ),
         ),
         "agentMessage" => (
             ItemKind::AgentMessage,

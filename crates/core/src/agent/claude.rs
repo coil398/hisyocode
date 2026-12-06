@@ -206,7 +206,7 @@ impl SubmittedTurn {
             ),
             phase: ItemPhase::Completed,
             kind: ItemKind::UserMessage,
-            text: bound(&self.text, ITEM_TEXT_MAX_BYTES),
+            text: bound(&crate::provider_switch::strip_handoff_prompt(&self.text), ITEM_TEXT_MAX_BYTES),
             exit_code: None,
             outcome: None,
         });
@@ -2932,6 +2932,26 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::mpsc;
     use std::time::Duration;
+
+    #[cfg(unix)]
+    #[test]
+    fn provider_switch_claude_records_only_the_user_text_and_sends_full_history() {
+        let script = r#"
+import json, sys
+prompt = json.loads(sys.stdin.readline())
+text = prompt["message"]["content"][0]["text"]
+assert text == "<hisyocode_handoff>\n" + "a" * 16384 + "\n</hisyocode_handoff>\n\n続けてください"
+print(json.dumps({"type":"system","subtype":"init","session_id":"s1","model":"m"}), flush=True)
+"#;
+        let (tx, rx) = mpsc::channel();
+        let live = start_live_for_test(one_prompt_claude(script), sample_start("/tmp/example"), tx).unwrap();
+        let prompt = crate::provider_switch::wrap_handoff_prompt(&"a".repeat(16 * 1024), "続けてください");
+        live.send(&prompt).unwrap();
+        let event = recv_until(&rx, Duration::from_secs(5), |event| {
+            matches!(event, AgentEvent::Item { kind: ItemKind::UserMessage, .. })
+        });
+        assert!(matches!(event, AgentEvent::Item { text, .. } if text == "続けてください"));
+    }
 
     #[test]
     fn last_effort_reads_the_latest_main_reply() {
