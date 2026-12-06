@@ -2,7 +2,9 @@
 
 use hisyocode_core::agent::{Availability, StartParams};
 use hisyocode_core::model_catalog::{Model, ModelState};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::PathBuf;
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 
 use hisyocode_core::session::PermissionMode;
 
@@ -14,6 +16,9 @@ pub(super) const SIDE_W: f32 = 360.;
 const WATCH_BUDGET: usize = 24 * 1024;
 const CONTEXT_OPEN: &str = "<hisyocode-session-context";
 const CONTEXT_CLOSE: &str = "</hisyocode-session-context>";
+const DIFF_CONTEXT_OPEN: &str = "<hisyocode-diff-context";
+const DIFF_CONTEXT_CLOSE: &str = "</hisyocode-diff-context>";
+const SIDE_DISCARDED: &str = "サイドセッションの履歴を残さず閉じました";
 
 /// 思考量の表示。共通の段階は日本語、プロバイダー固有の値はモデルの表示名。
 fn side_effort_label(model: &Model, id: &str) -> String {
@@ -52,6 +57,9 @@ pub(crate) struct SideSession {
     menu: Option<SideMenu>,
     /// このサイドスレッドへ添え終えた会話。(会話, 終わったターンの発言数)
     shared: Option<(ThreadKey, usize)>,
+    shared_diff: Option<(Option<ThreadKey>, u64)>,
+    pending_diff: Option<(String, String)>,
+    discarded: Arc<AtomicBool>,
 }
 
 impl SideSession {
@@ -80,18 +88,42 @@ impl SideSession {
         self.error = None;
         self.menu = None;
         self.shared = None;
+        self.shared_diff = None;
+        self.pending_diff = None;
+        self.discarded.store(true, Ordering::SeqCst);
+        self.discarded = Arc::default();
     }
 }
 
-/// 添えた会話を表示から外し、どの会話を添えたかだけ返す。
-fn split_context(text: &str) -> (Option<String>, &str) {
-    let Some(rest) = text.strip_prefix(CONTEXT_OPEN) else { return (None, text) };
-    let Some(end) = rest.find(CONTEXT_CLOSE) else { return (None, text) };
-    let title = rest.split_once('>').map(|(attrs, _)| attrs)
-        .and_then(|attrs| attrs.split_once("title=\"")).and_then(|(_, tail)| tail.split_once('"'))
-        .map(|(title, _)| title.replace("&quot;", "\""))
-        .unwrap_or_default();
-    (Some(title), rest[end + CONTEXT_CLOSE.len()..].trim_start())
+/// 送信時に添えた文脈を吹き出しから外す。
+fn split_context(mut text: &str) -> (Option<&'static str>, &str) {
+    let mut session = false;
+    let mut diff = false;
+    loop {
+        let (close, seen) = if text.starts_with(CONTEXT_OPEN) {
+            (CONTEXT_CLOSE, &mut session)
+        } else if text.starts_with(DIFF_CONTEXT_OPEN) {
+            (DIFF_CONTEXT_CLOSE, &mut diff)
+        } else {
+            break;
+        };
+        let Some((index, _)) = text.match_indices(close)
+            .find(|(index, _)| text[..*index].ends_with('\n')) else { break };
+        *seen = true;
+        text = text[index + close.len()..].trim_start();
+    }
+    let label = match (session, diff) {
+        (true, true) => Some("会話と差分を参照"),
+        (true, false) => Some("会話を参照"),
+        (false, true) => Some("差分を参照"),
+        (false, false) => None,
+    };
+    (label, text)
+}
+
+fn diff_context_block(title: &str, text: &str) -> String {
+    let title = title.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;").replace('>', "&gt;").replace(['\n', '\r'], " ");
+    format!("{DIFF_CONTEXT_OPEN} title=\"{title}\">\n{text}\n{DIFF_CONTEXT_CLOSE}\n\n")
 }
 
 /// 発言だけを古い順に並べる。2 つ目は終わったターンに入っている発言の数。
@@ -256,6 +288,90 @@ impl RootView {
         Ok(())
     }
 
+    pub(super) fn send_question_to_side_session(&mut self, question: &str) -> Result<(), String> {
+        self.open_side_session();
+        let draft = std::mem::replace(&mut self.side.draft, question.to_owned());
+        self.composer.set_draft("");
+        let result = self.send_side_prompt(true);
+        self.restore_side_draft(draft);
+        result
+    }
+
+    fn restore_side_draft(&mut self, text: String) {
+        if text.is_empty() { return; }
+        if self.side.draft.is_empty() {
+            self.side.draft = text;
+        } else {
+            self.side.draft.insert_str(0, "\n\n");
+            self.side.draft.insert_str(0, &text);
+        }
+    }
+
+    pub(super) fn pass_diff_to_side_session(&mut self, title: String, diff_text: String) {
+        self.open_side_session();
+        self.side.pending_diff = Some((title, diff_text));
+    }
+
+    fn toggle_side_diff_watch(&mut self) {
+        self.fill.prefs.side.watch_diff = !self.fill.prefs.side.watch_diff;
+        self.save_side_prefs();
+        self.focus = Focus::Side;
+    }
+
+    pub(super) fn side_watches_diff(&self) -> bool {
+        self.side.open && self.fill.prefs.side.watch_diff
+    }
+
+    fn hide_discarded_side_thread(&mut self, key: ThreadKey) {
+        let toast = self.sidebar.toast.take();
+        let undos = std::mem::take(&mut self.sidebar.last_undos);
+        self.sidebar.delete_many(&[key]);
+        self.sidebar.toast = toast;
+        self.sidebar.last_undos = undos;
+    }
+
+    fn stop_discarded_side_thread(&mut self, thread: ThreadId, notify: bool) -> Result<(), String> {
+        let client = self.live.client();
+        self.run_side_job("side.discard", move || {
+            let stopped = client.list().and_then(|live| {
+                if live.iter().any(|info| info.thread_id == thread && !info.status.is_exited()) {
+                    client.stop(&thread)?;
+                }
+                Ok(())
+            });
+            Ok(Box::new(move |root| {
+                match stopped {
+                    Ok(()) if notify => root.fill.note(SIDE_DISCARDED),
+                    Err(error) => root.side.error = Some(format!("サイドセッションを停止できませんでした: {error}")),
+                    Ok(()) => {}
+                }
+                Ok(())
+            }))
+        })
+    }
+
+    pub(super) fn discard_side_session(&mut self) -> Result<(), String> {
+        if self.side.key.as_ref().is_some_and(|key| self.displayed_key().as_ref() == Some(key)) {
+            self.side.reset();
+            self.side.draft.clear();
+            self.close_side_session();
+            return Ok(());
+        }
+        let thread = self.side.thread.clone();
+        if let Some(key) = self.side.key() {
+            self.hide_discarded_side_thread(key);
+        }
+        self.side.reset();
+        self.side.draft.clear();
+        self.close_side_session();
+        if self.focus != Focus::Composer { self.focus_composer(); }
+        if let Some(thread) = thread {
+            return self.stop_discarded_side_thread(thread, true);
+        }
+        self.fill.note(SIDE_DISCARDED);
+        Ok(())
+    }
+
     pub(crate) fn maximize_side_session(&mut self) -> Result<(), String> {
         let key = self.side.key().ok_or("まだ始まっていません")?;
         self.refresh_provisional_owned();
@@ -408,48 +524,104 @@ impl RootView {
     }
 
     pub(crate) fn send_side_session(&mut self) -> Result<(), String> {
-        let text = self.side.draft.trim().to_string();
-        if text.is_empty() {
+        self.send_side_prompt(false)
+    }
+
+    fn send_side_prompt(&mut self, literal: bool) -> Result<(), String> {
+        let typed = self.side.draft.trim().to_owned();
+        if typed.is_empty() {
             return Ok(());
         }
-        let context = self.side_watch_context();
-        let typed = text.clone();
-        let text = match &context {
-            Some((block, _)) => format!("{block}{text}"),
-            None => text,
+        let start = if self.side.thread.is_none() {
+            Some(self.side_start_params().map_err(|error| format!("サイドセッションを始められませんでした: {error}"))?)
+        } else {
+            None
         };
-        if let Some((_, shared)) = context { self.side.shared = Some(shared); }
+        let attached = self.side.pending_diff.take();
+        let mut text = String::new();
+        if let Some((block, shared)) = self.side_watch_context() {
+            text.push_str(&block);
+            self.side.shared = Some(shared);
+        }
+        let watch_diff = self.fill.prefs.side.watch_diff && attached.is_none();
+        let cached_diff = watch_diff.then(|| self.working_diff_excerpt()).flatten();
+        let diff_project = (watch_diff && cached_diff.is_none()).then(|| self.project_target().ok()).flatten();
+        let diff_key = self.displayed_key();
+        let prev_shared_diff = self.side.shared_diff.clone();
+        if let Some((title, diff)) = &attached {
+            text.push_str(&diff_context_block(title, diff));
+        }
         let client = self.live.client();
+        let send = move |client: &dyn AgentClient, thread: &ThreadId, discarded: &AtomicBool, typed: &str,
+                         options: &hisyocode_core::agent::TurnOptions| -> Result<_, String> {
+            if discarded.load(Ordering::SeqCst) { return Ok(None); }
+            let diff = match (cached_diff, diff_project) {
+                (Some(diff), _) => diff,
+                (None, Some(project)) => project_git::load_side_working_diff(project)
+                    .map_err(|error| format!("作業ツリーの差分を読み込めませんでした: {error}"))?,
+                (None, None) => String::new(),
+            };
+            if discarded.load(Ordering::SeqCst) { return Ok(None); }
+            let shared_diff = (!diff.is_empty()).then(|| {
+                let mut hasher = DefaultHasher::new();
+                diff.hash(&mut hasher);
+                (diff_key, hasher.finish())
+            }).filter(|shared| prev_shared_diff.as_ref() != Some(shared));
+            if shared_diff.is_some() {
+                text.push_str(&diff_context_block("作業ツリーの差分", &diff));
+            }
+            text.push_str(typed);
+            if literal {
+                client.send_prompt_with_options(thread, &LivePanel::prompt_parts(&text, &[]), options)?;
+            } else {
+                LivePanel::send_input_with_options(client, thread, &text, &[], options)?;
+            }
+            Ok(shared_diff)
+        };
+        let discarded = Arc::clone(&self.side.discarded);
+        self.side.draft.clear();
+        self.side.error = None;
         if let Some(thread) = self.side.thread.clone() {
             let options = self.side.key.as_ref().map(|key| self.thread_turn_options(key)).unwrap_or_default();
-            self.side.draft.clear();
-            self.side.error = None;
             let job = move || -> Result<RemoteCompletion, String> {
-                let sent = LivePanel::send_input_with_options(client.as_ref(), &thread, &text, &[], &options);
+                let sent = send(client.as_ref(), &thread, &discarded, &typed, &options);
                 Ok(Box::new(move |root| {
-                    if let Err(error) = sent {
-                        root.side.shared = None;
-                        if root.side.draft.is_empty() { root.side.draft = typed; }
-                        root.side.error = Some(error);
+                    if !Arc::ptr_eq(&root.side.discarded, &discarded) || root.side.thread.as_ref() != Some(&thread) {
+                        return Ok(());
+                    }
+                    if let Some(shared) = sent.map_err(|error| root.restore_failed_side_send(typed, attached, error))? {
+                        root.side.shared_diff = Some(shared);
                     }
                     Ok(())
                 }))
             };
-            return self.run_side_job(job);
+            return self.run_side_job("side.send", job);
         }
-        let (provider, params) = self.side_start_params()?;
-        self.side.draft.clear();
-        self.side.error = None;
+        let (provider, params) = start.expect("start parameters for a new side thread");
         self.side.starting = true;
-        let pending = typed;
         let job = move || -> Result<RemoteCompletion, String> {
-            let started = client.start(&provider, params.clone()).and_then(|thread| {
-                LivePanel::send_input(client.as_ref(), &thread, &text, &[]).map(|()| thread)
+            if discarded.load(Ordering::SeqCst) {
+                return Ok(Box::new(|_| Ok(())));
+            }
+            let started = client.start(&provider, params.clone()).map(|thread| {
+                let sent = send(client.as_ref(), &thread, &discarded, &typed, &Default::default());
+                (thread, sent)
             });
             Ok(Box::new(move |root| {
+                if !Arc::ptr_eq(&root.side.discarded, &discarded) {
+                    if let Ok((thread, _)) = started {
+                        if discarded.load(Ordering::SeqCst) {
+                            let meta = Self::fresh_thread_meta(&thread, &provider, &params);
+                            let preview = hisyocode_core::event_replay::session_from_events(&thread.0, Some(&meta), &[]);
+                            root.hide_discarded_side_thread(ThreadKey::of(&preview));
+                            root.stop_discarded_side_thread(thread, false)?;
+                        }
+                    }
+                    return Ok(());
+                }
                 root.side.starting = false;
                 match started {
-                    Ok(thread) => {
+                    Ok((thread, sent)) => {
                         let meta = Self::fresh_thread_meta(&thread, &provider, &params);
                         let preview = hisyocode_core::event_replay::session_from_events(&thread.0, Some(&meta), &[]);
                         let key = ThreadKey::of(&preview);
@@ -461,22 +633,30 @@ impl RootView {
                         root.side.thread = Some(thread);
                         root.drive_side_session();
                         root.refresh_provisional_owned();
+                        if let Some(shared) = sent.map_err(|error| root.restore_failed_side_send(typed, attached, error))? {
+                            root.side.shared_diff = Some(shared);
+                        }
                     }
-                    Err(error) => {
-                        root.side.shared = None;
-                        if root.side.draft.is_empty() { root.side.draft = pending; }
-                        root.side.error = Some(error);
-                    }
+                    Err(error) => return Err(root.restore_failed_side_send(typed, attached, error)),
                 }
                 Ok(())
             }))
         };
-        self.run_side_job(job)
+        self.run_side_job("side.send", job)
     }
 
-    fn run_side_job(&mut self, job: impl FnOnce() -> Result<RemoteCompletion, String> + Send + 'static) -> Result<(), String> {
+    fn restore_failed_side_send(&mut self, text: String, diff: Option<(String, String)>, error: String) -> String {
+        self.side.shared = None;
+        if self.side.pending_diff.is_none() { self.side.pending_diff = diff; }
+        self.restore_side_draft(text);
+        let error = format!("サイドセッションに送信できませんでした: {error}");
+        self.side.error = Some(error.clone());
+        error
+    }
+
+    fn run_side_job(&mut self, name: &'static str, job: impl FnOnce() -> Result<RemoteCompletion, String> + Send + 'static) -> Result<(), String> {
         if self.desktop_services {
-            self.local_jobs.push(("side.send", Box::new(job)));
+            self.local_jobs.push((name, Box::new(job)));
             Ok(())
         } else {
             job()?(self)
@@ -554,7 +734,7 @@ impl RootView {
             .child(crate::theme::single_line(folder).id("side-session-folder")
                 .text_size(crate::theme::TEXT_XS).text_color(rgb(theme.fg[1]))
                 .tooltip(crate::theme::tooltip(place.display().to_string())))
-            .child(icon_button("side-session-new", Icon::Plus, "新しいスレッド", ButtonVariant::Ghost, false, has_thread, theme)
+            .child(icon_button("side-session-new", Icon::Plus, "新しいスレッド", ButtonVariant::Ghost, false, has_thread || self.side.starting, theme)
                 .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
                     root.new_side_session();
                     root.ensure_focus(cx).focus(window);
@@ -564,6 +744,14 @@ impl RootView {
                 .debug_selector(|| "side-session-maximize".into())
                 .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
                     root.last_error = root.maximize_side_session().err();
+                    root.ensure_focus(cx).focus(window);
+                    cx.notify();
+                })))
+            .child(icon_button("side-session-discard", Icon::X, "履歴を残さず閉じる", ButtonVariant::Ghost, false,
+                has_thread || self.side.starting || self.side.pending_diff.is_some() || !self.side.draft.trim().is_empty(), theme)
+                .debug_selector(|| "side-session-discard".into())
+                .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
+                    root.last_error = root.discard_side_session().err();
                     root.ensure_focus(cx).focus(window);
                     cx.notify();
                 })))
@@ -633,8 +821,21 @@ impl RootView {
                 .child(div().w_full().min_w_0().max_h(px(120.)).overflow_hidden()
                     .child(input_field(&self.text_input, InputField::Side,
                         &self.side.draft, "指示を入力", cx)))
+                .children(self.side.pending_diff.as_ref().map(|(title, _)| {
+                    div().flex().items_center().gap(crate::theme::SP_1)
+                        .child(crate::theme::single_line(format!("差分を添付 · {title}")).min_w_0()
+                            .text_size(crate::theme::TEXT_XS).text_color(rgb(theme.fg[1])))
+                        .child(icon_button("side-pending-diff-clear", Icon::X, "添付した差分を外す", ButtonVariant::Ghost, false, true, theme)
+                            .debug_selector(|| "side-pending-diff-clear".into())
+                            .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
+                                root.side.pending_diff = None;
+                                root.ensure_focus(cx).focus(window);
+                                cx.notify();
+                            })))
+                }))
                 .child(div().w_full().flex().items_center().gap(crate::theme::SP_1)
                     .child(self.render_side_watch(theme, cx))
+                    .child(self.render_side_diff_watch(theme, cx))
                     .child(div().flex_1().min_w_0())
                     .child(div().flex().items_center().gap(crate::theme::SP_1).min_w_0()
                         .child(provider_button)
@@ -676,6 +877,20 @@ impl RootView {
             .debug_selector(|| "side-session-watch".into())
             .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
                 root.toggle_side_watch();
+                root.ensure_focus(cx).focus(window);
+                cx.notify();
+            }))
+    }
+
+    fn render_side_diff_watch(&self, theme: Theme, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let on = self.fill.prefs.side.watch_diff;
+        let label = "作業ツリーの差分も添える";
+        let tooltip = self.side_watches_diff().then(|| self.working_diff_count()).flatten()
+            .map_or_else(|| label.to_owned(), |count| format!("{label} · {count} 件"));
+        icon_button("side-session-watch-diff", Icon::FileDiff, tooltip, ButtonVariant::Ghost, on, true, theme)
+            .debug_selector(|| "side-session-watch-diff".into())
+            .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
+                root.toggle_side_diff_watch();
                 root.ensure_focus(cx).focus(window);
                 cx.notify();
             }))
@@ -832,11 +1047,9 @@ impl RootView {
             for item in &turn.items {
                 match item {
                     TurnItem::UserMessage { text } => {
-                        let (watched, text) = split_context(text);
-                        if let Some(title) = watched {
-                            let label = if title.is_empty() { "開いているセッションを添えました".to_owned() }
-                                else { format!("「{title}」を添えました") };
-                            column = column.child(div().flex().justify_end().child(note(label)));
+                        let (label, text) = split_context(text);
+                        if let Some(label) = label {
+                            column = column.child(div().flex().justify_end().child(note(label.into())));
                         }
                         column = column.child(div().flex().justify_end().child(
                             div().max_w(px(SIDE_W * 0.8)).px(crate::theme::SP_2_5).py(crate::theme::SP_1_5)
@@ -924,6 +1137,253 @@ mod tests {
         assert!(supervisor.start_meta(thread).unwrap().1.side_session);
         let saved = hisyocode_core::event_replay::load_meta(home.path(), &thread.0).unwrap();
         assert!(saved.side_session);
+    }
+
+    #[test]
+    fn side_session_slash_sends_only_to_the_side_thread_and_discard_stops_only_that_thread() {
+        let mut root = fake_root();
+        let dir = tempfile::tempdir().unwrap();
+        root.live.cwd = dir.path().display().to_string();
+        let main = root.live.start().unwrap();
+        let mut row = super::super::tests::session(&main.0, "元の会話", TurnStatus::Running);
+        row.agent = hisyocode_core::session::AgentKind::Other("fake".into());
+        row.turns[0].items = vec![TurnItem::UserMessage { text: "元の依頼".into() }];
+        root.list = SessionList::new(vec![row]);
+        root.list.select(0);
+        root.refresh_provisional_owned();
+        let main_key = root.displayed_key().unwrap();
+        let main_events = root.live.events_since(&main, 0).unwrap().events.len();
+
+        root.composer.set_draft("/btw この関数の役割は");
+        root.dispatch("composer.send").unwrap();
+        assert!(root.composer.draft.is_empty());
+        assert!(root.side.open);
+        assert_eq!(root.focus, Focus::Side);
+        assert_eq!(last_side_prompt(&mut root, "この関数の役割は"), "この関数の役割は");
+        assert_eq!(root.displayed_key(), Some(main_key.clone()));
+        let side = root.side.thread.clone().unwrap();
+        let side_key = root.side.key().unwrap();
+        assert_ne!(side, main);
+        assert!(root.project_sections().iter().any(|(_, _, keys)| keys.contains(&side_key)));
+
+        root.dispatch("side.discard").unwrap();
+        assert!(!root.side.open);
+        assert!(root.side.key().is_none() && root.side.draft.is_empty());
+        assert_eq!(root.fill.status.as_deref(), Some(SIDE_DISCARDED));
+        assert!(root.sidebar.toast.is_none());
+        assert_eq!(root.focus, Focus::Composer);
+        assert_eq!(root.displayed_key(), Some(main_key.clone()));
+        let selected = root.sidebar_session(&main_key).unwrap();
+        assert_eq!(selected.turns[0].status, TurnStatus::Running);
+        assert!(matches!(selected.turns[0].items.as_slice(), [TurnItem::UserMessage { text }] if text == "元の依頼"));
+        assert!(!root.project_sections().iter().any(|(_, _, keys)| keys.contains(&side_key)));
+        assert!(root.project_sections().iter().any(|(_, _, keys)| keys.contains(&main_key)));
+        assert_eq!(root.live.events_since(&main, 0).unwrap().events.len(), main_events);
+        let client = root.live.client();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            let live = client.list().unwrap();
+            assert!(live.iter().any(|info| info.thread_id == main && !info.status.is_exited()));
+            if live.iter().any(|info| info.thread_id == side && info.status.is_exited()) { break; }
+            assert!(std::time::Instant::now() < deadline, "side thread did not stop");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn side_session_discard_preserves_the_maximized_thread() {
+        let mut root = fake_root();
+        root.open_side_session();
+        root.side.draft = "メインで続ける質問".into();
+        root.send_side_session().unwrap();
+        let key = root.side.key().unwrap();
+        let thread = root.side.thread.clone().unwrap();
+        root.maximize_side_session().unwrap();
+        assert_eq!(root.displayed_key(), Some(key.clone()));
+
+        root.discard_side_session().unwrap();
+
+        assert!(!root.side.open && root.side.key().is_none() && root.side.draft.is_empty());
+        assert_eq!(root.displayed_key(), Some(key.clone()));
+        assert!(root.project_sections().iter().any(|(_, _, keys)| keys.contains(&key)));
+        assert!(root.live.client().list().unwrap().iter()
+            .any(|info| info.thread_id == thread && !info.status.is_exited()));
+    }
+
+    #[test]
+    fn side_session_first_slash_question_reads_the_working_diff_without_a_panel_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        std::fs::write(cwd.join("tracked.txt"), "original line\n").unwrap();
+        for args in [
+            &["init", "-q"][..],
+            &["add", "tracked.txt"],
+            &["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "initial"],
+        ] {
+            let output = std::process::Command::new("git").args(args).current_dir(cwd).output().unwrap();
+            assert!(output.status.success(), "{args:?}: {}", String::from_utf8_lossy(&output.stderr));
+        }
+        std::fs::write(cwd.join("tracked.txt"), "changed tracked content\n").unwrap();
+        std::fs::write(cwd.join("untracked.txt"), "new untracked content\n").unwrap();
+        let mut root = fake_root();
+        let mut row = super::super::tests::session("diff-owner", "元の会話", TurnStatus::Completed);
+        row.cwd = Some(cwd.to_owned());
+        root.list = SessionList::new(vec![row]);
+        root.list.select(0);
+        root.fill.prefs.side.watch = false;
+        root.fill.prefs.side.watch_diff = true;
+        root.desktop_services = true;
+        assert!(!root.side.open && root.panel_tab() != Some(PanelTab::Diff));
+        assert!(root.project_git.files.is_none());
+
+        root.composer.set_draft("/btw この差分は安全？");
+        root.dispatch("composer.send").unwrap();
+        assert!(root.side.starting && root.side.shared_diff.is_none());
+        let (name, send) = root.local_jobs.pop().unwrap();
+        assert_eq!(name, "side.send");
+        send().unwrap()(&mut root).unwrap();
+
+        let prompt = last_side_prompt(&mut root, "この差分は安全？");
+        assert!(prompt.contains("tracked.txt") && prompt.contains("+changed tracked content"), "{prompt}");
+        assert!(prompt.contains("untracked.txt") && prompt.contains("+new untracked content"), "{prompt}");
+        assert_eq!(prompt.matches(DIFF_CONTEXT_OPEN).count(), 1);
+        assert_eq!(split_context(&prompt), (Some("差分を参照"), "この差分は安全？"));
+        assert!(root.side.shared_diff.is_some());
+
+        let key = root.side.key().unwrap();
+        root.sidebar.store.threads.get_mut(&key).unwrap().permission_mode = None;
+        root.composer.set_draft("/btw もう一度確認して");
+        root.dispatch("composer.send").unwrap();
+        let (_, send) = root.local_jobs.pop().unwrap();
+        send().unwrap()(&mut root).unwrap();
+        assert_eq!(last_side_prompt(&mut root, "もう一度確認して"), "もう一度確認して");
+
+        let project = root.terminal_project().unwrap();
+        let diff = hisyocode_core::project_git::refresh(&project, true, &[])
+            .unwrap().unwrap().diff.unwrap().unwrap();
+        assert!(diff.files.iter().any(|file| file.untracked && file.hunks.is_empty()));
+        root.project_git.project = Some(root.project_target().unwrap());
+        root.project_git.files = Some(Ok(diff.files));
+        std::fs::write(cwd.join("untracked.txt"), "updated untracked content\n").unwrap();
+        root.composer.set_draft("/btw 追加の変更は安全？");
+        root.dispatch("composer.send").unwrap();
+        let (_, send) = root.local_jobs.pop().unwrap();
+        send().unwrap()(&mut root).unwrap();
+        let prompt = last_side_prompt(&mut root, "追加の変更は安全？");
+        assert!(prompt.contains("+updated untracked content"), "{prompt}");
+    }
+
+    #[test]
+    fn side_session_slash_without_a_main_thread_opens_and_retains_a_failed_question() {
+        let mut root = fake_root();
+        root.composer.set_draft("/btw");
+        root.dispatch("composer.send").unwrap();
+        assert!(root.side.open && root.side.thread.is_none() && !root.new_thread.open);
+        assert!(root.composer.draft.is_empty());
+        root.live.providers.clear();
+        root.composer.set_draft("/side この質問を残す");
+        assert!(root.dispatch("composer.send").is_err());
+        assert_eq!(root.side.draft, "この質問を残す");
+        assert!(root.side.thread.is_none() && !root.new_thread.open);
+        root.discard_side_session().unwrap();
+        assert!(!root.side.open && root.side.draft.is_empty());
+    }
+
+    #[test]
+    fn side_session_discard_hides_a_thread_whose_start_result_has_not_arrived() {
+        let mut root = fake_root();
+        root.desktop_services = true;
+        root.open_side_session();
+        root.side.draft = "起動直後に閉じる".into();
+        root.send_side_session().unwrap();
+        let (_, launch) = root.local_jobs.pop().unwrap();
+        let complete = launch().unwrap();
+        let thread = root.live.client().list().unwrap().into_iter().next().unwrap().thread_id;
+        assert!(root.side.starting && root.side.thread.is_none());
+
+        root.discard_side_session().unwrap();
+        complete(&mut root).unwrap();
+        assert!(!root.side.open && root.side.thread.is_none());
+        let (command, stop) = root.local_jobs.pop().unwrap();
+        assert_eq!(command, "side.discard");
+        stop().unwrap()(&mut root).unwrap();
+        assert!(root.sidebar.store.threads.values().any(|meta| hisyocode_core::threads::is_deleted(Some(meta))));
+        assert!(root.live.events_since(&thread, 0).is_ok());
+    }
+
+    #[test]
+    fn side_session_new_thread_hides_the_previous_thread_still_starting() {
+        let mut root = fake_root();
+        root.desktop_services = true;
+        root.open_side_session();
+        root.side.draft = "最初のスレッド".into();
+        root.send_side_session().unwrap();
+        let (_, launch) = root.local_jobs.pop().unwrap();
+        let complete = launch().unwrap();
+        assert!(root.side.starting && root.side.thread.is_none());
+
+        root.new_side_session();
+        complete(&mut root).unwrap();
+
+        assert!(root.side.open && !root.side.starting && root.side.thread.is_none());
+        let (command, stop) = root.local_jobs.pop().unwrap();
+        assert_eq!(command, "side.discard");
+        stop().unwrap()(&mut root).unwrap();
+        assert!(root.sidebar.store.threads.values().any(|meta| hisyocode_core::threads::is_deleted(Some(meta))));
+        assert!(root.sidebar.toast.is_none());
+    }
+
+    #[test]
+    fn side_session_attaches_working_diff_once_and_passes_selected_diff() {
+        use hisyocode_core::project_git::{FileDiff, Hunk, Line};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut root = fake_root();
+        let mut row = super::super::tests::session("diff-owner", "元の会話", TurnStatus::Completed);
+        row.cwd = Some(dir.path().to_owned());
+        row.turns[0].items = vec![TurnItem::UserMessage { text: "元の依頼".into() }];
+        root.list = SessionList::new(vec![row]);
+        root.list.select(0);
+        root.project_git.project = Some(root.project_target().unwrap());
+        root.project_git.files = Some(Ok(vec![FileDiff {
+            path: "watched.rs".into(), deleted: false, untracked: false, added: 1, removed: 0,
+            hunks: vec![Hunk { header: "@@ -1 +1,2 @@".into(), lines: vec![
+                Line { old: None, new: Some(2), mark: '+', text: "fn watched() {}".into() },
+            ] }],
+            summary: vec![],
+        }]));
+        root.open_side_session();
+        root.fill.prefs.side.watch = false;
+        root.fill.prefs.side.watch_diff = false;
+        root.toggle_side_watch();
+        root.toggle_side_diff_watch();
+        root.side.draft = "最初の質問".into();
+        root.send_side_session().unwrap();
+        let first = last_side_prompt(&mut root, "最初の質問");
+        assert!(first.contains("<hisyocode-diff-context title=\"作業ツリーの差分\">") && first.contains("fn watched() {}"));
+        assert!(first.contains("元の依頼"));
+        assert_eq!(split_context(&first), (Some("会話と差分を参照"), "最初の質問"));
+
+        // FakeLive only accepts default turn options.
+        let key = root.side.key().unwrap();
+        root.sidebar.store.threads.get_mut(&key).unwrap().permission_mode = None;
+        root.side.draft = "二つ目の質問".into();
+        root.send_side_session().unwrap();
+        assert_eq!(last_side_prompt(&mut root, "二つ目の質問"), "二つ目の質問");
+
+        root.close_side_session();
+        root.side.shared_diff = None;
+        root.side.draft = "選んだ差分への質問".into();
+        root.pass_diff_to_side_session("selected.rs".into(), "+fn selected() {}".into());
+        assert!(root.side.open);
+        assert_eq!(root.focus, Focus::Side);
+        assert_eq!(root.side.draft, "選んだ差分への質問");
+        root.send_side_session().unwrap();
+        let selected = last_side_prompt(&mut root, "選んだ差分への質問");
+        assert!(selected.contains("selected.rs") && selected.contains("fn selected() {}"));
+        assert_eq!(selected.matches(DIFF_CONTEXT_OPEN).count(), 1);
+        assert_eq!(split_context(&selected), (Some("差分を参照"), "選んだ差分への質問"));
+        assert!(root.side.pending_diff.is_none());
     }
 
     #[test]
@@ -1075,7 +1535,7 @@ mod tests {
         assert!(first.contains("port を 8080"), "{first}");
         assert!(first.contains("設定の相談"), "{first}");
         let (title, shown) = split_context(&first);
-        assert_eq!(title.as_deref(), Some("設定の相談"));
+        assert_eq!(title, Some("会話を参照"));
         assert_eq!(shown, "これあってる？");
 
         assert!(root.side_watch_context().is_none(), "nothing new to attach");

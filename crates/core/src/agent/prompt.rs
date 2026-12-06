@@ -62,7 +62,7 @@ pub fn parse_slash(text: &str) -> Option<SlashOp> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppSlash {
-    Mcp, Model, Status, Hooks, Permissions, Resume, New, Diff, DiffReview, Rename, Exit, Help, Usage, Fork, Fast,
+    Mcp, Model, Status, Hooks, Permissions, Resume, New, Diff, DiffReview, Side, Rename, Exit, Help, Usage, Fork, Fast,
 }
 
 pub const APP_SLASH_COMMANDS: &[(&str, &str, AppSlash)] = &[
@@ -80,6 +80,8 @@ pub const APP_SLASH_COMMANDS: &[(&str, &str, AppSlash)] = &[
     ("diff", "差分を表示", AppSlash::Diff),
     ("code-review", "差分の AI レビューを開く", AppSlash::DiffReview),
     ("agent-review", "差分の AI レビューを開く", AppSlash::DiffReview),
+    ("btw", "会話に残さず横で質問", AppSlash::Side),
+    ("side", "会話に残さず横で質問", AppSlash::Side),
     ("rename", "会話名を変更", AppSlash::Rename),
     ("exit", "セッションを終了", AppSlash::Exit),
     ("quit", "セッションを終了", AppSlash::Exit),
@@ -104,7 +106,7 @@ pub fn app_slash<'a>(
     let Some(&(_, _, action)) = APP_SLASH_COMMANDS.iter().find(|(id, _, _)| *id == name) else {
         return AppSlashRoute::Provider;
     };
-    if action == AppSlash::DiffReview {
+    if matches!(action, AppSlash::DiffReview | AppSlash::Side) {
         return AppSlashRoute::App(action, args);
     }
     if (has_thread && provider != Some("claude")
@@ -192,6 +194,21 @@ mod tests {
         assert!(parse_slash("/goals").is_none());
         assert!(parse_slash("please /compact").is_none());
         assert!(parse_slash("hello").is_none());
+    }
+
+    #[test]
+    fn app_slash_routes_side_questions_even_if_the_provider_announces_them() {
+        let announced = ["btw", "side"].map(|name| super::super::SlashCommand {
+            name: format!("/{name}"), description: String::new(),
+        });
+        for provider in [None, Some("claude"), Some("codex"), Some("custom-acp")] {
+            for has_thread in [false, true] {
+                for (command, args) in [("/btw 質問", "質問"), ("/side 質問", "質問"), ("/btw", "")] {
+                    assert_eq!(app_slash(command, provider, &announced, has_thread),
+                        AppSlashRoute::App(AppSlash::Side, args));
+                }
+            }
+        }
     }
 
     #[test]

@@ -438,6 +438,40 @@ pub(super) struct ProjectGit {
 const PATCH_PAGE_LINES: usize = 160;
 const TRACKED_UNTRACKED_LIMIT: usize = 50;
 const SEARCH_UNTRACKED_LIMIT: usize = 50;
+const SIDE_WORKING_DIFF_LIMIT: usize = 16 * 1024;
+
+fn side_diff_excerpt<'a>(files: impl IntoIterator<Item = &'a FileDiff>, limit: usize) -> String {
+    let mut text = String::new();
+    for file in files {
+        let remaining = limit - text.len();
+        if remaining < 4 { break; }
+        if let Ok(excerpt) = diff_review::render_diff_for_review(std::slice::from_ref(file), remaining) {
+            text.push_str(&excerpt);
+        }
+    }
+    text
+}
+
+pub(super) fn load_side_working_diff(project: ProjectTarget) -> Result<String, String> {
+    let files = match project {
+        ProjectTarget::Local(project) => match project_git::load_scoped_diff(&project, &DiffScope::Working) {
+            Ok(files) => files,
+            Err(error) if error == "Git リポジトリがありません" => return Ok(String::new()),
+            Err(error) => return Err(error),
+        },
+        ProjectTarget::Remote { directory, agent, .. } => {
+            let Some(diff) = agent.project_git(&directory, true, &[])?.and_then(|refresh| refresh.diff) else {
+                return Ok(String::new());
+            };
+            let mut files = diff?.files;
+            for file in files.iter_mut().filter(|file| file.untracked).take(TRACKED_UNTRACKED_LIMIT) {
+                *file = agent.project_patch(&directory, &file.path)?.result?;
+            }
+            files
+        }
+    };
+    Ok(side_diff_excerpt(&files, SIDE_WORKING_DIFF_LIMIT))
+}
 
 /// 現在のページに出る範囲を、ハンクの番号と行で返す。
 fn page_slices(file: &FileDiff, page: usize) -> (usize, Vec<(usize, &[project_git::Line])>) {
@@ -1121,6 +1155,69 @@ impl RootView {
         }
     }
 
+    fn working_diff_files(&self) -> Option<&[FileDiff]> {
+        let project = self.project_git.project.as_ref()?;
+        if self.project_target().ok().as_ref() != Some(project) { return None; }
+        self.project_git.files.as_ref()?.as_ref().ok().map(Vec::as_slice)
+    }
+
+    pub(super) fn working_diff_count(&self) -> Option<usize> {
+        self.working_diff_files().map(<[FileDiff]>::len)
+    }
+
+    pub(super) fn working_diff_excerpt(&self) -> Option<String> {
+        let files = self.working_diff_files()?;
+        let files = files.iter().map(|file| {
+            if !file.untracked || !file.hunks.is_empty() { return Some(file); }
+            self.project_git.patches.get(&file.path)?.result.as_ref().ok()
+        }).collect::<Option<Vec<_>>>()?;
+        Some(side_diff_excerpt(files, SIDE_WORKING_DIFF_LIMIT))
+    }
+
+    fn ask_about_diff(&mut self, only: Option<(&Path, bool)>) -> Result<(), String> {
+        const LIMIT: usize = 12 * 1024;
+        let state = &self.project_git;
+        let files = state.visible_files().as_ref().and_then(|files| files.as_ref().ok())
+            .filter(|files| !files.is_empty()).ok_or("差分を渡せませんでした")?;
+        let mut selected = files.iter().filter(|file| {
+            only.is_none_or(|(path, untracked)| file.path == path && file.untracked == untracked)
+        }).peekable();
+        if selected.peek().is_none() { return Err("差分を渡せませんでした".into()); }
+        let title = only.map_or_else(|| state.mode.label().to_owned(), |(path, _)| {
+            hisyocode_core::project_files::relative_label(path)
+        });
+        let mut missing = Vec::new();
+        let mut excerpt = side_diff_excerpt(selected.filter_map(|file| match state.patch(file) {
+            Some(Ok(patch)) => Some(patch),
+            _ => { missing.push(file.path.clone()); None }
+        }), LIMIT);
+        if excerpt.len() >= LIMIT || missing.is_empty() {
+            self.pass_diff_to_side_session(title, excerpt);
+            return Ok(());
+        }
+        let project = state.project.clone().ok_or("差分を渡せませんでした")?;
+        let repo = state.branches.as_ref().map(|branches| branches.root.clone());
+        self.manual_command("side.diff", move || {
+            for path in missing {
+                let patch = match &project {
+                    ProjectTarget::Local(project) => {
+                        let cwd = repo.as_deref().unwrap_or(&project.cwd);
+                        let repo = ProjectDirectory::new(cwd, project.location.clone())?;
+                        project_git::untracked_patch(&repo, &path)
+                    }
+                    ProjectTarget::Remote { directory, agent, .. } => agent.project_patch(directory, &path)?,
+                };
+                let file = patch.result.map_err(|error| format!("差分を渡せませんでした: {error}"))?;
+                excerpt.push_str(&side_diff_excerpt([&file], LIMIT - excerpt.len()));
+                if excerpt.len() >= LIMIT.saturating_sub(3) { break; }
+            }
+            Ok(excerpt)
+        }, move |root, excerpt| {
+            root.pass_diff_to_side_session(title, excerpt);
+            Ok(())
+        })
+    }
+
     fn project_diff_visible(&self) -> bool {
         match self.panel_tab() {
             Some(PanelTab::Diff) => true,
@@ -1166,6 +1263,8 @@ impl RootView {
         self.load_diff_search_patches(cx);
         let project = self.project_git.project.clone();
         let panel_open = self.project_diff_visible();
+        let watch_diff = self.side_watches_diff();
+        let diff_open = panel_open || watch_diff;
         let busy = self.project_git.branches.as_ref().is_some_and(|branches| self.repo_busy(&branches.root));
         let busy_cwds = self.busy_cwds().collect::<Vec<_>>();
         let selected = self.project_git.branches.as_ref().map(|branches| branches.root.clone());
@@ -1175,15 +1274,14 @@ impl RootView {
         if state.reading || state.switching {
             return;
         }
-        if !panel_open && state.files.is_some() {
+        if !diff_open && state.files.is_some() {
             state.clear_diff();
         }
         // パネルを閉じていても、エージェントの実行中とその直後、初めて開いた作業フォルダでは差分を読んで行の持ち主を記録する。
-        let tracking = !panel_open && state.branches.as_ref().is_some_and(|branches| {
+        let tracking = !diff_open && state.branches.as_ref().is_some_and(|branches| {
             busy || state.flow.agent_ran(&branches.root) || !state.flow.is_baselined(&branches.root)
         });
-        let diff_open = panel_open;
-        let with_diff = panel_open || tracking;
+        let with_diff = diff_open || tracking;
         let interval = if with_diff || state.picker { Duration::from_secs(3) } else { Duration::from_secs(10) };
         let timed = state.last_read.is_none_or(|last| last.elapsed() >= interval);
         let wanted = diff_open && state.files.is_none()
@@ -1276,7 +1374,8 @@ impl RootView {
                 (branches, files, updated, watcher, flow, tracked, staged_count)
             }).await;
             let _ = view.update(cx, |root, cx| {
-                let diff_open = root.project_diff_visible();
+                let watch_diff = root.side_watches_diff();
+                let diff_open = root.project_diff_visible() || watch_diff;
                 let author = branches.as_ref().map_or(Author::Hand, |branches| {
                     root.project_git.flow.author(&branches.root, by_agent || root.repo_busy(&branches.root))
                 });
@@ -1334,6 +1433,13 @@ impl RootView {
                         }
                         state.set_files(files, &mut reload);
                         if let Some(Ok(files)) = &state.files {
+                            if watch_diff {
+                                for file in files.iter().filter(|file| file.untracked).take(TRACKED_UNTRACKED_LIMIT) {
+                                    if !state.patches.contains_key(&file.path) && !reload.contains(&file.path) {
+                                        reload.push(file.path.clone());
+                                    }
+                                }
+                            }
                             for file in files.iter().filter(|file| !file.untracked) {
                                 state.flow.record(&file.path, file, author);
                             }
@@ -2057,6 +2163,15 @@ impl RootView {
                         root.project_git.review.open = !root.project_git.review.open;
                         cx.notify();
                     }))))
+                .when(!history, |row| row.child(ui::compact_button(
+                    "diff-ask-side", "横で質問", ButtonVariant::Ghost, false,
+                    matches!(state.visible_files(), Some(Ok(files)) if !files.is_empty()), theme)
+                    .debug_selector(|| "diff-ask-side".into())
+                    .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
+                        root.last_error = root.ask_about_diff(None).err();
+                        root.ensure_focus(cx).focus(window);
+                        cx.notify();
+                    }))))
                 .when(!self.terminal_remote(), |row| row
                     .child(super::command_button(cx, "review.guide", "レビュー", theme))))
             .when_some(state.scoped_summary.as_ref().filter(|_| !history), |panel, text| panel.child(
@@ -2405,6 +2520,17 @@ impl RootView {
                     .when(patch.removed > 0, |header| header.child(
                         div().text_color(rgb(theme.danger)).text_size(theme::TEXT_MICRO)
                             .font_family(theme::font_mono()).child(format!("−{}", patch.removed)))))
+                .when(self.panel_tab() == Some(PanelTab::Diff), |header| {
+                    let path = file.path.clone();
+                    header.child(ui::icon_button(("diff-file-ask-side", index), Icon::MessageCircle,
+                        "この差分を横で質問", ButtonVariant::Ghost, false, true, theme)
+                        .debug_selector(move || format!("diff-file-ask-side-{index}"))
+                        .on_click(cx.listener(move |root, _: &ClickEvent, window, cx| {
+                            root.last_error = root.ask_about_diff(Some((&path, untracked))).err();
+                            root.ensure_focus(cx).focus(window);
+                            cx.notify();
+                        })))
+                })
                 .when(self.panel_tab() == Some(PanelTab::Diff), |header| header
                     .children(self.diff_edits(false).iter().map(|&edit| self.diff_edit_button(edit, index, &file.path, None, cx))))
                 .when(!file.deleted && !self.terminal_remote(), |header| header.child(
@@ -2737,6 +2863,65 @@ mod tests {
         let bounds = cx.debug_bounds(selector).unwrap_or_else(|| panic!("missing {selector}"));
         cx.simulate_click(bounds.center(), gpui::Modifiers::default());
         cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn project_git_ask_side_buttons_pass_panel_and_file_diffs(cx: &mut gpui::TestAppContext) {
+        use hisyocode_core::agent::{AgentEvent, FakeScript, ItemKind};
+        let (_dir, cwd) = git_fixture();
+        std::fs::write(cwd.join("a.txt"), "base\n").unwrap();
+        fixture_git(&cwd, &["add", "--", "a.txt"]);
+        fixture_git(&cwd, &["commit", "-qm", "initial"]);
+        std::fs::write(cwd.join("a.txt"), "one change\n").unwrap();
+        std::fs::write(cwd.join("b.txt"), "another change\n").unwrap();
+        let session = fixture_session(&cwd, "diff-owner");
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(vec![session]);
+            root.live = super::super::LivePanel::fake(FakeScript::new("side-diff"));
+            root.list.select(0);
+            root.show_panel_tab(PanelTab::Diff);
+            root
+        });
+        cx.simulate_resize(gpui::size(px(1600.), px(1000.)));
+        view.update(cx, |root, cx| root.sync_project_git(cx));
+        cx.run_until_parked();
+
+        for (selector, question, all) in [
+            ("diff-ask-side", "全体への質問", Some(true)),
+            ("diff-file-ask-side-0", "ファイルへの質問", Some(false)),
+            ("diff-file-ask-side-0", "添付を外した質問", None),
+        ] {
+            click_diff(cx, selector);
+            if all.is_none() {
+                click_diff(cx, "side-pending-diff-clear");
+            }
+            view.update(cx, |root, _| {
+                assert!(root.side_session_shown());
+                assert_eq!(root.focus, Focus::Side);
+                assert!(root.side.draft.is_empty());
+                root.side.draft = question.into();
+                root.send_side_session().unwrap();
+                let thread = root.side.thread.as_ref().unwrap();
+                let deadline = Instant::now() + Duration::from_secs(3);
+                let prompt = loop {
+                    let events = root.live.events_since(thread, 0).unwrap().events;
+                    if let Some(text) = events.into_iter().find_map(|entry| match entry.event {
+                        AgentEvent::Item { kind: ItemKind::UserMessage, text, .. } if text.contains(question) => Some(text),
+                        _ => None,
+                    }) { break text; }
+                    assert!(Instant::now() < deadline, "side prompt did not arrive");
+                    std::thread::sleep(Duration::from_millis(20));
+                };
+                if let Some(all) = all {
+                    assert!(prompt.contains("<hisyocode-diff-context") && prompt.contains("+one change"), "{prompt}");
+                    assert_eq!(prompt.contains("+another change"), all, "{prompt}");
+                } else {
+                    assert_eq!(prompt, question);
+                }
+                root.discard_side_session().unwrap();
+            });
+            cx.run_until_parked();
+        }
     }
 
     const REVIEW_FINDINGS: &str = r#"[

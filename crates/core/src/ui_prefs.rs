@@ -36,6 +36,8 @@ pub struct SideChoice {
     /// 開いているセッションの会話をサイドセッションへ添える。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub watch: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub watch_diff: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

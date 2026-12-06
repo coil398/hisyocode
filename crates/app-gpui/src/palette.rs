@@ -228,6 +228,7 @@ pub fn commands() -> &'static [(&'static str, &'static str)] {
         ("find.open", "スレッド内を検索"),
         ("side.toggle", "サイドセッション"),
         ("side.sendDraft", "サイドセッションで送る"),
+        ("side.discard", "サイドセッションの履歴を残さず閉じる"),
         ("detail.info", "スレッド情報"),
         ("remote.link", "他の PC をつなぐ"),
         ("remote.unlink", "他の PC を外す"),
@@ -578,6 +579,7 @@ fn command_icon(command: &str) -> Option<Icon> {
         "palette.searchThreads" => Icon::Search,
         "detail.info" => Icon::Info,
         "side.toggle" | "side.sendDraft" => Icon::PanelRight,
+        "side.discard" => Icon::X,
         _ => match id.split(['.', ':']).next().unwrap_or(id) {
             "thread" => Icon::MessageSquare,
             "settings" | "defaults" | "models" | "titles" | "keys" | "features" | "preset" | "env" | "instance" | "storage" | "voice" | "provider" | "providers" | "update" => Icon::Settings,

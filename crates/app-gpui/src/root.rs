@@ -2043,6 +2043,7 @@ impl RootView {
                 Ok(())
             }
             "side.sendDraft" => self.send_draft_to_side_session(),
+            "side.discard" => self.discard_side_session(),
             "find.open" => {
                 if self.displaying_web_plugin() || self.new_thread.open {
                     return Err("この画面では検索できません".into());
@@ -3487,6 +3488,14 @@ impl RootView {
             AppSlashRoute::NeedsThread => return Some(Err("スレッドを選んでください".into())),
             AppSlashRoute::App(action, args) => (action, args.to_owned()),
         };
+        if action == AppSlash::Side {
+            if args.trim().is_empty() {
+                self.composer.set_draft("");
+                self.open_side_session();
+                return Some(Ok(()));
+            }
+            return Some(self.send_question_to_side_session(&args));
+        }
         Some(self.composer.take_sent().and_then(|_| {
             if self.empty_composer() && !matches!(action, AppSlash::New | AppSlash::Fork) {
                 self.open_new_thread()?;
@@ -3499,6 +3508,7 @@ impl RootView {
                     let deep = matches!(args.as_str(), "deep" | "念入り");
                     self.open_diff_review(deep, deep.then_some(hisyocode_core::diff_review::ReviewDepth::Deep))
                 }
+                AppSlash::Side => unreachable!(),
                 AppSlash::Model => self.dispatch_inner("composer.modelPicker"),
                 AppSlash::Fast => self.toggle_or_set_fast_speed(&args),
                 AppSlash::Status => self.dispatch_inner("detail.info"),
