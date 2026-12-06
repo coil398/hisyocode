@@ -277,6 +277,7 @@ impl RootView {
                         (ready || self.list.selected_session().is_some(),
                             "composer.commitMessage", "コミットメッセージ候補", Icon::GitBranch, false),
                         (true, "thread.addToChat", "入力欄に参照を追加", Icon::MessageSquare, false),
+                        (true, "thread.fanoutDialog", "複数の AI にまとめて送る", Icon::Send, false),
                         (true, "side.sendDraft", "サイドセッションで送る", Icon::MessageCircle, false),
                         (self.steer_allowed(), "composer.toggleSteer",
                             if self.fill.prefs.prefer_steer { "キューに戻す" } else { "割り込み送信にする" },

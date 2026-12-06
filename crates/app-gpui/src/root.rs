@@ -350,6 +350,8 @@ use terminal_worker::{Backend as TerminalBackend, Started as TerminalStarted, Wo
 
 #[path = "right_panel.rs"]
 mod right_panel;
+#[path = "fanout_ui.rs"]
+mod fanout_ui;
 #[path = "plan_panel.rs"]
 mod plan_panel;
 use right_panel::{PanelTab, RightPanel};
@@ -779,6 +781,7 @@ pub struct RootView {
     resources: resources_view::ResourcesView,
     ops: ops::Ops,
     pub fanout_models: String,
+    fanout_ui: fanout_ui::FanoutUi,
     pub export_dest: Option<std::path::PathBuf>,
     pub last_export: Option<std::path::PathBuf>,
     pub(crate) last_thread_export: Option<std::path::PathBuf>,
@@ -1190,6 +1193,7 @@ impl RootView {
             resources: Default::default(),
             ops: Default::default(),
             fanout_models: String::new(),
+            fanout_ui: fanout_ui::FanoutUi::default(),
             export_dest: None,
             last_export: None,
             last_thread_export: None,
@@ -1380,6 +1384,10 @@ impl RootView {
 
     pub fn handle_key(&mut self, keystroke: &str) -> Result<(), String> {
         let normalized = keys::normalize(keystroke);
+        if self.fanout_modal_open() {
+            if normalized == "escape" { self.close_fanout_modal(); }
+            return Ok(());
+        }
         if self.provider_switch.dialog.is_some() {
             return match normalized.as_str() {
                 "escape" => { self.close_provider_switch_dialog(); Ok(()) }
@@ -2387,6 +2395,8 @@ impl RootView {
             "thread.stop" => self.control_thread(true),
             "thread.restart" => self.restart_thread(),
             "thread.fanout" => self.fanout(),
+            "thread.fanoutDialog" => { self.open_fanout_dialog(); Ok(()) }
+            "thread.fanoutCompare" => self.open_fanout_comparison(),
             "thread.delegate" => self.delegate_thread(),
             "composer.editFrom" => self.edit_from_here(),
             "composer.commitMessage" => self.commit_message_draft(),
@@ -3122,111 +3132,6 @@ impl RootView {
         self.composer.set_draft(text);
         self.focus = Focus::Composer;
         Ok(())
-    }
-
-    fn fanout(&mut self) -> Result<(), String> {
-        let prompt = self.composer.draft.clone();
-        let mut models: Vec<String> = self
-            .fanout_models
-            .split(',')
-            .map(|item| item.trim().to_string())
-            .filter(|item| !item.is_empty())
-            .collect();
-        if models.is_empty() {
-            let fallback = self
-                .composer
-                .model
-                .clone()
-                .filter(|item| !item.trim().is_empty())
-                .or_else(|| {
-                    let model = self.live.model.trim();
-                    if model.is_empty() {
-                        None
-                    } else {
-                        Some(model.to_string())
-                    }
-                });
-            if let Some(model) = fallback {
-                models.push(model);
-            }
-        }
-        let cwd = if self.live.cwd.trim().is_empty() {
-            self.list.selected_session().and_then(|session| session.cwd.clone())
-        } else {
-            Some(std::path::PathBuf::from(&self.live.cwd))
-        };
-        let mut provider = self.live.selected_provider_id();
-        let mut location = self.live.selected_location();
-        let account_profile = if self.composer_provider().as_ref().is_some_and(|id| hisyocode_core::account_profiles::supported(id.as_str())) {
-            if self.new_composer() {
-                self.new_thread.account_profile.clone().filter(|_| self.new_thread.remote.is_none())
-            } else {
-                self.list.selected_session().and_then(|session| {
-                    let home = hisyocode_core::sys::home_dir();
-                    let thread = hisyocode_core::event_replay::thread_id_for(&home, &session.id.0)?;
-                    hisyocode_core::event_replay::load_meta(&home, &thread)?.account_profile
-                })
-            }
-        } else { None };
-        if account_profile.is_some() {
-            provider = self.composer_provider();
-            location = self.composer_location();
-        }
-        let permission = self.live.permission.clone();
-        let client = self.live.client();
-        self.manual_command("thread.fanout", move || {
-            let prefs = hisyocode_core::model_prefs::load();
-            let models = prefs.visible(models.iter().map(String::as_str));
-            if models.is_empty() {
-                return Err("表示できるモデルがありません".into());
-            }
-            let cwd = cwd.ok_or("フォルダがありません")?;
-            let features = hisyocode_core::extra::get();
-            let home = hisyocode_core::sys::home_dir();
-            let base = home.join(".hisyocode");
-            let branch_prefix = hisyocode_core::generate::branch_prefix(&home);
-            let plans = hisyocode_core::multimodel::plan(hisyocode_core::multimodel::FanoutReq {
-                models: &models, prompt: &prompt, cwd: &cwd, hisyocode_base: &base, branch_prefix: &branch_prefix,
-                use_worktree: features.auto_worktree,
-            })?;
-            let mut last_plan = None;
-            let mut selected = None;
-            let mut unsent = None;
-            let result = plans.into_iter().try_for_each(|plan| {
-                let cwd = plan.cwd.to_string_lossy().into_owned();
-                let model = plan.model;
-                last_plan = Some((cwd.clone(), model.clone()));
-                let params = StartParams {
-                    side_session: false,
-                    account_profile: account_profile.clone(),
-                    cwd: cwd.into(), model: Some(model.trim().into()), location: location.clone(),
-                    permission_mode: permission.clone(), additional_folders: Vec::new(), initial_prompt: None,
-                    resume_native_id: None, fork_from_native_id: None, service_tier: None, effort: None,
-                };
-                let id = client.start(provider.as_ref().ok_or("未選択")?, params)?;
-                selected = Some(id.clone());
-                let result = LivePanel::send_input(client.as_ref(), &id, &prompt, &[]);
-                unsent = result.is_err().then(|| prompt.clone());
-                result
-            });
-            Ok((last_plan, selected, unsent, result))
-        }, |root, (last_plan, selected, unsent, result)| {
-            if let Some((cwd, model)) = last_plan {
-                root.live.cwd = cwd;
-                root.live.model = model;
-                if let Some(id) = selected {
-                    if !root.desktop_services { root.live.refresh(); }
-                    if let Some(index) = root.live.threads.iter().position(|thread| thread.thread_id == id) {
-                        root.live.select_thread(index);
-                    } else if root.desktop_services {
-                        root.refresh.live_select = Some(id);
-                    }
-                    root.live.draft = unsent.unwrap_or_default();
-                }
-                root.live.last_error = result.as_ref().err().cloned();
-            }
-            result
-        })
     }
 
     fn delegate_thread(&mut self) -> Result<(), String> {
@@ -5182,7 +5087,8 @@ impl RootView {
             }).detach();
         }
         let now = cx.background_executor().now().duration_since(started).as_millis() as u64;
-        let model_remote = self.composer_model_remote_id().map(str::to_string);
+        let model_remote = self.composer_model_remote_id()
+            .or_else(|| self.fanout_model_remote_id()).map(str::to_string);
         for panel in &mut self.remotes {
             let models_needed = model_remote.as_deref() == Some(panel.remote.id.as_str());
             if let Some(poll) = panel.begin_poll(now, models_needed) {
@@ -11621,6 +11527,12 @@ impl Render for RootView {
                 }
             }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if this.fanout_modal_open() {
+                    let _ = this.handle_key(&keystroke_label(&event.keystroke));
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
                 if this.fullscreen_terminal() {
                     return;
                 }
@@ -11780,6 +11692,7 @@ impl Render for RootView {
                             )))
                         .when(!self.new_thread.open, |chat| chat
                         .child(self.render_thread_header(&sidebar_layout.statuses, px(content_width), &header_data, window, cx))
+                        .children(self.render_fanout_bar(cx))
                         .children(self.render_thread_goal(cx))
                         .when(!self.archived_worktree_in_panel(), |chat| chat.children(self.render_file_tabs(pane_title.as_deref(), cx)))
                         .child(
@@ -11922,6 +11835,8 @@ impl Render for RootView {
             .child(self.render_sidebar_context(window, cx))
             .child(self.render_confirm(cx))
             .child(self.render_fork_dialog(cx))
+            .children(self.render_fanout_dialog(cx))
+            .children(self.render_fanout_comparison(cx))
             .children(self.render_provider_switch_dialog(cx))
             .child(self.render_rollback_dialog(cx))
             .when(self.palette.open, |parent| {
@@ -12393,6 +12308,7 @@ fn open_window(cx: &mut App, startup: StartupData, monitor: Arc<ui_diagnostics::
                 root.refresh.frame.features = startup.features;
                 root.start_loaded_state_writer(home.clone(), startup.queue);
                 root.start_draft_store(&home);
+                root.start_fanout_store(&home);
                 root.providers = startup.providers;
                 root.providers_dir = Some(home.clone());
                 root.settings.restore_page(&root.fill.prefs.settings_page);
@@ -12492,6 +12408,7 @@ fn start_refresh_tick(window: &mut Window, cx: &mut Context<RootView>) {
                 }
                 root.refresh_detail(cx);
                 root.sync_provider_switch(Some(cx));
+                root.drive_fanout(cx);
                 if root.finish_thread_controls() {
                     cx.notify();
                 }

@@ -392,19 +392,7 @@ impl RootView {
     }
 
     fn pick_fanout(&mut self) -> Result<(), String> {
-        let raw = query(self);
-        if raw.trim().is_empty() {
-            return Err("モデルがありません".into());
-        }
-        self.fanout_models = raw
-            .split(|ch: char| ch == ',' || ch.is_whitespace())
-            .map(str::trim)
-            .filter(|part| !part.is_empty())
-            .collect::<Vec<_>>()
-            .join(",");
-        let names = self.fanout_models.split(',').map(|id| self.models.display_name_for_id(id)).collect::<Vec<_>>();
-        self.fill.note(format!("送信先のモデル: {}", names.join(", ")));
-        Ok(())
+        self.set_fanout_text(&query(self))
     }
 
     fn show_defaults(&mut self) -> Result<(), String> {

@@ -1796,6 +1796,22 @@ impl RootView {
         Ok(())
     }
 
+    pub(super) fn open_fanout_diff(&mut self, base: Option<String>) -> Result<(), String> {
+        let Some(base) = base else { return self.select_diff_mode(DiffMode::Working); };
+        self.select_diff_mode(DiffMode::Turn)?;
+        let state = &mut self.project_git;
+        state.turn_session = self.list.selected_session().map(|session| (session.id.clone(), session.turns.len()));
+        state.choices = Some(vec![DiffChoice {
+            label: "送信前からの差分".into(),
+            scope: Some(DiffScope::Turn { turn: 0, from_commit: base, to_commit: None }),
+            summary: None,
+            turn_index: None,
+        }]);
+        state.selected_choice = Some(0);
+        state.reset_scope();
+        Ok(())
+    }
+
     pub(super) fn sync_scoped_diff(&mut self, cx: &mut Context<Self>) {
         if self.panel_tab() != Some(PanelTab::Diff) || self.project_git.flow.history_open {
             if self.focus == Focus::DiffSearch { self.focus_composer(); }
