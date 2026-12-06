@@ -264,6 +264,20 @@ impl TitleCli {
         secs: u64,
         limit: u64,
     ) -> Result<String, &'static str> {
+        self.complete_with_fast_model(home, agent, location, account, prompt, secs, limit, true)
+    }
+
+    pub fn complete_with_fast_model(
+        &self,
+        home: &Path,
+        agent: &AgentKind,
+        location: &Location,
+        account: Option<&str>,
+        prompt: &str,
+        secs: u64,
+        limit: u64,
+        fast_model: bool,
+    ) -> Result<String, &'static str> {
         let provider = match agent {
             AgentKind::Claude => "claude",
             AgentKind::Codex => "codex",
@@ -276,8 +290,6 @@ impl TitleCli {
                 "claude",
                 &[
                     "-p",
-                    "--model",
-                    "haiku",
                     "--no-session-persistence",
                     "--tools",
                     "",
@@ -303,8 +315,6 @@ impl TitleCli {
                     "--skip-git-repo-check",
                     "--sandbox",
                     "read-only",
-                    "-m",
-                    "gpt-6-luna",
                     "--disable",
                     "shell_tool",
                     "--disable",
@@ -325,6 +335,7 @@ impl TitleCli {
             _ => return Err("unsupported"),
         };
         let mut args: Vec<&str> = args.to_vec();
+        add_fast_model_args(agent, &mut args, fast_model);
         if profile.is_some() && *agent == AgentKind::Codex {
             // Same overrides as a profiled app-server; the prompt marker stays last.
             let stdin_marker = args.pop();
@@ -427,6 +438,15 @@ impl TitleCli {
     }
 }
 
+fn add_fast_model_args(agent: &AgentKind, args: &mut Vec<&'static str>, fast_model: bool) {
+    if !fast_model { return; }
+    match agent {
+        AgentKind::Claude => { args.splice(1..1, ["--model", "haiku"]); }
+        AgentKind::Codex => { args.splice(8..8, ["-m", "gpt-6-luna"]); }
+        _ => {}
+    }
+}
+
 fn generate_with(
     input: &Input,
     instructions: &str,
@@ -483,6 +503,23 @@ fn title_edge(ch: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fast_model_arguments_are_optional_for_reviews() {
+        let mut claude = vec!["-p", "--no-session-persistence"];
+        add_fast_model_args(&AgentKind::Claude, &mut claude, true);
+        assert_eq!(claude, ["-p", "--model", "haiku", "--no-session-persistence"]);
+        let mut claude_deep = vec!["-p", "--no-session-persistence"];
+        add_fast_model_args(&AgentKind::Claude, &mut claude_deep, false);
+        assert_eq!(claude_deep, ["-p", "--no-session-persistence"]);
+
+        let mut codex = vec!["-a", "never", "exec", "--ephemeral", "--ignore-user-config", "--skip-git-repo-check", "--sandbox", "read-only", "--disable"];
+        add_fast_model_args(&AgentKind::Codex, &mut codex, true);
+        assert_eq!(&codex[8..10], ["-m", "gpt-6-luna"]);
+        let mut codex_deep = vec!["-a", "never", "exec", "--ephemeral", "--ignore-user-config", "--skip-git-repo-check", "--sandbox", "read-only", "--disable"];
+        add_fast_model_args(&AgentKind::Codex, &mut codex_deep, false);
+        assert!(!codex_deep.contains(&"-m"));
+    }
     use crate::session::{AgentKind, ModelSelection, SessionId, TokenUsage, Turn, TurnStatus};
     use std::fs;
 

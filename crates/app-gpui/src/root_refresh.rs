@@ -3159,7 +3159,7 @@ mod queue_tests {
         root.sending_threads.insert(key.clone(), ComposerSend {
             job: ThreadJob(send_result),
             draft: Some(PromptStash { draft: String::new(), attachments: Vec::new() }),
-            pending: None, open_new: false, diff_comments: None,
+            pending: None, open_new: false, diff_prompt: None,
         });
         root.refresh.reconnecting.insert(key.clone(), ThreadJob::spawn("test-reconnect", || {
             panic!("reconnect worker panicked");
@@ -3184,7 +3184,7 @@ mod queue_tests {
         root.sending_threads.insert(key.clone(), ComposerSend {
             job: ThreadJob(send_result),
             draft: Some(PromptStash { draft: MESSAGE.into(), attachments: Vec::new() }),
-            pending: None, open_new: false, diff_comments: None,
+            pending: None, open_new: false, diff_prompt: None,
         });
         root.composer.set_draft("次の依頼");
         let (view, cx) = cx.add_window_view(|window, cx| {

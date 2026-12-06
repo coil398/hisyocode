@@ -76,7 +76,7 @@ fn git_with_stdin(project: &ProjectDirectory, args: &[&str], input: &[u8]) -> Re
 
 pub fn head_file(project: &ProjectDirectory, path: &Path) -> Result<String, String> {
     let object = format!("HEAD:./{}", crate::project_files::relative_label(path));
-    match read_head_blob(project, &object)? {
+    match read_blob(project, &object)? {
         Some(text) => Ok(text),
         None => {
             let prefix = git(project, &["rev-parse", "--show-prefix"])?;
@@ -94,12 +94,12 @@ pub fn head_file(project: &ProjectDirectory, path: &Path) -> Result<String, Stri
                 (entry[0].starts_with(b"R") && git_path(entry[2]) == destination).then(|| git_path(entry[1]))
             }).ok_or("変更前のファイルを開けませんでした")?;
             let object = format!("HEAD:{}", crate::project_files::relative_label(&previous));
-            read_head_blob(project, &object)?.ok_or_else(|| "変更前のファイルを開けませんでした".into())
+            read_blob(project, &object)?.ok_or_else(|| "変更前のファイルを開けませんでした".into())
         }
     }
 }
 
-fn read_head_blob(project: &ProjectDirectory, object: &str) -> Result<Option<String>, String> {
+fn read_blob(project: &ProjectDirectory, object: &str) -> Result<Option<String>, String> {
     let mut child = project_command(project, "git", &["cat-file", "blob", object])?
         .stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|error| error.to_string())?;
     let mut bytes = Vec::new();
@@ -816,12 +816,7 @@ pub fn load_scoped_diff(project: &ProjectDirectory, scope: &DiffScope) -> Result
         DiffScope::Branch { base } => {
             let base = resolve_commit(project, base)?;
             let head = resolve_commit(project, "HEAD")?;
-            let merge = output(project, &["merge-base", &base, &head])?;
-            let from = if merge.status.code() == Some(1) && merge.stderr.is_empty() {
-                base
-            } else {
-                String::from_utf8_lossy(&stdout(merge, false)?).trim().to_owned()
-            };
+            let from = branch_diff_base(project, &base, &head)?;
             commit_diff(project, &from, &head, None)
         }
         DiffScope::Commit { sha } => {
@@ -830,6 +825,42 @@ pub fn load_scoped_diff(project: &ProjectDirectory, scope: &DiffScope) -> Result
             commit_diff(project, &parent, &sha, None)
         }
     }
+}
+
+fn branch_diff_base(project: &ProjectDirectory, base: &str, head: &str) -> Result<String, String> {
+    let merge = output(project, &["merge-base", base, head])?;
+    if merge.status.code() == Some(1) && merge.stderr.is_empty() {
+        Ok(base.to_owned())
+    } else {
+        Ok(String::from_utf8_lossy(&stdout(merge, false)?).trim().to_owned())
+    }
+}
+
+/// Reads the index or commit side of a review location. Working files use the normal file preview.
+pub fn review_snapshot(
+    project: &ProjectDirectory, scope: &DiffScope, path: &Path, side: crate::diff_review::FindingSide,
+) -> Result<String, String> {
+    use crate::diff_review::FindingSide::{New, Old};
+    let path = crate::project_files::relative_label(path);
+    if matches!((scope, side), (DiffScope::Working | DiffScope::Staged, Old)) {
+        return head_file(project, Path::new(&path));
+    }
+    let revision = match (scope, side) {
+        (DiffScope::Staged, New) | (DiffScope::Unstaged, Old) => String::new(),
+        (DiffScope::Turn { from_commit, .. }, Old) => from_commit.clone(),
+        (DiffScope::Turn { to_commit: Some(to), .. }, New) => to.clone(),
+        (DiffScope::Branch { base }, Old) => {
+            let base = resolve_commit(project, base)?;
+            let head = resolve_commit(project, "HEAD")?;
+            branch_diff_base(project, &base, &head)?
+        }
+        (DiffScope::Branch { .. }, New) => "HEAD".into(),
+        (DiffScope::Commit { sha }, Old) => format!("{sha}^"),
+        (DiffScope::Commit { sha }, New) => sha.clone(),
+        _ => return Err("指摘のファイルを開けませんでした".into()),
+    };
+    read_blob(project, &format!("{revision}:{path}"))?
+        .ok_or_else(|| "指摘のファイルを開けませんでした".into())
 }
 
 pub(crate) fn commit_diff(

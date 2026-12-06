@@ -55,7 +55,7 @@ pub fn parse_slash(text: &str) -> Option<SlashOp> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppSlash {
-    Mcp, Model, Status, Hooks, Permissions, Resume, New, Diff, Rename, Exit, Help, Usage, Fork, Fast,
+    Mcp, Model, Status, Hooks, Permissions, Resume, New, Diff, DiffReview, Rename, Exit, Help, Usage, Fork, Fast,
 }
 
 pub const APP_SLASH_COMMANDS: &[(&str, &str, AppSlash)] = &[
@@ -70,6 +70,8 @@ pub const APP_SLASH_COMMANDS: &[(&str, &str, AppSlash)] = &[
     ("new", "新規スレッドを開く", AppSlash::New),
     ("fork", "会話をフォーク", AppSlash::Fork),
     ("diff", "差分を表示", AppSlash::Diff),
+    ("code-review", "差分の AI レビューを開く", AppSlash::DiffReview),
+    ("agent-review", "差分の AI レビューを開く", AppSlash::DiffReview),
     ("rename", "会話名を変更", AppSlash::Rename),
     ("exit", "セッションを終了", AppSlash::Exit),
     ("quit", "セッションを終了", AppSlash::Exit),
@@ -94,6 +96,9 @@ pub fn app_slash<'a>(
     let Some(&(_, _, action)) = APP_SLASH_COMMANDS.iter().find(|(id, _, _)| *id == name) else {
         return AppSlashRoute::Provider;
     };
+    if action == AppSlash::DiffReview {
+        return AppSlashRoute::App(action, args);
+    }
     if (has_thread && provider != Some("claude")
         && advertised.iter().any(|command| command.name.trim_start_matches('/') == name))
         || (provider == Some("claude") && (action == AppSlash::Usage || action == AppSlash::Fast
@@ -180,6 +185,9 @@ mod tests {
     #[test]
     fn app_slash_routes_by_provider_arguments_and_thread() {
         use AppSlashRoute::*;
+        for command in ["/code-review", "/agent-review"] {
+            assert_eq!(app_slash(command, Some("codex"), &[], true), App(AppSlash::DiffReview, ""));
+        }
         let announced = [super::super::SlashCommand { name: "/mcp".into(), description: String::new() }];
         for provider in ["opencode", "devin", "cursor", "agy", "grok", "custom-acp"] {
             assert_eq!(app_slash("/mcp", Some(provider), &announced, true), Provider);

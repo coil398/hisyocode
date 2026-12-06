@@ -66,7 +66,7 @@ impl FileTabs {
 
 struct FilePreview {
     remote: bool,
-    head: bool,
+    snapshot_label: Option<&'static str>,
     file: file_view::TextFile,
     text: Arc<str>,
     lines: PreviewLines,
@@ -149,6 +149,13 @@ enum PreviewSource {
     Local(PathBuf),
     Remote(RemoteThread, String),
     Head(hisyocode_core::terminal::ProjectDirectory, PathBuf),
+    Review {
+        project: hisyocode_core::terminal::ProjectDirectory,
+        scope: hisyocode_core::project_git::DiffScope,
+        path: PathBuf,
+        side: hisyocode_core::diff_review::FindingSide,
+        snapshot_label: Option<&'static str>,
+    },
 }
 
 struct LoadedPreview {
@@ -222,7 +229,7 @@ impl RootView {
     /// いま開いている手元のファイル。
     /// 表示中のローカルファイルと、読み込んだ本文の識別子。読み直すと変わる。
     pub(super) fn active_preview_path(&self) -> Option<(std::path::PathBuf, usize)> {
-        self.active_file_preview().filter(|preview| !preview.remote && !preview.head)
+        self.active_file_preview().filter(|preview| !preview.remote && preview.snapshot_label.is_none())
             .map(|preview| (preview.file.path.clone(), Arc::as_ptr(&preview.text).cast::<u8>() as usize))
     }
 
@@ -272,6 +279,20 @@ impl RootView {
         &mut self, project: hisyocode_core::terminal::ProjectDirectory, path: PathBuf, line: usize,
     ) {
         self.queue_file_preview(PreviewSource::Head(project, path), Some(line), None);
+    }
+
+    pub(super) fn load_diff_review_file_view(
+        &mut self, project: hisyocode_core::terminal::ProjectDirectory,
+        scope: hisyocode_core::project_git::DiffScope, path: PathBuf,
+        side: hisyocode_core::diff_review::FindingSide, line: Option<usize>,
+    ) {
+        use hisyocode_core::{diff_review::FindingSide, project_git::DiffScope};
+        let snapshot_label = match (&scope, side) {
+            (_, FindingSide::Old) => Some("変更前"),
+            (DiffScope::Working | DiffScope::Unstaged | DiffScope::Turn { to_commit: None, .. }, FindingSide::New) => None,
+            (_, FindingSide::New) => Some("変更後"),
+        };
+        self.queue_file_preview(PreviewSource::Review { project, scope, path, side, snapshot_label }, line, None);
     }
 
     pub(super) fn load_file_view_from_palette(&mut self, path: &Path) -> Result<(), String> {
@@ -377,10 +398,14 @@ impl RootView {
         let PreviewRequest { source, line, palette } = request;
         let remote = match &source {
             PreviewSource::Remote(source, _) => Some(source.clone()),
-            PreviewSource::Local(_) | PreviewSource::Head(..) => None,
+            _ => None,
         };
         let agent = remote.as_ref().and_then(|source| self.panel_remote_agent(source));
-        let head = matches!(&source, PreviewSource::Head(..));
+        let snapshot_label = match &source {
+            PreviewSource::Head(..) => Some("変更前"),
+            PreviewSource::Review { snapshot_label, .. } => *snapshot_label,
+            _ => None,
+        };
         let generation = self.preview_loading.generation;
         let archive_preview = self.displayed_key().and_then(|key| self.archived_worktree_previews.get(&key))
             .is_some_and(|path| matches!(&source, PreviewSource::Local(p) if p == path));
@@ -396,6 +421,15 @@ impl RootView {
                         let text = hisyocode_core::project_git::head_file(&project, &relative)?;
                         let path = hisyocode_core::project_files::filesystem_root(&project)?.join(relative);
                         Ok(PreviewTarget::File(LoadedPreview::prepare(file_view::TextFile { path, text, kind: Kind::Text })))
+                    }
+                    PreviewSource::Review { project, scope, path, side, snapshot_label } => {
+                        let absolute = hisyocode_core::project_files::filesystem_root(&project)?.join(&path);
+                        if snapshot_label.is_none() {
+                            PreviewTarget::load(&absolute)
+                        } else {
+                            let text = hisyocode_core::project_git::review_snapshot(&project, &scope, &path, side)?;
+                            Ok(PreviewTarget::File(LoadedPreview::prepare(file_view::TextFile { path: absolute, text, kind: Kind::Text })))
+                        }
                     }
                     PreviewSource::Remote(source, path) => {
                         let file = agent.ok_or("つないだ PC が見つかりません")?.project_file(&source.thread, &path)?;
@@ -439,7 +473,7 @@ impl RootView {
                     {
                         root.last_error = result.map(|preview| {
                             if let Some(preview) = preview {
-                                root.apply_file_preview(scope.clone(), preview, line, remote.is_some(), head);
+                                root.apply_file_preview(scope.clone(), preview, line, remote.is_some(), snapshot_label);
                             }
                         }).err();
                         if palette.is_some() && root.last_error.is_none() {
@@ -457,7 +491,7 @@ impl RootView {
         }));
     }
 
-    fn apply_file_preview(&mut self, scope: FileTabScope, loaded: LoadedPreview, line: Option<usize>, remote: bool, head: bool) {
+    fn apply_file_preview(&mut self, scope: FileTabScope, loaded: LoadedPreview, line: Option<usize>, remote: bool, snapshot_label: Option<&'static str>) {
         let LoadedPreview { file, text, index } = loaded;
         let target = line.map(|line| line.saturating_sub(1).min(index.ranges.len() - 1));
         let prose = is_prose(&file).then(|| ListState::new(index.ranges.len(), ListAlignment::Top, px(200.)));
@@ -470,8 +504,8 @@ impl RootView {
             }
         }
         let tabs = self.file_tabs.entry(scope).or_default();
-        let existing = tabs.files.iter().position(|preview| preview.remote == remote && preview.head == head && preview.file.path == file.path);
-        let preview = Rc::new(FilePreview { remote, head, text, file, lines });
+        let existing = tabs.files.iter().position(|preview| preview.remote == remote && preview.snapshot_label == snapshot_label && preview.file.path == file.path);
+        let preview = Rc::new(FilePreview { remote, snapshot_label, text, file, lines });
         let index = existing.unwrap_or(tabs.files.len());
         if existing.is_some() {
             tabs.files[index] = preview;
@@ -548,7 +582,7 @@ impl RootView {
                 let path = &preview.file.path;
                 let group: SharedString = format!("file-tab-{index}").into();
                 let name = file_name(path);
-                let label = if preview.head { format!("{name} (変更前)") } else { name };
+                let label = preview.snapshot_label.map_or_else(|| name.clone(), |side| format!("{name} ({side})"));
                 strip.item(("file-tab", index), label, active == Some(index), true)
                     .debug_selector({
                         let group = group.clone();
@@ -593,7 +627,7 @@ impl RootView {
     }
 
     fn preview_comment_path(&self, preview: &FilePreview) -> Option<(hisyocode_core::terminal::ProjectDirectory, PathBuf)> {
-        if preview.remote || preview.head || !matches!(preview.file.kind, Kind::Text | Kind::Html) {
+        if preview.remote || preview.snapshot_label.is_some() || !matches!(preview.file.kind, Kind::Text | Kind::Html) {
             return None;
         }
         let project = self.terminal_project().ok()?;
@@ -649,18 +683,19 @@ impl RootView {
         let Some(preview) = self.active_file_preview() else {
             return div().into_any_element();
         };
-        let FilePreview { remote, head, file, text, lines } = preview.as_ref();
+        let FilePreview { remote, snapshot_label, file, text, lines } = preview.as_ref();
+        let head = snapshot_label.is_some();
         let theme = Theme::current();
         let path = file.path.display().to_string();
         let name = file_name(&file.path);
         let file_id: Arc<Path> = file.path.as_path().into();
         let path_selection = SelectableText::new(TextRegion::FileName(file_id.clone()), path.as_str().into(), None, cx);
         let mut label = lines.target.map_or_else(|| name.clone(), |index| format!("{name}:{}", index + 1));
-        if *head { label.push_str(" (変更前)"); }
+        if let Some(side) = snapshot_label { label.push_str(&format!(" ({side})")); }
         let preview_name = path_selection.span(0..path.len()).atom(theme::single_line(label)).id("file-preview-name").tooltip(theme::tooltip(path)).flex_1().min_w_0();
         let preview_name = path_selection.with_context_menu(preview_name, None);
         let selection = SelectableText::new(TextRegion::File(file_id), text.clone(), None, cx);
-        let (blame, ai_marks) = if *remote || *head { (None, None) } else { self.preview_git_marks(&file.path) };
+        let (blame, ai_marks) = if *remote || head { (None, None) } else { self.preview_git_marks(&file.path) };
         let view = cx.entity();
         let can_comment = self.preview_comment_path(preview).is_some();
         let content = match file.kind {

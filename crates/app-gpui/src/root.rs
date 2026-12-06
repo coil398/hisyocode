@@ -64,12 +64,26 @@ impl DiffCommentBatch {
     }
 }
 
+enum DiffPromptBatch {
+    Comments(DiffCommentBatch),
+    Review(project_git::DiffReviewBatch),
+}
+
+impl DiffPromptBatch {
+    fn log_result(&self, result: &str) {
+        match self {
+            Self::Comments(batch) => batch.log_result(result),
+            Self::Review(batch) => batch.log_result(result),
+        }
+    }
+}
+
 struct ComposerSend {
     job: refresh::ThreadJob<(AcceptedPrompt, Option<String>)>,
     draft: Option<PromptStash>,
     pending: Option<usize>,
     open_new: bool,
-    diff_comments: Option<DiffCommentBatch>,
+    diff_prompt: Option<DiffPromptBatch>,
 }
 
 struct AcceptedPrompt {
@@ -2173,6 +2187,8 @@ impl RootView {
             "git.worktreeBase" => self.set_worktree_base(),
             "diff.comment" => self.add_diff_comment(),
             "diff.deleteComment" => self.delete_diff_comment(),
+            "diff.openReview" => self.open_diff_review(false, None),
+            "diff.runReview" => self.open_diff_review(true, None),
             "diff.insertComments" => self.insert_diff_comments(),
             "diff.sendComments" => self.send_diff_comments(),
             "diff.clearComments" => self.clear_diff_comments(),
@@ -3415,6 +3431,10 @@ impl RootView {
                 AppSlash::Mcp => { self.show_panel_tab(PanelTab::Mcp); Ok(()) }
                 AppSlash::Hooks => { self.show_panel_tab(PanelTab::Hooks); Ok(()) }
                 AppSlash::Diff => { self.show_panel_tab(PanelTab::Diff); Ok(()) }
+                AppSlash::DiffReview => {
+                    let deep = matches!(args.as_str(), "deep" | "念入り");
+                    self.open_diff_review(deep, deep.then_some(hisyocode_core::diff_review::ReviewDepth::Deep))
+                }
                 AppSlash::Model => self.dispatch_inner("composer.modelPicker"),
                 AppSlash::Fast => self.toggle_or_set_fast_speed(&args),
                 AppSlash::Status => self.dispatch_inner("detail.info"),
@@ -3813,7 +3833,7 @@ impl RootView {
     }
 
     fn schedule_local_send(
-        &mut self, text: String, images: Vec<std::path::PathBuf>, open_new: bool, diff_comments: Option<DiffCommentBatch>,
+        &mut self, text: String, images: Vec<std::path::PathBuf>, open_new: bool, diff_prompt: Option<DiffPromptBatch>,
     ) -> Result<(), String> {
         if self.project_git.switching {
             return Err("ブランチを切り替え中".into());
@@ -3826,7 +3846,7 @@ impl RootView {
         }
         let client = self.live.client();
         let mut options = self.composer_turn_options();
-        let draft = if diff_comments.is_none() {
+        let draft = if diff_prompt.is_none() {
             let draft = PromptStash {
                 draft: self.composer.draft.clone(),
                 attachments: self.composer.attachments.clone(),
@@ -3857,7 +3877,7 @@ impl RootView {
                 return Err(error);
             }
         };
-        self.sending_threads.insert(key, ComposerSend { job, draft, pending, open_new, diff_comments });
+        self.sending_threads.insert(key, ComposerSend { job, draft, pending, open_new, diff_prompt });
         Ok(())
     }
 
@@ -3872,7 +3892,7 @@ impl RootView {
                 if let Some(draft) = send.draft {
                     self.failed_send_drafts.insert(key, (draft, error));
                     self.restore_failed_send_draft();
-                } else if let Some(batch) = send.diff_comments {
+                } else if let Some(batch) = send.diff_prompt {
                     batch.log_result("failed");
                     if let Err(error) = self.thread_failed(Some(key), error) {
                         self.last_error = Some(error);
@@ -3884,8 +3904,8 @@ impl RootView {
         // 送れたので、このスレッドの前の失敗は消す。
         self.thread_errors.remove(&key);
         self.recent_sent_prompts.insert(key, accepted);
-        if let Some(batch) = send.diff_comments {
-            if let Err(error) = self.complete_diff_comment_send(batch) {
+        if let Some(batch) = send.diff_prompt {
+            if let Err(error) = self.complete_diff_prompt_send(batch) {
                 self.last_error = Some(error);
             }
             return;
@@ -6526,6 +6546,11 @@ impl RootView {
 
     fn insert_diff_comments(&mut self) -> Result<(), String> {
         let (_, text) = self.diff_comment_batch()?;
+        self.insert_diff_prompt(text, "コメントを入力欄へまとめました");
+        Ok(())
+    }
+
+    fn insert_diff_prompt(&mut self, text: String, notice: &str) {
         let draft = if self.composer.draft.is_empty() {
             text
         } else {
@@ -6536,12 +6561,15 @@ impl RootView {
         self.palette.close();
         self.show_conversation();
         self.focus_composer();
-        self.fill.note("コメントを入力欄へまとめました");
-        Ok(())
+        self.fill.note(notice);
     }
 
     fn send_diff_comments(&mut self) -> Result<(), String> {
         let (batch, text) = self.diff_comment_batch()?;
+        self.send_diff_prompt(DiffPromptBatch::Comments(batch), text)
+    }
+
+    fn send_diff_prompt(&mut self, batch: DiffPromptBatch, text: String) -> Result<(), String> {
         if !self.new_thread.open && (self.displaying_web_plugin() || self.displaying_hermes()
             || self.showing_external_thread() || self.composer_answers_question())
         {
@@ -6550,7 +6578,7 @@ impl RootView {
         batch.log_result("started");
         self.palette.close();
         if self.new_thread.open {
-            return self.send_fresh_diff_comments(batch, text);
+            return self.send_fresh_diff_prompt(batch, text);
         }
         let key = self.selected_key().ok_or("送信先がありません")?;
         if self.fresh_launch_waiting(&key) {
@@ -6561,7 +6589,14 @@ impl RootView {
         } else {
             self.send_local_prompt(&text, &[], "composer_send", false)
                 .inspect_err(|_| batch.log_result("failed"))?;
-            self.complete_diff_comment_send(batch)
+            self.complete_diff_prompt_send(batch)
+        }
+    }
+
+    fn complete_diff_prompt_send(&mut self, batch: DiffPromptBatch) -> Result<(), String> {
+        match batch {
+            DiffPromptBatch::Comments(batch) => self.complete_diff_comment_send(batch),
+            DiffPromptBatch::Review(batch) => { self.complete_diff_review_send(batch); Ok(()) }
         }
     }
 
@@ -11041,6 +11076,7 @@ impl Render for RootView {
         if (!self.desktop_services || window.is_window_active()) && !self.settings.open && !self.usage_page.open {
             self.sync_project_git(cx);
             self.sync_scoped_diff(cx);
+            self.sync_diff_review(cx);
             self.sync_git_flow(cx);
         }
         self.sync_folder_browser(cx);

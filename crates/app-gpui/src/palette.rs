@@ -318,6 +318,8 @@ pub fn commands() -> &'static [(&'static str, &'static str)] {
         ("diff.search", "差分の中を検索"),
         ("diff.searchNext", "次の差分検索結果"),
         ("diff.searchPrev", "前の差分検索結果"),
+        ("diff.openReview", "差分: AI レビューを開く"),
+        ("diff.runReview", "差分: AI レビューを実行"),
         ("diff.modeWorking", "差分: 作業中"),
         ("diff.modeStaged", "差分: ステージ"),
         ("diff.modeUnstaged", "差分: 未ステージ"),

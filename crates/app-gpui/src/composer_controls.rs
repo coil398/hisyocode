@@ -2384,11 +2384,11 @@ impl RootView {
         self.send_fresh_prompt(open_new, None)
     }
 
-    pub(super) fn send_fresh_diff_comments(&mut self, batch: DiffCommentBatch, text: String) -> Result<(), String> {
+    pub(super) fn send_fresh_diff_prompt(&mut self, batch: DiffPromptBatch, text: String) -> Result<(), String> {
         self.send_fresh_prompt(false, Some((batch, text)))
     }
 
-    fn send_fresh_prompt(&mut self, open_new: bool, batch: Option<(DiffCommentBatch, String)>) -> Result<(), String> {
+    fn send_fresh_prompt(&mut self, open_new: bool, batch: Option<(DiffPromptBatch, String)>) -> Result<(), String> {
         if batch.is_none() {
             self.composer.message()?;
         }
@@ -2522,7 +2522,7 @@ impl RootView {
     fn submit_local_fresh(
         &mut self, key: ThreadKey, supervisor: hisyocode_core::agent::Supervisor,
         mut request: FreshLaunchRequest, text: String, images: Vec<PathBuf>, open_new: bool,
-        batch: Option<DiffCommentBatch>,
+        mut batch: Option<DiffPromptBatch>,
     ) -> Result<(), String> {
         let draft = if batch.is_none() {
             let draft = PromptStash { draft: self.composer.draft.clone(), attachments: self.composer.attachments.clone() };
@@ -2537,6 +2537,9 @@ impl RootView {
         launch.state = FreshLaunchState::Starting;
         self.list.upsert_provisional(&key, launch.preview.clone());
         self.select_key(&key);
+        if let Some(DiffPromptBatch::Review(batch)) = &mut batch {
+            self.carry_diff_review_to_started_thread(batch);
+        }
         let pending = self.show_pending_prompt(&key, &text, &images, false);
         let options = TurnOptions {
             send_id: self.track_pending_send(&key, pending),
@@ -2615,7 +2618,7 @@ impl RootView {
                 }
                 root.refresh_provisional_owned();
                 if let Some(batch) = batch {
-                    root.complete_diff_comment_send(batch)?;
+                    root.complete_diff_prompt_send(batch)?;
                     return workspace_result;
                 }
                 root.fill.announce(hisyocode_core::announce::sent());

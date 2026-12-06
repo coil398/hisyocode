@@ -1,7 +1,7 @@
 //! Composer branch controls and the working-tree diff panel.
 
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -10,8 +10,9 @@ use gpui::prelude::*;
 use crate::{theme, ui::{self, ButtonVariant, Icon}};
 use gpui::{AnyElement, ClickEvent, Context, ListAlignment, ListState, StyledText, div, list, px, rgb};
 use hisyocode_core::checkpoint;
-use hisyocode_core::session::{Session, SessionId, TurnItem};
+use hisyocode_core::session::{AgentKind, Session, SessionId, TurnItem};
 use hisyocode_core::diff_comments::{self, CommentSide, DiffComment};
+use hisyocode_core::diff_review::{self, FindingSeverity, FindingSide, ReviewDepth, ReviewFinding};
 use hisyocode_core::git_flow;
 use hisyocode_core::project_git::{self, Branches, DiffScope, DiffSearchHit, FileDiff, PatchRequest, PatchUpdate, UntrackedPatch};
 use hisyocode_core::terminal::ProjectDirectory;
@@ -81,6 +82,109 @@ struct DiffCommit {
     queued: Option<DiffAction>,
     running: bool,
     drafting: bool,
+}
+
+struct DiffReviewState {
+    open: bool,
+    reviewer: AgentKind,
+    reviewer_chosen: bool,
+    depth: ReviewDepth,
+    queued: bool,
+    running: bool,
+    generation: u64,
+    owner: Option<DiffActionOwner>,
+    scope: Option<DiffScope>,
+    scope_label: String,
+    findings: Vec<ReviewFinding>,
+    selected_ids: BTreeSet<usize>,
+    sent_ids: BTreeSet<usize>,
+    active_finding: Option<usize>,
+    pending_jump: Option<(usize, PathBuf)>,
+    reveal: Rc<Cell<bool>>,
+    ran: bool,
+}
+
+impl Default for DiffReviewState {
+    fn default() -> Self {
+        Self {
+            open: false, reviewer: diff_review::default_reviewer(None), reviewer_chosen: false,
+            depth: ReviewDepth::default(), queued: false, running: false, generation: 0, owner: None,
+            scope: None, scope_label: String::new(), findings: Vec::new(), selected_ids: BTreeSet::new(),
+            sent_ids: BTreeSet::new(), active_finding: None, pending_jump: None, reveal: Rc::default(), ran: false,
+        }
+    }
+}
+
+impl DiffReviewState {
+    fn clear_results(&mut self) {
+        let generation = self.generation + 1;
+        *self = Self {
+            open: self.open, reviewer: self.reviewer.clone(), reviewer_chosen: self.reviewer_chosen,
+            depth: self.depth, generation, owner: self.owner.clone(), ..Self::default()
+        };
+    }
+
+    fn apply_findings(&mut self, findings: Vec<ReviewFinding>) {
+        let only_low = findings.iter().all(|item| item.severity == FindingSeverity::Low);
+        self.selected_ids = findings.iter().filter(|item| only_low || item.severity != FindingSeverity::Low)
+            .map(|item| item.id).collect();
+        self.findings = findings;
+        self.ran = true;
+    }
+
+    fn matches(&self, generation: u64, owner: Option<&DiffActionOwner>) -> bool {
+        self.generation == generation && self.owner.as_ref() == owner
+    }
+
+    fn toggle_selection(&mut self, id: usize) {
+        if !self.selected_ids.remove(&id) { self.selected_ids.insert(id); }
+    }
+}
+
+pub(super) struct DiffReviewBatch {
+    owner: DiffActionOwner,
+    generation: u64,
+    ids: BTreeSet<usize>,
+}
+
+type ReviewCompletion = fn(&Path, &AgentKind, &hisyocode_core::agent::location::Location, Option<&str>, &str, u64, u64, bool)
+    -> Result<String, &'static str>;
+
+fn complete_review(
+    home: &Path, agent: &AgentKind, location: &hisyocode_core::agent::location::Location,
+    account: Option<&str>, prompt: &str, seconds: u64, limit: u64, fast_model: bool,
+) -> Result<String, &'static str> {
+    hisyocode_core::titles::TitleCli.complete_with_fast_model(home, agent, location, account, prompt, seconds, limit, fast_model)
+}
+
+fn scoped_selection(mode: DiffMode, choice: Option<&DiffChoice>) -> Option<DiffScope> {
+    match mode {
+        DiffMode::Working => Some(DiffScope::Working),
+        DiffMode::Staged => Some(DiffScope::Staged),
+        DiffMode::Unstaged => Some(DiffScope::Unstaged),
+        _ => choice.and_then(|choice| choice.scope.clone()),
+    }
+}
+
+fn review_location_matches(item: &ReviewFinding, old: Option<u32>, new: Option<u32>) -> bool {
+    item.line.is_some() && item.line == match item.side { FindingSide::Old => old, FindingSide::New => new }
+}
+
+fn review_file_index(item: &ReviewFinding, files: &[FileDiff]) -> Option<usize> {
+    if item.file.is_empty() { return None; }
+    let wanted = Path::new(&item.file);
+    files.iter().position(|file| file.path == wanted).or_else(|| {
+        let mut candidates = files.iter().enumerate().filter(|(_, file)| {
+            file.path.ends_with(wanted) || wanted.ends_with(&file.path)
+                || (item.side == FindingSide::Old && review_previous_path(file) == Some(wanted))
+        });
+        let (index, _) = candidates.next()?;
+        candidates.next().is_none().then_some(index)
+    })
+}
+
+fn review_previous_path(file: &FileDiff) -> Option<&Path> {
+    file.summary.iter().find_map(|summary| summary.strip_prefix("rename from ").map(Path::new))
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -207,12 +311,7 @@ fn read_scoped_diff(
             (!choices.is_empty()).then_some(0)
         };
         let choice = selected.and_then(|index| choices.get(index));
-        let scope = match mode {
-            DiffMode::Working => Some(DiffScope::Working),
-            DiffMode::Staged => Some(DiffScope::Staged),
-            DiffMode::Unstaged => Some(DiffScope::Unstaged),
-            _ => choice.and_then(|choice| choice.scope.clone()),
-        };
+        let scope = scoped_selection(mode, choice);
         let mut summary = choice.and_then(|choice| choice.summary.clone());
         if let Some(choice) = choice.filter(|choice| choice.scope.is_none()) {
             match project_git::working_diff_summary(project) {
@@ -259,15 +358,12 @@ struct DiffSearch {
     reveal: Rc<Cell<bool>>,
 }
 
-impl DiffSearch {
-    fn reveal_row(&self) -> impl IntoElement {
-        let reveal = self.reveal.clone();
-        gpui::canvas(move |bounds, window, _| {
-            if reveal.replace(false) {
-                window.request_autoscroll(bounds);
-            }
-        }, |_, (), _, _| {}).absolute().inset_0()
-    }
+fn reveal_diff_row(reveal: Rc<Cell<bool>>) -> impl IntoElement {
+    gpui::canvas(move |bounds, window, _| {
+        if reveal.replace(false) {
+            window.request_autoscroll(bounds);
+        }
+    }, |_, (), _, _| {}).absolute().inset_0()
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -332,6 +428,9 @@ pub(super) struct ProjectGit {
     search: DiffSearch,
     change_cursor: Option<(usize, usize)>,
     commit: DiffCommit,
+    review: DiffReviewState,
+    #[cfg(test)]
+    review_completion: Option<ReviewCompletion>,
     repo_actions: HashSet<String>,
     staged_count: Option<usize>,
 }
@@ -405,6 +504,7 @@ impl ProjectGit {
     }
 
     fn reset_scope(&mut self) {
+        self.review.clear_results();
         self.scoped_diff_generation += 1;
         self.scoped_pending = !self.working();
         self.scoped_reading = false;
@@ -429,6 +529,10 @@ impl ProjectGit {
         let old = self.scoped_files.as_ref().and_then(|files| files.as_ref().ok());
         let new = result.files.as_ref().ok();
         self.list.update_files(old, new);
+        let choice = result.selected.and_then(|index| result.choices.get(index));
+        if self.review.scope.is_some() && self.review.scope != scoped_selection(mode, choice) {
+            self.review.clear_results();
+        }
         self.choices = Some(result.choices);
         self.selected_choice = result.selected;
         self.scoped_summary = result.summary;
@@ -502,6 +606,269 @@ impl DiffList {
 }
 
 impl RootView {
+    fn sync_diff_review_owner(&mut self) {
+        let owner = self.diff_action_owner();
+        let reviewer = if !self.project_git.review.reviewer_chosen {
+            let agent = if self.new_thread.open {
+                self.composer_provider().map(|id| match id.as_str() {
+                    "claude" => AgentKind::Claude,
+                    "codex" => AgentKind::Codex,
+                    _ => AgentKind::Other(id.0),
+                })
+            } else {
+                self.list.selected_session().map(|session| session.agent.clone())
+            };
+            Some(diff_review::default_reviewer(agent.as_ref()))
+        } else { None };
+        let review = &mut self.project_git.review;
+        if review.owner != owner {
+            review.clear_results();
+            review.owner = owner;
+        }
+        if let Some(reviewer) = reviewer {
+            review.reviewer = reviewer;
+        }
+    }
+
+    pub(super) fn open_diff_review(&mut self, run: bool, depth: Option<ReviewDepth>) -> Result<(), String> {
+        self.terminal_project()?;
+        self.sync_diff_project_target();
+        self.sync_diff_review_owner();
+        self.show_panel_tab(PanelTab::Diff);
+        self.project_git.flow.history_open = false;
+        self.palette.close();
+        let review = &mut self.project_git.review;
+        review.open = true;
+        if !review.running {
+            if let Some(depth) = depth { review.depth = depth; }
+            review.queued |= run;
+        }
+        Ok(())
+    }
+
+    fn review_available(&self) -> bool {
+        self.project_git.branches.is_some() && matches!(self.project_git.project, Some(ProjectTarget::Local(_)))
+    }
+
+    fn review_choice(&self) -> Option<&DiffChoice> {
+        let state = &self.project_git;
+        state.selected_choice.and_then(|index| state.choices.as_ref()?.get(index))
+    }
+
+    fn review_scope_label(&self) -> String {
+        let mode = self.project_git.mode.label();
+        self.review_choice().map_or_else(|| mode.to_owned(), |choice| format!("{mode} {}", choice.label))
+    }
+
+    pub(super) fn sync_diff_review(&mut self, cx: &mut Context<Self>) {
+        #[cfg(test)]
+        let complete = self.project_git.review_completion.unwrap_or(complete_review);
+        #[cfg(not(test))]
+        let complete = complete_review;
+        if !self.project_git.review.open && self.project_git.review.owner.is_none() {
+            return;
+        }
+        self.sync_diff_review_owner();
+        let state = &self.project_git;
+        if !state.review.queued || state.review.running {
+            return;
+        }
+        if state.reading && state.branches.is_none()
+            || state.mode.has_choices() && (state.scoped_pending || state.scoped_reading)
+            || state.branches.is_none() && state.last_read.is_none()
+        {
+            return;
+        }
+        let Some(owner) = state.review.owner.clone() else { return; };
+        let mode = state.mode;
+        let scope = scoped_selection(mode, self.review_choice());
+        let scope_label = self.review_scope_label();
+        let repo = state.branches.as_ref()
+            .ok_or_else(|| "Git リポジトリがありません".to_owned())
+            .and_then(|branches| ProjectDirectory::new(&branches.root, owner.project.location.clone()));
+        let prepared = repo.and_then(|repo| scope.map(|scope| (repo, scope))
+            .ok_or_else(|| "レビュー対象の差分がありません".to_owned()));
+        let (repo, scope) = match prepared {
+            Ok(pair) => pair,
+            Err(error) => {
+                self.project_git.review.queued = false;
+                self.last_error = Some(error);
+                cx.notify();
+                return;
+            }
+        };
+        let home = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
+        let session = self.list.selected_session().filter(|session| owner.thread.as_ref() == Some(&ThreadKey::of(session)));
+        let conversation = session.map(hisyocode_core::generate::conversation_excerpt);
+        let review = &mut self.project_git.review;
+        let reviewer = review.reviewer.clone();
+        let session_id = session.filter(|session| session.agent == reviewer).map(|session| session.id.0.clone());
+        let fresh_account = self.new_thread.open && self.new_thread.provider.as_ref()
+            .is_some_and(|provider| provider.as_str() == reviewer.runtime_name());
+        let account = fresh_account.then(|| self.new_thread.account_profile.clone()).flatten();
+        let depth = review.depth;
+        let seconds = match depth { ReviewDepth::Standard => 120, ReviewDepth::Deep => 180 };
+        review.clear_results();
+        review.running = true;
+        review.scope_label = scope_label.clone();
+        review.scope = Some(scope.clone());
+        let generation = review.generation;
+        self.last_error = None;
+        cx.spawn(async move |view, cx| {
+            let result = cx.background_executor().spawn(async move {
+                let started = Instant::now();
+                hisyocode_core::dlog::kv("diff.review.started", &[
+                    ("generation", &generation.to_string()), ("cwd", &repo.cwd.to_string_lossy()),
+                    ("mode", mode.label()), ("reviewer", reviewer.runtime_name()), ("depth", depth.label()),
+                ]);
+                let result = (|| {
+                    let files = project_git::load_scoped_diff(&repo, &scope)?;
+                    let diff = diff_review::render_diff_for_review(&files, diff_review::DIFF_LIMIT)?;
+                    hisyocode_core::dlog::kv("diff.review.input", &[
+                        ("generation", &generation.to_string()), ("files", &files.len().to_string()),
+                        ("bytes", &diff.len().to_string()),
+                    ]);
+                    let account = session_id.and_then(|id| hisyocode_core::event_replay::load_meta(&home, &id))
+                        .and_then(|meta| meta.account_profile).or(account);
+                    let prompt = diff_review::review_prompt(&scope_label, depth, &diff, conversation.as_deref());
+                    let output = complete(&home, &reviewer, &repo.location, account.as_deref(), &prompt, seconds, 32 * 1024, depth == ReviewDepth::Standard)
+                        .map_err(|reason| {
+                            hisyocode_core::dlog::err("diff.review.cli", reason);
+                            "AI レビューを実行できませんでした".to_owned()
+                        })?;
+                    diff_review::parse_findings(&output)
+                })();
+                hisyocode_core::dlog::kv("diff.review.finished", &[
+                    ("generation", &generation.to_string()), ("ms", &started.elapsed().as_millis().to_string()),
+                    ("result", result.as_ref().map_or_else(|error| error.as_str(), |_| "ok")),
+                    ("findings", &result.as_ref().map_or(0, Vec::len).to_string()),
+                ]);
+                result
+            }).await;
+            let _ = view.update(cx, |root, cx| {
+                root.finish_diff_review(&owner, generation, result);
+                cx.notify();
+            });
+        }).detach();
+    }
+
+    fn finish_diff_review(&mut self, owner: &DiffActionOwner, generation: u64, result: Result<Vec<ReviewFinding>, String>) {
+        if self.diff_action_owner().as_ref() != Some(owner) || !self.project_git.review.matches(generation, Some(owner)) {
+            return;
+        }
+        let review = &mut self.project_git.review;
+        review.running = false;
+        match result {
+            Ok(items) => review.apply_findings(items),
+            Err(error) => self.last_error = Some(error),
+        }
+    }
+
+    fn review_fix_request(&mut self) -> Result<(DiffReviewBatch, String), String> {
+        self.sync_diff_review_owner();
+        let review = &self.project_git.review;
+        let owner = review.owner.clone().ok_or("レビュー指摘を選んでください")?;
+        let ids = review.selected_ids.clone();
+        let items = review.findings.iter().filter(|item| ids.contains(&item.id)).collect::<Vec<_>>();
+        let text = diff_review::format_fix_request(&items, &review.scope_label).ok_or("レビュー指摘を選んでください")?;
+        Ok((DiffReviewBatch { owner, generation: review.generation, ids }, text))
+    }
+
+    fn insert_diff_review(&mut self) -> Result<(), String> {
+        let (_, text) = self.review_fix_request()?;
+        self.insert_diff_prompt(text, "レビュー指摘を入力欄へ入れました");
+        Ok(())
+    }
+
+    fn send_diff_review(&mut self) -> Result<(), String> {
+        let (batch, text) = self.review_fix_request()?;
+        self.send_diff_prompt(super::DiffPromptBatch::Review(batch), text)
+    }
+
+    pub(super) fn carry_diff_review_to_started_thread(&mut self, batch: &mut DiffReviewBatch) {
+        let Some(owner) = self.diff_action_owner().filter(|owner| owner.project == batch.owner.project) else { return; };
+        let review = &mut self.project_git.review;
+        if review.matches(batch.generation, Some(&batch.owner)) {
+            review.owner = Some(owner.clone());
+            batch.owner = owner;
+        }
+    }
+
+    pub(super) fn complete_diff_review_send(&mut self, batch: DiffReviewBatch) {
+        batch.log_result("sent");
+        if self.diff_action_owner().as_ref() != Some(&batch.owner)
+            || !self.project_git.review.matches(batch.generation, Some(&batch.owner)) {
+            return;
+        }
+        let review = &mut self.project_git.review;
+        review.selected_ids.retain(|id| !batch.ids.contains(id));
+        self.fill.note(format!("レビュー指摘 {} 件を送信しました", batch.ids.len()));
+        review.sent_ids.extend(batch.ids);
+    }
+
+    fn jump_to_review_finding(&mut self, id: usize, cx: &mut Context<Self>) -> Result<(), String> {
+        self.sync_diff_review_owner();
+        let state = &mut self.project_git;
+        let Some(item) = state.review.findings.iter().find(|item| item.id == id).cloned() else { return Ok(()); };
+        state.review.active_finding = Some(id);
+        state.review.pending_jump = None;
+        state.review.reveal.set(false);
+        if item.file.is_empty() { return Ok(()); }
+        let state = &self.project_git;
+        let files = state.visible_files().as_ref().and_then(|result| result.as_ref().ok());
+        let matched = files.and_then(|files| review_file_index(&item, files).map(|index| (index, &files[index])));
+        let path = matched.map_or_else(|| PathBuf::from(&item.file), |(_, file)| file.path.clone());
+        if let Some((file_index, file)) = matched.filter(|_| item.line.is_some()) {
+            if state.working() && file.untracked && state.patch(file).is_none() {
+                self.project_git.review.pending_jump = Some((id, path.clone()));
+                self.load_untracked_patch(path, cx);
+                return Ok(());
+            }
+            if let Some(Ok(patch)) = state.patch(file) {
+                let filtered = self.fill.prefs.diff_ignore_whitespace.then(|| project_git::ignore_whitespace(patch));
+                let patch = filtered.as_ref().unwrap_or(patch);
+                let location = patch.hunks.iter().enumerate().find_map(|(hunk, value)| {
+                    value.lines.iter().position(|line| review_location_matches(&item, line.old, line.new))
+                        .map(|line| (hunk, line))
+                });
+                if let Some((hunk, line)) = location {
+                    if let Some((key, page, offset)) = self.diff_row_position(file_index, hunk, line) {
+                        let state = &mut self.project_git;
+                        state.review.reveal.set(true);
+                        state.visible_display_mut().insert(key, FileDisplay { open: true, page });
+                        state.list.0.scroll_to(gpui::ListOffset { item_ix: file_index, offset_in_item: offset });
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        let path = if item.side == FindingSide::Old {
+            matched.and_then(|(_, file)| review_previous_path(file)).map(Path::to_path_buf).unwrap_or(path)
+        } else { path };
+        if path.as_os_str().is_empty() || path.components().any(|part| !matches!(part, std::path::Component::Normal(_)))
+            || path.to_string_lossy().contains(':') {
+            return Err("指摘のファイルを開けませんでした".into());
+        }
+        let owner = state.review.owner.as_ref().ok_or("作業フォルダがありません")?;
+        let root = &state.branches.as_ref().ok_or("Git リポジトリがありません")?.root;
+        let repo = ProjectDirectory::new(root, owner.project.location.clone())?;
+        let scope = state.review.scope.clone().ok_or("差分がありません")?;
+        self.load_diff_review_file_view(repo, scope, path, item.side, item.line.map(|line| line as usize));
+        Ok(())
+    }
+}
+
+impl DiffReviewBatch {
+    pub(super) fn log_result(&self, result: &str) {
+        hisyocode_core::dlog::kv("diff.review.send", &[
+            ("generation", &self.generation.to_string()), ("cwd", &self.owner.project.cwd.to_string_lossy()),
+            ("count", &self.ids.len().to_string()), ("result", result),
+        ]);
+    }
+}
+
+impl RootView {
+
     fn diff_action_owner(&self) -> Option<DiffActionOwner> {
         let project = self.terminal_project().ok()?;
         Some(DiffActionOwner { project, thread: self.displayed_key(), selection: self.selection_revision })
@@ -1040,10 +1407,14 @@ impl RootView {
                 if let Ok(file) = &patch.result {
                     state.flow.record(&path, file, author);
                 }
+                let jump = state.review.pending_jump.as_ref().filter(|(_, pending)| *pending == path).map(|(id, _)| *id);
                 state.patches.insert(path, patch);
                 if state.working() {
                     root.refresh_diff_search();
                     root.jump_to_first_diff_hit();
+                }
+                if let Some(id) = jump {
+                    root.last_error = root.jump_to_review_finding(id, cx).err();
                 }
                 cx.notify();
             });
@@ -1341,9 +1712,12 @@ impl RootView {
                 state.scoped_pending = true;
                 state.scoped_reading = false;
             } else {
+                let initial_turn_load = state.choices.is_none() && state.scoped_pending;
+                let queued = state.review.queued;
                 state.choices = None;
                 state.selected_choice = None;
                 state.reset_scope();
+                state.review.queued = initial_turn_load && queued;
             }
         }
         if state.scoped_reading || !std::mem::take(&mut state.scoped_pending) {
@@ -1508,16 +1882,27 @@ impl RootView {
     }
 
     fn jump_to_diff_hit(&mut self, index: usize) {
+        let Some(hit) = self.project_git.search.hits.get(index) else { return; };
+        let item_ix = hit.file_index;
+        let Some((key, page, offset)) = self.diff_row_position(item_ix, hit.hunk_index, hit.line_index) else { return; };
+        let state = &mut self.project_git;
+        state.search.selected = Some(index);
+        state.search.jump_pending = false;
+        state.search.reveal.set(true);
+        state.visible_display_mut().insert(key, FileDisplay { open: true, page });
+        state.list.0.scroll_to(gpui::ListOffset { item_ix, offset_in_item: offset });
+    }
+
+    fn diff_row_position(&self, file_index: usize, hunk_index: usize, line_index: usize)
+        -> Option<((PathBuf, bool), usize, gpui::Pixels)> {
         let state = &self.project_git;
-        let Some(hit) = state.search.hits.get(index) else { return; };
-        let Some(file) = state.visible_files().as_ref().and_then(|files| files.as_ref().ok())
-            .and_then(|files| files.get(hit.file_index)) else { return; };
-        let Some(Ok(patch)) = state.patch(file) else { return; };
+        let file = state.visible_files().as_ref()?.as_ref().ok()?.get(file_index)?;
+        let patch = state.patch(file)?.ok()?;
         let filtered = self.fill.prefs.diff_ignore_whitespace.then(|| project_git::ignore_whitespace(patch));
         let patch = filtered.as_ref().unwrap_or(patch);
-        let preceding: usize = patch.hunks.iter().take(hit.hunk_index).map(|hunk| hunk.lines.len()).sum();
-        let page = (preceding + hit.line_index) / PATCH_PAGE_LINES;
-        let Some(line) = patch.hunks.get(hit.hunk_index).and_then(|hunk| hunk.lines.get(hit.line_index)) else { return; };
+        let preceding: usize = patch.hunks.iter().take(hunk_index).map(|hunk| hunk.lines.len()).sum();
+        let page = (preceding + line_index) / PATCH_PAGE_LINES;
+        let line = patch.hunks.get(hunk_index)?.lines.get(line_index)?;
         let rem = theme::text_rem_size(self.fill.prefs.text_size);
         let row_height = theme::DIFF_LINE_H.to_pixels(rem);
         let hunk_height = theme::DIFF_HUNK_H.to_pixels(rem);
@@ -1527,7 +1912,7 @@ impl RootView {
             let (rows, row) = if self.fill.prefs.diff_split {
                 let rows = project_git::split_rows(lines);
                 let row = rows.iter().position(|(left, right)| left.iter().chain(right).any(|item| std::ptr::eq(*item, line)));
-                (rows.len(), row.or_else(|| (hunk == hit.hunk_index && line.mark == '\\').then_some(rows.len())))
+                (rows.len(), row.or_else(|| (hunk == hunk_index && line.mark == '\\').then_some(rows.len())))
             } else {
                 (lines.len(), lines.iter().position(|item| std::ptr::eq(item, line)))
             };
@@ -1537,14 +1922,7 @@ impl RootView {
             }
             offset += row_height * rows as f32;
         }
-        let key = (file.path.clone(), file.untracked);
-        let item_ix = hit.file_index;
-        let state = &mut self.project_git;
-        state.search.selected = Some(index);
-        state.search.jump_pending = false;
-        state.search.reveal.set(true);
-        state.visible_display_mut().insert(key, FileDisplay { open: true, page });
-        state.list.0.scroll_to(gpui::ListOffset { item_ix, offset_in_item: offset });
+        Some(((file.path.clone(), file.untracked), page, offset))
     }
 
     fn render_diff_search(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -1673,16 +2051,159 @@ impl RootView {
                             cx.notify();
                         })),
                 ))
+                .when(!history && self.review_available(), |row| row.child(ui::compact_button(
+                    "diff-review-toggle", "AI レビュー", ButtonVariant::Ghost, state.review.open, true, theme)
+                    .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
+                        root.project_git.review.open = !root.project_git.review.open;
+                        cx.notify();
+                    }))))
                 .when(!self.terminal_remote(), |row| row
                     .child(super::command_button(cx, "review.guide", "レビュー", theme))))
             .when_some(state.scoped_summary.as_ref().filter(|_| !history), |panel, text| panel.child(
                 div().id("diff-summary").max_h(theme::SP_12 * 3.).overflow_y_scroll()
                     .px(theme::SP_3).py(theme::SP_2).text_size(theme::TEXT_SM).child(text.clone()),
             ))
+            .when(!history && self.review_available() && state.review.open, |panel| panel.child(self.render_diff_review(cx)))
             .when(self.diff_search_open(), |panel| panel.child(self.render_diff_search(cx)))
             .when(state.can_comment() && !self.cached_diff_comments().is_empty(), |panel| panel.child(self.render_diff_comments(cx)))
             .child(if history { self.render_history(cx) } else { body })
             .into_any_element()
+    }
+
+    fn render_diff_review(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = Theme::current();
+        let review = &self.project_git.review;
+        let reviewer_choices = ui::segment_control("diff-review-reviewer", theme);
+        let depth_choices = ui::segment_control("diff-review-depth", theme);
+        let busy = review.running || review.queued;
+        let toggle_all = |id, label, select: bool, cx: &mut Context<Self>| {
+            ui::compact_button(id, label, ButtonVariant::Ghost, false, true, theme)
+                .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                    let review = &mut root.project_git.review;
+                    review.selected_ids = if select {
+                        review.findings.iter().map(|item| item.id).collect()
+                    } else {
+                        BTreeSet::new()
+                    };
+                    cx.notify();
+                }))
+        };
+        div().id("diff-review").flex().flex_col().flex_shrink_0().min_w_0().gap(theme::SP_2)
+            .px(theme::SP_3).py(theme::SP_2)
+            .child(theme::single_line(format!("対象: {}", self.review_scope_label())).text_size(theme::TEXT_SM))
+            .child(div().flex().flex_wrap().items_center().gap(theme::SP_2)
+                .child(reviewer_choices.row([(AgentKind::Claude, "Claude"), (AgentKind::Codex, "Codex")].map(|(agent, label)| {
+                    reviewer_choices.item(label, label, review.reviewer == agent, !busy)
+                        .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                            let review = &mut root.project_git.review;
+                            if !review.running && !review.queued {
+                                review.reviewer = agent.clone();
+                                review.reviewer_chosen = true;
+                            }
+                            cx.notify();
+                        }))
+                })))
+                .child(depth_choices.row([ReviewDepth::Standard, ReviewDepth::Deep].map(|depth| {
+                    let label = depth.label();
+                    depth_choices.item(label, label, review.depth == depth, !busy)
+                        .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                            let review = &mut root.project_git.review;
+                            if !review.running && !review.queued { review.depth = depth; }
+                            cx.notify();
+                        }))
+                })))
+                .child(ui::compact_button("diff-review-run", if busy { "レビュー中…" } else { "レビューを頼む" },
+                    ButtonVariant::Primary, false, !busy, theme)
+                    .debug_selector(|| "diff-review-run".into())
+                    .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
+                        root.last_error = root.open_diff_review(true, None).err();
+                        cx.notify();
+                    }))))
+            .when(review.ran && review.findings.is_empty(), |panel| {
+                panel.child(div().text_size(theme::TEXT_SM).text_color(rgb(theme.fg[1])).child("指摘はありませんでした"))
+            })
+            .when(!review.findings.is_empty(), |panel| panel
+                .child(div().flex().flex_wrap().items_center().gap(theme::SP_1).text_size(theme::TEXT_SM)
+                    .child(format!("指摘 {} 件", review.findings.len()))
+                    .child(toggle_all("diff-review-select-all", "すべて選ぶ", true, cx))
+                    .child(toggle_all("diff-review-select-none", "選択を外す", false, cx)))
+                .child(div().id("diff-review-results").max_h(theme::SP_12 * 3.).overflow_y_scroll()
+                    .children(review.findings.iter().map(|item| {
+                        let id = item.id;
+                        let location = item.location();
+                        div().id(("diff-review-finding", id)).flex().flex_col().gap(theme::SP_1)
+                            .border_b_1().border_color(rgb(theme.line)).p(theme::SP_1).text_size(theme::TEXT_SM)
+                            .when(review.active_finding == Some(id), |row| row.bg(rgb(theme.bg[2])))
+                            .child(div().flex().items_center().gap(theme::SP_1).min_w_0()
+                                .child(self.review_finding_check(id, false, cx))
+                                .child(Self::review_severity(item, theme))
+                                .when(!item.file.is_empty(), |row| row.child(ui::compact_button(
+                                    "diff-review-location", location.clone(), ButtonVariant::Ghost, false, true, theme)
+                                    .flex_shrink().min_w_0().tooltip(theme::tooltip(location))
+                                    .debug_selector(move || format!("diff-review-location-{id}"))
+                                    .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                                        root.last_error = root.jump_to_review_finding(id, cx).err();
+                                        cx.notify();
+                                    }))))
+                                .when(review.sent_ids.contains(&id), |row| row.child(
+                                    div().text_size(theme::TEXT_XS).text_color(rgb(theme.fg[1])).child("送信しました"))))
+                            .when(!item.title.is_empty(), |row| row.child(div().font_weight(gpui::FontWeight::MEDIUM).child(item.title.clone())))
+                            .when(!item.body.is_empty(), |row| row.child(div().whitespace_normal().child(item.body.clone())))
+                    })))
+                .when(!review.selected_ids.is_empty(), |panel| panel.child(
+                    div().flex().flex_wrap().items_center().gap(theme::SP_1)
+                        .child(ui::compact_button("diff-review-insert", "入力欄へ入れる", ButtonVariant::Ghost, false, true, theme)
+                            .debug_selector(|| "diff-review-insert".into())
+                            .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
+                                root.last_error = root.insert_diff_review().err();
+                                root.ensure_focus(cx).focus(window);
+                                cx.notify();
+                            })))
+                        .child(ui::compact_button("diff-review-send", "修正を頼む", ButtonVariant::Primary, false, true, theme)
+                            .debug_selector(|| "diff-review-send".into())
+                            .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
+                                root.last_error = root.send_diff_review().err();
+                                cx.notify();
+                            }))))))
+            .into_any_element()
+    }
+
+    fn review_finding_check(&self, id: usize, inline: bool, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let selected = self.project_git.review.selected_ids.contains(&id);
+        let label = if selected { "選択を外す" } else { "指摘を選ぶ" };
+        ui::compact_button(("diff-review-check", id), if selected { "☑" } else { "☐" },
+            ButtonVariant::Ghost, selected, true, Theme::current())
+            .tooltip(theme::tooltip(label))
+            .debug_selector(move || if inline { format!("diff-review-inline-check-{id}") } else { format!("diff-review-card-check-{id}") })
+            .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                root.project_git.review.toggle_selection(id);
+                cx.notify();
+            }))
+    }
+
+    fn review_severity(item: &ReviewFinding, theme: Theme) -> impl IntoElement {
+        let color = match item.severity {
+            FindingSeverity::High => theme.danger,
+            FindingSeverity::Medium => theme.warn,
+            FindingSeverity::Low => theme.fg[1],
+        };
+        div().text_size(theme::TEXT_XS).text_color(rgb(color)).child(item.severity.label())
+    }
+
+    fn inline_review_findings(
+        &self, items: &[&ReviewFinding], old: Option<u32>, new: Option<u32>, cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let theme = Theme::current();
+        items.iter().filter(|item| review_location_matches(item, old, new)).map(|item| {
+            let id = item.id;
+            div().id(("diff-inline-review", id)).px_2().flex().items_center().gap(theme::SP_1)
+                .debug_selector(move || format!("diff-inline-review-{id}"))
+                .text_size(theme::TEXT_XS).text_color(rgb(theme.fg[1]))
+                .child(self.review_finding_check(id, true, cx))
+                .child(Self::review_severity(item, theme))
+                .child(theme::single_line(if item.title.is_empty() { item.body.clone() } else { item.title.clone() }).min_w_0())
+                .into_any_element()
+        }).collect()
     }
 
     fn render_diff_commit(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -1928,6 +2449,14 @@ impl RootView {
             self.cached_diff_comments().iter().filter(|item| item.file == label).collect()
         });
         let can_comment = comment_project.is_some();
+        let review = &self.project_git.review;
+        let review_items = if commit.is_none() && self.panel_tab() == Some(PanelTab::Diff) {
+            self.project_git.visible_files().as_ref().and_then(|files| files.as_ref().ok())
+                .map_or_else(Vec::new, |files| review.findings.iter()
+                    .filter(|item| review_file_index(item, files) == Some(index)).collect())
+        } else { Vec::new() };
+        let review_active = review_items.iter().copied().find(|item| review.active_finding == Some(item.id));
+        let review_hit = |old, new| review_active.is_some_and(|item| review_location_matches(item, old, new));
         let selected = (commit.is_none() && self.diff_search_open()).then(||
             self.project_git.search.selected.and_then(|selected| self.project_git.search.hits.get(selected))
         ).flatten().filter(|hit| hit.file_index == index && hit.path == file.path);
@@ -1976,6 +2505,9 @@ impl RootView {
                                     let old = side == CommentSide::Old;
                                     div().flex().flex_1().min_w_0().h_full().overflow_hidden().whitespace_nowrap()
                                         .when_some(line.and_then(|line| tint(line.mark)), |cell, color| cell.bg(color))
+                                        .when(line.is_some_and(|line| review_hit(
+                                            old.then_some(line.old).flatten(), (!old).then_some(line.new).flatten())),
+                                            |cell| cell.bg(rgb(theme.bg[2])))
                                         .when(line.is_some_and(is_selected), |cell| cell.bg(highlight))
                                         .when_some(line, |cell, line| cell
                                             .child(Self::diff_line_number(&file.path, side, side_line(line, side), can_comment, cx))
@@ -1988,22 +2520,26 @@ impl RootView {
                                             })
                                             .child(prepare(line)))
                                 };
+                                let old = left.and_then(|line| line.old);
+                                let new = right.and_then(|line| line.new);
+                                let review_hit = review_hit(old, new);
                                 let hit = left.is_some_and(is_selected) || right.is_some_and(is_selected);
                                 let row = div().flex().w_full().h(theme::DIFF_LINE_H)
-                                    .when(hit, |row| row.relative().child(self.project_git.search.reveal_row()))
+                                    .when(review_hit, |row| row.relative().child(reveal_diff_row(review.reveal.clone())))
+                                    .when(hit, |row| row.relative().child(reveal_diff_row(self.project_git.search.reveal.clone())))
                                     .child(cell(left, CommentSide::Old))
                                     .child(div().w(px(1.)).h_full().flex_shrink_0().bg(rgb(theme.line)))
                                     .child(cell(right, CommentSide::New));
                                 div()
                                     .when(hit, |row| row.debug_selector(|| "diff-search-highlight".into()))
-                                    .child(row).children(Self::inline_diff_comments(
-                                    &comments, left.and_then(|line| line.old), right.and_then(|line| line.new), cx,
-                                ))
+                                    .when(review_hit, |row| row.debug_selector(|| "diff-review-highlight".into()))
+                                    .child(row).children(Self::inline_diff_comments(&comments, old, new, cx))
+                                    .children(self.inline_review_findings(&review_items, old, new, cx))
                             }))
                             .when_some(selected.filter(|line| line.mark == '\\' && lines.iter().any(|item| is_selected(item))), |rows, line| {
                                 rows.child(div().relative().h(theme::DIFF_LINE_H).bg(highlight)
                                     .debug_selector(|| "diff-search-highlight".into()).child(prepare(line))
-                                    .child(self.project_git.search.reveal_row()))
+                                    .child(reveal_diff_row(self.project_git.search.reveal.clone())))
                             }).into_any_element()
                     } else {
                         div().id("diff-lines").overflow_x_scroll()
@@ -2011,9 +2547,11 @@ impl RootView {
                             .text_size(crate::theme::TEXT_XS)
                             .children(lines.iter().map(|line| {
                                 let owner = (line.mark == '+').then(|| flow.is_ai(&file.path, &line.text)).flatten();
+                                let review_hit = review_hit(line.old, line.new);
                                 let row = div().flex().items_center().h(theme::DIFF_LINE_H).whitespace_nowrap().min_w_full()
                                     .when_some(if is_selected(line) { Some(highlight) } else { tint(line.mark) }, |row, color| row.bg(color))
-                                    .when(is_selected(line), |row| row.relative().child(self.project_git.search.reveal_row()))
+                                    .when(review_hit, |row| row.bg(rgb(theme.bg[2])).relative().child(reveal_diff_row(review.reveal.clone())))
+                                    .when(is_selected(line), |row| row.relative().child(reveal_diff_row(self.project_git.search.reveal.clone())))
                                     .child(Self::diff_line_number(&file.path, CommentSide::Old, line.old, can_comment, cx))
                                     .child(Self::diff_line_number(&file.path, CommentSide::New, line.new, can_comment, cx))
                                     .when(show_owner, |row| row.child(div().w(px(22.)).flex_shrink_0()
@@ -2024,7 +2562,9 @@ impl RootView {
                                     .child(prepare(line));
                                 div()
                                     .when(is_selected(line), |row| row.debug_selector(|| "diff-search-highlight".into()))
+                                    .when(review_hit, |row| row.debug_selector(|| "diff-review-highlight".into()))
                                     .child(row).children(Self::inline_diff_comments(&comments, line.old, line.new, cx))
+                                    .children(self.inline_review_findings(&review_items, line.old, line.new, cx))
                             })).into_any_element()
                     })
             }))
@@ -2197,6 +2737,233 @@ mod tests {
         let bounds = cx.debug_bounds(selector).unwrap_or_else(|| panic!("missing {selector}"));
         cx.simulate_click(bounds.center(), gpui::Modifiers::default());
         cx.run_until_parked();
+    }
+
+    const REVIEW_FINDINGS: &str = r#"[
+        {"severity":"high","file":"new.txt","line":175,"side":"new","title":"高の指摘","body":"後ろのページ"},
+        {"severity":"medium","file":"new.txt","line":2,"side":"new","title":"送る指摘","body":"ここだけ直す"},
+        {"severity":"low","file":"new.txt","line":1,"side":"new","title":"任意の指摘","body":"送らない"}
+    ]"#;
+
+    #[gpui::test]
+    fn project_git_diff_review_runs_jumps_inserts_sends_and_rejects_stale_results(cx: &mut gpui::TestAppContext) {
+        use hisyocode_core::agent::{AgentEvent, FakeScript, ItemKind};
+        let (_dir, cwd) = git_fixture();
+        let home = tempfile::tempdir().unwrap();
+        let contents: String = (1..=180).map(|n| format!("行 {n}\n")).collect();
+        std::fs::write(cwd.join("new.txt"), contents).unwrap();
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::new();
+            root.term_base = Some(home.path().to_owned());
+            root.live = super::super::LivePanel::fake(FakeScript::new("diff-review-existing"));
+            root.live.cwd = cwd.display().to_string();
+            let id = root.live.start().unwrap();
+            let mut session = fixture_session(&cwd, &id.0);
+            session.agent = AgentKind::Other("fake".into());
+            root.list = super::super::SessionList::new(vec![session, fixture_session(&cwd, "another-thread")]);
+            root.list.select(0);
+            root.project_git.review_completion = Some(|_, agent, _, _, prompt, secs, limit, _| {
+                assert_eq!((agent, secs, limit), (&AgentKind::Claude, 120, 32 * 1024));
+                assert!(prompt.contains("作業中") && prompt.contains("new.txt") && prompt.contains("new:175 +行 175"));
+                Ok(REVIEW_FINDINGS.into())
+            });
+            root.dispatch("diff.openReview").unwrap();
+            root
+        });
+        cx.simulate_resize(gpui::size(px(1440.), px(1000.)));
+        view.update(cx, |root, cx| root.sync_project_git(cx));
+        cx.run_until_parked();
+        view.update(cx, |root, _| {
+            let state = &root.project_git;
+            let files = state.files.as_ref().unwrap().as_ref().unwrap();
+            assert!(!state.open(&files[0], files.len()));
+            assert!(state.patch(&files[0]).is_none());
+        });
+        click_diff(cx, "diff-review-run");
+        view.update(cx, |root, cx| root.sync_diff_review(cx));
+        cx.run_until_parked();
+        view.read_with(cx, |root, _| {
+            assert!(root.project_git.review.ran, "{:?}", root.last_error);
+            assert_eq!(root.project_git.review.selected_ids, BTreeSet::from([0, 1]));
+        });
+
+        click_diff(cx, "diff-review-location-0");
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        view.read_with(cx, |root, _| {
+            let state = &root.project_git;
+            let display = &state.display[&(PathBuf::from("new.txt"), true)];
+            assert!(display.open);
+            assert_eq!(display.page, 1);
+            assert_eq!(state.review.active_finding, Some(0));
+        });
+        let highlight = cx.debug_bounds("diff-review-highlight").unwrap();
+        let viewport = view.read_with(cx, |root, _| root.project_git.list.0.viewport_bounds());
+        assert!(highlight.top() < viewport.bottom() && highlight.bottom() > viewport.top(),
+            "レビュー行 {highlight:?} が差分の表示範囲 {viewport:?} の外にあります");
+        assert!(cx.debug_bounds("diff-inline-review-0").is_some());
+
+        click_diff(cx, "diff-review-card-check-0");
+        let (sent, received) = std::sync::mpsc::channel();
+        let (supervisor, subscription, expected, owner, generation, thread) = view.update(cx, |root, _| {
+            root.composer.set_draft("別の下書き");
+            let (batch, expected) = root.review_fix_request().unwrap();
+            assert_eq!(batch.ids, BTreeSet::from([1]));
+            assert!(expected.contains("送る指摘") && !expected.contains("高の指摘") && !expected.contains("任意の指摘"));
+            let supervisor = root.live.supervisor_handle().unwrap();
+            let subscription = supervisor.subscribe(std::sync::Arc::new(move |event| {
+                if let AgentEvent::Item { kind: ItemKind::UserMessage, text, .. } = &event.event {
+                    sent.send((event.thread_id.clone(), text.clone())).unwrap();
+                }
+            }));
+            let thread = root.list.selected_session().unwrap().id.0.clone();
+            (supervisor, subscription, expected, batch.owner, batch.generation, thread)
+        });
+
+        click_diff(cx, "diff-review-insert");
+        view.read_with(cx, |root, _| assert_eq!(root.composer.draft, format!("別の下書き\n\n{expected}")));
+        view.update(cx, |root, _| {
+            let key = root.selected_key().unwrap();
+            root.turn_options.insert(key.clone(), hisyocode_core::agent::TurnOptions {
+                model: Some("unsupported".into()), ..Default::default()
+            });
+            assert!(root.send_diff_review().is_err());
+            assert_eq!(root.project_git.review.selected_ids, BTreeSet::from([1]));
+            assert!(root.project_git.review.sent_ids.is_empty());
+            assert!(received.try_recv().is_err());
+            root.turn_options.remove(&key);
+        });
+        click_diff(cx, "diff-review-send");
+        let (recipient, text) = received.recv_timeout(Duration::from_secs(4)).unwrap();
+        assert_eq!((recipient.0, text), (thread, expected.clone()));
+        supervisor.unsubscribe(subscription);
+        view.update(cx, |root, cx| {
+            assert_eq!(root.composer.draft, format!("別の下書き\n\n{expected}"));
+            assert!(root.project_git.review.selected_ids.is_empty());
+            assert_eq!(root.project_git.review.sent_ids, BTreeSet::from([1]));
+            let other = root.list.sessions.iter().find(|row| row.id.0 == "another-thread").unwrap();
+            root.select_key(&ThreadKey::of(other));
+            root.finish_diff_review(&owner, generation, Err("古いエラー".into()));
+            assert_ne!(root.last_error.as_deref(), Some("古いエラー"));
+            root.sync_diff_review(cx);
+            root.finish_diff_review(&owner, generation, diff_review::parse_findings(REVIEW_FINDINGS));
+            assert!(root.project_git.review.findings.is_empty());
+            assert!(!root.project_git.review.ran);
+        });
+    }
+
+    #[gpui::test]
+    fn project_git_diff_review_sends_to_the_selected_new_thread_provider(cx: &mut gpui::TestAppContext) {
+        use hisyocode_core::agent::{AgentEvent, FakeScript, ItemKind, ProviderId};
+        let (_dir, cwd) = git_fixture();
+        let home = tempfile::tempdir().unwrap();
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::new();
+            root.term_base = Some(home.path().to_owned());
+            let mut script = FakeScript::new("diff-review-fresh");
+            script.provider_id = Some("codex".into());
+            root.live = super::super::LivePanel::fake(script);
+            root.open_folder_path(&cwd).unwrap();
+            root.new_thread.provider = Some(ProviderId("codex".into()));
+            root.new_thread.worktree = Some(false);
+            root.composer.set_draft("新規スレッドの下書き");
+            root.open_diff_review(false, None).unwrap();
+            let review = &mut root.project_git.review;
+            let owner = review.owner.clone().unwrap();
+            let generation = review.generation;
+            review.scope = Some(DiffScope::Working);
+            review.scope_label = "作業中".into();
+            root.finish_diff_review(&owner, generation, diff_review::parse_findings(REVIEW_FINDINGS));
+            root.project_git.review.selected_ids = BTreeSet::from([1]);
+            root
+        });
+        let (sent, received) = std::sync::mpsc::channel();
+        let (supervisor, subscription, expected, recipient) = view.update(cx, |root, _| {
+            let (_, expected) = root.review_fix_request().unwrap();
+            let supervisor = root.live.supervisor_handle().unwrap();
+            let subscription = supervisor.subscribe(std::sync::Arc::new(move |event| {
+                if let AgentEvent::Item { kind: ItemKind::UserMessage, text, .. } = &event.event {
+                    sent.send((event.thread_id.clone(), text.clone())).unwrap();
+                }
+            }));
+            root.send_diff_review().unwrap();
+            let selected = root.list.selected_session().unwrap();
+            assert_eq!(selected.agent, AgentKind::Codex);
+            let recipient = selected.id.0.clone();
+            assert!(root.project_git.review.selected_ids.is_empty());
+            assert_eq!(root.project_git.review.sent_ids, BTreeSet::from([1]));
+            root.open_new_thread().unwrap();
+            assert_eq!(root.composer.draft, "新規スレッドの下書き");
+            (supervisor, subscription, expected, recipient)
+        });
+        let (thread, text) = received.recv_timeout(Duration::from_secs(4)).unwrap();
+        assert_eq!((thread.0, text), (recipient, expected));
+        supervisor.unsubscribe(subscription);
+    }
+
+    #[gpui::test]
+    fn project_git_diff_review_slash_palette_deep_commit_and_preview(cx: &mut gpui::TestAppContext) {
+        let (_dir, cwd) = git_fixture();
+        let original: String = (1..=35).map(|n| format!("元の行 {n}\n")).collect();
+        std::fs::write(cwd.join("tracked.txt"), &original).unwrap();
+        fixture_git(&cwd, &["add", "tracked.txt"]);
+        fixture_git(&cwd, &["commit", "-qm", "initial"]);
+        let committed = original.replace("元の行 2\n", "コミットした行\n");
+        std::fs::write(cwd.join("tracked.txt"), &committed).unwrap();
+        fixture_git(&cwd, &["commit", "-qam", "review snapshot"]);
+        std::fs::write(cwd.join("tracked.txt"), "現在の作業ツリー\n").unwrap();
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut row = fixture_session(&cwd, "review-commands");
+            row.agent = AgentKind::Claude;
+            let mut root = RootView::with_sessions(vec![row]);
+            root.list.select(0);
+            root.focus_composer();
+            root.project_git.review_completion = Some(|_, agent, _, _, prompt, secs, _, _| {
+                assert_eq!((agent, secs), (&AgentKind::Codex, 180));
+                assert!(prompt.contains("コミット") && prompt.contains("+コミットした行"));
+                assert!(!prompt.contains("現在の作業ツリー"));
+                Ok(r#"[{"severity":"low","file":"tracked.txt","line":30,"side":"new","title":"コミット時の行","body":"確認"}]"#.into())
+            });
+            root
+        });
+        cx.simulate_resize(gpui::size(px(1440.), px(900.)));
+        view.update(cx, |root, cx| {
+            assert!(crate::palette::commands().iter().any(|(id, _)| *id == "diff.openReview"));
+            assert!(crate::palette::commands().iter().any(|(id, _)| *id == "diff.runReview"));
+            for command in ["/code-review", "/agent-review"] {
+                root.project_git.review.open = false;
+                root.composer.set_draft(command);
+                root.handle_key("enter").unwrap();
+                assert!(root.composer.draft.is_empty());
+                assert!(root.project_git.review.open);
+                assert!(!root.project_git.review.queued);
+            }
+            root.dispatch("diff.openReview").unwrap();
+            assert_eq!(root.panel_tab(), Some(PanelTab::Diff));
+            root.dispatch("diff.runReview").unwrap();
+            assert!(root.project_git.review.queued);
+            root.dispatch("diff.modeCommit").unwrap();
+            root.composer.set_draft("/agent-review 念入り");
+            root.handle_key("enter").unwrap();
+            assert!(root.project_git.review.queued);
+            assert_eq!(root.project_git.review.depth, ReviewDepth::Deep);
+            root.sync_project_git(cx);
+            root.sync_scoped_diff(cx);
+        });
+        cx.run_until_parked();
+        view.update(cx, |root, cx| root.sync_diff_review(cx));
+        cx.run_until_parked();
+        view.read_with(cx, |root, _| {
+            assert_eq!(root.project_git.review.selected_ids, BTreeSet::from([0]));
+            assert!(root.project_git.review.scope_label.contains("review snapshot"));
+        });
+        click_diff(cx, "diff-review-location-0");
+        view.update(cx, |root, cx| root.sync_file_preview(cx));
+        cx.run_until_parked();
+        view.read_with(cx, |root, _| {
+            assert_eq!(root.file_view().unwrap().text, committed);
+        });
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        assert!(cx.debug_bounds("file-preview-target").is_some());
     }
 
     #[gpui::test]

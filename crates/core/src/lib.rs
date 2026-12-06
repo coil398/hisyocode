@@ -11,6 +11,7 @@ pub mod checkpoint;
 pub mod cli;
 pub mod checkpoints;
 pub mod diff_comments;
+pub mod diff_review;
 pub mod dlog;
 pub mod edit;
 pub mod events;
