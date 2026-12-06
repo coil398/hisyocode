@@ -118,7 +118,19 @@ pub fn branches(project: &ProjectDirectory) -> Result<Option<Branches>, String> 
     Ok(native_branches(project)?.map(|(branches, _)| branches))
 }
 
-fn uses_wsl_process(project: &ProjectDirectory) -> bool {
+pub fn branch_upstream(project: &ProjectDirectory, branch: &str) -> Result<Option<String>, String> {
+    let upstream = git_text(project, &["for-each-ref", "--format=%(upstream)", "--", &format!("refs/heads/{branch}")])?;
+    if upstream.is_empty() {
+        return Ok(None);
+    }
+    let status = output(project, &["show-ref", "--verify", "--quiet", &upstream])?;
+    if status.status.code() == Some(1) && status.stderr.is_empty() {
+        return Ok(None);
+    }
+    stdout(status, false).map(|_| Some(upstream))
+}
+
+pub(crate) fn uses_wsl_process(project: &ProjectDirectory) -> bool {
     HostOs::current() == HostOs::Windows && matches!(project.location, Location::Wsl { .. })
 }
 
@@ -316,8 +328,10 @@ fn split_patch_blocks(patch: &str) -> Vec<&str> {
     for line in patch.split_inclusive('\n') {
         if let Some(after) = line.strip_prefix("diff --git ") {
             if is_diff_header_next_line(&patch[offset..]) || after.starts_with("a/") {
-                starts.push(offset);
+                starts.push((offset, true));
             }
+        } else if line.starts_with("diff --cc ") || line.starts_with("diff --combined ") || line.starts_with("* Unmerged path ") {
+            starts.push((offset, false));
         }
         offset += line.len();
     }
@@ -326,8 +340,10 @@ fn split_patch_blocks(patch: &str) -> Vec<&str> {
     }
     let mut blocks = Vec::with_capacity(starts.len());
     for i in 0..starts.len() {
-        let start = starts[i] + "diff --git ".len();
-        let end = starts.get(i + 1).copied().unwrap_or(patch.len());
+        let (offset, ordinary) = starts[i];
+        if !ordinary { continue; }
+        let start = offset + "diff --git ".len();
+        let end = starts.get(i + 1).map_or(patch.len(), |(offset, _)| *offset);
         let block = patch[start..end].trim_end_matches('\n');
         blocks.push(block);
     }
@@ -346,6 +362,8 @@ fn parse_diff(bytes: &[u8]) -> Vec<FileDiff> {
             let Some(destination) = records.next() else { return Vec::new() };
             path = destination;
         }
+        // Unmerged and combined records have no ordinary diff --git block.
+        if status == Some(b'U') || meta.starts_with(b"::") { continue; }
         files.push((git_path(path), status == Some(b'D'), status == Some(b'T')));
     }
     let remaining = records.collect::<Vec<_>>();
@@ -470,29 +488,178 @@ pub fn split_rows(lines: &[Line]) -> Vec<(Option<&Line>, Option<&Line>)> {
     rows
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum DiffScope {
+    #[default]
+    Working,
+    Staged,
+    Unstaged,
+    Turn { turn: u32, from_commit: String, to_commit: Option<String> },
+    Branch { base: String },
+    Commit { sha: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiffSearchHit {
+    pub file_index: usize,
+    pub hunk_index: usize,
+    pub line_index: usize,
+    pub path: PathBuf,
+    pub line_number: Option<u32>,
+    pub preview: String,
+}
+
+pub fn search_diff_files(files: &[FileDiff], query: &str) -> Vec<DiffSearchHit> {
+    let query = query.trim().to_lowercase();
+    let mut hits = Vec::new();
+    if query.is_empty() {
+        return hits;
+    }
+    for (file_index, file) in files.iter().enumerate() {
+        for (hunk_index, hunk) in file.hunks.iter().enumerate() {
+            for (line_index, line) in hunk.lines.iter().enumerate() {
+                if line.text.to_lowercase().contains(&query) {
+                    hits.push(DiffSearchHit {
+                        file_index, hunk_index, line_index, path: file.path.clone(),
+                        line_number: line.new.or(line.old), preview: line.text.clone(),
+                    });
+                }
+            }
+        }
+    }
+    hits
+}
+
+const SCOPED_PATCH_OPTIONS: &[&str] = &[
+    "diff", "--raw", "-z", "--patch", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames",
+];
+const UNSTAGED_UNTRACKED_LIMIT: usize = 50;
+
+fn git_text(project: &ProjectDirectory, args: &[&str]) -> Result<String, String> {
+    Ok(String::from_utf8_lossy(&git(project, args)?).trim().to_owned())
+}
+
+pub(crate) fn resolve_commit(project: &ProjectDirectory, revision: &str) -> Result<String, String> {
+    if revision.starts_with('-') {
+        return Err("リビジョン名の先頭に - は使えません".into());
+    }
+    git_text(project, &["rev-parse", "--verify", &format!("{revision}^{{commit}}")])
+}
+
+fn empty_tree(project: &ProjectDirectory) -> Result<String, String> {
+    git_text(project, &["hash-object", "-t", "tree", "--stdin"])
+}
+
+pub(crate) fn repo_directory(project: &ProjectDirectory) -> Result<ProjectDirectory, String> {
+    let root = git(project, &["rev-parse", "--show-toplevel"])?;
+    ProjectDirectory::new(&git_path(root.strip_suffix(b"\n").unwrap_or(&root)), project.location.clone())
+}
+
+pub fn working_diff_summary(project: &ProjectDirectory) -> Result<String, String> {
+    let status = git(project, &["status", "--porcelain", "-uall"])?;
+    Ok(crate::turn_diff::format_working(&crate::checkpoint::parse_porcelain(&String::from_utf8_lossy(&status))))
+}
+
+pub fn branch_diff_counts(project: &ProjectDirectory, base: &str) -> Result<(u64, u64), String> {
+    let base = resolve_commit(project, base)?;
+    let range = format!("{base}...HEAD");
+    let counts = git_text(project, &["rev-list", "--left-right", "--count", &range, "--"])?;
+    crate::checkpoint::parse_ahead_behind(&counts)
+        .ok_or_else(|| "ブランチの先行と遅れを読み込めませんでした".into())
+}
+
+pub fn load_scoped_diff(project: &ProjectDirectory, scope: &DiffScope) -> Result<Vec<FileDiff>, String> {
+    match scope {
+        DiffScope::Working => {
+            let refresh = refresh(project, true, &[])?.ok_or("Git リポジトリがありません")?;
+            let repo = ProjectDirectory::new(&refresh.branches.root, project.location.clone())?;
+            let files = refresh.diff.ok_or("差分がありません")??.files;
+            let tracked: Vec<_> = files.into_iter().filter(|file| !file.untracked).collect();
+            let paths = git(&repo, &["ls-files", "--others", "--exclude-standard", "-z", "--"])?;
+            let untracked = load_untracked_diffs(&repo, paths.split(|&byte| byte == 0).filter(|path| !path.is_empty()), &[]);
+            let mut files = tracked;
+            files.extend(untracked);
+            files.sort_by(|a, b| a.path.cmp(&b.path).then(a.untracked.cmp(&b.untracked)));
+            Ok(files)
+        }
+        DiffScope::Staged => {
+            let head = match resolve_commit(project, "HEAD") {
+                Ok(head) => head,
+                Err(error) => {
+                    let Ok(reference) = git_text(project, &["symbolic-ref", "--quiet", "HEAD"]) else { return Err(error); };
+                    let status = output(project, &["show-ref", "--verify", "--quiet", &reference])?;
+                    if !reference.starts_with("refs/heads/") || status.status.code() != Some(1) || !status.stderr.is_empty() {
+                        return Err(error);
+                    }
+                    empty_tree(project)?
+                }
+            };
+            let mut args = SCOPED_PATCH_OPTIONS.to_vec();
+            args.extend(["--cached", &head, "--"]);
+            Ok(parse_diff(&git(project, &args)?))
+        }
+        DiffScope::Unstaged => {
+            let repo = repo_directory(project)?;
+            let mut args = SCOPED_PATCH_OPTIONS.to_vec();
+            args.push("--");
+            let mut files = parse_diff(&git(&repo, &args)?);
+            let paths = git(&repo, &["ls-files", "--others", "--exclude-standard", "-z", "--"])?;
+            let existing = files.iter().map(|file| file.path.clone()).collect::<Vec<_>>();
+            files.extend(load_untracked_diffs(&repo, paths.split(|&byte| byte == 0).filter(|path| !path.is_empty()), &existing));
+            files.sort_by(|a, b| a.path.cmp(&b.path).then(a.untracked.cmp(&b.untracked)));
+            Ok(files)
+        }
+        DiffScope::Turn { from_commit, to_commit: Some(to), .. } => {
+            let from = resolve_commit(project, from_commit)?;
+            let to = resolve_commit(project, to)?;
+            commit_diff(project, &from, &to, None)
+        }
+        DiffScope::Turn { from_commit, to_commit: None, .. } => {
+            crate::checkpoint::diff_from_commit_to_working(project, from_commit)
+        }
+        DiffScope::Branch { base } => {
+            let base = resolve_commit(project, base)?;
+            let head = resolve_commit(project, "HEAD")?;
+            let merge = output(project, &["merge-base", &base, &head])?;
+            let from = if merge.status.code() == Some(1) && merge.stderr.is_empty() {
+                base
+            } else {
+                String::from_utf8_lossy(&stdout(merge, false)?).trim().to_owned()
+            };
+            commit_diff(project, &from, &head, None)
+        }
+        DiffScope::Commit { sha } => {
+            let sha = resolve_commit(project, sha)?;
+            let parent = resolve_commit(project, &format!("{sha}^")).or_else(|_| empty_tree(project))?;
+            commit_diff(project, &parent, &sha, None)
+        }
+    }
+}
+
 pub(crate) fn commit_diff(
     project: &ProjectDirectory,
     from: &str,
     to: &str,
     path: Option<&Path>,
 ) -> Result<Vec<FileDiff>, String> {
-    let mut args = vec![
-        "--literal-pathspecs",
-        "diff",
-        "--raw",
-        "-z",
-        "--patch",
-        "--no-color",
-        "--no-ext-diff",
-        "--no-textconv",
-        "--no-renames",
-        from,
-        to,
-        "--",
-    ];
+    let mut args = vec!["--literal-pathspecs"];
+    args.extend(SCOPED_PATCH_OPTIONS);
+    args.extend([from, to, "--"]);
     let path = path.map(Path::to_string_lossy);
     args.extend(path.as_deref());
     Ok(parse_diff(&git(project, &args)?))
+}
+
+pub(crate) fn diff_from_commit_to_working(project: &ProjectDirectory, from: &str) -> Result<Vec<FileDiff>, String> {
+    let mut args = vec!["--literal-pathspecs"];
+    args.extend(SCOPED_PATCH_OPTIONS);
+    args.extend([from, "--"]);
+    let mut files = parse_diff(&git(project, &args)?);
+    let paths = git(project, &["ls-files", "--others", "--exclude-standard", "-z", "--"])?;
+    let existing = files.iter().map(|file| file.path.clone()).collect::<Vec<_>>();
+    files.extend(load_untracked_diffs(project, paths.split(|&byte| byte == 0).filter(|path| !path.is_empty()), &existing));
+    files.sort_by(|a, b| a.path.cmp(&b.path).then(a.untracked.cmp(&b.untracked)));
+    Ok(files)
 }
 
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -601,6 +768,37 @@ pub fn untracked_patch(repo: &ProjectDirectory, path: &Path) -> UntrackedPatch {
     UntrackedPatch { version, result: native_patch(repo, path) }
 }
 
+pub(crate) fn load_untracked_diffs<'a>(
+    repo: &ProjectDirectory, paths: impl IntoIterator<Item = &'a [u8]>, existing: &[PathBuf],
+) -> Vec<FileDiff> {
+    let mut paths = paths.into_iter().filter_map(|path| {
+        let path = git_path(path);
+        (!existing.contains(&path)).then_some(path)
+    }).take(UNSTAGED_UNTRACKED_LIMIT).collect::<Vec<_>>();
+    paths.dedup();
+    if paths.is_empty() { return Vec::new(); }
+    if uses_wsl_process(repo) {
+        let requests = paths.iter().map(|path| (path.as_path(), "", "force")).collect::<Vec<_>>();
+        return match run_batch(repo, "patch", &requests) {
+            Ok(data) => {
+                let mut cursor = data.as_slice();
+                paths.iter().filter_map(|path| match read_patch(&mut cursor, path) {
+                Ok(patch) => match patch.result {
+                    Ok(file) => Some(file),
+                    Err(_) => None
+                },
+                Err(_) => None
+                }).collect()
+            },
+            Err(_) => Vec::new()
+        };
+    }
+    paths.into_iter().filter_map(|path| match untracked_patch(repo, &path).result {
+        Ok(file) => Some(file),
+        Err(_) => None
+    }).collect()
+}
+
 fn native_patch(repo: &ProjectDirectory, path: &Path) -> Result<FileDiff, String> {
     let mut args = vec!["--no-optional-locks", "diff", "--no-index"];
     args.extend(PATCH_OPTIONS);
@@ -688,9 +886,11 @@ load_patch() {
     frame 1 g diff --no-index "${options[@]}" -- /dev/null "$path"
 }
 if [[ $mode == patch ]]; then
-    path="./${requests[0]}"
-    version=$(patch_version "$path")
-    load_patch
+    for ((i=0; i<${#requests[@]}; i+=3)); do
+        path="./${requests[i]}"
+        version=$(patch_version "$path")
+        load_patch
+    done
     exit 0
 fi
 frame 0 g rev-parse --show-toplevel
@@ -818,6 +1018,145 @@ mod tests {
         git(project, &["add", "."]).unwrap();
         git(project, &["-c", "user.name=QA", "-c", "user.email=qa@example.invalid",
             "commit", "-qm", "fixture"]).unwrap();
+    }
+
+    #[test]
+    fn scoped_staged_and_unstaged_split_index_and_worktree() {
+        let (_dir, repo) = repo("scoped-index");
+        let file = repo.cwd.join("tracked.txt");
+        std::fs::write(&file, "initial\n").unwrap();
+        git(&repo, &["add", "--", "tracked.txt"]).unwrap();
+        let unborn = load_scoped_diff(&repo, &DiffScope::Staged).unwrap();
+        assert_eq!(unborn[0].hunks[0].lines[0].text, "initial");
+        assert!(load_scoped_diff(&repo, &DiffScope::Unstaged).unwrap().is_empty());
+        commit(&repo);
+
+        std::fs::write(&file, "in index\n").unwrap();
+        git(&repo, &["add", "--", "tracked.txt"]).unwrap();
+        std::fs::write(&file, "on disk\n").unwrap();
+        std::fs::write(repo.cwd.join("added.txt"), "only staged\n").unwrap();
+        git(&repo, &["add", "--", "added.txt"]).unwrap();
+        std::fs::write(repo.cwd.join("新規.txt"), "未追跡 match\n").unwrap();
+
+        let staged = load_scoped_diff(&repo, &DiffScope::Staged).unwrap();
+        assert_eq!(staged.iter().map(|file| file.path.to_str().unwrap()).collect::<Vec<_>>(), ["added.txt", "tracked.txt"]);
+        assert!(staged.iter().all(|file| !file.untracked));
+        assert_eq!(search_diff_files(&staged, "IN INDEX")[0].line_number, Some(1));
+        assert!(search_diff_files(&staged, "on disk").is_empty());
+
+        let unstaged = load_scoped_diff(&repo, &DiffScope::Unstaged).unwrap();
+        assert_eq!(unstaged.iter().map(|file| file.path.to_str().unwrap()).collect::<Vec<_>>(), ["tracked.txt", "新規.txt"]);
+        assert!(unstaged[1].untracked);
+        assert_eq!(unstaged[0].hunks[0].lines.iter().map(|line| (line.mark, line.text.as_str())).collect::<Vec<_>>(),
+            [('-', "in index"), ('+', "on disk")]);
+        assert_eq!(search_diff_files(&unstaged, "未追跡 MATCH")[0].file_index, 1);
+    }
+
+    #[test]
+    fn unstaged_skips_an_unreadable_nested_repository_and_keeps_other_changes() {
+        let (_dir, repo) = repo("scoped-nested-untracked");
+        std::fs::write(repo.cwd.join("tracked.txt"), "before\n").unwrap();
+        commit(&repo);
+        std::fs::write(repo.cwd.join("tracked.txt"), "after\n").unwrap();
+        std::fs::write(repo.cwd.join("healthy.txt"), "visible\n").unwrap();
+        let nested = repo.cwd.join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        let nested_project = ProjectDirectory::new(&nested, Location::Native).unwrap();
+        git(&nested_project, &["init", "-q"]).unwrap();
+
+        let files = load_scoped_diff(&repo, &DiffScope::Unstaged).unwrap();
+        assert_eq!(files.iter().map(|file| file.path.to_str().unwrap()).collect::<Vec<_>>(), ["healthy.txt", "tracked.txt"]);
+        assert!(files[0].untracked);
+        assert_eq!(files[1].hunks[0].lines.last().unwrap().text, "after");
+    }
+
+    #[test]
+    fn scoped_staged_and_unstaged_keep_patches_aligned_during_a_merge_conflict() {
+        let (_dir, repo) = repo("scoped-conflict");
+        for name in ["a.txt", "m.txt", "z.txt"] {
+            std::fs::write(repo.cwd.join(name), format!("{name} base\n")).unwrap();
+        }
+        commit(&repo);
+        git(&repo, &["switch", "-qc", "topic"]).unwrap();
+        std::fs::write(repo.cwd.join("m.txt"), "topic\n").unwrap();
+        commit(&repo);
+        git(&repo, &["switch", "-q", "main"]).unwrap();
+        std::fs::write(repo.cwd.join("m.txt"), "main\n").unwrap();
+        commit(&repo);
+        let merge = output(&repo, &["-c", "user.name=QA", "-c", "user.email=qa@example.invalid", "merge", "topic"]).unwrap();
+        assert_eq!(merge.status.code(), Some(1), "{}", String::from_utf8_lossy(&merge.stderr));
+        assert!(!git(&repo, &["ls-files", "-u", "--", "m.txt"]).unwrap().is_empty());
+
+        for name in ["a.txt", "z.txt"] {
+            std::fs::write(repo.cwd.join(name), format!("{name} index\n")).unwrap();
+            git(&repo, &["add", "--", name]).unwrap();
+            std::fs::write(repo.cwd.join(name), format!("{name} disk\n")).unwrap();
+        }
+        for (scope, before, after) in [
+            (DiffScope::Staged, "base", "index"),
+            (DiffScope::Unstaged, "index", "disk"),
+        ] {
+            let files = load_scoped_diff(&repo, &scope).unwrap();
+            assert_eq!(files.iter().map(|file| file.path.to_str().unwrap()).collect::<Vec<_>>(), ["a.txt", "z.txt"]);
+            for file in files {
+                let name = file.path.display();
+                assert_eq!(file.hunks.len(), 1, "{scope:?}: {name}");
+                let lines = &file.hunks[0].lines;
+                assert_eq!(lines.iter().map(|line| (line.mark, line.text.clone())).collect::<Vec<_>>(),
+                    [('-', format!("{name} {before}")), ('+', format!("{name} {after}"))], "{scope:?}: {name}");
+                assert!(file.summary.is_empty(), "{scope:?}: {name}");
+            }
+        }
+    }
+
+    #[test]
+    fn scoped_staged_does_not_treat_a_missing_head_object_as_unborn() {
+        let (_dir, repo) = repo("scoped-invalid-head");
+        let git_dir = repo.cwd.join(".git");
+        std::fs::write(git_dir.join("refs/heads/main"), "0000000000000000000000000000000000000001\n").unwrap();
+        let error = resolve_commit(&repo, "HEAD").unwrap_err();
+        assert_eq!(load_scoped_diff(&repo, &DiffScope::Staged).unwrap_err(), error);
+    }
+
+    #[test]
+    fn scoped_commit_and_branch_compare_the_expected_trees() {
+        let (_dir, repo) = repo("scoped-history");
+        std::fs::write(repo.cwd.join("initial.txt"), "first\n").unwrap();
+        commit(&repo);
+        let first = load_scoped_diff(&repo, &DiffScope::Commit { sha: "HEAD".into() }).unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].hunks[0].lines[0].text, "first");
+        assert_eq!((first[0].added, first[0].removed), (1, 0));
+        git(&repo, &["switch", "-qc", "topic"]).unwrap();
+        std::fs::write(repo.cwd.join("topic.txt"), "branch change\n").unwrap();
+        commit(&repo);
+        let normal = load_scoped_diff(&repo, &DiffScope::Commit { sha: "HEAD".into() }).unwrap();
+        assert_eq!(normal.len(), 1);
+        assert_eq!(normal[0].path, Path::new("topic.txt"));
+        git(&repo, &["switch", "-q", "main"]).unwrap();
+        std::fs::write(repo.cwd.join("base-only.txt"), "second branch\n").unwrap();
+        commit(&repo);
+        git(&repo, &["switch", "-q", "topic"]).unwrap();
+        let branch = load_scoped_diff(&repo, &DiffScope::Branch { base: "main".into() }).unwrap();
+        assert_eq!(branch, normal);
+        assert_eq!(branch_diff_counts(&repo, "main").unwrap(), (1, 1));
+        for scope in [DiffScope::Commit { sha: "--help".into() }, DiffScope::Branch { base: "--all".into() }] {
+            assert!(load_scoped_diff(&repo, &scope).is_err());
+        }
+    }
+
+    #[test]
+    fn scoped_search_returns_all_hits_in_file_hunk_line_order() {
+        let first = parse_patch("first.txt".into(), false,
+            "@@ -4,2 +7,2 @@\n-照合 Match\n+照合 mAtCh match\n same\n@@ -20 +23 @@\n-other\n+照合 MATCH\n");
+        let second = parse_patch("second.txt".into(), true, "@@ -2 +0,0 @@\n-照合 match\n");
+        let files = vec![first, second];
+        let hits = search_diff_files(&files, "  照合 MaTcH ");
+        assert_eq!(hits.iter().map(|hit| (hit.file_index, hit.hunk_index, hit.line_index, hit.line_number)).collect::<Vec<_>>(),
+            [(0, 0, 0, Some(4)), (0, 0, 1, Some(7)), (0, 1, 1, Some(23)), (1, 0, 0, Some(2))]);
+        assert_eq!(hits[1].preview, "照合 mAtCh match");
+        assert_eq!(hits[3].path, Path::new("second.txt"));
+        assert!(search_diff_files(&files, "   ").is_empty());
     }
 
     #[test]

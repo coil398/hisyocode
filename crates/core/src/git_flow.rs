@@ -387,15 +387,13 @@ fn draw_graph(commits: &mut [Commit]) {
 pub fn log(project: &ProjectDirectory, limit: usize) -> Result<Vec<Commit>, String> {
     let limit = limit.to_string();
     let format = format!("--format=%H{FIELD}%P{FIELD}%an{FIELD}%at{FIELD}%D{FIELD}%s{RECORD}");
-    let out = git(project, &[
-        "log", "--topo-order", "--decorate=short", "--branches", "--tags", "HEAD", "-n", &limit, &format,
-    ]);
-    let out = match out {
-        Ok(out) => out,
-        // コミットのないリポジトリ。
-        Err(error) if error.contains("does not have any commits") || error.contains("bad default revision") => return Ok(Vec::new()),
-        Err(error) => return Err(error),
-    };
+    let head = project_git::resolve_commit(project, "HEAD");
+    let mut args = vec!["log", "--topo-order", "--decorate=short", "--branches", "--tags", "-n", &limit, &format];
+    if let Ok(head) = &head {
+        args.push(head);
+    }
+    args.push("--");
+    let out = git(project, &args)?;
     let mut commits = parse_log(&String::from_utf8_lossy(&out));
     draw_graph(&mut commits);
     Ok(commits)
@@ -405,12 +403,7 @@ pub fn commit_files(project: &ProjectDirectory, sha: &str) -> Result<Vec<FileDif
     if !valid_sha(sha) {
         return Err("コミットを確認してください".into());
     }
-    let parent = format!("{sha}^");
-    let from = match git(project, &["rev-parse", "--verify", "--quiet", &parent]) {
-        Ok(from) if !from.is_empty() => text(from),
-        _ => text(git(project, &["hash-object", "-t", "tree", "--stdin"])?),
-    };
-    project_git::commit_diff(project, &from, sha, None)
+    project_git::load_scoped_diff(project, &project_git::DiffScope::Commit { sha: sha.into() })
 }
 
 fn parse_blame(raw: &str) -> Vec<BlameLine> {

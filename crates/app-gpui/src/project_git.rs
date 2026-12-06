@@ -1,25 +1,209 @@
 //! Composer branch controls and the working-tree diff panel.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use crate::{theme, ui::{self, ButtonVariant, Icon}};
 use gpui::{AnyElement, ClickEvent, Context, ListAlignment, ListState, StyledText, div, list, px, rgb};
+use hisyocode_core::checkpoint;
+use hisyocode_core::session::{Session, SessionId, TurnItem};
 use hisyocode_core::diff_comments::{self, CommentSide, DiffComment};
 use hisyocode_core::git_flow;
-use hisyocode_core::project_git::{self, Branches, FileDiff, PatchRequest, PatchUpdate, UntrackedPatch};
+use hisyocode_core::project_git::{self, Branches, DiffScope, DiffSearchHit, FileDiff, PatchRequest, PatchUpdate, UntrackedPatch};
 use hisyocode_core::terminal::ProjectDirectory;
 use hisyocode_core::watch::ProjectWatcher;
 
-use super::{RootView, Theme, file_preview::Syntax, git_flow_view::{Author, GitFlow}, project_terminal::ProjectTarget, right_panel::PanelTab, toolbar_button};
+use super::{Focus, RootView, Theme, text_input::{InputField, input_field}, file_preview::Syntax, git_flow_view::{Author, GitFlow}, project_terminal::ProjectTarget, right_panel::PanelTab, toolbar_button};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum DiffTab {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum DiffMode {
+    #[default]
+    Working,
+    Staged,
+    Unstaged,
     Turn,
     Branch,
-    History,
+    Commit,
+}
+
+impl DiffMode {
+    const ALL: [Self; 6] = [Self::Working, Self::Staged, Self::Unstaged, Self::Turn, Self::Branch, Self::Commit];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Working => "作業中",
+            Self::Staged => "ステージ",
+            Self::Unstaged => "未ステージ",
+            Self::Turn => "ターン",
+            Self::Branch => "ブランチ",
+            Self::Commit => "コミット",
+        }
+    }
+
+    fn has_choices(self) -> bool {
+        matches!(self, Self::Turn | Self::Branch | Self::Commit)
+    }
+}
+
+#[derive(Clone)]
+struct DiffChoice {
+    label: String,
+    scope: Option<DiffScope>,
+    summary: Option<String>,
+    turn_index: Option<u32>,
+}
+
+struct ScopedDiffResult {
+    choices: Vec<DiffChoice>,
+    selected: Option<usize>,
+    summary: Option<String>,
+    files: Result<Vec<FileDiff>, String>,
+}
+
+fn load_diff_choices(project: &ProjectDirectory, mode: DiffMode, session: Option<&Session>) -> Result<Vec<DiffChoice>, String> {
+    Ok(match mode {
+        DiffMode::Turn => {
+            let Some(session) = session else { return Ok(Vec::new()); };
+            let mut ranges: HashMap<_, _> = checkpoint::turn_diff_ranges(session).into_iter()
+                .map(|range| (range.turn, range)).collect();
+            session.turns.iter().rev().map(|turn| {
+                if let Some(range) = ranges.remove(&turn.index) {
+                    DiffChoice {
+                        label: range.label,
+                        scope: Some(DiffScope::Turn {
+                            turn: range.turn, from_commit: range.from_commit, to_commit: range.to_commit,
+                        }),
+                        summary: None,
+                        turn_index: Some(turn.index),
+                    }
+                } else {
+                    let changes: Vec<_> = turn.items.iter().filter_map(|item| match item {
+                        TurnItem::FileChange { path, additions, deletions } => Some(format!("{} +{} -{}",
+                            path.file_name().unwrap_or(path.as_os_str()).to_string_lossy(),
+                            additions.unwrap_or(0), deletions.unwrap_or(0))),
+                        _ => None,
+                    }).collect();
+                    let summary = (!changes.is_empty())
+                        .then(|| format!("このターンの変更 {} 件\n{}", changes.len(), changes.join("\n")));
+                    DiffChoice { label: checkpoint::turn_diff_label(turn), scope: None, summary, turn_index: Some(turn.index) }
+                }
+            }).collect()
+        }
+        DiffMode::Branch => {
+            let Some(branches) = project_git::branches(project)? else { return Ok(Vec::new()); };
+            let upstream = branches.current.as_deref().map(|name| project_git::branch_upstream(project, name))
+                .transpose()?.flatten();
+            let mut choices: Vec<_> = branches.local.into_iter().filter(|name| Some(name) != branches.current.as_ref()).map(|name| {
+                (format!("refs/heads/{name}"), name)
+            }).collect();
+            if let Some(reference) = &upstream {
+                if reference.strip_prefix("refs/heads/") != branches.current.as_deref()
+                    && !choices.iter().any(|(base, _)| base == reference) {
+                    let label = reference.strip_prefix("refs/remotes/").unwrap_or(reference).to_owned();
+                    choices.push((reference.clone(), label));
+                }
+            }
+            choices.sort_by_key(|(base, _)| {
+                if base == "refs/heads/main" { 0 }
+                else if base == "refs/heads/master" { 1 }
+                else if Some(base) == upstream.as_ref() { 2 }
+                else { 3 }
+            });
+            choices.into_iter().map(|(base, label)| DiffChoice {
+                scope: Some(DiffScope::Branch { base }), label, summary: None, turn_index: None,
+            }).collect()
+        }
+        DiffMode::Commit => git_flow::log(project, 50)?.into_iter().map(|commit| DiffChoice {
+            label: format!("{} {}", &commit.sha[..commit.sha.len().min(8)], commit.subject),
+            scope: Some(DiffScope::Commit { sha: commit.sha }), summary: None, turn_index: None,
+        }).collect(),
+        _ => Vec::new(),
+    })
+}
+
+fn read_scoped_diff(
+    project: &ProjectDirectory, mode: DiffMode, session: Option<&Session>,
+    previous_choice: Option<DiffChoice>,
+) -> ScopedDiffResult {
+    let started = Instant::now();
+    let result = (|| {
+        let mut choices = load_diff_choices(project, mode, session)?;
+        let selected = if let Some(previous) = &previous_choice {
+            choices.iter().position(|choice| {
+                if mode == DiffMode::Turn { choice.turn_index == previous.turn_index } else { choice.scope == previous.scope }
+            }).or_else(|| {
+                choices.push(previous.clone());
+                Some(choices.len() - 1)
+            })
+        } else {
+            (!choices.is_empty()).then_some(0)
+        };
+        let choice = selected.and_then(|index| choices.get(index));
+        let scope = match mode {
+            DiffMode::Working => Some(DiffScope::Working),
+            DiffMode::Staged => Some(DiffScope::Staged),
+            DiffMode::Unstaged => Some(DiffScope::Unstaged),
+            _ => choice.and_then(|choice| choice.scope.clone()),
+        };
+        let mut summary = choice.and_then(|choice| choice.summary.clone());
+        if let Some(choice) = choice.filter(|choice| choice.scope.is_none()) {
+            match project_git::working_diff_summary(project) {
+                Ok(working) => {
+                    summary = Some(match &choice.summary {
+                        Some(summary) => format!("{summary}\n{working}"),
+                        None => working,
+                    });
+                }
+                Err(error) => hisyocode_core::dlog::err("project_git.turn_summary", &error),
+            }
+        }
+        if let Some(DiffScope::Branch { base }) = &scope {
+            match project_git::branch_diff_counts(project, base) {
+                Ok((behind, ahead)) => summary = Some(format!("遅れ {behind} / 先行 {ahead}")),
+                Err(error) => hisyocode_core::dlog::err("project_git.branch_counts", &error),
+            }
+        }
+        let files = scope.as_ref().map_or(Ok(Vec::new()), |scope| project_git::load_scoped_diff(project, scope));
+        Ok::<_, String>(ScopedDiffResult { choices, selected, summary, files })
+    })().unwrap_or_else(|error| ScopedDiffResult {
+        selected: previous_choice.as_ref().map(|_| 0),
+        choices: previous_choice.into_iter().collect(), summary: None, files: Err(error),
+    });
+    if let Err(error) = &result.files {
+        hisyocode_core::dlog::err("project_git.scoped_diff", error);
+    }
+    hisyocode_core::dlog::kv("project_git.scoped_diff", &[
+        ("mode", mode.label()), ("cwd", &project.cwd.to_string_lossy()),
+        ("selected", &format!("{:?}", result.selected)), ("choices", &result.choices.len().to_string()),
+        ("files", &result.files.as_ref().map_or(0, Vec::len).to_string()),
+        ("ms", &started.elapsed().as_millis().to_string()),
+    ]);
+    result
+}
+
+#[derive(Default)]
+struct DiffSearch {
+    open: bool,
+    query: String,
+    hits: Vec<DiffSearchHit>,
+    selected: Option<usize>,
+    jump_pending: bool,
+    reveal: Rc<Cell<bool>>,
+}
+
+impl DiffSearch {
+    fn reveal_row(&self) -> impl IntoElement {
+        let reveal = self.reveal.clone();
+        gpui::canvas(move |bounds, window, _| {
+            if reveal.replace(false) {
+                window.request_autoscroll(bounds);
+            }
+        }, |_, (), _, _| {}).absolute().inset_0()
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -67,14 +251,25 @@ pub(super) struct ProjectGit {
     comment: Option<DiffCommentTarget>,
     comment_anchor: Option<(ProjectDirectory, DiffLineAnchor)>,
     pub(super) comments_revision: u64,
-    summary: Option<(DiffTab, String)>,
     pub(super) flow: GitFlow,
-    selected_tab: Option<DiffTab>,
+    mode: DiffMode,
+    scoped_diff_generation: u64,
+    scoped_pending: bool,
+    scoped_reading: bool,
+    scoped_files: Option<Result<Vec<FileDiff>, String>>,
+    scoped_display: HashMap<(PathBuf, bool), FileDisplay>,
+    scoped_summary: Option<String>,
+    choices: Option<Vec<DiffChoice>>,
+    selected_choice: Option<usize>,
+    choice_open: bool,
+    turn_session: Option<(SessionId, usize)>,
+    search: DiffSearch,
     change_cursor: Option<(usize, usize)>,
 }
 
 const PATCH_PAGE_LINES: usize = 160;
 const TRACKED_UNTRACKED_LIMIT: usize = 50;
+const SEARCH_UNTRACKED_LIMIT: usize = 50;
 
 /// 現在のページに出る範囲を、ハンクの番号と行で返す。
 fn page_slices(file: &FileDiff, page: usize) -> (usize, Vec<(usize, &[project_git::Line])>) {
@@ -112,18 +307,81 @@ impl Default for DiffList {
 }
 
 impl ProjectGit {
+    fn working(&self) -> bool {
+        self.mode == DiffMode::Working
+    }
+
+    fn can_comment(&self) -> bool {
+        matches!(self.mode, DiffMode::Working | DiffMode::Unstaged)
+    }
+
+    fn visible_files(&self) -> &Option<Result<Vec<FileDiff>, String>> {
+        if self.working() { &self.files } else { &self.scoped_files }
+    }
+
+    fn patch<'a>(&'a self, file: &'a FileDiff) -> Option<Result<&'a FileDiff, &'a String>> {
+        if self.working() && file.untracked {
+            self.patches.get(&file.path).map(|patch| patch.result.as_ref())
+        } else {
+            Some(Ok(file))
+        }
+    }
+
+    fn visible_display(&self) -> &HashMap<(PathBuf, bool), FileDisplay> {
+        if self.working() { &self.display } else { &self.scoped_display }
+    }
+
+    fn visible_display_mut(&mut self) -> &mut HashMap<(PathBuf, bool), FileDisplay> {
+        if self.working() { &mut self.display } else { &mut self.scoped_display }
+    }
+
+    fn reset_scope(&mut self) {
+        self.scoped_diff_generation += 1;
+        self.scoped_pending = !self.working();
+        self.scoped_reading = false;
+        self.scoped_files = None;
+        self.scoped_display.clear();
+        self.scoped_summary = None;
+        self.search.hits.clear();
+        self.search.selected = None;
+        self.search.jump_pending = false;
+        self.search.reveal.set(false);
+        self.change_cursor = None;
+        self.list.0.reset(self.visible_files().as_ref().and_then(|files| files.as_ref().ok()).map_or(0, Vec::len));
+    }
+
+    fn accept_scoped_diff(
+        &mut self, project: &ProjectTarget, mode: DiffMode, generation: u64, result: ScopedDiffResult,
+    ) -> bool {
+        if self.project.as_ref() != Some(project) || self.mode != mode || self.scoped_diff_generation != generation {
+            return false;
+        }
+        self.scoped_reading = false;
+        let old = self.scoped_files.as_ref().and_then(|files| files.as_ref().ok());
+        let new = result.files.as_ref().ok();
+        self.list.update_files(old, new);
+        self.choices = Some(result.choices);
+        self.selected_choice = result.selected;
+        self.scoped_summary = result.summary;
+        self.scoped_files = Some(result.files);
+        true
+    }
+
     fn open(&self, file: &FileDiff, file_count: usize) -> bool {
-        self.display.get(&(file.path.clone(), file.untracked)).map_or_else(
-            || !file.untracked && file_count <= 40 && file.added + file.removed <= PATCH_PAGE_LINES,
+        self.visible_display().get(&(file.path.clone(), file.untracked)).map_or_else(
+            || (!file.untracked || !self.working()) && file_count <= 40 && file.added + file.removed <= PATCH_PAGE_LINES,
             |display| display.open,
         )
     }
 
     fn clear_diff(&mut self) {
         self.flow.clear();
-        self.summary = None;
-        self.selected_tab = None;
-        self.change_cursor = None;
+        self.mode = DiffMode::Working;
+        self.choices = None;
+        self.selected_choice = None;
+        self.choice_open = false;
+        self.turn_session = None;
+        self.search = DiffSearch::default();
         self.revision += 1;
         self.files_revision += 1;
         self.files = None;
@@ -131,7 +389,7 @@ impl ProjectGit {
         self.display.clear();
         self.patches.clear();
         self.loading.clear();
-        self.list.0.reset(0);
+        self.reset_scope();
     }
 
     fn set_files(&mut self, files: Result<Vec<FileDiff>, String>, reload: &mut Vec<PathBuf>) {
@@ -143,21 +401,33 @@ impl ProjectGit {
             self.display.retain(|(path, was_untracked), _| !was_untracked || untracked.contains(path));
             reload.retain(|path| untracked.contains(path));
         }
-        let len = new.map_or(0, Vec::len);
-        let same_rows = old.zip(new).is_some_and(|(old, new)| {
-            old.len() == new.len() && old.iter().zip(new)
-                .all(|(a, b)| a.path == b.path && a.untracked == b.untracked)
-        });
-        if !same_rows {
-            let list = &self.list.0;
-            let top = list.logical_scroll_top();
-            list.reset(len);
-            if top.item_ix < len {
-                list.scroll_to(top);
-            }
+        if self.working() {
+            self.list.update_files(old, new);
         }
         self.files_revision += 1;
         self.files = Some(files);
+    }
+}
+
+impl DiffList {
+    fn update_files(&self, old: Option<&Vec<FileDiff>>, new: Option<&Vec<FileDiff>>) {
+        let same_file = |a: &FileDiff, b: &FileDiff| a.path == b.path && a.untracked == b.untracked;
+        let same_rows = old.zip(new).is_some_and(|(old, new)| {
+            old.len() == new.len() && old.iter().zip(new).all(|(a, b)| same_file(a, b))
+        });
+        if !same_rows {
+            let mut top = self.0.logical_scroll_top();
+            if let Some(new_index) = old.and_then(|old| old.get(top.item_ix))
+                .and_then(|file| new?.iter().position(|candidate| same_file(file, candidate))) {
+                top.item_ix = new_index;
+            }
+            let len = new.map_or(0, Vec::len);
+            self.0.reset(len);
+            if len > 0 {
+                top.item_ix = top.item_ix.min(len - 1);
+                self.0.scroll_to(top);
+            }
+        }
     }
 }
 
@@ -170,13 +440,8 @@ impl RootView {
         }
     }
 
-    pub(super) fn sync_project_git(&mut self, cx: &mut Context<Self>) {
+    fn sync_diff_project_target(&mut self) {
         let project = self.project_target().ok();
-        let panel_open = self.project_diff_visible();
-        let busy = self.project_git.branches.as_ref().is_some_and(|branches| self.repo_busy(&branches.root));
-        let busy_cwds = self.busy_cwds().collect::<Vec<_>>();
-        let selected = self.project_git.branches.as_ref().map(|branches| branches.root.clone());
-        self.project_git.flow.note_away(busy_cwds, selected.as_deref());
         let state = &mut self.project_git;
         if state.project != project {
             state.project = project.clone();
@@ -186,6 +451,18 @@ impl RootView {
             state.picker = false;
             state.clear_diff();
         }
+    }
+
+    pub(super) fn sync_project_git(&mut self, cx: &mut Context<Self>) {
+        self.sync_diff_project_target();
+        self.load_diff_search_patches(cx);
+        let project = self.project_git.project.clone();
+        let panel_open = self.project_diff_visible();
+        let busy = self.project_git.branches.as_ref().is_some_and(|branches| self.repo_busy(&branches.root));
+        let busy_cwds = self.busy_cwds().collect::<Vec<_>>();
+        let selected = self.project_git.branches.as_ref().map(|branches| branches.root.clone());
+        self.project_git.flow.note_away(busy_cwds, selected.as_deref());
+        let state = &mut self.project_git;
         let Some(project) = project else { return };
         if state.reading || state.switching {
             return;
@@ -205,6 +482,9 @@ impl RootView {
             && (state.last_read.is_none() || state.branches.is_some());
         if !timed && !wanted && !state.dirty {
             return;
+        }
+        if panel_open && !state.working() {
+            state.scoped_pending = true;
         }
         state.dirty = false;
         state.reading = true;
@@ -294,7 +574,7 @@ impl RootView {
                 state.reading = false;
                 state.last_read = Some(Instant::now());
                 let branches_changed = state.branches != branches;
-                if state.branches.as_ref().map(|b| &b.root) != branches.as_ref().map(|b| &b.root)
+                if state.branches.is_some() && state.branches.as_ref().map(|b| &b.root) != branches.as_ref().map(|b| &b.root)
                     || (branches.is_none() && files.is_none() && state.files.is_some())
                 {
                     state.clear_diff();
@@ -313,6 +593,7 @@ impl RootView {
                     }
                 }
                 if diff_open {
+                    let initial = state.files.is_none();
                     state.flow.state = flow;
                     let mut reload = Vec::new();
                     if let Some(files) = files {
@@ -345,6 +626,10 @@ impl RootView {
                         }
                     }
                     state.watcher = watcher;
+                    if root.project_git.working() {
+                        root.refresh_diff_search();
+                        if initial { root.jump_to_first_diff_hit(); }
+                    }
                     for path in reload {
                         root.load_untracked_patch(path, cx);
                     }
@@ -361,6 +646,23 @@ impl RootView {
                 }
             });
         }).detach();
+    }
+
+    fn load_diff_search_patches(&mut self, cx: &mut Context<Self>) {
+        let state = &self.project_git;
+        if !self.diff_search_open() || !state.working() || state.search.query.trim().is_empty() {
+            return;
+        }
+        let Some(Ok(files)) = &state.files else { return; };
+        let paths: Vec<_> = files.iter().filter(|file| file.untracked).take(SEARCH_UNTRACKED_LIMIT)
+            .filter(|file| !state.patches.contains_key(&file.path) && !state.loading.contains(&file.path))
+            .map(|file| file.path.clone()).collect();
+        if paths.is_empty() && state.loading.is_empty() {
+            self.project_git.search.jump_pending = false;
+        }
+        for path in paths {
+            self.load_untracked_patch(path, cx);
+        }
     }
 
     fn load_untracked_patch(&mut self, path: PathBuf, cx: &mut Context<Self>) {
@@ -392,6 +694,10 @@ impl RootView {
                     state.flow.record(&path, file, author);
                 }
                 state.patches.insert(path, patch);
+                if state.working() {
+                    root.refresh_diff_search();
+                    root.jump_to_first_diff_hit();
+                }
                 cx.notify();
             });
         }).detach();
@@ -604,15 +910,297 @@ impl RootView {
                 })))
     }
 
+    pub(super) fn select_diff_mode(&mut self, mode: DiffMode) -> Result<(), String> {
+        if self.terminal_remote() && mode != DiffMode::Working {
+            return Err("つないだ PC では作業中の差分を表示します".into());
+        }
+        self.sync_diff_project_target();
+        if self.panel_tab() != Some(PanelTab::Diff) { self.show_panel_tab(PanelTab::Diff); }
+        let state = &mut self.project_git;
+        let history = std::mem::take(&mut state.flow.history_open);
+        if state.mode != mode || (mode != DiffMode::Working && !history) {
+            state.mode = mode;
+            state.choices = None;
+            state.selected_choice = None;
+            state.choice_open = false;
+            state.turn_session = None;
+            state.reset_scope();
+        }
+        if mode == DiffMode::Working || history {
+            self.refresh_diff_search();
+        }
+        Ok(())
+    }
+
+    pub(super) fn sync_scoped_diff(&mut self, cx: &mut Context<Self>) {
+        if self.panel_tab() != Some(PanelTab::Diff) || self.project_git.flow.history_open {
+            if self.focus == Focus::DiffSearch { self.focus_composer(); }
+            return;
+        }
+        if self.focus == Focus::DiffSearch && !self.diff_search_open() {
+            self.focus_composer();
+        }
+        let Some(project @ ProjectTarget::Local(_)) = self.project_git.project.clone() else { return; };
+        let mode = self.project_git.mode;
+        let session = (mode == DiffMode::Turn).then(|| self.list.selected_session()).flatten();
+        let turn_session = session.map(|session| (session.id.clone(), session.turns.len()));
+        let state = &mut self.project_git;
+        if state.turn_session != turn_session {
+            let same_session = state.turn_session.as_ref().zip(turn_session.as_ref())
+                .is_some_and(|(old, new)| old.0 == new.0);
+            state.turn_session = turn_session.clone();
+            if same_session {
+                state.scoped_diff_generation += 1;
+                state.scoped_pending = true;
+                state.scoped_reading = false;
+            } else {
+                state.choices = None;
+                state.selected_choice = None;
+                state.reset_scope();
+            }
+        }
+        if state.scoped_reading || !std::mem::take(&mut state.scoped_pending) {
+            return;
+        }
+        state.scoped_reading = true;
+        let generation = state.scoped_diff_generation;
+        let previous_choice = state.selected_choice.and_then(|index| state.choices.as_ref()?.get(index)).cloned();
+        let session = session.cloned();
+        cx.spawn(async move |view, cx| {
+            let ProjectTarget::Local(directory) = project.clone() else { return; };
+            let result = cx.background_executor().spawn(async move {
+                read_scoped_diff(&directory, mode, session.as_ref(), previous_choice)
+            }).await;
+            let _ = view.update(cx, |root, cx| {
+                if root.project_target().ok().as_ref() != Some(&project)
+                    || (mode == DiffMode::Turn && root.list.selected_session()
+                        .map(|session| (session.id.clone(), session.turns.len())) != turn_session)
+                {
+                    return;
+                }
+                let initial = root.project_git.scoped_files.is_none();
+                if root.project_git.accept_scoped_diff(&project, mode, generation, result) {
+                    root.refresh_diff_search();
+                    if initial { root.jump_to_first_diff_hit(); }
+                    cx.notify();
+                }
+            });
+        }).detach();
+    }
+
+    fn select_diff_choice(&mut self, index: usize) {
+        let state = &mut self.project_git;
+        state.choice_open = false;
+        state.selected_choice = Some(index);
+        state.reset_scope();
+    }
+
+    fn render_diff_choices(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let state = &self.project_git;
+        if !state.mode.has_choices() { return None; }
+        let choices = state.choices.as_deref().unwrap_or_default();
+        let label = state.selected_choice.and_then(|index| choices.get(index)).map(|choice| choice.label.as_str())
+            .unwrap_or(match state.mode {
+                DiffMode::Turn => "ターンがありません",
+                DiffMode::Branch => "比較するブランチがありません",
+                _ => "コミットがありません",
+            });
+        let label = if state.scoped_files.is_none() && choices.is_empty() { "読み込み中…" } else { label };
+        let theme = Theme::current();
+        Some(div().px(theme::SP_3).pb(theme::SP_2).child(div().relative().child(
+            ui::button_shell("diff-choice", ButtonVariant::Ghost, state.choice_open, !choices.is_empty(), theme)
+                .max_w_full().justify_start()
+                .child(theme::single_line(label.to_owned()).min_w_0())
+                .child(ui::animated_disclosure_icon(state.choice_open, theme::SP_3, theme.fg[1]))
+                .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
+                    root.project_git.choice_open = !root.project_git.choice_open;
+                    cx.notify();
+                }))
+                .when(state.choice_open, |button| button.child(
+                    div().absolute().inset_0().child(ui::trigger_popover(gpui::Corner::TopLeft,
+                        ui::popover_surface(theme).id("diff-choice-menu").min_w_0().w(theme::SP_12 * 6.)
+                            .overflow_y_scroll().on_mouse_down_out(cx.listener(|root, _, _, cx| {
+                                root.project_git.choice_open = false;
+                                cx.notify();
+                            }))
+                            .children(choices.iter().enumerate().map(|(index, choice)| {
+                                ui::menu_row(("diff-choice-option", index), None, choice.label.clone(),
+                                    state.selected_choice == Some(index), true, theme)
+                                    .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                                        cx.stop_propagation();
+                                        root.select_diff_choice(index);
+                                        cx.notify();
+                                    }))
+                            })),
+                        Some(px(250.)),
+                    )),
+                )),
+        )).into_any_element())
+    }
+
+    pub(super) fn diff_search_open(&self) -> bool {
+        self.project_git.search.open && !self.project_git.flow.history_open && self.panel_tab() == Some(PanelTab::Diff)
+    }
+
+    pub(super) fn toggle_diff_search(&mut self) {
+        self.sync_diff_project_target();
+        let was_open = self.diff_search_open();
+        self.show_panel_tab(PanelTab::Diff);
+        self.project_git.flow.history_open = false;
+        if was_open {
+            self.project_git.search = DiffSearch::default();
+            if self.focus == Focus::DiffSearch { self.focus_composer(); }
+        } else {
+            self.palette.close();
+            self.project_git.search.open = true;
+            self.focus = Focus::DiffSearch;
+            self.refresh_diff_search();
+        }
+    }
+
+    pub(super) fn diff_search_query(&self) -> &str {
+        &self.project_git.search.query
+    }
+
+    pub(super) fn set_diff_search_query(&mut self, text: String) {
+        let search = &mut self.project_git.search;
+        if search.query == text { return; }
+        search.jump_pending = !text.trim().is_empty();
+        search.query = text;
+        search.hits.clear();
+        search.selected = None;
+        search.reveal.set(false);
+        self.refresh_diff_search();
+        self.jump_to_first_diff_hit();
+    }
+
+    pub(super) fn refresh_diff_search(&mut self) {
+        let state = &self.project_git;
+        if !self.diff_search_open() || state.search.query.trim().is_empty() {
+            return;
+        }
+        let query = &state.search.query;
+        let ignore = self.fill.prefs.diff_ignore_whitespace;
+        let hits: Vec<_> = state.visible_files().as_ref().and_then(|files| files.as_ref().ok())
+            .into_iter().flatten().enumerate().flat_map(|(file_index, file)| {
+                let Some(Ok(patch)) = state.patch(file) else { return Vec::new(); };
+                let filtered = ignore.then(|| project_git::ignore_whitespace(patch));
+                let mut hits = project_git::search_diff_files(std::slice::from_ref(filtered.as_ref().unwrap_or(patch)), query);
+                for hit in &mut hits { hit.file_index = file_index; }
+                hits
+            }).collect();
+        if hits == state.search.hits { return; }
+        let previous = state.search.selected.and_then(|index| state.search.hits.get(index));
+        let selected = previous.and_then(|hit| hits.iter().position(|candidate| {
+            candidate.path == hit.path && candidate.hunk_index == hit.hunk_index && candidate.line_index == hit.line_index
+                && candidate.line_number == hit.line_number && candidate.preview == hit.preview
+        }));
+        self.project_git.search.hits = hits;
+        self.project_git.search.selected = selected;
+    }
+
+    fn jump_to_first_diff_hit(&mut self) {
+        let search = &self.project_git.search;
+        if self.diff_search_open() && search.jump_pending && !search.hits.is_empty() {
+            self.jump_to_diff_hit(0);
+        }
+    }
+
+    pub(super) fn step_diff_search(&mut self, forward: bool) {
+        if !self.diff_search_open() { return; }
+        let search = &self.project_git.search;
+        let count = search.hits.len();
+        if count == 0 { return; }
+        let index = match search.selected {
+            Some(index) if forward => (index + 1) % count,
+            Some(index) => index.checked_sub(1).unwrap_or(count - 1),
+            None if forward => 0,
+            None => count - 1,
+        };
+        self.jump_to_diff_hit(index);
+    }
+
+    fn jump_to_diff_hit(&mut self, index: usize) {
+        let state = &self.project_git;
+        let Some(hit) = state.search.hits.get(index) else { return; };
+        let Some(file) = state.visible_files().as_ref().and_then(|files| files.as_ref().ok())
+            .and_then(|files| files.get(hit.file_index)) else { return; };
+        let Some(Ok(patch)) = state.patch(file) else { return; };
+        let filtered = self.fill.prefs.diff_ignore_whitespace.then(|| project_git::ignore_whitespace(patch));
+        let patch = filtered.as_ref().unwrap_or(patch);
+        let preceding: usize = patch.hunks.iter().take(hit.hunk_index).map(|hunk| hunk.lines.len()).sum();
+        let page = (preceding + hit.line_index) / PATCH_PAGE_LINES;
+        let Some(line) = patch.hunks.get(hit.hunk_index).and_then(|hunk| hunk.lines.get(hit.line_index)) else { return; };
+        let rem = theme::text_rem_size(self.fill.prefs.text_size);
+        let row_height = theme::DIFF_LINE_H.to_pixels(rem);
+        let hunk_height = theme::DIFF_HUNK_H.to_pixels(rem);
+        let mut offset = theme::DIFF_FILE_H.to_pixels(rem) + row_height * patch.summary.len() as f32;
+        for (hunk, lines) in page_slices(patch, page).1 {
+            offset += hunk_height;
+            let (rows, row) = if self.fill.prefs.diff_split {
+                let rows = project_git::split_rows(lines);
+                let row = rows.iter().position(|(left, right)| left.iter().chain(right).any(|item| std::ptr::eq(*item, line)));
+                (rows.len(), row.or_else(|| (hunk == hit.hunk_index && line.mark == '\\').then_some(rows.len())))
+            } else {
+                (lines.len(), lines.iter().position(|item| std::ptr::eq(item, line)))
+            };
+            if let Some(row) = row {
+                offset += row_height * row as f32;
+                break;
+            }
+            offset += row_height * rows as f32;
+        }
+        let key = (file.path.clone(), file.untracked);
+        let item_ix = hit.file_index;
+        let state = &mut self.project_git;
+        state.search.selected = Some(index);
+        state.search.jump_pending = false;
+        state.search.reveal.set(true);
+        state.visible_display_mut().insert(key, FileDisplay { open: true, page });
+        state.list.0.scroll_to(gpui::ListOffset { item_ix, offset_in_item: offset });
+    }
+
+    fn render_diff_search(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = Theme::current();
+        let search = &self.project_git.search;
+        let hit = search.selected.and_then(|index| search.hits.get(index));
+        div().px(theme::SP_3).pb(theme::SP_2)
+            .child(div().flex().items_center().gap(theme::SP_1)
+                .child(ui::input_shell("diff-search-input", self.focus == Focus::DiffSearch, false, theme)
+                    .h(theme::CONTROL_H).px(theme::SP_2).flex_1().min_w_0().flex().items_center()
+                    .child(input_field(&self.text_input, InputField::DiffSearch, &search.query, "差分の中を検索", cx).w_full().min_w_0()))
+                .child(div().text_size(theme::TEXT_XS).flex_shrink_0()
+                    .child(format!("{} / {}", search.selected.map_or(0, |index| index + 1), search.hits.len())))
+                .children([("diff-search-prev", "前へ", false), ("diff-search-next", "次へ", true)].map(|(id, label, forward)| {
+                    ui::button_shell(id, ButtonVariant::Ghost, false, !search.hits.is_empty(), theme).h(theme::CONTROL_SM_H)
+                        .child(label).on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                            root.step_diff_search(forward);
+                            cx.notify();
+                        }))
+                }))
+                .child(ui::icon_close_button("diff-search-close", "検索を閉じる", theme)
+                    .on_click(cx.listener(|root, _: &ClickEvent, _, cx| { root.toggle_diff_search(); cx.notify(); }))))
+            .when_some(hit.zip(search.selected), |row, (hit, index)| {
+                let path = hisyocode_core::project_files::relative_label(&hit.path);
+                let location = hit.line_number.map_or(path.clone(), |line| format!("{path}:{line}"));
+                row.child(ui::menu_row("diff-search-result", None, format!("{location}  {}", hit.preview.trim()),
+                    false, true, theme).on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                        root.jump_to_diff_hit(index);
+                        cx.notify();
+                    })))
+            })
+            .into_any_element()
+    }
+
     pub(super) fn render_diff_panel(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::current();
-        let body = match &self.project_git.files {
+        let body = match self.project_git.visible_files() {
             None => {
                 let label = if self.project_git.project.is_none() {
                     self.folder_unavailable().map(Into::into)
                 } else if self.project_git.last_read.is_some() && self.project_git.branches.is_none() {
                     Some("Git リポジトリがありません".into())
-                } else if self.project_git.reading {
+                } else if self.project_git.reading || !self.project_git.working() {
                     Some("読み込み中…".into())
                 } else {
                     None
@@ -627,55 +1215,47 @@ impl RootView {
             },
             Some(Ok(files)) if files.is_empty() => crate::ui::empty_message(None, theme).into_any_element(),
             Some(Ok(_)) => list(self.project_git.list.0.clone(), cx.processor(|root, index, _, cx| {
-                let file = root.project_git.files.as_ref().and_then(|files| files.as_ref().ok())
+                let file = root.project_git.visible_files().as_ref().and_then(|files| files.as_ref().ok())
                     .and_then(|files| files.get(index).map(|file| (file, files.len())));
                 file.map_or_else(|| div().into_any_element(), |(file, count)| root.render_file_diff(index, file, count, cx))
             })).flex_1().min_h_0().into_any_element(),
         };
         let tabs = crate::ui::tabs("diff-tabs", theme);
-        let summary = self.project_git.summary.as_ref();
-        let history = self.project_git.flow.history_open && !self.terminal_remote();
-        let selected_tab = self.project_git.selected_tab.unwrap_or(DiffTab::Turn);
+        let state = &self.project_git;
+        let history = state.flow.history_open && !self.terminal_remote();
         let (split, ignore) = (self.fill.prefs.diff_split, self.fill.prefs.diff_ignore_whitespace);
         let layout = ui::segment_control("diff-layout", theme);
         div().id("diff-panel").flex().flex_col().flex_1().min_h_0().min_w_0()
             .children(self.render_flow_bar(cx))
+            .when(!self.terminal_remote(), |panel| panel.child(
+                div().px(theme::SP_3).overflow_x_hidden().child(
+                    tabs.row(DiffMode::ALL.into_iter().map(|mode| {
+                        let label = mode.label();
+                        let selector = match mode {
+                            DiffMode::Turn => "ターンの差分",
+                            DiffMode::Branch => "ブランチを比較",
+                            _ => label,
+                        };
+                        tabs.item(label, label, !history && state.mode == mode, true)
+                            .debug_selector(move || format!("diff-tab-{selector}"))
+                            .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                                root.last_error = root.select_diff_mode(mode).err();
+                                cx.notify();
+                            }))
+                    }).chain(std::iter::once(
+                        tabs.item("履歴", "履歴", history, true).debug_selector(|| "diff-tab-履歴".into())
+                            .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
+                                root.project_git.flow.history_open = true;
+                                root.project_git.choice_open = false;
+                                if root.focus == Focus::DiffSearch { root.focus_composer(); }
+                                cx.notify();
+                            })),
+                    ))).flex_wrap(),
+                ),
+            ))
+            .children((!history && !self.terminal_remote()).then(|| self.render_diff_choices(cx)).flatten())
             .child(div().flex().flex_wrap().items_center().gap(theme::SP_1)
                 .px(theme::SP_3).py(theme::SP_2).flex_shrink_0()
-                .when(!self.terminal_remote(), |row| row.child(tabs.row([
-                    (DiffTab::Turn, "ターンの差分"),
-                    (DiffTab::Branch, "ブランチを比較"),
-                    (DiffTab::History, "履歴"),
-                ].map(|(tab, label)| {
-                    let selected = if tab == DiffTab::History {
-                        history
-                    } else {
-                        !history && selected_tab == tab
-                    };
-                    tabs.item(label, label, selected, true)
-                        .debug_selector(move || format!("diff-tab-{label}"))
-                        .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
-                            if tab == DiffTab::History {
-                                root.project_git.flow.history_open = true;
-                                cx.notify();
-                                return;
-                            }
-                            root.project_git.flow.history_open = false;
-                            root.project_git.selected_tab = Some(tab);
-                            let result = match tab {
-                                DiffTab::Turn => root.turn_diff_summary(),
-                                _ => root.branch_compare_summary(),
-                            };
-                            match result {
-                                Ok(text) => {
-                                    root.project_git.summary = Some((tab, text));
-                                    root.last_error = None;
-                                }
-                                Err(error) => root.last_error = Some(error),
-                            }
-                            cx.notify();
-                        }))
-                }))))
                 .child(layout.row([(false, "一列"), (true, "左右並べ")].map(|(value, label)| {
                     layout.item(label, label, split == value, true)
                         .debug_selector(move || format!("diff-layout-{label}"))
@@ -692,18 +1272,25 @@ impl RootView {
                     .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
                         root.fill.prefs.diff_ignore_whitespace = !root.fill.prefs.diff_ignore_whitespace;
                         root.save_right_panel();
+                        root.refresh_diff_search();
                         cx.notify();
                     })))
+                .when(!history, |row| row.child(
+                    ui::icon_button("diff-search", Icon::Search, "差分の中を検索", ButtonVariant::Ghost, self.diff_search_open(), true, theme)
+                        .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
+                            root.toggle_diff_search();
+                            root.ensure_focus(cx).focus(window);
+                            cx.notify();
+                        })),
+                ))
                 .when(!self.terminal_remote(), |row| row
                     .child(super::command_button(cx, "review.guide", "レビュー", theme))))
-            .when_some(summary.filter(|_| !history), |panel, (_, text)| panel.child(
-                ui::surface_motion(("diff-summary-motion", summary.map_or(0, |(tab, _)| *tab as usize)),
-                    div().id("diff-summary").max_h(theme::SP_12 * 3.).overflow_y_scroll()
-                        .px(theme::SP_3).py(theme::SP_2).border_b_1().border_color(rgb(theme.line))
-                        .text_size(theme::TEXT_SM).text_color(rgb(theme.fg[1])).child(text.clone()),
-                    theme::MOTION_FAST, px(0.)),
+            .when_some(state.scoped_summary.as_ref().filter(|_| !history), |panel, text| panel.child(
+                div().id("diff-summary").max_h(theme::SP_12 * 3.).overflow_y_scroll()
+                    .px(theme::SP_3).py(theme::SP_2).text_size(theme::TEXT_SM).child(text.clone()),
             ))
-            .when(!self.cached_diff_comments().is_empty(), |panel| panel.child(self.render_diff_comments(cx)))
+            .when(self.diff_search_open(), |panel| panel.child(self.render_diff_search(cx)))
+            .when(state.can_comment() && !self.cached_diff_comments().is_empty(), |panel| panel.child(self.render_diff_comments(cx)))
             .child(if history { self.render_history(cx) } else { body })
             .into_any_element()
     }
@@ -804,11 +1391,11 @@ impl RootView {
         let open = state.open(file, count);
         let untracked = file.untracked;
         let name = hisyocode_core::project_files::relative_label(&path);
-        let patch = if untracked { state.patches.get(&path).map(|patch| patch.result.as_ref()) } else { Some(Ok(file)) };
+        let patch = state.patch(file);
         let filtered = self.fill.prefs.diff_ignore_whitespace
             .then(|| patch.and_then(Result::ok).map(project_git::ignore_whitespace)).flatten();
         let patch = filtered.as_ref().map_or(patch, |filtered| Some(Ok(filtered)));
-        let page = state.display.get(&(path.clone(), untracked)).map_or(0, |display| display.page);
+        let page = state.visible_display().get(&(path.clone(), untracked)).map_or(0, |display| display.page);
         div().id(("diff-file", index)).border_b_1().border_color(rgb(theme.line))
             .child(div().flex().items_center().gap_1().px_1().h(theme::DIFF_FILE_H).bg(rgb(theme.bg[1]))
                 .child(ui::button_shell(("diff-collapse", index), ButtonVariant::Ghost, false, true, theme)
@@ -819,8 +1406,8 @@ impl RootView {
                     .justify_start().flex_1().flex_shrink().min_w_0()
                     .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
                         let state = &mut root.project_git;
-                        state.display.entry((path.clone(), untracked)).or_default().open = !open;
-                        if untracked && !open {
+                        state.visible_display_mut().entry((path.clone(), untracked)).or_default().open = !open;
+                        if state.working() && untracked && !open {
                             if state.patches.get(&path).is_some_and(|patch| patch.result.is_err()) {
                                 state.patches.remove(&path);
                             }
@@ -864,7 +1451,7 @@ impl RootView {
         let split = self.fill.prefs.diff_split;
         let key = (file.path.clone(), file.untracked);
         let flow = &self.project_git.flow;
-        let show_owner = commit.is_none() && flow.tracks(&file.path);
+        let show_owner = commit.is_none() && self.project_git.can_comment() && flow.tracks(&file.path);
         let prepare = |line: &project_git::Line| {
             let limit = line.text.floor_char_boundary(2048);
             let mut text = line.text[..limit].replace('\t', "    ").trim_end_matches('\r').to_owned();
@@ -874,13 +1461,17 @@ impl RootView {
             let colors = syntax.map_or_else(Vec::new, |syntax| syntax.highlights(&text, theme));
             StyledText::new(text).with_highlights(colors)
         };
-        let comment_project = if commit.is_none() { self.terminal_project().ok() } else { None };
+        let comment_project = if commit.is_none() && self.project_git.can_comment() { self.terminal_project().ok() } else { None };
         let comment_path = comment_project.as_ref().map(|project| self.diff_comment_path(project, &file.path));
         let comments = comment_path.as_ref().map_or_else(Vec::new, |path| {
             let label = hisyocode_core::project_files::relative_label(path);
             self.cached_diff_comments().iter().filter(|item| item.file == label).collect()
         });
         let can_comment = comment_project.is_some();
+        let selected = (commit.is_none() && self.diff_search_open()).then(||
+            self.project_git.search.selected.and_then(|selected| self.project_git.search.hits.get(selected))
+        ).flatten().filter(|hit| hit.file_index == index && hit.path == file.path);
+        let highlight = Theme::mix(theme.accent, theme.card, 20);
         let tint = |mark: char| match mark {
             '+' => Some(Theme::mix(theme.success, theme.card, 13)),
             '-' => Some(Theme::mix(theme.danger, theme.card, 13)),
@@ -891,6 +1482,9 @@ impl RootView {
                 .text_size(crate::theme::TEXT_XS).child(line.clone())))
             .children(hunks.into_iter().map(|(hunk_index, lines)| {
                 let hunk = &file.hunks[hunk_index];
+                let selected = selected.filter(|hit| hit.hunk_index == hunk_index)
+                    .and_then(|hit| hunk.lines.get(hit.line_index));
+                let is_selected = |line: &project_git::Line| selected.is_some_and(|target| std::ptr::eq(target, line));
                 let path = file.path.clone();
                 let target = lines.iter().find(|line| line.mark == '+').and_then(|line| line.new)
                     .or_else(|| lines.iter().find_map(|line| line.new))
@@ -916,6 +1510,7 @@ impl RootView {
                                     let old = side == CommentSide::Old;
                                     div().flex().flex_1().min_w_0().h_full().overflow_hidden().whitespace_nowrap()
                                         .when_some(line.and_then(|line| tint(line.mark)), |cell, color| cell.bg(color))
+                                        .when(line.is_some_and(is_selected), |cell| cell.bg(highlight))
                                         .when_some(line, |cell, line| cell
                                             .child(Self::diff_line_number(&file.path, side, side_line(line, side), can_comment, cx))
                                             .when(show_owner && !old, |cell| {
@@ -927,14 +1522,23 @@ impl RootView {
                                             })
                                             .child(prepare(line)))
                                 };
+                                let hit = left.is_some_and(is_selected) || right.is_some_and(is_selected);
                                 let row = div().flex().w_full().h(theme::DIFF_LINE_H)
+                                    .when(hit, |row| row.relative().child(self.project_git.search.reveal_row()))
                                     .child(cell(left, CommentSide::Old))
                                     .child(div().w(px(1.)).h_full().flex_shrink_0().bg(rgb(theme.line)))
                                     .child(cell(right, CommentSide::New));
-                                div().child(row).children(Self::inline_diff_comments(
+                                div()
+                                    .when(hit, |row| row.debug_selector(|| "diff-search-highlight".into()))
+                                    .child(row).children(Self::inline_diff_comments(
                                     &comments, left.and_then(|line| line.old), right.and_then(|line| line.new), cx,
                                 ))
-                            })).into_any_element()
+                            }))
+                            .when_some(selected.filter(|line| line.mark == '\\' && lines.iter().any(|item| is_selected(item))), |rows, line| {
+                                rows.child(div().relative().h(theme::DIFF_LINE_H).bg(highlight)
+                                    .debug_selector(|| "diff-search-highlight".into()).child(prepare(line))
+                                    .child(self.project_git.search.reveal_row()))
+                            }).into_any_element()
                     } else {
                         div().id("diff-lines").overflow_x_scroll()
                             .font_family(crate::theme::font_mono())
@@ -942,7 +1546,8 @@ impl RootView {
                             .children(lines.iter().map(|line| {
                                 let owner = (line.mark == '+').then(|| flow.is_ai(&file.path, &line.text)).flatten();
                                 let row = div().flex().items_center().h(theme::DIFF_LINE_H).whitespace_nowrap().min_w_full()
-                                    .when_some(tint(line.mark), |row, color| row.bg(color))
+                                    .when_some(if is_selected(line) { Some(highlight) } else { tint(line.mark) }, |row, color| row.bg(color))
+                                    .when(is_selected(line), |row| row.relative().child(self.project_git.search.reveal_row()))
                                     .child(Self::diff_line_number(&file.path, CommentSide::Old, line.old, can_comment, cx))
                                     .child(Self::diff_line_number(&file.path, CommentSide::New, line.new, can_comment, cx))
                                     .when(show_owner, |row| row.child(div().w(px(22.)).flex_shrink_0()
@@ -951,7 +1556,9 @@ impl RootView {
                                         .children(owner.map(|ai| if ai { "AI" } else { "手" }))))
                                     .child(div().w(px(18.)).flex_shrink_0().child(line.mark.to_string()))
                                     .child(prepare(line));
-                                div().child(row).children(Self::inline_diff_comments(&comments, line.old, line.new, cx))
+                                div()
+                                    .when(is_selected(line), |row| row.debug_selector(|| "diff-search-highlight".into()))
+                                    .child(row).children(Self::inline_diff_comments(&comments, line.old, line.new, cx))
                             })).into_any_element()
                     })
             }))
@@ -972,7 +1579,7 @@ impl RootView {
                                     cx.notify();
                                     return;
                                 }
-                                state.display.insert(key.clone(), FileDisplay { open: true, page: target });
+                                state.visible_display_mut().insert(key.clone(), FileDisplay { open: true, page: target });
                                 state.list.0.scroll_to(gpui::ListOffset {
                                     item_ix: index,
                                     offset_in_item: px(0.),
@@ -985,11 +1592,11 @@ impl RootView {
 
     /// 開いているファイルの変更箇所へ順に移る。
     pub(super) fn step_diff_change(&mut self, forward: bool) {
-        if self.panel_tab() != Some(PanelTab::Diff) {
+        if self.panel_tab() != Some(PanelTab::Diff) || self.project_git.flow.history_open {
             return;
         }
         let state = &self.project_git;
-        let Some(Ok(files)) = &state.files else { return };
+        let Some(Ok(files)) = state.visible_files() else { return };
         let rem = theme::text_rem_size(self.fill.prefs.text_size);
         let (line, hunk, file_head) = (
             theme::DIFF_LINE_H.to_pixels(rem), theme::DIFF_HUNK_H.to_pixels(rem), theme::DIFF_FILE_H.to_pixels(rem),
@@ -999,15 +1606,10 @@ impl RootView {
             if !state.open(file, files.len()) {
                 continue;
             }
-            let patch = if file.untracked {
-                state.patches.get(&file.path).and_then(|patch| patch.result.as_ref().ok())
-            } else {
-                Some(file)
-            };
-            let Some(patch) = patch else { continue };
+            let Some(Ok(patch)) = state.patch(file) else { continue; };
             let filtered = self.fill.prefs.diff_ignore_whitespace.then(|| project_git::ignore_whitespace(patch));
             let patch = filtered.as_ref().unwrap_or(patch);
-            let page = state.display.get(&(file.path.clone(), file.untracked)).map_or(0, |display| display.page);
+            let page = state.visible_display().get(&(file.path.clone(), file.untracked)).map_or(0, |display| display.page);
             let mut offset = file_head + line * patch.summary.len() as f32;
             for (hunk_index, lines) in page_slices(patch, page).1 {
                 targets.push((file_index, hunk_index, offset));
@@ -1055,8 +1657,9 @@ impl RootView {
         let relative = self.diff_comment_path(&project, path);
         self.comment_at_line(project, relative, line, side, shift, |root, start, end| {
             let state = &root.project_git;
-            let patch = state.patches.get(path).and_then(|patch| patch.result.as_ref().ok())
-                .or_else(|| state.files.as_ref()?.as_ref().ok()?.iter().find(|file| file.path == path))?;
+            let files = state.visible_files().as_ref()?.as_ref().ok()?;
+            let patch = files.iter().rev().filter(|file| file.path == path)
+                .find_map(|file| state.patch(file).and_then(Result::ok))?;
             let excerpt = patch.hunks.iter().flat_map(|hunk| &hunk.lines)
                 .filter(|line| side_line(line, side).is_some_and(|line| (start..=end).contains(&line)))
                 .take(6).map(|line| &line.text[..line.text.floor_char_boundary(400)])
@@ -1100,6 +1703,256 @@ impl RootView {
 mod tests {
     use super::*;
     use hisyocode_core::session::TurnStatus;
+
+    #[gpui::test]
+    fn project_git_scoped_modes_load_and_reject_stale_results(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = checkpoint::strip_verbatim(dir.path().canonicalize().unwrap());
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git").args(args).current_dir(&cwd).output().unwrap();
+            assert!(output.status.success(), "{args:?}: {}", String::from_utf8_lossy(&output.stderr));
+        };
+        git(&["init", "-qb", "main"]);
+        let project = ProjectDirectory::new(&cwd, Default::default()).unwrap();
+        assert!(git_flow::log(&project, 50).unwrap().is_empty());
+        git(&["config", "user.name", "Test"]);
+        git(&["config", "user.email", "test@example.invalid"]);
+        std::fs::write(cwd.join("tracked.txt"), "base\n").unwrap();
+        git(&["add", "--", "tracked.txt"]);
+        git(&["commit", "-qm", "initial"]);
+        git(&["switch", "-qc", "topic"]);
+        std::fs::write(cwd.join("committed.txt"), "committed change\n").unwrap();
+        git(&["add", "--", "committed.txt"]);
+        git(&["commit", "-qm", "topic change"]);
+
+        let mut session = super::super::tests::session("scoped", "差分", TurnStatus::Completed);
+        session.cwd = Some(cwd.clone());
+        checkpoint::save(&cwd, &session.id, 0).unwrap();
+        let mut no_checkpoint = session.turns[0].clone();
+        no_checkpoint.index = 1;
+        no_checkpoint.items.push(TurnItem::FileChange {
+            path: "recorded.txt".into(), additions: Some(2), deletions: Some(1),
+        });
+        session.turns.push(no_checkpoint);
+        std::fs::write(cwd.join("staged.txt"), "index change\n").unwrap();
+        git(&["add", "--", "staged.txt"]);
+        std::fs::write(cwd.join("tracked.txt"), "disk change\n").unwrap();
+        std::fs::write(cwd.join("untracked.txt"), "untracked change\n").unwrap();
+
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(vec![session]);
+            root.list.select(0);
+            root
+        });
+        for (command, mode, expected) in [
+            ("diff.modeWorking", DiffMode::Working, vec!["staged.txt", "tracked.txt", "untracked.txt"]),
+            ("diff.modeStaged", DiffMode::Staged, vec!["staged.txt"]),
+            ("diff.modeUnstaged", DiffMode::Unstaged, vec!["tracked.txt", "untracked.txt"]),
+            ("diff.modeTurn", DiffMode::Turn, vec![]),
+            ("diff.modeBranch", DiffMode::Branch, vec!["committed.txt"]),
+            ("diff.modeCommit", DiffMode::Commit, vec!["committed.txt"]),
+        ] {
+            view.update(cx, |root, cx| {
+                root.dispatch(command).unwrap();
+                root.sync_project_git(cx);
+                root.sync_scoped_diff(cx);
+            });
+            cx.run_until_parked();
+            view.read_with(cx, |root, _| {
+                assert_eq!(root.project_git.mode, mode);
+                let files = root.project_git.visible_files().as_ref().unwrap().as_ref().unwrap();
+                assert_eq!(files.iter().map(|file| file.path.to_str().unwrap()).collect::<Vec<_>>(), expected);
+                if mode == DiffMode::Turn {
+                    assert!(root.project_git.scoped_summary.as_ref().unwrap().contains("recorded.txt +2 -1"));
+                }
+                if mode == DiffMode::Branch {
+                    assert_eq!(root.project_git.scoped_summary.as_deref(), Some("遅れ 0 / 先行 1"));
+                }
+            });
+            if mode == DiffMode::Turn {
+                view.update(cx, |root, cx| {
+                    root.select_diff_choice(1);
+                    root.sync_scoped_diff(cx);
+                });
+                cx.run_until_parked();
+                view.read_with(cx, |root, _| {
+                    let files = root.project_git.scoped_files.as_ref().unwrap().as_ref().unwrap();
+                    assert_eq!(files.iter().map(|file| file.path.to_str().unwrap()).collect::<Vec<_>>(),
+                        ["staged.txt", "tracked.txt", "untracked.txt"]);
+                });
+            }
+        }
+
+        view.update(cx, |root, cx| {
+            let project = root.project_git.project.clone().unwrap();
+            root.dispatch("diff.modeStaged").unwrap();
+            let stale_generation = root.project_git.scoped_diff_generation;
+            root.sync_scoped_diff(cx);
+            root.dispatch("diff.modeUnstaged").unwrap();
+            root.sync_scoped_diff(cx);
+            assert!(!root.project_git.accept_scoped_diff(&project, DiffMode::Unstaged, stale_generation,
+                ScopedDiffResult { choices: Vec::new(), selected: None, summary: None, files: Ok(Vec::new()) }));
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |root, _| {
+            assert_eq!(root.project_git.scoped_files.as_ref().unwrap().as_ref().unwrap().len(), 2);
+        });
+    }
+
+    #[gpui::test]
+    fn project_git_scoped_refresh_keeps_branch_choice_and_search_position(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = checkpoint::strip_verbatim(dir.path().canonicalize().unwrap());
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git").args(args).current_dir(&cwd).output().unwrap();
+            assert!(output.status.success(), "{args:?}: {}", String::from_utf8_lossy(&output.stderr));
+        };
+        git(&["init", "-qb", "main"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["config", "user.email", "test@example.invalid"]);
+        std::fs::write(cwd.join("base.txt"), "base\n").unwrap();
+        git(&["add", "--", "base.txt"]);
+        git(&["commit", "-qm", "initial"]);
+        let project = ProjectDirectory::new(&cwd, Default::default()).unwrap();
+        assert!(load_diff_choices(&project, DiffMode::Branch, None).unwrap().is_empty());
+        git(&["branch", "aaa-release"]);
+        git(&["switch", "-qc", "topic"]);
+        std::fs::write(cwd.join("b.txt"), "find old\n").unwrap();
+        std::fs::write(cwd.join("c.txt"), "keep here\n".repeat(100)).unwrap();
+        git(&["add", "--", "b.txt", "c.txt"]);
+        git(&["commit", "-qm", "topic change"]);
+
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut session = super::super::tests::session("refresh-scope", "差分", TurnStatus::Completed);
+            session.cwd = Some(cwd.clone());
+            let mut root = RootView::with_sessions(vec![session]);
+            root.list.select(0);
+            root.select_diff_mode(DiffMode::Branch).unwrap();
+            root
+        });
+        view.update(cx, |root, cx| {
+            root.sync_project_git(cx);
+            root.sync_scoped_diff(cx);
+        });
+        cx.run_until_parked();
+        view.update(cx, |root, cx| {
+            let state = &root.project_git;
+            let choices = state.choices.as_ref().unwrap();
+            assert_eq!(choices[state.selected_choice.unwrap()].label, "main");
+            let index = choices.iter().position(|choice| choice.label == "aaa-release").unwrap();
+            root.select_diff_choice(index);
+            root.sync_scoped_diff(cx);
+        });
+        cx.run_until_parked();
+        view.update(cx, |root, _| {
+            root.toggle_diff_search();
+            root.set_diff_search_query("find".into());
+            let state = &mut root.project_git;
+            assert_eq!(state.search.hits[0].preview, "find old");
+            assert_eq!(state.search.selected, Some(0));
+            state.scoped_display.get_mut(&(PathBuf::from("b.txt"), false)).unwrap().open = false;
+            state.list.0.scroll_to(gpui::ListOffset { item_ix: 1, offset_in_item: px(5.) });
+        });
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        view.read_with(cx, |root, _| assert_eq!(root.project_git.list.0.logical_scroll_top().item_ix, 1));
+
+        std::fs::write(cwd.join("a.txt"), "new file\n").unwrap();
+        std::fs::write(cwd.join("b.txt"), "find new\n").unwrap();
+        git(&["add", "--", "a.txt", "b.txt"]);
+        git(&["commit", "-qm", "next change"]);
+        git(&["branch", "new-base"]);
+        view.update(cx, |root, cx| {
+            root.project_git.last_read = Some(Instant::now() - Duration::from_secs(4));
+            root.sync_project_git(cx);
+            root.sync_scoped_diff(cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |root, _| {
+            let state = &root.project_git;
+            assert_eq!(state.mode, DiffMode::Branch);
+            assert_eq!(state.choices.as_ref().unwrap()[state.selected_choice.unwrap()].label, "aaa-release");
+            assert!(state.choices.as_ref().unwrap().iter().any(|choice| choice.label == "new-base"));
+            assert_eq!(state.search.query, "find");
+            assert_eq!(state.search.hits.len(), 1);
+            assert_eq!(state.search.hits[0].preview, "find new");
+            assert!(!state.scoped_display[&(PathBuf::from("b.txt"), false)].open);
+            let top = state.list.0.logical_scroll_top();
+            assert_eq!(top.item_ix, 2);
+            assert_eq!(top.offset_in_item, px(5.));
+        });
+    }
+
+    #[gpui::test]
+    fn project_git_diff_search_jumps_across_collapsed_files_and_pages(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = checkpoint::strip_verbatim(dir.path().canonicalize().unwrap());
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git").args(args).current_dir(&cwd).output().unwrap();
+            assert!(output.status.success(), "{args:?}: {}", String::from_utf8_lossy(&output.stderr));
+        };
+        git(&["init", "-qb", "main"]);
+        let contents: String = (0..PATCH_PAGE_LINES + 10).map(|row| {
+            if [5, PATCH_PAGE_LINES + 4].contains(&row) { "変更 Match\n".to_owned() } else { format!("{row}\n") }
+        }).collect();
+        std::fs::write(cwd.join("a.txt"), contents).unwrap();
+        git(&["add", "--", "a.txt"]);
+        std::fs::write(cwd.join("b.txt"), "変更 match\n新規だけ\n").unwrap();
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut session = super::super::tests::session("search-diff", "差分", TurnStatus::Completed);
+            session.cwd = Some(cwd.clone());
+            let mut root = RootView::with_sessions(vec![session]);
+            root.list.select(0);
+            root.dispatch("diff.search").unwrap();
+            root
+        });
+        cx.simulate_resize(gpui::size(px(1440.), px(900.)));
+        view.update(cx, |root, cx| root.sync_project_git(cx));
+        cx.run_until_parked();
+        view.update(cx, |root, cx| {
+            let state = &root.project_git;
+            let files = state.files.as_ref().unwrap().as_ref().unwrap();
+            assert_eq!(files.len(), 2);
+            assert!(files[1].untracked);
+            assert!(!state.open(&files[1], files.len()) && state.patch(&files[1]).is_none());
+            assert_eq!(root.input_target(), Some(InputField::DiffSearch));
+            root.type_text("新規だけ");
+            assert!(root.project_git.search.hits.is_empty());
+            root.sync_project_git(cx);
+        });
+        cx.run_until_parked();
+        view.update(cx, |root, _| {
+            let state = &root.project_git;
+            assert_eq!(state.search.selected, Some(0));
+            assert_eq!(state.search.hits[0].path, Path::new("b.txt"));
+            assert!(state.display[&(PathBuf::from("b.txt"), true)].open);
+            root.set_diff_search_query("変更 MATCH".into());
+        });
+        for (command, selected, file_index, page) in [
+            (None, 0, 0, 0),
+            (Some("diff.searchNext"), 1, 0, 1),
+            (Some("diff.searchNext"), 2, 1, 0),
+            (Some("diff.searchPrev"), 1, 0, 1),
+        ] {
+            view.update(cx, |root, cx| {
+                if let Some(command) = command {
+                    root.fill.prefs.diff_split = true;
+                    root.dispatch(command).unwrap();
+                }
+                let state = &root.project_git;
+                assert_eq!(state.search.hits.len(), 3);
+                assert_eq!(state.search.selected, Some(selected));
+                let hit = &state.search.hits[selected];
+                assert_eq!(hit.file_index, file_index);
+                let display = &state.display[&(hit.path.clone(), file_index == 1)];
+                assert!(display.open);
+                assert_eq!(display.page, page);
+                assert_eq!(state.list.0.logical_scroll_top().item_ix, file_index);
+                cx.notify();
+            });
+            cx.update(crate::ui_diagnostics::draw_for_bounds);
+            assert!(cx.debug_bounds("diff-search-highlight").is_some());
+        }
+    }
 
     #[gpui::test]
     fn project_git_diff_comment_click_and_shift_save_range(cx: &mut gpui::TestAppContext) {

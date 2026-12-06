@@ -376,6 +376,7 @@ pub(crate) enum InputField {
     Folder,
     WorkspaceName,
     FileFilter,
+    DiffSearch,
     BrowserAddress,
     DeviceText,
     IssueSearch,
@@ -1460,6 +1461,8 @@ impl RootView {
             self.github.editing.map(InputField::GithubDraft)
         } else if self.focus == Focus::BrowserAddress {
             Some(InputField::BrowserAddress)
+        } else if self.focus == Focus::DiffSearch {
+            self.diff_search_open().then_some(InputField::DiffSearch)
         } else if self.focus == Focus::FileFilter {
             Some(InputField::FileFilter)
         } else if self.focus == Focus::Files {
@@ -1720,6 +1723,7 @@ impl RootView {
             InputField::PluginBookmarkUrl => &self.plugins.bookmark_url,
             InputField::Find => &self.find.query,
             InputField::FileFilter => self.project_file_query(),
+            InputField::DiffSearch => self.diff_search_query(),
             InputField::IssueSearch => &self.github.search,
             InputField::GithubDraft(key) => self.github.draft(key),
             InputField::SidebarFilter => &self.sidebar_filter.text,
@@ -1972,6 +1976,7 @@ impl RootView {
             InputField::PluginBookmarkUrl => self.plugins.bookmark_url = text,
             InputField::Find => self.set_find_query(text),
             InputField::FileFilter => self.set_project_file_query(text),
+            InputField::DiffSearch => self.set_diff_search_query(text),
             InputField::BrowserAddress => self.right_panel.address = text,
             InputField::DeviceText => self.right_panel.set_device_text(text),
             InputField::IssueSearch => self.github.search = text,
@@ -2034,6 +2039,7 @@ impl RootView {
             InputField::Composer => self.focus_composer(),
             InputField::Find => self.focus = Focus::Find,
             InputField::FileFilter => self.focus_file_filter(),
+            InputField::DiffSearch => self.focus = Focus::DiffSearch,
             InputField::IssueSearch => self.focus = Focus::IssueSearch,
             InputField::GithubDraft(key) => self.focus_github_draft(key),
             InputField::SidebarFilter => self.focus = Focus::SidebarFilter,

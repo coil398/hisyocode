@@ -330,6 +330,7 @@ pub enum Focus {
     TerminalSearch,
     Files,
     FileFilter,
+    DiffSearch,
     BrowserAddress,
     DeviceText,
     IssueSearch,
@@ -351,7 +352,7 @@ impl Focus {
             Self::Composer => "composer",
             Self::Palette => "palette",
             Self::Terminal | Self::TerminalSearch | Self::LoginTerminal => "terminal",
-            Self::Files | Self::FileFilter | Self::BrowserAddress | Self::DeviceText | Self::IssueSearch | Self::GithubDraft => "files",
+            Self::Files | Self::FileFilter | Self::DiffSearch | Self::BrowserAddress | Self::DeviceText | Self::IssueSearch | Self::GithubDraft => "files",
             Self::HermesPanel => "hermes",
             Self::Settings => "settings",
             Self::Find => "find",
@@ -1385,6 +1386,15 @@ impl RootView {
                 return result;
             }
         }
+        if self.focus == Focus::DiffSearch && self.diff_search_open() && !self.palette.open {
+            match normalized.as_str() {
+                "escape" => return self.dispatch("diff.search"),
+                "enter" => return self.dispatch("diff.searchNext"),
+                "shift-enter" => return self.dispatch("diff.searchPrev"),
+                "backspace" => return Ok(()),
+                _ => {}
+            }
+        }
         if let Some(result) = self.project_files_key(&normalized) {
             return result;
         }
@@ -2092,6 +2102,20 @@ impl RootView {
             "git.login" => self.login_git_host(),
             "folder.open" => self.open_folder_from_palette(),
             "files.toggle" => self.toggle_panel_tab(PanelTab::Files),
+            "diff.search" => {
+                self.toggle_diff_search();
+                Ok(())
+            }
+            "diff.searchNext" | "diff.searchPrev" => {
+                self.step_diff_search(command == "diff.searchNext");
+                Ok(())
+            }
+            "diff.modeWorking" => self.select_diff_mode(project_git::DiffMode::Working),
+            "diff.modeStaged" => self.select_diff_mode(project_git::DiffMode::Staged),
+            "diff.modeUnstaged" => self.select_diff_mode(project_git::DiffMode::Unstaged),
+            "diff.modeTurn" => self.select_diff_mode(project_git::DiffMode::Turn),
+            "diff.modeBranch" => self.select_diff_mode(project_git::DiffMode::Branch),
+            "diff.modeCommit" => self.select_diff_mode(project_git::DiffMode::Commit),
             "diff.nextChange" | "diff.previousChange" => {
                 self.step_diff_change(command == "diff.nextChange");
                 Ok(())
@@ -2104,6 +2128,7 @@ impl RootView {
             "diff.ignoreWhitespace" => {
                 self.fill.prefs.diff_ignore_whitespace = !self.fill.prefs.diff_ignore_whitespace;
                 self.save_right_panel();
+                self.refresh_diff_search();
                 Ok(())
             }
             "file.open" => self.open_file_from_palette(),
@@ -2335,7 +2360,7 @@ impl RootView {
                 }
                 self.focus = match self.focus {
                     Focus::Composer | Focus::Terminal | Focus::TerminalSearch | Focus::LoginTerminal | Focus::Settings | Focus::Find | Focus::Side | Focus::SidebarFilter | Focus::ThreadRename | Focus::ForkBranch => Focus::List,
-                    Focus::List | Focus::Palette | Focus::Files | Focus::FileFilter | Focus::BrowserAddress | Focus::DeviceText | Focus::IssueSearch | Focus::GithubDraft | Focus::HermesPanel => Focus::Composer,
+                    Focus::List | Focus::Palette | Focus::Files | Focus::FileFilter | Focus::DiffSearch | Focus::BrowserAddress | Focus::DeviceText | Focus::IssueSearch | Focus::GithubDraft | Focus::HermesPanel => Focus::Composer,
                 };
                 Ok(())
             }
@@ -10897,6 +10922,7 @@ impl Render for RootView {
         self.sync_right_panel_content(window, cx);
         if (!self.desktop_services || window.is_window_active()) && !self.settings.open && !self.usage_page.open {
             self.sync_project_git(cx);
+            self.sync_scoped_diff(cx);
             self.sync_git_flow(cx);
         }
         self.sync_folder_browser(cx);
@@ -12463,8 +12489,13 @@ mod tests {
         let diff_labels = [
             ("ファイル", true),
             ("差分", false),
-            ("ターンの差分", false),
-            ("ブランチを比較", true),
+            ("作業中", false),
+            ("ステージ", true),
+            ("未ステージ", true),
+            ("ターン", true),
+            ("ブランチ", true),
+            ("コミット", true),
+            ("履歴", true),
             ("レビュー", true),
         ];
         let settings_labels = [("一般", false), (crate::settings::Page::Keys.title(), true)];
@@ -12495,6 +12526,8 @@ mod tests {
                 let hovered = draw(cx, label);
                 if changes_color {
                     assert_ne!(before.color, hovered.color, "{label}: hover did not reach the label");
+                } else {
+                    assert_eq!(before.color, hovered.color, "{label}: label color");
                 }
                 assert_eq!(before.bounds.size, hovered.bounds.size, "{label}: layout dimensions");
                 assert_eq!(before.text_size, hovered.text_size, "{label}: painted text dimensions");

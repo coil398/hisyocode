@@ -98,6 +98,60 @@ fn phone_turn_ref(session: &SessionId, turn: u32, started_at: u64) -> String {
     format!("{}-phone-{started_at}", ref_name(session, turn))
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TurnDiffRange {
+    pub turn: u32,
+    pub label: String,
+    pub from_commit: String,
+    pub to_commit: Option<String>,
+}
+
+pub fn turn_diff_label(turn: &crate::session::Turn) -> String {
+    let text = turn.items.iter().find_map(|item| match item {
+        crate::session::TurnItem::UserMessage { text } => text.trim().lines().next(),
+        _ => None,
+    }).unwrap_or_default();
+    let end = text.char_indices().nth(60).map_or(text.len(), |(index, _)| index);
+    format!("#{} {}{}", turn.index + 1, &text[..end], if end < text.len() { "…" } else { "" }).trim_end().into()
+}
+
+pub fn turn_diff_ranges(session: &Session) -> Vec<TurnDiffRange> {
+    let prefix = format!("refs/hisyocode/checkpoints/{}/", sanitize_segment(&session.id.0));
+    let refs = session.cwd.as_ref()
+        .and_then(|cwd| ProjectDirectory::new(cwd, session.location.clone().unwrap_or_default()).ok())
+        .and_then(|project| crate::project_git::git(&project, &["for-each-ref", "--format=%(refname) %(objectname)", &prefix]).ok())
+        .unwrap_or_default();
+    let refs = String::from_utf8_lossy(&refs);
+    let commits: std::collections::HashMap<_, _> = refs.lines().filter_map(|line| line.split_once(' ')).collect();
+    let mut ranges: Vec<_> = session.turns.iter().filter_map(|turn| {
+        let standard = ref_name(&session.id, turn.index);
+        let phone = turn.started_at.map(|at| phone_turn_ref(&session.id, turn.index, at));
+        let phone_commit = |suffix| phone.as_ref().and_then(|name| commits.get(format!("{name}-{suffix}").as_str()).copied());
+        let from = phone_commit("start")
+            .or_else(|| commits.get(standard.as_str()).copied())
+            .or_else(|| turn.checkpoint.as_ref().map(|checkpoint| checkpoint.commit.as_str()))?;
+        Some(TurnDiffRange {
+            turn: turn.index, label: turn_diff_label(turn), from_commit: from.into(),
+            to_commit: phone_commit("end").map(str::to_owned),
+        })
+    }).collect();
+    for index in 1..ranges.len() {
+        let next = &ranges[index];
+        let to = ranges[index - 1].to_commit.clone().unwrap_or_else(|| next.from_commit.clone());
+        ranges[index - 1].to_commit = Some(to);
+    }
+    ranges
+}
+
+pub fn diff_from_commit_to_working(
+    project: &ProjectDirectory, from_commit: &str,
+) -> Result<Vec<crate::project_git::FileDiff>, String> {
+    use crate::project_git;
+    let repo = project_git::repo_directory(project)?;
+    let from = project_git::resolve_commit(&repo, from_commit)?;
+    project_git::diff_from_commit_to_working(&repo, &from)
+}
+
 /// ログから再構築したターンに、送信前のファイル記録を載せる。
 pub fn load_turn_baselines(session: &mut Session) {
     let Some(cwd) = session.cwd.as_deref() else { return; };
@@ -1171,6 +1225,59 @@ mod tests {
         assert_eq!(preview_restore_files(&session, 0).unwrap_err(), "turn 0 has no checkpoint");
         attach(&mut session, 0).unwrap();
         assert_eq!(preview_restore_files(&session, 0).unwrap_err(), "file restore is only allowed on a worktree thread");
+    }
+
+    #[test]
+    fn checkpoint_turn_ranges_pair_standard_and_phone_refs_and_include_live_changes() {
+        let tmp = repo_on_main("turn-ranges");
+        let repo = tmp.path();
+        let mut session = test_session(Some(repo.to_owned()), (0..4).map(completed).collect());
+        session.turns[0].items.push(crate::session::TurnItem::UserMessage { text: "最初の依頼\n詳細".into() });
+        session.turns[2].started_at = Some(22);
+        let first = save(repo, &session.id, 0).unwrap();
+        fs::write(repo.join("a.txt"), "phone baseline\n").unwrap();
+        let phone_start = save_safety(repo, &session.id).unwrap();
+        fs::write(repo.join("a.txt"), "phone end\n").unwrap();
+        save_turn_end(repo, &session.id, 2, 22, &phone_start).unwrap();
+        fs::write(repo.join("a.txt"), "last baseline\n").unwrap();
+        let last = save(repo, &session.id, 3).unwrap();
+        let ranges = turn_diff_ranges(&session);
+        assert_eq!(ranges.iter().map(|range| range.turn).collect::<Vec<_>>(), [0, 2, 3]);
+        assert_eq!(ranges[0].label, "#1 最初の依頼");
+        assert_eq!(ranges[0].from_commit, first.commit);
+        assert_eq!(ranges[0].to_commit.as_deref(), Some(phone_start.commit.as_str()));
+        assert_eq!(ranges[1].from_commit, phone_start.commit);
+        let phone_end = sh(repo, &["rev-parse", &format!("{}-end", phone_turn_ref(&session.id, 2, 22))]);
+        assert_eq!(ranges[1].to_commit, Some(phone_end));
+        assert_eq!((ranges[2].from_commit.as_str(), &ranges[2].to_commit), (last.commit.as_str(), &None));
+
+        fs::write(repo.join("a.txt"), "staged\n").unwrap();
+        sh(repo, &["add", "--", "a.txt"]);
+        fs::write(repo.join("a.txt"), "live\n").unwrap();
+        fs::write(repo.join("untracked.txt"), "live untracked\n").unwrap();
+        fs::write(repo.join(".git/info/exclude"), "ignored.txt\n").unwrap();
+        fs::write(repo.join("ignored.txt"), "ignored\n").unwrap();
+        let index = fs::read(repo.join(".git/index")).unwrap();
+        let head = sh(repo, &["rev-parse", "HEAD"]);
+        fn git_entries(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+            let mut entries = Vec::new();
+            for entry in fs::read_dir(root).unwrap() {
+                let path = entry.unwrap().path();
+                entries.push(path.strip_prefix(root).unwrap().to_owned());
+                if path.is_dir() { entries.extend(git_entries(&path).into_iter().map(|child| path.strip_prefix(root).unwrap().join(child))); }
+            }
+            entries.sort();
+            entries
+        }
+        let git_entries_before = git_entries(&repo.join(".git"));
+        let project = ProjectDirectory::new(repo, Location::Native).unwrap();
+        let files = diff_from_commit_to_working(&project, &ranges[2].from_commit).unwrap();
+        assert_eq!(files.iter().map(|file| file.path.to_str().unwrap()).collect::<Vec<_>>(), ["a.txt", "untracked.txt"]);
+        assert_eq!(files[0].hunks[0].lines[1].text, "live");
+        assert_eq!(files[1].hunks[0].lines[0].text, "live untracked");
+        assert_eq!(fs::read(repo.join(".git/index")).unwrap(), index);
+        assert_eq!(git_entries(&repo.join(".git")), git_entries_before);
+        assert_eq!(sh(repo, &["rev-parse", "HEAD"]), head);
     }
 
     #[test]
