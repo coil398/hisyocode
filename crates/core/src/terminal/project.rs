@@ -25,6 +25,11 @@ pub struct ProjectDirectory {
 }
 
 impl ProjectDirectory {
+    pub fn with_default_location(cwd: &Path, default: Location) -> Result<Self, String> {
+        let location = unc_linux(&cwd.to_string_lossy()).map_or(default, |(distro, _)| Location::Wsl { distro });
+        Self::new(cwd, location)
+    }
+
     pub fn new(cwd: &Path, location: Location) -> Result<Self, String> {
         let raw = cwd.to_string_lossy();
         if raw.is_empty() {

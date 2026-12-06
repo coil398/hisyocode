@@ -872,7 +872,9 @@ impl RootView {
 
     pub(super) fn render_project_files(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::current();
-        let mut contents = div().flex().flex_col().flex_1().min_w_0().min_h_0();
+        let mut contents = div().flex().flex_col().flex_1().min_w_0().min_h_0()
+            .children((!self.terminal_remote()).then(|| self.render_repo_switch("files-repo-switch", cx)).flatten()
+                .map(|switch| div().px(theme::SP_3).pt(theme::SP_2).child(switch)));
         if let Some(tree) = &self.project_files.active {
             let rows = tree.rows.clone();
             let id = tree.id;
@@ -1315,6 +1317,51 @@ mod tests {
         assert_eq!(restored.panel_tab(), Some(PanelTab::Subagents));
         assert_eq!(restored.right_panel_width(1000.), 440.);
         std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[gpui::test]
+    fn project_git_repos_config_switches_file_tree_and_ignores_excluded_paths(cx: &mut gpui::TestAppContext) {
+        use hisyocode_core::project_repos::{self, ProjectRepos};
+        let dirs = tempfile::tempdir().unwrap();
+        let main = dirs.path().join("main");
+        let extra = dirs.path().join("extra");
+        std::fs::create_dir(&main).unwrap();
+        std::fs::create_dir(&extra).unwrap();
+        std::fs::write(main.join("main.txt"), "main").unwrap();
+        std::fs::write(extra.join("extra.txt"), "extra").unwrap();
+        project_repos::save(&main, &ProjectRepos {
+            roots: vec![main.display().to_string(), extra.display().to_string(), "excluded".into()],
+            exclude: vec!["excluded".into()],
+        }).unwrap();
+        let mut session = super::super::tests::session("configured-repos", "ファイル", hisyocode_core::session::TurnStatus::Completed);
+        session.cwd = Some(main.clone());
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(vec![session]);
+            root.term_base = Some(dirs.path().to_owned());
+            root.list.select(0);
+            root.show_panel_tab(PanelTab::Files);
+            root
+        });
+        cx.simulate_resize(gpui::size(px(1440.), px(900.)));
+        view.update(cx, |root, cx| {
+            assert!(root.refresh.frame.repo_roots.is_none());
+            root.refresh_frame(cx);
+        });
+        cx.run_until_parked();
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        let check = |root: &RootView, cwd: &Path, file: &str| {
+            let tree = root.project_files.active.as_ref().unwrap();
+            assert_eq!(tree.root.as_ref().unwrap().as_deref(), Some(cwd));
+            assert!(tree.rows.iter().any(|row| row.path == Path::new(file)));
+        };
+        view.read_with(cx, |root, _| check(root, &main, "main.txt"));
+        let switch = cx.debug_bounds("files-repo-switch").unwrap().center();
+        cx.simulate_click(switch, gpui::Modifiers::default());
+        cx.run_until_parked();
+        view.read_with(cx, |root, _| check(root, &extra, "extra.txt"));
+        cx.simulate_click(switch, gpui::Modifiers::default());
+        cx.run_until_parked();
+        view.read_with(cx, |root, _| check(root, &main, "main.txt"));
     }
 
     #[gpui::test]

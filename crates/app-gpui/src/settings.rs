@@ -1071,6 +1071,7 @@ pub(crate) struct PanelRequest {
     pub page: Page,
     pub cwd: Option<PathBuf>,
     pub action_project: Option<hisyocode_core::terminal::ProjectDirectory>,
+    pub repo_config_cwd: Option<PathBuf>,
     pub share_url: Option<String>,
     pub data_revision: (u64, u64, u64),
 }
@@ -1079,7 +1080,8 @@ impl PanelRequest {
     /// 読み込み中に変わる版（data_revision）以外が同じなら、その結果は今の画面に使える。
     pub(crate) fn same_view(&self, other: &Self) -> bool {
         self.generation == other.generation && self.page == other.page && self.cwd == other.cwd
-            && self.action_project == other.action_project && self.share_url == other.share_url
+            && self.action_project == other.action_project && self.repo_config_cwd == other.repo_config_cwd
+            && self.share_url == other.share_url
     }
 }
 
@@ -1188,13 +1190,15 @@ impl PanelData {
                 .map(|location| (location.inventory(), Arc::new(location.cleanup_plan(now))))
                 .collect();
         }
-        if let Some(cwd) = cwd {
-            data.project_cwd = Some(cwd.to_path_buf());
+        if let Some(cwd) = request.repo_config_cwd.as_deref() {
             if hisyocode_core::checkpoint::git_context(cwd).is_some()
                 || !hisyocode_core::project_repos::load(cwd).roots.is_empty()
             {
                 data.repositories = hisyocode_core::project_repos::list(cwd);
             }
+        }
+        if let Some(cwd) = cwd {
+            data.project_cwd = Some(cwd.to_path_buf());
             data.comment_lines = diff_comments::list(home, cwd).iter()
                 .map(|item| format!("{} {} {}", item.id, diff_comments::location_label(item), item.body)).collect();
             data.actions_allowed = request.action_project.as_ref()
@@ -3903,7 +3907,7 @@ mod tests {
         let data = PanelData::load(&repo.path().join("home"), PanelRequest {
             generation: 1, page: Page::Project, cwd: Some(repo.path().to_owned()),
             action_project: Some(hisyocode_core::terminal::ProjectDirectory::new(repo.path(), hisyocode_core::agent::location::Location::Native).unwrap()),
-            share_url: None, data_revision: (0, 0, 0),
+            repo_config_cwd: Some(repo.path().to_owned()), share_url: None, data_revision: (0, 0, 0),
         }, Arc::new(ModelPrefs::default()), String::new(), None, None);
         assert_eq!(data.worktree_includes, [".env"]);
         assert!(data.worktree_include_exists);

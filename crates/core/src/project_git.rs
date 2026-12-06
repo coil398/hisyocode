@@ -37,7 +37,7 @@ pub(crate) fn project_output(project: &ProjectDirectory, program: &str, args: &[
     project_command(project, program, args)?.output().map_err(|err| err.to_string())
 }
 
-fn project_command(project: &ProjectDirectory, program: &str, args: &[&str]) -> Result<Command, String> {
+pub(crate) fn project_command(project: &ProjectDirectory, program: &str, args: &[&str]) -> Result<Command, String> {
     // Also checks that the requested distro is local when running inside WSL.
     filesystem_root(project)?;
     let launch = launch(project, program, args, HostOs::current())?;

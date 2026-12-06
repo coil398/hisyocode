@@ -517,14 +517,6 @@ fn reject_nested_git_repositories(worktree: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn worktree_git_operation(path: &Path) -> Result<bool, String> {
-    let git_path = |name: &str| git(path, &["rev-parse", "--path-format=absolute", "--git-path", name]).map(PathBuf::from).map_err(|err| err.to_string());
-    for name in ["MERGE_HEAD", "REBASE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG", "rebase-merge", "rebase-apply", "sequencer"] {
-        if git_path(name)?.exists() { return Ok(true); }
-    }
-    Ok(false)
-}
-
 pub fn archive_worktree(home: &Path, thread_id: &str, worktree_path: &Path, location: &Location, now_ms: u64) -> Result<Option<ArchivedWorktree>, String> {
     archive_worktree_if(home, thread_id, worktree_path, location, now_ms, || true)
 }
@@ -554,7 +546,7 @@ pub fn archive_worktree_for_threads_if(
     }
     let branch = git(&worktree_path, &["branch", "--show-current"]).map_err(|err| err.to_string())?;
     reject_nested_git_repositories(&worktree_path)?;
-    if worktree_git_operation(&worktree_path)? {
+    if crate::checkpoint::worktree_git_operation(&worktree_path)? {
         return Err("Git の操作途中のため保管を中止しました".into());
     }
     crate::events::ensure_dir(&dir).map_err(str::to_owned)?;

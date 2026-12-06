@@ -62,6 +62,7 @@ struct FreshLaunchRequest {
     provider: ProviderId,
     params: StartParams,
     worktree: Option<FreshWorktree>,
+    checkpoint_folders: super::CheckpointFolders,
     started: bool,
 }
 
@@ -2460,7 +2461,7 @@ impl RootView {
             return Ok(());
         }
         let worktree = if self.fresh_worktree() {
-            let project = self.terminal_project()?;
+            let project = self.primary_project()?;
             let branch = self.new_thread.worktree_branch.clone();
             let base = self.new_thread.worktree_base.clone();
             Some(FreshWorktree::Create { project, branch, base })
@@ -2492,8 +2493,13 @@ impl RootView {
         if batch.is_some() {
             self.claim_thread_draft();
         }
+        let checkpoint_cwd = match &worktree {
+            Some(FreshWorktree::Create { project, .. }) => &project.cwd,
+            _ => &params.cwd,
+        };
+        let checkpoint_folders = self.checkpoint_folders(None, checkpoint_cwd);
         self.finish_fresh_thread();
-        let request = FreshLaunchRequest { provider, params, worktree, started: false };
+        let request = FreshLaunchRequest { provider, params, worktree, checkpoint_folders, started: false };
         self.submit_local_fresh(key, supervisor, request, text, images, open_new, batch)
     }
 
@@ -2565,8 +2571,9 @@ impl RootView {
                         .map_err(|error| (error.to_string(), None))?;
                     request.started = true;
                 }
-                hisyocode_core::checkpoint::save_for_turn_if_worktree(
-                    &request.params.cwd, &request.params.location, &hisyocode_core::session::SessionId(id.0.clone()), || Ok(0),
+                let repos = request.checkpoint_folders.load(&request.params.cwd, &request.params.location);
+                hisyocode_core::checkpoint::save_for_turn_repos_in(
+                    &home, &repos, &request.params.location, &hisyocode_core::session::SessionId(id.0.clone()), || Ok(0),
                 );
                 LivePanel::send_input_with_options(client.as_ref(), &id, &text, &images, &options).map_err(|error| (error, None))
             })();

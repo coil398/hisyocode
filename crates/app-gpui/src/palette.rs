@@ -346,6 +346,7 @@ pub fn commands() -> &'static [(&'static str, &'static str)] {
         ("project.removeRepo", "プロジェクトからリポジトリを外す"),
         ("project.addExclude", "リポジトリ除外を足す"),
         ("diff.toggle", "差分"),
+        ("repos.switch", "リポジトリを切り替え"),
         ("git.createBranch", "新しいブランチ"),
         ("git.worktreeBase", "worktree の起点を指定"),
         ("diff.comment", "差分にコメント"),

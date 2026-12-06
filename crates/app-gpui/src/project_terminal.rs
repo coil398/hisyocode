@@ -1,6 +1,6 @@
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Instant;
 
@@ -35,7 +35,35 @@ pub(super) enum ProjectTarget {
 }
 
 impl ProjectTarget {
-    fn key(&self) -> String {
+    fn cwd(&self) -> &Path {
+        match self {
+            Self::Local(project) => &project.cwd,
+            Self::Remote { directory, .. } => &directory.cwd,
+        }
+    }
+
+    fn location(&self) -> &Location {
+        match self {
+            Self::Local(project) => &project.location,
+            Self::Remote { directory, .. } => &directory.location,
+        }
+    }
+
+    fn with_cwd(&self, cwd: &Path) -> Result<Self, String> {
+        match self {
+            Self::Local(project) => ProjectDirectory::with_default_location(cwd, project.location.clone()).map(Self::Local),
+            Self::Remote { host, directory, agent } => Ok(Self::Remote {
+                host: host.clone(),
+                directory: match hisyocode_core::agent::location::unc_linux(&cwd.to_string_lossy()) {
+                    Some((distro, _)) => RemoteDirectory { cwd: cwd.to_owned(), location: Location::Wsl { distro } },
+                    None => RemoteDirectory { cwd: cwd.to_owned(), location: directory.location.clone() },
+                },
+                agent: agent.clone(),
+            }),
+        }
+    }
+
+    pub(super) fn key(&self) -> String {
         match self {
             Self::Local(project) => project.key(),
             Self::Remote { host, directory, .. } => {
@@ -47,6 +75,58 @@ impl ProjectTarget {
             }
         }
     }
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct CheckpointFolders {
+    configured_at: Option<PathBuf>,
+    additional: Vec<PathBuf>,
+}
+
+impl CheckpointFolders {
+    pub(crate) fn load(&self, cwd: &Path, location: &Location) -> Vec<PathBuf> {
+        if cwd.as_os_str().is_empty() { return Vec::new(); }
+        let config = self.configured_at.clone().or_else(|| {
+            ProjectDirectory::new(cwd, location.clone()).ok()
+                .and_then(|project| hisyocode_core::project_files::filesystem_root(&project).ok())
+        });
+        unique_folders(std::iter::once(cwd.to_owned()).chain(self.additional.iter().cloned())
+            .chain(config.into_iter().flat_map(|path| hisyocode_core::project_repos::configured_roots(&path)))
+            .filter_map(|path| ProjectDirectory::with_default_location(&path, location.clone()).ok()
+                .map(|dir| if dir.location == *location { dir.cwd } else { path })), location)
+    }
+}
+
+fn unique_folders(paths: impl IntoIterator<Item = PathBuf>, location: &Location) -> Vec<PathBuf> {
+    let mut unique: Vec<PathBuf> = Vec::new();
+    for path in paths {
+        let duplicate = unique.iter().any(|other| other == &path
+            || hisyocode_core::workspaces::same_folder(&other.to_string_lossy(), &path.to_string_lossy(), location));
+        if !duplicate { unique.push(path); }
+    }
+    unique
+}
+
+pub(super) fn repo_targets(paths: Vec<PathBuf>) -> Vec<hisyocode_core::checkpoint::RepoTarget> {
+    fn basename(path: &Path) -> String {
+        // リモート側の区切り文字はこの PC と違うことがある。
+        path.to_string_lossy().trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next()
+            .filter(|name| !name.is_empty()).map_or_else(|| path.display().to_string(), str::to_owned)
+    }
+    let names: Vec<_> = paths.iter().map(|path| basename(path)).collect();
+    let short_labels: Vec<_> = paths.iter().zip(&names).map(|(path, name)| {
+        if names.iter().filter(|other| *other == name).count() == 1 { return name.clone(); }
+        let text = path.to_string_lossy();
+        let mut parts = text.trim_end_matches(['/', '\\']).rsplit(['/', '\\']);
+        parts.next();
+        parts.next().filter(|parent| !parent.is_empty()).map_or_else(|| text.to_string(), |parent| format!("{parent}/{name}"))
+    }).collect();
+    paths.into_iter().zip(&short_labels).map(|(repo, label)| {
+        let label = if short_labels.iter().filter(|other| *other == label).count() == 1 {
+            label.clone()
+        } else { repo.display().to_string() };
+        hisyocode_core::checkpoint::RepoTarget { repo, label }
+    }).collect()
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -330,7 +410,7 @@ impl RootView {
         }
     }
 
-    pub(super) fn terminal_project(&self) -> Result<ProjectDirectory, String> {
+    pub(super) fn primary_project(&self) -> Result<ProjectDirectory, String> {
         if self.terminal_remote() {
             return Err("この PC のフォルダを選ぶ".into());
         }
@@ -352,9 +432,22 @@ impl RootView {
         Self::local_project(cwd, self.composer_location())
     }
 
-    pub(super) fn project_target(&self) -> Result<ProjectTarget, String> {
+    pub(super) fn thread_project(&self) -> Result<ProjectDirectory, String> {
+        if self.terminal_remote() {
+            return Err("この PC のフォルダを選ぶ".into());
+        }
+        if !self.new_thread.open && !self.displaying_web_plugin() && !self.displaying_hermes() {
+            if let Some(session) = self.list.selected_session() {
+                let cwd = session.cwd.as_deref().ok_or("フォルダを選んでください")?;
+                return Self::local_project(cwd, self.live.session_location(session));
+            }
+        }
+        self.primary_project()
+    }
+
+    fn primary_project_target(&self) -> Result<ProjectTarget, String> {
         if !self.terminal_remote() {
-            return self.terminal_project().map(ProjectTarget::Local);
+            return self.primary_project().map(ProjectTarget::Local);
         }
         let (host, thread) = if self.new_thread.open {
             (self.new_thread.remote.as_ref(), None)
@@ -389,6 +482,135 @@ impl RootView {
             directory: RemoteDirectory { cwd: cwd.to_owned(), location },
             agent: remote.agent(),
         })
+    }
+
+    pub(super) fn project_repo_config_path(&self) -> Option<PathBuf> {
+        hisyocode_core::project_files::filesystem_root(&self.primary_project().ok()?).ok()
+    }
+
+    pub(crate) fn checkpoint_folders(&self, key: Option<&super::ThreadKey>, cwd: &Path) -> CheckpointFolders {
+        let workspace = if let Some(key) = key { self.workspace_for_key(key) } else { self.current_workspace() };
+        let Some(workspace) = workspace.filter(|workspace| workspace.remote.is_none()) else {
+            return CheckpointFolders::default();
+        };
+        let additional = if workspace.additional_folders.iter().any(|path| hisyocode_core::workspaces::same_folder(path, &cwd.to_string_lossy(), &workspace.location)) {
+            workspace.folders().map(PathBuf::from).collect()
+        } else {
+            workspace.additional_folders.iter().map(PathBuf::from).collect()
+        };
+        let configured_at = Self::local_project(Path::new(&workspace.folder), workspace.location.clone()).ok()
+            .and_then(|project| hisyocode_core::project_files::filesystem_root(&project).ok());
+        CheckpointFolders { configured_at, additional }
+    }
+
+    fn project_repo_candidates(&self, primary: &ProjectTarget) -> Vec<ProjectTarget> {
+        let mut candidates = vec![primary.clone()];
+        if self.displaying_web_plugin() { return candidates; }
+        let mut add = |target: ProjectTarget| {
+            if !candidates.iter().any(|candidate| candidate.key() == target.key()
+                || candidate.location() == target.location() && hisyocode_core::workspaces::same_folder(
+                    &candidate.cwd().to_string_lossy(), &target.cwd().to_string_lossy(), target.location(),
+                ))
+            {
+                candidates.push(target);
+            }
+        };
+        if matches!(primary, ProjectTarget::Local(_)) && !self.new_thread.open {
+            if let Some(session) = self.list.selected_session() {
+                if let Some(cwd) = &session.cwd {
+                    if let Ok(project) = Self::local_project(cwd, self.live.session_location(session)) {
+                        add(ProjectTarget::Local(project));
+                    }
+                }
+            }
+        }
+        if let Some(workspace) = self.current_workspace() {
+            for path in &workspace.additional_folders {
+                if let Ok(target) = primary.with_cwd(Path::new(path)) { add(target); }
+            }
+        }
+        if let Some((path, roots)) = &self.refresh.frame.repo_roots {
+            if self.project_repo_config_path().as_ref() == Some(path) {
+                for root in roots {
+                    if let Ok(target) = primary.with_cwd(root) { add(target); }
+                }
+            }
+        }
+        candidates
+    }
+
+    fn repo_selection_key(&self, primary: &ProjectTarget) -> (Option<super::ThreadKey>, String) {
+        ((!self.new_thread.open).then(|| self.displayed_key()).flatten(), primary.key())
+    }
+
+    fn select_project_repo(&mut self, primary: &ProjectTarget, selected: &ProjectTarget) {
+        let key = self.repo_selection_key(primary);
+        if selected.key() == primary.key() {
+            self.selected_repos.remove(&key);
+        } else {
+            self.selected_repos.insert(key, selected.clone());
+        }
+    }
+
+    pub(super) fn project_target(&self) -> Result<ProjectTarget, String> {
+        let primary = self.primary_project_target()?;
+        if let Some(selected) = self.selected_repos.get(&self.repo_selection_key(&primary)) {
+            if let Some(candidate) = self.project_repo_candidates(&primary).into_iter().find(|candidate| candidate.key() == selected.key()) {
+                return Ok(candidate);
+            }
+        }
+        Ok(primary)
+    }
+
+    pub(super) fn terminal_project(&self) -> Result<ProjectDirectory, String> {
+        match self.project_target()? {
+            ProjectTarget::Local(project) => Ok(project),
+            ProjectTarget::Remote { .. } => Err("この PC のフォルダを選ぶ".into()),
+        }
+    }
+
+    pub(super) fn cycle_project_repo(&mut self) -> Result<(), String> {
+        let primary = self.primary_project_target()?;
+        let candidates = self.project_repo_candidates(&primary);
+        if candidates.len() < 2 { return Ok(()); }
+        let current = self.project_target()?;
+        let index = candidates.iter().position(|repo| repo.key() == current.key()).unwrap_or(0);
+        let next = &candidates[(index + 1) % candidates.len()];
+        let keep_terminal = self.project_terminal_open() && self.terminal_tab_project().is_ok_and(|project| project.is_some());
+        self.select_project_repo(&primary, next);
+        self.switch_diff_repo();
+        if keep_terminal {
+            let panel = self.project_terminals.projects.entry(next.key()).or_default();
+            if panel.tabs.is_empty() {
+                self.open_project_tabs(next.clone())?;
+            } else {
+                panel.open = true;
+                panel.closed_at = None;
+            }
+            if let Some(fullscreen) = &mut self.project_terminals.fullscreen {
+                fullscreen.project = Some(next.clone());
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn render_repo_switch(&self, id: &'static str, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let candidates = self.project_repo_candidates(&self.primary_project_target().ok()?);
+        if candidates.len() < 2 { return None; }
+        let current = self.project_target().ok()?;
+        let index = candidates.iter().position(|repo| repo.key() == current.key())?;
+        let candidates = repo_targets(candidates.iter().map(|repo| repo.cwd().to_owned()).collect());
+        let next = &candidates[(index + 1) % candidates.len()].label;
+        let theme = Theme::current();
+        Some(super::toolbar_button(id, &candidates[index].label, &format!("次のリポジトリ（{next}）"), theme)
+            .max_w(CONTROL_H * 5.)
+            .child(crate::ui::icon(crate::ui::Icon::ChevronRight, crate::theme::SP_3, theme.fg[1]))
+            .debug_selector(move || id.into())
+            .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
+                root.last_error = root.cycle_project_repo().err();
+                cx.notify();
+            }))
+            .into_any_element())
     }
 
     pub(super) fn local_project(cwd: &Path, location: Location) -> Result<ProjectDirectory, String> {
@@ -610,13 +832,18 @@ impl RootView {
     }
 
     /// 新しい端末タブを開き、コマンドを実行する。
-    pub(super) fn open_terminal_command(&mut self, command: String) -> Result<(), String> {
-        let project = self.terminal_tab_project()?;
-        let key = project.as_ref().map(ProjectTarget::key);
-        self.spawn_shell_tab(project, TabLaunch::Shell(None), None)?;
+    pub(super) fn open_terminal_command(&mut self, project: ProjectDirectory, command: String) -> Result<(), String> {
+        let project = ProjectTarget::Local(project);
+        let primary = self.primary_project_target()?;
+        let key = project.key();
+        self.spawn_shell_tab(Some(project.clone()), TabLaunch::Shell(None), None)?;
+        self.select_project_repo(&primary, &project);
+        self.switch_diff_repo();
+        if let Some(fullscreen) = &mut self.project_terminals.fullscreen {
+            fullscreen.project = Some(project);
+        }
         self.focus = Focus::Terminal;
-        let panel = self.project_terminals.panel(key.as_deref());
-        if let Some(tab) = panel.and_then(|panel| panel.tabs.last()) {
+        if let Some(tab) = self.project_terminals.panel(Some(&key)).and_then(|panel| panel.tabs.last()) {
             tab.worker.send(Command::Write(format!("{command}\r").into_bytes()));
         }
         Ok(())
@@ -1102,7 +1329,7 @@ impl RootView {
     }
 
     fn closing_project_terminal(&self) -> Option<(&Panel, &Tab)> {
-        let key = self.terminal_project().ok()?.key();
+        let key = self.project_target().ok()?.key();
         let panel = self.project_terminals.projects.get(&key)?;
         (!panel.open && panel.closed_at.is_some_and(|closed| closed.elapsed() < crate::theme::MOTION_FAST))
             .then(|| panel.tabs.get(panel.active).map(|tab| (panel, tab))).flatten()
@@ -1111,6 +1338,14 @@ impl RootView {
     pub(super) fn project_terminal_drawing(&self, window: &Window, cx: &gpui::App) -> bool {
         self.project_terminal_open() || window.is_window_active() && !crate::theme::reduce_motion(cx)
             && self.closing_project_terminal().is_some()
+    }
+
+    fn terminal_repo_label(&self, project: &ProjectTarget) -> Option<String> {
+        let candidates = self.project_repo_candidates(&self.primary_project_target().ok()?);
+        if candidates.len() < 2 { return None; }
+        let index = candidates.iter().position(|repo| repo.key() == project.key())?;
+        repo_targets(candidates.iter().map(|repo| repo.cwd().to_owned()).collect())
+            .into_iter().nth(index).map(|repo| repo.label)
     }
 
     pub(super) fn render_project_terminal(
@@ -1127,7 +1362,9 @@ impl RootView {
         let viewport_height = window.viewport_size().height;
         let widths = self.window_widths(window);
         let drawer_width = px(widths.available - widths.sidebar);
-        let key = self.terminal_tab_project().expect("visible terminal").map(|project| project.key());
+        let project = self.terminal_tab_project().expect("visible terminal");
+        let key = project.as_ref().map(ProjectTarget::key);
+        let repo = project.as_ref().and_then(|project| self.terminal_repo_label(project));
         let drag_key = key.clone();
         let height = panel.prefs.height.clamp(MIN_HEIGHT, max_height(window));
         let drawer_height = px(height);
@@ -1175,14 +1412,16 @@ impl RootView {
                     .px(crate::theme::SP_3)
                     .border_b_1()
                     .border_color(rgb(theme.line))
+                    .children(key.as_ref().and_then(|_| self.render_repo_switch("terminal-repo-switch", cx)))
                     .child({
                         let tabs = crate::ui::tabs("terminal-tabs", theme);
-                        tabs.row(panel.tabs.iter().map(|tab| {
+                        tabs.row(panel.tabs.iter().enumerate().map(|(index, tab)| {
+                                let title = terminal_tab_title(repo.as_deref(), index, &tab.title);
                                 let key = key.clone();
                                 let close_key = key.clone();
                                 let tab_id = tab.id;
                                 let tab_width = crate::theme::TEXT_SM.to_pixels(window.rem_size())
-                                    * tab.title.chars().count() as f32
+                                    * title.chars().count() as f32
                                     + crate::theme::CONTROL_SM_H.to_pixels(window.rem_size())
                                     + crate::theme::SP_4;
                                 let tab = div()
@@ -1192,7 +1431,7 @@ impl RootView {
                                     .flex_shrink_0()
                                     .child(tabs.item(
                                         ("terminal-select", tab.id),
-                                        tab.title.clone(),
+                                        title,
                                         visible_ids.contains(&tab.id),
                                         true,
                                     )
@@ -2309,6 +2548,12 @@ fn terminal_key(stroke: &str, application_cursor: bool) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
+fn terminal_tab_title(repo: Option<&str>, index: usize, label: &str) -> String {
+    let Some(repo) = repo else { return label.into(); };
+    let title = if index == 0 { repo.to_owned() } else { format!("{repo} {}", index + 1) };
+    if label.is_empty() { title } else { format!("{title} · {label}") }
+}
+
 fn max_height(window: &Window) -> f32 {
     (f32::from(window.viewport_size().height) * 0.65).max(MIN_HEIGHT)
 }
@@ -2814,6 +3059,201 @@ mod tests {
         assert_eq!(saved, serde_json::json!({"project": {"height": 312.0}}));
         assert!(!ProjectTerminals::load(&home).projects["project"].open);
         std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn project_git_workspace_repo_switch_sets_terminal_cwd_and_tab_titles(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        hisyocode_core::terminal::set_default_shell(dir.path(), "sh").unwrap();
+        let main = dir.path().join("repo-a");
+        let extra = dir.path().join("repo-b");
+        std::fs::create_dir(&main).unwrap();
+        std::fs::create_dir(&extra).unwrap();
+        let mut session = super::super::tests::session("multi-terminal", "端末", hisyocode_core::session::TurnStatus::Completed);
+        session.cwd = Some(main.clone());
+        let key = super::super::ThreadKey::of(&session);
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(vec![session]);
+            root.term_base = Some(dir.path().to_owned());
+            root.workspaces.put(hisyocode_core::workspaces::Workspace {
+                name: "workspace".into(), folder: main.display().to_string(),
+                additional_folders: vec![extra.display().to_string()], ..Default::default()
+            });
+            root.workspaces.threads.insert(key.clone(), 1);
+            root.select_key(&key);
+            root.toggle_project_terminal().unwrap();
+            root
+        });
+        cx.simulate_resize(gpui::size(px(1440.), px(900.)));
+        let title = |root: &RootView| {
+            let project = root.terminal_tab_project().unwrap().unwrap();
+            let (panel, tab) = root.visible_project_terminal().unwrap();
+            terminal_tab_title(root.terminal_repo_label(&project).as_deref(), panel.active, &tab.title)
+        };
+        view.update(cx, |root, _| {
+            root.wait_for_terminal_test(|root| root.visible_project_terminal().is_some_and(|(_, tab)| tab.starting.is_none()));
+            assert_eq!(title(root), "repo-a · sh");
+        });
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        let switch = cx.debug_bounds("terminal-repo-switch").unwrap().center();
+        cx.simulate_click(switch, gpui::Modifiers::default());
+        view.update(cx, |root, _| {
+            assert_eq!(root.terminal_project().unwrap().cwd, extra);
+            assert!(title(root).starts_with("repo-b"));
+            root.add_project_terminal().unwrap();
+            root.wait_for_terminal_test(|root| root.visible_project_terminal().is_some_and(|(_, tab)|
+                tab.starting.is_none() && tab.grid.rows.iter().any(|row| row.iter().any(|cell| cell.text != ' '))));
+            let (_, tab) = root.visible_project_terminal().unwrap();
+            tab.worker.send(Command::Write(b"printf 'ready' > .terminal-cwd\r".to_vec()));
+            root.wait_for_terminal_test(|_| std::fs::read_to_string(extra.join(".terminal-cwd")).is_ok_and(|text| text == "ready"));
+            assert_eq!(title(root), "repo-b 2 · sh");
+            assert!(!main.join(".terminal-cwd").exists());
+            root.cycle_project_repo().unwrap();
+            assert_eq!(root.terminal_project().unwrap().cwd, main);
+            assert_eq!(title(root), "repo-a · sh");
+        });
+    }
+
+    #[test]
+    fn project_terminal_repo_selection_preserves_a_wsl_unc_location() {
+        let mut root = RootView::with_sessions(Vec::new());
+        root.new_thread.open = true;
+        root.new_thread.workspace = Some(1);
+        root.workspaces.put(hisyocode_core::workspaces::Workspace {
+            name: "mixed".into(), folder: r"C:\work\main".into(), location: Location::Native,
+            additional_folders: vec![r"\\wsl.localhost\Ubuntu\home\dev\extra".into()], ..Default::default()
+        });
+
+        assert_eq!(root.terminal_project().unwrap().location, Location::Native);
+        root.cycle_project_repo().unwrap();
+        let target = root.terminal_project().unwrap();
+        assert_eq!(target.cwd, Path::new("/home/dev/extra"));
+        assert_eq!(target.location, Location::Wsl { distro: "Ubuntu".into() });
+        assert_eq!(root.terminal_project().unwrap(), target);
+        root.cycle_project_repo().unwrap();
+        assert_eq!(root.terminal_project().unwrap().location, Location::Native);
+    }
+
+    #[test]
+    fn project_terminal_keeps_an_additional_repo_in_another_wsl_distro() {
+        let mut root = RootView::with_sessions(Vec::new());
+        let ubuntu = Location::Wsl { distro: "Ubuntu".into() };
+        let debian = Location::Wsl { distro: "Debian".into() };
+        let extra = r"\\wsl.localhost\Debian\home\user\repo";
+        root.new_thread.open = true;
+        root.new_thread.workspace = Some(1);
+        root.new_thread.location = ubuntu.clone();
+        root.workspaces.put(hisyocode_core::workspaces::Workspace {
+            name: "workspace".into(), folder: "/home/user/main".into(), location: ubuntu.clone(),
+            additional_folders: vec![extra.into()], ..Default::default()
+        });
+
+        assert_eq!(root.terminal_project().unwrap().location, ubuntu);
+        root.cycle_project_repo().unwrap();
+        let project = root.terminal_project().unwrap();
+        assert_eq!(project.cwd, Path::new("/home/user/repo"));
+        assert_eq!(project.location, debian);
+        let folders = CheckpointFolders { configured_at: None, additional: vec![extra.into()] };
+        assert_eq!(folders.load(Path::new("/home/user/main"), &ubuntu),
+            [PathBuf::from("/home/user/main"), PathBuf::from(extra)]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn project_git_pr_commands_use_the_linked_worktree_when_an_extra_repo_is_selected() {
+        use std::os::unix::fs::PermissionsExt;
+        const TRACE: &str = "HISYOCODE_TEST_PR_WORKTREE_TRACE";
+        let Some(trace) = std::env::var_os(TRACE) else {
+            let dir = tempfile::tempdir().unwrap();
+            let gh = dir.path().join("gh");
+            std::fs::write(&gh, r#"#!/bin/sh
+printf '%s %s\n' "$2" "$(pwd -P)" >> "$HISYOCODE_TEST_PR_WORKTREE_TRACE"
+case "$2" in
+    view) printf '%s\n' '{"number":54,"title":"test","headRefOid":"abcdefg","baseRefName":"main"}' ;;
+    list) printf '[]\n' ;;
+esac
+"#).unwrap();
+            std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let name = module_path!().split_once("::").unwrap().1;
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &format!("{name}::project_git_pr_commands_use_the_linked_worktree_when_an_extra_repo_is_selected"), "--nocapture"])
+                .env(TRACE, dir.path().join("calls")).env("HISYOCODE_GH", gh).output().unwrap();
+            assert!(output.status.success() && dir.path().join("calls").is_file(),
+                "{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            return;
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let main = dir.path().join("main");
+        let worktree = dir.path().join("worktree");
+        let extra = dir.path().join("extra");
+        std::fs::create_dir(&main).unwrap();
+        std::fs::create_dir(&extra).unwrap();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git").current_dir(&main).args(args).output().unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        };
+        git(&["init", "-q"]);
+        git(&["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "init", "--allow-empty"]);
+        git(&["worktree", "add", "-b", "thread", worktree.to_str().unwrap()]);
+        let mut session = super::super::tests::session("pr-worktree", "PR", hisyocode_core::session::TurnStatus::Completed);
+        session.cwd = Some(worktree.clone());
+        let key = super::super::ThreadKey::of(&session);
+        let mut root = RootView::with_sessions(vec![session]);
+        root.term_base = Some(dir.path().to_owned());
+        root.workspaces.put(hisyocode_core::workspaces::Workspace {
+            folder: main.display().to_string(), additional_folders: vec![extra.display().to_string()],
+            ..Default::default()
+        });
+        root.workspaces.threads.insert(key.clone(), 1);
+        root.select_key(&key);
+        let primary = root.primary_project_target().unwrap();
+        assert_eq!(primary.cwd(), main);
+        root.select_project_repo(&primary, &primary.with_cwd(&extra).unwrap());
+        assert_eq!(root.project_target().unwrap().cwd(), extra);
+
+        root.palette.query = "A test PR".into();
+        root.dispatch("pr.create").unwrap();
+        root.dispatch("pr.status").unwrap();
+        root.palette.query = "merge".into();
+        for action in ["pr.merge", "pr.merge.confirm", "pr.stack"] {
+            root.dispatch(action).unwrap();
+        }
+        let worktree = std::fs::canonicalize(worktree).unwrap();
+        let expected = ["create", "view", "view", "merge", "list"].map(|action| format!("{action} {}", worktree.display()));
+        assert_eq!(std::fs::read_to_string(trace).unwrap().lines().collect::<Vec<_>>(), expected);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn project_terminal_repo_switch_starts_registered_tabs_in_the_new_repo() {
+        use hisyocode_core::project_actions;
+        let base = tempfile::tempdir().unwrap();
+        let main = base.path().join("main");
+        let extra = base.path().join("extra");
+        std::fs::create_dir(&main).unwrap();
+        std::fs::create_dir(&extra).unwrap();
+        let mut root = RootView::with_sessions(Vec::new());
+        root.term_base = Some(base.path().to_owned());
+        root.new_thread.open = true;
+        root.new_thread.workspace = Some(1);
+        root.workspaces.put(hisyocode_core::workspaces::Workspace {
+            name: "workspace".into(), folder: main.display().to_string(),
+            additional_folders: vec![extra.display().to_string()], ..Default::default()
+        });
+        let action = project_actions::add(&extra, "登録コマンド", "sh",
+            vec!["-c".into(), "printf ready > .terminal-action".into()]).unwrap();
+        project_actions::set_when(&extra, &action.id, Some("terminal")).unwrap();
+        let project = RootView::local_project(&extra, Location::Native).unwrap();
+        project_actions::set_permission(base.path(), &project, true).unwrap();
+
+        root.toggle_project_terminal().unwrap();
+        root.cycle_project_repo().unwrap();
+        assert_eq!(root.terminal_project().unwrap(), project);
+        root.wait_for_terminal_test(|_| std::fs::read_to_string(extra.join(".terminal-action")).is_ok_and(|text| text == "ready"));
+        assert!(root.project_terminal_open());
+        assert!(!main.join(".terminal-action").exists());
     }
 
     #[test]

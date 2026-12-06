@@ -327,11 +327,15 @@ fn pr_commits(raw: &str) -> Result<Vec<(String, String)>, String> {
 /// 確認済みのときだけ呼ぶ。`--auto` は付けない。
 /// `strip_ai` のスカッシュでは、コミットメッセージから AI の共著者行を外した本文で確定する。
 pub fn merge(cwd: &Path, method: MergeMethod, expected_head: &str, strip_ai: bool) -> Result<String, String> {
-    merge_inner(cwd, None, method, expected_head, strip_ai)
+    merge_in(&crate::terminal::ProjectDirectory::new(cwd, Default::default())?, method, expected_head, strip_ai)
+}
+
+pub fn merge_in(project: &crate::terminal::ProjectDirectory, method: MergeMethod, expected_head: &str, strip_ai: bool) -> Result<String, String> {
+    merge_inner(project, None, method, expected_head, strip_ai)
 }
 
 pub fn merge_number(cwd: &Path, number: u64, method: MergeMethod, expected_head: &str, strip_ai: bool) -> Result<String, String> {
-    merge_inner(cwd, Some(number), method, expected_head, strip_ai)
+    merge_inner(&crate::terminal::ProjectDirectory::new(cwd, Default::default())?, Some(number), method, expected_head, strip_ai)
 }
 
 fn merge_args(number: Option<u64>, method: MergeMethod, expected_head: &str) -> Vec<String> {
@@ -344,10 +348,8 @@ fn merge_args(number: Option<u64>, method: MergeMethod, expected_head: &str) -> 
     args
 }
 
-fn merge_inner(cwd: &Path, number: Option<u64>, method: MergeMethod, expected_head: &str, strip_ai: bool) -> Result<String, String> {
-    if !cwd.is_dir() {
-        return Err("フォルダがありません".into());
-    }
+fn merge_inner(project: &crate::terminal::ProjectDirectory, number: Option<u64>, method: MergeMethod, expected_head: &str, strip_ai: bool) -> Result<String, String> {
+    let run = |args: &[String]| run_project(project, &args.iter().map(String::as_str).collect::<Vec<_>>());
     let mut args = merge_args(number, method, expected_head);
     let body;
     if strip_ai && method == MergeMethod::Squash {
@@ -356,7 +358,7 @@ fn merge_inner(cwd: &Path, number: Option<u64>, method: MergeMethod, expected_he
             view_args.push(number.to_string());
         }
         view_args.extend(["--json".into(), "commits".into()]);
-        let out = run_owned(cwd, &view_args)?;
+        let out = run(&view_args)?;
         if !out.status.success() {
             let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
             return Err(if err.is_empty() { "PR がありません".into() } else { err });
@@ -366,7 +368,7 @@ fn merge_inner(cwd: &Path, number: Option<u64>, method: MergeMethod, expected_he
             args.extend(["--body".into(), body.clone()]);
         }
     }
-    finish(run_owned(cwd, &args), "マージしました", "マージできません")
+    finish(run(&args), "マージしました", "マージできません")
 }
 
 pub fn status(cwd: &Path, number: Option<u64>) -> Result<PrStatus, String> {
@@ -494,11 +496,12 @@ pub struct StackPr {
 }
 
 pub fn list_stack(cwd: &Path) -> Result<Vec<Vec<StackPr>>, String> {
-    if !cwd.is_dir() {
-        return Err("フォルダがありません".into());
-    }
-    let out = run(
-        cwd,
+    list_stack_in(&crate::terminal::ProjectDirectory::new(cwd, Default::default())?)
+}
+
+pub fn list_stack_in(project: &crate::terminal::ProjectDirectory) -> Result<Vec<Vec<StackPr>>, String> {
+    let out = run_project(
+        project,
         &[
             "pr",
             "list",
@@ -633,7 +636,12 @@ fn run_project(project: &crate::terminal::ProjectDirectory, args: &[&str]) -> Re
     if !crate::project_files::filesystem_root(project)?.is_dir() {
         return Err("フォルダがありません".into());
     }
-    crate::project_git::project_output(project, &gh_bin(), args)
+    let mut command = crate::project_git::project_command(project, &gh_bin(), args)?;
+    match command.output() {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Err("gh がありません".into()),
+        Err(err) => Err(err.to_string()),
+        Ok(out) => Ok(out),
+    }
 }
 
 fn run(cwd: &Path, args: &[&str]) -> Result<Output, String> {

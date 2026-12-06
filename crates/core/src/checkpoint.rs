@@ -1,6 +1,7 @@
 //! チェックポイントは hidden ref だけを書く。HEAD・ブランチ・index・worktree は動かさない。
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -15,6 +16,35 @@ pub struct DiffStat {
     pub deletions: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoTarget {
+    pub repo: PathBuf,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RepoRestoreStatus {
+    Ready { stats: Vec<DiffStat> },
+    Unavailable(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoRestorePreview {
+    pub repo: PathBuf,
+    pub repo_root: PathBuf,
+    pub commit: Option<String>,
+    pub label: String,
+    pub blocking: bool,
+    pub status: RepoRestoreStatus,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct RepoRestoreOutcome {
+    pub repo: PathBuf,
+    pub label: String,
+    pub result: Result<Vec<DiffStat>, String>,
+}
+
 /// `refs/hisyocode/checkpoints/<session>/<turn>`。session は ref の1セグメントに収める。
 pub fn ref_name(session: &SessionId, turn: u32) -> String {
     format!(
@@ -25,11 +55,13 @@ pub fn ref_name(session: &SessionId, turn: u32) -> String {
 }
 
 pub fn save(repo: &Path, session: &SessionId, turn: u32) -> Result<CheckpointRef, String> {
-    save_at(
+    let checkpoint = save_turn_ref(
         repo,
         ref_name(session, turn),
         format!("hisyocode checkpoint {turn}"),
-    )
+    )?;
+    record_checkpoint_repos(&crate::sys::home_dir(), session, std::iter::once(repo_root(repo)));
+    Ok(checkpoint)
 }
 
 /// 履歴からターン番号を求めるのは linked worktree のときだけ。
@@ -44,8 +76,95 @@ pub fn save_for_turn_if_worktree(
     }
 }
 
+pub fn save_for_turn_repos(
+    repos: &[PathBuf], location: &Location, session: &SessionId, turn: impl FnOnce() -> Result<u32, String>,
+) {
+    save_for_turn_repos_in(&crate::sys::home_dir(), repos, location, session, turn);
+}
+
+pub fn save_for_turn_repos_in(
+    home: &Path, repos: &[PathBuf], location: &Location, session: &SessionId, turn: impl FnOnce() -> Result<u32, String>,
+) {
+    let Some(main) = repos.first() else { return; };
+    let started = std::time::Instant::now();
+    let main = filesystem_cwd(main, Some(location));
+    let main_root = repo_root(&main).ok();
+    let mut seen = std::collections::HashSet::new();
+    let targets: Vec<_> = repos.iter().enumerate().filter_map(|(i, path)| {
+        let repo = filesystem_cwd(path, Some(location));
+        let root = repo_root(&repo).ok()?;
+        if i == 0 {
+            seen.insert(root.clone());
+            return is_linked_worktree(&root).then_some((root, false));
+        }
+        if !seen.insert(root.clone()) { return None; }
+        let private = secondary_ref_is_private(&root, main_root.as_deref());
+        Some((root, private))
+    }).collect();
+    if targets.is_empty() { return; }
+    let index = match turn() {
+        Ok(index) => index,
+        Err(error) => {
+            crate::dlog::err("checkpoint.turn.save", &format!("thread={} {error}", session.0));
+            return;
+        }
+    };
+    let mut saved = Vec::new();
+    for (root, private) in &targets {
+        let result = save_turn_ref(root, repo_ref_name(session, index, *private), format!("hisyocode checkpoint {index}"));
+        match result {
+            Ok(_) => saved.push(root.clone()),
+            Err(error) => crate::dlog::err("checkpoint.turn.save",
+                &format!("thread={} turn={index} repo={} {error}", session.0, root.display())),
+        }
+    }
+    record_checkpoint_repos(home, session, saved.iter().cloned().map(Ok));
+    crate::dlog::kv("checkpoint.turn.repos", &[
+        ("thread", &session.0), ("turn", &index.to_string()), ("candidates", &repos.len().to_string()),
+        ("targets", &targets.len().to_string()), ("saved", &saved.len().to_string()),
+        ("ms", &started.elapsed().as_millis().to_string()),
+    ]);
+}
+
+fn repo_root(cwd: &Path) -> Result<PathBuf, String> {
+    find_repo_root(cwd)?.ok_or_else(|| "Git リポジトリがありません".into())
+}
+
+fn find_repo_root(cwd: &Path) -> Result<Option<PathBuf>, String> {
+    let args = ["rev-parse", "--show-toplevel"];
+    let output = git_command(cwd, &args, None)?.output().map_err(|err| format!("git: {err}"))?;
+    if output.status.code() == Some(128) {
+        let error = String::from_utf8_lossy(&output.stderr);
+        if error.starts_with("fatal: not a git repository (or any ")
+            || error.starts_with("fatal: this operation must be run in a work tree")
+        {
+            return Ok(None);
+        }
+    }
+    let root = git_output(&args, Ok(output))?;
+    let root = String::from_utf8_lossy(&root);
+    std::fs::canonicalize(git_filesystem_path(cwd, root.trim_end_matches(['\r', '\n'])))
+        .map(strip_verbatim).map(Some).map_err(|error| error.to_string())
+}
+
+// linked worktree とその本体は通常の refs を共有する。
+fn secondary_ref_is_private(root: &Path, main: Option<&Path>) -> bool {
+    let common = |cwd: &Path| git(cwd, &["rev-parse", "--git-common-dir"]).ok()
+        .map(|path| normalize_git_path(cwd, &path));
+    is_linked_worktree(root) || main.is_some_and(|main| common(root).zip(common(main)).is_some_and(|(a, b)| a == b))
+}
+
+fn repo_ref_name(session: &SessionId, turn: u32, private: bool) -> String {
+    let standard = ref_name(session, turn);
+    if private {
+        standard.replacen("refs/", "refs/worktree/", 1)
+    } else {
+        standard
+    }
+}
+
 fn filesystem_cwd<'a>(cwd: &'a Path, location: Option<&Location>) -> Cow<'a, Path> {
-    location.and_then(|loc| ProjectDirectory::new(cwd, loc.clone()).ok())
+    location.and_then(|loc| ProjectDirectory::with_default_location(cwd, loc.clone()).ok())
         .and_then(|project| crate::project_files::filesystem_root(&project).ok())
         .map_or(Cow::Borrowed(cwd), Cow::Owned)
 }
@@ -71,6 +190,7 @@ pub fn save_turn_end(
             &baseline.commit,
         ],
     )?;
+    record_checkpoint_repos(&crate::sys::home_dir(), session, std::iter::once(repo_root(repo)));
     Ok(())
 }
 
@@ -116,20 +236,29 @@ pub fn turn_diff_label(turn: &crate::session::Turn) -> String {
 }
 
 pub fn turn_diff_ranges(session: &Session) -> Vec<TurnDiffRange> {
-    let prefix = format!("refs/hisyocode/checkpoints/{}/", sanitize_segment(&session.id.0));
-    let refs = session.cwd.as_ref()
-        .and_then(|cwd| ProjectDirectory::new(cwd, session.location.clone().unwrap_or_default()).ok())
-        .and_then(|project| crate::project_git::git(&project, &["for-each-ref", "--format=%(refname) %(objectname)", &prefix]).ok())
+    let Some(project) = session.cwd.as_deref().and_then(|cwd|
+        ProjectDirectory::new(cwd, session.location.clone().unwrap_or_default()).ok()) else { return Vec::new(); };
+    turn_diff_ranges_for(session, &project)
+}
+
+pub fn turn_diff_ranges_for(session: &Session, project: &ProjectDirectory) -> Vec<TurnDiffRange> {
+    let main = session_repo_root(session);
+    let repo = crate::project_files::filesystem_root(project).ok().and_then(|cwd| repo_root(&cwd).ok());
+    let primary = repo == main;
+    let private = !primary && repo.as_deref().is_some_and(|root| secondary_ref_is_private(root, main.as_deref()));
+    let sample = repo_ref_name(&session.id, 0, private);
+    let prefix = sample.trim_end_matches("/0");
+    let refs = crate::project_git::git(project, &["for-each-ref", "--format=%(refname) %(objectname)", prefix])
         .unwrap_or_default();
     let refs = String::from_utf8_lossy(&refs);
     let commits: std::collections::HashMap<_, _> = refs.lines().filter_map(|line| line.split_once(' ')).collect();
     let mut ranges: Vec<_> = session.turns.iter().filter_map(|turn| {
-        let standard = ref_name(&session.id, turn.index);
-        let phone = turn.started_at.map(|at| phone_turn_ref(&session.id, turn.index, at));
+        let standard = repo_ref_name(&session.id, turn.index, private);
+        let phone = turn.started_at.filter(|_| primary).map(|at| phone_turn_ref(&session.id, turn.index, at));
         let phone_commit = |suffix| phone.as_ref().and_then(|name| commits.get(format!("{name}-{suffix}").as_str()).copied());
         let from = phone_commit("start")
             .or_else(|| commits.get(standard.as_str()).copied())
-            .or_else(|| turn.checkpoint.as_ref().map(|checkpoint| checkpoint.commit.as_str()))?;
+            .or_else(|| turn.checkpoint.as_ref().filter(|_| primary).map(|checkpoint| checkpoint.commit.as_str()))?;
         Some(TurnDiffRange {
             turn: turn.index, label: turn_diff_label(turn), from_commit: from.into(),
             to_commit: phone_commit("end").map(str::to_owned),
@@ -172,6 +301,96 @@ pub fn load_turn_baselines(session: &mut Session) {
     }
 }
 
+fn save_turn_ref(repo: &Path, git_ref: String, message: String) -> Result<CheckpointRef, String> {
+    git(repo, &["update-ref", "-d", &git_ref])?;
+    save_at(repo, git_ref, message)
+}
+
+fn checkpoint_repos_path(home: &Path, session: &SessionId) -> PathBuf {
+    home.join(".hisyocode/checkpoint-repos").join(format!("{}.json", sanitize_segment(&session.0)))
+}
+
+fn load_checkpoint_repos(path: &Path) -> Result<Vec<PathBuf>, String> {
+    match std::fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| error.to_string()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+fn record_checkpoint_repos(home: &Path, session: &SessionId, roots: impl IntoIterator<Item = Result<PathBuf, String>>) {
+    use std::io::Write;
+    static WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let result = (|| -> Result<(), String> {
+        let roots = roots.into_iter().collect::<Result<Vec<_>, _>>()?;
+        if roots.is_empty() { return Ok(()); }
+        let _guard = WRITE.lock().unwrap_or_else(|error| error.into_inner());
+        let path = checkpoint_repos_path(home, session);
+        let mut saved = load_checkpoint_repos(&path)?;
+        let previous_count = saved.len();
+        for root in roots {
+            if !saved.contains(&root) { saved.push(root); }
+        }
+        if saved.len() == previous_count { return Ok(()); }
+        let dir = path.parent().unwrap();
+        std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
+        let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(|error| error.to_string())?;
+        let bytes = serde_json::to_vec(&saved).map_err(|error| error.to_string())?;
+        tmp.write_all(&bytes).map_err(|error| error.to_string())?;
+        tmp.persist(path).map_err(|error| error.to_string())?;
+        Ok(())
+    })();
+    if let Err(error) = result {
+        crate::dlog::err("checkpoint.repos.record", &format!("thread={} {error}", session.0));
+    }
+}
+
+/// 会話から削除したターンの記録を、通常・worktree 専用・スマホの各 ref から除く。
+pub fn discard_turn_checkpoints(session: &Session, repos: &[RepoTarget], from: u32) -> Result<(), String> {
+    discard_turn_checkpoints_in(&crate::sys::home_dir(), session, repos, from)
+}
+
+pub fn discard_turn_checkpoints_in(home: &Path, session: &Session, repos: &[RepoTarget], from: u32) -> Result<(), String> {
+    let recorded = load_checkpoint_repos(&checkpoint_repos_path(home, &session.id)).unwrap_or_else(|error| {
+        crate::dlog::err("checkpoint.repos.load", &format!("thread={} {error}", session.id.0));
+        Vec::new()
+    });
+    let mut seen = HashSet::new();
+    let mut failures = Vec::new();
+    let current = repos.iter().filter_map(|target| {
+        let cwd = filesystem_cwd(&target.repo, session.location.as_ref());
+        Some((repo_root(&cwd).ok()?, target.label.clone()))
+    });
+    let recorded = recorded.into_iter().map(|root| {
+        let label = root.display().to_string();
+        (root, label)
+    });
+    for (root, label) in current.chain(recorded) {
+        if !seen.insert(root.clone()) { continue; }
+        if !root.is_dir() || repo_root(&root).is_err() { continue; }
+        if let Err(error) = discard_repo_turn_refs(&root, &session.id, from) {
+            failures.push(format!("{label}（{error}）"));
+        }
+    }
+    if failures.is_empty() { Ok(()) } else { Err(failures.join("、")) }
+}
+
+fn discard_repo_turn_refs(repo: &Path, session: &SessionId, from: u32) -> Result<(), String> {
+    for private in [false, true] {
+        let sample = repo_ref_name(session, 0, private);
+        let prefix = sample.trim_end_matches('0');
+        let refs = git(repo, &["for-each-ref", "--format=%(refname)", prefix.trim_end_matches('/')])?;
+        for name in refs.lines() {
+            let Some(suffix) = name.strip_prefix(prefix) else { continue; };
+            let turn = suffix.split_once("-phone-").map_or(suffix, |(turn, _)| turn);
+            if turn.parse::<u32>().is_ok_and(|turn| turn >= from) {
+                git(repo, &["update-ref", "-d", name])?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn save_at(repo: &Path, git_ref: String, message: String) -> Result<CheckpointRef, String> {
     let parent = head_commit(repo);
     let tree = worktree_tree(repo, parent.as_deref(), false)?;
@@ -198,20 +417,20 @@ pub(crate) fn index_tree(repo: &Path) -> Result<String, String> {
 }
 
 pub(crate) fn worktree_tree(repo: &Path, head: Option<&str>, archive: bool) -> Result<String, String> {
-    let index = TempIndex::create(repo);
+    let index = TempIndex::create(repo)?;
     if let Some(head) = head {
         git_index(repo, &index.path, &["read-tree", head])?;
     }
-    if archive {
+    {
         // 強制追加された無視ファイルも、一時インデックスでは追跡対象にする。
         let args = ["ls-files", "--stage", "--cached", "--ignored", "--exclude-standard", "-z"];
-        let entries = git_output(&args, git_command(repo, &args, None).output())?;
+        let entries = git_output(&args, git_command(repo, &args, None)?.output())?;
         if !entries.is_empty() {
             use std::io::Write;
             use std::process::Stdio;
 
             let args = ["update-index", "-z", "--index-info"];
-            let mut child = git_command(repo, &args, Some(&index.path))
+            let mut child = git_command(repo, &args, Some(&index.path))?
                 .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
                 .spawn().map_err(|err| err.to_string())?;
             let written = child.stdin.take().unwrap().write_all(&entries);
@@ -256,7 +475,7 @@ pub fn save_worktree_archive(repo: &Path, id: &str) -> Result<WorktreeArchiveSna
     let head = head_commit.as_deref();
     let head_tree = match head {
         Some(head) => commit_tree_id(repo, head)?,
-        None => git_index(repo, &TempIndex::create(repo).path, &["write-tree"])?,
+        None => git_index(repo, &TempIndex::create(repo)?.path, &["write-tree"])?,
     };
     let index_tree = index_tree(repo)?;
     let worktree_tree = worktree_tree(repo, head, true)?;
@@ -282,17 +501,25 @@ pub fn delete_worktree_archive(repo: &Path, git_ref: &str) -> Result<(), String>
 
 /// 復元前の安全用。ターン番号とは別の ref。
 pub fn save_safety(repo: &Path, session: &SessionId) -> Result<CheckpointRef, String> {
+    save_safety_snapshot(repo, session, false)
+}
+
+fn save_safety_snapshot(repo: &Path, session: &SessionId, include_index: bool) -> Result<CheckpointRef, String> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
     let millis = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
-    let git_ref = format!(
-        "refs/hisyocode/checkpoints/{}/safety-{millis}-{n}",
-        sanitize_segment(&session.0)
-    );
-    save_at(repo, git_ref, format!("hisyocode safety {millis}-{n}"))
+    let session = sanitize_segment(&session.0);
+    let tag = format!("{millis}-{}-{n}", std::process::id());
+    if include_index {
+        let index_ref = format!("refs/hisyocode/safety-index/{session}/{tag}");
+        let staged = index_tree(repo)?;
+        let commit = commit_tree(repo, &staged, head_commit(repo).as_deref(), &format!("hisyocode safety index {tag}"))?;
+        git(repo, &["update-ref", &index_ref, &commit])?;
+    }
+    save_at(repo, format!("refs/hisyocode/checkpoints/{session}/safety-{tag}"), format!("hisyocode safety {tag}"))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -303,23 +530,32 @@ pub struct RestoreReport {
 
 /// linked worktree（`git-dir` と `git-common-dir` が違う）なら true。
 pub fn is_linked_worktree(cwd: &Path) -> bool {
-    let git_dir = git(cwd, &["rev-parse", "--git-dir"]).ok();
-    let common = git(cwd, &["rev-parse", "--git-common-dir"]).ok();
-    match (git_dir, common) {
-        (Some(git_dir), Some(common)) => {
-            normalize_git_path(cwd, &git_dir) != normalize_git_path(cwd, &common)
+    linked_worktree(cwd).unwrap_or(false)
+}
+
+fn linked_worktree(cwd: &Path) -> Result<bool, String> {
+    let git_dir = git(cwd, &["rev-parse", "--git-dir"])?;
+    Ok(normalize_git_path(cwd, &git_dir) != common_git_dir(cwd)?)
+}
+
+fn common_git_dir(cwd: &Path) -> Result<String, String> {
+    git(cwd, &["rev-parse", "--git-common-dir"]).map(|path| normalize_git_path(cwd, &path))
+}
+
+fn git_filesystem_path(cwd: &Path, raw: &str) -> PathBuf {
+    if cfg!(windows) {
+        use crate::agent::location::{unc_linux, wsl_unc};
+        if let Some((distro, _)) = unc_linux(&cwd.to_string_lossy()) {
+            if let Ok(path) = wsl_unc(raw, &distro) {
+                return PathBuf::from(path);
+            }
         }
-        _ => false,
     }
+    PathBuf::from(raw)
 }
 
 fn normalize_git_path(cwd: &Path, raw: &str) -> String {
-    let raw_path = Path::new(raw);
-    let path = if raw_path.is_absolute() {
-        raw_path.to_path_buf()
-    } else {
-        cwd.join(raw_path)
-    };
+    let path = cwd.join(git_filesystem_path(cwd, raw));
     let canonical = std::fs::canonicalize(&path).unwrap_or(path);
     let text = strip_verbatim(canonical).to_string_lossy().replace("\\", "/");
     if cfg!(windows) {
@@ -335,30 +571,308 @@ fn normalize_git_path(cwd: &Path, raw: &str) -> String {
 pub fn restore_files(session: &mut Session, turn: u32) -> Result<RestoreReport, String> {
     let (restored, ctx, root) = restore_target(session, turn)?;
     let restored = restored.clone();
-    let safety = save_safety(&root, &session.id)?;
-    git(
-        &root,
-        &[
-            "restore",
-            "--source",
-            &restored.commit,
-            "--worktree",
-            "--staged",
-            "--",
-            ":",
-        ],
-    )?;
-    // チェックポイントに無い未追跡ファイルを除く。ignored は残す（-x は付けない）。
-    git(&root, &["clean", "-fd"])?;
+    let commit = resolve_checkpoint(&root, &restored.git_ref)?;
+    let safety = restore_repo_files(&root, &session.id, &commit)?;
     session.git = Some(ctx);
     Ok(RestoreReport { safety, restored })
+}
+
+fn restore_repo_files(root: &Path, session: &SessionId, commit: &str) -> Result<CheckpointRef, String> {
+    check_restore_target(root, commit)?;
+    let untracked = git_paths(root, &["ls-files", "--others", "--exclude-standard", "-z"])?;
+    let target = git_paths(root, &["ls-tree", "-r", "--name-only", "-z", commit])?;
+    protect_ignored_files(root, &target)?;
+    let safety = save_safety_snapshot(root, session, true)?;
+    let captured = git_paths(root, &["ls-tree", "-r", "--name-only", "-z", &safety.commit])?;
+    ensure_no_git_operation(root)?;
+    if !target.is_empty() || !git_paths(root, &["ls-files", "--cached", "-z"])?.is_empty() {
+        git(root, &["restore", "--source", commit, "--worktree", "--staged", "--", "."])?;
+    }
+    let ignorecase = git(root, &["config", "--bool", "core.ignorecase"]).is_ok_and(|value| value.trim() == "true");
+    let keys = |paths: &HashSet<PathBuf>| paths.iter().map(|path| path_key(path, ignorecase)).collect::<HashSet<_>>();
+    let target_keys = keys(&target);
+    for path in untracked.intersection(&captured).filter(|path| !target_keys.contains(&path_key(path, ignorecase))) {
+        remove_restored_untracked(root, path).map_err(|error| format!("{}: {error}", path.display()))?;
+    }
+    Ok(safety)
+}
+
+fn protect_ignored_files(root: &Path, target: &HashSet<PathBuf>) -> Result<(), String> {
+    let ignored = git_paths(root, &["ls-files", "--others", "--ignored", "--exclude-standard", "-z"])?;
+    if ignored.is_empty() { return Ok(()); }
+
+    // Git restore は復元先と衝突した無視ファイルを上書きできる。
+    let ignorecase = git(root, &["config", "--bool", "core.ignorecase"]).is_ok_and(|value| value.trim() == "true");
+    let ignored: HashSet<_> = ignored.iter().map(|path| path_key(path, ignorecase)).collect();
+    let ignored_parents: HashSet<_> = ignored.iter().flat_map(|path| Path::new(path).ancestors().skip(1).map(|part| part.to_string_lossy().into_owned())).collect();
+    for path in target {
+        let key = path_key(path, ignorecase);
+        if ignored_parents.contains(&key) || Path::new(&key).ancestors().any(|part| ignored.contains(&part.to_string_lossy().into_owned())) {
+            return Err(format!("無視されているファイルと復元先が重なるため戻せません（{}）", path.display()));
+        }
+    }
+    Ok(())
+}
+
+fn path_key(path: &Path, ignorecase: bool) -> String {
+    let path = path.to_string_lossy().replace('\\', "/");
+    if ignorecase { path.to_lowercase() } else { path }
+}
+
+fn git_paths(root: &Path, args: &[&str]) -> Result<HashSet<PathBuf>, String> {
+    let output = git_output(args, git_command(root, args, None)?.output())?;
+    output.split(|byte| *byte == 0).filter(|path| !path.is_empty()).map(|path| {
+        #[cfg(unix)]
+        let path = {
+            use std::os::unix::ffi::OsStrExt;
+            Path::new(std::ffi::OsStr::from_bytes(path))
+        };
+        #[cfg(not(unix))]
+        let path = Path::new(std::str::from_utf8(path).map_err(|error| error.to_string())?);
+        Ok(path.to_owned())
+    }).collect()
+}
+
+fn remove_restored_untracked(root: &Path, path: &Path) -> std::io::Result<()> {
+    use std::{fs, io::ErrorKind};
+    let mut parents = Vec::new();
+    let mut absolute = root.to_owned();
+    let mut components = path.components().peekable();
+    while let Some(std::path::Component::Normal(part)) = components.next() {
+        absolute.push(part);
+        let metadata = match fs::symlink_metadata(&absolute) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        if components.peek().is_some() {
+            if !metadata.is_dir() || metadata.is_symlink() { return Ok(()); }
+            parents.push(absolute.clone());
+        } else {
+            if metadata.is_dir() { return Ok(()); }
+            fs::remove_file(absolute)?;
+            for parent in parents.into_iter().rev() {
+                match fs::remove_dir(parent) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == ErrorKind::DirectoryNotEmpty => break,
+                    Err(error) => return Err(error),
+                }
+            }
+            break;
+        }
+    }
+    Ok(())
 }
 
 /// 現在の作業コピーから、指定ターンに戻すと変わるファイルを調べる。
 pub fn preview_restore_files(session: &Session, turn: u32) -> Result<Vec<DiffStat>, String> {
     let (restored, _, root) = restore_target(session, turn)?;
-    let current = worktree_tree(&root, head_commit(&root).as_deref(), false)?;
-    diff_trees(&root, &current, &restored.commit)
+    preview_repo_files(&root, &resolve_checkpoint(&root, &restored.git_ref)?)
+}
+
+fn preview_repo_files(root: &Path, commit: &str) -> Result<Vec<DiffStat>, String> {
+    let current = worktree_tree(root, head_commit(root).as_deref(), false)?;
+    let worktree = git(root, &["-c", "core.quotepath=false", "diff", "--numstat", "--no-renames", &current, commit, "--"])?;
+    let mut stats = parse_numstat(&worktree)?;
+    let staged = git(root, &["-c", "core.quotepath=false", "diff", "--cached", "--numstat", "--no-renames", "-R", commit, "--"])?;
+    for stat in parse_numstat(&staged)? {
+        if let Some(existing) = stats.iter_mut().find(|existing| existing.path == stat.path) {
+            existing.additions = existing.additions.max(stat.additions);
+            existing.deletions = existing.deletions.max(stat.deletions);
+        } else {
+            stats.push(stat);
+        }
+    }
+    stats.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(stats)
+}
+
+fn ensure_no_git_operation(root: &Path) -> Result<(), String> {
+    if worktree_git_operation(root)? {
+        return Err("Git 操作の途中のため戻せません".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn worktree_git_operation(path: &Path) -> Result<bool, String> {
+    for name in ["MERGE_HEAD", "REBASE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG", "rebase-merge", "rebase-apply", "sequencer"] {
+        let git_path = git(path, &["rev-parse", "--path-format=absolute", "--git-path", name])?;
+        if git_filesystem_path(path, &git_path).try_exists().map_err(|error| error.to_string())? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn resolve_checkpoint(root: &Path, reference: &str) -> Result<String, String> {
+    git(root, &["rev-parse", "--verify", "--quiet", &format!("{reference}^{{commit}}")])
+        .map_err(|_| "この発言にはファイルの記録がありません".into())
+}
+
+fn check_restore_target(root: &Path, commit: &str) -> Result<(), String> {
+    if repo_root(root).as_deref() != Ok(root) {
+        return Err("確認した Git リポジトリが見つかりません".into());
+    }
+    ensure_no_git_operation(root)?;
+    if resolve_checkpoint(root, commit).as_deref() != Ok(commit) {
+        return Err("この発言にはファイルの記録がありません".into());
+    }
+    Ok(())
+}
+
+fn session_repo_root(session: &Session) -> Option<PathBuf> {
+    let cwd = filesystem_cwd(session.cwd.as_deref()?, session.location.as_ref());
+    repo_root(&cwd).ok()
+}
+
+struct RepoCheckpoint {
+    root: PathBuf,
+    primary: bool,
+    private: bool,
+    unavailable: Option<&'static str>,
+    duplicate: bool,
+}
+
+impl RepoCheckpoint {
+    fn commit(&self, session: &Session, turn: u32) -> Result<Option<String>, String> {
+        let name = repo_ref_name(&session.id, turn, self.private);
+        let phone = session.turns.iter().find(|entry| self.primary && entry.index == turn)
+            .and_then(|entry| entry.started_at)
+            .map(|at| format!("{}-start", phone_turn_ref(&session.id, turn, at)));
+        let (prefix, _) = name.rsplit_once('/').unwrap();
+        let args = ["for-each-ref", "--format=%(refname)", prefix];
+        let output = git_command(&self.root, &args, None)?.output().map_err(|error| format!("git: {error}"))?;
+        if output.status.success() && !output.stderr.is_empty() {
+            return Err(String::from_utf8_lossy(&output.stderr).trim().to_owned());
+        }
+        let refs = git_output(&args, Ok(output))?;
+        let refs = String::from_utf8_lossy(&refs);
+        for reference in std::iter::once(name).chain(phone) {
+            if refs.lines().any(|line| line == reference) {
+                return git(&self.root, &["rev-parse", "--verify", &format!("{reference}^{{commit}}")]).map(Some);
+            }
+        }
+        Ok(None)
+    }
+}
+
+fn repo_checkpoints<'a>(
+    session: &Session, repos: &'a [RepoTarget], multi: bool,
+) -> impl Iterator<Item = (&'a RepoTarget, Result<Option<RepoCheckpoint>, String>)> {
+    let main = session_repo_root(session);
+    let location = session.location.clone();
+    let mut seen = std::collections::HashSet::new();
+    repos.iter().map(move |target| {
+        let cwd = filesystem_cwd(&target.repo, location.as_ref());
+        let result = find_repo_root(&cwd).and_then(|root| {
+            let Some(root) = root else { return Ok(None); };
+            let primary = main.as_ref() == Some(&root);
+            if !seen.insert(root.clone()) {
+                return Ok(Some(RepoCheckpoint { root, primary, private: false, duplicate: true,
+                    unavailable: Some("同じ作業フォルダです") }));
+            }
+            let linked = linked_worktree(&root)?;
+            let unavailable = ((!multi || primary) && !linked)
+                .then_some("ファイルを戻せるのは worktree の会話だけです");
+            let private = !primary && (linked || if let Some(main) = &main {
+                common_git_dir(&root)? == common_git_dir(main)?
+            } else { false });
+            Ok(Some(RepoCheckpoint { root, primary, private, unavailable, duplicate: false }))
+        });
+        (target, result)
+    })
+}
+
+/// タイムラインに表示する送信前の記録をまとめて調べる。
+pub fn checkpoint_turns_for_repos(session: &Session, repos: &[RepoTarget]) -> std::collections::HashSet<u32> {
+    let mut turns = std::collections::HashSet::new();
+    for (_, repo) in repo_checkpoints(session, repos, repos.len() > 1) {
+        let Ok(Some(repo)) = repo else { continue; };
+        if repo.unavailable.is_some() { continue; }
+        let sample = repo_ref_name(&session.id, 0, repo.private);
+        let prefix = sample.trim_end_matches('0');
+        if let Ok(refs) = git(&repo.root, &["for-each-ref", "--format=%(refname)", prefix.trim_end_matches('/')]) {
+            turns.extend(refs.lines().filter_map(|name| name.strip_prefix(prefix)?.parse::<u32>().ok()));
+        }
+    }
+    turns
+}
+
+pub fn preview_restore_repos(session: &Session, repos: &[RepoTarget], turn: u32) -> Vec<RepoRestorePreview> {
+    repo_checkpoints(session, repos, repos.len() > 1).map(|(target, repo)| {
+        let mut row = RepoRestorePreview {
+            repo: target.repo.clone(), repo_root: PathBuf::new(), commit: None,
+            label: target.label.clone(), blocking: false,
+            status: RepoRestoreStatus::Unavailable(String::new()),
+        };
+        let result = (|| {
+            let Some(repo) = repo? else {
+                return Ok(RepoRestoreStatus::Unavailable("Git リポジトリがありません".into()));
+            };
+            let cwd = filesystem_cwd(&target.repo, session.location.as_ref());
+            if cwd.file_name() != repo.root.file_name()
+                || std::fs::canonicalize(&cwd).ok().map(strip_verbatim).as_ref() != Some(&repo.root)
+            {
+                let name = repo.root.file_name().unwrap_or(repo.root.as_os_str()).to_string_lossy();
+                row.label = format!("{name}（{} のリポジトリ全体）", target.label);
+            }
+            row.repo_root = repo.root.clone();
+            if let Some(reason) = repo.unavailable { return Ok(RepoRestoreStatus::Unavailable(reason.into())); }
+            let Some(commit) = repo.commit(session, turn)? else {
+                return Ok(RepoRestoreStatus::Unavailable("この発言にはファイルの記録がありません".into()));
+            };
+            if !repo.duplicate { ensure_no_git_operation(&repo.root)?; }
+            let stats = preview_repo_files(&repo.root, &commit)?;
+            row.commit = Some(commit);
+            Ok(RepoRestoreStatus::Ready { stats })
+        })();
+        row.status = match result {
+            Ok(status) => status,
+            Err(error) => {
+                row.blocking = true;
+                RepoRestoreStatus::Unavailable(error)
+            }
+        };
+        row
+    }).collect()
+}
+
+pub fn restore_files_repos(session: &Session, repos: &[RepoTarget], turn: u32) -> Vec<RepoRestoreOutcome> {
+    restore_repos(session, preview_restore_repos(session, repos, turn).iter(), false)
+}
+
+/// 確定時は確認済みのルートとコミットを使う。会話も戻す場合は全対象を先に検証する。
+pub fn restore_previewed_repos(session: &Session, previews: &[RepoRestorePreview], require_all: bool) -> Vec<RepoRestoreOutcome> {
+    restore_repos(session, previews.iter().filter(|repo| {
+        matches!(repo.status, RepoRestoreStatus::Ready { .. }) || require_all && repo.blocking
+    }), require_all)
+}
+
+fn restore_repos<'a>(
+    session: &Session, previews: impl Iterator<Item = &'a RepoRestorePreview>, require_all: bool,
+) -> Vec<RepoRestoreOutcome> {
+    let checked: Vec<_> = previews.map(|repo| {
+        let result = match (&repo.status, &repo.commit) {
+            (RepoRestoreStatus::Ready { .. }, Some(commit)) => check_restore_target(&repo.repo_root, commit)
+                .and_then(|()| ensure_no_git_operation(&repo.repo_root))
+                .and_then(|()| protect_ignored_files(&repo.repo_root, &git_paths(&repo.repo_root, &["ls-tree", "-r", "--name-only", "-z", commit])?))
+                .and_then(|()| preview_repo_files(&repo.repo_root, commit))
+                .map(|stats| (commit, stats)),
+            (RepoRestoreStatus::Unavailable(error), _) => Err(error.clone()),
+            _ => Err("この発言にはファイルの記録がありません".into()),
+        };
+        (repo, result)
+    }).collect();
+    let blocked = require_all && checked.iter().any(|(_, result)| result.is_err());
+    checked.into_iter().map(|(repo, result)| {
+        let result = result.and_then(|(commit, stats)| {
+            if blocked { return Err("別のリポジトリを戻せないため中止しました".into()); }
+            restore_repo_files(&repo.repo_root, &session.id, commit)?;
+            Ok(stats)
+        });
+        let path = if repo.repo_root.as_os_str().is_empty() { &repo.repo } else { &repo.repo_root };
+        RepoRestoreOutcome { repo: path.clone(), label: repo.label.clone(), result }
+    }).collect()
 }
 
 fn restore_target(session: &Session, turn: u32) -> Result<(&CheckpointRef, GitContext, PathBuf), String> {
@@ -376,11 +890,13 @@ fn restore_target(session: &Session, turn: u32) -> Result<(&CheckpointRef, GitCo
     if !is_linked_worktree(&cwd) {
         return Err("file restore is only allowed on a worktree thread".into());
     }
+    ensure_no_git_operation(&cwd)?;
     let ctx = git_context(&cwd).ok_or_else(|| "cwd is not a git work tree".to_string())?;
     let root = ctx
         .worktree
         .clone()
         .ok_or_else(|| "git work tree has no root".to_string())?;
+    let root = repo_root(&root)?;
     Ok((restored, ctx, root))
 }
 
@@ -398,6 +914,10 @@ pub fn diff(repo: &Path, from: &CheckpointRef, to: &CheckpointRef) -> Result<Vec
 
 fn diff_trees(repo: &Path, from: &str, to: &str) -> Result<Vec<DiffStat>, String> {
     let text = git(repo, &["-c", "core.quotepath=false", "diff", "--numstat", from, to])?;
+    parse_numstat(&text)
+}
+
+fn parse_numstat(text: &str) -> Result<Vec<DiffStat>, String> {
     let mut stats = Vec::new();
     for line in text.lines() {
         if line.is_empty() {
@@ -467,7 +987,7 @@ pub fn git_context(cwd: &Path) -> Option<GitContext> {
     };
     Some(GitContext {
         branch,
-        worktree: Some(PathBuf::from(top)),
+        worktree: Some(git_filesystem_path(cwd, &top)),
     })
 }
 
@@ -498,19 +1018,22 @@ struct TempIndex {
 }
 
 impl TempIndex {
-    fn create(repo: &Path) -> Self {
+    fn create(repo: &Path) -> Result<Self, String> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
         let name = format!("hisyocode-index-{}-{n}", std::process::id());
-        let git_dir = repo.join(".git");
+        let git_dir = if cfg!(windows) && crate::agent::location::unc_linux(&repo.to_string_lossy()).is_some() {
+            let dir = git(repo, &["rev-parse", "--absolute-git-dir"])?;
+            git_filesystem_path(repo, &dir)
+        } else {
+            repo.join(".git")
+        };
         let path = match std::fs::canonicalize(&git_dir) {
             Ok(dir) if dir.is_dir() => dir.join(name),
             _ => std::env::temp_dir().join(name),
         };
         // Windows の canonicalize は \\?\ を付けるが、git の GIT_INDEX_FILE はそれを受け付けない。
-        Self {
-            path: strip_verbatim(path),
-        }
+        Ok(Self { path: strip_verbatim(path) })
     }
 }
 
@@ -581,28 +1104,42 @@ fn git_index(repo: &Path, index: &Path, args: &[&str]) -> Result<String, String>
 }
 
 fn git_at(repo: &Path, args: &[&str], index: Option<&Path>) -> Result<String, String> {
-    let output = git_output(args, git_command(repo, args, index).output())?;
+    let output = git_output(args, git_command(repo, args, index)?.output())?;
     Ok(String::from_utf8_lossy(&output).trim().to_string())
 }
 
-fn git_command(repo: &Path, args: &[&str], index: Option<&Path>) -> std::process::Command {
+fn git_command(repo: &Path, args: &[&str], index: Option<&Path>) -> Result<std::process::Command, String> {
+    use crate::agent::location::{self, CommandSpec, HostOs, WslPathCfg};
+
+    let mut env = vec![
+        ("GIT_AUTHOR_NAME".into(), "hisyocode".into()),
+        ("GIT_AUTHOR_EMAIL".into(), "hisyocode@localhost".into()),
+        ("GIT_COMMITTER_NAME".into(), "hisyocode".into()),
+        ("GIT_COMMITTER_EMAIL".into(), "hisyocode@localhost".into()),
+        ("GIT_TERMINAL_PROMPT".into(), "0".into()),
+        ("LC_ALL".into(), "C".into()),
+    ];
+    let args = ["-c", "user.name=hisyocode", "-c", "user.email=hisyocode@localhost"]
+        .into_iter().chain(args.iter().copied());
+    if let Some((distro, cwd)) = (cfg!(windows)).then(|| location::unc_linux(&repo.to_string_lossy())).flatten() {
+        let target = Location::Wsl { distro };
+        if let Some(index) = index {
+            let path = location::to_location_path(&index.to_string_lossy(), &target, HostOs::Windows, &WslPathCfg::default())
+                .map_err(|error| error.to_string())?;
+            env.push(("GIT_INDEX_FILE".into(), path));
+        }
+        let spec = CommandSpec { program: "git".into(), args: args.map(str::to_owned).collect(), cwd: Some(cwd), env };
+        let launch = location::build_launch(&target, &spec, HostOs::Windows).map_err(|error| error.to_string())?;
+        let mut command = crate::sys::cmd(&launch.program);
+        location::apply_to_command(&launch, &mut command);
+        return Ok(command);
+    }
     let mut command = crate::sys::cmd("git");
-    command
-        .arg("-c")
-        .arg("user.name=hisyocode")
-        .arg("-c")
-        .arg("user.email=hisyocode@localhost")
-        .args(args)
-        .current_dir(repo)
-        .env("GIT_AUTHOR_NAME", "hisyocode")
-        .env("GIT_AUTHOR_EMAIL", "hisyocode@localhost")
-        .env("GIT_COMMITTER_NAME", "hisyocode")
-        .env("GIT_COMMITTER_EMAIL", "hisyocode@localhost")
-        .env("GIT_TERMINAL_PROMPT", "0");
+    command.args(args).current_dir(repo).envs(env);
     if let Some(index) = index {
         command.env("GIT_INDEX_FILE", strip_verbatim(index.to_path_buf()));
     }
-    command
+    Ok(command)
 }
 
 fn git_output(args: &[&str], output: std::io::Result<std::process::Output>) -> Result<Vec<u8>, String> {
@@ -891,7 +1428,7 @@ mod tests {
         let tmp = Tmp::new("verbatim");
         let repo = tmp.path();
         sh(repo, &["init", "-b", "main"]);
-        let index = TempIndex::create(repo);
+        let index = TempIndex::create(repo).unwrap();
         let displayed = index.path.to_string_lossy();
         assert!(
             !displayed.starts_with(r"\\?\"),
@@ -1126,6 +1663,386 @@ mod tests {
         assert!(attach(&mut session, 1).is_err());
         assert_eq!(session, before);
         assert!(sh(repo, &["for-each-ref", "refs/hisyocode"]).is_empty());
+    }
+
+    #[test]
+    fn checkpoint_multi_repo_preview_restore_and_independent_failures() {
+        let main = repo_on_main("multi-main");
+        let extra = repo_on_main("multi-extra");
+        let worktree = main.path().join("linked");
+        sh(main.path(), &["worktree", "add", "-b", "multi", &worktree.to_string_lossy()]);
+        let paths = [worktree.clone(), extra.path().to_owned()];
+        let targets = [
+            RepoTarget { repo: worktree.clone(), label: "main".into() },
+            RepoTarget { repo: extra.path().into(), label: "extra".into() },
+        ];
+        let session = test_session(Some(worktree.clone()), vec![completed(0), completed(1)]);
+        fs::write(worktree.join("a.txt"), "baseline main\n").unwrap();
+        fs::write(extra.path().join("a.txt"), "baseline extra\n").unwrap();
+        let git_state = || paths.each_ref().map(|repo| [
+            sh(repo, &["rev-parse", "HEAD"]),
+            sh(repo, &["symbolic-ref", "HEAD"]),
+            sh(repo, &["ls-files", "--stage"]),
+            sh(repo, &["diff", "--no-ext-diff"]),
+        ]);
+        let before = git_state();
+        save_for_turn_repos(&paths, &Location::Native, &session.id, || Ok(0));
+        save_for_turn_repos(&paths[..1], &Location::Native, &session.id, || Ok(1));
+        assert_eq!(git_state(), before);
+
+        fs::write(worktree.join("a.txt"), "changed main\nsecond line\n").unwrap();
+        fs::write(extra.path().join("a.txt"), "changed extra\n").unwrap();
+        let changed = git_state();
+        let expected = [
+            DiffStat { path: "a.txt".into(), additions: 1, deletions: 2 },
+            DiffStat { path: "a.txt".into(), additions: 1, deletions: 1 },
+        ];
+        let preview = preview_restore_repos(&session, &targets, 0);
+        for (row, stat) in preview.iter().zip(&expected) {
+            assert_eq!(&row.status, &RepoRestoreStatus::Ready { stats: vec![stat.clone()] });
+        }
+        assert_eq!(git_state(), changed);
+        let missing = preview_restore_repos(&session, &targets, 1);
+        assert!(matches!(missing[0].status, RepoRestoreStatus::Ready { .. }));
+        assert!(matches!(&missing[1].status, RepoRestoreStatus::Unavailable(reason) if reason.contains("記録がありません")));
+        assert_eq!(checkpoint_turns_for_repos(&session, &targets), [0, 1].into_iter().collect());
+
+        let outcomes = restore_files_repos(&session, &targets, 0);
+        for (outcome, stat) in outcomes.iter().zip(&expected) {
+            assert_eq!(outcome.result, Ok(vec![stat.clone()]));
+        }
+        assert_eq!(fs::read_to_string(worktree.join("a.txt")).unwrap(), "baseline main\n");
+        assert_eq!(fs::read_to_string(extra.path().join("a.txt")).unwrap(), "baseline extra\n");
+
+        fs::write(worktree.join("a.txt"), "after preview main\n").unwrap();
+        fs::write(extra.path().join("a.txt"), "after preview extra\n").unwrap();
+        let index = sh(&worktree, &["rev-parse", "--path-format=absolute", "--git-path", "index"]);
+        fs::write(format!("{index}.lock"), "").unwrap();
+        let outcomes = restore_previewed_repos(&session, &preview, false);
+        assert!(outcomes[0].result.is_err());
+        assert!(outcomes[1].result.is_ok());
+        assert_eq!(fs::read_to_string(worktree.join("a.txt")).unwrap(), "after preview main\n");
+        assert_eq!(fs::read_to_string(extra.path().join("a.txt")).unwrap(), "baseline extra\n");
+    }
+
+    #[test]
+    fn checkpoint_multi_repo_keeps_shared_worktree_refs_separate() {
+        let main = repo_on_main("multi-shared");
+        let worktree = main.path().join("linked");
+        sh(main.path(), &["worktree", "add", "-b", "multi", &worktree.to_string_lossy()]);
+        let nested = worktree.join("nested");
+        fs::create_dir(&nested).unwrap();
+        fs::write(worktree.join("a.txt"), "linked baseline\n").unwrap();
+        fs::write(main.path().join("a.txt"), "main baseline\n").unwrap();
+        let paths = [worktree.clone(), nested.clone(), main.path().to_owned()];
+        let targets: Vec<_> = paths.iter().enumerate().map(|(i, repo)| RepoTarget { repo: repo.clone(), label: i.to_string() }).collect();
+        let session = test_session(Some(worktree.clone()), vec![completed(0)]);
+        save_for_turn_repos(&paths, &Location::Native, &session.id, || Ok(0));
+        assert_eq!(sh(&worktree, &["show", &format!("{}:a.txt", ref_name(&session.id, 0))]), "linked baseline");
+        assert_eq!(sh(main.path(), &["show", &format!("{}:a.txt", repo_ref_name(&session.id, 0, true))]), "main baseline");
+        let preview = preview_restore_repos(&session, &targets, 0);
+        let expected = RepoRestoreStatus::Ready { stats: vec![DiffStat { path: "a.txt".into(), additions: 1, deletions: 1 }] };
+        assert_eq!(preview[0].status, expected);
+        assert!(matches!(preview[1].status, RepoRestoreStatus::Unavailable(_)));
+        assert_eq!(preview[2].status, RepoRestoreStatus::Ready { stats: vec![
+            DiffStat { path: "a.txt".into(), additions: 1, deletions: 1 },
+            DiffStat { path: "linked".into(), additions: 1, deletions: 0 },
+        ] });
+    }
+
+    #[test]
+    fn checkpoint_multi_repo_can_restore_only_the_recorded_extra() {
+        let main = repo_on_main("multi-unlinked");
+        let extra = repo_on_main("multi-extra-only");
+        let paths = [main.path().to_owned(), extra.path().to_owned()];
+        let targets: Vec<_> = paths.iter().enumerate().map(|(i, repo)| RepoTarget { repo: repo.clone(), label: i.to_string() }).collect();
+        let session = test_session(Some(paths[0].clone()), vec![completed(0)]);
+        save_for_turn_repos(&paths, &Location::Native, &session.id, || Ok(0));
+        assert!(git(main.path(), &["rev-parse", "--verify", &ref_name(&session.id, 0)]).is_err());
+        let before = fs::read_to_string(extra.path().join("a.txt")).unwrap();
+        fs::write(main.path().join("a.txt"), "main change\n").unwrap();
+        fs::write(extra.path().join("a.txt"), "extra change\n").unwrap();
+        let preview = preview_restore_repos(&session, &targets, 0);
+        assert!(matches!(preview[0].status, RepoRestoreStatus::Unavailable(_)));
+        assert!(matches!(preview[1].status, RepoRestoreStatus::Ready { .. }));
+        assert!(matches!(preview_restore_repos(&session, &targets[1..], 0)[0].status, RepoRestoreStatus::Unavailable(_)));
+        assert_eq!(restore_previewed_repos(&session, &preview, false).len(), 1);
+        assert_eq!(fs::read_to_string(main.path().join("a.txt")).unwrap(), "main change\n");
+        assert_eq!(fs::read_to_string(extra.path().join("a.txt")).unwrap(), before);
+    }
+
+    #[test]
+    fn checkpoint_restore_detects_index_only_changes_and_backs_up_staged_content() {
+        let tmp = repo_on_main("restore-index");
+        let worktree = tmp.path().join("linked");
+        sh(tmp.path(), &["worktree", "add", "-b", "restore-index", &worktree.to_string_lossy()]);
+        let path = worktree.join("a.txt");
+        let mut session = test_session(Some(worktree.clone()), vec![completed(0)]);
+        attach(&mut session, 0).unwrap();
+        fs::write(&path, "staged\n").unwrap();
+        sh(&worktree, &["add", "a.txt"]);
+        fs::write(&path, "staged plus unstaged\n").unwrap();
+        sh(&worktree, &["restore", "--source=HEAD", "--worktree", "--", "a.txt"]);
+
+        let stats = [DiffStat { path: "a.txt".into(), additions: 1, deletions: 1 }];
+        assert_eq!(preview_restore_files(&session, 0).unwrap(), stats);
+        let targets = [RepoTarget { repo: worktree.clone(), label: "linked".into() }];
+        let preview = preview_restore_repos(&session, &targets, 0);
+        assert_eq!(preview[0].status, RepoRestoreStatus::Ready { stats: stats.to_vec() });
+        let report = restore_files(&mut session, 0).unwrap();
+        let tag = report.safety.git_ref.rsplit_once("/safety-").unwrap().1;
+        let safety_index = format!("refs/hisyocode/safety-index/{}/{tag}", session.id.0);
+        assert_eq!(sh(&worktree, &["show", &format!("{safety_index}:a.txt")]), "staged");
+        assert_eq!(sh(&worktree, &["show", ":a.txt"]), "one");
+        assert_eq!(fs::read_to_string(path).unwrap(), "one");
+    }
+
+    #[test]
+    fn checkpoint_restore_backs_up_an_empty_index_in_an_unborn_repo() {
+        let main = repo_on_main("restore-unborn-main");
+        let extra = Tmp::new("restore-unborn-extra");
+        sh(extra.path(), &["init", "-b", "main"]);
+        let paths = [main.path().to_owned(), extra.path().to_owned()];
+        let targets = [RepoTarget { repo: paths[0].clone(), label: "main".into() },
+            RepoTarget { repo: paths[1].clone(), label: "extra".into() }];
+        let session = test_session(Some(paths[0].clone()), vec![completed(0)]);
+        fs::write(extra.path().join("a.txt"), "baseline\n").unwrap();
+        save_for_turn_repos(&paths, &Location::Native, &session.id, || Ok(0));
+        fs::write(extra.path().join("a.txt"), "changed\n").unwrap();
+
+        let preview = preview_restore_repos(&session, &targets, 0);
+        let result = restore_previewed_repos(&session, &preview, false);
+        assert!(result[0].result.is_ok(), "{result:?}");
+        let index_ref = sh(extra.path(), &["for-each-ref", "--format=%(refname)", "refs/hisyocode/safety-index"]);
+        assert!(!index_ref.is_empty());
+        assert!(sh(extra.path(), &["ls-tree", &index_ref]).is_empty());
+        assert_eq!(sh(extra.path(), &["show", ":a.txt"]), "baseline");
+        assert!(head_commit(extra.path()).is_none());
+    }
+
+    #[test]
+    fn checkpoint_restore_rejects_merge_conflicts_in_an_extra_repo() {
+        let main = repo_on_main("restore-merge-main");
+        let extra = repo_on_main("restore-merge-extra");
+        let paths = [main.path().to_owned(), extra.path().to_owned()];
+        let targets = [RepoTarget { repo: paths[0].clone(), label: "main".into() },
+            RepoTarget { repo: paths[1].clone(), label: "extra".into() }];
+        let session = test_session(Some(paths[0].clone()), vec![completed(0)]);
+        save_for_turn_repos(&paths, &Location::Native, &session.id, || Ok(0));
+        let ready = preview_restore_repos(&session, &targets, 0);
+        assert!(matches!(ready[1].status, RepoRestoreStatus::Ready { .. }));
+        sh(extra.path(), &["switch", "-c", "other"]);
+        fs::write(extra.path().join("a.txt"), "other\n").unwrap();
+        sh(extra.path(), &["commit", "-am", "other"]);
+        sh(extra.path(), &["switch", "main"]);
+        fs::write(extra.path().join("a.txt"), "main\n").unwrap();
+        sh(extra.path(), &["commit", "-am", "main"]);
+        assert!(git(extra.path(), &["merge", "other"]).is_err());
+        let worktree = fs::read(extra.path().join("a.txt")).unwrap();
+        let staged = sh(extra.path(), &["ls-files", "--stage"]);
+        let refs = sh(extra.path(), &["for-each-ref", "refs/hisyocode"]);
+
+        let reason = "Git 操作の途中のため戻せません";
+        let preview = preview_restore_repos(&session, &targets, 0);
+        assert_eq!(preview[1].status, RepoRestoreStatus::Unavailable(reason.into()));
+        assert!(preview[1].blocking);
+        let outcomes = restore_previewed_repos(&session, &ready, false);
+        assert_eq!(outcomes[0].result, Err(reason.into()));
+        assert_eq!(fs::read(extra.path().join("a.txt")).unwrap(), worktree);
+        assert_eq!(sh(extra.path(), &["ls-files", "--stage"]), staged);
+        assert_eq!(sh(extra.path(), &["for-each-ref", "refs/hisyocode"]), refs);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn checkpoint_restore_uses_the_previewed_root_and_commit_after_aliases_change() {
+        use std::os::unix::fs::symlink;
+        let main = repo_on_main("restore-pin-main");
+        let extra = repo_on_main("restore-pin-extra");
+        let other = repo_on_main("restore-pin-other");
+        let sub = extra.path().join("sub");
+        fs::create_dir(&sub).unwrap();
+        let alias = main.path().join("alias");
+        symlink(&sub, &alias).unwrap();
+        let paths = [main.path().to_owned(), alias.clone()];
+        let targets = [RepoTarget { repo: paths[0].clone(), label: "main".into() },
+            RepoTarget { repo: alias.clone(), label: "alias".into() }];
+        let session = test_session(Some(paths[0].clone()), vec![completed(0)]);
+        save_for_turn_repos(&paths, &Location::Native, &session.id, || Ok(0));
+        let preview = preview_restore_repos(&session, &targets, 0);
+        assert_eq!(preview[1].repo_root, fs::canonicalize(extra.path()).unwrap());
+        assert!(preview[1].label.starts_with(&extra.path().file_name().unwrap().to_string_lossy().into_owned()));
+        let pinned = preview[1].commit.as_deref().unwrap();
+
+        fs::write(extra.path().join("a.txt"), "new extra\n").unwrap();
+        let new = save(extra.path(), &session.id, 0).unwrap();
+        assert_ne!(new.commit, pinned);
+        fs::write(other.path().join("a.txt"), "new other\n").unwrap();
+        save(other.path(), &session.id, 0).unwrap();
+        fs::remove_file(&alias).unwrap();
+        symlink(other.path(), &alias).unwrap();
+
+        assert!(restore_previewed_repos(&session, &preview, false)[0].result.is_ok());
+        assert_eq!(fs::read_to_string(extra.path().join("a.txt")).unwrap(), "one");
+        assert_eq!(fs::read_to_string(other.path().join("a.txt")).unwrap(), "new other\n");
+    }
+
+    #[test]
+    fn checkpoint_discards_rewound_turn_refs_and_clears_a_reused_ref_on_save_failure() {
+        let tmp = repo_on_main("discard-reused");
+        let worktree = tmp.path().join("linked");
+        sh(tmp.path(), &["worktree", "add", "-b", "discard-reused", &worktree.to_string_lossy()]);
+        let paths = [tmp.path().to_owned(), worktree.clone()];
+        let targets = [RepoTarget { repo: paths[0].clone(), label: "main".into() },
+            RepoTarget { repo: paths[1].clone(), label: "linked".into() }];
+        let session = test_session(Some(paths[0].clone()), vec![completed(0), completed(1), completed(2)]);
+        let kept = save(tmp.path(), &session.id, 0).unwrap();
+        save(tmp.path(), &session.id, 1).unwrap();
+        save_turn_end(tmp.path(), &session.id, 2, 22, &kept).unwrap();
+        for turn in 0..3 {
+            save_for_turn_repos_in(tmp.path(), &paths, &Location::Native, &session.id, || Ok(turn));
+        }
+        discard_turn_checkpoints_in(tmp.path(), &session, &targets, 1).unwrap();
+        assert_eq!(sh(tmp.path(), &["for-each-ref", "--format=%(refname)", "refs/hisyocode"]), kept.git_ref);
+        assert_eq!(sh(&worktree, &["for-each-ref", "--format=%(refname)", "refs/worktree"]),
+            repo_ref_name(&session.id, 0, true));
+
+        save_for_turn_repos(&paths, &Location::Native, &session.id, || Ok(1));
+        let old = repo_ref_name(&session.id, 1, true);
+        assert!(git(&worktree, &["rev-parse", "--verify", &old]).is_ok());
+        let broken = worktree.join("nested");
+        sh(&worktree, &["init", broken.to_str().unwrap()]);
+        // A nested repository without a checked-out commit makes git add -A fail.
+        assert!(save_turn_ref(&worktree, old.clone(), "new turn".into()).is_err());
+        fs::remove_dir_all(broken).unwrap();
+        assert!(git(&worktree, &["rev-parse", "--verify", &old]).is_err());
+        assert!(matches!(&preview_restore_repos(&session, &targets, 1)[1].status,
+            RepoRestoreStatus::Unavailable(reason) if reason.contains("記録がありません")));
+    }
+
+    #[test]
+    fn checkpoint_discards_refs_in_a_removed_extra_repo() {
+        let home = tempfile::tempdir().unwrap();
+        let main = repo_on_main("discard-removed-main");
+        let extra = repo_on_main("discard-removed-extra");
+        let worktree = main.path().join("linked");
+        sh(main.path(), &["worktree", "add", "-b", "discard-removed", &worktree.to_string_lossy()]);
+        let paths = [worktree.clone(), extra.path().to_owned()];
+        let targets = [RepoTarget { repo: worktree.clone(), label: "main".into() },
+            RepoTarget { repo: paths[1].clone(), label: "extra".into() }];
+        let session = test_session(Some(worktree.clone()), vec![completed(0), completed(1)]);
+        for turn in 0..=1 {
+            save_for_turn_repos_in(home.path(), &paths, &Location::Native, &session.id, || Ok(turn));
+        }
+        let removed_ref = repo_ref_name(&session.id, 1, false);
+        assert!(git(&worktree, &["rev-parse", "--verify", &removed_ref]).is_ok());
+        fs::remove_dir_all(extra.path()).unwrap();
+        discard_turn_checkpoints_in(home.path(), &session, &targets, 1).unwrap();
+        assert!(git(&worktree, &["rev-parse", "--verify", &removed_ref]).is_err());
+    }
+
+    #[test]
+    fn checkpoint_restore_backs_up_latest_edit_of_force_added_ignored_file() {
+        let repo = repo_on_main("restore-force-added");
+        let worktree = repo.path().join("linked");
+        sh(repo.path(), &["worktree", "add", "-b", "restore-force-added", &worktree.to_string_lossy()]);
+        let mut session = test_session(Some(worktree.clone()), vec![completed(0)]);
+        fs::write(worktree.join(".gitignore"), "ignored.txt\n").unwrap();
+        attach(&mut session, 0).unwrap();
+        let path = worktree.join("ignored.txt");
+        fs::write(&path, "staged\n").unwrap();
+        sh(&worktree, &["add", "-f", "ignored.txt"]);
+        fs::write(&path, "latest\nedit\n").unwrap();
+
+        assert!(preview_restore_files(&session, 0).unwrap().contains(&DiffStat {
+            path: "ignored.txt".into(), additions: 0, deletions: 2,
+        }));
+        let report = restore_files(&mut session, 0).unwrap();
+        assert!(!path.exists());
+        assert_eq!(sh(&worktree, &["show", &format!("{}:ignored.txt", report.safety.git_ref)]), "latest\nedit");
+    }
+
+    #[test]
+    fn checkpoint_restore_preserves_files_ignored_before_rolling_back_gitignore() {
+        let repo = repo_on_main("restore-ignored-before");
+        let worktree = repo.path().join("linked");
+        sh(repo.path(), &["worktree", "add", "-b", "restore-ignored-before", &worktree.to_string_lossy()]);
+        let mut session = test_session(Some(worktree.clone()), vec![completed(0), completed(1)]);
+        fs::write(worktree.join(".gitignore"), "# original\n").unwrap();
+        attach(&mut session, 0).unwrap();
+        fs::write(worktree.join(".gitignore"), ".env\n").unwrap();
+        fs::write(worktree.join(".env"), "KEEP=value\n").unwrap();
+        attach(&mut session, 1).unwrap();
+        fs::create_dir(worktree.join("new")).unwrap();
+        fs::write(worktree.join("new/untracked"), "recoverable\n").unwrap();
+
+        let report = restore_files(&mut session, 0).unwrap();
+        assert_eq!(fs::read_to_string(worktree.join(".env")).unwrap(), "KEEP=value\n");
+        assert_eq!(fs::read_to_string(worktree.join(".gitignore")).unwrap(), "# original\n");
+        assert!(!worktree.join("new").exists());
+        assert_eq!(sh(&worktree, &["show", &format!("{}:new/untracked", report.safety.git_ref)]), "recoverable");
+    }
+
+    #[test]
+    fn checkpoint_restore_preserves_ignored_directory_where_the_target_has_a_file() {
+        let repo = repo_on_main("restore-ignored-collision");
+        let worktree = repo.path().join("linked");
+        sh(repo.path(), &["worktree", "add", "-b", "restore-ignored-collision", &worktree.to_string_lossy()]);
+        let mut session = test_session(Some(worktree.clone()), vec![completed(0)]);
+        attach(&mut session, 0).unwrap();
+        sh(&worktree, &["rm", "a.txt"]);
+        fs::write(worktree.join(".gitignore"), "a.txt\n").unwrap();
+        fs::create_dir(worktree.join("a.txt")).unwrap();
+        let ignored = worktree.join("a.txt/private");
+        fs::write(&ignored, "private\n").unwrap();
+
+        let error = restore_files(&mut session, 0).unwrap_err();
+        assert!(error.contains("復元先が重なる"), "{error}");
+        assert_eq!(fs::read_to_string(ignored).unwrap(), "private\n");
+        assert_eq!(fs::read_to_string(worktree.join(".gitignore")).unwrap(), "a.txt\n");
+    }
+
+    #[test]
+    fn checkpoint_restore_preflights_ignored_collisions_for_all_repos() {
+        let main = repo_on_main("restore-preflight-main");
+        let worktree = main.path().join("linked");
+        sh(main.path(), &["worktree", "add", "-b", "restore-preflight", &worktree.to_string_lossy()]);
+        let extra = repo_on_main("restore-preflight-extra");
+        let paths = [worktree.clone(), extra.path().to_owned()];
+        let targets: Vec<_> = paths.iter().enumerate().map(|(i, repo)| RepoTarget { repo: repo.clone(), label: i.to_string() }).collect();
+        let session = test_session(Some(worktree.clone()), vec![completed(0)]);
+        let home = tempfile::tempdir().unwrap();
+        save_for_turn_repos_in(home.path(), &paths, &Location::Native, &session.id, || Ok(0));
+        fs::write(worktree.join("a.txt"), "changed main\n").unwrap();
+        fs::write(extra.path().join("a.txt"), "changed extra\n").unwrap();
+        let preview = preview_restore_repos(&session, &targets, 0);
+        assert!(matches!(preview[0].status, RepoRestoreStatus::Ready { .. }));
+        assert!(matches!(preview[1].status, RepoRestoreStatus::Ready { .. }));
+        fs::write(extra.path().join(".gitignore"), "a.txt\n").unwrap();
+        sh(extra.path(), &["update-index", "--force-remove", "a.txt"]);
+        fs::write(extra.path().join("a.txt"), "private\n").unwrap();
+        let before_main = fs::read_to_string(worktree.join("a.txt")).unwrap();
+        let result = restore_previewed_repos(&session, &preview, true);
+        assert!(result.iter().any(|row| row.result.is_err()));
+        assert_eq!(fs::read_to_string(worktree.join("a.txt")).unwrap(), "changed main\n");
+        assert_eq!(fs::read_to_string(worktree.join("a.txt")).unwrap(), before_main);
+    }
+
+    #[test]
+    fn checkpoint_restore_detects_ignorecase_collision() {
+        let repo = repo_on_main("restore-ignorecase");
+        let worktree = repo.path().join("linked");
+        sh(repo.path(), &["worktree", "add", "-b", "restore-ignorecase", &worktree.to_string_lossy()]);
+        let mut session = test_session(Some(worktree.clone()), vec![completed(0)]);
+        fs::write(worktree.join(".env"), "saved\n").unwrap();
+        attach(&mut session, 0).unwrap();
+        sh(&worktree, &["config", "core.ignorecase", "true"]);
+        fs::write(worktree.join(".gitignore"), ".ENV\n").unwrap();
+        fs::remove_file(worktree.join(".env")).unwrap();
+        fs::write(worktree.join(".ENV"), "private\n").unwrap();
+        let error = restore_files(&mut session, 0).unwrap_err();
+        assert!(error.contains("復元先が重なる"), "{error}");
+        assert_eq!(fs::read_to_string(worktree.join(".ENV")).unwrap(), "private\n");
     }
 
     #[test]

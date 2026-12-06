@@ -207,16 +207,13 @@ impl RootView {
     }
 
     fn start_tracker_thread(&mut self, detail: &TrackerDetail, worktree: bool, cx: &mut Context<Self>) {
-        let project = match self.github.repo().map(|repo| repo.project.clone()) {
-            Some(project) => project,
-            None => match self.terminal_project() {
-                Ok(project) => project,
-                Err(error) => {
-                    self.last_error = Some(error);
-                    cx.notify();
-                    return;
-                }
-            },
+        let project = match self.primary_project() {
+            Ok(project) => project,
+            Err(error) => {
+                self.last_error = Some(error);
+                cx.notify();
+                return;
+            }
         };
         let issue = &detail.issue;
         let mut draft = format!("# {} {}\n\n{}", issue.key, issue.title, issue.url);

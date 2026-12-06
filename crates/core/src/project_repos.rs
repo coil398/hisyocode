@@ -31,6 +31,19 @@ pub fn load(project: &Path) -> ProjectRepos {
     serde_json::from_str(&raw).unwrap_or_default()
 }
 
+/// 登録した追加フォルダだけを読む。サブモジュールの探索は行わない。
+pub fn configured_roots(project: &Path) -> Vec<PathBuf> {
+    let config = load(project);
+    config.roots.iter().filter_map(|raw| {
+        let path = Path::new(raw);
+        if raw.trim().is_empty() { return None; }
+        let root = if path.is_absolute() { path.to_owned() } else { project.join(path) };
+        (!config.exclude.iter().any(|pattern| {
+            is_excluded(pattern, raw) || is_excluded(pattern, &root.to_string_lossy())
+        })).then_some(root)
+    }).collect()
+}
+
 pub fn save(project: &Path, repos: &ProjectRepos) -> Result<(), String> {
     if !project.is_dir() {
         return Err("フォルダがありません".into());
@@ -187,6 +200,17 @@ mod tests {
         assert!(!rows[0].excluded);
         assert!(rows[1].excluded);
         let _ = fs::remove_dir_all(&project);
+    }
+
+    #[test]
+    fn configured_roots_resolve_relative_paths_and_skip_excluded_entries() {
+        let project = temp();
+        save(&project, &ProjectRepos {
+            roots: vec!["src/repo".into(), "vendor/repo".into(), " ".into()],
+            exclude: vec!["vendor/*".into()],
+        }).unwrap();
+        assert_eq!(configured_roots(&project), [project.join("src/repo")]);
+        fs::remove_dir_all(project).unwrap();
     }
 
     #[test]

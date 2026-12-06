@@ -382,6 +382,7 @@ pub(crate) struct FrameData {
     pub projects: project_meta::Store,
     pub comment_cwd: Option<PathBuf>,
     pub comments: Vec<diff_comments::DiffComment>,
+    pub repo_roots: Option<(PathBuf, Vec<PathBuf>)>,
     pub key_bindings: keys::UserKeys,
     pub settings: crate::settings::PanelData,
     pub model_prefs: Option<(u64, Arc<ModelPrefs>)>,
@@ -1051,6 +1052,7 @@ impl RootView {
             generation: self.settings.data_generation,
             page,
             cwd: self.settings_project_path(),
+            repo_config_cwd: (page == crate::settings::Page::Project).then(|| self.project_repo_config_path()).flatten(),
             action_project: (page == crate::settings::Page::Project).then(|| self.action_project().ok()).flatten(),
             share_url: (page == crate::settings::Page::Connection)
                 .then(|| self.settings.phone_url()).flatten(),
@@ -1092,6 +1094,7 @@ impl RootView {
         let now = cx.background_executor().now();
         if self.refresh.frame_started.is_none_or(|started| now - started >= interval)
             || self.refresh.frame.comment_cwd != self.diff_comment_cwd().ok()
+            || self.refresh.frame.repo_roots.as_ref().map(|(cwd, _)| cwd) != self.project_repo_config_path().as_ref()
         {
             self.refresh_frame(cx);
         }
@@ -1120,6 +1123,7 @@ impl RootView {
         let title_folders: BTreeSet<_> = self.title_candidates()
             .map(|(session, _)| session.cwd.clone()).collect();
         let comment_cwd = self.diff_comment_cwd().ok();
+        let repo_config = self.project_repo_config_path();
         let comment_home = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
         let comments_revision = self.project_git.comments_revision;
         let request = self.settings_request();
@@ -1202,6 +1206,10 @@ impl RootView {
                         projects,
                         comment_cwd,
                         comments,
+                        repo_roots: repo_config.map(|cwd| {
+                            let roots = hisyocode_core::project_repos::configured_roots(&cwd);
+                            (cwd, roots)
+                        }),
                         key_bindings: keys::load(&home),
                         settings,
                         model_prefs,
@@ -2333,7 +2341,7 @@ impl RootView {
                     item.clone()
                 };
                 let target = match target {
-                    QueueTarget::Running(thread) | QueueTarget::Idle(Some(thread)) => Ok(self.active_send_target(thread)),
+                    QueueTarget::Running(thread) | QueueTarget::Idle(Some(thread)) => Ok(self.active_send_target(key, thread)),
                     QueueTarget::Idle(None) => self.local_send_target(&item.text),
                     QueueTarget::SavedAutoResume(index) => Ok(self.saved_send_target(&self.list.sessions[index])),
                 };
@@ -2614,11 +2622,15 @@ mod queue_tests {
     }
 
     fn resume(root: &RootView) -> ThreadId {
+        resume_at(root, std::env::temp_dir())
+    }
+
+    fn resume_at(root: &RootView, cwd: PathBuf) -> ThreadId {
         let thread = ThreadId(THREAD.into());
         root.live.supervisor_handle().unwrap().resume_owned(&ProviderId("agy".into()), StartParams {
             side_session: false,
             account_profile: None,
-            cwd: std::env::temp_dir(),
+            cwd,
             additional_folders: Vec::new(),
             model: None,
             permission_mode: hisyocode_core::session::PermissionMode::Supervised,
@@ -2811,6 +2823,61 @@ mod queue_tests {
             assert!(!root.thread_send_pending(&key));
         });
         expect_prompt(&events);
+    }
+
+    #[test]
+    fn workspace_background_queue_checkpoints_only_the_receiving_threads_repos() {
+        use hisyocode_core::{checkpoint, workspaces::Workspace};
+
+        let home = tempfile::tempdir().unwrap();
+        let (mut root, key, events) = queued_root(TurnStatus::Completed);
+        root.term_base = Some(home.path().to_owned());
+        let git = |cwd: &Path, args: &[&str]| {
+            let output = std::process::Command::new("git").current_dir(cwd).args(args).output().unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            String::from_utf8(output.stdout).unwrap()
+        };
+        let [w1, w2] = ["w1", "w2"].map(|name| {
+            let main = home.path().join(name);
+            let extra = main.join("extra");
+            std::fs::create_dir_all(&extra).unwrap();
+            git(&extra, &["init", "-q"]);
+            git(&extra, &["config", "user.name", "Test"]);
+            git(&extra, &["config", "user.email", "test@example.com"]);
+            std::fs::write(extra.join("record.txt"), name).unwrap();
+            root.workspaces.put(Workspace {
+                name: name.into(), folder: main.display().to_string(),
+                additional_folders: vec![extra.display().to_string()], ..Default::default()
+            });
+            main
+        });
+        root.list.selected_session_mut().unwrap().cwd = Some(w2.clone());
+        let mut displayed = super::super::test_session("queue-visible", "Workspace 1", TurnStatus::Completed);
+        displayed.cwd = Some(w1.clone());
+        let displayed_key = ThreadKey::of(&displayed);
+        root.list.push(displayed);
+        root.list.select(root.list.index_of(&displayed_key).unwrap());
+
+        let supervisor = root.live.supervisor_handle().unwrap();
+        let thread = resume_at(&root, w2.clone());
+        expect_event(&events, |event| matches!(event, AgentEvent::Started { .. }));
+        event_replay::persist(home.path(), &ThreadEvent {
+            thread_id: thread.clone(), seq: 1, at_ms: 1,
+            event: AgentEvent::Started { native_session_id: "native-agy".into(), model: "test".into() },
+        }, Some(&MetaHint {
+            agent: "agy".into(), cwd: Some(w2.display().to_string()), ..Default::default()
+        })).unwrap();
+        assert_eq!(supervisor.status(&thread), Some(SessionStatus::Idle));
+        assert_eq!(root.selected_key().as_ref(), Some(&displayed_key));
+        root.queue.enqueue(key.clone(), MESSAGE, 1).unwrap();
+        assert!(root.try_start_queue_send(&key).unwrap());
+        wait_agent_jobs(&mut root);
+        expect_prompt(&events);
+        assert!(root.queue.list(&key).is_empty());
+
+        let reference = checkpoint::ref_name(&hisyocode_core::session::SessionId(thread.0), 0);
+        assert_eq!(git(&w2.join("extra"), &["show", &format!("{reference}:record.txt")]), "w2");
+        assert!(git(&w1.join("extra"), &["for-each-ref", "refs/hisyocode"]).is_empty());
     }
 
     #[gpui::test]

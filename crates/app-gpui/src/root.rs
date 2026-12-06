@@ -1,6 +1,6 @@
 use crate::ui_diagnostics;
 use std::cell::OnceCell;
-use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
@@ -15,14 +15,14 @@ use hisyocode_core::session::{AgentKind, ErrorClass, Session, TurnItem, TurnStat
 use hisyocode_core::agent::{parse_slash, ApprovalDecision, ApprovalKind, ApprovalRequest, Capabilities, ProviderId, SessionStatus, SlashCommand, SlashOp, StartParams, ThreadId, ThreadInfo, TurnOptions};
 use hisyocode_core::agent::delegate;
 use hisyocode_core::agent::location::Location;
-use hisyocode_core::checkpoint::DiffStat;
+use hisyocode_core::checkpoint::{RepoRestorePreview, RepoRestoreStatus, RepoTarget};
 use hisyocode_core::edit::{RollbackEntry, RollbackScope, available_scopes, rollback_entries};
 use hisyocode_core::links::{self, Remote};
 use hisyocode_core::model_catalog::{self, ModelCatalog};
 use hisyocode_core::model_prefs::{self, ModelPrefs};
 use hisyocode_core::terminal::{ProjectDirectory, Terminal};
 use hisyocode_core::project_actions;
-use project_terminal::{is_terminal_only, ActionStart};
+use project_terminal::{is_terminal_only, ActionStart, CheckpointFolders, repo_targets};
 use hisyocode_core::threads::{self, ThreadKey};
 use hisyocode_core::usage_history::{ThreadBreakdown, Totals};
 use hisyocode_core::ui_prefs::ThreadInfoItem;
@@ -80,11 +80,12 @@ struct AcceptedPrompt {
 const DUPLICATE_QUEUE_WINDOW: Duration = Duration::from_secs(3);
 
 enum LocalSendTarget {
-    Active { thread: ThreadId, home: std::path::PathBuf },
+    Active { thread: ThreadId, home: std::path::PathBuf, folders: CheckpointFolders },
     Saved {
         home: std::path::PathBuf,
         session: Box<Session>,
         permission: hisyocode_core::session::PermissionMode,
+        folders: CheckpointFolders,
     },
 }
 
@@ -93,18 +94,18 @@ impl LocalSendTarget {
         self, client: &dyn AgentClient, text: &str, images: &[std::path::PathBuf], options: TurnOptions,
         idle_cutoff_ms: Option<u64>, reason: &str,
     ) -> Result<(ThreadId, Option<String>), String> {
-        let (thread, home, options) = match self {
-            Self::Active { thread, home } => (thread, home, options),
-            Self::Saved { home, session, permission } => {
+        let (thread, home, options, folders) = match self {
+            Self::Active { thread, home, folders } => (thread, home, options, folders),
+            Self::Saved { home, session, permission, folders } => {
                 let result = LivePanel::resume_session_in(client, &home, &session, &options, permission);
                 hisyocode_core::dlog::kv("agent.resume", &[
                     ("thread", &session.id.0), ("provider", session_list::runtime_name(&session.agent)),
                     ("reason", reason), ("result", if result.is_ok() { "connected" } else { "failed" }),
                 ]);
-                (result?, home, TurnOptions { service_tier: options.service_tier, send_id: options.send_id, ..TurnOptions::default() })
+                (result?, home, TurnOptions { service_tier: options.service_tier, send_id: options.send_id, ..TurnOptions::default() }, folders)
             }
         };
-        let compact_error = LivePanel::send_existing_input(client, &thread, text, images, &options, idle_cutoff_ms, Some(&home))?;
+        let compact_error = LivePanel::send_existing_input(client, &thread, text, images, &options, idle_cutoff_ms, Some((&home, &folders)))?;
         Ok((thread, compact_error))
     }
 }
@@ -263,7 +264,7 @@ pub(crate) mod provider_accounts;
 pub(crate) mod provider_updates;
 
 #[path = "project_terminal.rs"]
-mod project_terminal;
+pub(crate) mod project_terminal;
 use project_terminal::{LoginTerminal, PendingLogin, ProjectTerminals};
 #[path = "terminal_worker.rs"]
 mod terminal_worker;
@@ -616,7 +617,7 @@ pub struct RootView {
     selection_revision: u64,
     thread_drafts: thread_drafts::ThreadDrafts,
     pending_action_project: Option<(ProjectDirectory, Option<ActionStart>)>,
-    pending_merge_cwd: Option<std::path::PathBuf>,
+    pending_merge_project: Option<ProjectDirectory>,
     pending_child_worktree: Option<ProjectDirectory>,
     sending_threads: BTreeMap<ThreadKey, ComposerSend>,
     recent_sent_prompts: BTreeMap<ThreadKey, AcceptedPrompt>,
@@ -662,6 +663,7 @@ pub struct RootView {
     pub sidebar: Sidebar,
     app_update: app_update::AppUpdate,
     workspaces: hisyocode_core::workspaces::Workspaces,
+    selected_repos: HashMap<(Option<ThreadKey>, String), project_terminal::ProjectTarget>,
     recent_folders: hisyocode_core::workspaces::RecentFolders,
     workspace_editor: Option<workspaces::WorkspaceEditor>,
     workspace_error: Option<String>,
@@ -770,12 +772,13 @@ struct ForkDialog {
 
 enum RollbackFilePreview {
     Loading,
-    Ready { stats: Vec<DiffStat> },
+    Repos(Vec<RepoRestorePreview>),
     Unavailable(String),
 }
 
 struct RollbackDialog {
     session: Arc<Session>,
+    repos: Vec<RepoTarget>,
     entries: Vec<RollbackEntry>,
     selected: usize,
     scope: Option<RollbackScope>,
@@ -790,7 +793,11 @@ struct RollbackDialog {
 
 impl RollbackDialog {
     fn scopes(&self) -> Vec<RollbackScope> {
-        available_scopes(self.can_conversation, matches!(self.file_preview, RollbackFilePreview::Ready { .. }))
+        let can_restore = match &self.file_preview {
+            RollbackFilePreview::Repos(repos) => repos.iter().any(|repo| matches!(repo.status, RepoRestoreStatus::Ready { .. })),
+            _ => false,
+        };
+        available_scopes(self.can_conversation, can_restore)
     }
 
     fn executable_scope(&self) -> Option<RollbackScope> {
@@ -1021,7 +1028,7 @@ impl RootView {
             selection_revision: 0,
             thread_drafts: Default::default(),
             pending_action_project: None,
-            pending_merge_cwd: None,
+            pending_merge_project: None,
             pending_child_worktree: None,
             sending_threads: BTreeMap::new(),
             recent_sent_prompts: BTreeMap::new(),
@@ -1065,6 +1072,7 @@ impl RootView {
             sidebar: Sidebar::empty(),
             app_update: app_update::AppUpdate::default(),
             workspaces: Default::default(),
+            selected_repos: Default::default(),
             recent_folders: Default::default(),
             workspace_editor: None,
             workspace_error: None,
@@ -2159,6 +2167,7 @@ impl RootView {
             "project.addRepo" => self.add_project_repo(),
             "project.removeRepo" => self.remove_project_repo(),
             "project.addExclude" => self.add_project_exclude(),
+            "repos.switch" => self.cycle_project_repo(),
             "diff.toggle" => self.toggle_panel_tab(PanelTab::Diff),
             "git.createBranch" => self.create_branch(),
             "git.worktreeBase" => self.set_worktree_base(),
@@ -2969,12 +2978,7 @@ impl RootView {
         self.composer.set_draft(got.text);
         self.focus = Focus::Composer;
         got.conversation?;
-        let scope = if session.turns.iter().any(|turn| turn.index == got.turn && turn.checkpoint.is_some()) {
-            RollbackScope::ConversationAndFiles
-        } else {
-            RollbackScope::ConversationOnly
-        };
-        self.rollback_local_session(session, provider, Some(got.turn), scope, "この発言から巻き戻しました", None)
+        self.rollback_local_session(session, provider, Some(got.turn), None, "この発言から巻き戻しました", None, None)
     }
 
     fn commit_message_draft(&mut self) -> Result<(), String> {
@@ -3484,6 +3488,7 @@ impl RootView {
             .map(|row| row.capabilities).unwrap_or_else(Capabilities::none);
         let history_home = self.owned_history_target(&session).map(std::path::Path::to_owned);
         let supervisor = self.live.supervisor_handle();
+        let folders = session.cwd.as_deref().map(|cwd| self.checkpoint_folders(Some(&key), cwd)).unwrap_or_default();
         self.close_rollback_dialog();
         self.rollback_dialog_thread = Some(key.clone());
         let generation = self.rollback_preview_generation;
@@ -3492,13 +3497,21 @@ impl RootView {
                 .and_then(|home| session_list::load_thread(home, &session.id.0, supervisor.as_ref()))
                 .map(Arc::new).unwrap_or(session);
             hisyocode_core::checkpoint::load_turn_baselines(Arc::make_mut(&mut session));
-            let entries = rollback_entries(&session);
-            Ok((session, entries))
+            let repos = repo_targets(session.cwd.as_deref().map(|cwd|
+                folders.load(cwd, &session.location.clone().unwrap_or_default())).unwrap_or_default());
+            let mut entries = rollback_entries(&session);
+            if repos.len() > 1 {
+                let recorded = hisyocode_core::checkpoint::checkpoint_turns_for_repos(&session, &repos);
+                for entry in &mut entries {
+                    entry.has_checkpoint |= recorded.contains(&entry.turn);
+                }
+            }
+            Ok((session, entries, repos))
         }, move |root, result| {
             if !root.rollback_target_is_current(&key, generation) {
                 return Ok(());
             }
-            let (session, entries) = result?;
+            let (session, entries, repos) = result?;
             let Some(selected) = entries.len().checked_sub(1) else {
                 root.close_rollback_dialog();
                 return Err("戻せる発言がありません".into());
@@ -3507,7 +3520,7 @@ impl RootView {
             let scroll = gpui::ScrollHandle::new();
             scroll.scroll_to_item(selected);
             root.rollback_dialog = Some(RollbackDialog {
-                session, entries, selected, scope: None, user_chose_scope: false,
+                session, repos, entries, selected, scope: None, user_chose_scope: false,
                 can_conversation: conversation_reason.is_none(),
                 conversation_reason, file_preview: RollbackFilePreview::Loading,
                 fill_composer: false, provider, scroll,
@@ -3547,7 +3560,7 @@ impl RootView {
         let turn = entry.turn;
         self.rollback_preview_generation += 1;
         let generation = self.rollback_preview_generation;
-        if !entry.has_checkpoint {
+        if !entry.has_checkpoint && dialog.repos.len() < 2 {
             self.apply_rollback_preview(&key, generation, turn, RollbackFilePreview::Unavailable(
                 "この発言にはファイルの記録がありません".into(),
             ));
@@ -3555,15 +3568,9 @@ impl RootView {
         }
         dialog.file_preview = RollbackFilePreview::Loading;
         let session = dialog.session.clone();
+        let repos = dialog.repos.clone();
         self.serial_command("rollback.preview", move || {
-            Ok(match hisyocode_core::checkpoint::preview_restore_files(&session, turn) {
-                Ok(stats) => RollbackFilePreview::Ready { stats },
-                Err(error) => RollbackFilePreview::Unavailable(match error.as_str() {
-                    "file restore is only allowed on a worktree thread" => "ファイルを戻せるのは worktree の会話だけです".into(),
-                    "session has no cwd" => "作業フォルダがありません".into(),
-                    _ => format!("{error}（ファイルの変更を確認できませんでした）"),
-                }),
-            })
+            Ok(RollbackFilePreview::Repos(hisyocode_core::checkpoint::preview_restore_repos(&session, &repos, turn)))
         }, move |root, result| {
             root.apply_rollback_preview(&key, generation, turn, result?);
             Ok(())
@@ -3603,8 +3610,12 @@ impl RootView {
             RollbackScope::ConversationOnly => "会話を戻しました",
             RollbackScope::FilesOnly => "ファイルを戻しました",
         };
+        let repos = match &dialog.file_preview {
+            RollbackFilePreview::Repos(previews) => Some(previews.clone()),
+            _ => None,
+        };
         self.close_rollback_dialog();
-        self.rollback_local_session(session, provider, Some(turn), scope, message, draft)
+        self.rollback_local_session(session, provider, Some(turn), Some(scope), message, draft, repos)
     }
 
     fn confirm_fork_dialog(&mut self) -> Result<(), String> {
@@ -3955,7 +3966,7 @@ impl RootView {
         }
         if let Some((thread, status)) = self.local_thread_state(session) {
             if !status.is_exited() {
-                return Ok(self.active_send_target(thread));
+                return Ok(self.active_send_target(&session.map_or_else(|| ThreadKey(thread.0.clone()), ThreadKey::of), thread));
             }
         }
         let session = session.ok_or("未選択")?;
@@ -3965,17 +3976,21 @@ impl RootView {
         Ok(self.saved_send_target(session))
     }
 
-    fn active_send_target(&self, thread: ThreadId) -> LocalSendTarget {
+    fn active_send_target(&self, key: &ThreadKey, thread: ThreadId) -> LocalSendTarget {
         let home = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
-        LocalSendTarget::Active { thread, home }
+        let folders = self.list.index_of(key).and_then(|index| self.list.sessions[index].cwd.as_deref())
+            .map(|cwd| self.checkpoint_folders(Some(key), cwd)).unwrap_or_default();
+        LocalSendTarget::Active { thread, home, folders }
     }
 
     fn saved_send_target(&self, session: &Session) -> LocalSendTarget {
         let home = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
         let permission = self.session_permission(session);
+        let folders = session.cwd.as_deref()
+            .map(|cwd| self.checkpoint_folders(Some(&ThreadKey::of(session)), cwd)).unwrap_or_default();
         // The worker reloads the saved conversation; the fallback only needs its metadata.
         let session = session_list::session_metadata(session);
-        LocalSendTarget::Saved { home, session: Box::new(session), permission }
+        LocalSendTarget::Saved { home, session: Box::new(session), permission, folders }
     }
 
     pub(crate) fn resume_owned_session(&mut self, session: &Session) -> Result<ThreadId, String> {
@@ -6365,31 +6380,34 @@ impl RootView {
     }
 
     fn add_project_repo(&mut self) -> Result<(), String> {
-        let cwd = self.require_cwd()?;
+        let cwd = self.project_repo_config_path().ok_or("フォルダがありません")?;
         let query = self.palette_query();
         self.save_state_file("preferences.repos.add", move || hisyocode_core::project_repos::add_root(&cwd, &query).map(|_| ()))?;
+        self.refresh.frame.repo_roots = None;
         self.palette.close();
         Ok(())
     }
 
     fn remove_project_repo(&mut self) -> Result<(), String> {
-        let cwd = self.require_cwd()?;
+        let cwd = self.project_repo_config_path().ok_or("フォルダがありません")?;
         let query = self.palette_query();
         self.save_state_file("preferences.repos.remove", move || hisyocode_core::project_repos::remove_root(&cwd, &query).map(|_| ()))?;
+        self.refresh.frame.repo_roots = None;
         self.palette.close();
         Ok(())
     }
 
     fn add_project_exclude(&mut self) -> Result<(), String> {
-        let cwd = self.require_cwd()?;
+        let cwd = self.project_repo_config_path().ok_or("フォルダがありません")?;
         let query = self.palette_query();
         self.save_state_file("preferences.repos.exclude", move || hisyocode_core::project_repos::add_exclude(&cwd, &query).map(|_| ()))?;
+        self.refresh.frame.repo_roots = None;
         self.palette.close();
         Ok(())
     }
 
     pub fn project_repo_lines(&self) -> Vec<String> {
-        let Some(cwd) = self.active_cwd() else {
+        let Some(cwd) = self.project_repo_config_path() else {
             return Vec::new();
         };
         repo_lines(&cwd)
@@ -6663,7 +6681,7 @@ impl RootView {
         if self.project_git.switching {
             return Err("ブランチを切り替え中".into());
         }
-        let project = self.terminal_project()?;
+        let project = self.thread_project()?;
         let title = self.palette_query();
         let draft = self.composer.draft.clone();
         self.manual_command("gh.pr.create",
@@ -6671,12 +6689,9 @@ impl RootView {
     }
 
     fn list_pr_stack(&mut self) -> Result<(), String> {
-        let cwd = self.require_cwd()?;
+        let project = self.thread_project()?;
         self.manual_command("gh.pr.stack", move || {
-            if !hisyocode_core::pr_open::available() {
-                return Err("gh がありません".into());
-            }
-            hisyocode_core::pr_open::list_stack(&cwd).map(|stacks| hisyocode_core::pr_open::format_stack(&stacks))
+            hisyocode_core::pr_open::list_stack_in(&project).map(|stacks| hisyocode_core::pr_open::format_stack(&stacks))
         }, Self::report_pr)
     }
 
@@ -6684,7 +6699,7 @@ impl RootView {
         if self.project_git.switching {
             return Err("ブランチを切り替え中".into());
         }
-        let project = self.terminal_project()?;
+        let project = self.thread_project()?;
         self.manual_command("gh.pr.status",
             move || hisyocode_core::pr_open::status_in(&project, None).map(|status| status.summary()),
             Self::report_pr)
@@ -6906,15 +6921,12 @@ impl RootView {
     }
 
     fn request_merge_pull_request(&mut self) -> Result<(), String> {
-        let cwd = self.require_cwd()?;
+        let project = self.thread_project()?;
         let method = self.palette_query();
         self.manual_command("gh.pr.merge.prepare", move || {
-            if !hisyocode_core::pr_open::available() {
-                return Err("gh がありません".into());
-            }
-            hisyocode_core::pr_open::status(&cwd, None).map(|status| (cwd, status))
-        }, move |root, (cwd, view)| {
-            root.pending_merge_cwd = Some(cwd);
+            hisyocode_core::pr_open::status_in(&project, None).map(|status| (project, status))
+        }, move |root, (project, view)| {
+            root.pending_merge_project = Some(project);
             root.pending_confirm = Some(PendingConfirm {
                 command: format!("merge:{method}:{}", view.head_sha),
                 title: "PR をマージ".into(),
@@ -6986,15 +6998,14 @@ impl RootView {
             self.sidebar.delete_many(&pending.thread_keys);
             return Ok(());
         }
-        if pending.command.starts_with("merge:") {
-            let value = pending.command.trim_start_matches("merge:");
+        if let Some(value) = pending.command.strip_prefix("merge:") {
             let (method, expected_head) = value.split_once(':').ok_or_else(|| "マージ対象がありません".to_string())?;
-            let cwd = self.pending_merge_cwd.take().ok_or("マージ対象がありません")?;
+            let project = self.pending_merge_project.take().ok_or("マージ対象がありません")?;
             let method = hisyocode_core::pr_open::MergeMethod::parse(method)?;
             let expected_head = expected_head.to_owned();
             let strip_ai = self.fill.prefs.strip_ai_coauthors;
             return self.manual_command("gh.pr.merge", move || {
-                hisyocode_core::pr_open::merge(&cwd, method, &expected_head, strip_ai)
+                hisyocode_core::pr_open::merge_in(&project, method, &expected_head, strip_ai)
             }, Self::report_pr);
         }
         Err("確認するものがありません".into())
@@ -7112,20 +7123,41 @@ impl RootView {
             .map(|row| row.capabilities)
             .unwrap_or_else(Capabilities::none);
         hisyocode_core::rollback::conversation(caps, &provider)?;
-        self.rollback_local_session(self.list.sessions[index].clone(), provider, None, RollbackScope::ConversationOnly, "最後のターンを巻き戻しました", None)
+        self.rollback_local_session(self.list.sessions[index].clone(), provider, None, Some(RollbackScope::ConversationOnly), "最後のターンを巻き戻しました", None, None)
     }
 
     fn rollback_local_session(
-        &mut self, mut session: Session, provider: String, turn: Option<u32>, scope: RollbackScope,
-        message: &'static str, draft: Option<String>,
+        &mut self, session: Session, provider: String, turn: Option<u32>, scope: Option<RollbackScope>,
+        message: &'static str, draft: Option<String>, previews: Option<Vec<RepoRestorePreview>>,
     ) -> Result<(), String> {
+        use hisyocode_core::checkpoint;
         let home = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
         let session_id = Self::event_thread_id(&session);
         let permission = self.session_permission(&session);
         let key = ThreadKey::of(&session);
+        let folders = session.cwd.as_deref().map(|cwd| self.checkpoint_folders(Some(&key), cwd)).unwrap_or_default();
         let client = self.live.client();
         self.manual_command("events.rollback", move || {
-            if scope != RollbackScope::FilesOnly {
+            let configured_repos = || repo_targets(session.cwd.as_deref().map(|cwd|
+                folders.load(cwd, &session.location.clone().unwrap_or_default())).unwrap_or_default());
+            let mut previews = previews;
+            let scope = match scope {
+                Some(scope) => scope,
+                None => {
+                    let index = turn.ok_or("戻せる発言がありません")?;
+                    let repos = previews.get_or_insert_with(||
+                        checkpoint::preview_restore_repos(&session, &configured_repos(), index));
+                    if repos.iter().any(|repo| repo.blocking || matches!(repo.status, RepoRestoreStatus::Ready { .. })) {
+                        RollbackScope::ConversationAndFiles
+                    } else {
+                        RollbackScope::ConversationOnly
+                    }
+                }
+            };
+            let files_requested = scope != RollbackScope::ConversationOnly;
+            let conversation = if scope == RollbackScope::FilesOnly {
+                None
+            } else {
                 let events = hisyocode_core::events::load(&home, &session_id)?;
                 let ids = hisyocode_core::event_replay::visible_turn_ids(&events, provider == "claude");
                 let before = match turn {
@@ -7133,50 +7165,127 @@ impl RootView {
                     None => ids.last().cloned(),
                 }.ok_or("巻き戻すターンがありません")?;
                 let pos = ids.iter().rposition(|id| id == &before).ok_or("巻き戻すターンがありません")?;
-                // Resolve the live instance when this operation reaches the head of the queue.
-                let threads = client.list()?;
-                let thread_id = match threads.iter().rev().find(|info| info.thread_id.0 == session_id
-                    || info.native_session_id.as_deref() == Some(&session_id))
-                {
-                    Some(info) if provider == "claude" || !info.status.is_exited() => info.thread_id.clone(),
-                    _ => LivePanel::resume_session_in(client.as_ref(), &home, &session, &Default::default(), permission)?,
-                };
-                if provider == "claude" {
-                    // Claude's native resume operation removes one turn per call.
-                    for (done, id) in ids[pos..].iter().rev().enumerate() {
-                        client.revert(&thread_id, id).map_err(|error| if done == 0 { error } else {
-                            format!("{done} ターン巻き戻したところで止まりました: {error}")
-                        })?;
+                Some((events, ids, pos))
+            };
+            let mut restored = Ok(message.to_owned());
+            if files_requested {
+                let index = turn.ok_or("戻せる発言がありません")?;
+                let previews = previews.get_or_insert_with(||
+                    checkpoint::preview_restore_repos(&session, &configured_repos(), index));
+                let started = Instant::now();
+                let outcomes = checkpoint::restore_previewed_repos(&session, previews, scope == RollbackScope::ConversationAndFiles);
+                let mut succeeded = Vec::new();
+                let mut failed = Vec::new();
+                let mut files = 0;
+                if outcomes.is_empty() {
+                    failed.push("ファイルの記録がありません".to_owned());
+                }
+                for outcome in outcomes {
+                    match outcome.result {
+                        Ok(stats) => {
+                            files += stats.len();
+                            succeeded.push(outcome.label);
+                        }
+                        Err(error) => {
+                            hisyocode_core::dlog::err("checkpoint.restore", &format!("thread={} turn={index} repo={} {error}",
+                                session.id.0, outcome.repo.display()));
+                            failed.push(format!("{}（{error}）", outcome.label));
+                        }
                     }
-                } else { client.revert(&thread_id, &before)?; }
+                }
+                hisyocode_core::dlog::kv("checkpoint.restore.repos", &[
+                    ("thread", &session.id.0), ("turn", &index.to_string()), ("restored", &succeeded.len().to_string()),
+                    ("files", &files.to_string()), ("failed", &failed.len().to_string()),
+                    ("ms", &started.elapsed().as_millis().to_string()),
+                ]);
+                if !failed.is_empty() {
+                    let failure = format!("{} を戻せませんでした", failed.join("、"));
+                    let error = if succeeded.is_empty() { failure } else {
+                        format!("{} を戻しました（{files} ファイル）。{failure}", succeeded.join("、"))
+                    };
+                    return Ok((None, Err(error), files_requested));
+                }
+                if previews.len() > 1 {
+                    restored = Ok(format!("{message}（{} リポジトリ、{files} ファイル）", succeeded.len()));
+                }
             }
-            let restored = if scope == RollbackScope::ConversationOnly {
-                Ok(())
+            let detail = if let Some((events, ids, pos)) = conversation {
+                let repos = match previews {
+                    Some(previews) => previews.into_iter().filter(|repo| !repo.repo_root.as_os_str().is_empty())
+                        .map(|repo| RepoTarget { repo: repo.repo_root, label: repo.label }).collect(),
+                    None => configured_repos(),
+                };
+                // 実行順が来た時点のプロセスを使う。
+                let thread_id = (|| {
+                    let threads = client.list()?;
+                    match threads.iter().rev().find(|info| info.thread_id.0 == session_id
+                        || info.native_session_id.as_deref() == Some(&session_id))
+                    {
+                        Some(info) if provider == "claude" || !info.status.is_exited() => Ok(info.thread_id.clone()),
+                        _ => LivePanel::resume_session_in(client.as_ref(), &home, &session, &Default::default(), permission),
+                    }
+                })();
+                let conversation_error = |error| {
+                    if files_requested {
+                        Ok((None, Err(format!("ファイルは戻しましたが、会話を戻せませんでした: {error}")), true))
+                    } else {
+                        Err(error)
+                    }
+                };
+                let thread_id = match thread_id {
+                    Ok(id) => id,
+                    Err(error) => return conversation_error(error),
+                };
+                let mut removed = pos;
+                if provider == "claude" {
+                    // Claude は最後のターンから 1 件ずつ巻き戻す。
+                    removed = ids.len();
+                    for index in (pos..ids.len()).rev() {
+                        if let Err(error) = client.revert(&thread_id, &ids[index]) {
+                            let done = ids.len() - removed;
+                            if done == 0 { return conversation_error(error); }
+                            let failure = format!("{done} ターン巻き戻したところで止まりました: {error}");
+                            restored = Err(if files_requested { format!("ファイルは戻しました。会話は {failure}") } else { failure });
+                            break;
+                        }
+                        removed = index;
+                    }
+                } else if let Err(error) = client.revert(&thread_id, &ids[pos]) {
+                    return conversation_error(error);
+                }
+                let from = turn.filter(|_| removed == pos).or_else(|| session.turns.iter().rev().find(|entry|
+                    hisyocode_core::edit::provider_turn(&session, entry.index, &events).as_ref() == Some(&ids[removed]))
+                    .map(|entry| entry.index)).unwrap_or(removed as u32);
+                if let Err(error) = checkpoint::discard_turn_checkpoints_in(&home, &session, &repos, from) {
+                    hisyocode_core::dlog::err("checkpoint.rollback.discard", &format!("thread={} turn={from} {error}", session.id.0));
+                    let failure = format!("ファイルの記録を削除できませんでした（{error}）");
+                    restored = Err(match restored {
+                        Ok(message) => format!("{message}。{failure}"),
+                        Err(error) => format!("{error}。{failure}"),
+                    });
+                }
+                match session_list::load_thread(&home, &session_id, client.supervisor_handle().as_ref()) {
+                    Some(detail) => Some(detail),
+                    None => return Ok((None, Err("会話を巻き戻しました。履歴を読み直せません".into()), files_requested)),
+                }
             } else {
-                turn.ok_or_else(|| "戻せる発言がありません".to_string())
-                    .and_then(|index| hisyocode_core::checkpoint::restore_files(&mut session, index).map(|_| ()))
-            };
-            let detail = if scope == RollbackScope::FilesOnly {
                 None
-            } else {
-                Some(session_list::load_thread(&home, &session_id, client.supervisor_handle().as_ref())
-                    .ok_or("会話を巻き戻しました。履歴を読み直せません")?)
             };
-            Ok((detail, restored))
-        }, move |root, (detail, restored)| {
+            Ok((detail, restored, files_requested))
+        }, move |root, (detail, restored, files_requested)| {
             if let Some((detail, index)) = detail.zip(root.list.index_of(&key)) {
                 root.list.sessions[index] = detail.clone();
                 root.list.set_detail(detail);
             }
-            restored.map_err(|error| match scope {
-                RollbackScope::FilesOnly => format!("{error}（ファイルを戻せませんでした）"),
-                _ => format!("会話は巻き戻しました。ファイルを戻せません: {error}"),
-            })?;
+            if files_requested {
+                root.project_git.dirty = true;
+            }
+            let message = restored?;
             if let Some(text) = draft {
                 root.composer.set_draft(text);
                 root.focus_composer();
             }
-            root.last_rollback = Some(message.into());
+            root.last_rollback = Some(message.clone());
             root.fill.note(message);
             root.palette.close();
             if !root.desktop_services {
@@ -11508,18 +11617,37 @@ impl RootView {
                     files = files.child("ファイルは残ります");
                 }
             }
-            RollbackFilePreview::Ready { .. } if dialog.scope == Some(ConversationOnly) => {
-                files = files.child("ファイルは残ります");
+            RollbackFilePreview::Repos(repos) if repos.len() == 1 => {
+                files = files.child(heading(repos[0].label.clone()));
+                files = match &repos[0].status {
+                    RepoRestoreStatus::Unavailable(reason) => files.child(reason.clone())
+                        .when(dialog.scope == Some(ConversationOnly), |files| files.child("ファイルは残ります")),
+                    RepoRestoreStatus::Ready { .. } if dialog.scope == Some(ConversationOnly) => files.child("ファイルは残ります"),
+                    RepoRestoreStatus::Ready { stats } if stats.is_empty() => files.child("ファイルに変更はありません"),
+                    RepoRestoreStatus::Ready { stats } => files.child(heading(format!("戻る変更（{} ファイル）", stats.len()))
+                        .id("rollback-file-changes").debug_selector(|| "rollback-file-changes".into()))
+                        .children(stats.iter().map(|stat| div().child(format!(
+                            "{} (+{} -{})", stat.path.display(), stat.additions, stat.deletions,
+                        )))),
+                };
             }
-            RollbackFilePreview::Ready { stats } if stats.is_empty() => {
-                files = files.child("ファイルに変更はありません");
-            }
-            RollbackFilePreview::Ready { stats } => {
-                files = files.child(heading(format!("戻る変更（{} ファイル）", stats.len()))
-                    .id("rollback-file-changes").debug_selector(|| "rollback-file-changes".into()))
-                    .children(stats.iter().map(|stat| div().child(format!(
-                        "{} (+{} -{})", stat.path.display(), stat.additions, stat.deletions,
-                    ))));
+            RollbackFilePreview::Repos(repos) => {
+                files = files.child(heading("対象リポジトリ".into()))
+                    .when(dialog.scope == Some(ConversationOnly), |files| files.child("ファイルは残ります"))
+                    .children(repos.iter().enumerate().map(|(index, repo)| {
+                        let role = if index == 0 { "メイン" } else { "追加" };
+                        let row = div().id(("rollback-repo", index)).debug_selector(move || format!("rollback-repo-{index}"))
+                            .flex().flex_col().gap_1().pt(crate::theme::SP_2)
+                            .child(heading(format!("{}（{role}）", repo.label)));
+                        match &repo.status {
+                            RepoRestoreStatus::Ready { stats } if stats.is_empty() => row.child("ファイルに変更はありません"),
+                            RepoRestoreStatus::Ready { stats } => row.child(format!("{} ファイル", stats.len()))
+                                .children(stats.iter().map(|stat| div().child(format!(
+                                    "{} (+{} -{})", stat.path.display(), stat.additions, stat.deletions,
+                                )))),
+                            RepoRestoreStatus::Unavailable(reason) => row.child(reason.clone()),
+                        }
+                    }));
             }
         }
         let close = cx.listener(|root, _: &ClickEvent, _, cx| {

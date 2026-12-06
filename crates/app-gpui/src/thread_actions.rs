@@ -18,7 +18,6 @@ use hisyocode_core::thread_details::{EnvEdit, ShellSyntax};
 use hisyocode_core::threads::{AutoSettle, Placement, ThreadKey};
 use hisyocode_core::tool_view;
 
-use super::project_terminal::ProjectTarget;
 use super::{PendingConfirm, RootView, SidebarContext, Theme, keys};
 
 type MenuAction = (&'static str, &'static str);
@@ -219,13 +218,12 @@ impl RootView {
         let preferred = hisyocode_core::terminal::default_shell(
             &self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir),
         );
-        let shell = match self.terminal_tab_project()? {
-            Some(ProjectTarget::Local(project)) => Some(project.shell_with(preferred.as_deref())?),
-            Some(ProjectTarget::Remote { .. }) => None,
-            None => Some(hisyocode_core::terminal::home_shell(preferred.as_deref())?.0),
-        };
-        let command = self.resume_command(key, false, shell.as_ref())?;
-        self.open_terminal_command(command)
+        let session = self.sidebar_session(key).ok_or("会話を選んでください")?;
+        let cwd = session.cwd.as_deref().ok_or("作業フォルダがありません")?;
+        let project = Self::local_project(cwd, self.live.session_location(session))?;
+        let shell = project.shell_with(preferred.as_deref())?;
+        let command = self.resume_command(key, false, Some(&shell))?;
+        self.open_terminal_command(project, command)
     }
 
     fn thread_copy_items(&self, key: &ThreadKey) -> Vec<MenuAction> {
@@ -657,7 +655,7 @@ impl RootView {
     }
 
     pub(super) fn fork_thread_with_options(&mut self, worktree: Option<ForkWorktreeOptions>) -> Result<(), String> {
-        let project = self.terminal_project()?;
+        let project = self.primary_project()?;
         let session = self.list.selected_snapshot().ok_or("未選択")?;
         if worktree.is_some() {
             let cwd = session.cwd.as_deref().ok_or("作業フォルダがありません")?;
@@ -934,7 +932,8 @@ fn session_provider(session: &hisyocode_core::session::Session) -> ProviderId {
 mod tests {
     use super::*;
     use crate::root::InputField;
-    use super::super::{DiffStat, Focus, LivePanel, RollbackFilePreview, RollbackScope};
+    use super::super::{Focus, LivePanel, RollbackFilePreview, RollbackScope};
+    use hisyocode_core::checkpoint::{DiffStat, RepoRestoreStatus};
     use hisyocode_core::session::TurnStatus;
 
     fn git_repo() -> tempfile::TempDir {
@@ -954,14 +953,23 @@ mod tests {
     }
 
     fn rollback_fixture(provider: &str) -> (tempfile::TempDir, tempfile::TempDir, RootView) {
+        rollback_fixture_in(provider, true)
+    }
+
+    fn rollback_fixture_in(provider: &str, linked: bool) -> (tempfile::TempDir, tempfile::TempDir, RootView) {
         use hisyocode_core::agent::{AgentEvent, FakeScript, ItemKind, ItemPhase, StartParams, TurnOutcome};
         use hisyocode_core::{checkpoint, event_replay};
         let repo = git_repo();
         let home = tempfile::tempdir().unwrap();
-        let worktree = repo.path().join("linked");
-        let output = std::process::Command::new("git").args(["worktree", "add", "-b", "rollback-test"])
-            .arg(&worktree).current_dir(repo.path()).output().unwrap();
-        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let worktree = if linked {
+            let worktree = repo.path().join("linked");
+            let output = std::process::Command::new("git").args(["worktree", "add", "-b", "rollback-test"])
+                .arg(&worktree).current_dir(repo.path()).output().unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            worktree
+        } else {
+            repo.path().to_owned()
+        };
         let mut script = FakeScript::new("native-rollback");
         script.provider_id = Some(provider.into());
         script.capabilities.rollback = provider == "codex";
@@ -1016,7 +1024,7 @@ mod tests {
         let dialog = root.rollback_dialog.as_ref().unwrap();
         assert_eq!(dialog.selected, 2);
         assert_eq!(dialog.entries[dialog.selected].dropped_messages, ["自分: 最後の発言"]);
-        assert!(matches!(&dialog.file_preview, RollbackFilePreview::Ready { stats } if stats.is_empty()));
+        assert!(matches!(&dialog.file_preview, RollbackFilePreview::Repos(repos) if matches!(&repos[0].status, RepoRestoreStatus::Ready { stats } if stats == &[DiffStat { path: "README".into(), additions: 1, deletions: 1 }])));
 
         let (view, cx) = cx.add_window_view(|_, _| root);
         cx.simulate_keystrokes("up");
@@ -1030,7 +1038,7 @@ mod tests {
             root.apply_rollback_preview(&key, generation, 2, RollbackFilePreview::Unavailable("old turn".into()));
             root.apply_rollback_preview(&ThreadKey("other".into()), generation, 1, RollbackFilePreview::Unavailable("other thread".into()));
             assert!(matches!(&root.rollback_dialog.as_ref().unwrap().file_preview,
-                RollbackFilePreview::Ready { stats } if stats == &[DiffStat { path: "README".into(), additions: 1, deletions: 1 }]));
+                RollbackFilePreview::Repos(repos) if matches!(&repos[0].status, RepoRestoreStatus::Ready { stats } if stats == &[DiffStat { path: "README".into(), additions: 1, deletions: 1 }])));
         });
         cx.simulate_keystrokes("up");
         view.update(cx, |root, _| {
@@ -1056,6 +1064,52 @@ mod tests {
             let other = ThreadKey::of(&root.list.sessions[1]);
             root.select_key(&other);
             assert!(root.rollback_dialog.is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn rollback_shows_and_restores_multiple_repositories(cx: &mut gpui::TestAppContext) {
+        use hisyocode_core::checkpoint;
+        let (repo, _home, mut root) = rollback_fixture("codex");
+        let extra = git_repo();
+        let worktree = repo.path().join("linked");
+        let session = root.list.selected_session().unwrap();
+        let key = ThreadKey::of(session);
+        let paths = [worktree.clone(), extra.path().to_owned()];
+        root.workspaces.put(hisyocode_core::workspaces::Workspace {
+            id: 54, name: "複数リポジトリ".into(), folder: worktree.display().to_string(),
+            additional_folders: vec![extra.path().display().to_string()], location: Location::Native, remote: None,
+        });
+        root.workspaces.threads.insert(key, 1);
+        let id = root.list.selected_session().unwrap().id.clone();
+        std::fs::write(worktree.join("README"), "メインの記録\n").unwrap();
+        std::fs::write(extra.path().join("README"), "追加の記録\n").unwrap();
+        checkpoint::save_for_turn_repos(&paths, &Location::Native, &id, || Ok(2));
+        std::fs::write(worktree.join("README"), "メインの変更\n").unwrap();
+        std::fs::write(extra.path().join("README"), "追加の変更\n追加行\n").unwrap();
+        root.open_rollback_dialog().unwrap();
+        let (view, cx) = cx.add_window_view(|_, _| root);
+        cx.simulate_resize(gpui::size(px(1440.), px(1000.)));
+        cx.update(|window, cx| window.draw(cx).clear());
+        assert!(cx.debug_bounds("rollback-repo-0").is_some());
+        assert!(cx.debug_bounds("rollback-repo-1").is_some());
+        view.read_with(cx, |root, _| {
+            let dialog = root.rollback_dialog.as_ref().unwrap();
+            assert!(dialog.entries[2].has_checkpoint);
+            let RollbackFilePreview::Repos(repos) = &dialog.file_preview else { panic!("repository previews") };
+            for (i, repo) in repos.iter().enumerate() {
+                assert_eq!(repo.repo, paths[i]);
+                assert_eq!(repo.status, RepoRestoreStatus::Ready {
+                    stats: vec![DiffStat { path: "README".into(), additions: 1, deletions: i as u64 + 1 }],
+                });
+            }
+        });
+        click_rollback_control(cx, "rollback-files");
+        click_rollback_control(cx, "rollback-confirm");
+        assert_eq!(std::fs::read_to_string(worktree.join("README")).unwrap(), "メインの記録\n");
+        assert_eq!(std::fs::read_to_string(extra.path().join("README")).unwrap(), "追加の記録\n");
+        view.read_with(cx, |root, _| {
+            assert_eq!(root.last_rollback.as_deref(), Some("ファイルを戻しました（2 リポジトリ、2 ファイル）"));
         });
     }
 
@@ -1150,6 +1204,9 @@ mod tests {
 
         let repo = git_repo();
         let home = tempfile::tempdir().unwrap();
+        let extra = git_repo();
+        let extra_file = extra.path().join("README");
+        std::fs::write(&extra_file, "extra before first\n").unwrap();
         std::fs::write(repo.path().join(".worktreeinclude"), "local.txt\n").unwrap();
         std::fs::write(repo.path().join("local.txt"), "prepared\n").unwrap();
         let mut root = RootView::with_sessions(Vec::new());
@@ -1160,6 +1217,11 @@ mod tests {
         root.open_new_thread().unwrap();
         root.set_fresh_location(None, Location::Native);
         root.set_fresh_folder(repo.path().display().to_string());
+        root.workspaces.put(hisyocode_core::workspaces::Workspace {
+            name: "複数リポジトリ".into(), folder: repo.path().display().to_string(),
+            additional_folders: vec![extra.path().display().to_string()], ..Default::default()
+        });
+        root.new_thread.workspace = Some(1);
         root.new_thread.provider = Some(ProviderId("codex".into()));
         root.new_thread.worktree = Some(true);
         root.new_thread.worktree_branch = Some("desktop-checkpoint-test".into());
@@ -1192,6 +1254,7 @@ mod tests {
         let target = worktree.join("local.txt");
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "first\n");
 
+        std::fs::write(&extra_file, "extra before second\n").unwrap();
         root.composer.set_draft("second");
         root.dispatch("composer.send").unwrap();
         super::super::refresh::wait_agent_jobs(&mut root);
@@ -1202,45 +1265,60 @@ mod tests {
             assert_eq!(session.turns[index].checkpoint.as_ref().unwrap().git_ref, checkpoint::ref_name(&thread, index as u32));
             session.turns[index].checkpoint = None;
         }
+        std::fs::write(&extra_file, "extra after second\n").unwrap();
         root.list.set_detail(session);
         root.desktop_services = false;
         root.open_rollback_dialog().unwrap();
         let (view, cx) = cx.add_window_view(|_, _| root);
         cx.simulate_keystrokes("up");
         cx.update(|window, cx| window.draw(cx).clear());
-        assert!(cx.debug_bounds("rollback-file-changes").is_some());
+        assert!(cx.debug_bounds("rollback-repo-0").is_some());
         view.update(cx, |root, _| {
             let dialog = root.rollback_dialog.as_ref().unwrap();
             assert_eq!(dialog.selected, 0);
             assert!(dialog.entries[0].has_checkpoint);
-            assert!(matches!(&dialog.file_preview, RollbackFilePreview::Ready { stats }
-                if stats == &[DiffStat { path: "local.txt".into(), additions: 1, deletions: 1 }]));
+            let RollbackFilePreview::Repos(repos) = &dialog.file_preview else { panic!("repository previews") };
+            assert_eq!(repos.len(), 2);
+            for (repo, file) in repos.iter().zip(["local.txt", "README"]) {
+                assert_eq!(repo.status, checkpoint::RepoRestoreStatus::Ready {
+                    stats: vec![DiffStat { path: file.into(), additions: 1, deletions: 1 }],
+                });
+            }
         });
         click_rollback_control(cx, "rollback-files");
         click_rollback_control(cx, "rollback-confirm");
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "prepared\n");
+        assert_eq!(std::fs::read_to_string(&extra_file).unwrap(), "extra before first\n");
         assert_eq!(event_replay::turn_ids(home.path(), &thread.0), ["first", "second"]);
 
         view.update(cx, |root, cx| { root.open_rollback_dialog().unwrap(); cx.notify(); });
         cx.update(|window, cx| window.draw(cx).clear());
-        assert!(cx.debug_bounds("rollback-file-changes").is_some());
+        assert!(cx.debug_bounds("rollback-repo-0").is_some());
         view.update(cx, |root, _| {
             let dialog = root.rollback_dialog.as_ref().unwrap();
             assert_eq!(dialog.selected, 1);
             assert!(dialog.entries[1].has_checkpoint);
-            assert!(matches!(&dialog.file_preview, RollbackFilePreview::Ready { stats }
-                if stats == &[DiffStat { path: "local.txt".into(), additions: 1, deletions: 1 }]));
+            let RollbackFilePreview::Repos(repos) = &dialog.file_preview else { panic!("repository previews") };
+            assert_eq!(repos.len(), 2);
+            for (repo, file) in repos.iter().zip(["local.txt", "README"]) {
+                assert_eq!(repo.status, checkpoint::RepoRestoreStatus::Ready {
+                    stats: vec![DiffStat { path: file.into(), additions: 1, deletions: 1 }],
+                });
+            }
         });
         click_rollback_control(cx, "rollback-conversation-files");
         click_rollback_control(cx, "rollback-confirm");
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "first\n");
+        assert_eq!(std::fs::read_to_string(&extra_file).unwrap(), "extra before second\n");
         assert_eq!(event_replay::turn_ids(home.path(), &thread.0), ["first"]);
     }
 
     #[test]
     fn rollback_conversation_only_preserves_worktree_files() {
         let (repo, home, mut root) = rollback_fixture("codex");
-        let thread = root.list.selected_session().unwrap().id.0.clone();
+        let before = root.list.selected_session().unwrap();
+        let thread = before.id.0.clone();
+        let turns: Vec<_> = before.turns[1..].iter().map(|turn| (turn.index, turn.started_at.unwrap())).collect();
         root.dispatch("thread.rollbackChoose").unwrap();
         root.handle_key("up").unwrap();
         root.rollback_dialog.as_mut().unwrap().scope = Some(RollbackScope::ConversationOnly);
@@ -1249,6 +1327,163 @@ mod tests {
         assert_eq!(root.list.selected_session().unwrap().turns.len(), 1);
         assert_eq!(std::fs::read_to_string(repo.path().join("linked/README")).unwrap(), "現在\n");
         assert_eq!(root.last_rollback.as_deref(), Some("会話を戻しました"));
+        let refs = std::process::Command::new("git").current_dir(repo.path().join("linked"))
+            .args(["for-each-ref", "--format=%(refname)", "refs/hisyocode/checkpoints"]).output().unwrap();
+        assert!(refs.status.success());
+        let refs = String::from_utf8(refs.stdout).unwrap();
+        for (turn, at) in turns {
+            let reference = hisyocode_core::checkpoint::ref_name(&hisyocode_core::session::SessionId(thread.clone()), turn);
+            assert!(!refs.contains(&format!("{reference}-phone-{at}")));
+        }
+    }
+
+    #[test]
+    fn rollback_keeps_conversation_when_an_extra_repo_fails_and_can_retry() {
+        use hisyocode_core::{checkpoint, event_replay, workspaces::Workspace};
+        let (repo, home, mut root) = rollback_fixture("codex");
+        let extra = git_repo();
+        let main = repo.path().join("linked");
+        let session = root.list.selected_session().unwrap();
+        let id = session.id.clone();
+        let key = ThreadKey::of(session);
+        root.workspaces.put(Workspace {
+            name: "workspace".into(), folder: main.display().to_string(),
+            additional_folders: vec![extra.path().display().to_string()], ..Default::default()
+        });
+        root.workspaces.threads.insert(key, 1);
+        let paths = [main.clone(), extra.path().to_owned()];
+        let short_name = extra.path().file_name().unwrap().to_string_lossy();
+        checkpoint::save_for_turn_repos(&paths, &Location::Native, &id, || Ok(2));
+        std::fs::write(main.join("README"), "main changed\n").unwrap();
+        std::fs::write(extra.path().join("README"), "extra changed\n").unwrap();
+        root.open_rollback_dialog().unwrap();
+        assert_eq!(root.rollback_dialog.as_ref().unwrap().executable_scope(), Some(RollbackScope::ConversationAndFiles));
+
+        let lock = extra.path().join(".git/index.lock");
+        std::fs::write(&lock, "").unwrap();
+        let error = root.confirm_rollback_dialog().unwrap_err();
+        assert!(error.contains("linked を戻しました"), "{error}");
+        assert!(error.contains(short_name.as_ref()) && error.contains("戻せませんでした"), "{error}");
+        assert_eq!(event_replay::turn_ids(home.path(), &id.0), ["one", "two", "three"]);
+        assert_eq!(std::fs::read_to_string(main.join("README")).unwrap(), "現在\n");
+        assert_eq!(std::fs::read_to_string(extra.path().join("README")).unwrap(), "extra changed\n");
+
+        std::fs::remove_file(lock).unwrap();
+        root.open_rollback_dialog().unwrap();
+        root.confirm_rollback_dialog().unwrap();
+        assert_eq!(event_replay::turn_ids(home.path(), &id.0), ["one", "two"]);
+        assert_eq!(std::fs::read_to_string(extra.path().join("README")).unwrap(), "test");
+        for path in paths {
+            let output = std::process::Command::new("git").current_dir(path)
+                .args(["for-each-ref", "--format=%(refname)", &checkpoint::ref_name(&id, 2)]).output().unwrap();
+            assert!(output.status.success() && output.stdout.is_empty());
+        }
+    }
+
+    #[test]
+    fn rollback_edit_from_turn_restores_files_before_truncating() {
+        let (repo, home, mut root) = rollback_fixture("codex");
+        let mut session = root.list.selected_session().unwrap().clone();
+        let id = session.id.0.clone();
+        hisyocode_core::checkpoint::load_turn_baselines(&mut session);
+        root.list.set_detail(session);
+        root.edit_from_turn(1).unwrap();
+        assert_eq!(hisyocode_core::event_replay::turn_ids(home.path(), &id), ["one"]);
+        assert_eq!(std::fs::read_to_string(repo.path().join("linked/README")).unwrap(), "途中\n");
+        assert_eq!(root.composer.draft, "途中の発言");
+    }
+
+    #[test]
+    fn rollback_combined_skips_an_extra_repo_without_a_checkpoint() {
+        let (repo, home, mut root) = rollback_fixture("codex");
+        let extra = git_repo();
+        let main = repo.path().join("linked");
+        let session = root.list.selected_session().unwrap();
+        let id = session.id.0.clone();
+        let key = ThreadKey::of(session);
+        root.workspaces.put(hisyocode_core::workspaces::Workspace {
+            folder: main.display().to_string(), additional_folders: vec![extra.path().display().to_string()],
+            ..Default::default()
+        });
+        root.workspaces.threads.insert(key, 1);
+        std::fs::write(extra.path().join("README"), "keep extra\n").unwrap();
+        std::fs::write(extra.path().join(".git/MERGE_HEAD"), "in-progress\n").unwrap();
+        root.open_rollback_dialog().unwrap();
+        root.handle_key("up").unwrap();
+        let dialog = root.rollback_dialog.as_ref().unwrap();
+        assert_eq!(dialog.executable_scope(), Some(RollbackScope::ConversationAndFiles));
+        let RollbackFilePreview::Repos(previews) = &dialog.file_preview else { panic!("repository previews") };
+        assert!(matches!(&previews[1].status, RepoRestoreStatus::Unavailable(_)) && !previews[1].blocking);
+
+        root.confirm_rollback_dialog().unwrap();
+        assert_eq!(hisyocode_core::event_replay::turn_ids(home.path(), &id), ["one"]);
+        assert_eq!(std::fs::read_to_string(main.join("README")).unwrap(), "途中\n");
+        assert_eq!(std::fs::read_to_string(extra.path().join("README")).unwrap(), "keep extra\n");
+    }
+
+    #[test]
+    fn rollback_edit_from_turn_in_main_repo_ignores_git_operation_for_non_worktree() {
+        let (repo, home, mut root) = rollback_fixture_in("codex", false);
+        let session = root.list.selected_session().unwrap();
+        let id = session.id.0.clone();
+        std::fs::write(repo.path().join(".git/MERGE_HEAD"), "in-progress\n").unwrap();
+        root.edit_from_turn(1).unwrap();
+        assert_eq!(hisyocode_core::event_replay::turn_ids(home.path(), &id), ["one"]);
+        assert_eq!(root.composer.draft, "途中の発言");
+    }
+
+    #[test]
+    fn rollback_combined_stops_before_revert_when_an_extra_folder_is_missing() {
+        let (repo, home, mut root) = rollback_fixture("codex");
+        let main = repo.path().join("linked");
+        let missing = repo.path().join("missing-extra");
+        let session = root.list.selected_session().unwrap();
+        let id = session.id.0.clone();
+        let key = ThreadKey::of(session);
+        root.workspaces.put(hisyocode_core::workspaces::Workspace {
+            folder: main.display().to_string(), additional_folders: vec![missing.display().to_string()],
+            ..Default::default()
+        });
+        root.workspaces.threads.insert(key, 1);
+        root.open_rollback_dialog().unwrap();
+        root.handle_key("up").unwrap();
+        let dialog = root.rollback_dialog.as_ref().unwrap();
+        assert_eq!(dialog.executable_scope(), Some(RollbackScope::ConversationAndFiles));
+        let RollbackFilePreview::Repos(previews) = &dialog.file_preview else { panic!("repository previews") };
+        assert!(matches!(&previews[1].status, RepoRestoreStatus::Unavailable(_)) && previews[1].blocking);
+
+        let error = root.confirm_rollback_dialog().unwrap_err();
+        assert!(error.contains("missing-extra") && error.contains("戻せませんでした"), "{error}");
+        assert_eq!(hisyocode_core::event_replay::turn_ids(home.path(), &id), ["one", "two", "three"]);
+        assert_eq!(std::fs::read_to_string(main.join("README")).unwrap(), "現在\n");
+    }
+
+    #[test]
+    fn rollback_edit_from_phone_turn_in_main_repo_keeps_files() {
+        let (repo, home, mut root) = rollback_fixture_in("codex", false);
+        let mut session = root.list.selected_session().unwrap().clone();
+        let id = session.id.0.clone();
+        hisyocode_core::checkpoint::load_turn_baselines(&mut session);
+        assert!(session.turns[1].checkpoint.as_ref().unwrap().git_ref.contains("-phone-"));
+        root.list.set_detail(session);
+
+        root.edit_from_turn(1).unwrap();
+        assert_eq!(hisyocode_core::event_replay::turn_ids(home.path(), &id), ["one"]);
+        assert_eq!(std::fs::read_to_string(repo.path().join("README")).unwrap(), "現在\n");
+        assert_eq!(root.composer.draft, "途中の発言");
+    }
+
+    #[test]
+    fn rollback_reports_revert_failure_after_restoring_files_and_refreshes_git() {
+        let (repo, home, mut root) = rollback_fixture("opencode");
+        let session = root.list.selected_session().unwrap().clone();
+        root.project_git.dirty = false;
+        let error = root.rollback_local_session(session.clone(), "opencode".into(), Some(1),
+            Some(RollbackScope::ConversationAndFiles), "会話とファイルを戻しました", None, None).unwrap_err();
+        assert!(error.starts_with("ファイルは戻しましたが、会話を戻せませんでした: "), "{error}");
+        assert!(root.project_git.dirty);
+        assert_eq!(hisyocode_core::event_replay::turn_ids(home.path(), &session.id.0), ["one", "two", "three"]);
+        assert_eq!(std::fs::read_to_string(repo.path().join("linked/README")).unwrap(), "途中\n");
     }
 
     #[test]

@@ -132,7 +132,7 @@ fn load_diff_choices(project: &ProjectDirectory, mode: DiffMode, session: Option
     Ok(match mode {
         DiffMode::Turn => {
             let Some(session) = session else { return Ok(Vec::new()); };
-            let mut ranges: HashMap<_, _> = checkpoint::turn_diff_ranges(session).into_iter()
+            let mut ranges: HashMap<_, _> = checkpoint::turn_diff_ranges_for(session, project).into_iter()
                 .map(|range| (range.turn, range)).collect();
             session.turns.iter().rev().map(|turn| {
                 if let Some(range) = ranges.remove(&turn.index) {
@@ -300,6 +300,8 @@ pub(super) struct ProjectGit {
     /// コミットやブランチの変更で増える。blame の読み直しに使う。
     pub(super) content_revision: usize,
     pub(super) branches: Option<Branches>,
+    fresh_primary: Option<(ProjectDirectory, bool)>,
+    fresh_primary_loading: Option<ProjectDirectory>,
     last_read: Option<Instant>,
     pub(super) reading: bool,
     pub(super) dirty: bool,
@@ -762,19 +764,38 @@ impl RootView {
 
     fn sync_diff_project_target(&mut self) {
         let project = self.project_target().ok();
+        let primary = if self.new_thread.open { self.primary_project().ok() } else { None };
         let state = &mut self.project_git;
         if state.project != project {
-            state.project = project.clone();
+            if let Some(primary) = primary.filter(|primary| state.project.as_ref() == Some(&ProjectTarget::Local(primary.clone()))) {
+                if let Some(branches) = &state.branches {
+                    state.fresh_primary = Some((primary, branches.has_head));
+                }
+            }
+            state.project = project;
             state.branches = None;
             state.last_read = None;
             state.reading = false;
             state.picker = false;
             state.clear_diff();
+            state.flow.set_root(None);
+            state.content_revision += 1;
         }
+    }
+
+    pub(super) fn switch_diff_repo(&mut self) {
+        let mode = self.project_git.mode;
+        let history = self.project_git.flow.history_open;
+        self.sync_diff_project_target();
+        self.project_git.mode = mode;
+        self.project_git.flow.history_open = history;
+        self.project_git.reset_scope();
+        self.sync_diff_action_owner();
     }
 
     pub(super) fn sync_project_git(&mut self, cx: &mut Context<Self>) {
         self.sync_diff_project_target();
+        self.sync_fresh_primary_branches(cx);
         self.load_diff_search_patches(cx);
         let project = self.project_git.project.clone();
         let panel_open = self.project_diff_visible();
@@ -1039,16 +1060,56 @@ impl RootView {
         }
     }
 
+    fn sync_fresh_primary_branches(&mut self, cx: &mut Context<Self>) {
+        if !self.new_thread.open { return; }
+        let Ok(primary) = self.primary_project() else { return; };
+        let state = &mut self.project_git;
+        if state.project.as_ref() == Some(&ProjectTarget::Local(primary.clone()))
+            || state.fresh_primary.as_ref().is_some_and(|(project, _)| project == &primary)
+            || state.fresh_primary_loading.as_ref() == Some(&primary)
+        {
+            return;
+        }
+        state.fresh_primary_loading = Some(primary.clone());
+        cx.spawn(async move |view, cx| {
+            let project = primary.clone();
+            let branches = cx.background_executor().spawn(async move {
+                project_git::branches(&project).inspect_err(|error| {
+                    hisyocode_core::dlog::err("project_git.primary_branches", error);
+                }).ok().flatten()
+            }).await;
+            let _ = view.update(cx, |root, cx| {
+                let state = &mut root.project_git;
+                if state.fresh_primary_loading.as_ref() == Some(&primary) {
+                    state.fresh_primary_loading = None;
+                    state.fresh_primary = Some((primary, branches.is_some_and(|branches| branches.has_head)));
+                    cx.notify();
+                }
+            });
+        }).detach();
+    }
+
     pub(super) fn fresh_worktree(&self) -> bool {
-        !self.terminal_remote()
-            && self.new_thread.worktree.unwrap_or_else(|| self.resolved_features().auto_worktree)
-            && self.project_git.branches.as_ref().is_some_and(|b| b.has_head)
-            && self.project_git.project.as_ref() == self.project_target().ok().as_ref()
+        if !self.new_thread.worktree.unwrap_or_else(|| self.resolved_features().auto_worktree) {
+            return false;
+        }
+        let Ok(primary) = self.primary_project() else { return false; };
+        let state = &self.project_git;
+        if state.project.as_ref() == Some(&ProjectTarget::Local(primary.clone())) {
+            state.branches.as_ref().map(|branches| branches.has_head)
+        } else {
+            None
+        }.or_else(|| state.fresh_primary.as_ref().filter(|(project, _)| project == &primary).map(|(_, has_head)| *has_head))
+            .unwrap_or(false)
+    }
+
+    fn choosing_worktree_branch(&self) -> bool {
+        self.new_thread.open && self.primary_project() == self.terminal_project() && self.fresh_worktree()
     }
 
     fn change_branch(&mut self, name: String, create: bool) -> Result<(), String> {
         self.project_git.picker = false;
-        if self.new_thread.open && self.fresh_worktree() {
+        if self.choosing_worktree_branch() {
             if create {
                 // git validates the new name when starting the worktree.
                 self.new_thread.worktree_branch = Some(name);
@@ -1120,7 +1181,7 @@ impl RootView {
 
     /// 入力したリモートブランチかコミットを worktree の起点にする。
     pub(super) fn set_worktree_base(&mut self) -> Result<(), String> {
-        let project = self.terminal_project()?;
+        let project = self.primary_project()?;
         let base = hisyocode_core::github::resolve_start(&project, &self.palette_query())?;
         self.new_thread.worktree_base = Some(base);
         self.palette.close();
@@ -1140,7 +1201,7 @@ impl RootView {
             return div().into_any_element();
         };
         let theme = Theme::current();
-        let worktree = self.new_thread.open && self.fresh_worktree();
+        let worktree = self.choosing_worktree_branch();
         let current = branches.current.as_deref().unwrap_or("detached HEAD");
         let branch = if worktree {
             self.new_thread.worktree_base.as_deref().map_or(current, base_label)
@@ -1175,7 +1236,7 @@ impl RootView {
                 }))
             .when(branches.changed > 0, |row| row.child(div().id("branch-change-count").flex_shrink_0()
                 .text_color(rgb(theme.fg[1])).child(format!("変更 {} 件", branches.changed))))
-            .when(self.new_thread.open && !self.terminal_remote() && branches.has_head, |row| row
+            .when(self.new_thread.open && !self.terminal_remote() && self.primary_project() == self.terminal_project() && branches.has_head, |row| row
                 .child({
                     let modes = crate::ui::segment_control("workspace-mode", theme);
                     modes.row([("この場所で", false), ("新しい worktree", true)].map(|(label, mode)| {
@@ -1215,7 +1276,7 @@ impl RootView {
                             cx.notify();
                         }))
                 })))
-            .when(self.new_thread.open && self.fresh_worktree(), |picker| picker.child(
+            .when(self.choosing_worktree_branch(), |picker| picker.child(
                 ui::menu_row("worktree-base", Some(Icon::GitBranch), "起点を指定", false, true, theme)
                     .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
                         root.project_git.picker = false;
@@ -1229,7 +1290,7 @@ impl RootView {
                     root.close_thread_info();
                     root.edit_settings_key("git.createBranch");
                     root.ensure_focus(cx).focus(window);
-                    if let Some(name) = root.new_thread.worktree_branch.clone().filter(|_| root.fresh_worktree()) {
+                    if let Some(name) = root.new_thread.worktree_branch.clone().filter(|_| root.choosing_worktree_branch()) {
                         root.type_text(&name);
                     }
                     cx.notify();
@@ -1552,6 +1613,8 @@ impl RootView {
         let (split, ignore) = (self.fill.prefs.diff_split, self.fill.prefs.diff_ignore_whitespace);
         let layout = ui::segment_control("diff-layout", theme);
         div().id("diff-panel").flex().flex_col().flex_1().min_h_0().min_w_0()
+            .children(self.render_repo_switch("diff-repo-switch", cx)
+                .map(|switch| div().px(theme::SP_3).py(theme::SP_1).child(switch)))
             .children(self.render_flow_bar(cx))
             .when(self.editable_diff_repo(), |panel| panel.child(self.render_diff_commit(cx)))
             .when(!self.terminal_remote(), |panel| panel.child(
@@ -2134,6 +2197,52 @@ mod tests {
         let bounds = cx.debug_bounds(selector).unwrap_or_else(|| panic!("missing {selector}"));
         cx.simulate_click(bounds.center(), gpui::Modifiers::default());
         cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn project_git_workspace_repo_switch_updates_diff_and_branches(cx: &mut gpui::TestAppContext) {
+        let (_main_dir, main) = git_fixture();
+        let (_extra_dir, extra) = git_fixture();
+        for (cwd, file, branch) in [(&main, "main.txt", "main-branch"), (&extra, "extra.txt", "extra-branch")] {
+            fixture_git(cwd, &["switch", "-qc", branch]);
+            std::fs::write(cwd.join(file), "before\n").unwrap();
+            fixture_git(cwd, &["add", file]);
+            fixture_git(cwd, &["commit", "-qm", "initial"]);
+            std::fs::write(cwd.join(file), "after\n").unwrap();
+        }
+        let session = fixture_session(&main, "workspace-diff");
+        let key = ThreadKey::of(&session);
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(vec![session]);
+            root.workspaces.put(hisyocode_core::workspaces::Workspace {
+                name: "workspace".into(), folder: main.display().to_string(),
+                additional_folders: vec![extra.display().to_string()], ..Default::default()
+            });
+            root.workspaces.threads.insert(key.clone(), 1);
+            root.select_key(&key);
+            root.show_panel_tab(PanelTab::Diff);
+            root
+        });
+        cx.simulate_resize(gpui::size(px(1440.), px(900.)));
+        cx.run_until_parked();
+        let check = |root: &RootView, cwd: &Path, file: &str, branch: &str| {
+            assert_eq!(root.primary_project().unwrap().cwd, main);
+            assert_eq!(root.terminal_project().unwrap().cwd, cwd);
+            assert!(root.project_git.project == root.project_target().ok());
+            assert_eq!(root.project_git.branches.as_ref().unwrap().current.as_deref(), Some(branch));
+            let files = root.project_git.files.as_ref().unwrap().as_ref().unwrap();
+            assert_eq!(files.iter().map(|file| file.path.as_path()).collect::<Vec<_>>(), [Path::new(file)]);
+            assert_eq!(root.project_git.commit.owner.as_ref().unwrap().project.cwd, cwd);
+        };
+        view.read_with(cx, |root, _| check(root, &main, "main.txt", "main-branch"));
+        click_diff(cx, "diff-repo-switch");
+        view.read_with(cx, |root, _| check(root, &extra, "extra.txt", "extra-branch"));
+        view.update(cx, |root, cx| {
+            root.dispatch("repos.switch").unwrap();
+            cx.notify();
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |root, _| check(root, &main, "main.txt", "main-branch"));
     }
 
     #[gpui::test]

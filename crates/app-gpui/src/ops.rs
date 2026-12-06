@@ -183,12 +183,13 @@ impl RootView {
             let permission = self.session_permission(&session);
             let options = self.thread_turn_options(&key);
             let client = self.live.client();
+            let folders = session.cwd.as_deref().map(|cwd| self.checkpoint_folders(Some(&key), cwd)).unwrap_or_default();
             let session = crate::session_list::session_metadata(&session);
             let home = home.clone();
             let job = ThreadJob::spawn("agent.resume.work", move || {
                 let thread = crate::live::LivePanel::resume_session_in(client.as_ref(), &home, &session, &options, permission)?;
                 crate::live::LivePanel::send_existing_input(
-                    client.as_ref(), &thread, RESUME_PROMPT, &[], &TurnOptions::default(), None, Some(&home),
+                    client.as_ref(), &thread, RESUME_PROMPT, &[], &TurnOptions::default(), None, Some((&home, &folders)),
                 )?;
                 Ok(thread)
             });
