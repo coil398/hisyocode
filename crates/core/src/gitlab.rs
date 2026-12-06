@@ -232,7 +232,7 @@ fn read_project(
                 json(&api(&format!("{project}/issues"), &fields, false)?)?;
             Data::Issues(issues.into_iter().map(Issue::from).collect())
         }
-        Query::Pulls | Query::BranchPull(_) => {
+        Query::Pulls(_) | Query::BranchPull(_) => {
             let mut fields = vec!["per_page=30", "state=opened", "scope=all"];
             let branch_field;
             if let Query::BranchPull(branch) = query {

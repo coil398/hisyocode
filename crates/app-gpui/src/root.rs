@@ -675,6 +675,7 @@ pub struct RootView {
     slash_highlight: usize,
     slash_draft: String,
     mention_index: Option<composer_mention::MentionIndex>,
+    hash_mention_dismissed: Option<(String, usize)>,
     palette_shortcuts: BTreeMap<String, String>,
     pub sidebar: Sidebar,
     app_update: app_update::AppUpdate,
@@ -1084,6 +1085,7 @@ impl RootView {
             slash_highlight: 0,
             slash_draft: String::new(),
             mention_index: None,
+            hash_mention_dismissed: None,
             palette_shortcuts: BTreeMap::new(),
             sidebar: Sidebar::empty(),
             app_update: app_update::AppUpdate::default(),
@@ -1439,6 +1441,9 @@ impl RootView {
         }
         if let Some(result) = self.side_session_key(&normalized) {
             return result;
+        }
+        if normalized == "escape" && self.dismiss_hash_mention() {
+            return Ok(());
         }
         if self.new_thread.open && self.file_view().is_none()
             && !self.palette.open && self.pending_confirm.is_none() && normalized == "escape"
@@ -2639,6 +2644,7 @@ impl RootView {
     /// The previous operation's transient notices do not follow the user to another conversation.
     fn dismiss_selection_notices(&mut self) {
         self.reset_github_fix_owner();
+        self.hash_mention_dismissed = None;
         self.sidebar.dismiss_toast();
         self.fill.status = None;
         self.fill.announcement = None;
@@ -5248,16 +5254,19 @@ impl RootView {
         true
     }
 
-    /// `@` のファイル候補があればそれを、なければ先頭の `/` のコマンド候補を返す。
+    /// キャレットにある参照の候補か、先頭のスラッシュコマンドの候補を返す。
     fn completion_items(&self) -> Vec<(String, String)> {
         if self.mention_query().is_some() {
             return self.mention_items();
+        }
+        if self.hash_mention_query().is_some() {
+            return self.hash_mention_items();
         }
         self.composer.slash_completions(&self.slash_commands()).collect()
     }
 
     fn apply_completion(&mut self, command: &str) {
-        if self.mention_query().is_some() {
+        if command.starts_with(['@', '#']) {
             self.apply_mention(command);
         } else {
             self.composer.apply_slash(command);
@@ -10524,6 +10533,11 @@ impl RootView {
     ) -> Option<gpui::AnyElement> {
         self.refresh_discovered_slash(cx);
         self.refresh_mention_index(cx);
+        if self.hash_mention_dismissed.as_ref().is_some_and(|(draft, caret)| {
+            draft != &self.composer.draft || *caret != self.composer_caret()
+        }) {
+            self.hash_mention_dismissed = None;
+        }
         let items = self.completion_items();
         if items.is_empty() {
             if !self.slash_draft.is_empty() {

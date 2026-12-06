@@ -141,10 +141,18 @@ pub enum IssueFilter {
     Assigned,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PullFilter {
+    #[default]
+    Open,
+    ReviewRequested,
+    Mine,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Query {
     Issues(IssueFilter, String),
-    Pulls,
+    Pulls(PullFilter),
     BranchPull(String),
     Runs(Option<String>),
     Issue(u64),
@@ -176,9 +184,16 @@ impl Query {
                     ISSUE_FIELDS,
                 ]
             }
-            Self::Pulls => vec![
-                "pr", "list", "--state", "open", "--limit", "30", "--json", PR_FIELDS,
-            ],
+            Self::Pulls(filter) => {
+                let mut args = vec!["pr", "list", "--state", "open", "--limit", "30"];
+                match filter {
+                    PullFilter::Open => {}
+                    PullFilter::ReviewRequested => args.extend(["--search", "review-requested:@me"]),
+                    PullFilter::Mine => args.extend(["--author", "@me"]),
+                }
+                args.extend(["--json", PR_FIELDS]);
+                args
+            }
             Self::BranchPull(_) => vec!["pr", "list", "--state", "open", "--json", PR_FIELDS],
             Self::Runs(_) => vec!["run", "list", "--limit", "30", "--json", RUN_FIELDS],
             Self::Issue(_) => vec![
@@ -224,7 +239,7 @@ impl Query {
             Self::Issue(number) | Self::Pull(number) | Self::PullDiff(number) => {
                 args.push(number.to_string())
             }
-            Self::Pulls | Self::Runs(None) | Self::Run(_) | Self::JobLog(_) | Self::Projects | Self::Project(_) => {}
+            Self::Pulls(_) | Self::Runs(None) | Self::Run(_) | Self::JobLog(_) | Self::Projects | Self::Project(_) => {}
         }
         args
     }
@@ -644,7 +659,7 @@ fn json<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, String> {
 fn parse(query: &Query, bytes: &[u8]) -> Result<Data, String> {
     Ok(match query {
         Query::Issues(..) => Data::Issues(json(bytes)?),
-        Query::Pulls | Query::BranchPull(_) => Data::Pulls(json(bytes)?),
+        Query::Pulls(_) | Query::BranchPull(_) => Data::Pulls(json(bytes)?),
         Query::Runs(_) => Data::Runs(json(bytes)?),
         Query::Issue(_) => Data::Issue(json(bytes)?),
         Query::Pull(_) => Data::Pull(json(bytes)?),
@@ -1432,6 +1447,61 @@ pub fn edit_issue(repo: &Repository, number: u64, edit: &IssueEdit) -> Result<()
     gh(repo, issue_edit_args(number, edit)?).map(drop)
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PullEdit {
+    pub add_reviewers: Vec<String>,
+    pub remove_reviewers: Vec<String>,
+    pub add_labels: Vec<String>,
+    pub remove_labels: Vec<String>,
+}
+
+fn pull_edit_args(number: u64, edit: &PullEdit) -> Result<Vec<String>, String> {
+    let mut args = vec!["pr".into(), "edit".into(), number.to_string()];
+    for (flag, names) in [
+        ("--add-reviewer", &edit.add_reviewers),
+        ("--remove-reviewer", &edit.remove_reviewers),
+        ("--add-label", &edit.add_labels),
+        ("--remove-label", &edit.remove_labels),
+    ] {
+        if names.is_empty() {
+            continue;
+        }
+        let values = names.iter().map(|name| {
+            let name = name.trim();
+            if name.is_empty() || name.starts_with('-') {
+                return Err("レビュアーまたはラベルの名前を確認してください");
+            }
+            // gh はラベルとレビュアーを CSV として読む。
+            Ok(if name.contains([',', '"', '\r', '\n']) {
+                format!("\"{}\"", name.replace('"', "\"\""))
+            } else {
+                name.to_owned()
+            })
+        }).collect::<Result<Vec<_>, _>>()?;
+        args.extend([flag.into(), values.join(",")]);
+    }
+    if args.len() == 3 {
+        return Err("変更を入力してください".into());
+    }
+    Ok(args)
+}
+
+pub fn edit_pull(repo: &Repository, number: u64, edit: &PullEdit) -> Result<(), String> {
+    if repo.host != GitHost::GitHub {
+        return Err("この操作は GitHub でしか使えません".into());
+    }
+    gh(repo, pull_edit_args(number, edit)?).map(drop)
+}
+
+/// リポジトリのメイン作業フォルダを取得する。
+pub fn main_checkout(project: &ProjectDirectory) -> Result<ProjectDirectory, String> {
+    let list = project_git::git(project, &["worktree", "list", "--porcelain", "-z"])?;
+    let path = list.split(|byte| *byte == 0).next()
+        .and_then(|field| field.strip_prefix(b"worktree "))
+        .ok_or("メインの作業フォルダが見つかりません")?;
+    ProjectDirectory::new(&crate::project_files::git_path(path), project.location.clone())
+}
+
 /// worktree の起点にするもの。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WorktreeSource {
@@ -1688,6 +1758,73 @@ esac
     }
 
     #[test]
+    fn pull_filters_build_gh_list_arguments() {
+        for (filter, flags) in [
+            (PullFilter::Open, &[][..]),
+            (PullFilter::ReviewRequested, &["--search", "review-requested:@me"][..]),
+            (PullFilter::Mine, &["--author", "@me"][..]),
+        ] {
+            let mut expected = vec!["pr", "list", "--state", "open", "--limit", "30"];
+            expected.extend_from_slice(flags);
+            expected.extend(["--json", PR_FIELDS]);
+            assert_eq!(Query::Pulls(filter).args(), expected);
+        }
+    }
+
+    #[test]
+    fn pull_edit_rejects_empty_edits_and_invalid_names() {
+        assert_eq!(pull_edit_args(7, &PullEdit::default()).unwrap_err(), "変更を入力してください");
+        for name in ["", " ", "-", " --repo", "-reviewer"] {
+            let name = || vec![name.to_owned()];
+            for edit in [
+                PullEdit { add_reviewers: name(), ..Default::default() },
+                PullEdit { remove_reviewers: name(), ..Default::default() },
+                PullEdit { add_labels: name(), ..Default::default() },
+                PullEdit { remove_labels: name(), ..Default::default() },
+            ] {
+                assert!(pull_edit_args(7, &edit).is_err());
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pull_edit_passes_all_changes_to_gh() {
+        use std::os::unix::fs::PermissionsExt;
+        const CHILD: &str = "HISYOCODE_TEST_PULL_EDIT_PROJECT";
+        if let Some(cwd) = std::env::var_os(CHILD) {
+            let repo = Repository {
+                project: ProjectDirectory::new(std::path::Path::new(&cwd), Default::default()).unwrap(),
+                host: GitHost::GitHub, slug: "github.com/o/r".into(), branch: None,
+            };
+            edit_pull(&repo, 7, &PullEdit {
+                add_reviewers: vec!["alice".into(), "o/team".into()],
+                remove_reviewers: vec!["bob".into()],
+                add_labels: vec!["needs review".into()],
+                remove_labels: vec!["old".into()],
+            }).unwrap();
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("gh");
+        std::fs::write(&fake, r#"#!/bin/sh
+[ "$PWD" = "$HISYOCODE_TEST_PULL_EDIT_PROJECT" ] &&
+[ "$#" -eq 13 ] &&
+[ "$1:$2:$3" = 'pr:edit:7' ] &&
+[ "$4:$5:$6:$7" = '--add-reviewer:alice,o/team:--remove-reviewer:bob' ] &&
+[ "$8:$9:${10}:${11}" = '--add-label:needs review:--remove-label:old' ] &&
+[ "${12}:${13}" = '--repo:github.com/o/r' ]
+"#).unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "github::tests::pull_edit_passes_all_changes_to_gh"])
+            .env(CHILD, dir.path()).env("HISYOCODE_GH", fake)
+            .output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success() && stdout.contains("1 passed"), "{stdout}");
+    }
+
+    #[test]
     fn fix_log_tail_keeps_the_end_on_a_utf8_boundary() {
         let log = format!("old {}\n\x1b[31m失敗\x1b[0m", "あ".repeat(2000));
         let tail = fix_log_tail(log.as_bytes()).unwrap();
@@ -1817,14 +1954,14 @@ esac
     #[test]
     fn parses_pr_list_and_view_and_does_not_pin_an_unrelated_fork() {
         let Data::Pulls(empty) = parse(
-            &Query::Pulls,
+            &Query::Pulls(PullFilter::Open),
             include_bytes!("../tests/fixtures/github/hisyocode-pr-list.json"),
         )
         .unwrap() else {
             panic!("expected pulls")
         };
         assert!(empty.is_empty());
-        let Data::Pulls(pulls) = parse(&Query::Pulls, PR_LIST).unwrap() else {
+        let Data::Pulls(pulls) = parse(&Query::Pulls(PullFilter::Open), PR_LIST).unwrap() else {
             panic!("expected pulls")
         };
         let pr = &pulls[0];

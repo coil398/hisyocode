@@ -162,7 +162,7 @@ fn gitea(service: &Service, authority: &str, path: &str, query: &Query) -> Resul
             }
             Data::Issues(list(get_json(service, &url)?).iter().map(gitea_issue).collect())
         }
-        Query::Pulls => Data::Pulls(list(get_json(service, &format!("{api}/pulls?state=open&limit=30"))?).iter().map(gitea_pull).collect()),
+        Query::Pulls(_) => Data::Pulls(list(get_json(service, &format!("{api}/pulls?state=open&limit=30"))?).iter().map(gitea_pull).collect()),
         Query::BranchPull(branch) => Data::Pulls(
             list(get_json(service, &format!("{api}/pulls?state=open&limit=50"))?)
                 .iter()
@@ -312,7 +312,7 @@ fn bitbucket(path: &str, query: &Query) -> Result<Data, String> {
             let url = format!("{api}/issues?pagelen=30&sort=-updated_on&q={}", crate::oauth::urlenc(&q));
             Data::Issues(values(get_json(&service, &url)?).iter().map(bitbucket_issue).collect())
         }
-        Query::Pulls => Data::Pulls(
+        Query::Pulls(_) => Data::Pulls(
             values(get_json(&service, &format!("{api}/pullrequests?state=OPEN&pagelen=30"))?).iter().map(bitbucket_pull).collect(),
         ),
         Query::BranchPull(branch) => {

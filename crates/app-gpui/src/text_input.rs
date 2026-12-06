@@ -1968,6 +1968,9 @@ impl RootView {
         self.text_input.end_composition(CompositionEndKind::Cancel, "app_edit");
         match field {
             InputField::Composer => {
+                if self.composer.draft != text {
+                    self.hash_mention_dismissed = None;
+                }
                 self.composer.set_draft(text);
                 #[cfg(windows)]
                 self.text_input.composer_ime.draft.clone_from(&self.composer.draft);

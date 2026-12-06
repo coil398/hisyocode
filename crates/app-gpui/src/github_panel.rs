@@ -10,7 +10,7 @@ use gpui::{
 };
 use hisyocode_core::agent::location::Location;
 use hisyocode_core::githost::GitHost;
-use hisyocode_core::github::{self, AutoMergeState, AutoMergeStatus, Comment, Data, IssueFilter, Pull, Query, Repository, Run, SelectedCheckFix, SelectedReviewFix};
+use hisyocode_core::github::{self, AutoMergeState, AutoMergeStatus, Comment, Data, IssueFilter, Pull, PullFilter, Query, Repository, Run, SelectedCheckFix, SelectedReviewFix};
 use hisyocode_core::pr_open::{Check, CheckState, MergeMethod, ReviewAction};
 use hisyocode_core::terminal::ProjectDirectory;
 
@@ -27,6 +27,12 @@ const REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 const HEADER_REFRESH_INTERVAL: Duration = Duration::from_secs(120);
 const REPOSITORY_INTERVAL: Duration = Duration::from_secs(15);
 const CACHE_ENTRIES: usize = 64;
+
+const PULL_FILTERS: [(PullFilter, &str); 3] = [
+    (PullFilter::Open, "すべて"),
+    (PullFilter::ReviewRequested, "レビュー依頼"),
+    (PullFilter::Mine, "自分の PR"),
+];
 
 const JOB_LOG_PAGE_SIZE: usize = 80;
 
@@ -317,6 +323,7 @@ pub(super) struct GithubPanel {
     pub(super) detail: Option<Query>,
     job_log: Option<SelectedJob>,
     issue_filter: IssueFilter,
+    pull_filter: PullFilter,
     pub(super) search: String,
     submitted_search: String,
     runs_on_branch: bool,
@@ -336,6 +343,8 @@ pub(super) struct GithubPanel {
     pub(super) editing: Option<&'static str>,
     drafts: HashMap<&'static str, String>,
     compose: Option<Compose>,
+    compose_revision: usize,
+    compose_selection: u64,
     submit: bool,
     pr_form: bool,
     pr_draft: bool,
@@ -350,13 +359,23 @@ enum Compose {
     IssueComment(u64),
     IssueLabels(u64),
     IssueAssignees(u64),
+    PullReviewers(u64),
+    PullLabels(u64),
 }
 
 impl Compose {
+    fn pull_number(&self) -> Option<u64> {
+        match self {
+            Self::PullReviewers(number) | Self::PullLabels(number) => Some(*number),
+            _ => None,
+        }
+    }
+
     fn hint(&self) -> &'static str {
         match self {
             Self::IssueComment(_) => "コメントを入力",
-            Self::IssueLabels(_) => "ラベル",
+            Self::IssueLabels(_) | Self::PullLabels(_) => "ラベル",
+            Self::PullReviewers(_) => "レビュアー",
             Self::IssueAssignees(_) => "担当",
         }
     }
@@ -481,6 +500,35 @@ impl GithubPanel {
         self.cache.get(&RepoKey::from(self.repo()?))?.get(query)
     }
 
+    pub(super) fn reference_lists(&self) -> impl Iterator<Item = &Data> {
+        self.repo().and_then(|repo| self.cache.get(&RepoKey::from(repo)))
+            .into_iter().flat_map(|queries| queries.iter())
+            .filter(|(query, _)| matches!(query, Query::Pulls(_) | Query::Issues(..)))
+            .filter_map(|(_, cached)| cached.data.as_ref())
+    }
+
+    fn clear_compose(&mut self) {
+        self.compose = None;
+        self.compose_revision += 1;
+        self.drafts.remove("compose");
+        if self.editing == Some("compose") {
+            self.editing = None;
+        }
+        self.submit = false;
+    }
+
+    fn invalidate_pulls(&mut self, repo: &RepoKey, number: Option<u64>) {
+        if let Some(cache) = self.cache.get_mut(repo) {
+            for (query, cached) in cache {
+                if matches!(query, Query::Pulls(_) | Query::BranchPull(_))
+                    || matches!(query, Query::Pull(current) if Some(*current) == number)
+                {
+                    cached.refresh.started = None;
+                }
+            }
+        }
+    }
+
     fn branch_pr(&self) -> Option<&Pull> {
         let branch = self.repo()?.branch.as_ref()?;
         let Data::Pulls(pulls) = self
@@ -493,10 +541,20 @@ impl GithubPanel {
         pulls.iter().find(|pr| pr.is_branch(branch))
     }
 
+    fn pinned_pull<'a>(&'a self, repo: &Repository, pulls: &'a [Pull]) -> Option<&'a Pull> {
+        if self.pull_filter == PullFilter::Open {
+            if let Some(pr) = self.branch_pr() {
+                return Some(pr);
+            }
+        }
+        let branch = repo.branch.as_deref()?;
+        pulls.iter().find(|pr| pr.is_branch(branch))
+    }
+
     fn list_query(&self, tab: PanelTab) -> Query {
         match tab {
             PanelTab::Issue => Query::Issues(self.issue_filter, self.submitted_search.clone()),
-            PanelTab::Pull => Query::Pulls,
+            PanelTab::Pull => Query::Pulls(self.pull_filter),
             PanelTab::Projects => Query::Projects,
             PanelTab::Actions => Query::Runs(
                 self.repo()
@@ -554,6 +612,9 @@ impl RootView {
     }
 
     pub(super) fn reset_github_fix_owner(&mut self) {
+        if self.github.compose.as_ref().and_then(Compose::pull_number).is_some() {
+            self.clear_github_compose();
+        }
         self.github.fix_generation += 1;
         self.github.fix_busy = false;
         self.github.branch_fix_owner = None;
@@ -722,9 +783,6 @@ impl RootView {
 
     pub(super) fn sync_github(&mut self, cx: &mut Context<Self>) {
         self.sync_tracker(cx);
-        if std::mem::take(&mut self.github.submit) {
-            self.submit_compose(cx);
-        }
         if self.settings.open || self.usage_page.open || self.fullscreen_terminal() {
             self.github.tab = None;
             self.github.shown = None;
@@ -737,6 +795,7 @@ impl RootView {
             && !self.displaying_hermes()
             && !self.displaying_web_plugin()
             && self.list.selected_session().is_some();
+        let hash_mention = self.hash_mention_query().is_some();
         let source = self.github_project().ok();
         let fallback = self
             .terminal_project()
@@ -760,6 +819,7 @@ impl RootView {
             state.search.clear();
             state.submitted_search.clear();
             state.issue_filter = IssueFilter::Open;
+            state.pull_filter = PullFilter::Open;
             state.runs_on_branch = false;
             state.review.clear();
         }
@@ -776,7 +836,16 @@ impl RootView {
         if clear_issue_focus && self.focus == Focus::IssueSearch {
             self.focus_composer();
         }
-        let Some(source) = source.filter(|_| tab.is_some() || header) else {
+        if self.github.compose.as_ref().and_then(Compose::pull_number).is_some_and(|number| {
+            self.github.compose_selection != self.selection_revision
+                || tab != Some(PanelTab::Pull) || self.github.detail != Some(Query::Pull(number))
+        }) {
+            self.clear_github_compose();
+        }
+        if std::mem::take(&mut self.github.submit) {
+            self.submit_compose(cx);
+        }
+        let Some(source) = source.filter(|_| tab.is_some() || header || hash_mention) else {
             return;
         };
         let state = &mut self.github;
@@ -806,6 +875,8 @@ impl RootView {
                         if state.repo().map(RepoKey::from)
                             != result.as_ref().ok().map(RepoKey::from)
                         {
+                            state.clear_compose();
+                            state.pull_filter = PullFilter::Open;
                             state.detail = None;
                             state.job_log = None;
                             state.shown = None;
@@ -839,6 +910,17 @@ impl RootView {
             }
             if let Some(job_log) = job_log {
                 self.fetch_github(&repo, job_log, now, force, cx);
+            }
+        }
+        if hash_mention {
+            for (filter, _) in PULL_FILTERS {
+                let pulls = Query::Pulls(filter);
+                let stale = self.github.cached(&pulls).map_or(filter == PullFilter::Open, |cache| {
+                    cache.refresh.started.is_none()
+                });
+                if stale {
+                    self.fetch_github(&repo, pulls, now, false, cx);
+                }
             }
         }
         let watching = self.github.auto_merge_watching(&RepoKey::from(&repo));
@@ -987,8 +1069,7 @@ impl RootView {
     pub(super) fn show_github_detail(&mut self, detail: Query, cx: &mut Context<Self>) {
         self.focus_composer();
         self.github.job_log = None;
-        self.github.compose = None;
-        self.github.drafts.remove("compose");
+        self.github.clear_compose();
         self.github.detail = Some(detail.clone());
         if let Some(repo) = self.github.repo().cloned() {
             self.fetch_github(&repo, detail, cx.background_executor().now(), true, cx);
@@ -1140,7 +1221,9 @@ impl RootView {
     }
 
     fn submit_pr_form(&mut self, cx: &mut Context<Self>) {
-        let Some(project) = self.github.repo().map(|repo| repo.project.clone()) else { return };
+        let Some(repo) = self.github.repo().cloned() else { return };
+        let key = RepoKey::from(&repo);
+        let project = repo.project;
         let title = self.github.draft("pr-title").to_owned();
         let body = self.github.draft("pr-body").to_owned();
         let options = hisyocode_core::pr_open::CreateOptions {
@@ -1149,7 +1232,8 @@ impl RootView {
         };
         self.run_github(
             move || hisyocode_core::pr_open::create_in(&project, &title, &body, &options),
-            |root, text| {
+            move |root, text| {
+                root.github.invalidate_pulls(&key, None);
                 for key in ["pr-title", "pr-body"] {
                     root.github.drafts.remove(key);
                 }
@@ -1299,9 +1383,17 @@ impl RootView {
             .collect()
     }
 
+    fn clear_github_compose(&mut self) {
+        if self.focus == Focus::GithubDraft && self.github.editing == Some("compose") {
+            self.focus_composer();
+        }
+        self.github.clear_compose();
+    }
+
     fn begin_compose(&mut self, compose: Compose, window: &mut gpui::Window, cx: &mut Context<Self>) {
+        self.github.clear_compose();
         self.github.compose = Some(compose);
-        self.github.drafts.remove("compose");
+        self.github.compose_selection = self.selection_revision;
         self.focus_github_draft("compose");
         self.ensure_focus(cx).focus(window);
         cx.notify();
@@ -1309,8 +1401,7 @@ impl RootView {
 
     fn finish_github_edit(&mut self, sent: Option<Compose>, note: &str) {
         if sent.is_some() && self.github.compose == sent {
-            self.github.compose = None;
-            self.github.drafts.remove("compose");
+            self.github.clear_compose();
         }
         self.github.refresh_now = true;
         self.focus_composer();
@@ -1320,6 +1411,10 @@ impl RootView {
     fn submit_compose(&mut self, cx: &mut Context<Self>) {
         let Some(compose) = self.github.compose.clone() else { return };
         let Some(repo) = self.github.repo().cloned() else { return };
+        if let Some(number) = compose.pull_number() {
+            self.submit_pull_edit(repo, number, compose, cx);
+            return;
+        }
         let text = self.github.draft("compose").trim().to_owned();
         let sent = Some(compose.clone());
         let (number, edit, note) = match compose {
@@ -1332,12 +1427,64 @@ impl RootView {
                 let (add, remove) = github::split_changes(&text);
                 (number, github::IssueEdit::Assignees { add, remove }, "担当を変更しました")
             }
+            Compose::PullReviewers(_) | Compose::PullLabels(_) => unreachable!(),
         };
         self.run_github(
             move || github::edit_issue(&repo, number, &edit),
             move |root, ()| root.finish_github_edit(sent, note),
             cx,
         );
+    }
+
+    fn submit_pull_edit(&mut self, repo: Repository, number: u64, compose: Compose, cx: &mut Context<Self>) {
+        let text = self.github.draft("compose").to_owned();
+        let (add, remove) = github::split_changes(&text);
+        let (edit, note) = match compose {
+            Compose::PullReviewers(_) => (
+                github::PullEdit { add_reviewers: add, remove_reviewers: remove, ..Default::default() },
+                "レビュアーを更新しました",
+            ),
+            Compose::PullLabels(_) => (
+                github::PullEdit { add_labels: add, remove_labels: remove, ..Default::default() },
+                "ラベルを更新しました",
+            ),
+            _ => unreachable!(),
+        };
+        let key = RepoKey::from(&repo);
+        let revision = self.github_compose_revision();
+        cx.spawn(async move |view, cx| {
+            let result = cx.background_executor().spawn(async move { github::edit_pull(&repo, number, &edit) }).await;
+            let _ = view.update(cx, |root, cx| {
+                root.finish_pull_edit((key, number), revision, &text, note, result);
+                cx.notify();
+            });
+        }).detach();
+    }
+
+    fn github_compose_revision(&self) -> (u64, usize, usize) {
+        (self.selection_revision, self.github.generation, self.github.compose_revision)
+    }
+
+    fn finish_pull_edit(
+        &mut self, (key, number): PullKey, revision: (u64, usize, usize), text: &str, note: &str, result: Result<(), String>,
+    ) {
+        let active = self.github_compose_revision() == revision
+            && self.github.detail == Some(Query::Pull(number))
+            && self.panel_tab() == Some(PanelTab::Pull)
+            && self.github.repo().is_some_and(|repo| RepoKey::from(repo) == key);
+        match result {
+            Ok(()) => {
+                self.github.invalidate_pulls(&key, Some(number));
+                if active {
+                    self.last_error = None;
+                    if self.github.draft("compose") == text {
+                        self.clear_github_compose();
+                    }
+                    self.fill.note(note);
+                }
+            }
+            Err(error) => self.last_error = Some(error)
+        }
     }
 
     fn set_issue_state(&mut self, number: u64, close: bool, cx: &mut Context<Self>) {
@@ -1354,44 +1501,21 @@ impl RootView {
     /// 入力欄と送信ボタン。詳細画面の下に置く。
     fn render_compose(&self, theme: Theme, cx: &mut Context<Self>) -> Option<Div> {
         let compose = self.github.compose.as_ref()?;
-        let focused = self.focus == Focus::GithubDraft && self.github.editing == Some("compose");
+        if compose.pull_number().is_some() != matches!(self.github.detail, Some(Query::Pull(_))) {
+            return None;
+        }
         Some(
             div()
                 .flex()
                 .items_center()
                 .gap(theme::SP_1_5)
-                .child(
-                    ui::input_shell("github-compose-field", focused, false, theme)
-                        .flex()
-                        .items_center()
-                        .flex_1()
-                        .min_w_0()
-                        .h(theme::CONTROL_H)
-                        .px(theme::SP_2)
-                        .child(
-                            input_field(
-                                &self.text_input,
-                                InputField::GithubDraft("compose"),
-                                self.github.draft("compose"),
-                                compose.hint(),
-                                cx,
-                            )
-                            .flex_1()
-                            .min_w_0(),
-                        )
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|root, _: &MouseDownEvent, window, cx| {
-                                root.focus_github_draft("compose");
-                                root.ensure_focus(cx).focus(window);
-                                cx.notify();
-                            }),
-                        ),
-                )
+                .child(div().flex_1().min_w_0().child(
+                    self.draft_field("github-compose-field", "compose", compose.hint(), theme, cx),
+                ))
                 .child(
                     ui::compact_button(
                         "github-compose-submit",
-                        "送信",
+                        if compose.pull_number().is_some() { "保存" } else { "送信" },
                         ButtonVariant::Secondary,
                         false,
                         true,
@@ -1439,6 +1563,27 @@ impl RootView {
         self.set_fresh_folder(project.cwd.to_string_lossy().into_owned());
         self.new_thread.workspace = workspace;
         self.composer.set_draft(draft);
+        Ok(())
+    }
+
+    fn start_pull_thread(&mut self, project: ProjectDirectory, draft: String, cx: &mut Context<Self>) {
+        let selection = self.selection_revision;
+        self.run_github(
+            move || github::main_checkout(&project),
+            move |root, project| {
+                if root.selection_revision == selection {
+                    root.last_error = root.open_pull_draft(&project, draft).err();
+                }
+            },
+            cx,
+        );
+    }
+
+    fn open_pull_draft(&mut self, project: &ProjectDirectory, draft: String) -> Result<(), String> {
+        self.github_draft(project, draft)?;
+        self.new_thread.worktree = Some(false);
+        self.new_thread.worktree_base = None;
+        self.new_thread.worktree_branch = None;
         Ok(())
     }
 
@@ -1530,13 +1675,7 @@ impl RootView {
         self.queue_remote(move || {
             hisyocode_core::pr_open::merge_number(&cwd, number, method, &head, strip_ai)?;
             Ok(Box::new(move |root| {
-                if let Some(cache) = root.github.cache.get_mut(&RepoKey::from(&repo)) {
-                    for query in [Query::Pulls, Query::Pull(number)] {
-                        if let Some(cached) = cache.get_mut(&query) {
-                            cached.refresh.started = None;
-                        }
-                    }
-                }
+                root.github.invalidate_pulls(&RepoKey::from(&repo), Some(number));
                 root.fill.note("マージしました");
                 Ok(())
             }))
@@ -1588,13 +1727,7 @@ impl RootView {
                     root.github.auto_merge_tracked.remove(&job_key);
                     root.fill.note("自動マージを解除しました");
                 }
-                if let Some(cache) = root.github.cache.get_mut(&job_key.0) {
-                    for (query, cached) in cache {
-                        if matches!(query, Query::Pulls | Query::BranchPull(_)) || *query == Query::Pull(number) {
-                            cached.refresh.started = None;
-                        }
-                    }
-                }
+                root.github.invalidate_pulls(&job_key.0, Some(number));
                 root.github.refresh_now = true;
                 Ok(())
             }))
@@ -1779,8 +1912,7 @@ impl RootView {
                         )
                         .on_click(cx.listener(
                             |root, _: &ClickEvent, _, cx| {
-                                root.github.compose = None;
-                                root.github.drafts.remove("compose");
+                                root.clear_github_compose();
                                 if root.github.job_log.take().is_none() {
                                     root.github.detail = None;
                                 }
@@ -1938,8 +2070,11 @@ impl RootView {
         if detail.is_none() {
             match tab {
                 PanelTab::Issue => panel = panel.child(self.render_issue_filters(theme, cx)),
-                PanelTab::Pull if repo.host == GitHost::GitHub && repo.branch.is_some() => {
-                    panel = panel.child(self.render_pr_form(theme, cx))
+                PanelTab::Pull if repo.host == GitHost::GitHub => {
+                    panel = panel.child(self.render_pull_filters(theme, cx));
+                    if repo.branch.is_some() {
+                        panel = panel.child(self.render_pr_form(theme, cx));
+                    }
                 }
                 PanelTab::Actions if repo.branch.is_some() => {
                     panel = panel.child(self.render_run_filters(theme, cx))
@@ -2028,6 +2163,20 @@ impl RootView {
             }
         }
         controls.child(bar)
+    }
+
+    fn render_pull_filters(&self, theme: Theme, cx: &mut Context<Self>) -> Div {
+        let filters = ui::segment_control("github-pull-filters", theme);
+        div().px(theme::SP_3).py(theme::SP_2).flex_shrink_0().child(filters.row(
+            PULL_FILTERS.map(|(filter, label)| {
+                filters.item(label, label, self.github.pull_filter == filter, true)
+                    .debug_selector(move || format!("github-pull-filter-{filter:?}"))
+                    .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                        root.github.pull_filter = filter;
+                        cx.notify();
+                    }))
+            }),
+        ).max_w_full())
     }
 
     fn render_issue_filters(&self, theme: Theme, cx: &mut Context<Self>) -> Div {
@@ -2189,10 +2338,7 @@ impl RootView {
                 theme,
             ),
             Data::Pulls(pulls) => {
-                let pinned = self.github.branch_pr().or_else(|| {
-                    let branch = repo.branch.as_deref()?;
-                    pulls.iter().find(|pr| pr.is_branch(branch))
-                });
+                let pinned = self.github.pinned_pull(repo, pulls);
                 let mut rows = Vec::new();
                 if let Some(pr) = pinned {
                     rows.push(pull_row(repo, pr, true, 0, self.sidebar.now_ms, theme, cx));
@@ -2540,6 +2686,22 @@ impl RootView {
                                     root.generate_guide(number, title.clone(), body.clone(), cx);
                                 }))
                             })
+                            .child({
+                                let project = repo.project.clone();
+                                let draft = pull_thread_draft(repo, detail);
+                                icon_label_button(
+                                    "github-pr-thread",
+                                    "この PR で新規スレッド",
+                                    Icon::MessageSquare,
+                                    ButtonVariant::Secondary,
+                                    None,
+                                    theme,
+                                )
+                                .debug_selector(|| "github-pr-thread".into())
+                                .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                                    root.start_pull_thread(project.clone(), draft.clone(), cx);
+                                }))
+                            })
                             .when(!(worktree_repo.host == GitHost::Bitbucket && fork), |row| row.child({
                                 let worktree = worktree_repo.clone();
                                 let draft = worktree_draft.clone();
@@ -2558,6 +2720,18 @@ impl RootView {
                                     root.start_worktree_thread(project, move || github::worktree_start(&repo, &source), draft.clone(), cx);
                                 }))
                             }))
+                            .when(is_github, |bar| {
+                                bar.children([
+                                    ("github-pr-reviewers", "レビュアー", Compose::PullReviewers(number)),
+                                    ("github-pr-labels", "ラベル", Compose::PullLabels(number)),
+                                ].map(|(id, label, compose)| {
+                                    ui::compact_button(id, label, ButtonVariant::Secondary, false, true, theme)
+                                        .debug_selector(move || id.into())
+                                        .on_click(cx.listener(move |root, _: &ClickEvent, window, cx| {
+                                            root.begin_compose(compose.clone(), window, cx);
+                                        }))
+                                }))
+                            })
                             .child({
                                 let link = pull_link(pr);
                                 let linked = thread_links.iter().any(|item| item.url == link.url);
@@ -2575,6 +2749,7 @@ impl RootView {
                             })
                             .child(browser(pr_item, theme, cx)),
                     )
+                    .children(self.render_compose(theme, cx))
                     .children(self.render_pull_fix_actions(fix_key.clone(), detail, theme, cx))
                     .children(self.render_auto_merge(repo, detail, theme, cx))
                     .children(self.render_guide(number, theme, cx))
@@ -2794,6 +2969,18 @@ fn link_state(state: &str) -> hisyocode_core::prlink::PrState {
         "closed" => PrState::Closed,
         _ => PrState::Open,
     }
+}
+
+fn pull_thread_draft(repo: &Repository, detail: &github::PullDetail) -> String {
+    let pr = &detail.pull;
+    let reference = pull_reference(repo, pr.number);
+    let kind = if repo.host == GitHost::GitLab { "MR" } else { "PR" };
+    let mut body = detail.body.trim().chars();
+    let mut excerpt: String = body.by_ref().take(1200).collect();
+    if body.next().is_some() {
+        excerpt.push('…');
+    }
+    format!("{kind} {reference} {}\n{}\nブランチ: {}\n\n{excerpt}", pr.title, pr.url, pr.head_ref_name)
 }
 
 fn pull_link(pr: &Pull) -> hisyocode_core::prlink::PrLink {
@@ -4625,6 +4812,15 @@ fn comment_card(
 
 #[cfg(test)]
 impl RootView {
+    pub(crate) fn seed_test_pulls(&mut self, pulls: Vec<Pull>, now: Instant) {
+        let key = RepoKey::from(self.github.repo().unwrap());
+        self.github.cache.entry(key).or_default().insert(Query::Pulls(PullFilter::Open), Cached {
+            data: Some(Data::Pulls(pulls)),
+            refresh: Refresh { started: Some(now), busy: false },
+            ..Default::default()
+        });
+    }
+
     pub(crate) fn seed_test_issue(&mut self, slug: &str, issue: github::Issue, now: Instant) {
         let project = self.github_project().unwrap();
         let repo = Repository {
@@ -4696,12 +4892,178 @@ mod tests {
         root.github.discovery.busy = true;
         let number = detail.pull.number;
         let cache = root.github.cache.entry(RepoKey::from(&repo)).or_default();
-        for (query, data) in [(Query::Pull(number), Some(Data::Pull(detail))), (Query::Pulls, None), (Query::BranchPull("main".into()), None)] {
+        for (query, data) in [(Query::Pull(number), Some(Data::Pull(detail))), (Query::Pulls(PullFilter::Open), None), (Query::BranchPull("main".into()), None)] {
             cache.insert(query, Cached { data, refresh: Refresh { busy: true, ..Default::default() }, ..Default::default() });
         }
         root.show_panel_tab(PanelTab::Pull);
         root.github.detail = Some(Query::Pull(number));
         repo
+    }
+
+    fn pull_panel_test_root(cwd: &std::path::Path) -> RootView {
+        let mut session = super::super::tests::session("pull-thread", "PR", hisyocode_core::session::TurnStatus::Completed);
+        session.cwd = Some(cwd.to_owned());
+        let mut root = RootView::with_sessions(vec![session]);
+        root.list.select(0);
+        root
+    }
+
+    #[gpui::test]
+    fn github_pull_filter_switches_lists_without_leaking_the_branch_pr(cx: &mut gpui::TestAppContext) {
+        let cwd = tempfile::tempdir().unwrap();
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = pull_panel_test_root(cwd.path());
+            let repo = seed_ci_fix_panel(&mut root, ci_fix_detail());
+            root.github.detail = None;
+            let cache = root.github.cache.get_mut(&RepoKey::from(&repo)).unwrap();
+            let cached_pull = |number: u64, branch: &str| {
+                let mut pr = ci_fix_detail().pull;
+                pr.number = number;
+                pr.head_ref_name = branch.into();
+                Cached {
+                    refresh: Refresh { busy: true, ..Default::default() },
+                    data: Some(Data::Pulls(vec![pr])),
+                    ..Default::default()
+                }
+            };
+            cache.insert(Query::BranchPull("main".into()), cached_pull(42, "main"));
+            for (index, (filter, _)) in PULL_FILTERS.into_iter().enumerate() {
+                cache.insert(Query::Pulls(filter), cached_pull(50 + index as u64, "topic"));
+            }
+            root
+        });
+        cx.simulate_resize(gpui::size(px(1600.), px(1350.)));
+        let draw = |cx: &mut gpui::VisualTestContext| cx.update(crate::ui_diagnostics::draw_for_bounds);
+        draw(cx);
+        for (filter, selector, row) in [
+            (PullFilter::Open, "github-pull-filter-Open", "github-pr-50"),
+            (PullFilter::ReviewRequested, "github-pull-filter-ReviewRequested", "github-pr-51"),
+            (PullFilter::Mine, "github-pull-filter-Mine", "github-pr-52"),
+            (PullFilter::Open, "github-pull-filter-Open", "github-pr-50"),
+        ] {
+            let button = cx.debug_bounds(selector).expect(selector).center();
+            cx.simulate_click(button, gpui::Modifiers::default());
+            draw(cx);
+            view.read_with(cx, |root, _| {
+                let query = root.github.list_query(PanelTab::Pull);
+                assert_eq!(query, Query::Pulls(filter));
+                assert_eq!(root.github.shown.as_ref(), Some(&query));
+                let Some(Data::Pulls(pulls)) = root.github.cached(&query).unwrap().data.as_ref() else {
+                    panic!("missing pull list");
+                };
+                let pinned = root.github.pinned_pull(root.github.repo().unwrap(), pulls);
+                assert_eq!(pinned.map(|pr| pr.number), (filter == PullFilter::Open).then_some(42));
+            });
+            assert!(cx.debug_bounds(row).is_some(), "{row}");
+        }
+    }
+
+    #[gpui::test]
+    fn github_pull_thread_opens_main_checkout_with_excerpt(cx: &mut gpui::TestAppContext) {
+        let cwd = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git").current_dir(cwd.path()).args(args).output().unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            output.stdout
+        };
+        git(&["init", "-qb", "main"]);
+        git(&["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-q", "--allow-empty", "-m", "initial"]);
+        git(&["worktree", "add", "-qb", "topic", "linked"]);
+        let linked = cwd.path().join("linked");
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = pull_panel_test_root(&linked);
+            let mut detail = ci_fix_detail();
+            detail.pull.head_ref_name = "topic".into();
+            detail.body = format!("{}末尾", "あ".repeat(1200));
+            seed_ci_fix_panel(&mut root, detail);
+            root
+        });
+        cx.simulate_resize(gpui::size(px(1600.), px(1350.)));
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        let button = cx.debug_bounds("github-pr-thread").unwrap().center();
+        cx.simulate_click(button, gpui::Modifiers::default());
+        cx.run_until_parked();
+        view.read_with(cx, |root, _| {
+            assert!(root.last_error.is_none(), "{:?}", root.last_error);
+            assert!(root.new_thread.open);
+            assert_eq!(std::fs::canonicalize(&root.new_thread.cwd).unwrap(), std::fs::canonicalize(cwd.path()).unwrap());
+            assert_eq!(root.new_thread.worktree, Some(false));
+            assert!(root.composer.draft.starts_with("PR #42 CI を直す\nhttps://github.com/example/project/pull/42\nブランチ: topic\n\n"));
+            assert!(root.composer.draft.ends_with(&format!("{}…", "あ".repeat(1200))));
+        });
+        let worktrees = git(&["worktree", "list", "--porcelain"]);
+        assert_eq!(String::from_utf8_lossy(&worktrees).lines().filter(|line| line.starts_with("worktree ")).count(), 2);
+    }
+
+    #[gpui::test]
+    fn github_pull_edit_keeps_cache_and_protects_a_newer_form(cx: &mut gpui::TestAppContext) {
+        let cwd = tempfile::tempdir().unwrap();
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            let mut root = pull_panel_test_root(cwd.path());
+            let repo = seed_ci_fix_panel(&mut root, ci_fix_detail());
+            let now = cx.background_executor().now();
+            let cache = root.github.cache.get_mut(&RepoKey::from(&repo)).unwrap();
+            cache.get_mut(&Query::Pull(42)).unwrap().refresh.started = Some(now);
+            for (filter, _) in PULL_FILTERS {
+                cache.insert(Query::Pulls(filter), Cached {
+                    refresh: Refresh { started: Some(now), busy: true },
+                    data: Some(Data::Pulls(vec![ci_fix_detail().pull])),
+                    ..Default::default()
+                });
+            }
+            root
+        });
+        cx.simulate_resize(gpui::size(px(1600.), px(1350.)));
+        let click = |cx: &mut gpui::VisualTestContext, selector| {
+            cx.update(crate::ui_diagnostics::draw_for_bounds);
+            let button = cx.debug_bounds(selector).expect(selector).center();
+            cx.simulate_click(button, gpui::Modifiers::default());
+            cx.run_until_parked();
+        };
+        click(cx, "github-pr-reviewers");
+        cx.simulate_input("alice, -bob");
+        let reviewer_revision = view.read_with(cx, |root, _| {
+            assert_eq!(root.github.compose, Some(Compose::PullReviewers(42)));
+            assert_eq!(root.github.draft("compose"), "alice, -bob");
+            root.github_compose_revision()
+        });
+        click(cx, "github-pr-labels");
+        cx.simulate_input("bug, -old");
+        view.update(cx, |root, cx| {
+            let key = (RepoKey::from(root.github.repo().unwrap()), 42);
+            root.finish_pull_edit(key.clone(), reviewer_revision, "alice, -bob", "レビュアーを更新しました", Ok(()));
+            assert_eq!(root.github.compose, Some(Compose::PullLabels(42)));
+            assert_eq!(root.github.draft("compose"), "bug, -old");
+            for query in PULL_FILTERS.map(|(filter, _)| Query::Pulls(filter)).into_iter().chain([Query::Pull(42)]) {
+                let cached = root.github.cached(&query).unwrap();
+                assert!(cached.refresh.started.is_none());
+                assert!(cached.data.is_some());
+            }
+            let revision = root.github_compose_revision();
+            root.finish_pull_edit(key.clone(), revision, "bug, -old", "ラベルを更新しました", Err("保存できませんでした".into()));
+            assert_eq!(root.last_error.as_deref(), Some("保存できませんでした"));
+            assert_eq!(root.github.draft("compose"), "bug, -old");
+            root.finish_pull_edit(key, revision, "bug, -old", "ラベルを更新しました", Ok(()));
+            assert!(root.last_error.is_none());
+            assert_eq!(root.fill.status.as_deref(), Some("ラベルを更新しました"));
+            assert_eq!(root.focus, Focus::Composer);
+            assert!(root.github.compose.is_none());
+            root.github.compose = Some(Compose::PullReviewers(42));
+            root.github.set_draft("compose", "lucy".into());
+            let stale_revision = root.github_compose_revision();
+            root.show_github_detail(Query::PullDiff(42), cx);
+            root.github.compose = Some(Compose::PullLabels(43));
+            root.github.set_draft("compose", "new screen draft".into());
+            root.finish_pull_edit((RepoKey::from(root.github.repo().unwrap()), 42), stale_revision, "lucy", "更新しました", Err("画面移動後の保存失敗".into()));
+            assert_eq!(root.last_error.as_deref(), Some("画面移動後の保存失敗"));
+            assert_eq!(root.github.draft("compose"), "new screen draft");
+            root.github.clear_compose();
+            root.github.compose = Some(Compose::PullLabels(42));
+            root.github.set_draft("compose", "ready".into());
+            root.reset_github_fix_owner();
+            assert!(root.github.compose.is_none());
+            assert!(root.github.draft("compose").is_empty());
+        });
     }
 
     #[gpui::test]
@@ -5252,7 +5614,7 @@ mod tests {
                 },
             );
             cache.insert(
-                Query::Pulls,
+                Query::Pulls(PullFilter::Open),
                 Cached {
                     refresh: Refresh {
                         busy: true,
@@ -5392,7 +5754,7 @@ mod tests {
             }
             root.show_panel_tab(PanelTab::Pull);
             root.github.tab = Some(PanelTab::Pull);
-            root.github.shown = Some(Query::Pulls);
+            root.github.shown = Some(Query::Pulls(PullFilter::Open));
             cx.notify();
         });
         draw(cx);
