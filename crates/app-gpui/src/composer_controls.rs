@@ -44,6 +44,7 @@ pub(super) struct FreshThread {
     pub(super) account_profile: Option<String>,
     provider_accounts: BTreeMap<String, Option<String>>,
     pub(super) open: bool,
+    pub(super) plan_mode: bool,
     pub(super) cwd: String,
     pub(super) workspace: Option<u64>,
     pub(super) provider: Option<ProviderId>,
@@ -865,6 +866,7 @@ impl RootView {
     /// スレッドに送るときのオプション。承認方法はスレッドに保存した値を使う。
     pub(super) fn thread_turn_options(&self, key: &ThreadKey) -> TurnOptions {
         let mut options = self.turn_options.get(key).cloned().unwrap_or_default();
+        options.plan_mode = self.plan_mode_for_thread(key).or(options.plan_mode);
         if let Some(meta) = self.sidebar.store.threads.get(key) {
             if !self.turn_options.contains_key(key) {
                 options.model = meta.model_override.clone();
@@ -2414,6 +2416,7 @@ impl RootView {
             (None, self.composer.prompt_text(), self.composer_images()?)
         };
         let ultracode = self.fresh_ultracode();
+        let planning = self.new_thread.plan_mode;
         if let Some(remote) = self.fresh_remote() {
             let draft = self.composer.draft.clone();
             let attachments = self.composer.attachments.clone();
@@ -2421,11 +2424,13 @@ impl RootView {
             let remote_id = remote.remote.id.clone();
             self.queue_remote(move || {
                 let thread = agent.start(&provider, params.clone())?;
-                let options = TurnOptions { ultracode, service_tier: params.service_tier, ..TurnOptions::default() };
+                let options = TurnOptions { ultracode, service_tier: params.service_tier,
+                    plan_mode: planning.then_some(true), ..TurnOptions::default() };
                 let sent = LivePanel::send_input_with_options(&agent, &thread, &text, &images, &options);
                 Ok(Box::new(move |root| {
                     root.fresh_starting = false;
                     let key = ThreadKey(format!("@{remote_id}:{}", thread.0));
+                    let plan_result = if planning { root.inherit_fresh_plan_mode(&key) } else { Ok(()) };
                     root.save_thread_permission(key.clone(), params.permission_mode);
                     if let Some(effort) = params.effort.as_ref() {
                         root.save_thread_model_effort(key.clone(), None, Some(effort.clone()));
@@ -2453,7 +2458,7 @@ impl RootView {
                     } else if sent.is_ok() {
                         root.discard_sent_fresh_draft(&PromptStash { draft, attachments });
                     }
-                    sent.and(workspace_result)
+                    sent.and(workspace_result).and(plan_result)
                 }))
             })?;
             self.fresh_starting = true;
@@ -2484,6 +2489,7 @@ impl RootView {
         let mut preview = hisyocode_core::event_replay::session_from_events(&id.0, Some(&meta), &[]);
         preview.started_at = Some(self.sidebar.now_ms);
         let key = ThreadKey::of(&preview);
+        if planning { self.inherit_fresh_plan_mode(&key)?; }
         if let Some(speed) = params.service_tier { self.save_thread_speed(key.clone(), speed); }
         if let Some(on) = ultracode {
             self.save_thread_ultracode(key.clone(), on);
@@ -2545,6 +2551,7 @@ impl RootView {
             send_id: self.track_pending_send(&key, pending),
             service_tier: request.params.service_tier,
             ultracode: self.thread_turn_options(&key).ultracode,
+            plan_mode: self.plan_mode_for_thread(&key),
             ..TurnOptions::default()
         };
         let client = self.live.client();

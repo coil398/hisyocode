@@ -135,6 +135,8 @@ struct LiveState {
     unknown: AtomicU64,
     stopped: bool,
     permission_mode: Option<PermissionMode>,
+    base_permission: PermissionMode,
+    plan_mode: bool,
     /// `item/started` の fileChange の `changes`。承認の依頼が項目の ID で引く。
     file_changes: HashMap<String, Value>,
 }
@@ -323,7 +325,10 @@ impl Live for CodexLive {
 
     fn steer_prompt(&self, parts: &[PromptPart]) -> Result<(), AgentError> {
         let (thread_id, turn_id) = self.ids_for_turn()?;
-        let params = turn_steer_params(&thread_id, &turn_id, parts, &self.location)?;
+        let mut params = turn_steer_params(&thread_id, &turn_id, parts, &self.location)?;
+        if lock(&self.state).plan_mode {
+            wrap_plan_input(&mut params);
+        }
         match self.rpc.request_until_closed("turn/steer", params) {
             Ok(_) => Ok(()),
             Err(RpcError::Remote { code: -32601, .. }) => Err(AgentError::Unsupported { op: "steer".into() }),
@@ -454,8 +459,24 @@ impl CodexLive {
         }
         let model = options.model.clone().unwrap_or_else(|| lock(&self.current_model).clone());
         self.tier_catalog.apply(&self.rpc, &mut params, Some(&model), options.service_tier);
-        let mode = options.permission_mode.clone().or_else(|| lock(&self.state).permission_mode.clone());
-        if let Some(mode) = mode {
+        let (planning, mode) = {
+            let mut state = lock(&self.state);
+            let was_plan = state.plan_mode;
+            if was_plan || options.plan_mode == Some(true) {
+                if let Some(mode) = &options.permission_mode {
+                    state.permission_mode = Some(mode.clone());
+                }
+            }
+            if let Some(planning) = options.plan_mode {
+                state.plan_mode = planning;
+            }
+            let mode = options.permission_mode.clone().or_else(|| state.permission_mode.clone())
+                .or_else(|| (was_plan && !state.plan_mode).then(|| state.base_permission.clone()));
+            (state.plan_mode, mode)
+        };
+        if planning {
+            apply_plan_turn(&mut params);
+        } else if let Some(mode) = mode {
             apply_turn_permission(&mut params, &mode);
         }
         self.rpc.request_until_closed("turn/start", params).map_err(map_rpc)?;
@@ -616,7 +637,7 @@ fn start_live(
         stopped: false,
         // Overrides are only needed after a change. The first turn inherits the
         // thread configuration, including its additional writable roots.
-        permission_mode: None,
+        permission_mode: None, base_permission: params.permission_mode.clone(), plan_mode: false,
         file_changes: HashMap::new(),
     }));
 
@@ -752,6 +773,21 @@ fn thread_open_params(params: &StartParams, cwd: &str) -> (&'static str, Value) 
         return ("thread/fork", body);
     }
     ("thread/start", body)
+}
+
+fn apply_plan_turn(params: &mut Value) {
+    apply_turn_permission(params, &PermissionMode::Supervised);
+    wrap_plan_input(params);
+}
+
+fn wrap_plan_input(params: &mut Value) {
+    if let Some(input) = params["input"].as_array_mut() {
+        if let Some(text) = input.iter_mut().find(|part| part["type"] == "text") {
+            text["text"] = json!(crate::plan_doc::wrap_planning_prompt(text["text"].as_str().unwrap_or_default()));
+        } else {
+            input.insert(0, json!({"type": "text", "text": crate::plan_doc::wrap_planning_prompt("")}));
+        }
+    }
 }
 
 fn apply_turn_permission(params: &mut Value, mode: &PermissionMode) {
@@ -1281,7 +1317,10 @@ fn item_result(typ: &str, item: &Value) -> (Option<i32>, Option<ItemOutcome>) {
 
 fn item_kind_text(typ: &str, item: &Value) -> (ItemKind, String) {
     match typ {
-        "userMessage" => (ItemKind::UserMessage, join_user_content(item.get("content"))),
+        "userMessage" => (
+            ItemKind::UserMessage,
+            crate::plan_doc::strip_planning_prompt(&join_user_content(item.get("content"))),
+        ),
         "agentMessage" => (
             ItemKind::AgentMessage,
             item.get("text").and_then(Value::as_str).unwrap_or("").into(),
@@ -2052,6 +2091,83 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn codex_plan_prefix_is_removed_from_live_user_messages() {
+        let original = "  計画してください\n\n- 条件\n";
+        for text in [crate::plan_doc::wrap_planning_prompt(original), original.to_owned()] {
+            let item = json!({"id": "user-1", "type": "userMessage", "content": [
+                {"type": "text", "text": text}
+            ]});
+            assert!(matches!(map_item(&item, ItemPhase::Completed),
+                Mapped::Event(AgentEvent::Item { kind: ItemKind::UserMessage, text, .. })
+                    if text == original));
+        }
+    }
+
+    #[test]
+    fn codex_plan_turns_are_read_only_until_explicitly_disabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("plan-wire.jsonl");
+        let script = r#"
+import json, sys
+with open(sys.argv[1], "w") as log:
+    for line in sys.stdin:
+        request = json.loads(line)
+        log.write(line); log.flush()
+        print(json.dumps({"id": request["id"], "result": {}}), flush=True)
+"#;
+        let spec = super::super::location::LaunchSpec {
+            program: "python3".into(),
+            args: vec!["-u".into(), "-c".into(), script.into(), log.to_string_lossy().into_owned()],
+            cwd: None, env: Vec::new(),
+        };
+        let (events, _rx) = mpsc::channel();
+        let live = CodexLive {
+            rpc: Arc::new(RpcClient::spawn(&spec, WireStyle::Lite).unwrap()),
+            state: Arc::new(Mutex::new(LiveState {
+                native_id: Some("thread-1".into()), current_turn: None, pending: HashMap::new(),
+                decisions: HashMap::new(), unknown: AtomicU64::new(0), stopped: false,
+                permission_mode: Some(PermissionMode::AutoReview), base_permission: PermissionMode::FullAccess,
+                plan_mode: false, file_changes: HashMap::new(),
+            })),
+            current_model: Mutex::new("gpt-test".into()), tier_catalog: TierCatalog::default(),
+            effort: None, location: Location::Native, events,
+        };
+        for (plan_mode, text) in [(Some(true), "plan this"), (None, "answer"), (Some(false), "work")] {
+            live.send_prompt_with_options(&[PromptPart::Text(text.into())], &super::super::TurnOptions {
+                plan_mode, ..Default::default()
+            }).unwrap();
+        }
+        lock(&live.state).permission_mode = None;
+        for (plan_mode, text) in [(Some(true), "plan again"), (Some(false), "work with startup permissions")] {
+            live.send_prompt_with_options(&[PromptPart::Text(text.into())], &super::super::TurnOptions {
+                plan_mode, ..Default::default()
+            }).unwrap();
+        }
+        live.stop().unwrap();
+        let requests: Vec<Value> = fs::read_to_string(log).unwrap().lines()
+            .map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert_eq!(requests.len(), 5);
+        for (row, text) in [&requests[0], &requests[1], &requests[3]].into_iter().zip(["plan this", "answer", "plan again"]) {
+            let params = &row["params"];
+            assert_eq!(params["input"][0]["text"], crate::plan_doc::wrap_planning_prompt(text));
+            assert_eq!(params["approvalPolicy"], "untrusted");
+            assert_eq!(params["sandboxPolicy"], json!({"type":"readOnly"}));
+            assert_eq!(params["approvalsReviewer"], "user");
+        }
+        let work = &requests[2]["params"];
+        assert_eq!(work["input"][0]["text"], "work");
+        assert_eq!(work["approvalPolicy"], "on-request");
+        assert_eq!(work["sandboxPolicy"], json!({"type":"workspaceWrite"}));
+        assert_eq!(work["approvalsReviewer"], "auto_review");
+        let work = &requests[4]["params"];
+        assert_eq!(work["input"][0]["text"], "work with startup permissions");
+        assert_eq!(work["approvalPolicy"], "never");
+        assert_eq!(work["sandboxPolicy"], json!({"type":"dangerFullAccess"}));
+        assert_eq!(work["approvalsReviewer"], "user");
+    }
+
     #[test]
     fn permission_mode_maps_to_schema_enums() {
         assert_eq!(
@@ -2705,7 +2821,7 @@ mod tests {
             state: Arc::new(Mutex::new(LiveState {
                 native_id: Some("thread-1".into()), current_turn: None, pending: HashMap::new(),
                 decisions: HashMap::new(), unknown: AtomicU64::new(0), stopped: false,
-                permission_mode: None, file_changes: HashMap::new(),
+                permission_mode: None, base_permission: PermissionMode::Supervised, plan_mode: false, file_changes: HashMap::new(),
             })),
             current_model: Mutex::new("gpt-test".into()), tier_catalog: TierCatalog::default(),
             effort: None, location: Location::Native, events: tx,
@@ -2751,7 +2867,7 @@ mod tests {
             decisions: HashMap::new(),
             unknown: AtomicU64::new(0),
             stopped: false,
-            permission_mode: None,
+            permission_mode: None, base_permission: PermissionMode::Supervised, plan_mode: false,
             file_changes: HashMap::new(),
         }));
         let pump_rpc = Arc::clone(&rpc);

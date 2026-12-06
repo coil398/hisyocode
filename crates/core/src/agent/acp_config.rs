@@ -42,10 +42,47 @@ impl SessionConfig {
             PermissionMode::Auto => (&["auto"], &["ask", "default", "supervised", "manual"]),
             PermissionMode::FullAccess => (&["bypass", "bypass-permissions", "full-access", "always-allow"], &["auto", "ask", "default", "supervised", "manual"]),
         };
-        let select = self.options.iter().find(|option| {
+        self.mode_request(session_id, primary, fallback)
+    }
+
+    pub(super) fn plan_mode_request(&self, session_id: &str) -> Option<OptionRequest> {
+        self.mode_request(session_id, &["plan"], &[])
+    }
+
+    pub(super) fn supports_plan_mode(&self) -> bool {
+        self.mode_option().is_some_and(|option| choices(option).any(|(id, _, _)| id == "plan"))
+            || array(&self.legacy_modes["availableModes"]).any(|mode| mode["id"] == "plan")
+    }
+
+    pub(super) fn is_in_plan_mode(&self) -> bool {
+        self.mode_option().is_some_and(|option| option["currentValue"] == "plan")
+            || self.legacy_modes["currentModeId"] == "plan"
+    }
+
+    pub(super) fn current_work_mode(&self, session_id: &str) -> Option<OptionRequest> {
+        if let Some(option) = self.mode_option() {
+            if let Some(value) = option["currentValue"].as_str().filter(|id| *id != "plan") {
+                return Some(OptionRequest {
+                    method: "session/set_config_option",
+                    params: json!({"sessionId": session_id, "configId": option["id"], "value": value}),
+                });
+            }
+        }
+        let value = self.legacy_modes["currentModeId"].as_str().filter(|id| *id != "plan")?;
+        Some(OptionRequest {
+            method: "session/set_mode",
+            params: json!({"sessionId": session_id, "modeId": value}),
+        })
+    }
+
+    fn mode_option(&self) -> Option<&Value> {
+        self.options.iter().find(|option| {
             option["type"] == "select" && option["category"] == "mode" && option["id"].is_string()
-        });
-        if let Some(option) = select {
+        })
+    }
+
+    fn mode_request(&self, session_id: &str, primary: &[&str], fallback: &[&str]) -> Option<OptionRequest> {
+        if let Some(option) = self.mode_option() {
             let ids: Vec<&str> = choices(option).map(|(id, _, _)| id).collect();
             if let Some(value) = pick_mode_id(&ids, primary, fallback) {
                 return (option["currentValue"] != value).then(|| OptionRequest {
@@ -192,6 +229,11 @@ impl SessionConfig {
 
     pub(super) fn apply(&mut self, request: &OptionRequest, response: &Value) {
         self.update(response);
+        if request.method == "session/set_config_option" && response["configOptions"].is_null() {
+            if let Some(option) = self.options.iter_mut().find(|option| option["id"] == request.params["configId"]) {
+                option["currentValue"] = request.params["value"].clone();
+            }
+        }
         if request.method == "session/set_model" && response["models"].is_null() {
             self.legacy_models["currentModelId"] = request.params["modelId"].clone();
         }
@@ -201,6 +243,7 @@ impl SessionConfig {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct OptionRequest {
     pub(super) method: &'static str,
     pub(super) params: Value,
@@ -345,6 +388,28 @@ mod tests {
             json!({"sessionId": "sess", "configId": "reasoning-budget", "value": "budget=300"})
         );
         assert!(config.request("sess", Selector::Effort, "high").is_err());
+    }
+
+    #[test]
+    fn plan_mode_detects_config_and_legacy_options() {
+        let mut config = SessionConfig::default();
+        assert!(!config.supports_plan_mode());
+        assert!(config.plan_mode_request("sess").is_none());
+
+        config.update(&json!({"modes": {"currentModeId":"default", "availableModes":[{"id":"default"}, {"id":"plan"}]}}));
+        let request = config.plan_mode_request("sess").unwrap();
+        assert_eq!(request.method, "session/set_mode");
+        assert_eq!(request.params, json!({"sessionId":"sess","modeId":"plan"}));
+        config.apply(&request, &json!({}));
+        assert!(config.supports_plan_mode());
+        assert!(config.plan_mode_request("sess").is_none());
+
+        config.update(&json!({"configOptions":[{"id":"mode","category":"mode","type":"select",
+            "currentValue":"default","options":[{"value":"default","name":"Default"},{"value":"plan","name":"Plan"}]
+        }]}));
+        let request = config.plan_mode_request("sess").unwrap();
+        assert_eq!(request.method, "session/set_config_option");
+        assert_eq!(request.params, json!({"sessionId":"sess","configId":"mode","value":"plan"}));
     }
 
     #[test]

@@ -215,8 +215,10 @@ impl RootView {
         let control_scale = window.rem_size() / crate::theme::text_rem_size(Default::default());
         let label = permission_label(provider.as_ref().map(ProviderId::as_str), &permission);
         let label_width = text_width(label, window) / control_scale + 38.;
+        let show_plan = !self.displaying_hermes();
+        let plan_width = if show_plan { text_width("計画", window) / control_scale + 38. } else { 0. };
         let permission_display = footer_permission_display(
-            (width - model_width) / control_scale - base_width,
+            (width - model_width) / control_scale - base_width - plan_width,
             label_width,
             !self.can_change_permission(),
         );
@@ -353,6 +355,14 @@ impl RootView {
                             },
                         )),
                     )
+                    .when(show_plan, |group| group.child(crate::ui::trigger_icon_button(
+                        "composer-plan-mode", Icon::ListOrdered, "計画モードを切り替え", self.plan_mode(), theme,
+                    ).w_auto().px(SP_2)
+                        .child(chip_label("計画"))
+                        .debug_selector(|| "composer-plan-mode".into())
+                        .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
+                            root.activate_from_button("plan.toggle", window, cx);
+                        }))))
                     .when(
                         matches!(
                             permission_display,

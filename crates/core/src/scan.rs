@@ -7193,6 +7193,7 @@ fn strip_wrapper(raw: &str) -> String {
     let mut t = raw.trim().to_string();
     for (open, close) in [
         ("<environment_context>", "</environment_context>"),
+        ("<hisyocode_plan_mode>", "</hisyocode_plan_mode>"),
         ("<skills_instructions>", "</skills_instructions>"),
         ("<permissions instructions>", "</permissions instructions>"),
         ("<permissions_instructions>", "</permissions_instructions>"),
@@ -9857,6 +9858,13 @@ mod tests {
         assert_eq!(urlencoding_decode("a%20b"), "a b");
         // user_query の閉じタグが先に来る壊れた入力でも落ちない
         let _ = strip_wrapper("</user_query>先に来る<user_query>中身");
+    }
+
+    #[test]
+    fn strip_wrapper_removes_plan_instructions_from_user_text() {
+        let user = "時計に秒を出して\nこの形式でお願いします";
+        assert_eq!(strip_wrapper(&crate::plan_doc::wrap_planning_prompt(user)), user);
+        assert!(strip_wrapper(&crate::plan_doc::wrap_planning_prompt("")).is_empty());
     }
 
     #[test]

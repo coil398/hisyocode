@@ -189,7 +189,11 @@ impl RootView {
             let job = ThreadJob::spawn("agent.resume.work", move || {
                 let thread = crate::live::LivePanel::resume_session_in(client.as_ref(), &home, &session, &options, permission)?;
                 crate::live::LivePanel::send_existing_input(
-                    client.as_ref(), &thread, RESUME_PROMPT, &[], &TurnOptions::default(), None, Some((&home, &folders)),
+                    client.as_ref(), &thread, RESUME_PROMPT, &[], &TurnOptions {
+                        plan_mode: options.plan_mode,
+                        permission_mode: options.plan_mode.and(options.permission_mode.clone()),
+                        ..TurnOptions::default()
+                    }, None, Some((&home, &folders)),
                 )?;
                 Ok(thread)
             });

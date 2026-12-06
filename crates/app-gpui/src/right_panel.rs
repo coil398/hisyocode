@@ -47,9 +47,10 @@ use shell_subagents::ShellSubagents;
 
 pub(super) use hisyocode_core::ui_prefs::PanelTab;
 
-const TABS: [(PanelTab, &str); 14] = [
+const TABS: [(PanelTab, &str); 15] = [
     (PanelTab::Files, "ファイル"),
     (PanelTab::Diff, "差分"),
+    (PanelTab::Plan, "計画"),
     (PanelTab::Browser, "ブラウザ"),
     (PanelTab::Artifacts, "成果物"),
     (PanelTab::Subagents, "サブエージェント"),
@@ -202,8 +203,9 @@ struct AgySubagents {
 fn panel_tab_selector(tab: PanelTab, index: usize) -> String {
     match tab {
         PanelTab::Worker => "right-panel-tab-worker".into(),
+        PanelTab::Plan => "right-panel-tab-plan".into(),
         PanelTab::Hermes => "right-panel-tab-hermes".into(),
-        _ => format!("right-panel-tab-{index}"),
+        _ => format!("right-panel-tab-{}", index.saturating_sub(usize::from(index > 2))),
     }
 }
 
@@ -464,6 +466,7 @@ impl RootView {
             PanelTab::Files => self.render_project_files(cx),
             PanelTab::Diff if self.archived_worktree_in_panel() => self.render_file_view(cx),
             PanelTab::Diff => self.render_diff_panel(cx),
+            PanelTab::Plan => self.render_plan_tab(theme, cx),
             PanelTab::Browser => self.render_browser_tab(theme, cx),
             PanelTab::Artifacts => self.render_artifacts_tab(theme, cx),
             PanelTab::Subagents => self.render_subagents_tab(theme, cx),
@@ -886,13 +889,27 @@ impl RootView {
         })
     }
 
-    fn agy_source(&self) -> Option<PanelSource<AgySource>> {
+    pub(super) fn agy_plan_for_panel(&self) -> Option<&agy::Handoff> {
+        let state = &self.right_panel.agy;
+        if state.source.as_ref()? != &self.agy_source(self.agy_tab())? { return None; }
+        state.worker.as_ref()?.latest_plan.as_ref()
+    }
+
+    fn agy_tab(&self) -> Option<PanelTab> {
         let tab = self.panel_tab();
-        if !matches!(tab, Some(PanelTab::Subagents | PanelTab::Worker)) || !self.is_agy_panel_session() {
+        if matches!(tab, Some(PanelTab::Subagents | PanelTab::Worker | PanelTab::Plan)) {
+            tab
+        } else {
+            self.plan_mode().then_some(PanelTab::Plan)
+        }
+    }
+
+    fn agy_source(&self, tab: Option<PanelTab>) -> Option<PanelSource<AgySource>> {
+        if !matches!(tab, Some(PanelTab::Subagents | PanelTab::Worker | PanelTab::Plan)) || !self.is_agy_panel_session() {
             return None;
         }
         if let Some(remote) = self.panel_remote_thread() {
-            return (tab == Some(PanelTab::Worker)).then_some(PanelSource::Remote(remote));
+            return matches!(tab, Some(PanelTab::Worker | PanelTab::Plan)).then_some(PanelSource::Remote(remote));
         }
         let session = self.panel_session()?;
         let info = self.live.thread_info(&session.id.0);
@@ -909,8 +926,8 @@ impl RootView {
             Worker(Option<std::sync::Arc<agy::WorkerState>>),
         }
 
-        let tab = self.panel_tab();
-        let source = self.agy_source();
+        let tab = self.agy_tab();
+        let source = self.agy_source(tab);
         let remote = match &source {
             Some(PanelSource::Remote(source)) => self.panel_remote_agent(source),
             _ => None,
@@ -938,7 +955,7 @@ impl RootView {
         if matches!(source, PanelSource::Local(_)) && home.is_none() {
             return;
         }
-        let want_worker = tab == Some(PanelTab::Worker);
+        let want_worker = matches!(tab, Some(PanelTab::Worker | PanelTab::Plan));
         state.reading = true;
         let reader = state.reader.take();
         let previous_error = state.error.as_ref().map(ToString::to_string);
@@ -1018,6 +1035,7 @@ impl RootView {
                         let recovered = state.error.take().is_some();
                         if state.worker != worker || first_read || recovered {
                             state.worker = worker;
+                            root.sync_plan_panel();
                             root.notify_right_panel(cx);
                         }
                     }

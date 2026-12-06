@@ -398,6 +398,9 @@ struct LiveState {
     native_id: Option<String>,
     pending: HashMap<String, PendingApproval>,
     permission_mode: PermissionMode,
+    base_permission: PermissionMode,
+    plan_mode: bool,
+    work_mode_before_plan: Option<super::acp_config::OptionRequest>,
     unknown: AtomicU64,
     stopped: bool,
     status: ConnectionStatus,
@@ -445,7 +448,15 @@ impl Live for AcpLive {
     fn set_permission_mode(&self, mode: &PermissionMode) -> Result<(), AgentError> {
         let _gate = self.prompt_gate.lock().unwrap_or_else(|error| error.into_inner());
         let connection = self.connection_after_control();
-        let session_id = lock(&connection.state).native_id.clone().ok_or(AgentError::NotRunning)?;
+        let session_id = {
+            let mut state = lock(&connection.state);
+            let session_id = state.native_id.clone().ok_or(AgentError::NotRunning)?;
+            state.base_permission = mode.clone();
+            if state.plan_mode {
+                return Ok(());
+            }
+            session_id
+        };
         apply_permission_mode(&connection.rpc, &connection.state, &session_id, mode, &self.events)
     }
 
@@ -612,6 +623,9 @@ impl AcpConnection {
             native_id: None,
             pending: HashMap::new(),
             permission_mode: params.permission_mode.clone(),
+            base_permission: params.permission_mode.clone(),
+            plan_mode: false,
+            work_mode_before_plan: None,
             unknown: AtomicU64::new(0),
             stopped: false,
             status: ConnectionStatus::Opening,
@@ -902,8 +916,51 @@ impl AcpLive {
             if lock(&connection.state).turn.is_some() {
                 return Err(AgentError::Rejected { message: "a prompt is already active".into() });
             }
-            if let Some(mode) = &options.permission_mode {
-                apply_permission_mode(&connection.rpc, &connection.state, &session_id, mode, &self.events)?;
+            let (planning, native, was_planning, base) = {
+                let state = lock(&connection.state);
+                (
+                    options.plan_mode.unwrap_or(state.plan_mode),
+                    state.config.supports_plan_mode(),
+                    state.plan_mode,
+                    options.permission_mode.clone().unwrap_or_else(|| state.base_permission.clone()),
+                )
+            };
+            if planning {
+                if native {
+                    let request = {
+                        let mut state = lock(&connection.state);
+                        if !was_planning {
+                            state.work_mode_before_plan = state.config.current_work_mode(&session_id);
+                        }
+                        state.config.plan_mode_request(&session_id)
+                    };
+                    if let Some(request) = request {
+                        let response = request.send(&connection.rpc, SESSION_TIMEOUT).map_err(map_rpc)?;
+                        lock(&connection.state).config.apply(&request, &response);
+                    }
+                    lock(&connection.state).permission_mode = PermissionMode::Supervised;
+                } else {
+                    apply_permission_mode(&connection.rpc, &connection.state, &session_id, &PermissionMode::Supervised, &self.events)?;
+                }
+            } else if was_planning || options.permission_mode.is_some() {
+                let restore = {
+                    let state = lock(&connection.state);
+                    if was_planning && state.config.is_in_plan_mode()
+                        && state.config.permission_request(&session_id, &base).is_none() {
+                        state.work_mode_before_plan.clone()
+                    } else { None }
+                };
+                if let Some(request) = restore {
+                    let response = request.send(&connection.rpc, SESSION_TIMEOUT).map_err(map_rpc)?;
+                    lock(&connection.state).config.apply(&request, &response);
+                }
+                apply_permission_mode(&connection.rpc, &connection.state, &session_id, &base, &self.events)?;
+            }
+            {
+                let mut state = lock(&connection.state);
+                state.plan_mode = planning;
+                state.base_permission = base;
+                if !planning { state.work_mode_before_plan = None; }
             }
             apply_session_options(
                 &connection.rpc, &connection.state, &session_id,
@@ -915,7 +972,12 @@ impl AcpLive {
         if state.stopped || connection.retired.load(Ordering::Acquire) || (is_steer && state.turn.is_none()) {
             return Err(AgentError::NotRunning);
         }
-        let mut params = json!({ "sessionId": session_id, "prompt": blocks });
+        let prompt = if state.plan_mode && !state.config.supports_plan_mode() {
+            planning_blocks(blocks)
+        } else {
+            blocks.to_vec()
+        };
+        let mut params = json!({ "sessionId": session_id, "prompt": prompt });
         if let Some(meta) = meta {
             params["_meta"] = meta;
         }
@@ -964,7 +1026,7 @@ impl AcpLive {
     fn steer_extension(&self, method: &str, blocks: &[Value]) -> Result<(), AgentError> {
         let _gate = self.prompt_gate.lock().unwrap_or_else(|error| error.into_inner());
         let connection = self.connection_after_control();
-        let (session_id, turn_id) = {
+        let (session_id, turn_id, fallback_plan) = {
             let state = lock(&connection.state);
             if state.stopped || connection.retired.load(Ordering::Acquire) || state.turn.is_none() {
                 return Err(AgentError::NotRunning);
@@ -972,10 +1034,12 @@ impl AcpLive {
             (
                 state.native_id.clone().ok_or(AgentError::NotRunning)?,
                 state.turn.as_ref().ok_or(AgentError::NotRunning)?.id.clone(),
+                state.plan_mode && !state.config.supports_plan_mode(),
             )
         };
+        let prompt = if fallback_plan { planning_blocks(blocks) } else { blocks.to_vec() };
         let result = connection.rpc.request(
-            method, json!({ "sessionId": session_id, "prompt": blocks }), SESSION_TIMEOUT,
+            method, json!({ "sessionId": session_id, "prompt": prompt }), SESSION_TIMEOUT,
         ).map_err(|error| match error {
             RpcError::Remote { code: -32601, .. } => AgentError::Unsupported { op: "steer".into() },
             error => map_rpc(error),
@@ -1624,6 +1688,16 @@ fn handle_permission(
     });
 }
 
+fn planning_blocks(blocks: &[Value]) -> Vec<Value> {
+    let mut prompt = blocks.to_vec();
+    if let Some(block) = prompt.iter_mut().find(|block| block["type"] == "text") {
+        block["text"] = json!(crate::plan_doc::wrap_planning_prompt(block["text"].as_str().unwrap_or_default()));
+    } else {
+        prompt.insert(0, json!({"type": "text", "text": crate::plan_doc::wrap_planning_prompt("")}));
+    }
+    prompt
+}
+
 fn apply_permission_mode(
     rpc: &RpcClient, state: &Arc<Mutex<LiveState>>, session_id: &str, mode: &PermissionMode,
     events: &Sender<AgentEvent>,
@@ -1876,6 +1950,9 @@ fn map_session_update_for_test(params: &Value) -> Vec<AgentEvent> {
         native_id: Some("sess-1".into()),
         pending: HashMap::new(),
         permission_mode: PermissionMode::Supervised,
+        base_permission: PermissionMode::Supervised,
+        plan_mode: false,
+        work_mode_before_plan: None,
         unknown: AtomicU64::new(0),
         stopped: false,
         status: ConnectionStatus::Open,
@@ -2410,6 +2487,53 @@ while True:
             let replies: Vec<_> = wire.iter().filter(|row| row["id"] == "perm-1")
                 .map(|row| row["result"]["outcome"]["optionId"].as_str().unwrap()).collect();
             assert_eq!(replies, ["once", "once", "once", "once", "once", "once"]);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn acp_plan_prompts_apply_native_or_supervised_mode_and_restore_work() {
+        for style in [Some("config"), Some("legacy"), None] {
+            let dir = tempfile::tempdir().unwrap();
+            let log = dir.path().join("wire.jsonl");
+            let cwd = dir.path().to_str().unwrap();
+            let mut params = sample_start(cwd);
+            params.permission_mode = if style.is_some() { PermissionMode::Auto } else { PermissionMode::FullAccess };
+            let mut launch = launch_mock(false, Some(&log));
+            if let Some(style) = style {
+                launch.env.push(("ACP_PERMISSION_STYLE".into(), style.into()));
+            }
+            let (tx, rx) = mpsc::channel();
+            let live = start_live_for_test(launch, params, cwd.into(), test_profile(false), tx).unwrap();
+            for (planning, input) in [(Some(true), "plan this"), (None, "clarification"), (Some(false), "work")] {
+                live.send_prompt_with_options(&[PromptPart::Text(input.into())], &super::super::TurnOptions {
+                    plan_mode: planning, ..Default::default()
+                }).unwrap();
+                let expect_approval = style.is_some() || planning != Some(false);
+                if expect_approval {
+                    let event = recv_until(&rx, Duration::from_secs(5), |event| matches!(event, AgentEvent::Approval { .. }));
+                    let AgentEvent::Approval { request } = event else { unreachable!() };
+                    live.respond(&request.id, ApprovalDecision::Accept).unwrap();
+                }
+                recv_until(&rx, Duration::from_secs(5), |event| matches!(event, AgentEvent::TurnCompleted { .. }));
+            }
+            live.stop().unwrap();
+            let rows: Vec<Value> = fs::read_to_string(log).unwrap().lines()
+                .map(|line| serde_json::from_str(line).unwrap()).collect();
+            let prompts: Vec<_> = rows.iter().filter(|row| row["method"] == "session/prompt")
+                .map(|row| row["params"]["prompt"][0]["text"].as_str().unwrap()).collect();
+            let wrapped: Vec<_> = ["plan this", "clarification"].map(crate::plan_doc::wrap_planning_prompt).to_vec();
+            if style.is_some() {
+                assert_eq!(prompts, ["plan this", "clarification", "work"]);
+                let modes: Vec<_> = rows.iter().filter_map(|row| {
+                    if row["method"] == "session/set_mode" { row["params"]["modeId"].as_str() }
+                    else if row["params"]["configId"] == "mode" { row["params"]["value"].as_str() }
+                    else { None }
+                }).collect();
+                assert_eq!(modes, ["auto", "plan", "auto"]);
+            } else {
+                assert_eq!(prompts, [wrapped[0].as_str(), wrapped[1].as_str(), "work"]);
+            }
         }
     }
 

@@ -62,7 +62,7 @@ pub fn parse_slash(text: &str) -> Option<SlashOp> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppSlash {
-    Mcp, Model, Status, Hooks, Permissions, Resume, New, Diff, DiffReview, Side, Rename, Exit, Help, Usage, Fork, Fast,
+    Mcp, Model, Status, Hooks, Permissions, Resume, New, Diff, DiffReview, Side, Plan, Rename, Exit, Help, Usage, Fork, Fast,
 }
 
 pub const APP_SLASH_COMMANDS: &[(&str, &str, AppSlash)] = &[
@@ -82,6 +82,7 @@ pub const APP_SLASH_COMMANDS: &[(&str, &str, AppSlash)] = &[
     ("agent-review", "差分の AI レビューを開く", AppSlash::DiffReview),
     ("btw", "会話に残さず横で質問", AppSlash::Side),
     ("side", "会話に残さず横で質問", AppSlash::Side),
+    ("plan", "計画モードを切り替え", AppSlash::Plan),
     ("rename", "会話名を変更", AppSlash::Rename),
     ("exit", "セッションを終了", AppSlash::Exit),
     ("quit", "セッションを終了", AppSlash::Exit),
@@ -106,7 +107,7 @@ pub fn app_slash<'a>(
     let Some(&(_, _, action)) = APP_SLASH_COMMANDS.iter().find(|(id, _, _)| *id == name) else {
         return AppSlashRoute::Provider;
     };
-    if matches!(action, AppSlash::DiffReview | AppSlash::Side) {
+    if matches!(action, AppSlash::DiffReview | AppSlash::Side | AppSlash::Plan) {
         return AppSlashRoute::App(action, args);
     }
     if (has_thread && provider != Some("claude")

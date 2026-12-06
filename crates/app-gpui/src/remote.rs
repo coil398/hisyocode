@@ -561,6 +561,39 @@ mod tests {
     }
 
     #[test]
+    fn remote_plan_resolution_survives_reconnect_and_truncated_history_without_replaying() {
+        let thread = ThreadId("plan".into());
+        let AgentEvent::Approval { mut request } = approval("exit") else { unreachable!() };
+        request.kind = ApprovalKind::Other { summary: "ExitPlanMode".into() };
+        let pending = || AgentEvent::Approval { request: request.clone() };
+        let accepted = || AgentEvent::ApprovalResolved {
+            approval_id: request.id.clone(), decision: Some(ApprovalDecision::AcceptForSession),
+        };
+
+        for truncated in [false, true] {
+            let mut worker = RemoteHistoryWorker::default();
+            let initial = worker.apply("pc", vec![window("plan", 1, false, vec![
+                (1, pending()), (2, accepted()), (3, pending()),
+            ])]);
+            assert!(initial.resolved_exit_plans.is_empty());
+            assert_eq!(initial.pending.len(), 1);
+
+            let events = if truncated {
+                vec![(5, accepted())]
+            } else {
+                vec![(1, pending()), (2, accepted()), (3, pending()), (4, accepted())]
+            };
+            let replay = window("plan", 0, truncated, events);
+            assert_eq!(worker.cursors(std::slice::from_ref(&replay.0), true)[0].since_seq, 0);
+            let diff = worker.apply("pc", vec![replay.clone()]);
+            assert_eq!(diff.resolved_exit_plans, [thread.clone()]);
+            assert!(diff.pending.is_empty());
+            worker.cursors(std::slice::from_ref(&replay.0), true);
+            assert!(worker.apply("pc", vec![replay]).resolved_exit_plans.is_empty());
+        }
+    }
+
+    #[test]
     fn history_keeps_failed_thread_and_applies_the_other_window() {
         let mut worker = RemoteHistoryWorker::default();
         let a = ThreadId("a".into());
@@ -1131,7 +1164,8 @@ impl Drop for PortForward {
 }
 
 struct RemoteHistory {
-    cursor: Option<u64>,
+    cursor: u64,
+    rebuild: bool,
     replay: EventReplay,
     title: Option<String>,
     approvals: BTreeMap<String, ApprovalRequest>,
@@ -1141,6 +1175,7 @@ struct RemoteHistory {
 #[derive(Default)]
 struct RemoteHistoryWorker {
     threads: HashMap<ThreadId, RemoteHistory>,
+    initialized: bool,
 }
 
 struct RemoteThreadDisplay {
@@ -1157,18 +1192,19 @@ struct RemoteHistoryDiff {
     changed: HashMap<ThreadId, RemoteThreadDisplay>,
     removed: Vec<ThreadId>,
     pending: Vec<(ThreadId, ApprovalRequest)>,
+    resolved_exit_plans: Vec<ThreadId>,
 }
 
 impl RemoteHistoryWorker {
     fn cursor(&self, id: &ThreadId) -> u64 {
-        self.threads.get(id).and_then(|entry| entry.cursor).unwrap_or(0)
+        self.threads.get(id).filter(|entry| !entry.rebuild).map_or(0, |entry| entry.cursor)
     }
 
     fn cursors(&mut self, threads: &[ThreadInfo], reconnect: bool) -> Vec<AgentEventCursor> {
         if reconnect {
             // Keep the last display until each replacement window arrives.
             for entry in self.threads.values_mut() {
-                entry.cursor = None;
+                entry.rebuild = true;
             }
         }
         threads
@@ -1191,6 +1227,7 @@ impl RemoteHistoryWorker {
             changed: HashMap::new(),
             removed: Vec::new(),
             pending: Vec::new(),
+            resolved_exit_plans: Vec::new(),
         };
         let mut previous = std::mem::take(&mut self.threads);
         for (info, window) in windows {
@@ -1198,9 +1235,13 @@ impl RemoteHistoryWorker {
             let mut entry = previous.remove(id);
             match window {
                 Ok(window) => {
-                    let rebuild = window.truncated
-                        || entry.as_ref().is_none_or(|entry| entry.cursor.is_none());
+                    let rebuild = window.truncated || entry.as_ref().is_none_or(|entry| entry.rebuild);
                     let _replay_span = rebuild.then(|| hisyocode_core::dlog::slow("remote.history.replay"));
+                    let previous_cursor = entry.as_ref().map_or(0, |entry| entry.cursor);
+                    // A truncated window can contain the resolution without its approval request.
+                    let mut previous_approvals = window.truncated.then(|| {
+                        entry.as_mut().map(|entry| std::mem::take(&mut entry.approvals)).unwrap_or_default()
+                    });
                     let entry = if rebuild {
                         entry.insert(RemoteHistory::new(&info))
                     } else {
@@ -1210,7 +1251,19 @@ impl RemoteHistoryWorker {
                         entry.title.as_ref() != Some(title)
                     });
                     if rebuild || title_changed || !window.events.is_empty() {
-                        entry.append(&window.events);
+                        let mut accepted_exit = false;
+                        entry.append(&window.events, |event, accepted| {
+                            // Initial and reconnect replays also include already handled resolutions.
+                            if self.initialized && event.seq > previous_cursor {
+                                let accepted_before_truncation = previous_approvals.as_mut().is_some_and(|open| {
+                                    crate::live::update_pending_approvals(open, &event.event)
+                                });
+                                accepted_exit |= accepted || accepted_before_truncation;
+                            }
+                        });
+                        if accepted_exit {
+                            diff.resolved_exit_plans.push(id.clone());
+                        }
                         diff.changed.insert(id.clone(), entry.display(remote_id, &info));
                     }
                 }
@@ -1230,6 +1283,7 @@ impl RemoteHistoryWorker {
             }
             diff.threads.push(info);
         }
+        self.initialized = true;
         diff.removed.extend(previous.into_keys());
         diff
     }
@@ -1251,7 +1305,8 @@ impl RemoteHistory {
             parent: None,
         };
         Self {
-            cursor: Some(0),
+            cursor: 0,
+            rebuild: false,
             replay: EventReplay::new(id, &meta),
             title: None,
             approvals: BTreeMap::new(),
@@ -1259,16 +1314,16 @@ impl RemoteHistory {
         }
     }
 
-    fn append(&mut self, events: &[ThreadEvent]) {
+    fn append(&mut self, events: &[ThreadEvent], mut observe: impl FnMut(&ThreadEvent, bool)) {
         self.replay.append(events);
         for event in events {
-            crate::live::update_pending_approvals(&mut self.approvals, &event.event);
+            observe(event, crate::live::update_pending_approvals(&mut self.approvals, &event.event));
             if let Some(activity) = hisyocode_core::notify::Activity::from_event(event) {
                 self.activity = Some(activity);
             }
         }
         if let Some(last) = events.last() {
-            self.cursor = Some(last.seq);
+            self.cursor = last.seq;
         }
     }
 
@@ -1598,6 +1653,7 @@ impl RemotePanel {
         self.displays.extend(snapshot.history.changed);
         self.panel.threads = snapshot.history.threads;
         self.panel.pending = snapshot.history.pending;
+        self.panel.record_resolved_exit_plans(snapshot.history.resolved_exit_plans);
         self.panel.enable_notify(notify);
         self.panel.emit_notices(&format!("{}: ", self.remote.name));
         true

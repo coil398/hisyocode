@@ -2,9 +2,9 @@
 //!
 //! メソッド形は server の `agent.*` RPC に合わせる。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
@@ -406,6 +406,8 @@ pub struct LivePanel {
     pub threads: Vec<ThreadInfo>,
     pub usage: Vec<(ProviderId, Option<String>, UsageState)>,
     pub pending: Vec<(ThreadId, ApprovalRequest)>,
+    exit_plans: Arc<Mutex<ExitPlanEvents>>,
+    exit_plan_subscription: Option<hisyocode_core::agent::SubscriptionId>,
     pub last_error: Option<String>,
     notify_enabled: bool,
     os_notify: bool,
@@ -413,6 +415,38 @@ pub struct LivePanel {
     last_status: BTreeMap<String, SessionStatus>,
     last_approval: BTreeMap<String, ()>,
     pub notices: Vec<(hisyocode_core::notify::Kind, String)>,
+}
+
+#[derive(Default)]
+struct ExitPlanEvents {
+    pending: HashMap<ThreadId, BTreeMap<String, ApprovalRequest>>,
+    resolved_exit_plans: Vec<ThreadId>,
+}
+
+impl ExitPlanEvents {
+    fn observe(&mut self, id: &ThreadId, event: &AgentEvent) {
+        if matches!(event, AgentEvent::Approval { request } if hisyocode_core::plan_doc::is_exit_plan(request)) {
+            let open = self.pending.entry(id.clone()).or_default();
+            update_pending_approvals(open, event);
+        } else if let Some(open) = self.pending.get_mut(id) {
+            if update_pending_approvals(open, event) {
+                self.resolved_exit_plans.push(id.clone());
+            }
+            if open.is_empty() {
+                self.pending.remove(id);
+            }
+        }
+    }
+}
+
+impl Drop for LivePanel {
+    fn drop(&mut self) {
+        if let Some(subscription) = self.exit_plan_subscription {
+            if let Some(supervisor) = self.client.supervisor_handle() {
+                supervisor.unsubscribe(subscription);
+            }
+        }
+    }
 }
 
 impl LivePanel {
@@ -424,6 +458,20 @@ impl LivePanel {
     }
 
     pub(crate) fn without_refresh(client: Box<dyn AgentClient>) -> Self {
+        let exit_plans = Arc::new(Mutex::new(ExitPlanEvents::default()));
+        let exit_plan_subscription = client.supervisor_handle().map(|supervisor| {
+            let exit_plans = Arc::clone(&exit_plans);
+            supervisor.subscribe(Arc::new(move |event| {
+                match &event.event {
+                    AgentEvent::Approval { .. } | AgentEvent::ApprovalResolved { .. }
+                    | AgentEvent::Started { .. } | AgentEvent::TurnCompleted { .. }
+                    | AgentEvent::Exited { .. } => {
+                        exit_plans.lock().unwrap().observe(&event.thread_id, &event.event);
+                    }
+                    _ => {}
+                }
+            }))
+        });
         Self {
             providers: Vec::new(),
             locations: Vec::new(),
@@ -438,6 +486,8 @@ impl LivePanel {
             threads: Vec::new(),
             usage: Vec::new(),
             pending: Vec::new(),
+            exit_plans,
+            exit_plan_subscription,
             last_error: None,
             notify_enabled: false,
             os_notify: false,
@@ -447,6 +497,14 @@ impl LivePanel {
             notices: Vec::new(),
             client: client.into(),
         }
+    }
+
+    pub(crate) fn record_resolved_exit_plans(&mut self, threads: Vec<ThreadId>) {
+        self.exit_plans.lock().unwrap().resolved_exit_plans.extend(threads);
+    }
+
+    pub(crate) fn take_resolved_exit_plans(&mut self) -> Vec<ThreadId> {
+        std::mem::take(&mut self.exit_plans.lock().unwrap().resolved_exit_plans)
     }
 
     pub fn empty() -> Self {
@@ -1138,17 +1196,20 @@ pub(crate) fn pending_approvals(events: &[hisyocode_core::agent::ThreadEvent]) -
 pub(crate) fn update_pending_approvals(
     open: &mut BTreeMap<String, ApprovalRequest>,
     event: &AgentEvent,
-) {
+) -> bool {
     match event {
         AgentEvent::Approval { request } => {
             open.insert(request.id.clone(), request.clone());
         }
-        AgentEvent::ApprovalResolved { approval_id, .. } => {
-            open.remove(approval_id);
+        AgentEvent::ApprovalResolved { approval_id, decision } => {
+            let request = open.remove(approval_id);
+            return matches!(decision, Some(ApprovalDecision::Accept | ApprovalDecision::AcceptForSession))
+                && request.as_ref().is_some_and(hisyocode_core::plan_doc::is_exit_plan);
         }
         AgentEvent::Started { .. } | AgentEvent::TurnCompleted { .. } | AgentEvent::Exited { .. } => open.clear(),
         _ => {}
     }
+    false
 }
 
 fn approval_line(request: &ApprovalRequest) -> String {

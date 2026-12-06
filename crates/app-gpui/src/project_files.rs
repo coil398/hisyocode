@@ -277,7 +277,9 @@ impl RootView {
             self.fill.prefs.right_panel.tab = tab;
             self.save_right_panel();
         }
-        if tab == PanelTab::Files && self.file_project().is_some() {
+        if self.focus == Focus::PlanEditor && tab != PanelTab::Plan {
+            self.focus_composer();
+        } else if tab == PanelTab::Files && self.file_project().is_some() {
             self.composer_menu = None;
             self.focus = Focus::Files;
         } else {
@@ -296,6 +298,7 @@ impl RootView {
                 self.focus,
                 Focus::Files
                     | Focus::FileFilter
+                    | Focus::PlanEditor
                     | Focus::BrowserAddress
                     | Focus::DeviceText
                     | Focus::IssueSearch

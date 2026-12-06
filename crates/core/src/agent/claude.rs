@@ -175,6 +175,8 @@ struct LiveState {
     agent_tools: HashMap<String, bool>,
     /// The mode hisyocode asked for, spelled as Claude's wire value.
     permission: &'static str,
+    base_permission: &'static str,
+    plan_mode: bool,
     /// Set after putting the mode back once; cleared by the next submit or mode change.
     permission_restored: bool,
     /// Claude reported `command_lifecycle` for our prompts, so it says when each one is taken in.
@@ -264,6 +266,7 @@ struct PendingApproval {
     input: Value,
     suggestions: Option<Value>,
     _tool_use_id: Option<String>,
+    exit_plan: bool,
     /// `AskUserQuestion` の質問文（切り詰め前）。`InputQuestion.id` の番号で引く。
     questions: Option<Vec<String>>,
 }
@@ -381,10 +384,18 @@ impl ClaudeLive {
         result
     }
 
-    fn apply_permission(&self, mode: &PermissionMode) -> Result<(), AgentError> {
-        let wire = permission_wire(mode);
-        self.apply_control(json!({"subtype": "set_permission_mode", "mode": wire}))?;
+    fn apply_permission(&self, base: Option<&PermissionMode>, plan: Option<bool>) -> Result<(), AgentError> {
+        let (base_permission, planning, current) = {
+            let state = lock(&self.state);
+            (base.map_or(state.base_permission, permission_wire), plan.unwrap_or(state.plan_mode), state.permission)
+        };
+        let wire = if planning { "plan" } else { base_permission };
+        if wire != current || (base.is_some() && !planning) {
+            self.apply_control(json!({"subtype": "set_permission_mode", "mode": wire}))?;
+        }
         let mut state = lock(&self.state);
+        state.base_permission = base_permission;
+        state.plan_mode = planning;
         state.permission = wire;
         state.permission_restored = false;
         Ok(())
@@ -499,14 +510,14 @@ impl Live for ClaudeLive {
 
     fn set_permission_mode(&self, mode: &PermissionMode) -> Result<(), AgentError> {
         let _guard = lock(&self.prompt_gate);
-        self.apply_permission(mode)
+        self.apply_permission(Some(mode), None)
     }
 
     fn send_prompt_with_options(&self, parts: &[super::PromptPart], options: &super::TurnOptions) -> Result<(), AgentError> {
         let (message, text) = user_prompt(parts)?;
         let _guard = lock(&self.prompt_gate);
-        if let Some(mode) = &options.permission_mode {
-            self.apply_permission(mode)?;
+        if options.permission_mode.is_some() || options.plan_mode.is_some() {
+            self.apply_permission(options.permission_mode.as_ref(), options.plan_mode)?;
         }
         if let Some(model) = &options.model {
             self.apply_control(json!({"subtype": "set_model", "model": model}))?;
@@ -584,6 +595,32 @@ impl Live for ClaudeLive {
                     what: approval_id.to_string(),
                 })?
         };
+        if pending.exit_plan && matches!(decision, ApprovalDecision::Accept | ApprovalDecision::AcceptForSession) {
+            let _guard = lock(&self.prompt_gate);
+            let (base, already_restored) = {
+                let mut state = lock(&self.state);
+                // Suppress status-driven permission changes until the explicit restore completes.
+                (state.base_permission, std::mem::replace(&mut state.permission_restored, true))
+            };
+            if let Err(error) = write_json(&self.proc, &control_response(&pending, decision)) {
+                let mut state = lock(&self.state);
+                state.permission_restored = already_restored;
+                state.pending.insert(approval_id.to_owned(), pending);
+                return Err(error);
+            }
+            {
+                let mut state = lock(&self.state);
+                state.plan_mode = false;
+                state.permission = base;
+            }
+            self.resolved(approval_id, decision);
+            let result = self.apply_control(json!({"subtype": "set_permission_mode", "mode": base}));
+            lock(&self.state).permission_restored = false;
+            if let Err(error) = result {
+                crate::dlog::err("claude.exit_plan.permission", &error.to_string());
+            }
+            return Ok(());
+        }
         write_json(&self.proc, &control_response(&pending, decision))?;
         self.resolved(approval_id, decision);
         Ok(())
@@ -952,6 +989,8 @@ fn start_live(
         backgrounded_tools: HashSet::new(),
         agent_tools: HashMap::new(),
         permission: permission_wire(&params.permission_mode),
+        base_permission: permission_wire(&params.permission_mode),
+        plan_mode: false,
         permission_restored: false,
         lifecycle: false,
     }));
@@ -1154,13 +1193,14 @@ fn restore_permission(value: &Value, proc: &ChildProc, state: &Arc<Mutex<LiveSta
     }
     let request = {
         let mut st = lock(state);
-        if st.permission == "default" || st.permission_restored || st.stopped {
+        let wire = if st.plan_mode { "plan" } else { st.permission };
+        if wire == "default" || st.permission_restored || st.stopped {
             return;
         }
         st.permission_restored = true;
         let id = format!("hisyocode-{}", st.next_control.fetch_add(1, Ordering::Relaxed));
         json!({"type": "control_request", "request_id": id,
-            "request": {"subtype": "set_permission_mode", "mode": st.permission}})
+            "request": {"subtype": "set_permission_mode", "mode": wire}})
     };
     let _ = write_json(proc, &request);
 }
@@ -2500,6 +2540,7 @@ fn handle_control_request(
                 input: input.clone(),
                 suggestions,
                 _tool_use_id: tool_use_id.clone(),
+                exit_plan: tool == "ExitPlanMode",
                 questions: questions
                     .as_ref()
                     .map(|items| items.iter().map(|(text, _)| text.clone()).collect()),
@@ -2516,7 +2557,7 @@ fn handle_control_request(
             };
             (kind, String::new())
         }
-        None => (approval_kind(tool, &input), summarize_input(&input)),
+        None => (approval_kind(tool, &input), approval_detail(tool, &input)),
     };
     let _ = events.send(AgentEvent::Status {
         status: RunStatus::WaitingApproval,
@@ -2530,7 +2571,7 @@ fn handle_control_request(
             detail: if detail.is_empty() {
                 None
             } else {
-                Some(bound(&detail, DETAIL_MAX_BYTES))
+                Some(detail)
             },
             reason: if is_question { None } else { reason },
             diff: if is_question { None } else { approval_diff::from_tool_input(tool, &input) },
@@ -2704,6 +2745,15 @@ fn control_response(pending: &PendingApproval, decision: ApprovalDecision) -> Va
     })
 }
 
+fn approval_detail(tool: &str, input: &Value) -> String {
+    if tool == "ExitPlanMode" {
+        if let Some(plan) = input.get("plan").and_then(Value::as_str) {
+            return plan.to_owned();
+        }
+    }
+    bound(&summarize_input(input), DETAIL_MAX_BYTES)
+}
+
 fn summarize_input(input: &Value) -> String {
     if let Some(cmd) = input.get("command").and_then(Value::as_str) {
         return cmd.to_string();
@@ -2783,6 +2833,7 @@ pub fn response_for(
             input,
             suggestions,
             _tool_use_id: None,
+            exit_plan: false,
             questions: None,
         },
         decision,
@@ -2824,6 +2875,8 @@ fn replay(lines: &str) -> (Vec<AgentEvent>, Arc<Mutex<LiveState>>) {
         backgrounded_tools: HashSet::new(),
         agent_tools: HashMap::new(),
         permission: "default",
+        base_permission: "default",
+        plan_mode: false,
         permission_restored: false,
         lifecycle: false,
     }));
@@ -3669,6 +3722,7 @@ mod tests {
             input: ask_user_question_input(),
             suggestions: None,
             _tool_use_id: None,
+            exit_plan: false,
             questions: Some(vec!["How should I format the output?".into(), "Which sections should I include?".into()]),
         };
         let answers = BTreeMap::from([
@@ -4124,6 +4178,80 @@ for line in sys.stdin:
 
     #[cfg(unix)]
     #[test]
+    fn claude_plan_exit_preserves_markdown_and_restores_the_work_permission() {
+        check_plan_exit(false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn claude_plan_exit_accept_succeeds_when_restoring_permission_is_rejected() {
+        check_plan_exit(true);
+    }
+
+    #[cfg(unix)]
+    fn check_plan_exit(reject_restore: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("plan-wire.jsonl");
+        let script = r##"
+import json, sys
+
+def send(message):
+    print(json.dumps(message), flush=True)
+
+with open(sys.argv[1], "w") as log:
+    for line in sys.stdin:
+        msg = json.loads(line)
+        log.write(line); log.flush()
+        if msg["type"] == "control_request":
+            rejected = sys.argv[2] == "true" and msg["request"].get("mode") == "acceptEdits"
+            send({"type": "control_response", "response": {
+                "subtype": "error" if rejected else "success", "request_id": msg["request_id"],
+                "error": "test rejection" if rejected else None, "response": {}}})
+        elif msg["type"] == "user":
+            send({"type": "system", "subtype": "init", "session_id": "plan-1", "model": "claude-test"})
+            send({"type": "system", "subtype": "status", "permissionMode": "default"})
+            send({"type": "control_request", "request_id": "exit-plan", "request": {
+                "subtype": "can_use_tool", "tool_name": "ExitPlanMode",
+                "input": {"plan": "# Plan\n\n- " + "x" * 9000}}})
+        elif msg["type"] == "control_response":
+            send({"type": "system", "subtype": "status", "permissionMode": "default"})
+            send({"type": "result", "subtype": "success", "session_id": "plan-1", "is_error": False})
+"##;
+        let launch = super::super::location::LaunchSpec {
+            program: "python3".into(),
+            args: vec!["-u".into(), "-c".into(), script.into(), log.to_string_lossy().into_owned(), reject_restore.to_string()],
+            cwd: None, env: Vec::new(),
+        };
+        let (tx, rx) = mpsc::channel();
+        let live = start_live_for_test(launch, sample_start("/tmp/example"), tx).unwrap();
+        live.send_prompt_with_options(&[super::super::PromptPart::Text("plan this".into())], &super::super::TurnOptions {
+            plan_mode: Some(true), ..Default::default()
+        }).unwrap();
+        let approval = recv_until(&rx, Duration::from_secs(5), |event| matches!(event, AgentEvent::Approval { .. }));
+        let AgentEvent::Approval { request } = approval else { unreachable!() };
+        assert!(crate::plan_doc::is_exit_plan(&request));
+        assert_eq!(request.detail.unwrap(), format!("# Plan\n\n- {}", "x".repeat(9000)));
+        live.set_permission_mode(&PermissionMode::AutoEdits).unwrap();
+        live.respond(&request.id, ApprovalDecision::Accept).unwrap();
+        recv_until(&rx, Duration::from_secs(5), |event| matches!(event,
+            AgentEvent::ApprovalResolved { approval_id, decision: Some(ApprovalDecision::Accept) }
+                if approval_id == &request.id));
+        recv_until(&rx, Duration::from_secs(5), |event| matches!(event, AgentEvent::TurnCompleted { .. }));
+        live.stop().unwrap();
+
+        let wire: Vec<Value> = fs::read_to_string(log).unwrap().lines()
+            .map(|line| serde_json::from_str(line).unwrap()).collect();
+        let modes: Vec<_> = wire.iter().filter(|row| row["request"]["subtype"] == "set_permission_mode")
+            .map(|row| row["request"]["mode"].as_str().unwrap()).collect();
+        assert_eq!(modes, ["plan", "plan", "acceptEdits"]);
+        let reply = wire.iter().position(|row| row["response"]["request_id"] == "exit-plan").unwrap();
+        assert_eq!(wire[reply]["response"]["response"]["behavior"], "allow");
+        assert_eq!(wire[reply + 1]["request"], json!({"subtype": "set_permission_mode", "mode": "acceptEdits"}));
+        assert_eq!(approval_detail("ExitPlanMode", &json!({"path":"plan.md"})), summarize_input(&json!({"path":"plan.md"})));
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn claude_leaving_auto_by_itself_is_put_back_once_per_turn() {
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("stdin.jsonl");
@@ -4258,6 +4386,7 @@ for line in sys.stdin:
                 permission_mode: Some(PermissionMode::AutoEdits),
                 auto_compact: Some(false),
                 send_id: Some("composer-send".into()),
+                plan_mode: None,
             },
         ).unwrap();
         recv_until(&rx, Duration::from_secs(5), |event| matches!(event,

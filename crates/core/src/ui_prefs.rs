@@ -56,6 +56,7 @@ pub enum PanelTab {
     #[default]
     Files,
     Diff,
+    Plan,
     Browser,
     Artifacts,
     Subagents,

@@ -118,7 +118,7 @@ impl LocalSendTarget {
                     ("thread", &session.id.0), ("provider", session_list::runtime_name(&session.agent)),
                     ("reason", reason), ("result", if result.is_ok() { "connected" } else { "failed" }),
                 ]);
-                (result?, home, TurnOptions { service_tier: options.service_tier, send_id: options.send_id, ..TurnOptions::default() }, folders)
+                (result?, home, TurnOptions { service_tier: options.service_tier, send_id: options.send_id, plan_mode: options.plan_mode, permission_mode: options.plan_mode.and(options.permission_mode), ..TurnOptions::default() }, folders)
             }
         };
         let compact_error = LivePanel::send_existing_input(client, &thread, text, images, &options, idle_cutoff_ms, Some((&home, &folders)))?;
@@ -339,6 +339,8 @@ use terminal_worker::{Backend as TerminalBackend, Started as TerminalStarted, Wo
 
 #[path = "right_panel.rs"]
 mod right_panel;
+#[path = "plan_panel.rs"]
+mod plan_panel;
 use right_panel::{PanelTab, RightPanel};
 #[path = "github_panel.rs"]
 mod github_panel;
@@ -400,6 +402,7 @@ pub enum Focus {
     FileFilter,
     DiffSearch,
     CommitMessage,
+    PlanEditor,
     BrowserAddress,
     DeviceText,
     IssueSearch,
@@ -421,7 +424,7 @@ impl Focus {
             Self::Composer => "composer",
             Self::Palette => "palette",
             Self::Terminal | Self::TerminalSearch | Self::LoginTerminal => "terminal",
-            Self::Files | Self::FileFilter | Self::DiffSearch | Self::CommitMessage | Self::BrowserAddress | Self::DeviceText | Self::IssueSearch | Self::GithubDraft => "files",
+            Self::Files | Self::FileFilter | Self::DiffSearch | Self::CommitMessage | Self::PlanEditor | Self::BrowserAddress | Self::DeviceText | Self::IssueSearch | Self::GithubDraft => "files",
             Self::HermesPanel => "hermes",
             Self::Settings => "settings",
             Self::Find => "find",
@@ -754,6 +757,7 @@ pub struct RootView {
     discovered_slash: Option<(ClaudeCommandSource, Vec<SlashCommand>)>,
     term_base: Option<std::path::PathBuf>,
     new_thread: FreshThread,
+    plan: plan_panel::PlanPanel,
     pub settings: Settings,
     usage_page: usage_view::UsagePage,
     thread_accounts: BTreeMap<ThreadKey, Option<String>>,
@@ -1163,6 +1167,7 @@ impl RootView {
             discovered_slash: None,
             term_base: None,
             new_thread: FreshThread::default(),
+            plan: plan_panel::PlanPanel::default(),
             settings,
             thread_accounts: BTreeMap::new(),
             limit_fallback: BTreeMap::new(),
@@ -1834,6 +1839,8 @@ impl RootView {
                     self.close_settings();
                 } else if self.usage_page.open {
                     return self.dispatch_inner("usage.close");
+                } else if self.focus == Focus::PlanEditor {
+                    self.focus_composer();
                 } else if self.file_preview_visible() {
                     self.show_conversation();
                 } else if self.new_thread.open {
@@ -1993,6 +2000,9 @@ impl RootView {
                 self.toggle_composer_menu(ComposerMenu::Location);
                 Ok(())
             }
+            "plan.toggle" => self.toggle_plan_mode(),
+            "panel.plan" => { self.show_panel_tab(PanelTab::Plan); Ok(()) }
+            "plan.start" => self.start_work_from_plan(),
             "composer.permissionPicker" => { self.toggle_composer_menu(ComposerMenu::Approval); Ok(()) },
             "git.branchPicker" => {
                 let Some(project) = self.project_git.project.as_ref() else { return Err("Git リポジトリがありません".into()); };
@@ -2453,7 +2463,7 @@ impl RootView {
                 }
                 self.focus = match self.focus {
                     Focus::Composer | Focus::Terminal | Focus::TerminalSearch | Focus::LoginTerminal | Focus::Settings | Focus::Find | Focus::Side | Focus::SidebarFilter | Focus::ThreadRename | Focus::ForkBranch => Focus::List,
-                    Focus::List | Focus::Palette | Focus::Files | Focus::FileFilter | Focus::DiffSearch | Focus::CommitMessage | Focus::BrowserAddress | Focus::DeviceText | Focus::IssueSearch | Focus::GithubDraft | Focus::HermesPanel => Focus::Composer,
+                    Focus::List | Focus::Palette | Focus::Files | Focus::FileFilter | Focus::DiffSearch | Focus::CommitMessage | Focus::PlanEditor | Focus::BrowserAddress | Focus::DeviceText | Focus::IssueSearch | Focus::GithubDraft | Focus::HermesPanel => Focus::Composer,
                 };
                 Ok(())
             }
@@ -2617,6 +2627,7 @@ impl RootView {
             "always" => ApprovalDecision::AcceptForSession,
             _ => ApprovalDecision::Decline,
         };
+        let accepted = matches!(decision, ApprovalDecision::Accept | ApprovalDecision::AcceptForSession);
         if let Some((remote, thread)) = self.selected_remote() {
             let approval = self.remote_approvals().next().ok_or("承認の要求がありません")?;
             if matches!(&approval.kind, ApprovalKind::UserInput { .. }) && action != "deny" {
@@ -2626,7 +2637,8 @@ impl RootView {
             let agent = remote.agent();
             let thread = thread.clone();
             let key = remote.key(&thread);
-            return self.submit_approval(key, approval_id, None, move |id| agent.approve(&thread, id, decision));
+            let end_plan = (accepted && hisyocode_core::plan_doc::is_exit_plan(approval)).then(|| key.clone());
+            return self.submit_approval(key, approval_id, None, end_plan, move |id| agent.approve(&thread, id, decision));
         }
         if !self.desktop_services {
             self.live.refresh();
@@ -2638,13 +2650,20 @@ impl RootView {
             {
                 return self.answer_user_input();
             }
+            let end_plan = if accepted && hisyocode_core::plan_doc::is_exit_plan(&request) {
+                self.selected_key()
+            } else { None };
             if self.desktop_services {
                 let client = self.live.client();
-                return self.submit_approval(ThreadKey(thread_id.0.clone()), request.id, None, move |id| {
+                return self.submit_approval(ThreadKey(thread_id.0.clone()), request.id, None, end_plan, move |id| {
                     client.approve(&thread_id, id, decision)
                 });
             }
-            return self.live.approve(&thread_id, &request.id, decision);
+            self.live.approve(&thread_id, &request.id, decision)?;
+            if let Some(key) = end_plan {
+                self.set_thread_plan_mode(&key, false)?;
+            }
+            return Ok(());
         }
         if self.list.selected.is_none() {
             return Err("未選択".into());
@@ -3410,11 +3429,11 @@ impl RootView {
             self.clear_secret_input();
         }
         if let Some(agent) = remote {
-            return self.submit_approval(key, request.id, sent, move |id| agent.answer_input(&owner, id, &answers));
+            return self.submit_approval(key, request.id, sent, None, move |id| agent.answer_input(&owner, id, &answers));
         }
         if self.desktop_services {
             let client = self.live.client();
-            return self.submit_approval(key, request.id, sent, move |id| client.answer_input(&owner, id, &answers));
+            return self.submit_approval(key, request.id, sent, None, move |id| client.answer_input(&owner, id, &answers));
         }
         self.live.answer_input(&owner, &request.id, &answers)?;
         self.input_answers.remove(&target);
@@ -3509,6 +3528,7 @@ impl RootView {
                     self.open_diff_review(deep, deep.then_some(hisyocode_core::diff_review::ReviewDepth::Deep))
                 }
                 AppSlash::Side => unreachable!(),
+                AppSlash::Plan => self.send_plan_slash(&args),
                 AppSlash::Model => self.dispatch_inner("composer.modelPicker"),
                 AppSlash::Fast => self.toggle_or_set_fast_speed(&args),
                 AppSlash::Status => self.dispatch_inner("detail.info"),
@@ -4938,6 +4958,7 @@ impl RootView {
 
     fn submit_approval(
         &mut self, key: ThreadKey, id: String, sent: Option<(String, bool)>,
+        end_plan: Option<ThreadKey>,
         answer: impl FnOnce(&str) -> Result<(), String> + Send + 'static,
     ) -> Result<(), String> {
         let selected = self.displayed_key();
@@ -4956,6 +4977,11 @@ impl RootView {
                 if let Some((draft, typed)) = sent {
                     if root.displayed_key() == selected && root.composer.draft == draft {
                         root.clear_answered_input(typed);
+                    }
+                }
+                if let Some(key) = end_plan {
+                    if let Err(error) = root.set_thread_plan_mode(&key, false) {
+                        return root.thread_failed(Some(key), error);
                     }
                 }
                 Ok(())
@@ -5129,6 +5155,7 @@ impl RootView {
                                 root.last_error = update_error;
                             }
                             if finished {
+                                root.apply_resolved_exit_plans();
                                 root.observe_thread_activity(activity, initial, cx);
                                 cx.notify();
                             }
@@ -10668,7 +10695,7 @@ impl RootView {
     }
 
     /// 直前の操作の結果と、選択中スレッドのカード。送信欄の行とは分けて縦に積む。
-    fn render_fill_panel(&self) -> impl IntoElement {
+    fn render_fill_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::current();
         let items = self.fill_panel_cache.get_or_init(|| self.fill_panel_items());
         if items.is_empty() {
@@ -10690,6 +10717,13 @@ impl RootView {
                 let id = *id;
                 let card = id == "plan-card" || id == "detail-cards";
                 let row = div().id(id).min_w_0().child(session_list::stacked_text(text, theme, None));
+                let row = row.when(id == "plan-card", |row| {
+                    row.child(crate::ui::compact_button("plan-card-edit", "計画を編集", crate::ui::ButtonVariant::Secondary, false, true, theme)
+                        .debug_selector(|| "plan-card-edit".into())
+                        .on_click(cx.listener(|root, _: &gpui::ClickEvent, window, cx| {
+                            root.activate_from_button("panel.plan", window, cx);
+                        })))
+                });
                 if card {
                     row.p_2()
                         .rounded(crate::theme::R_SM)
@@ -11320,6 +11354,7 @@ impl Render for RootView {
             self.cancel_queue_edit();
         }
         self.sync_thread_draft();
+        self.sync_plan_panel();
         self.restore_failed_send_draft();
         self.log_first_list_paint(window);
         self.drive_app_update(cx);
@@ -11736,7 +11771,7 @@ impl Render for RootView {
                                                     .child(crate::ui::animated_height("composer-queue-height", px(content_width),
                                                         self.render_queue(cx), crate::theme::MOTION_BASE))
                                                     .child(self.render_context_chips(cx))
-                                                    .child(self.render_fill_panel())
+                                                    .child(self.render_fill_panel(cx))
                                                     .when(self.empty_composer(), |context| context.child(self.render_fresh_context(window, cx)))))
                                             .child(self.render_composer_notices(px(content_width), cx))
                                             .child(crate::ui::animated_height("approval-dock-height", px(content_width),
@@ -15210,7 +15245,7 @@ mod tests {
         cx.update(crate::ui_diagnostics::draw_for_bounds);
         assert!(cx.debug_bounds("work-log").is_some());
         assert!(cx.debug_bounds("tool-row").is_none());
-        cx.simulate_keystrokes("tab tab tab tab tab tab tab tab tab tab tab tab tab tab tab tab tab tab tab tab tab enter");
+        cx.simulate_keystrokes("tab tab tab tab tab tab tab tab tab tab tab tab tab tab tab tab tab tab tab tab tab tab enter");
         cx.update(crate::ui_diagnostics::draw_for_bounds);
         assert_eq!(view.read_with(cx, |root, _| root.selected_work_logs().unwrap().choices.len()), 1);
         let row = cx.debug_bounds("tool-row").unwrap();
@@ -16468,6 +16503,110 @@ mod tests {
             detail: None, reason: None, diff: None,
         }));
         (live, child)
+    }
+
+    #[test]
+    fn plan_mode_in_approval_dock_changes_only_after_acceptance() {
+        use hisyocode_core::agent::{AgentEvent, FakeRule, FakeScript};
+
+        for (action, desktop_services, planning) in [("deny", false, true), ("allow", false, false), ("always", true, false)] {
+            let home = tempfile::tempdir().unwrap();
+            let mut script = FakeScript::new("native-plan");
+            script.rules.push(FakeRule {
+                text: "plan".into(),
+                events: vec![AgentEvent::Approval { request: ApprovalRequest {
+                    id: "exit-plan".into(), turn_id: "plan".into(), item_id: None,
+                    kind: ApprovalKind::Other { summary: "ExitPlanMode".into() },
+                    detail: Some("# 計画".into()), reason: None, diff: None,
+                } }],
+            });
+            let mut live = LivePanel::fake(script);
+            live.cwd = home.path().display().to_string();
+            let (ready, approval) = std::sync::mpsc::channel();
+            live.supervisor_handle().unwrap().subscribe(Arc::new(move |event| {
+                if matches!(event.event, AgentEvent::Approval { .. }) {
+                    let _ = ready.send(());
+                }
+            }));
+            let id = live.start().unwrap();
+            live.send_to(&id, "plan").unwrap();
+            approval.recv_timeout(Duration::from_secs(5)).unwrap();
+            live.refresh();
+            let row = session(&id.0, "計画", TurnStatus::WaitingApproval);
+            let key = ThreadKey::of(&row);
+            let other = session("another-plan", "別の計画", TurnStatus::Completed);
+            let other_key = ThreadKey::of(&other);
+            let mut root = RootView::with_sessions(vec![row, other]);
+            root.live = live;
+            root.term_base = Some(home.path().into());
+            root.select_key(&key);
+            root.set_thread_plan_mode(&key, true).unwrap();
+            root.set_thread_plan_mode(&other_key, true).unwrap();
+            root.desktop_services = desktop_services;
+            root.decide_current_approval(action).unwrap();
+            if desktop_services {
+                assert!(root.plan_mode());
+                // The RPC may finish after the user has selected another thread.
+                root.select_key(&other_key);
+                let (_, answer) = root.local_jobs.pop().unwrap();
+                answer().unwrap()(&mut root).unwrap();
+            }
+            assert_eq!(root.thread_turn_options(&key).plan_mode, Some(planning));
+            assert_eq!(root.thread_turn_options(&other_key).plan_mode, Some(true));
+            assert_eq!(hisyocode_core::plan_doc::load(home.path(), &key).unwrap().unwrap().planning, planning);
+        }
+    }
+
+    #[test]
+    fn remote_plan_approval_dock_persists_work_mode() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let home = tempfile::tempdir().unwrap();
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let (live, id) = start_waiting_child();
+        let mut request = live.pending[0].1.clone();
+        request.kind = ApprovalKind::Other { summary: "ExitPlanMode".into() };
+        let mut root = RootView::with_sessions(Vec::new());
+        root.term_base = Some(home.path().into());
+        root.set_remotes(vec![hisyocode_core::links::Remote {
+            id: "peer".into(), name: "Peer".into(), origin, token: String::new(),
+        }]);
+        root.remotes[0].panel.threads = live.threads.clone();
+        root.remotes[0].panel.pending.push((id.clone(), request));
+        root.select_remote("peer".into(), id.clone());
+        let key = root.displayed_key().unwrap();
+        root.set_thread_plan_mode(&key, true).unwrap();
+        root.decide_current_approval("always").unwrap();
+        assert!(root.plan_mode());
+
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut reader = BufReader::new(&mut stream);
+            let mut length = None;
+            loop {
+                let mut line = String::new();
+                assert!(reader.read_line(&mut line).unwrap() > 0);
+                if line == "\r\n" { break; }
+                if let Some(value) = line.strip_prefix("Content-Length: ") {
+                    length = Some(value.trim().parse().unwrap());
+                }
+            }
+            let mut body = vec![0; length.unwrap()];
+            reader.read_exact(&mut body).unwrap();
+            let response = r#"{"id":"1","body":null}"#;
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).unwrap();
+            let request: hisyocode_server::RpcRequest = serde_json::from_slice(&body).unwrap();
+            assert_eq!(request.method, "agent.approve");
+            assert_eq!(request.body["threadId"], id.0);
+            assert_eq!(request.body["decision"], "accept_for_session");
+        });
+        let (_, answer) = root.local_jobs.pop().unwrap();
+        answer().unwrap()(&mut root).unwrap();
+        server.join().unwrap();
+        assert!(!root.plan_mode());
+        assert_eq!(root.thread_turn_options(&key).plan_mode, Some(false));
+        assert!(!hisyocode_core::plan_doc::load(home.path(), &key).unwrap().unwrap().planning);
     }
 
     #[test]
