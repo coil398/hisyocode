@@ -70,6 +70,33 @@ impl Query {
 pub struct Prompts {
     pub instructions: Arc<Vec<Instruction>>,
     pub turns: Arc<Vec<InjectedTurn>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_breakdown: Option<ContextBreakdown>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ContextBreakdownSource {
+    /// Breakdown reported by the provider.
+    Reported,
+    /// Estimate from the locally recorded transcript.
+    Transcript,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextCategory {
+    pub id: String,
+    pub label: String,
+    pub tokens: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextBreakdown {
+    pub source: ContextBreakdownSource,
+    pub categories: Vec<ContextCategory>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_tokens: Option<u64>,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -105,6 +132,7 @@ type Stamp = (Option<SystemTime>, u64);
 struct RecordedPrompts {
     instructions: Option<Arc<Vec<Instruction>>>,
     turns: Arc<Vec<InjectedTurn>>,
+    context: ContextTally,
 }
 
 struct CachedTranscript {
@@ -132,6 +160,7 @@ impl Reader {
             .clone()
             .unwrap_or_else(|| Arc::new(self.instructions(query.provider, &paths)));
         let turns = recorded.turns.clone();
+        let context_breakdown = recorded.context.breakdown(&instructions);
         crate::dlog::kv(
             "session_prompts.read",
             &[
@@ -147,11 +176,18 @@ impl Reader {
                 ),
                 ("instructions", &instructions.len().to_string()),
                 ("turns", &turns.len().to_string()),
+                ("context_records", &recorded.context.records.to_string()),
+                ("context_source", match context_breakdown.as_ref().map(|data| data.source) {
+                    Some(ContextBreakdownSource::Reported) => "reported",
+                    Some(ContextBreakdownSource::Transcript) => "transcript",
+                    None => "unavailable",
+                }),
             ],
         );
         Prompts {
             instructions,
             turns,
+            context_breakdown,
         }
     }
 
@@ -766,6 +802,256 @@ fn transcript_path(home: &Path, query: &Query, paths: &SessionPaths) -> Option<P
     }
 }
 
+fn estimate_tokens(text: &str) -> u64 {
+    if text.trim().is_empty() {
+        return 0;
+    }
+    let mut ascii = 0;
+    let mut non_ascii = 0;
+    for ch in text.chars() {
+        if ch.is_ascii() {
+            ascii += 1;
+        } else {
+            non_ascii += 1;
+        }
+    }
+    (ascii / 4 + non_ascii * 2 / 3).max(1)
+}
+
+#[derive(Default)]
+struct ContextTally {
+    records: usize,
+    instructions: u64,
+    base_instructions: u64,
+    prompt_snapshot: u64,
+    turn_instructions: u64,
+    messages: u64,
+    reasoning: u64,
+    tool_calls: u64,
+    tool_results: u64,
+    reported: Option<ContextBreakdown>,
+}
+
+impl ContextTally {
+    fn compact(&mut self) {
+        self.reported = None;
+        self.prompt_snapshot = 0;
+        self.turn_instructions = 0;
+        self.messages = 0;
+        self.reasoning = 0;
+        self.tool_calls = 0;
+        self.tool_results = 0;
+    }
+
+    fn breakdown(&self, instructions: &[Instruction]) -> Option<ContextBreakdown> {
+        if let Some(reported) = &self.reported {
+            return Some(reported.clone());
+        }
+        if self.records == 0 {
+            return None;
+        }
+        let startup: u64 = instructions.iter().map(|file| estimate_tokens(&file.text)).sum();
+        let categories: Vec<_> = [
+            ("instructions", "指示", startup + self.instructions + self.base_instructions
+                + self.prompt_snapshot + self.turn_instructions),
+            ("messages", "会話", self.messages),
+            ("reasoning", "思考", self.reasoning),
+            ("tool_calls", "ツール呼び出し", self.tool_calls),
+            ("tool_results", "ツール結果", self.tool_results),
+        ].into_iter().filter(|(_, _, tokens)| *tokens > 0)
+            .map(|(id, label, tokens)| ContextCategory { id: id.into(), label: label.into(), tokens })
+            .collect();
+        (!categories.is_empty()).then(|| ContextBreakdown {
+            source: ContextBreakdownSource::Transcript,
+            total_tokens: Some(categories.iter().map(|category| category.tokens).sum()),
+            categories,
+            window_tokens: None,
+        })
+    }
+
+    fn claude_text(&mut self, text: &str, tool_result: bool, instruction: bool) {
+        self.turn_instructions += REMINDER.find_iter(text)
+            .map(|part| estimate_tokens(part.as_str())).sum::<u64>();
+        let text = REMINDER.replace_all(text, "");
+        let tokens = estimate_tokens(&text);
+        if tool_result {
+            self.reported = None;
+            self.tool_results += tokens;
+        } else if instruction {
+            self.turn_instructions += tokens;
+        } else if tokens > 0 {
+            self.reported = None;
+            self.messages += tokens;
+        }
+    }
+}
+
+static ANSI: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))").unwrap()
+});
+static CONTEXT_TOTAL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)([0-9][0-9,]*(?:\.[0-9]+)?[km]?)\s*/\s*([0-9][0-9,]*(?:\.[0-9]+)?[km]?)\b").unwrap()
+});
+static CONTEXT_ROW: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^(.+?)(?:\s*:\s*|\s+)([0-9][0-9,]*(?:\.[0-9]+)?[km]?)(?:\s+tokens?)?(?:\s+\(?[0-9.]+%\)?)?$").unwrap()
+});
+
+fn context_token_count(text: &str) -> Option<u64> {
+    let text = text.trim().trim_matches(|ch| matches!(ch, '*' | '\x60'));
+    let (number, multiplier) = match text.as_bytes().last()? {
+        b'k' | b'K' => (&text[..text.len() - 1], 1_000.),
+        b'm' | b'M' => (&text[..text.len() - 1], 1_000_000.),
+        _ => (text, 1.),
+    };
+    let tokens = number.replace(',', "").parse::<f64>().ok()? * multiplier;
+    (tokens.is_finite() && tokens >= 0. && tokens < u64::MAX as f64).then(|| tokens.round() as u64)
+}
+
+fn context_category(label: &str, tokens: u64) -> Option<(ContextCategory, bool)> {
+    let label = label.trim().trim_matches('*').trim();
+    let normalized = label.split('(').next().unwrap_or(label).trim().to_ascii_lowercase();
+    let known = match normalized.as_str() {
+        "system prompt" => Some(("system_prompt", "システム指示")),
+        "system tools" => Some(("system_tools", "標準ツール")),
+        "mcp tools" => Some(("mcp_tools", "MCP ツール")),
+        "mcp server instructions" => Some(("mcp_instructions", "MCP サーバー指示")),
+        "custom agents" => Some(("custom_agents", "カスタムエージェント")),
+        "memory files" | "memory" => Some(("memory", "メモリ")),
+        "skills" => Some(("skills", "スキル")),
+        "messages" => Some(("messages", "会話")),
+        "compact buffer" | "autocompact buffer" => Some(("autocompact_buffer", "自動圧縮の余白")),
+        _ => None,
+    };
+    let (id, label) = known.map_or_else(
+        || (normalized.split(|ch: char| !ch.is_alphanumeric()).filter(|word| !word.is_empty())
+            .collect::<Vec<_>>().join("_"), label.to_owned()),
+        |(id, label)| (id.into(), label.into()),
+    );
+    (!id.is_empty()).then_some((ContextCategory { id, label, tokens }, known.is_some()))
+}
+
+fn structured_context(usage: &Value) -> Option<ContextBreakdown> {
+    let categories: Vec<_> = usage["categories"].as_array()?.iter().filter_map(|row| {
+        let name = row["name"].as_str().or_else(|| row["label"].as_str())?;
+        if let Some(kind) = row.get("kind") {
+            if kind != "used" && kind != "buffer" {
+                return None;
+            }
+        } else {
+            let name = name.to_ascii_lowercase();
+            if name.contains("(deferred)") || name.contains("free space") {
+                return None;
+            }
+        }
+        let tokens = row["tokens"].as_u64()?;
+        context_category(name, tokens).map(|(category, _)| category)
+    }).collect();
+    if categories.is_empty() {
+        return None;
+    }
+    Some(ContextBreakdown {
+        source: ContextBreakdownSource::Reported,
+        categories,
+        total_tokens: usage["total_tokens"].as_u64(),
+        window_tokens: usage["raw_max_tokens"].as_u64().filter(|window| *window > 0),
+    })
+}
+
+fn context_table_columns(line: &str) -> Option<(&str, &str)> {
+    let mut columns = line.strip_prefix('|')?.split('|').map(str::trim);
+    columns.next().zip(columns.next())
+}
+
+fn reported_context(text: &str) -> Option<ContextBreakdown> {
+    let stdout = text.split_once("local-command-stdout").map(|(_, stdout)| {
+        stdout.trim_start_matches('>').split("</local-command-stdout>").next().unwrap_or_default()
+    });
+    let wrapped = stdout.is_some();
+    let stdout = ANSI.replace_all(stdout.unwrap_or(text), "");
+    let context_heading = stdout.lines().any(|line| {
+        line.trim().trim_start_matches('#').trim().eq_ignore_ascii_case("context usage")
+    });
+    let lines = stdout.lines().map(str::trim);
+    let table = lines.clone().position(|line| {
+        context_table_columns(line).is_some_and(|(label, tokens)| {
+            label.eq_ignore_ascii_case("category") && tokens.eq_ignore_ascii_case("tokens")
+        })
+    });
+    if !wrapped && !context_heading && table.is_none() {
+        return None;
+    }
+    let mut total_tokens = None;
+    let mut window_tokens = None;
+    let mut free_space = None;
+    let mut categories = Vec::new();
+    let mut known_category = false;
+    for (index, line) in lines.enumerate() {
+        let in_table = table.is_some_and(|header| index > header);
+        let row = if in_table {
+            let Some((label, tokens)) = context_table_columns(line) else { break };
+            if tokens.contains('-') && tokens.bytes().all(|byte| matches!(byte, b'-' | b':')) {
+                continue;
+            }
+            let Some(tokens) = context_token_count(tokens) else { break };
+            Some((label, tokens))
+        } else {
+            if line.starts_with('#') {
+                continue;
+            }
+            let line = line.trim_start_matches(|ch: char| !ch.is_alphanumeric() && ch != '|');
+            let metadata = line.to_ascii_lowercase();
+            if metadata.starts_with("model:") {
+                continue;
+            }
+            if let Some(header) = CONTEXT_TOTAL.captures(line) {
+                if total_tokens.is_none() {
+                    total_tokens = context_token_count(&header[1]);
+                    window_tokens = context_token_count(&header[2]).filter(|window| *window > 0);
+                }
+                continue;
+            }
+            if table.is_some() || line.starts_with('|') || metadata.starts_with("tokens:") {
+                continue;
+            }
+            CONTEXT_ROW.captures(line.trim_end_matches('*')).and_then(|row| {
+                Some((row.get(1)?.as_str(), context_token_count(row.get(2)?.as_str())?))
+            })
+        };
+        let Some((label, tokens)) = row else { continue };
+        let name = label.trim_matches('*').trim().to_ascii_lowercase();
+        if name.contains("(deferred)") || name.starts_with("model:") || name.starts_with("tokens:") {
+            continue;
+        }
+        if name.split('(').next().is_some_and(|name| name.trim() == "free space") {
+            free_space = Some(tokens);
+        } else if let Some((category, known)) = context_category(label, tokens) {
+            known_category |= known;
+            categories.push(category);
+        }
+    }
+    if categories.is_empty() || !(known_category || context_heading || table.is_some()) {
+        return None;
+    }
+    window_tokens = window_tokens.or_else(|| free_space.map(|free| {
+        let used = total_tokens.unwrap_or_else(|| categories.iter()
+            .fold(0u64, |sum, category| sum.saturating_add(category.tokens)));
+        used.saturating_add(free)
+    })).filter(|window| *window > 0);
+    Some(ContextBreakdown { source: ContextBreakdownSource::Reported, categories, total_tokens, window_tokens })
+}
+
+fn value_tokens(value: &Value) -> u64 {
+    match value {
+        Value::Null => 0,
+        Value::String(text) => estimate_tokens(text),
+        _ => estimate_tokens(&value.to_string()),
+    }
+}
+
+fn text_tokens(value: &Value) -> u64 {
+    text_blocks(value).into_iter().map(estimate_tokens).sum()
+}
+
 #[derive(Default)]
 struct Transcript {
     number: usize,
@@ -776,6 +1062,8 @@ struct Transcript {
     instructions: Option<Arc<Vec<Instruction>>>,
     assistant_seen: bool,
     awaiting_user: bool,
+    codex_compacted: bool,
+    tally: ContextTally,
 }
 
 impl Transcript {
@@ -836,6 +1124,10 @@ fn read_transcript(mut reader: impl BufRead, provider: Provider) -> io::Result<R
         let parsed = serde_json::from_slice::<Value>(&line);
         line.clear();
         let Ok(record) = parsed else { continue };
+        if !record.is_object() {
+            continue;
+        }
+        transcript.tally.records += 1;
         let at = record["timestamp"]
             .as_str()
             .or_else(|| record["created_at"].as_str())
@@ -844,11 +1136,26 @@ fn read_transcript(mut reader: impl BufRead, provider: Provider) -> io::Result<R
             Provider::Claude => claude_record(&record, at, &mut transcript),
             Provider::Codex => codex_record(&record, at, &mut transcript),
             Provider::Antigravity => match record["type"].as_str() {
-                Some("USER_INPUT") => transcript.start(at),
+                Some("USER_INPUT") => {
+                    transcript.start(at);
+                    transcript.tally.messages += text_tokens(&record["content"]);
+                }
                 Some("SYSTEM_MESSAGE") => {
                     if let Some(text) = record["content"].as_str() {
                         transcript.add(text, at);
+                        transcript.tally.instructions += estimate_tokens(text);
                     }
+                }
+                Some("PLANNER_RESPONSE") => {
+                    transcript.tally.messages += text_tokens(&record["content"]);
+                    transcript.tally.reasoning += text_tokens(&record["thinking"]);
+                    for call in record["tool_calls"].as_array().into_iter().flatten() {
+                        transcript.tally.tool_calls += text_tokens(&call["name"])
+                            + value_tokens(call.get("args").or_else(|| call.get("arguments")).unwrap_or(&Value::Null));
+                    }
+                }
+                Some("GENERIC" | "TOOL_RESULT") => {
+                    transcript.tally.tool_results += text_tokens(&record["content"]);
                 }
                 _ => {}
             },
@@ -859,6 +1166,7 @@ fn read_transcript(mut reader: impl BufRead, provider: Provider) -> io::Result<R
     Ok(RecordedPrompts {
         instructions: transcript.instructions,
         turns: transcript.turns.into(),
+        context: transcript.tally,
     })
 }
 
@@ -886,11 +1194,25 @@ fn read_devin_transcript(reader: impl io::Read) -> io::Result<RecordedPrompts> {
     let record: DevinTranscript = serde_json::from_reader(reader)?;
     let mut transcript = Transcript::default();
     for step in record.steps {
+        transcript.tally.records += 1;
         let at = recorded_timestamp(&step.timestamp).then_some(step.timestamp.as_str());
+        let tokens = estimate_tokens(&step.message);
         match step.source.as_str() {
-            "user" => transcript.start(at),
-            "agent" if transcript.number == 0 => transcript.start(None),
-            "system" => transcript.add(&step.message, at),
+            "user" => {
+                transcript.start(at);
+                transcript.tally.messages += tokens;
+            }
+            "agent" => {
+                if transcript.number == 0 {
+                    transcript.start(None);
+                }
+                transcript.tally.messages += tokens;
+            }
+            "system" => {
+                transcript.add(&step.message, at);
+                transcript.tally.instructions += tokens;
+            }
+            "tool" => transcript.tally.tool_results += tokens,
             _ => {}
         }
     }
@@ -898,16 +1220,18 @@ fn read_devin_transcript(reader: impl io::Read) -> io::Result<RecordedPrompts> {
     Ok(RecordedPrompts {
         instructions: None,
         turns: transcript.turns.into(),
+        context: transcript.tally,
     })
 }
 
 fn claude_record(record: &Value, at: Option<&str>, transcript: &mut Transcript) {
-    if record["isVisibleInTranscriptOnly"] == true {
-        return;
+    let kind = record["type"].as_str();
+    let content = record["message"].get("content").unwrap_or(&record["content"]);
+    if kind == Some("system") && record["subtype"] == "compact_boundary" {
+        transcript.tally.compact();
     }
-    match record["type"].as_str() {
+    match kind.filter(|_| record["isVisibleInTranscriptOnly"] != true) {
         Some("user") => {
-            let content = &record["message"]["content"];
             let blocks = content.as_array().into_iter().flatten();
             let tool_result = record.get("toolUseResult").is_some()
                 || blocks.clone().any(|block| block["type"] == "tool_result");
@@ -915,6 +1239,11 @@ fn claude_record(record: &Value, at: Option<&str>, transcript: &mut Transcript) 
                 || record["turnCompanion"] == true
                 || record["isCompactSummary"] == true;
             let strings = text_blocks(content);
+            if blocks.clone().any(|block| matches!(block["type"].as_str(), Some("image" | "document" | "tool_result")))
+                || tool_result
+            {
+                transcript.tally.reported = None;
+            }
             let starts_turn = !tool_result
                 && !meta
                 && (strings.iter().any(|text| {
@@ -931,6 +1260,13 @@ fn claude_record(record: &Value, at: Option<&str>, transcript: &mut Transcript) 
             for text in strings {
                 let text = text.trim();
                 let label = injected_user_turn(text);
+                if !text.contains("local-command-stdout") && !text.contains("local-command-stderr")
+                    && !text.starts_with("<command-name>") && !text.starts_with("<local-command-caveat>")
+                {
+                    let instruction = record["isCompactSummary"] != true
+                        && (meta || label.is_some() || text.starts_with("<task-notification>"));
+                    transcript.tally.claude_text(text, tool_result, instruction);
+                }
                 if label == Some("システムからの通知") || text.starts_with("<task-notification>")
                 {
                     transcript.add(text, at);
@@ -946,22 +1282,63 @@ fn claude_record(record: &Value, at: Option<&str>, transcript: &mut Transcript) 
             }
             for block in blocks.filter(|block| block["type"] == "tool_result") {
                 for text in text_blocks(&block["content"]) {
+                    transcript.tally.claude_text(text, true, false);
                     reminders(text, at, transcript);
                 }
             }
         }
-        Some("assistant") => transcript.assistant_seen = true,
-        Some("attachment") if record["attachment"]["type"] != "hook_additional_context" =>
-            claude_attachment(record, at, transcript),
+        Some("assistant") => {
+            transcript.assistant_seen = true;
+            for text in text_blocks(content) {
+                transcript.tally.claude_text(text, false, false);
+            }
+            for block in content.as_array().into_iter().flatten() {
+                match block["type"].as_str() {
+                    Some("thinking") => {
+                        transcript.tally.reported = None;
+                        transcript.tally.reasoning += text_tokens(&block["thinking"]);
+                    }
+                    Some("tool_use" | "server_tool_use") => {
+                        transcript.tally.reported = None;
+                        transcript.tally.tool_calls += text_tokens(&block["name"]) + value_tokens(&block["input"]);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Some("attachment") if record["attachment"]["type"] != "hook_additional_context" => {
+            let before = transcript.context.len();
+            claude_attachment(record, at, transcript);
+            let tokens: u64 = transcript.context[before..].iter().map(|part| estimate_tokens(part.text())).sum();
+            if record["attachment"]["type"] == "prompt_snapshot" {
+                transcript.tally.prompt_snapshot = text_tokens(&record["attachment"]["systemPrompt"]);
+            } else {
+                transcript.tally.turn_instructions += tokens;
+            }
+        }
         Some("attachment" | "system") => {
-            for context in claude_hook_contexts(record) {
+            for (context, additional_context) in claude_recorded_hook_contexts(record) {
                 if context.event == "SessionStart" {
                     transcript.session_start();
+                }
+                if additional_context {
+                    transcript.tally.turn_instructions += estimate_tokens(&context.text);
                 }
                 transcript.add_prompt(InjectedPrompt::Hook(context), at);
             }
         }
         _ => {}
+    }
+    let local_command = kind == Some("system") && record["subtype"] == "local_command";
+    if kind == Some("user") || local_command {
+        let reported = structured_context(&record["contextUsage"])
+            .or_else(|| structured_context(&record["data"]["contextUsage"]))
+            .or_else(|| text_blocks(content).into_iter()
+                .filter(|text| local_command || text.contains("local-command-stdout"))
+                .filter_map(reported_context).last());
+        if let Some(reported) = reported {
+            transcript.tally.reported = Some(reported);
+        }
     }
 }
 
@@ -1088,6 +1465,10 @@ pub(crate) fn codex_hook_contexts(item: &Value) -> impl Iterator<Item = HookCont
 }
 
 pub(crate) fn claude_hook_contexts(record: &Value) -> Vec<HookContext> {
+    claude_recorded_hook_contexts(record).into_iter().map(|(context, _)| context).collect()
+}
+
+fn claude_recorded_hook_contexts(record: &Value) -> Vec<(HookContext, bool)> {
     match record["type"].as_str() {
         Some("attachment")
             if record["attachment"]["type"] == "hook_additional_context"
@@ -1099,6 +1480,7 @@ pub(crate) fn claude_hook_contexts(record: &Value) -> Vec<HookContext> {
             let Some(event) = attachment["hookEvent"].as_str() else { return Vec::new() };
             text_blocks(&attachment["content"]).into_iter()
                 .filter_map(|text| recorded_hook_context(event, text))
+                .map(|context| (context, true))
                 .collect()
         }
         Some("system") if record["subtype"] == "hook_response"
@@ -1111,23 +1493,25 @@ pub(crate) fn claude_hook_contexts(record: &Value) -> Vec<HookContext> {
             );
             record["stdout"].as_str()
                 .and_then(|stdout| hook_context(stdout, allows_stdout))
-                .and_then(|text| recorded_hook_context(event, &text))
+                .and_then(|(text, additional_context)| {
+                    recorded_hook_context(event, &text).map(|context| (context, additional_context))
+                })
                 .into_iter().collect()
         }
         _ => Vec::new(),
     }
 }
 
-fn hook_context(output: &str, allows_stdout: bool) -> Option<String> {
+fn hook_context(output: &str, allows_stdout: bool) -> Option<(String, bool)> {
     let output = output.trim();
     if let Ok(value) = serde_json::from_str::<Value>(output) {
         return value
             .pointer("/hookSpecificOutput/additionalContext")
             .or_else(|| value.get("additionalContext"))
             .and_then(Value::as_str)
-            .map(str::to_owned);
+            .map(|text| (text.to_owned(), true));
     }
-    (allows_stdout && !output.is_empty() && !output.starts_with('{')).then(|| output.to_owned())
+    (allows_stdout && !output.is_empty() && !output.starts_with('{')).then(|| (output.to_owned(), false))
 }
 
 static REMINDER: LazyLock<Regex> = LazyLock::new(|| {
@@ -1151,7 +1535,7 @@ fn text_blocks(value: &Value) -> Vec<&str> {
         .flatten()
         .filter_map(|part| {
             part.as_str().or_else(|| {
-                matches!(part["type"].as_str(), Some("text" | "input_text"))
+                matches!(part["type"].as_str(), Some("text" | "input_text" | "output_text" | "summary_text" | "reasoning_text"))
                     .then(|| part["text"].as_str())
                     .flatten()
             })
@@ -1165,20 +1549,57 @@ fn codex_record(record: &Value, at: Option<&str>, transcript: &mut Transcript) {
         (Some("session_meta"), _) => {
             if let Some(text) = payload["base_instructions"].as_str() {
                 transcript.add(text, at);
+                transcript.tally.base_instructions = estimate_tokens(text);
             }
         }
-        (Some("event_msg"), Some("task_started" | "turn_started")) => transcript.start(at),
+        (Some("compacted"), _) => {
+            transcript.tally.compact();
+            transcript.codex_compacted = true;
+            if let Some(history) = payload["replacement_history"].as_array() {
+                let startup = std::mem::take(&mut transcript.tally.instructions);
+                for item in history {
+                    codex_response_item(item, at, transcript, false);
+                }
+                if transcript.tally.instructions == 0 {
+                    transcript.tally.instructions = startup;
+                }
+            }
+            if let Some(summary) = payload["message"].as_str() {
+                transcript.tally.messages += estimate_tokens(summary);
+            }
+        }
+        (Some("event_msg"), Some("context_compacted")) => {
+            // A notification can follow the rollout item containing the replacement history.
+            if !std::mem::take(&mut transcript.codex_compacted) {
+                transcript.tally.compact();
+            }
+        }
+        (Some("event_msg"), Some("task_started" | "turn_started")) => {
+            transcript.codex_compacted = false;
+            transcript.start(at);
+        }
         (Some("event_msg"), Some("item_completed"))
             if payload["item"]["type"] == "HookPrompt" =>
         {
             for context in codex_hook_contexts(&payload["item"]) {
+                transcript.tally.turn_instructions += estimate_tokens(&context.text);
                 transcript.add_prompt(InjectedPrompt::Hook(context), at);
             }
         }
-        (Some("response_item"), Some("message")) => match payload["role"].as_str() {
+        (Some("response_item"), _) => codex_response_item(payload, at, transcript, true),
+        _ => {}
+    }
+}
+
+fn codex_response_item(payload: &Value, at: Option<&str>, transcript: &mut Transcript, record_prompt: bool) {
+    match payload["type"].as_str() {
+        Some("message") => match payload["role"].as_str() {
             Some("developer" | "system") => {
                 for text in text_blocks(&payload["content"]) {
-                    transcript.add(text, at);
+                    if record_prompt {
+                        transcript.add(text, at);
+                    }
+                    transcript.tally.turn_instructions += estimate_tokens(text);
                 }
             }
             Some("user") => {
@@ -1197,19 +1618,40 @@ fn codex_record(record: &Value, at: Option<&str>, transcript: &mut Transcript) {
                     let kind = kinds
                         .and_then(|kinds| kinds.get(index))
                         .and_then(Value::as_str);
-                    if matches!(
-                        kind,
-                        Some("agents_md.instructions" | "environments.environment_context")
-                    ) || kind.is_none()
+                    let instructions = kind == Some("agents_md.instructions");
+                    let environment = matches!(kind, Some("environments.environment_context" | "environment_context"))
+                        || kind.is_none()
                         && text.trim_start().starts_with("<environment_context>")
-                        && text.trim_end().ends_with("</environment_context>")
-                    {
+                        && text.trim_end().ends_with("</environment_context>");
+                    if record_prompt && (instructions || environment) {
                         transcript.add(text, at);
                     }
+                    let tokens = estimate_tokens(text);
+                    if instructions {
+                        transcript.tally.instructions += tokens;
+                    } else if environment {
+                        transcript.tally.turn_instructions += tokens;
+                    } else {
+                        transcript.tally.messages += tokens;
+                    }
+                }
+                if let Some(text) = payload["content"].as_str() {
+                    transcript.tally.messages += estimate_tokens(text);
                 }
             }
+            Some("assistant") => transcript.tally.messages += text_tokens(&payload["content"]),
             _ => {}
         },
+        Some("reasoning") => {
+            transcript.tally.reasoning += text_tokens(&payload["summary"]) + text_tokens(&payload["content"]);
+        }
+        Some("function_call" | "custom_tool_call") => {
+            transcript.tally.tool_calls += text_tokens(&payload["name"])
+                + value_tokens(payload.get("arguments").or_else(|| payload.get("input")).unwrap_or(&Value::Null));
+        }
+        Some("function_call_output" | "custom_tool_call_output") => {
+            transcript.tally.tool_results += text_tokens(&payload["output"]);
+        }
         _ => {}
     }
 }
@@ -1218,6 +1660,291 @@ fn codex_record(record: &Value, at: Option<&str>, transcript: &mut Transcript) {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    fn tally(provider: Provider, records: &[Value]) -> ContextTally {
+        let jsonl = records.iter().map(Value::to_string).collect::<Vec<_>>().join("\n");
+        read_transcript(Cursor::new(jsonl), provider).unwrap().context
+    }
+
+    fn category_tokens(data: &ContextBreakdown) -> Vec<(&str, u64)> {
+        data.categories.iter().map(|category| (category.id.as_str(), category.tokens)).collect()
+    }
+
+    #[test]
+    fn claude_context_report_reads_tables_colors_and_token_units() {
+        let data = reported_context(concat!(
+            "<local-command-stdout>\x1b[1m## Context Usage\x1b[0m\n",
+            "Opus · 45.2k/1.2M tokens\n",
+            "| Category | Tokens | Percentage |\n| --- | --- | --- |\n",
+            "| \x1b[36mSystem prompt\x1b[0m | 3.1k | 0.3% |\n",
+            "| Memory Files (project) | 12,345 | 1.0% |\n",
+            "| Free space | 1m | 83.3% |\n",
+            "| Messages | 20k | 1.7% |\n",
+            "| Other Data | 500 | 0.1% |\n",
+            "</local-command-stdout>",
+        )).unwrap();
+        assert_eq!(data.source, ContextBreakdownSource::Reported);
+        assert_eq!((data.total_tokens, data.window_tokens), (Some(45_200), Some(1_200_000)));
+        assert_eq!(category_tokens(&data), [
+            ("system_prompt", 3_100), ("memory", 12_345), ("messages", 20_000), ("other_data", 500),
+        ]);
+        assert_eq!(data.categories.iter().map(|row| row.label.as_str()).collect::<Vec<_>>(),
+            ["システム指示", "メモリ", "会話", "Other Data"]);
+        let inferred = reported_context("<local-command-stdout>\nSystem tools 2k 2%\nFree space: 98k tokens (98%)\n</local-command-stdout>").unwrap();
+        assert_eq!(inferred.window_tokens, Some(100_000));
+        assert_eq!(category_tokens(&inferred), [("system_tools", 2_000)]);
+        for (header, total) in [("45k / 200k tokens", 45_000), ("12,345 / 200,000 tokens", 12_345)] {
+            let data = reported_context(&format!("local-command-stdout\n{header}\nMessages: 1k tokens")).unwrap();
+            assert_eq!((data.total_tokens, data.window_tokens), (Some(total), Some(200_000)));
+        }
+    }
+
+    #[test]
+    fn claude_local_context_report_stops_at_the_end_of_the_category_table() {
+        use serde_json::json;
+        let header = concat!(
+            "**Model:** Opus 5.5\nModel: Opus 5.5\nTokens: 123\n",
+            "**Tokens:** 45k / 200k (22.5%)\n",
+            "| Category | Tokens | Percentage |\n| --- | --- | --- |\n",
+            "| MCP tools | 5k | 2.5% |\n",
+            "| System tools | 8k | 4% |\n",
+            "| MCP server instructions | 1k | 0.5% |\n",
+            "| Compact buffer | 15k | 7.5% |\n",
+            "| Messages | 16k | 8% |\n",
+            "| MCP tools (deferred) | 60k | 30% |\n",
+            "| System tools (deferred) | 12k | 6% |\n",
+        );
+        let server_table = "| Server | Tools | Tokens |\n| sample-server | 23 | 60k |\n";
+        for content in [
+            format!("<local-command-stdout>## Context Usage\n{header}### Other MCP tools, by server\n{server_table}</local-command-stdout>"),
+            format!("{header}{server_table}"),
+        ] {
+            let data = tally(Provider::Claude, &[json!({
+                "type":"system", "subtype":"local_command", "content": content,
+            })]).breakdown(&[]).unwrap();
+            assert_eq!(data.source, ContextBreakdownSource::Reported);
+            assert_eq!((data.total_tokens, data.window_tokens), (Some(45_000), Some(200_000)));
+            assert_eq!(category_tokens(&data), [
+                ("mcp_tools", 5_000), ("system_tools", 8_000), ("mcp_instructions", 1_000),
+                ("autocompact_buffer", 15_000), ("messages", 16_000),
+            ]);
+            assert_eq!(&data.categories[2].label, "MCP サーバー指示");
+            assert_eq!(&data.categories[3].label, "自動圧縮の余白");
+        }
+        let text_report = reported_context(concat!(
+            "<local-command-stdout>## Context Usage\n",
+            "**Model:** Opus 5.5\nModel: Opus 5.5\n**Tokens:** 123\nTokens: 123\n",
+            "MCP tools (deferred): 60k tokens\nAutocompact buffer: 15k tokens\n",
+            "</local-command-stdout>",
+        )).unwrap();
+        assert_eq!(category_tokens(&text_report), [("autocompact_buffer", 15_000)]);
+    }
+
+    #[test]
+    fn claude_structured_context_takes_precedence_over_report_text() {
+        use serde_json::json;
+        let usage = json!({
+            "total_tokens": 45000, "raw_max_tokens": 200000, "percentage": 22.5,
+            "categories": [
+                {"name":"Messages", "tokens":40000, "kind":"used"},
+                {"name":"System tools", "tokens":5000, "kind":"used"},
+                {"name":"MCP tools", "tokens":60000, "kind":"deferred"},
+                {"name":"Free space", "tokens":155000, "kind":"free"},
+                {"name":"Compact buffer", "tokens":15000, "kind":"buffer"},
+                {"name":"System tools", "tokens":12000, "kind":"deferred"},
+                {"name":"Free space", "tokens":155000, "kind":"free"},
+                {"name":"Memory", "tokens":1000, "kind":"used"},
+            ]
+        });
+        let text = "<local-command-stdout>9k / 100k tokens\nMessages: 9k tokens</local-command-stdout>";
+        let record = json!({"type":"system", "subtype":"local_command", "contextUsage":usage, "content":text});
+        let data = tally(Provider::Claude, &[record]).breakdown(&[]).unwrap();
+        assert_eq!(data.source, ContextBreakdownSource::Reported);
+        assert_eq!((data.total_tokens, data.window_tokens), (Some(45_000), Some(200_000)));
+        assert_eq!(category_tokens(&data), [
+            ("messages", 40_000), ("system_tools", 5_000),
+            ("autocompact_buffer", 15_000), ("memory", 1_000),
+        ]);
+
+        let empty_categories = json!({"total_tokens":45000, "raw_max_tokens":200000, "categories":[]});
+        let record = json!({"type":"system", "subtype":"local_command", "contextUsage":empty_categories});
+        let user_message = json!({"type":"user", "message":{"content":"estimated transcript input"}});
+        let fallback = tally(Provider::Claude, &[record, user_message]).breakdown(&[]).unwrap();
+        assert_eq!(fallback.source, ContextBreakdownSource::Transcript);
+        assert_eq!(category_tokens(&fallback), [("messages", 6)]);
+    }
+
+    #[test]
+    fn claude_context_report_expires_on_conversation_or_compaction() {
+        use serde_json::json;
+        let records = [
+            json!({"type":"user", "isVisibleInTranscriptOnly":true, "message":{"content":[
+                {"type":"text", "text":"<local-command-stdout>\n45k / 200k tokens\nMessages: 45k tokens\n</local-command-stdout>"}
+            ]}}),
+            json!({"type":"system", "subtype":"turn_duration"}),
+        ];
+        assert_eq!(tally(Provider::Claude, &records).breakdown(&[]).unwrap().source, ContextBreakdownSource::Reported);
+        for next in [
+            json!({"type":"user", "message":{"content":"new message"}}),
+            json!({"type":"assistant", "message":{"content":[{"type":"output_text","text":"new reply"}]}}),
+            json!({"type":"assistant", "message":{"content":[{"type":"tool_use","name":"read","input":{}}]}}),
+            json!({"type":"user", "message":{"content":[{"type":"tool_result","content":"output"}]}}),
+            json!({"type":"system", "subtype":"compact_boundary"}),
+        ] {
+            let input: Vec<_> = records.iter().cloned().chain([next]).collect();
+            let startup = [Instruction { source: "CLAUDE.md".into(), text: "startup file".into() }];
+            let data = tally(Provider::Claude, &input).breakdown(&startup).unwrap();
+            assert_eq!(data.source, ContextBreakdownSource::Transcript);
+            assert_ne!(data.total_tokens, Some(45_000));
+        }
+    }
+
+    #[test]
+    fn claude_system_records_count_only_hook_additional_context() {
+        use serde_json::json;
+        let records = [
+            json!({"type":"user", "message":{"content":"user message"}}),
+            json!({"type":"system", "subtype":"local_command", "content":"<command-name>/help</command-name>"}),
+            json!({"type":"system", "subtype":"notification", "content":"a notice"}),
+            json!({"type":"system", "subtype":"hook_response", "hook_event":"SessionStart",
+                "outcome":"success", "stdout":"screen notification"}),
+            json!({"type":"system", "subtype":"hook_response", "hook_event":"SessionStart",
+                "outcome":"success", "stdout":r#"{"hookSpecificOutput":{"additionalContext":"hook context"}}"#}),
+        ];
+        let before = tally(Provider::Claude, &records).breakdown(&[]).unwrap();
+        assert_eq!(category_tokens(&before), [("instructions", 3), ("messages", 3)]);
+        let after: Vec<_> = records.into_iter().chain([
+            json!({"type":"system", "subtype":"compact_boundary"}),
+            json!({"type":"user", "isCompactSummary":true, "message":{"content":"summary text"}}),
+        ]).collect();
+        let data = tally(Provider::Claude, &after).breakdown(&[]).unwrap();
+        assert_eq!(category_tokens(&data), [("messages", 3)]);
+    }
+
+    #[test]
+    fn claude_context_tally_resets_turn_content_and_keeps_startup_instructions() {
+        use serde_json::json;
+        let old = [
+            json!({"type":"user", "message":{"content":"old user text"}}),
+            json!({"type":"assistant", "message":{"content":[
+                {"type":"text","text":"old reply"}, {"type":"thinking","thinking":"old thought"},
+                {"type":"tool_use","name":"read","input":{"path":"old"}}
+            ]}}),
+            json!({"type":"user", "message":{"content":[{"type":"tool_result","content":[
+                {"type":"text","text":"old output<system-reminder>old reminder</system-reminder>"}
+            ]}]}}),
+            json!({"type":"attachment", "attachment":{"type":"prompt_snapshot","systemPrompt":"snapshot prompt"}}),
+            json!({"type":"attachment", "attachment":{"type":"invoked_skills","skills":[{"content":"a skill body"}]}}),
+        ];
+        let startup = [Instruction { source: "CLAUDE.md".into(), text: "startup file".into() }];
+        let reminder = "<system-reminder>old reminder</system-reminder>";
+        let before = tally(Provider::Claude, &old).breakdown(&startup).unwrap();
+        assert_eq!(category_tokens(&before), [
+            ("instructions", 3 + estimate_tokens(reminder) + 3 + 3), ("messages", 5), ("reasoning", 2),
+            ("tool_calls", 4), ("tool_results", 2),
+        ]);
+        let input: Vec<_> = old.into_iter().chain([
+            json!({"type":"system", "subtype":"compact_boundary"}),
+            json!({"type":"user", "isMeta":true, "isCompactSummary":true, "message":{"content":"summary text"}}),
+        ]).collect();
+        assert_eq!(category_tokens(&tally(Provider::Claude, &input).breakdown(&startup).unwrap()),
+            [("instructions", 3), ("messages", 3)]);
+    }
+
+    #[test]
+    fn codex_compacted_replaces_prior_messages_and_instructions() {
+        use serde_json::json;
+        let startup = json!({
+            "type":"message","role":"user",
+            "content":[{"type":"input_text","text":"workspace rules"}],
+            "internal_chat_message_metadata_passthrough":{"content_item_kinds":["agents_md.instructions"]}
+        });
+        let old = [
+            json!({"type":"session_meta","payload":{"base_instructions":"base instructions"}}),
+            json!({"type":"response_item","payload":startup}),
+            json!({"type":"response_item","payload":{"type":"message","role":"developer","content":"old rule".repeat(1000)}}),
+            json!({"type":"response_item","payload":{"type":"message","role":"user","content":"old question"}}),
+        ];
+        let before = tally(Provider::Codex, &old).breakdown(&[]).unwrap();
+        assert_eq!(category_tokens(&before), [("instructions", 2_007), ("messages", 3)]);
+        for startup_in_history in [false, true] {
+            let mut history = vec![
+                json!({"type":"message","role":"developer","content":"new rule"}),
+                json!({"type":"message","role":"system","content":"system rules"}),
+                json!({"type":"message","role":"user","content":[{"type":"input_text","text":"new question"}]}),
+                json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"new reply"}]}),
+                json!({"type":"reasoning","summary":[{"type":"summary_text","text":"a thought"}]}),
+                json!({"type":"function_call","name":"read","arguments":"{}"}),
+                json!({"type":"function_call_output","output":"file text"}),
+            ];
+            if startup_in_history {
+                history.insert(0, startup.clone());
+            }
+            let input: Vec<_> = old.iter().cloned().chain([
+                json!({"type":"compacted","payload":{"replacement_history":history,"message":"summary text"}}),
+                json!({"type":"event_msg","payload":{"type":"context_compacted"}}),
+            ]).collect();
+            let after = tally(Provider::Codex, &input).breakdown(&[]).unwrap();
+            assert_eq!(category_tokens(&after), [
+                ("instructions", 12), ("messages", 8), ("reasoning", 2),
+                ("tool_calls", 2), ("tool_results", 2),
+            ]);
+        }
+    }
+
+    #[test]
+    fn codex_context_tally_resets_turn_content_and_keeps_base_and_agents_md() {
+        use serde_json::json;
+        let old = [
+            json!({"type":"session_meta","payload":{"base_instructions":"base instructions"}}),
+            json!({"type":"response_item","payload":{"type":"message","role":"user","content":[
+                {"type":"input_text","text":"workspace rules"}, {"type":"input_text","text":"cwd info"},
+                {"type":"input_text","text":"question here"}
+            ],"internal_chat_message_metadata_passthrough":{"content_item_kinds":[
+                "agents_md.instructions","environments.environment_context","text"
+            ]}}}),
+            json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"reply now"}]}}),
+            json!({"type":"response_item","payload":{"type":"reasoning","summary":[{"type":"summary_text","text":"a summary"}],
+                "content":[{"type":"reasoning_text","text":"a thought"}]}}),
+            json!({"type":"response_item","payload":{"type":"function_call","name":"read","arguments":r#"{"path":"fixture"}"#}}),
+            json!({"type":"response_item","payload":{"type":"custom_tool_call","name":"edit","input":"some text"}}),
+            json!({"type":"response_item","payload":{"type":"function_call_output","output":"file text"}}),
+            json!({"type":"response_item","payload":{"type":"custom_tool_call_output","output":[{"type":"input_text","text":"finished"}]}}),
+        ];
+        let before = tally(Provider::Codex, &old).breakdown(&[]).unwrap();
+        assert_eq!(category_tokens(&before), [
+            ("instructions", 9), ("messages", 5), ("reasoning", 4), ("tool_calls", 8), ("tool_results", 4),
+        ]);
+        for boundary in [json!({"type":"event_msg","payload":{"type":"context_compacted"}}), json!({"type":"compacted"})] {
+            let input: Vec<_> = old.iter().cloned().chain([boundary, json!({"type":"response_item","payload":{
+                "type":"message","role":"assistant","content":[{"type":"output_text","text":"after compact"}]
+            }})]).collect();
+            assert_eq!(category_tokens(&tally(Provider::Codex, &input).breakdown(&[]).unwrap()),
+                [("instructions", 7), ("messages", 3)]);
+        }
+    }
+
+    #[test]
+    fn no_context_breakdown_without_a_readable_transcript() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        write(home, ".codex/AGENTS.md", "local file with instructions");
+        let fs = crate::session_hooks::Filesystems::default()
+            .resolve(home.to_owned(), &Location::Native).unwrap();
+        let mut reader = Reader::default();
+        let query = Query {
+            provider: Provider::Codex, location: Location::Native, cwd: None,
+            thread: "019d9ae1-9afe-7d92-8d3d-9d372536083a".into(), native_id: None,
+        };
+        let missing = reader.read(home, &query, &fs);
+        assert!(!missing.instructions.is_empty());
+        assert_eq!(missing.context_breakdown, None);
+        write(home, &format!(".codex/sessions/rollout-{}.jsonl", query.thread), "");
+        assert_eq!(reader.read(home, &query, &fs).context_breakdown, None);
+        let serialized = serde_json::to_value(&missing).unwrap();
+        assert!(serialized.get("context_breakdown").is_none());
+        assert_eq!(serde_json::from_value::<Prompts>(serialized).unwrap(), missing);
+    }
 
     fn write(root: &Path, name: &str, contents: &str) {
         let path = root.join(name);
@@ -1363,6 +2090,9 @@ mod tests {
             native_id: Some("quiet-river".into()),
         };
         let prompts = reader.read(home, &query, &filesystem);
+        let data = prompts.context_breakdown.as_ref().unwrap();
+        assert_eq!(data.source, ContextBreakdownSource::Transcript);
+        assert_eq!(category_tokens(data), [("instructions", 17), ("messages", 11)]);
         assert_eq!(
             &*prompts.turns,
             &[
@@ -1593,12 +2323,19 @@ mod tests {
                 r#"{"type":"USER_INPUT","content":"user text"}"#,
                 "\n",
                 r#"{"type":"SYSTEM_MESSAGE","content":"added context"}"#,
+                "\n",
+                r#"{"type":"PLANNER_RESPONSE","content":"reply","tool_calls":[{"name":"read","args":{"path":"file"}}]}"#,
+                "\n",
+                r#"{"type":"GENERIC","content":"tool output"}"#,
             )),
             Provider::Antigravity,
         )
         .unwrap();
         assert_eq!(agy.turns[0].number, 1);
         assert_eq!(agy.turns[0].context.iter().map(InjectedPrompt::text).collect::<Vec<_>>(), ["startup", "added context"]);
+        assert_eq!(category_tokens(&agy.context.breakdown(&[]).unwrap()), [
+            ("instructions", 4), ("messages", 3), ("tool_calls", 4), ("tool_results", 2),
+        ]);
     }
 
     #[test]

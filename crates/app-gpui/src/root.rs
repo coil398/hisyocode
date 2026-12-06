@@ -9250,8 +9250,15 @@ impl RootView {
                             Self::render_context_usage_bar(usage.context?, theme).map(|bar| {
                                 div().id("thread-header-context-usage").relative().flex().items_center().h(px(20.)).flex_shrink_0()
                                     .debug_selector(|| "thread-header-context-usage".into())
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
+                                        root.toggle_thread_info(window, cx);
+                                    }))
                                     .on_hover(cx.listener(|root, hovered: &bool, _, cx| {
                                         root.context_gauge_hovered = *hovered;
+                                        if *hovered {
+                                            root.sync_session_prompts(cx);
+                                        }
                                         cx.notify();
                                     }))
                                     .child(bar)
@@ -9306,9 +9313,7 @@ impl RootView {
                             self.thread_info_open, theme)
                             .debug_selector(|| "thread-info".into())
                             .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
-                                let _ = root.dispatch("detail.info");
-                                root.ensure_focus(cx).focus(window);
-                                cx.notify();
+                                root.toggle_thread_info(window, cx);
                             })))
                         .when(self.thread_info_open, |info| {
                             info.child(gpui::deferred(
@@ -9321,6 +9326,15 @@ impl RootView {
                         })),
             )
             .into_any_element()
+    }
+
+    fn toggle_thread_info(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let _ = self.dispatch("detail.info");
+        if self.thread_info_open {
+            self.sync_session_prompts(cx);
+        }
+        self.ensure_focus(cx).focus(window);
+        cx.notify();
     }
 
     fn render_thread_info_popover(
@@ -9649,6 +9663,7 @@ impl RootView {
                     && usage.as_ref().and_then(|usage| usage.breakdown.as_ref())
                         .is_some_and(|usage| !usage.models.is_empty());
                 panel.children(usage.as_ref().and_then(|usage| self.render_header_usage(usage, theme, cx)))
+                    .children(self.thread_context_breakdown().map(|data| render_thread_context_breakdown(data, theme)))
                     .when(!has_model_table, |panel| panel.children(self.current_model_label().map(|model| {
                         div().flex().flex_col().gap(crate::theme::SP_1)
                             .child(crate::ui::section_heading("モデル", theme))
@@ -9701,6 +9716,15 @@ impl RootView {
             if compact_off {
                 lines.push("自動圧縮 オフ".into());
             }
+        }
+        if let Some(data) = self.thread_context_breakdown() {
+            let mut categories: Vec<_> = data.categories.iter().collect();
+            categories.sort_by_key(|category| std::cmp::Reverse(category.tokens));
+            let summary = categories.into_iter().take(3).map(|category| {
+                let tokens = hisyocode_core::usage::format_context_tokens(Some(category.tokens));
+                format!("{} {tokens}", category.label)
+            }).collect::<Vec<_>>().join(" · ");
+            lines.push(format!("{}: {summary}", thread_context_breakdown_title(data)));
         }
         if let Some(totals) = breakdown.as_ref().map(|usage| &usage.total) {
             if let Some(cost) = Self::thread_cost_label(totals) {
@@ -10694,6 +10718,53 @@ fn toolbar_button_shell(
             button.tooltip(crate::theme::tooltip(tip.to_owned()))
         })
         .flex_shrink_0().min_w(crate::theme::CONTROL_SM_H).h(crate::theme::CONTROL_SM_H).px_2()
+}
+
+fn thread_context_breakdown_title(data: &hisyocode_core::session_prompts::ContextBreakdown) -> &'static str {
+    use hisyocode_core::session_prompts::ContextBreakdownSource;
+
+    match data.source {
+        ContextBreakdownSource::Reported => "コンテキスト内訳",
+        ContextBreakdownSource::Transcript => "コンテキスト内訳（概算）",
+    }
+}
+
+fn render_thread_context_breakdown(
+    data: &hisyocode_core::session_prompts::ContextBreakdown,
+    theme: Theme,
+) -> gpui::Div {
+    use crate::theme::{SP_1, SP_1_5, SP_2};
+    use hisyocode_core::{session_prompts::ContextBreakdownSource, usage::format_context_tokens};
+
+    let sum: f64 = data.categories.iter().map(|category| category.tokens as f64).sum();
+    let denominator = match data.source {
+        ContextBreakdownSource::Reported => data.window_tokens.filter(|window| *window > 0)
+            .map_or(sum, |window| window as f64),
+        ContextBreakdownSource::Transcript => sum,
+    }.max(1.);
+    let colors = [theme.accent, theme.info, theme.warn, theme.success, theme.fg[1], theme.idle, theme.done, theme.fg[2]];
+    let mut bar = div().flex().w_full().h(SP_1).rounded_full().overflow_hidden().bg(rgb(theme.line));
+    let mut rows = Vec::with_capacity(data.categories.len());
+    for (index, category) in data.categories.iter().enumerate() {
+        let fraction = category.tokens as f64 / denominator;
+        let color = rgb(colors[index % colors.len()]);
+        bar = bar.child(div().h_full().flex_shrink_0().w(gpui::relative(fraction.min(1.) as f32)).bg(color));
+        let value = format!("{} · {:.1}%", format_context_tokens(Some(category.tokens)), fraction * 100.);
+        rows.push(div().flex().items_center().gap(SP_2).min_w_0()
+            .child(div().w(SP_1_5).h(SP_1_5).flex_shrink_0().rounded_full().bg(color))
+            .child(crate::theme::single_line(category.label.clone()).flex_1().min_w_0())
+            .child(div().flex_shrink_0().text_color(rgb(theme.fg[1]))
+                .debug_selector({
+                    let label = format!("{} {value}", category.label);
+                    move || label.clone()
+                })
+                .child(value)));
+    }
+    div().debug_selector(|| "thread-context-breakdown".into())
+        .flex().flex_col().gap(SP_1)
+        .child(crate::ui::section_heading(thread_context_breakdown_title(data), theme))
+        .child(bar)
+        .children(rows)
 }
 
 fn context_gauge_hover(lines: Vec<String>) -> impl IntoElement {
@@ -12874,6 +12945,72 @@ mod tests {
             assert!(!root.thread_info_open);
             assert!(!root.project_git.picker);
         });
+    }
+
+    #[gpui::test]
+    fn thread_info_shows_context_breakdown_for_the_current_thread(cx: &mut gpui::TestAppContext) {
+        const ID: &str = "019d9ae1-9afe-7d92-8d3d-9d372536083a";
+        let home = tempfile::tempdir().unwrap();
+        let project = home.path().join(".claude/projects/fixture");
+        std::fs::create_dir_all(&project).unwrap();
+        let record = serde_json::json!({"type":"user","isVisibleInTranscriptOnly":true,"message":{"content":
+            "<local-command-stdout>\n40k / 200k tokens\nSystem prompt: 10k tokens (5%)\nMessages: 30k tokens (15%)\nFree space: 160k tokens (80%)\n</local-command-stdout>"
+        }});
+        std::fs::write(project.join(format!("{ID}.jsonl")), record.to_string()).unwrap();
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut first = session(ID, "最初のスレッド", TurnStatus::Completed);
+            first.agent = AgentKind::Claude;
+            first.context = Some(hisyocode_core::session::ContextWindow {
+                used: 40_000, max: Some(200_000), auto_compact_threshold: None,
+            });
+            let mut second = first.clone();
+            second.id.0 = "no-context-transcript".into();
+            let mut root = RootView::with_sessions(vec![first, second]);
+            root.list.select(0);
+            root.term_base = Some(home.path().to_owned());
+            root.fill.prefs.thread_info.visible = false;
+            root
+        });
+        let draw = |cx: &mut gpui::VisualTestContext| cx.update(crate::ui_diagnostics::draw_for_bounds);
+        cx.simulate_resize(size(px(1100.), px(720.)));
+        draw(cx);
+        let gauge = cx.debug_bounds("thread-header-context-usage").unwrap().center();
+        cx.simulate_mouse_move(gauge, None, gpui::Modifiers::default());
+        cx.run_until_parked();
+        draw(cx);
+        let hint = cx.debug_bounds("context-gauge-hover").unwrap();
+        let summary = cx.debug_bounds("コンテキスト内訳: 会話 30k · システム指示 10k").unwrap();
+        assert!(hint.contains(&summary.center()));
+
+        cx.simulate_click(gauge, gpui::Modifiers::default());
+        draw(cx);
+        let detail = cx.debug_bounds("thread-context-breakdown").unwrap();
+        for row in ["システム指示 10k · 5.0%", "会話 30k · 15.0%"] {
+            assert!(detail.contains(&cx.debug_bounds(row).unwrap().center()));
+        }
+
+        view.update(cx, |root, cx| {
+            assert!(root.thread_context_breakdown().is_some());
+            root.list.select(1);
+            assert!(root.thread_context_breakdown().is_none(), "the previous thread is still cached");
+            cx.notify();
+        });
+        draw(cx);
+        let gauge = cx.debug_bounds("thread-header-context-usage").unwrap().center();
+        cx.simulate_click(gauge, gpui::Modifiers::default());
+        draw(cx);
+        view.read_with(cx, |root, _| {
+            assert!(root.thread_info_open);
+            assert!(root.thread_context_breakdown().is_none());
+        });
+
+        // Debug bounds retain entries from earlier frames. Paint the selected thread in a fresh window.
+        let window = cx.update(|_, app| app.open_window(gpui::WindowOptions::default(), |_, _| view.clone()).unwrap());
+        let mut fresh = gpui::VisualTestContext::from_window(*window, cx);
+        fresh.simulate_resize(size(px(1100.), px(720.)));
+        draw(&mut fresh);
+        assert!(fresh.debug_bounds("thread-info-popover").is_some());
+        assert!(fresh.debug_bounds("thread-context-breakdown").is_none());
     }
 
     #[gpui::test]

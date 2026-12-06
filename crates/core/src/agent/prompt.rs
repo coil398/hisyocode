@@ -63,6 +63,7 @@ pub const APP_SLASH_COMMANDS: &[(&str, &str, AppSlash)] = &[
     ("model", "モデルを選択", AppSlash::Model),
     ("fast", "速度を切り替え", AppSlash::Fast),
     ("status", "スレッド情報を表示", AppSlash::Status),
+    ("context", "コンテキストの内訳を表示", AppSlash::Status),
     ("hooks", "フックを表示", AppSlash::Hooks),
     ("permissions", "承認方法を選択", AppSlash::Permissions),
     ("approvals", "承認方法を選択", AppSlash::Permissions),
@@ -101,7 +102,8 @@ pub fn app_slash<'a>(
     }
     if (has_thread && provider != Some("claude")
         && advertised.iter().any(|command| command.name.trim_start_matches('/') == name))
-        || (provider == Some("claude") && (action == AppSlash::Usage || action == AppSlash::Fast
+        || (provider == Some("claude") && (name == "context"
+            || action == AppSlash::Usage || action == AppSlash::Fast
             || (action == AppSlash::Model && !args.is_empty())))
     {
         return AppSlashRoute::Provider;
@@ -214,6 +216,20 @@ mod tests {
         }
         for command in ["/compact", "/clear", "/goal", "/context"] {
             assert_eq!(app_slash(command, Some("claude"), &[], true), Provider);
+        }
+    }
+
+    #[test]
+    fn context_routes_to_the_provider_or_thread_info() {
+        use AppSlashRoute::*;
+        let announced = [super::super::SlashCommand { name: "/context".into(), description: String::new() }];
+        assert_eq!(app_slash("/context", Some("claude"), &[], false), Provider);
+        assert_eq!(app_slash("/context", Some("claude"), &[], true), Provider);
+        assert_eq!(app_slash("/context", Some("codex"), &[], false), NeedsThread);
+        assert_eq!(app_slash("/context", Some("codex"), &[], true), App(AppSlash::Status, ""));
+        assert_eq!(app_slash("/context", Some("codex"), &announced, true), Provider);
+        for provider in [Some("codex"), None] {
+            assert_eq!(app_slash("/context", provider, &announced, false), NeedsThread);
         }
     }
 

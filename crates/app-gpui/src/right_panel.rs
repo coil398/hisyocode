@@ -333,6 +333,9 @@ impl RootView {
         // Keep the current tab's data until the clip reaches zero on close.
         self.sync_session_mcp(cx);
         if self.panel_tab().is_none() && self.right_panel.visible_tab.is_some() {
+            if self.thread_context_breakdown_visible() {
+                self.sync_session_prompts(cx);
+            }
             return;
         }
         self.sync_project_files(cx);
@@ -690,8 +693,26 @@ impl RootView {
         })
     }
 
+    fn thread_context_breakdown_visible(&self) -> bool {
+        self.thread_info_open || self.context_gauge_hovered
+            || (self.thread_info_card_wide || self.thread_info_chip_open)
+                && self.show_thread_info_card(false)
+                && !self.fill.prefs.thread_info.hidden.contains(&super::ThreadInfoItem::Model)
+    }
+
+    pub(super) fn thread_context_breakdown(&self) -> Option<&session_prompts::ContextBreakdown> {
+        let state = &self.right_panel.prompts;
+        let source = self.prompt_source()?;
+        (state.source.as_ref() == Some(&source))
+            .then_some(state.data.context_breakdown.as_ref())
+            .flatten()
+            .filter(|data| !data.categories.is_empty())
+    }
+
     fn prompt_source(&self) -> Option<PanelSource<session_prompts::Query>> {
-        if self.panel_tab() != Some(PanelTab::Prompts) || self.displaying_hermes() {
+        if (self.panel_tab() != Some(PanelTab::Prompts) && !self.thread_context_breakdown_visible())
+            || self.displaying_hermes()
+        {
             return None;
         }
         let session = self.panel_session()?;
@@ -711,6 +732,13 @@ impl RootView {
 
     pub(super) fn sync_session_prompts(&mut self, cx: &mut Context<Self>) {
         let source = self.prompt_source();
+        let interval = if self.panel_tab() == Some(PanelTab::Prompts)
+            || self.thread_info_open || self.context_gauge_hovered
+        {
+            Duration::from_secs(2)
+        } else {
+            Duration::from_secs(10)
+        };
         let remote = match &source {
             Some(PanelSource::Remote(source)) => self.panel_remote_agent(source),
             _ => None,
@@ -722,7 +750,7 @@ impl RootView {
             state.data = Prompts::default();
             state.error = false;
         }
-        if state.reading || state.checked_at.is_some_and(|at| at.elapsed() < Duration::from_secs(2)) {
+        if state.reading || state.checked_at.is_some_and(|at| at.elapsed() < interval) {
             return;
         }
         let Some(source) = source else { return };
@@ -773,7 +801,12 @@ impl RootView {
                     Err(_) => false,
                 };
                 if changed || first_read {
-                    root.notify_right_panel(cx);
+                    if root.panel_tab() == Some(PanelTab::Prompts) {
+                        root.notify_right_panel(cx);
+                    }
+                    if root.thread_context_breakdown_visible() {
+                        cx.notify();
+                    }
                 }
             });
         }).detach();
