@@ -67,6 +67,7 @@ impl DiffCommentBatch {
 enum DiffPromptBatch {
     Comments(DiffCommentBatch),
     Review(project_git::DiffReviewBatch),
+    GithubFix(github_panel::FixSend),
 }
 
 impl DiffPromptBatch {
@@ -74,6 +75,7 @@ impl DiffPromptBatch {
         match self {
             Self::Comments(batch) => batch.log_result(result),
             Self::Review(batch) => batch.log_result(result),
+            Self::GithubFix(batch) => batch.log_result(result),
         }
     }
 }
@@ -1324,7 +1326,7 @@ impl RootView {
         }
         if let Some(pending) = &self.pending_confirm {
             return match normalized.as_str() {
-                "enter" if !confirm_is_destructive(&pending.command) => self.dispatch("confirm"),
+                "enter" if !confirm_ignores_enter(&pending.command) => self.dispatch("confirm"),
                 "escape" => self.dispatch("palette.close"),
                 _ => Ok(()),
             };
@@ -2099,6 +2101,7 @@ impl RootView {
             "pr.merge.confirm" => self.confirm_pending(),
             "pr.stack" => self.list_pr_stack(),
             "pr.status" => self.show_pr_status(),
+            "pr.ciFix" => self.open_branch_ci_fix(),
             "pr.logs" => self.show_pr_logs(),
             "pr.rerun" => self.rerun_pr_checks(),
             "pr.watch" => self.watch_pr(),
@@ -2635,6 +2638,7 @@ impl RootView {
 
     /// The previous operation's transient notices do not follow the user to another conversation.
     fn dismiss_selection_notices(&mut self) {
+        self.reset_github_fix_owner();
         self.sidebar.dismiss_toast();
         self.fill.status = None;
         self.fill.announcement = None;
@@ -6597,6 +6601,7 @@ impl RootView {
         match batch {
             DiffPromptBatch::Comments(batch) => self.complete_diff_comment_send(batch),
             DiffPromptBatch::Review(batch) => { self.complete_diff_review_send(batch); Ok(()) }
+            DiffPromptBatch::GithubFix(batch) => { self.complete_github_fix_send(batch); Ok(()) }
         }
     }
 
@@ -7000,6 +7005,9 @@ impl RootView {
         if pending.command == "resource.stop" { return self.confirm_resource_stop(); }
         if pending.command == "github.rerun" {
             return self.confirm_github_rerun();
+        }
+        if pending.command == github_panel::AUTO_MERGE_CONFIRM {
+            return self.confirm_github_auto_merge();
         }
         if pending.command == "github.merge" {
             return self.confirm_github_merge();
@@ -11579,6 +11587,10 @@ fn confirm_is_destructive(command: &str) -> bool {
         .iter().any(|action| command.contains(action))
 }
 
+fn confirm_ignores_enter(command: &str) -> bool {
+    confirm_is_destructive(command) || command == github_panel::AUTO_MERGE_CONFIRM
+}
+
 impl RootView {
     fn render_fork_dialog(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::current();
@@ -11767,7 +11779,7 @@ impl RootView {
                 .items_center()
                 .justify_center()
                 .child(crate::ui::scrim("confirm-scrim-motion", theme).absolute().inset_0()
-                    .when(pending.command == project_git::DISCARD_CONFIRM, |scrim| scrim.occlude()))
+                    .when(matches!(pending.command.as_str(), project_git::DISCARD_CONFIRM | github_panel::AUTO_MERGE_CONFIRM), |scrim| scrim.occlude()))
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                     let _ = this.dispatch("palette.close");
                     cx.notify();
@@ -11835,6 +11847,7 @@ impl RootView {
                                         "thread.rollback" => "巻き戻す",
                                         project_git::DISCARD_CONFIRM => "破棄",
                                         "worktree.remove" => "削除",
+                                        github_panel::AUTO_MERGE_CONFIRM => "設定",
                                         _ => "実行",
                                     })
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {

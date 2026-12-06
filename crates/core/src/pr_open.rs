@@ -338,6 +338,32 @@ pub fn merge_number(cwd: &Path, number: u64, method: MergeMethod, expected_head:
     merge_inner(&crate::terminal::ProjectDirectory::new(cwd, Default::default())?, Some(number), method, expected_head, strip_ai)
 }
 
+pub fn enable_auto_merge_in(project: &crate::terminal::ProjectDirectory, number: u64, method: MergeMethod) -> Result<String, String> {
+    change_auto_merge_in(project, number, Some(method), None)
+}
+
+pub fn disable_auto_merge_in(project: &crate::terminal::ProjectDirectory, number: u64) -> Result<String, String> {
+    change_auto_merge_in(project, number, None, None)
+}
+
+pub(crate) fn change_auto_merge_in(
+    project: &crate::terminal::ProjectDirectory, number: u64, method: Option<MergeMethod>, repo: Option<&str>,
+) -> Result<String, String> {
+    let number = number.to_string();
+    let mut args = vec!["pr", "merge", &number];
+    let (ok, fail) = if let Some(method) = method {
+        args.extend(["--auto", method.flag()]);
+        ("自動マージを設定しました", "自動マージを設定できませんでした")
+    } else {
+        args.push("--disable-auto");
+        ("自動マージを解除しました", "自動マージを解除できませんでした")
+    };
+    if let Some(repo) = repo {
+        args.extend(["--repo", repo]);
+    }
+    finish(run_project(project, &args), ok, fail)
+}
+
 fn merge_args(number: Option<u64>, method: MergeMethod, expected_head: &str) -> Vec<String> {
     let mut args = vec!["pr".into(), "merge".into()];
     if let Some(number) = number {
@@ -407,20 +433,11 @@ pub(crate) fn parse_checks(items: &serde_json::Value) -> Vec<Check> {
                 let state = if status != "COMPLETED" { CheckState::Pending } else { match conclusion.as_str() { "SUCCESS" | "NEUTRAL" => CheckState::Passed, "SKIPPED" => CheckState::Skipped, _ => CheckState::Failed } };
                 (item.get("name").and_then(|v| v.as_str()).unwrap_or("check"), item.get("detailsUrl").and_then(|v| v.as_str()), state)
             };
-            let run_id = url.and_then(parse_run_id);
+            let run_id = url.and_then(crate::github::actions_run_id);
             checks.push(Check { name: name.to_string(), state, url: url.map(str::to_string), run_id });
         }
     }
     checks
-}
-
-fn parse_run_id(url: &str) -> Option<u64> {
-    url.split_once("/actions/runs/")?
-        .1
-        .split(['/', '?', '#'])
-        .next()?
-        .parse()
-        .ok()
 }
 
 pub fn failed_logs(cwd: &Path, number: Option<u64>, tail_lines: usize) -> Result<String, String> {
@@ -761,6 +778,49 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn auto_merge_commands_use_the_project_and_report_gh_errors() {
+        use std::os::unix::fs::PermissionsExt;
+        const CHILD: &str = "HISYOCODE_TEST_AUTO_MERGE_PROJECT";
+        if let Some(cwd) = std::env::var_os(CHILD) {
+            let project = crate::terminal::ProjectDirectory::new(Path::new(&cwd), Default::default()).unwrap();
+            for method in [MergeMethod::Merge, MergeMethod::Squash, MergeMethod::Rebase] {
+                assert_eq!(enable_auto_merge_in(&project, 42, method).unwrap(), format!("enabled {}", method.flag()));
+            }
+            assert_eq!(disable_auto_merge_in(&project, 42).unwrap(), "自動マージを解除しました");
+            assert_eq!(change_auto_merge_in(&project, 42, Some(MergeMethod::Merge), Some("github.com/o/r")).unwrap(), "enabled --merge");
+            assert_eq!(change_auto_merge_in(&project, 42, None, Some("github.com/o/r")).unwrap(), "自動マージを解除しました");
+            assert_eq!(enable_auto_merge_in(&project, 43, MergeMethod::Merge).unwrap_err(), "permission denied");
+            assert_eq!(disable_auto_merge_in(&project, 43).unwrap_err(), "自動マージを解除できませんでした");
+            return;
+        }
+        let dir = tmp();
+        let fake = dir.join("gh");
+        fs::write(&fake, r#"#!/bin/sh
+[ "$PWD" = "$HISYOCODE_TEST_AUTO_MERGE_PROJECT" ] || exit 20
+case "$*" in
+  'pr merge 42 --auto --merge'|'pr merge 42 --auto --squash'|'pr merge 42 --auto --rebase'|'pr merge 42 --auto --merge --repo github.com/o/r')
+    printf 'enabled %s
+' "$5" ;;
+  'pr merge 42 --disable-auto'|'pr merge 42 --disable-auto --repo github.com/o/r') exit 0 ;;
+  'pr merge 43 --auto --merge') printf 'permission denied
+' >&2; exit 1 ;;
+  'pr merge 43 --disable-auto') exit 1 ;;
+  *) printf 'unexpected args: %s
+' "$*" >&2; exit 21 ;;
+esac
+"#).unwrap();
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "pr_open::tests::auto_merge_commands_use_the_project_and_report_gh_errors"])
+            .env(CHILD, &dir).env("HISYOCODE_GH", fake)
+            .output().unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+    }
+
     #[test]
     fn merge_args_put_optional_number_before_flags() {
         assert_eq!(
@@ -796,7 +856,7 @@ mod tests {
         assert_eq!(parsed.checks.iter().map(|c| c.state).collect::<Vec<_>>(), vec![CheckState::Passed, CheckState::Pending, CheckState::Failed, CheckState::Pending]);
         assert_eq!(parsed.checks[0].run_id, Some(123));
         assert_eq!(parsed.summary(), "PR #12 CI\n通った 1 / 実行中 2 / 落ちた 1\n落ちた: guard\nレビュー: 承認");
-        assert_eq!(parse_run_id("https://github.com/o/r/actions/runs/8/job/4"), Some(8));
+        assert_eq!(crate::github::actions_run_id("https://github.com/o/r/actions/runs/8/job/4"), Some(8));
     }
 
     #[test]

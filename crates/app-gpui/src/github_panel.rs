@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -10,8 +10,8 @@ use gpui::{
 };
 use hisyocode_core::agent::location::Location;
 use hisyocode_core::githost::GitHost;
-use hisyocode_core::github::{self, Comment, Data, IssueFilter, Pull, Query, Repository, Run};
-use hisyocode_core::pr_open::{CheckState, MergeMethod, ReviewAction};
+use hisyocode_core::github::{self, AutoMergeState, AutoMergeStatus, Comment, Data, IssueFilter, Pull, Query, Repository, Run, SelectedCheckFix, SelectedReviewFix};
+use hisyocode_core::pr_open::{Check, CheckState, MergeMethod, ReviewAction};
 use hisyocode_core::terminal::ProjectDirectory;
 
 use super::link_menu::{with_link_actions, LinkItem};
@@ -40,7 +40,7 @@ pub(super) enum Avatar {
 enum Activity<'a> {
     Created,
     Commit(&'a github::Commit),
-    Comment(&'a Comment),
+    Comment(&'a Comment, bool),
 }
 
 fn activity(detail: &github::PullDetail) -> Vec<Activity<'_>> {
@@ -49,17 +49,17 @@ fn activity(detail: &github::PullDetail) -> Vec<Activity<'_>> {
         items.push(Activity::Created);
     }
     items.extend(detail.commits.iter().map(Activity::Commit));
-    items.extend(detail.comments.iter().map(Activity::Comment));
-    items.extend(detail.reviews.iter().map(Activity::Comment));
+    items.extend(detail.comments.iter().map(|comment| Activity::Comment(comment, false)));
+    items.extend(detail.reviews.iter().map(|comment| Activity::Comment(comment, true)));
     if let Some(Ok(inline)) = &detail.inline {
-        items.extend(inline.iter().map(Activity::Comment));
+        items.extend(inline.iter().map(|comment| Activity::Comment(comment, true)));
     }
     items.sort_by(|left, right| {
         let time = |item: &Activity<'_>| -> Option<String> {
             match item {
                 Activity::Created => (!detail.created_at.is_empty()).then(|| detail.created_at.clone()),
                 Activity::Commit(commit) => (!commit.committed_date.is_empty()).then(|| commit.committed_date.clone()),
-                Activity::Comment(comment) => comment.created_at.as_deref().filter(|at| !at.is_empty()).map(str::to_owned),
+                Activity::Comment(comment, _) => comment.created_at.as_deref().filter(|at| !at.is_empty()).map(str::to_owned),
             }
         };
         time(left).cmp(&time(right))
@@ -149,6 +149,7 @@ fn avatar(login: &str, size: gpui::Pixels, state: Option<&Avatar>, theme: Theme)
 struct SelectedJob {
     id: u64,
     name: String,
+    failed_run: Option<(u64, String)>,
     page: usize,
     scroll: ScrollHandle,
 }
@@ -207,6 +208,101 @@ impl From<&Repository> for RepoKey {
     }
 }
 
+type PullKey = (RepoKey, u64);
+type CheckKey = (String, Option<String>);
+
+#[derive(Default)]
+struct FixSelection {
+    checks: BTreeSet<CheckKey>,
+    reviews: BTreeSet<String>,
+}
+
+fn check_key(check: &Check) -> CheckKey {
+    (check.name.clone(), check.url.clone())
+}
+
+fn review_key(comment: &Comment) -> String {
+    if let Some(id) = comment.rest_node_id.as_ref().or(comment.gql_id.as_ref()) {
+        return format!("id:{id}");
+    }
+    format!("{:?}", (&comment.author, &comment.created_at, &comment.path, comment.line, &comment.body))
+}
+
+fn fix_reviews(detail: &github::PullDetail) -> impl Iterator<Item = &Comment> {
+    detail.reviews.iter()
+        .chain(detail.inline.as_ref().and_then(|result| result.as_ref().ok()).into_iter().flatten())
+        .filter(|comment| !comment.body.trim().is_empty())
+}
+
+impl FixSelection {
+    fn toggle(&mut self, check: Option<CheckKey>, review: Option<String>) {
+        if let Some(key) = check {
+            if !self.checks.remove(&key) {
+                self.checks.insert(key);
+            }
+        }
+        if let Some(key) = review {
+            if !self.reviews.remove(&key) {
+                self.reviews.insert(key);
+            }
+        }
+    }
+
+    fn selected(&self, detail: &github::PullDetail) -> (Vec<Check>, Vec<SelectedReviewFix>) {
+        let checks = detail.pull.checks.iter().filter(|check| {
+            check.state == CheckState::Failed && self.checks.contains(&check_key(check))
+        }).cloned().collect();
+        let reviews = fix_reviews(detail).filter(|comment| self.reviews.contains(&review_key(comment)))
+            .map(|comment| SelectedReviewFix {
+                author: user(comment.author.as_ref()).unwrap_or("投稿者不明").into(),
+                path: comment.path.clone(),
+                line: comment.line,
+                body: comment.body.clone(),
+            }).collect();
+        (checks, reviews)
+    }
+}
+
+pub(super) struct FixSend {
+    pull: Option<(PullKey, FixSelection)>,
+    started: Instant,
+}
+
+impl FixSend {
+    pub(super) fn log_result(&self, result: &str) {
+        let (number, checks, reviews) = self.pull.as_ref().map_or((0, 0, 0), |((_, number), selection)| {
+            (*number, selection.checks.len(), selection.reviews.len())
+        });
+        hisyocode_core::dlog::kv("github.fix", &[
+            ("pr", &number.to_string()),
+            ("checks", &checks.to_string()),
+            ("reviews", &reviews.to_string()),
+            ("result", result),
+            ("ms", &self.started.elapsed().as_millis().to_string()),
+        ]);
+    }
+}
+
+struct AutoMergeTrack {
+    method_label: String,
+    result: Option<AutoMergeState>,
+}
+
+fn auto_merge_result_label(state: AutoMergeState) -> &'static str {
+    match state {
+        AutoMergeState::Waiting => "待機中",
+        AutoMergeState::Merged => "自動マージでマージしました",
+        AutoMergeState::Closed => "自動マージ前にクローズされました",
+    }
+}
+
+pub(super) const AUTO_MERGE_CONFIRM: &str = "github.auto-merge";
+const MERGE_METHODS: [(MergeMethod, &str); 3] = [
+    (MergeMethod::Merge, "マージ"),
+    (MergeMethod::Squash, "スカッシュ"),
+    (MergeMethod::Rebase, "リベース"),
+];
+
 #[derive(Default)]
 pub(super) struct GithubPanel {
     source: Option<ProjectDirectory>,
@@ -228,6 +324,14 @@ pub(super) struct GithubPanel {
     rerun: Option<(Repository, u64)>,
     merge: Option<(Repository, u64, MergeMethod, String)>,
     merge_menu: bool,
+    fix_selection: HashMap<PullKey, FixSelection>,
+    fix_busy: bool,
+    fix_generation: u64,
+    branch_fix_owner: Option<u64>,
+    auto_merge_method: Option<MergeMethod>,
+    auto_merge_confirm: Option<(Repository, u64, MergeMethod, u64)>,
+    auto_merge_busy: HashSet<PullKey>,
+    auto_merge_tracked: HashMap<PullKey, AutoMergeTrack>,
     reaction_menu: Option<String>,
     pub(super) editing: Option<&'static str>,
     drafts: HashMap<&'static str, String>,
@@ -259,6 +363,10 @@ impl Compose {
 }
 
 impl GithubPanel {
+    fn track_auto_merge(&mut self, key: PullKey, method_label: String) {
+        self.auto_merge_tracked.entry(key).or_insert(AutoMergeTrack { method_label, result: None });
+    }
+
     fn fetch_avatars(&mut self, host: &str, logins: Vec<String>, cx: &mut Context<RootView>) {
         for login in logins {
             let key = format!("{host}/{login}");
@@ -281,6 +389,44 @@ impl GithubPanel {
                 });
             }).detach();
         }
+    }
+
+    fn observe_auto_merge(&mut self, key: PullKey, pull: &Pull, detail: bool) -> Option<String> {
+        if detail {
+            if let Some(request) = pull.auto_merge.as_ref() {
+                self.track_auto_merge(key.clone(), request.method_label().into());
+            }
+        }
+        if let Some(result) = pull.merge_result() {
+            let tracked = self.auto_merge_tracked.get_mut(&key)?;
+            if tracked.result.replace(result).is_none() {
+                return Some(match result {
+                    AutoMergeState::Merged => format!("PR #{} を自動マージでマージしました", pull.number),
+                    AutoMergeState::Closed => format!("PR #{} は自動マージ前にクローズされました", pull.number),
+                    AutoMergeState::Waiting => unreachable!(),
+                });
+            }
+        } else if detail && pull.auto_merge.is_none() {
+            self.auto_merge_tracked.remove(&key);
+        }
+        None
+    }
+
+    fn auto_merge_status(&self, key: &PullKey, detail: &github::PullDetail) -> Option<AutoMergeStatus> {
+        detail.auto_merge_status().or_else(|| {
+            let tracked = self.auto_merge_tracked.get(key)?;
+            Some(AutoMergeStatus {
+                method_label: tracked.method_label.clone(),
+                state: detail.pull.merge_result()?,
+                conditions: Vec::new(),
+            })
+        })
+    }
+
+    fn auto_merge_watching(&self, repo: &RepoKey) -> Vec<u64> {
+        self.auto_merge_tracked.iter()
+            .filter(|((key, _), tracked)| key == repo && tracked.result.is_none())
+            .map(|((_, number), _)| *number).collect()
     }
 
     pub(super) fn draft(&self, key: &'static str) -> &str {
@@ -407,6 +553,173 @@ impl RootView {
         self.terminal_project()
     }
 
+    pub(super) fn reset_github_fix_owner(&mut self) {
+        self.github.fix_generation += 1;
+        self.github.fix_busy = false;
+        self.github.branch_fix_owner = None;
+        self.github.auto_merge_confirm = None;
+        if self.pending_confirm.as_ref().is_some_and(|pending| pending.command == AUTO_MERGE_CONFIRM) {
+            self.pending_confirm = None;
+        }
+    }
+
+    pub(super) fn open_branch_ci_fix(&mut self) -> Result<(), String> {
+        self.github_project()?;
+        self.palette.close();
+        self.show_panel_tab(PanelTab::Pull);
+        self.github.detail = None;
+        self.github.refresh_now = true;
+        self.github.branch_fix_owner = Some(self.selection_revision);
+        Ok(())
+    }
+
+    pub(super) fn complete_github_fix_send(&mut self, batch: FixSend) {
+        batch.log_result("sent");
+        if let Some((key, submitted)) = batch.pull {
+            if let Some(selection) = self.github.fix_selection.get_mut(&key) {
+                selection.checks.retain(|check| !submitted.checks.contains(check));
+                selection.reviews.retain(|review| !submitted.reviews.contains(review));
+            }
+        }
+        self.fill.note("AI に修正を依頼しました");
+    }
+
+    fn start_github_fix(
+        &mut self, repo: &Repository, batch: FixSend, send: bool,
+        work: impl FnOnce() -> Option<String> + Send + 'static, cx: &mut Context<Self>,
+    ) {
+        if self.github.fix_busy || self.github.repo() != Some(repo) {
+            return;
+        }
+        if self.displaying_web_plugin() || self.displaying_hermes() || self.showing_external_thread()
+            || self.composer_answers_question() || (!self.new_thread.open && self.displayed_key().is_none())
+        {
+            self.last_error = Some("この会話には依頼文を渡せません".into());
+            cx.notify();
+            return;
+        }
+        self.github.fix_generation += 1;
+        self.github.fix_busy = true;
+        let generation = self.github.fix_generation;
+        let repository_generation = self.github.generation;
+        let revision = self.selection_revision;
+        let thread = self.displayed_key();
+        let project = (self.github_project().ok(), self.terminal_project().ok());
+        let provider = self.new_thread.open.then(|| (self.new_thread.provider.clone(), self.new_thread.account_profile.clone()));
+        let repo = repo.clone();
+        cx.spawn(async move |view, cx| {
+            let text = cx.background_executor().spawn(async move { work() }).await;
+            let _ = view.update(cx, |root, cx| {
+                if root.github.fix_generation != generation {
+                    batch.log_result("discarded");
+                    return;
+                }
+                root.github.fix_busy = false;
+                if root.selection_revision != revision || root.displayed_key() != thread
+                    || root.github.generation != repository_generation || root.github.repo() != Some(&repo)
+                    || (root.github_project().ok(), root.terminal_project().ok()) != project
+                    || root.new_thread.open.then(|| (root.new_thread.provider.clone(), root.new_thread.account_profile.clone())) != provider
+                    || root.composer_answers_question()
+                {
+                    batch.log_result("discarded");
+                } else if let Some(text) = text {
+                    if send {
+                        root.last_error = root.send_diff_prompt(super::DiffPromptBatch::GithubFix(batch), text).err();
+                    } else {
+                        batch.log_result("inserted");
+                        root.insert_diff_prompt(text, "依頼文を入力欄へ入れました");
+                        root.last_error = None;
+                    }
+                }
+                cx.notify();
+            });
+        }).detach();
+        cx.notify();
+    }
+
+    fn start_pull_fix(&mut self, key: PullKey, send: bool, cx: &mut Context<Self>) {
+        let Some(repo) = self.github.repo().cloned().filter(|repo| RepoKey::from(repo) == key.0) else { return };
+        let Some(Data::Pull(detail)) = self.github.cached(&Query::Pull(key.1)).and_then(|cache| cache.data.as_ref()) else { return };
+        let Some(selection) = self.github.fix_selection.get(&key) else { return };
+        let (checks, reviews) = selection.selected(detail);
+        if checks.is_empty() && reviews.is_empty() {
+            return;
+        }
+        let title = detail.pull.title.clone();
+        let number = key.1;
+        let submitted = FixSelection {
+            checks: checks.iter().map(check_key).collect(),
+            reviews: fix_reviews(detail).map(review_key).filter(|key| selection.reviews.contains(key)).collect(),
+        };
+        let batch = FixSend { pull: Some((key, submitted)), started: Instant::now() };
+        let target = repo.clone();
+        self.start_github_fix(&repo, batch, send, move || {
+            let checks = checks.into_iter().map(|check| {
+                let log_tail = github::failed_check_log(&target, &check);
+                SelectedCheckFix { name: check.name, url: check.url, log_tail }
+            }).collect::<Vec<_>>();
+            github::format_ci_and_review_fix_prompt(number, &title, &checks, &reviews)
+        }, cx);
+    }
+
+    fn render_job_fix_actions(
+        &self, repo: &Repository, run_id: u64, workflow: &str, job_id: u64, job_name: &str,
+        theme: Theme, cx: &mut Context<Self>,
+    ) -> Div {
+        actions().children([(false, "入力欄へ入れる"), (true, "AI に渡して直す")].map(|(send, label)| {
+            let (repo, workflow, job_name) = (repo.clone(), workflow.to_owned(), job_name.to_owned());
+            ui::compact_button((if send { "github-job-fix-send" } else { "github-job-fix-insert" }, job_id),
+                label, ButtonVariant::Secondary, false, !self.github.fix_busy, theme)
+                .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                    let (target, workflow, job_name) = (repo.clone(), workflow.clone(), job_name.clone());
+                    let batch = FixSend { pull: None, started: Instant::now() };
+                    root.start_github_fix(&repo, batch, send, move || {
+                        let log = github::failed_job_log(&target, job_id);
+                        Some(github::format_failed_job_prompt(&workflow, run_id, &job_name, log.as_deref()))
+                    }, cx);
+                }))
+        }))
+    }
+
+    fn render_pull_fix_actions(
+        &self, key: PullKey, detail: &github::PullDetail, theme: Theme, cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let failed = detail.pull.checks.iter().filter(|check| check.state == CheckState::Failed)
+            .map(check_key).collect::<BTreeSet<_>>();
+        let has_reviews = fix_reviews(detail).next().is_some();
+        if failed.is_empty() && !has_reviews {
+            return None;
+        }
+        let (checks, reviews) = self.github.fix_selection.get(&key).map_or((0, 0), |selection| {
+            (selection.checks.intersection(&failed).count(),
+                fix_reviews(detail).filter(|comment| selection.reviews.contains(&review_key(comment))).count())
+        });
+        let selected = checks + reviews > 0;
+        let ready = selected && !self.github.fix_busy;
+        let (all_key, clear_key) = (key.clone(), key.clone());
+        let bar = actions()
+                .child(ui::compact_button("github-fix-all", "失敗チェックを全選択", ButtonVariant::Ghost,
+                    false, !failed.is_empty() && checks < failed.len(), theme)
+                    .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                        root.github.fix_selection.entry(all_key.clone()).or_default().checks = failed.clone();
+                        cx.notify();
+                    })))
+                .child(ui::compact_button("github-fix-clear", "選択を外す", ButtonVariant::Ghost, false, selected, theme)
+                    .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                        root.github.fix_selection.remove(&clear_key);
+                        cx.notify();
+                    })))
+                .children([(false, "github-fix-insert", "入力欄へ入れる"), (true, "github-fix-send", "AI に渡して直す")].map(|(send, id, label)| {
+                    let key = key.clone();
+                    ui::compact_button(id, label, ButtonVariant::Secondary, false, ready, theme)
+                        .debug_selector(move || id.into())
+                        .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| root.start_pull_fix(key.clone(), send, cx)))
+                }));
+        Some(div().flex().flex_col().gap(theme::SP_2)
+            .child(message(&format!("選択: チェック {checks} 件 / 指摘 {reviews} 件"), theme))
+            .child(bar))
+    }
+
     pub(super) fn sync_github(&mut self, cx: &mut Context<Self>) {
         self.sync_tracker(cx);
         if std::mem::take(&mut self.github.submit) {
@@ -429,6 +742,11 @@ impl RootView {
             .terminal_project()
             .ok()
             .filter(|workspace| Some(workspace) != source.as_ref());
+        if self.github.source != source || self.github.fallback != fallback {
+            let branch_fix = self.github.branch_fix_owner;
+            self.reset_github_fix_owner();
+            self.github.branch_fix_owner = branch_fix;
+        }
         let state = &mut self.github;
         if state.source != source || state.fallback != fallback {
             state.source = source.clone();
@@ -491,6 +809,8 @@ impl RootView {
                             state.detail = None;
                             state.job_log = None;
                             state.shown = None;
+                            state.fix_generation += 1;
+                            state.fix_busy = false;
                         }
                         state.repository = Some(result);
                         cx.notify();
@@ -521,6 +841,10 @@ impl RootView {
                 self.fetch_github(&repo, job_log, now, force, cx);
             }
         }
+        let watching = self.github.auto_merge_watching(&RepoKey::from(&repo));
+        for number in watching {
+            self.fetch_github(&repo, Query::Pull(number), now, false, cx);
+        }
         if header || tab == Some(PanelTab::Pull) {
             if let Some(branch) = repo.branch.clone() {
                 self.fetch_github(
@@ -530,6 +854,19 @@ impl RootView {
                     force && tab == Some(PanelTab::Pull),
                     cx,
                 );
+            }
+        }
+        if self.github.branch_fix_owner == Some(self.selection_revision) && tab == Some(PanelTab::Pull) {
+            let branch = repo.branch.as_ref().map(|branch| Query::BranchPull(branch.clone()));
+            let cached = branch.as_ref().and_then(|query| self.github.cached(query));
+            if let Some(number) = self.github.branch_pr().map(|pr| pr.number) {
+                self.github.branch_fix_owner = None;
+                self.show_github_detail(Query::Pull(number), cx);
+            } else if branch.is_none() || cached.is_some_and(|cache| !cache.refresh.busy) {
+                let error = cached.and_then(|cache| cache.error.clone());
+                self.github.branch_fix_owner = None;
+                self.last_error = Some(error.unwrap_or_else(|| "現在のブランチに開いている PR はありません".into()));
+                cx.notify();
             }
         }
     }
@@ -591,6 +928,28 @@ impl RootView {
                     .is_some_and(|repo| RepoKey::from(repo) == key)
                     && (root.github.shown.as_ref() == Some(&query)
                         || root.github.detail.as_ref() == Some(&query));
+                if let Some(cached) = root.github.cache.get_mut(&key).and_then(|queries| queries.get_mut(&query)) {
+                    if cached.refresh.started.is_none() {
+                        cached.refresh.busy = false;
+                        cx.notify();
+                        return;
+                    }
+                }
+                if avatar_host.is_some() {
+                    let mut observe = |pull: &Pull, detail| {
+                        let pull_key = (key.clone(), pull.number);
+                        if !root.github.auto_merge_busy.contains(&pull_key) {
+                            if let Some(note) = root.github.observe_auto_merge(pull_key, pull, detail) {
+                                root.fill.note(note);
+                            }
+                        }
+                    };
+                    match &result {
+                        Ok(Data::Pull(detail)) => observe(&detail.pull, true),
+                        Ok(Data::Pulls(pulls)) => pulls.iter().for_each(|pull| observe(pull, false)),
+                        _ => {}
+                    }
+                }
                 let (changed, avatar_data) = {
                     let Some(cached) = root
                         .github
@@ -637,10 +996,11 @@ impl RootView {
         cx.notify();
     }
 
-    fn show_job_log(&mut self, id: u64, name: String, cx: &mut Context<Self>) {
+    fn show_job_log(&mut self, id: u64, name: String, failed_run: Option<(u64, String)>, cx: &mut Context<Self>) {
         self.github.job_log = Some(SelectedJob {
             id,
             name,
+            failed_run,
             page: 0,
             scroll: ScrollHandle::new(),
         });
@@ -1183,6 +1543,126 @@ impl RootView {
         })
     }
 
+    fn ask_auto_merge(&mut self, repo: Repository, number: u64, title: &str, method: MergeMethod, label: &str) {
+        self.github.auto_merge_confirm = Some((repo, number, method, self.selection_revision));
+        self.pending_confirm = Some(PendingConfirm {
+            command: AUTO_MERGE_CONFIRM.into(),
+            title: "自動マージを設定".into(),
+            detail: format!("PR #{number}「{title}」 · {label}\n条件がそろうとマージします。"),
+            thread_keys: Vec::new(),
+        });
+    }
+
+    pub(super) fn confirm_github_auto_merge(&mut self) -> Result<(), String> {
+        let (repo, number, method, revision) = self.github.auto_merge_confirm.take()
+            .ok_or("自動マージを設定する PR がありません")?;
+        if self.selection_revision != revision || self.github.repo() != Some(&repo) {
+            return Err("自動マージを設定する PR が変わりました".into());
+        }
+        self.change_auto_merge(repo, number, Some(method))
+    }
+
+    fn change_auto_merge(&mut self, repo: Repository, number: u64, method: Option<MergeMethod>) -> Result<(), String> {
+        let key = (RepoKey::from(&repo), number);
+        if self.github.auto_merge_busy.contains(&key) {
+            return Ok(());
+        }
+        let job_key = key.clone();
+        self.queue_remote(move || {
+            let started = Instant::now();
+            let result = github::change_auto_merge(&repo, number, method);
+            hisyocode_core::dlog::kv("github.auto_merge", &[
+                ("pr", &number.to_string()),
+                ("action", if method.is_some() { "enable" } else { "disable" }),
+                ("result", if result.is_ok() { "ok" } else { "failed" }),
+                ("ms", &started.elapsed().as_millis().to_string()),
+            ]);
+            Ok(Box::new(move |root| {
+                root.github.auto_merge_busy.remove(&job_key);
+                result?;
+                if let Some(method) = method {
+                    let label = MERGE_METHODS.iter().find(|(value, _)| *value == method).unwrap().1;
+                    root.github.track_auto_merge(job_key.clone(), label.into());
+                    root.fill.note("自動マージを設定しました");
+                } else {
+                    root.github.auto_merge_tracked.remove(&job_key);
+                    root.fill.note("自動マージを解除しました");
+                }
+                if let Some(cache) = root.github.cache.get_mut(&job_key.0) {
+                    for (query, cached) in cache {
+                        if matches!(query, Query::Pulls | Query::BranchPull(_)) || *query == Query::Pull(number) {
+                            cached.refresh.started = None;
+                        }
+                    }
+                }
+                root.github.refresh_now = true;
+                Ok(())
+            }))
+        })?;
+        self.github.auto_merge_busy.insert(key);
+        Ok(())
+    }
+
+    fn render_auto_merge(
+        &self, repo: &Repository, detail: &github::PullDetail, theme: Theme, cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let pull = &detail.pull;
+        let number = pull.number;
+        if repo.host != GitHost::GitHub {
+            return None;
+        }
+        let key = (RepoKey::from(repo), number);
+        let enable = !self.github.auto_merge_busy.contains(&key);
+        let section = div().flex().flex_col().gap(theme::SP_2).child(ui::section_heading("自動マージ", theme));
+        if let Some(status) = self.github.auto_merge_status(&key, detail) {
+            let label = match status.state {
+                AutoMergeState::Waiting => "待機中",
+                AutoMergeState::Merged => "マージ完了",
+                AutoMergeState::Closed => "クローズ",
+            };
+            let repo = repo.clone();
+            return Some(section.child(message(&format!("{} · {label}", status.method_label), theme))
+                .children(status.conditions.iter().map(|condition| {
+                    div().flex().items_center().gap(theme::SP_2)
+                        .child(theme::dot(theme.fg[2])).child(message(condition, theme))
+                }))
+                .when(status.state != AutoMergeState::Waiting, |section| {
+                    section.child(message(auto_merge_result_label(status.state), theme))
+                })
+                .when(status.state == AutoMergeState::Waiting && pull.state == "OPEN", |section| {
+                    section.child(actions().child(ui::compact_button("github-auto-merge-disable", "自動マージを解除",
+                        ButtonVariant::Secondary, false, enable, theme)
+                        .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                            root.last_error = root.change_auto_merge(repo.clone(), number, None).err();
+                            cx.notify();
+                        }))))
+                }));
+        }
+        if pull.state != "OPEN" {
+            return None;
+        }
+        let method = self.github.auto_merge_method.unwrap_or(MergeMethod::Merge);
+        let label = MERGE_METHODS.iter().find(|(value, _)| *value == method).unwrap().1;
+        let selector = ui::segment_control("github-auto-merge-method", theme);
+        let repo = repo.clone();
+        let title = pull.title.clone();
+        let choices = selector.row(MERGE_METHODS.map(|(choice, label)| {
+            selector.item(label, label, method == choice, enable)
+                .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                    root.github.auto_merge_method = Some(choice);
+                    cx.notify();
+                }))
+        }));
+        let setup = ui::compact_button("github-auto-merge-enable", "自動マージを設定",
+            ButtonVariant::Secondary, false, enable, theme)
+            .debug_selector(|| "github-auto-merge-enable".into())
+            .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                root.ask_auto_merge(repo.clone(), number, &title, method, label);
+                cx.notify();
+            }));
+        Some(section.child(actions().child(choices).child(setup)))
+    }
+
     pub(super) fn render_github_pr_status(
         &self,
         theme: Theme,
@@ -1197,14 +1677,22 @@ impl RootView {
         let item = pull_item(repo, pr);
         let (symbol, color, _) = check_style(pr.checks_state(), theme);
         let summary = check_counts_summary(pr.check_counts());
-        let tooltip = if summary.is_empty() {
+        let mut tooltip = if summary.is_empty() {
             format!("PR #{number}")
         } else {
             summary
         };
+        if pr.auto_merge_waiting() {
+            tooltip.push_str(" · 自動マージ設定中");
+        }
+        let title = if pr.auto_merge_waiting() {
+            format!("PR #{number} · 自動マージ設定中")
+        } else {
+            format!("PR #{number}")
+        };
         let chip = toolbar_button(
             "github-thread-pr",
-            &format!("PR #{number}"),
+            &title,
             &tooltip,
             theme,
         )
@@ -1506,6 +1994,11 @@ impl RootView {
         cx: &mut Context<Self>,
     ) -> Div {
         let controls = div().px_2().py_1().flex_shrink_0().child(single_line(job.name.clone()));
+        let controls = if let (Some(repo), Some((id, workflow))) = (self.github.repo(), job.failed_run.as_ref()) {
+            controls.child(self.render_job_fix_actions(repo, *id, workflow, job.id, &job.name, theme, cx))
+        } else {
+            controls
+        };
         let Some(Data::JobLog(lines)) = cached.and_then(|cache| cache.data.as_ref()) else {
             return controls;
         };
@@ -1926,6 +2419,7 @@ impl RootView {
             Data::Pull(detail) => {
                 let pr = &detail.pull;
                 let pr_item = pull_item(repo, pr);
+                let fix_key = (RepoKey::from(repo), pr.number);
                 let is_github = repo.host == GitHost::GitHub;
                 let reference = pull_reference(repo, pr.number);
                 let kind = if repo.host == GitHost::GitLab { "MR" } else { "PR" };
@@ -2081,18 +2575,20 @@ impl RootView {
                             })
                             .child(browser(pr_item, theme, cx)),
                     )
+                    .children(self.render_pull_fix_actions(fix_key.clone(), detail, theme, cx))
+                    .children(self.render_auto_merge(repo, detail, theme, cx))
                     .children(self.render_guide(number, theme, cx))
                     .when_some(description, |panel, content| {
                         panel.child(content).child(div().h(px(1.)).bg(rgb(theme.line)))
                     })
-                    .child(render_activity(detail, repo, &self.github.avatars, self.sidebar.now_ms, theme, self.github.reaction_menu.as_deref(), is_github.then_some(&mut *cx)))
+                    .child(render_activity(detail, repo, &self.github.avatars, self.sidebar.now_ms, theme, self.github.reaction_menu.as_deref(), self.github.fix_selection.get(&fix_key), cx))
                     .when_some(detail.inline.as_ref(), |panel, result| match result {
                         Ok(_) => panel,
                         Err(error) => {
                             panel.child(message(error, theme).text_color(rgb(theme.danger)))
                         }
                     }))
-                    .child(render_pull_side(detail, repo.slug.split_once('/').map_or("", |(host, _)| host), &self.github.avatars, theme))
+                    .child(render_pull_side(detail, repo.slug.split_once('/').map_or("", |(host, _)| host), &self.github.avatars, fix_key.clone(), self.github.fix_selection.get(&fix_key), theme, cx))
             }
             Data::PullDiff(files) => {
                 let number = match self.github.detail {
@@ -2183,6 +2679,8 @@ impl RootView {
                         let name = job.name.clone();
                         let (label, state) = run_state(&job.status, &job.conclusion);
                         let (glyph, color, _) = check_style(state, theme);
+                        let failed_run = (state == CheckState::Failed).then(|| (run.database_id, run.workflow_name.clone()));
+                        let log_run = failed_run.clone();
                         div()
                             .flex()
                             .flex_col()
@@ -2224,9 +2722,12 @@ impl RootView {
                                     .child(ui::compact_button(
                                         ("github-job", id), "ログ", ButtonVariant::Ghost, false, true, theme,
                                     ).on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
-                                        root.show_job_log(id, name.clone(), cx);
+                                        root.show_job_log(id, name.clone(), log_run.clone(), cx);
                                     }))),
                             )
+                            .when_some(failed_run, |row, (run_id, workflow)| {
+                                row.child(self.render_job_fix_actions(repo, run_id, &workflow, id, &job.name, theme, cx))
+                            })
                             .children(
                                 job.steps
                                     .iter()
@@ -2747,6 +3248,9 @@ fn pull_row(
     if pinned {
         title = title.child(quiet_pill("現在のブランチ", theme));
     }
+    if pr.auto_merge_waiting() {
+        title = title.child(quiet_pill("自動マージ設定中", theme));
+    }
     let mut meta = div()
         .flex()
         .flex_wrap()
@@ -2870,7 +3374,26 @@ fn pull_row(
     with_link_actions(row, item, false, cx).into_any_element()
 }
 
-fn render_pull_side(detail: &github::PullDetail, host: &str, avatars: &HashMap<String, Avatar>, theme: Theme) -> Div {
+fn fix_checkbox(
+    id: &'static str, index: usize, selected: bool, pull: PullKey,
+    check: Option<CheckKey>, review: Option<String>, theme: Theme, cx: &mut Context<RootView>,
+) -> gpui::Stateful<Div> {
+    let selector = format!("{id}-{index}");
+    ui::compact_button((id, index), if selected { "☑" } else { "☐" },
+        ButtonVariant::Ghost, selected, true, theme)
+        .debug_selector(move || selector.clone())
+        .tooltip(theme::tooltip(if selected { "選択を外す" } else { "修正する項目に選ぶ" }))
+        .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+            cx.stop_propagation();
+            root.github.fix_selection.entry(pull.clone()).or_default().toggle(check.clone(), review.clone());
+            cx.notify();
+        }))
+}
+
+fn render_pull_side(
+    detail: &github::PullDetail, host: &str, avatars: &HashMap<String, Avatar>,
+    fix_key: PullKey, selection: Option<&FixSelection>, theme: Theme, cx: &mut Context<RootView>,
+) -> Div {
     let pr = &detail.pull;
     let mut reviewed = Vec::new();
     let mut latest_logins = Vec::new();
@@ -2910,7 +3433,12 @@ fn render_pull_side(detail: &github::PullDetail, host: &str, avatars: &HashMap<S
                     .when(index > 0, |row| row.border_t_1().border_color(rgb(theme.line)))
                     .child(div().flex().items_center().gap(theme::SP_2).min_w_0().child(check_glyph(symbol, color))
                         .child(div().min_w_0().text_size(theme::TEXT_XS).text_color(rgb(theme.fg[0])).child(check.name.clone())))
-                    .child(div().text_size(theme::TEXT_MICRO).text_color(rgb(color)).flex_shrink_0().child(label));
+                    .child(div().text_size(theme::TEXT_MICRO).text_color(rgb(color)).flex_shrink_0().child(label))
+                    .when(check.state == CheckState::Failed, |row| {
+                        let key = check_key(check);
+                        let selected = selection.is_some_and(|selection| selection.checks.contains(&key));
+                        row.child(fix_checkbox("github-check-select", index, selected, fix_key.clone(), Some(key), None, theme, cx))
+                    });
                 let url = check.url.clone();
                 row.id(("github-check", index)).when(url.is_some(), |row| row.cursor_pointer().hover(|row| row.bg(rgb(theme.bg[2]))))
                     .on_click(move |_, _, _| { if let Some(url) = url.as_deref().and_then(hisyocode_core::thread_details::browser_url) { let _ = hisyocode_core::sys::open_url(&url); } })
@@ -3912,9 +4440,11 @@ fn render_activity(
     now_ms: u64,
     theme: Theme,
     reaction_menu: Option<&str>,
-    mut react: Option<&mut Context<RootView>>,
+    selection: Option<&FixSelection>,
+    cx: &mut Context<RootView>,
 ) -> Div {
     let items = activity(detail);
+    let fix_key = (RepoKey::from(repo), detail.pull.number);
     let host = repo.slug.split_once('/').map_or("", |(host, _)| host);
     let kind = if repo.host == GitHost::GitLab { "MR" } else { "PR" };
     let mut comment_index = 0;
@@ -3954,10 +4484,17 @@ fn render_activity(
                     .font_family(theme::font_mono()).text_color(rgb(theme.fg[2])).whitespace_nowrap()
                     .tooltip(theme::tooltip(tip)).child(label)))
             }
-            Activity::Comment(comment) => {
+            Activity::Comment(comment, is_review) => {
                 let current = comment_index;
                 comment_index += 1;
-                comment_card("アクティビティ", current, comment, host, avatars, now_ms, theme, reaction_menu, react.as_deref_mut())
+                comment_card("アクティビティ", current, comment, host, avatars, now_ms, theme,
+                    reaction_menu, (repo.host == GitHost::GitHub).then_some(&mut *cx))
+                    .when(*is_review && !comment.body.trim().is_empty(), |card| {
+                        let key = review_key(comment);
+                        let selected = selection.is_some_and(|selection| selection.reviews.contains(&key));
+                        card.child(div().flex().px(theme::SP_3).pb(theme::SP_2)
+                            .child(fix_checkbox("github-review-select", current, selected, fix_key.clone(), None, Some(key), theme, cx)))
+                    })
             }
         }))
 }
@@ -4124,6 +4661,209 @@ impl RootView {
 mod tests {
     use super::*;
 
+    fn ci_fix_detail() -> github::PullDetail {
+        let mut detail: github::PullDetail = serde_json::from_str(r#"{
+          "number":42,"title":"CI を直す","headRefName":"main","isCrossRepository":false,
+          "url":"https://github.com/example/project/pull/42","body":"","state":"OPEN",
+          "statusCheckRollup":[
+            {"name":"成功チェック","status":"COMPLETED","conclusion":"SUCCESS"},
+            {"name":"ビルド失敗","status":"COMPLETED","conclusion":"FAILURE","detailsUrl":"https://example.org/ci"},
+            {"name":"選ばない失敗","status":"COMPLETED","conclusion":"FAILURE"}
+          ],
+          "comments":[{"body":"普通のコメント"}],
+          "reviews":[{"id":"review-1","author":{"login":"reviewer"},"body":"全体の指摘"},{"body":" "}]
+        }"#).unwrap();
+        detail.inline = Some(Ok(vec![Comment {
+            rest_node_id: Some("inline-1".into()),
+            author: Some(github::User { login: "reviewer".into() }),
+            path: Some("src/lib.rs".into()), line: Some(12), body: "行の指摘".into(),
+            ..Default::default()
+        }]));
+        detail
+    }
+
+    fn seed_ci_fix_panel(root: &mut RootView, detail: github::PullDetail) -> Repository {
+        let project = root.github_project().unwrap();
+        let repo = Repository {
+            project: project.clone(),
+            host: GitHost::GitHub,
+            slug: "github.com/example/project".into(),
+            branch: Some("main".into()),
+        };
+        root.github.source = Some(project.clone());
+        root.github.fallback = root.terminal_project().ok().filter(|workspace| workspace != &project);
+        root.github.repository = Some(Ok(repo.clone()));
+        root.github.discovery.busy = true;
+        let number = detail.pull.number;
+        let cache = root.github.cache.entry(RepoKey::from(&repo)).or_default();
+        for (query, data) in [(Query::Pull(number), Some(Data::Pull(detail))), (Query::Pulls, None), (Query::BranchPull("main".into()), None)] {
+            cache.insert(query, Cached { data, refresh: Refresh { busy: true, ..Default::default() }, ..Default::default() });
+        }
+        root.show_panel_tab(PanelTab::Pull);
+        root.github.detail = Some(Query::Pull(number));
+        repo
+    }
+
+    #[gpui::test]
+    fn selected_ci_and_review_fixes_insert_send_and_discard_after_thread_switch(cx: &mut gpui::TestAppContext) {
+        use hisyocode_core::agent::{AgentEvent, FakeScript, ItemKind};
+        use hisyocode_core::session::{AgentKind, TurnStatus};
+        let cwd = tempfile::tempdir().unwrap();
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(Vec::new());
+            root.term_base = Some(cwd.path().to_owned());
+            root.live = super::super::LivePanel::fake(FakeScript::new("github-ci-fix"));
+            root.live.cwd = cwd.path().display().to_string();
+            let id = root.live.start().unwrap();
+            let mut first = super::super::tests::session(&id.0, "CI 修正", TurnStatus::Completed);
+            first.cwd = Some(cwd.path().to_owned());
+            first.agent = AgentKind::Other("fake".into());
+            let mut second = super::super::tests::session("other", "別の会話", TurnStatus::Completed);
+            second.cwd = first.cwd.clone();
+            root.list = super::super::SessionList::new(vec![first, second]);
+            root.list.select(0);
+            root.composer.set_draft("既存の下書き");
+            seed_ci_fix_panel(&mut root, ci_fix_detail());
+            root
+        });
+        cx.simulate_resize(gpui::size(px(1600.), px(1350.)));
+        let click = |cx: &mut gpui::VisualTestContext, id: &'static str| {
+            cx.update(crate::ui_diagnostics::draw_for_bounds);
+            let point = cx.debug_bounds(id).unwrap_or_else(|| panic!("missing {id}")).center();
+            cx.simulate_click(point, gpui::Modifiers::default());
+            cx.run_until_parked();
+        };
+        click(cx, "github-check-select-0");
+        click(cx, "github-review-select-1");
+        click(cx, "github-review-select-3");
+        click(cx, "github-fix-insert");
+        let prompt = view.read_with(cx, |root, _| {
+            let text = root.composer.draft.strip_prefix("既存の下書き\n\n").unwrap();
+            for expected in ["PR #42", "ビルド失敗", "https://example.org/ci", "全体の指摘", "src/lib.rs:12", "行の指摘"] {
+                assert!(text.contains(expected), "{text}");
+            }
+            for omitted in ["選ばない失敗", "成功チェック", "普通のコメント"] {
+                assert!(!text.contains(omitted), "{text}");
+            }
+            assert_eq!(root.focus, Focus::Composer);
+            text.to_owned()
+        });
+        let (sent, received) = std::sync::mpsc::channel();
+        let (supervisor, subscription, thread) = view.read_with(cx, |root, _| {
+            let supervisor = root.live.supervisor_handle().unwrap();
+            let subscription = supervisor.subscribe(std::sync::Arc::new(move |event| {
+                if let AgentEvent::Item { kind: ItemKind::UserMessage, text, .. } = &event.event {
+                    sent.send((event.thread_id.0.clone(), text.clone())).unwrap();
+                }
+            }));
+            (supervisor, subscription, root.list.selected_session().unwrap().id.0.clone())
+        });
+        view.update(cx, |root, _| {
+            let key = root.selected_key().unwrap();
+            root.turn_options.insert(key, hisyocode_core::agent::TurnOptions {
+                model: Some("unsupported".into()), ..Default::default()
+            });
+        });
+        click(cx, "github-fix-send");
+        view.update(cx, |root, _| {
+            assert!(root.last_error.is_some());
+            assert_eq!(root.github.fix_selection.values().next().unwrap().checks.len(), 1);
+            assert!(received.try_recv().is_err());
+            root.turn_options.clear();
+        });
+        click(cx, "github-fix-send");
+        assert_eq!(received.recv_timeout(Duration::from_secs(4)).unwrap(), (thread, prompt.clone()));
+        view.update(cx, |root, cx| {
+            assert_eq!(root.composer.draft, format!("既存の下書き\n\n{prompt}"));
+            let repo = root.github.repo().unwrap().clone();
+            let key = (RepoKey::from(&repo), 42);
+            let selection = root.github.fix_selection.get_mut(&key).unwrap();
+            assert!(selection.checks.is_empty() && selection.reviews.is_empty());
+            selection.reviews.insert("id:review-1".into());
+            root.start_pull_fix(key, false, cx);
+            assert!(root.github.fix_busy);
+            let other = root.list.sessions.iter().find(|session| session.id.0 == "other").unwrap();
+            root.select_key(&super::super::ThreadKey::of(other));
+            root.composer.set_draft("別の下書き");
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |root, _| {
+            assert_eq!(root.composer.draft, "別の下書き");
+            assert!(!root.github.fix_busy);
+        });
+        assert!(received.try_recv().is_err());
+        supervisor.unsubscribe(subscription);
+    }
+
+    #[gpui::test]
+    fn auto_merge_pending_confirmation_and_result_follow_pr_state(cx: &mut gpui::TestAppContext) {
+        use hisyocode_core::session::TurnStatus;
+        let cwd = tempfile::tempdir().unwrap();
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let session = |id: &str| {
+                let mut row = super::super::tests::session(id, "PR", TurnStatus::Completed);
+                row.cwd = Some(cwd.path().to_owned());
+                row
+            };
+            let mut root = RootView::with_sessions(vec![session("first"), session("second")]);
+            root.list.select(0);
+            seed_ci_fix_panel(&mut root, ci_fix_detail());
+            root
+        });
+        cx.simulate_resize(gpui::size(px(1600.), px(1350.)));
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        let enable = cx.debug_bounds("github-auto-merge-enable").unwrap().center();
+        cx.simulate_click(enable, gpui::Modifiers::default());
+        view.update(cx, |root, _| {
+            assert_eq!(root.pending_confirm.as_ref().unwrap().command, AUTO_MERGE_CONFIRM);
+            root.handle_key("enter").unwrap();
+            assert!(root.pending_confirm.is_some());
+            assert!(!root.remote_busy);
+        });
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        let cancel = cx.debug_bounds("confirm-no").unwrap().center();
+        cx.simulate_click(cancel, gpui::Modifiers::default());
+        assert!(view.read_with(cx, |root, _| root.pending_confirm.is_none()));
+        cx.simulate_click(enable, gpui::Modifiers::default());
+        view.update(cx, |root, _| {
+            assert!(root.pending_confirm.is_some());
+            let current = root.displayed_key().unwrap();
+            let other = root.list.sessions.iter().map(super::super::ThreadKey::of).find(|key| *key != current).unwrap();
+            root.select_key(&other);
+            assert!(root.pending_confirm.is_none());
+            let key = (RepoKey::from(root.github.repo().unwrap()), 42);
+            let mut detail = ci_fix_detail();
+            detail.pull.auto_merge = Some(github::AutoMergeRequest {
+                merge_method: "SQUASH".into(), enabled_at: None, enabled_by: None,
+            });
+            let repo_key = RepoKey::from(root.github.repo().unwrap());
+            assert_eq!(root.github.observe_auto_merge(key.clone(), &detail.pull, false), None);
+            assert!(!root.github.auto_merge_tracked.contains_key(&key));
+            assert!(root.github.auto_merge_watching(&repo_key).is_empty());
+            assert_eq!(root.github.observe_auto_merge(key.clone(), &detail.pull, true), None);
+            assert_eq!(root.github.auto_merge_watching(&repo_key), [42]);
+            let waiting = root.github.auto_merge_status(&key, &detail).unwrap();
+            assert_eq!(waiting.state, AutoMergeState::Waiting);
+            assert_eq!(waiting.conditions, ["失敗したチェック 2 件"]);
+            detail.pull.auto_merge = None;
+            detail.pull.state = "MERGED".into();
+            assert_eq!(root.github.observe_auto_merge(key.clone(), &detail.pull, true), Some("PR #42 を自動マージでマージしました".into()));
+            assert!(root.github.auto_merge_watching(&repo_key).is_empty());
+            assert_eq!(root.github.observe_auto_merge(key.clone(), &detail.pull, true), None);
+            let merged = root.github.auto_merge_status(&key, &detail).unwrap();
+            assert_eq!((merged.method_label.as_str(), merged.state), ("スカッシュ", AutoMergeState::Merged));
+
+            let configured_key = (repo_key.clone(), 43);
+            root.github.track_auto_merge(configured_key.clone(), "リベース".into());
+            assert_eq!(root.github.auto_merge_watching(&repo_key), [43]);
+            let mut closed = ci_fix_detail().pull;
+            closed.number = 43;
+            closed.state = "CLOSED".into();
+            assert_eq!(root.github.observe_auto_merge(configured_key, &closed, false), Some("PR #43 は自動マージ前にクローズされました".into()));
+            assert!(root.github.auto_merge_watching(&repo_key).is_empty());
+        });
+    }
+
     #[test]
     fn activity_sorts_created_comment_and_commit_by_time() {
         let detail = github::PullDetail {
@@ -4132,6 +4872,7 @@ mod tests {
                 review_decision: None, checks: Vec::new(), url: String::new(),
                 is_cross_repository: false, is_draft: false, updated_at: String::new(),
                 additions: 0, deletions: 0, changed_files: 0, base_ref_name: String::new(), state: String::new(),
+                auto_merge: None, merge_state_status: String::new(), mergeable: String::new(), merged_at: None,
             },
             head_ref_oid: String::new(),
             body: String::new(),
@@ -4144,7 +4885,7 @@ mod tests {
         };
         let items = activity(&detail);
         assert!(matches!(items[0], Activity::Created));
-        assert!(matches!(items[1], Activity::Comment(_)));
+        assert!(matches!(items[1], Activity::Comment(_, _)));
         assert!(matches!(items[2], Activity::Commit(_)));
     }
 
@@ -4446,6 +5187,7 @@ mod tests {
                 changed_files: 2,
                 base_ref_name: "main".into(),
                 state: "OPEN".into(),
+                auto_merge: None, merge_state_status: String::new(), mergeable: String::new(), merged_at: None,
             }
         }
 

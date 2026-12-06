@@ -30,8 +30,8 @@ pub fn timestamp_ms(iso: &str) -> Option<u64> {
 }
 
 const ISSUE_FIELDS: &str = "number,title,labels,author,updatedAt,url,state";
-const PR_FIELDS: &str = "number,title,headRefName,author,reviewDecision,statusCheckRollup,url,isCrossRepository,isDraft,updatedAt,additions,deletions,changedFiles,baseRefName,state";
-const PR_DETAIL_FIELDS: &str = "number,title,headRefName,author,reviewDecision,statusCheckRollup,url,isCrossRepository,body,changedFiles,reviews,comments,isDraft,updatedAt,additions,deletions,baseRefName,state,createdAt,labels,reviewRequests,latestReviews,commits,headRefOid";
+const PR_FIELDS: &str = "number,title,headRefName,author,reviewDecision,statusCheckRollup,url,isCrossRepository,isDraft,updatedAt,additions,deletions,changedFiles,baseRefName,state,autoMergeRequest,mergedAt";
+const PR_DETAIL_FIELDS: &str = "number,title,headRefName,author,reviewDecision,statusCheckRollup,url,isCrossRepository,body,changedFiles,reviews,comments,isDraft,updatedAt,additions,deletions,baseRefName,state,createdAt,labels,reviewRequests,latestReviews,commits,headRefOid,autoMergeRequest,mergeStateStatus,mergeable,mergedAt";
 const RUN_FIELDS: &str =
     "databaseId,workflowName,status,conclusion,headBranch,event,createdAt,startedAt,updatedAt,url";
 
@@ -373,6 +373,38 @@ impl CheckCounts {
 
 #[derive(Debug, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct AutoMergeRequest {
+    #[serde(default)]
+    pub merge_method: String,
+    #[serde(default)]
+    pub enabled_at: Option<String>,
+    #[serde(default)]
+    pub enabled_by: Option<User>,
+}
+
+impl AutoMergeRequest {
+    pub fn method_label(&self) -> &'static str {
+        match self.merge_method.as_str() {
+            "MERGE" => "マージ",
+            "SQUASH" => "スカッシュ",
+            "REBASE" => "リベース",
+            _ => "自動マージ",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AutoMergeState { Waiting, Merged, Closed }
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct AutoMergeStatus {
+    pub method_label: String,
+    pub state: AutoMergeState,
+    pub conditions: Vec<String>,
+}
+
+#[derive(Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Pull {
     pub number: u64,
     pub title: String,
@@ -397,6 +429,14 @@ pub struct Pull {
     pub base_ref_name: String,
     #[serde(default)]
     pub state: String,
+    #[serde(default, rename = "autoMergeRequest")]
+    pub auto_merge: Option<AutoMergeRequest>,
+    #[serde(default)]
+    pub merge_state_status: String,
+    #[serde(default)]
+    pub mergeable: String,
+    #[serde(default)]
+    pub merged_at: Option<String>,
 }
 
 fn checks<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<Check>, D::Error> {
@@ -404,6 +444,20 @@ fn checks<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<Check
 }
 
 impl Pull {
+    pub fn merge_result(&self) -> Option<AutoMergeState> {
+        if self.state == "MERGED" || self.merged_at.is_some() {
+            Some(AutoMergeState::Merged)
+        } else if self.state == "CLOSED" {
+            Some(AutoMergeState::Closed)
+        } else {
+            None
+        }
+    }
+
+    pub fn auto_merge_waiting(&self) -> bool {
+        self.auto_merge.is_some() && self.merge_result().is_none()
+    }
+
     pub fn check_counts(&self) -> CheckCounts {
         let mut counts = CheckCounts::default();
         for check in &self.checks {
@@ -468,6 +522,40 @@ pub struct PullDetail {
     pub commits: Vec<Commit>,
     #[serde(skip)]
     pub inline: Option<Result<Vec<Comment>, String>>,
+}
+
+impl PullDetail {
+    pub fn auto_merge_status(&self) -> Option<AutoMergeStatus> {
+        let pull = &self.pull;
+        let request = pull.auto_merge.as_ref()?;
+        let state = pull.merge_result().unwrap_or(AutoMergeState::Waiting);
+        let mut conditions = Vec::new();
+        if state == AutoMergeState::Waiting {
+            let counts = pull.check_counts();
+            if pull.is_draft { conditions.push("ドラフトのまま".into()); }
+            if counts.failed > 0 { conditions.push(format!("失敗したチェック {} 件", counts.failed)); }
+            if counts.pending > 0 { conditions.push(format!("実行中のチェック {} 件", counts.pending)); }
+            match pull.review_decision.as_deref() {
+                Some("REVIEW_REQUIRED") => conditions.push("承認がまだありません".into()),
+                Some("CHANGES_REQUESTED") => conditions.push("変更を依頼されています".into()),
+                _ => {}
+            }
+            if pull.mergeable == "CONFLICTING" || pull.merge_state_status == "DIRTY" {
+                conditions.push("競合があります".into());
+            }
+            if pull.merge_state_status == "BEHIND" {
+                conditions.push("ベースブランチより古いです".into());
+            }
+            if conditions.is_empty() {
+                conditions.push(if pull.merge_state_status == "BLOCKED" {
+                    "保護ルールの条件を満たしていません"
+                } else {
+                    "マージの実行を待っています"
+                }.into());
+            }
+        }
+        Some(AutoMergeStatus { method_label: request.method_label().into(), state, conditions })
+    }
 }
 
 #[derive(Debug, PartialEq, Deserialize)]
@@ -1129,6 +1217,141 @@ fn log_tail(bytes: &[u8]) -> String {
     lines[lines.len().saturating_sub(80)..].join("\n").trim_end().to_owned()
 }
 
+pub fn actions_run_id(url: &str) -> Option<u64> {
+    let (path, _) = url.split_once(['?', '#']).unwrap_or((url, ""));
+    path.split_once("/actions/runs/")?.1.split('/').next()?.parse().ok()
+}
+
+pub fn actions_job_id(url: &str) -> Option<u64> {
+    let (path, _) = url.split_once(['?', '#']).unwrap_or((url, ""));
+    let job_path = if let Some((_, run)) = path.split_once("/actions/runs/") {
+        let (id, rest) = run.split_once('/')?;
+        id.parse::<u64>().ok()?;
+        rest
+    } else {
+        path.strip_prefix('/')?
+    };
+    let (kind, id) = job_path.split_once('/')?;
+    if !matches!(kind, "job" | "jobs") {
+        return None;
+    }
+    id.split('/').next()?.parse().ok()
+}
+
+pub fn failed_job_log(repo: &Repository, job_id: u64) -> Option<String> {
+    let read = |flag: &str| {
+        gh(repo, vec!["run".into(), "view".into(), "--job".into(), job_id.to_string(), flag.into()])
+            .ok().and_then(|bytes| fix_log_tail(&bytes))
+    };
+    read("--log-failed").or_else(|| read("--log"))
+}
+
+pub fn failed_check_log(repo: &Repository, check: &Check) -> Option<String> {
+    if repo.host != GitHost::GitHub {
+        return None;
+    }
+    let url = check.url.as_deref()?;
+    if !url.starts_with('/') {
+        let (_, target) = url.split_once("://")?;
+        let (host, path) = target.split_once('/')?;
+        let (repo_host, slug) = repo.slug.split_once('/')?;
+        let (check_slug, _) = path.split_once("/actions/runs/")?;
+        if !host.eq_ignore_ascii_case(repo_host) || !check_slug.eq_ignore_ascii_case(slug) {
+            return None;
+        }
+    }
+    if let Some(id) = actions_job_id(url) {
+        return failed_job_log(repo, id);
+    }
+    let id = actions_run_id(url)?;
+    let bytes = gh(repo, vec!["run".into(), "view".into(), id.to_string(), "--log-failed".into()]).ok()?;
+    fix_log_tail(&bytes)
+}
+
+fn fix_log_tail(bytes: &[u8]) -> Option<String> {
+    let text = log_tail(bytes);
+    let mut start = text.len().saturating_sub(4096);
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    let tail = text[start..].trim_end();
+    (!tail.is_empty()).then(|| tail.to_owned())
+}
+
+#[derive(Debug)]
+pub struct SelectedCheckFix {
+    pub name: String,
+    pub url: Option<String>,
+    pub log_tail: Option<String>,
+}
+
+#[derive(Debug)]
+pub struct SelectedReviewFix {
+    pub author: String,
+    pub path: Option<String>,
+    pub line: Option<u64>,
+    pub body: String,
+}
+
+pub fn format_ci_and_review_fix_prompt(
+    pr_number: u64,
+    pr_title: &str,
+    checks: &[SelectedCheckFix],
+    reviews: &[SelectedReviewFix],
+) -> Option<String> {
+    use std::fmt::Write as _;
+    let request = match (checks.is_empty(), reviews.is_empty()) {
+        (false, false) => "失敗したチェックと指摘",
+        (false, true) => "失敗したチェック",
+        (true, false) => "レビューの指摘",
+        (true, true) => return None,
+    };
+    let mut prompt = format!("PR #{pr_number}「{pr_title}」の{request}を修正してください。");
+    if !checks.is_empty() {
+        prompt.push_str("\n\n## 失敗したチェック");
+        for check in checks {
+            let _ = write!(prompt, "\n\n- {}", check.name);
+            if let Some(url) = &check.url {
+                let _ = write!(prompt, "\n  {url}");
+            }
+            append_fix_log(&mut prompt, check.log_tail.as_deref());
+        }
+    }
+    if !reviews.is_empty() {
+        prompt.push_str("\n\n## レビューの指摘");
+        for review in reviews {
+            let _ = write!(prompt, "\n\n- {}", review.author);
+            if let Some(path) = &review.path {
+                let _ = write!(prompt, " · {path}");
+                if let Some(line) = review.line {
+                    let _ = write!(prompt, ":{line}");
+                }
+            }
+            let _ = write!(prompt, "\n{}", review.body);
+        }
+    }
+    Some(prompt)
+}
+
+pub fn format_failed_job_prompt(workflow: &str, run_id: u64, job_name: &str, log_tail: Option<&str>) -> String {
+    let mut prompt = format!("Actions「{workflow}」（実行 #{run_id}）の失敗したジョブ「{job_name}」を修正してください。");
+    append_fix_log(&mut prompt, log_tail);
+    prompt
+}
+
+fn append_fix_log(prompt: &mut String, log: Option<&str>) {
+    use std::fmt::Write as _;
+    if let Some(log) = log.filter(|log| !log.is_empty()) {
+        let longest = log.split(|ch| ch != '`').map(str::len).max().unwrap_or(0);
+        let fence = "`".repeat(3.max(longest + 1));
+        let _ = write!(prompt, "\n\n失敗ログ末尾\n{fence}text\n{log}\n{fence}");
+    }
+}
+
+pub fn change_auto_merge(repo: &Repository, number: u64, method: Option<pr_open::MergeMethod>) -> Result<String, String> {
+    pr_open::change_auto_merge_in(&repo.project, number, method, Some(&repo.slug))
+}
+
 pub fn rerun(repo: &Repository, id: u64) -> Result<(), String> {
     gh(
         repo,
@@ -1316,6 +1539,164 @@ mod tests {
     const PR_VIEW: &[u8] = include_bytes!("../tests/fixtures/github/cli-pr-view.json");
     const RUN_LIST: &[u8] = include_bytes!("../tests/fixtures/github/hisyocode-run-list.json");
     const RUN_VIEW: &[u8] = include_bytes!("../tests/fixtures/github/hisyocode-run-view.json");
+
+    fn pull_with_auto_merge() -> PullDetail {
+        serde_json::from_str(r#"{
+          "number":42,"title":"CI","headRefName":"fix","isCrossRepository":false,"url":"",
+          "state":"OPEN","body":"","comments":[],"reviews":[],
+          "autoMergeRequest":{"mergeMethod":"SQUASH","enabledAt":"2026-01-02T00:00:00Z","enabledBy":{"login":"octocat"}},
+          "mergeStateStatus":"BEHIND","mergeable":"CONFLICTING","mergedAt":null,
+          "isDraft":true,"reviewDecision":"REVIEW_REQUIRED","statusCheckRollup":[
+            {"name":"build","status":"COMPLETED","conclusion":"FAILURE"},
+            {"name":"test","status":"IN_PROGRESS"}
+          ]
+        }"#).unwrap()
+    }
+
+    #[test]
+    fn auto_merge_deserializes_and_lists_every_waiting_condition() {
+        let mut detail = pull_with_auto_merge();
+        let request = detail.pull.auto_merge.as_ref().unwrap();
+        assert_eq!(request.merge_method, "SQUASH");
+        assert_eq!(request.enabled_at.as_deref(), Some("2026-01-02T00:00:00Z"));
+        assert_eq!(request.enabled_by.as_ref().unwrap().login, "octocat");
+        assert_eq!(detail.pull.merge_state_status, "BEHIND");
+        assert_eq!(detail.pull.mergeable, "CONFLICTING");
+        assert!(detail.pull.merged_at.is_none());
+
+        let status = detail.auto_merge_status().unwrap();
+        assert_eq!(status.method_label, "スカッシュ");
+        assert_eq!(status.state, AutoMergeState::Waiting);
+        assert_eq!(status.conditions, [
+            "ドラフトのまま", "失敗したチェック 1 件", "実行中のチェック 1 件",
+            "承認がまだありません", "競合があります", "ベースブランチより古いです",
+        ]);
+
+        detail.pull.is_draft = false;
+        detail.pull.checks.clear();
+        detail.pull.mergeable = "MERGEABLE".into();
+        detail.pull.merge_state_status = "DIRTY".into();
+        detail.pull.review_decision = Some("CHANGES_REQUESTED".into());
+        assert_eq!(detail.auto_merge_status().unwrap().conditions, ["変更を依頼されています", "競合があります"]);
+        detail.pull.review_decision = None;
+        detail.pull.merge_state_status = "BLOCKED".into();
+        assert_eq!(detail.auto_merge_status().unwrap().conditions, ["保護ルールの条件を満たしていません"]);
+        detail.pull.merge_state_status = "CLEAN".into();
+        assert_eq!(detail.auto_merge_status().unwrap().conditions, ["マージの実行を待っています"]);
+    }
+
+    #[test]
+    fn auto_merge_distinguishes_merged_closed_and_untracked_pulls() {
+        let mut detail = pull_with_auto_merge();
+        detail.pull.state = "MERGED".into();
+        assert_eq!(detail.auto_merge_status().unwrap().state, AutoMergeState::Merged);
+        assert!(detail.auto_merge_status().unwrap().conditions.is_empty());
+        detail.pull.state = "CLOSED".into();
+        assert_eq!(detail.auto_merge_status().unwrap().state, AutoMergeState::Closed);
+        assert!(detail.auto_merge_status().unwrap().conditions.is_empty());
+        detail.pull.merged_at = serde_json::from_str(r#""2026-01-03T00:00:00Z""#).unwrap();
+        assert_eq!(detail.auto_merge_status().unwrap().state, AutoMergeState::Merged);
+        detail.pull.auto_merge = None;
+        assert!(detail.auto_merge_status().is_none());
+    }
+
+    #[test]
+    fn parses_action_job_and_run_ids() {
+        let url = "https://github.com/o/r/actions/runs/12345/job/67890?pr=42#step:1:1";
+        assert_eq!((actions_run_id(url), actions_job_id(url)), (Some(12345), Some(67890)));
+        assert_eq!(actions_job_id("/actions/runs/17/jobs/99"), Some(99));
+        assert_eq!(actions_job_id("/jobs/765"), Some(765));
+        assert_eq!(actions_job_id("/actions/runs/17/attempts/2"), None);
+        assert_eq!(actions_job_id("/actions/runs/no/job/3"), None);
+        assert_eq!(actions_job_id("/actions/runs/3"), None);
+        assert_eq!(actions_run_id("/jobs/765"), None);
+        assert_eq!(actions_run_id("https://example.org/ci?redirect=/actions/runs/42"), None);
+    }
+
+    #[test]
+    fn formats_selected_ci_checks_reviews_and_failed_jobs() {
+        let checks = [
+            SelectedCheckFix { name: "build".into(), url: Some("https://example.org/check/1".into()), log_tail: Some("失敗".into()) },
+            SelectedCheckFix { name: "external".into(), url: None, log_tail: None },
+        ];
+        let reviews = [
+            SelectedReviewFix { author: "octocat".into(), path: Some("src/lib.rs".into()), line: Some(12), body: "境界を確認".into() },
+            SelectedReviewFix { author: "hubot".into(), path: None, line: None, body: "説明を追加".into() },
+        ];
+        assert!(format_ci_and_review_fix_prompt(42, "CI", &[], &[]).is_none());
+        let check_prompt = format_ci_and_review_fix_prompt(42, "CI", &checks, &[]).unwrap();
+        assert!(check_prompt.starts_with("PR #42「CI」の失敗したチェックを修正してください。"));
+        assert!(check_prompt.contains("https://example.org/check/1"));
+        assert!(check_prompt.contains("```text\n失敗\n```"));
+        assert!(check_prompt.contains("external"));
+        assert_eq!(check_prompt.matches("失敗ログ末尾").count(), 1);
+        let review_prompt = format_ci_and_review_fix_prompt(42, "CI", &[], &reviews).unwrap();
+        assert!(review_prompt.starts_with("PR #42「CI」のレビューの指摘を修正してください。"));
+        assert!(review_prompt.contains("octocat · src/lib.rs:12\n境界を確認"));
+        assert!(review_prompt.contains("hubot\n説明を追加"));
+        let both = format_ci_and_review_fix_prompt(42, "CI", &checks, &reviews).unwrap();
+        assert!(both.starts_with("PR #42「CI」の失敗したチェックと指摘を修正してください。"));
+        assert!(both.contains(&check_prompt[check_prompt.find("\n\n").unwrap()..]));
+        assert!(both.contains(&review_prompt[review_prompt.find("\n\n").unwrap()..]));
+        let job = format_failed_job_prompt("CI", 99, "linux", Some("失敗\n```"));
+        assert!(job.contains("Actions「CI」（実行 #99）の失敗したジョブ「linux」"));
+        assert!(job.contains("````text\n失敗\n```\n````"));
+        assert!(!format_failed_job_prompt("CI", 99, "linux", None).contains("失敗ログ末尾"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fetches_failed_job_logs_with_fallback_and_skips_external_ci() {
+        use std::os::unix::fs::PermissionsExt;
+        const CHILD: &str = "HISYOCODE_TEST_FAILED_JOB_PROJECT";
+        if let Some(cwd) = std::env::var_os(CHILD) {
+            let repo = Repository {
+                project: ProjectDirectory::new(std::path::Path::new(&cwd), Default::default()).unwrap(),
+                host: GitHost::GitHub, slug: "github.com/o/r".into(), branch: None,
+            };
+            let check = |url: &str| Check {
+                name: "build".into(), state: CheckState::Failed, url: Some(url.into()), run_id: actions_run_id(url),
+            };
+            assert_eq!(failed_check_log(&repo, &check("https://github.com/o/r/actions/runs/12/job/80")).as_deref(), Some("job failure"));
+            assert_eq!(failed_check_log(&repo, &check("https://github.com/o/r/actions/runs/12/jobs/81")).as_deref(), Some("full job log"));
+            assert_eq!(failed_check_log(&repo, &check("https://github.com/o/r/actions/runs/12")).as_deref(), Some("run failure"));
+            assert_eq!(failed_check_log(&repo, &check("https://example.org/o/r/actions/runs/12/job/80")), None);
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("gh");
+        std::fs::write(&fake, r#"#!/bin/sh
+[ "$PWD" = "$HISYOCODE_TEST_FAILED_JOB_PROJECT" ] || exit 20
+case "$*" in
+  'run view --job 80 --log-failed --repo github.com/o/r') printf 'job failure
+' ;;
+  'run view --job 81 --log-failed --repo github.com/o/r') exit 1 ;;
+  'run view --job 81 --log --repo github.com/o/r') printf 'full job log
+' ;;
+  'run view 12 --log-failed --repo github.com/o/r') printf 'run failure
+' ;;
+  *) exit 21 ;;
+esac
+"#).unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "github::tests::fetches_failed_job_logs_with_fallback_and_skips_external_ci"])
+            .env(CHILD, dir.path()).env("HISYOCODE_GH", fake)
+            .output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success() && stdout.contains("1 passed"), "{stdout}");
+    }
+
+    #[test]
+    fn fix_log_tail_keeps_the_end_on_a_utf8_boundary() {
+        let log = format!("old {}\n\x1b[31m失敗\x1b[0m", "あ".repeat(2000));
+        let tail = fix_log_tail(log.as_bytes()).unwrap();
+        assert!(tail.len() <= 4096);
+        assert!(tail.starts_with('あ'));
+        assert!(tail.ends_with("\n失敗"));
+        assert!(!tail.contains('\x1b'));
+        assert!(fix_log_tail(b"  ").is_none());
+    }
 
     #[test]
     fn review_payload_carries_line_comments_and_rejects_empty_reviews() {

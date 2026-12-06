@@ -115,6 +115,10 @@ fn gitea_pull(value: &Value) -> Pull {
         deletions: number(&value["deletions"]),
         changed_files: number(&value["changed_files"]),
         base_ref_name: text(&value["base"]["ref"]),
+        auto_merge: None,
+        merge_state_status: String::new(),
+        mergeable: String::new(),
+        merged_at: None,
         state: if value["merged"].as_bool().unwrap_or_default() { "MERGED".into() } else { text(&value["state"]) },
     }
 }
@@ -258,6 +262,10 @@ fn bitbucket_pull(value: &Value) -> Pull {
         deletions: 0,
         changed_files: 0,
         base_ref_name: text(&value["destination"]["branch"]["name"]),
+        auto_merge: None,
+        merge_state_status: String::new(),
+        mergeable: String::new(),
+        merged_at: None,
         state: text(&value["state"]),
     }
 }

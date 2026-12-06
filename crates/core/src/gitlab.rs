@@ -114,6 +114,10 @@ impl From<MergeRequest> for Pull {
             changed_files: mr.changes_count.as_deref().and_then(|count| count.parse().ok()).unwrap_or_default(),
             base_ref_name: mr.target_branch,
             state: mr.state,
+            auto_merge: None,
+            merge_state_status: String::new(),
+            mergeable: String::new(),
+            merged_at: None,
         }
     }
 }

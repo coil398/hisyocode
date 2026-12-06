@@ -365,6 +365,7 @@ pub fn commands() -> &'static [(&'static str, &'static str)] {
         ("pr.merge", "PR をマージ"),
         ("pr.stack", "PR のスタックを見る"),
         ("pr.status", "PR の状態を見る"),
+        ("pr.ciFix", "PR の失敗チェックを選ぶ"),
         ("pr.logs", "失敗したチェックのログ"),
         ("pr.rerun", "失敗したチェックを再実行"),
         ("pr.watch", "PR を見張る"),
