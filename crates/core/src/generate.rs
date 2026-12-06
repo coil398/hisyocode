@@ -85,6 +85,48 @@ pub fn pr_draft_prompt(context: &crate::pr_open::DraftContext) -> String {
     prompt
 }
 
+pub fn commit_draft_prompt(stat: &str, diff: &str, conversation: &str) -> String {
+    let mut prompt = String::from(
+        "次のステージした変更から短い日本語のコミットメッセージを 1 件書いてください。\n\
+         1 行目に件名（50〜72 字程度、句点なし）。必要なら 2 行目を空行にして 3 行目以降に簡潔な箇条書きの本文を書く。前置きやコードブロックは書かない。\n",
+    );
+    if !conversation.is_empty() {
+        prompt.push_str("--- 会話の抜粋（変更の意図の参考） ---\n");
+        prompt.push_str(conversation);
+        prompt.push('\n');
+    }
+    prompt.push_str("--- 変更の概要 ---\n");
+    prompt.push_str(stat);
+    prompt.push_str("\n--- 差分 ---\n");
+    prompt.push_str(diff);
+    prompt
+}
+
+pub fn parse_commit_draft(output: &str) -> Option<String> {
+    let output = output.trim();
+    let output = output.strip_prefix("```")
+        .and_then(|rest| rest.split_once('\n'))
+        .map_or(output, |(_, rest)| rest.trim_end_matches("```").trim());
+    let output = output.trim();
+    let wrappers = [("\"", "\""), ("'", "'"), ("`", "`"), ("「", "」"), ("『", "』"), ("“", "”")];
+    let output = wrappers.iter().find_map(|(open, close)| {
+        output.strip_prefix(open).and_then(|inner| inner.strip_suffix(close)).map(str::trim)
+    }).unwrap_or(output);
+    (!output.is_empty()).then(|| output.to_owned())
+}
+
+#[cfg(test)]
+#[test]
+fn parse_commit_draft_keeps_body_and_strips_wrapping() {
+    let message = "差分を保存\n\n- ファイルを追加";
+    assert_eq!(parse_commit_draft(&format!("  ```text\n「{message}」\n```\n")).as_deref(), Some(message));
+    assert_eq!(parse_commit_draft("『差分を保存』").as_deref(), Some("差分を保存"));
+    assert_eq!(parse_commit_draft("「「応答済み」の見出しを追加」").as_deref(), Some("「応答済み」の見出しを追加"));
+    assert_eq!(parse_commit_draft("「引用符で終わる『見出し』" ).as_deref(), Some("「引用符で終わる『見出し』"));
+    assert_eq!(parse_commit_draft(" ```\n  \"\"\n``` "), None);
+    assert_eq!(parse_commit_draft(" \n "), None);
+}
+
 /// 会話の末尾から、ユーザーと返答の発言を新しい順に集めて古い順に並べる。
 pub fn conversation_excerpt(session: &crate::session::Session) -> String {
     use crate::session::TurnItem;

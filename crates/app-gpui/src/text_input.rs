@@ -377,6 +377,7 @@ pub(crate) enum InputField {
     WorkspaceName,
     FileFilter,
     DiffSearch,
+    CommitMessage,
     BrowserAddress,
     DeviceText,
     IssueSearch,
@@ -1144,6 +1145,7 @@ pub(crate) struct TextInput {
     drag: Option<(InputField, SelectionDrag)>,
     single_scroll: ScrollHandle,
     composer_scroll: ScrollHandle,
+    commit_scroll: ScrollHandle,
     reveal_caret: bool,
     target: Option<InputField>,
     filter: Option<String>,
@@ -1314,7 +1316,7 @@ fn input_field_with_id(
     let left_filter = filter.map(str::to_owned);
     let right_filter = left_filter.clone();
     let entity = cx.entity();
-    let single_line = !matches!(field, InputField::Composer | InputField::Side | InputField::GithubDraft("pr-body" | "review-body" | "review-line"));
+    let single_line = !matches!(field, InputField::Composer | InputField::CommitMessage | InputField::Side | InputField::GithubDraft("pr-body" | "review-body" | "review-line"));
     let input_scroll = input.single_scroll.clone();
     let elem_id: SharedString = match filter.or(id_tag) {
         Some(tag) => format!("text-input-{field:?}-{tag}").into(),
@@ -1334,6 +1336,10 @@ fn input_field_with_id(
         .when(field == InputField::Composer, |element| {
             element.min_h(crate::theme::ROW_MIN_H).max_h(crate::theme::text_units(112.)).overflow_y_scroll()
                 .track_scroll(&input.composer_scroll)
+        })
+        .when(field == InputField::CommitMessage, |element| {
+            element.min_h(crate::theme::CONTROL_H).max_h(crate::theme::CONTROL_H * 3.).overflow_y_scroll()
+                .track_scroll(&input.commit_scroll)
         })
         .when(field != InputField::Terminal, |element| {
             element
@@ -1378,7 +1384,9 @@ fn input_field_with_id(
                         let input_view = root.input_view_id(Some(field), cx);
                         let input = &mut root.text_input;
                         if std::mem::take(&mut input.reveal_caret) {
-                            let scroll = if single_line { &input.single_scroll } else { &input.composer_scroll };
+                            let scroll = if single_line { &input.single_scroll } else if field == InputField::CommitMessage {
+                                &input.commit_scroll
+                            } else { &input.composer_scroll };
                             let viewport = scroll.bounds();
                             let offset = scroll.offset();
                             let mut next = offset;
@@ -1388,7 +1396,7 @@ fn input_field_with_id(
                                 let content_w = layout.bounds().size.width + px(6.);
                                 let min_x = (viewport.size.width - content_w).min(px(0.));
                                 next.x = next.x.clamp(min_x, px(0.));
-                            } else if field == InputField::Composer && viewport.size.height > px(0.) {
+                            } else if matches!(field, InputField::Composer | InputField::CommitMessage) && viewport.size.height > px(0.) {
                                 next.y += (viewport.bottom() - caret_position.y - layout.line_height()).min(px(0.))
                                     + (viewport.top() - caret_position.y).max(px(0.));
                                 next.y = next.y.clamp(-scroll.max_offset().height, px(0.));
@@ -1463,6 +1471,8 @@ impl RootView {
             Some(InputField::BrowserAddress)
         } else if self.focus == Focus::DiffSearch {
             self.diff_search_open().then_some(InputField::DiffSearch)
+        } else if self.focus == Focus::CommitMessage {
+            self.commit_message_open().then_some(InputField::CommitMessage)
         } else if self.focus == Focus::FileFilter {
             Some(InputField::FileFilter)
         } else if self.focus == Focus::Files {
@@ -1606,6 +1616,18 @@ impl RootView {
         input.composer_scroll.set_offset(Point::default());
     }
 
+    pub(super) fn reset_commit_input(&mut self) {
+        let input = &mut self.text_input;
+        if input.selection.as_ref().is_some_and(|state| state.field == InputField::CommitMessage) {
+            input.selection = None;
+        }
+        if input.composition.as_ref().is_some_and(|value| value.field == InputField::CommitMessage) {
+            input.end_composition(CompositionEndKind::Cancel, "draft_switched");
+        }
+        input.history.remove(&(InputField::CommitMessage, None));
+        input.commit_scroll.set_offset(Point::default());
+    }
+
     pub(crate) fn restore_composer_popup_selection(&mut self) {
         if let Some(selection) = self.text_input.composer_popup_selection.take() {
             self.text_input.selection = Some(selection);
@@ -1724,6 +1746,7 @@ impl RootView {
             InputField::Find => &self.find.query,
             InputField::FileFilter => self.project_file_query(),
             InputField::DiffSearch => self.diff_search_query(),
+            InputField::CommitMessage => self.commit_message(),
             InputField::IssueSearch => &self.github.search,
             InputField::GithubDraft(key) => self.github.draft(key),
             InputField::SidebarFilter => &self.sidebar_filter.text,
@@ -1977,6 +2000,7 @@ impl RootView {
             InputField::Find => self.set_find_query(text),
             InputField::FileFilter => self.set_project_file_query(text),
             InputField::DiffSearch => self.set_diff_search_query(text),
+            InputField::CommitMessage => self.set_commit_message(text),
             InputField::BrowserAddress => self.right_panel.address = text,
             InputField::DeviceText => self.right_panel.set_device_text(text),
             InputField::IssueSearch => self.github.search = text,
@@ -2040,6 +2064,7 @@ impl RootView {
             InputField::Find => self.focus = Focus::Find,
             InputField::FileFilter => self.focus_file_filter(),
             InputField::DiffSearch => self.focus = Focus::DiffSearch,
+            InputField::CommitMessage => self.focus = Focus::CommitMessage,
             InputField::IssueSearch => self.focus = Focus::IssueSearch,
             InputField::GithubDraft(key) => self.focus_github_draft(key),
             InputField::SidebarFilter => self.focus = Focus::SidebarFilter,
@@ -2289,6 +2314,10 @@ impl RootView {
                 && (*field != InputField::Composer || self.focus == Focus::Composer
                     || matches!(stroke, "ctrl-v" | "cmd-v"))
         }) else { return false };
+        if field == InputField::CommitMessage && matches!(stroke, "enter" | "shift-enter") {
+            self.insert_input(field, "\n");
+            return true;
+        }
         if field == InputField::Composer && stroke == "right" && self.apply_next_suggestion() {
             cx.notify();
             return true;
@@ -2356,7 +2385,7 @@ impl RootView {
             "ctrl-left" | "ctrl-shift-left" | "ctrl-right" | "ctrl-shift-right" => (stroke.rsplit('-').next().unwrap(), true),
             #[cfg(target_os = "macos")]
             "alt-left" | "alt-shift-left" | "alt-right" | "alt-shift-right" => (stroke.rsplit('-').next().unwrap(), true),
-            "up" | "shift-up" | "down" | "shift-down" if field == InputField::Composer => (stroke.rsplit('-').next().unwrap(), false),
+            "up" | "shift-up" | "down" | "shift-down" if matches!(field, InputField::Composer | InputField::CommitMessage) => (stroke.rsplit('-').next().unwrap(), false),
             #[cfg(target_os = "macos")]
             "cmd-left" | "cmd-shift-left" => ("home", false),
             #[cfg(target_os = "macos")]
@@ -2484,6 +2513,8 @@ impl RootView {
                             self.attach_pasted_text(text, cx);
                             return;
                         }
+                        self.insert_input(field, &text);
+                    } else if field == InputField::CommitMessage {
                         self.insert_input(field, &text);
                     } else {
                         self.insert_input(field, &text.replace('\n', " "));

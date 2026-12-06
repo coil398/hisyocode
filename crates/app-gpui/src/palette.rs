@@ -324,6 +324,8 @@ pub fn commands() -> &'static [(&'static str, &'static str)] {
         ("diff.modeTurn", "差分: ターン"),
         ("diff.modeBranch", "差分: ブランチ"),
         ("diff.modeCommit", "差分: コミット"),
+        ("diff.openCommit", "差分: コミット欄を開く"),
+        ("diff.generateCommit", "差分: AI でコミット文案を作成"),
         ("diff.nextChange", "次の変更"),
         ("diff.previousChange", "前の変更"),
         ("diff.layout", "差分の表示を一列・左右並べで切り替え"),

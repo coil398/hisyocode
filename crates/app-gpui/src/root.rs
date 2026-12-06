@@ -331,6 +331,7 @@ pub enum Focus {
     Files,
     FileFilter,
     DiffSearch,
+    CommitMessage,
     BrowserAddress,
     DeviceText,
     IssueSearch,
@@ -352,7 +353,7 @@ impl Focus {
             Self::Composer => "composer",
             Self::Palette => "palette",
             Self::Terminal | Self::TerminalSearch | Self::LoginTerminal => "terminal",
-            Self::Files | Self::FileFilter | Self::DiffSearch | Self::BrowserAddress | Self::DeviceText | Self::IssueSearch | Self::GithubDraft => "files",
+            Self::Files | Self::FileFilter | Self::DiffSearch | Self::CommitMessage | Self::BrowserAddress | Self::DeviceText | Self::IssueSearch | Self::GithubDraft => "files",
             Self::HermesPanel => "hermes",
             Self::Settings => "settings",
             Self::Find => "find",
@@ -1713,6 +1714,7 @@ impl RootView {
                     }
                     self.composer_menu = None;
                     self.fill.cards_for = None;
+                    self.close_diff_discard();
                     self.pending_confirm = None;
                     self.pending_child_worktree = None;
                 }
@@ -1728,6 +1730,7 @@ impl RootView {
                 self.clear_diff_comment_target();
                 if let Some(pending) = self.pending_confirm.take() {
                     self.pending_child_worktree = None;
+                    if pending.command == project_git::DISCARD_CONFIRM { self.close_diff_discard(); }
                     if pending.command == "action.trust" { self.record_action_permission(false)?; }
                     if pending.command == "storage.cleanup" { self.pending_storage_plan = None; }
                     if pending.command == "resource.stop" { self.resources.pending_stop = None; }
@@ -2116,6 +2119,8 @@ impl RootView {
             "diff.modeTurn" => self.select_diff_mode(project_git::DiffMode::Turn),
             "diff.modeBranch" => self.select_diff_mode(project_git::DiffMode::Branch),
             "diff.modeCommit" => self.select_diff_mode(project_git::DiffMode::Commit),
+            "diff.openCommit" => self.open_diff_commit(false),
+            "diff.generateCommit" => self.open_diff_commit(true),
             "diff.nextChange" | "diff.previousChange" => {
                 self.step_diff_change(command == "diff.nextChange");
                 Ok(())
@@ -2360,7 +2365,7 @@ impl RootView {
                 }
                 self.focus = match self.focus {
                     Focus::Composer | Focus::Terminal | Focus::TerminalSearch | Focus::LoginTerminal | Focus::Settings | Focus::Find | Focus::Side | Focus::SidebarFilter | Focus::ThreadRename | Focus::ForkBranch => Focus::List,
-                    Focus::List | Focus::Palette | Focus::Files | Focus::FileFilter | Focus::DiffSearch | Focus::BrowserAddress | Focus::DeviceText | Focus::IssueSearch | Focus::GithubDraft | Focus::HermesPanel => Focus::Composer,
+                    Focus::List | Focus::Palette | Focus::Files | Focus::FileFilter | Focus::DiffSearch | Focus::CommitMessage | Focus::BrowserAddress | Focus::DeviceText | Focus::IssueSearch | Focus::GithubDraft | Focus::HermesPanel => Focus::Composer,
                 };
                 Ok(())
             }
@@ -2753,6 +2758,7 @@ impl RootView {
         self.claim_thread_draft();
         self.leave_fullscreen_terminal();
         if self.displayed_key().as_ref() != Some(key) {
+            self.close_diff_discard();
             self.selection_revision += 1;
             self.refresh.live_select = None;
             self.dismiss_selection_notices();
@@ -4592,6 +4598,7 @@ impl RootView {
         self.claim_thread_draft();
         self.reopen_unread_item();
         if self.remote_selected.as_ref().is_none_or(|(id, selected)| *id != remote_id || *selected != thread) {
+            self.close_diff_discard();
             self.selection_revision += 1;
             self.refresh.live_select = None;
             self.dismiss_selection_notices();
@@ -6924,6 +6931,7 @@ impl RootView {
             return Err("確認するものがありません".into());
         };
         let worktree = self.pending_child_worktree.take();
+        if pending.command == project_git::DISCARD_CONFIRM { return self.confirm_diff_discard(); }
         if pending.command == "worktree.inspect" {
             return Ok(());
         }
@@ -10920,6 +10928,7 @@ impl Render for RootView {
         self.sync_right_panel_reveal(window, cx);
         let closing_right_panel = self.panel_tab().is_none() && self.rendered_right_panel_tab().is_some();
         self.sync_right_panel_content(window, cx);
+        self.sync_diff_actions(cx);
         if (!self.desktop_services || window.is_window_active()) && !self.settings.open && !self.usage_page.open {
             self.sync_project_git(cx);
             self.sync_scoped_diff(cx);
@@ -11421,7 +11430,7 @@ impl Render for RootView {
 
 
 fn confirm_is_destructive(command: &str) -> bool {
-    command == "thread.rollback" || ["storage.cleanup", "delete", "remove", "drop", "stop", "purge"]
+    matches!(command, "thread.rollback" | project_git::DISCARD_CONFIRM) || ["storage.cleanup", "delete", "remove", "drop", "stop", "purge"]
         .iter().any(|action| command.contains(action))
 }
 
@@ -11593,7 +11602,8 @@ impl RootView {
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(crate::ui::scrim("confirm-scrim-motion", theme).absolute().inset_0())
+                .child(crate::ui::scrim("confirm-scrim-motion", theme).absolute().inset_0()
+                    .when(pending.command == project_git::DISCARD_CONFIRM, |scrim| scrim.occlude()))
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                     let _ = this.dispatch("palette.close");
                     cx.notify();
@@ -11659,6 +11669,7 @@ impl RootView {
                                     .child(match pending.command.as_str() {
                                         "action.trust" => "許可する",
                                         "thread.rollback" => "巻き戻す",
+                                        project_git::DISCARD_CONFIRM => "破棄",
                                         "worktree.remove" => "削除",
                                         _ => "実行",
                                     })

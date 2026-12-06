@@ -163,7 +163,7 @@ fn pull(project: &ProjectDirectory) -> Result<String, String> {
     Ok(if out.contains("Already up to date") { "最新です" } else { "取り込みました" }.into())
 }
 
-fn push(project: &ProjectDirectory) -> Result<(), String> {
+pub fn push_current(project: &ProjectDirectory) -> Result<(), String> {
     if state(project)?.upstream.is_some() {
         git(project, &["push"])
     } else {
@@ -175,10 +175,10 @@ fn push(project: &ProjectDirectory) -> Result<(), String> {
 
 fn sync(project: &ProjectDirectory) -> Result<String, String> {
     if state(project)?.upstream.is_none() {
-        return push(project).map(|()| "送信しました".into());
+        return push_current(project).map(|()| "送信しました".into());
     }
     let pulled = pull(project)?;
-    push(project)?;
+    push_current(project)?;
     Ok(if pulled == "最新です" { "同期しました".into() } else { pulled })
 }
 

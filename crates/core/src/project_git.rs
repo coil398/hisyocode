@@ -61,6 +61,19 @@ pub(crate) fn git(project: &ProjectDirectory, args: &[&str]) -> Result<Vec<u8>, 
     stdout(output(project, args)?, false)
 }
 
+fn git_with_stdin(project: &ProjectDirectory, args: &[&str], input: &[u8]) -> Result<Vec<u8>, String> {
+    let mut child = project_command(project, "git", args)?
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
+        .spawn().map_err(|err| err.to_string())?;
+    let mut stdin = child.stdin.take().unwrap();
+    std::thread::scope(|scope| {
+        let writer = scope.spawn(move || stdin.write_all(input));
+        let data = stdout(child.wait_with_output().map_err(|err| err.to_string())?, false)?;
+        writer.join().unwrap().map_err(|err| err.to_string())?;
+        Ok(data)
+    })
+}
+
 pub fn head_file(project: &ProjectDirectory, path: &Path) -> Result<String, String> {
     let object = format!("HEAD:./{}", crate::project_files::relative_label(path));
     match read_head_blob(project, &object)? {
@@ -240,7 +253,7 @@ pub fn push(project: &ProjectDirectory) -> Result<(), String> {
     }
 }
 
-#[derive(Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub struct FileDiff {
     pub path: PathBuf,
     pub deleted: bool,
@@ -251,13 +264,13 @@ pub struct FileDiff {
     pub summary: Vec<String>,
 }
 
-#[derive(Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub struct Hunk {
     pub header: String,
     pub lines: Vec<Line>,
 }
 
-#[derive(Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub struct Line {
     pub old: Option<u32>,
     pub new: Option<u32>,
@@ -288,7 +301,7 @@ fn parse_patch(path: PathBuf, deleted: bool, patch: &str) -> FileDiff {
             file.added += usize::from(mark == '+');
             file.removed += usize::from(mark == '-');
             hunk.lines.push(Line { old: old_no, new: new_no, mark, text: text.into() });
-        } else if ["Binary files ", "old mode ", "new mode ", "rename from ", "rename to "]
+        } else if ["Binary files ", "old mode ", "new mode ", "new file mode ", "deleted file mode ", "rename from ", "rename to "]
             .iter().any(|prefix| line.starts_with(prefix)) {
             file.summary.push(line.into());
         }
@@ -533,6 +546,10 @@ pub fn search_diff_files(files: &[FileDiff], query: &str) -> Vec<DiffSearchHit> 
 const SCOPED_PATCH_OPTIONS: &[&str] = &[
     "diff", "--raw", "-z", "--patch", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames",
 ];
+const EDITABLE_PATCH_OPTIONS: &[&str] = &[
+    "--unified=3", "--output-indicator-new=+", "--output-indicator-old=-", "--output-indicator-context= ",
+];
+const PATCH_CONTEXT_CONFIG: [&str; 2] = ["-c", "diff.suppressBlankEmpty=false"];
 const UNSTAGED_UNTRACKED_LIMIT: usize = 50;
 
 fn git_text(project: &ProjectDirectory, args: &[&str]) -> Result<String, String> {
@@ -555,6 +572,172 @@ pub(crate) fn repo_directory(project: &ProjectDirectory) -> Result<ProjectDirect
     ProjectDirectory::new(&git_path(root.strip_suffix(b"\n").unwrap_or(&root)), project.location.clone())
 }
 
+fn check_file_path(path: &Path) -> Result<(), String> {
+    if path.as_os_str().is_empty() || !path.components().all(|part| matches!(part, std::path::Component::Normal(_))) {
+        return Err("Git リポジトリ内のファイルを指定してください".into());
+    }
+    Ok(())
+}
+
+fn file_argument(path: &Path) -> Result<&str, String> {
+    check_file_path(path)?;
+    path.to_str().ok_or_else(|| "ファイル名を読み込めませんでした".into())
+}
+
+pub fn stage_file(project: &ProjectDirectory, path: &Path) -> Result<(), String> {
+    git(&repo_directory(project)?, &["--literal-pathspecs", "add", "--", file_argument(path)?]).map(drop)
+}
+
+pub fn unstage_file(project: &ProjectDirectory, path: &Path) -> Result<(), String> {
+    let repo = repo_directory(project)?;
+    let path = file_argument(path)?;
+    if staging_base(&repo)?.is_some() {
+        git(&repo, &["--literal-pathspecs", "reset", "HEAD", "--", path])
+    } else {
+        git(&repo, &["--literal-pathspecs", "rm", "--cached", "-f", "--", path])
+    }.map(drop)
+}
+
+pub fn discard_file(project: &ProjectDirectory, path: &Path, untracked: bool) -> Result<(), String> {
+    let repo = repo_directory(project)?;
+    let arg = file_argument(path)?;
+    if untracked {
+        let paths = git(&repo, &["--literal-pathspecs", "ls-files", "--others", "--exclude-standard", "-z", "--", arg])?;
+        if !paths.split(|&byte| byte == 0).any(|entry| git_path(entry) == path) {
+            return Err("未追跡のファイルが見つかりませんでした".into());
+        }
+        git(&repo, &["--literal-pathspecs", "clean", "-f", "--", arg]).map(drop)
+    } else {
+        let status = output(&repo, &["--literal-pathspecs", "diff", "--quiet", "--ignore-submodules=none", "--", arg])?;
+        if status.status.success() {
+            return Err("未ステージの変更がありません".into());
+        }
+        stdout(status, true)?;
+        git(&repo, &["--literal-pathspecs", "checkout", "--", arg]).map(drop)
+    }
+}
+
+pub fn can_apply_hunk(file: &FileDiff, hunk_index: usize) -> bool {
+    if file.untracked || file.summary.iter().any(|line| line.starts_with("rename ") || line.starts_with("Binary files ")) {
+        return false;
+    }
+    let new = file.summary.iter().any(|line| line.starts_with("new file mode "));
+    let deleted = file.summary.iter().any(|line| line.starts_with("deleted file mode "));
+    !(new && deleted) && file.hunks.get(hunk_index).is_some_and(|hunk| {
+        hunk.lines.iter().any(|line| matches!(line.mark, '+' | '-'))
+            && hunk.lines.iter().all(|line| !line.text.contains('\u{fffd}'))
+    })
+}
+
+pub fn build_hunk_patch(file: &FileDiff, hunk_index: usize) -> Result<String, String> {
+    use std::fmt::Write as _;
+
+    check_file_path(&file.path)?;
+    if !can_apply_hunk(file, hunk_index) {
+        return Err("このハンクはファイル単位で操作してください".into());
+    }
+    // Git's C-style paths use octal escapes for non-ASCII and control bytes.
+    let quoted_path = |prefix| {
+        let mut quoted = format!("\"{prefix}/");
+        for &byte in file.path.as_os_str().as_encoded_bytes() {
+            match byte {
+                b'\\' | b'"' => { quoted.push('\\'); quoted.push(byte as char); }
+                b' '..=b'~' => quoted.push(byte as char),
+                _ => write!(quoted, "\\{byte:03o}").unwrap(),
+            }
+        }
+        quoted.push('"');
+        quoted
+    };
+    let old = quoted_path('a');
+    let new = quoted_path('b');
+    let added_mode = file.summary.iter().find(|line| line.starts_with("new file mode "));
+    let deleted_mode = file.summary.iter().find(|line| line.starts_with("deleted file mode "));
+    let mut patch = format!("diff --git {old} {new}\n");
+    if let Some(mode) = added_mode.or(deleted_mode) {
+        writeln!(patch, "{mode}").unwrap();
+    }
+    writeln!(patch, "--- {}\n+++ {}", if added_mode.is_some() { "/dev/null" } else { &old },
+        if file.deleted || deleted_mode.is_some() { "/dev/null" } else { &new }).unwrap();
+    let hunk = &file.hunks[hunk_index];
+    writeln!(patch, "{}", hunk.header).unwrap();
+    for line in &hunk.lines {
+        writeln!(patch, "{}{}", line.mark, line.text).unwrap();
+    }
+    Ok(patch)
+}
+
+fn apply_hunk(project: &ProjectDirectory, file: &FileDiff, index: usize, options: &[&str]) -> Result<(), String> {
+    let patch = build_hunk_patch(file, index)?;
+    let repo = repo_directory(project)?;
+    let mut args = vec!["apply", "--recount", "--whitespace=nowarn"];
+    args.extend_from_slice(options);
+    args.push("-");
+    git_with_stdin(&repo, &args, patch.as_bytes()).map(drop)
+}
+
+pub fn stage_hunk(project: &ProjectDirectory, file: &FileDiff, index: usize) -> Result<(), String> {
+    apply_hunk(project, file, index, &["--cached"])
+}
+
+pub fn unstage_hunk(project: &ProjectDirectory, file: &FileDiff, index: usize) -> Result<(), String> {
+    apply_hunk(project, file, index, &["--cached", "--reverse"])
+}
+
+pub fn discard_hunk(project: &ProjectDirectory, file: &FileDiff, index: usize) -> Result<(), String> {
+    apply_hunk(project, file, index, &["--reverse"])
+}
+
+pub struct StagedCommitContext {
+    pub files: Vec<PathBuf>,
+    pub stat: String,
+    pub diff: String,
+}
+
+fn staged_paths(project: &ProjectDirectory) -> Result<Vec<PathBuf>, String> {
+    let paths = git(project, &["diff", "--cached", "--name-only", "--no-relative", "-z", "--"])?;
+    Ok(paths.split(|&byte| byte == 0).filter(|path| !path.is_empty()).map(git_path).collect())
+}
+
+pub fn staged_file_count(project: &ProjectDirectory) -> Result<usize, String> {
+    Ok(staged_paths(project)?.len())
+}
+
+pub fn staged_commit_context(project: &ProjectDirectory) -> Result<StagedCommitContext, String> {
+    let repo = repo_directory(project)?;
+    let files = staged_paths(&repo)?;
+    if files.is_empty() {
+        return Err("ステージした変更がありません".into());
+    }
+    let stat = git_text(&repo, &["diff", "--cached", "--stat", "--no-color", "--"])?;
+    let raw = git(&repo, &["diff", "--cached", "--patch", "--no-color", "--no-ext-diff", "--no-textconv", "--"])?;
+    let mut diff = String::from_utf8_lossy(&raw).into_owned();
+    diff.truncate(diff.floor_char_boundary(16 * 1024));
+    Ok(StagedCommitContext { files, stat, diff })
+}
+
+pub fn commit_staged(project: &ProjectDirectory, message: &str) -> Result<String, String> {
+    let message = message.trim();
+    if message.is_empty() {
+        return Err("コミットメッセージを入力してください".into());
+    }
+    let repo = repo_directory(project)?;
+    if staged_file_count(&repo)? == 0 {
+        return Err("ステージした変更がありません".into());
+    }
+    git_with_stdin(&repo, &["commit", "-F", "-"], message.as_bytes())
+        .map_err(|err| format!("コミットできませんでした: {err}"))?;
+    Ok("コミットしました".into())
+}
+
+pub const COMMITTED_PUSH_FAILED: &str = "コミットしましたが、push できませんでした";
+
+pub fn commit_and_push(project: &ProjectDirectory, message: &str) -> Result<String, String> {
+    commit_staged(project, message)?;
+    crate::git_flow::push_current(project).map_err(|err| format!("{COMMITTED_PUSH_FAILED}: {err}"))?;
+    Ok("コミットして push しました".into())
+}
+
 pub fn working_diff_summary(project: &ProjectDirectory) -> Result<String, String> {
     let status = git(project, &["status", "--porcelain", "-uall"])?;
     Ok(crate::turn_diff::format_working(&crate::checkpoint::parse_porcelain(&String::from_utf8_lossy(&status))))
@@ -566,6 +749,21 @@ pub fn branch_diff_counts(project: &ProjectDirectory, base: &str) -> Result<(u64
     let counts = git_text(project, &["rev-list", "--left-right", "--count", &range, "--"])?;
     crate::checkpoint::parse_ahead_behind(&counts)
         .ok_or_else(|| "ブランチの先行と遅れを読み込めませんでした".into())
+}
+
+fn staging_base(project: &ProjectDirectory) -> Result<Option<String>, String> {
+    match resolve_commit(project, "HEAD") {
+        Ok(head) => Ok(Some(head)),
+        Err(error) => {
+            let Ok(reference) = git_text(project, &["symbolic-ref", "--quiet", "HEAD"]) else { return Err(error); };
+            let status = output(project, &["show-ref", "--verify", "--quiet", &reference])?;
+            if reference.starts_with("refs/heads/") && status.status.code() == Some(1) && status.stderr.is_empty() {
+                Ok(None)
+            } else {
+                Err(error)
+            }
+        }
+    }
 }
 
 pub fn load_scoped_diff(project: &ProjectDirectory, scope: &DiffScope) -> Result<Vec<FileDiff>, String> {
@@ -583,24 +781,22 @@ pub fn load_scoped_diff(project: &ProjectDirectory, scope: &DiffScope) -> Result
             Ok(files)
         }
         DiffScope::Staged => {
-            let head = match resolve_commit(project, "HEAD") {
-                Ok(head) => head,
-                Err(error) => {
-                    let Ok(reference) = git_text(project, &["symbolic-ref", "--quiet", "HEAD"]) else { return Err(error); };
-                    let status = output(project, &["show-ref", "--verify", "--quiet", &reference])?;
-                    if !reference.starts_with("refs/heads/") || status.status.code() != Some(1) || !status.stderr.is_empty() {
-                        return Err(error);
-                    }
-                    empty_tree(project)?
-                }
+            let repo = repo_directory(project)?;
+            let head = match staging_base(&repo)? {
+                Some(head) => head,
+                None => empty_tree(&repo)?,
             };
-            let mut args = SCOPED_PATCH_OPTIONS.to_vec();
+            let mut args = PATCH_CONTEXT_CONFIG.to_vec();
+            args.extend(SCOPED_PATCH_OPTIONS);
+            args.extend(EDITABLE_PATCH_OPTIONS);
             args.extend(["--cached", &head, "--"]);
-            Ok(parse_diff(&git(project, &args)?))
+            Ok(parse_diff(&git(&repo, &args)?))
         }
         DiffScope::Unstaged => {
             let repo = repo_directory(project)?;
-            let mut args = SCOPED_PATCH_OPTIONS.to_vec();
+            let mut args = PATCH_CONTEXT_CONFIG.to_vec();
+            args.extend(SCOPED_PATCH_OPTIONS);
+            args.extend(EDITABLE_PATCH_OPTIONS);
             args.push("--");
             let mut files = parse_diff(&git(&repo, &args)?);
             let paths = git(&repo, &["ls-files", "--others", "--exclude-standard", "-z", "--"])?;
@@ -1018,6 +1214,157 @@ mod tests {
         git(project, &["add", "."]).unwrap();
         git(project, &["-c", "user.name=QA", "-c", "user.email=qa@example.invalid",
             "commit", "-qm", "fixture"]).unwrap();
+    }
+
+    #[test]
+    fn file_operations_from_subdirectory_keep_index_and_unrelated_files() {
+        let (_dir, root) = repo("file-actions");
+        std::fs::create_dir(root.cwd.join("sub")).unwrap();
+        let project = ProjectDirectory::new(&root.cwd.join("sub"), Location::Native).unwrap();
+        let path = Path::new("-literal[1].txt");
+        let target = root.cwd.join(path);
+        std::fs::write(&target, "first\n").unwrap();
+        stage_file(&project, path).unwrap();
+        assert_eq!(staged_file_count(&project).unwrap(), 1);
+        std::fs::write(&target, "second\n").unwrap();
+        discard_file(&project, path, false).unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "first\n");
+        std::fs::write(&target, "second\n").unwrap();
+        unstage_file(&project, path).unwrap();
+        assert_eq!(staged_file_count(&project).unwrap(), 0);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "second\n");
+        commit(&root);
+        std::fs::write(&target, "staged\n").unwrap();
+        stage_file(&project, path).unwrap();
+        assert!(discard_file(&project, path, false).is_err());
+        assert!(discard_file(&project, path, true).is_err());
+        std::fs::write(&target, "unstaged\n").unwrap();
+        discard_file(&project, path, false).unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "staged\n");
+        unstage_file(&project, path).unwrap();
+        assert_eq!(staged_file_count(&project).unwrap(), 0);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "staged\n");
+        std::fs::remove_file(&target).unwrap();
+        stage_file(&project, path).unwrap();
+        assert!(load_scoped_diff(&project, &DiffScope::Staged).unwrap()[0].deleted);
+        let new = Path::new("new[1].txt");
+        let other = root.cwd.join("new1.txt");
+        std::fs::write(root.cwd.join(new), "remove\n").unwrap();
+        std::fs::write(&other, "keep\n").unwrap();
+        assert!(discard_file(&project, Path::new("../new1.txt"), true).is_err());
+        discard_file(&project, new, true).unwrap();
+        assert!(!root.cwd.join(new).exists());
+        assert!(other.exists());
+    }
+
+    #[test]
+    fn hunk_operations_keep_other_hunk_and_missing_final_newline() {
+        let (_dir, root) = repo("hunk-actions");
+        git(&root, &["config", "diff.suppressBlankEmpty", "true"]).unwrap();
+        let path = "a spaced 日本語.txt";
+        let target = root.cwd.join(path);
+        let base = (0..24).map(|number| if number == 2 { String::new() } else { format!("line {number}") })
+            .collect::<Vec<_>>().join("\n");
+        std::fs::write(&target, &base).unwrap();
+        commit(&root);
+        let changed = base.replace("line 1\n", "first change\n").replace("line 23", "last change");
+        std::fs::write(&target, &changed).unwrap();
+        let files = load_scoped_diff(&root, &DiffScope::Unstaged).unwrap();
+        assert_eq!(files[0].hunks.len(), 2);
+        stage_hunk(&root, &files[0], 1).unwrap();
+        let index_text = |project| git(project, &["show", &format!(":{path}")]).unwrap();
+        assert_eq!(index_text(&root), base.replace("line 23", "last change").as_bytes());
+        stage_hunk(&root, &files[0], 0).unwrap();
+        let staged = load_scoped_diff(&root, &DiffScope::Staged).unwrap();
+        unstage_hunk(&root, &staged[0], 1).unwrap();
+        let first = base.replace("line 1\n", "first change\n");
+        assert_eq!(index_text(&root), first.as_bytes());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), changed);
+        unstage_file(&root, Path::new(path)).unwrap();
+        let unstaged = load_scoped_diff(&root, &DiffScope::Unstaged).unwrap();
+        discard_hunk(&root, &unstaged[0], 1).unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), first);
+        assert_eq!(index_text(&root), base.as_bytes());
+    }
+
+    #[test]
+    fn hunk_operations_on_added_and_deleted_files() {
+        let (_dir, root) = repo("hunk-add-delete");
+        let path = Path::new("new file.txt");
+        let target = root.cwd.join(path);
+        std::fs::write(&target, "content\n").unwrap();
+        git(&root, &["add", "-N", "--", path.to_str().unwrap()]).unwrap();
+        let intent = load_scoped_diff(&root, &DiffScope::Unstaged).unwrap();
+        stage_hunk(&root, &intent[0], 0).unwrap();
+        let added = load_scoped_diff(&root, &DiffScope::Staged).unwrap();
+        assert!(build_hunk_patch(&added[0], 0).unwrap().contains("--- /dev/null"));
+        unstage_hunk(&root, &added[0], 0).unwrap();
+        assert_eq!(staged_file_count(&root).unwrap(), 0);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "content\n");
+        commit(&root);
+        std::fs::remove_file(&target).unwrap();
+        let removed = load_scoped_diff(&root, &DiffScope::Unstaged).unwrap();
+        assert!(build_hunk_patch(&removed[0], 0).unwrap().contains("+++ /dev/null"));
+        stage_hunk(&root, &removed[0], 0).unwrap();
+        assert_eq!(staged_file_count(&root).unwrap(), 1);
+        let deleted = load_scoped_diff(&root, &DiffScope::Staged).unwrap();
+        unstage_hunk(&root, &deleted[0], 0).unwrap();
+        assert!(!target.exists());
+        discard_hunk(&root, &removed[0], 0).unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "content\n");
+    }
+
+    #[test]
+    fn staged_context_and_commit_use_only_index_changes() {
+        let (_dir, root) = repo("staged-commit");
+        git(&root, &["config", "user.name", "QA"]).unwrap();
+        git(&root, &["config", "user.email", "qa@example.invalid"]).unwrap();
+        assert_eq!(commit_staged(&root, " ").unwrap_err(), "コミットメッセージを入力してください");
+        assert_eq!(commit_staged(&root, "件名").unwrap_err(), "ステージした変更がありません");
+        assert_eq!(staged_commit_context(&root).err().unwrap(), "ステージした変更がありません");
+        let path = Path::new("file.txt");
+        let target = root.cwd.join(path);
+        std::fs::write(&target, format!("staged\n{}\n", "文".repeat(6000))).unwrap();
+        stage_file(&root, path).unwrap();
+        std::fs::write(&target, "unstaged\n").unwrap();
+        let context = staged_commit_context(&root).unwrap();
+        assert_eq!(context.files, vec![path.to_path_buf()]);
+        assert!(context.stat.contains("file.txt"));
+        assert!(context.diff.contains("+staged"));
+        assert!(context.diff.len() <= 16 * 1024 && context.diff.ends_with('文'));
+        assert!(!context.diff.contains("unstaged"));
+        let message = "差分を確認して保存\n\n- ステージした変更を追加";
+        assert_eq!(commit_staged(&root, message).unwrap(), "コミットしました");
+        assert_eq!(git_text(&root, &["log", "-1", "--format=%B"]).unwrap(), message);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "unstaged\n");
+        assert_eq!(staged_file_count(&root).unwrap(), 0);
+    }
+
+    #[test]
+    fn commit_and_push_reports_when_only_push_fails() {
+        let (_dir, root) = repo("commit-push");
+        git(&root, &["config", "user.name", "QA"]).unwrap();
+        git(&root, &["config", "user.email", "qa@example.invalid"]).unwrap();
+        let remote_dir = tempfile::tempdir().unwrap();
+        let remote = ProjectDirectory::new(remote_dir.path(), Location::Native).unwrap();
+        git(&remote, &["init", "--bare", "-b", "main"]).unwrap();
+        git(&root, &["remote", "add", "origin", remote_dir.path().to_str().unwrap()]).unwrap();
+        let path = Path::new("file.txt");
+        let target = root.cwd.join(path);
+        std::fs::write(&target, "first\n").unwrap();
+        stage_file(&root, path).unwrap();
+        assert_eq!(commit_and_push(&root, "最初のコミット").unwrap(), "コミットして push しました");
+        let pushed = resolve_commit(&remote, "HEAD").unwrap();
+        assert_eq!(resolve_commit(&root, "HEAD").unwrap(), pushed);
+        let missing = remote_dir.path().join("missing");
+        git(&root, &["remote", "set-url", "origin", missing.to_str().unwrap()]).unwrap();
+        std::fs::write(&target, "second\n").unwrap();
+        stage_file(&root, path).unwrap();
+        let error = commit_and_push(&root, "次のコミット").unwrap_err();
+        assert!(error.starts_with(COMMITTED_PUSH_FAILED), "{error}");
+        assert_eq!(git_text(&root, &["log", "-1", "--format=%B"]).unwrap(), "次のコミット");
+        assert_eq!(resolve_commit(&remote, "HEAD").unwrap(), pushed);
+        assert_eq!(staged_file_count(&root).unwrap(), 0);
     }
 
     #[test]

@@ -15,9 +15,73 @@ use hisyocode_core::diff_comments::{self, CommentSide, DiffComment};
 use hisyocode_core::git_flow;
 use hisyocode_core::project_git::{self, Branches, DiffScope, DiffSearchHit, FileDiff, PatchRequest, PatchUpdate, UntrackedPatch};
 use hisyocode_core::terminal::ProjectDirectory;
+use hisyocode_core::threads::ThreadKey;
 use hisyocode_core::watch::ProjectWatcher;
 
 use super::{Focus, RootView, Theme, text_input::{InputField, input_field}, file_preview::Syntax, git_flow_view::{Author, GitFlow}, project_terminal::ProjectTarget, right_panel::PanelTab, toolbar_button};
+
+pub(super) const DISCARD_CONFIRM: &str = "diff.discard";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DiffEdit {
+    Stage,
+    Unstage,
+    Discard,
+}
+
+impl DiffEdit {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Stage => "ステージ",
+            Self::Unstage => "解除",
+            Self::Discard => "破棄",
+        }
+    }
+}
+
+enum EditTarget {
+    File(PathBuf, bool),
+    Hunk(FileDiff, usize),
+}
+
+impl EditTarget {
+    fn apply(self, project: &ProjectDirectory, edit: DiffEdit) -> Result<(), String> {
+        match (self, edit) {
+            (Self::File(path, _), DiffEdit::Stage) => project_git::stage_file(project, &path),
+            (Self::File(path, _), DiffEdit::Unstage) => project_git::unstage_file(project, &path),
+            (Self::File(path, untracked), DiffEdit::Discard) => project_git::discard_file(project, &path, untracked),
+            (Self::Hunk(file, index), DiffEdit::Stage) => project_git::stage_hunk(project, &file, index),
+            (Self::Hunk(file, index), DiffEdit::Unstage) => project_git::unstage_hunk(project, &file, index),
+            (Self::Hunk(file, index), DiffEdit::Discard) => project_git::discard_hunk(project, &file, index),
+        }
+    }
+}
+
+enum DiffAction {
+    Edit(DiffEdit, EditTarget),
+    Draft,
+    Commit { push: bool },
+    Push,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DiffActionOwner {
+    project: ProjectDirectory,
+    thread: Option<ThreadKey>,
+    selection: u64,
+}
+
+#[derive(Default)]
+struct DiffCommit {
+    owner: Option<DiffActionOwner>,
+    generation: u64,
+    open: bool,
+    message: String,
+    discard: Option<EditTarget>,
+    queued: Option<DiffAction>,
+    running: bool,
+    drafting: bool,
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum DiffMode {
@@ -265,6 +329,9 @@ pub(super) struct ProjectGit {
     turn_session: Option<(SessionId, usize)>,
     search: DiffSearch,
     change_cursor: Option<(usize, usize)>,
+    commit: DiffCommit,
+    repo_actions: HashSet<String>,
+    staged_count: Option<usize>,
 }
 
 const PATCH_PAGE_LINES: usize = 160;
@@ -385,6 +452,7 @@ impl ProjectGit {
         self.revision += 1;
         self.files_revision += 1;
         self.files = None;
+        self.staged_count = None;
         self.watcher = None;
         self.display.clear();
         self.patches.clear();
@@ -432,6 +500,258 @@ impl DiffList {
 }
 
 impl RootView {
+    fn diff_action_owner(&self) -> Option<DiffActionOwner> {
+        let project = self.terminal_project().ok()?;
+        Some(DiffActionOwner { project, thread: self.displayed_key(), selection: self.selection_revision })
+    }
+
+    fn sync_diff_action_owner(&mut self) {
+        let owner = self.diff_action_owner();
+        if self.project_git.commit.owner != owner {
+            self.close_diff_discard();
+            if self.focus == Focus::CommitMessage { self.focus_composer(); }
+            self.reset_commit_input();
+            let generation = self.project_git.commit.generation + 1;
+            self.project_git.commit = DiffCommit { owner, generation, ..DiffCommit::default() };
+        }
+    }
+
+    pub(super) fn close_diff_discard(&mut self) {
+        if self.pending_confirm.as_ref().is_some_and(|pending| pending.command == DISCARD_CONFIRM) {
+            self.pending_confirm = None;
+        }
+        self.project_git.commit.discard = None;
+    }
+
+    fn editable_diff_repo(&self) -> bool {
+        self.project_git.branches.is_some() && matches!(self.project_git.project, Some(ProjectTarget::Local(_)))
+            && !self.terminal_remote() && !self.archived_worktree_in_panel()
+    }
+
+    fn diff_action_available(&self) -> bool {
+        let busy = self.diff_action_owner().is_some_and(|owner| self.project_git.repo_actions.contains(&owner.project.key()));
+        self.editable_diff_repo() && !busy && !self.project_git.commit.running && self.project_git.commit.queued.is_none()
+            && !self.project_git.switching
+    }
+
+    pub(super) fn commit_message_open(&self) -> bool {
+        self.panel_tab() == Some(PanelTab::Diff) && self.editable_diff_repo() && self.project_git.commit.open
+    }
+
+    pub(super) fn commit_message(&self) -> &str {
+        &self.project_git.commit.message
+    }
+
+    pub(super) fn set_commit_message(&mut self, text: String) {
+        self.project_git.commit.message = text;
+    }
+
+    pub(super) fn open_diff_commit(&mut self, draft: bool) -> Result<(), String> {
+        self.sync_diff_project_target();
+        self.sync_diff_action_owner();
+        if self.terminal_remote() || self.archived_worktree_in_panel() || self.project_git.commit.owner.is_none()
+            || (self.project_git.last_read.is_some() && self.project_git.branches.is_none())
+        {
+            return Err("Git リポジトリがありません".into());
+        }
+        self.show_panel_tab(PanelTab::Diff);
+        self.project_git.commit.open = true;
+        self.focus = Focus::CommitMessage;
+        if draft && !self.project_git.commit.running && !self.project_git.switching && self.project_git.commit.queued.is_none() {
+            self.project_git.commit.queued = Some(DiffAction::Draft);
+        }
+        Ok(())
+    }
+
+    fn diff_edits(&self, hunk: bool) -> &'static [DiffEdit] {
+        if !self.editable_diff_repo() || self.project_git.flow.history_open {
+            return &[];
+        }
+        match self.project_git.mode {
+            DiffMode::Staged if !hunk || !self.fill.prefs.diff_ignore_whitespace => &[DiffEdit::Unstage],
+            DiffMode::Unstaged if !hunk || !self.fill.prefs.diff_ignore_whitespace => &[DiffEdit::Stage, DiffEdit::Discard],
+            DiffMode::Working if !hunk => &[DiffEdit::Stage, DiffEdit::Discard],
+            _ => &[],
+        }
+    }
+
+    fn queue_diff_edit(&mut self, edit: DiffEdit, index: usize, path: &Path, hunk: Option<usize>) {
+        self.sync_diff_project_target();
+        self.sync_diff_action_owner();
+        if !self.diff_action_available() || !self.diff_edits(hunk.is_some()).contains(&edit) {
+            return;
+        }
+        let Some(file) = self.project_git.visible_files().as_ref().and_then(|files| files.as_ref().ok())
+            .and_then(|files| files.get(index)).filter(|file| file.path == path) else { return; };
+        let target = if let Some(index) = hunk {
+            if !project_git::can_apply_hunk(file, index) { return; }
+            EditTarget::Hunk(file.clone(), index)
+        } else {
+            EditTarget::File(file.path.clone(), file.untracked)
+        };
+        if edit == DiffEdit::Discard {
+            let mut detail = hisyocode_core::project_files::relative_label(path);
+            if let EditTarget::Hunk(file, index) = &target {
+                detail.push('\n');
+                detail.push_str(&file.hunks[*index].header);
+            }
+            detail.push_str(if matches!(&target, EditTarget::File(_, true)) {
+                "\n\n未追跡ファイルを削除します。元に戻せません。"
+            } else {
+                "\n\n未ステージの変更を破棄します。元に戻せません。"
+            });
+            self.project_git.commit.discard = Some(target);
+            self.pending_confirm = Some(super::PendingConfirm {
+                command: DISCARD_CONFIRM.into(),
+                title: "変更の破棄".into(),
+                detail,
+                thread_keys: Vec::new(),
+            });
+        } else {
+            self.project_git.commit.queued = Some(DiffAction::Edit(edit, target));
+        }
+    }
+
+    pub(super) fn confirm_diff_discard(&mut self) -> Result<(), String> {
+        self.sync_diff_action_owner();
+        let target = self.project_git.commit.discard.take().ok_or("取り消す変更がありません")?;
+        self.project_git.commit.queued = Some(DiffAction::Edit(DiffEdit::Discard, target));
+        Ok(())
+    }
+
+    pub(super) fn sync_diff_actions(&mut self, cx: &mut Context<Self>) {
+        self.sync_diff_action_owner();
+        if self.focus == Focus::CommitMessage && !self.commit_message_open() && self.panel_tab() != Some(PanelTab::Diff) {
+            self.focus_composer();
+        }
+        let state = &mut self.project_git.commit;
+        let Some(owner) = state.owner.clone() else { return; };
+        let Some(action) = state.queued.take() else { return; };
+        let draft = matches!(action, DiffAction::Draft);
+        let commit = matches!(action, DiffAction::Commit { .. });
+        state.running = true;
+        state.drafting = draft;
+        let generation = state.generation;
+        let original = state.message.clone();
+        let message = original.clone();
+        let project = owner.project.clone();
+        let home = self.term_base.clone();
+        let session = draft.then(|| self.displayed_key().and_then(|key| {
+            let index = self.list.index_of(&key)?;
+            if self.list.selected == Some(index) { self.list.selected_session().cloned() }
+            else { self.list.sessions.get(index).cloned() }
+        })).flatten();
+        let selected_provider = self.live.selected_provider_id().map(|provider| provider.0);
+        let draft_agent = session.as_ref().map(|session| session.agent.clone()).filter(hisyocode_core::titles::supported)
+            .unwrap_or_else(|| match selected_provider.as_deref() {
+                Some("codex") => hisyocode_core::session::AgentKind::Codex,
+                Some("claude") => hisyocode_core::session::AgentKind::Claude,
+                Some("cursor") => hisyocode_core::session::AgentKind::Cursor,
+                Some("grok") => hisyocode_core::session::AgentKind::Grok,
+                Some("opencode") => hisyocode_core::session::AgentKind::OpenCode,
+                Some("devin") => hisyocode_core::session::AgentKind::Devin,
+                Some(provider) => hisyocode_core::session::AgentKind::Other(provider.to_owned()),
+                None => hisyocode_core::session::AgentKind::Claude,
+            });
+        let active_project = owner.project.key();
+        if !draft { self.project_git.repo_actions.insert(active_project.clone()); }
+        self.last_error = None;
+        cx.spawn(async move |view, cx| {
+            let result = cx.background_executor().spawn(async move {
+                let _span = hisyocode_core::dlog::slow(match &action {
+                    DiffAction::Edit(DiffEdit::Stage, _) => "project_git.stage",
+                    DiffAction::Edit(DiffEdit::Unstage, _) => "project_git.unstage",
+                    DiffAction::Edit(DiffEdit::Discard, _) => "project_git.discard",
+                    DiffAction::Draft => "project_git.commit_draft",
+                    DiffAction::Commit { push: false } => "project_git.commit",
+                    DiffAction::Commit { push: true } => "project_git.commit_and_push",
+                    DiffAction::Push => "project_git.push",
+                });
+                match action {
+                    DiffAction::Edit(edit, target) => target.apply(&project, edit)
+                        .map(|()| match edit {
+                            DiffEdit::Stage => "ステージしました",
+                            DiffEdit::Unstage => "ステージを解除しました",
+                            DiffEdit::Discard => "変更を取り消しました",
+                        }.into())
+                        .map_err(|err| {
+                            let message = match edit {
+                                DiffEdit::Stage => "ステージできませんでした",
+                                DiffEdit::Unstage => "ステージを解除できませんでした",
+                                DiffEdit::Discard => "変更を取り消せませんでした",
+                            };
+                            format!("{message}: {err}")
+                        }),
+                    DiffAction::Draft => {
+                        let context = project_git::staged_commit_context(&project)?;
+                        let home = home.ok_or("文案を作成できませんでした")?;
+                        let session = session.as_ref();
+                        let agent = &draft_agent;
+                        let account = session.and_then(|session| hisyocode_core::event_replay::load_meta(&home, &session.id.0))
+                            .and_then(|meta| meta.account_profile);
+                        let conversation = session.map(hisyocode_core::generate::conversation_excerpt).unwrap_or_default();
+                        let prompt = hisyocode_core::generate::commit_draft_prompt(&context.stat, &context.diff, &conversation);
+                        let output = hisyocode_core::titles::TitleCli
+                            .complete(&home, &agent, &project.location, account.as_deref(), &prompt, 90, 16 * 1024)
+                            .map_err(|_| "文案を作成できませんでした".to_owned())?;
+                        hisyocode_core::generate::parse_commit_draft(&output).ok_or_else(|| "文案を作成できませんでした".into())
+                    }
+                    DiffAction::Commit { push: false } => project_git::commit_staged(&project, &message),
+                    DiffAction::Commit { push: true } => project_git::commit_and_push(&project, &message),
+                    DiffAction::Push => git_flow::push_current(&project).map(|()| "push しました".into())
+                        .map_err(|err| format!("push できませんでした: {err}")),
+                }
+            }).await;
+            let _ = view.update(cx, |root, cx| {
+                root.finish_diff_action(&owner, generation, &original, draft, commit, result);
+                cx.notify();
+            });
+        }).detach();
+    }
+
+    fn finish_diff_action(
+        &mut self, owner: &DiffActionOwner, generation: u64, original: &str, draft: bool, commit: bool, result: Result<String, String>,
+    ) {
+        let current = self.diff_action_owner();
+        let committed = commit && (result.is_ok() || result.as_ref().is_err_and(|err| err.starts_with(project_git::COMMITTED_PUSH_FAILED)));
+        self.project_git.repo_actions.remove(&owner.project.key());
+        if !draft && current.as_ref().is_some_and(|current| current.project == owner.project) {
+            let state = &mut self.project_git;
+            state.revision += 1;
+            state.reading = false;
+            state.dirty = true;
+            state.scoped_diff_generation += 1;
+            state.scoped_reading = false;
+            state.scoped_pending = !state.working();
+            state.flow.reload_history();
+            if committed { state.content_revision += 1; }
+        }
+        if draft && (current.as_ref() != Some(owner) || self.project_git.commit.generation != generation) {
+            return;
+        }
+        if current.as_ref() == Some(owner) && self.project_git.commit.generation == generation {
+            self.project_git.commit.running = false;
+            self.project_git.commit.drafting = false;
+        }
+        let unchanged = self.commit_message() == original
+            && !(self.input_target() == Some(InputField::CommitMessage) && self.is_composing());
+        if committed && current.as_ref() == Some(owner) && self.project_git.commit.generation == generation {
+            self.reset_commit_input();
+            self.set_commit_message(String::new());
+        }
+        match result {
+            Ok(text) if draft => {
+                if unchanged {
+                    let caret = text.len();
+                    self.commit_input(InputField::CommitMessage, text, caret);
+                    self.fill.note("文案を作成しました");
+                }
+            }
+            Ok(text) => self.fill.note(text),
+            Err(error) => self.last_error = Some(error),
+        }
+    }
+
     fn project_diff_visible(&self) -> bool {
         match self.panel_tab() {
             Some(PanelTab::Diff) => true,
@@ -503,7 +823,7 @@ impl RootView {
         }).collect::<Vec<_>>();
         let mut watcher = state.watcher.take();
         cx.spawn(async move |view, cx| {
-            let (branches, files, updated, watcher, flow, tracked) = cx.background_executor().spawn(async move {
+            let (branches, files, updated, watcher, flow, tracked, staged_count) = cx.background_executor().spawn(async move {
                 let started = Instant::now();
                 let mut updated = Vec::new();
                 let refresh = match &project {
@@ -544,6 +864,11 @@ impl RootView {
                         .inspect_err(|error| hisyocode_core::dlog::err("git_flow.state", error)).ok(),
                     _ => None,
                 };
+                let staged_count = match &project {
+                    ProjectTarget::Local(project) if diff_open && branches.is_some() => project_git::staged_file_count(project)
+                        .inspect_err(|error| hisyocode_core::dlog::err("project_git.staged_count", error)).ok(),
+                    _ => None,
+                };
                 // 閉じているパネルでは新規ファイルの本文を開くまで読まないので、記録のために読む。
                 let mut tracked = Vec::new();
                 if !diff_open {
@@ -560,7 +885,7 @@ impl RootView {
                         }
                     }
                 }
-                (branches, files, updated, watcher, flow, tracked)
+                (branches, files, updated, watcher, flow, tracked, staged_count)
             }).await;
             let _ = view.update(cx, |root, cx| {
                 let diff_open = root.project_diff_visible();
@@ -595,6 +920,7 @@ impl RootView {
                 if diff_open {
                     let initial = state.files.is_none();
                     state.flow.state = flow;
+                    state.staged_count = staged_count;
                     let mut reload = Vec::new();
                     if let Some(files) = files {
                         for (request, update) in updated {
@@ -1227,6 +1553,7 @@ impl RootView {
         let layout = ui::segment_control("diff-layout", theme);
         div().id("diff-panel").flex().flex_col().flex_1().min_h_0().min_w_0()
             .children(self.render_flow_bar(cx))
+            .when(self.editable_diff_repo(), |panel| panel.child(self.render_diff_commit(cx)))
             .when(!self.terminal_remote(), |panel| panel.child(
                 div().px(theme::SP_3).overflow_x_hidden().child(
                     tabs.row(DiffMode::ALL.into_iter().map(|mode| {
@@ -1293,6 +1620,74 @@ impl RootView {
             .when(state.can_comment() && !self.cached_diff_comments().is_empty(), |panel| panel.child(self.render_diff_comments(cx)))
             .child(if history { self.render_history(cx) } else { body })
             .into_any_element()
+    }
+
+    fn render_diff_commit(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = Theme::current();
+        let state = &self.project_git.commit;
+        let available = self.diff_action_available();
+        let staged = self.project_git.staged_count.unwrap_or(0);
+        let can_commit = available && staged > 0 && !state.message.trim().is_empty();
+        let can_push = available && self.project_git.branches.as_ref().is_some_and(|branches| branches.has_head);
+        div().flex().flex_col().gap(theme::SP_2).px(theme::SP_3).py(theme::SP_2).flex_shrink_0()
+            .child(div().flex().items_center().gap(theme::SP_2)
+                .child(ui::compact_button("diff-commit-toggle", "コミット欄", ButtonVariant::Ghost, state.open, true, theme)
+                    .debug_selector(|| "diff-commit-toggle".into())
+                    .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
+                        if root.project_git.commit.open {
+                            root.project_git.commit.open = false;
+                            if root.focus == Focus::CommitMessage { root.focus_composer(); }
+                        } else {
+                            root.last_error = root.open_diff_commit(false).err();
+                        }
+                        root.ensure_focus(cx).focus(window);
+                        cx.notify();
+                    })))
+                .when(staged > 0, |row| row.child(div().text_size(theme::TEXT_MICRO).font_family(theme::font_mono())
+                    .text_color(rgb(theme.fg[1])).child(format!("ステージ {staged} 件")))))
+            .when(state.open, |section| section
+                .child(ui::input_shell("diff-commit-field", self.focus == Focus::CommitMessage, false, theme)
+                    .w_full().min_w_0().px(theme::SP_2).py(theme::SP_1)
+                    .debug_selector(|| "diff-commit-field".into())
+                    .child(input_field(&self.text_input, InputField::CommitMessage, &state.message, "コミットメッセージ", cx)))
+                .child(div().flex().flex_wrap().items_center().gap(theme::SP_1)
+                    .child(ui::compact_button("diff-commit-draft", if state.drafting { "作成中…" } else { "AI 文案" },
+                        ButtonVariant::Secondary, false, available && staged > 0, theme)
+                        .when(available && staged > 0, |button| button.on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
+                            root.project_git.commit.queued = Some(DiffAction::Draft);
+                            cx.notify();
+                        }))))
+                    .children([("diff-commit-submit", "コミット", false), ("diff-commit-push", "コミットして push", true)]
+                        .map(|(id, label, push)| {
+                            ui::compact_button(id, label, if push { ButtonVariant::Secondary } else { ButtonVariant::Primary },
+                                false, can_commit, theme)
+                                .debug_selector(move || id.into())
+                                .when(can_commit, |button| button.on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                                    root.project_git.commit.queued = Some(DiffAction::Commit { push });
+                                    cx.notify();
+                                })))
+                        }))
+                    .child(ui::compact_button("diff-push", "push", ButtonVariant::Secondary, false, can_push, theme)
+                        .when(can_push, |button| button.on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
+                            root.project_git.commit.queued = Some(DiffAction::Push);
+                            cx.notify();
+                        }))))))
+            .into_any_element()
+    }
+
+    fn diff_edit_button(
+        &self, edit: DiffEdit, index: usize, path: &Path, hunk: Option<usize>, cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let enabled = self.diff_action_available();
+        let label = edit.label();
+        let path = path.to_path_buf();
+        ui::compact_button(label, label, ButtonVariant::Ghost, false, enabled, Theme::current())
+            .flex_shrink_0()
+            .debug_selector(move || format!("diff-{}-{label}", if hunk.is_some() { "hunk" } else { "file" }))
+            .when(enabled, |button| button.on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                root.queue_diff_edit(edit, index, &path, hunk);
+                cx.notify();
+            })))
     }
 
     fn render_diff_comments(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -1426,6 +1821,8 @@ impl RootView {
                     .when(patch.removed > 0, |header| header.child(
                         div().text_color(rgb(theme.danger)).text_size(theme::TEXT_MICRO)
                             .font_family(theme::font_mono()).child(format!("−{}", patch.removed)))))
+                .when(self.panel_tab() == Some(PanelTab::Diff), |header| header
+                    .children(self.diff_edits(false).iter().map(|&edit| self.diff_edit_button(edit, index, &file.path, None, cx))))
                 .when(!file.deleted && !self.terminal_remote(), |header| header.child(
                     toolbar_button(("diff-view-file", index), "ファイルを開く", "ファイルを開く", theme)
                         .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
@@ -1493,7 +1890,13 @@ impl RootView {
                 div().id(("diff-hunk", hunk_index))
                     .child(div().flex().items_center().gap_1().px_2().h(theme::DIFF_HUNK_H).bg(rgb(theme.bg[2]))
                         .text_color(rgb(theme.fg[1])).text_size(crate::theme::TEXT_XS)
-                        .child(crate::theme::single_line(hunk.header.clone()).flex_1())
+                        .child(crate::theme::single_line(hunk.header.clone()).flex_1().min_w_0())
+                        .when(commit.is_none() && self.panel_tab() == Some(PanelTab::Diff)
+                            && !self.diff_edits(true).is_empty() && project_git::can_apply_hunk(file, hunk_index), |header| {
+                                header.children(self.diff_edits(true).iter().map(|&edit| {
+                                    self.diff_edit_button(edit, index, &file.path, Some(hunk_index), cx)
+                                }))
+                            })
                         .when_some(target.filter(|_| can_comment), |header, (line, side)| header.child(
                             toolbar_button("diff-comment-hunk", "コメント", "差分にコメント", theme)
                                 .on_click(cx.listener(move |root, _: &ClickEvent, window, cx| {
@@ -1702,7 +2105,170 @@ impl RootView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::InputHandler;
     use hisyocode_core::session::TurnStatus;
+
+    fn git_fixture() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = checkpoint::strip_verbatim(dir.path().canonicalize().unwrap());
+        fixture_git(&cwd, &["init", "-qb", "main"]);
+        fixture_git(&cwd, &["config", "user.name", "Test"]);
+        fixture_git(&cwd, &["config", "user.email", "test@example.invalid"]);
+        (dir, cwd)
+    }
+
+    fn fixture_git(cwd: &Path, args: &[&str]) -> String {
+        let output = std::process::Command::new("git").args(args).current_dir(cwd).output().unwrap();
+        assert!(output.status.success(), "{args:?}: {}", String::from_utf8_lossy(&output.stderr));
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    fn fixture_session(cwd: &Path, id: &str) -> Session {
+        let mut session = super::super::tests::session(id, "差分", TurnStatus::Completed);
+        session.cwd = Some(cwd.to_owned());
+        session
+    }
+
+    fn click_diff(cx: &mut gpui::VisualTestContext, selector: &'static str) {
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        let bounds = cx.debug_bounds(selector).unwrap_or_else(|| panic!("missing {selector}"));
+        cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn project_git_whitespace_hides_hunk_actions_then_stages_original_patch(cx: &mut gpui::TestAppContext) {
+        let (_dir, cwd) = git_fixture();
+        let path = cwd.join("file.txt");
+        std::fs::write(&path, "before\n  indent\nlast\n").unwrap();
+        fixture_git(&cwd, &["add", "--", "file.txt"]);
+        fixture_git(&cwd, &["commit", "-qm", "initial"]);
+        let changed = "after\n    indent\nlast\n";
+        std::fs::write(&path, changed).unwrap();
+        let (_view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(vec![fixture_session(&cwd, "diff-whitespace")]);
+            root.list.select(0);
+            root.fill.prefs.diff_ignore_whitespace = true;
+            root.select_diff_mode(DiffMode::Unstaged).unwrap();
+            root
+        });
+        cx.simulate_resize(gpui::size(px(1440.), px(900.)));
+        cx.run_until_parked();
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        assert!(cx.debug_bounds("diff-file-ステージ").is_some());
+        assert!(cx.debug_bounds("diff-hunk-ステージ").is_none());
+        click_diff(cx, "diff-ignore-whitespace");
+        click_diff(cx, "diff-hunk-ステージ");
+        assert_eq!(fixture_git(&cwd, &["show", ":file.txt"]), changed);
+        assert!(fixture_git(&cwd, &["diff", "--", "file.txt"]).is_empty());
+    }
+
+    #[gpui::test]
+    fn project_git_discard_dialog_cancels_ignores_enter_and_applies_on_confirmation(cx: &mut gpui::TestAppContext) {
+        let (_dir, cwd) = git_fixture();
+        let path = cwd.join("file.txt");
+        std::fs::write(&path, "before\n").unwrap();
+        fixture_git(&cwd, &["add", "--", "file.txt"]);
+        fixture_git(&cwd, &["commit", "-qm", "initial"]);
+        std::fs::write(&path, "after\n").unwrap();
+        let first = fixture_session(&cwd, "diff-discard");
+        let other = fixture_session(&cwd, "diff-discard-other");
+        let first_key = ThreadKey::of(&first);
+        let other_key = ThreadKey::of(&other);
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(vec![first, other]);
+            root.select_key(&first_key);
+            root.fill.prefs.diff_ignore_whitespace = false;
+            root.select_diff_mode(DiffMode::Unstaged).unwrap();
+            root
+        });
+        cx.simulate_resize(gpui::size(px(1440.), px(900.)));
+        cx.run_until_parked();
+        click_diff(cx, "diff-hunk-破棄");
+        cx.simulate_keystrokes("enter");
+        view.read_with(cx, |root, _| {
+            let pending = root.pending_confirm.as_ref().unwrap();
+            assert_eq!(pending.command, DISCARD_CONFIRM);
+            assert!(pending.detail.contains("file.txt\n@@"));
+            assert!(pending.detail.contains("元に戻せません"));
+        });
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "after\n");
+        click_diff(cx, "confirm-no");
+        view.read_with(cx, |root, _| assert!(root.pending_confirm.is_none()));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "after\n");
+        click_diff(cx, "diff-hunk-破棄");
+        view.update(cx, |root, cx| {
+            root.select_key(&other_key);
+            assert!(root.pending_confirm.is_none());
+            root.select_key(&first_key);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "after\n");
+        click_diff(cx, "diff-file-破棄");
+        click_diff(cx, "confirm-yes");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "before\n");
+    }
+
+    #[gpui::test]
+    fn project_git_commit_editor_runs_commit_and_ignores_stale_thread_results(cx: &mut gpui::TestAppContext) {
+        let (_dir, cwd) = git_fixture();
+        std::fs::write(cwd.join("file.txt"), "staged\n").unwrap();
+        fixture_git(&cwd, &["add", "--", "file.txt"]);
+        std::fs::write(cwd.join("file.txt"), "working\n").unwrap();
+        let first = fixture_session(&cwd, "diff-commit");
+        let other = fixture_session(&cwd, "diff-commit-other");
+        let first_key = ThreadKey::of(&first);
+        let other_key = ThreadKey::of(&other);
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(vec![first, other]);
+            root.select_key(&first_key);
+            root.show_panel_tab(PanelTab::Diff);
+            root
+        });
+        cx.simulate_resize(gpui::size(px(1440.), px(900.)));
+        cx.run_until_parked();
+        click_diff(cx, "diff-commit-toggle");
+        cx.simulate_input("変更を保存");
+        cx.simulate_keystrokes("enter enter");
+        let mut input = gpui::ElementInputHandler::new(gpui::Bounds::default(), view.clone());
+        cx.update(|window, cx| {
+            input.replace_and_mark_text_in_range(None, "- さぶんをかくにん", None, window, cx);
+            assert!(input.marked_text_range(window, cx).is_some());
+            input.replace_text_in_range(None, "- 差分を確認", window, cx);
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string("\n- 別の行\n- 本文の続き".into()));
+        });
+        #[cfg(target_os = "macos")]
+        cx.simulate_keystrokes("cmd-v");
+        #[cfg(not(target_os = "macos"))]
+        cx.simulate_keystrokes("ctrl-v");
+        let message = "変更を保存\n\n- 差分を確認\n- 別の行\n- 本文の続き";
+        view.read_with(cx, |root, _| assert_eq!(root.commit_message(), message));
+        click_diff(cx, "diff-commit-submit");
+        assert_eq!(fixture_git(&cwd, &["log", "-1", "--format=%B"]).trim_end(), message);
+        assert_eq!(fixture_git(&cwd, &["show", "HEAD:file.txt"]), "staged\n");
+        assert_eq!(std::fs::read_to_string(cwd.join("file.txt")).unwrap(), "working\n");
+        view.update(cx, |root, _| {
+            assert!(root.commit_message().is_empty());
+            assert_eq!(root.project_git.staged_count, Some(0));
+            let owner = root.project_git.commit.owner.clone().unwrap();
+            let generation = root.project_git.commit.generation;
+            root.project_git.repo_actions.insert(owner.project.key());
+            root.select_key(&other_key);
+            root.dispatch("diff.openCommit").unwrap();
+            assert!(!root.diff_action_available());
+            root.set_commit_message("別のスレッドの文案".into());
+            root.finish_diff_action(&owner, generation, "別のスレッドの文案", true, false, Ok("前の文案".into()));
+            assert_eq!(root.commit_message(), "別のスレッドの文案");
+            root.project_git.repo_actions.insert(owner.project.key());
+            root.finish_diff_action(&owner, generation, "別のスレッドの文案", false, true,
+                Err(format!("{}: rejected", hisyocode_core::project_git::COMMITTED_PUSH_FAILED)));
+            assert!(root.last_error.as_deref().is_some_and(|error| error.starts_with(hisyocode_core::project_git::COMMITTED_PUSH_FAILED)));
+            assert!(root.diff_action_available());
+            root.finish_diff_action(&owner, generation, "別のスレッドの文案", false, true, Ok("コミットしました".into()));
+            assert_eq!(root.commit_message(), "別のスレッドの文案");
+        });
+    }
 
     #[gpui::test]
     fn project_git_scoped_modes_load_and_reject_stale_results(cx: &mut gpui::TestAppContext) {
