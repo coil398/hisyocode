@@ -38,6 +38,9 @@ thread_local! {
     static HISYOCODE: std::cell::RefCell<Option<Endpoint>> = const { std::cell::RefCell::new(None) };
     static WSL_MIRRORED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
+thread_local! {
+    static MCP_CALLER: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
 
 /// Agents started after this call get (or lose) hisyocode's MCP tools.
 pub fn set_hisyocode_endpoint(endpoint: Option<Endpoint>) {
@@ -84,6 +87,15 @@ fn hisyocode_endpoint(location: &Location) -> Option<Endpoint> {
     HISYOCODE.with(|cell| cell.borrow().clone())
 }
 
+pub(crate) fn with_mcp_caller<T>(key: &str, f: impl FnOnce() -> T) -> T {
+    MCP_CALLER.with(|caller| {
+        let previous = caller.replace(Some(key.to_owned()));
+        let result = f();
+        caller.replace(previous);
+        result
+    })
+}
+
 pub(crate) fn agent_endpoint(params: &StartParams) -> Option<LaunchEndpoint> {
     let endpoint = hisyocode_endpoint(&params.location)?;
     let token = if params.side_session && params.permission_mode != PermissionMode::Supervised {
@@ -91,6 +103,9 @@ pub(crate) fn agent_endpoint(params: &StartParams) -> Option<LaunchEndpoint> {
     } else {
         endpoint.supervised_token
     };
+    let token = MCP_CALLER.with(|caller| {
+        caller.borrow().as_ref().map_or(token.clone(), |key| format!("{token}.{key}"))
+    });
     Some(LaunchEndpoint { url: endpoint.url, token })
 }
 
@@ -1176,6 +1191,26 @@ mod tests {
             paths.host_path(linux).unwrap(),
             PathBuf::from(r"\\wsl.localhost\Ubuntu\home\user\.hisyocode\mcp-config\claude.fixture.json"),
         );
+    }
+
+    #[test]
+    fn endpoint_token_includes_the_mcp_caller_only_during_launch() {
+        let home = tempfile::tempdir().unwrap();
+        let cwd = fixture(home.path());
+        set_hisyocode_endpoint(Some(Endpoint {
+            url: "http://127.0.0.1:17475/mcp".into(),
+            supervised_token: "hym_fixture".into(),
+            full_token: "hym_full_fixture".into(),
+        }));
+        let params = StartParams {
+            side_session: false, account_profile: None, cwd, additional_folders: Vec::new(),
+            model: None, permission_mode: PermissionMode::Supervised, initial_prompt: None,
+            resume_native_id: None, service_tier: None, fork_from_native_id: None,
+            effort: None, location: Location::Native,
+        };
+        assert_eq!(with_mcp_caller("k1", || agent_endpoint(&params).unwrap().token), "hym_fixture.k1");
+        assert_eq!(agent_endpoint(&params).unwrap().token, "hym_fixture");
+        set_hisyocode_endpoint(None);
     }
 
     #[test]

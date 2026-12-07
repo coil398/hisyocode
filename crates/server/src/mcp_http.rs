@@ -123,9 +123,13 @@ fn route(
         if req.has_query {
             return Reply::json(400, json!({"error":"invalid_request"}));
         }
-        let token = req.header("authorization").and_then(|value| {
+        let bearer = req.header("authorization").and_then(|value| {
             let (kind, token) = value.split_once(' ')?;
             kind.eq_ignore_ascii_case("bearer").then_some(token)
+        });
+        let (token, caller) = bearer.map_or((None, None), |bearer| {
+            let (token, caller) = bearer.rsplit_once('.').map_or((bearer, None), |(token, caller)| (token, Some(caller)));
+            (Some(token), caller)
         });
         let scope = match token.map(|token| auth.authenticate(token, &resource, now, true)) {
             Some(Ok(Some(scope))) => scope,
@@ -173,6 +177,7 @@ fn route(
                 running()
                     && auth.authenticate(token, &resource, clock(), false).ok() == Some(Some(scope))
             },
+            caller,
         );
         return response.map_or_else(
             || Reply::empty(202),
@@ -865,6 +870,17 @@ mod tests {
                 assert_eq!(spoofed.ok(403).json()["error"], "invalid_origin");
             }
         }
+    }
+
+    #[test]
+    fn supervised_bearer_with_caller_suffix_authenticates() {
+        let _home = crate::backend::IsolatedHome::new();
+        let client = Client::start(Authorization::memory(), FakeScript::new("native"));
+        let token = client.auth.issue_bearer("operator", Scope::Supervised, client.now()).unwrap();
+        let response = client.rpc(&format!("{token}.anykey"), json!({
+            "jsonrpc":"2.0", "id":1, "method":"tools/list"
+        }));
+        assert_eq!(response.ok(200).json()["result"]["tools"].as_array().unwrap().len(), 9);
     }
 
     #[test]

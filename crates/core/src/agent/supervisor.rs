@@ -118,6 +118,7 @@ enum LaunchId {
 
 struct SessionRec {
     thread_id: ThreadId,
+    mcp_caller: String,
     provider: ProviderId,
     parent: Option<ThreadId>,
     delegated: bool,
@@ -396,12 +397,13 @@ impl Supervisor {
         let prompt_title = fork.as_ref().map(|(title, _)| title.clone())
             .or_else(|| stored.initial_prompt.as_deref().and_then(crate::titles::from_prompt));
         let (tx, rx) = mpsc::channel();
-        let started = match &fork {
+        let mcp_caller = uuid::Uuid::new_v4().simple().to_string();
+        let started = crate::mcp_selection::with_mcp_caller(&mcp_caller, || match &fork {
             Some((title, _)) if provider.0 == "claude" && stored.fork_from_native_id.is_some() => {
                 super::claude::start_claude(params, tx, Some(title), None)
             }
             _ => reg.adapter.start(params, tx),
-        };
+        });
         let live: Arc<dyn Live> = Arc::from(started.map_err(|error| error.for_launch(&reg.id, &stored))?);
         let native_session_id = stored.resume_native_id.clone();
         let (id, retired) = {
@@ -431,6 +433,7 @@ impl Supervisor {
                 .map(|index| guard.sessions.remove(index));
             guard.sessions.push(SessionRec {
                 thread_id: id.clone(),
+                mcp_caller,
                 provider: provider.clone(),
                 parent,
                 delegated,
@@ -668,7 +671,7 @@ impl Supervisor {
     }
 
     pub fn revert(&self, thread_id: &ThreadId, before_turn_id: &str) -> Result<(), AgentError> {
-        let (provider, params, native_id, title, old_live) = {
+        let (provider, params, native_id, title, old_live, mcp_caller) = {
             let guard = self.lock();
             if guard.closed {
                 return Err(AgentError::NotRunning);
@@ -680,14 +683,16 @@ impl Supervisor {
                 return Err(AgentError::Rejected { message: "応答が終わってから巻き戻してください".into() });
             }
             (session.provider.clone(), session.params.clone(), session.native_session_id.clone(),
-                session.prompt_title.clone(), Arc::clone(&session.live))
+                session.prompt_title.clone(), Arc::clone(&session.live), session.mcp_caller.clone())
         };
         let started = std::time::Instant::now();
         if provider.0 == "claude" {
             let native_id = native_id.ok_or_else(|| AgentError::Rejected { message: "会話 ID がありません".into() })?;
             let (tx, rx) = mpsc::channel();
             let title = title.or_else(|| crate::event_replay::replay(&crate::sys::home_dir(), &thread_id.0).ok()?.title);
-            let live = super::claude::rewind_claude(params, &native_id, title.as_deref().unwrap_or("無題"), tx)?;
+            let live = crate::mcp_selection::with_mcp_caller(&mcp_caller, ||
+                super::claude::rewind_claude(params, &native_id, title.as_deref().unwrap_or("無題"), tx)
+            )?;
             let native_session_id = live.native_session_id();
             old_live.stop()?;
             let old_pump = self.lock().sessions.iter_mut()
@@ -802,6 +807,16 @@ impl Supervisor {
             session.params.account_profile = profile;
         }
         Ok(())
+    }
+
+    pub fn thread_for_mcp_caller(&self, key: &str) -> Option<ThreadId> {
+        self.lock().sessions.iter().find(|session| session.mcp_caller == key)
+            .map(|session| session.thread_id.clone())
+    }
+
+    pub fn mcp_caller(&self, thread: &ThreadId) -> Option<String> {
+        self.lock().sessions.iter().find(|session| &session.thread_id == thread)
+            .map(|session| session.mcp_caller.clone())
     }
 
     pub fn start_meta(&self, thread_id: &ThreadId) -> Option<(ProviderId, StartParams, Option<String>)> {

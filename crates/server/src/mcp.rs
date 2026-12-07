@@ -124,7 +124,7 @@ fn schema(name: &str) -> Value {
                 "provider":{"type":"string"}, "model":{"type":"string"}, "effort":{"type":"string"},
                 "account":{"type":"string","description":"アカウント名。空文字で既定アカウント。省略時は親スレッド、なければ同じプロバイダーで前回使ったアカウント、なければ設定の既定"},
                 "parent_thread_id":{"type":"string","description":"このスレッドと同じアカウントで起動する。account を指定したときはそちらを使う"},
-                "permission_mode":{"enum":["supervised","auto_edits","auto_review","auto","full_access"],"description":"auto_review は Codex 専用"},
+                "permission_mode":{"enum":["supervised","auto_edits","auto_review","auto","full_access"],"description":"省略時は呼び出し元のスレッドと同じ（hisyocode から起動したエージェントのとき）。auto_review は Codex 専用"},
                 "prompt":{"type":"string","minLength":1}, "from":from
             }),
             &["provider", "prompt"][..],
@@ -182,6 +182,7 @@ pub(crate) fn rpc(
     settings: crate::mcp_settings::Context<'_>,
     headers: Option<(Option<&str>, Option<&str>, Option<&str>)>,
     active: impl Fn() -> bool,
+    caller: Option<&str>,
 ) -> Option<(u16, Value)> {
     let request = match serde_json::from_slice::<Value>(body) {
         Ok(request) => request,
@@ -278,7 +279,7 @@ pub(crate) fn rpc(
             } else if matches!(tool.name, "settings_list" | "settings_set") {
                 crate::mcp_settings::call(home, tool.name, scope, args, active, settings)
             } else if let Some(supervisor) = supervisor {
-                call_external(supervisor, home, scope, tool.name, args, remotes, active)
+                call_external(supervisor, home, scope, tool.name, args, remotes, active, caller)
             } else {
                 Err("スレッドに接続できません".into())
             };
@@ -449,6 +450,7 @@ pub(crate) fn call_linked(
         tool.name,
         request.arguments,
         active,
+        None,
     )
 }
 
@@ -460,6 +462,7 @@ fn call_external(
     mut args: Value,
     remotes: Option<&RemoteCall>,
     active: impl Fn() -> bool,
+    caller: Option<&str>,
 ) -> Result<Value, String> {
     let explicit_remote = args["remote"].as_str().map(str::to_owned);
     let remote_thread = args["thread_id"]
@@ -537,7 +540,7 @@ fn call_external(
         }
         return Ok(result);
     }
-    let mut result = call(supervisor, home, scope, name, args, active)?;
+    let mut result = call(supervisor, home, scope, name, args, active, caller)?;
     if name == "workspace_list" {
         let computers = if remotes.is_some() {
             hisyocode_core::links::remotes()?
@@ -559,13 +562,18 @@ fn call(
     name: &str,
     args: Value,
     active: impl Fn() -> bool,
+    caller: Option<&str>,
 ) -> Result<Value, String> {
     match name {
         "workspace_list" => Ok(json!({"workspaces": Workspaces::load(home)?.workspaces})),
         "thread_list" => list(supervisor, home, parse(args)?),
         "thread_read" => read(supervisor, home, parse(args)?),
-        "thread_launch" => launch(supervisor, home, scope, parse(args)?),
+        "thread_launch" => {
+            let caller_mode = caller.and_then(|key| caller_permission(supervisor, home, key));
+            launch(supervisor, home, scope, parse(args)?, caller_mode)
+        }
         "thread_send" => {
+            let caller_mode = caller.and_then(|key| caller_permission(supervisor, home, key));
             let SendPrompt { thread_id, prompt, from } = parse(args)?;
             let thread_id = ThreadId(thread_id);
             if prompt.trim().is_empty() {
@@ -580,9 +588,9 @@ fn call(
                     .map(|meta| ProviderId(meta.agent))
                     .or_else(|| meta.as_ref().map(|(provider, _, _)| provider.clone()))
                     .ok_or("プロバイダーが見つかりません")?;
-                require_approvals(supervisor, &provider)?;
                 let saved_mode = visible_thread_permission(home, &saved, Some(&thread_id))?;
-                let permission = resumed_permission(scope, saved_mode);
+                let permission = resumed_permission(scope, saved_mode, caller_mode.as_ref());
+                if permission == PermissionMode::Supervised { require_approvals(supervisor, &provider)?; }
                 let (params, seq) = event_replay::owned_start_params(
                     home,
                     &thread_id,
@@ -595,11 +603,15 @@ fn call(
                     .resume_owned(&provider, params, thread_id.clone(), seq)
                     .map_err(|e| e.to_string())?;
             } else if let Some((provider, params, _)) = meta {
-                if scope == Scope::Supervised {
+                let target_mode = current_permission(supervisor, home, &thread_id, info.as_ref())
+                    .unwrap_or(params.permission_mode);
+                if scope == Scope::Supervised && target_mode != PermissionMode::Supervised
+                    && caller_mode.as_ref() != Some(&target_mode)
+                {
+                    return Err("「操作（承認は手動）」権限では承認ありのスレッドにしか送れません".into());
+                }
+                if target_mode == PermissionMode::Supervised {
                     require_approvals(supervisor, &provider)?;
-                    if params.permission_mode != PermissionMode::Supervised {
-                        return Err("「操作（承認は手動）」権限では承認ありのスレッドにしか送れません".into());
-                    }
                 }
             }
             let after = supervisor
@@ -608,7 +620,7 @@ fn call(
                 .events
                 .last()
                 .map_or(0, |event| event.seq);
-            send_prompt(supervisor, &thread_id, scope, &prompt)?;
+            send_prompt(supervisor, home, &thread_id, scope, &prompt, caller_mode.as_ref())?;
             Ok(json!({"thread_id":thread_id,"after_seq":after}))
         }
         "thread_wait" => wait(supervisor, home, parse(args)?, active),
@@ -860,15 +872,20 @@ fn launch(
     home: &Path,
     scope: Scope,
     mut args: Launch,
+    caller_mode: Option<PermissionMode>,
 ) -> Result<Value, String> {
-    let permission = match args.permission_mode.unwrap_or(LaunchPermission::Supervised) {
-        LaunchPermission::Supervised => PermissionMode::Supervised,
-        LaunchPermission::AutoEdits => PermissionMode::AutoEdits,
-        LaunchPermission::AutoReview => PermissionMode::AutoReview,
-        LaunchPermission::Auto => PermissionMode::Auto,
-        LaunchPermission::FullAccess => PermissionMode::FullAccess,
+    let provider = ProviderId(args.provider.clone());
+    let permission = match args.permission_mode {
+        Some(LaunchPermission::Supervised) => PermissionMode::Supervised,
+        Some(LaunchPermission::AutoEdits) => PermissionMode::AutoEdits,
+        Some(LaunchPermission::AutoReview) => PermissionMode::AutoReview,
+        Some(LaunchPermission::Auto) => PermissionMode::Auto,
+        Some(LaunchPermission::FullAccess) => PermissionMode::FullAccess,
+        None => caller_mode.as_ref().filter(|mode| {
+            hisyocode_core::mode_filter::allowed(hisyocode_core::mode_filter::declared_for(&provider.0).as_deref()).contains(mode)
+        }).cloned().unwrap_or(PermissionMode::Supervised),
     };
-    if scope < Scope::Full && permission != PermissionMode::Supervised {
+    if scope < Scope::Full && permission != PermissionMode::Supervised && caller_mode.as_ref() != Some(&permission) {
         return Err("この承認方法には「すべて許可」権限が必要です".into());
     }
     let (cwd, location, additional_folders) = match (args.workspace, args.folder) {
@@ -895,7 +912,6 @@ fn launch(
         return Err("フォルダとメッセージを入力".into());
     }
     args.prompt = with_sender(std::mem::take(&mut args.prompt), args.from.as_deref());
-    let provider = ProviderId(args.provider);
     if permission == PermissionMode::Supervised {
         require_approvals(supervisor, &provider)?;
     }
@@ -978,14 +994,17 @@ pub(crate) fn hide_if_empty(supervisor: &Supervisor, home: &Path, id: &ThreadId)
 
 fn send_prompt(
     supervisor: &Supervisor,
+    home: &Path,
     thread: &ThreadId,
     scope: Scope,
     prompt: &str,
+    caller_mode: Option<&PermissionMode>,
 ) -> Result<(), String> {
+    let meta = supervisor.start_meta(thread);
+    let target_mode = current_permission(supervisor, home, thread, live_thread(supervisor, thread).as_ref());
     let explicit_mode = scope == Scope::Supervised
-        && supervisor
-            .start_meta(thread)
-            .is_some_and(|(provider, _, _)| matches!(provider.as_str(), "claude" | "codex"));
+        && meta.as_ref().is_some_and(|(provider, _, _)| matches!(provider.as_str(), "claude" | "codex"))
+        && target_mode != caller_mode.cloned();
     if explicit_mode {
         supervisor.send_prompt_with_options(
             thread,
@@ -1012,6 +1031,17 @@ fn require_approvals(supervisor: &Supervisor, provider: &ProviderId) -> Result<(
     }
 }
 
+fn caller_permission(supervisor: &Supervisor, home: &Path, key: &str) -> Option<PermissionMode> {
+    let id = supervisor.thread_for_mcp_caller(key)?;
+    current_permission(supervisor, home, &id, live_thread(supervisor, &id).as_ref())
+}
+
+fn current_permission(supervisor: &Supervisor, home: &Path, id: &ThreadId, info: Option<&ThreadInfo>) -> Option<PermissionMode> {
+    let saved = session(supervisor, home, id, info).ok()
+        .and_then(|history| visible_thread_permission(home, &history.session, Some(id)).ok().flatten());
+    saved.or_else(|| supervisor.start_meta(id).map(|(_, params, _)| params.permission_mode))
+}
+
 fn visible_thread_permission(
     home: &Path, session: &Session, owned_thread: Option<&ThreadId>,
 ) -> Result<Option<PermissionMode>, String> {
@@ -1032,7 +1062,8 @@ fn ensure_visible(home: &Path, session: &Session) -> Result<(), String> {
     visible_thread_permission(home, session, None).map(|_| ())
 }
 
-fn resumed_permission(scope: Scope, saved: Option<PermissionMode>) -> PermissionMode {
+fn resumed_permission(scope: Scope, saved: Option<PermissionMode>, caller: Option<&PermissionMode>) -> PermissionMode {
+    if saved.as_ref().is_some_and(|mode| Some(mode) == caller) { return saved.unwrap(); }
     match (scope, saved) {
         (Scope::Full, Some(mode @ (PermissionMode::Auto | PermissionMode::AutoReview))) => mode,
         _ => PermissionMode::Supervised,
@@ -1062,23 +1093,54 @@ mod resume_permissions_tests {
         let supervisor = Supervisor::new(vec![Arc::new(FakeAdapter::new(script))]);
         event_replay::persist_supervised(home.path().to_owned(), &supervisor);
         let args = json!({"folder": home.path(), "provider": "codex", "permission_mode": "auto_review", "prompt": "hello"});
-        assert!(launch(&supervisor, home.path(), Scope::Supervised, parse(args.clone()).unwrap()).is_err());
-        let started = launch(&supervisor, home.path(), Scope::Full, parse(args).unwrap()).unwrap();
+        assert!(launch(&supervisor, home.path(), Scope::Supervised, parse(args.clone()).unwrap(), None).is_err());
+        let started = launch(&supervisor, home.path(), Scope::Full, parse(args).unwrap(), None).unwrap();
         let id = started["thread_id"].as_str().unwrap();
         let store = hisyocode_core::threads::MetaStore::load(home.path()).unwrap();
         assert_eq!(store.threads[&ThreadKey(format!("codex/{id}"))].permission_mode, Some(PermissionMode::AutoReview));
     }
 
     #[test]
+    fn supervised_caller_inherits_permission_for_launch_and_send() {
+        use hisyocode_core::agent::{FakeAdapter, FakeScript};
+        let home = tempfile::tempdir().unwrap();
+        let mut script = FakeScript::new("native");
+        script.provider_id = Some("claude".into());
+        let supervisor = Supervisor::new(vec![Arc::new(FakeAdapter::new(script))]);
+        event_replay::persist_supervised(home.path().to_owned(), &supervisor);
+        let provider = ProviderId("claude".into());
+        let parent = supervisor.start(&provider, StartParams {
+            side_session: false, account_profile: None, cwd: home.path().to_owned(), location: Location::Native,
+            additional_folders: Vec::new(), model: None, effort: None,
+            permission_mode: PermissionMode::Auto, initial_prompt: None, resume_native_id: None,
+            service_tier: None, fork_from_native_id: None,
+        }).unwrap();
+        let caller = supervisor.mcp_caller(&parent).unwrap();
+        let launch_args = |permission_mode| {
+            let mut args = json!({"folder":home.path(), "provider":"claude", "prompt":"hello"});
+            if let Some(mode) = permission_mode { args["permission_mode"] = json!(mode); }
+            args
+        };
+        let started = call(&supervisor, home.path(), Scope::Supervised, "thread_launch", launch_args(None), || true, Some(&caller)).unwrap();
+        let child = ThreadId(started["thread_id"].as_str().unwrap().to_owned());
+        assert_eq!(supervisor.start_meta(&child).unwrap().1.permission_mode, PermissionMode::Auto);
+        let standalone = call(&supervisor, home.path(), Scope::Supervised, "thread_launch", launch_args(None), || true, None).unwrap();
+        let standalone = ThreadId(standalone["thread_id"].as_str().unwrap().to_owned());
+        assert_eq!(supervisor.start_meta(&standalone).unwrap().1.permission_mode, PermissionMode::Supervised);
+        assert!(call(&supervisor, home.path(), Scope::Supervised, "thread_launch", launch_args(Some("full_access")), || true, Some(&caller)).is_err());
+        assert!(call(&supervisor, home.path(), Scope::Supervised, "thread_send", json!({"thread_id":child,"prompt":"again"}), || true, Some(&caller)).is_ok());
+    }
+
+    #[test]
     fn full_connector_resumes_saved_auto_without_promoting_other_modes() {
-        assert_eq!(resumed_permission(Scope::Full, Some(PermissionMode::Auto)), PermissionMode::Auto);
-        assert_eq!(resumed_permission(Scope::Full, Some(PermissionMode::AutoReview)), PermissionMode::AutoReview);
+        assert_eq!(resumed_permission(Scope::Full, Some(PermissionMode::Auto), None), PermissionMode::Auto);
+        assert_eq!(resumed_permission(Scope::Full, Some(PermissionMode::AutoReview), None), PermissionMode::AutoReview);
         for scope in [Scope::Read, Scope::Supervised] {
-            assert_eq!(resumed_permission(scope, Some(PermissionMode::AutoReview)), PermissionMode::Supervised);
-            assert_eq!(resumed_permission(scope, Some(PermissionMode::Auto)), PermissionMode::Supervised);
+            assert_eq!(resumed_permission(scope, Some(PermissionMode::AutoReview), None), PermissionMode::Supervised);
+            assert_eq!(resumed_permission(scope, Some(PermissionMode::Auto), None), PermissionMode::Supervised);
         }
         for saved in [None, Some(PermissionMode::Supervised), Some(PermissionMode::FullAccess)] {
-            assert_eq!(resumed_permission(Scope::Full, saved), PermissionMode::Supervised);
+            assert_eq!(resumed_permission(Scope::Full, saved, None), PermissionMode::Supervised);
         }
     }
 }
