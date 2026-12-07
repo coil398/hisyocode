@@ -365,6 +365,7 @@ pub(crate) enum InputField {
     SettingsSearch,
     SettingsFilter,
     ProviderAccountName,
+    AgentMcp(crate::agent_mcp_settings::Field),
     HermesHost,
     HermesProfile,
     PluginSettingsUrl,
@@ -1284,8 +1285,19 @@ pub(crate) fn plugin_url_field(
     )
 }
 
+fn mcp_secret_field(field: InputField) -> bool {
+    matches!(field, InputField::AgentMcp(crate::agent_mcp_settings::Field::SecretValue))
+}
+
+#[test]
+fn agent_mcp_secret_rendering_masks_every_byte() {
+    let field = InputField::AgentMcp(crate::agent_mcp_settings::Field::SecretValue);
+    let value = "fixture-秘密";
+    assert_eq!(field_display_text(field, value, false), "*".repeat(value.len()));
+}
+
 fn field_display_text(field: InputField, text: &str, secret: bool) -> Cow<'_, str> {
-    let secret = secret
+    let secret = secret || mcp_secret_field(field)
         || match field {
             InputField::NativePlugin(id, key) => super::plugin_host::native_plugin(id).is_some_and(|plugin| plugin.secret_field(key)),
             InputField::GithubDraft(key) => key == "svc-secret",
@@ -1490,6 +1502,10 @@ impl RootView {
                 Some(InputField::SettingsFilter)
             } else if self.settings.search_focused {
                 Some(InputField::SettingsSearch)
+            } else if let Some(field) = self.settings.agent_mcp.focused
+                .filter(|_| self.settings.page() == crate::settings::Page::Mcp)
+            {
+                Some(InputField::AgentMcp(field))
             } else if self.settings.account_form.is_some() {
                 Some(InputField::ProviderAccountName)
             } else if let Some((field, _)) = self.plugins.settings_editing {
@@ -1796,6 +1812,7 @@ impl RootView {
             InputField::TerminalHistory => self.terminal_history.as_ref().map_or("", |dialog| &dialog.query),
             InputField::SettingsSearch => &self.settings.query,
             InputField::SettingsFilter => self.settings.filter_text(),
+            InputField::AgentMcp(field) => self.settings.agent_mcp.text(field),
             InputField::ProviderAccountName => self.settings.account_form.as_ref().map_or("", |form| &form.name),
             InputField::HermesHost => &self.hermes.host,
             InputField::HermesProfile => &self.hermes.profile,
@@ -1889,6 +1906,7 @@ impl RootView {
             let (text, selection, marked) = self.current_input(field);
             (Some(utf16_range(text, selection.range())), marked.map(|range| utf16_range(text, range)))
         });
+        if target.is_some_and(mcp_secret_field) { return; }
         let (classes, symbols) = ime_text_profile(inserted);
         let target = format!("{target:?}");
         let range = format!("{range:?}");
@@ -1982,11 +2000,30 @@ impl RootView {
         }
     }
 
+    pub(crate) fn reset_mcp_input(&mut self) {
+        let input = &mut self.text_input;
+        let mcp = |field| matches!(field, InputField::AgentMcp(_));
+        input.history.retain(|(field, _), _| !mcp(*field));
+        if input.selection.as_ref().is_some_and(|state| mcp(state.field)) {
+            input.selection = None;
+        }
+        if input.composition.as_ref().is_some_and(|state| mcp(state.field)) {
+            input.end_composition(CompositionEndKind::Cancel, "mcp_editor_changed");
+        }
+        if input.composition_ended.is_some_and(|state| mcp(state.field)) {
+            input.composition_ended = None;
+        }
+        if input.drag.as_ref().is_some_and(|(field, _)| mcp(*field)) {
+            input.drag = None;
+        }
+    }
+
     pub(super) fn history_key(&self, field: InputField) -> (InputField, Option<String>) {
         use super::automation_ui::Field as AutomationField;
         let filter = match field {
             InputField::Automation(field) => self.automation_history_scope(field),
             InputField::WorkSplit(field) => self.work_splits.editor.as_ref().map(|editor| editor.history_scope(field)),
+            InputField::AgentMcp(_) => self.settings.agent_mcp.editor_generation().map(|id| id.to_string()),
             InputField::SettingsFilter => self.settings.focused_filter.clone(),
             InputField::PluginSettingsUrl => {
                 self.plugins.settings_url_filter().map(str::to_owned)
@@ -2008,7 +2045,7 @@ impl RootView {
     }
 
     fn record_text_history(&mut self, field: InputField, old_text: String, old_caret: usize, new_text: &str) {
-        if field == InputField::Terminal || old_text == new_text
+        if field == InputField::Terminal || mcp_secret_field(field) || old_text == new_text
             || (field == InputField::Composer && self.composer_secret())
             || (field == InputField::ChildApprovalAnswer && self.child_answer_secret())
             || field == InputField::Automation(super::automation_ui::Field::Secret)
@@ -2030,7 +2067,7 @@ impl RootView {
     }
 
     pub(super) fn apply_text_history(&mut self, field: InputField, redo: bool) -> bool {
-        if field == InputField::Terminal || !self.input_editable(field) {
+        if field == InputField::Terminal || mcp_secret_field(field) || !self.input_editable(field) {
             return false;
         }
         let key = self.history_key(field);
@@ -2123,6 +2160,7 @@ impl RootView {
             InputField::TerminalHistory => self.edit_terminal_history_query(text),
             InputField::SettingsSearch => self.settings.set_query(text),
             InputField::SettingsFilter => self.settings.set_filter_text(text),
+            InputField::AgentMcp(field) => self.settings.agent_mcp.set_text(field, text),
             InputField::ProviderAccountName => {
                 if let Some(form) = &mut self.settings.account_form {
                     form.name = text;
@@ -2236,6 +2274,7 @@ impl RootView {
         self.settings.search_focused = false;
         self.settings.focused_filter = None;
         self.hermes.editing = None;
+        self.settings.agent_mcp.focused = None;
         self.plugins.settings_editing = Some((field, filter.map(str::to_owned)));
     }
 
@@ -2298,6 +2337,14 @@ impl RootView {
             InputField::PluginPageUrl | InputField::PluginBookmarkTitle | InputField::PluginBookmarkUrl => {
                 self.focus_composer();
                 self.plugins.page_editing = Some(field);
+            }
+            InputField::AgentMcp(field) => {
+                self.focus = Focus::Settings;
+                self.settings.search_focused = false;
+                self.settings.focused_filter = None;
+                self.plugins.settings_editing = None;
+                self.hermes.editing = None;
+                self.settings.agent_mcp.focused = Some(field);
             }
             InputField::ProviderAccountName => {
                 self.focus = Focus::Settings;
@@ -2704,7 +2751,7 @@ impl RootView {
         match action {
             EditMenuAction::SelectAll => self.set_input_selection(field, Selection::all(self.committed_input(field)), None),
             EditMenuAction::Copy | EditMenuAction::Cut => {
-                if (field == InputField::Composer && self.composer_secret())
+                if mcp_secret_field(field) || (field == InputField::Composer && self.composer_secret())
                     || (field == InputField::ChildApprovalAnswer && self.child_answer_secret())
                     || field == InputField::Automation(super::automation_ui::Field::Secret)
                 {
@@ -2783,9 +2830,13 @@ impl EntityInputHandler for RootView {
             ("call", "text_for_range"), ("field", &format!("{target:?}")),
             ("range_utf16", &format!("{range:?}")),
         ]);
-        let (text, _, _) = self.current_input(target?);
+        let field = target?;
+        let (text, _, _) = self.current_input(field);
         let bytes = byte_range(text, range);
         *actual = Some(utf16_range(text, bytes.clone()));
+        if mcp_secret_field(field) {
+            return Some("*".repeat(text[bytes].encode_utf16().count()));
+        }
         Some(text[bytes].to_owned())
     }
 

@@ -25,7 +25,7 @@
 //!   'exec "$0" "$@"' [env K=V ...] <program> <args...>` にする。`--exec` で Windows 側の
 //!   シェル引用を避ける。`bash -l` はプロファイルを読むので、nvm や `~/.local/bin` に入れた
 //!   CLI が PATH に残る。スクリプトは固定文字列で、利用者の値はすべて独立した argv である。
-//!   環境変数は `WSLENV` ではなく `env K=V` で渡す。`WSLENV` は Windows と WSL の共有変数で、
+//!   通常の環境変数は `env K=V`、MCP の秘密値は `WSLENV` で渡す。`WSLENV` は Windows と WSL の共有変数で、
 //!   パス翻訳フラグを伴う。
 //!   <https://learn.microsoft.com/en-us/windows/wsl/filesystems>
 //! - `[automount] root` の既定は `/mnt/`。`C:\` は `/mnt/c/` に載る。`root` を `/windir/` に
@@ -475,7 +475,7 @@ pub fn under_home(home_unc: &str, spec: &str) -> Option<String> {
 }
 
 /// ロケーション形式のコマンド。WSL の `cwd` は `build_launch` が Linux パスへ揃える。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct CommandSpec {
     pub program: String,
     pub args: Vec<String>,
@@ -485,12 +485,26 @@ pub struct CommandSpec {
 
 /// `std::process::Command` に載せる起動。WSL の Linux cwd は `--cd` の引数であり、
 /// Windows プロセスの cwd には入れない。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct LaunchSpec {
     pub program: String,
     pub args: Vec<String>,
     pub cwd: Option<PathBuf>,
     pub env: Vec<(String, String)>,
+}
+
+impl std::fmt::Debug for CommandSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CommandSpec").field("program", &self.program).field("args", &self.args)
+            .field("cwd", &self.cwd).field("env_count", &self.env.len()).finish()
+    }
+}
+
+impl std::fmt::Debug for LaunchSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LaunchSpec").field("program", &self.program).field("arg_count", &self.args.len())
+            .field("cwd", &self.cwd).field("env_count", &self.env.len()).finish()
+    }
 }
 
 fn valid_env_key(key: &str) -> bool {
@@ -538,19 +552,33 @@ pub fn build_launch(location: &Location, spec: &CommandSpec, host: HostOs) -> Re
             args.push("bash".to_string());
             args.push("-lc".to_string());
             args.push(LOGIN_EXEC.to_string());
-            if !spec.env.is_empty() {
+            let private = |key: &str| {
+                key.starts_with(crate::mcp_selection::managed::ENV_PREFIX)
+                    || key == crate::mcp_selection::HISYOCODE_TOKEN_ENV
+            };
+            let ordinary = || spec.env.iter().filter(|(key, _)| !private(key));
+            if ordinary().next().is_some() {
                 args.push("env".to_string());
-                for (key, value) in &spec.env {
+                for (key, value) in ordinary() {
                     args.push(format!("{key}={value}"));
                 }
             }
             args.push(spec.program.clone());
             args.extend(spec.args.iter().cloned());
+            let mut env: Vec<_> = spec.env.iter().filter(|(key, _)| !key.eq_ignore_ascii_case("PATH")).cloned().collect();
+            let names: Vec<_> = spec.env.iter().filter(|(key, _)| private(key)).map(|(key, _)| key.as_str()).collect();
+            if !names.is_empty() {
+                // WSLENV keeps credentials out of the Windows and Linux command lines.
+                let mut shared = std::env::var("WSLENV").unwrap_or_default();
+                if !shared.is_empty() { shared.push(':'); }
+                shared.push_str(&names.iter().map(|key| format!("{key}/u")).collect::<Vec<_>>().join(":"));
+                env.push(("WSLENV".into(), shared));
+            }
             Ok(LaunchSpec {
                 program: "wsl.exe".to_string(),
                 args,
                 cwd: None,
-                env: spec.env.iter().filter(|(key, _)| !key.eq_ignore_ascii_case("PATH")).cloned().collect(),
+                env,
             })
         }
     }

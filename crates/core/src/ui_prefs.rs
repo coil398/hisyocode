@@ -580,7 +580,7 @@ fn composer_wysiwyg_by_default() -> bool { true }
 
 fn storage_cleanup_enabled() -> bool { true }
 
-fn path(home: &Path) -> PathBuf {
+pub(crate) fn path(home: &Path) -> PathBuf {
     home.join(".hisyocode").join("ui-prefs.json")
 }
 

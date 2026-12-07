@@ -12,6 +12,9 @@ use crate::agent::location::{self, HostOs, Location};
 use crate::agent::{AgentError, StartParams};
 use crate::session::PermissionMode;
 
+#[path = "mcp_managed.rs"]
+pub mod managed;
+
 pub(crate) const CLAUDE_CONNECTORS: &str = "ENABLE_CLAUDEAI_MCP_SERVERS";
 /// Name under which hisyocode's own MCP server is handed to agents it starts.
 pub const HISYOCODE_SERVER: &str = "hisyocode";
@@ -117,7 +120,7 @@ fn hisyocode_definition(endpoint: &LaunchEndpoint) -> Value {
     })
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Provider {
     Claude,
     Codex,
@@ -267,16 +270,10 @@ impl Paths {
     }
 
     fn local_claude_project<'a>(&self, global: &'a Value) -> &'a Value {
-        let canonical = self.cwd.as_ref().and_then(|dir| dir.canonicalize().ok());
-        self.cwd
-            .iter()
-            .chain(canonical.iter())
-            .rev()
-            .find_map(|dir| {
-                global["projects"]
-                    .get(self.cli_path(dir).replace('\\', "/"))
-                    .or_else(|| global["projects"].get(self.cli_path(dir)))
-            })
+        let Some(dir) = managed::project_path(self) else { return &Value::Null };
+        let dir = self.cli_path(claude_project_root(&dir));
+        global["projects"].get(dir.replace('\\', "/"))
+            .or_else(|| global["projects"].get(dir))
             .unwrap_or(&Value::Null)
     }
 
@@ -305,6 +302,15 @@ impl Paths {
             Location::Wsl { .. } => self.host_path("/etc/claude-code"),
         }
     }
+}
+
+fn claude_project_root(dir: &Path) -> &Path {
+    dir.ancestors().find(|path| has_project_marker(path, ".git")).unwrap_or(dir)
+}
+
+fn has_project_marker(dir: &Path, marker: &str) -> bool {
+    let path = dir.join(marker);
+    path.exists() && (marker != ".git" || !path.is_dir() || path.join("HEAD").exists())
 }
 
 fn read_json(path: &Path) -> Value {
@@ -560,73 +566,109 @@ fn expand_plugin(value: &mut Value, root: &str, data: &str) {
     }
 }
 
-fn codex_servers(paths: &Paths) -> Vec<Server> {
-    fn config(path: &Path) -> Option<toml::Table> {
-        fs::read_to_string(path).ok()?.parse().ok()
+fn merge_codex_config(base: &mut toml::Table, layer: toml::Table) {
+    for (key, value) in layer {
+        match (base.get_mut(&key), value) {
+            (Some(toml::Value::Table(base)), toml::Value::Table(layer)) => merge_codex_config(base, layer),
+            (_, value) => { base.insert(key, value); }
+        }
+    }
+}
+
+#[derive(Default)]
+struct CodexConfig {
+    effective: toml::Table,
+    inventory: BTreeSet<Server>,
+    sources: BTreeMap<Server, Vec<PathBuf>>,
+    winners: BTreeMap<String, Source>,
+    readable: bool,
+}
+
+impl CodexConfig {
+    fn servers(&self) -> Option<&toml::Table> {
+        self.effective.get("mcp_servers")?.as_table()
     }
 
-    let directory = paths
-        .codex_home
-        .clone()
-        .unwrap_or_else(|| paths.home.join(".codex"));
-    let user = config(&directory.join("config.toml"));
-    let mut servers = BTreeSet::new();
-    let mut add = |source, config: &toml::Table| {
+    fn add(&mut self, source: Source, path: &Path, config: toml::Table) {
         if let Some(definitions) = config.get("mcp_servers").and_then(toml::Value::as_table) {
-            servers.extend(definitions.keys().map(|name| Server {
-                source,
-                name: name.clone(),
-            }));
-        }
-    };
-    if let Some(user) = &user {
-        add(Source::User, user);
-    }
-    let trusted_cwd = paths.cwd.as_ref().filter(|cwd| {
-        let projects = user
-            .as_ref()
-            .and_then(|cfg| cfg.get("projects"))
-            .and_then(toml::Value::as_table);
-        cwd.ancestors().find_map(|dir| {
-            let raw = paths.cli_path(dir);
-            let projects = projects?;
-            projects
-                .get(&raw)
-                .or_else(|| projects.get(&raw.replace('\\', "/")))?
-                .get("trust_level")?
-                .as_str()
-        }) == Some("trusted")
-    });
-    if let Some(cwd) = trusted_cwd {
-        let markers = user
-            .as_ref()
-            .and_then(|cfg| cfg.get("project_root_markers"))
-            .and_then(toml::Value::as_array);
-        let root = cwd
-            .ancestors()
-            .find(|dir| {
-                markers.map_or_else(
-                    || dir.join(".git").exists(),
-                    |markers| {
-                        markers
-                            .iter()
-                            .filter_map(toml::Value::as_str)
-                            .any(|marker| dir.join(marker).exists())
-                    },
-                )
-            })
-            .unwrap_or(cwd);
-        for dir in cwd
-            .ancestors()
-            .take_while(|dir| *dir != root)
-            .chain(std::iter::once(root))
-        {
-            if let Some(layer) = config(&dir.join(".codex/config.toml")) {
-                add(Source::Project, &layer);
+            let canonical = crate::codex_config_file::destination(path).ok();
+            for name in definitions.keys() {
+                let server = Server { source, name: name.clone() };
+                self.inventory.insert(server.clone());
+                self.winners.insert(name.clone(), source);
+                if let Some(path) = &canonical {
+                    self.sources.entry(server).or_default().push(path.clone());
+                }
             }
         }
+        merge_codex_config(&mut self.effective, config);
     }
-    servers.into_iter().collect()
+
+    fn read(paths: &Paths) -> Self {
+        let read = |path: &Path| -> Result<Option<toml::Table>, ()> {
+            match fs::read_to_string(path) {
+                Ok(raw) => raw.parse().map(Some).map_err(|_| ()),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+                Err(_) => Err(()),
+            }
+        };
+        let mut out = Self { readable: true, ..Default::default() };
+        let directory = paths.codex_home.clone().unwrap_or_else(|| paths.home.join(".codex"));
+        let user_path = directory.join("config.toml");
+        let load = |out: &mut Self, source, path: &Path| {
+            match read(path) {
+                Ok(Some(config)) => out.add(source, path, config),
+                Ok(None) => {}
+                Err(()) => out.readable = false,
+            }
+        };
+        let system = if cfg!(windows) && paths.location == Location::Native {
+            std::env::var_os("ProgramData").map(|dir| PathBuf::from(dir).join("OpenAI/Codex"))
+        } else {
+            paths.host_path("/etc/codex")
+        };
+        if let Some(system) = &system {
+            load(&mut out, Source::User, &system.join("config.toml"));
+        }
+        load(&mut out, Source::User, &user_path);
+        let discovery = out.effective.clone();
+        if let Some(cwd) = managed::project_path(paths) {
+            let markers = discovery.get("project_root_markers").and_then(toml::Value::as_array);
+            let root = cwd.ancestors().find(|dir| {
+                markers.map_or_else(|| has_project_marker(dir, ".git"), |markers| {
+                    markers.iter().filter_map(toml::Value::as_str).any(|marker| has_project_marker(dir, marker))
+                })
+            }).unwrap_or(&cwd);
+            let projects = discovery.get("projects").and_then(toml::Value::as_table);
+            let trust = |dir: &Path| {
+                let raw = paths.cli_path(dir);
+                let projects = projects?;
+                projects.get(&raw).or_else(|| projects.get(&raw.replace('\\', "/")))?
+                    .get("trust_level")?.as_str()
+            };
+            let repo = cwd.ancestors().find(|dir| has_project_marker(dir, ".git"));
+            let dirs: Vec<_> = cwd.ancestors().take_while(|dir| *dir != root)
+                .chain(std::iter::once(root)).collect();
+            if trust(&cwd) != Some("untrusted") {
+                for dir in dirs.into_iter().rev() {
+                    if trust(dir).or_else(|| trust(root)).or_else(|| repo.and_then(trust)) != Some("trusted") {
+                        continue;
+                    }
+                    let path = dir.join(".codex/config.toml");
+                    if crate::codex_config_file::destination(&path).ok()
+                        != crate::codex_config_file::destination(&user_path).ok()
+                    {
+                        load(&mut out, Source::Project, &path);
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+fn codex_servers(paths: &Paths) -> Vec<Server> {
+    CodexConfig::read(paths).inventory.into_iter().collect()
 }
 
 #[derive(Default)]
@@ -740,9 +782,18 @@ pub fn session_servers(
             }
         }
         Provider::Codex => {
+            let config = CodexConfig::read(&paths);
             let plugins = prefs.codex_off.iter().filter(|server| server.codex_plugin().is_some()).cloned();
-            for server in codex_servers(&paths).into_iter().chain(plugins) {
-                let state = state(&server);
+            for server in config.inventory.iter().cloned().chain(plugins) {
+                let state = if config.winners.get(&server.name).is_some_and(|source| *source != server.source) {
+                    State::Shadowed
+                } else if config.servers().and_then(|defs| defs.get(&server.name))
+                    .and_then(|def| def.get("enabled")).and_then(toml::Value::as_bool) == Some(false)
+                {
+                    State::Disabled
+                } else {
+                    state(&server)
+                };
                 out.push(SessionServer { server, state, transport: None, target: None });
             }
         }
@@ -766,6 +817,10 @@ pub(crate) fn claude_launch(
 ) -> Result<ClaudeLaunch, AgentError> {
     let _timer = crate::dlog::slow("mcp.claude.launch");
     let prefs = crate::ui_prefs::load(home).mcp;
+    let managed_entries = managed::read(home).unwrap_or_else(|_| {
+        crate::dlog::err("mcp.credentials", "store unreadable");
+        Vec::new()
+    });
     let mut launch = ClaudeLaunch::default();
     if !prefs.claude_ai {
         launch.env.push((CLAUDE_CONNECTORS.into(), "false".into()));
@@ -776,7 +831,7 @@ pub(crate) fn claude_launch(
         let config = read_json(&dir.join(".claude.json"));
         let project = paths.local_claude_project(&config);
         // Named profiles omit project settings to keep account selection isolated.
-        // Forward only servers explicitly registered locally for this exact folder.
+        // Forward only servers explicitly registered for this project.
         // Do not turn repository .mcp.json entries into implicitly trusted servers.
         let selected: Map<_, _> = entries(&project["mcpServers"])
             .filter(|(name, definition)| {
@@ -787,6 +842,15 @@ pub(crate) fn claude_launch(
             .map(|(name, definition)| (name.clone(), definition.clone()))
             .collect();
         let mut selected = selected;
+        for (name, definition) in managed::profile_definitions(&paths, Provider::Claude, &managed_entries, &prefs) {
+            if config["mcpServers"].get(&name).is_none() && project["mcpServers"].get(&name).is_none() {
+                selected.insert(name, definition);
+            }
+        }
+        let sources = ClaudeSources::read(&paths);
+        let mut effective = sources.selected(&prefs);
+        effective.extend(selected.clone());
+        launch.env.extend(managed::credentials_for(home, &paths, Provider::Claude, &managed_entries, &effective, None));
         if let Some(endpoint) = own {
             selected.insert(HISYOCODE_SERVER.into(), hisyocode_definition(endpoint));
         }
@@ -798,7 +862,6 @@ pub(crate) fn claude_launch(
         }
         // Preserve native filtering of explicitly disabled servers even when
         // the named profile has no local MCP definitions.
-        let sources = ClaudeSources::read(&paths);
         let denied: BTreeSet<_> = sources.definitions.keys()
             .chain(sources.connectors.iter())
             .filter(|server| !prefs.enabled(Provider::Claude, server))
@@ -813,18 +876,17 @@ pub(crate) fn claude_launch(
         }
         return Ok(launch);
     }
+    let paths = Paths::resolve(home, location, Some(cwd))?;
+    let sources = ClaudeSources::read(&paths);
+    let mut selected = sources.selected(&prefs);
+    launch.env.extend(managed::credentials_for(home, &paths, Provider::Claude, &managed_entries, &selected, None));
     if prefs.claude_off.is_empty()
         || (!prefs.claude_ai
-            && prefs
-                .claude_off
-                .iter()
-                .all(|server| server.source == Source::ClaudeAi))
+            && prefs.claude_off.iter().all(|server| server.source == Source::ClaudeAi))
     {
         add_own_config(&mut launch, home, location, cwd, own)?;
         return Ok(launch);
     }
-    let paths = Paths::resolve(home, location, Some(cwd))?;
-    let sources = ClaudeSources::read(&paths);
     let disabled: BTreeSet<_> = sources
         .definitions
         .keys()
@@ -841,7 +903,6 @@ pub(crate) fn claude_launch(
         add_own_config(&mut launch, home, location, cwd, own)?;
         return Ok(launch);
     }
-    let mut selected = sources.selected(&prefs);
     // Strict mode also removes live account connectors. Let Claude resolve and
     // authenticate those itself, and retain plugin-managed secrets and policy.
     let native_filter = prefs.claude_ai
@@ -903,33 +964,58 @@ fn add_own_config(
     Ok(())
 }
 
-pub(crate) fn codex_args(
+pub(crate) fn codex_launch(
     home: &Path,
     location: &Location,
     cwd: &Path,
     profile_home: Option<&Path>,
     endpoint: Option<&LaunchEndpoint>,
-) -> Result<Vec<String>, AgentError> {
+) -> Result<(Vec<String>, Vec<(String, String)>), AgentError> {
     let prefs = crate::ui_prefs::load(home).mcp;
     // Dotted keys add hisyocode without replacing the user's own server table.
-    let own: Vec<String> = endpoint.into_iter().flat_map(|endpoint| [
+    let mut own: Vec<String> = endpoint.into_iter().flat_map(|endpoint| [
         "-c".to_owned(),
         format!("mcp_servers.{HISYOCODE_SERVER}.url={}", toml::Value::String(endpoint.url.clone())),
         "-c".to_owned(),
         format!("mcp_servers.{HISYOCODE_SERVER}.bearer_token_env_var={}", toml::Value::String(HISYOCODE_TOKEN_ENV.into())),
     ]).collect();
-    if prefs.codex_off.is_empty() {
-        return Ok(own);
+    let entries = managed::read(home).unwrap_or_else(|_| {
+        crate::dlog::err("mcp.credentials", "store unreadable");
+        Vec::new()
+    });
+    if prefs.codex_off.is_empty() && profile_home.is_none() && entries.is_empty() {
+        return Ok((own, Vec::new()));
     }
     let mut paths = Paths::resolve(home, location, Some(cwd))?;
     if let Some(profile_home) = profile_home { paths.codex_home = Some(profile_home.into()); }
-    let names: BTreeSet<_> = codex_servers(&paths)
-        .into_iter()
-        .filter(|server| !prefs.enabled(Provider::Codex, server))
+    let mut config = CodexConfig::read(&paths);
+    let inventory = std::mem::take(&mut config.inventory);
+    if profile_home.is_some() {
+        for (name, definition) in managed::profile_definitions(&paths, Provider::Codex, &entries, &prefs) {
+            if !inventory.iter().any(|server| server.name == name) {
+                if let Ok(definition) = toml::Value::try_from(definition) {
+                    own.extend(["-c".into(), format!("mcp_servers.{name}={definition}")]);
+                    merge_codex_config(&mut config.effective, toml::Table::from_iter([
+                        ("mcp_servers".into(), toml::Value::Table(toml::Table::from_iter([(name, definition)]))),
+                    ]));
+                }
+            }
+        }
+    }
+    let names: BTreeSet<_> = inventory.into_iter()
+        .filter(|server| config.winners.get(&server.name) == Some(&server.source)
+            && !prefs.enabled(Provider::Codex, server))
         .map(|server| server.name)
         .collect();
     let mut args = Vec::new();
     if !names.is_empty() {
+        if let Some(servers) = config.effective.get_mut("mcp_servers").and_then(toml::Value::as_table_mut) {
+            for name in &names {
+                if let Some(definition) = servers.get_mut(name).and_then(toml::Value::as_table_mut) {
+                    definition.insert("enabled".into(), toml::Value::Boolean(false));
+                }
+            }
+        }
         // The inline table also addresses TOML keys containing dots or quotes.
         let disabled = toml::Value::Table(names.into_iter().map(|name| {
             (name, toml::Value::Table([("enabled".into(), toml::Value::Boolean(false))].into_iter().collect()))
@@ -948,8 +1034,46 @@ pub(crate) fn codex_args(
         args.extend(["-c".into(), format!("plugins={disabled}")]);
     }
     args.extend(own);
-    Ok(args)
+    let env = if config.readable {
+        let definitions = config.servers().into_iter().flat_map(|servers| servers.iter())
+            .filter_map(|(name, def)| Some((name.clone(), serde_json::to_value(def).ok()?))).collect();
+        managed::credentials_for(home, &paths, Provider::Codex, &entries, &definitions, Some(&config))
+    } else {
+        Vec::new()
+    };
+    if !env.is_empty() {
+        exclude_shell_credentials(&mut args, &config.effective, &env);
+    }
+    Ok((args, env))
 }
+
+fn exclude_shell_credentials(args: &mut Vec<String>, config: &toml::Table, env: &[(String, String)]) {
+    let policy = config.get("shell_environment_policy").and_then(toml::Value::as_table);
+    if let Some(filters) = policy.and_then(|policy| policy.get("filters")).and_then(toml::Value::as_table) {
+        let mut filters = filters.clone();
+        for (alias, _) in env {
+            filters.retain(|pattern, _| !pattern.eq_ignore_ascii_case(alias));
+            filters.insert(alias.clone(), toml::Value::String("exclude".into()));
+        }
+        args.extend(["-c".into(), format!("shell_environment_policy.filters={}", toml::Value::Table(filters))]);
+    } else {
+        let mut excludes = policy.and_then(|policy| policy.get("exclude"))
+            .and_then(toml::Value::as_array).cloned().unwrap_or_default();
+        for (alias, _) in env {
+            let alias = toml::Value::String(alias.clone());
+            if !excludes.contains(&alias) { excludes.push(alias); }
+        }
+        args.extend(["-c".into(), format!("shell_environment_policy.exclude={}", toml::Value::Array(excludes))]);
+    }
+}
+
+#[cfg(test)]
+fn codex_args(
+    home: &Path, location: &Location, cwd: &Path, profile_home: Option<&Path>, endpoint: Option<&LaunchEndpoint>,
+) -> Result<Vec<String>, AgentError> {
+    codex_launch(home, location, cwd, profile_home, endpoint).map(|(args, _)| args)
+}
+
 
 fn launch_error(error: impl std::fmt::Display) -> AgentError {
     AgentError::Io {
@@ -960,29 +1084,9 @@ fn launch_error(error: impl std::fmt::Display) -> AgentError {
 fn private_config(paths: &Paths, bytes: &[u8]) -> io::Result<tempfile::TempPath> {
     let dir = paths.home.join(".hisyocode/mcp-config");
     if let Location::Wsl { distro } = &paths.location {
-        // Create the file on Linux so that the mode is set before writing over UNC.
-        let args = [
-            "-d",
-            distro,
-            "--exec",
-            "bash",
-            "-c",
-            r#"umask 077; mkdir -p -- "$1" && mktemp --suffix=.json -- "$1/claude.XXXXXXXXXX""#,
-            "mcp-config",
-            &paths.cli_path(&dir),
-        ]
-        .map(str::to_owned);
-        let stdout = location::capture_wsl(&args).map_err(io::Error::other)?;
-        let name = location::decode_wsl_text(&stdout);
-        let path = paths
-            .host_path(name.trim())
-            .ok_or_else(|| io::Error::other("MCP config path"))?;
-        let temp = tempfile::TempPath::try_from_path(path)?;
-        fs::OpenOptions::new()
-            .write(true)
-            .open(&temp)?
-            .write_all(bytes)?;
-        return Ok(temp);
+        let mut file = wsl_mcp_tempfile(distro, &paths.cli_path(&dir))?;
+        file.write_all(bytes)?;
+        return Ok(file.into_temp_path());
     }
     fs::create_dir_all(&dir)?;
     let mut file = tempfile::Builder::new()
@@ -995,8 +1099,23 @@ fn private_config(paths: &Paths, bytes: &[u8]) -> io::Result<tempfile::TempPath>
     Ok(file.into_temp_path())
 }
 
+pub(crate) fn wsl_mcp_tempfile(distro: &str, linux_dir: &str) -> io::Result<tempfile::NamedTempFile> {
+    // Create the file on Linux so that the mode is set before writing over UNC.
+    let args = [
+        "-d", distro, "--exec", "bash", "-c",
+        r#"umask 077; mkdir -p -- "$1" && mktemp --suffix=.json -- "$1/mcp.XXXXXXXXXX""#,
+        "mcp-config", linux_dir,
+    ].map(str::to_owned);
+    let stdout = location::capture_wsl(&args).map_err(io::Error::other)?;
+    let name = location::decode_wsl_text(&stdout);
+    let path = location::wsl_unc(name.trim(), distro).map_err(io::Error::other)?;
+    let temp = tempfile::TempPath::try_from_path(path)?;
+    let file = fs::OpenOptions::new().write(true).open(&temp)?;
+    Ok(tempfile::NamedTempFile::from_parts(file, temp))
+}
+
 #[cfg(windows)]
-fn restrict_windows_file(path: &Path) -> io::Result<()> {
+pub(crate) fn restrict_windows_file(path: &Path) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt as _;
     use std::ptr::null_mut;
     use windows_sys::Win32::Foundation::LocalFree;
@@ -1053,6 +1172,7 @@ mod tests {
         let nested = project.join("src");
         fs::create_dir_all(&nested).unwrap();
         fs::create_dir(project.join(".git")).unwrap();
+        fs::write(project.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
         write(
             &home.join(".claude.json"),
             json!({
@@ -1061,7 +1181,7 @@ mod tests {
                     "same": {"command": "user"}
                 },
                 "projects": {
-                    nested.to_string_lossy(): {
+                    project.to_string_lossy(): {
                         "mcpServers": {"local": {"command": "local"}}
                     }
                 },

@@ -1840,6 +1840,7 @@ impl RootView {
         }
         match key {
             "enter" if self.input_target() == Some(InputField::ProviderAccountName) => return self.add_provider_account(),
+            "up" | "down" if matches!(self.input_target(), Some(InputField::AgentMcp(_))) => {}
             "up" | "down" => {
                 let delta = if key == "up" { -1 } else { 1 };
                 if self.settings.query.trim().is_empty() {
@@ -2132,6 +2133,13 @@ impl RootView {
             }
             "settings.close" => {
                 self.close_settings();
+                Ok(())
+            }
+            "mcp.add" => {
+                self.open_settings();
+                self.settings.select_page(crate::settings::Page::Mcp);
+                self.remember_settings_page();
+                crate::agent_mcp_settings::add(self);
                 Ok(())
             }
             "mcp.sharing" => {

@@ -318,6 +318,47 @@ pub fn ui_label(lang: UiLanguage, ja: &'static str) -> &'static str {
         "つないだスマホ" => "Paired phones",
         "他の PC をつなぐ" => "Connect another PC",
         "つないだ PC" => "Connected PCs",
+        "MCP サーバーを追加" => "Add MCP server",
+        "MCP サーバーを編集" => "Edit MCP server",
+        "サーバー名" => "Server name",
+        "HTTP 接続" => "HTTP connection",
+        "全体" => "Global",
+        "ユーザー" => "User",
+        "claude.ai のコネクタ" => "claude.ai connectors",
+        "ログインしていません" => "Not signed in",
+        "ログイン中" => "Signed in",
+        "認証を更新" => "Refresh authorization",
+        "認証解除" => "Disconnect",
+        "未設定" => "Not set",
+        "設定あり" => "Set",
+        "秘密の値" => "Secret value",
+        "秘密情報を登録" => "Set secret",
+        "環境変数名" => "Environment variable name",
+        "ヘッダー名" => "Header name",
+        "引数（JSON 配列）" => "Arguments (JSON array)",
+        "OAuth クライアント ID" => "OAuth client ID",
+        "認可エンドポイント" => "Authorization endpoint",
+        "トークンエンドポイント" => "Token endpoint",
+        "OAuth スコープ" => "OAuth scope",
+        "自動検出" => "Auto-detect",
+        "1. MCP の提供元で公開 OAuth クライアントを作り、以下の戻り先 URL を登録してください。" => "1. Create a public OAuth client with the MCP provider and register the redirect URL below.",
+        "2. クライアント ID を入力してください。自動検出に対応している場合はエンドポイントを空欄にできます。" => "2. Enter the client ID. Leave the endpoints blank if the server supports discovery.",
+        "3. 保存してから「ログイン」を押し、ブラウザーで許可してください。" => "3. Save, click Sign in, and authorize access in your browser.",
+        "接続先を変えると保存したヘッダーと認証が消えます" => "Changing the endpoint clears stored headers and authorization.",
+        "MCP のログイン応答を受け取りました。hisyocode に戻ってください" => "Sign-in response received. Return to hisyocode.",
+        "MCP のログイン応答を確認できませんでした" => "Could not verify the MCP sign-in response",
+        "MCP 設定を読み込めませんでした" => "Could not load MCP settings",
+        "MCP 設定を保存できませんでした" => "Could not save MCP settings",
+        "MCP の名前、接続先、または入力形式を確認してください" => "Check the MCP name, connection settings, and input format",
+        "同じ名前の MCP サーバーがすでにあります" => "An MCP server with this name already exists",
+        "MCP サーバーが見つかりませんでした" => "Could not find the MCP server",
+        "MCP を追加するプロジェクトを開いてください" => "Open the project where you want to add the MCP server",
+        "MCP の秘密情報の名前と値を入力してください" => "Enter a name and value for the MCP secret",
+        "MCP のログインを取り消しました" => "MCP sign-in was canceled",
+        "MCP の認証を更新できませんでした。もう一度ログインしてください" => "Could not refresh MCP authorization. Sign in again.",
+        "MCP のクライアント ID を設定してください" => "Set the MCP client ID",
+        "MCP の OAuth 設定を見つけられませんでした" => "Could not discover the MCP OAuth settings",
+        "MCP にログインできませんでした" => "Could not sign in to the MCP server",
         "AI が使う MCP" => "MCP for agents",
         "外部アプリ連携 (MCP)" => "External app integrations (MCP)",
         "会話の記録" => "Conversation records",
@@ -1428,6 +1469,23 @@ mod tests {
         }
         assert_eq!(format_error(En, "SSH トンネルを開けませんでした: exit status: 255"),
             "Could not open the SSH tunnel: exit status: 255");
+    }
+
+    #[test]
+    fn language_translates_mcp_editor_controls_and_errors() {
+        for (ja, en) in [
+            ("MCP サーバーを追加", "Add MCP server"),
+            ("ログイン中", "Signed in"),
+            ("ログインしていません", "Not signed in"),
+            ("設定あり", "Set"),
+            ("認証解除", "Disconnect"),
+            ("MCP のログイン応答を確認できませんでした", "Could not verify the MCP sign-in response"),
+            (crate::mcp_selection::managed::SAVE_ERROR, "Could not save MCP settings"),
+            (crate::mcp_selection::managed::EXISTS, "An MCP server with this name already exists"),
+        ] {
+            assert_eq!(ui_label(Ja, ja), ja);
+            assert_eq!(ui_label(En, ja), en);
+        }
     }
 
     #[test]

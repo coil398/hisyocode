@@ -13,6 +13,9 @@ const USAGE_WAIT: &str = "使い方: hisyocode wait [--json] [--timeout 秒] ス
 
 /// 引数の先頭が会話のコマンドなら、実行して終了コードを返す。そうでなければ `None`。
 pub fn dispatch(args: &[String]) -> Option<i32> {
+    if args.first().is_some_and(|arg| arg == "mcp-stdio") {
+        return Some(crate::mcp_selection::managed::stdio(&args[1..]));
+    }
     if !matches!(args.first().map(String::as_str), Some("run" | "say" | "wait")) {
         return None;
     }

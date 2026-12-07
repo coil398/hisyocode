@@ -233,6 +233,7 @@ pub fn commands() -> &'static [(&'static str, &'static str)] {
         ("language.set:en", "表示言語を英語にする"),
         ("app.quit", "完全に終了"),
         ("usage.open", "使用量"),
+        ("mcp.add", "MCP サーバーを追加"),
         ("mcp.sharing", "外部アプリをつなぐ（MCP）"),
         ("remote.routes", "接続経路を切り替える"),
         ("palette.searchThreads", "スレッドを検索・移動"),
@@ -648,7 +649,7 @@ const DEFAULT_GROUPS: &[(&str, &[&str])] = &[
     ("会話", &["composer.send", "thread.interrupt", "find.open"]),
     ("表示", &["list.toggleGroup", "workspace.toggleGrouping", "detail.cycleTools",
         "detail.modeReplies", "detail.modeThinking", "detail.modeTools", "detail.prevMessage", "detail.nextMessage"]),
-    ("接続", &["mcp.sharing", "remote.link", "remote.unlink", "remote.routes"]),
+    ("接続", &["mcp.add", "mcp.sharing", "remote.link", "remote.unlink", "remote.routes"]),
     ("その他", &["terminal.toggle", "terminal.fullscreen", "terminal.split", "terminal.search", "diagnostics.export"]),
 ];
 
@@ -877,6 +878,7 @@ mod tests {
         for (_, label) in commands() {
             assert!(ui_label(UiLanguage::En, label).is_ascii(), "{label}");
         }
+        assert_eq!(ui_label(UiLanguage::En, "MCP サーバーを追加"), "Add MCP server");
         assert_eq!(ui_label(UiLanguage::En, "定期実行を管理"), "Manage schedules");
         assert_eq!(hisyocode_core::i18n::schedule_weekday(UiLanguage::En, hisyocode_core::schedule::Weekday::Sun), "Sun");
         let sessions = [session("conversation", "設定", "message")];

@@ -177,27 +177,11 @@ fn bin(env_name: &str, fallback: &str) -> String {
 
 pub(crate) fn program_path(program: &str) -> Option<std::path::PathBuf> {
     #[cfg(windows)]
-    let names = if Path::new(program).extension().is_none() {
-        let extensions = std::env::var("PATHEXT").unwrap_or_else(|_| ".EXE;.CMD;.BAT".into());
-        let mut names: Vec<String> = extensions
-            .split(';')
-            .chain([".PS1"])
-            .filter(|ext| ext.starts_with('.') && ext[1..].bytes().all(|c| c.is_ascii_alphanumeric()))
-            .map(|ext| format!("{program}{ext}"))
-            .collect();
-        names.push(program.to_string());
-        names
-    } else {
-        vec![program.to_string()]
-    };
+    let names = windows_program_names(program, &windows_pathext(), true);
     #[cfg(not(windows))]
     let names = vec![program.to_string()];
-    if Path::new(program).is_absolute() || program.contains('/') || program.contains('\\') {
-        return names.into_iter().map(std::path::PathBuf::from).find(|path| path.is_file());
-    }
-    let path = std::env::var_os("PATH")?;
-    let found = std::env::split_paths(&path).flat_map(|dir| names.iter().map(move |name| dir.join(name)))
-        .find(|path| path.is_file());
+    let path = std::env::var_os("PATH");
+    let found = find_program(program, &names, path.as_deref());
     #[cfg(windows)]
     if found.is_none() && program.eq_ignore_ascii_case("cursor-agent") {
         let dir = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("cursor-agent");
@@ -206,9 +190,66 @@ pub(crate) fn program_path(program: &str) -> Option<std::path::PathBuf> {
     found
 }
 
+#[cfg(windows)]
+fn windows_pathext() -> String {
+    std::env::var("PATHEXT").unwrap_or_else(|_| ".EXE;.CMD;.BAT".into())
+}
+
+#[cfg(windows)]
+pub(crate) fn windows_stdio_program(program: &str) -> Option<std::path::PathBuf> {
+    let names = windows_program_names(program, &windows_pathext(), false);
+    let path = std::env::var_os("PATH");
+    find_program(program, &names, path.as_deref())
+}
+
+#[cfg(any(windows, test))]
+fn windows_program_names(program: &str, extensions: &str, include_ps1: bool) -> Vec<String> {
+    let allowed = |extension: &str| include_ps1 || !extension.eq_ignore_ascii_case("ps1");
+    if let Some(extension) = Path::new(program).extension() {
+        return if allowed(&extension.to_string_lossy()) { vec![program.to_owned()] } else { Vec::new() };
+    }
+    extensions.split(';')
+        .chain(include_ps1.then_some(".PS1"))
+        .filter(|ext| ext.strip_prefix('.').is_some_and(|suffix| {
+            !suffix.is_empty() && suffix.bytes().all(|c| c.is_ascii_alphanumeric()) && allowed(suffix)
+        }))
+        .map(|ext| format!("{program}{ext}"))
+        .chain(std::iter::once(program.to_owned()))
+        .collect()
+}
+
+fn find_program(
+    program: &str, names: &[String], path: Option<&std::ffi::OsStr>,
+) -> Option<std::path::PathBuf> {
+    if Path::new(program).is_absolute() || program.contains('/') || program.contains('\\') {
+        return names.iter().map(std::path::PathBuf::from).find(|path| path.is_file());
+    }
+    std::env::split_paths(path?).flat_map(|dir| names.iter().map(move |name| dir.join(name)))
+        .find(|path| path.is_file())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_stdio_resolves_cmd_and_exe_without_powershell() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["npx.ps1", "npx.cmd", "tool.exe", "ps-only.ps1"] {
+            std::fs::write(dir.path().join(name), "").unwrap();
+        }
+        let path = std::env::join_paths([dir.path()]).unwrap();
+        let resolve = |program| {
+            let names = windows_program_names(program, ".ps1;.exe;.cmd", false);
+            find_program(program, &names, Some(&path))
+        };
+        assert_eq!(resolve("npx"), Some(dir.path().join("npx.cmd")));
+        assert_eq!(resolve("tool"), Some(dir.path().join("tool.exe")));
+        assert_eq!(resolve("ps-only"), None);
+        assert_eq!(resolve("npx.PS1"), None);
+        let absolute = dir.path().join("npx");
+        assert_eq!(resolve(absolute.to_str().unwrap()), Some(dir.path().join("npx.cmd")));
+    }
 
     #[cfg(unix)]
     #[test]

@@ -374,18 +374,25 @@ pub fn listen_code_with_state(
             e.to_string()
         }
     })?;
-    listen_code_on_listener(listener, timeout, expected_state)
+    listen_code_on_listener(listener, timeout, expected_state, None)
+}
+
+pub(crate) fn listen_mcp_code(
+    listener: TcpListener, timeout: Duration, expected_state: &str, language: crate::ui_prefs::UiLanguage,
+) -> Result<String, String> {
+    listen_code_on_listener(listener, timeout, Some(expected_state), Some(language))
 }
 
 fn listen_code_on_listener(
     listener: TcpListener,
     timeout: Duration,
     expected_state: Option<&str>,
+    mcp_language: Option<crate::ui_prefs::UiLanguage>,
 ) -> Result<String, String> {
     let _ = listener.set_nonblocking(true);
     let start = Instant::now();
     let (mut stream, _) = loop {
-        if LISTEN_CANCEL.load(Ordering::SeqCst) {
+        if mcp_language.is_none() && LISTEN_CANCEL.load(Ordering::SeqCst) {
             return Err("やめました".into());
         }
         if start.elapsed() > timeout {
@@ -412,7 +419,10 @@ fn listen_code_on_listener(
     let request_line = read_callback_request_line(&mut stream)
         .map_err(|error| error.to_string())?;
     let first = String::from_utf8_lossy(&request_line);
-    let qs = first.split(' ').nth(1).unwrap_or("").split('?').nth(1).unwrap_or("");
+    let mut request = first.split_whitespace();
+    let method = request.next().unwrap_or_default();
+    let target = request.next().unwrap_or_default();
+    let (path, qs) = target.split_once('?').unwrap_or((target, ""));
     let mut code = String::new();
     let mut state_param = String::new();
     for p in qs.split('&') {
@@ -422,18 +432,22 @@ fn listen_code_on_listener(
             state_param = v.to_string();
         }
     }
-    if let Some(expected) = expected_state {
+    let matched = expected_state.is_none_or(|expected| {
         let got = urldec(&state_param);
-        let matched = got.len() == expected.len()
-            && bool::from(got.as_bytes().ct_eq(expected.as_bytes()));
-        if !matched {
-            let html = "HTTP/1.1 400 Bad Request\r\nContent-Type: text/html; charset=utf-8\r\n\r\n状態が一致しません。もう一度やり直してください。";
-            let _ = stream.write_all(html.as_bytes());
-            return Err("状態が一致しません。やり直してください".into());
-        }
+        got.len() == expected.len() && bool::from(got.as_bytes().ct_eq(expected.as_bytes()))
+    });
+    let valid_request = mcp_language.is_none() || (method == "GET" && path == "/callback");
+    if !matched || !valid_request || (mcp_language.is_some() && code.is_empty()) {
+        let message = mcp_language.map_or("状態が一致しません。もう一度やり直してください。", |lang| {
+            crate::i18n::ui_label(lang, "MCP のログイン応答を確認できませんでした")
+        });
+        let _ = write!(stream, "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{message}");
+        return Err("状態が一致しません。やり直してください".into());
     }
-    let html = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n\r\nつながりました。このタブを閉じて、hisyocode に戻ってください。";
-    let _ = stream.write_all(html.as_bytes());
+    let message = mcp_language.map_or("つながりました。このタブを閉じて、hisyocode に戻ってください。", |lang| {
+        crate::i18n::ui_label(lang, "MCP のログイン応答を受け取りました。hisyocode に戻ってください")
+    });
+    let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{message}");
     if code.is_empty() {
         return Err("許可されませんでした".into());
     }
@@ -668,7 +682,7 @@ mod tests {
             let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
             let port = listener.local_addr().unwrap().port();
             let handle = std::thread::spawn(move || {
-                listen_code_on_listener(listener, Duration::from_secs(5), Some("expected-state"))
+                listen_code_on_listener(listener, Duration::from_secs(5), Some("expected-state"), None)
             });
             (port, handle)
         }

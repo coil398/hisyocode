@@ -215,7 +215,7 @@ impl RootView {
         }
     }
 
-    pub(super) fn notify_right_panel(&self, cx: &mut Context<Self>) {
+    pub(crate) fn notify_right_panel(&self, cx: &mut Context<Self>) {
         if let Some(views) = &self.window_regions {
             App::notify(cx, views.right_panel.entity_id());
         } else {

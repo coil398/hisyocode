@@ -5,6 +5,7 @@ mod test_home;
 #[cfg(target_os = "macos")]
 mod mac_notify;
 
+mod codex_config_file;
 pub mod agent;
 pub mod automation;
 pub mod bridge;

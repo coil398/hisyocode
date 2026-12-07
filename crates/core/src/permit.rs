@@ -39,7 +39,7 @@ pub fn apply_mode_at(
         .map_err(|err| err.to_string())?;
     match runtime {
         "claude" => set_claude_mode(paths.claude(), mode),
-        _ => set_codex_mode(paths.codex(), mode),
+        _ => set_codex_mode(&crate::sys::home_dir(), paths.codex(), mode),
     }
 }
 
@@ -236,9 +236,16 @@ fn is_toml_key(line: &str, key: &str) -> bool {
     rest.starts_with('=')
 }
 
-fn set_codex_mode(config_dir: &Path, mode: &str) -> Result<(), String> {
-    let path = config_dir.join("config.toml");
-    let raw = fs::read_to_string(&path).unwrap_or_default();
+fn set_codex_mode(home: &Path, config_dir: &Path, mode: &str) -> Result<(), String> {
+    use crate::codex_config_file;
+    let path = codex_config_file::destination(&config_dir.join("config.toml")).map_err(|e| e.to_string())?;
+    let _lease = codex_config_file::lease(home, &path).map_err(|e| e.to_string())?;
+    let raw = match fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(error.to_string()),
+    };
+    toml::from_str::<toml::Table>(&raw).map_err(|e| e.to_string())?;
     let line = format!("approval_policy = \"{mode}\"");
     let lines: Vec<&str> = raw.lines().collect();
     let first_section = lines
@@ -266,10 +273,8 @@ fn set_codex_mode(config_dir: &Path, mode: &str) -> Result<(), String> {
     } else {
         format!("{}\n", out.join("\n"))
     };
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    fs::write(path, next).map_err(|e| e.to_string())
+    toml::from_str::<toml::Table>(&next).map_err(|e| e.to_string())?;
+    codex_config_file::replace(&path, next.as_bytes()).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -278,6 +283,32 @@ mod tests {
 
     fn hit(pid: &str, tty: &str) -> ProcHit {
         ProcHit { pid: pid.into(), tty: tty.into() }
+    }
+
+    #[test]
+    fn codex_mode_and_mcp_updates_share_the_config_lease() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let config_dir = home.join(".codex");
+        let path = config_dir.join("config.toml");
+        let lease = crate::codex_config_file::lease(home, &path).unwrap();
+        let (started, ready) = std::sync::mpsc::channel();
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let config_dir = &config_dir;
+            scope.spawn(move || {
+                started.send(()).unwrap();
+                done.send(set_codex_mode(home, config_dir, "never")).unwrap();
+            });
+            ready.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(matches!(finished.recv_timeout(Duration::from_millis(30)), Err(std::sync::mpsc::RecvTimeoutError::Timeout)));
+            crate::codex_config_file::replace(&path, b"[mcp_servers.remote]\nurl = 'https://mcp.example'\n").unwrap();
+            drop(lease);
+            finished.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
+        });
+        let config: toml::Table = fs::read_to_string(&path).unwrap().parse().unwrap();
+        assert_eq!(config["approval_policy"].as_str(), Some("never"));
+        assert_eq!(config["mcp_servers"]["remote"]["url"].as_str(), Some("https://mcp.example"));
     }
 
     #[test]
