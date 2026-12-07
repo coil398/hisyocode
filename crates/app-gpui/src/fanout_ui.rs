@@ -19,9 +19,9 @@ use crate::{live::AgentClient, theme, ui};
 use hisyocode_server::agent_rpc::RemoteDirectory;
 
 #[derive(Clone, PartialEq, Eq)]
-struct Destination {
-    location: Location,
-    remote: Option<String>,
+pub(super) struct Destination {
+    pub(super) location: Location,
+    pub(super) remote: Option<String>,
 }
 
 struct FanoutDialog {
@@ -694,14 +694,14 @@ fn failure_notice(group: &FanoutGroup) -> Option<String> {
 }
 
 impl RootView {
-    fn fanout_catalog(&self, at: &Destination) -> &ModelCatalog {
+    pub(super) fn fanout_catalog(&self, at: &Destination) -> &ModelCatalog {
         at.remote
             .as_ref()
             .and_then(|id| self.remotes.iter().find(|panel| &panel.remote.id == id))
             .map_or(&self.models, |panel| &panel.models)
     }
 
-    fn fanout_providers(&self, at: &Destination) -> Vec<String> {
+    pub(super) fn fanout_providers(&self, at: &Destination) -> Vec<String> {
         let providers = at
             .remote
             .as_ref()
@@ -732,7 +732,7 @@ impl RootView {
         ids.into_iter().collect()
     }
 
-    fn fanout_locations(&self) -> Vec<Destination> {
+    pub(super) fn fanout_locations(&self) -> Vec<Destination> {
         let mut locations = vec![Destination {
             location: Location::Native,
             remote: None,
@@ -767,7 +767,7 @@ impl RootView {
         locations
     }
 
-    fn fanout_location_label(&self, location: &Location, remote: Option<&str>) -> String {
+    pub(super) fn fanout_location_label(&self, location: &Location, remote: Option<&str>) -> String {
         match remote {
             Some(id) => self.remotes.iter().find(|panel| panel.remote.id == id).map_or_else(
                 || match location {

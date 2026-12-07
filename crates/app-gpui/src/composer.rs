@@ -134,6 +134,7 @@ pub struct Composer {
     stash: Option<String>,
     prompt_stashes: Vec<PromptStash>,
     pub(crate) attachment_epoch: u64,
+    pub(crate) draft_revision: u64,
     pub(super) top: std::rc::Rc<std::cell::Cell<Option<gpui::Pixels>>>,
     pub(super) notice_top: std::rc::Rc<std::cell::Cell<Option<gpui::Pixels>>>,
 }
@@ -155,6 +156,7 @@ impl Default for Composer {
             stash: None,
             prompt_stashes: Vec::new(),
             attachment_epoch: 0,
+            draft_revision: 0,
             top: Default::default(),
             notice_top: Default::default(),
         }
@@ -168,6 +170,7 @@ impl Composer {
 
     pub fn set_draft(&mut self, text: impl Into<String>) {
         self.draft = text.into();
+        self.draft_revision += 1;
         self.history_index = None;
         self.stash = None;
     }
@@ -264,7 +267,7 @@ impl Composer {
     }
 
     /// 返信先の抜粋を引用にした文。返信先が無ければ空。
-    fn reply_quote(&self) -> String {
+    pub(super) fn reply_quote(&self) -> String {
         let mut out = String::new();
         if let Some(reply) = &self.reply {
             for line in reply.lines() {
@@ -388,6 +391,7 @@ impl Composer {
             }
         }
         self.draft.clear();
+        self.draft_revision += 1;
         self.attachments.clear();
         self.reply = None;
         self.attachment_epoch += 1;
@@ -425,6 +429,7 @@ impl Composer {
         } else {
             self.history_index = None;
             self.draft = self.stash.take().unwrap_or_default();
+            self.draft_revision += 1;
         }
         true
     }
@@ -474,6 +479,7 @@ impl Composer {
         });
         self.prompt_stashes.truncate(MAX_PROMPT_STASHES);
         self.draft.clear();
+        self.draft_revision += 1;
         self.attachments.clear();
         self.attachment_epoch += 1;
         self.history_index = None;
@@ -515,6 +521,7 @@ impl Composer {
             self.prompt_stashes.truncate(MAX_PROMPT_STASHES);
         }
         self.draft = stashed.draft;
+        self.draft_revision += 1;
         self.attachments = stashed.attachments;
         self.attachment_epoch += 1;
         self.history_index = None;

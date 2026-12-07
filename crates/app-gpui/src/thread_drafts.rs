@@ -163,6 +163,7 @@ impl Drop for DraftWriter {
 pub(crate) struct ThreadDrafts {
     owner: Option<DraftSlot>,
     saved: BTreeMap<DraftSlot, PromptStash>,
+    restored_replies: BTreeMap<DraftSlot, String>,
     writer: Option<DraftWriter>,
     written: DraftFile,
     written_stashes: StashFile,
@@ -204,6 +205,29 @@ impl RootView {
         DraftFlush(self.thread_drafts.writer.take())
     }
 
+    pub(super) fn restore_delegation_draft(&mut self, key: &ThreadKey, draft: &str, reply: Option<&str>) -> bool {
+        if self.displayed_key().as_ref() == Some(key) {
+            if !self.composer.draft.is_empty() || !self.composer.attachments.is_empty()
+                || self.queue_editing.is_some() || self.composer.reply.is_some() {
+                return false;
+            }
+            self.composer.set_draft(draft);
+            self.composer.reply = reply.map(str::to_owned);
+            self.reset_composer_input();
+        } else {
+            let key = DraftSlot::Thread(key.clone());
+            let std::collections::btree_map::Entry::Vacant(slot) = self.thread_drafts.saved.entry(key.clone()) else {
+                return false;
+            };
+            slot.insert(PromptStash { draft: draft.into(), attachments: Vec::new() });
+            if let Some(reply) = reply {
+                self.thread_drafts.restored_replies.insert(key, reply.to_owned());
+            }
+        }
+        self.persist_thread_drafts();
+        true
+    }
+
     /// いまの下書き一式が前回書いたものと違えば書き出しに回す。
     pub(super) fn persist_thread_drafts(&mut self) {
         let Some(writer) = &self.thread_drafts.writer else { return };
@@ -242,10 +266,12 @@ impl RootView {
         if self.composer.draft.is_empty() && self.composer.attachments.is_empty() {
             if let Some(saved) = self.thread_drafts.saved.remove(&slot) {
                 self.composer.swap_draft(saved);
+                self.composer.reply = self.thread_drafts.restored_replies.remove(&slot);
                 self.reset_composer_input();
             }
         } else {
             self.thread_drafts.saved.remove(&slot);
+            self.thread_drafts.restored_replies.remove(&slot);
         }
         self.thread_drafts.owner = Some(slot);
     }
@@ -275,6 +301,7 @@ impl RootView {
         let incoming = self.thread_drafts.saved.remove(&next).unwrap_or_default();
         let secret = self.text_input.composer_secret.get();
         let mut outgoing = self.composer.swap_draft(incoming);
+        self.composer.reply = self.thread_drafts.restored_replies.remove(&next);
         if secret {
             outgoing.draft.clear();
         }

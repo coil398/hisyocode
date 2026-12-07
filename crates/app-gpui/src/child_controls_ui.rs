@@ -31,6 +31,33 @@ pub(super) struct ChildControlsUi {
     resumed_queue_sends: Vec<ChildQueueSend>,
     followup_sends: Vec<ChildFollowUpSend>,
     followup_revision: u64,
+    delegation_native_ids: BTreeMap<String, String>,
+    pending_remote_stops: BTreeMap<(String, String), PendingRemoteStop>,
+}
+
+const CHILD_STOP_DEFERRED: &str = "接続先 PC が未接続のため一部の子スレッドは再接続時に停止します";
+
+struct PendingRemoteStop {
+    parent: ThreadKey,
+    job: Option<ThreadJob<bool>>,
+    last_attempt: Option<u64>,
+}
+
+fn remote_stop_job(client: crate::remote::RemoteAgent, id: ThreadId) -> Result<ThreadJob<bool>, String> {
+    ThreadJob::spawn("delegate.stop_child", move || {
+        let started = std::time::Instant::now();
+        let result = client.stop_delegated_child(&id);
+        let outcome = match &result {
+            Ok(true) => "stopped",
+            Ok(false) => "disconnected",
+            Err(_) => "failed",
+        };
+        hisyocode_core::dlog::kv("delegate.stop_child", &[
+            ("child", &id.0), ("outcome", outcome),
+            ("elapsed_ms", &started.elapsed().as_millis().to_string()),
+        ]);
+        result
+    })
 }
 
 struct ChildQueueSend {
@@ -76,6 +103,8 @@ struct Child<'a> {
     parent_thread: ThreadId,
     title: &'a str,
     provider: &'a str,
+    location_label: Option<&'a str>,
+    cross_pc: bool,
     status: RowStatus,
     live_status: Option<SessionStatus>,
     updated_at: u64,
@@ -134,6 +163,19 @@ fn latest_activity(session: &Session) -> Option<String> {
         })
 }
 
+pub(super) fn saved_delegation_native_ids(
+    home: &std::path::Path,
+    links: &[hisyocode_core::agent::delegate::RemoteDelegation],
+) -> BTreeMap<String, String> {
+    let ids: BTreeSet<_> = links.iter().flat_map(|link| [
+        link.parent_remote.is_none().then_some(&link.parent_thread),
+        link.child_remote.is_none().then_some(&link.child_thread),
+    ].into_iter().flatten()).map(|thread| &thread.0).collect();
+    ids.into_iter().filter_map(|thread| {
+        hisyocode_core::event_replay::native_session_id(home, thread).map(|id| (thread.clone(), id))
+    }).collect()
+}
+
 impl RootView {
     fn child_parent_key(&self) -> Option<ThreadKey> {
         if self.displaying_hermes() {
@@ -146,7 +188,154 @@ impl RootView {
         let Some(parent) = self.child_parent_key() else {
             return Vec::new();
         };
-        let mut children = if let Some((remote, thread)) = self.selected_remote() {
+        let mut children = self.same_pc_children(parent.clone(), self.selected_remote());
+        if !self.remote_delegations.is_empty() {
+            let mut seen = BTreeSet::from([parent.clone()]);
+            children.retain(|child| seen.insert(child.target.key.clone()));
+            let mut by_parent = BTreeMap::<_, Vec<_>>::new();
+            for link in &self.remote_delegations {
+                let parent_key = if link.parent_remote.is_none() {
+                    self.local_delegation_key(&link.parent_key, &link.parent_thread)
+                } else {
+                    link.parent_key.clone()
+                };
+                if !self.child_deleted(&link.parent_key) && !self.child_deleted(&parent_key) {
+                    by_parent.entry(parent_key).or_default().push(link);
+                }
+            }
+            let mut pending = VecDeque::from([parent]);
+            pending.extend(children.iter().map(|child| child.target.key.clone()));
+            while let Some(parent) = pending.pop_front() {
+                for link in by_parent.remove(&parent).into_iter().flatten() {
+                    if self.child_deleted(&link.child_key) {
+                        continue;
+                    }
+                    let child_key = if link.child_remote.is_none() {
+                        self.local_delegation_key(&link.child_key, &link.child_thread)
+                    } else {
+                        link.child_key.clone()
+                    };
+                    if self.child_deleted(&child_key) || !seen.insert(child_key.clone())
+                    {
+                        continue;
+                    }
+                    let remote = link.child_remote.as_ref().and_then(|id| self.remotes.iter().find(|panel| &panel.remote.id == id));
+                    let child = self.cross_pc_child(link, remote, child_key.clone());
+                    pending.push_back(child.target.key.clone());
+                    children.push(child);
+                    if link.child_remote.is_none() || remote.is_some() {
+                        for child in self.same_pc_children(child_key, remote.map(|panel| (panel, &link.child_thread))) {
+                            if seen.insert(child.target.key.clone()) {
+                                pending.push_back(child.target.key.clone());
+                                children.push(child);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        children.sort_by_key(|child| (!child.needs_review(), !child.running(), Reverse(child.updated_at)));
+        children
+    }
+
+    pub(super) fn local_delegation_key(&self, saved: &ThreadKey, thread: &ThreadId) -> ThreadKey {
+        self.local_delegation_native_key(saved, thread)
+            .filter(|key| self.sidebar_session(key).is_some() || self.child_deleted(key))
+            .unwrap_or_else(|| saved.clone())
+    }
+
+    fn local_delegation_native_key(&self, saved: &ThreadKey, thread: &ThreadId) -> Option<ThreadKey> {
+        let (agent, _) = saved.0.split_once('/')?;
+        let native = self.live.thread_info(&thread.0).and_then(|info| info.native_session_id.as_deref())
+            .or_else(|| self.child_controls.delegation_native_ids.get(&thread.0).map(String::as_str))?;
+        Some(ThreadKey(format!("{agent}/{native}")))
+    }
+
+    pub(super) fn load_delegation_links(&mut self, links: Vec<hisyocode_core::agent::delegate::RemoteDelegation>, native_ids: BTreeMap<String, String>) {
+        self.remote_delegations = links;
+        self.child_controls.delegation_native_ids = native_ids;
+    }
+
+    pub(super) fn remember_live_delegation_ids(&mut self) {
+        for link in &self.remote_delegations {
+            for thread in [
+                link.parent_remote.is_none().then_some(&link.parent_thread),
+                link.child_remote.is_none().then_some(&link.child_thread),
+            ].into_iter().flatten() {
+                if let Some(native) = self.live.thread_info(&thread.0).and_then(|info| info.native_session_id.as_ref()) {
+                    self.child_controls.delegation_native_ids.insert(thread.0.clone(), native.clone());
+                }
+            }
+        }
+    }
+
+    fn cross_pc_parent_key(&self, target: &ChildTarget) -> Option<ThreadKey> {
+        self.remote_delegations.iter()
+            .find(|link| link.child_thread == target.thread && link.child_remote == target.remote_id)
+            .map(|link| if link.parent_remote.is_none() {
+                self.local_delegation_key(&link.parent_key, &link.parent_thread)
+            } else {
+                link.parent_key.clone()
+            })
+    }
+
+    fn child_deleted(&self, key: &ThreadKey) -> bool {
+        hisyocode_core::threads::is_deleted(self.sidebar.store.threads.get(key))
+    }
+
+    fn cross_pc_child<'a>(
+        &'a self,
+        link: &'a hisyocode_core::agent::delegate::RemoteDelegation,
+        remote: Option<&'a crate::remote::RemotePanel>,
+        key: ThreadKey,
+    ) -> Child<'a> {
+        let thread = &link.child_thread;
+        let local = link.child_remote.is_none();
+        let (session, info, live_status, pending) = if let Some(panel) = remote {
+            let info = panel.panel.thread_info(&thread.0);
+            (panel.session(thread), info, info.filter(|_| panel.connected()).map(|info| info.status), panel.panel.pending.as_slice())
+        } else if local {
+            let session = self.sidebar_session(&key);
+            let info = self.live.thread_info(&thread.0);
+            let status = self.live.supervisor_handle().and_then(|supervisor| supervisor.status(thread))
+                .or_else(|| info.map(|info| info.status));
+            (session, info, status, self.live.pending.as_slice())
+        } else {
+            (None, None, None, &[][..])
+        };
+        let target = ChildTarget {
+            remote_id: link.child_remote.clone(), key, thread: thread.clone(),
+        };
+        let approval_key = Self::child_approval_key(&target);
+        let approvals = pending.iter().filter_map(|(owner, request)| {
+            (owner == thread && !self.approval_hidden(&approval_key, &request.id)).then_some(request)
+        }).collect();
+        let status = if let Some(panel) = remote {
+            panel.thread_status(thread)
+        } else if let Some(session) = session {
+            self.local_row_status(session)
+        } else {
+            match live_status {
+                Some(SessionStatus::Running) => RowStatus::Running,
+                _ => RowStatus::Completed,
+            }
+        };
+        Child {
+            target, session, parent_thread: link.parent_thread.clone(),
+            title: session.map(|session| self.presented_title(session))
+                .or_else(|| info.and_then(|info| info.prompt_title.as_deref())).unwrap_or("子スレッド"),
+            provider: &link.provider.0, location_label: Some(&link.target_label), cross_pc: true,
+            status, live_status, updated_at: session.and_then(|session| session.updated_at).unwrap_or(link.created_at),
+            approvals,
+        }
+    }
+
+    fn same_pc_children<'a>(
+        &'a self,
+        parent: ThreadKey,
+        remote: Option<(&'a crate::remote::RemotePanel, &ThreadId)>,
+    ) -> Vec<Child<'a>> {
+        if let Some((remote, thread)) = remote {
             let native = remote.panel.threads.iter().find(|info| &info.thread_id == thread)
                 .and_then(|info| info.native_session_id.as_deref());
             let session = remote.session(thread);
@@ -218,6 +407,8 @@ impl RootView {
                             .or(info.prompt_title.as_deref())
                             .unwrap_or("子スレッド"),
                         provider: &info.provider.0,
+                        location_label: Some(&remote.remote.name),
+                        cross_pc: false,
                         status: remote.thread_status(&thread),
                         live_status: remote.connected().then_some(info.status),
                         updated_at: session
@@ -340,6 +531,8 @@ impl RootView {
                         parent_thread,
                         title: self.presented_title(session),
                         provider: active.agent.runtime_name(),
+                        location_label: None,
+                        cross_pc: false,
                         status: self.local_row_status(session),
                         live_status,
                         updated_at: active.updated_at.or(active.started_at).unwrap_or_default(),
@@ -353,15 +546,7 @@ impl RootView {
                     })
                 })
                 .collect()
-        };
-        children.sort_by_key(|child| {
-            (
-                !child.needs_review(),
-                !child.running(),
-                Reverse(child.updated_at),
-            )
-        });
-        children
+        }
     }
 
     fn has_local_child_link(&self, parent: &ThreadKey) -> bool {
@@ -501,7 +686,7 @@ impl RootView {
         let caps = if let Some(supervisor) = &supervisor {
             supervisor.thread_capabilities(thread)
         } else {
-            self.selected_remote().and_then(|(remote, _)| {
+            child.target.remote_id.as_ref().and_then(|id| self.remotes.iter().find(|panel| &panel.remote.id == id)).and_then(|remote| {
                 remote
                     .panel
                     .providers
@@ -548,7 +733,8 @@ impl RootView {
     ) -> Result<impl FnOnce(&[PromptPart]) -> Result<(), String> + use<>, String> {
         let client = self.child_client(&child.target)?;
         let thread = child.target.thread.clone();
-        let remote = self.selected_remote().map(|(remote, _)| remote.agent());
+        let remote = child.target.remote_id.as_ref().and_then(|id| self.remotes.iter().find(|panel| &panel.remote.id == id)).map(|panel| panel.agent());
+        let cross_pc = child.cross_pc;
         let live = child.live();
         let supervisor = client.supervisor_handle();
         let options = self.thread_turn_options(&child.target.key);
@@ -564,7 +750,7 @@ impl RootView {
             if let Some(remote) = remote {
                 return if steer {
                     remote.steer_child(&thread, parts)
-                } else if live {
+                } else if live && !cross_pc {
                     remote.send_prompt_with_options(&thread, parts, &options)
                 } else {
                     remote.resume_child_and_send(&thread, parts, &options)
@@ -575,6 +761,15 @@ impl RootView {
                 if steer && status.is_some_and(super::queue_thread_busy) {
                     return supervisor.steer_prompt(&thread, parts).map_err(|error| error.to_string());
                 }
+            }
+            if cross_pc {
+                let supervisor = supervisor.ok_or("この子スレッドは再開できません")?;
+                if status.is_none() {
+                    let (home, session, permission, _) = resume.ok_or("この子スレッドは再開できません")?;
+                    supervisor.resume_saved(&home, thread.clone(), &session, permission, &options)?;
+                }
+                return supervisor.send_prompt_resuming_delegated(&thread, parts, &options)
+                    .map_err(|error| error.to_string());
             }
             let thread = if status.is_some_and(|status| !status.is_exited()) {
                 thread
@@ -675,11 +870,11 @@ impl RootView {
 
         let send = self.child_prompt_sender(child, false)?;
         let requested_from = self.child_parent_key();
-        let (source, parent) = if let Some((remote, _)) = self.selected_remote() {
-            (Some(remote.thread_source(&child.target.thread)), remote.key(&child.parent_thread))
-        } else {
-            (None, requested_from.clone().unwrap_or_else(|| key.clone()))
-        };
+        let remote = child.target.remote_id.as_ref().and_then(|id| self.remotes.iter().find(|panel| &panel.remote.id == id));
+        let source = remote.map(|panel| panel.thread_source(&child.target.thread));
+        let parent = self.cross_pc_parent_key(&child.target)
+            .or_else(|| remote.map(|panel| panel.key(&child.parent_thread)))
+            .or_else(|| requested_from.clone()).unwrap_or_else(|| key.clone());
         let parts = LivePanel::prompt_parts(&item.text, &item.images);
         self.queue.resume(key);
         match ThreadJob::spawn("queue.resumeChild", move || {
@@ -763,10 +958,13 @@ impl RootView {
                 let client = remote.agent();
                 let thread = info.thread_id.clone();
                 let source = remote.thread_source(&thread);
-                let parent = info.parent.as_ref().map_or_else(|| key.clone(), |parent| {
-                    let resolved = remote.panel.thread_info(&parent.0).map_or(parent, |info| &info.thread_id);
-                    remote.key(resolved)
-                });
+                let parent = self.cross_pc_parent_key(&ChildTarget {
+                    remote_id: Some(remote.remote.id.clone()), key: key.clone(), thread: thread.clone(),
+                })
+                    .or_else(|| info.parent.as_ref().map(|parent| {
+                        let resolved = remote.panel.thread_info(&parent.0).map_or(parent, |info| &info.thread_id);
+                        remote.key(resolved)
+                    })).unwrap_or_else(|| key.clone());
                 let options = self.thread_turn_options(&key);
                 let parts = LivePanel::prompt_parts(&item.text, &item.images);
                 match super::refresh::ThreadJob::spawn("queue.remoteChild", move || {
@@ -785,20 +983,74 @@ impl RootView {
         false
     }
 
+    pub(super) fn stop_launched_child(&mut self, remote: Option<String>, thread: ThreadId, parent: ThreadKey) {
+        if let Some(id) = remote {
+            let key = (id.clone(), thread.0.clone());
+            if !self.child_controls.pending_remote_stops.contains_key(&key) {
+                if let Some(panel) = self.remotes.iter().find(|panel| panel.remote.id == id && panel.connected()) {
+                    if let Ok(job) = remote_stop_job(panel.agent(), thread) {
+                        self.child_controls.pending_remote_stops.insert(key, PendingRemoteStop {
+                            parent, job: Some(job), last_attempt: Some(panel.sidebar_revision),
+                        });
+                        return;
+                    }
+                }
+                self.child_controls.pending_remote_stops.insert(key, PendingRemoteStop { parent, job: None, last_attempt: None });
+            }
+        } else {
+            let client = self.live.client();
+            if let Err(error) = self.start_thread_control(thread.0.clone(), thread, client, true, Some(parent.clone())) {
+                let _ = self.thread_failed(Some(parent), error);
+            }
+        }
+    }
+
     fn stop_child(&mut self, target: &ChildTarget) -> Result<(), String> {
-        let parent = self
-            .child_parent_key()
-            .ok_or("子スレッドが見つかりません")?;
+        let parent = self.child_parent_key().ok_or("子スレッドが見つかりません")?;
+        let resolved_key = if target.remote_id.is_none() { target.key.clone() } else { Self::child_approval_key(target) };
+        for key in [target.key.clone(), resolved_key] {
+            let revision = self.delegation_stop_revisions.entry(key.clone()).or_default();
+            *revision = revision.wrapping_add(1);
+            if let Some(jobs) = self.delegation_cancellations.get(&key) {
+                for cancellation in jobs { cancellation.store(true, std::sync::atomic::Ordering::Release); }
+            }
+        }
+        let _ = self.suppress_delegation_replies(&BTreeSet::from([(
+            target.remote_id.clone(), target.thread.0.clone(),
+        )]));
+        if let Some(id) = &target.remote_id {
+            let panel = self.remotes.iter().find(|panel| panel.remote.id == *id && panel.connected())
+                .ok_or("子スレッドの PC に接続できませんでした")?;
+            let key = (id.clone(), target.thread.0.clone());
+            if !self.child_controls.pending_remote_stops.contains_key(&key) {
+                let job = remote_stop_job(panel.agent(), target.thread.clone())?;
+                self.child_controls.pending_remote_stops.insert(key, PendingRemoteStop {
+                    parent,
+                    job: Some(job),
+                    last_attempt: Some(panel.sidebar_revision),
+                });
+            }
+            return Ok(());
+        }
         let client = self.child_client(target)?;
         let thread = target.thread.clone();
         let key = Self::child_approval_key(target).0;
         self.start_thread_control(key, thread, client, true, Some(parent))
     }
 
+    fn child_stop_deferred(&self, child: &Child<'_>) -> bool {
+        child.target.remote_id.as_ref().is_some_and(|id| {
+            self.remotes.iter().find(|panel| panel.remote.id == *id).is_some_and(|panel| {
+                !panel.connected() && !panel.panel.thread_info(&child.target.thread.0)
+                    .is_some_and(|info| info.status.is_exited())
+            })
+        })
+    }
+
     fn live_child_targets(&self) -> Vec<ChildTarget> {
         self.children()
             .into_iter()
-            .filter(|child| child.live())
+            .filter(|child| child.live() || self.child_stop_deferred(child))
             .map(|child| child.target)
             .collect()
     }
@@ -812,24 +1064,165 @@ impl RootView {
     }
 
     fn stop_child_group(&mut self, children: Vec<ChildTarget>) -> Result<(), String> {
-        let failures: Vec<_> = children
-            .iter()
-            .filter_map(|target| self.stop_child(target).err())
-            .collect();
-        if failures.is_empty() {
-            Ok(())
-        } else {
-            Err(failures.join("\n"))
+        let parent = self.child_parent_key().ok_or("子スレッドが見つかりません")?;
+        let targets: BTreeSet<_> = children.iter().map(|target| (target.remote_id.clone(), target.thread.0.clone())).collect();
+        let _ = self.suppress_delegation_replies(&targets);
+        for target in &children {
+            let key = if target.remote_id.is_none() { target.key.clone() } else { Self::child_approval_key(target) };
+            let revision = self.delegation_stop_revisions.entry(key.clone()).or_default();
+            *revision = revision.wrapping_add(1);
+            if let Some(jobs) = self.delegation_cancellations.get(&key) {
+                for cancellation in jobs { cancellation.store(true, std::sync::atomic::Ordering::Release); }
+            }
         }
+        let mut failures = Vec::new();
+        let mut deferred = false;
+        for target in children {
+            if let Some(id) = &target.remote_id {
+                if self.remotes.iter().any(|panel| panel.remote.id == *id && !panel.connected()) {
+                    self.child_controls.pending_remote_stops.entry((id.clone(), target.thread.0))
+                        .or_insert_with(|| PendingRemoteStop { parent: parent.clone(), job: None, last_attempt: None });
+                    deferred = true;
+                    continue;
+                }
+            }
+            if let Err(error) = self.stop_child(&target) {
+                failures.push(error);
+            }
+        }
+        if deferred {
+            failures.insert(0, CHILD_STOP_DEFERRED.into());
+            return self.thread_failed(Some(parent), failures.join("\n"));
+        }
+        if failures.is_empty() { Ok(()) } else { Err(failures.join("\n")) }
+    }
+
+    #[cfg(test)]
+    pub(super) fn pending_remote_stop_ids(&self) -> BTreeSet<(String, String)> {
+        self.child_controls.pending_remote_stops.keys().cloned().collect()
+    }
+
+    pub(super) fn remote_stop_connection_changed(&mut self, id: &str) {
+        for ((remote, _), pending) in &mut self.child_controls.pending_remote_stops {
+            if remote == id {
+                pending.last_attempt = None;
+            }
+        }
+    }
+
+    pub(super) fn clear_pending_stops_for_removed_remotes(&mut self) {
+        let mut parents = BTreeSet::new();
+        self.child_controls.pending_remote_stops.retain(|(id, _), pending| {
+            let exists = self.remotes.iter().any(|panel| &panel.remote.id == id);
+            if !exists {
+                parents.insert(pending.parent.clone());
+            }
+            exists
+        });
+        self.clear_deferred_stop_notices(parents);
+    }
+
+    fn clear_deferred_stop_notices(&mut self, parents: BTreeSet<ThreadKey>) {
+        for parent in parents {
+            if self.thread_errors.get(&parent).is_some_and(|error| error == CHILD_STOP_DEFERRED)
+                && self.child_controls.pending_remote_stops.values().all(|pending| pending.parent != parent)
+            {
+                self.thread_errors.remove(&parent);
+            }
+        }
+    }
+
+    pub(super) fn drive_pending_remote_stops(&mut self) -> bool {
+        let mut completed = BTreeSet::new();
+        let mut failures = Vec::new();
+        let mut deferred = BTreeSet::new();
+        self.child_controls.pending_remote_stops.retain(|(id, thread), pending| {
+            let panel = self.remotes.iter().find(|panel| panel.remote.id == *id && panel.connected() && panel.has_history);
+            if let Some(job) = &pending.job {
+                match job.poll() {
+                    None => return true,
+                    Some(Ok(true)) => {
+                        completed.insert(pending.parent.clone());
+                        return false;
+                    }
+                    Some(Err(error)) => {
+                        failures.push((pending.parent.clone(), error));
+                        return false;
+                    }
+                    Some(Ok(false)) => {
+                        pending.job = None;
+                        deferred.insert(pending.parent.clone());
+                    }
+                }
+            }
+            let Some(panel) = panel else { return true };
+            if pending.last_attempt == Some(panel.sidebar_revision) {
+                return true;
+            }
+            let id = ThreadId(thread.clone());
+            if panel.panel.threads.iter().all(|info| info.thread_id != id || info.status.is_exited()) {
+                completed.insert(pending.parent.clone());
+                return false;
+            }
+            match remote_stop_job(panel.agent(), id) {
+                Ok(job) => {
+                    pending.last_attempt = Some(panel.sidebar_revision);
+                    pending.job = Some(job);
+                }
+
+                Err(error) => {
+                    failures.push((pending.parent.clone(), error));
+                    return false;
+                }
+            }
+            true
+        });
+        let changed = !completed.is_empty() || !failures.is_empty() || !deferred.is_empty();
+        for parent in deferred {
+            let _ = self.thread_failed(Some(parent), CHILD_STOP_DEFERRED.into());
+        }
+        self.clear_deferred_stop_notices(completed);
+        for (parent, error) in failures {
+            let _ = self.thread_failed(Some(parent), format!("子スレッドを停止できませんでした（{error}）"));
+        }
+        changed
     }
 
     pub(super) fn control_thread_with_children(&mut self, stop: bool) -> Result<(), String> {
         if !stop {
             return self.control_thread_only(false);
         }
+        let child_list = self.children();
+        let mut targets: BTreeSet<_> = child_list.iter()
+            .map(|child| (child.target.remote_id.clone(), child.target.thread.0.clone())).collect();
+        if let Some((remote, thread)) = self.selected_remote() {
+            targets.insert((Some(remote.remote.id.clone()), thread.0.clone()));
+        } else if let Some((thread, _)) = self.local_thread_state(self.list.selected_session()) {
+            targets.insert((None, thread.0));
+        }
+        if let Some(parent) = self.child_parent_key() {
+            let stopped_keys = std::iter::once(parent.clone())
+                .chain(child_list.iter().map(|child| child.target.key.clone()))
+                .chain(self.child_controls.pending_remote_stops.iter().filter(|(_, pending)| pending.parent == parent).map(|((remote, thread), _)| {
+                    ThreadKey(format!("@{remote}:{thread}"))
+                })).collect::<BTreeSet<_>>();
+            for key in stopped_keys {
+                let revision = self.delegation_stop_revisions.entry(key.clone()).or_default();
+                *revision = revision.wrapping_add(1);
+                if let Some(jobs) = self.delegation_cancellations.get(&key) {
+                    for cancellation in jobs { cancellation.store(true, std::sync::atomic::Ordering::Release); }
+                }
+            }
+        }
+        if let Some(parent) = self.child_parent_key() {
+            targets.extend(self.child_controls.pending_remote_stops.iter()
+                .filter(|(_, pending)| pending.parent == parent)
+                .map(|((remote, thread), _)| (Some(remote.clone()), thread.clone())));
+        }
+        let suppressed = self.suppress_delegation_replies(&targets);
         let children = self.live_child_targets();
         if children.is_empty() {
-            return self.control_thread_only(true);
+            return self.control_thread_only(true).and(suppressed);
         }
         let parent_live = if let Some((remote, parent)) = self.selected_remote() {
             remote
@@ -846,7 +1239,7 @@ impl RootView {
         } else {
             Ok(())
         };
-        self.stop_child_group(children).and(parent_result)
+        self.stop_child_group(children).and(parent_result).and(suppressed)
     }
 
     fn displayed_child_approval<'a, 'b>(
@@ -1173,7 +1566,7 @@ impl RootView {
                                 .child(summary),
                         )
                         .when(
-                            running > 0 || review > 0 || children.iter().any(Child::live),
+                            running > 0 || review > 0 || children.iter().any(|child| child.live() || self.child_stop_deferred(child)),
                             |row| {
                                 row.child(
                                     child_button(
@@ -1280,7 +1673,8 @@ impl RootView {
                         div()
                             .text_size(theme::TEXT_XS)
                             .text_color(rgb(theme.fg[1]))
-                            .child(provider_label(child.provider).to_owned()),
+                            .child(child.location_label.map_or_else(|| provider_label(child.provider).to_owned(),
+                                |pc| format!("{pc} · {}", provider_label(child.provider)))),
                     )
                     .child(
                         div()
@@ -1710,6 +2104,62 @@ mod tests {
         time::Duration,
     };
 
+    #[gpui::test]
+    fn delegate_restarted_local_child_resolves_native_key(cx: &mut gpui::TestAppContext) {
+        use hisyocode_core::{agent::{delegate::{RemoteDelegation, save_remote_delegation}, ProviderId}, links::Remote};
+
+        let home = tempfile::tempdir().unwrap();
+        let thread = ThreadId("h-0000000000000045".into());
+        let native = ThreadKey("codex/native-child".into());
+        let parent = ThreadKey("@peer:parent".into());
+        let grandchild = ThreadKey("@peer:grandchild".into());
+        event_replay::save_meta(home.path(), &event_replay::ThreadMeta {
+            side_session: false, account_profile: None, thread_id: thread.0.clone(), agent: "codex".into(),
+            cwd: None, location: None, title: None, native_session_id: Some("native-child".into()),
+            model: None, parent: None,
+        }).unwrap();
+        let child_link = RemoteDelegation {
+            parent_key: parent, parent_remote: Some("peer".into()), parent_thread: ThreadId("parent".into()),
+            child_key: ThreadKey(format!("codex/{}", thread.0)), child_remote: None, child_thread: thread.clone(),
+            target_label: "手元".into(), provider: ProviderId("codex".into()), model: None,
+            cwd: home.path().to_path_buf(), branch: None, created_at: 0, delivered: true,
+        };
+        let grandchild_link = RemoteDelegation {
+            parent_key: child_link.child_key.clone(), parent_remote: None, parent_thread: thread.clone(),
+            child_key: grandchild.clone(), child_remote: Some("peer".into()), child_thread: ThreadId("grandchild".into()),
+            ..child_link.clone()
+        };
+        save_remote_delegation(home.path(), child_link, &BTreeSet::new()).unwrap();
+        let links = save_remote_delegation(home.path(), grandchild_link, &BTreeSet::new()).unwrap();
+        let ids = saved_delegation_native_ids(home.path(), &links);
+        // Reload the same cache used at startup, then remove the source to catch disk reads in rendering.
+        std::fs::remove_file(event_replay::meta_path(home.path(), &thread.0).unwrap()).unwrap();
+        let entity = cx.new(|_| {
+            let mut root = RootView::with_sessions(vec![session("native-child", "子", TurnStatus::Completed)]);
+            root.term_base = Some(home.path().to_path_buf());
+            root.set_remotes(vec![Remote { id: "peer".into(), name: "PC".into(), origin: "http://127.0.0.1".into(), token: "test".into() }]);
+            root.remote_selected = Some(("peer".into(), ThreadId("parent".into())));
+            root.load_delegation_links(links, ids);
+            root
+        });
+        entity.update(cx, |root, cx| {
+            assert!(root.live.thread_info(&thread.0).is_none());
+            let children = root.children();
+            let child = children.iter().find(|child| child.target.key == native).unwrap();
+            assert_eq!(child.session.unwrap().id.0, "native-child");
+            assert!(children.iter().any(|child| child.target.key == grandchild));
+            assert!(root.render_child_controls_bar(px(300.), cx).is_some());
+            let target = child.target.clone();
+            root.open_child(&target);
+            assert_eq!(root.displayed_key(), Some(native.clone()));
+            assert!(root.children().iter().any(|child| child.target.key == grandchild));
+            root.remote_selected = Some(("peer".into(), ThreadId("parent".into())));
+            root.sidebar.store.delete(native, 1);
+            assert!(root.children().is_empty());
+            assert!(root.render_child_controls_bar(px(300.), cx).is_none());
+        });
+    }
+
     fn fixture(
         script: FakeScript,
         parents: &[Option<usize>],
@@ -1770,6 +2220,73 @@ mod tests {
         root.live = live;
         root.select_key(&key);
         (root, ids, received)
+    }
+
+    #[test]
+    fn child_controls_follow_cross_pc_links_and_remote_grandchildren() {
+        use hisyocode_core::agent::{ProviderId, delegate::RemoteDelegation};
+        let (mut root, ids, _) = fixture(FakeScript::new("local-native"), &[None, None]);
+        let (remote_fixture, remote_ids, _) = fixture(FakeScript::new("remote-native"), &[None, Some(0), None]);
+        root.set_remotes(vec![hisyocode_core::links::Remote {
+            id: "peer".into(), name: "Peer".into(), origin: "http://127.0.0.1:1".into(), token: "test".into(),
+        }]);
+        root.remotes[0].state = crate::remote::RemoteState::Connected;
+        root.remotes[0].panel.threads = remote_fixture.live.threads.clone();
+        let parent = root.displayed_key().unwrap();
+        let child = root.remotes[0].key(&remote_ids[0]);
+        let grandchild = root.remotes[0].key(&remote_ids[1]);
+        let old_local_child = ThreadKey::of(&root.list.sessions[1]);
+        let native = "native-local-child";
+        root.list.sessions[1].id.0 = native.into();
+        root.live.threads.iter_mut().find(|info| info.thread_id == ids[1]).unwrap().native_session_id = Some(native.into());
+        let local_child = ThreadKey::of(&root.list.sessions[1]);
+        let local_grandchild = root.remotes[0].key(&remote_ids[2]);
+        root.remote_delegations = vec![
+            RemoteDelegation {
+                parent_key: parent.clone(), parent_remote: None, parent_thread: ids[0].clone(),
+                child_key: child.clone(), child_remote: Some("peer".into()), child_thread: remote_ids[0].clone(),
+                target_label: "Peer".into(), provider: ProviderId("fake".into()), model: None,
+                cwd: std::env::temp_dir(), branch: None, created_at: 10, delivered: false,
+            },
+            RemoteDelegation {
+                parent_key: grandchild.clone(), parent_remote: Some("peer".into()), parent_thread: remote_ids[1].clone(),
+                child_key: old_local_child.clone(), child_remote: None, child_thread: ids[1].clone(),
+                target_label: "この PC".into(), provider: ProviderId("fake".into()), model: None,
+                cwd: std::env::temp_dir(), branch: None, created_at: 11, delivered: false,
+            },
+            RemoteDelegation {
+                parent_key: old_local_child.clone(), parent_remote: None, parent_thread: ids[1].clone(),
+                child_key: local_grandchild.clone(), child_remote: Some("peer".into()), child_thread: remote_ids[2].clone(),
+                target_label: "Peer".into(), provider: ProviderId("fake".into()), model: None,
+                cwd: std::env::temp_dir(), branch: None, created_at: 12, delivered: false,
+            },
+        ];
+        let displayed = root.children();
+        assert_eq!(displayed.len(), 4);
+        assert!(displayed.iter().any(|entry| entry.target.key == child && entry.location_label == Some("Peer")));
+        assert_eq!(
+            root.live_child_targets().into_iter().map(|target| target.key).collect::<BTreeSet<_>>(),
+            BTreeSet::from([child, grandchild.clone(), local_child.clone(), local_grandchild.clone()]),
+        );
+
+        root.select_remote("peer".into(), remote_ids[1].clone());
+        let targets = root.live_child_targets();
+        assert_eq!(targets.len(), 2);
+        let target = targets.iter().find(|target| target.remote_id.is_none()).unwrap();
+        assert_eq!(target.key, local_child);
+        assert_eq!(target.thread, ids[1]);
+        assert!(root.children().iter().any(|child| child.target.key == local_child && child.session.is_some()));
+        root.open_child(target);
+        assert_eq!(root.displayed_key(), Some(local_child.clone()));
+        assert!(root.children().iter().any(|child| child.target.key == local_grandchild));
+
+        root.select_remote("peer".into(), remote_ids[1].clone());
+        for deleted in [local_child, old_local_child] {
+            root.sidebar.store.threads.entry(deleted.clone()).or_default().placement =
+                hisyocode_core::threads::Placement::Deleted { at: 12 };
+            assert!(root.children().is_empty());
+            root.sidebar.store.threads.remove(&deleted);
+        }
     }
 
     fn wait_for(
@@ -2598,6 +3115,7 @@ mod tests {
 
     #[test]
     fn stop_one_or_all_descendants_without_stopping_parent() {
+        use hisyocode_core::agent::{ProviderId, delegate::RemoteDelegation};
         let (mut root, ids, events) = fixture(
             FakeScript::new("stop-child-native"),
             &[None, Some(0), Some(0), Some(1)],
@@ -2610,7 +3128,18 @@ mod tests {
             .unwrap()
             .target;
         let supervisor = root.live.supervisor_handle().unwrap();
+        let grandchild_link = RemoteDelegation {
+            parent_key: ThreadKey(format!("codex/{}", ids[2].0)), parent_remote: None,
+            parent_thread: ids[2].clone(), child_key: ThreadKey("codex/grandchild".into()),
+            child_remote: None, child_thread: ThreadId("grandchild".into()), target_label: "手元".into(),
+            provider: ProviderId("codex".into()), model: None, cwd: std::env::current_dir().unwrap(),
+            branch: None, created_at: 0, delivered: false,
+        };
+        root.remote_delegations.push(grandchild_link.clone());
         root.stop_child(&target).unwrap();
+        assert!(root.remote_delegations[0].delivered);
+        root.drive_delegation_watches();
+        assert!(root.remote_delegations[0].delivered);
         wait_for(&events, &ids[2], |event| {
             matches!(event, AgentEvent::Exited { .. })
         });
@@ -2654,6 +3183,22 @@ mod tests {
             }));
             assert_eq!(root.displayed_key(), parent);
         }
+    }
+
+    #[test]
+    fn stopping_parent_does_not_advance_another_parents_pending_child_revision() {
+        let (mut root, ids, _) = fixture(FakeScript::new("local-native"), &[None, None]);
+        let parent = root.displayed_key().unwrap();
+        let other = ThreadKey::of(&root.list.sessions[1]);
+        root.child_controls.pending_remote_stops.insert(
+            ("peer-q".into(), "child-q".into()),
+            PendingRemoteStop { parent: other, job: None, last_attempt: None },
+        );
+        root.control_thread_with_children(true).unwrap();
+        assert_eq!(root.delegation_stop_revisions.get(&ThreadKey("@peer-q:child-q".into())), None);
+        assert!(root.delegation_stop_revisions[&parent] > 0);
+        assert!(!root.child_controls.pending_remote_stops.is_empty());
+        assert_eq!(ids.len(), 2);
     }
 
     #[test]

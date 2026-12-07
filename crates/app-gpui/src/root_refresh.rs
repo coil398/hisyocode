@@ -135,7 +135,7 @@ impl<T: Send + 'static> ThreadJob<T> {
         Ok(Self(result))
     }
 
-    fn poll(&self) -> Option<Result<T, String>> {
+    pub(super) fn poll(&self) -> Option<Result<T, String>> {
         match self.0.try_recv() {
             Ok(result) => Some(result),
             Err(mpsc::TryRecvError::Empty) => None,

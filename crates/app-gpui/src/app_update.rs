@@ -108,6 +108,7 @@ impl RootView {
         }
         panel.updating = Some(Instant::now());
         let agent = panel.agent();
+        self.cancel_watches_for_remote(&remote_id);
         cx.spawn(async move |this, cx| {
             let result = cx.background_executor().spawn(async move { agent.app_update() }).await;
             let _ = this.update(cx, |root, cx| {

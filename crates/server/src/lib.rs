@@ -65,6 +65,8 @@ pub(crate) const RPC_METHODS: &[&str] = &[
     "agent.models",
     "agent.locations",
     "agent.start",
+    "agent.startRemoteChild",
+    "agent.resumeThread",
     "agent.delegate",
     "agent.resume",
     "agent.send",
@@ -86,6 +88,7 @@ pub(crate) const RPC_METHODS: &[&str] = &[
     "agent.list",
     "agent.usage",
     "agent.eventsBatch",
+    "agent.firstReply",
     "agent.sessionHooks",
     "agent.sessionMcp",
     "agent.sessionPrompts",
@@ -182,6 +185,8 @@ impl<B: Backend> Loopback<B> {
             | "agent.projectFiles"
             | "agent.projectFile"
             | "agent.start"
+            | "agent.startRemoteChild"
+            | "agent.resumeThread"
             | "agent.delegate"
             | "agent.resume"
             | "agent.send"
@@ -202,7 +207,8 @@ impl<B: Backend> Loopback<B> {
             | "agent.interrupt"
             | "agent.list"
             | "agent.usage"
-            | "agent.eventsBatch" => {
+            | "agent.eventsBatch"
+            | "agent.firstReply" => {
                 crate::agent_rpc::dispatch(self.backend.supervisor(), id, &method, body)
             }
             "agent.sessionHooks" | "agent.sessionMcp" | "agent.sessionPrompts" | "agent.agyWorker" | "agent.projectPorts" => {
@@ -1060,6 +1066,8 @@ mod tests {
                 "agent.models",
                 "agent.locations",
                 "agent.start",
+                "agent.startRemoteChild",
+                "agent.resumeThread",
                 "agent.delegate",
                 "agent.resume",
                 "agent.send",
@@ -1081,6 +1089,7 @@ mod tests {
                 "agent.list",
                 "agent.usage",
                 "agent.eventsBatch",
+                "agent.firstReply",
                 "agent.sessionHooks",
                 "agent.sessionMcp",
                 "agent.sessionPrompts",

@@ -514,7 +514,18 @@ where
         return;
     }
     let phone_token = phone_token.into_inner();
+    let (delegate_done, delegate_results) = mpsc::channel();
+    let mut pending_delegates = 0;
     loop {
+        while let Ok(response) = delegate_results.try_recv() {
+            pending_delegates -= 1;
+            if !send_response(&mut socket, &response) {
+                return;
+            }
+            if pending_delegates == 0 {
+                let _ = socket.get_ref().inner.set_read_timeout(Some(IO_TIMEOUT));
+            }
+        }
         if stop.load(Ordering::Relaxed) {
             break;
         }
@@ -523,7 +534,29 @@ where
                 let scope = token_scope.borrow().unwrap_or(TokenScope::Read);
                 let response = match &phone_token {
                     Some((token, kind)) => phone_response(&shared, token, text.as_bytes(), *kind, false),
-                    None => on_text(text.as_str(), &shared, scope),
+                    None => {
+                        let request = serde_json::from_str::<RpcRequest>(text.as_str());
+                        match request {
+                            Ok(request) if request.method == "agent.delegate" && scope.allows_write() => {
+                                let done = delegate_done.clone();
+                                let supervisor = shared.supervisor.as_ref().map(|supervisor| supervisor.handle());
+                                let id = request.id.clone();
+                                match thread::Builder::new().name("agent.delegate".into()).spawn(move || {
+                                    let response = delegate_rpc(supervisor.as_ref(), request);
+                                    let _ = done.send(response);
+                                }) {
+                                    Ok(_) => {
+                                        pending_delegates += 1;
+                                        let _ = socket.get_ref().inner.set_read_timeout(Some(Duration::from_millis(50)));
+                                        continue;
+                                    }
+                                    Err(error) => crate::fail(id, error.to_string()),
+                                }
+                            }
+                            Ok(request) => on_request(request, &shared, scope),
+                            Err(_) => crate::invalid_request(),
+                        }
+                    }
                 };
                 if !send_response(&mut socket, &response) || response.error.as_deref() == Some(UNAUTHORIZED) {
                     break;
@@ -1052,6 +1085,8 @@ fn handle_http_rpc<I, B: Backend + 'static>(
         }
     } else if request.method == "app.update" {
         crate::app_update(request.id)
+    } else if request.method == "agent.delegate" {
+        delegate_rpc(shared.supervisor.as_ref(), request)
     } else if request.method == "agent.projectGit" {
         crate::agent_rpc::linked_git(shared.supervisor.as_ref(), request)
     } else {
@@ -1166,6 +1201,8 @@ fn write_method(method: &str) -> bool {
             | "threads.autoSettle"
             | "threads.undo"
             | "agent.start"
+            | "agent.startRemoteChild"
+            | "agent.resumeThread"
             | "agent.delegate"
             | "agent.resume"
             | "agent.send"
@@ -1202,15 +1239,11 @@ fn write_method(method: &str) -> bool {
     ) || crate::phone_rpc::PHONE_WRITES.contains(&method)
 }
 
-fn on_text<I, B: Backend + 'static>(
-    text: &str,
+fn on_request<I, B: Backend + 'static>(
+    request: RpcRequest,
     shared: &Shared<I, B>,
     scope: TokenScope,
 ) -> RpcResponse {
-    let request = match serde_json::from_str::<RpcRequest>(text) {
-        Ok(request) => request,
-        Err(_) => return crate::invalid_request(),
-    };
     if write_method(&request.method) && !scope.allows_write() {
         return RpcResponse {
             id: request.id,
@@ -1222,6 +1255,10 @@ fn on_text<I, B: Backend + 'static>(
         return crate::app_update(request.id);
     }
     call_loopback(shared, request)
+}
+
+fn delegate_rpc(supervisor: Option<&hisyocode_core::agent::Supervisor>, request: RpcRequest) -> RpcResponse {
+    crate::agent_rpc::dispatch(supervisor, request.id, &request.method, request.body)
 }
 
 fn call_loopback<I, B: Backend + 'static>(shared: &Shared<I, B>, request: RpcRequest) -> RpcResponse {
@@ -1590,6 +1627,25 @@ mod tests {
         assert_eq!(refused.id, "send-1");
         assert_eq!(refused.body, None);
         assert_eq!(refused.error.as_deref(), Some("read only"));
+    }
+
+    #[test]
+    fn agent_first_reply_accepts_read_scope() {
+        use hisyocode_core::agent::{AgentEvent, Supervisor, ThreadEvent, ThreadId, TurnOutcome, delegate::FirstReplyResult};
+        let _isolation = crate::backend::IsolatedHome::new();
+        let thread = ThreadId("h-0000000000000045".into());
+        hisyocode_core::events::append(&hisyocode_core::sys::home_dir(), &ThreadEvent {
+            thread_id: thread.clone(), seq: 1, at_ms: 0,
+            event: AgentEvent::TurnCompleted { turn_id: "first".into(), outcome: TurnOutcome::Interrupted },
+        }).unwrap();
+        let (server, _) = started_with(MemoryBackend::with_supervisor(Supervisor::new(Vec::new())));
+        let ticket = read_ticket_for(&server);
+        let mut socket = dial(server.local_addr().port(), "/", Some(bearer_header(&ticket))).unwrap();
+        send_text(&mut socket, &frame("first", "agent.firstReply", serde_json::json!({"threadId": thread})));
+        let response = read_response(&mut socket);
+        assert_eq!(response.id, "first");
+        assert_eq!(response.error, None);
+        assert_eq!(serde_json::from_value::<FirstReplyResult>(response.body.unwrap()).unwrap(), FirstReplyResult::Interrupted);
     }
 
     #[test]
@@ -3148,6 +3204,67 @@ mod tests {
         assert!(address_allowed(SocketAddr::from(([100, 127, 255, 254], 17475))));
         assert!(!address_allowed(SocketAddr::from(([100, 63, 0, 1], 17475))));
         assert!(!address_allowed(SocketAddr::from(([100, 128, 0, 1], 17475))));
+    }
+
+    #[test]
+    fn agent_delegate_runs_outside_rpc_worker_and_does_not_block_the_socket() {
+        use hisyocode_core::agent::{Adapter, AgentError, AgentEvent, Availability, Capabilities, FakeAdapter, FakeScript, Live, ProviderId, StartParams, Supervisor};
+        use serde_json::json;
+
+        struct GatedStart {
+            fake: FakeAdapter,
+            starting: mpsc::Sender<()>,
+            proceed: Mutex<mpsc::Receiver<()>>,
+        }
+
+        impl Adapter for GatedStart {
+            fn id(&self) -> ProviderId { self.fake.id() }
+            fn capabilities(&self) -> Capabilities { self.fake.capabilities() }
+            fn probe(&self) -> Availability { self.fake.probe() }
+            fn start(&self, params: StartParams, events: mpsc::Sender<AgentEvent>) -> Result<Box<dyn Live>, AgentError> {
+                if params.initial_prompt.is_some() {
+                    self.starting.send(()).unwrap();
+                    lock(&self.proceed).recv_timeout(Duration::from_secs(8)).unwrap();
+                }
+                self.fake.start(params, events)
+            }
+        }
+
+        let _home = crate::backend::IsolatedHome::new();
+        let (starting, child_entered) = mpsc::channel();
+        let (proceed, resume) = mpsc::channel();
+        let sup = Supervisor::new(vec![Arc::new(GatedStart {
+            fake: FakeAdapter::new(FakeScript::new("fake-native")), starting, proceed: Mutex::new(resume),
+        })]);
+        let parent = sup.start(&ProviderId("fake".into()), StartParams {
+            cwd: hisyocode_core::sys::home_dir(), location: Default::default(), account_profile: None,
+            side_session: false, additional_folders: Vec::new(), initial_prompt: None, model: None,
+            permission_mode: hisyocode_core::session::PermissionMode::Supervised, resume_native_id: None, fork_from_native_id: None,
+            service_tier: None, effort: None,
+        }).unwrap();
+        let (server, _) = started_with(MemoryBackend::with_supervisor(sup.handle()));
+        let code = server.issue_code(Duration::from_secs(120));
+        let ticket = server.redeem(&code).unwrap();
+        let port = server.local_addr().port();
+        let mut socket = dial(port, "/", Some(bearer_header(&ticket))).unwrap();
+        let request = |id, method, body| Message::text(json!({"id":id, "method":method, "body":body}).to_string());
+        socket.send(request("delegate", "agent.delegate", json!({
+            "parentThreadId": parent, "provider": "fake", "task": "delayed"
+        }))).unwrap();
+        child_entered.recv_timeout(Duration::from_secs(2)).unwrap();
+        socket.send(request("list", "agent.list", json!({}))).unwrap();
+        let listed = read_response(&mut socket);
+        assert_eq!(listed.id, "list");
+        assert_eq!(listed.body.unwrap().as_array().unwrap().len(), 1);
+
+        socket.send(request("stop", "agent.stop", json!({"threadId": parent}))).unwrap();
+        let stopped = read_response(&mut socket);
+        assert_eq!(stopped.id, "stop");
+        assert_eq!(stopped.error, None);
+        proceed.send(()).unwrap();
+        let delegated = read_response(&mut socket);
+        assert_eq!(delegated.id, "delegate");
+        assert!(delegated.error.is_none(), "{:?}", delegated.error);
     }
 
     #[test]

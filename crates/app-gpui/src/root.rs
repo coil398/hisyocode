@@ -354,6 +354,8 @@ mod right_panel;
 mod fanout_ui;
 #[path = "child_controls_ui.rs"]
 mod child_controls_ui;
+#[path = "delegate_ui.rs"]
+mod delegate_ui;
 #[path = "transfer_ui.rs"]
 mod transfer_ui;
 #[path = "plan_panel.rs"]
@@ -647,6 +649,11 @@ pub struct RootView {
     provider_switch: provider_switch_ui::ProviderSwitchUi,
     fork_dialog: Option<ForkDialog>,
     transfer_dialog: Option<transfer_ui::TransferDialog>,
+    delegate_dialog: Option<delegate_ui::DelegateDialog>,
+    remote_delegations: Vec<delegate::RemoteDelegation>,
+    delegation_watches: BTreeMap<ThreadKey, delegate_ui::DelegationWatch>,
+    delegation_stop_revisions: BTreeMap<ThreadKey, u64>,
+    delegation_cancellations: BTreeMap<ThreadKey, Vec<Arc<std::sync::atomic::AtomicBool>>>,
     fork_dialog_thread: Option<ThreadKey>,
     rollback_dialog: Option<RollbackDialog>,
     rollback_dialog_thread: Option<ThreadKey>,
@@ -1100,6 +1107,11 @@ impl RootView {
             provider_switch: Default::default(),
             fork_dialog: None,
             transfer_dialog: None,
+            delegate_dialog: None,
+            remote_delegations: Vec::new(),
+            delegation_watches: BTreeMap::new(),
+            delegation_stop_revisions: BTreeMap::new(),
+            delegation_cancellations: BTreeMap::new(),
             fork_dialog_thread: None,
             rollback_dialog: None,
             rollback_dialog_thread: None,
@@ -1412,6 +1424,9 @@ impl RootView {
                 "down" => self.select_rollback_entry((dialog.selected + 1).min(dialog.entries.len() - 1)),
                 _ => Ok(()),
             };
+        }
+        if self.delegate_dialog.is_some() {
+            return self.delegate_dialog_key(&normalized);
         }
         if self.transfer_dialog.is_some() {
             return self.transfer_dialog_key(&normalized);
@@ -2907,6 +2922,7 @@ impl RootView {
         let anchor = self.provider_switch.store.resolve_anchor(key);
         let key = &anchor;
         self.close_transfer_on_selection(key);
+        self.close_delegate_on_selection(key);
         if self.displayed_key().as_ref() != Some(key) && self.provider_switch.dialog.is_some() {
             self.close_provider_switch_dialog();
         }
@@ -3163,12 +3179,13 @@ impl RootView {
     }
 
     fn delegate_thread(&mut self) -> Result<(), String> {
-        let selected = self.list.selected_session().ok_or_else(|| "任せる元のスレッドを選んでください".to_string())?;
+        if self.composer_secret() || self.composer_answers_question() {
+            return self.open_delegate_dialog();
+        }
         let draft = self.composer.draft.as_str();
         let provider_end = draft.find(char::is_whitespace).unwrap_or(draft.len());
         let provider = &draft[..provider_end];
-        if provider.is_empty() { return Err("任せる内容がありません".into()); }
-        let provider_id = match provider { "claude"|"codex"|"opencode"|"grok"|"cursor"|"devin" => ProviderId(provider.into()), _ => return Err("プロバイダー名を確認".into()) };
+        let provider_id = match provider { "claude"|"codex"|"opencode"|"grok"|"cursor"|"devin" => ProviderId(provider.into()), _ => return self.open_delegate_dialog() };
         let mut model = None;
         let mut branch = None;
         let mut use_worktree = false;
@@ -3183,62 +3200,8 @@ impl RootView {
             else { break Some(cursor); }
         };
         let task = task_start.map(|start| draft[start..].to_string()).unwrap_or_else(|| draft.to_string());
-        let cwd = selected.cwd.clone().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| std::path::PathBuf::from(&self.live.cwd));
-        if cwd.as_os_str().is_empty() { return Err("フォルダがありません".into()); }
-        let location = self.live.session_location(selected);
-        let parent = self.live.thread_info(&selected.id.0).filter(|thread| !thread.status.is_exited())
-            .map(|thread| thread.thread_id.clone());
-        let home = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
-        let resume = parent.is_none().then(|| (
-            session_list::session_metadata(selected), self.session_permission(selected),
-        ));
-        let key = self.displayed_key();
-        let active_cwd = self.active_cwd();
-        let generation = self.selection_revision;
-        let palette = (self.palette.open, self.palette.argument, self.palette.query.clone());
-        let client = self.live.client();
-        use hisyocode_core::agent::delegate::{DelegateError, DelegateRequest, WorktreeChoice};
-        self.serial_command("thread.delegate", move || {
-            let supervisor = client.supervisor_handle();
-            let parent = if let Some((session, permission)) = resume {
-                let id = ThreadId(session.id.0.clone());
-                if supervisor.as_ref().and_then(|supervisor| supervisor.status(&id)).is_some_and(|status| !status.is_exited()) {
-                    id
-                } else {
-                    LivePanel::resume_session_in(client.as_ref(), &home, &session, &Default::default(), permission)?
-                }
-            } else {
-                parent.expect("existing delegation parent")
-            };
-            let request = DelegateRequest {
-                parent, provider: provider_id, task, model, location, cwd,
-                worktree: use_worktree.then_some(WorktreeChoice { branch }),
-            };
-            Ok(match supervisor {
-                Some(supervisor) => delegate::delegate_detailed_in(&home, &supervisor, request),
-                None => client.delegate(request).map_err(DelegateError::Message),
-            })
-        }, move |root, result| {
-            let result = result.and_then(|delegated| delegated.map_err(|error| match error {
-                DelegateError::Message(message) => message,
-                DelegateError::WorktreeSetup(failure) => {
-                    let message = failure.summary.clone();
-                    root.last_worktree_setup_failure = Some(failure);
-                    message
-                }
-            }));
-            if root.selection_revision != generation || root.displayed_key() != key || root.active_cwd() != active_cwd
-                || (root.palette.open && (root.palette.open, root.palette.argument, &root.palette.query)
-                    != (palette.0, palette.1, &palette.2))
-            {
-                return Ok(());
-            }
-            let delegated = result?;
-            if !root.desktop_services { root.live.refresh(); }
-            root.fill.note(format!("子スレッドを始めました: {}（{}）", delegated.child.0,
-                delegated.branch.unwrap_or_else(|| delegated.cwd.display().to_string())));
-            Ok(())
-        })
+        self.start_typed_delegation(provider_id, task, model,
+            use_worktree.then_some(delegate::WorktreeChoice { branch }))
     }
 
     fn child_worktree_project(&self, session: &Session) -> Option<ProjectDirectory> {
@@ -3756,6 +3719,9 @@ impl RootView {
         if self.composer_answers_question() {
             return self.submit_input_answer(None);
         }
+        if let Some(result) = self.try_mention_delegation(false) {
+            return result;
+        }
         if self.remote_selected.is_some() {
             return self.send_remote(false);
         }
@@ -3800,7 +3766,10 @@ impl RootView {
         if self.displaying_web_plugin() {
             return Err("プラグイン画面では送信できません".into());
         }
-        if self.displaying_hermes() { return self.send_composer(); }
+        if self.displaying_hermes() || self.composer_answers_question() { return self.send_composer(); }
+        if let Some(result) = self.try_mention_delegation(true) {
+            return result;
+        }
         if self.remote_selected.is_some() {
             return self.send_remote(true);
         }
@@ -4714,13 +4683,20 @@ impl RootView {
                 None => RemotePanel::new(remote),
             }
         }).collect();
+        for panel in previous {
+            self.cancel_watches_for_remote(&panel.remote.id);
+            self.remote_stop_connection_changed(&panel.remote.id);
+        }
+        self.clear_pending_stops_for_removed_remotes();
         if self.selected_remote().is_none() {
             self.remote_selected = None;
         }
     }
 
     fn select_remote(&mut self, remote_id: String, thread: ThreadId) {
-        self.close_transfer_on_selection(&ThreadKey(format!("@{remote_id}:{}", thread.0)));
+        let key = ThreadKey(format!("@{remote_id}:{}", thread.0));
+        self.close_transfer_on_selection(&key);
+        self.close_delegate_on_selection(&key);
         self.close_rollback_dialog();
         self.fork_dialog = None;
         self.fork_dialog_thread = None;
@@ -5153,8 +5129,9 @@ impl RootView {
         let now = cx.background_executor().now().duration_since(started).as_millis() as u64;
         let model_remote = self.composer_model_remote_id()
             .or_else(|| self.fanout_model_remote_id()).map(str::to_string);
-        for panel in &mut self.remotes {
-            let models_needed = model_remote.as_deref() == Some(panel.remote.id.as_str());
+        let delegate_models: Vec<_> = self.remotes.iter().map(|panel| self.delegate_models_needed(&panel.remote.id)).collect();
+        for (panel, delegate_models) in self.remotes.iter_mut().zip(delegate_models) {
+            let models_needed = delegate_models || model_remote.as_deref() == Some(panel.remote.id.as_str());
             if let Some(poll) = panel.begin_poll(now, models_needed) {
                 let id = poll.remote_id.clone();
                 let generation = poll.generation;
@@ -10580,6 +10557,9 @@ impl RootView {
         let theme = Theme::current();
         crate::ui::animated_height("composer-notice-height", width, div().flex().flex_col().min_w_0()
             .children(self.provider_switch_banner(theme, cx))
+            .children(self.delegation_mention_notice().map(|notice| {
+                crate::ui::toast("delegate-mention", theme).child(notice)
+            }))
             .when_some(self.sidebar.visible_toast(), |parent, toast| {
                 let revision = toast.revision;
                 let body = crate::ui::toast("undo-toast", theme)
@@ -11551,7 +11531,7 @@ impl Render for RootView {
                 }
             }))
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if this.transfer_dialog.is_some() { return; }
+                if this.transfer_dialog.is_some() || this.delegate_dialog.is_some() { return; }
                 if (this.focus == Focus::List || event.keystroke.key == "tab")
                     && !std::mem::replace(&mut this.keyboard_navigation, true)
                 {
@@ -11626,6 +11606,19 @@ impl Render for RootView {
                         cx.stop_propagation();
                     }
                     this.notify_text_input(input, cx);
+                    return;
+                }
+                if this.delegate_dialog.is_some() {
+                    let stroke = keystroke_label(&event.keystroke);
+                    if matches!(stroke.as_str(), "escape" | "enter" | "shift-enter" | "cmd-enter" | "ctrl-enter" | "tab" | "shift-tab") {
+                        if !event.is_held { this.last_error = this.delegate_dialog_key(&stroke).err(); }
+                    } else if !this.on_text_edit_key(&stroke, window, cx)
+                        && event.keystroke.key_char.as_deref().is_some_and(|text| !text.chars().any(char::is_control))
+                    {
+                        return;
+                    }
+                    cx.stop_propagation();
+                    cx.notify();
                     return;
                 }
                 if this.transfer_dialog.is_some() {
@@ -11923,6 +11916,7 @@ impl Render for RootView {
             .child(self.render_confirm(cx))
             .child(self.render_fork_dialog(cx))
             .children(self.render_transfer_dialog(cx))
+            .children(self.render_delegate_dialog(cx))
             .children(self.render_fanout_dialog(cx))
             .children(self.render_fanout_comparison(cx))
             .children(self.render_provider_switch_dialog(cx))
@@ -12266,6 +12260,10 @@ pub fn open(cx: &mut App) {
             fill: crate::fill::FillState::load(), pairing_file, theme, lan_ips, connection,
             remotes: links::remotes(), sidebar: Sidebar::load_from(home.clone()),
             project_terminals: ProjectTerminals::load(&home), workspaces: Workspaces::load(&home),
+            remote_delegations: delegate::remote_delegations(&home).map(|links| {
+                let native_ids = child_controls_ui::saved_delegation_native_ids(&home, &links);
+                (links, native_ids)
+            }),
             recent_folders: RecentFolders::load(&home), hermes: Config::load(&home),
             plugins: sidebar_plugins::load_descriptors(&home, plugin_host::builtins()), plugin_config: sidebar_plugins::load_config(&home),
             projects: project_meta::load(&home), queue: QueueStore::load(&home),
@@ -12293,6 +12291,7 @@ struct StartupData {
     sidebar: Sidebar,
     project_terminals: ProjectTerminals,
     workspaces: Result<hisyocode_core::workspaces::Workspaces, String>,
+    remote_delegations: Result<(Vec<delegate::RemoteDelegation>, BTreeMap<String, String>), String>,
     recent_folders: Result<hisyocode_core::workspaces::RecentFolders, String>,
     hermes: hisyocode_core::hermes::Config,
     plugins: Vec<hisyocode_core::sidebar_plugins::PluginDescriptor>,
@@ -12397,6 +12396,10 @@ fn open_window(cx: &mut App, startup: StartupData, monitor: Arc<ui_diagnostics::
                 root.start_loaded_state_writer(home.clone(), startup.queue);
                 root.start_draft_store(&home);
                 root.start_fanout_store(&home);
+                match startup.remote_delegations {
+                    Ok((links, native_ids)) => root.load_delegation_links(links, native_ids),
+                    Err(error) => hisyocode_core::dlog::err("delegate.links.load", &error),
+                }
                 root.providers = startup.providers;
                 root.providers_dir = Some(home.clone());
                 root.settings.restore_page(&root.fill.prefs.settings_page);
@@ -12507,7 +12510,9 @@ fn start_refresh_tick(window: &mut Window, cx: &mut Context<RootView>) {
                 let active = root.unread.focused;
                 root.refresh_limits(active, cx);
                 root.flush_queue_background(cx);
-                if root.poll_child_prompt_jobs() | root.flush_remote_child_queue() {
+                if root.poll_child_prompt_jobs() | root.flush_remote_child_queue()
+                    | root.drive_delegation_watches() | root.drive_pending_remote_stops()
+                {
                     cx.notify();
                 }
                 if ticks % 2 == 0 || root.live.threads.iter().any(|thread| !thread.status.is_exited()) {

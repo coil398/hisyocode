@@ -289,6 +289,52 @@ mod tests {
     }
 
     #[test]
+    fn delegate_rpc_waits_past_normal_timeout_and_marks_missing_response_uncertain() {
+        use hisyocode_core::agent::delegate::DelegateRequest;
+        use std::io::BufRead;
+
+        for delay in [Some(IO_TIMEOUT + Duration::from_millis(150)), None] {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let agent = RemoteAgent::new(format!("http://{}", listener.local_addr().unwrap()), "test");
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    assert!(reader.read_line(&mut line).unwrap() > 0);
+                    if line == "\r\n" { break; }
+                    if let Some(value) = line.strip_prefix("Content-Length: ") {
+                        length = value.trim().parse().unwrap();
+                    }
+                }
+                let mut request = vec![0; length];
+                reader.read_exact(&mut request).unwrap();
+                let request: hisyocode_server::RpcRequest = serde_json::from_slice(&request).unwrap();
+                assert_eq!(request.method, "agent.delegate");
+                if let Some(delay) = delay {
+                    std::thread::sleep(delay);
+                    let body = json!({"id": request.id, "body": {"threadId": "child", "cwd": ".", "branch": null}}).to_string();
+                    write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+                }
+            });
+            let result = agent.delegate_child(DelegateRequest {
+                parent: ThreadId("parent".into()), provider: ProviderId("codex".into()), task: "task".into(),
+                model: None, location: Location::Native, cwd: std::path::PathBuf::from("."), worktree: None,
+            });
+            server.join().unwrap();
+            if delay.is_some() {
+                assert_eq!(result.unwrap().child, ThreadId("child".into()));
+            } else {
+                let error = result.unwrap_err();
+                assert!(matches!(error, RemoteStartError::Uncertain(_)));
+                assert!(error.into_delegation_error().to_string().contains("子スレッドの起動を確認できませんでした"));
+            }
+        }
+    }
+
+    #[test]
     fn https_origin_uses_port_443_by_default() {
         assert_eq!(origin_parts("https://h").unwrap(), ("https", "h", "h", 443));
     }
@@ -842,6 +888,14 @@ impl RemoteStartError {
         serde_json::to_value(value).map_err(|error| Self::Rejected(error.to_string()))
     }
 
+    pub(super) fn into_delegation_error(self) -> hisyocode_core::agent::delegate::DelegateError {
+        use hisyocode_core::agent::delegate::DelegateError;
+        match self {
+            Self::Rejected(error) => DelegateError::Message(error),
+            Self::Uncertain(error) => DelegateError::Uncertain(format!("子スレッドの起動を確認できませんでした（{error}）")),
+        }
+    }
+
     fn into_message(self) -> String {
         match self {
             Self::Rejected(error) | Self::Uncertain(error) => error,
@@ -858,11 +912,56 @@ impl RemoteAgent {
     }
 
     pub(super) fn start_for_transfer(&self, provider: &ProviderId, params: StartParams) -> Result<ThreadId, RemoteStartError> {
-        self.start_with_timeout(provider, params, Duration::from_secs(60), Some(MAX_RPC_RESPONSE))
+        self.start_with_timeout("agent.start", provider, params, Duration::from_secs(60), Some(MAX_RPC_RESPONSE))
+    }
+
+    pub(super) fn start_remote_child(&self, provider: &ProviderId, params: StartParams) -> Result<ThreadId, RemoteStartError> {
+        self.start_with_timeout("agent.startRemoteChild", provider, params, Duration::from_secs(60), Some(MAX_RPC_RESPONSE))
+    }
+
+    pub(super) fn delegate_child(
+        &self,
+        req: hisyocode_core::agent::delegate::DelegateRequest,
+    ) -> Result<hisyocode_core::agent::delegate::Delegated, RemoteStartError> {
+        #[derive(serde::Deserialize)]
+        struct Output {
+            #[serde(rename = "threadId")]
+            child: ThreadId,
+            cwd: std::path::PathBuf,
+            branch: Option<String>,
+        }
+        let output: Output = self.rpc_with_timeout(
+            "agent.delegate",
+            json!({
+                "parentThreadId": req.parent,
+                "provider": req.provider,
+                "task": req.task,
+                "model": req.model,
+                "location": req.location,
+                "cwd": RemoteStartError::serialize(&req.cwd)?,
+                "worktree": req.worktree.is_some(),
+                "branch": req.worktree.and_then(|choice| choice.branch),
+            }),
+            Duration::from_secs(240),
+            Some(MAX_RPC_RESPONSE),
+        )?;
+        Ok(hisyocode_core::agent::delegate::Delegated {
+            child: output.child,
+            cwd: output.cwd,
+            branch: output.branch,
+        })
+    }
+
+    pub(super) fn resume_thread(&self, thread: &ThreadId) -> Result<ThreadId, String> {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Resumed { thread_id: ThreadId }
+        let result: Resumed = self.call_with_timeout("agent.resumeThread", json!({"threadId": thread}), Duration::from_secs(60))?;
+        Ok(result.thread_id)
     }
 
     fn start_with_timeout(
-        &self, provider: &ProviderId, params: StartParams, timeout: Duration,
+        &self, method: &str, provider: &ProviderId, params: StartParams, timeout: Duration,
         response_limit: Option<u64>,
     ) -> Result<ThreadId, RemoteStartError> {
         #[derive(serde::Deserialize)]
@@ -890,8 +989,32 @@ impl RemoteAgent {
         if let Some(speed) = params.service_tier.filter(|_| provider.as_str() == "codex") {
             args["serviceTier"] = json!(speed);
         }
-        let started: Started = self.rpc_with_timeout("agent.start", args, timeout, response_limit)?;
+        let started: Started = self.rpc_with_timeout(method, args, timeout, response_limit)?;
         Ok(started.thread_id)
+    }
+
+    pub(super) fn stop_delegated_child(&self, thread: &ThreadId) -> Result<bool, String> {
+        let stop = self.rpc::<Value>("agent.stop", json!({"threadId":thread.0}), IO_TIMEOUT, None, RemoteStartError::Uncertain);
+        match stop {
+            Ok(_) => Ok(true),
+            Err(RemoteStartError::Uncertain(error)) => {
+                hisyocode_core::dlog::kv("delegate.stop_child.transport", &[("child", &thread.0), ("error", &error)]);
+                Ok(false)
+            }
+            Err(RemoteStartError::Rejected(error)) => match self.list() {
+                Err(_) => Ok(false),
+                Ok(threads) if threads.iter().all(|info| &info.thread_id != thread || info.status.is_exited()) => Ok(true),
+                Ok(_) => Err(error),
+            },
+        }
+    }
+
+    pub(super) fn first_reply(&self, thread: &ThreadId) -> Result<Option<hisyocode_core::agent::delegate::FirstReplyResult>, String> {
+        self.call("agent.firstReply", json!({"threadId":thread.0}))
+    }
+
+    pub(super) fn send_delegate_reply(&self, thread: &ThreadId, text: &str) -> Result<(), RemoteStartError> {
+        self.rpc_with_timeout::<Value>("agent.send", json!({"threadId": thread, "text": text}), IO_TIMEOUT, None).map(drop)
     }
 
     pub fn events_batch(
@@ -1027,9 +1150,20 @@ impl RemoteAgent {
         timeout: Duration,
         response_limit: Option<u64>,
     ) -> Result<T, RemoteStartError> {
+        self.rpc(method, args, timeout, response_limit, RemoteStartError::Rejected)
+    }
+
+    fn rpc<T: DeserializeOwned>(
+        &self,
+        method: &str,
+        args: Value,
+        timeout: Duration,
+        response_limit: Option<u64>,
+        connect_error: impl FnOnce(String) -> RemoteStartError,
+    ) -> Result<T, RemoteStartError> {
         let body = serde_json::to_vec(&hisyocode_server::RpcRequest { id: "1".into(), method: method.into(), body: args })
             .map_err(|error| RemoteStartError::Rejected(error.to_string()))?;
-        let (authority, mut stream) = connect(&self.origin, timeout).map_err(RemoteStartError::Rejected)?;
+        let (authority, mut stream) = connect(&self.origin, timeout).map_err(connect_error)?;
         write!(stream, "POST /rpc HTTP/1.1\r\nHost: {authority}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", self.token, body.len())
             .and_then(|_| stream.write_all(&body)).map_err(|e| e.to_string())?;
         let payload = read_response(stream.as_mut(), "接続先が要求を受け付けません", response_limit)?;
@@ -1158,37 +1292,13 @@ impl AgentClient for RemoteAgent {
         Ok(self.host_and_locations()?.1)
     }
     fn start(&self, provider: &ProviderId, params: StartParams) -> Result<ThreadId, String> {
-        self.start_with_timeout(provider, params, IO_TIMEOUT, None).map_err(RemoteStartError::into_message)
+        self.start_with_timeout("agent.start", provider, params, IO_TIMEOUT, None).map_err(RemoteStartError::into_message)
     }
     fn delegate(
         &self,
         req: hisyocode_core::agent::delegate::DelegateRequest,
     ) -> Result<hisyocode_core::agent::delegate::Delegated, String> {
-        #[derive(serde::Deserialize)]
-        struct Output {
-            #[serde(rename = "threadId")]
-            child: ThreadId,
-            cwd: std::path::PathBuf,
-            branch: Option<String>,
-        }
-        let output: Output = self.call(
-            "agent.delegate",
-            json!({
-                "parentThreadId": req.parent,
-                "provider": req.provider,
-                "task": req.task,
-                "model": req.model,
-                "location": req.location,
-                "cwd": req.cwd,
-                "worktree": req.worktree.is_some(),
-                "branch": req.worktree.and_then(|choice| choice.branch),
-            }),
-        )?;
-        Ok(hisyocode_core::agent::delegate::Delegated {
-            child: output.child,
-            cwd: output.cwd,
-            branch: output.branch,
-        })
+        self.delegate_child(req).map_err(RemoteStartError::into_delegation_error).map_err(|error| error.to_string())
     }
     fn send(&self, id: &ThreadId, text: &str) -> Result<(), String> {
         self.call::<Value>("agent.send", json!({"threadId":id.0,"text":text}))

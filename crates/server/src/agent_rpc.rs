@@ -696,6 +696,8 @@ pub fn dispatch(
         "agent.locations" => locations(id),
         "agent.folders" | "agent.projectFiles" | "agent.projectFile" => project_read(supervisor, id, method, body),
         "agent.start" => start(supervisor, id, body, false),
+        "agent.startRemoteChild" => start(supervisor, id, body, true),
+        "agent.resumeThread" => resume_thread(supervisor, id, body),
         "agent.delegate" => delegate(supervisor, id, body),
         "agent.resume" => resume(supervisor, id, body),
         "agent.send" => send(supervisor, id, body),
@@ -730,6 +732,7 @@ pub fn dispatch(
         "agent.interrupt" => thread_op(supervisor, id, body, |sup, tid| sup.interrupt(tid)),
         "agent.list" => json_ok(id, supervisor.list()),
         "agent.usage" => usage(supervisor, id),
+        "agent.firstReply" => first_reply(id, body, &hisyocode_core::sys::home_dir(), supervisor),
         "agent.eventsBatch" => events_batch(supervisor, id, body),
         _ => fail(id, "unknown method"),
     }
@@ -777,6 +780,14 @@ fn deliver_prompt_with_resume(
     resume_child: bool,
 ) -> Result<(), String> {
     let thread_id = ThreadId(incoming.thread_id);
+    if resume_child && !steer && supervisor.status(&thread_id).is_none() {
+        let home = hisyocode_core::sys::home_dir();
+        if hisyocode_core::events::log_path(&home, &thread_id.0)
+            .is_ok_and(|path| path.with_extension("delegated").is_file())
+        {
+            restore_thread(supervisor, &home, thread_id.clone(), &incoming.options)?;
+        }
+    }
     let dir = hisyocode_core::sys::home_dir()
         .join(".hisyocode")
         .join("remote-images")
@@ -929,13 +940,13 @@ fn locations(id: String) -> RpcResponse {
     )
 }
 
-fn start(supervisor: &Supervisor, id: String, body: serde_json::Value, resume_only: bool) -> RpcResponse {
+fn start(supervisor: &Supervisor, id: String, body: serde_json::Value, remote_child: bool) -> RpcResponse {
     let has_account = body.get("accountProfile").is_some() || body.get("codexProfile").is_some();
     let mut params = match serde_json::from_value::<AgentStartBody>(body) {
         Ok(params) => params,
         Err(_) => return fail(id, "invalid request"),
     };
-    if resume_only && params.resume_native_id.as_ref().map(|s| s.is_empty()).unwrap_or(true) {
+    if remote_child && (params.resume_native_id.is_some() || params.fork_from_native_id.is_some()) {
         return fail(id, "invalid request");
     }
     if params.provider == "claude" && params.account_profile.is_none()
@@ -946,7 +957,7 @@ fn start(supervisor: &Supervisor, id: String, body: serde_json::Value, resume_on
             &hisyocode_core::sys::home_dir(), &params.location,
         );
     }
-    launch(supervisor, id, params)
+    launch(supervisor, id, params, remote_child)
 }
 
 fn resume(supervisor: &Supervisor, id: String, body: serde_json::Value) -> RpcResponse {
@@ -974,10 +985,11 @@ fn resume(supervisor: &Supervisor, id: String, body: serde_json::Value) -> RpcRe
             effort: incoming.effort,
             location: incoming.location,
         },
+        false,
     )
 }
 
-fn launch(supervisor: &Supervisor, id: String, body: AgentStartBody) -> RpcResponse {
+fn launch(supervisor: &Supervisor, id: String, body: AgentStartBody, remote_child: bool) -> RpcResponse {
     if body.cwd.as_os_str().is_empty() {
         return fail(id, "invalid request");
     }
@@ -1013,10 +1025,47 @@ fn launch(supervisor: &Supervisor, id: String, body: AgentStartBody) -> RpcRespo
             }
         }
     }
-    match supervisor.start(&provider, params) {
+    let result = if remote_child {
+        supervisor.start_remote_child(&provider, params)
+    } else {
+        supervisor.start(&provider, params)
+    };
+    match result {
         Ok(thread_id) => json_ok(id, ThreadStarted { thread_id }),
         Err(err) => fail(id, agent_error(&err)),
     }
+}
+
+fn resume_thread(supervisor: &Supervisor, id: String, body: serde_json::Value) -> RpcResponse {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct ResumeThread {
+        thread_id: ThreadId,
+    }
+    let Ok(ResumeThread { thread_id }) = serde_json::from_value(body) else {
+        return fail(id, "invalid request");
+    };
+    if supervisor.status(&thread_id).is_some_and(|status| !status.is_exited()) {
+        return json_ok(id, ThreadStarted { thread_id });
+    }
+    let home = hisyocode_core::sys::home_dir();
+    match restore_thread(supervisor, &home, thread_id, &Default::default()) {
+        Ok(thread_id) => json_ok(id, ThreadStarted { thread_id }),
+        Err(error) => fail(id, error),
+    }
+}
+
+fn restore_thread(
+    supervisor: &Supervisor, home: &Path, thread_id: ThreadId, options: &hisyocode_core::agent::TurnOptions,
+) -> Result<ThreadId, String> {
+    let session = hisyocode_core::event_replay::replay(home, &thread_id.0)?;
+    let permission = supervisor.start_meta(&thread_id).map(|(_, params, _)| params.permission_mode)
+        .or_else(|| hisyocode_core::threads::MetaStore::load(home).ok().and_then(|store| {
+            let native = hisyocode_core::threads::ThreadKey::of(&session);
+            let owned = hisyocode_core::threads::ThreadKey::with_id(&session, &thread_id.0);
+            store.threads.get(&owned).or_else(|| store.threads.get(&native))?.permission_mode.clone()
+        })).unwrap_or(PermissionMode::Supervised);
+    supervisor.resume_saved(home, thread_id, &session, permission, options)
 }
 
 fn send(supervisor: &Supervisor, id: String, body: serde_json::Value) -> RpcResponse {
@@ -1061,6 +1110,21 @@ fn thread_op(
         Ok(()) => json_ok(id, serde_json::json!({ "ok": true })),
         Err(err) => fail(id, agent_error(&err)),
     }
+}
+
+fn first_reply(id: String, body: serde_json::Value, home: &Path, supervisor: &Supervisor) -> RpcResponse {
+    let Ok(incoming) = serde_json::from_value::<AgentThreadBody>(body) else {
+        return fail(id, "invalid request");
+    };
+    if !incoming.thread_id.strip_prefix("h-").is_some_and(|id| {
+        id.len() == 16 && id.bytes().all(|byte| byte.is_ascii_hexdigit())
+    }) {
+        return fail(id, "invalid request");
+    }
+    let _span = hisyocode_core::dlog::slow("agent.first_reply");
+    json_ok(id, hisyocode_core::agent::delegate::saved_first_reply(
+        home, &ThreadId(incoming.thread_id), Some(supervisor),
+    ))
 }
 
 fn events_batch(supervisor: &Supervisor, id: String, body: serde_json::Value) -> RpcResponse {
@@ -1602,6 +1666,60 @@ mod tests {
     }
 
     #[test]
+    fn remote_child_delegation_resumes_the_same_thread_after_stop() {
+        let mut rpc = loopback();
+        let mut body = start_body();
+        body["initialPrompt"] = json!("read the files");
+        let started = rpc.call(request("start", "agent.startRemoteChild", body));
+        assert_eq!(started.error, None);
+        let child = started.body.unwrap()["threadId"].as_str().unwrap().to_owned();
+        let row = wait_native(&mut rpc, &child);
+        assert_eq!(row["delegated"], true);
+        assert!(row["parent"].is_null());
+
+        let stopped = rpc.call(request("stop", "agent.stop", json!({"threadId": child})));
+        assert_eq!(stopped.error, None);
+        let reply = rpc.call(request("followup", "agent.sendPrompt", json!({
+            "threadId": child, "resumeChild": true,
+            "parts": [{ "type": "text", "text": "follow up" }],
+        })));
+        assert_eq!(reply.error, None);
+        let row = wait_native(&mut rpc, &child);
+        assert_eq!(row["delegated"], true);
+        assert!(row["parent"].is_null());
+        assert_ne!(row["status"]["type"], "exited");
+    }
+
+    #[test]
+    fn remote_delegation_resumes_historical_parent_under_its_owned_id() {
+        use hisyocode_core::agent::ThreadId;
+        let _home = crate::backend::IsolatedHome::new();
+        let home = hisyocode_core::sys::home_dir();
+        let supervisor = Supervisor::new(vec![Arc::new(FakeAdapter::new(script()))]);
+        hisyocode_core::event_replay::persist_supervised(home.clone(), &supervisor);
+        let mut rpc = Loopback::new(MemoryBackend::with_supervisor(supervisor.handle()));
+        let mut body = start_body();
+        body["initialPrompt"] = json!("parent task");
+        body["model"] = json!("parent-model");
+        let started = rpc.call(request("start", "agent.start", body));
+        let parent = started.body.unwrap()["threadId"].as_str().unwrap().to_owned();
+        wait_native(&mut rpc, &parent);
+        let stopped = rpc.call(request("stop", "agent.stop", json!({"threadId": parent})));
+        assert_eq!(stopped.error, None);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !supervisor.status(&ThreadId(parent.clone())).is_some_and(|status| status.is_exited()) {
+            assert!(Instant::now() < deadline, "parent did not stop");
+            thread::sleep(Duration::from_millis(10));
+        }
+        let resumed = rpc.call(request("resume", "agent.resumeThread", json!({"threadId": parent})));
+        assert_eq!(resumed.error, None);
+        assert_eq!(resumed.body.unwrap()["threadId"], parent);
+        let params = supervisor.start_meta(&ThreadId(parent)).unwrap().1;
+        assert!(params.initial_prompt.is_none());
+        assert_eq!(params.resume_native_id.as_deref(), Some("native-1"));
+    }
+
+    #[test]
     fn delegate_requires_an_owned_parent_thread() {
         let supervisor = Supervisor::new(vec![Arc::new(FakeAdapter::new(script()))]);
         let response = super::dispatch(Some(&supervisor), "d".into(), "agent.delegate", json!({
@@ -1733,6 +1851,35 @@ mod tests {
         let thread_id = started.body.as_ref().unwrap()["threadId"].as_str().unwrap().to_string();
         let row = wait_native(&mut loopback, &thread_id);
         assert_eq!(row["nativeSessionId"], "native-1");
+    }
+
+    #[test]
+    fn agent_first_reply_reads_saved_turn_before_later_messages() {
+        use super::first_reply;
+        use hisyocode_core::agent::{AgentEvent, ItemKind, ItemPhase, ThreadEvent, ThreadId, TurnOutcome, delegate::FirstReplyResult};
+
+        let home = tempfile::tempdir().unwrap();
+        let thread = ThreadId("h-0000000000000045".into());
+        let packet = json!({"threadId": thread});
+        let supervisor = Supervisor::new(Vec::new());
+        let append = |seq, event| {
+            hisyocode_core::events::append(home.path(), &ThreadEvent {
+                thread_id: thread.clone(), seq, at_ms: 0, event,
+            }).unwrap();
+        };
+        let message = |text: &str| AgentEvent::Item {
+            turn_id: "1".into(), item_id: text.into(), phase: ItemPhase::Completed,
+            kind: ItemKind::AgentMessage, text: text.into(), exit_code: None, outcome: None,
+        };
+        append(1, AgentEvent::TurnStarted { turn_id: "1".into() });
+        append(2, message("最初の結果"));
+        assert_eq!(first_reply("running".into(), packet.clone(), home.path(), &supervisor).body, Some(Value::Null));
+        append(3, AgentEvent::TurnCompleted { turn_id: "1".into(), outcome: TurnOutcome::Completed });
+        append(4, message("あとから届いた結果"));
+        let reply = first_reply("done".into(), packet, home.path(), &supervisor);
+        assert_eq!(reply.error, None);
+        assert_eq!(serde_json::from_value::<FirstReplyResult>(reply.body.unwrap()).unwrap(),
+            FirstReplyResult::Completed("最初の結果".into()));
     }
 
     #[test]

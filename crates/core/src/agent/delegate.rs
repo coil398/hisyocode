@@ -35,8 +35,8 @@ pub struct Delegated {
 }
 
 #[derive(Debug)]
-pub enum DelegateError { Message(String), WorktreeSetup(crate::worktrees::WorktreeSetupFailure) }
-impl std::fmt::Display for DelegateError { fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { match self { Self::Message(s) => f.write_str(s), Self::WorktreeSetup(failure) => f.write_str(&failure.summary) } } }
+pub enum DelegateError { Message(String), Uncertain(String), WorktreeSetup(crate::worktrees::WorktreeSetupFailure) }
+impl std::fmt::Display for DelegateError { fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { match self { Self::Message(s) | Self::Uncertain(s) => f.write_str(s), Self::WorktreeSetup(failure) => f.write_str(&failure.summary) } } }
 impl From<String> for DelegateError { fn from(value: String) -> Self { Self::Message(value) } }
 
 pub fn delegate(sup: &Supervisor, req: DelegateRequest) -> Result<Delegated, String> {
@@ -58,6 +58,18 @@ pub fn delegate_detailed_in(home: &Path, sup: &Supervisor, req: DelegateRequest)
     })
 }
 
+fn delegated_account(
+    home: &Path, provider: &ProviderId, location: &Location, parent: Option<(&ProviderId, &StartParams)>,
+) -> Option<String> {
+    match parent {
+        Some((parent_provider, params)) if &params.location == location => {
+            if parent_provider == provider { params.account_profile.clone() } else { None }
+        }
+        _ if provider.as_str() == "claude" => crate::account_profiles::last_claude(home, location),
+        _ => None,
+    }
+}
+
 fn delegate_with_wait(
     home: &Path,
     sup: &Supervisor,
@@ -66,8 +78,8 @@ fn delegate_with_wait(
 ) -> Result<Delegated, DelegateError> {
     let parent_info = sup.list().into_iter().find(|t| t.thread_id == req.parent)
         .ok_or_else(|| "親スレッドが見つかりません".to_string())?;
-    let (cwd, branch) = if let Some(choice) = req.worktree {
-        let (cwd, branch, _, _) = match prepare_worktree_with_setup_in(home, &req.location, &req.cwd, &req.task, choice.branch, None) {
+    let (cwd, branch, created, branch_created) = if let Some(choice) = req.worktree {
+        let (tree, _) = match prepare_worktree_with_setup(home, &req.location, &req.cwd, &req.task, choice.branch, None, false) {
             Ok(prepared) => prepared,
             Err(WorktreePrepareError::Create(message)) => return Err(DelegateError::Message(message)),
             Err(WorktreePrepareError::Setup(mut failure)) => {
@@ -88,12 +100,18 @@ fn delegate_with_wait(
                 return Err(DelegateError::WorktreeSetup(failure));
             }
         };
-        (cwd, Some(branch))
-    } else { (req.cwd.clone(), None) };
+        (tree.worktree_root, Some(tree.branch), tree.created, tree.branch_created)
+    } else { (req.cwd.clone(), None, false, false) };
     let parent_params = sup.start_meta(&req.parent);
-    let account_profile = parent_params.as_ref().filter(|(provider, _, _)| *provider == req.provider)
-        .and_then(|(_, params, _)| params.account_profile.clone());
+    let account_profile = delegated_account(
+        home, &req.provider, &req.location,
+        parent_params.as_ref().map(|(provider, params, _)| (provider, params)),
+    );
     let permission_mode = parent_params.map(|(_, params, _)| params.permission_mode).unwrap_or(PermissionMode::Supervised);
+    let declared = crate::mode_filter::declared_for(req.provider.as_str());
+    let allowed = crate::mode_filter::allowed(declared.as_deref());
+    let permission_mode = allowed.iter().find(|mode| **mode == permission_mode)
+        .cloned().or_else(|| allowed.first().cloned()).unwrap_or(PermissionMode::Supervised);
     let (tx, rx) = mpsc::channel();
     let observed_parent = req.parent.clone();
     let child_slot: Arc<std::sync::OnceLock<ThreadId>> = Arc::new(std::sync::OnceLock::new());
@@ -108,8 +126,20 @@ fn delegate_with_wait(
             let _ = tx_events.send(event.clone());
         }
     }));
-    let child = sup.start_delegated(&req.provider, StartParams { side_session: false, account_profile, cwd: cwd.clone(), additional_folders: Vec::new(), model: req.model, permission_mode, initial_prompt: Some(req.task), resume_native_id: None, fork_from_native_id: None, service_tier: None, effort: None, location: req.location }, req.parent.clone())
-        .map_err(|e| { sup.unsubscribe(sub); e.to_string() })?;
+    let child = sup.start_delegated(&req.provider, StartParams { side_session: false, account_profile, cwd: cwd.clone(), additional_folders: Vec::new(), model: req.model, permission_mode, initial_prompt: Some(req.task), resume_native_id: None, fork_from_native_id: None, service_tier: None, effort: None, location: req.location.clone() }, req.parent.clone())
+        .map_err(|error| {
+            sup.unsubscribe(sub);
+            let mut message = error.to_string();
+            if created {
+                let cleanup = ProjectDirectory::new(&req.cwd, req.location).and_then(|project| {
+                    cleanup_transfer_worktree(home, &project, &cwd, branch.as_deref().filter(|_| branch_created))
+                });
+                if let Err(error) = cleanup {
+                    message.push_str(&format!("（worktree の後始末にも失敗しました: {error}）"));
+                }
+            }
+            message
+        })?;
     let _ = child_slot.set(child.clone());
     let child_id = child.clone(); let parent_id = req.parent.clone();
     let provider = req.provider.0.clone(); let branch_name = branch.clone().unwrap_or_else(|| cwd.display().to_string());
@@ -565,6 +595,200 @@ fn unique_wsl_branch(distro: &str, repo: &str, base: &str) -> String {
     unreachable!()
 }
 
+/// A parent/child relationship owned by the desktop that requested a cross-PC delegation.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct RemoteDelegation {
+    pub parent_key: crate::threads::ThreadKey,
+    pub parent_remote: Option<String>,
+    pub parent_thread: ThreadId,
+    pub child_key: crate::threads::ThreadKey,
+    pub child_remote: Option<String>,
+    pub child_thread: ThreadId,
+    pub target_label: String,
+    pub provider: ProviderId,
+    pub model: Option<String>,
+    pub cwd: PathBuf,
+    pub branch: Option<String>,
+    pub created_at: u64,
+    #[serde(default)]
+    pub delivered: bool,
+}
+
+#[derive(Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub enum FirstReplyResult {
+    Completed(String),
+    Interrupted,
+    Failed(String),
+    Exited(Option<i32>),
+}
+
+impl FirstReplyResult {
+    pub fn message(self, label: &str, detail: &str) -> String {
+        match self {
+            Self::Completed(body) => format!("子スレッド（{label} / {detail}）の結果:\n\n{body}"),
+            Self::Interrupted => format!("子スレッド（{label}）が中断されました"),
+            Self::Failed(message) => format!("子スレッド（{label}）が失敗しました: {message}"),
+            Self::Exited(Some(code)) => format!("子スレッド（{label}）が終了しました（終了コード {code}）"),
+            Self::Exited(None) => format!("子スレッド（{label}）が終了しました"),
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct FirstReply {
+    pub cursor: u64,
+    message: String,
+    deltas: String,
+}
+
+impl FirstReply {
+    pub fn read(
+        &mut self,
+        events: impl IntoIterator<Item = ThreadEvent>,
+    ) -> Result<Option<FirstReplyResult>, u64> {
+        for event in events {
+            if event.seq <= self.cursor {
+                continue;
+            }
+            if event.seq != self.cursor + 1 {
+                return Err(event.seq);
+            }
+            self.cursor = event.seq;
+            match event.event {
+                AgentEvent::Item { kind: ItemKind::AgentMessage, phase: ItemPhase::Completed, text, .. } => {
+                    self.message = text;
+                }
+                AgentEvent::Delta { stream: DeltaStream::Message, text, .. } => self.deltas.push_str(&text),
+                AgentEvent::TurnCompleted { outcome, .. } => {
+                    return Ok(Some(match outcome {
+                        TurnOutcome::Completed => FirstReplyResult::Completed(self.take_body()),
+                        TurnOutcome::Interrupted => FirstReplyResult::Interrupted,
+                        TurnOutcome::Failed { message } => FirstReplyResult::Failed(message),
+                    }));
+                }
+                AgentEvent::Exited { code } => {
+                    let body = self.take_body();
+                    return Ok(Some(if code == Some(0) && !body.is_empty() {
+                        FirstReplyResult::Completed(body)
+                    } else {
+                        FirstReplyResult::Exited(code)
+                    }));
+                }
+                _ => {}
+            }
+        }
+        Ok(None)
+    }
+
+    fn take_body(&mut self) -> String {
+        if self.message.is_empty() {
+            std::mem::take(&mut self.deltas)
+        } else {
+            std::mem::take(&mut self.message)
+        }
+    }
+}
+
+pub fn saved_first_reply(
+    home: &Path,
+    thread: &ThreadId,
+    supervisor: Option<&Supervisor>,
+) -> Option<FirstReplyResult> {
+    let events = match crate::events::load(home, &thread.0) {
+        Ok(events) => events,
+        Err(error) => {
+            crate::dlog::kv("delegate.reply.read", &[("child", &thread.0), ("error", error)]);
+            return None;
+        }
+    };
+    let mut reply = FirstReply::default();
+    if let Some(result) = reply.read(events).ok()? {
+        return Some(result);
+    }
+    // The supervisor updates status before the history subscriber appends each event.
+    // Complete a contiguous saved prefix with the in-memory tail during that interval.
+    let tail = supervisor?.events_since(thread, reply.cursor).ok()?;
+    reply.read(tail.events).ok().flatten()
+}
+
+pub fn remote_delegation_lease(home: &Path, key: &crate::threads::ThreadKey) -> Result<std::fs::File, String> {
+    use sha2::{Digest, Sha256};
+
+    let dir = home.join(".hisyocode");
+    let digest = Sha256::digest(key.0.as_bytes());
+    std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+    std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
+        .open(dir.join(format!("delegation-{digest:x}.lease"))).map_err(|error| error.to_string())
+}
+
+const REMOTE_DELEGATION_LIMIT: usize = 1024;
+
+fn delegation_file(home: &Path) -> PathBuf {
+    home.join(".hisyocode").join("remote-delegations.json")
+}
+
+pub fn remote_delegations(home: &Path) -> Result<Vec<RemoteDelegation>, String> {
+    match std::fs::read(delegation_file(home)) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| error.to_string()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+pub fn save_remote_delegation(
+    home: &Path,
+    link: RemoteDelegation,
+    inactive: &std::collections::BTreeSet<crate::threads::ThreadKey>,
+) -> Result<Vec<RemoteDelegation>, String> {
+    update_remote_delegations(home, |links| {
+        if let Some(saved) = links.iter_mut().find(|saved| saved.child_key == link.child_key) {
+            let delivered = saved.delivered || link.delivered;
+            *saved = RemoteDelegation { delivered, ..link };
+        } else {
+            links.push(link);
+        }
+        links.sort_by_key(|link| link.created_at);
+        let mut excess = links.len().saturating_sub(REMOTE_DELEGATION_LIMIT);
+        links.retain(|link| {
+            if excess > 0 && link.delivered && inactive.contains(&link.child_key) {
+                excess -= 1;
+                false
+            } else {
+                true
+            }
+        });
+    })
+}
+
+pub fn mark_remote_delegation_delivered(
+    home: &Path,
+    key: &crate::threads::ThreadKey,
+) -> Result<(), String> {
+    update_remote_delegations(home, |links| {
+        if let Some(link) = links.iter_mut().find(|link| &link.child_key == key) {
+            link.delivered = true;
+        }
+    }).map(drop)
+}
+
+fn update_remote_delegations(
+    home: &Path,
+    update: impl FnOnce(&mut Vec<RemoteDelegation>),
+) -> Result<Vec<RemoteDelegation>, String> {
+    let file = delegation_file(home);
+    let dir = file.parent().expect("delegation directory");
+    std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
+    let lease = std::fs::OpenOptions::new()
+        .read(true).write(true).create(true).truncate(false)
+        .open(file.with_extension("lease")).map_err(|error| error.to_string())?;
+    lease.lock().map_err(|error| error.to_string())?;
+    let mut links = remote_delegations(home)?;
+    update(&mut links);
+    let bytes = serde_json::to_vec_pretty(&links).map_err(|error| error.to_string())?;
+    crate::events::save_atomic(dir, &file, &bytes)?;
+    Ok(links)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -583,6 +807,127 @@ mod tests {
 
     fn start_parent(sup: &Supervisor) -> ThreadId {
         sup.start(&ProviderId("fake".into()), StartParams { side_session: false, account_profile: None, cwd: std::env::temp_dir(), additional_folders: Vec::new(), model: None, permission_mode: PermissionMode::Supervised, initial_prompt: None, resume_native_id: None, fork_from_native_id: None, service_tier: None, effort: None, location: Location::Native }).unwrap()
+    }
+
+    #[test]
+    fn delegate_saved_first_reply_uses_the_contiguous_live_tail_before_it_is_persisted() {
+        let home = tempfile::tempdir().unwrap();
+        let script = scripted(TurnOutcome::Completed, super::super::RunStatus::Idle);
+        let sup = Supervisor::new(vec![Arc::new(super::super::FakeAdapter::new(script))]);
+        let child = start_parent(&sup);
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let events = loop {
+            let window = sup.events_since(&child, 0).unwrap();
+            if window.events.iter().any(|event| matches!(event.event, AgentEvent::TurnCompleted { .. })) {
+                break window.events;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        for event in events.iter().take_while(|event| !matches!(event.event, AgentEvent::TurnCompleted { .. })) {
+            crate::events::append(home.path(), event).unwrap();
+        }
+        assert_eq!(saved_first_reply(home.path(), &child, None), None);
+        assert_eq!(
+            saved_first_reply(home.path(), &child, Some(&sup)),
+            Some(FirstReplyResult::Completed("child answer".into())),
+        );
+    }
+
+    #[test]
+    fn delegate_accounts_follow_provider_and_execution_location() {
+        let home = tempfile::tempdir().unwrap();
+        let sup = Supervisor::new(vec![Arc::new(super::super::FakeAdapter::new(super::super::FakeScript::new("parent")))]);
+        let (_, mut params, _) = sup.start_meta(&start_parent(&sup)).unwrap();
+        let wsl = Location::Wsl { distro: "TestDistro".into() };
+        params.location = wsl.clone();
+        params.account_profile = Some("remote-work".into());
+        let claude = ProviderId("claude".into());
+        let codex = ProviderId("codex".into());
+        let accounts = crate::account_profiles::AccountHome::for_location(home.path(), &Location::Native).unwrap();
+        accounts.create("claude", "local-work").unwrap();
+        crate::account_profiles::remember_claude(home.path(), &Location::Native, Some("local-work")).unwrap();
+
+        assert_eq!(delegated_account(home.path(), &claude, &wsl, Some((&claude, &params))).as_deref(), Some("remote-work"));
+        assert_eq!(delegated_account(home.path(), &claude, &Location::Native, Some((&claude, &params))).as_deref(), Some("local-work"));
+        assert_eq!(delegated_account(home.path(), &codex, &Location::Native, Some((&codex, &params))), None);
+        assert_eq!(delegated_account(home.path(), &codex, &wsl, Some((&claude, &params))), None);
+        params.location = Location::Native;
+        assert_eq!(delegated_account(home.path(), &claude, &Location::Native, Some((&codex, &params))), None);
+    }
+
+    fn saved_link(id: usize) -> RemoteDelegation {
+        use crate::threads::ThreadKey;
+        RemoteDelegation {
+            parent_key: ThreadKey("codex/parent".into()),
+            parent_remote: None,
+            parent_thread: ThreadId("parent".into()),
+            child_key: ThreadKey(format!("@peer:child-{id}")),
+            child_remote: Some("peer".into()),
+            child_thread: ThreadId(format!("child-{id}")),
+            target_label: "Peer".into(),
+            provider: ProviderId("claude".into()),
+            model: Some("test-model".into()),
+            cwd: "/repo".into(),
+            branch: None,
+            created_at: id as u64,
+            delivered: id != 0,
+        }
+    }
+
+    #[test]
+    fn remote_delegation_history_prunes_only_delivered_inactive_links() {
+        let home = tempfile::tempdir().unwrap();
+        let file = delegation_file(home.path());
+        assert!(remote_delegations(home.path()).unwrap().is_empty());
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, serde_json::to_vec(&(0..REMOTE_DELEGATION_LIMIT + 2).map(saved_link).collect::<Vec<_>>()).unwrap()).unwrap();
+        let mut latest = saved_link(REMOTE_DELEGATION_LIMIT + 1);
+        latest.branch = Some("new-branch".into());
+        let inactive = std::collections::BTreeSet::from([
+            saved_link(0).child_key, saved_link(2).child_key, saved_link(REMOTE_DELEGATION_LIMIT).child_key,
+        ]);
+        latest.delivered = false;
+        save_remote_delegation(home.path(), latest.clone(), &inactive).unwrap();
+        let links = remote_delegations(home.path()).unwrap();
+        assert_eq!(links.len(), REMOTE_DELEGATION_LIMIT);
+        assert_eq!(links.first().unwrap().created_at, 0);
+        assert_eq!(links[1].created_at, 1);
+        assert_eq!(links.last().unwrap().branch, latest.branch);
+        assert!(links.iter().all(|link| link.created_at != 2 && link.created_at != REMOTE_DELEGATION_LIMIT as u64));
+        assert!(links.last().unwrap().delivered);
+        mark_remote_delegation_delivered(home.path(), &saved_link(0).child_key).unwrap();
+        assert!(remote_delegations(home.path()).unwrap()[0].delivered);
+        assert_eq!(links.iter().filter(|link| link.child_key == latest.child_key).count(), 1);
+    }
+
+    #[test]
+    fn remote_delegation_lease_merges_concurrent_writes_and_delivery() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path();
+        let file = delegation_file(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let mut legacy = serde_json::to_value(saved_link(0)).unwrap();
+        legacy.as_object_mut().unwrap().remove("delivered");
+        std::fs::write(&file, serde_json::to_vec(&vec![legacy]).unwrap()).unwrap();
+        assert!(!remote_delegations(path).unwrap()[0].delivered);
+
+        let writers = std::sync::Barrier::new(9);
+        std::thread::scope(|scope| {
+            for id in 1..=8 {
+                let writers = &writers;
+                scope.spawn(move || {
+                    writers.wait();
+                    save_remote_delegation(path, saved_link(id), &Default::default()).unwrap();
+                });
+            }
+            writers.wait();
+            mark_remote_delegation_delivered(path, &saved_link(0).child_key).unwrap();
+        });
+        let links = remote_delegations(path).unwrap();
+        assert_eq!(links.iter().map(|link| link.created_at).collect::<Vec<_>>(), (0..=8).collect::<Vec<_>>());
+        assert!(links[0].delivered);
+        assert!(file.with_extension("lease").is_file());
     }
 
     fn wait_send(adapter: &super::super::FakeAdapter, contains: &str) -> String {
@@ -780,6 +1125,28 @@ mod tests {
             assert_eq!(std::fs::read_to_string(target.join("sub-only.txt")).unwrap(), "subfolder");
             assert_eq!(std::fs::read_to_string(target.join("action-ran")).unwrap(), "subfolder");
             assert!(!worktree.join("sub-only.txt").exists());
+        }
+    }
+
+    #[test]
+    fn delegate_failed_launch_removes_only_new_worktree_and_branch() {
+        let home = tempfile::tempdir().unwrap();
+        let (repo, _) = monorepo(home.path());
+        let sup = Supervisor::new(vec![Arc::new(super::super::FakeAdapter::new(super::super::FakeScript::new("parent")))]);
+        let parent = start_parent(&sup);
+        let git = |args: &[&str]| crate::sys::cmd("git").current_dir(&repo).args(args).output().unwrap();
+        assert!(git(&["branch", "existing"]).status.success());
+        for branch in ["new-launch", "existing"] {
+            let request = DelegateRequest {
+                parent: parent.clone(), provider: ProviderId("missing".into()), task: "launch".into(),
+                model: None, location: Location::Native, cwd: repo.clone(),
+                worktree: Some(WorktreeChoice { branch: Some(branch.into()) }),
+            };
+            let error = delegate_detailed_in(home.path(), &sup, request).unwrap_err().to_string();
+            assert!(!error.contains("後始末"), "{error}");
+            let trees = git(&["worktree", "list", "--porcelain"]);
+            assert_eq!(String::from_utf8_lossy(&trees.stdout).matches("worktree ").count(), 1);
+            assert_eq!(git(&["show-ref", "--verify", &format!("refs/heads/{branch}")]).status.success(), branch == "existing");
         }
     }
 

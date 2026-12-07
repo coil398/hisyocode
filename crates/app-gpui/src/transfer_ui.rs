@@ -835,7 +835,7 @@ impl RootView {
         Ok(())
     }
 
-    fn background_transfer<T: Send + 'static>(
+    pub(super) fn background_transfer<T: Send + 'static>(
         &mut self,
         name: &'static str,
         work: impl FnOnce() -> T + Send + 'static,

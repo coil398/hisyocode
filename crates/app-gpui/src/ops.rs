@@ -122,13 +122,8 @@ impl RootView {
         }
     }
 
-    fn hibernate_idle_threads(&mut self, cx: &mut Context<Self>) {
-        if !self.fill.prefs.hibernate || self.ops.hibernate_checked.is_some_and(|at| at.elapsed() < HIBERNATE_CHECK) {
-            return;
-        }
-        self.ops.hibernate_checked = Some(Instant::now());
-        let Some(supervisor) = self.live.supervisor_handle() else { return };
-        let keep: Vec<ThreadId> = self
+    pub(super) fn hibernate_keep_threads(&self) -> Vec<ThreadId> {
+        self
             .list
             .sessions
             .iter()
@@ -141,7 +136,18 @@ impl RootView {
             })
             .map(|session| ThreadId(session.id.0.clone()))
             .chain(self.side.thread.clone())
-            .collect();
+            .chain(self.remote_delegations.iter().filter(|link| link.parent_remote.is_none() && !link.delivered)
+                .map(|link| link.parent_thread.clone()))
+            .collect()
+    }
+
+    fn hibernate_idle_threads(&mut self, cx: &mut Context<Self>) {
+        if !self.fill.prefs.hibernate || self.ops.hibernate_checked.is_some_and(|at| at.elapsed() < HIBERNATE_CHECK) {
+            return;
+        }
+        self.ops.hibernate_checked = Some(Instant::now());
+        let Some(supervisor) = self.live.supervisor_handle() else { return };
+        let keep = self.hibernate_keep_threads();
         let idle_ms = u64::from(self.fill.prefs.hibernate_minutes.max(1)) * 60_000;
         cx.spawn(async move |root, cx| {
             let stopped = cx

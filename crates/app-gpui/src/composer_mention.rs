@@ -5,16 +5,22 @@ use std::ops::Range;
 use std::path::PathBuf;
 
 use gpui::Context;
-use hisyocode_core::{github::Data, project_files};
+use hisyocode_core::{github::Data, project_files, terminal::ProjectDirectory};
 
-use super::{Focus, InputField, RootView};
+use super::{Focus, InputField, RootView, ThreadKey};
 
 const MENTION_LIMIT: usize = 50;
 const HASH_MENTION_LIMIT: usize = 20;
 
+#[derive(Clone, PartialEq, Eq)]
+enum MentionRoot {
+    Local(ProjectDirectory),
+    Remote(ThreadKey),
+}
+
 /// 作業フォルダの中のファイルとフォルダ。`@` を打ったときに一度だけ集める。
 pub(crate) struct MentionIndex {
-    root: PathBuf,
+    root: MentionRoot,
     entries: Vec<PathBuf>,
     directories: HashSet<PathBuf>,
 }
@@ -74,7 +80,7 @@ fn hash_items<'a>(lists: impl IntoIterator<Item = &'a Data>, query: &str) -> Vec
 impl RootView {
     /// 今の入力欄の `@語`。入力欄を触っている間だけ。
     pub(super) fn mention_query(&self) -> Option<(Range<usize>, String)> {
-        if self.focus != Focus::Composer || self.displaying_hermes() || self.displaying_web_plugin() {
+        if self.focus != Focus::Composer || self.delegate_dialog.is_some() || self.displaying_hermes() || self.displaying_web_plugin() {
             return None;
         }
         let (range, query) = mention_at(&self.composer.draft, self.composer_caret())?;
@@ -109,40 +115,90 @@ impl RootView {
 
     /// 候補。名前は入力欄に入れる `@パス`（フォルダは末尾が `/`）。
     pub(super) fn mention_items(&self) -> Vec<(String, String)> {
-        let Some((_, query)) = self.mention_query() else { return Vec::new() };
-        let Some(index) = self.mention_index.as_ref() else { return Vec::new() };
-        project_files::ranked_paths(&index.entries, &query)
-            .into_iter()
-            .take(MENTION_LIMIT)
-            .map(|path| {
-                let suffix = if index.directories.contains(&path) { "/" } else { "" };
-                (format!("@{}{suffix}", project_files::relative_label(&path)), String::new())
-            })
-            .collect()
+        let Some((range, query)) = self.mention_query() else { return Vec::new() };
+        let mut items: Vec<_> = self.mention_index.as_ref().into_iter().flat_map(|index| {
+            project_files::ranked_paths(&index.entries, &query)
+                .into_iter().take(MENTION_LIMIT)
+                .map(|path| {
+                    let suffix = if index.directories.contains(&path) { "/" } else { "" };
+                    (format!("@{}{suffix}", project_files::relative_label(&path)), String::new())
+                })
+        }).collect();
+        if range.start == 0 {
+            let files = &items;
+            let delegation: Vec<_> = self.delegate_mention_items(&query).into_iter()
+                .filter(|(token, _)| !files.iter().any(|(path, _)| path.trim_end_matches('/') == token))
+                .collect();
+            items.truncate(MENTION_LIMIT.saturating_sub(delegation.len()));
+            items.extend(delegation);
+        }
+        items
     }
 
-    /// `@` を打っている間、作業フォルダの一覧を用意する。閉じたら捨てる。
+    pub(super) fn indexed_mention_path_exists(&self, token: &str) -> bool {
+        self.mention_index.as_ref().is_some_and(|index| {
+            let current = match &index.root {
+                MentionRoot::Remote(key) => self.displayed_key().as_ref() == Some(key),
+                MentionRoot::Local(project) => self.active_cwd()
+                    .and_then(|cwd| ProjectDirectory::new(&cwd, self.composer_location()).ok())
+                    .as_ref() == Some(project),
+            };
+            current && index.entries.iter().any(|path| {
+                path.to_str().is_some_and(|path| path.eq_ignore_ascii_case(token))
+            })
+        })
+    }
+
+    /// `@` を打っている間、作業フォルダの一覧を用意する。
     pub(super) fn refresh_mention_index(&mut self, cx: &mut Context<Self>) {
         if self.mention_query().is_none() {
-            self.mention_index = None;
+            if !self.composer.draft.starts_with('@') {
+                self.mention_index = None;
+            }
             return;
         }
-        let Some(cwd) = self.active_cwd() else { return };
-        let Ok(project) = hisyocode_core::terminal::ProjectDirectory::new(&cwd, self.composer_location()) else { return };
-        let Ok(root) = project_files::filesystem_root(&project) else { return };
+        let (root, remote) = if let Some((panel, thread)) = self.selected_remote() {
+            if !panel.connected() { return; }
+            (MentionRoot::Remote(panel.key(thread)), Some((panel.agent(), thread.clone())))
+        } else {
+            let Some(cwd) = self.active_cwd() else { return };
+            let Ok(project) = ProjectDirectory::new(&cwd, self.composer_location()) else { return };
+            (MentionRoot::Local(project), None)
+        };
         if self.mention_index.as_ref().is_some_and(|index| index.root == root) {
             return;
         }
         self.mention_index = Some(MentionIndex { root: root.clone(), entries: Vec::new(), directories: HashSet::new() });
         cx.spawn(async move |view, cx| {
-            let walk = root.clone();
-            let found = cx.background_executor().spawn(async move { project_files::index(&walk, false) }).await;
+            let indexed = root.clone();
+            let found = cx.background_executor().spawn(async move {
+                match (indexed, remote) {
+                    (MentionRoot::Local(project), _) => {
+                        let Ok(path) = project_files::filesystem_root(&project) else {
+                            return (Vec::new(), Vec::new());
+                        };
+                        let found = project_files::index(&path, false);
+                        (found.files, found.directories)
+                    }
+                    (_, Some((agent, thread))) => {
+                        let Ok(listing) = agent.project_files(&thread, &[String::new()], true, true) else {
+                            return (Vec::new(), Vec::new());
+                        };
+                        let directories = listing.listings.into_iter().filter_map(Result::ok).flatten()
+                            .filter(|entry| entry.directory).map(|entry| PathBuf::from(entry.path)).collect();
+                        let files = listing.index.into_iter().flat_map(|index| index.files).map(PathBuf::from).collect();
+                        (files, directories)
+                    }
+                    _ => (Vec::new(), Vec::new()),
+                }
+            }).await;
             let _ = view.update(cx, |root_view, cx| {
                 if let Some(index) = root_view.mention_index.as_mut().filter(|index| index.root == root) {
                     // 空白を含むパスは `@語` に収まらないので候補にしない。
+                    let (files, directories) = found;
                     let keep = |path: &PathBuf| !project_files::relative_label(path).contains(char::is_whitespace);
-                    index.directories = found.directories.iter().filter(|path| keep(path)).cloned().collect();
-                    index.entries = found.files.into_iter().chain(found.directories).filter(|path| keep(path)).collect();
+                    index.directories = directories.iter().filter(|path| keep(path)).cloned().collect();
+                    index.entries = files.into_iter().chain(directories).filter(keep).collect();
                     cx.notify();
                 }
             });

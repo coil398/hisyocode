@@ -204,7 +204,7 @@ impl Supervisor {
     pub fn start_reserved(
         &self, provider: &ProviderId, params: StartParams, thread: ThreadId,
     ) -> Result<ThreadId, AgentError> {
-        self.start_inner(provider, params, HostOs::current(), LaunchId::Reserved(thread), None, None)
+        self.start_inner(provider, params, HostOs::current(), LaunchId::Reserved(thread), None, None, false)
     }
 
     pub fn resume_saved(
@@ -243,7 +243,7 @@ impl Supervisor {
             base, &thread, session, permission, options, true,
         )?;
         let provider = ProviderId(session.agent.runtime_name().into());
-        self.start_inner(&provider, params, HostOs::current(), LaunchId::Restored(thread, seq), parent, None)
+        self.start_inner(&provider, params, HostOs::current(), LaunchId::Restored(thread, seq), parent, None, false)
             .map_err(|error| error.to_string())
     }
 
@@ -255,7 +255,7 @@ impl Supervisor {
         seq: u64,
     ) -> Result<ThreadId, AgentError> {
         params.initial_prompt = None;
-        self.start_inner(provider, params, HostOs::current(), LaunchId::Restored(thread, seq), None, None)
+        self.start_inner(provider, params, HostOs::current(), LaunchId::Restored(thread, seq), None, None, false)
     }
 
     pub fn resume_delegated(
@@ -290,13 +290,20 @@ impl Supervisor {
 
     /// `host` はテストが Unix と Windows の両方を渡す。本番の `start` は `HostOs::current`。
     fn start_on(&self, provider: &ProviderId, params: StartParams, host: HostOs) -> Result<ThreadId, AgentError> {
-        self.start_inner(provider, params, host, LaunchId::New, None, None)
+        self.start_inner(provider, params, host, LaunchId::New, None, None, false)
     }
 
     pub(super) fn start_delegated(
         &self, provider: &ProviderId, params: StartParams, parent: ThreadId,
     ) -> Result<ThreadId, AgentError> {
-        self.start_inner(provider, params, HostOs::current(), LaunchId::New, Some(parent), None)
+        self.start_inner(provider, params, HostOs::current(), LaunchId::New, Some(parent), None, false)
+    }
+
+    /// The parent lives on another PC, so there is no local parent thread ID.
+    pub fn start_remote_child(
+        &self, provider: &ProviderId, params: StartParams,
+    ) -> Result<ThreadId, AgentError> {
+        self.start_inner(provider, params, HostOs::current(), LaunchId::New, None, None, true)
     }
 
     pub fn fork_owned(
@@ -307,7 +314,7 @@ impl Supervisor {
         title: String,
         history: Vec<ThreadEvent>,
     ) -> Result<ThreadId, AgentError> {
-        self.start_inner(provider, params, HostOs::current(), LaunchId::New, Some(parent), Some((title, history)))
+        self.start_inner(provider, params, HostOs::current(), LaunchId::New, Some(parent), Some((title, history)), false)
     }
 
     fn check_permission_provider(provider: &ProviderId, mode: &PermissionMode) -> Result<(), AgentError> {
@@ -325,6 +332,7 @@ impl Supervisor {
         mut launch_id: LaunchId,
         mut parent: Option<ThreadId>,
         fork: Option<(String, Vec<ThreadEvent>)>,
+        remote_child: bool,
     ) -> Result<ThreadId, AgentError> {
         Self::check_permission_provider(provider, &params.permission_mode)?;
         let reg = self.registered.iter().find(|reg| &reg.id == provider).ok_or_else(|| {
@@ -349,17 +357,17 @@ impl Supervisor {
             message: err.to_string(),
         }.for_launch(provider, &params))?;
         let home = self.lock().history_home.clone();
-        let mut delegated = parent.is_some() && fork.is_none();
+        let mut delegated = remote_child || (parent.is_some() && fork.is_none());
         if let LaunchId::Restored(thread, seq) = &mut launch_id {
             if let Some(home) = &home {
                 if crate::events::log_path(home, &thread.0)
                     .is_ok_and(|path| path.with_extension("delegated").is_file())
                 {
+                    delegated = true;
                     if let Some(saved_parent) = crate::event_replay::load_meta(home, &thread.0)
                         .and_then(|meta| meta.parent)
                     {
                         parent = Some(ThreadId(saved_parent));
-                        delegated = true;
                     }
                 }
             }

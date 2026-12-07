@@ -76,6 +76,7 @@ impl RootView {
             other: Vec::new(),
         };
         if key.0.starts_with('@') {
+            menu.primary.push(("thread.delegate", "子スレッドに任せる"));
             menu.primary.push(("thread.transfer", "作業場所を移す"));
         }
         if !key.0.starts_with('@') {
@@ -105,6 +106,7 @@ impl RootView {
             }
             menu.primary.push(("thread.fork", "会話をフォーク"));
             menu.primary.push(("thread.forkWorktree", "新しい worktree でフォーク"));
+            menu.primary.push(("thread.delegate", "子スレッドに任せる"));
             menu.primary.push(("thread.transfer", "作業場所を移す"));
             if self.marked.len() > 1 && self.marked.contains(key) {
                 menu.other.push(("thread.settleRange", "選択を完了にする"));
@@ -353,6 +355,9 @@ impl RootView {
                 thread_keys: vec![key.clone()],
             });
             return Ok(());
+        }
+        if command == "thread.delegate" {
+            return self.open_delegate_dialog();
         }
         self.activate_command(command)
     }
@@ -1796,7 +1801,7 @@ mod tests {
         let choices = root.thread_menu_items(&target);
         assert_eq!(choices.primary.iter().map(|item| item.0).collect::<Vec<_>>(), [
             "thread.markUnread", "thread.mute", "thread.rename", "thread.retitle", "thread.addLabel", "thread.pin", "thread.archive",
-            "thread.settle", "thread.switchProvider", "thread.fork", "thread.forkWorktree", "thread.transfer", "thread.rollback", "thread.rollbackChoose", "thread.delete",
+            "thread.settle", "thread.switchProvider", "thread.fork", "thread.forkWorktree", "thread.delegate", "thread.transfer", "thread.rollback", "thread.rollbackChoose", "thread.delete",
         ]);
         root.run_thread_menu_action(&target, "thread.markUnread").unwrap();
         assert!(root.unread.thread(&target));
