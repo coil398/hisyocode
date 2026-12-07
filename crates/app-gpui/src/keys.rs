@@ -23,6 +23,7 @@ pub fn default_bindings() -> &'static [Binding] {
         Binding { keys: "ctrl-shift-]", command: "terminal.focusNext" },
         Binding { keys: "cmd-shift-]", command: "terminal.focusNext" },
         Binding { keys: "ctrl-shift-f", command: "terminal.search" },
+        Binding { keys: "f6", command: "conversation.focus" },
         Binding { keys: "ctrl-k", command: "palette.open" },
         Binding { keys: "cmd-k", command: "palette.open" },
         Binding { keys: "escape", command: "palette.close" },

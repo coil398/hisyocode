@@ -95,24 +95,25 @@ impl RootView {
         }
     }
 
-    pub(super) fn restore_sent_draft(&mut self, mut recovered: PromptStash) {
-        if !self.composer.draft.is_empty() {
-            if !recovered.draft.is_empty() {
-                recovered.draft.push_str("\n\n");
-            }
-            recovered.draft.push_str(&self.composer.draft);
+    pub(super) fn restore_sent_draft(&mut self, recovered: PromptStash) {
+        let current = PromptStash {
+            draft: std::mem::take(&mut self.composer.draft),
+            attachments: std::mem::take(&mut self.composer.attachments),
+        };
+        let draft = merge_recovered_draft(recovered, current);
+        self.composer.set_draft(draft.draft);
+        self.composer.attachments = draft.attachments;
+    }
+
+    pub(super) fn recover_failed_send(&mut self, key: ThreadKey, draft: PromptStash, error: String) {
+        if self.displayed_key().as_ref() == Some(&key) {
+            self.failed_send_drafts.insert(key, (draft, error));
+            self.restore_failed_send_draft();
+        } else {
+            let current = self.conversation_draft(&key);
+            self.save_conversation_draft(&key, merge_recovered_draft(draft, current));
+            let _ = self.thread_failed(Some(key), error);
         }
-        for attachment in std::mem::take(&mut self.composer.attachments) {
-            if !recovered
-                .attachments
-                .iter()
-                .any(|item| item.path == attachment.path)
-            {
-                recovered.attachments.push(attachment);
-            }
-        }
-        self.composer.set_draft(recovered.draft);
-        self.composer.attachments = recovered.attachments;
     }
 
     pub(super) fn restore_failed_send_draft(&mut self) {
@@ -146,6 +147,21 @@ impl RootView {
             !prompts.is_empty()
         });
     }
+}
+
+fn merge_recovered_draft(mut recovered: PromptStash, current: PromptStash) -> PromptStash {
+    if !current.draft.is_empty() {
+        if !recovered.draft.is_empty() {
+            recovered.draft.push_str("\n\n");
+        }
+        recovered.draft.push_str(&current.draft);
+    }
+    for attachment in current.attachments {
+        if !recovered.attachments.iter().any(|item| item.path == attachment.path) {
+            recovered.attachments.push(attachment);
+        }
+    }
+    recovered
 }
 
 /// A replay can contain the user item before its attachments. Keep the local

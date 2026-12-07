@@ -1910,7 +1910,7 @@ pub(crate) struct RemotePanel {
     pub state: RemoteState,
     pub(super) sidebar_revision: u64,
     pub(super) has_history: bool,
-    displays: HashMap<ThreadId, RemoteThreadDisplay>,
+    displays: HashMap<ThreadId, Arc<RemoteThreadDisplay>>,
     // 履歴を読むのはバックグラウンドの RemotePoll だけ。
     history_worker: Arc<Mutex<RemoteHistoryWorker>>,
     pub(super) generation: u64,
@@ -2348,6 +2348,20 @@ impl RemotePanel {
         }
     }
 
+    pub(super) fn sync_conversation(&mut self, source: &Self, thread: &ThreadId) {
+        self.state = if source.connected() {
+            RemoteState::Connected
+        } else {
+            RemoteState::Unreachable { backoff: Backoff::default(), next_try_ms: 0 }
+        };
+        self.panel.threads = source.panel.threads.iter().filter(|info| info.thread_id == *thread).cloned().collect();
+        self.panel.pending = source.panel.pending.iter().filter(|(id, _)| id == thread).cloned().collect();
+        self.displays.clear();
+        if let Some(display) = source.displays.get(thread) {
+            self.displays.insert(thread.clone(), display.clone());
+        }
+    }
+
     pub fn agent(&self) -> RemoteAgent {
         RemoteAgent::new(&self.remote.origin, &self.remote.token)
     }
@@ -2653,7 +2667,7 @@ impl RemotePanel {
         for id in snapshot.history.removed {
             self.displays.remove(&id);
         }
-        self.displays.extend(snapshot.history.changed);
+        self.displays.extend(snapshot.history.changed.into_iter().map(|(id, display)| (id, Arc::new(display))));
         self.panel.threads = snapshot.history.threads;
         self.child_queue_waiting.retain(|_, revision| *revision >= self.poll_revision);
         self.panel.pending = snapshot.history.pending;

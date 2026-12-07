@@ -180,6 +180,89 @@ impl RootView {
         self.displayed_key().map(DraftSlot::Thread)
     }
 
+    fn ordinary_composer_draft(&self) -> PromptStash {
+        if let Some(edit) = &self.queue_editing {
+            return if edit.previous_was_secret { PromptStash::default() } else { edit.previous.clone() };
+        }
+        let secret = self.composer_secret() || self.text_input.composer_secret.get();
+        if secret {
+            PromptStash::default()
+        } else {
+            PromptStash { draft: self.composer.draft.clone(), attachments: self.composer.attachments.clone() }
+        }
+    }
+
+    pub(super) fn conversation_draft(&self, key: &ThreadKey) -> PromptStash {
+        if self.displayed_key().as_ref() == Some(key) {
+            let secret = self.queue_editing.as_ref().map_or_else(
+                || self.composer_secret() || self.text_input.composer_secret.get(),
+                |edit| edit.previous_was_secret,
+            );
+            if secret {
+                if let Some(saved) = self.thread_drafts.saved.get(&DraftSlot::Thread(key.clone())) {
+                    return saved.clone();
+                }
+            }
+            return self.ordinary_composer_draft();
+        }
+        self.thread_drafts.saved.get(&DraftSlot::Thread(key.clone())).cloned().unwrap_or_default()
+    }
+
+    pub(super) fn save_conversation_draft(&mut self, key: &ThreadKey, stash: PromptStash) {
+        let slot = DraftSlot::Thread(key.clone());
+        if self.displayed_key().as_ref() == Some(key) {
+            if let Some(edit) = self.queue_editing.as_mut().filter(|edit| !edit.previous_was_secret) {
+                edit.previous = stash;
+            } else if self.queue_editing.is_some() || self.composer_secret() || self.text_input.composer_secret.get() {
+                // Keep the ordinary draft separate while the composer holds a secret answer.
+                self.thread_drafts.saved.insert(slot, stash);
+            } else if self.composer.draft != stash.draft || self.composer.attachments != stash.attachments {
+                self.composer.swap_draft(stash);
+                self.reset_composer_input();
+            }
+        } else if stash.draft.is_empty() && stash.attachments.is_empty() {
+            self.thread_drafts.saved.remove(&slot);
+            self.thread_drafts.restored_replies.remove(&slot);
+        } else {
+            self.thread_drafts.saved.insert(slot, stash);
+        }
+    }
+
+    pub(super) fn conversation_reply(&self, key: &ThreadKey) -> Option<&String> {
+        if self.displayed_key().as_ref() == Some(key) {
+            self.composer.reply.as_ref()
+        } else {
+            self.thread_drafts.restored_replies.get(&DraftSlot::Thread(key.clone()))
+        }
+    }
+
+    pub(super) fn restore_remote_conversation_draft(&mut self, key: &ThreadKey, draft: PromptStash, reply: Option<String>) {
+        if self.conversation_draft(key) != PromptStash::default() || self.conversation_reply(key).is_some() {
+            return;
+        }
+        self.save_conversation_draft(key, draft);
+        if let Some(reply) = reply {
+            if self.displayed_key().as_ref() == Some(key)
+                && self.queue_editing.is_none() && !self.composer_secret() && !self.text_input.composer_secret.get()
+            {
+                self.composer.reply = Some(reply);
+            } else {
+                self.thread_drafts.restored_replies.insert(DraftSlot::Thread(key.clone()), reply);
+            }
+        }
+        self.persist_thread_drafts();
+    }
+
+    pub(super) fn clear_conversation_draft(&mut self, key: &ThreadKey, draft: &str, attachments: Option<&[super::Attachment]>) {
+        let slot = DraftSlot::Thread(key.clone());
+        if self.thread_drafts.saved.get(&slot).is_some_and(|saved| {
+            saved.draft == draft && attachments.is_none_or(|attachments| saved.attachments == attachments)
+        }) {
+            self.thread_drafts.saved.remove(&slot);
+            self.thread_drafts.restored_replies.remove(&slot);
+        }
+    }
+
     /// 前回の下書きを読み戻し、以後は変わるたびにディスクへ書く。
     pub(super) fn start_draft_store(&mut self, home: &Path) {
         let file = load_drafts(home);
@@ -239,8 +322,10 @@ impl RootView {
             .collect();
         let current = self.thread_drafts.owner.clone().or_else(|| self.displayed_draft_slot());
         if let Some(slot) = current {
-            let draft = if self.composer_secret() { String::new() } else { self.composer.draft.clone() };
-            let stash = PromptStash { draft, attachments: self.composer.attachments.clone() };
+            let stash = match &slot {
+                DraftSlot::Thread(key) if self.displayed_key().as_ref() == Some(key) => self.conversation_draft(key),
+                _ => self.ordinary_composer_draft(),
+            };
             match saved_draft(&stash) {
                 Some(saved) => {
                     file.insert(slot.file_key(), saved);
@@ -295,6 +380,7 @@ impl RootView {
         if owner == next {
             return;
         }
+        let secret_edit = self.queue_editing.as_ref().is_some_and(|edit| edit.previous_was_secret);
         if self.queue_editing.is_some() {
             self.cancel_queue_edit();
         }
@@ -303,9 +389,9 @@ impl RootView {
         let mut outgoing = self.composer.swap_draft(incoming);
         self.composer.reply = self.thread_drafts.restored_replies.remove(&next);
         if secret {
-            outgoing.draft.clear();
+            outgoing = PromptStash::default();
         }
-        if !outgoing.draft.is_empty() || !outgoing.attachments.is_empty() {
+        if !secret_edit && (!outgoing.draft.is_empty() || !outgoing.attachments.is_empty()) {
             self.thread_drafts.saved.insert(owner, outgoing);
         }
         self.thread_drafts.owner = Some(next);

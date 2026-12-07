@@ -970,7 +970,7 @@ impl RootView {
                 .panel
                 .threads
                 .iter()
-                .filter(|info| info.delegated && info.status == SessionStatus::Idle)
+                .filter(|info| info.status == SessionStatus::Idle)
             {
                 let key = remote.key(&info.thread_id);
                 if remote.child_queue_waits_for_poll(&info.thread_id)
@@ -999,9 +999,12 @@ impl RootView {
                         .send_prompt_with_options(&thread, &parts, &options)
                         .map(|()| super::QueueDelivery::Sent(None))
                 }) {
-                    Ok(job) => self.child_controls.remote_queue_send = Some(ChildQueueSend {
-                        item, source: Some(source), parent, requested_from: None, job,
-                    }),
+                    Ok(job) => {
+                        self.queue_send_now_item.remove(&key);
+                        self.child_controls.remote_queue_send = Some(ChildQueueSend {
+                            item, source: Some(source), parent, requested_from: None, job,
+                        });
+                    }
                     Err(error) => self.finish_child_queue_delivery(item, parent, None, Err(error)),
                 }
                 return true;

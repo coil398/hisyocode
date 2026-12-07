@@ -326,6 +326,9 @@ mod resources_view;
 #[path = "ops.rs"]
 mod ops;
 
+#[path = "conversation_windows.rs"]
+mod conversation_windows;
+
 #[path = "side_session.rs"]
 mod side_session;
 use side_session::SideSession;
@@ -418,10 +421,12 @@ struct ClaudeCommandSource {
     additional_folders: Vec<String>,
 }
 
+#[derive(Clone)]
 struct QueueEdit {
     key: ThreadKey,
     id: String,
     previous: PromptStash,
+    previous_was_secret: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -668,6 +673,8 @@ struct MessageJump {
 }
 
 pub struct RootView {
+    conversations: conversation_windows::ConversationWindows,
+    companion: Option<conversation_windows::Companion>,
     provider_switch: provider_switch_ui::ProviderSwitchUi,
     fork_dialog: Option<ForkDialog>,
     transfer_dialog: Option<transfer_ui::TransferDialog>,
@@ -1136,6 +1143,8 @@ impl RootView {
             composer.send_mode = "steer".into();
         }
         Self {
+            conversations: Default::default(),
+            companion: None,
             provider_switch: Default::default(),
             fork_dialog: None,
             transfer_dialog: None,
@@ -1851,6 +1860,7 @@ impl RootView {
     }
 
     fn dispatch_with_queue_action(&mut self, command: &str, shown: Option<QueueSendAction>) -> Result<(), String> {
+        if self.dispatch_companion(command, shown) { return Ok(()); }
         let resolves_confirmation = self.pending_confirm.is_some()
             && matches!(command, "confirm" | "palette.close");
         if self.fullscreen_terminal() && !resolves_confirmation
@@ -1954,7 +1964,11 @@ impl RootView {
             return self.change_language(UiLanguage::from_code(code).ok_or("表示言語を選んでください")?);
         }
         match command {
+            "conversation.split" | "conversation.full" | "conversation.window" | "conversation.swap" | "conversation.focus" => {
+                self.request_conversation(command, None)
+            }
             "palette.open" | "palette.searchThreads" => {
+                self.conversations.cancel_pick();
                 self.clear_diff_comment_target();
                 self.project_git.picker = false;
                 let shortcut_focus = if self.palette.open { Focus::Composer } else { self.focus };
@@ -1968,7 +1982,9 @@ impl RootView {
                     self.pending_confirm = None;
                     self.pending_child_worktree = None;
                 }
+                let conversation = self.active_conversation_key();
                 self.palette.begin(command == "palette.searchThreads");
+                self.palette.conversation = conversation;
                 self.last_error = None;
                 self.palette.shortcut_focus = Some(shortcut_focus.name());
                 self.palette_shortcuts.clear();
@@ -1998,6 +2014,7 @@ impl RootView {
                         self.pending_login = None;
                     }
                     self.palette.close();
+                    self.conversations.cancel_pick();
                     self.focus = if self.settings.open { Focus::Settings } else { Focus::Composer };
                     self.settings.focus_nav = self.settings.open;
                 } else if self.settings.open {
@@ -3039,6 +3056,7 @@ impl RootView {
     }
 
     pub fn select_key(&mut self, key: &ThreadKey) {
+        self.conversations.reset_active();
         self.pending_deep_link = None;
         let anchor = self.provider_switch.store.resolve_anchor(key);
         let key = &anchor;
@@ -3509,6 +3527,7 @@ impl RootView {
 
     /// 質問の選択肢を押した。1 つだけ選ぶ質問はそのまま答え、複数選べる質問は選択を切り替える。
     fn choose_input_option(&mut self, approval_id: &str, question: usize, option: usize) -> Result<(), String> {
+        if self.choose_companion_option(approval_id, question, option) { return Ok(()); }
         let (key, _, request, _) = self.pending_user_input()?;
         let ApprovalKind::UserInput { questions, .. } = &request.kind else { return Err("入力の要求がありません".into()); };
         let target = (key, request.id.clone());
@@ -3668,8 +3687,7 @@ impl RootView {
                 AppSlash::Fast => self.toggle_or_set_fast_speed(&args),
                 AppSlash::Status => self.dispatch_inner("detail.info"),
                 AppSlash::Permissions => {
-                    self.focus_composer();
-                    self.toggle_composer_menu(ComposerMenu::Approval);
+                    self.open_slash_permissions();
                     Ok(())
                 }
                 AppSlash::Resume => self.dispatch_inner("palette.searchThreads"),
@@ -3898,6 +3916,10 @@ impl RootView {
     }
 
     fn send_composer(&mut self) -> Result<(), String> {
+        self.send_composer_prompt(false)
+    }
+
+    fn send_composer_prompt(&mut self, independent: bool) -> Result<(), String> {
         if self.composer_secret() && self.composer_has_prompt() {
             return self.answer_user_input();
         }
@@ -3935,7 +3957,7 @@ impl RootView {
             return result;
         }
         if self.remote_selected.is_some() {
-            return self.send_remote(false);
+            return self.send_remote_prompt(false, independent);
         }
         self.send_composer_inner(false)
     }
@@ -4055,16 +4077,14 @@ impl RootView {
                     let item = match root.update_queue(move |queue| queue.enqueue_prompt(queue_key, &text, images, now)) {
                         Ok(item) => item,
                         Err(error) => {
-                            root.failed_send_drafts.insert(key, (draft, error.into()));
-                            root.restore_failed_send_draft();
+                            root.recover_failed_send(key, draft, error.into());
                             return Err(error.into());
                         }
                     };
                     if selected { root.queue_selected = Some(item.id.clone()); }
                 }
                 Err(error) => {
-                    root.failed_send_drafts.insert(key, (draft, error.clone()));
-                    root.restore_failed_send_draft();
+                    root.recover_failed_send(key, draft, error.clone());
                     return Err(error);
                 }
             }
@@ -4134,8 +4154,7 @@ impl RootView {
             Err(error) => {
                 self.remove_pending_prompt(&key, send.pending);
                 if let Some(draft) = send.draft {
-                    self.failed_send_drafts.insert(key, (draft, error));
-                    self.restore_failed_send_draft();
+                    self.recover_failed_send(key, draft, error);
                 } else if let Some(batch) = send.diff_prompt {
                     batch.log_result("failed");
                     if let Err(error) = self.thread_failed(Some(key), error) {
@@ -4301,7 +4320,7 @@ impl RootView {
     }
 
     fn local_thread_state(&self, session: Option<&Session>) -> Option<(ThreadId, SessionStatus)> {
-        let supervisor = self.live.supervisor_handle();
+        let supervisor = self.conversation_supervisor();
         if let (Some(supervisor), Some(session)) = (&supervisor, session) {
             let thread = ThreadId(self.active_switch_thread_id(session).to_owned());
             if let Some(status) = supervisor.status(&thread) {
@@ -4396,10 +4415,10 @@ impl RootView {
     }
 
     fn queue_key(&self) -> Option<ThreadKey> {
-        if self.new_thread.open || self.remote_selected.is_some() || self.displaying_hermes() || self.displaying_web_plugin() {
+        if self.new_thread.open || self.displaying_hermes() || self.displaying_web_plugin() {
             return None;
         }
-        self.selected_key()
+        self.selected_remote().map(|(remote, thread)| remote.key(thread)).or_else(|| self.selected_key())
     }
 
     fn auto_resume_banner(&self, key: &ThreadKey, session: &Session) -> Option<&AutoResume> {
@@ -4501,6 +4520,7 @@ impl RootView {
             return Ok(());
         }
         self.cancel_queue_edit();
+        let previous_was_secret = self.composer_secret() || self.text_input.composer_secret.get();
         let previous = PromptStash {
             draft: std::mem::take(&mut self.composer.draft),
             attachments: std::mem::take(&mut self.composer.attachments),
@@ -4511,15 +4531,22 @@ impl RootView {
             let is_dir = meta.as_ref().is_some_and(|meta| meta.is_dir());
             Attachment { path, bytes: if is_dir { 0 } else { meta.map_or(0, |meta| meta.len()) }, is_dir }
         }).collect();
-        self.queue_editing = Some(QueueEdit { key: item.thread, id, previous });
+        self.queue_editing = Some(QueueEdit { key: item.thread, id, previous, previous_was_secret });
         self.focus_composer();
         Ok(())
     }
 
     fn cancel_queue_edit(&mut self) {
+        let ordinary = self.queue_editing.as_ref()
+            .filter(|edit| edit.previous_was_secret && !self.composer_secret())
+            .map(|edit| self.conversation_draft(&edit.key));
         if let Some(edit) = self.queue_editing.take() {
-            self.composer.set_draft(edit.previous.draft);
-            self.composer.attachments = edit.previous.attachments;
+            if edit.previous_was_secret && ordinary.is_none() {
+                self.text_input.composer_secret.set(true);
+            }
+            let previous = ordinary.unwrap_or(edit.previous);
+            self.composer.set_draft(previous.draft);
+            self.composer.attachments = previous.attachments;
             if self.displayed_key().as_ref() == Some(&edit.key) {
                 self.restore_failed_fresh_draft(&edit.key);
             }
@@ -4544,8 +4571,12 @@ impl RootView {
 
     fn queue_send_plan(&self, item: &QueueItem) -> Result<(QueueSendAction, Option<ThreadId>), &'static str> {
         let key = &item.thread;
-        let waiting = self.thread_send_pending(key) || self.refresh.reconnecting.contains_key(key)
-            || self.fresh_launch_waiting(key);
+        if let Some((remote, thread)) = self.selected_remote() {
+            let idle = remote.connected() && remote.panel.thread_info(&thread.0)
+                .is_some_and(|info| info.status == SessionStatus::Idle);
+            return Ok((if idle { QueueSendAction::Send } else { QueueSendAction::Wait }, None));
+        }
+        let waiting = self.conversation_queue_waiting(key);
         if waiting {
             return Ok((QueueSendAction::Wait, None));
         }
@@ -4562,7 +4593,7 @@ impl RootView {
         if item.text.starts_with('/') {
             return Err("作業中はこの操作をすぐ送れません");
         }
-        let supervisor = self.live.supervisor_handle().ok_or("このスレッドはアプリから操作できません")?;
+        let supervisor = self.conversation_supervisor().ok_or("このスレッドはアプリから操作できません")?;
         let action = QueueSendAction::for_busy(&supervisor, &thread)?;
         Ok((action, Some(thread)))
     }
@@ -4585,6 +4616,11 @@ impl RootView {
             let (action, thread) = plan?;
             if self.queue_editing.as_ref().is_some_and(|edit| edit.key == key) {
                 self.cancel_queue_edit();
+            }
+            if self.remote_selected.is_some() {
+                self.queue_send_now_item.insert(key.clone(), id.clone());
+                self.flush_remote_child_queue();
+                return Ok(());
             }
             if self.desktop_services {
                 if action == QueueSendAction::Wait {
@@ -4660,7 +4696,7 @@ impl RootView {
     }
 
     fn flush_queue(&mut self) {
-        if self.refresh.queue_sending.is_some() || self.is_selected_busy() {
+        if self.remote_selected.is_some() || self.refresh.queue_sending.is_some() || self.is_selected_busy() {
             return;
         }
         let Some(key) = self.queue_key() else {
@@ -4775,6 +4811,10 @@ impl RootView {
     }
 
     pub(crate) fn open_new_thread_from_message(&mut self, text: &str) -> Result<(), String> {
+        self.new_thread_from_message(text)?(self)
+    }
+
+    fn new_thread_from_message(&self, text: &str) -> Result<impl FnOnce(&mut Self) -> Result<(), String>, String> {
         let (provider, location) = self.thread_provider_location().ok_or("スレッドがありません")?;
         let remote = self.selected_remote().map(|(remote, _)| remote.remote.id.clone());
         let cwd = self.selected_remote().and_then(|(remote, id)| remote.session(id))
@@ -4786,30 +4826,34 @@ impl RootView {
         } else {
             cwd
         };
-        let workspace = self.current_workspace().cloned();
+        let source = self.displayed_key();
         let model = self.current_model_id();
         let effort = self.chosen_effort();
         let speed = self.chosen_speed();
         let permission = self.current_permission();
+        let quote = hisyocode_core::scan::decode_message_entities(text).into_owned();
 
-        self.open_new_thread()?;
-        self.set_fresh_location(remote.clone(), location.clone());
-        self.set_fresh_folder(cwd.clone());
-        self.new_thread.provider = Some(provider);
-        self.new_thread.waiting_default_permission = false;
-        self.composer.set_model(model);
-        self.composer.effort = effort.map(composer_controls::parse_reasoning_effort);
-        self.composer.service_tier = speed;
-        self.composer.permission = permission;
-        self.new_thread.permission_overridden = true;
-        if let Some(workspace) = workspace.filter(|workspace| {
-            workspace.location == location && workspace.remote == remote
-        }) {
-            self.new_thread.workspace = Some(workspace.id);
-        }
-        self.composer.cite(&hisyocode_core::scan::decode_message_entities(text));
-        self.focus = Focus::Composer;
-        Ok(())
+        Ok(move |root: &mut Self| {
+            let workspace = source.as_ref().and_then(|key| root.workspace_for_key(key))
+                .filter(|workspace| workspace.location == location && workspace.remote == remote)
+                .map(|workspace| workspace.id);
+            root.open_new_thread()?;
+            root.set_fresh_location(remote, location);
+            root.set_fresh_folder(cwd);
+            root.new_thread.provider = Some(provider);
+            root.new_thread.waiting_default_permission = false;
+            root.composer.set_model(model);
+            root.composer.effort = effort.map(composer_controls::parse_reasoning_effort);
+            root.composer.service_tier = speed;
+            root.composer.permission = permission;
+            root.new_thread.permission_overridden = true;
+            if let Some(workspace) = workspace {
+                root.new_thread.workspace = Some(workspace);
+            }
+            root.composer.cite(&quote);
+            root.focus = Focus::Composer;
+            Ok(())
+        })
     }
 
     fn copy_thread_ref(&mut self) -> Result<(), String> {
@@ -4836,7 +4880,7 @@ impl RootView {
     pub(crate) fn confirm_palette_click(&mut self, cx: &mut Context<Self>) {
         let copy_thread = self.palette.selected_item().is_some_and(|item| matches!(item.id.as_str(), "thread.copyRef" | "thread.copyLink"));
         if self.dispatch("confirm").is_ok() {
-            if copy_thread {
+            if copy_thread && !self.palette_conversation_pending() {
                 self.write_thread_copy_to_clipboard(cx);
             }
             if self.settings.open && !self.palette.open {
@@ -4858,9 +4902,8 @@ impl RootView {
         };
         if let Some(key) = item.thread_key {
             self.close_settings();
-            self.select_key(&key);
+            if !self.pick_split_conversation(&key) { self.select_sidebar_conversation(&key); }
             self.palette.close();
-            self.focus = Focus::List;
             return Ok(());
         }
         let Some(command) = item.command else { return Ok(()); };
@@ -4884,7 +4927,7 @@ impl RootView {
                     return Ok(());
                 }
                 "file.open" => return self.dispatch(id),
-                _ => self.dispatch(id)?,
+                _ => self.dispatch_palette_conversation(self.palette.conversation.clone(), id, None, Some(value))?,
             }
             self.palette.close();
             self.clear_diff_comment_target();
@@ -4902,6 +4945,7 @@ impl RootView {
             return Ok(());
         }
         let queue_send_action = self.palette.queue_send_action;
+        let conversation = self.palette.conversation.clone();
         self.palette.close();
         if command.starts_with("language.set:") {
             self.focus = if self.settings.open { Focus::Settings } else { Focus::Composer };
@@ -4921,10 +4965,7 @@ impl RootView {
         if command == "thread.select" {
             return Ok(());
         }
-        if command == "queue.sendNow" {
-            return self.queue_send_now(queue_send_action);
-        }
-        self.dispatch_inner(&command)
+        self.dispatch_palette_conversation(conversation, &command, queue_send_action, None)
     }
 
     fn link_remote(&mut self, value: &str) -> Result<(), String> {
@@ -5125,7 +5166,7 @@ impl RootView {
     fn drop_closed_secret_input(&mut self) {
         let now = self.current_input_position()
             .filter(|(_, _, _, question)| question.is_secret)
-            .map(|(key, id, index, _)| (key, id, index));
+            .and_then(|(_, id, index, _)| Some((self.displayed_key()?, id, index)));
         let previous = std::mem::replace(&mut self.secret_question, now.clone());
         if let Some(previous) = previous {
             if now.as_ref() != Some(&previous) && self.displayed_key().as_ref() == Some(&previous.0) {
@@ -5135,6 +5176,12 @@ impl RootView {
     }
 
     fn clear_secret_input(&mut self) {
+        if let Some(edit) = &mut self.queue_editing {
+            if edit.previous_was_secret {
+                edit.previous = PromptStash::default();
+                return;
+            }
+        }
         self.composer.set_draft("");
         self.composer.attachments.clear();
         self.composer.attachment_epoch += 1;
@@ -5146,14 +5193,18 @@ impl RootView {
     }
 
     fn send_remote(&mut self, open_new: bool) -> Result<(), String> {
+        self.send_remote_prompt(open_new, false)
+    }
+
+    fn send_remote_prompt(&mut self, open_new: bool, independent: bool) -> Result<(), String> {
         if let Some(action) = GoalAction::from_slash(&self.composer.draft).filter(|_| self.goal_thread().is_some()) {
             return self.send_goal_action(action, open_new);
         }
         let (remote, thread) = self.selected_remote().ok_or("未選択")?;
         let agent = remote.agent();
         let thread = thread.clone();
+        let source = remote.thread_source(&thread);
         let draft = self.composer.draft.clone();
-        let attachments = self.composer.attachments.clone();
         let images = self.composer_images()?;
         let text = self.composer.prompt_text();
         self.composer.message()?;
@@ -5163,15 +5214,21 @@ impl RootView {
         let input = if slash.is_some() { &draft } else { &text };
         let selected = self.displayed_key();
         let cutoff = self.cache_compact_cutoff(remote.session(&thread), input);
-        self.queue_thread_remote(selected.clone(), move || {
+
+        self.queue_remote_composer(selected.clone(), independent, move || {
             let input = if slash.is_some() { &draft } else { &text };
             let compact_error = LivePanel::send_existing_input(&agent, &thread, input, &images, &options, cutoff, None)?;
-            Ok(Box::new(move |root| {
+            let finish: RemoteCompletion = Box::new(move |root| {
+                if let Some(remote) = root.remotes.iter_mut().find(|remote| remote.owns(&source)) {
+                    remote.wait_for_child_queue_poll(source.thread);
+                }
                 if let Some(key) = &selected {
                     root.thread_errors.remove(key);
                 }
                 let still_selected = root.displayed_key() == selected;
-                root.finish_remote_composer(selected, &draft, &attachments, open_new)?;
+                if open_new && still_selected && !root.composer_has_prompt() {
+                    root.open_new_thread()?;
+                }
                 if still_selected {
                     if compact { root.last_compact = Some("圧縮しました".into()); }
                     if let Some(error) = compact_error {
@@ -5180,14 +5237,48 @@ impl RootView {
                     root.fill.announce(hisyocode_core::announce::sent());
                 }
                 Ok(())
-            }))
+            });
+            Ok(finish)
         })
+    }
+
+    fn queue_remote_composer(
+        &mut self, key: Option<ThreadKey>, independent: bool,
+        job: impl FnOnce() -> Result<RemoteCompletion, String> + Send + 'static,
+    ) -> Result<(), String> {
+        if !independent && self.remote_busy {
+            return Err("他の PC と通信中".into());
+        }
+        let consumed = PromptStash {
+            draft: self.composer.draft.clone(),
+            attachments: self.composer.attachments.clone(),
+        };
+        let reply = self.composer.reply.clone();
+        self.composer.take_sent()?;
+        self.reset_composer_input();
+        let send = move || Ok(match job() {
+            Ok(finish) => Box::new(move |root: &mut Self| finish(root).or_else(|error| root.thread_failed(key, error))) as RemoteCompletion,
+            Err(error) => Box::new(move |root: &mut Self| {
+                if let Some(key) = key.as_ref() {
+                    root.restore_remote_conversation_draft(key, consumed, reply);
+                }
+                root.thread_failed(key, error)
+            }),
+        });
+        if independent {
+            self.local_jobs.push(("conversation.remote.send", Box::new(send)));
+        } else {
+            self.queue_remote(send)?;
+        }
+        Ok(())
     }
 
     fn finish_remote_composer(
         &mut self, selected: Option<ThreadKey>, draft: &str, attachments: &[Attachment], open_new: bool,
     ) -> Result<(), String> {
-        if self.displayed_key() == selected {
+        if self.displayed_key() != selected {
+            if let Some(key) = selected { self.clear_conversation_draft(&key, draft, Some(attachments)); }
+        } else {
             if self.composer.draft == draft && self.composer.attachments == attachments {
                 self.composer.take_sent()?;
             }
@@ -5295,6 +5386,8 @@ impl RootView {
                 if let Some((draft, typed)) = sent {
                     if root.displayed_key() == selected && root.composer.draft == draft {
                         root.clear_answered_input(typed);
+                    } else if typed && root.displayed_key() != selected {
+                        if let Some(key) = selected { root.clear_conversation_draft(&key, &draft, None); }
                     }
                 }
                 if let Some(key) = end_plan {
@@ -6520,8 +6613,10 @@ impl RootView {
                     }).chars().take(1).collect::<String>();
                     let row_key = key.clone();
                     let menu_key = key.clone();
+                    let selector = format!("rail-{}", key.0);
                     let mut tile = div()
-                        .id(SharedString::from(format!("rail-{}", key.0)))
+                        .id(SharedString::from(selector.clone()))
+                        .debug_selector(move || selector.clone().into())
                         .flex()
                         .items_center()
                         .justify_center()
@@ -6537,7 +6632,7 @@ impl RootView {
                             cx.notify();
                         }))
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            this.select_key(&row_key);
+                            this.select_sidebar_conversation(&row_key);
                             cx.notify();
                         }));
                     tile = tile.relative()
@@ -7009,7 +7104,12 @@ impl RootView {
 
     fn diff_comment_batch(&self) -> Result<(DiffCommentBatch, String), String> {
         let cwd = self.diff_comment_cwd()?;
-        let comments = self.project_diff_comments(&cwd);
+        let comments = if self.desktop_services && self.frame_data().comment_cwd.as_ref() == Some(&cwd) {
+            self.frame_data().comments.clone()
+        } else {
+            let home = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
+            hisyocode_core::diff_comments::list(&home, &cwd)
+        };
         let prompt = hisyocode_core::diff_comments::format_batch_prompt(&comments).ok_or("コメントがありません")?;
         Ok((DiffCommentBatch { cwd, comments, started: Instant::now() }, prompt))
     }
@@ -7955,27 +8055,39 @@ impl RootView {
     fn change_thread_goal(&mut self, action: GoalAction, composer: Option<(String, Vec<Attachment>, bool)>) -> Result<(), String> {
         let thread = self.goal_thread().ok_or_else(|| action.error("起動中の対応スレッドを選んでください"))?.thread_id.clone();
         let key = self.displayed_key();
+        let remote = self.selected_remote().map(|(remote, _)| remote.agent());
+        let remote_composer = remote.is_some() && composer.is_some();
+        let target = key.clone();
         let complete = move |root: &mut Self| {
             if let Some(key) = &key {
                 root.thread_errors.remove(key);
             }
-            if root.displayed_key() == key {
+            let still_selected = root.displayed_key() == key;
+            if still_selected {
                 root.last_error = None;
                 root.fill.note(action.notice());
-                if let Some((draft, attachments, open_new)) = composer {
+            }
+            if let Some((draft, attachments, open_new)) = composer {
+                if !remote_composer {
                     root.finish_remote_composer(key, &draft, &attachments, open_new)?;
-                } else {
-                    root.palette.close();
+                } else if still_selected && open_new && !root.composer_has_prompt() {
+                    root.open_new_thread()?;
                 }
+            } else if still_selected {
+                root.palette.close();
             }
             Ok(())
         };
-        if let Some((remote, _)) = self.selected_remote() {
-            let client = remote.agent();
-            return self.queue_remote(move || {
+        if let Some(client) = remote {
+            let job = move || {
                 action.run(&client, &thread)?;
-                Ok(Box::new(complete))
-            });
+                Ok(Box::new(complete) as RemoteCompletion)
+            };
+            return if remote_composer {
+                self.queue_remote_composer(target, false, job)
+            } else {
+                self.queue_remote(job)
+            };
         }
         let client = self.live.client();
         self.serial_command(action.command(), move || action.run(client.as_ref(), &thread), move |root, result| {
@@ -9473,7 +9585,7 @@ impl RootView {
         } else if let Some((remote, thread)) = self.selected_remote() {
             remote.transcript_plan(thread)
         } else {
-            self.owned_transcript_plan(session)
+            self.companion_transcript_plan().or_else(|| self.owned_transcript_plan(session))
         }
     }
 
@@ -10287,6 +10399,7 @@ impl RootView {
                         .when(can_stop, |controls| controls.child(
                             dispatch_icon_button(cx, "thread-stop", Icon::CircleStop, self.label("停止"), "thread.stop", theme))))
                     .when(session.is_some(), |header| header.child(self.render_transcript_detail_button(theme, cx)))
+                    .children(self.conversation_buttons(self.displayed_key().as_ref(), self.conversation_split_shown(), theme, cx))
                     .child(div().w(px(1.)).h(px(16.)).flex_shrink_0().bg(rgb(theme.line)))
                     .child(div().relative().flex_shrink_0()
                         .child(icon_button("thread-actions", Icon::Ellipsis, self.label("スレッドの操作"),
@@ -11167,6 +11280,17 @@ impl RootView {
         div().into_any_element()
     }
 
+    fn localized_approval_button_label(&self, label: &str) -> String {
+        let (caption, shortcut) = split_button_shortcut(label);
+        let caption = match caption {
+            "今回だけ許可" => self.label("今回だけ許可"),
+            "このセッションで許可" => self.label("このセッションで許可"),
+            "拒否" => self.label("拒否"),
+            _ => caption,
+        };
+        shortcut.map_or_else(|| caption.to_string(), |key| format!("{caption}  {key}"))
+    }
+
     fn render_approval_dock(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::current();
         let (request, count) = if self.displaying_hermes() {
@@ -11185,11 +11309,11 @@ impl RootView {
         let live = request.map(|request| {
             let kind = match &request.kind {
                 hisyocode_core::agent::ApprovalKind::Command { command, .. } => {
-                    format!("コマンド  {}", approval_command_label(command))
+                    format!("{}  {}", self.label("実行コマンド"), approval_command_label(command))
                 },
-                hisyocode_core::agent::ApprovalKind::FileChange { summary, .. } => format!("ファイル  {summary}"),
-                hisyocode_core::agent::ApprovalKind::Permissions { summary } => format!("権限  {summary}"),
-                ApprovalKind::UserInput { prompt, .. } if self.displaying_hermes() => format!("入力  {prompt}"),
+                hisyocode_core::agent::ApprovalKind::FileChange { summary, .. } => format!("{}  {summary}", self.label("ファイル")),
+                hisyocode_core::agent::ApprovalKind::Permissions { summary } => format!("{}  {summary}", self.label("権限")),
+                ApprovalKind::UserInput { prompt, .. } if self.displaying_hermes() => format!("{}  {prompt}", self.label("入力")),
                 ApprovalKind::UserInput { questions, prompt } => {
                     let key = self.selected_remote().map(|(remote, thread)| remote.key(thread))
                         .or_else(|| self.local_approvals().next().map(|(owner, _)| ThreadKey(owner.0.clone())));
@@ -11235,9 +11359,9 @@ impl RootView {
                     .text_color(rgb(theme.fg[0]))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .child(icon(Icon::ShieldAlert, crate::theme::SP_4, theme.warn))
-                    .child(if is_input { "質問".to_owned() } else if rest > 0 {
-                        format!("承認 · あと {rest} 件")
-                    } else { "承認".to_owned() }),
+                    .child(if is_input { self.label("質問").to_owned() } else if rest > 0 {
+                        i18n::approval_remaining(self.fill.prefs.language, rest)
+                    } else { self.label("承認").to_owned() }),
             )
             .child(
                 div().id("approval-body").min_w_0().w_full().max_h(px(88.))
@@ -11283,6 +11407,10 @@ impl RootView {
                         }))
                 })));
         }
+        let approval_target = self.conversation_approval_target();
+        let mut approval_button = |id, label: &str, fill, text, command| {
+            approval_action_button(cx, id, label, fill, text, command, approval_target.clone())
+        };
         let actions = div().flex().flex_wrap().flex_shrink_0().justify_end().gap_1();
         let hermes_choices = self.displaying_hermes().then(|| self.hermes.prompt_choices()).flatten();
         let choice = |name: &str| hermes_choices.is_none_or(|choices| choices.iter().any(|choice| choice == name));
@@ -11290,22 +11418,22 @@ impl RootView {
             actions
         } else if is_input {
             actions
-                .child(button(cx, "approval-skip", "スキップ", 0, theme.danger, "approval.deny"))
-                .child(button(cx, "approval-send", "送信", theme.accent, theme.on_accent, "approval.answer"))
+                .child(approval_button("approval-skip", self.label("スキップ"), 0, theme.danger, "approval.deny"))
+                .child(approval_button("approval-send", self.label("送信"), theme.accent, theme.on_accent, "approval.answer"))
         } else {
             let always_label = if self.displaying_hermes() && choice("session") {
-                "常に許可".to_string()
+                self.label("常に許可").to_string()
             } else {
-                keys::approval_always_label()
+                self.localized_approval_button_label(&keys::approval_always_label())
             };
             actions
-                .when(choice("deny"), |actions| actions.child(button(cx, "approval-deny", &keys::approval_deny_label(), 0, theme.danger, "approval.deny")))
+                .when(choice("deny"), |actions| actions.child(approval_button("approval-deny", &self.localized_approval_button_label(&keys::approval_deny_label()), 0, theme.danger, "approval.deny")))
                 .when(self.displaying_hermes() && choice("session"), |actions| actions.child(
-                    button(cx, "hermes-approval-session", "このセッションで許可", 0, theme.fg[0], "hermes.approvalSession")))
-                .when(choice("always"), |actions| actions.child(button(cx, "approval-always",
+                    approval_button("hermes-approval-session", self.label("このセッションで許可"), 0, theme.fg[0], "hermes.approvalSession")))
+                .when(choice("always"), |actions| actions.child(approval_button("approval-always",
                     &always_label, 0, theme.fg[0], "approval.always")))
-                .when(choice("once"), |actions| actions.child(button(cx, "approval-allow",
-                    &keys::approval_allow_label(), theme.accent, theme.on_accent, "approval.allow")))
+                .when(choice("once"), |actions| actions.child(approval_button("approval-allow",
+                    &self.localized_approval_button_label(&keys::approval_allow_label()), theme.accent, theme.on_accent, "approval.allow")))
         });
         crate::ui::surface_motion("approval-dock-motion", dock,
             crate::theme::MOTION_BASE, crate::theme::MOTION_SHIFT).into_any_element()
@@ -11943,6 +12071,18 @@ fn button(
     text: u32,
     command: &'static str,
 ) -> impl IntoElement {
+    approval_action_button(cx, id, label, fill, text, command, None)
+}
+
+fn approval_action_button(
+    cx: &mut Context<RootView>,
+    id: &'static str,
+    label: &str,
+    fill: u32,
+    text: u32,
+    command: &'static str,
+    target: Option<conversation_windows::ApprovalTarget>,
+) -> impl IntoElement {
     let theme = Theme::current();
     let (caption, shortcut) = split_button_shortcut(label);
     let bg_color = if fill != 0 { fill } else { theme.card };
@@ -11998,7 +12138,9 @@ fn button(
             }
         })
         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-            let _ = this.dispatch(command);
+            if target.is_none() || !this.dispatch_companion_approval(command, target.clone()) {
+                let _ = this.dispatch(command);
+            }
             cx.notify();
         }))
 }
@@ -12133,6 +12275,10 @@ fn project_label_path(path: &str) -> String {
 
 impl Render for RootView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.companion.is_some() {
+            return ui_diagnostics::TimedElement(self.render_companion(window, cx).into_element());
+        }
+        self.run_conversation_requests(window, cx);
         let _span = ui_diagnostics::span("render.root");
         #[cfg(any(target_os = "macos", test))]
         crate::app_menu::apply_language(self.fill.prefs.language, cx);
@@ -12239,15 +12385,17 @@ impl Render for RootView {
         } else if let Some(lightbox) = &self.lightbox {
             lightbox.focus(window);
         } else if std::mem::take(&mut self.settings.focus_nav) || window.focused(cx).is_none() || self.rollback_dialog.is_some()
-            || (self.focus != Focus::List && self.focus != Focus::Settings && self.input_target().is_some())
+            || (self.focus != Focus::List && self.focus != Focus::Settings && self.input_target().is_some()
+                && !self.companion_owns_focus())
         {
             focus.focus(window);
         }
+        self.restore_companion_focus(window, cx);
         self.sync_text_input(window, cx);
         self.init_window_regions(cx);
         let viewport_height = window.viewport_size().height;
         let widths = self.window_widths(window);
-        let content_width = widths.content;
+        let content_width = self.conversation_content_width(&widths);
         let composer_column = || div().flex().flex_col().w(px(content_width)).min_w_0().mx_auto();
         self.resize_project_terminal(window, widths.available - widths.sidebar);
         let file_open = self.file_preview_visible();
@@ -12300,16 +12448,18 @@ impl Render for RootView {
                 }
             }))
             .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, window, cx| {
-                if this.drag_sidebar(event) || this.drag_terminal(event, window) || this.drag_project_files(event, window) {
+                if this.drag_conversation_divider(event) || this.drag_sidebar(event) || this.drag_terminal(event, window) || this.drag_project_files(event, window) {
                     cx.notify();
                 }
             }))
             .on_mouse_up(gpui::MouseButton::Left, cx.listener(|this, _, _, cx| {
+                this.finish_conversation_drag();
                 this.finish_sidebar_drag();
                 this.finish_terminal_drag();
                 this.finish_project_files_drag();
                 cx.notify();
             }))
+            .on_mouse_up_out(gpui::MouseButton::Left, cx.listener(|this, _, _, _| this.finish_conversation_drag()))
             .on_key_up(cx.listener(|this, event: &gpui::KeyUpEvent, _window, _| {
                 #[cfg(windows)]
                 this.log_ime_key("gpui.key_up", &event.keystroke, false, _window);
@@ -12325,6 +12475,10 @@ impl Render for RootView {
                     cx.notify();
                 }
                 let stroke = keystroke_label(&event.keystroke);
+                if this.capture_conversation_shortcut(&stroke, window, cx) {
+                    cx.stop_propagation();
+                    return;
+                }
                 if this.rollback_dialog.is_some() || this.provider_switch.dialog.is_some() {
                     this.last_error = this.handle_key(&stroke).err();
                     this.ensure_focus(cx).focus(window);
@@ -12363,6 +12517,7 @@ impl Render for RootView {
                 }
             }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if this.companion_owns_focus() { return; }
                 if this.guest.dialog.is_some() || this.fanout_modal_open() {
                     let _ = this.handle_key(&keystroke_label(&event.keystroke));
                     cx.stop_propagation();
@@ -12550,7 +12705,7 @@ impl Render for RootView {
                     cx.stop_propagation();
                 }
                 if submit && !this.palette.open && this.last_error.is_none() {
-                    if copy_thread {
+                    if copy_thread && !this.palette_conversation_pending() {
                         this.write_thread_copy_to_clipboard(cx);
                     }
                     if this.settings.open {
@@ -12567,7 +12722,7 @@ impl Render for RootView {
             let body = body.child(views.sidebar.clone())
                 .child(self.render_project_terminal(window, cx))
                 .child(self.render_confirm(cx));
-            return ui_diagnostics::TimedElement(body.into_element());
+            return ui_diagnostics::TimedElement(body.into_any_element());
         }
         let body = body.when(self.settings.open, |view| view.child(crate::settings::element(self, widths.available, cx)))
             .when(!self.settings.open, |view| {
@@ -12584,11 +12739,7 @@ impl Render for RootView {
                 let header_data = self.thread_header_data();
                 let show_info = self.show_thread_info_card(header_data.limits.is_some());
                 let float_visible = show_info && (wide_info || self.thread_info_chip_open);
-                view.child(
-                    div().id("thread-work-area").flex().flex_col().flex_1().min_w_0().min_h_0()
-                    .child(div().id("thread-work-row").relative().flex().flex_row().flex_1().min_w_0().min_h_0()
-                    .child(
-                    div()
+                let primary = div()
                         .flex()
                         .flex_col()
                         .flex_1()
@@ -12679,8 +12830,12 @@ impl Render for RootView {
                                     .when(!self.displaying_hermes() || self.hermes.can_compose(), |footer| footer.child(
                                         views.composer.clone())),
                             )
-                        }))
-                )
+                        }));
+                let conversations = self.render_conversation_pair(primary, &widths, cx);
+                view.child(
+                    div().id("thread-work-area").flex().flex_col().flex_1().min_w_0().min_h_0()
+                    .child(div().id("thread-work-row").relative().flex().flex_row().flex_1().min_w_0().min_h_0()
+                    .child(conversations)
                     .when(widths.side > 0., |row| {
                         row.child(self.render_side_panel(widths.side, cx))
                     })
@@ -12758,9 +12913,7 @@ impl Render for RootView {
             .children(self.render_provider_switch_dialog(cx))
             .child(self.render_rollback_dialog(cx))
             .when(self.palette.open, |parent| {
-                self.palette.queue_send_action = Some(self.selected_queue_item().ok()
-                    .and_then(|item| self.queue_send_plan(item).ok())
-                    .map_or(QueueSendAction::Send, |(action, _)| action));
+                self.palette.queue_send_action = Some(self.conversation_queue_action(cx));
                 parent.child(
                     div()
                         .id("palette-layer")
@@ -12789,7 +12942,7 @@ impl Render for RootView {
             .children(self.render_context_menu(cx))
             .children(self.render_image_lightbox(window, cx))
             .children(self.render_annotation(window, cx));
-        ui_diagnostics::TimedElement(body.into_element())
+        ui_diagnostics::TimedElement(body.into_any_element())
     }
 }
 
@@ -13240,11 +13393,11 @@ fn open_window(cx: &mut App, startup: StartupData, monitor: Arc<ui_diagnostics::
                 root.start_hermes(startup.hermes, cx);
                 root.apply_plugins(&home, startup.plugins, startup.plugin_config);
                 cx.on_app_quit(|root, cx| {
+                    let drafts = root.flush_conversation_drafts(cx);
                     root.settings.shutdown_serve();
                     let webview = root.plugins.webview.borrow_mut().shutdown(cx);
                     let state = root.state_writer.take();
                     let sidebar = root.sidebar.take_writer();
-                    let drafts = root.take_draft_flush();
                     let mut speech = std::mem::take(&mut root.fill.screen_reader);
                     let saves = cx.background_executor().spawn(async move {
                         drop(drafts);
@@ -16450,7 +16603,7 @@ mod tests {
         cx.update(crate::ui_diagnostics::draw_for_bounds);
         assert!(cx.debug_bounds("work-log").is_some());
         assert!(cx.debug_bounds("tool-row").is_none());
-        cx.simulate_keystrokes(&format!("{}enter", "tab ".repeat(24)));
+        cx.simulate_keystrokes(&format!("{}enter", "tab ".repeat(26)));
         cx.update(crate::ui_diagnostics::draw_for_bounds);
         assert_eq!(view.read_with(cx, |root, _| root.selected_work_logs().unwrap().choices.len()), 1);
         let row = cx.debug_bounds("tool-row").unwrap();

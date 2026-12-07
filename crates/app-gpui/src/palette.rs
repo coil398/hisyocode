@@ -38,6 +38,7 @@ pub struct Palette {
     pub(crate) search_complete: bool,
     pub(crate) shortcut_focus: Option<&'static str>,
     pub(crate) cancelled: Option<Arc<AtomicBool>>,
+    pub(crate) conversation: Option<ThreadKey>,
     pub(crate) queue_send_action: Option<QueueSendAction>,
 }
 
@@ -59,6 +60,7 @@ impl Palette {
         self.argument_hint = None;
         self.threads_only = false;
         self.queue_send_action = None;
+        self.conversation = None;
         self.edit_query(String::new());
     }
 
@@ -306,6 +308,11 @@ pub fn commands() -> &'static [(&'static str, &'static str)] {
         ("detail.modeTools", "会話にツール詳細も表示する"),
         ("detail.prevMessage", "前の発言へ"),
         ("detail.nextMessage", "次の発言へ"),
+        ("conversation.split", "会話を横に並べて見る"),
+        ("conversation.full", "全幅に戻す"),
+        ("conversation.window", "別ウィンドウで開く"),
+        ("conversation.swap", "左右の会話を入れ替える"),
+        ("conversation.focus", "もう一方のペインへ移動"),
         ("thread.copyRef", "スレッド参照をコピー"),
         ("thread.shareGuest", "ゲストリンクを共有"),
         ("thread.copyLink", "会話リンクをコピー"),
@@ -636,6 +643,37 @@ const DEFAULT_GROUPS: &[(&str, &[&str])] = &[
     ("接続", &["mcp.sharing", "remote.link", "remote.unlink"]),
     ("その他", &["terminal.toggle", "terminal.fullscreen", "terminal.split", "terminal.search", "diagnostics.export"]),
 ];
+
+pub(super) fn remote_thread_items(root: &RootView, query: &str) -> Vec<PaletteItem> {
+    let needle = query.trim().to_lowercase();
+    let mut matches = Vec::new();
+    for remote in &root.remotes {
+        for thread in &remote.panel.threads {
+            let key = remote.key(&thread.thread_id);
+            if hisyocode_core::threads::is_deleted(root.sidebar.store.threads.get(&key)) {
+                continue;
+            }
+            let title = remote.session(&thread.thread_id).map(|session| root.presented_title(session))
+                .or(thread.prompt_title.as_deref()).unwrap_or(&thread.thread_id.0);
+            let rank = if needle.is_empty() { Some(0) } else {
+                [title, remote.remote.name.as_str(), key.0.as_str()].into_iter()
+                    .filter_map(|value| match_rank(value, &needle)).min()
+            };
+            if let Some(rank) = rank {
+                matches.push((rank, PaletteItem {
+                    id: format!("thread:{}", key.0),
+                    label: format!("{title} · {}", remote.remote.name),
+                    command: Some("thread.select".into()),
+                    thread_key: Some(key),
+                    status: Some(remote.thread_status(&thread.thread_id)),
+                    group: "接続先のスレッド",
+                }));
+            }
+        }
+    }
+    matches.sort_by_key(|(rank, _)| *rank);
+    matches.into_iter().map(|(_, item)| item).collect()
+}
 
 fn match_rank(haystack: &str, needle: &str) -> Option<u8> {
     let haystack = haystack.to_lowercase();

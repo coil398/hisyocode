@@ -404,6 +404,24 @@ impl RootView {
             })
     }
 
+    fn sidebar_thread_menu_items(&self, key: &ThreadKey) -> ThreadMenu {
+        let mut items = self.thread_menu_items(key);
+        if !key.0.starts_with("hermes:") {
+            let mut conversation = vec![
+                ("conversation.split", "横に並べて開く"),
+                ("conversation.window", "別ウィンドウで開く"),
+            ];
+            if self.conversation_split_shown() {
+                conversation.extend([
+                    ("conversation.swap", "左右の会話を入れ替える"),
+                    ("conversation.full", "全幅に戻す"),
+                ]);
+            }
+            items.primary.splice(0..0, conversation);
+        }
+        items
+    }
+
     pub(super) fn render_sidebar_context(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::current();
         div().when_some(self.sidebar_context.as_ref(), |layer, (target, position)| {
@@ -420,7 +438,7 @@ impl RootView {
                 .child(match target {
                     SidebarContext::Thread(key) => {
                         let viewport = window.viewport_size();
-                        let items = self.thread_menu_items(key);
+                        let items = self.sidebar_thread_menu_items(key);
                         let groups = usize::from(!items.copy.is_empty()) + usize::from(!items.pr.is_empty())
                             + usize::from(!items.other.is_empty());
                         let height = crate::theme::CONTROL_H.to_pixels(window.rem_size()) * (items.primary.len() + groups) as f32 + crate::theme::SP_5;
@@ -515,7 +533,10 @@ impl RootView {
                         cx.notify();
                         return;
                     }
-                    root.last_error = root.run_thread_menu_action(&key, command).err();
+                    root.last_error = if command.starts_with("conversation.") {
+                        root.sidebar_context = None;
+                        root.request_conversation(command, Some(key.clone())).err()
+                    } else { root.run_thread_menu_action(&key, command).err() };
                     if root.last_error.is_none() && command == "thread.copyRef" {
                         root.write_thread_copy_to_clipboard(cx);
                     }

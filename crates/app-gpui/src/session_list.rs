@@ -1705,7 +1705,7 @@ fn message_footer(
                 .child(button("新しいスレッド", spawn_id, crate::ui::Icon::Plus)
                     .debug_selector(|| "transcript-new-thread".into())
                     .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
-                        root.last_error = root.open_new_thread_from_message(&text).err();
+                        root.last_error = root.new_thread_from_transcript(&text, cx).err();
                         cx.notify();
                     })))
         });

@@ -30,6 +30,15 @@ pub fn ui_label(lang: UiLanguage, ja: &'static str) -> &'static str {
         return ja;
     }
     match ja {
+        "横に並べて開く" => "Open side by side",
+        "会話を横に並べて見る" => "View conversations side by side",
+        "別ウィンドウで開く" => "Open in a separate window",
+        "全幅に戻す" => "Restore full width",
+        "左右の会話を入れ替える" => "Swap conversations",
+        "もう一方のペインへ移動" => "Focus the other pane",
+        "元のウィンドウへ戻す" => "Return to the main window",
+        "会話の幅を調整" => "Resize conversation panes",
+        "キューに追加" => "Add to queue",
         "リソース使用量" => "Resource usage",
         "毎回確認" => "Ask every time",
         "編集もコマンドも毎回確認" => "Confirm edits and commands every time",
@@ -1006,10 +1015,46 @@ pub fn ui_label(lang: UiLanguage, ja: &'static str) -> &'static str {
         "送信方法" => "Send mode",
         "すぐ送る" => "Send immediately",
         "キュー" => "Queue",
+        "反映" => "Apply",
+        "保留" => "Pause",
+        "上へ" => "Move up",
+        "下へ" => "Move down",
+        "スキップ" => "Skip",
+        "質問" => "Question",
+        "承認" => "Approval",
+        "権限" => "Permissions",
+        "入力" => "Input",
+        "実行コマンド" => "Command",
+        "常に許可" => "Always allow",
+        "接続先のスレッド" => "Threads on connected PCs",
+        "コピーしました" => "Copied",
         "キューに戻す" => "Use queue",
         "割り込み送信にする" => "Interrupt and send",
         "Claude の自動圧縮" => "Claude automatic compaction",
         _ => ja,
+    }
+}
+
+pub fn queue_item_count(lang: UiLanguage, count: usize) -> String {
+    match lang {
+        UiLanguage::Ja => format!("{count} 件"),
+        UiLanguage::En if count == 1 => "1 item".into(),
+        UiLanguage::En => format!("{count} items"),
+    }
+}
+
+pub fn queue_image_count(lang: UiLanguage, count: usize) -> String {
+    match lang {
+        UiLanguage::Ja => format!("画像 {count} 枚"),
+        UiLanguage::En if count == 1 => "1 image".into(),
+        UiLanguage::En => format!("{count} images"),
+    }
+}
+
+pub fn approval_remaining(lang: UiLanguage, count: usize) -> String {
+    match lang {
+        UiLanguage::Ja => format!("承認 · あと {count} 件"),
+        UiLanguage::En => format!("Approval · {count} more"),
     }
 }
 
@@ -1041,6 +1086,12 @@ pub fn format_error(lang: UiLanguage, message: &str) -> String {
     let (prefix, message) = message
         .strip_prefix("エラー: ")
         .map_or(("", message), |error| ("Error: ", error));
+    if let Some(rest) = message.strip_prefix("別ウィンドウを開けませんでした: ") {
+        return format!("{prefix}Could not open a separate window: {rest}");
+    }
+    if message == "指定された会話が見つかりませんでした" {
+        return format!("{prefix}The requested conversation could not be found");
+    }
     if let Some(rest) = message.strip_prefix("利用上限に達しました。") {
         let rest = rest.replace("リセットされたら送り直してください", "resend after the limit resets")
             .replace("再開を試します", "will try again")
@@ -1151,10 +1202,16 @@ pub fn format_error(lang: UiLanguage, message: &str) -> String {
         "ローカルの会話を選んでください" => "Select a local conversation",
         "入力の要求がありません" => "No input requested",
         "承認の要求がありません" => "No approval requested",
+        "質問または承認の要求が変わりました" => "The approval request or question has changed",
+        "質問が変わりました" => "The question has changed",
         "質問がありません" => "No questions to answer",
         "確認するものがありません" => "Nothing to confirm",
         "項目がありません" => "Item not found",
         "キューに項目がありません" => "The queue is empty",
+        "編集中の項目がありません" => "No queue item is being edited",
+        "編集中のスレッドを選んでください" => "Select the thread containing the queue item being edited",
+        "作業中はこの操作をすぐ送れません" => "This action cannot be sent while the agent is working",
+        "作業の状態が変わった。もう一度押して" => "The agent's status changed. Try again",
         "キューを保存できません" => ui_label(lang, "キューを保存できません").into(),
         "退避した入力がありません" => "No stashed draft",
         "プロバイダーが分かりません" => "Unknown provider",

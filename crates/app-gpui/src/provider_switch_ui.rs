@@ -330,6 +330,26 @@ impl RootView {
         }
     }
 
+    pub(super) fn set_companion_switch_history(
+        &mut self,
+        chain: SwitchChain,
+        revision: u64,
+        session: Session,
+        attributions: Vec<TurnAttribution>,
+    ) {
+        self.provider_switch.cache = Some(ComposedTranscript {
+            key: chain.anchor.clone(),
+            revision: (revision, self.list.detail_revision),
+            chain,
+            session: Arc::new(session),
+            attributions,
+        });
+    }
+
+    pub(super) fn clear_companion_switch_history(&mut self) {
+        self.provider_switch.cache = None;
+    }
+
     pub(super) fn provider_switch_transcript(&self) -> Option<(&Arc<Session>, &[TurnAttribution])> {
         let cache = self.provider_switch.cache.as_ref()?;
         (self.displayed_key().as_ref() == Some(&cache.key))

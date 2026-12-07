@@ -68,9 +68,9 @@ impl RootView {
                             .px(theme::SP_1)
                             .h(theme::CONTROL_SM_H)
                             .child(ui::animated_disclosure_icon(!collapsed, theme::SP_4, theme.fg[1]))
-                            .child("キュー")
+                            .child(self.label("キュー"))
                             .when(count > 0, |header| header.child(div().text_size(theme::TEXT_MICRO)
-                                .text_color(rgb(theme.fg[2])).child(format!("{count} 件"))))
+                                .text_color(rgb(theme.fg[2])).child(hisyocode_core::i18n::queue_item_count(self.fill.prefs.language, count))))
                             .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
                                 root.toggle_queue(&toggle_key);
                                 cx.notify();
@@ -78,7 +78,7 @@ impl RootView {
                     )
                     .when(editing.is_some(), |header| {
                         header.child(
-                            ui::compact_button("queue-apply", "反映", ui::ButtonVariant::Secondary,
+                            ui::compact_button("queue-apply", self.label("反映"), ui::ButtonVariant::Secondary,
                                 false, true, theme)
                                 .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
                                     let _ = root.dispatch("queue.applyEdit");
@@ -89,7 +89,7 @@ impl RootView {
                     .child(
                         ui::compact_button(
                             "queue-hold",
-                            if held { "再開" } else { "保留" },
+                            if held { self.label("再開") } else { self.label("保留") },
                             ui::ButtonVariant::Secondary,
                             false,
                             true,
@@ -145,7 +145,7 @@ impl RootView {
         let copy = ui::icon_button(
             SharedString::from(format!("queue-copy-{id}")),
             ui::Icon::Copy,
-            "コピー",
+            self.label("コピー"),
             ui::ButtonVariant::Ghost,
             false,
             true,
@@ -161,7 +161,7 @@ impl RootView {
                     .find(|item| item.id == id.as_ref())
                 {
                     cx.write_to_clipboard(ClipboardItem::new_string(item.text.clone()));
-                    root.fill.note("コピーしました");
+                    root.fill.note(root.label("コピーしました"));
                     cx.notify();
                     cx.stop_propagation();
                 }
@@ -199,11 +199,11 @@ impl RootView {
                     div()
                         .flex_shrink_0()
                         .text_color(rgb(theme.fg[2]))
-                        .child(format!("画像 {image_count} 枚")),
+                        .child(hisyocode_core::i18n::queue_image_count(self.fill.prefs.language, image_count)),
                 )
             });
         selection.with_context_menu(row, None)
-            .when(sending, |row| row.child(self.shimmer_label("queue-send", "送信中", theme)))
+            .when(sending, |row| row.child(self.shimmer_label("queue-send", self.label("送信中"), theme)))
             .child(
                 div()
                     .flex()
@@ -216,16 +216,16 @@ impl RootView {
                     .when(!sending, |actions| {
                         actions.child(self.queue_send_button(item, theme, cx)).children(
                             [
-                                ("queue-edit", crate::ui::Icon::Pencil, "編集", "queue.edit", true),
-                                ("queue-up", crate::ui::Icon::ArrowUp, "上へ", "queue.moveUp", index > 0),
+                                ("queue-edit", crate::ui::Icon::Pencil, self.label("編集"), "queue.edit", true),
+                                ("queue-up", crate::ui::Icon::ArrowUp, self.label("上へ"), "queue.moveUp", index > 0),
                                 (
                                     "queue-down",
                                     crate::ui::Icon::ArrowDown,
-                                    "下へ",
+                                    self.label("下へ"),
                                     "queue.moveDown",
                                     index + 1 < count,
                                 ),
-                                ("queue-remove", crate::ui::Icon::X, "削除", "queue.remove", true),
+                                ("queue-remove", crate::ui::Icon::X, self.label("削除"), "queue.remove", true),
                             ]
                             .into_iter()
                             .map(
@@ -279,7 +279,7 @@ impl RootView {
         let key = item.thread.clone();
         ui::compact_button(
             SharedString::from(format!("queue-send-{id}")),
-            label,
+            self.label(label),
             ui::ButtonVariant::Ghost,
             false,
             action.is_ok(),
@@ -289,7 +289,7 @@ impl RootView {
             let id = id.clone();
             move || format!("queue.sendNow-{id}")
         })
-        .when_some(action.err(), |button, error| button.tooltip(theme::tooltip(error)))
+        .when_some(action.err(), |button, error| button.tooltip(theme::tooltip(hisyocode_core::i18n::format_error(self.fill.prefs.language, error))))
         .when_some(action.ok(), |button, action| {
             button.on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
                 if root.queue_key().as_ref() != Some(&key)

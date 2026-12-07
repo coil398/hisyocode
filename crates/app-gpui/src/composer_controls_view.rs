@@ -446,6 +446,15 @@ impl RootView {
                 .when(self.composer_menu == Some(ComposerMenu::Stashes), |trigger| {
                     trigger.child(self.composer_popover(Corner::BottomRight, self.render_stash_popover(has_prompt, theme, cx)))
                 }))
+            .when(self.conversation_split_shown() && has_prompt && !self.composer_answers_question(), |bar| {
+                bar.child(crate::ui::icon_button("conversation-enqueue", Icon::ListOrdered, self.label("キューに追加"),
+                    ButtonVariant::Ghost, false, true, theme)
+                    .debug_selector(|| "conversation-enqueue".into())
+                    .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
+                        root.last_error = root.enqueue_conversation_draft().err();
+                        cx.notify();
+                    })))
+            })
             .child(self.render_composer_send(ready, pending, theme, cx))
     }
 
@@ -581,11 +590,11 @@ impl RootView {
 
     fn render_permission_section(&self, details: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::current();
-        let current = self.current_permission();
-        let provider = self.composer_provider();
+        let current = self.permission_menu_current();
+        let provider = self.permission_menu_provider();
         let provider = provider.as_ref().map(ProviderId::as_str);
-        let can_change = self.can_change_permission();
-        let modes = self.composer_permissions();
+        let can_change = self.permission_menu_enabled();
+        let modes = self.permission_menu_modes();
         let focused_mode = (self.picker.focus == PickerFocus::Permissions)
             .then(|| modes.get(self.picker.permission_highlight))
             .flatten()
@@ -605,7 +614,7 @@ impl RootView {
                         .when(focused, |row| row.bg(rgb(theme.bg[2])))
                         .tooltip(crate::theme::tooltip(permission_description(provider, &mode)))
                         .when(can_change, |row| row.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            this.set_composer_permission(mode.clone());
+                            this.pick_composer_permission(mode.clone());
                             this.focus_composer();
                             cx.notify();
                         })))
@@ -631,7 +640,7 @@ impl RootView {
                             .when(focused, |row| row.border_color(rgb(theme.ring)))
                             .tooltip(crate::theme::tooltip(permission_description(provider, &mode)))
                             .when(can_change, |row| row.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                this.set_composer_permission(mode.clone());
+                                this.pick_composer_permission(mode.clone());
                                 cx.notify();
                             })))
                     }),

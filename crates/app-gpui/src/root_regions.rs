@@ -53,7 +53,7 @@ impl Render for WindowRegion {
             match self.kind {
                 RegionKind::Composer => root.render_composer_editor(window, cx),
                 RegionKind::Transcript => {
-                    root.render_detail(px(root.window_widths(window).content), cx)
+                    root.render_detail(px(root.conversation_content_width(&root.window_widths(window))), cx)
                 }
                 RegionKind::Sidebar => {
                     let _span = ui_diagnostics::span("render.sidebar");
@@ -137,13 +137,17 @@ impl RootView {
         let sidebar = self.sidebar_width(available);
         let chat = available - sidebar;
         let side_min = side_session::SIDE_W * 0.8;
-        let side = if self.side_session_shown() {
+        let split = self.conversation_split_shown();
+        let side = if self.side_session_shown()
+            && (!split || chat - side_min >= f32::from(crate::theme::SIDE_FLOW_MIN_W))
+        {
             side_session::SIDE_W.min((chat - f32::from(crate::theme::SIDE_FLOW_MIN_W)).max(side_min)).min(chat * 0.9)
         } else {
             0.
         };
-        let panel_overlay = available <= f32::from(crate::theme::NARROW_W);
         let wanted_panel = self.right_panel_width(chat);
+        let panel_overlay = available <= f32::from(crate::theme::NARROW_W)
+            || split && chat - wanted_panel - side < f32::from(crate::theme::SIDE_FLOW_MIN_W);
         // サイドセッションを開いている間は、会話に最小幅を残せない右パネルを畳む。
         let panel = if side > 0. && (panel_overlay || chat - wanted_panel - side < f32::from(crate::theme::SIDE_FLOW_MIN_W)) {
             0.
@@ -225,18 +229,19 @@ impl RootView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let _span = ui_diagnostics::span("render.composer");
+        let content_width = self.conversation_content_width(&self.window_widths(window));
         self.text_input.composer_secret.set(self.composer_secret());
         let bar = if self.displaying_hermes() {
             self.render_hermes_composer_bar(cx)
         } else {
-            self.render_composer_bar(self.window_widths(window).content, window, cx)
+            self.render_composer_bar(content_width, window, cx)
                 .into_any_element()
         };
         self.composer
             .element(
                 &self.text_input,
                 bar,
-                px(self.window_widths(window).content),
+                px(content_width),
                 self.focus == Focus::Composer
                     && window.is_window_active()
                     && self.composer_menu.is_none(),

@@ -226,6 +226,10 @@ impl RootView {
         if self.thread_rename.as_ref().is_some_and(|rename| &rename.key == key) {
             return;
         }
+        if event.click_count() == 1 {
+            self.select_sidebar_conversation(key);
+            return;
+        }
         self.select_key(key);
         self.focus = Focus::List;
         if event.click_count() == 2 {

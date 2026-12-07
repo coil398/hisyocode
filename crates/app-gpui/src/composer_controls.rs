@@ -52,7 +52,7 @@ pub(super) struct FreshThread {
     pub(super) provider: Option<ProviderId>,
     pub(super) location: Location,
     pub(super) remote: Option<String>,
-    previous_composer: Option<Composer>,
+    pub(super) previous_composer: Option<Composer>,
     empty_initialized: bool,
     pub(super) waiting_default_permission: bool,
     pub(super) permission_overridden: bool,
@@ -154,6 +154,7 @@ pub(super) struct Picker {
     focus: PickerFocus,
     effort_highlight: usize,
     permission_highlight: usize,
+    slash_permission: Option<(ThreadKey, ProviderId, PermissionMode)>,
     scroll: UniformListScrollHandle,
     folder: FolderBrowser,
     workspace_folder_scroll: ScrollHandle,
@@ -436,7 +437,7 @@ pub(super) struct AttachmentJobs {
     target: Option<AttachmentTarget>,
     next_id: u64,
     pending: std::collections::VecDeque<(u64, Option<AttachmentResult>)>,
-    deferred_send: Option<(&'static str, String)>,
+    deferred_send: Option<(&'static str, String, Option<super::conversation_windows::ApprovalTarget>)>,
 }
 
 #[derive(Default)]
@@ -511,11 +512,17 @@ impl RootView {
     }
 
     pub(super) fn defer_send_for_attachments(&mut self, command: &'static str) -> bool {
+        self.defer_send_for_attachments_to(command, None)
+    }
+
+    pub(super) fn defer_send_for_attachments_to(
+        &mut self, command: &'static str, target: Option<super::conversation_windows::ApprovalTarget>,
+    ) -> bool {
         self.sync_composer_attachments();
         if self.attachment_jobs.pending.is_empty() {
             return false;
         }
-        self.attachment_jobs.deferred_send = Some((command, self.composer.draft.clone()));
+        self.attachment_jobs.deferred_send = Some((command, self.composer.draft.clone(), target));
         true
     }
 
@@ -542,10 +549,14 @@ impl RootView {
         }
         if self.attachment_jobs.pending.is_empty() {
             self.attachment_jobs.target = None;
-            if let Some((command, _)) = self.attachment_jobs.deferred_send.take()
-                .filter(|(_, draft)| *draft == self.composer.draft)
+            if let Some((command, _, target)) = self.attachment_jobs.deferred_send.take()
+                .filter(|(_, draft, _)| *draft == self.composer.draft)
             {
-                let _ = self.dispatch(command);
+                if self.companion.is_some() {
+                    self.queue_companion_send(target);
+                } else {
+                    let _ = self.dispatch(command);
+                }
             }
         }
     }
@@ -566,6 +577,15 @@ impl RootView {
         let paths = paths.to_vec();
         let images_supported = self.composer_supports_images();
         self.schedule_attachment(cx, move || Self::check_attachment_paths(paths, images_supported, true));
+    }
+
+    #[cfg(test)]
+    pub(super) fn hold_test_attachment(&mut self, attachment: Attachment) -> impl FnOnce(&mut Self) {
+        let id = self.attachment_jobs.begin(self.attachment_target());
+        move |root| root.apply_attachment_job(id, AttachmentResult {
+            attachments: vec![attachment],
+            ..Default::default()
+        })
     }
 
     pub(super) fn attach_recording(&mut self, path: PathBuf, cx: &mut Context<Self>) {
@@ -1131,6 +1151,49 @@ impl RootView {
         hisyocode_core::mode_filter::allowed(declared.as_deref())
     }
 
+    fn slash_permission_target(&self) -> Option<&(ThreadKey, ProviderId, PermissionMode)> {
+        self.picker.slash_permission.as_ref().filter(|_| self.composer_menu == Some(ComposerMenu::Approval))
+    }
+
+    fn permission_menu_provider(&self) -> Option<ProviderId> {
+        self.slash_permission_target().map(|(_, provider, _)| provider.clone())
+            .or_else(|| self.composer_provider())
+    }
+
+    fn permission_menu_modes(&self) -> Vec<PermissionMode> {
+        let declared = self.permission_menu_provider()
+            .and_then(|provider| hisyocode_core::mode_filter::declared_for(provider.as_str()));
+        hisyocode_core::mode_filter::allowed(declared.as_deref())
+    }
+
+    fn permission_menu_current(&self) -> PermissionMode {
+        self.slash_permission_target().map_or_else(|| self.current_permission(), |(_, _, mode)| mode.clone())
+    }
+
+    fn permission_menu_enabled(&self) -> bool {
+        self.slash_permission_target().map_or_else(|| self.can_change_permission(), |(_, provider, _)| {
+            hisyocode_core::mode_filter::declared_for(provider.as_str()).is_some()
+        })
+    }
+
+    pub(super) fn open_slash_permissions(&mut self) {
+        let target = self.displayed_key().zip(self.composer_provider())
+            .map(|(key, provider)| (key, provider, self.current_permission()));
+        self.focus_composer();
+        self.toggle_composer_menu(ComposerMenu::Approval);
+        self.picker.slash_permission = target;
+    }
+
+    fn pick_composer_permission(&mut self, mode: PermissionMode) {
+        if let Some((key, provider, _)) = self.slash_permission_target().cloned() {
+            if self.permission_menu_enabled() && self.permission_menu_modes().contains(&mode) {
+                self.set_thread_permission(key, Some(provider), mode);
+            }
+        } else {
+            self.set_composer_permission(mode);
+        }
+    }
+
     fn can_change_permission(&self) -> bool {
         self.new_composer()
             || self
@@ -1151,21 +1214,24 @@ impl RootView {
             return;
         }
         let Some(key) = self.displayed_key() else { return; };
-        let provider = self.composer_provider();
-        if self.pending_provider_switch().is_some() {
+        self.set_thread_permission(key, self.composer_provider(), mode);
+    }
+
+    fn set_thread_permission(&mut self, key: ThreadKey, provider: Option<ProviderId>, mode: PermissionMode) {
+        if self.pending_provider_switch_for(&key).is_some() {
             self.remember_permission(provider, &mode);
             return;
         }
-        let key = self.active_switch_key(&key).clone();
-        let active = if let Some((remote, id)) = self.selected_remote() {
+        let active = if let Some((remote, id)) = self.remote_conversation(&key) {
             remote.panel.thread_info(id.as_str())
                 .filter(|thread| !thread.status.is_exited())
                 .map(|thread| (remote.panel.client(), thread.thread_id.clone()))
         } else {
-            self.list.selected_session().and_then(|session| self.live.thread_info(self.active_switch_thread_id(session)))
+            self.sidebar_session(&key).and_then(|session| self.live.thread_info(self.active_switch_thread_id(session)))
                 .filter(|thread| !thread.status.is_exited())
                 .map(|thread| (self.live.client(), thread.thread_id.clone()))
         };
+        let key = self.active_switch_key(&key).clone();
         // Save the user's choice even if the current connection drops before it applies.
         self.remember_permission(provider, &mode);
         self.save_thread_permission(key.clone(), mode.clone());
@@ -1854,7 +1920,7 @@ impl RootView {
             return true;
         }
         if self.picker.focus == PickerFocus::Permissions {
-            let modes = self.composer_permissions();
+            let modes = self.permission_menu_modes();
             match key {
                 "left" | "up" => {
                     self.picker.permission_highlight =
@@ -1866,7 +1932,7 @@ impl RootView {
                 }
                 "enter" | "space" => {
                     if let Some(mode) = modes.get(self.picker.permission_highlight) {
-                        self.set_composer_permission(mode.clone());
+                        self.pick_composer_permission(mode.clone());
                     }
                     if menu != ComposerMenu::Model {
                         self.focus_composer();
