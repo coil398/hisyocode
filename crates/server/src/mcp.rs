@@ -34,7 +34,7 @@ struct Tool {
     scope: Scope,
 }
 
-const TOOLS: [Tool; 11] = [
+const TOOLS: [Tool; 13] = [
     Tool {
         name: "workspace_list",
         description: "ワークスペースと実行場所を一覧する。",
@@ -63,6 +63,16 @@ const TOOLS: [Tool; 11] = [
     Tool {
         name: "thread_wait",
         description: "ターン終了または承認・質問まで待機し、after_seq より後のイベントを読む。",
+        scope: Scope::Read,
+    },
+    Tool {
+        name: "work_split_draft",
+        description: "親スレッドに編集用の作業分割案を保存する。開始はデスクトップで確認する。",
+        scope: Scope::Supervised,
+    },
+    Tool {
+        name: "work_split_list",
+        description: "親スレッドの作業分割案、各担当の状態と結果を読む。",
         scope: Scope::Read,
     },
     Tool {
@@ -140,6 +150,17 @@ fn schema(name: &str) -> Value {
             }),
             &["thread_id"][..],
         ),
+        "work_split_draft" => (
+            json!({"thread_id":thread, "request":{"type":"string","minLength":1},
+                "instructions":{"type":"string"}, "steps":{"type":"array","items":{
+                    "type":"object","required":["title","task","provider","order"],
+                    "properties":{"title":{"type":"string"},"task":{"type":"string"},
+                        "provider":{"type":"string"},"model":{"type":"string"},"remote":{"type":"string"},
+                        "folder":{"type":"string"},"order":{"type":"integer","minimum":1}}
+                }}}),
+            &["thread_id", "request", "steps"][..],
+        ),
+        "work_split_list" => (json!({"thread_id":thread}), &["thread_id"][..]),
         "thread_stop" => (json!({"thread_id":thread}), &["thread_id"][..]),
         "approval_respond" => (
             json!({
@@ -383,6 +404,14 @@ struct Read {
     limit: Option<usize>,
 }
 #[derive(Deserialize)]
+struct WorkSplitDraft {
+    thread_id: String,
+    request: String,
+    #[serde(flatten)]
+    proposal: hisyocode_core::work_split::Proposal,
+}
+
+#[derive(Deserialize)]
 struct SendPrompt {
     thread_id: String,
     prompt: String,
@@ -521,7 +550,13 @@ fn call_external(
         } else if explicit_workspace.is_some() {
             return Err("ワークスペースの場所を確認".into());
         }
+        let local_parent = (name == "work_split_list").then(|| {
+            args["thread_id"].as_str().map(|id| ThreadKey(format!("@{remote_id}:{id}")))
+        }).flatten();
         let mut result = forward(remote_id, scope, name, args)?;
+        if let Some((parent, plans)) = local_parent.as_ref().zip(result.get_mut("plans").and_then(Value::as_array_mut)) {
+            plans.extend(work_split_values(home, parent)?);
+        }
         let add_origin = |row: &mut Value| {
             if let Some(id) = row["thread_id"].as_str() {
                 row["thread_id"] = json!(format!("@{remote_id}:{id}"));
@@ -568,6 +603,19 @@ fn call(
         "workspace_list" => Ok(json!({"workspaces": Workspaces::load(home)?.workspaces})),
         "thread_list" => list(supervisor, home, parse(args)?),
         "thread_read" => read(supervisor, home, parse(args)?),
+        "work_split_draft" => {
+            let draft: WorkSplitDraft = parse(args)?;
+            let parent = work_split_parent(supervisor, home, draft.thread_id)?;
+            let plan = hisyocode_core::work_split::Plan::new(parent, draft.request, draft.proposal);
+            plan.validate()?;
+            hisyocode_core::work_split::save(home, &plan)?;
+            Ok(json!({"plan_id":plan.id,"parent":plan.parent}))
+        }
+        "work_split_list" => {
+            let args: Read = parse(args)?;
+            let parent = work_split_parent(supervisor, home, args.thread_id)?;
+            Ok(json!({"plans":work_split_values(home, &parent)?}))
+        }
         "thread_launch" => {
             let caller_mode = caller.and_then(|key| caller_permission(supervisor, home, key));
             launch(supervisor, home, scope, parse(args)?, caller_mode)
@@ -675,6 +723,22 @@ fn call(
         }
         _ => Err("ツールが見つかりません".into()),
     }
+}
+
+fn work_split_values(home: &Path, parent: &ThreadKey) -> Result<Vec<Value>, String> {
+    let lang = hisyocode_core::ui_prefs::load(home).language;
+    Ok(hisyocode_core::work_split::load_new(home, |_| false)?
+        .into_iter().filter(|plan| &plan.parent == parent)
+        .map(|plan| json!({"summary":plan.settled().then(|| plan.summary(lang)), "plan":plan}))
+        .collect())
+}
+
+fn work_split_parent(supervisor: &Supervisor, home: &Path, id: String) -> Result<ThreadKey, String> {
+    let id = ThreadId(id);
+    let info = live_thread(supervisor, &id);
+    let session = session(supervisor, home, &id, info.as_ref())?.session;
+    visible_thread_permission(home, &session, Some(&id))?;
+    Ok(ThreadKey::with_id(&session, &id.0))
 }
 
 fn live_meta(supervisor: &Supervisor, info: &ThreadInfo) -> Option<ThreadMeta> {
@@ -1067,6 +1131,64 @@ fn resumed_permission(scope: Scope, saved: Option<PermissionMode>, caller: Optio
     match (scope, saved) {
         (Scope::Full, Some(mode @ (PermissionMode::Auto | PermissionMode::AutoReview))) => mode,
         _ => PermissionMode::Supervised,
+    }
+}
+
+#[cfg(test)]
+mod work_split_tests {
+    use super::*;
+
+    #[test]
+    fn mcp_work_split_summary_waits_for_parallel_and_blocked_steps() {
+        use hisyocode_core::work_split::{self, Assignment, Plan, Proposal, State};
+        let home = tempfile::tempdir().unwrap();
+        let parent = ThreadKey("codex/parent".into());
+        let item = Assignment {
+            title: "Work".into(), task: "Do work".into(), provider: ProviderId("codex".into()),
+            model: None, remote: None, folder: None, order: 1,
+        };
+        let mut plan = Plan::new(parent.clone(), "Request".into(), Proposal {
+            instructions: String::new(), steps: vec![item; 3],
+        });
+        plan.start().unwrap();
+        plan.steps[0].state = State::Failed;
+        plan.steps[1].state = State::Approval;
+        plan.steps[2].assignment.order = 2;
+        work_split::save(home.path(), &plan).unwrap();
+        assert!(work_split_values(home.path(), &parent).unwrap()[0]["summary"].is_null());
+        work_split::update(home.path(), &plan.id, |saved| {
+            saved.steps[1].state = State::Done;
+            Ok(())
+        }).unwrap();
+        assert!(work_split_values(home.path(), &parent).unwrap()[0]["summary"].is_null());
+        work_split::update(home.path(), &plan.id, |saved| {
+            saved.stop();
+            Ok(())
+        }).unwrap();
+        assert!(work_split_values(home.path(), &parent).unwrap()[0]["summary"].is_string());
+    }
+
+    #[test]
+    fn linked_listing_includes_plans_started_from_this_desktop() {
+        use hisyocode_core::work_split::{self, Plan, Proposal};
+        let home = tempfile::tempdir().unwrap();
+        let local = Plan::new(ThreadKey("@pc:h-parent".into()), "Local plan".into(), Proposal::default());
+        let unrelated = Plan::new(ThreadKey("@other:h-parent".into()), "Other plan".into(), Proposal::default());
+        work_split::save(home.path(), &local).unwrap();
+        work_split::save(home.path(), &unrelated).unwrap();
+        let remote: RemoteCall = Arc::new(|pc, scope, tool, args| {
+            assert_eq!(pc, "pc");
+            assert_eq!(scope, Scope::Read);
+            assert_eq!(tool, "work_split_list");
+            assert_eq!(args["thread_id"], "h-parent");
+            Ok(json!({"plans":[{"plan":{"id":"remote"}}]}))
+        });
+        let result = call_external(&Supervisor::new(Vec::new()), home.path(), Scope::Read, "work_split_list",
+            json!({"thread_id":"@pc:h-parent"}), Some(&remote), || true, None).unwrap();
+        let plans = result["plans"].as_array().unwrap();
+        assert_eq!(plans.len(), 2);
+        assert_eq!(plans[0]["plan"]["id"], "remote");
+        assert_eq!(plans[1]["plan"]["id"], json!(local.id));
     }
 }
 

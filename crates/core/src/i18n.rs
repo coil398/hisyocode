@@ -356,6 +356,33 @@ pub fn ui_label(lang: UiLanguage, ja: &'static str) -> &'static str {
         "複数の AI にまとめて送る" => "Send to multiple agents",
         "まとめた会話を見比べる" => "Compare grouped conversations",
         "複数モデルへ送る" => "Send to multiple models",
+        "秘書に作業を分けてもらう" => "Split work with the secretary",
+        "元の依頼" => "Original request",
+        "共通の指示" => "Shared instructions",
+        "先行作業の結果" => "Earlier results",
+        "担当する作業" => "Your assignment",
+        "結果と次の担当への引き継ぎを最後の返答にまとめてください。" => "Summarize your results and any handoff for the next assignee in your final reply.",
+        "停止要求中" => "Stop requested",
+        "作業分割の結果" => "Work split results",
+        "作業分割の進行" => "Work split progress",
+        "下書き" => "Draft",
+        "待機" => "Waiting",
+        "承認の確認" => "Awaiting approval",
+        "子スレッドを開く" => "Open child thread",
+        "担当を再実行" => "Retry assignment",
+        "秘書に分割案を頼む" => "Ask the secretary for a proposal",
+        "分割案を作成中…" => "Preparing a proposal…",
+        "同じ順番の作業は並行して進みます。" => "Assignments with the same order run in parallel.",
+        "担当" => "Assignee",
+        "順番" => "Order",
+        "依頼内容" => "Task",
+        "実行先" => "Run on",
+        "モデル（任意）" => "Model (optional)",
+        "フォルダ（任意）" => "Folder (optional)",
+        "作業を削除" => "Remove assignment",
+        "作業を追加" => "Add assignment",
+        "下書きを保存" => "Save draft",
+        "作業を開始" => "Start work",
         "子スレッドに任せる" => "Delegate to a child thread",
         "ここから編集" => "Edit from here",
         "コミットメッセージ候補" => "Suggest a commit message",
@@ -1028,6 +1055,13 @@ pub fn format_error(lang: UiLanguage, message: &str) -> String {
     {
         return format!("{prefix}{}", schedule_action_exit(lang, code));
     }
+    for heading in ["担当を起動できませんでした", "担当の結果を取得できませんでした"] {
+        if let Some(detail) = message.strip_prefix(heading).and_then(|suffix| suffix.strip_prefix(" ("))
+            .and_then(|suffix| suffix.strip_suffix(')'))
+        {
+            return format!("{prefix}{} ({})", format_error(lang, heading), format_error(lang, detail));
+        }
+    }
     if message == "接続が切れました。接続先を確認してください" {
         return format!("{prefix}Connection lost. Check the connection.");
     }
@@ -1099,6 +1133,19 @@ pub fn format_error(lang: UiLanguage, message: &str) -> String {
         "この PC の作業フォルダを選んでください" => {
             "Select a working folder on this PC"
         }
+        "作業分割案を読み込めませんでした" => "Could not read the work split draft",
+        "作業分割を保存できませんでした" => "Could not save the work split",
+        "担当を起動できませんでした" => "Could not launch the assignment",
+        "担当の起動を確認できませんでした" => "Could not confirm that the assignment started",
+        "担当の結果を取得できませんでした" => "Could not retrieve the assignment result",
+        "作業を分ける親スレッドを選んでください" => "Select a parent thread to split work",
+        "担当のフォルダを入力してください" => "Enter the folder for the assignment",
+        "秘書から分割案を受け取れませんでした" => "Could not get a proposal from the secretary",
+        "依頼文と各作業のタイトル・依頼内容・担当・順番を入力してください" => "Enter the request and each assignment’s title, task, assignee, and order",
+        "任せる元のスレッドを選んでください" => "Select a parent thread to delegate from",
+        "親スレッドの PC に接続できませんでした" => "Could not connect to the parent thread’s PC",
+        "親スレッドの履歴がありません" => "Parent thread history was not found",
+        "接続先 PC につながりませんでした" => "Could not connect to the selected PC",
         "フォルダがありません" => "Folder not found",
         "作業フォルダがありません" => "No working folder",
         "ローカルの会話を選んでください" => "Select a local conversation",

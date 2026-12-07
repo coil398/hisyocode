@@ -75,6 +75,7 @@ impl RootView {
             pr: Vec::new(),
             other: Vec::new(),
         };
+        menu.other.push(("thread.workSplit", hisyocode_core::work_split::TITLE));
         if key.0.starts_with('@') {
             if let Some(state) = self.remote_sidebar_state(key) {
                 if state.pin.is_some() {
@@ -1707,7 +1708,7 @@ mod tests {
             root.fill.prefs.right_panel.open = false;
             root
         });
-        cx.simulate_resize(size(px(1750.), px(1000.)));
+        cx.simulate_resize(size(px(1750.), px(1100.)));
         cx.update(|window, cx| window.draw(cx).clear());
         let trigger = cx.debug_bounds("thread-actions").unwrap();
         cx.simulate_click(trigger.center(), gpui::Modifiers::default());

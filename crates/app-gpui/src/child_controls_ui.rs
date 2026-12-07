@@ -48,7 +48,7 @@ fn remote_stop_job(client: crate::remote::RemoteAgent, id: ThreadId) -> Result<T
         let started = std::time::Instant::now();
         let result = client.stop_delegated_child(&id);
         let outcome = match &result {
-            Ok(true) => "stopped",
+            Ok(true) => "accepted",
             Ok(false) => "disconnected",
             Err(_) => "failed",
         };
@@ -263,6 +263,13 @@ impl RootView {
     pub(super) fn load_delegation_links(&mut self, links: Vec<hisyocode_core::agent::delegate::RemoteDelegation>, native_ids: BTreeMap<String, String>) {
         self.remote_delegations = links;
         self.child_controls.delegation_native_ids = native_ids;
+    }
+
+    pub(super) fn restore_work_split_delegation(&mut self, link: hisyocode_core::agent::delegate::RemoteDelegation, native_ids: BTreeMap<String, String>) {
+        if !self.remote_delegations.iter().any(|existing| existing.child_key == link.child_key) {
+            self.remote_delegations.push(link);
+        }
+        self.child_controls.delegation_native_ids.extend(native_ids);
     }
 
     pub(super) fn remember_live_delegation_ids(&mut self) {
@@ -1050,12 +1057,15 @@ impl RootView {
                     last_attempt: Some(panel.sidebar_revision),
                 });
             }
+            self.mark_work_split_child_stopping(target.remote_id.as_deref(), &target.thread);
             return Ok(());
         }
         let client = self.child_client(target)?;
         let thread = target.thread.clone();
         let key = Self::child_approval_key(target).0;
-        self.start_thread_control(key, thread, client, true, Some(parent))
+        self.start_thread_control(key, thread, client, true, Some(parent))?;
+        self.mark_work_split_child_stopping(None, &target.thread);
+        Ok(())
     }
 
     fn child_stop_deferred(&self, child: &Child<'_>) -> bool {
@@ -1127,6 +1137,12 @@ impl RootView {
             if remote == id {
                 pending.last_attempt = None;
             }
+        }
+    }
+
+    pub(super) fn confirm_remote_child_stopped(&mut self, remote: String, thread: ThreadId) {
+        if let Some(pending) = self.child_controls.pending_remote_stops.remove(&(remote, thread.0)) {
+            self.clear_deferred_stop_notices(BTreeSet::from([pending.parent]));
         }
     }
 
@@ -1212,6 +1228,7 @@ impl RootView {
         if !stop {
             return self.control_thread_only(false);
         }
+        let plan_stop = self.child_parent_key().map_or(Ok(()), |parent| self.stop_work_splits_for_parent(&parent));
         let child_list = self.children();
         let mut targets: BTreeSet<_> = child_list.iter()
             .map(|child| (child.target.remote_id.clone(), child.target.thread.0.clone())).collect();
@@ -1242,7 +1259,7 @@ impl RootView {
         let suppressed = self.suppress_delegation_replies(&targets);
         let children = self.live_child_targets();
         if children.is_empty() {
-            return self.control_thread_only(true).and(suppressed);
+            return self.control_thread_only(true).and(suppressed).and(plan_stop);
         }
         let parent_live = if let Some((remote, parent)) = self.selected_remote() {
             remote
@@ -1259,7 +1276,7 @@ impl RootView {
         } else {
             Ok(())
         };
-        self.stop_child_group(children).and(parent_result).and(suppressed)
+        self.stop_child_group(children).and(parent_result).and(suppressed).and(plan_stop)
     }
 
     fn displayed_child_approval<'a, 'b>(
@@ -2142,7 +2159,7 @@ mod tests {
             parent_key: parent, parent_remote: Some("peer".into()), parent_thread: ThreadId("parent".into()),
             child_key: ThreadKey(format!("codex/{}", thread.0)), child_remote: None, child_thread: thread.clone(),
             target_label: "手元".into(), provider: ProviderId("codex".into()), model: None,
-            cwd: home.path().to_path_buf(), branch: None, created_at: 0, delivered: true,
+            cwd: home.path().to_path_buf(), branch: None, created_at: 0, delivered: true, work_split_attempt: None,
         };
         let grandchild_link = RemoteDelegation {
             parent_key: child_link.child_key.clone(), parent_remote: None, parent_thread: thread.clone(),
@@ -2265,7 +2282,7 @@ mod tests {
             parent_key: key.clone(), parent_remote: None, parent_thread: ThreadId("parent".into()),
             child_key: root.remotes[0].key(&ids[0]), child_remote: Some("peer".into()), child_thread: ids[0].clone(),
             target_label: "Peer".into(), provider: ProviderId("fake".into()), model: None, cwd: std::env::temp_dir(),
-            branch: None, created_at: 0, delivered: true,
+            branch: None, created_at: 0, delivered: true, work_split_attempt: None,
         });
 
         root.remotes[0].panel.threads[0].status = SessionStatus::Running;
@@ -2306,19 +2323,19 @@ mod tests {
                 parent_key: parent.clone(), parent_remote: None, parent_thread: ids[0].clone(),
                 child_key: child.clone(), child_remote: Some("peer".into()), child_thread: remote_ids[0].clone(),
                 target_label: "Peer".into(), provider: ProviderId("fake".into()), model: None,
-                cwd: std::env::temp_dir(), branch: None, created_at: 10, delivered: false,
+                cwd: std::env::temp_dir(), branch: None, created_at: 10, delivered: false, work_split_attempt: None,
             },
             RemoteDelegation {
                 parent_key: grandchild.clone(), parent_remote: Some("peer".into()), parent_thread: remote_ids[1].clone(),
                 child_key: old_local_child.clone(), child_remote: None, child_thread: ids[1].clone(),
                 target_label: "この PC".into(), provider: ProviderId("fake".into()), model: None,
-                cwd: std::env::temp_dir(), branch: None, created_at: 11, delivered: false,
+                cwd: std::env::temp_dir(), branch: None, created_at: 11, delivered: false, work_split_attempt: None,
             },
             RemoteDelegation {
                 parent_key: old_local_child.clone(), parent_remote: None, parent_thread: ids[1].clone(),
                 child_key: local_grandchild.clone(), child_remote: Some("peer".into()), child_thread: remote_ids[2].clone(),
                 target_label: "Peer".into(), provider: ProviderId("fake".into()), model: None,
-                cwd: std::env::temp_dir(), branch: None, created_at: 12, delivered: false,
+                cwd: std::env::temp_dir(), branch: None, created_at: 12, delivered: false, work_split_attempt: None,
             },
         ];
         let displayed = root.children();
@@ -3193,7 +3210,7 @@ mod tests {
             parent_thread: ids[2].clone(), child_key: ThreadKey("codex/grandchild".into()),
             child_remote: None, child_thread: ThreadId("grandchild".into()), target_label: "手元".into(),
             provider: ProviderId("codex".into()), model: None, cwd: std::env::current_dir().unwrap(),
-            branch: None, created_at: 0, delivered: false,
+            branch: None, created_at: 0, delivered: false, work_split_attempt: None,
         };
         root.remote_delegations.push(grandchild_link.clone());
         root.stop_child(&target).unwrap();

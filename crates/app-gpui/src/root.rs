@@ -364,6 +364,8 @@ mod fanout_ui;
 mod child_controls_ui;
 #[path = "delegate_ui.rs"]
 mod delegate_ui;
+#[path = "work_split_ui.rs"]
+mod work_split_ui;
 #[path = "terminal_history_ui.rs"]
 mod terminal_history_ui;
 #[path = "transfer_ui.rs"]
@@ -670,6 +672,7 @@ pub struct RootView {
     fork_dialog: Option<ForkDialog>,
     transfer_dialog: Option<transfer_ui::TransferDialog>,
     delegate_dialog: Option<delegate_ui::DelegateDialog>,
+    work_splits: work_split_ui::WorkSplits,
     remote_delegations: Vec<delegate::RemoteDelegation>,
     delegation_watches: BTreeMap<ThreadKey, delegate_ui::DelegationWatch>,
     delegation_stop_revisions: BTreeMap<ThreadKey, u64>,
@@ -1137,6 +1140,7 @@ impl RootView {
             fork_dialog: None,
             transfer_dialog: None,
             delegate_dialog: None,
+            work_splits: work_split_ui::WorkSplits::default(),
             remote_delegations: Vec::new(),
             delegation_watches: BTreeMap::new(),
             delegation_stop_revisions: BTreeMap::new(),
@@ -1510,6 +1514,9 @@ impl RootView {
                 "down" => self.select_rollback_entry((dialog.selected + 1).min(dialog.entries.len() - 1)),
                 _ => Ok(()),
             };
+        }
+        if self.work_splits.editor.is_some() {
+            return if normalized == "escape" { self.close_work_split(); Ok(()) } else { Err("unbound".into()) };
         }
         if self.delegate_dialog.is_some() {
             return self.delegate_dialog_key(&normalized);
@@ -2550,6 +2557,7 @@ impl RootView {
             "thread.fanoutDialog" => { self.open_fanout_dialog(); Ok(()) }
             "thread.fanoutCompare" => self.open_fanout_comparison(),
             "thread.delegate" => self.delegate_thread(),
+            "thread.workSplit" => self.open_work_split(None),
             "composer.editFrom" => self.edit_from_here(),
             "composer.commitMessage" => self.commit_message_draft(),
             "approval.answer" => self.answer_user_input(),
@@ -12595,6 +12603,7 @@ impl Render for RootView {
                         .when(!self.new_thread.open, |chat| chat
                         .child(self.render_thread_header(&sidebar_layout.statuses, px(content_width), &header_data, window, cx))
                         .children(self.render_fanout_bar(cx))
+                        .children(self.render_work_splits((viewport_height * 0.3).min(px(270.)), cx))
                         .children(self.render_child_controls_bar((viewport_height * 0.35).min(px(330.)), cx))
                         .children(self.render_thread_goal(cx))
                         .when(!self.archived_worktree_in_panel(), |chat| chat.children(self.render_file_tabs(pane_title.as_deref(), cx)))
@@ -12742,6 +12751,7 @@ impl Render for RootView {
             .child(self.render_fork_dialog(cx))
             .children(self.render_transfer_dialog(cx))
             .children(self.render_delegate_dialog(cx))
+            .children(self.render_work_split_editor(cx))
             .children(self.render_fanout_dialog(cx))
             .children(self.render_schedule_dialog(cx))
             .children(self.render_fanout_comparison(cx))
@@ -13384,7 +13394,7 @@ fn start_refresh_tick(window: &mut Window, cx: &mut Context<RootView>) {
                 root.poll_schedule_jobs(cx);
                 root.flush_queue_background(cx);
                 if root.poll_child_prompt_jobs() | root.flush_remote_child_queue()
-                    | root.drive_delegation_watches() | root.drive_pending_remote_stops()
+                    | root.drive_delegation_watches() | root.drive_pending_remote_stops() | root.drive_work_splits()
                 {
                     cx.notify();
                 }

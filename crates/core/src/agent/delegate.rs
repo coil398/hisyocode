@@ -612,6 +612,8 @@ pub struct RemoteDelegation {
     pub created_at: u64,
     #[serde(default)]
     pub delivered: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_split_attempt: Option<crate::work_split::UuidString>,
 }
 
 #[derive(Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
@@ -872,6 +874,7 @@ mod tests {
             branch: None,
             created_at: id as u64,
             delivered: id != 0,
+            work_split_attempt: None,
         }
     }
 

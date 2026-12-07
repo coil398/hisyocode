@@ -880,7 +880,7 @@ mod tests {
         let response = client.rpc(&format!("{token}.anykey"), json!({
             "jsonrpc":"2.0", "id":1, "method":"tools/list"
         }));
-        assert_eq!(response.ok(200).json()["result"]["tools"].as_array().unwrap().len(), 9);
+        assert_eq!(response.ok(200).json()["result"]["tools"].as_array().unwrap().len(), 11);
     }
 
     #[test]
@@ -994,7 +994,7 @@ mod tests {
                 .as_array()
                 .unwrap()
                 .len(),
-            9
+            11
         );
         let wrong_resource = client.request(
             "POST",
@@ -1069,7 +1069,7 @@ mod tests {
             202
         );
         let listed = client.rpc(&token, list.clone()).ok(200).json();
-        assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 11);
+        assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 13);
         let authorization = format!("Bearer {token}");
         let mut headers = vec![
             ("Authorization", authorization.as_str()),
@@ -1121,7 +1121,7 @@ mod tests {
             .ok(200)
             .json();
         assert_eq!(tools["result"]["cacheScope"], "private");
-        assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 11);
+        assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 13);
         headers[1].1 = "1900-01-01";
         let denied = client
             .request(
@@ -1382,6 +1382,16 @@ mod tests {
         assert_eq!(client.call(&full, "thread_launch", wrong_provider)["isError"], true);
         let launched = ok(&supervised, "thread_launch", args);
         let id = launched["thread_id"].as_str().unwrap();
+        let split = json!({"thread_id":id,"request":"Ship it","instructions":"Read only",
+            "steps":[{"title":"Research","task":"Find the source","provider":"fake","order":1}]});
+        assert_eq!(client.call(&read, "work_split_draft", split.clone())["isError"], true);
+        let draft = ok(&supervised, "work_split_draft", split);
+        assert!(draft["parent"].as_str().unwrap().ends_with(&format!("/{id}")));
+        let splits = ok(&read, "work_split_list", json!({"thread_id":id}));
+        assert_eq!(splits["plans"][0]["plan"]["id"], draft["plan_id"]);
+        assert_eq!(splits["plans"][0]["plan"]["started"], false);
+        assert_eq!(splits["plans"][0]["plan"]["instructions"], "Read only");
+        assert_eq!(splits["plans"][0]["plan"]["steps"][0]["state"], "waiting");
         let waiting = ok(
             &read,
             "thread_wait",

@@ -271,6 +271,7 @@ pub fn commands() -> &'static [(&'static str, &'static str)] {
         ("thread.fanoutCompare", "まとめた会話を見比べる"),
         ("thread.fanout", "複数モデルへ送る"),
         ("thread.delegate", "子スレッドに任せる"),
+        ("thread.workSplit", hisyocode_core::work_split::TITLE),
         ("composer.editFrom", "ここから編集"),
         ("composer.commitMessage", "コミットメッセージ候補"),
         ("approval.answer", "入力に答える"),

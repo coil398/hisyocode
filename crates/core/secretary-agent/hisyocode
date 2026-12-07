@@ -294,6 +294,25 @@ def read_cmd(args):
     print(json.dumps(mcp_call("thread_read", {"thread_id": args[0]}), ensure_ascii=False, indent=2))
 
 
+def split_cmd(args):
+    if len(args) != 1:
+        fail("使い方: hisyocode split スレッドID < 計画.json")
+    try:
+        draft = json.load(sys.stdin)
+    except ValueError as error:
+        fail(f"作業分割案を読み込めませんでした: {error}")
+    if not isinstance(draft, dict):
+        fail("作業分割案を読み込めませんでした")
+    draft["thread_id"] = args[0]
+    print(json.dumps(mcp_call("work_split_draft", draft), ensure_ascii=False))
+
+
+def splits_cmd(args):
+    if len(args) != 1:
+        fail("使い方: hisyocode splits スレッドID")
+    print(json.dumps(mcp_call("work_split_list", {"thread_id": args[0]}), ensure_ascii=False, indent=2))
+
+
 def main():
     cmd = sys.argv[1] if len(sys.argv) > 1 else ""
     args = sys.argv[2:]
@@ -319,6 +338,10 @@ def main():
         stop_cmd(args)
     elif cmd == "read":
         read_cmd(args)
+    elif cmd == "split":
+        split_cmd(args)
+    elif cmd == "splits":
+        splits_cmd(args)
     elif cmd == "whip" and args:
         inbox({"op": "whip", "id": args[0]})
     elif cmd == "remember" and len(args) >= 2:

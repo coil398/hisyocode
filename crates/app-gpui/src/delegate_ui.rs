@@ -144,7 +144,7 @@ fn same_folder(candidates: &[String], source: &Path) -> Option<String> {
     matches.next().is_none().then(|| matched.clone())
 }
 
-fn child_key(remote: Option<&str>, provider: &ProviderId, thread: &ThreadId) -> ThreadKey {
+pub(super) fn child_key(remote: Option<&str>, provider: &ProviderId, thread: &ThreadId) -> ThreadKey {
     if let Some(remote) = remote {
         return ThreadKey(format!("@{remote}:{}", thread.0));
     }
@@ -531,7 +531,15 @@ impl RootView {
             .displayed_key()
             .filter(|_| !self.displaying_hermes())
             .ok_or("任せる元のスレッドを選んでください")?;
-        if let Some((remote, thread)) = self.selected_remote() {
+        self.delegation_parent_for(&key)
+    }
+
+    fn delegation_parent_for(&self, key: &ThreadKey) -> Result<Parent, String> {
+        let key = key.clone();
+        if let Some((remote_id, thread_id)) = key.0.strip_prefix('@').and_then(|key| key.rsplit_once(':')) {
+            let remote = self.remotes.iter().find(|remote| remote.remote.id == remote_id)
+                .ok_or("親スレッドの PC に接続できませんでした")?;
+            let thread = &ThreadId(thread_id.to_owned());
             if !remote.connected() {
                 return Err("親スレッドの PC に接続できませんでした".into());
             }
@@ -561,10 +569,8 @@ impl RootView {
                 remote_live,
             });
         }
-        let session = self
-            .list
-            .selected_session()
-            .ok_or("任せる元のスレッドを選んでください")?;
+        let session = self.list.selected_session().filter(|session| ThreadKey::of(session) == key)
+            .or_else(|| self.sidebar_session(&key)).ok_or("任せる元のスレッドを選んでください")?;
         let active = self.active_switch_session(session);
         let id = self.active_switch_thread_id(session);
         let thread = self
@@ -577,6 +583,7 @@ impl RootView {
             .cwd
             .as_ref()
             .is_none_or(|cwd| cwd.as_os_str().is_empty())
+            && self.displayed_key().as_ref() == Some(&key)
             && !self.live.cwd.is_empty()
         {
             metadata.cwd = Some(PathBuf::from(&self.live.cwd));
@@ -623,6 +630,39 @@ impl RootView {
         )
     }
 
+    pub(super) fn work_split_destination(&self, parent: &ThreadKey) -> Result<(Destination, String), String> {
+        let parent = self.delegation_parent_for(parent)?;
+        Ok((Destination { remote: parent.remote, location: parent.location }, parent.session.agent.runtime_name().to_owned()))
+    }
+
+    pub(super) fn launch_work_split_step(
+        &mut self,
+        parent: &ThreadKey,
+        ticket: super::work_split_ui::Ticket,
+        assignment: hisyocode_core::work_split::Assignment,
+        prompt: String,
+    ) -> Result<(), String> {
+        let parent = self.delegation_parent_for(parent)?;
+        let same_pc = assignment.remote == parent.remote;
+        let destination = Destination {
+            remote: assignment.remote,
+            location: if same_pc { parent.location.clone() } else { Location::Native },
+        };
+        let cwd = match assignment.folder {
+            Some(folder) => PathBuf::from(folder),
+            None if same_pc => parent.cwd().ok_or("フォルダがありません")?.to_owned(),
+            None => {
+                let folders = self.folder_candidates(&destination).into_iter().collect::<Vec<_>>();
+                parent.cwd().and_then(|source| {
+                    folders.iter().find(|folder| Path::new(folder) == source).cloned()
+                        .or_else(|| same_folder(&folders, source))
+                }).map(PathBuf::from).ok_or("担当のフォルダを入力してください")?
+            }
+        };
+        let target = Target { destination, provider: assignment.provider, model: assignment.model };
+        self.launch_delegation_inner(parent, target, cwd, prompt, None, None, None, false, Some(ticket))
+    }
+
     fn launch_delegation(
         &mut self,
         parent: Parent,
@@ -634,6 +674,23 @@ impl RootView {
         dialog: Option<Instant>,
         open_new: bool,
     ) -> Result<(), String> {
+        self.launch_delegation_inner(parent, target, cwd, task, worktree, source_draft, dialog, open_new, None)
+    }
+
+    fn launch_delegation_inner(
+        &mut self,
+        parent: Parent,
+        target: Target,
+        cwd: PathBuf,
+        task: String,
+        worktree: Option<WorktreeChoice>,
+        source_draft: Option<DelegationDraft>,
+        dialog: Option<Instant>,
+        open_new: bool,
+        split: Option<super::work_split_ui::Ticket>,
+    ) -> Result<(), String> {
+        let managed = split.is_some();
+        let work_split_attempt = split.as_ref().and_then(|ticket| ticket.attempt().cloned());
         let home = self.worktree_home();
         let child_remote = target.destination.remote.clone();
         let stopped_child_remote = child_remote.clone();
@@ -664,7 +721,11 @@ impl RootView {
                 if cancellation.load(Ordering::Acquire) {
                     return Err(DelegateError::Message("親スレッドが停止しました".into()));
                 }
-                let (parent_thread, resumed) = parent.ensure_live(&home)?;
+                let (parent_thread, resumed) = if managed {
+                    (parent.thread.clone(), false)
+                } else {
+                    parent.ensure_live(&home)?
+                };
                 if cancellation.load(Ordering::Acquire) {
                     if resumed {
                         let _ = parent.client.stop(&parent_thread);
@@ -692,7 +753,7 @@ impl RootView {
                     cwd,
                     worktree,
                 };
-                if parent.remote == child_remote {
+                if parent.remote == child_remote && !managed {
                     if cancellation.load(Ordering::Acquire) {
                         return Err(DelegateError::Message("親スレッドが停止しました".into()));
                     }
@@ -733,7 +794,8 @@ impl RootView {
                         .duration_since(std::time::UNIX_EPOCH)
                         .unwrap_or_default()
                         .as_millis() as u64,
-                    delivered: false,
+                    delivered: managed,
+                    work_split_attempt,
                 };
                 let saved = delegate::save_remote_delegation(&home, link.clone(), &inactive);
                 Ok((child, Some((link, saved))))
@@ -748,6 +810,14 @@ impl RootView {
                     Err(error) => {
                         let uncertain = matches!(error, DelegateError::Uncertain(_));
                         let message = error.to_string();
+                        if let Some(ticket) = split {
+                            if uncertain {
+                                dlog::kv("work_split.launch", &[("outcome", "uncertain")]);
+                                root.work_split_launch_uncertain(&ticket);
+                                return Ok(());
+                            }
+                            return root.finish_work_split_launch(ticket, Err(message));
+                        }
                         if let DelegateError::WorktreeSetup(failure) = error {
                             root.last_worktree_setup_failure = Some(failure);
                         }
@@ -773,10 +843,11 @@ impl RootView {
                     }
                 };
                 let stopped = root.delegation_stop_revisions.get(&key).copied().unwrap_or(0) != stop_revision;
-                if stopped {
+                if stopped && !managed {
                     root.stop_launched_child(stopped_child_remote.clone(), child.child.clone(), key.clone());
                 }
                 let mut store_error = None;
+                let split_child = saved.as_ref().map(|(link, _)| link.child_key.clone());
                 if let Some((link, saved)) = saved {
                     let mut link = link;
                     if stopped { link.delivered = true; }
@@ -819,7 +890,11 @@ impl RootView {
                 if !root.desktop_services {
                     root.live.refresh();
                 }
-                show_delegate_success(root, stopped, revision, &key, &child, &source_draft);
+                if let (Some(ticket), Some(child_key)) = (split, split_child) {
+                    root.finish_work_split_launch(ticket, Ok(child_key))?;
+                } else {
+                    show_delegate_success(root, stopped, revision, &key, &child, &source_draft);
+                }
                 if open_new && root.displayed_key().as_ref() == Some(&key)
                     && root.composer.draft.is_empty() && root.composer.attachments.is_empty()
                     && root.selection_revision == revision
@@ -1032,6 +1107,14 @@ impl RootView {
         folders
     }
 
+    pub(super) fn delegation_composer_draft(&self) -> String {
+        if self.composer_answers_question() || self.composer_secret() {
+            String::new()
+        } else {
+            self.composer.draft.clone()
+        }
+    }
+
     pub(super) fn open_delegate_dialog(&mut self) -> Result<(), String> {
         let parent = self.delegation_parent()?;
         let destination = Destination {
@@ -1046,11 +1129,7 @@ impl RootView {
             .cloned()
             .or_else(|| providers.into_iter().next())
             .unwrap_or_else(|| preferred.to_string());
-        let draft = if self.composer_answers_question() || self.composer_secret() {
-            String::new()
-        } else {
-            self.composer.draft.clone()
-        };
+        let draft = self.delegation_composer_draft();
         let source = (!draft.is_empty()).then(|| DelegationDraft::Prefilled(draft.clone()));
         self.show_delegate_dialog(
             parent,
@@ -2351,7 +2430,7 @@ mod tests {
             child_key: child_key(remote, &provider, &child),
             child_thread: child, child_remote: remote.map(str::to_owned),
             provider, target_label: "Child PC".into(), model: None, cwd: std::env::temp_dir(),
-            branch: None, created_at: 0, delivered: false,
+            branch: None, created_at: 0, delivered: false, work_split_attempt: None,
         }
     }
 

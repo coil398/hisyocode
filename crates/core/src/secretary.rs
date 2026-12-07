@@ -240,6 +240,62 @@ pub fn ask(text: String, fleet: String, voice: bool, images: Vec<ShotIn>) -> Res
     })
 }
 
+pub const WORK_SPLIT_PROPOSAL_FAILED: &str = "秘書から分割案を受け取れませんでした";
+
+pub fn propose_work_split(
+    request: &str, providers: &[String], lang: crate::ui_prefs::UiLanguage,
+) -> Result<crate::work_split::Proposal, String> {
+    let config = crate::plugins::load_config(&crate::sys::home_dir());
+    let preferred = config.secretary_runtime.as_deref().unwrap_or("auto");
+    let resolved = crate::providers::resolve(preferred);
+    let model = config.secretary_model.as_deref().unwrap_or_default();
+    let language = crate::i18n::t(lang, "Japanese", "English");
+    let system = format!(r#"Propose a work split in {language}. Return a JSON object only:
+{{"instructions":"shared instructions and constraints","steps":[{{"title":"short title","task":"concrete task and deliverable","provider":"provider id","order":1}}]}}
+Available provider IDs: {}. Use positive order numbers. Tasks with the same order run in parallel.
+Preserve shared constraints from the request. Use a later order if a task needs an earlier result.
+Only propose the work. Do not perform the request or call tools."#, providers.join(", "));
+    let input = format!("User request:\n{request}");
+    let started = std::time::Instant::now();
+    let chat = || crate::providers::propose_work_split(&resolved, &system, &input, model);
+    let prefer_pi = preferred.trim() == "pi" || crate::pi::capable(&resolved);
+    let raw = if prefer_pi && crate::pi::available() {
+        let provider = if preferred.trim() == "pi" { "" } else { crate::pi::provider_flag(&resolved) };
+        crate::pi::propose_work_split(&format!("{system}\n\n{input}"), model, provider)
+            .or_else(|error| {
+                crate::dlog::kv("work_split.proposal.pi", &[("runtime", &resolved), ("outcome", "failed")]);
+                if resolved.is_empty() { Err(error) } else { chat() }
+            })
+    } else {
+        chat()
+    };
+    let result = raw.and_then(|raw| parse_work_split_proposal(&raw, providers));
+    crate::dlog::kv("work_split.proposal", &[
+        ("runtime", &resolved), ("elapsed_ms", &started.elapsed().as_millis().to_string()),
+        ("steps", &result.as_ref().map_or(0, |draft| draft.steps.len()).to_string()),
+        ("outcome", if result.is_ok() { "proposed" } else { "failed" }),
+    ]);
+    result.map_err(|_| WORK_SPLIT_PROPOSAL_FAILED.into())
+}
+
+fn parse_work_split_proposal(raw: &str, providers: &[String]) -> Result<crate::work_split::Proposal, String> {
+    let raw = raw.trim();
+    let json = raw.strip_prefix("```json").and_then(|body| body.strip_suffix("```")).unwrap_or(raw);
+    let mut proposal: crate::work_split::Proposal = serde_json::from_str(json).map_err(|error| error.to_string())?;
+    for step in &mut proposal.steps {
+        if !providers.contains(&step.provider.0) {
+            step.provider.0 = providers.first().cloned().unwrap_or_default();
+            step.model = None;
+        }
+        step.remote = None;
+        step.folder = None;
+    }
+    if proposal.steps.is_empty() {
+        return Err(WORK_SPLIT_PROPOSAL_FAILED.into());
+    }
+    Ok(proposal)
+}
+
 pub fn speak(text: &str) -> Result<(), String> {
     let text = text.trim();
     if text.is_empty() {
@@ -882,6 +938,16 @@ fn sh_quote(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn secretary_work_split_parses_a_proposal_and_keeps_the_shared_constraints() {
+        let raw = "```json\n{\"instructions\":\"keep files unchanged\",\"steps\":[{\"title\":\"Read\",\"task\":\"Read the notes\",\"provider\":\"unknown\",\"order\":2}]}\n```";
+        let proposal = parse_work_split_proposal(raw, &["codex".into()]).unwrap();
+        assert_eq!(proposal.instructions, "keep files unchanged");
+        assert_eq!(proposal.steps[0].provider.0, "codex");
+        assert_eq!(proposal.steps[0].order, 2);
+        assert!(parse_work_split_proposal("{}", &["codex".into()]).is_err());
+    }
 
     #[test]
     fn archiving_twice_keeps_the_first_conversation() {

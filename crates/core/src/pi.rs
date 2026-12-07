@@ -182,6 +182,21 @@ pub fn run(append: &str, user: &str, model: &str, provider: &str) -> Result<Stri
     Ok(extract(&raw))
 }
 
+pub(crate) fn propose_work_split(prompt: &str, model: &str, provider: &str) -> Result<String, String> {
+    let workspace = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let mut args = vec!["-p".into(), "--mode".into(), "json".into(), "--no-session".into(),
+        "--no-tools".into(), "--no-extensions".into(), "--no-skills".into(), "--no-context-files".into()];
+    if !provider.is_empty() {
+        args.extend(["--provider".into(), provider.into()]);
+    }
+    if !model.trim().is_empty() {
+        args.extend(["--model".into(), model.into()]);
+    }
+    args.push(prompt.into());
+    spawn(workspace.path(), &path, &args).map(|raw| extract(&raw))
+}
+
 pub fn provider_flag(id: &str) -> &'static str {
     match id {
         "xai" => "xai",
