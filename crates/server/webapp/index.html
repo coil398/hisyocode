@@ -71,6 +71,7 @@
       </div>
     </section>
     <section id="conversation" aria-label="会話" hidden>
+      <div id="phone-progress" class="phone-progress" aria-label="進行状況と利用枠" hidden></div>
       <div id="transcript" class="transcript">
         <button id="older" type="button" class="quiet" hidden>前の会話を表示</button>
         <div id="turns"></div>
@@ -119,6 +120,7 @@
       <button type="button" class="icon-button" aria-label="閉じる" title="閉じる" data-close><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-x"></use></svg></button>
     </div>
     <div id="workspace-tabs" class="segment" role="tablist"></div>
+    <div id="workspace-review-controls" class="review-controls"></div>
     <div id="workspace-error" class="error" role="status" hidden></div>
     <div id="workspace-body" class="dialog-body"></div>
   </dialog>

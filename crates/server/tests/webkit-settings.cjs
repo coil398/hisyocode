@@ -30,12 +30,12 @@ async function main() {
     const showWorking = row("作業内容を一覧に出す");
     const autoComplete = "応答が終わったら「完了」へ移す";
     const shot = name => screenshots && page.screenshot({ path: path.join(screenshots, `websettings-${name}.png`), caret: "hide", scale: "css" });
-    const changed = () => page.waitForResponse(response =>
+    const changed = (method = "phone.setSetting") => page.waitForResponse(response =>
       response.request().method() === "POST" &&
       new URL(response.url()).pathname === "/phone" &&
-      response.request().postDataJSON()?.method === "phone.setSetting");
-    const set = async action => {
-      const response = changed();
+      response.request().postDataJSON()?.method === method);
+    const set = async (action, method) => {
+      const response = changed(method);
       await action();
       assert.ok((await (await response).json()).body);
       await page.locator("#settings-content:not([inert])").waitFor({ state: "attached" });
@@ -119,6 +119,15 @@ async function main() {
     await choice("文字の大きさ", "大きめ").click();
     await page.waitForFunction(() => document.documentElement.dataset.textSize === "large");
     assert.equal(await row("通知").count(), 0);
+    for (const [label, kind] of [
+      ["完了の通知", "completed"], ["失敗の通知", "failed"], ["承認待ちの通知", "waitingApproval"],
+    ]) {
+      const filter = row(label);
+      assert.equal(await filter.isChecked(), true);
+      await set(() => filter.uncheck(), "phone.setNotification");
+      const [saved] = read(path.join(home, ".hisyocode", "phone-devices.json"));
+      assert.equal(saved.notifications[kind], false);
+    }
     assert.equal(await choice("テーマ", "ダーク").evaluate(node => node.getBoundingClientRect().height >= 44), true);
     assert.equal(await row("Shift+Enter で送信").count(), 0);
     await shot("device-dark");
@@ -143,6 +152,10 @@ async function main() {
     assert.equal(await choice("文字の大きさ", "大きめ").getAttribute("aria-checked"), "true");
     assert.equal(await choice("テーマ", "ライト").getAttribute("aria-checked"), "true");
     assert.equal(read(prefs).shift_enter_sends, false);
+    await row("完了の通知").waitFor();
+    assert.equal(await row("完了の通知").isChecked(), false);
+    assert.equal(await row("失敗の通知").isChecked(), false);
+    assert.equal(await row("承認待ちの通知").isChecked(), false);
 
     await tab("接続").click();
     await settings.getByText(version, { exact: true }).waitFor();

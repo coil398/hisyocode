@@ -14,6 +14,14 @@
       "canSend": true,
       "canSendNow": false,
       "canSteer": false,
+      "limits": [],
+      "progress": {
+        "approvalCount": 1,
+        "commands": 1,
+        "files": 0,
+        "phase": "waitingApproval",
+        "startedAtMs": 700
+      },
       "effort": null,
       "model": "gpt-test",
       "observed": [

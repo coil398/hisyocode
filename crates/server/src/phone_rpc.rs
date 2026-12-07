@@ -20,6 +20,7 @@ use serde_json::{json, Value};
 use crate::agent_rpc::{deliver_prompt, AgentPromptBody, AgentPromptPart, AgentStartBody};
 use crate::backend::Backend;
 use crate::phone_auth::DeviceKind;
+use crate::phone_push::{ActivityStates, Progress};
 use crate::phone_sidebar::{Edit, SidebarSnapshot};
 use crate::{fail, json_ok, Loopback, RpcRequest, RpcResponse};
 
@@ -42,6 +43,8 @@ pub(crate) const PHONE_WRITES: &[&str] = &[
     "phone.read",
     "phone.pinThread",
     "phone.push",
+    "phone.setNotification",
+    "phone.liveActivity",
     "phone.webPush",
     "phone.queueRemove",
     "phone.queueNow",
@@ -63,6 +66,7 @@ pub(crate) struct Phone {
     queue_load_failed: bool,
     recent_sends: VecDeque<(String, Value)>,
     notices: Option<HashMap<String, NoticeState>>,
+    pub(crate) activities: ActivityStates,
     snapshots: HashMap<SessionId, TurnSnapshot>,
     web_started: std::collections::HashSet<String>,
     terminals: HashMap<String, workspace::PhoneTerminal>,
@@ -140,8 +144,60 @@ struct Project {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+struct PhoneLimit {
+    label: String,
+    remaining_percent: f32,
+    resets_at_ms: Option<u64>,
+}
+
+fn phone_limits(home: &Path, supervisor: Option<&Supervisor>, row: &Summary, live: Option<&ThreadInfo>, account: Option<&str>, now: u64) -> Vec<PhoneLimit> {
+    use hisyocode_core::agent::UsageState;
+    let mut cache = hisyocode_core::usage_history::LimitCache::load(home);
+    if let Some(state) = live.and_then(|info| supervisor?.latest_thread_limit(&info.thread_id)) {
+        cache.merge(None, &row.location, &row.provider, account, &state);
+    }
+    let windows = cache.local.into_iter().find_map(|limit| {
+        if limit.provider.as_str() == row.provider && limit.account.as_deref() == account
+            && match (&limit.location, &row.location) {
+                (Location::Wsl { distro: left }, Location::Wsl { distro: right }) => left.eq_ignore_ascii_case(right),
+                (left, right) => left == right,
+            }
+        {
+            if let UsageState::Known { snapshot, .. } = limit.state {
+                return Some(snapshot.windows);
+            }
+        }
+        None
+    }).unwrap_or_default();
+    windows.into_iter().filter(|window| {
+        window.used_percent.is_finite() && window.resets_at_ms.is_none_or(|reset| reset > now)
+    }).map(|window| PhoneLimit {
+        label: window.label,
+        remaining_percent: 100.0 - window.used_percent.clamp(0.0, 100.0),
+        resets_at_ms: window.resets_at_ms,
+    }).collect()
+}
+
+fn progress(session: &Session, row: &Summary, live: Option<&ThreadInfo>) -> Progress {
+    let turn = session.turns.last();
+    let (files, commands) = turn.map_or((0, 0), tool_view::activity_counts);
+    Progress {
+        phase: row.status,
+        started_at_ms: turn.and_then(|turn| turn.started_at)
+            .or_else(|| live.map(|info| info.started_at_ms))
+            .or(session.started_at),
+        approval_count: row.approval_count,
+        commands,
+        files,
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct Detail {
     thread: Summary,
+    progress: Progress,
+    limits: Vec<PhoneLimit>,
     observed: Option<(u64, u64)>,
     turns: Vec<PhoneTurn>,
     approvals: Vec<Approval>,
@@ -217,7 +273,7 @@ struct QueueRow {
 
 #[derive(Serialize)]
 struct DiffFile {
-    path: PathBuf,
+    path: String,
     untracked: bool,
     added: usize,
     removed: usize,
@@ -226,7 +282,7 @@ struct DiffFile {
 
 #[derive(Serialize)]
 struct TurnDiffFile {
-    path: PathBuf,
+    path: String,
     added: Option<usize>,
     removed: Option<usize>,
     patch: Option<String>,
@@ -409,7 +465,8 @@ impl Phone {
             .is_none_or(|time| time.elapsed() >= Duration::from_millis(850))
         {
             self.sessions = if let Some(sidebar) = backend.phone_sidebar() {
-                sidebar.snapshot().map_or_else(Vec::new, |cache| cache.sessions.as_ref().clone())
+                let Some(cache) = sidebar.snapshot() else { return };
+                cache.sessions.as_ref().clone()
             } else {
                 backend.phone_sessions()
             };
@@ -491,6 +548,12 @@ impl Phone {
             "phone.status" => Ok(status(home)),
             "phone.revoke" => crate::phone_auth::revoke(home, device).map(|()| ok()),
             "phone.push" => push(home, device, &body),
+            "phone.notifications" => notification_status(home, device),
+            "phone.setNotification" => set_notification(home, device, &body),
+            "phone.liveActivity" if kind == DeviceKind::App => {
+                self.refresh(backend);
+                self.live_activity(backend, home, device, body)
+            }
             "agent.providers" | "agent.models" => {
                 return loopback.call(RpcRequest { id, method, body })
             }
@@ -708,6 +771,7 @@ impl Phone {
             .transpose()?
             .unwrap_or_default();
         let remember = body.get("rememberAccount").and_then(Value::as_bool) == Some(true);
+        let repository: Option<PathBuf> = decode(body.get("repository").cloned().unwrap_or(Value::Null))?;
         let mut incoming: AgentStartBody = decode(body)?;
         let claude = incoming.provider == "claude";
         if claude {
@@ -730,6 +794,10 @@ impl Phone {
             !hisyocode_core::project_providers::ProjectProviders::load(home).is_enabled(key, &incoming.provider)
         }) {
             return Err("このプロジェクトでは使えないプロバイダーです".into());
+        }
+        if let Some(repository) = repository {
+            let parent = ProjectDirectory::new(&incoming.cwd, incoming.location.clone())?;
+            incoming.cwd = workspace::registered_repository(&parent, &repository)?.cwd;
         }
         if !mode_filter::allowed(mode_filter::declared_for(&incoming.provider).as_deref())
             .contains(&incoming.permission_mode)
@@ -950,7 +1018,14 @@ impl Phone {
                 if let Some(row) = row {
                     thread.title.clone_from(&row.title);
                 }
+                let account = match live {
+                    Some(row) => row.account_profile.clone(),
+                    None => hisyocode_core::event_replay::load_meta(home, &session.id.0)
+                        .and_then(|meta| meta.account_profile),
+                };
                 let detail = Detail {
+                    progress: progress(&session, &thread, live),
+                    limits: phone_limits(home, backend.supervisor(), &thread, live, account.as_deref(), backend.now_ms()),
                     thread,
                     observed: reads.0.get(&key).and_then(|read| read.observed),
                     turns,
@@ -1290,23 +1365,49 @@ impl Phone {
         }
     }
 
+    fn live_activity(&self, backend: &impl Backend, home: &Path, device: &str, body: Value) -> Result<Value, String> {
+        let token = push_token(&body)?;
+        let target: Target = decode(body)?;
+        if token.is_some() && !crate::phone_push::configured(home) {
+            return Ok(json!({ "registered": false }));
+        }
+        let switches = provider_switch::load(home);
+        if token.is_some() {
+            let live = backend.supervisor().map_or_else(Vec::new, Supervisor::list);
+            let meta = backend.load_threads().map_err(str::to_owned)?;
+            let key = ThreadKey(target.key.clone());
+            let session = self.sidebar_sessions(&switches).find(|(_, candidate)| *candidate == key)
+                .map(|(session, _)| session).ok_or("スレッドが見つかりません")?;
+            if hidden(&meta, &key) || !matches!(current_status(session, owned(session, &live)), "running" | "waitingApproval") {
+                return Ok(json!({ "registered": false }));
+            }
+        }
+        let registered = token.is_some();
+        crate::phone_auth::register_activity(home, device, target.key, token)?;
+        Ok(json!({ "registered": registered }))
+    }
+
     pub(crate) fn tick(&mut self, backend: &mut impl Backend) -> Vec<crate::phone_push::Notice> {
         let Some(home) = backend.phone_home() else {
             return Vec::new();
         };
+        self.activities.clear();
         let apns = crate::phone_push::configured(&home);
-        let push = crate::phone_auth::list(&home).is_ok_and(|devices| {
-            devices
-                .iter()
-                .any(|device| device.web_push.is_some() || (apns && device.push_token.is_some()))
-        });
+        let devices = crate::phone_auth::list(&home).unwrap_or_default();
+        let activity_keys = devices.iter().filter(|_| apns)
+            .flat_map(|device| device.live_activities.keys().map(String::as_str))
+            .collect::<std::collections::HashSet<_>>();
+        let push = devices.iter().any(|device| device.web_push.is_some() || (apns && device.push_token.is_some()));
         if !push {
             self.notices = None;
         }
-        if !push && self.queue.is_empty() && self.snapshots.is_empty() {
+        if !push && activity_keys.is_empty() && self.queue.is_empty() && self.snapshots.is_empty() {
             return Vec::new();
         }
         self.refresh(backend);
+        if self.scanned.is_none() {
+            return Vec::new();
+        }
         let live = backend.supervisor().map_or_else(Vec::new, Supervisor::list);
         let Ok(meta) = backend.load_threads() else {
             return Vec::new();
@@ -1346,17 +1447,20 @@ impl Phone {
                 hisyocode_core::dlog::err("phone.queue", "delivery failed");
             }
         }
-        if !push {
-            return Vec::new();
-        }
         let reads = ThreadReads::load(&home);
         let mut current = HashMap::new();
         let mut notices = Vec::new();
+        let mut activities = ActivityStates::new();
         for (session, key) in self.sidebar_sessions(&switches) {
             if hidden(&meta, &key) {
                 continue;
             }
-            let row = summary(session, key, &meta, &reads, &self.titles, owned(session, &live), backend.now_ms());
+            let info = owned(session, &live);
+            let row = summary(session, key, &meta, &reads, &self.titles, info, backend.now_ms());
+            if activity_keys.contains(row.key.as_str()) {
+                activities.insert(row.key.clone(), progress(session, &row, info));
+            }
+            if !push { continue; }
             let state = NoticeState {
                 stamp: row.notice,
                 unread: row.unread,
@@ -1385,7 +1489,11 @@ impl Phone {
             }
             current.insert(row.key, state);
         }
-        self.notices = Some(current);
+        self.notices = push.then_some(current);
+        for key in activity_keys {
+            activities.entry(key.to_owned()).or_insert_with(|| Progress { phase: "none", ..Progress::default() });
+        }
+        self.activities = activities;
         notices
     }
 }
@@ -2145,7 +2253,7 @@ fn turn_diff(session: &Session, body: &Value) -> Result<Value, String> {
                 files.insert(
                     path,
                     TurnDiffFile {
-                        path: path.clone(),
+                        path: path.to_string_lossy().into_owned(),
                         added: additions.map(|n| n as usize),
                         removed: deletions.map(|n| n as usize),
                         patch: None,
@@ -2185,7 +2293,7 @@ fn diff_file(file: project_git::FileDiff, contents: bool) -> DiffFile {
         }
     }
     DiffFile {
-        path: file.path,
+        path: file.path.to_string_lossy().into_owned(),
         untracked: file.untracked,
         added: file.added,
         removed: file.removed,
@@ -2223,18 +2331,38 @@ fn prepare_send_now(backend: &impl Backend, info: Option<&ThreadInfo>) -> Result
     Ok(SendNow::Interrupted)
 }
 
-fn push(home: &Path, device: &str, body: &Value) -> Result<Value, String> {
+fn notification_status(home: &Path, device: &str) -> Result<Value, String> {
+    let device = crate::phone_auth::get(home, device)?;
+    Ok(json!({
+        "filters": device.notifications,
+        "registered": device.notifications_registered(),
+    }))
+}
+
+fn set_notification(home: &Path, device: &str, body: &Value) -> Result<Value, String> {
+    let kind = decode(body["kind"].clone())?;
+    let enabled = decode(body["enabled"].clone())?;
+    crate::phone_auth::set_notification(home, device, kind, enabled)?;
+    notification_status(home, device)
+}
+
+fn push_token(body: &Value) -> Result<Option<String>, String> {
     let token: Option<String> = decode(body.get("token").cloned().ok_or("invalid request")?)?;
     if let Some(token) = &token {
         if !(32..=256).contains(&token.len())
             || token.len() % 2 != 0
             || !token.bytes().all(|byte| byte.is_ascii_hexdigit())
         {
-            return Err("通知の登録に失敗".into());
+            return Err("通知を登録できませんでした".into());
         }
-        if !crate::phone_push::configured(home) {
-            return Err("プッシュ通知が未設定".into());
-        }
+    }
+    Ok(token)
+}
+
+fn push(home: &Path, device: &str, body: &Value) -> Result<Value, String> {
+    let token = push_token(body)?;
+    if token.is_some() && !crate::phone_push::configured(home) {
+        return Err("プッシュ通知が未設定".into());
     }
     crate::phone_auth::register_push(home, device, token)?;
     Ok(ok())
@@ -2399,6 +2527,110 @@ mod tests {
         let detail = call(&mut phone, &mut backend, home.path(), "phone.detail", json!({ "key": key }))
             .body.unwrap();
         assert_eq!(detail["preferSteer"], true);
+    }
+
+    #[test]
+    fn phone_detail_reports_current_progress_and_observed_limits() {
+        use hisyocode_core::agent::{RateLimitSnapshot, RateWindow, UsageState};
+        use hisyocode_core::usage_history::LimitCache;
+
+        let home = tempfile::tempdir().unwrap();
+        let mut backend = MemoryBackend::new();
+        let session = session();
+        let key = ThreadKey::of(&session);
+        backend.insert_session(session);
+        let mut backend = Loopback::new(backend);
+        let mut phone = Phone::default();
+        let now = backend.backend.now_ms();
+        let mut limits = LimitCache::default();
+        for (provider, account, used_percent) in [
+            ("codex", None, 23.5), ("claude", None, 99.0), ("codex", Some("work"), 98.0),
+        ] {
+            limits.merge(None, &Location::default(), provider, account, &UsageState::Known {
+                snapshot: RateLimitSnapshot {
+                    plan: None,
+                    windows: vec![
+                        RateWindow { label: "5h".into(), used_percent, window_minutes: Some(300), resets_at_ms: Some(now + 60_000) },
+                        RateWindow { label: "Expired".into(), used_percent, window_minutes: None, resets_at_ms: Some(now) },
+                    ],
+                },
+                at_ms: now,
+            });
+        }
+        limits.save(home.path()).unwrap();
+        let detail = call(&mut phone, &mut backend, home.path(), "phone.detail", json!({ "key": key }))
+            .body.unwrap();
+        assert_eq!(detail["progress"]["phase"], "waitingApproval");
+        assert_eq!(detail["progress"]["approvalCount"], 1);
+        assert_eq!(detail["progress"]["commands"], 1);
+        assert!(detail["progress"]["startedAtMs"].is_u64());
+        assert_eq!(detail["limits"], json!([{ "label": "5h", "remainingPercent": 76.5, "resetsAtMs": now + 60_000 }]));
+    }
+
+    #[test]
+    fn live_activity_waits_for_the_first_desktop_snapshot() {
+        use crate::backend::{CoreBackend, IsolatedHome};
+        use crate::phone_sidebar::PhoneSidebar;
+
+        let _isolated = IsolatedHome::new();
+        let home = hisyocode_core::sys::home_dir();
+        let device = crate::phone_auth::issue(&home, "iPhone".into(), "PC".into(), DeviceKind::App).unwrap();
+        let key = "codex/missing";
+        crate::phone_auth::register_activity(&home, &device.device_id, key.into(), Some("af".repeat(32))).unwrap();
+        std::fs::write(home.join(".hisyocode/phone-apns.json"), "{}").unwrap();
+        let sidebar = PhoneSidebar::default();
+        let mut backend = CoreBackend::with_supervisor(Supervisor::new(vec![])).with_phone_sidebar(sidebar.clone());
+        let mut phone = Phone::default();
+
+        phone.tick(&mut backend);
+        assert!(!phone.activities.contains_key(key));
+        assert!(crate::phone_auth::get(&home, &device.device_id).unwrap().live_activities.contains_key(key));
+
+        sidebar.publish(SidebarSnapshot {
+            sections: Vec::new(),
+            host_pins: false,
+            collapsed_sections: Default::default(),
+            groups: Vec::new(),
+            projects: Vec::new(),
+            sessions: Default::default(),
+            thread_keys: Default::default(),
+            history: None,
+        });
+        phone.tick(&mut backend);
+        assert_eq!(phone.activities[key].phase, "none");
+    }
+
+    #[test]
+    fn live_activity_rpc_registers_rotates_ends_and_skips_unconfigured_apns() {
+        let home = tempfile::tempdir().unwrap();
+        let device = crate::phone_auth::issue(home.path(), "iPhone".into(), "PC".into(), DeviceKind::App).unwrap();
+        let mut backend = MemoryBackend::new();
+        backend.phone_home = Some(home.path().to_owned());
+        let row = session();
+        let key = ThreadKey::of(&row);
+        backend.insert_session(row);
+        let mut backend = Loopback::new(backend);
+        let mut phone = Phone::default();
+        let request = |token: Value| RpcRequest {
+            id: "liveActivity".into(),
+            method: "phone.liveActivity".into(),
+            body: json!({ "key": key, "token": token }),
+        };
+        let token = "af".repeat(32);
+        assert_eq!(phone.call(&mut backend, home.path(), &device.device_id, request(json!(token))).body.unwrap()["registered"], false);
+        assert!(crate::phone_auth::get(home.path(), &device.device_id).unwrap().live_activities.is_empty());
+        // The RPC tracks activity tokens independently of the signing key.
+        std::fs::write(home.path().join(".hisyocode/phone-apns.json"), "{}").unwrap();
+        assert!(phone.call(&mut backend, home.path(), &device.device_id, request(json!("bad"))).error.is_some());
+        for token in [token, "fe".repeat(32)] {
+            assert_eq!(phone.call(&mut backend, home.path(), &device.device_id, request(json!(token))).body.unwrap()["registered"], true);
+            let stored = crate::phone_auth::get(home.path(), &device.device_id).unwrap();
+            assert_eq!(stored.live_activities[&key.0].token, token);
+        }
+        phone.tick(&mut backend.backend);
+        assert_eq!(phone.activities[&key.0].phase, "waitingApproval");
+        assert_eq!(phone.call(&mut backend, home.path(), &device.device_id, request(Value::Null)).body.unwrap()["registered"], false);
+        assert!(crate::phone_auth::get(home.path(), &device.device_id).unwrap().live_activities[&key.0].ending);
     }
 
     #[test]
@@ -2580,6 +2812,26 @@ mod tests {
         let id = ThreadId(started.body.unwrap()["threadId"].as_str().unwrap().into());
         let (_, params, _) = supervisor.start_meta(&id).unwrap();
         assert_eq!(params.account_profile, None);
+
+        let additional = tempfile::tempdir().unwrap();
+        assert!(hisyocode_core::sys::cmd("git").args(["init", "-q"])
+            .current_dir(additional.path()).status().unwrap().success());
+        hisyocode_core::project_repos::add_root(folder.path(), additional.path().to_str().unwrap()).unwrap();
+        let extra = ProjectDirectory::new(additional.path(), Location::Native).unwrap();
+        let root = project_git::branches(&extra).unwrap().unwrap().root;
+        let started = call(&mut phone, &mut backend, home.path(), "phone.start", json!({
+            "provider": "fake", "cwd": folder.path(), "repository": root,
+        }));
+        assert!(started.error.is_none(), "{:?}", started.error);
+        let id = ThreadId(started.body.unwrap()["threadId"].as_str().unwrap().into());
+        let (_, params, _) = supervisor.start_meta(&id).unwrap();
+        assert_eq!(params.cwd, root);
+
+        let unrelated = tempfile::tempdir().unwrap();
+        let rejected = call(&mut phone, &mut backend, home.path(), "phone.start", json!({
+            "provider": "fake", "cwd": folder.path(), "repository": unrelated.path(),
+        }));
+        assert!(rejected.error.is_some());
     }
 
     #[test]

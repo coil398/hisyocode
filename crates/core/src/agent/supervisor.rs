@@ -1201,6 +1201,18 @@ impl Supervisor {
         self.lock().subscribers.retain(|(existing, _)| *existing != id);
     }
 
+    pub fn latest_thread_limit(&self, id: &ThreadId) -> Option<UsageState> {
+        let guard = self.lock();
+        let session = find(&guard.sessions, id)?;
+        session.ring.iter().rev().find_map(|event| {
+            if let AgentEvent::RateLimits { snapshot } = &event.event {
+                Some(UsageState::Known { snapshot: snapshot.clone(), at_ms: event.at_ms })
+            } else {
+                None
+            }
+        })
+    }
+
     pub fn usage(&self) -> Vec<(ProviderId, Option<String>, UsageState)> {
         self.lock().usage.clone()
     }
@@ -2199,12 +2211,14 @@ mod tests {
         assert_eq!(before.len(), 2);
         assert!(before.iter().all(|(_, _, state)| matches!(state, UsageState::Unknown)));
         let rx = tap(&sup);
-        let _id = sup.start(&provider(), params()).unwrap();
+        assert_eq!(sup.latest_thread_limit(&ThreadId("missing".into())), None);
+        let id = sup.start(&provider(), params()).unwrap();
         let _ = wait_until(&rx, |event| matches!(event.event, AgentEvent::RateLimits { .. }));
         let after = sup.usage();
         assert!(matches!(after[0].2, UsageState::Known { at_ms, ref snapshot } if at_ms > 0
             && snapshot.plan.as_deref() == Some("test")
             && snapshot.windows[0].used_percent == 40.0));
+        assert_eq!(sup.latest_thread_limit(&id).as_ref(), Some(&after[0].2));
         assert!(matches!(after[1].2, UsageState::Unknown));
         assert_eq!(after[1].0, ProviderId("other".to_string()));
     }

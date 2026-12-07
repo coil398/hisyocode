@@ -10,9 +10,9 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use web_push_native::{
-    jwt_simple::algorithms::{ECDSAP256KeyPairLike, ECDSAP256PublicKeyLike, ES256KeyPair},
+    jwt_simple::algorithms::{ECDSAP256PublicKeyLike, ES256KeyPair},
     p256::PublicKey,
-    Auth, WebPushBuilder,
+    WebPushBuilder,
 };
 
 use crate::{phone_auth, phone_push::Notice};
@@ -111,9 +111,9 @@ pub(crate) fn register(home: &Path, id: &str, body: &Value) -> Result<Value, Str
 
 fn payload(notice: &Notice) -> Vec<u8> {
     let title = match notice.status {
-        "waitingApproval" => "要対応",
-        "failed" => "失敗",
-        "completed" => "完了",
+        "waitingApproval" => "承認を待っています",
+        "failed" => "失敗しました",
+        "completed" => "完了しました",
         _ => "未読",
     };
     json!({
@@ -171,6 +171,12 @@ impl Sender {
             };
             let builder = builder.with_vapid(&key, "https://github.com/coil398/hisyocode");
             for notice in notices {
+                let filter = web_notice_filter(notice.status);
+                if !phone_auth::get(home, &device.id).is_ok_and(|current| {
+                    current.web_push.as_ref() == Some(subscription) && current.allows_notice(filter)
+                }) {
+                    continue;
+                }
                 if stop.load(Ordering::Relaxed) {
                     return;
                 }
@@ -214,6 +220,10 @@ impl Sender {
     }
 }
 
+fn web_notice_filter(status: &str) -> &str {
+    if status == "unread" { "completed" } else { status }
+}
+
 #[cfg(test)]
 pub(crate) fn test_subscription() -> Value {
     let secret = web_push_native::p256::SecretKey::from_slice(&[42; 32]).unwrap();
@@ -229,6 +239,20 @@ pub(crate) fn test_subscription() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unread_uses_the_completion_filter_for_web_push() {
+        use phone_auth::{DeviceKind, NoticeKind};
+
+        let home = tempfile::tempdir().unwrap();
+        let device = phone_auth::issue(home.path(), "Safari".into(), "PC".into(), DeviceKind::Web).unwrap();
+        for enabled in [true, false] {
+            phone_auth::set_notification(home.path(), &device.device_id, NoticeKind::Completed, enabled).unwrap();
+            let saved = phone_auth::get(home.path(), &device.device_id).unwrap();
+            assert_eq!(saved.allows_notice(web_notice_filter("unread")), enabled);
+            assert!(saved.allows_notice(web_notice_filter("failed")));
+        }
+    }
 
     #[test]
     fn builds_signed_and_encrypted_notification_for_the_target_thread() {
@@ -291,7 +315,7 @@ mod tests {
             web_push_native::decrypt(request.into_body(), &secret, &[43; 16].into()).unwrap();
         assert_eq!(
             serde_json::from_slice::<Value>(&body).unwrap(),
-            json!({"title":"要対応","body":"テスト","threadKey":"codex/session","threadId":"live-thread"})
+            json!({"title":"承認を待っています","body":"テスト","threadKey":"codex/session","threadId":"live-thread"})
         );
     }
 }

@@ -338,6 +338,11 @@ struct ConnectionsView: View {
                     }
                     if let error = notifications.error { Text(error).foregroundStyle(.red) }
                 }
+                ForEach(store.computers) { computer in
+                    Section("\(computer.name) の通知") {
+                        ComputerNotificationFilters(computer: computer)
+                    }
+                }
             }
             .navigationTitle("接続")
             .toolbar { Button("閉じる") { dismiss() } }
@@ -354,5 +359,51 @@ struct ConnectionsView: View {
                 }
             }
         }
+    }
+}
+
+
+private struct ComputerNotificationFilters: View {
+    let computer: Computer
+    @State private var status: PhoneNotificationStatus?
+    @State private var saving = false
+    @State private var error: String?
+
+    var body: some View {
+        if let status {
+            Text(status.registered ? "プッシュ通知の登録あり" : "プッシュ通知の登録なし")
+                .font(.caption).foregroundStyle(.secondary)
+            ForEach(PhoneNoticeKind.allCases, id: \.rawValue) { kind in
+                Toggle(kind.label, isOn: Binding(
+                    get: { status.filters[kind.rawValue] ?? true },
+                    set: { enabled in Task { await update(kind, enabled: enabled) } }
+                ))
+                .disabled(saving)
+            }
+            if let error { Text(error).foregroundStyle(.red) }
+        } else {
+            Button(error ?? "通知設定を読み込み中") { Task { await load() } }
+                .disabled(error == nil)
+                .task(id: computer.id) { await load() }
+        }
+    }
+
+    private func load() async {
+        do {
+            status = try await computer.remote().call(RPCRequest("phone.notifications"))
+            error = nil
+        } catch { self.error = error.localizedDescription }
+    }
+
+    private func update(_ kind: PhoneNoticeKind, enabled: Bool) async {
+        guard !saving else { return }
+        saving = true
+        defer { saving = false }
+        do {
+            status = try await computer.remote().call(RPCRequest("phone.setNotification", [
+                "kind": .string(kind.rawValue), "enabled": .bool(enabled),
+            ]))
+            error = nil
+        } catch { self.error = error.localizedDescription }
     }
 }

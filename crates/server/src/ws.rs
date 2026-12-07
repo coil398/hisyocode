@@ -354,8 +354,11 @@ where
         self.relay_claimer().claim(code)
     }
 
-    pub(crate) fn phone_tick(&self) -> Vec<crate::phone_push::Notice> {
-        self.shared.call(|loopback, phone| phone.tick(&mut loopback.backend)).unwrap_or_default()
+    pub(crate) fn phone_tick(&self) -> (Vec<crate::phone_push::Notice>, crate::phone_push::ActivityStates) {
+        self.shared.call(|loopback, phone| {
+            let notices = phone.tick(&mut loopback.backend);
+            (notices, std::mem::take(&mut phone.activities))
+        }).unwrap_or_default()
     }
 
     pub fn relay_claimer(&self) -> RelayClaimer<I, B> {
@@ -2820,7 +2823,7 @@ mod tests {
         let (server, _) = started_with(backend);
         let origin = format!("http://{}", server.local_addr());
         let qr = server.relay_claimer().issue_phone_invite().url(&origin);
-        let status = std::process::Command::new("node")
+        let status = hisyocode_core::sys::cmd("node")
             .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/webkit-settings.cjs"))
             .arg(qr)
             .arg(home.path())
@@ -3039,7 +3042,7 @@ mod tests {
             vec!["add", "-A"],
             vec!["commit", "-q", "-m", "初期"],
         ] {
-            assert!(std::process::Command::new("git").args(args).current_dir(&project).status().unwrap().success());
+            assert!(hisyocode_core::sys::cmd("git").args(args).current_dir(&project).status().unwrap().success());
         }
         std::fs::write(project.join("notes.txt"), "メモ\n").unwrap();
         hisyocode_core::project_meta::set_name(home, &project, "作業場所").unwrap();
@@ -3107,10 +3110,85 @@ mod tests {
     }
 
     #[test]
+    fn phone_workspace_review_scopes_hunks_and_repository_selection() {
+        let home = tempfile::tempdir().unwrap();
+        let project = workspace_fixture(home.path());
+        let extra_home = tempfile::tempdir().unwrap();
+        let extra = workspace_fixture(extra_home.path());
+        std::fs::write(extra.join("extra.txt"), "追加\n").unwrap();
+        hisyocode_core::project_repos::add_root(&project, extra.to_str().unwrap()).unwrap();
+        let tracked = project.join("README.md");
+        std::fs::write(&tracked, "# staged\n").unwrap();
+        assert!(hisyocode_core::sys::cmd("git").args(["add", "--", "README.md"])
+            .current_dir(&project).status().unwrap().success());
+        std::fs::write(&tracked, "# unstaged\n").unwrap();
+
+        let mut backend = MemoryBackend::new();
+        backend.phone_home = Some(home.path().to_owned());
+        let (server, _) = started_with(backend);
+        let origin = format!("http://{}", server.local_addr());
+        let client = reqwest::blocking::Client::builder().no_proxy().build().unwrap();
+        let paired = crate::phone_auth::issue(home.path(), "Safari".into(), "PC".into(), DeviceKind::Web).unwrap();
+        let rpc = |method, fields: serde_json::Value| {
+            let mut body = fields;
+            body["cwd"] = serde_json::json!(project);
+            let response = client.post(format!("{origin}/phone"))
+                .header("origin", &origin)
+                .header("sec-fetch-site", "same-origin")
+                .header("cookie", format!("hisyocode_web={}", paired.token))
+                .body(frame("review", method, body))
+                .send().unwrap();
+            assert_eq!(response.status(), 200);
+            serde_json::from_str::<RpcResponse>(&response.text().unwrap()).unwrap()
+        };
+        let working = rpc("phone.review", serde_json::json!({})).body.unwrap();
+        assert_eq!(working["repositories"].as_array().unwrap().len(), 2);
+        let paths: Vec<_> = working["files"].as_array().unwrap().iter()
+            .map(|file| file["path"].as_str().unwrap()).collect();
+        assert!(paths.contains(&"README.md") && paths.contains(&"notes.txt"));
+        let staged = rpc("phone.review", serde_json::json!({ "scope": "staged" })).body.unwrap();
+        assert_eq!(staged["files"].as_array().unwrap().len(), 1);
+        let mut row = staged["files"][0].clone();
+        let file_id = row.as_object_mut().unwrap().remove("id").unwrap();
+        assert_eq!(row, serde_json::json!({ "path": "README.md", "added": 1, "removed": 1, "untracked": false }));
+        for (scope, old, new) in [
+            ("working", "# hello", "# unstaged"),
+            ("staged", "# hello", "# staged"),
+            ("unstaged", "# staged", "# unstaged"),
+        ] {
+            let file = rpc("phone.gitFile", serde_json::json!({ "scope": scope, "fileId": file_id })).body.unwrap();
+            assert_eq!(file["hunks"][0]["header"], "@@ -1 +1 @@");
+            assert_eq!(file["hunks"][0]["lines"], serde_json::json!([
+                { "old": 1, "new": null, "mark": "-", "text": old },
+                { "old": null, "new": 1, "mark": "+", "text": new },
+            ]));
+        }
+        let other = rpc("phone.review", serde_json::json!({ "repository": working["repositories"][1] })).body.unwrap();
+        assert_eq!(other["files"][0]["path"], "extra.txt");
+        assert!(rpc("phone.review", serde_json::json!({ "repository": home.path() })).error.is_some());
+        assert!(rpc("phone.gitFile", serde_json::json!({ "fileId": "../outside" })).error.is_some());
+    }
+
+    #[test]
     #[ignore = "requires Node.js and Playwright WebKit"]
     fn phone_workspace_webkit() {
         let home = tempfile::tempdir().unwrap();
         let project = workspace_fixture(home.path());
+        let extra_home = tempfile::tempdir().unwrap();
+        let extra = workspace_fixture(extra_home.path());
+        std::fs::rename(extra.join("notes.txt"), extra.join("extra.txt")).unwrap();
+        hisyocode_core::project_repos::add_root(&project, extra.to_str().unwrap()).unwrap();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+        let mut limits = hisyocode_core::usage_history::LimitCache::default();
+        limits.merge(None, &Default::default(), "codex", None, &hisyocode_core::agent::UsageState::Known {
+            snapshot: hisyocode_core::agent::RateLimitSnapshot { plan: None, windows: vec![
+                hisyocode_core::agent::RateWindow {
+                    label: "5h".into(), used_percent: 25.0, window_minutes: Some(300), resets_at_ms: Some(now + 3_600_000),
+                },
+            ] },
+            at_ms: now,
+        });
+        limits.save(home.path()).unwrap();
         let mut backend = MemoryBackend::new();
         backend.phone_home = Some(home.path().to_owned());
         let mut session = fixture_session("workspace", "Workspace thread", AgentKind::Codex);
@@ -3134,7 +3212,7 @@ mod tests {
         backend.insert_session(session);
         let (server, _) = started_with(backend);
         let qr = server.relay_claimer().issue_phone_invite().url(&format!("http://{}", server.local_addr()));
-        let status = std::process::Command::new("node")
+        let status = hisyocode_core::sys::cmd("node")
             .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/webkit-workspace.cjs"))
             .arg(qr)
             .status()

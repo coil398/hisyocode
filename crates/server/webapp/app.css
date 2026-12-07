@@ -677,8 +677,10 @@ dialog.sheet:not(.new-thread)::before {
 .diff-line.hunk { display: block; padding-inline: var(--sp-2); color: var(--fg-secondary); background: var(--bg-elevated); }
 .added { color: var(--success); }
 .removed { color: var(--danger); }
-.diff-line.added { color: var(--fg-primary); background: color-mix(in srgb, var(--success) 13%, var(--card)); }
-.diff-line.removed { color: var(--fg-primary); background: color-mix(in srgb, var(--danger) 13%, var(--card)); }
+:is(.diff-line, .review-line).added { color: var(--fg-primary); background: color-mix(in srgb, var(--success) 12%, var(--log)); }
+:is(.diff-line, .review-line).removed { color: var(--fg-primary); background: color-mix(in srgb, var(--danger) 12%, var(--log)); }
+.diff-line.added .line-mark { color: var(--success); }
+.diff-line.removed .line-mark { color: var(--danger); }
 
 .sr-only, .clipboard-buffer { position: fixed; width: 1px; height: 1px; inset: 0 auto auto 0; opacity: 0; pointer-events: none; }
 
@@ -1138,3 +1140,20 @@ dialog.sheet:not(.new-thread)::before {
   #back { display: none; }
   body:has(#thread-list:not([hidden])) #title { opacity: 1; }
 }
+
+.phone-progress { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--sp-1) var(--sp-2); padding: var(--sp-1) var(--sp-3); color: var(--fg-muted); }
+.phone-limits { max-width: 100%; }
+.phone-limits > summary { list-style: revert; cursor: pointer; }
+.phone-limits > summary::-webkit-details-marker { display: revert; }
+.review-controls { display: flex; flex: none; flex-wrap: wrap; gap: var(--sp-1); min-width: 0; margin: var(--sp-2) var(--sp-4) 0; }
+.review-controls:empty { display: none; }
+.review-controls select { max-width: 100%; min-width: 0; min-height: var(--touch-target); }
+.review-controls select:first-child { flex: 1 1 100%; }
+#workspace .diff-file[open] summary .icon:first-child { transform: rotate(90deg); }
+.review-file { min-width: 0; }
+.review-patch { overflow-x: auto; background: var(--log); font-family: var(--mono); }
+.review-hunk { color: var(--fg-muted); white-space: pre; }
+.review-line { display: grid; grid-template-columns: 5ch 5ch 5ch minmax(max-content, 1fr); align-items: center; width: max-content; min-width: 100%; }
+.review-line > span { text-align: end; padding-inline-end: 1ch; color: var(--fg-muted); }
+.review-line > code { white-space: pre; color: var(--fg-primary); }
+.review-line > button { min-height: var(--touch-target); }

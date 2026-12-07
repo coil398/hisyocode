@@ -238,7 +238,7 @@ function readReply(frame, reply, sidebarEdit = false) {
   return reply.body;
 }
 
-const slowMethods = ["phone.commit", "phone.git", "phone.prs"];
+const slowMethods = ["phone.commit", "phone.git", "phone.gitFile", "phone.review", "phone.prs"];
 
 const sidebarEdits = [];
 const savedPinChanges = [];
@@ -771,6 +771,9 @@ function routeToLocation() {
   state.marked = null;
   state.following = true;
   setPromptText($("prompt"), state.drafts.get(state.route) || "");
+  $("phone-progress").hidden = true;
+  $("phone-progress").replaceChildren();
+  delete $("phone-progress").dataset.content;
   $("photos").value = "";
   photosChanged();
   followTranscript();
@@ -893,6 +896,7 @@ function applyDetail(detail, fresh = true) {
   updateComposer();
   drawTurns();
   drawActivity(detail);
+  drawProgress(detail);
   updateElapsed();
   renderValue("approvals", detail.approvals, drawApprovals);
   renderValue("pending", detail.approvals, container => drawApprovals(container, true));
@@ -925,6 +929,41 @@ function drawActivity(detail) {
   show("activity", active);
 }
 
+function drawProgress(detail) {
+  const progress = detail.progress;
+  const active = progress && isActive(progress.phase);
+  const limits = detail.limits || [];
+  const activity = progress?.phase === "running" ? detail.turns.at(-1)?.activity?.text : null;
+  renderValue("phone-progress", [progress, limits, detail.thread.statusLabel, activity], bar => {
+    bar.replaceChildren();
+    if (active) {
+      const summary = [activity || threadStatusName(detail.thread)];
+      if (progress.approvalCount) summary.push(`承認待ち ${progress.approvalCount} 件`);
+      if (progress.commands) summary.push(`コマンド ${progress.commands} 件`);
+      if (progress.files) summary.push(`変更 ${progress.files} ファイル`);
+      bar.append(element("span", summary.filter(Boolean).join(" · ")));
+      if (progress.startedAtMs != null) {
+        const elapsed = element("span", clock(progress.startedAtMs));
+        elapsed.dataset.started = progress.startedAtMs;
+        elapsed.setAttribute("aria-label", "経過時間");
+        bar.append(elapsed);
+      }
+    }
+    if (limits.length) {
+      const usage = element("details", null, "phone-limits");
+      const remaining = limit => `${Number(limit.remainingPercent.toFixed(1))}%`;
+      usage.append(element("summary", `利用枠 ${limits.map(remaining).join(" / ")}`));
+      for (const limit of limits) {
+        const reset = limit.resetsAtMs == null ? "" :
+          ` · リセット ${new Date(limit.resetsAtMs).toLocaleString([], { month: "numeric", day: "numeric", hour: "numeric", minute: "2-digit" })}`;
+        usage.append(element("div", `${limit.label} 残り ${remaining(limit)}${reset}`));
+      }
+      bar.append(usage);
+    }
+    bar.hidden = !bar.childElementCount;
+  });
+}
+
 function clock(start) {
   const seconds = Math.max(0, Math.floor((Date.now() - start) / 1000));
   const hours = Math.floor(seconds / 3600);
@@ -935,8 +974,9 @@ function clock(start) {
 
 function updateElapsed() {
   clearTimeout(state.elapsedTimer);
-  if (!viewing || !state.visibleTimes.size || document.querySelector("dialog[open]")) return;
-  for (const time of state.visibleTimes) {
+  const progressTime = $("phone-progress").querySelector("[data-started]");
+  if (!viewing || (!state.visibleTimes.size && !progressTime) || document.querySelector("dialog[open]")) return;
+  for (const time of progressTime ? [progressTime, ...state.visibleTimes] : state.visibleTimes) {
     const text = clock(Number(time.dataset.started));
     if (time.textContent !== text) time.textContent = text;
   }
@@ -1610,7 +1650,7 @@ function fillModels(model, effort) {
 
 async function openModel(fresh, source = null, spawnQuote = null, preferred = null) {
   if (!state.online || $("model").open) return;
-  const projects = fresh ? state.sidebar.projects : [];
+  const projects = fresh && preferred?.repository ? [preferred] : fresh ? state.sidebar.projects : [];
   const project = source
     ? (projects.find(row => row.cwd === source.thread.cwd &&
       JSON.stringify(row.location) === JSON.stringify(source.thread.location)) || preferred || projects[0])
@@ -1638,7 +1678,8 @@ async function openModel(fresh, source = null, spawnQuote = null, preferred = nu
   photosChanged("initial-photos", "initial-photo-button");
   show("initial-photo-button", false);
   $("provider").replaceChildren();
-  $("project").replaceChildren(...projects.map(row => new Option(row.name, row.id)));
+  $("project").replaceChildren(...projects.map(row =>
+    new Option(row.repository ? `${row.name} · ${row.repository}` : row.name, row.id)));
   if (project) $("project").value = project.id;
   show("project-label", Boolean(project));
   show("provider-label", Boolean(project));
@@ -1718,6 +1759,7 @@ $("model-form").addEventListener("submit", async event => {
   const photos = $("initial-photos").files;
   if (!current.spawnQuote && !text.trim() && !photos.length) return;
   const fields = { ...options, provider: $("provider").value, cwd: project.cwd, location: project.location,
+    repository: project.repository,
     permissionMode: $("permission").value || "Supervised", accountProfile: $("account").value || null };
   if (fields.provider === "claude") {
     if (fields.accountProfile === "@last") delete fields.accountProfile;
@@ -1773,13 +1815,13 @@ async function loadPush() {
   return Boolean(subscription && config.registered);
 }
 
-async function togglePush() {
+async function togglePush(enabled) {
   const { registration, config } = pushState;
   let { subscription } = pushState;
-  if (subscription && config.registered) {
+  if (!enabled) {
     await rpc("phone.webPush", { subscription: null });
     config.registered = false;
-    await subscription.unsubscribe();
+    await subscription?.unsubscribe();
     pushState.subscription = null;
     return false;
   } else {
@@ -1949,14 +1991,27 @@ $("model-name").addEventListener("change", () => {
 });
 $("effort").addEventListener("change", () => { picker.modelEdited = true; updateLaunchModel(); });
 $("older").addEventListener("click", olderTurns);
-$("show-diff").addEventListener("click", () => showDiff());
+$("show-diff").addEventListener("click", () => {
+  if (state.detail?.thread.cwd) workspace.open("git");
+  else showDiff();
+});
 share = installShare({ rpc, element, button, icon, state, handleError, imagePart });
 workspace = installWorkspace({
   rpc, element, button, icon, state, handleError,
-  startFromPull: (place, pull) => {
-    const project = state.sidebar.projects.find(row => row.cwd === place.cwd &&
-      JSON.stringify(row.location) === JSON.stringify(place.location));
-    openModel(true, null, `PR #${pull.number}「${pull.title}」を確認して作業を進めてください。\n${pull.url}`, project);
+  insertReview(route, quote) {
+    if (state.route !== route || !state.detail?.canSend) return;
+    const prompt = $("prompt");
+    const draft = promptText(prompt);
+    setPromptText(prompt, draft ? `${draft}\n\n${quote}` : quote);
+    prompt.dispatchEvent(new Event("input", { bubbles: true }));
+    focusPromptEnd(prompt);
+  },
+  startFromPull: (place, repository, pull) => {
+    const parent = state.sidebar.projects.find(row => row.cwd === place.cwd &&
+      JSON.stringify(row.location) === JSON.stringify(place.location)) ||
+      { ...place, id: place.cwd, name: place.cwd };
+    openModel(true, null, `PR #${pull.number}「${pull.title}」を確認して作業を進めてください。\n${pull.url}`,
+      { ...parent, repository });
   },
 });
 $("interrupt").addEventListener("click", event => act(event.currentTarget, "phone.interrupt", state.target));

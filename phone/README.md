@@ -70,6 +70,13 @@ iPhone の「接続」→「通知」で「バックグラウンド更新」を�
 }
 ```
 
-4. iPhone の「接続」→「通知」で「プッシュ通知」をオンにする。PC が接続を受け付けている間、完了・失敗・要対応を APNs 経由で送る。PC で無効にするには「プッシュ通知 (APNs)」の「解除」を押す。
+4. iPhone の「接続」→「通知」で「プッシュ通知」をオンにする。PC が接続を受け付けている間、完了・失敗・承認待ちを APNs 経由で送る。「接続」の PC ごとの通知欄で受け取る種類を選ぶ。PC で無効にするには「プッシュ通知 (APNs)」の「解除」を押す。
 
 [APNs の鍵と署名](https://developer.apple.com/documentation/usernotifications/establishing-a-token-based-connection-to-apns) · [バックグラウンド更新](https://developer.apple.com/documentation/uikit/using-background-tasks-to-update-your-app)
+
+
+### Live Activities のサーバー連携
+
+ActivityKit を使う iOS クライアントは、表示を開始した会話の `key` と、アクティビティ用の 16 進プッシュトークン `token` を `phone.liveActivity` に送る。トークンが変わったら同じ会話キーで登録し直す。終了を依頼するときは `token: null` を送る。サーバーも会話の完了・失敗・中断などに合わせて表示を終了する。
+
+`aps.content-state` のフィールドは `phase`、`startedAtMs`、`approvalCount`、`commands`、`files`。開始時刻があるときは UNIX エポックからのミリ秒で届く。通常の通知と共通の APNs 設定を使う。Live Activities の表示には ActivityKit とウィジェットを実装したクライアントが必要。

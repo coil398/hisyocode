@@ -5,7 +5,7 @@ const keys = [
   ["↑", "\x1b[A"], ["↓", "\x1b[B"], ["←", "\x1b[D"], ["→", "\x1b[C"],
 ];
 
-export function installWorkspace({ rpc, element, button, icon, state, handleError, startFromPull }) {
+export function installWorkspace({ rpc, element, button, icon, state, handleError, startFromPull, insertReview }) {
   const $ = id => document.getElementById(id);
   const dialog = $("workspace");
   const body = $("workspace-body");
@@ -16,6 +16,10 @@ export function installWorkspace({ rpc, element, button, icon, state, handleErro
   let opened = null;
   let terminal = null;
   let place = null;
+  let route;
+  let repository;
+  let scope = "working";
+  let reviewRequest = 0;
 
   const where = () => {
     const thread = state.detail?.thread;
@@ -54,6 +58,7 @@ export function installWorkspace({ rpc, element, button, icon, state, handleErro
     clearFailure();
     $("workspace-title").textContent = modes.find(([id]) => id === next)[1];
     $("workspace-actions").replaceChildren();
+    $("workspace-review-controls").replaceChildren();
     body.replaceChildren(element("p", "読み込み中", "muted"));
     try {
       if (next === "files") await (opened ? showFile(opened) : listFiles(directory));
@@ -221,63 +226,139 @@ export function installWorkspace({ rpc, element, button, icon, state, handleErro
     input.focus({ preventScroll: true });
   }
 
-  async function showGit() {
-    const [status, pulls] = await Promise.all([
-      rpc("phone.git", place),
-      rpc("phone.prs", place).catch(() => ({ prs: [] })),
-    ]);
-    if (mode !== "git" || !dialog.open) return;
-    const sections = [];
+  function fileReview(file, query) {
+    const details = element("details", null, "diff-file");
+    const heading = element("summary");
+    const counts = element("span", null, "muted");
+    if (file.added != null && file.removed != null) {
+      counts.append(element("span", "+" + file.added, "added"), " ", element("span", "−" + file.removed, "removed"));
+    }
+    if (file.untracked) counts.append("新規");
+    heading.append(icon("chevron-right"), pathSpan(file.path), counts);
+    details.append(heading);
+    const content = element("div", null, "review-file");
+    details.append(content);
+    const quote = line => {
+      const location = line?.new != null ? `:${line.new}` : line?.old != null ? `（変更前 ${line.old} 行）` : "";
+      const excerpt = line ? `\n> ${line.mark}${line.text}` : "";
+      dialog.close();
+      insertReview(route, `${query.repository} / ${file.path}${location}${excerpt}\n\n`);
+    };
+    let loading = false;
+    let loaded = false;
+    details.addEventListener("toggle", async () => {
+      if (!details.open || loading || loaded) return;
+      loading = true;
+      content.textContent = "読み込み中";
+      try {
+        const patch = await rpc("phone.gitFile", { ...query, fileId: file.id });
+        if (!details.isConnected) return;
+        const rows = element("div", null, "review-patch");
+        rows.tabIndex = 0;
+        rows.setAttribute("aria-label", "変更前・変更後の行番号と差分");
+        for (const message of patch.summary) rows.append(element("div", message, "review-hunk"));
+        for (const hunk of patch.hunks) {
+          rows.append(element("div", hunk.header, "review-hunk"));
+          for (const line of hunk.lines) {
+            const change = line.mark === "+" ? "added" : line.mark === "-" ? "removed" : "";
+            const code = element("code");
+            code.append(element("span", line.mark, change), line.text);
+            const row = element("div", null, "review-line");
+            if (change) row.classList.add(change);
+            row.append(element("span", line.old ?? ""), element("span", line.new ?? ""));
+            if (state.detail?.canSend) {
+              const control = button("引用", () => quote(line), "quiet");
+              control.setAttribute("aria-label", `変更前 ${line.old ?? "なし"}、変更後 ${line.new ?? "なし"} の行を引用`);
+              row.append(control);
+            } else {
+              row.append(element("span"));
+            }
+            row.append(code);
+            rows.append(row);
+          }
+        }
+        if (!rows.childElementCount) rows.append(element("p", "表示できる行差分がありません", "muted"));
+        content.replaceChildren(rows);
+        if (state.detail?.canSend) content.prepend(button("ファイルを引用", () => quote(), "quiet"));
+        loaded = true;
+      } catch (error) {
+        if (details.isConnected) {
+          if (error?.message === "接続が解除されました") handleError(error);
+          content.textContent = error.message;
+        }
+      } finally {
+        loading = false;
+      }
+    });
+    return details;
+  }
+
+  async function showGit(commitError = null) {
+    const request = ++reviewRequest;
+    const base = place;
+    const current = () => request === reviewRequest && mode === "git" && dialog.open && base === place;
+    const requestedScope = scope;
+    body.replaceChildren(element("p", "読み込み中", "muted"));
+    clearFailure();
+    let status;
+    try {
+      status = await rpc("phone.review", { ...base, repository, scope: requestedScope });
+    } catch (error) {
+      if (current()) {
+        body.replaceChildren();
+        fail(error);
+      }
+      return;
+    }
+    if (!current()) return;
     if (!status.repository) {
+      $("workspace-review-controls").replaceChildren();
       body.replaceChildren(element("p", "Git のフォルダではありません", "muted"));
       return;
     }
+    repository = status.repository;
+    const query = { ...base, repository: status.repository, scope: requestedScope };
+    const update = () => showGit();
+    const controls = $("workspace-review-controls");
+    controls.replaceChildren();
+    const choices = [
+      ["リポジトリ", status.repositories.map(root => [root, root]), repository, value => { repository = value; }],
+      ["差分の種類", [["working", "作業中"], ["staged", "ステージ"], ["unstaged", "未ステージ"]], scope, value => { scope = value; }],
+    ];
+    for (const [label, options, selected, selectValue] of choices) {
+      const select = element("select");
+      select.setAttribute("aria-label", label);
+      select.append(...options.map(([value, text]) => new Option(text, value, false, value === selected)));
+      select.addEventListener("change", () => { selectValue(select.value); update(); });
+      controls.append(select);
+    }
+    controls.append(button("更新", update));
+    const sections = [];
     if (status.branch) sections.push(element("h3", status.branch));
-    if (status.pr) {
-      const pr = status.pr;
-      const link = element("a", `#${pr.number} ${pr.title}`, "workspace-row");
-      link.href = pr.url;
-      link.target = "_blank";
-      link.rel = "noopener noreferrer";
-      sections.push(link);
-      const counts = ["passed", "pending", "failed"].map(name => [name, pr.checks.filter(check => check.state === name)]);
-      const summary = [["passed", "成功"], ["pending", "実行中"], ["failed", "失敗"]]
-        .map(([name, label]) => [label, counts.find(([key]) => key === name)[1].length])
-        .filter(([, count]) => count).map(([label, count]) => `${label} ${count}`);
-      if (summary.length) sections.push(element("p", summary.join(" · "), "muted"));
-      for (const check of pr.checks.filter(check => check.state === "failed")) {
-        sections.push(element("p", check.name, "status-error"));
-      }
-    }
     const files = element("div", null, "workspace-list");
-    for (const file of status.files) {
-      const row = element("div", null, "workspace-row workspace-change");
-      const counts = element("span", null, "muted");
-      if (!file.untracked) counts.append(element("span", "+" + file.added, "added"), " ", element("span", "−" + file.removed, "removed"));
-      else counts.textContent = "新規";
-      row.append(icon("file-diff"), pathSpan(file.path), counts);
-      files.append(row);
-    }
-    if (status.files.length) sections.push(files);
-    if (status.files.length) {
+    for (const file of status.files) files.append(fileReview(file, query));
+    if (!status.files.length) files.append(element("p", "変更はありません", "muted"));
+    sections.push(files);
+    if (query.scope === "working" && status.files.length) {
       const form = element("form", null, "form");
       const message = element("textarea");
       message.rows = 2;
       message.placeholder = "コミットメッセージ";
       message.setAttribute("aria-label", "コミットメッセージ");
       const actions = element("div", null, "settings-confirm-actions");
+      let committing = false;
       const commit = push => async event => {
         event?.preventDefault?.();
+        if (!current() || !form.isConnected || committing) return;
         const text = message.value.trim();
         if (!text) return fail(new Error("コミットメッセージを入力してください"));
+        committing = true;
         for (const control of actions.children) control.disabled = true;
         try {
-          await rpc("phone.commit", { ...place, message: text, push });
-          await showGit();
+          await rpc("phone.commit", { ...query, message: text, push });
+          if (current()) await showGit();
         } catch (error) {
-          await showGit().catch(() => {});
-          fail(error);
-          for (const control of actions.children) control.disabled = false;
+          if (current()) await showGit(error);
         }
       };
       const submit = button("コミット", commit(false));
@@ -287,28 +368,55 @@ export function installWorkspace({ rpc, element, button, icon, state, handleErro
       form.addEventListener("submit", commit(false));
       sections.push(form);
     }
-    if (pulls.prs.length) {
-      sections.push(element("h3", "オープンな PR"));
-      const list = element("div", null, "workspace-list");
-      for (const pr of pulls.prs) {
-        const row = button(null, () => {
-          dialog.close();
-          startFromPull(place, pr);
-        }, "workspace-row");
-        row.append(element("span", `#${pr.number} ${pr.title}`));
-        row.append(icon("chevron-right"));
-        list.append(row);
+    const currentPull = element("div");
+    const pullSection = element("div");
+    body.replaceChildren(currentPull, ...sections, pullSection);
+    if (commitError) fail(commitError);
+    try {
+      const pulls = await rpc("phone.prs", query);
+      if (!pullSection.isConnected) return;
+      if (pulls.current) {
+        const pr = pulls.current;
+        const link = element("a", `#${pr.number} ${pr.title}`, "workspace-row");
+        if (/^https?:\/\//i.test(pr.url)) {
+          link.href = pr.url;
+          link.target = "_blank";
+          link.rel = "noopener noreferrer";
+        }
+        const summary = [["passed", "成功"], ["pending", "実行中"], ["failed", "失敗"]]
+          .map(([state, label]) => [label, pr.checks.filter(check => check.state === state).length])
+          .filter(([, count]) => count).map(([label, count]) => `${label} ${count}`);
+        currentPull.append(link);
+        if (summary.length) currentPull.append(element("p", summary.join(" · "), "muted"));
+        for (const check of pr.checks.filter(check => check.state === "failed")) {
+          currentPull.append(element("p", check.name, "status-error"));
+        }
       }
-      sections.push(list);
+      if (pulls.prs.length) {
+        const list = element("div", null, "workspace-list");
+        for (const pr of pulls.prs) {
+          const row = button(null, () => {
+            dialog.close();
+            startFromPull(base, query.repository, pr);
+          }, "workspace-row");
+          row.append(element("span", `#${pr.number} ${pr.title}`), icon("chevron-right"));
+          list.append(row);
+        }
+        pullSection.append(element("h3", "オープンな PR"), list);
+      }
+    } catch (error) {
+      if (pullSection.isConnected && error?.message === "接続が解除されました") handleError(error);
     }
-    body.replaceChildren(...sections);
-    clearFailure();
   }
 
   function open(next = "files", path = null) {
+    if (dialog.open) return;
     place = where();
-    if (!place || dialog.open) return;
+    if (!place) return;
     mode = next;
+    route = state.route;
+    repository = undefined;
+    scope = "working";
     directory = "";
     opened = path;
     drawTabs();
@@ -325,6 +433,9 @@ export function installWorkspace({ rpc, element, button, icon, state, handleErro
     path = path.replace(/^\.\//, "");
     place = where();
     if (dialog.open) dialog.close();
+    route = state.route;
+    repository = undefined;
+    scope = "working";
     mode = "files";
     opened = path;
     directory = path.split("/").slice(0, -1).join("/");
@@ -339,7 +450,11 @@ export function installWorkspace({ rpc, element, button, icon, state, handleErro
     });
   }
 
-  dialog.addEventListener("close", stopTerminal);
+  dialog.addEventListener("close", () => {
+    stopTerminal();
+    reviewRequest += 1;
+    $("workspace-review-controls").replaceChildren();
+  });
   $("open-workspace").addEventListener("click", () => open());
   return { open, openFile };
 }

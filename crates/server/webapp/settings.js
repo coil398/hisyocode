@@ -18,6 +18,10 @@ export function installSettings({ rpc, element, button, icon, error, canPush, lo
   let loadedPush = false;
   let pushEnabled = false;
   let pushProblem;
+  let notificationStatus;
+  const notificationKinds = [
+    ["completed", "完了の通知"], ["failed", "失敗の通知"], ["waitingApproval", "承認待ちの通知"],
+  ];
   let timer;
   let displayed;
   let failedRead = false;
@@ -37,9 +41,16 @@ export function installSettings({ rpc, element, button, icon, error, canPush, lo
           ...(matchMedia("(hover: none) and (pointer: coarse)").matches ? [] : [
             { id: "shiftEnter", name: "Shift+Enter で送信", kind: "toggle", value: appearance.get("shiftEnter") },
           ]),
+        ] },
+        { name: "通知", rows: [
           ...(canPush ? [
-            { id: "notifications", name: "通知", description: pushProblem?.message || "", kind: "toggle", value: pushEnabled, disabled: !loadedPush },
-          ] : []),
+            { id: "notifications", name: "通知", description: pushProblem?.message || "", kind: "toggle", value: pushEnabled && (notificationStatus?.registered ?? true), disabled: !loadedPush },
+          ] : [{ id: "notification-registration", name: "通知", kind: "value",
+            value: notificationStatus?.registered ? "登録あり" : "登録なし" }]),
+          ...notificationKinds.map(([kind, name]) => ({
+            id: `notification-${kind}`, name, kind: "toggle", notification: kind,
+            value: notificationStatus?.filters[kind] ?? false, disabled: !notificationStatus,
+          })),
         ] },
       ] },
       { id: "connection", name: "接続", groups: [
@@ -90,7 +101,11 @@ export function installSettings({ rpc, element, button, icon, error, canPush, lo
           disconnect();
         }
       } else if (row.id === "notifications") {
-        pushEnabled = await togglePush();
+        pushEnabled = await togglePush(value);
+        notificationStatus = await rpc("phone.notifications");
+      } else if (row.notification) {
+        const updated = await rpc("phone.setNotification", { kind: row.notification, enabled: value });
+        if (current === session) notificationStatus = updated;
       } else if (local) {
         appearance.set(row.id, value);
       } else {
@@ -329,12 +344,16 @@ export function installSettings({ rpc, element, button, icon, error, canPush, lo
     reading = current;
     try {
       if (!busy && !content.querySelector("form[data-dirty]")) {
-        const updated = await rpc("phone.settings", { project: selected || null });
+        const [updated, notifications] = await Promise.all([
+          rpc("phone.settings", { project: selected || null }),
+          rpc("phone.notifications"),
+        ]);
         if (current !== session || edit !== edits || busy || content.querySelector("form[data-dirty]")) return;
         if (selected !== project) {
           return;
         }
         snapshot = updated;
+        notificationStatus = notifications;
         project = updated.project || "";
         if (failedRead) report(null);
         failedRead = false;
@@ -362,6 +381,7 @@ export function installSettings({ rpc, element, button, icon, error, canPush, lo
       displayed = undefined;
       loadedPush = false;
       pushProblem = null;
+      notificationStatus = null;
       failedRead = false;
       report(null);
       dialog.showModal();

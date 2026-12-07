@@ -228,19 +228,27 @@ where
         let _ = out.flush();
         on_listen(&server);
         let (notices_tx, notices_rx) = std::sync::mpsc::channel();
+        let activities = std::sync::Arc::new(std::sync::Mutex::new(crate::phone_push::ActivityStates::new()));
+        let push_activities = activities.clone();
         scope.spawn(move || {
             let mut push = crate::phone_push::Sender::default();
             let home = hisyocode_core::sys::home_dir();
-            while let Ok(notices) = notices_rx.recv() {
-                if stop.load(Ordering::Relaxed) { break; }
-                push.send(&home, notices, stop);
+            while !stop.load(Ordering::Relaxed) {
+                let notices = match notices_rx.recv_timeout(Duration::from_secs(2)) {
+                    Ok(notices) => notices,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Vec::new(),
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                };
+                let states = push_activities.lock().unwrap_or_else(|error| error.into_inner()).clone();
+                push.send(&home, notices, &states, stop);
             }
         });
         let phone = scope.spawn({
             let server = &server;
             move || {
                 while !stop.load(Ordering::Relaxed) {
-                    let notices = server.phone_tick();
+                    let (notices, states) = server.phone_tick();
+                    *activities.lock().unwrap_or_else(|error| error.into_inner()) = states;
                     if !notices.is_empty() && notices_tx.send(notices).is_err() { break; }
                     thread::park_timeout(Duration::from_secs(2));
                 }

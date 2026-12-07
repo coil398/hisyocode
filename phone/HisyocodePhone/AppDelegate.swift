@@ -39,6 +39,23 @@ struct NotificationDestination: Equatable, Sendable {
     let thread: String
 }
 
+enum PhoneNoticeKind: String, CaseIterable {
+    case completed, failed, waitingApproval
+
+    var label: String {
+        switch self {
+        case .completed: "完了の通知"
+        case .failed: "失敗の通知"
+        case .waitingApproval: "承認待ちの通知"
+        }
+    }
+}
+
+struct PhoneNotificationStatus: Decodable, Sendable {
+    let filters: [String: Bool]
+    let registered: Bool
+}
+
 @MainActor
 final class PhoneNotifications: ObservableObject {
     static let shared = PhoneNotifications()
@@ -202,13 +219,20 @@ final class PhoneNotifications: ObservableObject {
                     let status: ServerStatus = try await remote.call(RPCRequest("phone.status"))
                     if status.push { continue }
                 }
+                let filters: [String: Bool]
+                do {
+                    let status: PhoneNotificationStatus = try await remote.call(RPCRequest("phone.notifications"))
+                    filters = status.filters
+                } catch RemoteError.rpc("unknown method") {
+                    filters = [:]
+                }
                 let projects: [Project] = try await remote.call(RPCRequest("phone.list"))
-                for thread in record(projects, computer: computer.id) {
+                for thread in record(projects, computer: computer.id) where filters[thread.status.rawValue] ?? true {
                     let content = UNMutableNotificationContent()
                     switch thread.status {
-                    case .waitingApproval: content.title = "要対応"
-                    case .failed: content.title = "失敗"
-                    default: content.title = "完了"
+                    case .waitingApproval: content.title = "承認を待っています"
+                    case .failed: content.title = "失敗しました"
+                    default: content.title = "完了しました"
                     }
                     content.body = thread.title
                     content.sound = .default

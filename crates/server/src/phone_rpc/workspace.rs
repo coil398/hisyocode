@@ -18,18 +18,38 @@ pub(super) const METHODS: &[&str] = &[
     "phone.file",
     "phone.terminal",
     "phone.git",
+    "phone.gitFile",
+    "phone.review",
     "phone.prs",
     "phone.commit",
 ];
 
 /// gh・push・コミットなどネットワークや hook を待つ呼び出し。作業スレッドの外で動かす。
-pub(super) const SLOW_METHODS: &[&str] = &["phone.git", "phone.prs", "phone.commit", "phone.archiveStatus"];
+pub(super) const SLOW_METHODS: &[&str] = &["phone.git", "phone.gitFile", "phone.review", "phone.prs", "phone.commit", "phone.archiveStatus"];
 
 pub(super) fn run_slow(project: &ProjectDirectory, method: &str, body: Value) -> Result<Value, String> {
     match method {
         "phone.git" => git(project),
-        "phone.prs" => prs(project),
-        "phone.commit" => commit(project, decode(body)?),
+        "phone.review" | "phone.gitFile" => review(project, method, decode(body)?),
+        "phone.prs" => {
+            let query: ReviewQuery = decode(body)?;
+            let repos = repositories(project)?;
+            let repo = match query.repository {
+                Some(_) => review_repository(&repos, query.repository.as_deref())?,
+                None => repos.first().unwrap_or(project),
+            };
+            prs(repo, query.repository.is_some())
+        }
+        "phone.commit" => {
+            let query: CommitBody = decode(body)?;
+            if let Some(selected) = &query.repository {
+                let repos = repositories(project)?;
+                let repo = review_repository(&repos, Some(selected))?;
+                commit(repo, query)
+            } else {
+                commit(project, query)
+            }
+        }
         _ => Err("unknown method".into()),
     }
 }
@@ -65,6 +85,7 @@ struct TerminalQuery {
 #[derive(Deserialize)]
 struct CommitBody {
     message: String,
+    repository: Option<PathBuf>,
     #[serde(default)]
     push: bool,
 }
@@ -211,6 +232,138 @@ fn file(project: &ProjectDirectory, query: PathQuery) -> Result<Value, String> {
     Ok(json!({ "name": name, "kind": "text", "text": loaded.text }))
 }
 
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum ReviewScope {
+    #[default]
+    Working,
+    Staged,
+    Unstaged,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReviewQuery {
+    repository: Option<PathBuf>,
+    #[serde(default)]
+    scope: ReviewScope,
+    file_id: Option<String>,
+}
+
+fn candidate_roots(project: &ProjectDirectory) -> Vec<PathBuf> {
+    use hisyocode_core::project_repos;
+    let mut candidates = vec![project.cwd.clone()];
+    if let Ok(config_root) = project_files::filesystem_root(project) {
+        // Read repository registrations in the host filesystem and interpret their paths
+        // in the same execution environment as the conversation.
+        let config = project_repos::load(&config_root);
+        candidates.extend(
+            config
+                .roots
+                .iter()
+                .filter(|root| !root.trim().is_empty())
+                .filter(|raw| {
+                    !config
+                        .exclude
+                        .iter()
+                        .any(|pattern| project_repos::is_excluded(pattern, raw))
+                })
+                .map(|root| project.cwd.join(root))
+                .filter(|root| {
+                    !config
+                        .exclude
+                        .iter()
+                        .any(|pattern| project_repos::is_excluded(pattern, &root.to_string_lossy()))
+                }),
+        );
+    }
+    candidates
+}
+
+fn repositories(project: &ProjectDirectory) -> Result<Vec<ProjectDirectory>, String> {
+    let candidates = candidate_roots(project);
+    let mut repos: Vec<ProjectDirectory> = Vec::new();
+    for (index, candidate) in candidates.into_iter().enumerate() {
+        let repository = ProjectDirectory::new(&candidate, project.location.clone())
+            .and_then(|candidate| project_git::branches(&candidate))
+            .and_then(|branches| branches.map(|branches|
+                ProjectDirectory::new(&branches.root, project.location.clone())
+            ).transpose());
+        let repository = match repository {
+            Ok(Some(repository)) => repository,
+            Ok(None) => continue,
+            Err(error) if index == 0 => return Err(error),
+            Err(error) => {
+                hisyocode_core::dlog::kv("phone.review.repository_unavailable", &[
+                    ("path", &candidate.to_string_lossy()), ("error", &error),
+                ]);
+                continue;
+            }
+        };
+        if repos.iter().all(|repo| repo.cwd != repository.cwd) {
+            repos.push(repository);
+        }
+    }
+    Ok(repos)
+}
+
+fn review_repository<'a>(repos: &'a [ProjectDirectory], selected: Option<&Path>) -> Result<&'a ProjectDirectory, String> {
+    repos.iter().find(|repo| selected.is_none_or(|path| repo.cwd == path))
+        .ok_or_else(|| "リポジトリが見つかりません".into())
+}
+
+pub(super) fn registered_repository(project: &ProjectDirectory, selected: &Path) -> Result<ProjectDirectory, String> {
+    let target = std::fs::canonicalize(selected).unwrap_or_else(|_| selected.to_path_buf());
+    for candidate in candidate_roots(project) {
+        let resolved = std::fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone());
+        if candidate == selected || resolved == target {
+            return ProjectDirectory::new(&candidate, project.location.clone());
+        }
+    }
+    Err("リポジトリが見つかりません".into())
+}
+
+fn review_file_id(file: &project_git::ReviewFile) -> String {
+    let kind = if file.untracked { "u" } else { "t" };
+    let path = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(file.path.as_os_str().as_encoded_bytes());
+    format!("{kind}{path}")
+}
+
+fn review(project: &ProjectDirectory, method: &str, query: ReviewQuery) -> Result<Value, String> {
+    let repos = repositories(project)?;
+    if repos.is_empty() && query.repository.is_none() && method == "phone.review" {
+        return Ok(json!({ "repositories": [], "files": [] }));
+    }
+    let repo = review_repository(&repos, query.repository.as_deref())?;
+    let scope = match query.scope {
+        ReviewScope::Working => project_git::DiffScope::Working,
+        ReviewScope::Staged => project_git::DiffScope::Staged,
+        ReviewScope::Unstaged => project_git::DiffScope::Unstaged,
+    };
+    let files = project_git::scoped_review_files(repo, &scope)?;
+    if method == "phone.gitFile" {
+        let id = query.file_id.ok_or("ファイルを選んでください")?;
+        let file = files.iter().find(|file| review_file_id(file) == id)
+            .ok_or("差分が見つかりません。更新してください")?;
+        let file = project_git::scoped_review_patch(repo, &scope, file)?;
+        return Ok(json!({
+            "path": file.path.to_string_lossy(),
+            "hunks": file.hunks,
+            "summary": file.summary,
+        }));
+    }
+    let rows: Vec<_> = files.iter().map(|file| json!({
+        "id": review_file_id(file),
+        "path": file.path.to_string_lossy(),
+        "added": file.added,
+        "removed": file.removed,
+        "untracked": file.untracked,
+    })).collect();
+    let branch = project_git::branches(repo)?.and_then(|branches| branches.current);
+    let roots: Vec<_> = repos.iter().map(|repo| repo.cwd.to_string_lossy()).collect();
+    Ok(json!({ "repositories": roots, "repository": repo.cwd.to_string_lossy(), "branch": branch, "files": rows }))
+}
+
 fn git(project: &ProjectDirectory) -> Result<Value, String> {
     let Some(refresh) = project_git::refresh(project, true, &[])? else {
         return Ok(json!({ "repository": false, "files": [], "pr": null }));
@@ -223,7 +376,12 @@ fn git(project: &ProjectDirectory) -> Result<Value, String> {
         "untracked": file.untracked,
         "deleted": file.deleted,
     })).collect::<Vec<_>>();
-    let pr = pr_open::status_in(project, None).ok().map(|pr| json!({
+    let pr = current_pr(project);
+    Ok(json!({ "repository": true, "branch": refresh.branches.current, "files": files, "pr": pr }))
+}
+
+fn current_pr(project: &ProjectDirectory) -> Option<Value> {
+    pr_open::status_in(project, None).ok().map(|pr| json!({
         "number": pr.number,
         "title": pr.title,
         "url": pr.url,
@@ -239,13 +397,17 @@ fn git(project: &ProjectDirectory) -> Result<Value, String> {
             },
             "url": check.url,
         })).collect::<Vec<_>>(),
-    }));
-    Ok(json!({ "repository": true, "branch": refresh.branches.current, "files": files, "pr": pr }))
+    }))
 }
 
-fn prs(project: &ProjectDirectory) -> Result<Value, String> {
-    let list = pr_open::list_open_in(project)?;
-    Ok(json!({ "prs": list.iter().map(|pr| json!({
+fn prs(project: &ProjectDirectory, review: bool) -> Result<Value, String> {
+    let current = review.then(|| current_pr(project)).flatten();
+    let list = match pr_open::list_open_in(project) {
+        Ok(list) => list,
+        Err(_) if current.is_some() => Vec::new(),
+        Err(error) => return Err(error),
+    };
+    Ok(json!({ "current": current, "prs": list.iter().map(|pr| json!({
         "number": pr.number,
         "title": pr.title,
         "head": pr.head,
@@ -264,4 +426,79 @@ fn commit(project: &ProjectDirectory, body: CommitBody) -> Result<Value, String>
         project_git::push(project).map_err(|error| format!("コミットしました。push できませんでした: {error}"))?;
     }
     Ok(json!({ "committed": true, "pushed": body.push }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn repository() -> (tempfile::TempDir, ProjectDirectory) {
+        let dir = tempfile::tempdir().unwrap();
+        let project = ProjectDirectory::new(dir.path(), Location::Native).unwrap();
+        git_command(&project, &["init", "-q"]);
+        (dir, project)
+    }
+
+    fn git_command(project: &ProjectDirectory, args: &[&str]) {
+        let output = hisyocode_core::sys::cmd("git").args(args)
+            .current_dir(&project.cwd).output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    }
+
+    #[test]
+    fn review_lists_every_untracked_file_and_loads_the_last_patch_on_request() {
+        let (_dir, project) = repository();
+        for index in 0..60 {
+            std::fs::write(project.cwd.join(format!("new-{index:02}.txt")), format!("line {index}\n")).unwrap();
+        }
+        for scope in ["working", "unstaged"] {
+            let list = run_slow(&project, "phone.review", json!({ "scope": scope })).unwrap();
+            let files = list["files"].as_array().unwrap();
+            assert_eq!(files.len(), 60);
+            let last = &files[59];
+            assert_eq!(last["path"], "new-59.txt");
+            assert_eq!(last["untracked"], true);
+            assert!(last.get("hunks").is_none());
+            let patch = run_slow(&project, "phone.gitFile", json!({ "scope": scope, "fileId": last["id"] })).unwrap();
+            assert_eq!(patch["hunks"][0]["lines"][0]["text"], "line 59");
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn review_distinguishes_non_utf8_paths_with_the_same_display_name() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let (_dir, project) = repository();
+        let tracked = project.cwd.join(OsStr::from_bytes(b"file-\xfe.txt"));
+        let untracked = project.cwd.join(OsStr::from_bytes(b"file-\xff.txt"));
+        std::fs::write(&tracked, "staged\n").unwrap();
+        git_command(&project, &["add", "-A"]);
+        std::fs::write(&tracked, "tracked\n").unwrap();
+        std::fs::write(untracked, "untracked\n").unwrap();
+        let list = run_slow(&project, "phone.review", json!({})).unwrap();
+        let files = list["files"].as_array().unwrap();
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0]["path"], "file-�.txt");
+        assert_eq!(files[0]["path"], files[1]["path"]);
+        assert_ne!(files[0]["id"], files[1]["id"]);
+        for (row, expected) in files.iter().zip(["tracked", "untracked"]) {
+            let patch = run_slow(&project, "phone.gitFile", json!({ "fileId": row["id"] })).unwrap();
+            assert_eq!(patch["hunks"][0]["lines"][0]["text"], expected);
+        }
+    }
+
+    #[test]
+    fn review_keeps_the_main_repository_when_an_additional_repository_moves() {
+        let (_dir, project) = repository();
+        let (_extra_dir, extra) = repository();
+        let missing = project.cwd.join("removed");
+        hisyocode_core::project_repos::add_root(&project.cwd, missing.to_str().unwrap()).unwrap();
+        hisyocode_core::project_repos::add_root(&project.cwd, extra.cwd.to_str().unwrap()).unwrap();
+        let list = run_slow(&project, "phone.review", json!({})).unwrap();
+        assert_eq!(list["repositories"].as_array().unwrap().len(), 2);
+        assert_eq!(list["repository"], list["repositories"][0]);
+        assert!(run_slow(&project, "phone.review", json!({ "repository": missing })).is_err());
+    }
 }

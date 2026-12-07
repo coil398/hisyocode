@@ -4170,7 +4170,10 @@ fn phone_device_rows(root: &RootView, theme: Theme, cx: &mut Context<RootView>) 
         .children(devices.iter().flatten().map(|device| {
             let id = device.id.clone();
             let description = phone_device_description(&device.name, device.kind, device.last_seen);
-            setting_row(device.name.clone(), &description,
+            let lang = root.fill.prefs.language;
+            let status = phone_notification_registration_label(lang, device.notifications_registered());
+            let description = if description.is_empty() { status.to_owned() } else { format!("{description} · {status}") };
+            let row = setting_row(device.name.clone(), &description,
                 crate::ui::compact_button(SharedString::from(format!("phone-revoke-{id}")), ui_label(root.fill.prefs.language, "外す"),
                     crate::ui::ButtonVariant::Secondary, false, true, theme)
                     .tab_index(1)
@@ -4178,8 +4181,31 @@ fn phone_device_rows(root: &RootView, theme: Theme, cx: &mut Context<RootView>) 
                         root.last_error = phone_auth::revoke(&hisyocode_core::sys::home_dir(), &id).err();
                         root.settings.poll_phone(Instant::now());
                         cx.notify();
-                    })), theme)
+                    })), theme);
+            div().child(row).children(phone_auth::NoticeKind::ALL.map(|kind| {
+                let id = device.id.clone();
+                let enabled = device.notifications.enabled(kind);
+                let (label, state) = phone_notification_labels(lang, kind, enabled);
+                setting_row(label, "", control_button(
+                    SharedString::from(format!("phone-notification-{id}-{kind_label}", kind_label = kind.label())),
+                    state, enabled, theme,
+                ).on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
+                    root.last_error = phone_auth::set_notification(
+                        &hisyocode_core::sys::home_dir(), &id, kind, !enabled,
+                    ).err();
+                    root.settings.poll_phone(Instant::now());
+                    cx.notify();
+                })), theme)
+            }))
         }))
+}
+
+fn phone_notification_labels(lang: UiLanguage, kind: phone_auth::NoticeKind, enabled: bool) -> (&'static str, &'static str) {
+    (ui_label(lang, kind.label()), ui_label(lang, if enabled { "オン" } else { "オフ" }))
+}
+
+fn phone_notification_registration_label(lang: UiLanguage, registered: bool) -> &'static str {
+    ui_label(lang, if registered { "通知の登録あり" } else { "通知の登録なし" })
 }
 
 fn phone_device_description(name: &str, kind: Option<DeviceKind>, last_seen: Option<u64>) -> String {
@@ -4196,6 +4222,20 @@ fn phone_device_description(name: &str, kind: Option<DeviceKind>, last_seen: Opt
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phone_notification_settings_language() {
+        use phone_auth::NoticeKind;
+        for (kind, label) in NoticeKind::ALL.into_iter().zip([
+            "Completion notifications", "Failure notifications", "Pending approval notifications",
+        ]) {
+            assert_eq!(phone_notification_labels(UiLanguage::En, kind, true), (label, "On"));
+            assert_eq!(phone_notification_labels(UiLanguage::En, kind, false), (label, "Off"));
+            assert_eq!(phone_notification_labels(UiLanguage::Ja, kind, true), (kind.label(), "オン"));
+        }
+        assert_eq!(phone_notification_registration_label(UiLanguage::En, true), "Notifications registered");
+        assert_eq!(phone_notification_registration_label(UiLanguage::En, false), "Notifications not registered");
+    }
 
     #[test]
     fn project_panel_data_loads_worktree_includes_and_action_timing() {

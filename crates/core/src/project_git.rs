@@ -826,6 +826,99 @@ fn staging_base(project: &ProjectDirectory) -> Result<Option<String>, String> {
     }
 }
 
+pub struct ReviewFile {
+    pub path: PathBuf,
+    pub added: Option<usize>,
+    pub removed: Option<usize>,
+    pub untracked: bool,
+    renamed_from: Option<PathBuf>,
+}
+
+fn review_comparison<'a>(
+    project: &ProjectDirectory, scope: &DiffScope, base: &'a mut String,
+) -> Result<Vec<&'a str>, String> {
+    match scope {
+        DiffScope::Working | DiffScope::Staged => {
+            *base = match staging_base(project)? {
+                Some(head) => head,
+                None => empty_tree(project)?,
+            };
+            if matches!(scope, DiffScope::Staged) {
+                Ok(vec!["--cached", "--no-renames", base])
+            } else {
+                Ok(vec!["--find-renames", "--ignore-submodules=none", base])
+            }
+        }
+        DiffScope::Unstaged => Ok(vec!["--no-renames"]),
+        _ => Err("差分の種類を選んでください".into()),
+    }
+}
+
+/// List the complete review without loading any file patches.
+pub fn scoped_review_files(project: &ProjectDirectory, scope: &DiffScope) -> Result<Vec<ReviewFile>, String> {
+    let mut base = String::new();
+    let mut args = vec!["diff", "--numstat", "-z", "--no-ext-diff", "--no-textconv"];
+    args.extend(review_comparison(project, scope, &mut base)?);
+    args.push("--");
+    let stats = git(project, &args)?;
+    let mut records = stats.split(|&byte| byte == 0);
+    let mut files = Vec::new();
+    while let Some(record) = records.next().filter(|record| !record.is_empty()) {
+        let mut fields = record.splitn(3, |&byte| byte == b'\t');
+        let mut count = || fields.next().and_then(|bytes| std::str::from_utf8(bytes).ok())
+            .and_then(|count| count.parse().ok());
+        let added = count();
+        let removed = count();
+        let path = fields.next().ok_or("変更一覧を読めませんでした")?;
+        let (path, renamed_from) = if path.is_empty() {
+            let from = records.next().ok_or("変更一覧を読めませんでした")?;
+            let to = records.next().ok_or("変更一覧を読めませんでした")?;
+            (git_path(to), Some(git_path(from)))
+        } else {
+            (git_path(path), None)
+        };
+        files.push(ReviewFile { path, added, removed, untracked: false, renamed_from });
+    }
+    if !matches!(scope, DiffScope::Staged) {
+        let paths = git(project, &["ls-files", "--others", "--exclude-standard", "-z", "--"])?;
+        files.extend(paths.split(|&byte| byte == 0).filter(|path| !path.is_empty()).map(|path| ReviewFile {
+            path: git_path(path), added: None, removed: None, untracked: true, renamed_from: None,
+        }));
+    }
+    files.sort_by(|a, b| a.path.cmp(&b.path).then(a.untracked.cmp(&b.untracked)));
+    Ok(files)
+}
+
+pub fn scoped_review_patch(
+    project: &ProjectDirectory, scope: &DiffScope, file: &ReviewFile,
+) -> Result<FileDiff, String> {
+    if file.untracked {
+        return untracked_patch(project, &file.path).result;
+    }
+    let mut base = String::new();
+    let mut args = vec!["--no-optional-locks", "--literal-pathspecs"];
+    args.extend(PATCH_CONTEXT_CONFIG);
+    args.extend(["diff", "--raw", "-z", "--patch"]);
+    args.extend(PATCH_OPTIONS);
+    args.extend(EDITABLE_PATCH_OPTIONS);
+    args.extend(review_comparison(project, scope, &mut base)?);
+    args.push("--");
+    let paths = [Some(file.path.as_path()), file.renamed_from.as_deref()];
+    let mut raw_paths = Vec::new();
+    // Native Git can receive exact OS strings. The WSL launcher takes UTF-8 arguments.
+    if uses_wsl_process(project) {
+        for path in paths.into_iter().flatten() {
+            args.push(path.to_str().ok_or("ファイル名を読み込めませんでした")?);
+        }
+    } else {
+        raw_paths.extend(paths.into_iter().flatten());
+    }
+    let patch = project_command(project, "git", &args)?.args(raw_paths)
+        .output().map_err(|error| error.to_string())?;
+    parse_diff(&stdout(patch, false)?).into_iter().find(|patch| patch.path == file.path)
+        .ok_or_else(|| "差分が見つかりません。更新してください".into())
+}
+
 pub fn load_scoped_diff(project: &ProjectDirectory, scope: &DiffScope) -> Result<Vec<FileDiff>, String> {
     match scope {
         DiffScope::Working => {
