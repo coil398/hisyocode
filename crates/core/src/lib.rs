@@ -100,6 +100,7 @@ pub mod limit_actions;
 pub mod limit_fallback;
 pub mod thread_ref;
 pub mod thread_details;
+pub mod terminal_history;
 pub mod session_hooks;
 pub mod session_prompts;
 pub mod project_ports;

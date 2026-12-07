@@ -232,6 +232,8 @@ pub struct Agent {
     /// 一覧パースでも取れる最初の user 文面(send の照合用)
     #[serde(skip)]
     pub first_text: String,
+    #[serde(skip)]
+    pub recorded_branch: Option<String>,
     /// Codex rollout の turn 境界と項目。一覧 JSON には出さない。
     #[serde(skip)]
     pub codex: CodexTrace,
@@ -1018,6 +1020,15 @@ impl ScanSnapshot {
         self.collect_locked(roots, changed, usize::MAX, claude, true)
     }
 
+    pub(crate) fn terminal_sessions(roots: &[ScanRoot]) -> Vec<Agent> {
+        let now = now_ms();
+        let mut budget = usize::MAX;
+        let mut databases = HashSet::new();
+        roots.iter()
+            .flat_map(|root| collect_root(root, now, &mut budget, Some(&mut databases)).agents)
+            .collect()
+    }
+
     fn collect_locked(
         &mut self,
         roots: &[ScanRoot],
@@ -1037,7 +1048,7 @@ impl ScanSnapshot {
             }
         }
         for root in selected {
-            self.scanned.insert(root.clone(), collect_root(root, now, &mut budget));
+            self.scanned.insert(root.clone(), collect_root(root, now, &mut budget, None));
         }
         if provider_scan || self.scanned.len() != previous {
             for (root, scanned) in &mut self.scanned {
@@ -1296,27 +1307,30 @@ fn apply_claude_status(agent: &mut Agent, status: ClaudeStatus) {
     }.into();
 }
 
-fn collect_root(root: &ScanRoot, now: u128, budget: &mut usize) -> ScannedRoot {
+fn collect_root(
+    root: &ScanRoot, now: u128, budget: &mut usize, history_dbs: Option<&mut HashSet<String>>,
+) -> ScannedRoot {
+    let history = history_dbs.is_some();
     let path = root.path.clone();
     let runtime = &root.runtime;
     let mut result = ScannedRoot::default();
-    let (files, dbs) = (&mut result.files, &mut result.dbs);
+    let (files, dbs) = (&mut result.files, history_dbs.unwrap_or(&mut result.dbs));
     result.agents = match root.kind.as_str() {
-        "jsonl" | "mixed" | "cursor" => scan_jsonl(path, runtime, now, budget, files),
-        "json-dir" | "hisyocode-agents" => scan_json_dir(path, runtime, now, budget, files),
+        "jsonl" | "mixed" | "cursor" => scan_jsonl(path, runtime, now, budget, files, history),
+        "json-dir" | "hisyocode-agents" => scan_json_dir(path, runtime, now, budget, files, history),
         "opencode-db" => {
-            let mut agents = scan_sqlite_walk(path.clone(), runtime, now, budget, dbs);
-            agents.extend(scan_opencode_storage(path, now, budget, files));
+            let mut agents = scan_sqlite_walk(path.clone(), runtime, now, budget, dbs, history);
+            agents.extend(scan_opencode_storage(path, now, budget, files, history));
             agents
         }
-        "opencode-storage" => scan_opencode_storage(path, now, budget, files),
+        "opencode-storage" => scan_opencode_storage(path, now, budget, files, history),
         "opencode-file" => {
-            let cand = db_candidate(path).filter(|c| now.saturating_sub(c.mtime) <= walk_ms());
-            scan_database_candidates(cand, runtime, now, budget, dbs, true)
+            let cand = db_candidate(path).filter(|c| history || now.saturating_sub(c.mtime) <= walk_ms());
+            scan_database_candidates(cand, runtime, now, budget, dbs, true, history)
         }
         "cursor-db" => {
             let cand = db_candidate(path);
-            scan_database_candidates(cand, runtime, now, budget, dbs, false)
+            scan_database_candidates(cand, runtime, now, budget, dbs, false, history)
         }
         "devin-db" => scan_devin(path, now, dbs),
         "agy-db" => agy_scan::collect(&path, now),
@@ -1328,13 +1342,16 @@ fn collect_root(root: &ScanRoot, now: u128, budget: &mut usize) -> ScannedRoot {
             files,
             FileKind::SaiRun,
         ),
-        "sqlite-walk" => scan_sqlite_walk(path, runtime, now, budget, dbs),
+        "sqlite-walk" => scan_sqlite_walk(path, runtime, now, budget, dbs, history),
         _ => {
-            let mut agents = scan_jsonl(path.clone(), runtime, now, budget, files);
-            agents.extend(scan_json_dir(path, runtime, now, budget, files));
+            let mut agents = scan_jsonl(path.clone(), runtime, now, budget, files, history);
+            agents.extend(scan_json_dir(path, runtime, now, budget, files, history));
             agents
         }
     };
+    if history {
+        return result;
+    }
     let path = root.path.to_string_lossy();
     let key = format!("{runtime}:{path}");
     if result.agents.is_empty() && root.path.exists() {
@@ -1421,6 +1438,35 @@ pub fn detail(id: &str) -> Option<Agent> {
         }
     }
     Some(agent)
+}
+
+pub(crate) fn terminal_detail(mut agent: Agent) -> Option<Agent> {
+    let path = Path::new(&agent.path);
+    match path.extension().and_then(|ext| ext.to_str()) {
+        Some("jsonl") => {
+            let mtime = file_stamp(path)?.0.duration_since(UNIX_EPOCH).ok()?.as_millis();
+            parse_jsonl_mode(path, &agent.runtime, mtime, now_ms(), JsonlMode::TerminalDetail)
+        }
+        Some("json") => read_transcript(path, &agent.runtime),
+        _ if agent.runtime == "opencode" => {
+            let result = open_scan_db(path).and_then(|conn| {
+                opencode_terminal_v2_detail(&conn, &mut agent)?;
+                if !agent.turns.iter().any(|turn| turn.role == "user") {
+                    agent.turns.clear();
+                    opencode_terminal_legacy_detail(&conn, &mut agent)?;
+                }
+                Ok(())
+            });
+            if let Err(error) = result {
+                crate::dlog::kv("terminal_history.opencode", &[
+                    ("id", &agent.session_id), ("error", &error.to_string()),
+                ]);
+                return None;
+            }
+            Some(agent)
+        }
+        _ => None,
+    }
 }
 
 pub(crate) fn read_transcript(path: &Path, runtime: &str) -> Option<Agent> {
@@ -1817,7 +1863,7 @@ pub(crate) fn visit_session_dir(
     true
 }
 
-fn walk_files(root: &Path, kind: FileKind, now: u128) -> Vec<Cand> {
+fn walk_files(root: &Path, kind: FileKind, now: u128, history: bool) -> Vec<Cand> {
     if !root.exists() {
         return vec![];
     }
@@ -1910,7 +1956,7 @@ fn walk_files(root: &Path, kind: FileKind, now: u128) -> Vec<Cand> {
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map(|d| d.as_millis())
             .unwrap_or(0);
-        if now.saturating_sub(modified) > walk_ms()
+        if (!history && now.saturating_sub(modified) > walk_ms())
             || !seen_files.insert(fs::canonicalize(path).unwrap_or_else(|_| path.to_owned()))
         {
             continue;
@@ -1924,7 +1970,7 @@ fn walk_files(root: &Path, kind: FileKind, now: u128) -> Vec<Cand> {
     // 新しい順に400件まで。走査順で打ち切ると、大量ファイルのある
     // root(codex等)では新しいセッションが番外に落ちて見えなくなる
     out.sort_by(|a, b| b.mtime.cmp(&a.mtime));
-    out.truncate(400);
+    if !history { out.truncate(400); }
     out
 }
 
@@ -2144,6 +2190,7 @@ fn parse_sai_run(path: &Path, modified: u128, now: u128) -> Option<Agent> {
             head_uuid: String::new(),
             tail_uuid: String::new(),
             first_text: String::new(),
+            recorded_branch: None,
             codex: CodexTrace::default(),
             claude: ClaudeTrace::default(),
             grok: GrokTrace::default(),
@@ -2715,8 +2762,9 @@ fn scan_sqlite_walk(
     now: u128,
     budget: &mut usize,
     seen: &mut HashSet<String>,
+    history: bool,
 ) -> Vec<Agent> {
-    scan_database_candidates(walk_files(&root, FileKind::Db, now), runtime, now, budget, seen, false)
+    scan_database_candidates(walk_files(&root, FileKind::Db, now, history), runtime, now, budget, seen, false, history)
 }
 
 fn db_candidate(path: PathBuf) -> Option<Cand> {
@@ -2737,9 +2785,22 @@ fn scan_database_candidates(
     budget: &mut usize,
     seen: &mut HashSet<String>,
     opencode_file: bool,
+    history: bool,
 ) -> Vec<Agent> {
     let mut out = Vec::new();
     for c in candidates {
+        if history {
+            let key = fs::canonicalize(&c.path).unwrap_or_else(|_| c.path.clone());
+            if seen.insert(key.to_string_lossy().into_owned()) {
+                match scan_opencode_db(&c.path, now, true) {
+                    Ok(agents) => out.extend(agents),
+                    Err(error) => crate::dlog::kv("terminal_history.opencode", &[
+                        ("path", &c.path.to_string_lossy()), ("error", &error.to_string()),
+                    ]),
+                }
+            }
+            continue;
+        }
         let key = c.path.to_string_lossy().into_owned();
         seen.insert(key.clone());
         wal_note(&c.path);
@@ -2776,7 +2837,7 @@ fn scan_database_candidates(
         *budget = budget.saturating_sub(1);
         let name = c.path.file_name().and_then(|s| s.to_str()).unwrap_or("");
         let mut agents = if opencode_file || name == "opencode.db" {
-            scan_opencode_db(&c.path, now).unwrap_or_default()
+            scan_opencode_db(&c.path, now, false).unwrap_or_default()
         } else if runtime == "cursor" && name == "state.vscdb" {
             match scan_cursor_desktop(&c.path, now) {
                 Ok(agents) => agents,
@@ -2817,9 +2878,16 @@ fn scan_jsonl(
     now: u128,
     budget: &mut usize,
     seen: &mut HashSet<String>,
+    history: bool,
 ) -> Vec<Agent> {
+    let candidates = walk_files(&root, FileKind::Jsonl, now, history);
+    if history {
+        return candidates.into_iter().filter_map(|candidate| {
+            parse_jsonl_mode(&candidate.path, runtime, candidate.mtime, now, JsonlMode::TerminalList)
+        }).collect();
+    }
     take_cached_or_parse(
-        walk_files(&root, FileKind::Jsonl, now),
+        candidates,
         runtime,
         now,
         budget,
@@ -2834,9 +2902,13 @@ fn scan_json_dir(
     now: u128,
     budget: &mut usize,
     seen: &mut HashSet<String>,
+    history: bool,
 ) -> Vec<Agent> {
+    if history {
+        return Vec::new();
+    }
     take_cached_or_parse(
-        walk_files(&root, FileKind::Json, now),
+        walk_files(&root, FileKind::Json, now, false),
         runtime,
         now,
         budget,
@@ -2850,10 +2922,11 @@ fn scan_opencode_storage(
     now: u128,
     budget: &mut usize,
     seen_files: &mut HashSet<String>,
+    history: bool,
 ) -> Vec<Agent> {
-    let mut out = scan_jsonl(root.join("project"), "opencode", now, budget, seen_files);
-    out.extend(scan_json_dir(root.join("project"), "opencode", now, budget, seen_files));
-    out.extend(scan_json_dir(root.join("data"), "opencode", now, budget, seen_files));
+    let mut out = scan_jsonl(root.join("project"), "opencode", now, budget, seen_files, history);
+    out.extend(scan_json_dir(root.join("project"), "opencode", now, budget, seen_files, history));
+    out.extend(scan_json_dir(root.join("data"), "opencode", now, budget, seen_files, history));
     out
 }
 
@@ -3105,6 +3178,7 @@ fn scan_cursor_store(path: &Path, runtime: &str, modified: u128, now: u128) -> O
             head_uuid: String::new(),
             tail_uuid: String::new(),
             first_text: String::new(),
+            recorded_branch: None,
             codex: CodexTrace::default(),
             claude: ClaudeTrace::default(),
             grok: GrokTrace::default(),
@@ -3224,25 +3298,35 @@ fn copy_scan_db(path: &Path) -> std::io::Result<ScanDbSnapshot> {
     Err(Error::new(ErrorKind::WouldBlock, "コピー中に SQLite が更新されました"))
 }
 
-fn scan_opencode_db(path: &Path, now: u128) -> Result<Vec<Agent>, rusqlite::Error> {
+fn scan_opencode_db(path: &Path, now: u128, history: bool) -> Result<Vec<Agent>, rusqlite::Error> {
     let conn = open_scan_db(path)?;
-    let table = conn
-        .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('session','sessions') LIMIT 1")
-        .ok()
-        .and_then(|mut stmt| stmt.query_row([], |row| row.get::<_, String>(0)).ok());
-    let Some(table) = table else {
-        return Ok(vec![]);
-    };
-    let sql = format!("SELECT * FROM {table}");
-    let mut stmt = conn.prepare(&sql)?;
-    let cols: Vec<String> = stmt.column_names().iter().map(|s| s.to_string()).collect();
-    let mut rows = stmt.query([])?;
+    let has_table = |table: &str| conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)", [table], |row| row.get::<_, bool>(0),
+    ).unwrap_or(false);
     let mut out = Vec::new();
-    while let Some(row) = rows.next()? {
-        if let Some(mut agent) = agent_from_sql_row(row, &cols, now) {
-            agent.path = path.to_string_lossy().into();
-            out.push(agent);
+    if history && has_table("session_v2") {
+        out = opencode_session_rows(&conn, path, "session_v2", now, history)?;
+    }
+    if let Some(table) = ["session", "sessions"].into_iter().find(|table| has_table(table)) {
+        let mut legacy = opencode_session_rows(&conn, path, table, now, history)?;
+        if !out.is_empty() {
+            let migrated: HashSet<_> = out.iter().map(|agent| agent.session_id.as_str()).collect();
+            legacy.retain(|agent| !migrated.contains(agent.session_id.as_str()));
         }
+        out.extend(legacy);
+    }
+    if history {
+        let mut excerpts = OpenCodeExcerpts::new(&conn)?;
+        out.retain_mut(|agent| match excerpts.fill(agent) {
+            Ok(has_prompt) => has_prompt,
+            Err(error) => {
+                crate::dlog::kv("terminal_history.opencode.excerpts", &[
+                    ("id", &agent.session_id), ("error", &error.to_string()),
+                ]);
+                false
+            }
+        });
+        return Ok(out);
     }
     // セッション設定の更新と、直近メッセージの処理を区別する。
     let mut activity = conn.prepare(
@@ -3304,7 +3388,23 @@ fn scan_opencode_db(path: &Path, now: u128) -> Result<Vec<Agent>, rusqlite::Erro
     Ok(out)
 }
 
-fn agent_from_sql_row(row: &rusqlite::Row<'_>, cols: &[String], now: u128) -> Option<Agent> {
+fn opencode_session_rows(
+    conn: &rusqlite::Connection, path: &Path, table: &str, now: u128, history: bool,
+) -> rusqlite::Result<Vec<Agent>> {
+    let mut stmt = conn.prepare(&format!("SELECT * FROM {table}"))?;
+    let cols: Vec<String> = stmt.column_names().iter().map(|name| name.to_string()).collect();
+    let mut rows = stmt.query([])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        if let Some(mut agent) = agent_from_sql_row(row, &cols, now, history) {
+            agent.path = path.to_string_lossy().into_owned();
+            out.push(agent);
+        }
+    }
+    Ok(out)
+}
+
+fn agent_from_sql_row(row: &rusqlite::Row<'_>, cols: &[String], now: u128, history: bool) -> Option<Agent> {
     let id = sql_str(row, cols, &["id", "session_id", "sessionID"]).unwrap_or_else(|| "oc".into());
     let archived = sql_i64(row, cols, &["time_archived", "archived_at", "archived"]);
     if archived.map(|v| v > 0).unwrap_or(false) {
@@ -3313,7 +3413,7 @@ fn agent_from_sql_row(row: &rusqlite::Row<'_>, cols: &[String], now: u128) -> Op
     let updated = sql_time(row, cols, &["time_updated", "updated_at", "updated", "mtime", "time"]);
     let created = sql_time(row, cols, &["time_created", "created_at", "created"]).unwrap_or(updated.unwrap_or(now as u64));
     let beat = updated.unwrap_or(created);
-    if now.saturating_sub(beat as u128) > walk_ms() {
+    if !history && now.saturating_sub(beat as u128) > walk_ms() {
         return None;
     }
     let cwd = sql_str(row, cols, &["directory", "cwd", "project", "path"]).unwrap_or_default();
@@ -3399,6 +3499,7 @@ fn agent_from_sql_row(row: &rusqlite::Row<'_>, cols: &[String], now: u128) -> Op
             head_uuid: String::new(),
             tail_uuid: String::new(),
             first_text: String::new(),
+            recorded_branch: None,
             codex: CodexTrace::default(),
             claude: ClaudeTrace::default(),
             grok: GrokTrace::default(),
@@ -3799,6 +3900,7 @@ fn devin_build_agents(
             head_uuid: String::new(),
             tail_uuid: String::new(),
             first_text: String::new(),
+            recorded_branch: None,
             codex: CodexTrace::default(),
             claude: ClaudeTrace::default(),
             grok: GrokTrace::default(),
@@ -4051,8 +4153,155 @@ fn devin_detail(s: &mut Agent) {
     }
 }
 
-// opencode.db は part テーブルに type:text/reasoning/tool の JSON が入る。
-// 一覧では読まず、詳細を開いたときだけ組み立てる
+// 一覧の抜粋は先頭のユーザー発言と末尾の発言を取得する。
+struct OpenCodeExcerpts<'a> {
+    v2: Option<ExcerptQueries<'a>>,
+    legacy: Option<ExcerptQueries<'a>>,
+}
+
+struct ExcerptQueries<'a> {
+    first: rusqlite::Statement<'a>,
+    last: rusqlite::Statement<'a>,
+}
+
+fn sqlite_has_table(conn: &rusqlite::Connection, table: &str) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+        [table],
+        |row| row.get(0),
+    )
+}
+
+impl<'a> OpenCodeExcerpts<'a> {
+    fn new(conn: &'a rusqlite::Connection) -> rusqlite::Result<Self> {
+        let v2 = if sqlite_has_table(conn, "session_message")? {
+            let split = if sqlite_has_table(conn, "session_part")? {
+                "(SELECT json_extract(p.data,'$.text') FROM session_part p
+                  WHERE p.message_id=m.id AND p.type='text' ORDER BY p.ordinal LIMIT 1),"
+            } else {
+                ""
+            };
+            Some(ExcerptQueries {
+                first: conn.prepare(
+                    "SELECT substr(json_extract(data,'$.text'), 1, 240)
+                     FROM session_message WHERE session_id=?1 AND type='user' ORDER BY seq LIMIT 1",
+                )?,
+                last: conn.prepare(&format!(
+                    "SELECT substr(coalesce(json_extract(m.data,'$.text'), {split}
+                            (SELECT json_extract(block.value,'$.text')
+                             FROM json_each(m.data,'$.content') block
+                             WHERE json_extract(block.value,'$.type')='text' LIMIT 1)), 1, 240)
+                     FROM session_message m WHERE m.session_id=?1 AND m.type IN ('user','assistant')
+                     ORDER BY m.seq DESC LIMIT 1",
+                ))?,
+            })
+        } else {
+            None
+        };
+        let legacy = if sqlite_has_table(conn, "part")? && sqlite_has_table(conn, "message")? {
+            Some(ExcerptQueries {
+                first: conn.prepare(
+                    "SELECT substr(json_extract(p.data,'$.text'), 1, 240)
+                     FROM part p JOIN message m ON m.id=p.message_id
+                     WHERE p.session_id=?1 AND json_extract(p.data,'$.type')='text'
+                       AND json_extract(m.data,'$.role')='user' ORDER BY p.time_created, p.id LIMIT 1",
+                )?,
+                last: conn.prepare(
+                    "SELECT substr(json_extract(p.data,'$.text'), 1, 240)
+                     FROM part p WHERE p.session_id=?1 AND json_extract(p.data,'$.type')='text'
+                     ORDER BY p.time_created DESC, p.id DESC LIMIT 1",
+                )?,
+            })
+        } else {
+            None
+        };
+        Ok(Self { v2, legacy })
+    }
+
+    fn fill(&mut self, agent: &mut Agent) -> rusqlite::Result<bool> {
+        use rusqlite::OptionalExtension;
+        let id = agent.session_id.as_str();
+        for queries in [&mut self.v2, &mut self.legacy].into_iter().flatten() {
+            let Some(first) = queries.first.query_row([id], |row| row.get::<_, Option<String>>(0))
+                .optional()?.flatten().filter(|text| !text.trim().is_empty()) else { continue };
+            agent.first_text = strip_wrapper(&first);
+            agent.last_event = queries.last.query_row([id], |row| row.get::<_, Option<String>>(0))
+                .optional()?.flatten().unwrap_or_default();
+            return Ok(true);
+        }
+        Ok(false)
+    }
+}
+
+// OpenCode 2.x は発言を session_message と session_part に記録する。
+fn opencode_terminal_v2_detail(conn: &rusqlite::Connection, agent: &mut Agent) -> rusqlite::Result<()> {
+    if !sqlite_has_table(conn, "session_message")? {
+        return Ok(());
+    }
+    let mut stmt = conn.prepare(
+        "SELECT id, type, time_created, data FROM session_message WHERE session_id=?1
+         AND type IN ('user','assistant') ORDER BY seq",
+    )?;
+    let mut rows = stmt.query([agent.session_id.as_str()])?;
+    let mut parts = sqlite_has_table(conn, "session_part")?.then(|| conn.prepare(
+        "SELECT json_extract(data,'$.text') FROM session_part WHERE message_id=?1 AND type='text' ORDER BY ordinal",
+    )).transpose()?;
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        let role: String = row.get(1)?;
+        let at = row.get(2)?;
+        let data: String = row.get(3)?;
+        let Ok(data) = serde_json::from_str::<Value>(&data) else { continue };
+        let text = if role == "user" {
+            strip_wrapper(data["text"].as_str().unwrap_or_default())
+        } else {
+            let mut blocks = match &mut parts {
+                Some(parts) => parts.query_map([id.as_str()], |row| row.get::<_, Option<String>>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?.into_iter().flatten().collect(),
+                None => Vec::new(),
+            };
+            blocks.extend(data["content"].as_array().into_iter().flatten()
+                .filter(|part| part["type"] == "text")
+                .filter_map(|part| part["text"].as_str().map(str::to_owned)));
+            human_text(&blocks.join("\n"))
+        };
+        if !text.is_empty() {
+            agent.turns.push(Turn { id, at, role, text, reasoning: String::new(), images: Vec::new() });
+        }
+    }
+    Ok(())
+}
+
+fn opencode_terminal_legacy_detail(conn: &rusqlite::Connection, agent: &mut Agent) -> rusqlite::Result<()> {
+    if !sqlite_has_table(conn, "part")? || !sqlite_has_table(conn, "message")? {
+        return Ok(());
+    }
+    let mut stmt = conn.prepare(
+        "SELECT p.id, p.time_created, coalesce(json_extract(m.data,'$.role'), 'assistant'),
+                json_extract(p.data,'$.text')
+         FROM part p LEFT JOIN message m ON m.id=p.message_id
+         WHERE p.session_id=?1 AND json_extract(p.data,'$.type')='text'
+         ORDER BY p.time_created, p.id",
+    )?;
+    let mut rows = stmt.query([agent.session_id.as_str()])?;
+    while let Some(row) = rows.next()? {
+        let role: String = row.get(2)?;
+        let Some(raw): Option<String> = row.get(3)? else { continue };
+        let text = match role.as_str() {
+            "user" => strip_wrapper(&raw),
+            "assistant" => human_text(&raw),
+            _ => continue,
+        };
+        if !text.is_empty() {
+            agent.turns.push(Turn {
+                id: row.get(0)?, at: row.get(1)?, role, text, reasoning: String::new(), images: Vec::new(),
+            });
+        }
+    }
+    Ok(())
+}
+
+// OpenCode 1.x の詳細は part テーブルから組み立てる。
 fn opencode_detail(s: &mut Agent) {
     let Ok(conn) = open_scan_db(Path::new(&s.path)) else {
         return;
@@ -4781,6 +5030,53 @@ fn read_prefix_and_tail(path: &Path, max_head_lines: usize, extra_head: usize, t
         &tail
     };
     Some((head, String::from_utf8_lossy(tail).into_owned(), has_gap))
+}
+
+fn read_terminal_edges(path: &Path) -> Option<(String, String, bool)> {
+    const HEAD_BYTES: u64 = 512 * 1024;
+    let mut file = fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let mut head = Vec::new();
+    (&mut file).take(HEAD_BYTES).read_to_end(&mut head).ok()?;
+    if len <= HEAD_BYTES {
+        return Some((String::from_utf8_lossy(&head).into_owned(), String::new(), false));
+    }
+
+    let head_end = head.iter().rposition(|&byte| byte == b'\n').map_or(0, |index| index + 1);
+    let start = (head_end as u64).max(len.saturating_sub(LIST_TAIL as u64));
+    file.seek(SeekFrom::Start(start - 1)).ok()?;
+    let mut tail = Vec::new();
+    file.take(LIST_TAIL as u64 + 1).read_to_end(&mut tail).ok()?;
+    let tail_start = tail.iter().position(|&byte| byte == b'\n').map_or(tail.len(), |index| index + 1);
+    Some((
+        String::from_utf8_lossy(&head[..head_end]).into_owned(),
+        String::from_utf8_lossy(&tail[tail_start..]).into_owned(),
+        start > head_end as u64,
+    ))
+}
+
+fn push_terminal_message(turns: &mut Vec<Turn>, role: &str, text: String, at: u64) {
+    // 同じ発言を記録する Codex の response_item と event_msg をまとめる。
+    if let Some(previous) = turns.last_mut().filter(|turn| turn.role == role) {
+        if previous.text == text {
+            return;
+        }
+        if role == "assistant" && (text.starts_with(&previous.text) || previous.text.starts_with(&text)) {
+            if text.len() > previous.text.len() {
+                previous.text = text;
+                previous.at = at;
+            }
+            return;
+        }
+    }
+    turns.push(Turn {
+        id: format!("terminal-{}", turns.len()),
+        role: role.to_owned(),
+        text,
+        at,
+        reasoning: String::new(),
+        images: Vec::new(),
+    });
 }
 
 fn usable_model(m: &str) -> bool {
@@ -6163,14 +6459,33 @@ fn claude_subagent_parent<'a>(path: &'a Path, runtime: &str) -> Option<&'a str> 
 }
 
 fn parse_jsonl(path: &Path, runtime: &str, modified: u128, now: u128, full: bool) -> Option<Agent> {
+    let mode = if full { JsonlMode::Detail } else { JsonlMode::List };
+    parse_jsonl_mode(path, runtime, modified, now, mode)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JsonlMode {
+    List,
+    Detail,
+    TerminalList,
+    TerminalDetail,
+}
+
+fn parse_jsonl_mode(path: &Path, runtime: &str, modified: u128, now: u128, mode: JsonlMode) -> Option<Agent> {
+    let full = mode == JsonlMode::Detail;
+    let terminal_list = mode == JsonlMode::TerminalList;
+    let terminal_detail = mode == JsonlMode::TerminalDetail;
     let claude_parent = claude_subagent_parent(path, runtime);
     let mut child_failed = false;
     let mut cwd = String::new();
+    let mut terminal_first_cwd: Option<String> = None;
+    let mut terminal_first_entrypoint_seen = false;
     let mut title: Option<String> = None;
     let mut claude_title = crate::provider_titles::ClaudeTitle::default();
     let mut model = String::new();
     let mut last_text = String::new();
     let mut first_human = String::new();
+    let mut recorded_branch = None;
     let mut last_role = String::new();
     let mut waiting = false;
     let mut first_ts = u64::MAX;
@@ -6192,6 +6507,7 @@ fn parse_jsonl(path: &Path, runtime: &str, modified: u128, now: u128, full: bool
     let mut head_uuid = String::new();
     let mut tail_uuid = String::new();
     let from_tail = Cell::new(false);
+    let terminal_excluded = Cell::new(false);
     let mut codex_build = CodexBuild::default();
     let mut codex_end_in_tail = None;
     let mut claude_build = ClaudeBuild::default();
@@ -6202,7 +6518,7 @@ fn parse_jsonl(path: &Path, runtime: &str, modified: u128, now: u128, full: bool
         if line.is_empty() {
             return;
         }
-        if line.len() > 120_000
+        if !terminal_detail && line.len() > 120_000
             && !line.contains("user_message")
             && !line.contains("thread_goal")
             && !line.contains("\"role\":\"user\"")
@@ -6256,14 +6572,41 @@ fn parse_jsonl(path: &Path, runtime: &str, modified: u128, now: u128, full: bool
             }
         }
         if let Some(c) = v.get("cwd").and_then(|x| x.as_str()) {
-            cwd = c.to_string();
+            if terminal_list || terminal_detail {
+                if terminal_first_cwd.is_none() {
+                    terminal_first_cwd = Some(c.to_string());
+                    cwd = c.to_string();
+                }
+            } else {
+                cwd = c.to_string();
+            }
         }
-        if runtime == "claude" && matches!(v.get("entrypoint").and_then(Value::as_str), Some("print" | "sdk-cli")) {
+        if let Some(branch) = v.get("gitBranch").or_else(|| v.pointer("/payload/git/branch"))
+            .and_then(Value::as_str)
+            .filter(|branch| !branch.is_empty() && *branch != "HEAD")
+        {
+            recorded_branch = Some(branch.to_owned());
+        }
+        if runtime == "claude" && (terminal_list || terminal_detail) {
+            if !terminal_first_entrypoint_seen {
+                if let Some(entrypoint) = v.get("entrypoint").and_then(Value::as_str) {
+                    terminal_first_entrypoint_seen = true;
+                    claude_build.trace.non_interactive = matches!(entrypoint, "print" | "sdk-cli");
+                }
+            }
+        } else if runtime == "claude" && matches!(v.get("entrypoint").and_then(Value::as_str), Some("print" | "sdk-cli")) {
             claude_build.trace.non_interactive = true;
         }
         if v.get("type").and_then(|x| x.as_str()) == Some("session_meta") {
             if let Some(c) = v.pointer("/payload/cwd").and_then(|x| x.as_str()) {
-                cwd = c.to_string();
+                if terminal_list || terminal_detail {
+                    if terminal_first_cwd.is_none() {
+                        terminal_first_cwd = Some(c.to_string());
+                        cwd = c.to_string();
+                    }
+                } else {
+                    cwd = c.to_string();
+                }
             }
             if let Some(id) = v
                 .pointer("/payload/id")
@@ -6333,6 +6676,12 @@ fn parse_jsonl(path: &Path, runtime: &str, modified: u128, now: u128, full: bool
             {
                 agent_kind = "サブ".into();
             }
+        }
+        if (terminal_list || terminal_detail)
+            && (claude_build.trace.non_interactive || codex_build.trace.non_interactive)
+        {
+            terminal_excluded.set(true);
+            return;
         }
         if session_id.is_empty() {
             if let Some(id) = v
@@ -6520,15 +6869,21 @@ fn parse_jsonl(path: &Path, runtime: &str, modified: u128, now: u128, full: bool
         if !injected && (looks_like_identity(&text) || looks_like_identity(&got.text)) {
             return;
         }
-        if !injected && first_human.is_empty() && !text.is_empty() && role == Some("user") && !from_tail.get() && !looks_like_nudge(&text) {
-            first_human = text.clone();
+        if !injected && first_human.is_empty() && !text.is_empty() && role == Some("user") && (!from_tail.get() || terminal_list) && !looks_like_nudge(&text) {
+            first_human = if terminal_list { clip_body(&text, 240) } else { text.clone() };
         }
         if !injected && !text.is_empty() && role != Some("tool") {
-            last_text = text.clone();
+            last_text = if terminal_list { clip_body(&text, 240) } else { text.clone() };
         }
         let typ = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
         last_role = typ.to_string();
         waiting = role == Some("assistant") && (text.trim_end().ends_with('?') || text.contains("確認して"));
+        if terminal_detail {
+            if matches!(role, Some("user" | "assistant")) && !text.is_empty() {
+                push_terminal_message(&mut turns, role.unwrap(), text, last_ts);
+            }
+            return;
+        }
         if !full {
             return;
         }
@@ -6648,29 +7003,45 @@ fn parse_jsonl(path: &Path, runtime: &str, modified: u128, now: u128, full: bool
     };
 
     let mut has_gap = false;
-    if full {
+    if full || terminal_detail {
         let file = fs::File::open(path).ok()?;
         let reader = BufReader::with_capacity(128 * 1024, file);
         for line in reader.lines() {
             if let Ok(line) = line {
                 feed(&line);
+                if terminal_excluded.get() {
+                    return None;
+                }
             }
         }
     } else {
-        let (head, tail, gap) = read_prefix_and_tail(path, 48, 96 * 1024, LIST_TAIL)?;
+        let (head, tail, gap) = if terminal_list {
+            read_terminal_edges(path)?
+        } else {
+            read_prefix_and_tail(path, 48, 96 * 1024, LIST_TAIL)?
+        };
         has_gap = gap;
         from_tail.set(false);
         for line in head.lines() {
             feed(line);
+            if terminal_excluded.get() {
+                return None;
+            }
         }
         if !tail.is_empty() {
             from_tail.set(gap);
             for line in tail.lines() {
                 feed(line);
+                if terminal_excluded.get() {
+                    return None;
+                }
             }
         }
     }
-    if runtime == "codex" && has_gap && title.is_none() && first_human.is_empty() {
+    if terminal_list && first_human.is_empty() && (!has_gap || session_id.is_empty()) {
+        return None;
+    }
+    if !terminal_list && runtime == "codex" && has_gap && title.is_none() && first_human.is_empty() {
         // 大きい開発者メッセージが続くと、先頭の読み取り範囲に依頼が入らない。
         let reader = BufReader::new(fs::File::open(path).ok()?);
         first_human = reader.lines().take(128).map_while(Result::ok).find_map(|line| {
@@ -6690,7 +7061,7 @@ fn parse_jsonl(path: &Path, runtime: &str, modified: u128, now: u128, full: bool
     if !saw {
         return None;
     }
-    if token_stats.weight() == 0 && runtime == "codex" {
+    if !terminal_list && !terminal_detail && token_stats.weight() == 0 && runtime == "codex" {
         token_stats = harvest_codex_tokens(path);
     }
     token_stats.fill();
@@ -6788,7 +7159,9 @@ fn parse_jsonl(path: &Path, runtime: &str, modified: u128, now: u128, full: bool
     } else {
         clip(&last_text, 80)
     };
-    let last_event = if pending {
+    let last_event = if terminal_list {
+        last_text
+    } else if pending {
         permit
             .as_ref()
             .map(|p| {
@@ -6846,6 +7219,7 @@ fn parse_jsonl(path: &Path, runtime: &str, modified: u128, now: u128, full: bool
         head_uuid,
         tail_uuid,
         first_text: first_human,
+        recorded_branch,
         codex: codex_build.trace,
         claude: claude_build.trace,
         grok: grok_build.trace,
@@ -7612,6 +7986,7 @@ fn parse_hisyocode(raw: &str, path: &Path, now: u128) -> Option<Agent> {
             head_uuid: String::new(),
             tail_uuid: String::new(),
             first_text: String::new(),
+            recorded_branch: None,
             codex: CodexTrace::default(),
             claude: ClaudeTrace::default(),
             grok: GrokTrace::default(),
@@ -7699,6 +8074,7 @@ fn parse_loose_json(raw: &str, path: &Path, runtime: &str, modified: u128, now: 
             head_uuid: String::new(),
             tail_uuid: String::new(),
             first_text: String::new(),
+            recorded_branch: None,
             codex: CodexTrace::default(),
             claude: ClaudeTrace::default(),
             grok: GrokTrace::default(),
@@ -8180,7 +8556,7 @@ pub(crate) mod parsers {
     }
 
     pub fn scan_opencode_db(path: &Path, now: u128) -> Result<Vec<super::Agent>, rusqlite::Error> {
-        super::scan_opencode_db(path, now)
+        super::scan_opencode_db(path, now, false)
     }
 
     pub fn opencode_detail(agent: &mut super::Agent) {
@@ -8239,7 +8615,7 @@ mod tests {
         symlink(&target, root.join("linked")).unwrap();
         symlink(&target, root.join("second-alias")).unwrap();
         symlink(&root, target.join("cycle")).unwrap();
-        let files = walk_files(&root, FileKind::Jsonl, now_ms());
+        let files = walk_files(&root, FileKind::Jsonl, now_ms(), false);
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].path, root.join("linked/session.jsonl"));
     }
@@ -8585,6 +8961,7 @@ mod tests {
             head_uuid: String::new(),
             tail_uuid: String::new(),
             first_text: String::new(),
+            recorded_branch: None,
             codex: CodexTrace::default(),
             claude: ClaudeTrace::default(),
             grok: GrokTrace::default(),
@@ -9127,7 +9504,7 @@ mod tests {
         ))
         .unwrap();
         drop(conn);
-        let agents = scan_opencode_db(&db, now_ms()).unwrap();
+        let agents = scan_opencode_db(&db, now_ms(), false).unwrap();
         assert_eq!(agents.len(), 2);
         let main = agents.iter().find(|a| a.session_id == "ses_main").unwrap();
         assert_eq!(main.name, "SEO改善点のIssue一括作成");
@@ -9183,7 +9560,7 @@ mod tests {
                 r#"INSERT INTO part VALUES (?1,?1,?2,?3,'{"type":"reasoning"}')"#,
                 (id, message_at, part_at),
             ).unwrap();
-            let mut agent = scan_opencode_db(&db, now.into()).unwrap()
+            let mut agent = scan_opencode_db(&db, now.into(), false).unwrap()
                 .into_iter().find(|agent| agent.session_id == id).unwrap();
             assert_eq!(agent.status, expected, "{id}");
             touch_status(&mut agent, now.into());
@@ -9719,7 +10096,7 @@ mod tests {
             r#"{"id":"20260917-abc123","status":"completed","task":"認証まわりを直して","cwd":"/work/repo","pid":1,"model":"gpt-5","createdAt":"2026-09-17T10:00:00Z","updatedAt":"2026-09-17T10:05:00Z","result":"直しました"}"#,
         )
         .unwrap();
-        let cands = walk_files(&dir, FileKind::SaiRun, now);
+        let cands = walk_files(&dir, FileKind::SaiRun, now, false);
         assert_eq!(cands.len(), 1);
         let agent = parse_sai_run(&cands[0].path, cands[0].mtime, now).unwrap();
         assert_eq!(agent.id, "sai:20260917-abc123");
@@ -9763,7 +10140,7 @@ mod tests {
                 .open(&p)?
                 .set_modified(mtime)?;
         }
-        let cands = walk_files(&dir, FileKind::Jsonl, now_ms());
+        let cands = walk_files(&dir, FileKind::Jsonl, now_ms(), false);
         let zz = cands.iter().filter(|c| c.path.to_string_lossy().contains("zz-")).count();
         let _ = fs::remove_dir_all(&dir);
         assert_eq!(zz, 20, "新しいファイルが400上限の外に落ちた");
@@ -9807,7 +10184,7 @@ mod tests {
         // auth.json は jsonl ではないので走査対象外（中身は読まない）
         fs::write(dir.join("auth.json"), b"do-not-read").unwrap();
 
-        let cands = walk_files(&dir, FileKind::Jsonl, now);
+        let cands = walk_files(&dir, FileKind::Jsonl, now, false);
         assert!(
             cands.iter().any(|c| c.path == newest),
             "窓の中の最新ファイルが400上限の外に落ちた"

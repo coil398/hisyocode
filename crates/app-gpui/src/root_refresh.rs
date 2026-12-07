@@ -74,7 +74,7 @@ pub(super) struct RefreshState {
     first_list_paint: Option<std::time::Instant>,
     pub revision: u64,
     pub(super) reconnecting: BTreeMap<ThreadKey, ThreadJob<ThreadId>>,
-    last_connection_selection: Option<ThreadKey>,
+    pub(super) last_connection_selection: Option<ThreadKey>,
     home: Option<PathBuf>,
     pub(super) detail_busy: bool,
     detail: Option<(ThreadKey, u64)>,

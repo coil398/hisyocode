@@ -358,6 +358,7 @@ pub fn ui_label(lang: UiLanguage, ja: &'static str) -> &'static str {
         "次の発言へ" => "Next message",
         "スレッド参照をコピー" => "Copy thread reference",
         "会話リンクをコピー" => "Copy thread link",
+        "端末の会話を探して続ける" => "Find and continue terminal thread",
         "リンクを開く" => "Open link",
         "hisyocode:// のリンクを入力" => "Enter a hisyocode:// link",
         "キューを保留" => "Pause queue",

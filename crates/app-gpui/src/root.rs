@@ -266,7 +266,7 @@ fn thread_scoped_command(command: &str) -> bool {
         | "composer.cycleEffort" | "events.rollback")
         || command.starts_with("queue.") || command.starts_with("approval.")
         || (command.starts_with("thread.")
-            && !matches!(command, "thread.new" | "thread.newClose" | "thread.select" | "thread.undo" | "thread.settleRange"))
+            && !matches!(command, "thread.new" | "thread.importTerminal" | "thread.newClose" | "thread.select" | "thread.undo" | "thread.settleRange"))
             && !command.starts_with("thread.goto")
             && !matches!(command, "thread.prev" | "thread.next" | "thread.nextAttention" | "thread.back" | "thread.forward")
 }
@@ -358,6 +358,8 @@ mod fanout_ui;
 mod child_controls_ui;
 #[path = "delegate_ui.rs"]
 mod delegate_ui;
+#[path = "terminal_history_ui.rs"]
+mod terminal_history_ui;
 #[path = "transfer_ui.rs"]
 mod transfer_ui;
 #[path = "plan_panel.rs"]
@@ -794,6 +796,7 @@ pub struct RootView {
     github: github_panel::GithubPanel,
     discovered_slash: Option<(ClaudeCommandSource, Vec<SlashCommand>)>,
     term_base: Option<std::path::PathBuf>,
+    terminal_history: Option<terminal_history_ui::TerminalHistoryUi>,
     new_thread: FreshThread,
     plan: plan_panel::PlanPanel,
     pub settings: Settings,
@@ -1214,6 +1217,7 @@ impl RootView {
             github: github_panel::GithubPanel::default(),
             discovered_slash: None,
             term_base: None,
+            terminal_history: None,
             new_thread: FreshThread::default(),
             plan: plan_panel::PlanPanel::default(),
             settings,
@@ -1452,6 +1456,10 @@ impl RootView {
 
     pub fn handle_key(&mut self, keystroke: &str) -> Result<(), String> {
         let normalized = keys::normalize(keystroke);
+        if self.terminal_history.is_some() {
+            self.terminal_history_key(&normalized);
+            return Ok(());
+        }
         if self.fanout_modal_open() {
             if normalized == "escape" { self.close_fanout_modal(); }
             return Ok(());
@@ -2477,6 +2485,10 @@ impl RootView {
                     self.sidebar.change_labels(&self.list.sessions, &keys, &[], &labels)?;
                 }
                 self.palette.close();
+                Ok(())
+            }
+            terminal_history_ui::COMMAND => {
+                self.open_terminal_history();
                 Ok(())
             }
             "thread.new" => {
@@ -5778,6 +5790,9 @@ impl RootView {
                         dispatch_icon_button(cx, "new-thread", Icon::Plus, self.label("新規スレッド"), "thread.new", theme)
                             .size(crate::theme::CONTROL_H),
                     )
+                    .child(dispatch_icon_button(cx, "sidebar-import-terminal", Icon::Terminal,
+                        terminal_history_ui::LABEL, terminal_history_ui::COMMAND, theme)
+                        .size(crate::theme::CONTROL_H))
                     .child(
                         crate::ui::button_shell("search", ButtonVariant::Ghost, false, true, theme)
                             .debug_selector(|| "sidebar-search".into())
@@ -6345,13 +6360,16 @@ impl RootView {
                 dispatch_icon_button(cx, "new-thread", Icon::Plus, self.label("新規スレッド"), "thread.new", theme)
                     .size(crate::theme::CONTROL_H)
                     .mb(crate::theme::SP_2),
-            );
+            )
+            .child(dispatch_icon_button(cx, "rail-import-terminal", Icon::Terminal,
+                terminal_history_ui::LABEL, terminal_history_ui::COMMAND, theme)
+                .size(crate::theme::CONTROL_H));
         rail = rail.children(top_rail_plugins).when(self.initial_list_pending(), |rail| {
             rail.child(div().id("rail-loading").p_1().child(list_loading_dot(theme))
                 .tooltip(crate::theme::tooltip("読み込み中…")))
         });
         let reveal = self.reveal_sidebar_selection.replace(false);
-        let mut item_index = 1 + usize::from(self.initial_list_pending()) + top_rail_count;
+        let mut item_index = 2 + usize::from(self.initial_list_pending()) + top_rail_count;
         let (sections, parents, children) = index.view();
         for (name, _, keys) in sections {
             for (_, key, _, _, _) in self.section_rows(name, keys, parents, children, &index.statuses) {
@@ -11769,6 +11787,7 @@ impl Render for RootView {
         self.restore_failed_send_draft();
         self.log_first_list_paint(window);
         self.drive_app_update(cx);
+        self.drive_terminal_history(cx);
         crate::agent_mcp_settings::sync(self, cx);
         if self.settings.open && matches!(self.settings.page(), crate::settings::Page::Sharing | crate::settings::Page::Connection) {
             crate::mcp_settings::check_tailnet(self, cx);
@@ -11916,7 +11935,7 @@ impl Render for RootView {
                 }
             }))
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if this.transfer_dialog.is_some() || this.delegate_dialog.is_some() { return; }
+                if this.transfer_dialog.is_some() || this.delegate_dialog.is_some() || this.terminal_history.is_some() { return; }
                 if (this.focus == Focus::List || event.keystroke.key == "tab")
                     && !std::mem::replace(&mut this.keyboard_navigation, true)
                 {
@@ -11991,6 +12010,22 @@ impl Render for RootView {
                         cx.stop_propagation();
                     }
                     this.notify_text_input(input, cx);
+                    return;
+                }
+                if this.terminal_history.is_some() {
+                    let stroke = keystroke_label(&event.keystroke);
+                    if matches!(stroke.as_str(), "escape" | "enter" | "up" | "down") {
+                        if !event.is_held || matches!(stroke.as_str(), "up" | "down") {
+                            this.terminal_history_key(&stroke);
+                            this.ensure_focus(cx).focus(window);
+                        }
+                    } else if !this.on_text_edit_key(&stroke, window, cx)
+                        && event.keystroke.key_char.as_deref().is_some_and(|text| !text.chars().any(char::is_control))
+                    {
+                        return;
+                    }
+                    cx.stop_propagation();
+                    cx.notify();
                     return;
                 }
                 if this.delegate_dialog.is_some() {
@@ -12332,6 +12367,7 @@ impl Render for RootView {
                                 window.rem_size(), self.last_error.as_deref(), self.fill.prefs.language, cx)), crate::theme::MOTION_BASE, -crate::theme::MOTION_SHIFT)),
                 )
             })
+            .children(self.render_terminal_history(cx))
             .child(crate::mcp_settings::approval(self, theme, cx))
             .child(self.text_mouse_capture(cx))
             .children(self.render_context_menu(cx))
@@ -15973,7 +16009,7 @@ mod tests {
         cx.update(crate::ui_diagnostics::draw_for_bounds);
         assert!(cx.debug_bounds("work-log").is_some());
         assert!(cx.debug_bounds("tool-row").is_none());
-        cx.simulate_keystrokes(&format!("{}enter", "tab ".repeat(23)));
+        cx.simulate_keystrokes(&format!("{}enter", "tab ".repeat(24)));
         cx.update(crate::ui_diagnostics::draw_for_bounds);
         assert_eq!(view.read_with(cx, |root, _| root.selected_work_logs().unwrap().choices.len()), 1);
         let row = cx.debug_bounds("tool-row").unwrap();

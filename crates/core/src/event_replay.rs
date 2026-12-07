@@ -370,6 +370,7 @@ pub fn thread_id_for(base: &Path, session_id: &str) -> Option<String> {
 
 pub fn native_session_id(base: &Path, thread_id: &str) -> Option<String> {
     load_meta(base, thread_id).and_then(|meta| meta.native_session_id)
+        .filter(|id| !id.is_empty())
         .or_else(|| started_native(base, thread_id))
 }
 

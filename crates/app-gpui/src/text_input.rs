@@ -361,6 +361,7 @@ pub(crate) enum InputField {
     ChildFollowUp,
     ChildApprovalAnswer,
     Palette,
+    TerminalHistory,
     SettingsSearch,
     SettingsFilter,
     ProviderAccountName,
@@ -1444,7 +1445,9 @@ fn input_field_with_id(
 
 impl RootView {
     pub(super) fn input_target(&self) -> Option<InputField> {
-        if let Some(dialog) = &self.delegate_dialog {
+        if self.terminal_history.is_some() {
+            Some(InputField::TerminalHistory)
+        } else if let Some(dialog) = &self.delegate_dialog {
             Some(InputField::Delegate(dialog.field))
         } else if let Some(dialog) = &self.transfer_dialog {
             Some(InputField::Transfer(dialog.field))
@@ -1764,6 +1767,7 @@ impl RootView {
             InputField::ChildFollowUp => &self.child_controls.followup_draft,
             InputField::ChildApprovalAnswer => &self.child_controls.answer_draft,
             InputField::Palette => &self.palette.query,
+            InputField::TerminalHistory => self.terminal_history.as_ref().map_or("", |dialog| &dialog.query),
             InputField::SettingsSearch => &self.settings.query,
             InputField::SettingsFilter => self.settings.filter_text(),
             InputField::ProviderAccountName => self.settings.account_form.as_ref().map_or("", |form| &form.name),
@@ -2020,6 +2024,7 @@ impl RootView {
                 self.palette.edit_query(text);
                 self.palette_scroll.scroll_to_item(0);
             }
+            InputField::TerminalHistory => self.edit_terminal_history_query(text),
             InputField::SettingsSearch => self.settings.set_query(text),
             InputField::SettingsFilter => self.settings.set_filter_text(text),
             InputField::ProviderAccountName => {

@@ -219,6 +219,7 @@ impl Palette {
 pub fn commands() -> &'static [(&'static str, &'static str)] {
     &[
         ("thread.new", "新規スレッド"),
+        ("thread.importTerminal", "端末の会話を探して続ける"),
         ("settings.open", "設定"),
         ("language.set:ja", "表示言語を日本語にする"),
         ("language.set:en", "表示言語を英語にする"),
@@ -591,6 +592,7 @@ fn command_icon(command: &str) -> Option<Icon> {
     let id = command.split(':').next().unwrap_or(command);
     Some(match id {
         "thread.new" | "repo.init" | "project.addRepo" | "action.add" | "composer.sendAndNew" => Icon::Plus,
+        "thread.importTerminal" => Icon::Terminal,
         "thread.interrupt" | "thread.stop" | "thread.stopChildren" | "action.stop" => Icon::CircleStop,
         "thread.pin" | "thread.unpin" => Icon::Star,
         "thread.archive" | "thread.unarchive" | "thread.export" => Icon::Download,
