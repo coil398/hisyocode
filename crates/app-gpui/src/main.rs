@@ -9,7 +9,7 @@ fn main() {
     #[cfg(feature = "bench")]
     if hisyocode::root::bench::prepare() {
         hisyocode_core::dlog::install_panic_hook();
-        return run_app();
+        return run_app(None, None);
     }
     #[cfg(target_os = "macos")]
     restore_macos_cli_path();
@@ -25,24 +25,44 @@ fn main() {
         unsafe { std::env::set_var("GPUI_DISABLE_DIRECT_COMPOSITION", "1") };
     }
     std::thread::spawn(hisyocode_core::release_update::cleanup_backups);
-    if let Some(path) = open_cwd_from_args(std::env::args().skip(1)) {
-        unsafe { std::env::set_var("HISYOCODE_OPEN_CWD", path) };
-    }
-    run_app();
+    run_app(open_cwd_from_args(&args), open_url_from_args(&args));
 }
 
-fn run_app() {
-    gpui::Application::new()
-        .with_assets(hisyocode::ui::IconAssets)
-        .run(|cx| {
-            #[cfg(target_os = "macos")]
-            {
-                set_application_icon();
-                hisyocode::app_menu::install(cx);
+fn run_app(cwd: Option<String>, url: Option<String>) {
+    use std::{cell::RefCell, rc::Rc};
+
+    let urls = Rc::new(RefCell::new(url.into_iter().collect::<Vec<_>>()));
+    let app_context = Rc::new(RefCell::new(None::<gpui::AsyncApp>));
+    let app = gpui::Application::new().with_assets(hisyocode::ui::IconAssets);
+    app.on_open_urls({
+        let urls = urls.clone();
+        let app_context = app_context.clone();
+        move |incoming| {
+            urls.borrow_mut().extend(incoming);
+            if let Some(cx) = app_context.borrow().as_ref() {
+                let mut pending = std::mem::take(&mut *urls.borrow_mut());
+                // The platform can call this while GPUI already holds the app context.
+                let pending_urls = urls.clone();
+                cx.spawn(async move |cx| {
+                    let _ = cx.update(|cx| hisyocode::root::open_urls(cx, &mut pending));
+                    if !pending.is_empty() {
+                        pending_urls.borrow_mut().splice(0..0, pending);
+                    }
+                })
+                .detach();
             }
-            hisyocode::root::open(cx);
-            cx.activate(true);
-        });
+        }
+    });
+    app.run(move |cx| {
+        *app_context.borrow_mut() = Some(cx.to_async());
+        #[cfg(target_os = "macos")]
+        {
+            set_application_icon();
+            hisyocode::app_menu::install(cx);
+        }
+        hisyocode::root::open(cx, cwd, urls);
+        cx.activate(true);
+    });
 }
 
 #[cfg(target_os = "macos")]
@@ -101,23 +121,53 @@ where
     let mut args = args.into_iter();
     while let Some(raw) = args.next() {
         let arg = raw.as_ref();
-        if arg == "--open" {
-            return args.next().map(|v| v.as_ref().to_string());
-        }
-        if let Some(path) = arg.strip_prefix("--open=") {
-            return Some(path.to_string());
-        }
-        if arg.starts_with('-') {
+        if arg == "--url" {
+            args.next();
             continue;
         }
-        return Some(arg.to_string());
+        let path = if arg == "--open" {
+            return args
+                .next()
+                .filter(|v| !hisyocode_core::deep_link::has_scheme(v.as_ref()))
+                .map(|v| v.as_ref().to_owned());
+        } else if let Some(path) = arg.strip_prefix("--open=") {
+            path
+        } else if arg.starts_with('-') || hisyocode_core::deep_link::has_scheme(arg) {
+            continue;
+        } else {
+            arg
+        };
+        return (!hisyocode_core::deep_link::has_scheme(path)).then(|| path.to_owned());
+    }
+    None
+}
+
+fn open_url_from_args<I, S>(args: I) -> Option<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut args = args.into_iter();
+    while let Some(raw) = args.next() {
+        let arg = raw.as_ref();
+        if arg == "--url" {
+            return args.next().map(|v| v.as_ref().to_owned());
+        }
+        if let Some(url) = arg.strip_prefix("--url=") {
+            return Some(url.to_owned());
+        }
+        if arg == "--open" {
+            args.next();
+        } else if hisyocode_core::deep_link::has_scheme(arg) {
+            return Some(arg.to_owned());
+        }
     }
     None
 }
 
 #[cfg(test)]
 mod tests {
-    use super::open_cwd_from_args;
+    use super::{open_cwd_from_args, open_url_from_args};
 
     #[test]
     fn open_cwd_from_args_reads_path_and_flag() {
@@ -134,5 +184,31 @@ mod tests {
             Some("/tmp/docs".into())
         );
         assert_eq!(open_cwd_from_args(["--help"]), None);
+    }
+
+    #[test]
+    fn deep_link_arguments_do_not_become_folders_or_cli_commands() {
+        let url = "HISYOCODE://thread/codex%2Fabc";
+        let inline = format!("--url={url}");
+        for args in [vec![url], vec!["--url", url], vec![inline.as_str()]] {
+            assert_eq!(open_url_from_args(&args).as_deref(), Some(url));
+            assert_eq!(open_cwd_from_args(&args), None);
+            let owned: Vec<String> = args.iter().map(|arg| (*arg).into()).collect();
+            assert_eq!(hisyocode_core::cli::dispatch(&owned), None);
+        }
+        for args in [
+            vec![url, "--open", "/tmp"],
+            vec!["--url", url, "/tmp"],
+            vec!["/tmp", url],
+        ] {
+            assert_eq!(open_url_from_args(&args).as_deref(), Some(url));
+            assert_eq!(open_cwd_from_args(&args).as_deref(), Some("/tmp"));
+        }
+        assert_eq!(open_url_from_args(["--open=/tmp"]), None);
+        assert_eq!(open_cwd_from_args(["--open", url]), None);
+        assert_eq!(
+            open_url_from_args(["--url", "https://example.com"]).as_deref(),
+            Some("https://example.com")
+        );
     }
 }

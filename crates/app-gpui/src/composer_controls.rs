@@ -43,6 +43,8 @@ pub(super) enum ComposerMenu {
 pub(super) struct FreshThread {
     pub(super) account_profile: Option<String>,
     provider_accounts: BTreeMap<String, Option<String>>,
+    link_provider: bool,
+    link_model: bool,
     pub(super) open: bool,
     pub(super) plan_mode: bool,
     pub(super) cwd: String,
@@ -818,7 +820,7 @@ impl RootView {
         let named_account = self.new_thread.account_profile.is_some()
             && self.new_thread.provider.as_ref().is_some_and(|id| hisyocode_core::account_profiles::supported(id.as_str()))
             && self.new_thread.remote.is_none();
-        if named_account || (self.new_thread.provider.is_some() && self.composer.model.is_some()) {
+        if named_account || self.new_thread.link_provider || (self.new_thread.provider.is_some() && self.composer.model.is_some()) {
             return selected.map(|tab| tab.id.clone());
         }
         selected
@@ -1643,9 +1645,7 @@ impl RootView {
                             account.clone()
                         } else if row.provider.as_str() == "claude" {
                             self.fresh_claude_account()
-                        } else if self.new_thread.remote.is_none()
-                            && location == Location::Native
-                        {
+                        } else if self.new_thread.remote.is_none() {
                             hisyocode_core::account_profiles::launch_choice_from(
                                 &self.frame_data().defaults.clone(),
                                 &self.fill.prefs,
@@ -1659,6 +1659,8 @@ impl RootView {
                     }
                     self.new_thread.provider = Some(row.provider.clone());
                     self.composer.set_model(Some(model_id));
+                    self.new_thread.link_provider = false;
+                    self.new_thread.link_model = false;
                     if !same {
                         self.composer.effort = effort.map(parse_reasoning_effort);
                     }
@@ -1971,6 +1973,7 @@ impl RootView {
     }
 
     pub(crate) fn open_new_thread(&mut self) -> Result<(), String> {
+        self.pending_deep_link = None;
         self.claim_thread_draft();
         self.usage_page.open = false;
         // 開始中はその画面のまま待つ。エラーではない。
@@ -1999,6 +2002,104 @@ impl RootView {
         self.sync_thread_draft();
         self.repo_message = None;
         self.focus_composer();
+        Ok(())
+    }
+
+    pub(super) fn open_link_draft(&mut self, draft: &deep_link::Draft, remote: Option<String>) -> Result<(), String> {
+        let panel = remote.as_ref().and_then(|id| self.remotes.iter().find(|peer| peer.remote.id == *id));
+        let provider = draft.provider.as_ref().map(|provider| {
+            let known = hisyocode_core::provider_status::providers().any(|(name, kind)| {
+                if kind == hisyocode_core::provider_login::ProviderLogin::Agy {
+                    provider == "agy"
+                } else {
+                    name.to_ascii_lowercase() == *provider
+                }
+            }) || panel.map_or(&self.live, |peer| &peer.panel).providers.iter().any(|p| p.id.as_str() == provider);
+            known.then(|| ProviderId(provider.clone())).ok_or("指定された AI が見つかりませんでした")
+        }).transpose()?;
+        let explicit_target = remote.is_some() || draft.location.is_some() || draft.cwd.is_some();
+        let location = draft.location.clone().unwrap_or_default();
+        const FOLDER_ERROR: &str = "指定された作業フォルダを開けませんでした";
+        let remote_folder = panel.zip(draft.cwd.clone()).map(|(peer, cwd)| (peer.agent(), cwd));
+        if remote.is_none() {
+            use hisyocode_core::agent::location::{HostOs, location_cwd, validate_location, windows_view};
+
+            let host = HostOs::current();
+            validate_location(&location, host).map_err(|_| "指定された実行場所を開けませんでした")?;
+            if let Some(cwd) = &draft.cwd {
+                let path = match &location {
+                    Location::Native => PathBuf::from(cwd),
+                    Location::Wsl { distro } => {
+                        let linux = location_cwd(cwd, &location, host).map_err(|_| FOLDER_ERROR)?;
+                        PathBuf::from(windows_view(&linux, distro).map_err(|_| FOLDER_ERROR)?)
+                    }
+                };
+                if !path.is_absolute() || !path.is_dir() {
+                    return Err(FOLDER_ERROR.into());
+                }
+            }
+        }
+
+        self.leave_fullscreen_terminal();
+        self.close_settings();
+        self.open_new_thread()?;
+        self.attachment_jobs.reset();
+        if explicit_target {
+            self.set_fresh_target(remote, location.clone());
+        }
+        if let Some(cwd) = &draft.cwd {
+            self.set_fresh_folder(cwd.clone());
+        }
+        if let Some(provider) = provider {
+            if self.new_thread.provider.as_ref() != Some(&provider) {
+                let location = self.composer_location();
+                self.new_thread.account_profile = if let Some(account) = self.new_thread.provider_accounts.get(provider.as_str()) {
+                    account.clone()
+                } else if provider.as_str() == "claude" {
+                    self.fresh_claude_account()
+                } else if self.new_thread.remote.is_none() {
+                    hisyocode_core::account_profiles::launch_choice_from(
+                        &self.frame_data().defaults.clone(),
+                        &self.fill.prefs,
+                        &hisyocode_core::account_profiles::last_launches(&self.refresh_home()),
+                        provider.as_str(),
+                        &location,
+                    )
+                } else {
+                    None
+                };
+                self.composer.set_model(None);
+                self.composer.effort = None;
+                self.composer.service_tier = None;
+            }
+            self.new_thread.provider = Some(provider);
+            self.new_thread.link_provider = true;
+        }
+        if let Some(model) = &draft.model {
+            self.composer.set_model(Some(model.clone()));
+            self.new_thread.link_model = self.composer.model.is_some();
+        }
+
+        if !self.composer.draft.trim().is_empty() || !self.composer.attachments.is_empty() {
+            self.composer.stash_prompt()?;
+        }
+        self.composer.attachments.clear();
+        self.composer.reply = None;
+        let text = match (&draft.pr, &draft.prompt) {
+            (Some(pr), Some(prompt)) if !prompt.is_empty() => format!("{pr}\n\n{prompt}"),
+            (Some(pr), _) => pr.clone(),
+            (None, prompt) => prompt.clone().unwrap_or_default(),
+        };
+        self.composer.set_draft(text);
+        self.reset_composer_input();
+        self.show_conversation();
+        if let Some((agent, cwd)) = remote_folder {
+            self.manual_command("link.checkFolder", move || {
+                agent.folders(&location, Some(&cwd))
+                    .map(|listing| listing.is_some())
+                    .map_err(|_| FOLDER_ERROR.into())
+            }, |_, exists| if exists { Ok(()) } else { Err(FOLDER_ERROR.into()) })?;
+        }
         Ok(())
     }
 
@@ -2252,6 +2353,8 @@ impl RootView {
 
     /// 新しいスレッドの入力欄へプリセットの設定を一度に反映する。
     pub(crate) fn apply_preset_choice(&mut self, preset: &hisyocode_core::presets::Preset) {
+        self.new_thread.link_provider = false;
+        self.new_thread.link_model = false;
         if !preset.cwd.is_empty() {
             let _ = hisyocode_core::presets::touch_folder(&hisyocode_core::sys::home_dir(), &preset.cwd);
             self.set_fresh_folder(preset.cwd.clone());
@@ -2391,7 +2494,8 @@ impl RootView {
             .find(|mode| *mode == self.composer.permission)
             .unwrap_or(PermissionMode::Supervised);
         let speed = self.fresh_speed();
-        let mut model = self.composer.model.clone().filter(|id| self.current_model_exists(id));
+        let mut model = self.composer.model.clone()
+            .filter(|id| self.new_thread.link_model || self.current_model_exists(id));
         if model.is_none() && speed.and_then(CodexSpeed::tier_id).is_some() {
             model = self.current_model().map(|model| model.id.clone());
         }

@@ -235,10 +235,11 @@ impl RootView {
     }
 
     fn thread_copy_items(&self, key: &ThreadKey) -> Vec<MenuAction> {
+        const LINK: MenuAction = ("copy.link", "会話リンク");
         let Some(session) = self.sidebar_session(key) else {
-            return Vec::new();
+            return vec![LINK];
         };
-        let mut items = vec![("copy.title", "タイトル")];
+        let mut items = vec![("copy.title", "タイトル"), LINK];
         if !key.0.starts_with("hermes:") {
             items.push(("copy.ref", "スレッド参照"));
         }
@@ -261,6 +262,9 @@ impl RootView {
 
     /// コピーメニューの項目から、クリップボードに入れる文字列と通知を作る。
     fn thread_copy_text(&self, key: &ThreadKey, command: &str) -> Result<(String, &'static str), String> {
+        if command == "copy.link" {
+            return Ok((hisyocode_core::deep_link::thread_url(key), "会話リンクをコピーしました"));
+        }
         let session = self.sidebar_session(key).ok_or("スレッドが見つかりません")?;
         let urls = || hisyocode_core::thread_details::thread_urls(session);
         match command {
@@ -498,7 +502,7 @@ impl RootView {
                     }
                     root.last_error = root.run_thread_menu_action(&key, command).err();
                     if root.last_error.is_none() && command == "thread.copyRef" {
-                        root.write_thread_ref_to_clipboard(cx);
+                        root.write_thread_copy_to_clipboard(cx);
                     }
                     cx.notify();
                 }))
@@ -1770,7 +1774,7 @@ mod tests {
         let mut root = RootView::with_sessions(vec![row]);
         let key = ThreadKey::of(&root.list.sessions[0]);
         let ids: Vec<_> = root.thread_menu_items(&key).copy.iter().map(|item| item.0).collect();
-        assert_eq!(ids, ["copy.title", "copy.ref", "copy.id", "copy.cwd", "copy.resume", "copy.lastLink", "copy.links"]);
+        assert_eq!(ids, ["copy.title", "copy.link", "copy.ref", "copy.id", "copy.cwd", "copy.resume", "copy.lastLink", "copy.links"]);
         assert!(root.thread_copy_text(&key, "copy.resume").unwrap().0.contains(" copy"));
         assert_eq!(root.thread_copy_text(&key, "copy.title").unwrap().0, "コピー対象");
         assert_eq!(root.thread_copy_text(&key, "copy.id").unwrap().0, "copy");
@@ -1782,7 +1786,7 @@ mod tests {
         root.list.sessions[0].turns.clear();
         root.list.sessions[0].cwd = None;
         let ids: Vec<_> = root.thread_menu_items(&key).copy.iter().map(|item| item.0).collect();
-        assert_eq!(ids, ["copy.title", "copy.ref", "copy.id", "copy.resume"]);
+        assert_eq!(ids, ["copy.title", "copy.link", "copy.ref", "copy.id", "copy.resume"]);
     }
 
     #[test]

@@ -63,6 +63,17 @@ cat > "$contents/Info.plist" <<EOF
     <string>hisyocode</string>
     <key>CFBundleExecutable</key>
     <string>hisyocode</string>
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleTypeRole</key>
+            <string>Viewer</string>
+            <key>CFBundleURLName</key>
+            <string>com.hisyocode.app</string>
+            <key>CFBundleURLSchemes</key>
+            <array><string>hisyocode</string></array>
+        </dict>
+    </array>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleIconFile</key>

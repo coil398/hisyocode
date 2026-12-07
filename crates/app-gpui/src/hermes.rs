@@ -498,6 +498,7 @@ impl RootView {
 
     pub(super) fn select_hermes(&mut self, id: String, created: Option<u64>) -> Result<(), String> {
         self.claim_thread_draft();
+        self.pending_deep_link = None;
         let generation = if let Some(generation) = created {
             generation
         } else {

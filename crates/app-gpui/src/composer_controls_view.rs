@@ -796,6 +796,8 @@ impl RootView {
                                                 }
                                                 root.new_thread.provider = Some(provider.clone());
                                                 root.new_thread.account_profile = name.clone();
+                                                root.new_thread.link_provider = false;
+                                                root.new_thread.link_model = false;
                                                 root.remember_fresh_choice();
                                                 cx.notify();
                                             }))

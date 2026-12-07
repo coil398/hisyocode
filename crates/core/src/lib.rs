@@ -13,6 +13,7 @@ pub mod checkpoints;
 pub mod diff_comments;
 pub mod diff_review;
 pub mod dlog;
+pub mod deep_link;
 pub mod edit;
 pub mod events;
 pub mod event_replay;

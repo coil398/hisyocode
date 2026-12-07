@@ -1,5 +1,5 @@
 use crate::ui_diagnostics;
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::{Arc, mpsc};
@@ -10,6 +10,7 @@ use gpui::{ExternalPaths, Animation, AnimationExt,
     App, Bounds, ClickEvent, Context, FocusHandle, KeyDownEvent, Keystroke, SharedString,
     TitlebarOptions, Window, WindowBounds, WindowOptions, div, px, rgb, size,
 };
+use hisyocode_core::deep_link::{self, DeepLink};
 use hisyocode_core::queue::{AutoResume, QueueItem, QueueStore, ThreadState};
 use hisyocode_core::session::{AgentKind, ErrorClass, Session, TurnItem, TurnStatus};
 use hisyocode_core::agent::{parse_slash, ApprovalDecision, ApprovalKind, ApprovalRequest, Capabilities, ProviderId, SessionStatus, SlashCommand, SlashOp, StartParams, ThreadId, ThreadInfo, TurnOptions};
@@ -838,6 +839,7 @@ pub struct RootView {
     git_status_at: u64,
     pending_open: Option<std::path::PathBuf>,
     pending_open_frames: u8,
+    pending_deep_link: Option<(DeepLink, Instant)>,
     file_tabs: BTreeMap<FileTabScope, FileTabs>,
     preview_loading: file_preview::PreviewLoading,
     pub(crate) lightbox: Option<crate::transcript_image::Lightbox>,
@@ -1291,6 +1293,7 @@ impl RootView {
             git_status_at: 0,
             pending_open: None,
             pending_open_frames: 0,
+            pending_deep_link: None,
             file_tabs: BTreeMap::new(),
             preview_loading: Default::default(),
             lightbox: None,
@@ -2188,6 +2191,12 @@ impl RootView {
                 Ok(())
             }
             "thread.copyRef" => self.copy_thread_ref(),
+            "thread.copyLink" => {
+                let key = self.displayed_key().ok_or("コピーする会話を選んでください")?;
+                self.fill.clipboard = Some(deep_link::thread_url(&key));
+                self.fill.note("会話リンクをコピーしました");
+                Ok(())
+            }
             "queue.hold" => self.queue_hold(true),
             "queue.resume" => self.queue_hold(false),
             "queue.remove" => self.queue_remove(),
@@ -2930,6 +2939,7 @@ impl RootView {
     }
 
     pub fn select_key(&mut self, key: &ThreadKey) {
+        self.pending_deep_link = None;
         let anchor = self.provider_switch.store.resolve_anchor(key);
         let key = &anchor;
         self.close_transfer_on_selection(key);
@@ -2998,6 +3008,96 @@ impl RootView {
         self.refresh_find();
     }
 
+    pub fn open_deep_link(&mut self, raw: &str) -> Result<(), String> {
+        let link = deep_link::parse(raw)?;
+        self.pending_open = None;
+        self.pending_deep_link = None;
+        if !self.apply_deep_link(&link)? {
+            self.pending_deep_link = Some((link, Instant::now() + Duration::from_secs(15)));
+        }
+        Ok(())
+    }
+
+    // false means the data needed to resolve the link is still loading.
+    fn apply_deep_link(&mut self, link: &DeepLink) -> Result<bool, String> {
+        const NOT_FOUND: &str = "指定された会話が見つかりませんでした";
+        match link {
+            DeepLink::Thread(key) => {
+                let key = self.provider_switch.store.resolve_anchor(key);
+                if let Some(id) = key.0.strip_prefix("hermes:") {
+                    if !self.hermes.keys().any(|candidate| candidate == key) {
+                        return if self.hermes.enabled() { Ok(false) } else { Err(NOT_FOUND.into()) };
+                    }
+                    self.leave_fullscreen_terminal();
+                    self.select_hermes(id.to_owned(), None)?;
+                    self.usage_page.open = false;
+                } else {
+                    if threads::is_deleted(self.sidebar.store.threads.get(&key)) {
+                        return Err(NOT_FOUND.into());
+                    }
+                    if let Some((remote_id, _)) = key.0.strip_prefix('@').and_then(|key| key.rsplit_once(':')) {
+                        let remote = self.remotes.iter().find(|remote| remote.remote.id == remote_id)
+                            .ok_or(NOT_FOUND)?;
+                        if !remote.panel.threads.iter().any(|thread| remote.key(&thread.thread_id) == key) {
+                            return if remote.has_history { Err(NOT_FOUND.into()) } else { Ok(false) };
+                        }
+                    } else if self.list.index_of(&key).is_none() {
+                        return if self.refresh.revision == 0 { Ok(false) } else { Err(NOT_FOUND.into()) };
+                    }
+                    self.select_key(&key);
+                }
+                self.close_settings();
+                self.palette.close();
+                self.show_conversation();
+            }
+            DeepLink::NewDraft(draft) => {
+                let remote = if let Some(name) = &draft.remote {
+                    let mut named = self.remotes.iter().filter(|remote| remote.remote.name == *name);
+                    let remote = self.remotes.iter().find(|remote| remote.remote.id == *name)
+                        .or_else(|| named.next().filter(|_| named.next().is_none()))
+                        .ok_or("指定された接続先 PC が見つかりませんでした")?;
+                    if !remote.connected() {
+                        return Ok(false);
+                    }
+                    Some(remote.remote.id.clone())
+                } else {
+                    None
+                };
+                if self.fresh_starting {
+                    return Ok(false);
+                }
+                self.open_link_draft(draft, remote)?;
+            }
+        }
+        Ok(true)
+    }
+
+    fn resolve_pending_deep_link(&mut self, cx: &mut Context<Self>) {
+        let Some((link, deadline)) = self.pending_deep_link.take() else { return };
+        let error = match self.apply_deep_link(&link) {
+            Ok(true) => None,
+            Ok(false) if Instant::now() < deadline => {
+                self.pending_deep_link = Some((link, deadline));
+                return;
+            }
+            Ok(false) => Some(match link {
+                DeepLink::Thread(_) => "指定された会話が見つかりませんでした",
+                DeepLink::NewDraft(draft) if draft.remote.is_some() => "指定された PC に接続できませんでした",
+                DeepLink::NewDraft(_) => "指定された下書きを開けませんでした",
+            }.to_owned()),
+            Err(error) => Some(error),
+        };
+        self.report_deep_link_error(error);
+        cx.notify();
+    }
+
+    fn report_deep_link_error(&mut self, error: Option<String>) {
+        if let Some(error) = error.as_ref() {
+            self.fill.announce(hisyocode_core::announce::error(error));
+        }
+        self.last_error = error;
+    }
+
     fn on_window_key(&mut self, event: &KeyDownEvent, stroke: &str, cx: &mut Context<Self>) -> bool {
         if stroke == "escape" && self.thread_info_open {
             return self.handle_key(stroke).is_ok();
@@ -3059,8 +3159,8 @@ impl RootView {
                     return true;
                 }
             }
-            if self.handle_key(stroke).is_ok() && command == "thread.copyRef" {
-                self.write_thread_ref_to_clipboard(cx);
+            if self.handle_key(stroke).is_ok() && matches!(command.as_str(), "thread.copyRef" | "thread.copyLink") {
+                self.write_thread_copy_to_clipboard(cx);
             }
             return true;
         }
@@ -4564,10 +4664,10 @@ impl RootView {
     }
 
     pub(crate) fn confirm_palette_click(&mut self, cx: &mut Context<Self>) {
-        let copy_ref = self.palette.selected_item().is_some_and(|item| item.id == "thread.copyRef");
+        let copy_thread = self.palette.selected_item().is_some_and(|item| matches!(item.id.as_str(), "thread.copyRef" | "thread.copyLink"));
         if self.dispatch("confirm").is_ok() {
-            if copy_ref {
-                self.write_thread_ref_to_clipboard(cx);
+            if copy_thread {
+                self.write_thread_copy_to_clipboard(cx);
             }
             if self.settings.open && !self.palette.open {
                 self.refresh_frame(cx);
@@ -4576,9 +4676,9 @@ impl RootView {
         cx.notify();
     }
 
-    fn write_thread_ref_to_clipboard(&self, cx: &mut Context<Self>) {
-        if let Some(mention) = self.fill.clipboard.clone() {
-            cx.write_to_clipboard(gpui::ClipboardItem::new_string(mention));
+    fn write_thread_copy_to_clipboard(&self, cx: &mut Context<Self>) {
+        if let Some(text) = self.fill.clipboard.clone() {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
         }
     }
 
@@ -4603,6 +4703,7 @@ impl RootView {
             }
             let value = self.palette_query();
             match id {
+                "link.open" => self.open_deep_link(value.trim())?,
                 "remote.link" => self.link_remote(&value)?,
                 "remote.unlink" => self.unlink_remote_named(&value)?,
                 "provider.login" => {
@@ -4866,7 +4967,7 @@ impl RootView {
 
     /// 秘密の値を聞かれている間は、送信欄を伏せ字にして下書きに残さない。
     pub(crate) fn composer_secret(&self) -> bool {
-        self.current_input_question().is_some_and(|question| question.is_secret)
+        !self.new_thread.open && self.current_input_question().is_some_and(|question| question.is_secret)
     }
 
     fn send_remote(&mut self, open_new: bool) -> Result<(), String> {
@@ -5203,6 +5304,7 @@ impl RootView {
                                 root.apply_resolved_exit_plans();
                                 root.observe_thread_activity(activity, initial, cx);
                                 root.sync_turn_announcements(notices);
+                                root.resolve_pending_deep_link(cx);
                                 cx.notify();
                             }
                         }
@@ -11935,7 +12037,7 @@ impl Render for RootView {
                     this.ensure_focus(cx).focus(window);
                 }
                 let submit = event.keystroke.key == "enter" && this.palette.open;
-                let copy_ref = submit && this.palette.selected_item().is_some_and(|item| item.id == "thread.copyRef");
+                let copy_thread = submit && this.palette.selected_item().is_some_and(|item| matches!(item.id.as_str(), "thread.copyRef" | "thread.copyLink"));
                 let stroke = keystroke_label(&event.keystroke);
                 if !(stroke == "escape" && this.thread_info_open) && this.on_text_edit_key(&stroke, window, cx) {
                     cx.stop_propagation();
@@ -11947,8 +12049,8 @@ impl Render for RootView {
                     cx.stop_propagation();
                 }
                 if submit && !this.palette.open && this.last_error.is_none() {
-                    if copy_ref {
-                        this.write_thread_ref_to_clipboard(cx);
+                    if copy_thread {
+                        this.write_thread_copy_to_clipboard(cx);
                     }
                     if this.settings.open {
                         this.refresh_frame(cx);
@@ -12470,7 +12572,26 @@ impl RootView {
 
 }
 
-pub fn open(cx: &mut App) {
+pub fn open_urls(cx: &mut App, urls: &mut Vec<String>) {
+    if urls.is_empty() {
+        return;
+    }
+    let Some(handle) = cx.active_window().into_iter().chain(cx.windows())
+        .find_map(|window| window.downcast::<TurnSpinnerWindow>()) else { return };
+    let _ = handle.update(cx, |shell, window, cx| {
+        cx.activate(true);
+        window.activate_window();
+        shell.root.update(cx, |root, cx| {
+            for raw in urls.drain(..) {
+                let error = root.open_deep_link(&raw).err();
+                root.report_deep_link_error(error);
+            }
+            cx.notify();
+        });
+    });
+}
+
+pub fn open(cx: &mut App, cwd: Option<String>, urls: Rc<RefCell<Vec<String>>>) {
     #[cfg(feature = "bench")]
     bench::start_sampling(cx);
     hisyocode_core::dlog::start_background_writer();
@@ -12503,7 +12624,14 @@ pub fn open(cx: &mut App) {
     });
     cx.spawn(async move |cx| {
         let startup = load.await;
-        let _ = cx.update(|cx| open_window(cx, startup, monitor, started, started_at));
+        let _ = cx.update(|cx| {
+            open_window(cx, startup, monitor, started, started_at, cwd);
+            let mut pending = std::mem::take(&mut *urls.borrow_mut());
+            open_urls(cx, &mut pending);
+            if !pending.is_empty() {
+                urls.borrow_mut().splice(0..0, pending);
+            }
+        });
     }).detach();
 }
 
@@ -12532,7 +12660,7 @@ struct StartupData {
     features: hisyocode_core::extra::Features,
 }
 
-fn open_window(cx: &mut App, startup: StartupData, monitor: Arc<ui_diagnostics::Monitor>, started: Instant, started_at_ms: u64) {
+fn open_window(cx: &mut App, startup: StartupData, monitor: Arc<ui_diagnostics::Monitor>, started: Instant, started_at_ms: u64, cwd: Option<String>) {
     let _span = ui_diagnostics::span("startup");
     let bounds = Bounds::centered(None, size(px(960.0), px(720.0)), cx);
     let options = WindowOptions {
@@ -12636,10 +12764,11 @@ fn open_window(cx: &mut App, startup: StartupData, monitor: Arc<ui_diagnostics::
                 Theme::set_light(root.settings.light);
                 Theme::set_preset(root.settings.theme_preset);
                 cx.set_global(Theme::current());
-                if let Some(raw) = std::env::var_os("HISYOCODE_OPEN_CWD") {
-                    root.pending_open = Some(std::path::PathBuf::from(raw));
-                    std::env::remove_var("HISYOCODE_OPEN_CWD");
-                }
+                root.pending_open = cwd.map(std::path::PathBuf::from).or_else(|| {
+                    let value = std::env::var_os("HISYOCODE_OPEN_CWD").map(std::path::PathBuf::from);
+                    unsafe { std::env::remove_var("HISYOCODE_OPEN_CWD") };
+                    value
+                });
                 root.sidebar.start_background_saves();
                 root.start_desktop_services(startup.live, cx);
                 if let Some(supervisor) = root.live.supervisor_handle() {
@@ -12753,6 +12882,7 @@ fn start_refresh_tick(window: &mut Window, cx: &mut Context<RootView>) {
                 root.prune_approval_answers();
                 root.drop_closed_secret_input();
                 root.drive_hermes(cx);
+                root.resolve_pending_deep_link(cx);
                 if root.sync_webview_nav_updates() | root.sync_web_unread(cx) {
                     cx.notify();
                 }
@@ -12923,6 +13053,205 @@ pub(crate) fn assert_displayed_transcript_find(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn deep_link_opens_pending_local_and_remote_threads(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| RootView::new());
+        view.update(cx, |root, cx| {
+            let local = session("linked-local", "開く会話", TurnStatus::Completed);
+            let key = ThreadKey::of(&local);
+            let url = deep_link::thread_url(&key);
+            root.open_deep_link(&url).unwrap();
+            assert!(root.pending_deep_link.is_some());
+            assert!(root.displayed_key().is_none());
+
+            root.list = SessionList::new(vec![local]);
+            root.refresh.revision += 1;
+            root.sidebar.store.archive(key.clone(), root.sidebar.now_ms);
+            root.resolve_pending_deep_link(cx);
+            assert!(root.pending_deep_link.is_none());
+            assert_eq!(root.displayed_key(), Some(key.clone()));
+
+            root.copy_thread_text(&key, "copy.link", cx).unwrap();
+            assert_eq!(cx.read_from_clipboard().unwrap().text().as_deref(), Some(url.as_str()));
+            root.open_new_thread().unwrap();
+            root.open_deep_link(root.fill.clipboard.clone().unwrap().as_str()).unwrap();
+            assert_eq!(root.displayed_key(), Some(key));
+
+            root.set_remotes(vec![Remote {
+                id: "http://127.0.0.1:1".into(), name: "Laptop".into(), origin: "http://127.0.0.1:1".into(), token: String::new(),
+            }]);
+            let origin_key = ThreadKey("@http://127.0.0.1:1:h-1".into());
+            let origin_url = deep_link::thread_url(&origin_key);
+            root.open_deep_link(&origin_url).unwrap();
+            assert!(root.pending_deep_link.is_some());
+            let remote = &mut root.remotes[0];
+            remote.panel.threads.push(hisyocode_core::agent::ThreadInfo {
+                parent: None, delegated: false, thread_id: ThreadId("h-1".into()),
+                provider: ProviderId("codex".into()), account_profile: None, native_session_id: None,
+                status: hisyocode_core::agent::SessionStatus::Running, pending_approvals_count: 0,
+                started_at_ms: 1, location: Location::Native, supports_images: false,
+                prompt_title: None, available_commands: None,
+            });
+            remote.has_history = true;
+            let remote_key = remote.key(&ThreadId("h-1".into()));
+            root.sidebar.store.snooze(remote_key.clone(), root.sidebar.now_ms + 60_000, root.sidebar.now_ms);
+            root.resolve_pending_deep_link(cx);
+            assert_eq!(root.displayed_key(), Some(remote_key.clone()));
+            assert!(root.pending_deep_link.is_none());
+            root.copy_thread_text(&remote_key, "copy.link", cx).unwrap();
+            assert_eq!(cx.read_from_clipboard().unwrap().text(), Some(deep_link::thread_url(&remote_key)));
+            let copied_link = deep_link::thread_url(&remote_key);
+            root.open_new_thread().unwrap();
+            root.open_deep_link(&copied_link).unwrap();
+            assert_eq!(root.displayed_key(), Some(remote_key.clone()));
+
+            root.dispatch("palette.open").unwrap();
+            root.type_text("thread.copyLink");
+            complete_palette_fixture(root);
+            root.confirm_palette_click(cx);
+            assert_eq!(cx.read_from_clipboard().unwrap().text(), Some(deep_link::thread_url(&remote_key)));
+            assert_eq!(root.open_deep_link(&deep_link::thread_url(&ThreadKey("@http://127.0.0.1:1:missing".into()))).unwrap_err(),
+                "指定された会話が見つかりませんでした");
+        });
+    }
+
+    #[gpui::test]
+    fn deep_link_os_delivery_waits_for_a_window_and_resolves_switch_anchor(cx: &mut gpui::TestAppContext) {
+        use hisyocode_core::provider_switch::{SwitchChain, SwitchSegment};
+
+        let anchor = session("anchor", "切り替え元", TurnStatus::Completed);
+        let anchor_key = ThreadKey::of(&anchor);
+        let segment_key = ThreadKey("claude/segment".into());
+        let mut urls = vec![deep_link::thread_url(&segment_key)];
+        cx.update(|cx| open_urls(cx, &mut urls));
+        assert_eq!(urls.len(), 1);
+
+        let window = cx.add_window(|_, cx| {
+            let mut root = RootView::with_sessions(vec![anchor]);
+            root.ensure_provider_switch_home();
+            let segment = |key: ThreadKey, provider: &str| SwitchSegment {
+                key, provider: provider.into(), model: None, started_at: None,
+            };
+            root.provider_switch.store.chains.insert(anchor_key.clone(), SwitchChain {
+                anchor: anchor_key.clone(),
+                segments: vec![segment(anchor_key.clone(), "codex"), segment(segment_key, "claude")],
+                pending: None,
+            });
+            TurnSpinnerWindow::new(cx.new(|_| root), cx)
+        });
+        cx.update(|cx| open_urls(cx, &mut urls));
+        assert!(urls.is_empty());
+        cx.read(|cx| {
+            let shell = window.read(cx).unwrap();
+            assert_eq!(shell.root.read(cx).displayed_key(), Some(anchor_key));
+        });
+    }
+
+    #[gpui::test]
+    fn deep_link_waits_for_remote_draft_and_rejects_unusable_targets(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| RootView::new());
+        view.update(cx, |root, cx| {
+            root.set_remotes(vec![Remote {
+                id: "laptop".into(), name: "Laptop".into(), origin: "http://127.0.0.1:1".into(), token: String::new(),
+            }]);
+            assert!(root.open_deep_link("hisyocode://new?remote=missing").is_err());
+            assert!(root.open_deep_link("hisyocode://new?provider=unknown").is_err());
+            let folder = tempfile::tempdir().unwrap();
+            let mut url = reqwest::Url::parse("hisyocode://new").unwrap();
+            url.query_pairs_mut().append_pair("cwd", folder.path().join("missing").to_str().unwrap());
+            assert_eq!(root.open_deep_link(url.as_str()).unwrap_err(), "指定された作業フォルダを開けませんでした");
+
+            root.open_deep_link("hisyocode://thread/codex%2Fmissing").unwrap();
+            root.pending_deep_link.as_mut().unwrap().1 = Instant::now();
+            root.select_key(&ThreadKey("codex/manual-selection".into()));
+            assert!(root.pending_deep_link.is_none());
+            root.open_deep_link("hisyocode://thread/codex%2Fmissing").unwrap();
+            root.pending_deep_link.as_mut().unwrap().1 = Instant::now();
+            root.resolve_pending_deep_link(cx);
+            assert!(root.pending_deep_link.is_none());
+            assert_eq!(root.last_error.as_deref(), Some("指定された会話が見つかりませんでした"));
+            assert!(!root.new_thread.open);
+            root.open_deep_link("hisyocode://new?remote=Laptop&location=wsl%3AUbuntu&prompt=abc").unwrap();
+            assert!(root.pending_deep_link.is_some());
+            assert!(!root.new_thread.open);
+
+            root.remotes[0].state = crate::remote::RemoteState::Connected;
+            root.resolve_pending_deep_link(cx);
+            assert!(root.pending_deep_link.is_none());
+            assert!(root.new_thread.open);
+            assert_eq!(root.new_thread.remote.as_deref(), Some("laptop"));
+            assert_eq!(root.composer_location(), Location::Wsl { distro: "Ubuntu".into() });
+            assert_eq!(root.composer.draft, "abc");
+            assert!(root.remote_job.is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn deep_link_opens_draft_from_palette_without_start_or_send(cx: &mut gpui::TestAppContext) {
+        use hisyocode_core::agent::FakeScript;
+
+        let cwd = tempfile::tempdir().unwrap();
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(vec![session("existing", "会話", TurnStatus::Completed)]);
+            let mut script = FakeScript::new("deep-link");
+            script.provider_id = Some("codex".into());
+            root.live = LivePanel::fake(script);
+            root.select_key(&ThreadKey("codex/existing".into()));
+            root.composer.set_draft("既存の会話の下書き");
+            root.open_new_thread().unwrap();
+            root.composer.set_draft("新規の下書き");
+            root.close_new_thread();
+            root
+        });
+        view.update(cx, |root, cx| {
+            let supervisor = root.live.supervisor_handle().unwrap();
+            let (send, events) = std::sync::mpsc::channel();
+            let _subscription = supervisor.subscribe(Arc::new(move |event| {
+                let _ = send.send(event.thread_id.clone());
+            }));
+            root.dispatch("palette.open").unwrap();
+            root.type_text("link.open");
+            complete_palette_fixture(root);
+            root.confirm_palette_click(cx);
+            assert_eq!(root.palette.argument.map(|(id, _)| id), Some("link.open"));
+            let mut url = reqwest::Url::parse("hisyocode://new").unwrap();
+            url.query_pairs_mut()
+                .append_pair("cwd", cwd.path().to_str().unwrap())
+                .append_pair("provider", "codex")
+                .append_pair("model", "linked-model")
+                .append_pair("location", "native")
+                .append_pair("pr", "42")
+                .append_pair("prompt", "確認して
+続き");
+            root.type_text(url.as_str());
+            root.confirm_palette_click(cx);
+            assert!(root.last_error.is_none(), "{:?}", root.last_error);
+            assert!(!root.palette.open);
+            assert!(root.new_thread.open);
+            assert!(root.displayed_key().is_none());
+            assert_eq!(root.new_thread.cwd, cwd.path().to_str().unwrap());
+            assert_eq!(root.composer_provider(), Some(ProviderId("codex".into())));
+            assert_eq!(root.composer_location(), Location::Native);
+            assert_eq!(root.composer.model.as_deref(), Some("linked-model"));
+            assert_eq!(root.composer.draft, "#42
+
+確認して
+続き");
+            assert_eq!(root.focus, Focus::Composer);
+            root.type_text("。");
+            assert!(root.composer.draft.ends_with("続き。"));
+            assert_eq!(root.composer.prompt_stashes()[0].draft, "新規の下書き");
+            assert!(supervisor.list().is_empty());
+            assert!(events.try_recv().is_err());
+            assert!(root.fresh_launches.is_empty());
+            assert!(root.pending_prompts.is_empty());
+            assert!(!root.fresh_starting);
+
+            root.close_new_thread();
+            assert_eq!(root.composer.draft, "既存の会話の下書き");
+        });
+    }
 
     #[test]
     fn diff_comment_batch_sends_once_to_existing_thread_and_keeps_comments_on_rejection() {
@@ -17737,6 +18066,36 @@ mod tests {
             let saved = root.input_answers.values().next().expect("answer recorded");
             assert_eq!(saved.values().next(), Some(&vec!["sk-secret-value".to_string()]));
             assert!(root.composer.draft.is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn deep_link_during_secret_question_stashes_the_fresh_draft(cx: &mut gpui::TestAppContext) {
+        let adapter = QuestionAdapter(RecordedAnswers::default(), true);
+        let (view, cx) = cx.add_window_view(move |_, _| {
+            let mut live = LivePanel::new(Box::new(crate::live::LocalAgent::new(vec![Arc::new(adapter)])));
+            live.cwd = "/tmp/example".into();
+            let id = live.start().unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while live.pending.is_empty() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                live.refresh();
+            }
+            let mut root = RootView::with_sessions(vec![session(&id.0, "質問", TurnStatus::WaitingApproval)]);
+            root.live = live;
+            root.list.select(0);
+            root
+        });
+        view.update(cx, |root, _| {
+            assert!(root.composer_secret());
+            root.composer.set_draft("新規スレッドの書きかけ");
+            root.text_input.composer_secret.set(true);
+            root.composer.set_prompt_stashes(vec![
+                PromptStash { draft: "新規スレッドの書きかけ".into(), attachments: Vec::new() },
+            ]);
+            root.open_link_draft(&deep_link::Draft::default(), None).unwrap();
+            assert_eq!(root.composer.prompt_stashes()[0].draft, "新規スレッドの書きかけ");
+            assert!(!root.composer_secret());
         });
     }
 
