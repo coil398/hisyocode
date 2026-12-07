@@ -76,7 +76,7 @@ pub(super) struct RefreshState {
     pub(super) reconnecting: BTreeMap<ThreadKey, ThreadJob<ThreadId>>,
     last_connection_selection: Option<ThreadKey>,
     home: Option<PathBuf>,
-    detail_busy: bool,
+    pub(super) detail_busy: bool,
     detail: Option<(ThreadKey, u64)>,
     detail_has_rates: bool,
     history: Option<WindowedHistory>,
@@ -1254,11 +1254,15 @@ impl RootView {
                         let old_awake = root.fill.prefs.keep_awake;
                         let old_sound = root.fill.prefs.notify_sound.clone();
                         let old_motion = root.fill.prefs.reduced_motion;
+                        let old_detail = root.fill.prefs.transcript_detail;
                         let fonts_changed = root.fill.prefs.body_font != shared.prefs.body_font
                             || root.fill.prefs.code_font != shared.prefs.code_font;
                         shared_changed |= hisyocode_core::settings_catalog::sync_mcp_ui_prefs(
                             &mut root.fill.prefs, &shared.prefs,
                         );
+                        if old_detail != root.fill.prefs.transcript_detail {
+                            root.reset_transcript_expansions();
+                        }
                         if old_sound != root.fill.prefs.notify_sound {
                             hisyocode_core::notify::set_sound(&root.fill.prefs.notify_sound);
                         }
@@ -3470,7 +3474,7 @@ mod owned_watch_tests {
     use std::time::Duration;
 
     #[gpui::test]
-    fn phone_settings_refresh_the_open_desktop(cx: &mut gpui::TestAppContext) {
+    fn phone_settings_and_transcript_detail_refresh_the_open_desktop(cx: &mut gpui::TestAppContext) {
         use hisyocode_core::{model_catalog::ModelCatalog, settings_catalog::Snapshot};
         use serde_json::json;
 
@@ -3485,10 +3489,15 @@ mod owned_watch_tests {
         snapshot.set("features.toggleWorking", json!(false)).unwrap();
         snapshot.set("plugin.chatgpt", json!(true)).unwrap();
         snapshot.set("default-permission", json!("AutoEdits")).unwrap();
+        let detail = snapshot.mcp_set("transcript-detail", json!("tools")).unwrap();
+        assert_eq!(detail.value, json!("tools"));
+        assert_eq!(detail.choices.iter().map(|choice| choice.value.as_str()).collect::<Vec<_>>(),
+            ["replies", "thinking", "tools"]);
         view.update(cx, |root, cx| root.sync_phone_settings(cx));
         cx.run_until_parked();
         view.read_with(cx, |root, _| {
             assert!(!root.fill.prefs.show_working);
+            assert_eq!(root.fill.prefs.transcript_detail, TranscriptDetail::Tools);
             assert!(root.is_plugin_enabled("chatgpt"));
             assert_eq!(root.frame_data().default_permission, Some(hisyocode_core::session::PermissionMode::AutoEdits));
         });
@@ -3580,7 +3589,7 @@ mod owned_watch_tests {
         assert!(matches!(&reopened.turns[0].items[..],
             [TurnItem::AssistantMessage { text: before }, TurnItem::Notice { text }]
                 if before == "圧縮前の返事" && text == "自動圧縮を開始（使用率 90.5%・設定 80%）"));
-        let rows = session_list::transcript_rows(&reopened, false, None, None);
+        let rows = session_list::transcript_rows(&reopened, TranscriptDetail::Replies, None, None);
         assert_eq!(rows, [
             session_list::TranscriptRow::Item(0, 0),
             session_list::TranscriptRow::Item(0, 1),
@@ -3800,6 +3809,116 @@ mod owned_watch_tests {
             assert!(std::time::Instant::now() < deadline, "appended event did not invalidate the transcript");
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    #[gpui::test]
+    fn detail_message_jumps_cross_history_stubs_in_both_directions(cx: &mut gpui::TestAppContext) {
+        use hisyocode_core::agent::TurnOutcome;
+        use session_list::TranscriptRow;
+        let clock = cx.executor();
+        let home = tempfile::tempdir().unwrap();
+        let id = ThreadId("h-message-jump".into());
+        for turn in 0..24 {
+            let turn_id = format!("turn-{turn}");
+            let message = |item_id: &str, kind| AgentEvent::Item {
+                turn_id: turn_id.clone(), item_id: item_id.into(), phase: ItemPhase::Completed,
+                kind, text: format!("{item_id} {turn}"), exit_code: None, outcome: None,
+            };
+            let events = [
+                AgentEvent::TurnStarted { turn_id: turn_id.clone() },
+                message("user", ItemKind::UserMessage),
+                message("reply", ItemKind::AgentMessage),
+                AgentEvent::TurnCompleted { turn_id, outcome: TurnOutcome::Completed },
+            ];
+            for (offset, event) in events.into_iter().enumerate() {
+                let seq = turn * 4 + offset as u64 + 1;
+                event_replay::append(home.path(), &ThreadEvent { thread_id: id.clone(), seq, at_ms: seq, event }).unwrap();
+            }
+        }
+        let watcher = OwnedWatcher::start(home.path().to_owned(), None).unwrap();
+        let list = watcher.results.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(list.sessions);
+            root.list.select(0);
+            root.desktop_services = true;
+            root.refresh.home = Some(home.path().to_owned());
+            root.refresh.owned_watcher = Some(watcher);
+            root
+        });
+        cx.simulate_resize(gpui::size(px(960.), px(640.)));
+        let draw = |cx: &mut gpui::VisualTestContext| cx.update(crate::ui_diagnostics::draw_for_bounds);
+        let update_history = |cx: &mut gpui::VisualTestContext| {
+            draw(cx);
+            cx.run_until_parked();
+            clock.advance_clock(Duration::from_millis(40));
+            cx.run_until_parked();
+        };
+        for _ in 0..4 {
+            update_history(cx);
+        }
+        view.read_with(cx, |root, _| assert!(root.history_stubs().unwrap().contains_key(&0)));
+
+        let jump = |cx: &mut gpui::VisualTestContext, command, turn, item| {
+            view.update(cx, |root, cx| {
+                root.dispatch(command).unwrap();
+                cx.notify();
+            });
+            let expected = TranscriptRow::Item(turn, item);
+            for _ in 0..8 {
+                update_history(cx);
+                if view.read_with(cx, |root, _| root.message_jump.as_ref().is_some_and(|jump| jump.target == expected)) {
+                    break;
+                }
+            }
+            draw(cx);
+            view.read_with(cx, |root, _| {
+                assert_eq!(root.message_jump.as_ref().map(|jump| &jump.target), Some(&expected));
+                let index = root.detail_rows.iter().position(|row| *row == expected).unwrap() + 1;
+                if let Some(bounds) = root.detail_list.bounds_for_item(index) {
+                    assert!(root.detail_list.viewport_bounds().contains(&bounds.center()), "{expected:?}");
+                } else {
+                    assert_eq!(root.detail_list.logical_scroll_top().item_ix, root.detail_list.item_count(),
+                        "unmeasured jump target {expected:?}");
+                }
+            });
+            assert!(cx.debug_bounds("detail").unwrap().contains(
+                &cx.debug_bounds("transcript-message-focus").unwrap().center()));
+        };
+        for turn in (0..24).rev() {
+            jump(cx, "detail.prevMessage", turn, 1);
+            jump(cx, "detail.prevMessage", turn, 0);
+        }
+        jump(cx, "detail.prevMessage", 0, 0);
+        for turn in 0..24 {
+            if turn > 0 {
+                jump(cx, "detail.nextMessage", turn, 0);
+            }
+            jump(cx, "detail.nextMessage", turn, 1);
+        }
+        view.update(cx, |root, cx| {
+            root.dispatch("detail.nextMessage").unwrap();
+            cx.notify();
+        });
+        update_history(cx);
+        view.read_with(cx, |root, _| {
+            assert!(root.message_jump.is_none());
+            assert_eq!(root.detail_list.logical_scroll_top().item_ix, root.detail_list.item_count());
+        });
+        for _ in 0..4 {
+            update_history(cx);
+        }
+        view.update(cx, |root, cx| {
+            assert!(!root.refresh.detail_busy);
+            // Keep the stubs but make a new history load unavailable.
+            root.desktop_services = false;
+            let stub = root.detail_rows.iter().position(|row| matches!(row, TranscriptRow::History(_))).unwrap();
+            root.detail_list.scroll_to(gpui::ListOffset { item_ix: stub + 2, offset_in_item: px(0.) });
+            root.dispatch("detail.prevMessage").unwrap();
+            assert!(matches!(root.message_jump.as_ref().map(|jump| &jump.target), Some(TranscriptRow::History(_))));
+            cx.notify();
+        });
+        draw(cx);
+        assert!(view.read_with(cx, |root, _| root.message_jump.is_none()));
     }
 
     #[gpui::test]

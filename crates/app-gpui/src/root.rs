@@ -39,7 +39,7 @@ use crate::settings::Settings;
 use crate::sidebar::{ARCHIVE_SECTION, DONE_SECTION, Sidebar};
 use crate::theme::{Theme, ThemePreset};
 use crate::ui::{icon, icon_button, ButtonVariant, Icon};
-use hisyocode_core::ui_prefs::TextSize;
+use hisyocode_core::ui_prefs::{TextSize, TranscriptDetail};
 
 #[path = "pending_prompt.rs"]
 mod pending_prompt;
@@ -645,6 +645,13 @@ enum WorktreeCheck {
     },
 }
 
+struct MessageJump {
+    thread: ThreadKey,
+    target: session_list::TranscriptRow,
+    backwards: bool,
+    needs_reveal: bool,
+}
+
 pub struct RootView {
     provider_switch: provider_switch_ui::ProviderSwitchUi,
     fork_dialog: Option<ForkDialog>,
@@ -669,6 +676,7 @@ pub struct RootView {
     fill_panel_cache: OnceCell<Vec<(&'static str, String)>>,
     /// 会話の詳細の追従スクロール。下端にいる間は、新しい発言が来たら下端へ送る。
     detail_scroll: gpui::ScrollHandle,
+    detail_row_tops: Vec<gpui::Pixels>,
     detail_list: gpui::ListState,
     detail_list_widths: Option<(gpui::Pixels, gpui::Pixels)>,
     detail_rows: Arc<Vec<session_list::TranscriptRow>>,
@@ -809,7 +817,7 @@ pub struct RootView {
     pub(crate) side: SideSession,
     pub find: FindBar,
     pub list_mode: ListMode,
-    expand_all_tools: bool,
+    message_jump: Option<MessageJump>,
     pub(crate) markdown_cache: std::cell::RefCell<crate::transcript_cache::MarkdownCache>,
     pub queue: QueueStore,
     started_at_ms: u64,
@@ -1222,6 +1230,7 @@ impl RootView {
             desktop_services: false,
             provisional_owned: BTreeMap::new(),
             detail_scroll: gpui::ScrollHandle::new(),
+            detail_row_tops: Vec::new(),
             detail_list: gpui::ListState::new(0, gpui::ListAlignment::Bottom, TRANSCRIPT_OVERDRAW),
             detail_list_widths: None,
             detail_rows: Default::default(),
@@ -1261,7 +1270,7 @@ impl RootView {
             side: SideSession::default(),
             find: FindBar::default(),
             list_mode: ListMode::Status,
-            expand_all_tools: false,
+            message_jump: None,
             markdown_cache: Default::default(),
             queue: QueueStore::default(),
             started_at_ms: unread::now_ms(),
@@ -2145,15 +2154,12 @@ impl RootView {
             }
             "workspace.toggleGrouping" => self.toggle_workspace_grouping(),
             "folder.remove" => self.request_folder_removal(None),
-            "detail.cycleTools" => {
-                self.reset_tool_expansion_for_thread();
-                self.expand_all_tools = !self.expand_all_tools;
-                if let Some(logs) = self.displayed_key().and_then(|key| self.work_logs.get_mut(&key)) {
-                    for choice in logs.choices.values_mut() { choice.open = Some(self.expand_all_tools); }
-                }
-                self.expanded_tools.clear();
-                self.expanded_reasoning.clear();
-                self.detail_follow.keep_offset();
+            "detail.cycleTools" => self.set_transcript_detail(self.fill.prefs.transcript_detail.next()),
+            "detail.modeReplies" => self.set_transcript_detail(TranscriptDetail::Replies),
+            "detail.modeThinking" => self.set_transcript_detail(TranscriptDetail::Thinking),
+            "detail.modeTools" => self.set_transcript_detail(TranscriptDetail::Tools),
+            "detail.prevMessage" | "detail.nextMessage" => {
+                self.jump_to_message(command == "detail.prevMessage");
                 Ok(())
             }
             "detail.actions" => {
@@ -7189,6 +7195,7 @@ impl RootView {
         let thread = self.displayed_key();
         if thread != self.tool_expansion_thread {
             self.tool_expansion_thread = thread;
+            self.message_jump = None;
             self.thread_actions_open = false;
             self.close_thread_info();
             self.thread_info_chip_open = false;
@@ -7196,6 +7203,92 @@ impl RootView {
             self.expanded_tools.clear();
             self.expanded_reasoning.clear();
         }
+    }
+
+    pub(crate) fn set_transcript_detail(&mut self, mode: TranscriptDetail) -> Result<(), String> {
+        if self.fill.prefs.transcript_detail != mode {
+            self.fill.prefs.transcript_detail = mode;
+            self.reset_transcript_expansions();
+            self.save_ui_preferences()?;
+        }
+        Ok(())
+    }
+
+    fn reset_transcript_expansions(&mut self) {
+        self.reset_tool_expansion_for_thread();
+        self.work_logs.clear();
+        self.expanded_tools.clear();
+        self.expanded_reasoning.clear();
+        self.detail_follow.keep_offset();
+    }
+
+    fn jump_to_message(&mut self, backwards: bool) {
+        use session_list::TranscriptRow;
+        let Some(thread) = self.displayed_key() else { return };
+        let Some(session) = self.transcript_session() else { return };
+        let Some((_, rows)) = self.presented_transcript.as_ref().filter(|(key, _)| *key == thread) else { return };
+        let previous = self.message_jump.as_ref().filter(|jump| jump.thread == thread);
+        if previous.is_some_and(|jump| matches!(jump.target, TranscriptRow::History(_))) {
+            return;
+        }
+        let previous_index = previous.and_then(|jump| rows.iter().position(|row| *row == jump.target));
+        let (at_bottom, visible_index) = if self.detail_list_key.as_ref() == Some(&thread) {
+            let top = self.detail_list.logical_scroll_top().item_ix;
+            // The list has a header at index zero and a bottom sentinel after the rows.
+            (top >= self.detail_list.item_count(), top.checked_sub(1))
+        } else {
+            let offset = self.detail_scroll.offset().y;
+            let visible = self.detail_row_tops.partition_point(|&top| top <= -offset);
+            (offset + self.detail_scroll.max_offset().height <= px(1.), visible.checked_sub(1))
+        };
+        let origin = previous_index.or_else(|| if at_bottom { Some(rows.len()) } else { visible_index });
+        let target = if backwards {
+            rows[..origin.unwrap_or(0).min(rows.len())].iter().rfind(|row| row.is_navigation_anchor(session))
+        } else {
+            let start = origin.map_or(0, |index| index + 1);
+            rows[start.min(rows.len())..].iter().find(|row| row.is_navigation_anchor(session))
+        };
+        if let Some(target) = target {
+            self.message_jump = Some(MessageJump { thread, target: target.clone(), backwards, needs_reveal: true });
+            self.detail_follow.keep_offset();
+        } else if !backwards {
+            self.follow_latest_message();
+        }
+    }
+
+    fn follow_latest_message(&mut self) {
+        self.message_jump = None;
+        self.detail_follow.keep_offset.set(false);
+        if self.detail_list_key.is_some() {
+            self.detail_list.scroll_to(gpui::ListOffset { item_ix: self.detail_list.item_count(), offset_in_item: px(0.) });
+        } else {
+            self.detail_scroll.scroll_to_bottom();
+        }
+    }
+
+    fn resolve_message_jump(&mut self, rows: &[session_list::TranscriptRow]) -> Option<usize> {
+        use session_list::TranscriptRow;
+        let jump = self.message_jump.as_ref()?;
+        let session = self.transcript_session()?;
+        let target = match jump.target {
+            TranscriptRow::History(turn) if !rows.contains(&jump.target) => {
+                let candidates = rows.iter().enumerate().filter(|(_, row)| row.is_navigation_anchor(session));
+                if jump.backwards {
+                    candidates.rev().find(|(_, row)| row.turn_pos() <= turn)
+                } else {
+                    candidates.into_iter().find(|(_, row)| row.turn_pos() >= turn)
+                }
+            }
+            _ => rows.iter().enumerate().find(|(_, row)| **row == jump.target),
+        };
+        let Some((index, row)) = target else {
+            self.message_jump = None;
+            return None;
+        };
+        let jump = self.message_jump.as_mut().unwrap();
+        let needs_reveal = std::mem::take(&mut jump.needs_reveal) || jump.target != *row;
+        jump.target = row.clone();
+        needs_reveal.then_some(index)
     }
 
     pub fn toggle_tool(&mut self, turn: u32, item_index: usize) {
@@ -7230,7 +7323,7 @@ impl RootView {
             let remaining = self.detail_scroll.offset().y + self.detail_scroll.max_offset().height;
             remaining <= px(1.) || (remaining <= crate::theme::SP_4
                 && self.transcript_session().is_some_and(|session| {
-                    let rows = session_list::transcript_rows(session, self.expand_all_tools,
+                    let rows = session_list::transcript_rows(session, self.fill.prefs.transcript_detail,
                         self.transcript_hit(), self.selected_work_logs());
                     last_block(&rows)
                 }))
@@ -8778,6 +8871,7 @@ impl RootView {
         &self,
         rows: &[session_list::TranscriptRow],
         find_scroll: Option<gpui::ScrollHandle>,
+        message_scroll: Option<gpui::ScrollHandle>,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let _span = ui_diagnostics::span("render.transcript.rows");
@@ -8799,11 +8893,24 @@ impl RootView {
         let pending = local.then(|| self.pending_prompts.get(&key))
             .flatten().map_or(&[][..], Vec::as_slice);
         let auto_resume = self.auto_resume_banner(&key, session).map(|entry| (entry, self.sidebar.now_ms));
-        session_list::render_rows(
-            session, rows, local, self.expand_all_tools, hit, query,
+        let content = session_list::render_rows(
+            session, rows, local, self.fill.prefs.transcript_detail, hit, query,
             &self.expanded_tools, &self.expanded_reasoning, &self.markdown_cache, pending, self.visible_live_durations(),
-            self.transcript_plan(session), Some((&self.transcript_entrances, self.detail_list_key.is_some())), find_scroll, auto_resume, self.provider_switch_transcript().map(|(_, attributions)| attributions), cx,
-        ).into_any_element()
+            self.transcript_plan(session), Some((&self.transcript_entrances, self.detail_list_key.is_some())), find_scroll, auto_resume, self.provider_switch_transcript().map(|(_, attributions)| attributions),
+            self.message_jump.as_ref().filter(|jump| jump.thread == key).map(|jump| &jump.target),
+            message_scroll, cx,
+        );
+        if self.detail_list_key.is_some() {
+            return content.into_any_element();
+        }
+        let root = cx.entity();
+        content.on_children_prepainted(move |bounds, _, cx| {
+            root.update(cx, |root, _| {
+                let origin = root.detail_scroll.bounds().top() + root.detail_scroll.offset().y;
+                root.detail_row_tops.clear();
+                root.detail_row_tops.extend(bounds.iter().map(|row| row.top() - origin));
+            });
+        }).into_any_element()
     }
 
     /// 仮想リスト各行の高さに関わる状態だけを軽量にハッシュ化する。
@@ -8911,7 +9018,7 @@ impl RootView {
                         match &turn.items[*item_index] {
                             TurnItem::Reasoning { text } => {
                                 let open = hit == Some(key)
-                                    || (self.expand_all_tools
+                                    || ((self.fill.prefs.transcript_detail != TranscriptDetail::Replies)
                                         ^ self.expanded_reasoning
                                             .contains(&(turn.index, *item_index, active)));
                                 (0u8, open, open.then_some(text.len())).hash(&mut hasher);
@@ -8920,7 +9027,7 @@ impl RootView {
                                 command, output, ..
                             } => {
                                 let open = hit == Some(key)
-                                    || (self.expand_all_tools ^ self.expanded_tools.contains(&key));
+                                    || ((self.fill.prefs.transcript_detail == TranscriptDetail::Tools) ^ self.expanded_tools.contains(&key));
                                 (
                                     1u8,
                                     open,
@@ -8930,7 +9037,7 @@ impl RootView {
                             }
                             other => {
                                 let open = hit == Some(key)
-                                    || (self.expand_all_tools ^ self.expanded_tools.contains(&key));
+                                    || ((self.fill.prefs.transcript_detail == TranscriptDetail::Tools) ^ self.expanded_tools.contains(&key));
                                 (
                                     2u8,
                                     open,
@@ -9015,7 +9122,7 @@ impl RootView {
             if !opened.is_empty() {
                 let logs = self.work_logs.entry(key.clone()).or_default();
                 for group in opened {
-                    logs.choices.entry(group).or_default().open.get_or_insert(self.expand_all_tools);
+                    logs.choices.entry(group).or_default().open.get_or_insert(self.fill.prefs.transcript_detail == TranscriptDetail::Tools);
                     logs.auto_open.insert(group);
                 }
             }
@@ -9023,8 +9130,8 @@ impl RootView {
         let mut rows = self.transcript_session().map_or_else(Arc::default, |session| {
             let plan = self.transcript_plan(session);
             let logs = self.selected_work_logs();
-            plan.and_then(|plan| plan.default_rows(self.expand_all_tools, hit, logs)).unwrap_or_else(|| {
-                Arc::new(session_list::windowed_rows(session, self.expand_all_tools, hit, logs, self.provider_switch_transcript().is_none().then(|| self.history_stubs()).flatten(), plan))
+            plan.and_then(|plan| plan.default_rows(session, self.fill.prefs.transcript_detail, hit, logs)).unwrap_or_else(|| {
+                Arc::new(session_list::windowed_rows(session, self.fill.prefs.transcript_detail, hit, logs, self.provider_switch_transcript().is_none().then(|| self.history_stubs()).flatten(), plan))
             })
         });
         let composed = self.provider_switch_transcript().map(|(session, _)| session.clone());
@@ -9033,11 +9140,19 @@ impl RootView {
             .map(|session| composed.as_deref().unwrap_or(session))
             .and_then(|session| self.pending_prompts.get_mut(key.as_ref()?).map(|prompts| (session, prompts)))
         {
-            pending_prompt::reconcile_prompts(session, prompts, Arc::make_mut(&mut rows));
+            let focused_prompt = self.message_jump.as_ref().and_then(|jump| match jump.target {
+                session_list::TranscriptRow::Pending(id) => Some(id),
+                _ => None,
+            });
+            let echo = pending_prompt::reconcile_prompts(session, prompts, Arc::make_mut(&mut rows), focused_prompt);
+            if let Some(echo) = echo {
+                self.message_jump.as_mut().unwrap().target = echo;
+            }
             if prompts.is_empty() {
                 self.pending_prompts.remove(key.as_ref().unwrap());
             }
         }
+        let message_reveal = self.resolve_message_jump(&rows);
         let now = cx.background_executor().now();
         self.transcript_entrances.retain(|_, started| now.saturating_duration_since(*started) < crate::theme::MOTION_BASE);
         if let Some(key) = key.as_ref() {
@@ -9064,6 +9179,9 @@ impl RootView {
         let reveal_sent = self.reveal_pending_prompt.take().is_some_and(|(thread, _)| key.as_ref() == Some(&thread));
         let mut detail = div().id("detail").debug_selector(|| "detail".into())
             .tab_group()
+            .capture_any_mouse_down(cx.listener(|root, _, _, cx| {
+                if root.message_jump.take().is_some() { cx.notify(); }
+            }))
             .flex().flex_col().flex_1().items_center().relative()
             .size_full().min_w_0().min_h_0();
 
@@ -9099,7 +9217,7 @@ impl RootView {
             } else if rows_changed {
                 let old = &self.detail_rows;
                 let top = self.detail_list.logical_scroll_top();
-                let restore = windowed.then(|| {
+                let restore = (windowed || self.detail_follow.keep_offset.get()).then(|| {
                     let previous = old.get(top.item_ix.checked_sub(1)?)?;
                     let pos = previous.turn_pos();
                     if pos == usize::MAX {
@@ -9179,8 +9297,23 @@ impl RootView {
                 }
             }
             let drawn = self.detail_list_drawn.take();
+            if let Some(index) = message_reveal {
+                let list_index = index + 1; // The list starts with a transcript header.
+                let measured = self.detail_list.bounds_for_item(list_index).is_some();
+                self.detail_list.scroll_to_reveal_item(list_index);
+                if !measured {
+                    self.detail_list.scroll_to(gpui::ListOffset { item_ix: list_index, offset_in_item: px(0.) });
+                }
+            }
             if windowed {
-                self.prefetch_detail_history(hit, drawn, cx);
+                if let Some(session_list::TranscriptRow::History(turn)) = self.message_jump.as_ref().map(|jump| &jump.target) {
+                    self.request_history_window(turn.saturating_sub(2)..turn.saturating_add(3), cx);
+                    if !self.refresh.detail_busy {
+                        self.message_jump = None;
+                    }
+                } else {
+                    self.prefetch_detail_history(hit, drawn, cx);
+                }
             }
             self.detail_follow.keep_offset.set(false);
             if reveal_sent {
@@ -9191,6 +9324,7 @@ impl RootView {
             let root = cx.entity();
             let measure_root = root.clone();
             let scroll_root = root.downgrade();
+            let has_message_focus = self.message_jump.is_some();
             detail = detail.child(
                 // Run before the list's prepaint, using the laid-out width even when
                 // the transcript column is already capped at its maximum width.
@@ -9209,12 +9343,14 @@ impl RootView {
                     window.on_mouse_event(move |event: &gpui::ScrollWheelEvent, phase, _, cx| {
                         let delta = event.delta.pixel_delta(px(20.)).y;
                         if phase != gpui::DispatchPhase::Capture
-                            || delta <= TRANSCRIPT_OVERDRAW
+                            || (!has_message_focus && delta <= TRANSCRIPT_OVERDRAW)
                             || !bounds.contains(&event.position)
                         {
                             return;
                         }
                         let _ = scroll_root.update(cx, |root, cx| {
+                            if root.message_jump.take().is_some() { cx.notify(); }
+                            if delta <= TRANSCRIPT_OVERDRAW { return; }
                             let list = &root.detail_list;
                             let top = list.logical_scroll_top();
                             let known_offset = if top.item_ix == list.item_count() {
@@ -9254,7 +9390,7 @@ impl RootView {
                                 .child(if index == 0 {
                                     root.render_transcript_header(cx).into_any_element()
                                 } else {
-                                    root.render_transcript_rows(&rows[index - 1..index], None, cx)
+                                    root.render_transcript_rows(&rows[index - 1..index], None, None, cx)
                                 }))
                             .into_any_element()
                     })
@@ -9262,6 +9398,7 @@ impl RootView {
             );
         } else {
             self.detail_list_key = None;
+            self.detail_row_tops.clear();
             self.detail_list_drawn = None;
             self.detail_row_stamps.clear();
             let find_scroll = if hit != self.detail_list_hit {
@@ -9270,23 +9407,28 @@ impl RootView {
             } else {
                 None
             };
-            let follow = self.detail_follow.step(key.map(|key| key.0), offset, max) || follow_work_log || reveal_sent;
+            let follow = self.detail_follow.step(key.map(|key| key.0), offset, max)
+                || follow_work_log || reveal_sent;
             away = !follow && offset + max > 1.;
-            if follow && find_scroll.is_none() {
+            if follow && find_scroll.is_none() && message_reveal.is_none() {
                 self.detail_scroll.scroll_to_bottom();
             }
             let mut viewport = div().id("transcript-scroll")
                 .flex().flex_col().flex_1().items_center()
                 .w_full().min_w_0().min_h_0().overflow_x_hidden().overflow_y_scroll()
                 .track_scroll(&self.detail_scroll).px(crate::theme::SP_4)
-                .on_scroll_wheel(cx.listener(|_, _, _, cx| cx.notify()));
+                .on_scroll_wheel(cx.listener(|root, _, _, cx| {
+                    root.message_jump = None;
+                    cx.notify();
+                }));
+            let message_scroll = message_reveal.map(|_| self.detail_scroll.clone());
             viewport.style().restrict_scroll_to_axis = Some(true);
             // A definite width keeps the flex basis and final markdown layout at the same width.
             detail = detail.child(viewport.child(
                 div().flex().flex_col().flex_shrink_0().w(content_width).min_w_0()
                     .min_h_full().pt_3().pb_4()
                     .child(self.render_transcript_header(cx))
-                    .when(!rows.is_empty(), |content| content.child(self.render_transcript_rows(&rows, find_scroll, cx))),
+                    .when(!rows.is_empty(), |content| content.child(self.render_transcript_rows(&rows, find_scroll, message_scroll, cx))),
             ));
         }
         let theme = Theme::current();
@@ -9435,6 +9577,18 @@ impl RootView {
             })))
     }
 
+    fn render_transcript_detail_button(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::ui::compact_button("transcript-detail", self.fill.prefs.transcript_detail.label(),
+            ButtonVariant::Secondary, false, true, theme)
+            .flex_shrink_0()
+            .tooltip(crate::theme::tooltip("会話の表示段階を切り替える"))
+            .debug_selector(|| "transcript-detail".into())
+            .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
+                root.last_error = root.dispatch("detail.cycleTools").err();
+                cx.notify();
+            }))
+    }
+
     fn render_thread_header(
         &self,
         statuses: &SidebarStatuses,
@@ -9518,6 +9672,7 @@ impl RootView {
                             dispatch_icon_button(cx, "thread-interrupt", Icon::Square, "中断", "thread.interrupt", theme)))
                         .when(can_stop, |controls| controls.child(
                             dispatch_icon_button(cx, "thread-stop", Icon::CircleStop, "停止", "thread.stop", theme))))
+                    .when(session.is_some(), |header| header.child(self.render_transcript_detail_button(theme, cx)))
                     .child(div().w(px(1.)).h(px(16.)).flex_shrink_0().bg(rgb(theme.line)))
                     .child(div().relative().flex_shrink_0()
                         .child(icon_button("thread-actions", Icon::Ellipsis, "スレッドの操作",
@@ -14559,7 +14714,7 @@ mod tests {
         let row = hisyocode_core::event_replay::session_from_events(id, None, &records);
         // The saved turns are completed and collapsed. Open the largest work log
         // so the replay exercises the virtual list with actual tool and message rows.
-        let rows = session_list::transcript_rows(&row, false, None, None);
+        let rows = session_list::transcript_rows(&row, TranscriptDetail::Replies, None, None);
         let (_, work_log) = rows.iter().filter_map(|item| match item {
             session_list::TranscriptRow::WorkLog { key, range, open: false, .. } => {
                 Some((range.len(), *key))
@@ -15293,7 +15448,7 @@ mod tests {
     }
 
     fn work_log_open_states(root: &RootView) -> Vec<bool> {
-        session_list::transcript_rows(root.transcript_session().unwrap(), false, None, root.selected_work_logs())
+        session_list::transcript_rows(root.transcript_session().unwrap(), TranscriptDetail::Replies, None, root.selected_work_logs())
             .iter().filter_map(|row| match row {
                 session_list::TranscriptRow::WorkLog { open, .. } => Some(*open),
                 _ => None,
@@ -15356,7 +15511,7 @@ mod tests {
         cx.update(crate::ui_diagnostics::draw_for_bounds);
         assert!(cx.debug_bounds("work-log").is_some());
         assert!(cx.debug_bounds("tool-row").is_none());
-        cx.simulate_keystrokes("tab tab tab tab tab tab tab tab tab tab tab tab tab tab tab tab tab tab tab tab tab tab enter");
+        cx.simulate_keystrokes(&format!("{}enter", "tab ".repeat(23)));
         cx.update(crate::ui_diagnostics::draw_for_bounds);
         assert_eq!(view.read_with(cx, |root, _| root.selected_work_logs().unwrap().choices.len()), 1);
         let row = cx.debug_bounds("tool-row").unwrap();
@@ -15436,12 +15591,307 @@ mod tests {
         assert!(cx.debug_bounds("reasoning-block").is_some());
 
         view.update(cx, |root, cx| {
-            root.dispatch("detail.cycleTools").unwrap();
+            let home = tempfile::tempdir().unwrap();
+            root.start_state_writer(home.path().to_owned());
+            root.dispatch("detail.modeTools").unwrap();
+            drop(root.state_writer.take());
             cx.notify();
         });
         cx.update(crate::ui_diagnostics::draw_for_bounds);
         assert!(cx.debug_bounds("reasoning-text").is_some());
         assert!(cx.debug_bounds("transcript-code").is_some());
+    }
+
+    #[gpui::test]
+    fn transcript_detail_header_palette_and_settings_share_saved_mode(cx: &mut gpui::TestAppContext) {
+        use hisyocode_core::ui_prefs;
+        let clock = cx.executor();
+        let home = tempfile::tempdir().unwrap();
+        let make_session = || {
+            let mut row = session_with_user("display-mode", "表示段階");
+            row.turns[0].items.extend([
+                TurnItem::Reasoning { text: "途中の考え".into() },
+                TurnItem::Command { context: Default::default(), command: "printf test".into(), output: Some("test".into()), exit_code: Some(0), end: hisyocode_core::session::CommandEnd::Finished },
+                TurnItem::AssistantMessage { text: "返答".into() },
+            ]);
+            row
+        };
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(vec![make_session(), session_with_user("other-display-mode", "別の会話")]);
+            root.fill.prefs = ui_prefs::load(home.path());
+            root.start_state_writer(home.path().to_owned());
+            root.list.select(0);
+            root
+        });
+        cx.simulate_resize(size(px(1100.), px(900.)));
+        let draw = |cx: &mut gpui::VisualTestContext| cx.update(crate::ui_diagnostics::draw_for_bounds);
+        let click = |cx: &mut gpui::VisualTestContext, selector| {
+            let position = cx.debug_bounds(selector).unwrap().center();
+            cx.simulate_click(position, gpui::Modifiers::default());
+            draw(cx);
+        };
+        draw(cx);
+        assert!(cx.debug_bounds("reasoning-text").is_none());
+        click(cx, "work-log");
+        assert!(cx.debug_bounds("tool-row").is_some());
+        view.update(cx, |root, cx| {
+            root.list.select(1);
+            cx.notify();
+        });
+        draw(cx);
+        view.update(cx, |root, cx| {
+            root.set_transcript_detail(TranscriptDetail::Thinking).unwrap();
+            cx.notify();
+        });
+        draw(cx);
+        view.update(cx, |root, cx| {
+            root.list.select(0);
+            cx.notify();
+        });
+        draw(cx);
+        view.read_with(cx, |root, _| {
+            assert!(root.selected_work_logs().is_none());
+            assert!(matches!(root.presented_transcript.as_ref().unwrap().1.as_slice(),
+                [_, session_list::TranscriptRow::WorkItem(0, 1, _),
+                    session_list::TranscriptRow::WorkLog { open: false, .. }, _]));
+        });
+        assert!(cx.debug_bounds("reasoning-text").is_some());
+        view.update(cx, |root, cx| {
+            root.set_transcript_detail(TranscriptDetail::Replies).unwrap();
+            cx.notify();
+        });
+        draw(cx);
+        click(cx, "transcript-detail");
+        assert!(cx.debug_bounds("reasoning-text").is_some());
+        view.read_with(cx, |root, _| {
+            use session_list::TranscriptRow::{WorkItem, WorkLog};
+            assert_eq!(root.fill.prefs.transcript_detail, TranscriptDetail::Thinking);
+            assert!(root.selected_work_logs().is_none());
+            assert!(matches!(root.presented_transcript.as_ref().unwrap().1.as_slice(),
+                [_, WorkItem(0, 1, _), WorkLog { open: false, .. }, _]));
+        });
+
+        cx.simulate_keystrokes("ctrl-k");
+        cx.simulate_input("detail.modeTools");
+        draw(cx);
+        cx.run_until_parked();
+        clock.advance_clock(std::time::Duration::from_millis(80));
+        cx.run_until_parked();
+        draw(cx);
+        assert!(view.read_with(cx, |root, _|
+            root.palette.selected_item().is_some_and(|item| item.id == "detail.modeTools")));
+        cx.simulate_keystrokes("enter");
+        draw(cx);
+        assert!(cx.debug_bounds("reasoning-text").is_some());
+        assert!(cx.debug_bounds("transcript-code").is_some());
+
+        // The same header wraps from Tools to Replies.
+        click(cx, "transcript-detail");
+        view.read_with(cx, |root, _| {
+            use session_list::TranscriptRow::{Item, WorkLog};
+            assert_eq!(root.fill.prefs.transcript_detail, TranscriptDetail::Replies);
+            assert!(matches!(root.presented_transcript.as_ref().unwrap().1.as_slice(),
+                [Item(0, 0), WorkLog { open: false, .. }, Item(0, 3)]));
+        });
+
+        view.update(cx, |root, cx| {
+            root.dispatch("settings.open").unwrap();
+            cx.notify();
+        });
+        draw(cx);
+        click(cx, "settings-transcript-detail-Thinking");
+        view.update(cx, |root, _| {
+            assert_eq!(root.fill.prefs.transcript_detail, TranscriptDetail::Thinking);
+            drop(root.state_writer.take());
+        });
+        let (reopened, restarted) = cx.add_window_view(|_, _| {
+            let mut fill = crate::fill::FillState::default();
+            fill.prefs = ui_prefs::load(home.path());
+            let mut root = RootView::with_startup(vec![make_session()], fill, Settings::new());
+            root.list.select(0);
+            root
+        });
+        restarted.simulate_resize(size(px(1100.), px(900.)));
+        draw(restarted);
+        assert_eq!(reopened.read_with(restarted, |root, _| root.fill.prefs.transcript_detail), TranscriptDetail::Thinking);
+        assert!(restarted.debug_bounds("reasoning-text").is_some());
+        assert!(restarted.debug_bounds("tool-row").is_none());
+    }
+
+    #[gpui::test]
+    fn detail_message_jump_reveals_short_transcript_and_clears_on_thread_change(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut row = session_with_user("short-jump", "最初の発言");
+            row.turns[0].items.extend((0..20).map(|i| TurnItem::AssistantMessage {
+                text: format!("発言 {i}"),
+            }));
+            let empty = session("empty-jump", "空の会話", TurnStatus::Completed);
+            let mut root = RootView::with_sessions(vec![row, empty]);
+            root.list.select(0);
+            root.focus = Focus::Composer;
+            root
+        });
+        cx.simulate_resize(size(px(960.), px(560.)));
+        let draw = |cx: &mut gpui::VisualTestContext| cx.update(crate::ui_diagnostics::draw_for_bounds);
+        draw(cx);
+        let assert_jump = |cx: &mut gpui::VisualTestContext, item| {
+            draw(cx);
+            draw(cx);
+            view.read_with(cx, |root, _| {
+                assert!(root.detail_list_key.is_none());
+                assert_eq!(root.message_jump.as_ref().unwrap().target, session_list::TranscriptRow::Item(0, item));
+            });
+            assert!(cx.debug_bounds("detail").unwrap().contains(
+                &cx.debug_bounds("transcript-message-focus").unwrap().center()));
+        };
+        cx.simulate_keystrokes("alt-up");
+        assert_jump(cx, 20);
+        for item in (0..20).rev() {
+            cx.simulate_keystrokes("alt-up");
+            assert_jump(cx, item);
+        }
+        cx.simulate_keystrokes("alt-up");
+        assert_jump(cx, 0);
+        cx.simulate_keystrokes("alt-down");
+        assert_jump(cx, 1);
+        view.update(cx, |root, cx| {
+            root.list.select(1);
+            cx.notify();
+        });
+        draw(cx);
+        cx.simulate_keystrokes("alt-up alt-down");
+        draw(cx);
+        assert!(view.read_with(cx, |root, _| root.message_jump.is_none()));
+    }
+
+    #[gpui::test]
+    fn detail_message_jump_starts_at_the_viewport_after_wheel_and_click(cx: &mut gpui::TestAppContext) {
+        for count in [20, 48] {
+            let (view, cx) = cx.add_window_view(|_, _| {
+                let mut row = session_with_user("viewport-jump", "最初の発言");
+                row.turns[0].items.extend((1..count).map(|i| TurnItem::AssistantMessage {
+                    text: if i < count / 2 {
+                        format!("発言 {i}\n\n{}", "長い返答\n\n".repeat(4))
+                    } else {
+                        format!("発言 {i}")
+                    },
+                }));
+                let mut root = RootView::with_sessions(vec![row]);
+                root.list.select(0);
+                root.focus = Focus::Composer;
+                root
+            });
+            cx.simulate_resize(size(px(960.), px(560.)));
+            let draw = |cx: &mut gpui::VisualTestContext| cx.update(crate::ui_diagnostics::draw_for_bounds);
+            draw(cx);
+            let position = cx.debug_bounds("detail").unwrap().center();
+            cx.simulate_event(gpui::ScrollWheelEvent {
+                position,
+                delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(750.))),
+                ..Default::default()
+            });
+            draw(cx);
+            let top_row = |cx: &mut gpui::VisualTestContext| view.read_with(cx, |root, _| {
+                if count > 32 {
+                    root.detail_list.logical_scroll_top().item_ix - 1
+                } else {
+                    root.detail_row_tops.iter().rposition(|&y| y <= -root.detail_scroll.offset().y).unwrap()
+                }
+            });
+            let assert_target = |cx: &mut gpui::VisualTestContext, target| {
+                draw(cx);
+                draw(cx);
+                view.read_with(cx, |root, _| {
+                    assert_eq!(root.message_jump.as_ref().unwrap().target, session_list::TranscriptRow::Item(0, target));
+                });
+            };
+            let top = top_row(cx);
+            assert!((2..count - 2).contains(&top), "{count} rows, viewport starts at {top}");
+            cx.simulate_keystrokes("alt-up");
+            assert_target(cx, top - 1);
+            cx.simulate_click(position, gpui::Modifiers::default());
+            draw(cx);
+            assert!(view.read_with(cx, |root, _| root.message_jump.is_none()));
+            let top = top_row(cx);
+            cx.simulate_keystrokes("alt-down");
+            assert_target(cx, top + 1);
+        }
+    }
+
+    #[gpui::test]
+    fn detail_message_jump_resumes_tail_following_and_tracks_the_pending_echo(cx: &mut gpui::TestAppContext) {
+        use session_list::TranscriptRow;
+        for count in [20, 48] {
+            let (view, cx) = cx.add_window_view(|_, _| {
+                let mut row = session_with_user("follow-jump", "最初の発言");
+                row.turns[0].items.extend((1..count).map(|i| TurnItem::AssistantMessage {
+                    text: format!("発言 {i}"),
+                }));
+                let mut root = RootView::with_sessions(vec![row]);
+                root.list.select(0);
+                root.focus = Focus::Composer;
+                root
+            });
+            cx.simulate_resize(size(px(960.), px(560.)));
+            let draw = |cx: &mut gpui::VisualTestContext| cx.update(crate::ui_diagnostics::draw_for_bounds);
+            let append = |cx: &mut gpui::VisualTestContext, item| {
+                view.update(cx, |root, cx| {
+                    root.list.selected_session_mut().unwrap().turns[0].items.push(item);
+                    cx.notify();
+                });
+                draw(cx);
+            };
+            let assert_tail = |cx: &mut gpui::VisualTestContext| view.read_with(cx, |root, _| {
+                if count > 32 {
+                    assert_eq!(root.detail_list.logical_scroll_top().item_ix, root.detail_list.item_count());
+                } else {
+                    assert_eq!(root.detail_scroll.offset().y, -root.detail_scroll.max_offset().height);
+                }
+            });
+            let assert_target = |cx: &mut gpui::VisualTestContext, target| {
+                draw(cx);
+                draw(cx);
+                view.read_with(cx, |root, _| {
+                    assert_eq!(root.message_jump.as_ref().map(|jump| jump.target.clone()), target);
+                });
+            };
+            draw(cx);
+            for _ in 0..14 {
+                cx.simulate_keystrokes("alt-up");
+                draw(cx);
+            }
+            assert_target(cx, Some(TranscriptRow::Item(0, count - 14)));
+            assert!(cx.debug_bounds("transcript-latest").is_some());
+            let pending = view.update(cx, |root, cx| {
+                let key = root.displayed_key().unwrap();
+                let pending = root.show_pending_prompt(&key, "続き", &[], false).unwrap();
+                cx.notify();
+                pending
+            });
+            assert_target(cx, None);
+            assert_tail(cx);
+
+            cx.simulate_keystrokes("alt-up");
+            assert_target(cx, Some(TranscriptRow::Pending(pending)));
+            append(cx, TurnItem::UserMessage { text: "続き".into() });
+            assert_target(cx, Some(TranscriptRow::Item(0, count)));
+            assert_tail(cx);
+            append(cx, TurnItem::AssistantMessage { text: "次の返答".into() });
+            assert_tail(cx);
+            cx.simulate_keystrokes("alt-down");
+            assert_target(cx, Some(TranscriptRow::Item(0, count + 1)));
+            cx.simulate_keystrokes("alt-down");
+            assert_target(cx, None);
+            assert_tail(cx);
+            append(cx, TurnItem::AssistantMessage { text: "最新の返答".into() });
+            assert_target(cx, None);
+            assert_tail(cx);
+
+            cx.simulate_keystrokes("alt-up");
+            assert_target(cx, Some(TranscriptRow::Item(0, count + 2)));
+            append(cx, TurnItem::AssistantMessage { text: "新しい長い返答\n\n".repeat(30) });
+            assert_tail(cx);
+        }
     }
 
     fn transcript_rows_height(cx: &mut gpui::VisualTestContext) -> gpui::Pixels {
@@ -15474,7 +15924,7 @@ mod tests {
         assert!(cx.debug_bounds("work-log").is_none());
         view.read_with(cx, |root, _| {
             let session = root.list.selected_session().unwrap();
-            assert!(session_list::transcript_rows(session, true, None, None).iter().all(|row| {
+            assert!(session_list::transcript_rows(session, TranscriptDetail::Tools, None, None).iter().all(|row| {
                 matches!(row, session_list::TranscriptRow::Item(0, 0))
             }));
         });
@@ -18335,11 +18785,6 @@ mod tests {
 
             root.dispatch("thread.copyRef").unwrap();
             assert_eq!(root.last_copied.as_deref(), Some("codex/docs-1"));
-
-            root.dispatch("detail.cycleTools").unwrap();
-            assert!(root.expand_all_tools);
-            root.dispatch("detail.cycleTools").unwrap();
-            assert!(!root.expand_all_tools);
 
             root.list.select(1);
             root.composer.set_draft("続けて確認して");

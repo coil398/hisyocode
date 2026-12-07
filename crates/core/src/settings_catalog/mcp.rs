@@ -117,6 +117,13 @@ fn scoped_ui_field(id: &str, prefs: &UiPrefs) -> Option<(&'static str, Value, Ve
             json!(prefs.chat_width),
             choices(&[("standard", "標準"), ("wide", "広め"), ("full", "全幅")]),
         )),
+        "transcript-detail" => Some((
+            "select",
+            json!(prefs.transcript_detail),
+            crate::ui_prefs::TranscriptDetail::ALL.into_iter().map(|mode| {
+                Choice::new(json!(mode).as_str().unwrap(), mode.label())
+            }).collect(),
+        )),
         "reduced-motion" => Some((
             "select",
             json!(prefs.reduced_motion),
@@ -168,6 +175,7 @@ pub fn sync_mcp_ui_prefs(target: &mut UiPrefs, saved: &UiPrefs) -> bool {
     let previous = target.clone();
     target.text_size = saved.text_size;
     target.chat_width = saved.chat_width;
+    target.transcript_detail = saved.transcript_detail;
     target.body_font.clone_from(&saved.body_font);
     target.code_font.clone_from(&saved.code_font);
     target.reduced_motion = saved.reduced_motion;
@@ -206,6 +214,7 @@ fn patch_ui(id: &str, value: Value, prefs: &mut UiPrefs) -> Result<(), String> {
     match id {
         "text-size" => prefs.text_size = serde_json::from_value(value).map_err(|_| invalid)?,
         "chat-width" => prefs.chat_width = serde_json::from_value(value).map_err(|_| invalid)?,
+        "transcript-detail" => prefs.transcript_detail = serde_json::from_value(value).map_err(|_| invalid)?,
         "reduced-motion" => {
             prefs.reduced_motion = serde_json::from_value(value).map_err(|_| invalid)?
         }

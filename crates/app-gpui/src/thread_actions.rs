@@ -162,13 +162,12 @@ impl RootView {
             menu.primary.push(("thread.rollbackChoose", "前の発言を選んで戻す"));
             menu.primary.push(("thread.delete", "削除"));
         }
-        let tools_open = self.displayed_key().as_ref() == Some(key) && self.expand_all_tools;
         menu.other.extend([
             ("detail.cards", "詳細カードを出す"),
             ("thread.compact", "会話を圧縮する"),
             ("thread.export", "会話を書き出す"),
             ("thread.exportMessages", "発言だけ書き出す"),
-            ("detail.cycleTools", if tools_open { "ツールをすべて閉じる" } else { "ツールをすべて開く" }),
+            ("detail.cycleTools", "会話の表示段階を切り替える"),
         ]);
         if !key.0.starts_with('@') {
             menu.other.push(("thread.restart", "新しい会話を始める"));

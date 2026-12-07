@@ -2424,6 +2424,19 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                 )
                 .into_any_element()
         }
+        "transcript-detail" => {
+            use hisyocode_core::ui_prefs::TranscriptDetail;
+            let choices = ui::segment_control("settings-transcript-detail", theme);
+            choices.row(TranscriptDetail::ALL.map(|mode| {
+                let id = ("settings-transcript-detail", mode as u32);
+                choices.item(id, mode.label(), root.fill.prefs.transcript_detail == mode, true)
+                    .debug_selector(move || format!("settings-transcript-detail-{mode:?}"))
+                    .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
+                        root.last_error = root.set_transcript_detail(mode).err();
+                        cx.notify();
+                    }))
+            })).into_any_element()
+        }
         "chat-width" => {
             use hisyocode_core::ui_prefs::ChatWidth;
             let choices = ui::segment_control("settings-chat-width", theme);
@@ -4863,6 +4876,7 @@ mod tests {
                     "custom-theme",
                     "text-size",
                     "chat-width",
+                    "transcript-detail",
                     "body-font",
                     "code-font",
                     "reduced-motion",

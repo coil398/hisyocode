@@ -90,6 +90,7 @@ impl Page {
                         Row("custom-theme", "独自テーマ", ""),
                         Row("text-size", "文字の大きさ", ""),
                         Row("chat-width", "会話の幅", ""),
+                        Row("transcript-detail", "会話の表示段階", ""),
                         Row("body-font", "会話の本文の書体", ""),
                         Row("code-font", "会話のコードの書体", ""),
                         Row("reduced-motion", "アニメーションを減らす", ""),

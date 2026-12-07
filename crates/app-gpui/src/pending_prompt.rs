@@ -1,3 +1,4 @@
+use hisyocode_core::ui_prefs::TranscriptDetail;
 use std::path::PathBuf;
 
 use hisyocode_core::{
@@ -64,8 +65,13 @@ impl RootView {
                 item: TurnItem::UserMessage { text },
                 images: images.to_vec(),
             });
-        if selected && reveal {
-            self.reveal_pending_prompt = Some((key.clone(), id));
+        if selected {
+            if self.message_jump.is_some() {
+                self.follow_latest_message();
+            }
+            if reveal {
+                self.reveal_pending_prompt = Some((key.clone(), id));
+            }
         }
         Some(id)
     }
@@ -130,11 +136,11 @@ impl RootView {
                     let session = &self.list.sessions[index];
                     let mut rows = crate::session_list::transcript_rows(
                         session,
-                        false,
+                        TranscriptDetail::Replies,
                         None,
                         None,
                     );
-                    reconcile_prompts(session, prompts, &mut rows);
+                    reconcile_prompts(session, prompts, &mut rows, None);
                 }
             }
             !prompts.is_empty()
@@ -148,8 +154,10 @@ pub(super) fn reconcile_prompts(
     session: &Session,
     prompts: &mut Vec<PendingPrompt>,
     rows: &mut Vec<TranscriptRow>,
-) {
+    focused_prompt: Option<usize>,
+) -> Option<TranscriptRow> {
     let mut from = (0, 0);
+    let mut focused_echo = None;
     prompts.retain_mut(|prompt| {
         prompt.from = prompt.from.max(from);
         let TurnItem::UserMessage { text } = &prompt.item else { unreachable!("pending prompt item") };
@@ -211,6 +219,9 @@ pub(super) fn reconcile_prompts(
         if let Some((row_index, next, complete)) = user_echo.or(attachment_echo) {
             from = next;
             if complete {
+                if focused_prompt == Some(prompt.id) && matches!(rows[row_index], TranscriptRow::Item(..)) {
+                    focused_echo = Some(rows[row_index].clone());
+                }
                 return false;
             }
             rows[row_index] = TranscriptRow::Pending(prompt.id);
@@ -219,6 +230,7 @@ pub(super) fn reconcile_prompts(
         }
         true
     });
+    focused_echo
 }
 
 #[cfg(test)]
@@ -275,9 +287,9 @@ mod tests {
         let mut root = RootView::with_sessions(vec![before.clone()]);
         root.show_pending_prompt(&key, TEXT, &[], false).unwrap();
         let project = |session: &Session, root: &mut RootView| {
-            let mut rows = crate::session_list::transcript_rows(session, false, None, None);
+            let mut rows = crate::session_list::transcript_rows(session, TranscriptDetail::Replies, None, None);
             if let Some(prompts) = root.pending_prompts.get_mut(&key) {
-                reconcile_prompts(session, prompts, &mut rows);
+                reconcile_prompts(session, prompts, &mut rows, None);
             }
             rows
         };
@@ -396,8 +408,8 @@ mod tests {
         session.turns[0].user_message_sends.insert(3, send_id);
         session.turns[0].items.push(TurnItem::AssistantMessage { text: "answer".into() });
         let prompts = root.pending_prompts.get_mut(&key).unwrap();
-        let mut rows = crate::session_list::transcript_rows(&session, false, None, None);
-        reconcile_prompts(&session, prompts, &mut rows);
+        let mut rows = crate::session_list::transcript_rows(&session, TranscriptDetail::Replies, None, None);
+        reconcile_prompts(&session, prompts, &mut rows, None);
         assert!(prompts.is_empty());
         assert!(!rows.iter().any(|row| matches!(row, TranscriptRow::Pending(_))), "{rows:?}");
         let at = |item| rows.iter().position(|row| *row == TranscriptRow::Item(0, item)).unwrap();
@@ -422,8 +434,8 @@ mod tests {
         let prompts = root.pending_prompts.get_mut(&key).unwrap();
         let project = |session: &Session, prompts: &mut Vec<PendingPrompt>| {
             let mut rows =
-                crate::session_list::transcript_rows(session, false, None, None);
-            reconcile_prompts(session, prompts, &mut rows);
+                crate::session_list::transcript_rows(session, TranscriptDetail::Replies, None, None);
+            reconcile_prompts(session, prompts, &mut rows, None);
             rows
         };
         assert_eq!(

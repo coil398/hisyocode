@@ -156,6 +156,31 @@ pub enum TextSize {
     Large,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TranscriptDetail {
+    #[default]
+    Replies,
+    Thinking,
+    Tools,
+}
+
+impl TranscriptDetail {
+    pub const ALL: [Self; 3] = [Self::Replies, Self::Thinking, Self::Tools];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Replies => "返答中心",
+            Self::Thinking => "思考",
+            Self::Tools => "ツール詳細",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        Self::ALL[(self as usize + 1) % Self::ALL.len()]
+    }
+}
+
 /// 会話の幅。標準は既定の列幅、広めはその約 1.3 倍、全幅は窓いっぱい。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -324,6 +349,7 @@ pub struct UiPrefs {
     pub text_size: TextSize,
     #[serde(default)]
     pub chat_width: ChatWidth,
+    pub transcript_detail: TranscriptDetail,
     /// 会話の本文の書体。空は標準。
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub body_font: String,
@@ -421,6 +447,7 @@ impl Default for UiPrefs {
             notify: NotifyPrefs::default(),
             text_size: TextSize::default(),
             chat_width: ChatWidth::default(),
+            transcript_detail: TranscriptDetail::default(),
             body_font: String::new(),
             code_font: String::new(),
             reduced_motion: ReducedMotion::default(),
@@ -706,6 +733,23 @@ mod tests {
             prefs.text_size = text_size;
             save(&home, &prefs).unwrap();
             assert_eq!(load(&home), prefs);
+        }
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn transcript_detail_defaults_and_round_trips() {
+        let home = tmp();
+        fs::create_dir_all(path(&home).parent().unwrap()).unwrap();
+        fs::write(path(&home), "{}").unwrap();
+        let mut prefs = load(&home);
+        assert_eq!(prefs.transcript_detail, TranscriptDetail::Replies);
+        for (mode, value) in TranscriptDetail::ALL.into_iter().zip(["replies", "thinking", "tools"]) {
+            prefs.transcript_detail = mode;
+            save(&home, &prefs).unwrap();
+            assert_eq!(load(&home), prefs);
+            let saved: serde_json::Value = serde_json::from_slice(&fs::read(path(&home)).unwrap()).unwrap();
+            assert_eq!(saved["transcript_detail"], value);
         }
         fs::remove_dir_all(home).unwrap();
     }

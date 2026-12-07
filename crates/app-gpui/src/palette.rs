@@ -294,7 +294,12 @@ pub fn commands() -> &'static [(&'static str, &'static str)] {
         ("list.toggleGroup", "プロジェクトごとに並べる"),
         ("workspace.toggleGrouping", "ワークスペースでまとめる"),
         ("folder.remove", "フォルダを一覧から消す"),
-        ("detail.cycleTools", "ツールをまとめて開閉"),
+        ("detail.cycleTools", "会話の表示段階を切り替える"),
+        ("detail.modeReplies", "会話を返答中心にする"),
+        ("detail.modeThinking", "会話に思考も表示する"),
+        ("detail.modeTools", "会話にツール詳細も表示する"),
+        ("detail.prevMessage", "前の発言へ"),
+        ("detail.nextMessage", "次の発言へ"),
         ("thread.copyRef", "スレッド参照をコピー"),
         ("queue.hold", "キューを保留"),
         ("queue.resume", "キューを再開"),
@@ -614,7 +619,8 @@ fn command_item(id: &str, label: &str, group: &'static str, command: String) -> 
 const DEFAULT_GROUPS: &[(&str, &[&str])] = &[
     ("スレッド", &["thread.new", "settings.open", "palette.searchThreads", "thread.pin"]),
     ("会話", &["composer.send", "thread.interrupt", "find.open"]),
-    ("表示", &["list.toggleGroup", "workspace.toggleGrouping", "detail.cycleTools"]),
+    ("表示", &["list.toggleGroup", "workspace.toggleGrouping", "detail.cycleTools",
+        "detail.modeReplies", "detail.modeThinking", "detail.modeTools", "detail.prevMessage", "detail.nextMessage"]),
     ("接続", &["mcp.sharing", "remote.link", "remote.unlink"]),
     ("その他", &["terminal.toggle", "terminal.fullscreen", "terminal.split", "terminal.search", "diagnostics.export"]),
 ];

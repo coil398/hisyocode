@@ -78,6 +78,8 @@ pub fn default_bindings() -> &'static [Binding] {
         Binding { keys: "cmd-backspace", command: "approval.deny" },
         Binding { keys: "ctrl-up", command: "composer.recallPrevious" },
         Binding { keys: "ctrl-down", command: "composer.recallNext" },
+        Binding { keys: "alt-up", command: "detail.prevMessage" },
+        Binding { keys: "alt-down", command: "detail.nextMessage" },
         Binding { keys: "ctrl-1", command: "thread.goto1" },
         Binding { keys: "cmd-1", command: "thread.goto1" },
         Binding { keys: "ctrl-2", command: "thread.goto2" },

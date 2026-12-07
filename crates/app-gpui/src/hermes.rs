@@ -1247,7 +1247,9 @@ impl RootView {
                 "hermes.refresh",
                 theme,
             ))
-            .when(self.hermes.transcript().is_some(), |bar| bar.child(self.render_find_button(cx)))
+            .when(self.hermes.transcript().is_some(), |bar| {
+                bar.child(self.render_find_button(cx)).child(self.render_transcript_detail_button(theme, cx))
+            })
             .when(
                 self.hermes.can_interrupt()
                     && (self.progress_turn().is_some() || row.is_some_and(|row| row.running || row.waiting)),
