@@ -8,7 +8,11 @@ then marks the new composition.
 The macOS renderer allocates its path intermediate textures only while drawing a scene with paths,
 and releases them on path-free frames to avoid holding full-window render textures unnecessarily.
 
-Frame, scene, dispatch, text-layout, bounds-tree, and layout-engine storage releases oversized retained capacity
-after a frame uses substantially less memory; the element arena releases unused chunks after clear.
+Frame, scene, dispatch, and text-layout buffers and the bounds tree release oversized capacity
+when usage drops below the shrink threshold. The layout tree and element arena wait for 60
+consecutive clears at low usage. Layout bounds and computed-layout buffers can shrink on each clear.
+
+`Window::dispatch_scroll_wheel` sends synthetic wheel input through the normal event dispatcher
+for the scroll benchmark.
 
 Shaped and wrapped lines keep two decoration runs inline instead of thirty-two, so each shaped line is a few hundred bytes instead of about 3 KB.

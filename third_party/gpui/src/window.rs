@@ -3755,6 +3755,11 @@ impl Window {
             .unwrap_or_else(|| action.name().to_string())
     }
 
+    /// Dispatch a scroll wheel event as though it came from the platform.
+    pub fn dispatch_scroll_wheel(&mut self, event: crate::ScrollWheelEvent, cx: &mut App) {
+        self.dispatch_event(PlatformInput::ScrollWheel(event), cx);
+    }
+
     /// Dispatch a mouse or keyboard event on the window.
     #[profiling::function]
     pub fn dispatch_event(&mut self, event: PlatformInput, cx: &mut App) -> DispatchEventResult {

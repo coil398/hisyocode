@@ -6,8 +6,9 @@ use self::fixture::{IMAGES, LONG, LONG_EVENTS, LONG_TURNS, MEDIUM, SHORT};
 use super::{Focus, RootView, TurnSpinnerWindow};
 use crate::{session_list::TranscriptRow, transcript_image};
 use gpui::{
-    canvas, div, prelude::*, px, size, App, AsyncApp, BackgroundExecutor, Bounds, Context, Entity,
-    ListOffset, Render, Task, Window, WindowBounds, WindowOptions,
+    canvas, div, point, prelude::*, px, size, AnyWindowHandle, App, AsyncApp, BackgroundExecutor,
+    Bounds, Context, Entity, ListOffset, Render, ScrollDelta, ScrollWheelEvent, Task,
+    Window, WindowBounds, WindowOptions,
 };
 use hisyocode_core::{
     agent::{AgentEvent, DeltaStream, ItemKind, ThreadEvent, ThreadId, TurnOutcome},
@@ -218,6 +219,7 @@ pub(super) fn attach(shell: &Entity<TurnSpinnerWindow>, window: &Window, cx: &mu
         let mut driver = Driver {
             run,
             root,
+            window: window.window_handle(),
             frames,
             phase: None,
             last_seq: LONG_EVENTS,
@@ -284,6 +286,14 @@ struct Frames {
     watch: ScrollWatch,
     image_phase: bool,
     last_detail_rows: Option<usize>,
+    wheel: Option<WheelFrames>,
+}
+
+struct WheelFrames {
+    last_offset: ListOffset,
+    // Starts at the first input, then advances only when a changed position is painted.
+    last_frame: Instant,
+    intervals_ms: Vec<f64>,
 }
 
 #[derive(Default, Serialize)]
@@ -325,6 +335,17 @@ enum ScrollWatch {
 
 impl Frames {
     fn paint(&mut self, root: &RootView, images: transcript_image::ImageBenchStats) {
+        if let Some(wheel) = &mut self.wheel {
+            let offset = root.detail_list.logical_scroll_top();
+            if offset.item_ix != wheel.last_offset.item_ix
+                || offset.offset_in_item != wheel.last_offset.offset_in_item
+            {
+                let now = Instant::now();
+                wheel.intervals_ms.push(ms(now - wheel.last_frame));
+                wheel.last_frame = now;
+                wheel.last_offset = offset;
+            }
+        }
         self.total += 1;
         self.phase.drawn += 1;
         if self.listed_at.is_none()
@@ -586,6 +607,7 @@ impl Run {
 struct Driver {
     run: &'static Run,
     root: Entity<RootView>,
+    window: AnyWindowHandle,
     frames: Rc<RefCell<Frames>>,
     phase: Option<ActivePhase>,
     last_seq: u64,
@@ -759,6 +781,86 @@ impl Driver {
         })
         .await
         .ok_or_else(|| "スクロール後の描画がありませんでした".into())
+    }
+
+    async fn wheel_scroll(&mut self, cx: &mut AsyncApp, images: bool) -> Result<(), String> {
+        const INPUTS: u32 = 240;
+        const HZ: f64 = 60.;
+        const DELTA_PT: f32 = 40.;
+        let phase = if images {
+            "images_wheel"
+        } else {
+            "text_wheel"
+        };
+        let (position, last_offset) = self
+            .root
+            .read_with(cx, |root, _| {
+                let list = &root.detail_list;
+                (list.viewport_bounds().center(), list.logical_scroll_top())
+            })
+            .map_err(|err| err.to_string())?;
+        self.begin(phase, cx);
+        eprintln!("bench.wheel_start phase={phase} inputs={INPUTS} hz={HZ} delta_pt={DELTA_PT}");
+        let start = Instant::now();
+        self.frames.borrow_mut().wheel = Some(WheelFrames {
+            last_offset,
+            last_frame: start,
+            intervals_ms: Vec::with_capacity(INPUTS as usize),
+        });
+        let mut last_input = start;
+        let mut input_intervals = Vec::with_capacity(INPUTS as usize - 1);
+        for index in 0..INPUTS {
+            let due = start + Duration::from_secs_f64(f64::from(index) / HZ);
+            if let Some(wait) = due.checked_duration_since(Instant::now()) {
+                self.pause(cx, wait).await;
+            }
+            let now = Instant::now();
+            if index > 0 {
+                input_intervals.push(ms(now - last_input));
+            }
+            last_input = now;
+            let dy = if index % 120 < 60 { DELTA_PT } else { -DELTA_PT };
+            self.window
+                .update(cx, |_, window, cx| {
+                    window.dispatch_scroll_wheel(
+                        ScrollWheelEvent {
+                            position,
+                            delta: ScrollDelta::Pixels(point(px(0.), px(dy))),
+                            modifiers: Default::default(),
+                            touch_phase: Default::default(),
+                        },
+                        cx,
+                    );
+                    #[cfg(target_os = "macos")]
+                    mac::request_display(window);
+                })
+                .map_err(|err| err.to_string())?;
+        }
+        self.pause(cx, Duration::from_secs_f64(2. / HZ)).await;
+        let intervals = self.frames.borrow_mut().wheel.take().unwrap().intervals_ms;
+        if intervals.is_empty() {
+            return Err(format!(
+                "{phase} でホイール入力後の位置変化を確認できませんでした"
+            ));
+        }
+        let frame = latency(&intervals);
+        eprintln!(
+            "bench.wheel_done phase={phase} moving_frames={} p95_ms={} max_ms={}",
+            intervals.len(), frame["p95_ms"], frame["max_ms"],
+        );
+        self.end(
+            cx,
+            serde_json::json!({
+                "wheel_inputs": INPUTS,
+                "wheel_hz": HZ,
+                "wheel_delta_pt": DELTA_PT,
+                "moving_frames": intervals.len(),
+                "wheel_frame": frame,
+                "wheel_input_interval": latency(&input_intervals),
+            }),
+        )
+        .await;
+        Ok(())
     }
 
     async fn script(&mut self, cx: &mut AsyncApp) -> Result<(), String> {
@@ -1012,6 +1114,11 @@ impl Driver {
             scroll.frames.jump_frames_rows_changed
         );
         report.verdicts.push(verdict("画像の安定", pass, reason));
+        drop(report);
+
+        self.wheel_scroll(cx, true).await?;
+        self.select(cx, LONG).await?;
+        self.wheel_scroll(cx, false).await?;
         Ok(())
     }
 

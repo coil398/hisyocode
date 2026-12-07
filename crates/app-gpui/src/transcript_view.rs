@@ -161,9 +161,9 @@ impl<'a> MarkdownView<'a> {
         *next += 1;
         let theme = self.theme;
         let content = match block {
+            // The lines are stacked at the paragraph width. Block layout avoids
+            // the flex sizing passes that remeasure prose during scrolling.
             Block::Text { heading, lines } => div()
-                .flex()
-                .flex_col()
                 .min_w_0()
                 .when(*heading > 0, |block| {
                     block
