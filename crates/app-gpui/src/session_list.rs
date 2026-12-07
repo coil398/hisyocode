@@ -496,6 +496,7 @@ pub(crate) fn render_rows(
     message_focus: Option<&TranscriptRow>,
     message_scroll: Option<gpui::ScrollHandle>,
     approval_review_thread: Option<&str>,
+    previews: &crate::root::conversation_preview_view::Surface<'_>,
     cx: &mut Context<crate::root::RootView>,
 ) -> gpui::Div {
     let theme = crate::theme::Theme::current();
@@ -538,7 +539,7 @@ pub(crate) fn render_rows(
                 append_turn_item(row, turn.index, index, item, attachments.as_deref().unwrap_or_default(),
                     theme, find_hit == Some(key), find_query, expanded, interrupted_message_index(turn) == Some(index),
                     session, &markdown, document.as_deref(), false, turn.status.is_active(),
-                    auto_resume.filter(|_| *turn_index + 1 == session.turns.len()), lang, approval_review_thread, cx)
+                    auto_resume.filter(|_| *turn_index + 1 == session.turns.len()), lang, approval_review_thread, previews, cx)
             }
             TranscriptRow::Pending(id) => {
                 let prompt = pending.iter().find(|prompt| prompt.id == *id).expect("pending transcript row");
@@ -552,7 +553,7 @@ pub(crate) fn render_rows(
                     }).collect());
                 div().debug_selector(|| "pending-user-message".into()).child(append_turn_item(
                     div(), u32::MAX, *id, &prompt.item, &attachments, theme, false, None,
-                    expanded, false, session, &markdown, document.as_deref(), true, false, None, lang, None, cx,
+                    expanded, false, session, &markdown, document.as_deref(), true, false, None, lang, None, previews, cx,
                 ))
             }
             TranscriptRow::Attachments { turn, range } => {
@@ -750,6 +751,7 @@ fn append_turn_item<E: ParentElement>(
     auto_resume: Option<(&AutoResume, u64)>,
     lang: hisyocode_core::ui_prefs::UiLanguage,
     approval_review_thread: Option<&str>,
+    previews: &crate::root::conversation_preview_view::Surface<'_>,
     cx: &mut Context<crate::root::RootView>,
 ) -> E {
     match item {
@@ -779,6 +781,11 @@ fn append_turn_item<E: ParentElement>(
             let plain = message.map_or_else(|| source.clone(), |m| m.document.plain.clone());
             let selection = markdown.selection(key, plain, source, cx);
             let rendered = message.map_or_else(div, |m| markdown.render(&m.document, key, short, &selection, cx));
+            let rendered = rendered.when_some(message.filter(|m| !mine && !m.previews.is_empty()), |body, m| {
+                div().w_full().min_w_0().flex().flex_col().gap(crate::theme::SP_2)
+                    .child(previews.cards(key, &m.previews, lang, theme, cx))
+                    .child(body)
+            });
             let content = if attachments.is_empty() {
                 rendered
             } else {
@@ -907,6 +914,7 @@ fn append_turn_item<E: ParentElement>(
                 .when(open && !message.is_empty(), |row| row.child(
                     crate::ui::error_banner_details(message.clone(), theme))))
         }
+        TurnItem::OutputPreviews { previews: tool } => body.child(previews.cards((turn, item_index), tool, lang, theme, cx)),
         TurnItem::OutputImages { images, .. } => body.child(markdown.images(images, &format!("output-{turn}-{item_index}"))),
         other => match item_text(other) {
             Some(text) => body.child(mark_hit(
@@ -1857,7 +1865,7 @@ pub fn item_text(item: &TurnItem) -> Option<String> {
         TurnItem::McpCall { server, tool } => Some(format!("{server} / {tool}")),
         TurnItem::OtherTool { name } => Some(name.clone()),
         TurnItem::Subagent { .. } | TurnItem::ProviderSubagent(_) | TurnItem::Attachment { .. }
-        | TurnItem::Hook(_) | TurnItem::HookContext(_) | TurnItem::OutputImages { .. } => None,
+        | TurnItem::Hook(_) | TurnItem::HookContext(_) | TurnItem::OutputImages { .. } | TurnItem::OutputPreviews { .. } => None,
     }
 }
 

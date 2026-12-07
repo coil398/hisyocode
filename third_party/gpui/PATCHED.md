@@ -18,3 +18,6 @@ for the scroll benchmark.
 Shaped and wrapped lines keep two decoration runs inline instead of thirty-two, so each shaped line is a few hundred bytes instead of about 3 KB.
 
 `TextSystem::layout_line` resolves the font of every run and only merges adjacent runs that share both the font and the decoration, so a monospace span keeps its font on a single shaped line.
+
+`Image::to_image_data` converts SVG raster output from premultiplied RGBA to
+straight-alpha BGRA before creating a render image.

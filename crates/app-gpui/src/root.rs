@@ -48,6 +48,8 @@ mod pending_prompt;
 pub(crate) use pending_prompt::PendingPrompt;
 #[path = "thread_drafts.rs"]
 mod thread_drafts;
+#[path = "conversation_preview_view.rs"]
+pub(crate) mod conversation_preview_view;
 
 struct DiffCommentBatch {
     cwd: std::path::PathBuf,
@@ -850,6 +852,9 @@ pub struct RootView {
     pub find: FindBar,
     pub list_mode: ListMode,
     message_jump: Option<MessageJump>,
+    conversation_preview: Option<conversation_preview_view::Panel>,
+    conversation_preview_version: u64,
+    conversation_preview_images_to_drop: Vec<Arc<gpui::RenderImage>>,
     pub(crate) markdown_cache: std::cell::RefCell<crate::transcript_cache::MarkdownCache>,
     pub queue: QueueStore,
     started_at_ms: u64,
@@ -1317,6 +1322,9 @@ impl RootView {
             find: FindBar::default(),
             list_mode: ListMode::Status,
             message_jump: None,
+            conversation_preview: None,
+            conversation_preview_version: 0,
+            conversation_preview_images_to_drop: Vec::new(),
             markdown_cache: Default::default(),
             queue: QueueStore::default(),
             started_at_ms: unread::now_ms(),
@@ -3124,6 +3132,7 @@ impl RootView {
             self.reset_child_controls_input();
             self.close_diff_discard();
             self.selection_revision += 1;
+            self.close_conversation_preview();
             self.refresh.live_select = None;
             self.dismiss_selection_notices();
         }
@@ -5123,6 +5132,7 @@ impl RootView {
             self.reset_child_controls_input();
             self.close_diff_discard();
             self.selection_revision += 1;
+            self.close_conversation_preview();
             self.refresh.live_select = None;
             self.dismiss_selection_notices();
         }
@@ -9710,12 +9720,15 @@ impl RootView {
         let pending = local.then(|| self.pending_prompts.get(&key))
             .flatten().map_or(&[][..], Vec::as_slice);
         let auto_resume = self.auto_resume_banner(&key, session).map(|entry| (entry, self.sidebar.now_ms));
+        let previews = conversation_preview_view::Surface {
+            thread: &key, revision: self.selection_revision, panel: self.conversation_preview.as_ref(),
+        };
         let content = session_list::render_rows(
             session, self.fill.prefs.language, rows, local, self.fill.prefs.transcript_detail, hit, query,
             &self.expanded_tools, &self.expanded_reasoning, &self.markdown_cache, pending, self.visible_live_durations(),
             self.transcript_plan(session), Some((&self.transcript_entrances, self.detail_list_key.is_some())), find_scroll, auto_resume, self.provider_switch_transcript().map(|(_, attributions)| attributions),
             self.message_jump.as_ref().filter(|jump| jump.thread == key).map(|jump| &jump.target),
-            message_scroll, self.approval_review_thread(), cx,
+            message_scroll, self.approval_review_thread(), &previews, cx,
         );
         if self.detail_list_key.is_some() {
             return content.into_any_element();
@@ -9764,6 +9777,7 @@ impl RootView {
                         0u8.hash(&mut hasher);
                         (hit == Some(key)).hash(&mut hasher);
                         finding.hash(&mut hasher);
+                        self.conversation_preview.as_ref().and_then(|panel| panel.stamp(key)).hash(&mut hasher);
                         self.expanded_tools.contains(&key).hash(&mut hasher);
                         if let Some(attribution) = attributions.and_then(|turns| turns.get(*turn_index))
                             .filter(|_| session_list::first_assistant_message(turn, *item_index))
@@ -9784,6 +9798,9 @@ impl RootView {
                                     cache.row_versions(&thread_key, key),
                                 )
                                     .hash(&mut hasher);
+                            }
+                            TurnItem::OutputPreviews { previews } => {
+                                conversation_preview_view::hash_card_layout(previews, &mut hasher);
                             }
                             TurnItem::ApprovalReview(review) => {
                                 (review.id.as_str(), review.decision, review.reason.as_deref(), review.can_retry(),
@@ -12388,6 +12405,7 @@ impl Render for RootView {
         #[cfg(any(target_os = "macos", test))]
         crate::app_menu::apply_language(self.fill.prefs.language, cx);
         self.sync_provider_switch(Some(cx));
+        self.release_conversation_preview_images(window);
         if self.rollback_dialog_thread.as_ref().is_some_and(|key| self.displayed_key().as_ref() != Some(key)) {
             self.close_rollback_dialog();
         }

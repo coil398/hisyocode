@@ -37,6 +37,20 @@ pub fn ui_label(lang: UiLanguage, ja: &'static str) -> &'static str {
         return ja;
     }
     match ja {
+        "プレビューを開く" => "Open preview",
+        "プレビューを閉じる" => "Close preview",
+        "プレビューに戻る" => "Back to preview",
+        "ソースを見る" => "View source",
+        "プレビューを表示できませんでした" => "Could not display the preview",
+        "プレビューを読み込み中" => "Loading preview",
+        "チャート" => "Chart",
+        "取得の依頼を確認" => "Review request to fetch",
+        "MCP UI の内容はまだありません" => "MCP UI content is not available yet",
+        "MCP UI で選んだ内容" => "Selection from MCP UI",
+        "この MCP UI リソースの内容を取得してください。" => "Fetch the contents of this MCP UI resource.",
+        "下書きに追加" => "Add to draft",
+        "下書きに追加しました" => "Added to draft",
+        "下書きに追加できませんでした" => "Could not add to draft",
         "横に並べて開く" => "Open side by side",
         "会話を横に並べて見る" => "View conversations side by side",
         "別ウィンドウで開く" => "Open in a separate window",

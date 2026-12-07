@@ -1364,7 +1364,11 @@ fn map_item(params: &Value, phase: ItemPhase) -> Mapped {
         exit_code,
         outcome,
     };
-    if !images.is_empty() {
+    let preview = (phase == ItemPhase::Completed && matches!(typ, "mcpToolCall" | "dynamicToolCall"))
+        .then(|| crate::conversation_preview::tool_event(
+            params["turnId"].as_str().unwrap_or(""), item["id"].as_str().unwrap_or(""), item,
+        )).flatten();
+    let mapped = if !images.is_empty() {
         let image = AgentEvent::OutputImages {
             turn_id: params["turnId"].as_str().unwrap_or("").into(),
             item_id: item["id"].as_str().unwrap_or("").into(),
@@ -1393,6 +1397,14 @@ fn map_item(params: &Value, phase: ItemPhase) -> Mapped {
         Mapped::Events(vec![event, AgentEvent::ContextCompacted { context: None }])
     } else {
         Mapped::Event(event)
+    };
+    match (mapped, preview) {
+        (Mapped::Event(event), Some(preview)) => Mapped::Events(vec![event, preview]),
+        (Mapped::Events(mut events), Some(preview)) => {
+            events.push(preview);
+            Mapped::Events(events)
+        }
+        (mapped, _) => mapped,
     }
 }
 
@@ -2050,6 +2062,20 @@ mod tests {
 
     fn ignored(method: &str, params: Value) -> bool {
         matches!(map_notification(method, &params), Mapped::Ignore)
+    }
+
+    #[test]
+    fn command_output_does_not_emit_preview_events() {
+        let Mapped::Events(events) = map_notification("item/completed", &json!({
+            "turnId":"turn",
+            "item":{
+                "id":"command","type":"commandExecution","status":"completed","command":"cat README.md",
+                "aggregatedOutput":"```html\n<h1>README</h1>\n```"
+            }
+        })) else {
+            panic!("expected command and output events");
+        };
+        assert!(events.iter().all(|event| !matches!(event, AgentEvent::OutputPreviews { .. })));
     }
 
     #[test]

@@ -423,6 +423,11 @@ pub fn compact_button(
         .child(theme::single_line(label).text_size(TEXT_XS))
 }
 
+pub(crate) fn preview_chart_bar(fraction: f32, theme: Theme) -> Div {
+    div().w_full().h(theme::SP_2).rounded(R_SM).bg(theme.chip_bg(false))
+        .child(div().w(gpui::relative(fraction)).h_full().rounded(R_SM).bg(rgb(theme.accent)))
+}
+
 pub(crate) const PAIRING_QR_SIDE: f32 = 205.;
 
 pub(crate) fn pairing_qr(qr: &crate::qr::Qr) -> impl IntoElement {
@@ -513,6 +518,15 @@ pub fn popover_surface(theme: Theme) -> Div {
         .bg(rgb(theme.card))
         .text_color(rgb(theme.fg[0]))
         .occlude())
+}
+
+pub(crate) fn preview_card_surface(theme: Theme) -> Div {
+    div()
+        .rounded(R_LG)
+        .border_1()
+        .border_color(rgb(theme.line))
+        .bg(rgb(theme.card))
+        .text_color(rgb(theme.fg[0]))
 }
 
 /// 会話上のフロートに使う半透明の面。

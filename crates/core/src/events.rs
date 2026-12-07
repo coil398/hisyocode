@@ -259,6 +259,11 @@ fn cap_event(event: &AgentEvent) -> AgentEvent {
             stream,
             text: bound(&text, ITEM_TEXT_MAX_BYTES),
         },
+        AgentEvent::OutputPreviews { turn_id, item_id, mut previews } => {
+            previews.truncate(crate::conversation_preview::MAX_PREVIEWS);
+            previews.retain(crate::conversation_preview::Preview::valid);
+            AgentEvent::OutputPreviews { turn_id, item_id, previews }
+        }
         AgentEvent::Title { title } => AgentEvent::Title {
             title: bound(&title, ITEM_TEXT_MAX_BYTES),
         },

@@ -22,6 +22,7 @@ pub(crate) struct Message {
     pub source: Arc<str>,
     pub document: Document,
     pub short: bool,
+    pub previews: Vec<hisyocode_core::conversation_preview::Preview>,
     pub system_note: Option<(String, String)>,
 }
 
@@ -347,6 +348,7 @@ pub(crate) fn plain_preview(text: &str) -> Option<Message> {
             blocks: vec![transcript_markdown::Block::Text { heading: 0, lines: vec![Arc::new(line)] }],
         },
         short: true,
+        previews: Vec::new(),
         system_note: None,
     })
 }
@@ -370,7 +372,10 @@ fn prepare_message(source: Arc<str>, claude_user: bool) -> Arc<Message> {
             .map_or_else(|| label.to_owned(), |line| format!("{label} · {}", decode_message_entities(line)));
         (summary, decode_message_entities(&source).into_owned())
     });
-    Arc::new(Message { source, document, short, system_note })
+    let previews = if claude_user { Vec::new() } else {
+        hisyocode_core::conversation_preview::from_text(&source)
+    };
+    Arc::new(Message { source, document, short, system_note, previews })
 }
 
 #[cfg(test)]

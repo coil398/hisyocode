@@ -129,6 +129,7 @@ pub mod usage_history;
 pub mod defaults;
 pub mod context_chips;
 pub mod conversation_image;
+pub mod conversation_preview;
 pub mod mode_filter;
 pub mod plan_card;
 pub mod plan_doc;

@@ -1607,6 +1607,11 @@ fn emit_tool(turn_id: String, update: &Value, started: bool, events: &Sender<Age
     if images.is_empty() {
         images = crate::conversation_image::content_images(&update["rawOutput"]["content"]);
     }
+    if phase == ItemPhase::Completed {
+        if let Some(event) = crate::conversation_preview::tool_event(&turn_id, &item_id, update) {
+            let _ = events.send(event);
+        }
+    }
     if !images.is_empty() {
         let _ = events.send(AgentEvent::OutputImages { turn_id, item_id, images, tool: true });
     }
@@ -1966,6 +1971,31 @@ mod tests {
     use std::sync::mpsc;
     #[cfg(unix)]
     use std::time::Duration;
+
+    #[test]
+    fn tool_update_reads_mcp_ui_from_content_and_raw_output() {
+        let resource = json!({"type":"resource","resource":{
+            "uri":"ui://server/panel","mimeType":"text/html;profile=mcp-app","text":"<p>Panel</p>"
+        }});
+        let content = json!([{"type":"content","content":resource}]);
+        let raw = json!({"content":[resource]});
+        for (content, raw_output) in [
+            (content.clone(), json!({})),
+            (json!([]), raw.clone()),
+            (content, raw),
+        ] {
+            let events = map_session_update_for_test(&json!({
+                "sessionId":"session",
+                "update":{
+                    "sessionUpdate":"tool_call_update","toolCallId":"call-1","status":"completed",
+                    "rawOutput":raw_output,"content":content
+                }
+            }));
+            assert!(matches!(events.as_slice(), [
+                AgentEvent::Item { .. }, AgentEvent::OutputPreviews { previews, .. }
+            ] if previews.len() == 1 && previews[0].source == "<p>Panel</p>"));
+        }
+    }
 
     #[test]
     fn available_commands_keep_descriptions_and_match_the_acp_session() {

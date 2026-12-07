@@ -2175,6 +2175,9 @@ fn map_user_tool_result(value: &Value, state: &Arc<Mutex<LiveState>>) -> Mapped 
             exit_code: None,
             outcome: failed.then_some(super::ItemOutcome::Failed),
         });
+        if let Some(preview) = crate::conversation_preview::tool_event(&turn_id, &item_id, &block["content"]) {
+            events.push(preview);
+        }
         let images = crate::conversation_image::content_images(&block["content"]);
         if !images.is_empty() {
             events.push(AgentEvent::OutputImages {

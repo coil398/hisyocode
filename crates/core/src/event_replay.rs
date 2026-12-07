@@ -694,7 +694,8 @@ impl ReplayState {
                 self.hook_target(turn_id, event),
             AgentEvent::AutoCompactionStarted { .. } | AgentEvent::CacheCompactionStarted => last(),
             AgentEvent::Item { turn_id, .. } | AgentEvent::Delta { turn_id, .. }
-            | AgentEvent::ApprovalReview { turn_id, .. } | AgentEvent::OutputImages { turn_id, .. } => {
+            | AgentEvent::ApprovalReview { turn_id, .. } | AgentEvent::OutputImages { turn_id, .. }
+            | AgentEvent::OutputPreviews { turn_id, .. } => {
                 let id = output_turn_id(turn_id, self.native.as_deref(), self.last_started.as_deref());
                 self.turn_index.get(id).copied().or_else(|| {
                     unmapped_output_turn(&self.session.turns, self.hook_preamble.as_ref(), id,
@@ -1005,6 +1006,25 @@ impl ReplayState {
                     if source.is_some() {
                         record(pos, Change::Item { slot, part, prefix: prefix.map(Box::from) });
                     }
+                }
+            }
+            AgentEvent::OutputPreviews { turn_id, item_id, previews } => {
+                let turn_id = output_turn_id(turn_id, native.as_deref(), last_started.as_deref());
+                let pos = ensure_output_turn(turns, turn_index, hook_preamble, turn_id, ev, is_claude);
+                if is_claude && last_started.is_none() {
+                    *legacy_claude_turn = Some(pos);
+                }
+                let key = format!("preview:{item_id}");
+                let turn = &mut turns[pos];
+                let previews: Vec<_> = previews.iter().take(crate::conversation_preview::MAX_PREVIEWS)
+                    .filter(|preview| preview.valid()).cloned().collect();
+                let duplicate = items.get(&key).filter(|&&(p, _)| p == pos)
+                    .and_then(|&(_, slot)| turn.items.get(slot))
+                    .is_some_and(|item| matches!(item, TurnItem::OutputPreviews { previews: prior } if *prior == previews));
+                if !previews.is_empty() && !duplicate {
+                    items.insert(key, (pos, turn.items.len()));
+                    push_event_item(turn, ev, TurnItem::OutputPreviews { previews });
+                    record(pos, Change::Push);
                 }
             }
             AgentEvent::OutputImages { turn_id, item_id, images, tool } => {
@@ -1481,6 +1501,7 @@ fn pushed_item(ev: &ThreadEvent) -> Option<TurnItem> {
             id: id.clone(), title: title.clone(), status: *status, summary: summary.clone(),
             started_at: (*status == Status::Running).then_some(ev.at_ms), updated_at: ev.at_ms,
         }),
+        AgentEvent::OutputPreviews { previews, .. } => TurnItem::OutputPreviews { previews: previews.clone() },
         AgentEvent::OutputImages { images, tool, .. } => TurnItem::OutputImages { images: images.clone(), tool: *tool },
         AgentEvent::Attachment { path } => TurnItem::Attachment { path: path.clone() },
         AgentEvent::Approval { request } => TurnItem::OtherTool { name: format!("承認 {}", approval_label(request)) },
@@ -1788,6 +1809,12 @@ pub fn fork_history(base: &Path, session: &Session) -> Result<Vec<ThreadEvent>, 
         });
         push(AgentEvent::TurnStarted { turn_id: turn_id.clone() });
         for (index, item) in turn.items.iter().enumerate() {
+            if let TurnItem::OutputPreviews { previews } = item {
+                push(AgentEvent::OutputPreviews {
+                    turn_id: turn_id.clone(), item_id: format!("{turn_id}-{index}"), previews: previews.clone(),
+                });
+                continue;
+            }
             if let TurnItem::OutputImages { images, tool } = item {
                 push(AgentEvent::OutputImages {
                     turn_id: turn_id.clone(), item_id: format!("{turn_id}-{index}"), images: images.clone(), tool: *tool,

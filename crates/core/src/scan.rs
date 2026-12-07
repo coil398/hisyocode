@@ -5276,6 +5276,7 @@ struct CodexBuild {
     commands: HashMap<String, usize>,
     pending: Vec<PendingPatch>,
     image_calls: std::collections::HashSet<String>,
+    preview_calls: std::collections::HashSet<String>,
 }
 
 struct PendingPatch {
@@ -5311,7 +5312,11 @@ impl CodexBuild {
     fn note_event(&mut self, payload: &Value, at: u64) {
         let kind = payload.get("type").and_then(|x| x.as_str()).unwrap_or("");
         match kind {
-            "view_image_tool_call" | "image_generation_end" | "mcp_tool_call_end" => self.note_images(payload, at),
+            "view_image_tool_call" | "image_generation_end" => self.note_images(payload, at),
+            "mcp_tool_call_end" => {
+                self.note_images(payload, at);
+                self.note_previews(payload, at);
+            },
             "task_started" => {
                 self.trace.markers.push(CodexMarker {
                     at,
@@ -5380,7 +5385,24 @@ impl CodexBuild {
             "function_call" if name == "shell" || name == "exec_command" => self.note_shell(payload, at),
             "function_call" if name == "update_plan" => self.note_plan(payload, at),
             "function_call" | "custom_tool_call" if name == "apply_patch" => self.note_apply_patch(payload, at),
-            _ => self.note_images(payload, at),
+            _ => {
+                self.note_images(payload, at);
+                if matches!(kind, "function_call_output" | "custom_tool_call_output")
+                    && self.command_index(&call_id_of(payload)).is_none()
+                {
+                    self.note_previews(payload, at);
+                }
+            },
+        }
+    }
+
+    fn note_previews(&mut self, item: &Value, at: u64) {
+        let previews = crate::conversation_preview::from_tool(item);
+        let call_id = item["call_id"].as_str().or(item["id"].as_str());
+        if !previews.is_empty()
+            && call_id.is_none_or(|id| id.is_empty() || self.preview_calls.insert(id.into()))
+        {
+            self.trace.extras.push((at, TurnItem::OutputPreviews { previews }));
         }
     }
 
@@ -5727,6 +5749,10 @@ impl ClaudeBuild {
             for block in blocks {
                 self.note_bash_result(block, exit);
                 if block["type"] == "tool_result" {
+                    let previews = crate::conversation_preview::from_tool(&block["content"]);
+                    if !previews.is_empty() {
+                        self.push_item(block, at, TurnItem::OutputPreviews { previews });
+                    }
                     let images = crate::conversation_image::content_images(&block["content"]);
                     if !images.is_empty() {
                         self.push_item(block, at, TurnItem::OutputImages { images, tool: true });
@@ -8721,6 +8747,31 @@ mod tests {
         assert!(s.turns.iter().any(|t| t.role == "assistant" && t.text.contains("クリック")));
         assert!(!s.turns.iter().any(|t| t.text.contains("You are Grok")));
         assert_eq!(s.session_id, "abc-1");
+    }
+
+    #[test]
+    fn codex_shell_results_do_not_add_preview_cards_to_history() {
+        let mut scan = CodexBuild::default();
+        scan.note_item(&serde_json::json!({
+            "type":"function_call","name":"exec_command","call_id":"shell",
+            "arguments":{"cmd":"cat README.md"},
+        }), 1);
+        scan.note_item(&serde_json::json!({
+            "type":"function_call_output","call_id":"shell","output":"ui://server/panel",
+        }), 2);
+        scan.note_item(&serde_json::json!({
+            "type":"custom_tool_call_output","call_id":"other",
+            "output":[{"type":"text","text":"```html\n<h1>README</h1>\n```"}],
+        }), 3);
+        assert!(matches!(&scan.trace.extras[..], [(1, TurnItem::Command { command, .. })]
+            if command == "cat README.md"));
+        scan.note_event(&serde_json::json!({
+            "type":"mcp_tool_call_end","call_id":"mcp","result":{"content":[{
+                "type":"resource","resource":{"mimeType":"text/html","text":"<p>Panel</p>"}
+            }]},
+        }), 4);
+        assert!(matches!(&scan.trace.extras[..], [_, (4, TurnItem::OutputPreviews { previews })]
+            if previews.len() == 1 && previews[0].source == "<p>Panel</p>"));
     }
 
     #[test]

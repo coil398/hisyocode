@@ -501,6 +501,11 @@ pub enum AgentEvent {
         summary: String,
         started: bool,
     },
+    OutputPreviews {
+        turn_id: String,
+        item_id: String,
+        previews: Vec<crate::conversation_preview::Preview>,
+    },
     OutputImages {
         turn_id: String,
         item_id: String,

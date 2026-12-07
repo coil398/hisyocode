@@ -1824,6 +1824,7 @@ fn turn(
                 };
                 ("assistant", text, None)
             }
+            TurnItem::OutputPreviews { .. } => return None,
             TurnItem::OutputImages { images: output, tool } => {
                 if !web { return None; }
                 images = output.iter().cloned().map(&register).collect();

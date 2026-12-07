@@ -687,7 +687,7 @@ fn child_preview(turn: &Turn) -> Option<TurnItem> {
     let item = turn.items.iter().rev().find(|item| {
         !matches!(
             item,
-            TurnItem::OutputImages { .. } | TurnItem::Attachment { .. } | TurnItem::ProviderSubagent(_) | TurnItem::Subagent { .. }
+            TurnItem::OutputPreviews { .. } | TurnItem::OutputImages { .. } | TurnItem::Attachment { .. } | TurnItem::ProviderSubagent(_) | TurnItem::Subagent { .. }
                 | TurnItem::Hook(_) | TurnItem::HookContext(_) | TurnItem::ApprovalReview(_)
         )
     })?;
