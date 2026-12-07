@@ -548,14 +548,14 @@ impl RootView {
         if selected.key() == primary.key() {
             self.selected_repos.remove(&key);
         } else {
-            self.selected_repos.insert(key, selected.clone());
+            self.selected_repos.insert(key, selected.key());
         }
     }
 
     pub(super) fn project_target(&self) -> Result<ProjectTarget, String> {
         let primary = self.primary_project_target()?;
         if let Some(selected) = self.selected_repos.get(&self.repo_selection_key(&primary)) {
-            if let Some(candidate) = self.project_repo_candidates(&primary).into_iter().find(|candidate| candidate.key() == selected.key()) {
+            if let Some(candidate) = self.project_repo_candidates(&primary).into_iter().find(|candidate| candidate.key() == *selected) {
                 return Ok(candidate);
             }
         }
@@ -3263,6 +3263,7 @@ esac
         for id in ["first", "second"] {
             root.remotes.push(crate::remote::RemotePanel::new(hisyocode_core::links::Remote {
                 id: id.into(), name: id.into(), origin: "http://127.0.0.1:1".into(), token: String::new(),
+                routes: Vec::new(),
             }));
         }
         root.new_thread.open = true;

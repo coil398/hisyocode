@@ -618,6 +618,7 @@ mod tests {
             root.term_base = Some(home.path().into());
             root.set_remotes(vec![hisyocode_core::links::Remote {
                 id: "peer".into(), name: "Peer".into(), origin, token: String::new(),
+                routes: Vec::new(),
             }]);
             let id = ThreadId("h-plan".into());
             let key = root.remotes[0].key(&id);

@@ -1858,6 +1858,7 @@ mod tests {
             let mut root = RootView::with_sessions(Vec::new());
             root.set_remotes(vec![Remote {
                 id: id.clone(), name: "remote".into(), token, origin: format!("http://{}", server.local_addr()),
+                routes: Vec::new(),
             }]);
             root.new_thread.open = true;
             root.new_thread.remote = Some(id.clone());

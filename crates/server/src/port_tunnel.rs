@@ -25,23 +25,40 @@ pub fn connect_client<S: Read + Write>(
     token: &str,
     thread: &str,
     port: u16,
+    signed: bool,
 ) -> Result<WebSocket<S>, String> {
-    let mut req = format!("ws://{authority}{PATH}")
+    let mut url = format!("ws://{authority}{PATH}");
+    if signed {
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("thread", thread)
+            .append_pair("port", &port.to_string())
+            .finish();
+        url.push('?');
+        url.push_str(&query);
+    }
+    let mut req = url
         .into_client_request()
         .map_err(|error| error.to_string())?;
+    let authorization = crate::link_identity::upgrade_authorization(&req, token, signed)?;
     let headers = req.headers_mut();
-    headers.insert(
-        "authorization",
-        HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| "接続情報を確認")?,
-    );
-    headers.insert(
-        THREAD_HEADER,
-        HeaderValue::from_str(thread).map_err(|_| "スレッドを確認")?,
-    );
-    headers.insert(PORT_HEADER, HeaderValue::from(port));
+    headers.insert("authorization", authorization);
+    if !signed {
+        headers.insert(THREAD_HEADER, HeaderValue::from_str(thread).map_err(|_| "スレッドを確認")?);
+        headers.insert(PORT_HEADER, HeaderValue::from(port));
+    }
     tungstenite::client(req, stream)
         .map(|(socket, _)| socket)
         .map_err(|_| "開発サーバーに届きません".into())
+}
+
+pub(crate) fn parse_target(query: &str) -> Option<(String, u16)> {
+    let mut fields = url::form_urlencoded::parse(query.as_bytes());
+    let (thread_field, thread) = fields.next()?;
+    let (port_field, port) = fields.next()?;
+    if thread_field != "thread" || port_field != "port" || fields.next().is_some() {
+        return None;
+    }
+    Some((thread.into_owned(), port.parse().ok()?))
 }
 
 pub fn prepare_tcp(stream: &TcpStream) -> io::Result<()> {

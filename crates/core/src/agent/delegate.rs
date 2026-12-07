@@ -605,6 +605,8 @@ pub struct RemoteDelegation {
     pub child_remote: Option<String>,
     pub child_thread: ThreadId,
     pub target_label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_route: Option<crate::links::Route>,
     pub provider: ProviderId,
     pub model: Option<String>,
     pub cwd: PathBuf,
@@ -614,6 +616,15 @@ pub struct RemoteDelegation {
     pub delivered: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work_split_attempt: Option<crate::work_split::UuidString>,
+}
+
+impl RemoteDelegation {
+    pub fn launch_label(&self, lang: crate::ui_prefs::UiLanguage) -> std::borrow::Cow<'_, str> {
+        match &self.launch_route {
+            Some(route) => format!("{} · {}", self.target_label, route.display(lang)).into(),
+            None => self.target_label.as_str().into(),
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
@@ -868,6 +879,7 @@ mod tests {
             child_remote: Some("peer".into()),
             child_thread: ThreadId(format!("child-{id}")),
             target_label: "Peer".into(),
+            launch_route: None,
             provider: ProviderId("claude".into()),
             model: Some("test-model".into()),
             cwd: "/repo".into(),

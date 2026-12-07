@@ -2100,6 +2100,7 @@ mod tests {
                 name: "PC".into(),
                 origin,
                 token: "test".into(),
+                routes: Vec::new(),
             });
             remote.state = crate::remote::RemoteState::Connected;
             remote.panel.threads.push(ThreadInfo {
@@ -2329,6 +2330,7 @@ mod tests {
             name: "Other PC".into(),
             origin,
             token: "test".into(),
+            routes: Vec::new(),
         });
         remote.state = crate::remote::RemoteState::Connected;
         let id = ThreadId("remote-thread".into());
@@ -2799,8 +2801,7 @@ mod tests {
     #[gpui::test]
     fn companion_remote_goal_consumes_and_restores_its_own_draft(cx: &mut TestAppContext) {
         let (origin, requests, server) = remote_rpc_fixture(vec![None, Some("goal rejected")]);
-        let (mut remote, id, key) = remote_fixture();
-        remote.remote.origin = origin;
+        let (mut remote, id, key) = remote_fixture_at(origin);
         let mut script = FakeScript::new("goal");
         script.provider_id = Some("codex".into());
         script.capabilities.goal_pause = true;
@@ -3139,8 +3140,7 @@ mod tests {
     #[gpui::test]
     fn failed_companion_remote_send_restores_text_attachments_and_reply(cx: &mut TestAppContext) {
         let (origin, requests, server) = remote_rpc_fixture(vec![Some("send rejected")]);
-        let (mut remote, _, key) = remote_fixture();
-        remote.remote.origin = origin;
+        let (mut remote, _, key) = remote_fixture_at(origin);
         let home = tempfile::tempdir().unwrap();
         let path = home.path().join("note.txt");
         std::fs::write(&path, "attachment").unwrap();

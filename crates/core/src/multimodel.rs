@@ -80,6 +80,10 @@ pub fn parse_targets(
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FanoutEntry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_computer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_route: Option<crate::links::Route>,
     pub key: Option<ThreadKey>,
     pub provider: String,
     pub model: Option<String>,
@@ -109,6 +113,8 @@ pub fn plan_targets(req: FanoutTargetsReq<'_>) -> (Option<String>, Vec<FanoutEnt
     let mut taken = BTreeSet::new();
     let entries = req.targets.iter().map(|target| {
         let mut entry = FanoutEntry {
+            launch_computer: None,
+            launch_route: None,
             key: None,
             provider: target.provider.clone(),
             model: target.model.clone(),
@@ -355,6 +361,8 @@ mod tests {
                 id: index.to_string(), prompt: "update README".into(), created_at: index,
                 base_rev: Some("base".into()), source_cwd: tmp.0.clone(),
                 entries: vec![FanoutEntry {
+                    launch_computer: None,
+                    launch_route: None,
                     key: (index == 54).then(|| key.clone()), provider: "codex".into(), model: None,
                     location: Location::Native, remote: None, cwd: tmp.0.clone(),
                     branch: Some("work".into()), error: None,

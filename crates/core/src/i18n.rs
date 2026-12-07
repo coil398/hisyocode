@@ -98,6 +98,24 @@ pub fn ui_label(lang: UiLanguage, ja: &'static str) -> &'static str {
         "接続用 URL を出す" => "Show connection URL",
         "接続サーバーを起動" => "Start connection server",
         "ほかの端末からの接続を有効にして起動" => "Allow connections from other devices and start",
+        "SSH 設定から候補を見る" => "Find hosts in SSH config",
+        "SSH 用の接続 URL を出す" => "Show SSH connection URL",
+        "SSH 用の接続 URL" => "Enter the SSH connection URL",
+        "接続サーバーのポート" => "Enter the remote server port",
+        "SSH ホストが見つかりませんでした" => "No SSH hosts found",
+        "接続経路を切り替える" => "Switch connection route",
+        "起動時の経路" => "Launch route",
+        "接続経路を追加" => "Add connection route",
+        "この経路でつなぐ" => "Connect via this route",
+        "主経路" => "Primary route",
+        "代替経路" => "Alternate route",
+        "上に移動" => "Move up",
+        "下に移動" => "Move down",
+        "リレー" => "Relay",
+        "SSH 踏み台経由" => "SSH via jump host",
+        "接続中" => "Connected",
+        "再接続中" => "Reconnecting",
+        "更新中" => "Updating",
         "URL を入力" => "Enter URL",
         "つなぐ" => "Connect",
         "取得中" => "Downloading",
@@ -1222,7 +1240,27 @@ pub fn format_error(lang: UiLanguage, message: &str) -> String {
         "巻き戻すターンがありません" => "No turn to roll back",
         "先にレビュー指摘を表示してください" => "Open the review comments first",
         "その番号の指摘がありません" => "Review comment not found",
+        "SSH 設定を読めませんでした" => "Could not read SSH config",
+        "SSH トンネルを開けませんでした" => "Could not open the SSH tunnel",
+        "SSH の接続先を確認できませんでした" => "Could not validate the SSH destination",
+        "SSH 用の接続 URL を作れませんでした" => "Could not create an SSH connection URL",
+        "接続先の URL を読み取れませんでした" => "Could not read the connection URL",
+        "接続サーバーのポートを読み取れませんでした" => "Could not read the remote server port",
+        "接続経路が見つかりませんでした" => "Could not find the connection route",
+        "同じ PC への経路か確認できませんでした" => "Could not verify that the route leads to the same PC",
+        "PC の時刻を確認" => "Check the PC clock",
+        "同じ接続経路を追加できませんでした" => "The connection route is already registered",
+        "最後の接続経路は削除できませんでした" => "Could not remove the last connection route",
+        "URL を確認" => "Check the URL",
+        "リンク URL が必要" => "Enter a link URL",
+        "http か https の URL を入力" => "Enter an HTTP or HTTPS URL",
+        "他の PC につながりませんでした" => "Could not connect to the other PC",
+        "リンクを発行できません（コードを確認）" => "Could not pair. Check the link code",
+        "リンクを発行できません" => "Could not pair",
+        "接続用の URL を確認" => "Check the connection URL",
         "つないだ PC が見つかりません" => "Connected PC not found",
+        "同じ名前の PC が複数あります。設定の「つないだ PC」から外してください" => "Multiple connected PCs share that name. Remove it from Connected PCs in Settings",
+        "接続先と確認できませんでした" => "Could not verify the destination server",
         "マージ対象がありません" => "Nothing to merge",
         "アクションがありません" => "Action not found",
         "ファイルがありません" => "File not found",
@@ -1301,6 +1339,25 @@ mod tests {
     use crate::settings_catalog::{Group, Page};
     use crate::sidebar_layout::ThreadSort;
     use UiLanguage::{En, Ja};
+
+    #[test]
+    fn language_translates_ssh_routes_and_keeps_error_details() {
+        for (ja, en) in [
+            ("SSH 設定から候補を見る", "Find hosts in SSH config"),
+            ("SSH 用の接続 URL", "Enter the SSH connection URL"),
+            ("接続経路を切り替える", "Switch connection route"),
+            ("この経路でつなぐ", "Connect via this route"),
+            ("SSH 踏み台経由", "SSH via jump host"),
+            ("リレー", "Relay"),
+            ("接続中", "Connected"),
+            ("再接続中", "Reconnecting"),
+        ] {
+            assert_eq!(ui_label(Ja, ja), ja);
+            assert_eq!(ui_label(En, ja), en);
+        }
+        assert_eq!(format_error(En, "SSH トンネルを開けませんでした: exit status: 255"),
+            "Could not open the SSH tunnel: exit status: 255");
+    }
 
     #[test]
     fn language_translates_document_actions_and_save_conflicts() {

@@ -699,8 +699,12 @@ impl RootView {
             || self.live.client(),
             |remote| Arc::new(remote.clone()) as Arc<dyn AgentClient>,
         );
-        let target_label =
-            self.fanout_location_label(&target.destination.location, child_remote.as_deref());
+        let location = &target.destination.location;
+        let panel = child_remote.as_ref().and_then(|id| self.remotes.iter().find(|panel| panel.remote.id == *id));
+        let target_label = panel.map_or_else(|| crate::live::location_label(location), |panel| panel.location_label(location));
+        let launch_route = panel.and_then(RemotePanel::connected_route).cloned();
+        let same_pc_route = launch_route.clone().filter(|_| parent.remote == child_remote);
+        let same_pc_remote = child_remote.clone();
         let key = parent.key.clone();
         let cancellation = Arc::new(AtomicBool::new(false));
         self.delegation_cancellations.entry(key.clone()).or_default().push(cancellation.clone());
@@ -786,6 +790,7 @@ impl RootView {
                     child_remote,
                     child_thread: child.child.clone(),
                     target_label,
+                    launch_route,
                     provider: target.provider,
                     model: target.model,
                     cwd: child.cwd.clone(),
@@ -842,6 +847,10 @@ impl RootView {
                         return Err(message);
                     }
                 };
+                if let (Some(remote_id), Some(route)) = (same_pc_remote, same_pc_route) {
+                    let child_key = ThreadKey(format!("@{remote_id}:{}", child.child.0));
+                    root.record_remote_launch_route(child_key, Some(route));
+                }
                 let stopped = root.delegation_stop_revisions.get(&key).copied().unwrap_or(0) != stop_revision;
                 if stopped && !managed {
                     root.stop_launched_child(stopped_child_remote.clone(), child.child.clone(), key.clone());
@@ -1740,16 +1749,19 @@ impl RootView {
             .map(|(index, destination)| {
                 let label = self
                     .fanout_location_label(&destination.location, destination.remote.as_deref());
+                let connected = destination.remote.as_ref().is_none_or(|id| {
+                    self.remotes.iter().any(|remote| remote.remote.id == *id && remote.connected())
+                });
                 button(
                     ("delegate-location", index),
                     label.into(),
                     dialog.target.destination == destination,
                 )
-                .on_click(cx.listener(move |root, _, window, cx| {
+                .when(connected, |choice| choice.on_click(cx.listener(move |root, _, window, cx| {
                     root.last_error = root.select_delegate_destination(destination.clone()).err();
                     root.ensure_focus(cx).focus(window);
                     cx.notify();
-                }))
+                })))
             })
             .collect::<Vec<_>>();
         let folders = dialog
@@ -1917,6 +1929,10 @@ impl RootView {
                     .gap_2()
                     .child("実行先")
                     .child(row().children(destinations))
+                    .children(self.remotes.iter().filter_map(|remote| {
+                        let routes = self.destination_route_buttons(&remote.remote.id, cx)?;
+                        Some(div().flex().flex_col().child(remote.remote.name.clone()).child(routes))
+                    }))
                     .child("フォルダ")
                     .child(field(DelegateField::Folder, "フォルダのパス", cx))
                     .child(row().children(folders))
@@ -2047,6 +2063,8 @@ mod tests {
                 stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
                 let mut reader = BufReader::new(&mut stream);
                 let mut length = 0;
+                let mut request_line = String::new();
+                reader.read_line(&mut request_line).unwrap();
                 loop {
                     let mut line = String::new();
                     assert!(reader.read_line(&mut line).unwrap() > 0);
@@ -2059,6 +2077,19 @@ mod tests {
                 }
                 let mut body = vec![0; length];
                 reader.read_exact(&mut body).unwrap();
+                use hisyocode_server::link_identity::{Challenge, PATH};
+                if request_line.starts_with(&format!("POST {PATH} ")) {
+                    let challenge: Challenge = serde_json::from_slice(&body).unwrap();
+                    let link = hisyocode_core::links::Link {
+                        id: "test".into(), name: "Test".into(), created_ms: 0,
+                        // SHA-256 digest of the fixture's link token.
+                        digest: "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08".into(),
+                    };
+                    let body = serde_json::to_vec(&challenge.prove(&[link]).unwrap()).unwrap();
+                    write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
+                    stream.write_all(&body).unwrap();
+                    continue;
+                }
                 let request: RpcRequest = serde_json::from_slice(&body).unwrap();
                 methods.push(request.method.clone());
                 let reply = rpc_override(&request).unwrap_or_else(|| rpc.call(request));
@@ -2068,7 +2099,98 @@ mod tests {
             }
             methods
         });
-        TestPeer { remote: Remote { id: id.into(), name: name.into(), origin, token: "test".into() }, stop, server }
+        TestPeer { remote: Remote { id: id.into(), name: name.into(), origin, token: "test".into(), routes: Vec::new() }, stop, server }
+    }
+
+    #[test]
+    fn remote_same_pc_delegation_records_the_route_used_at_launch() {
+        use hisyocode_core::links::Route;
+        use serde_json::json;
+
+        let home = tempfile::tempdir().unwrap();
+        let (source, parent, _) = parent_fixture(home.path());
+        let supervisor = source.live.supervisor_handle().unwrap();
+        let peer = test_peer("lab", "Lab", &supervisor, |request| {
+            (request.method == "agent.delegate").then(|| RpcResponse {
+                id: request.id.clone(), error: None,
+                body: Some(json!({"threadId": "same-pc-child", "cwd": "/project", "branch": null})),
+            })
+        });
+        let mut root = RootView::with_sessions(Vec::new());
+        root.set_remotes(vec![peer.remote.clone()]);
+        refresh_peer(&mut root.remotes[0], 1_000);
+        let expected = root.remotes[0].connected_route().unwrap().clone();
+        root.select_remote("lab".into(), parent);
+        let parent = root.delegation_parent().unwrap();
+        root.desktop_services = true;
+        root.launch_delegation(
+            parent,
+            Target { destination: Destination { remote: Some("lab".into()), location: Location::Native },
+                provider: ProviderId("codex".into()), model: None },
+            "/project".into(), "delegate".into(), None, None, None, false,
+        ).unwrap();
+
+        let key = ThreadKey("@lab:same-pc-child".into());
+        let new_route = Route::direct("http://100.64.0.5:17475".into());
+        root.remotes[0].switch_route(new_route.clone());
+        root.remotes[0].state = crate::remote::RemoteState::Connected;
+        assert_eq!(root.remotes[0].connected_route(), Some(&new_route));
+        finish_delegate_job(&mut root, "thread.delegate");
+        assert_eq!(root.remote_launch_route(&key), Some(&expected));
+        root.sidebar.store.save(home.path()).unwrap();
+        let stored = hisyocode_core::threads::MetaStore::load(home.path()).unwrap();
+        assert_eq!(stored.threads[&key].launch_route, Some(expected));
+        assert!(peer.finish().iter().any(|method| method == "agent.delegate"));
+    }
+
+    #[test]
+    fn remote_failover_switches_live_routes_and_updates_work_destination() {
+        use hisyocode_core::links::{Route, UrlRouteKind};
+        use hisyocode_core::ui_prefs::UiLanguage;
+        let supervisor = Supervisor::new(vec![]);
+        let lan_peer = test_peer("lab", "Lab", &supervisor, |_| None);
+        let tailnet_peer = test_peer("lab", "Lab", &supervisor, |_| None);
+        let unavailable = Route::direct("http://127.0.0.1:0".into());
+        let lan = Route::direct(lan_peer.remote.origin.clone());
+        let tailnet = Route::Url { kind: UrlRouteKind::Tailnet, origin: tailnet_peer.remote.origin.clone() };
+        let mut remote = lan_peer.remote.clone();
+        remote.routes = vec![unavailable, lan.clone(), tailnet.clone()];
+        let mut root = RootView::with_sessions(Vec::new());
+        root.fill.prefs.language = UiLanguage::En;
+        root.set_remotes(vec![remote]);
+
+        let poll = |root: &mut RootView, now| {
+            let panel = &mut root.remotes[0];
+            let poll = panel.begin_poll(now, false).unwrap();
+            let generation = poll.generation;
+            let mut result = poll.fetch();
+            panel.restore_sidebar_changes(&mut result);
+            assert!(panel.finish_poll(generation, result.snapshot, now, false));
+        };
+        poll(&mut root, 0);
+        assert_eq!(root.fanout_location_label(&Location::Native, Some("lab")), "Lab · Reconnecting");
+        assert!(root.fanout_locations().iter().any(|choice| choice.remote.as_deref() == Some("lab")));
+        poll(&mut root, 1);
+        assert_eq!(root.remotes[0].connected_route(), Some(&lan));
+        assert_eq!(root.remotes[0].destination_label(&Location::Native, UiLanguage::En),
+            format!("Lab · Connected · LAN · {}", lan.destination()));
+        let pending = root.remotes[0].begin_poll(1_001, false).unwrap();
+        root.remotes[0].switch_route(tailnet.clone());
+        assert_eq!(root.remotes[0].connected_route(), Some(&lan));
+        let generation = pending.generation;
+        root.remotes[0].finish_poll(generation, pending.fetch().snapshot, 1_001, false);
+        poll(&mut root, 1_002);
+        assert_eq!(root.remotes[0].connected_route(), Some(&tailnet));
+        assert_eq!(root.fanout_location_label(&Location::Native, Some("lab")),
+            format!("Lab · Connected · Tailnet · {}", tailnet.destination()));
+
+        assert!(tailnet_peer.finish().iter().any(|method| method == "agent.list"));
+        poll(&mut root, 2_002);
+        assert!(root.remotes[0].connected_route().is_none());
+        poll(&mut root, 2_003);
+        poll(&mut root, 2_004);
+        assert_eq!(root.remotes[0].connected_route(), Some(&lan));
+        assert!(lan_peer.finish().iter().any(|method| method == "agent.list"));
     }
 
     fn refresh_peer(panel: &mut RemotePanel, now: u64) {
@@ -2429,7 +2551,7 @@ mod tests {
             parent_key, parent_thread, parent_remote: None,
             child_key: child_key(remote, &provider, &child),
             child_thread: child, child_remote: remote.map(str::to_owned),
-            provider, target_label: "Child PC".into(), model: None, cwd: std::env::temp_dir(),
+            provider, target_label: "Child PC".into(), launch_route: None, model: None, cwd: std::env::temp_dir(),
             branch: None, created_at: 0, delivered: false, work_split_attempt: None,
         }
     }

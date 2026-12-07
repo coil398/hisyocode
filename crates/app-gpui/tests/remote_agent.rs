@@ -112,6 +112,7 @@ impl Fixture {
             name: "PC B".into(),
             origin: format!("http://{}", server.local_addr()),
             token,
+            routes: Vec::new(),
         };
         Self {
             server,

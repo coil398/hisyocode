@@ -57,7 +57,34 @@ pub(crate) struct SidebarFilter {
 
 /// スレッドのキーから、所属する PC を返す。ローカルは `local`。
 pub(crate) fn host_of(key: &ThreadKey) -> &str {
-    key.0.strip_prefix('@').and_then(|rest| rest.split_once(':')).map_or("local", |(host, _)| host)
+    let Some(remote) = key.0.strip_prefix('@') else { return "local"; };
+    if let Some(ssh) = remote.strip_prefix("ssh:") {
+        if let Some((alias, port_and_thread)) = ssh.split_once(':') {
+            if let Some((port, _)) = port_and_thread.split_once(':') {
+                if hisyocode_core::ssh_config::valid_alias(alias) && port.parse::<u16>().is_ok() {
+                    return &remote[..4 + alias.len() + 1 + port.len()];
+                }
+            }
+        }
+    }
+    if let Some((scheme, authority_and_thread)) = remote.split_once("://") {
+        if matches!(scheme, "http" | "https") {
+            let authority_start = scheme.len() + 3;
+            let bracket_end = authority_and_thread.strip_prefix('[')
+                .and_then(|ipv6| ipv6.find(']').map(|end| end + 2)).unwrap_or(0);
+            let authority = &authority_and_thread[bracket_end..];
+            if let Some((host, port_or_thread)) = authority.split_once(':') {
+                let host_end = authority_start + bracket_end + host.len();
+                if let Some((port, _)) = port_or_thread.split_once(':') {
+                    if port.parse::<u16>().is_ok() {
+                        return &remote[..host_end + 1 + port.len()];
+                    }
+                }
+                return &remote[..host_end];
+            }
+        }
+    }
+    remote.split_once(':').map_or("local", |(host, _)| host)
 }
 
 impl SidebarFilter {
@@ -461,4 +488,27 @@ struct FilterChoices {
     agents: BTreeSet<String>,
     hosts: Vec<(String, String)>,
     labels: BTreeSet<String>,
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sidebar_filter_distinguishes_ssh_pcs_and_preserves_legacy_ids() {
+        for (first, second) in [
+            ("ssh-lab-17475", "ssh-desk-17475"),
+            ("ssh:lab:17475", "ssh:desk:17475"),
+            ("ssh:lab:17475", "ssh:lab:17476"),
+            ("http://[::1]:17475", "https://lan.example:17475"),
+        ] {
+            let key = |host| ThreadKey(format!("@{host}:provider:thread"));
+            let filter = SidebarFilter { host: Some(first.into()), ..SidebarFilter::default() };
+            assert_eq!(host_of(&key(first)), first);
+            assert_eq!(host_of(&key(second)), second);
+            assert!(filter.matches(&key(first), None, None, RowStatus::Completed));
+            assert!(!filter.matches(&key(second), None, None, RowStatus::Completed));
+        }
+    }
 }

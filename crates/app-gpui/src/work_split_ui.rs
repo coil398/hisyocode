@@ -962,6 +962,7 @@ impl RootView {
                         Some(name) => RemotePanel::location_label_for(&name, &location),
                         None => crate::live::location_label(&location),
                     },
+                    launch_route: None,
                     provider: assignment.provider,
                     model: assignment.model,
                     cwd: cwd
@@ -1784,6 +1785,7 @@ mod tests {
             child_remote: None,
             child_thread: ThreadId("recovered".into()),
             target_label: "Local".into(),
+            launch_route: None,
             provider: ProviderId("codex".into()),
             model: None,
             cwd: home.path().into(),
@@ -2028,6 +2030,7 @@ mod tests {
             name: "Peer".into(),
             origin: format!("http://{}", listener.local_addr().unwrap()),
             token: "test".into(),
+            routes: Vec::new(),
         }]);
         reopened.remotes[0].state = crate::remote::RemoteState::Connected;
         let server = missing.then(|| {

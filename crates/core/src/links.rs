@@ -29,6 +29,96 @@ pub struct Remote {
     pub name: String,
     pub origin: String,
     pub token: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub routes: Vec<Route>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Route {
+    Url { kind: UrlRouteKind, origin: String },
+    Ssh {
+        alias: String,
+        hostname: String,
+        proxy_jump: Option<String>,
+        server_port: u16,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum UrlRouteKind {
+    Lan,
+    Tailnet,
+    Relay,
+}
+
+impl UrlRouteKind {
+    pub const ALL: [Self; 3] = [Self::Lan, Self::Tailnet, Self::Relay];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Lan => "LAN",
+            Self::Tailnet => "Tailnet",
+            Self::Relay => "リレー",
+        }
+    }
+}
+
+impl Route {
+    pub fn direct(origin: String) -> Self {
+        let host = origin.split_once("://").map_or(origin.as_str(), |(_, authority)| authority)
+            .trim_end_matches('/').split(':').next().unwrap_or_default();
+        let kind = if host.ends_with(".ts.net") || host.parse::<std::net::Ipv4Addr>().is_ok_and(|ip| {
+            let octets = ip.octets();
+            octets[0] == 100 && (64..=127).contains(&octets[1])
+        }) { UrlRouteKind::Tailnet } else { UrlRouteKind::Lan };
+        Self::Url { kind, origin }
+    }
+
+    pub fn ssh(host: &crate::ssh_config::Host, server_port: u16) -> Self {
+        Self::Ssh {
+            alias: host.alias.clone(),
+            hostname: host.hostname.clone(),
+            proxy_jump: host.proxy_jump.clone(),
+            server_port,
+        }
+    }
+
+    pub fn kind_label(&self) -> &'static str {
+        match self {
+            Self::Url { kind, .. } => kind.label(),
+            Self::Ssh { proxy_jump: Some(_), .. } => "SSH 踏み台経由",
+            Self::Ssh { .. } => "SSH",
+        }
+    }
+
+    pub fn display(&self, lang: crate::ui_prefs::UiLanguage) -> String {
+        format!("{} · {}", crate::i18n::ui_label(lang, self.kind_label()), self.destination())
+    }
+
+    pub fn destination(&self) -> String {
+        match self {
+            Self::Url { origin, .. } => origin.clone(),
+            Self::Ssh { alias, hostname, proxy_jump, server_port } => {
+                let host = if alias == hostname { alias.clone() } else { format!("{alias} ({hostname})") };
+                match proxy_jump {
+                    Some(jump) => format!("{jump} → {host}:{server_port}"),
+                    None => format!("{host}:{server_port}"),
+                }
+            }
+        }
+    }
+}
+
+impl Remote {
+    pub fn routes(&self) -> Vec<Route> {
+        if self.routes.is_empty() {
+            vec![Route::direct(self.origin.clone())]
+        } else {
+            self.routes.clone()
+        }
+    }
 }
 
 fn home_path(file: &str) -> PathBuf {
@@ -141,20 +231,90 @@ pub fn remotes() -> Result<Vec<Remote>, String> {
     remotes_at_home(&crate::sys::home_dir())
 }
 pub fn remotes_at_home(home: &Path) -> Result<Vec<Remote>, String> {
+    // Writers publish atomically, so readers can load the last complete list without a lease.
     read_rows(&home.join(".hisyocode/remotes.json"))
 }
-pub fn add_remote(remote: Remote) -> Result<(), String> {
-    let path = home_path("remotes.json");
-    let mut rows: Vec<Remote> = read_rows(&path)?;
-    rows.retain(|r| r.id != remote.id && r.name != remote.name);
-    rows.push(remote);
-    write_rows(&path, &rows)
+
+static REMOTE_WRITES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn remote_lease(path: &Path) -> Result<fs::File, String> {
+    let lease = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
+        .open(path.with_extension("lease")).map_err(|error| error.to_string())?;
+    lease.lock().map_err(|error| error.to_string())?;
+    Ok(lease)
 }
+
+fn update_remotes<T>(
+    path: &Path,
+    edit: impl FnOnce(&mut Vec<Remote>) -> Result<T, String>,
+) -> Result<T, String> {
+    let _write = REMOTE_WRITES.lock().unwrap_or_else(|error| error.into_inner());
+    let parent = path.parent().ok_or("保存先がありません")?;
+    crate::events::ensure_dir(parent).map_err(|error| error.to_string())?;
+    let _lease = remote_lease(path)?;
+    let mut rows = read_rows(path)?;
+    let result = edit(&mut rows)?;
+    write_rows(path, &rows)?;
+    Ok(result)
+}
+
+pub fn add_remote(remote: Remote) -> Result<(), String> {
+    add_remote_at(&home_path("remotes.json"), remote)
+}
+
+fn add_remote_at(path: &Path, mut remote: Remote) -> Result<(), String> {
+    update_remotes(path, |rows| {
+        let base = remote.id.clone();
+        let mut suffix = 2;
+        while rows.iter().any(|row| row.id == remote.id) {
+            remote.id = format!("{base}-{suffix}");
+            suffix += 1;
+        }
+        rows.push(remote);
+        Ok(())
+    })
+}
+
+pub fn add_route(id: &str, token: &str, route: Route) -> Result<(), String> {
+    save_routes(id, token, |routes| {
+        if !routes.contains(&route) {
+            routes.push(route);
+        }
+        Ok(())
+    })
+}
+
+pub fn save_routes(id: &str, token: &str, edit: impl FnOnce(&mut Vec<Route>) -> Result<(), String>) -> Result<(), String> {
+    save_routes_at(&home_path("remotes.json"), id, token, edit)
+}
+
+fn save_routes_at(path: &Path, id: &str, token: &str, edit: impl FnOnce(&mut Vec<Route>) -> Result<(), String>) -> Result<(), String> {
+    update_remotes(path, |rows| {
+        let remote = rows.iter_mut().find(|remote| remote.id == id && remote.token == token)
+            .ok_or("つないだ PC が見つかりません")?;
+        let previous = remote.routes();
+        let mut routes = previous.clone();
+        edit(&mut routes)?;
+        if routes.is_empty() {
+            return Err("最後の接続経路は削除できませんでした".into());
+        }
+        if routes == previous {
+            return Ok(());
+        }
+        remote.origin = match &routes[0] {
+            Route::Url { origin, .. } => origin.clone(),
+            Route::Ssh { .. } => String::new(),
+        };
+        remote.routes = routes;
+        Ok(())
+    })
+}
+
 pub fn remove_remote(id: &str) -> Result<(), String> {
-    let path = home_path("remotes.json");
-    let mut rows: Vec<Remote> = read_rows(&path)?;
-    rows.retain(|r| r.id != id);
-    write_rows(&path, &rows)
+    update_remotes(&home_path("remotes.json"), |rows| {
+        rows.retain(|remote| remote.id != id);
+        Ok(())
+    })
 }
 
 pub fn parse_link_url(input: &str) -> Result<(String, String), String> {
@@ -202,6 +362,105 @@ mod tests {
         assert_eq!(verify_at(&path, &secret).unwrap(), None);
         let _ = fs::remove_dir_all(dir);
     }
+    #[test]
+    fn loads_legacy_remote_and_persists_ordered_routes_with_the_same_identity() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join(".hisyocode/remotes.json");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let legacy = r#"[{"id":"lab","name":"Lab","origin":"http://192.168.1.8:17475","token":"key"}]"#;
+        fs::write(&path, legacy).unwrap();
+        let old = remotes_at_home(home.path()).unwrap().remove(0);
+        let primary = Route::direct(old.origin.clone());
+        assert_eq!(old.routes(), vec![primary.clone()]);
+        let tailnet = Route::direct("http://100.99.0.1:17475".into());
+        let ssh = Route::ssh(&crate::ssh_config::Host {
+            alias: "lab".into(), hostname: "lab.internal".into(), user: Some("dev".into()),
+            port: 2222, proxy_jump: Some("bastion".into()),
+        }, 17475);
+        save_routes_at(&path, "lab", &old.token, |routes| {
+            routes.push(tailnet.clone());
+            routes.push(ssh.clone());
+            routes.swap(0, 2);
+            Ok(())
+        }).unwrap();
+        let saved = remotes_at_home(home.path()).unwrap().remove(0);
+        assert_eq!(saved.routes(), vec![ssh.clone(), tailnet.clone(), primary]);
+        assert_eq!((&saved.id, &saved.name, &saved.token), (&old.id, &old.name, &old.token));
+        save_routes_at(&path, "lab", &old.token, |routes| {
+            routes.remove(2);
+            routes.swap(0, 1);
+            Ok(())
+        }).unwrap();
+        let saved = remotes_at_home(home.path()).unwrap().remove(0);
+        assert_eq!(saved.routes(), vec![tailnet, ssh]);
+        assert_eq!(saved.origin, "http://100.99.0.1:17475");
+    }
+
+    #[test]
+    fn new_registrations_with_the_same_name_and_id_are_kept_separate() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join(".hisyocode/remotes.json");
+        let original = Remote {
+            id: "original".into(), name: "Lab".into(), origin: "http://lan:17475".into(),
+            token: "original token".into(), routes: Vec::new(),
+        };
+        add_remote_at(&path, original.clone()).unwrap();
+        for index in 2..=3 {
+            add_remote_at(&path, Remote { token: format!("token {index}"), ..original.clone() }).unwrap();
+        }
+        assert!(save_routes_at(&path, &original.id, "stale token", |_| unreachable!()).is_err());
+        let rows = remotes_at_home(home.path()).unwrap();
+        assert_eq!(rows[0], original);
+        assert_eq!(rows.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(), ["original", "original-2", "original-3"]);
+        assert_eq!(rows[1].token, "token 2");
+        assert_eq!(rows[2].token, "token 3");
+    }
+
+    #[test]
+    fn remotes_lease_child_updates() {
+        let Some(path) = std::env::var_os("HISYOCODE_REMOTE_LEASE_TEST_PATH") else { return; };
+        let path = PathBuf::from(path);
+        let lease = fs::OpenOptions::new().read(true).write(true).open(path.with_extension("lease")).unwrap();
+        assert!(matches!(lease.try_lock(), Err(std::fs::TryLockError::WouldBlock)));
+        let process = std::process::id();
+        fs::write(path.with_extension(format!("ready-{process}")), "").unwrap();
+        for i in 0..12 {
+            let id = format!("{process}-{i}");
+            add_remote_at(&path, Remote {
+                name: id.clone(), id, origin: "http://localhost:17475".into(),
+                token: "token".into(), routes: Vec::new(),
+            }).unwrap();
+        }
+    }
+
+    #[test]
+    fn remotes_lease_serializes_updates_across_processes() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join(".hisyocode/remotes.json");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let lease = remote_lease(&path).unwrap();
+        let spawn = || crate::sys::cmd(std::env::current_exe().unwrap())
+            .args(["--exact", "links::tests::remotes_lease_child_updates"])
+            .env("HISYOCODE_REMOTE_LEASE_TEST_PATH", &path)
+            .stdout(std::process::Stdio::null())
+            .spawn().unwrap();
+        let mut first = spawn();
+        let mut second = spawn();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        for child in [&first, &second] {
+            let marker = path.with_extension(format!("ready-{}", child.id()));
+            while !marker.exists() {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        assert!(!path.exists(), "a concurrent writer bypassed the lease");
+        drop(lease);
+        assert!(first.wait().unwrap().success());
+        assert!(second.wait().unwrap().success());
+        assert_eq!(remotes_at_home(home.path()).unwrap().len(), 24);
+    }
+
     #[test]
     fn parses_link_url() {
         assert_eq!(

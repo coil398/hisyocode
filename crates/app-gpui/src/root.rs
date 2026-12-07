@@ -363,6 +363,8 @@ mod right_panel;
 mod schedule_ui;
 #[path = "fanout_ui.rs"]
 mod fanout_ui;
+#[path = "remote_routes_ui.rs"]
+pub(crate) mod remote_routes_ui;
 #[path = "child_controls_ui.rs"]
 mod child_controls_ui;
 #[path = "delegate_ui.rs"]
@@ -795,7 +797,7 @@ pub struct RootView {
     pub sidebar: Sidebar,
     app_update: app_update::AppUpdate,
     workspaces: hisyocode_core::workspaces::Workspaces,
-    selected_repos: HashMap<(Option<ThreadKey>, String), project_terminal::ProjectTarget>,
+    selected_repos: HashMap<(Option<ThreadKey>, String), String>,
     recent_folders: hisyocode_core::workspaces::RecentFolders,
     workspace_editor: Option<workspaces::WorkspaceEditor>,
     workspace_error: Option<String>,
@@ -2570,6 +2572,11 @@ impl RootView {
             "thread.stopChildren" => self.stop_all_children(),
             "thread.toggleChildControls" => self.toggle_child_controls(),
             "thread.restart" => self.restart_thread(),
+            "remote.routes" => {
+                self.open_settings();
+                self.settings.select_page(crate::settings::Page::Connection);
+                Ok(())
+            }
             "thread.fanout" => self.fanout(),
             "thread.fanoutDialog" => { self.open_fanout_dialog(); Ok(()) }
             "thread.fanoutCompare" => self.open_fanout_comparison(),
@@ -4918,6 +4925,7 @@ impl RootView {
             match id {
                 "link.open" => self.open_deep_link(value.trim())?,
                 "remote.link" => self.link_remote(&value)?,
+                "remote.routeValue" => self.submit_remote_route(&value)?,
                 "remote.unlink" => self.unlink_remote_named(&value)?,
                 "provider.login" => {
                     self.dispatch(id)?;
@@ -4970,34 +4978,59 @@ impl RootView {
 
     fn link_remote(&mut self, value: &str) -> Result<(), String> {
         let (origin, code) = links::parse_link_url(value)?;
+        self.pair_remote(origin.clone(), links::Route::direct(origin), code)
+    }
+
+    fn pair_remote(&mut self, id: String, route: links::Route, code: String) -> Result<(), String> {
         self.queue_remote(move || {
-            let local_name: String = hisyocode_core::sys::computer_name().chars()
-                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-                .take(64).collect();
-            let local_name = if local_name.is_empty() { "この PC" } else { &local_name };
-            let token = RemoteAgent::pair(&origin, &code, local_name)?;
-            let (name, _) = RemoteAgent::new(&origin, &token).host_and_locations()?;
-            links::add_remote(Remote { id: origin.clone(), name, origin, token })?;
-            let remotes = links::remotes()?;
-            Ok(Box::new(move |root| {
-                root.set_remotes(remotes);
+            let mut existing = None;
+            for candidate in links::remotes()? {
+                if RemoteAgent::matches_route_identity(&route, &candidate.token)? {
+                    existing = Some(candidate);
+                    break;
+                }
+            }
+            if let Some(existing) = existing {
+                links::add_route(&existing.id, &existing.token, route)?;
+            } else {
+                let local_name: String = hisyocode_core::sys::computer_name().chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                    .take(64).collect();
+                let local_name = if local_name.is_empty() { "この PC" } else { &local_name };
+                let (name, token) = RemoteAgent::pair_route(&route, &code, local_name)?;
+                let (origin, routes) = match route {
+                    links::Route::Url { origin, .. } => (origin, Vec::new()),
+                    links::Route::Ssh { .. } => (String::new(), vec![route]),
+                };
+                links::add_remote(Remote { id, name, origin, token, routes })?;
+            }
+            Ok(Box::new(|root| {
+                root.set_remotes(links::remotes()?);
                 Ok(())
             }))
         })
     }
 
     fn unlink_remote_named(&mut self, name: &str) -> Result<(), String> {
-        let id = self.remotes.iter().find(|remote| remote.remote.name == name)
-            .ok_or("つないだ PC が見つかりません")?.remote.id.clone();
-        self.unlink_remote(id)
+        let query = name.trim();
+        if let Some(panel) = self.remotes.iter().find(|remote| remote.remote.id == query) {
+            return self.unlink_remote(panel.remote.id.clone());
+        }
+        let matches: Vec<_> = self.remotes.iter()
+            .filter(|remote| remote.remote.name == query)
+            .collect();
+        match matches.as_slice() {
+            [] => Err("つないだ PC が見つかりません".into()),
+            [only] => self.unlink_remote(only.remote.id.clone()),
+            _ => Err("同じ名前の PC が複数あります。設定の「つないだ PC」から外してください".into()),
+        }
     }
 
     pub(crate) fn unlink_remote(&mut self, id: String) -> Result<(), String> {
         self.queue_remote(move || {
             links::remove_remote(&id)?;
-            let remotes = links::remotes()?;
-            Ok(Box::new(move |root| {
-                root.set_remotes(remotes);
+            Ok(Box::new(|root| {
+                root.set_remotes(links::remotes()?);
                 Ok(())
             }))
         })
@@ -5006,8 +5039,18 @@ impl RootView {
     fn set_remotes(&mut self, remotes: Vec<Remote>) {
         let mut previous = std::mem::take(&mut self.remotes);
         self.remotes = remotes.into_iter().map(|remote| {
-            match previous.iter().position(|panel| panel.remote == remote) {
-                Some(index) => previous.swap_remove(index),
+            match previous.iter().position(|panel| panel.remote.id == remote.id && panel.remote.token == remote.token) {
+                Some(index) => {
+                    let mut panel = previous.swap_remove(index);
+                    if panel.remote != remote {
+                        let connected = panel.connected();
+                        panel.replace_routes(remote);
+                        if connected && !panel.connected() {
+                            self.cancel_watches_for_remote(&panel.remote.id);
+                        }
+                    }
+                    panel
+                }
                 None => RemotePanel::new(remote),
             }
         }).collect();
@@ -5019,6 +5062,22 @@ impl RootView {
         if self.selected_remote().is_none() {
             self.remote_selected = None;
         }
+    }
+
+    fn record_remote_launch_route(&mut self, key: ThreadKey, route: Option<links::Route>) {
+        if let Some(route) = route {
+            let previous = self.sidebar.store.threads.get(&key).cloned();
+            let meta = self.sidebar.store.threads.entry(key.clone()).or_default();
+            meta.launch_route = Some(route);
+            meta.changed_at = self.sidebar.now_ms;
+            self.sidebar.persist_undos(vec![hisyocode_core::threads::Undo { key, previous }], Vec::new());
+        }
+    }
+
+    fn remote_launch_route(&self, key: &ThreadKey) -> Option<&links::Route> {
+        self.sidebar.store.threads.get(key).and_then(|meta| meta.launch_route.as_ref())
+            .or_else(|| self.remote_delegations.iter().find(|link| &link.child_key == key)?.launch_route.as_ref())
+            .or_else(|| self.fanout_ui.launch_route(key))
     }
 
     fn select_remote(&mut self, remote_id: String, thread: ThreadId) {
@@ -5564,6 +5623,7 @@ impl RootView {
                             let mut snapshot = result.snapshot;
                             let sidebar_fetched = snapshot.is_ok();
                             let initial = !panel.has_history;
+                            let connected = panel.connected_route().cloned();
                             let activity = snapshot.as_ref().map(|snapshot| panel.unread_activity(snapshot)).unwrap_or_default();
                             let notices = snapshot.as_mut().map(RemotePanel::take_turn_notices).unwrap_or_default();
                             let finished = panel.finish_poll(generation, snapshot, now, notify);
@@ -5572,6 +5632,12 @@ impl RootView {
                                 root.last_error = update_error;
                             }
                             if finished {
+                                let disconnected = connected.is_some() && !panel.connected()
+                                    && panel.remote.routes().iter().any(|route| Some(route) != connected.as_ref()
+                                        || matches!(route, links::Route::Ssh { .. }));
+                                if disconnected {
+                                    root.cancel_watches_for_remote(&id);
+                                }
                                 root.apply_resolved_exit_plans();
                                 root.observe_thread_activity(activity, initial, cx);
                                 if sidebar_fetched {
@@ -10350,6 +10416,16 @@ impl RootView {
                     .child(crate::theme::single_line(title.to_owned()).flex_1().min_w(crate::theme::SP_6)
                         .font_weight(gpui::FontWeight::MEDIUM))
                     .child(session_list::status_badge_label(status, self.label(status.label()), theme))
+                    .when_some(*remote, |header, (remote, thread)| {
+                        let connection = remote.connection_summary(self.fill.prefs.language);
+                        let mut label = format!("{} · {connection}", remote.remote.name);
+                        if let Some(route) = self.remote_launch_route(&remote.key(thread)) {
+                            label.push_str(&format!(" · {} · {}", self.label("起動時の経路"), route.display(self.fill.prefs.language)));
+                        }
+                        header.child(div().id("thread-header-remote-route").max_w(gpui::relative(0.35))
+                            .tooltip(crate::theme::tooltip(label.clone()))
+                            .child(crate::theme::single_line(label)))
+                    })
                     .when(content_width >= px(480.), |header| {
                         header.children(usage.as_ref().and_then(|usage| {
                             Self::render_context_usage_bar(usage.context?, theme).map(|bar| {
@@ -13741,6 +13817,72 @@ pub(crate) fn assert_displayed_transcript_find(
 mod tests {
     use super::*;
 
+    #[test]
+    fn pairing_matches_the_registered_token_before_issuing_a_new_link() {
+        use hisyocode_server::{
+            backend::MemoryBackend,
+            pairing::{Issuer, OsIssuer, PairingCode, Ticket},
+            ws::Server,
+        };
+        use std::time::{Duration, SystemTime};
+
+        struct KnownCode;
+        impl Issuer for KnownCode {
+            fn code(&mut self) -> PairingCode { PairingCode::parse("test-pairing-code").unwrap() }
+            fn ticket(&mut self) -> Ticket { OsIssuer.ticket() }
+        }
+
+        let _links = crate::remote::LINK_FIXTURES.lock().unwrap();
+        let backend = MemoryBackend::with_supervisor(hisyocode_core::agent::Supervisor::new(Vec::new()));
+        let server = Server::bind(([127, 0, 0, 1], 0).into(), KnownCode, backend,
+            Arc::new(SystemTime::now)).unwrap();
+        let original_origin = "http://old-route:17475".to_string();
+        let (link_id, token) = links::issue("registered laptop").unwrap();
+        let original = Remote {
+            id: "registered-pc".into(), name: "Former PC name".into(), origin: original_origin.clone(),
+            token, routes: Vec::new(),
+        };
+        links::add_remote(original.clone()).unwrap();
+        let route = links::Route::direct(format!("http://{}", server.local_addr()));
+        let code = server.issue_code(Duration::from_secs(30));
+        let before = links::list().unwrap().len();
+        let pair = |id: &str| {
+            let mut root = RootView::with_sessions(Vec::new());
+            root.pair_remote(id.into(), route.clone(), "test-pairing-code".into()).unwrap();
+            let finish = root.remote_job.take().unwrap()().unwrap();
+            finish(&mut root).unwrap();
+            root
+        };
+
+        let root = pair("new-route");
+        let panel = root.remotes.iter().find(|panel| panel.remote.id == original.id).unwrap();
+        assert_eq!(panel.remote.token, original.token);
+        assert_eq!(panel.remote.routes(), [links::Route::direct(original_origin), route.clone()]);
+        assert!(!root.remotes.iter().any(|panel| panel.remote.id == "new-route"));
+        assert_eq!(links::list().unwrap().len(), before);
+        assert!(server.relay_claimer().check_open(&code).is_ok());
+        links::remove_remote(&original.id).unwrap();
+        links::revoke(&link_id).unwrap();
+
+        let other_host = tempfile::tempdir().unwrap();
+        let (_, other_token) = links::issue_at(&other_host.path().join(".hisyocode/links.json"), "other PC").unwrap();
+        let same_name = Remote {
+            id: "same-id".into(), name: hisyocode_core::sys::computer_name(), token: other_token,
+            ..original
+        };
+        links::add_remote(same_name.clone()).unwrap();
+        let root = pair(&same_name.id);
+        let stored = |id: &str| &root.remotes.iter().find(|panel| panel.remote.id == id).unwrap().remote;
+        assert_eq!(stored("same-id"), &same_name);
+        assert_eq!(stored("same-id-2").name, same_name.name);
+        assert_eq!(stored("same-id-2").routes(), [route]);
+        assert_eq!(links::list().unwrap().len(), before);
+        let new_link = links::verify(&stored("same-id-2").token).unwrap().unwrap();
+        links::revoke(&new_link).unwrap();
+        links::remove_remote("same-id").unwrap();
+        links::remove_remote("same-id-2").unwrap();
+    }
+
     #[gpui::test]
     fn deep_link_opens_pending_local_and_remote_threads(cx: &mut gpui::TestAppContext) {
         let (view, cx) = cx.add_window_view(|_, _| RootView::new());
@@ -13767,6 +13909,7 @@ mod tests {
 
             root.set_remotes(vec![Remote {
                 id: "http://127.0.0.1:1".into(), name: "Laptop".into(), origin: "http://127.0.0.1:1".into(), token: String::new(),
+                routes: Vec::new(),
             }]);
             let origin_key = ThreadKey("@http://127.0.0.1:1:h-1".into());
             let origin_url = deep_link::thread_url(&origin_key);
@@ -13841,6 +13984,7 @@ mod tests {
         view.update(cx, |root, cx| {
             root.set_remotes(vec![Remote {
                 id: "laptop".into(), name: "Laptop".into(), origin: "http://127.0.0.1:1".into(), token: String::new(),
+                routes: Vec::new(),
             }]);
             assert!(root.open_deep_link("hisyocode://new?remote=missing").is_err());
             assert!(root.open_deep_link("hisyocode://new?provider=unknown").is_err());
@@ -14145,6 +14289,7 @@ mod tests {
         let mut root = RootView::with_sessions(Vec::new());
         root.set_remotes(vec![hisyocode_core::links::Remote {
             id: "laptop".into(), name: "Laptop".into(), origin: "http://127.0.0.1:1".into(), token: String::new(),
+            routes: Vec::new(),
         }]);
         let thread = ThreadId("remote-waiting".into());
         root.remotes[0].panel.threads.push(hisyocode_core::agent::ThreadInfo {
@@ -18223,6 +18368,7 @@ mod tests {
         root.term_base = Some(home.path().into());
         root.set_remotes(vec![hisyocode_core::links::Remote {
             id: "peer".into(), name: "Peer".into(), origin, token: String::new(),
+            routes: Vec::new(),
         }]);
         root.remotes[0].panel.threads = live.threads.clone();
         root.remotes[0].panel.pending.push((id.clone(), request));
@@ -21058,6 +21204,7 @@ mod tests {
         root.set_remotes(vec![Remote {
             id: "demo".into(), name: "DESKTOP-DEMO".into(), origin: "http://127.0.0.1:1".into(),
             token: String::new(),
+            routes: Vec::new(),
         }]);
         let sections = root.sidebar_sections();
         let index = sections.iter().position(|(name, _, _)| name == "@demo").unwrap();

@@ -1451,10 +1451,10 @@ impl RootView {
         if locations.is_empty() { locations.push((None, "この PC".into(), true, Location::Native)); }
         for remote in &self.remotes {
             if remote.panel.locations.is_empty() {
-                locations.push((Some(remote.remote.id.clone()), remote.remote.name.clone(), false, Location::Native));
+                locations.push((Some(remote.remote.id.clone()), remote.destination_label(&Location::Native, self.fill.prefs.language), false, Location::Native));
             } else {
                 locations.extend(remote.panel.locations.iter().map(|location| (
-                    Some(remote.remote.id.clone()), remote.location_label(location), remote.connected(), location.clone(),
+                    Some(remote.remote.id.clone()), remote.destination_label(location, self.fill.prefs.language), remote.connected(), location.clone(),
                 )));
             }
         }
@@ -1470,9 +1470,10 @@ impl RootView {
                             && self.composer_location() == location,
                         |editor| editor.draft.remote == remote && editor.draft.location == location,
                     );
+                    let remote_detail = remote.as_ref().map(|_| label.clone());
                     crate::ui::menu_row(("fresh-location", row), None, label, selected, connected, theme)
                         .flex_shrink_0()
-                        .when(!connected, |row| row.tooltip(crate::theme::tooltip("接続していません")))
+                        .when_some(remote_detail, |row, detail| row.tooltip(crate::theme::tooltip(detail)))
                         .when(connected, |row| {
                             row.cursor_pointer().on_click(cx.listener(
                                 move |root, _: &ClickEvent, _, cx| {
@@ -1494,6 +1495,11 @@ impl RootView {
                         })
                 },
             ))
+            .children(self.remotes.iter().filter_map(|remote| {
+                let routes = self.destination_route_buttons(&remote.remote.id, cx)?;
+                Some(div().flex().flex_col().p(crate::theme::SP_1)
+                    .child(remote.remote.name.clone()).child(routes))
+            }))
     }
 
     pub(crate) fn render_fresh_chat(

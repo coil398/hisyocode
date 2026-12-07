@@ -17,6 +17,7 @@ mod mcp_http;
 pub mod queue_rpc;
 pub mod search_rpc;
 pub mod link;
+pub mod link_identity;
 pub mod pairing;
 pub mod phone_auth;
 mod phone_images;

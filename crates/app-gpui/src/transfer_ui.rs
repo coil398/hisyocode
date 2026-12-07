@@ -313,6 +313,7 @@ enum StartedTransfer {
         computer: String,
         name: String,
         thread: ThreadId,
+        route: Option<hisyocode_core::links::Route>,
     },
 }
 
@@ -562,6 +563,7 @@ fn start_transfer(
                 computer: computer.clone(),
                 name: target.name.clone(),
                 thread,
+                route: target.remote.as_ref().and_then(|remote| remote.route().cloned()),
             });
         }
         // The fork has already started. A send failure must leave its worktree and conversation intact.
@@ -978,7 +980,10 @@ impl RootView {
                         computer,
                         name,
                         thread,
+                        route,
                     } => {
+                        let key = ThreadKey(format!("@{computer}:{}", thread.0));
+                        root.record_remote_launch_route(key, route);
                         if let Some(remote) = root
                             .remotes
                             .iter_mut()

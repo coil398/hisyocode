@@ -15,6 +15,7 @@ use tungstenite::{accept_hdr, Message, WebSocket};
 
 use crate::backend::Backend;
 use crate::http::{self, HttpRequest};
+use crate::link_identity::{UsedNonces, AUTH_SCHEME};
 use crate::pairing::{Issuer, OsIssuer, Pairing, PairingCode, RedeemError, Ticket, TokenScope};
 use crate::phone_auth::DeviceKind;
 use crate::phone_rpc::Phone;
@@ -126,6 +127,7 @@ impl PairFails {
 struct Shared<I, B> {
     pair: Mutex<PairState<I>>,
     guest_fails: Mutex<PairFails>,
+    link_nonces: UsedNonces,
     rpc: mpsc::SyncSender<Job<B>>,
     phone_list: Arc<(Mutex<PhoneList>, Condvar)>,
     phone_sidebar: Option<crate::phone_sidebar::PhoneSidebar>,
@@ -198,8 +200,7 @@ impl PhoneInvite {
     }
 }
 
-/// Loopback or LAN WebSocket transport. The upgrade ticket is the
-/// `Authorization: Bearer` header and nothing in the URL.
+/// Loopback or LAN WebSocket transport. Credentials are sent in the Authorization header.
 /// `GET /pair` reads `X-Hisyocode-Pairing-Code`, sends one ticket text frame, then closes.
 pub struct Server<I, B> {
     local_addr: SocketAddr,
@@ -281,6 +282,7 @@ where
                 pair_fails: PairFails::default(),
             }),
             guest_fails: Mutex::default(),
+            link_nonces: UsedNonces::default(),
             rpc,
             phone_list: Arc::default(),
             phone_sidebar: backend.phone_sidebar(),
@@ -484,7 +486,7 @@ where
     B: Backend + 'static,
 {
     let mut stream = stream;
-    let request = match http::read_request(&mut stream) {
+    let mut request = match http::read_request(&mut stream) {
         Ok(request) => request,
         Err(_) => return,
     };
@@ -529,23 +531,23 @@ where
         return;
     }
     if request.path == crate::terminal_tunnel::PATH {
-        handle_terminal(stream, request, stop);
+        handle_terminal(stream, &shared, request, stop);
         return;
     }
     let shared_for_auth = Arc::clone(&shared);
     let handed = RefCell::new(None);
-    let token_scope = RefCell::new(None);
+    let grant = RefCell::new(None);
     let phone_token = RefCell::new(None);
-    let replay = ReplayStream::new(request.raw, stream);
+    let replay = ReplayStream::new(std::mem::take(&mut request.raw), stream);
     let mut socket = match accept_hdr(
         replay,
-        |request: &Request, response: Response| -> Result<Response, ErrorResponse> {
-            if request.uri().path() == "/phone" {
-                if request.uri().query().is_some() {
+        |upgrade: &Request, response: Response| -> Result<Response, ErrorResponse> {
+            if upgrade.uri().path() == "/phone" {
+                if upgrade.uri().query().is_some() {
                     return Err(reject(StatusCode::BAD_REQUEST, BAD_REQUEST));
                 }
-                let header = |name: &str| request.headers().get(name).and_then(|value| value.to_str().ok());
-                let token = bearer(request).map(|token| (token, DeviceKind::App)).or_else(|| {
+                let header = |name: &str| upgrade.headers().get(name).and_then(|value| value.to_str().ok());
+                let token = bearer(upgrade).map(|token| (token, DeviceKind::App)).or_else(|| {
                     crate::phone_web::secure_origin(header("origin"), header("host"), header("sec-fetch-site"))?;
                     Some((crate::phone_web::token(header("cookie")?)?, DeviceKind::Web))
                 }).ok_or_else(|| reject(StatusCode::UNAUTHORIZED, UNAUTHORIZED))?;
@@ -555,7 +557,7 @@ where
                 *phone_token.borrow_mut() = Some((token.0.to_owned(), token.1));
                 Ok(response)
             } else {
-                authorize(&shared_for_auth, peer, &handed, &token_scope, request, response)
+                authorize(&shared_for_auth, peer, &handed, &grant, (&request, upgrade), response)
             }
         },
     ) {
@@ -567,6 +569,9 @@ where
         return;
     }
     let phone_token = phone_token.into_inner();
+    let grant = grant.into_inner();
+    let scope = grant.as_ref().map_or(TokenScope::Read, |grant| grant.scope);
+    let link_id = grant.and_then(|grant| grant.link_id);
     let (delegate_done, delegate_results) = mpsc::channel();
     let mut pending_delegates = 0;
     loop {
@@ -584,12 +589,14 @@ where
         }
         match socket.read() {
             Ok(Message::Text(text)) => {
-                let scope = token_scope.borrow().unwrap_or(TokenScope::Read);
                 let response = match &phone_token {
                     Some((token, kind)) => phone_response(&shared, token, text.as_bytes(), *kind, false),
                     None => {
                         let request = serde_json::from_str::<RpcRequest>(text.as_str());
                         match request {
+                            Ok(request) if link_id.as_deref().is_some_and(|id| !linked_id_active(id)) => {
+                                crate::fail(request.id, UNAUTHORIZED)
+                            }
                             Ok(request) if request.method == "agent.delegate" && scope.allows_write() => {
                                 let done = delegate_done.clone();
                                 let supervisor = shared.supervisor.as_ref().map(|supervisor| supervisor.handle());
@@ -640,13 +647,27 @@ where
     }
 }
 
-fn linked_token(request: &HttpRequest) -> Option<&str> {
-    let token = request.header("authorization")?.strip_prefix("Bearer ")?;
-    hisyocode_core::links::verify(token).ok().flatten().map(|_| token)
+fn linked_signature(request: &HttpRequest) -> Option<&str> {
+    request.header("authorization")?.strip_prefix(AUTH_SCHEME)
 }
 
-fn handle_terminal(mut stream: TcpStream, request: HttpRequest, stop: &AtomicBool) {
-    let Some(token) = linked_token(&request).map(str::to_owned) else {
+fn linked_id<I, B>(shared: &Shared<I, B>, request: &HttpRequest) -> Option<String> {
+    if let Some(signature) = linked_signature(request) {
+        if request.is_websocket_upgrade() && !request.body.is_empty() {
+            return None;
+        }
+        return shared.link_nonces.authenticate(signature, request, (shared.clock)());
+    }
+    let token = request.header("authorization")?.strip_prefix("Bearer ")?;
+    hisyocode_core::links::verify(token).ok().flatten()
+}
+
+fn linked_id_active(id: &str) -> bool {
+    hisyocode_core::links::list().is_ok_and(|links| links.iter().any(|link| link.id == id))
+}
+
+fn handle_terminal<I, B>(mut stream: TcpStream, shared: &Shared<I, B>, request: HttpRequest, stop: &AtomicBool) {
+    let Some(link_id) = linked_id(shared, &request) else {
         let _ = http::write_response(&mut stream, 401, UNAUTHORIZED, JSON, br#"{"error":"unauthorized"}"#);
         return;
     };
@@ -654,7 +675,7 @@ fn handle_terminal(mut stream: TcpStream, request: HttpRequest, stop: &AtomicBoo
     if let Ok(socket) = socket {
         let _span = hisyocode_core::dlog::slow("project_terminal.stream");
         let result = crate::terminal_tunnel::serve(socket, |stream| crate::port_tunnel::prepare_tcp(&stream.inner),
-            || !stop.load(Ordering::Relaxed), || hisyocode_core::links::verify(&token).ok().flatten().is_some());
+            || !stop.load(Ordering::Relaxed), || linked_id_active(&link_id));
         if let Err(error) = result {
             hisyocode_core::dlog::err("project_terminal.stream", &error);
         }
@@ -667,19 +688,23 @@ fn handle_dev_port<I, B: Backend>(
     use crate::port_tunnel;
     use hisyocode_core::{agent::ThreadId, terminal::ProjectDirectory};
 
-    if linked_token(&request).is_none() {
+    if linked_id(shared, &request).is_none() {
         let _ = http::write_response(&mut stream, 401, UNAUTHORIZED, JSON, br#"{"error":"unauthorized"}"#);
         return;
     }
-    let args = request.header(port_tunnel::THREAD_HEADER).zip(
-        request.header(port_tunnel::PORT_HEADER).and_then(|port| port.parse::<u16>().ok()),
-    );
-    let Some((thread, port)) = args.filter(|(_, port)| !request.has_query && *port != 0) else {
+    let args = if linked_signature(&request).is_some() {
+        request.query.as_deref().and_then(port_tunnel::parse_target)
+    } else {
+        request.header(port_tunnel::THREAD_HEADER).zip(request.header(port_tunnel::PORT_HEADER))
+            .filter(|_| !request.has_query)
+            .and_then(|(thread, port)| Some((thread.to_owned(), port.parse::<u16>().ok()?)))
+    };
+    let Some((thread, port)) = args.filter(|(_, port)| *port != 0) else {
         let _ = http::write_response(&mut stream, 400, BAD_REQUEST, JSON, br#"{"error":"bad request"}"#);
         return;
     };
     let meta = shared.supervisor.as_ref()
-        .and_then(|sup| sup.start_meta(&ThreadId(thread.into())));
+        .and_then(|sup| sup.start_meta(&ThreadId(thread.clone())));
     let dial = || {
         let (_, params, _) = meta.ok_or("スレッドが見つかりません")?;
         let project = ProjectDirectory::new(&params.cwd, params.location)?;
@@ -697,7 +722,6 @@ fn handle_dev_port<I, B: Backend>(
         }
     };
     let _span = hisyocode_core::dlog::slow("dev_port.forward");
-    let thread = thread.to_owned();
     let socket = accept_hdr(ReplayStream::new(request.raw, stream), |_: &Request, response| Ok(response));
     if let Ok(socket) = socket {
         let result = port_tunnel::prepare_tcp(&socket.get_ref().inner)
@@ -947,6 +971,17 @@ fn handle_plain_http<I, B>(
             }
         }
         ("POST", "/rpc") => handle_http_rpc(stream, shared, request, stop),
+        ("POST", crate::link_identity::PATH) => {
+            let proof = serde_json::from_slice::<crate::link_identity::Challenge>(&request.body)
+                .ok()
+                .and_then(|challenge| challenge.prove(&hisyocode_core::links::list().ok()?))
+                .and_then(|proof| serde_json::to_vec(&proof).ok());
+            if let Some(proof) = proof {
+                let _ = http::write_response_headers(stream, 200, "ok", JSON, &[("Cache-Control", "no-store")], &proof);
+            } else {
+                let _ = http::write_response(stream, 404, "not found", JSON, br#"{"error":"not found"}"#);
+            }
+        }
         ("GET", PAIR_PATH) => handle_http_pair(stream, peer, shared, request, None),
         ("POST", PAIR_PATH) if request.header(SCOPE_HEADER) == Some("phone") => {
             if let Some(secure) = web_origin(request) {
@@ -1138,7 +1173,7 @@ fn claim_phone<I: Issuer>(
 fn handle_http_rpc<I, B: Backend + 'static>(
     stream: &mut TcpStream, shared: &Shared<I, B>, request: &HttpRequest, stop: &AtomicBool,
 ) {
-    let Some(token) = linked_token(request) else {
+    let Some(link_id) = linked_id(shared, request) else {
         let _ = http::write_response(stream, 401, UNAUTHORIZED, JSON, br#"{"error":"unauthorized"}"#);
         return;
     };
@@ -1149,7 +1184,7 @@ fn handle_http_rpc<I, B: Backend + 'static>(
     let response = if request.method == "mcp.call" {
         let output = match shared.supervisor.as_ref() {
             Some(supervisor) => crate::mcp::call_linked(supervisor, &hisyocode_core::sys::home_dir(), request.body,
-                || !stop.load(Ordering::Relaxed) && hisyocode_core::links::verify(token).ok().flatten().is_some()),
+                || !stop.load(Ordering::Relaxed) && linked_id_active(&link_id)),
             None => Err("スレッドに接続できません".into()),
         };
         match output {
@@ -1170,12 +1205,17 @@ fn handle_http_rpc<I, B: Backend + 'static>(
     }
 }
 
-fn authorize<'req, I: Issuer, B>(
+struct WsGrant {
+    scope: TokenScope,
+    link_id: Option<String>,
+}
+
+fn authorize<I: Issuer, B>(
     shared: &Shared<I, B>,
     peer: IpAddr,
     handed: &RefCell<Option<Ticket>>,
-    token_scope: &RefCell<Option<TokenScope>>,
-    request: &'req Request,
+    grant: &RefCell<Option<WsGrant>>,
+    (http_request, request): (&HttpRequest, &Request),
     response: Response,
 ) -> Result<Response, ErrorResponse> {
     if request.uri().query().is_some() {
@@ -1183,6 +1223,11 @@ fn authorize<'req, I: Issuer, B>(
     }
     if request.uri().path() == PAIR_PATH {
         return authorize_pair(shared, peer, handed, request, response);
+    }
+    if linked_signature(http_request).is_some() {
+        let link_id = linked_id(shared, http_request).ok_or_else(|| reject(StatusCode::UNAUTHORIZED, UNAUTHORIZED))?;
+        *grant.borrow_mut() = Some(WsGrant { scope: TokenScope::Write, link_id: Some(link_id) });
+        return Ok(response);
     }
     let presented = match bearer(request) {
         Some(presented) => presented,
@@ -1192,7 +1237,7 @@ fn authorize<'req, I: Issuer, B>(
     let now = (shared.clock)();
     match pair.pairing.consume_ticket(presented, now) {
         Ok(scope) => {
-            *token_scope.borrow_mut() = Some(scope);
+            *grant.borrow_mut() = Some(WsGrant { scope, link_id: None });
             Ok(response)
         }
         Err(_) => Err(reject(StatusCode::UNAUTHORIZED, UNAUTHORIZED)),
@@ -4149,20 +4194,21 @@ mod tests {
         std::fs::create_dir(&cwd).unwrap();
         let cwd = cwd.canonicalize().unwrap();
         let (_, token) = hisyocode_core::links::issue("terminal test").unwrap();
-        let (server, _) = started();
+        let server = Server::bind((Ipv4Addr::LOCALHOST, 0).into(), OsIssuer, MemoryBackend::new(),
+            Arc::new(SystemTime::now)).unwrap();
         let addr = server.local_addr();
         expect_reject(dial(addr.port(), PATH, None), 401, r#"{"error":"unauthorized"}"#, None);
-        let open = || {
+        let open = |signed| {
             let tcp = TcpStream::connect(addr).unwrap();
             tcp.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
             tcp.set_write_timeout(Some(IO_TIMEOUT)).unwrap();
             let project = crate::agent_rpc::RemoteDirectory { cwd: cwd.clone(), location: Default::default() };
-            let (shell, title) = RemoteShell::connect(tcp, &addr.to_string(), &token, &project).unwrap();
+            let (shell, title) = RemoteShell::connect(tcp, &addr.to_string(), &token, &project, signed).unwrap();
             assert!(!title.is_empty());
             crate::port_tunnel::prepare_tcp(shell.stream()).unwrap();
             shell
         };
-        let mut shell = open();
+        let mut shell = open(true);
         shell.resize(101, 37).unwrap();
         // Start the results on a fresh line after any interactive shell controls.
         shell.write(b"printf '\\n'; pwd; stty size; sh -c 'echo shell_pid=$PPID'\r").unwrap();
@@ -4188,7 +4234,7 @@ mod tests {
             thread::sleep(Duration::from_millis(15));
         }
 
-        let mut shell = open();
+        let mut shell = open(false);
         shell.write(b"printf '\\nterminal-finished\\n'; exit\r").unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         let mut output = Vec::new();
@@ -4205,7 +4251,7 @@ mod tests {
             assert!(std::time::Instant::now() < deadline);
         }
 
-        let mut shell = open();
+        let mut shell = open(true);
         drop(server);
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         loop {
@@ -4215,6 +4261,48 @@ mod tests {
             }
             assert!(std::time::Instant::now() < deadline);
         }
+    }
+
+    #[test]
+    fn link_hmac_authenticates_rpc_and_websocket_and_rejects_reuse_or_changes() {
+        use crate::link_identity::authorization_at;
+
+        let _home = crate::backend::IsolatedHome::new();
+        let (link_id, token) = hisyocode_core::links::issue("signed link").unwrap();
+        let (server, clock) = started();
+        let port = server.local_addr().port();
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(clock.load(Ordering::SeqCst));
+        let rpc = r#"{"id":"1","method":"sessions.list","body":{}}"#;
+        let sign = |method, target, body: &str, time| authorization_at(&token, method, target, body.as_bytes(), time).unwrap();
+        let call = |authorization: &str, body: &str| http_exchange(port, &format!(
+            "POST /rpc HTTP/1.1\r\nHost: localhost\r\nAuthorization: {authorization}\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        ));
+        assert_eq!(call(&sign("GET", "/rpc", rpc, now), rpc).0, 401);
+        assert_eq!(call(&sign("POST", "/other", rpc, now), rpc).0, 401);
+        assert_eq!(call(&sign("POST", "/rpc?mode=other", rpc, now), rpc).0, 401);
+        assert_eq!(call(&sign("POST", "/rpc", rpc, now - Duration::from_secs(121)), rpc).0, 401);
+        assert_eq!(call(&sign("POST", "/rpc", rpc, now + Duration::from_secs(121)), rpc).0, 401);
+        let signed = sign("POST", "/rpc", rpc, now);
+        assert_eq!(call(&signed, &rpc.replace("\"1\"", "\"2\"")).0, 401);
+        let (status, response) = call(&signed, rpc);
+        assert_eq!(status, 200);
+        assert_eq!(serde_json::from_slice::<RpcResponse>(&response).unwrap().error, None);
+        assert_eq!(call(&signed, rpc).0, 401);
+
+        let signed = sign("GET", "/ws", "", now);
+        expect_reject(dial(port, "/other", Some(header_value(&signed))), 401, UNAUTHORIZED, None);
+        let mut socket = dial(port, "/ws", Some(header_value(&signed))).unwrap();
+        socket.send(Message::text(rpc)).unwrap();
+        assert_eq!(read_response(&mut socket).error, None);
+        expect_reject(dial(port, "/ws", Some(header_value(&signed))), 401, UNAUTHORIZED, None);
+        let signed_port = sign("GET", "/dev-port?thread=demo&port=8100", "", now);
+        expect_reject(dial(port, "/dev-port?thread=demo&port=8101", Some(header_value(&signed_port))),
+            401, r#"{"error":"unauthorized"}"#, None);
+        hisyocode_core::links::revoke(&link_id).unwrap();
+        socket.send(Message::text(rpc)).unwrap();
+        assert_eq!(read_response(&mut socket).error.as_deref(), Some(UNAUTHORIZED));
+        assert_eq!(call(&sign("POST", "/rpc", rpc, now), rpc).0, 401);
     }
 
     #[test]
@@ -4236,6 +4324,20 @@ mod tests {
         let supervisor = hisyocode_core::agent::Supervisor::new(vec![Arc::new(hisyocode_core::agent::FakeAdapter::new(hisyocode_core::agent::FakeScript::new("remote-link-test")))]);
         let (restarted, _) = started_with(MemoryBackend::with_supervisor(supervisor));
         let port = restarted.local_addr().port();
+        use crate::link_identity::{Challenge, Proof, PATH};
+        let identity = |challenge: &Challenge| {
+            let body = serde_json::to_string(challenge).unwrap();
+            http_exchange(port, &format!(
+                "POST {PATH} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: {}\r\n\r\n{body}", body.len()
+            ))
+        };
+        let challenge = Challenge::new(&token).unwrap();
+        let (status, proof) = identity(&challenge);
+        assert_eq!(status, 200);
+        let proof: Proof = serde_json::from_slice(&proof).unwrap();
+        assert!(challenge.verifies(&token, &proof));
+        assert!(!Challenge::new(&token).unwrap().verifies(&token, &proof));
+        assert_eq!(identity(&Challenge::new("a different link").unwrap()).0, 404);
         let rpc = r#"{"id":"1","method":"agent.list","body":{}}"#;
         let call = |path| http_exchange(port, &format!(
             "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\n\r\n{rpc}",
@@ -4262,5 +4364,6 @@ mod tests {
         let link = hisyocode_core::links::list().unwrap().into_iter().find(|row| row.name == "laptop A").unwrap();
         hisyocode_core::links::revoke(&link.id).unwrap();
         assert_eq!(call("/rpc").0, 401);
+        assert_eq!(identity(&challenge).0, 404);
     }
 }

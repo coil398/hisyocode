@@ -7,7 +7,6 @@ use hisyocode_core::agent::location::{HostOs, Location};
 use hisyocode_core::terminal::{spawn_shell, ShellIo};
 use serde::{Deserialize, Serialize};
 use tungstenite::client::IntoClientRequest;
-use tungstenite::http::HeaderValue;
 use tungstenite::protocol::frame::coding::CloseCode;
 use tungstenite::protocol::CloseFrame;
 use tungstenite::{Message, WebSocket};
@@ -39,14 +38,13 @@ impl<S: Read + Write> RemoteShell<S> {
         authority: &str,
         token: &str,
         project: &RemoteDirectory,
+        signed: bool,
     ) -> Result<(Self, String), String> {
         let mut request = format!("ws://{authority}{PATH}")
             .into_client_request()
             .map_err(|_| "接続先を確認")?;
-        request.headers_mut().insert(
-            "authorization",
-            HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| "接続情報を確認")?,
-        );
+        let authorization = crate::link_identity::upgrade_authorization(&request, token, signed)?;
+        request.headers_mut().insert("authorization", authorization);
         let (mut socket, _) =
             tungstenite::client(request, stream).map_err(|_| "接続先の端末を開けません")?;
         let start = serde_json::to_string(project).map_err(|_| "フォルダのパスを確認")?;

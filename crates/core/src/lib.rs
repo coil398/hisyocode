@@ -87,6 +87,7 @@ pub mod send;
 pub mod skills;
 pub mod subagents;
 pub mod sys;
+pub mod ssh_config;
 pub mod terminal;
 pub mod update;
 pub mod release_update;

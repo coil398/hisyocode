@@ -946,6 +946,10 @@ impl LivePanel {
         }
     }
 
+    pub(super) fn set_remote_client(&mut self, client: Arc<dyn AgentClient>) {
+        self.client = client;
+    }
+
     pub(crate) fn client(&self) -> Arc<dyn AgentClient> {
         self.client.clone()
     }

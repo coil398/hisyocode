@@ -32,6 +32,7 @@ pub struct Palette {
     pub items: Vec<PaletteItem>,
     pub(crate) threads_only: bool,
     pub(crate) argument: Option<(&'static str, &'static str)>,
+    pub(crate) remote_route: Option<crate::root::remote_routes_ui::RouteInput>,
     pub(crate) argument_hint: Option<String>,
     pub(crate) generation: u64,
     pub(crate) job: Option<gpui::Task<()>>,
@@ -58,6 +59,7 @@ impl Palette {
         self.shortcut_focus = None;
         self.argument = None;
         self.argument_hint = None;
+        self.remote_route = None;
         self.threads_only = false;
         self.queue_send_action = None;
         self.conversation = None;
@@ -91,7 +93,11 @@ impl Palette {
 
     fn argument_item(&self) -> Option<PaletteItem> {
         let (id, _) = self.argument?;
-        let label = commands().iter().find(|(command, _)| *command == id).map_or(id, |(_, label)| *label);
+        let label = if id == "remote.routeValue" {
+            "保存"
+        } else {
+            commands().iter().find(|(command, _)| *command == id).map_or(id, |(_, label)| *label)
+        };
         Some(command_item(id, label, "接続", format!("{id}:{}", self.query.trim())))
     }
 
@@ -228,6 +234,7 @@ pub fn commands() -> &'static [(&'static str, &'static str)] {
         ("app.quit", "完全に終了"),
         ("usage.open", "使用量"),
         ("mcp.sharing", "外部アプリをつなぐ（MCP）"),
+        ("remote.routes", "接続経路を切り替える"),
         ("palette.searchThreads", "スレッドを検索・移動"),
         ("composer.send", "送信"),
         ("thread.interrupt", "止める"),
@@ -640,7 +647,7 @@ const DEFAULT_GROUPS: &[(&str, &[&str])] = &[
     ("会話", &["composer.send", "thread.interrupt", "find.open"]),
     ("表示", &["list.toggleGroup", "workspace.toggleGrouping", "detail.cycleTools",
         "detail.modeReplies", "detail.modeThinking", "detail.modeTools", "detail.prevMessage", "detail.nextMessage"]),
-    ("接続", &["mcp.sharing", "remote.link", "remote.unlink"]),
+    ("接続", &["mcp.sharing", "remote.link", "remote.unlink", "remote.routes"]),
     ("その他", &["terminal.toggle", "terminal.fullscreen", "terminal.split", "terminal.search", "diagnostics.export"]),
 ];
 

@@ -130,6 +130,64 @@ pub fn cmd(prog: impl AsRef<OsStr>) -> Command {
     c
 }
 
+/// Windows can share a listening TCP port. Check the owner of this exact
+/// loopback connection before writing to it.
+#[cfg(windows)]
+pub fn tcp_peer_owned_by(stream: &std::net::TcpStream, pid: u32) -> std::io::Result<bool> {
+    use std::{io, mem, net::SocketAddr};
+    use windows_sys::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetExtendedTcpTable, MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID,
+        MIB_TCP_STATE_ESTAB, TCP_TABLE_OWNER_PID_CONNECTIONS,
+    };
+    use windows_sys::Win32::Networking::WinSock::AF_INET;
+
+    let (SocketAddr::V4(client), SocketAddr::V4(server)) = (stream.local_addr()?, stream.peer_addr()?) else {
+        return Ok(false);
+    };
+    const ROWS_OFFSET: usize = mem::offset_of!(MIB_TCPTABLE_OWNER_PID, table);
+    let mut words = vec![0u32; 1024];
+    let rows = loop {
+        let mut bytes = (words.len() * mem::size_of::<u32>()) as u32;
+        // The array is DWORD-aligned and its size is passed in bytes.
+        let status = unsafe {
+            GetExtendedTcpTable(words.as_mut_ptr().cast(), &mut bytes, 0, AF_INET.into(), TCP_TABLE_OWNER_PID_CONNECTIONS, 0)
+        };
+        match status {
+            0 => {
+                let buffer_size = (bytes as usize).min(words.len() * mem::size_of::<u32>());
+                let capacity = buffer_size.saturating_sub(ROWS_OFFSET) / mem::size_of::<MIB_TCPROW_OWNER_PID>();
+                let count = (words[0] as usize).min(capacity);
+                // The API returned count complete MIB_TCPROW_OWNER_PID rows.
+                break unsafe {
+                    let first = words.as_ptr().cast::<u8>().add(ROWS_OFFSET).cast::<MIB_TCPROW_OWNER_PID>();
+                    std::slice::from_raw_parts(first, count)
+                };
+            }
+            ERROR_INSUFFICIENT_BUFFER => words.resize((bytes as usize).div_ceil(mem::size_of::<u32>()), 0),
+            error => return Err(io::Error::from_raw_os_error(error as i32)),
+        }
+    };
+    Ok(rows.iter().any(|row| {
+        row.dwOwningPid == pid && row.dwState == MIB_TCP_STATE_ESTAB as u32
+            && row.dwLocalAddr == u32::from_ne_bytes(server.ip().octets())
+            && row.dwLocalPort as u16 == server.port().to_be()
+            && row.dwRemoteAddr == u32::from_ne_bytes(client.ip().octets())
+            && row.dwRemotePort as u16 == client.port().to_be()
+    }))
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn ssh_tcp_connection_checks_the_listener_process() {
+    use std::net::{Ipv4Addr, TcpListener, TcpStream};
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let _accepted = listener.accept().unwrap();
+    assert!(tcp_peer_owned_by(&stream, std::process::id()).unwrap());
+    assert!(!tcp_peer_owned_by(&stream, 0).unwrap());
+}
+
 #[cfg(target_os = "macos")]
 pub fn announce_to_voiceover(text: &str) {
     use objc2::{class, msg_send, rc::Retained, runtime::AnyObject, MainThreadMarker};

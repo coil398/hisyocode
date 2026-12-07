@@ -75,6 +75,8 @@ pub struct ThreadMeta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_mode: Option<crate::session::PermissionMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_route: Option<crate::links::Route>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_override: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
@@ -126,6 +128,7 @@ impl Default for ThreadMeta {
     fn default() -> Self {
         Self {
             permission_mode: None,
+            launch_route: None,
             model_override: None,
             effort: None,
             service_tier: None,
@@ -690,7 +693,7 @@ impl MetaStore {
             edit_fields!(merged_pr_handled);
         }
         edit_fields!(
-            permission_mode, model_override, effort, service_tier, ultracode,
+            permission_mode, launch_route, model_override, effort, service_tier, ultracode,
             title, generated_title, order, placement, auto_settle, parent,
             links, unlinked, kept_at, closed_pr_handled, labels,
         );
@@ -805,6 +808,7 @@ fn is_default_title(title: &crate::titles::Cached) -> bool {
 /// 表示する状態が Default と同じ記録は `changed_at` だけ残さない。
 fn blank(meta: &ThreadMeta) -> bool {
     meta.permission_mode.is_none()
+        && meta.launch_route.is_none()
         && meta.model_override.is_none()
         && meta.effort.is_none()
         && meta.ultracode.is_none()

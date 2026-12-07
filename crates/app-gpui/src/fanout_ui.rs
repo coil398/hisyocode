@@ -40,6 +40,13 @@ pub(super) struct FanoutUi {
     select: Option<(u64, ThreadKey, Option<String>)>,
 }
 
+impl FanoutUi {
+    pub(super) fn launch_route(&self, key: &ThreadKey) -> Option<&hisyocode_core::links::Route> {
+        self.store.group_for_key(key)?.entries.iter()
+            .find(|entry| entry.key.as_ref() == Some(key))?.launch_route.as_ref()
+    }
+}
+
 struct ComparisonCache {
     group: String,
     rows: Vec<ComparisonRow>,
@@ -71,7 +78,7 @@ struct FanoutSend {
     account: Option<(String, Location, String)>,
     account_source: Option<(String, Location, String)>,
     local: Arc<dyn AgentClient>,
-    remotes: BTreeMap<String, Arc<dyn AgentClient>>,
+    remotes: BTreeMap<String, (Arc<dyn AgentClient>, String, hisyocode_core::links::Route)>,
 }
 
 fn send_targets(send: FanoutSend) -> FanoutGroup {
@@ -105,7 +112,12 @@ fn send_targets(send: FanoutSend) -> FanoutGroup {
         if entry.error.is_none() {
             let result = (|| {
                 let client = match &target.remote {
-                    Some(id) => send.remotes.get(id).ok_or("他の PC につながりませんでした")?,
+                    Some(id) => {
+                        let (client, name, route) = send.remotes.get(id).ok_or("他の PC につながりませんでした")?;
+                        entry.launch_computer = Some(name.clone());
+                        entry.launch_route = Some(route.clone());
+                        client
+                    }
                     None => &send.local,
                 };
                 let provider = ProviderId(target.provider.clone());
@@ -361,12 +373,11 @@ impl RootView {
             remotes: self
                 .remotes
                 .iter()
-                .filter(|remote| remote.connected())
-                .map(|remote| {
-                    (
+                .filter_map(|remote| {
+                    Some((
                         remote.remote.id.clone(),
-                        Arc::new(remote.agent()) as Arc<dyn AgentClient>,
-                    )
+                        (Arc::new(remote.agent()) as Arc<dyn AgentClient>, remote.remote.name.clone(), remote.connected_route()?.clone()),
+                    ))
                 })
                 .collect(),
         };
@@ -385,6 +396,11 @@ impl RootView {
             },
             move |root, result| {
                 let (group, stored) = result?;
+                for entry in &group.entries {
+                    if let (Some(key), Some(route)) = (entry.key.as_ref(), entry.launch_route.as_ref()) {
+                        root.record_remote_launch_route(key.clone(), Some(route.clone()));
+                    }
+                }
                 let first = group.entries.iter().find(|entry| entry.error.is_none()).cloned();
                 let mut notice = failure_notice(&group);
                 match stored {
@@ -745,7 +761,7 @@ impl RootView {
                 .cloned()
                 .map(|location| Destination { location, remote: None }),
         );
-        for remote in self.remotes.iter().filter(|remote| remote.connected()) {
+        for remote in &self.remotes {
             let id = Some(remote.remote.id.clone());
             locations.push(Destination {
                 location: Location::Native,
@@ -774,7 +790,7 @@ impl RootView {
                     Location::Native => id.to_owned(),
                     Location::Wsl { distro } => format!("{id} · WSL {distro}"),
                 },
-                |panel| panel.location_label(location),
+                |panel| panel.destination_label(location, self.fill.prefs.language),
             ),
             None => crate::live::location_label(location),
         }
@@ -844,8 +860,11 @@ impl RootView {
                                                     &destination.location,
                                                     destination.remote.as_deref(),
                                                 );
-                                                fanout_option(("fanout-location", index), label, selected, theme)
-                                                    .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                                                let connected = destination.remote.as_ref().is_none_or(|id| {
+                                                    self.remotes.iter().any(|remote| remote.remote.id == *id && remote.connected())
+                                                });
+                                                ui::compact_button(("fanout-location", index), label, ButtonVariant::Secondary, selected, connected, theme)
+                                                    .when(connected, |choice| choice.on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
                                                         let providers = root.fanout_providers(&destination);
                                                         if let Some(dialog) = &mut root.fanout_ui.dialog {
                                                             dialog.target.location = destination.location.clone();
@@ -860,9 +879,13 @@ impl RootView {
                                                             }
                                                         }
                                                         cx.notify();
-                                                    }))
+                                                    })))
                                             },
                                         ))
+                                        .children(self.remotes.iter().filter_map(|remote| {
+                                            let routes = self.destination_route_buttons(&remote.remote.id, cx)?;
+                                            Some(div().flex().w_full().flex_col().child(remote.remote.name.clone()).child(routes))
+                                        }))
                                         .into_any_element(),
                                 ))
                                 .child(group(
@@ -978,6 +1001,7 @@ impl RootView {
                                                     target.model.as_deref(),
                                                     &target.location,
                                                     target.remote.as_deref(),
+                                                    None,
                                                 ))
                                                 .child(
                                                     ui::button_shell(
@@ -1071,6 +1095,7 @@ impl RootView {
         model: Option<&str>,
         location: &Location,
         remote: Option<&str>,
+        launch: Option<(&str, &hisyocode_core::links::Route)>,
     ) -> gpui::Div {
         let at = Destination {
             location: location.clone(),
@@ -1087,7 +1112,11 @@ impl RootView {
             .children(ui::provider_logo(provider, theme::SP_4))
             .child(crate::live::provider_label(provider).to_owned())
             .child(model.to_owned())
-            .child(self.fanout_location_label(location, remote))
+            .child(match launch {
+                Some((name, route)) => format!("{} · {}",
+                    RemotePanel::location_label_for(name, location), route.display(self.fill.prefs.language)),
+                None => self.fanout_location_label(location, remote),
+            })
     }
 
     fn fanout_entry_status(&self, entry: &FanoutEntry) -> String {
@@ -1164,6 +1193,7 @@ impl RootView {
                                 self.fanout_entry_model(entry),
                                 &entry.location,
                                 entry.remote.as_deref(),
+                                entry.launch_computer.as_deref().zip(entry.launch_route.as_ref()),
                             ))
                             .child(self.fanout_entry_status(entry))
                             .children(summary)
@@ -1265,10 +1295,13 @@ impl RootView {
                                             self.fanout_entry_model(entry),
                                             &entry.location,
                                             entry.remote.as_deref(),
+                                            entry.launch_computer.as_deref().zip(entry.launch_route.as_ref()),
                                         ))
                                         .child(self.fanout_entry_status(entry))
                                         .children(entry.branch.clone())
-                                        .children(entry.error.clone())
+                                        .children(entry.error.as_deref().map(|error| {
+                                            hisyocode_core::i18n::format_error(self.fill.prefs.language, error)
+                                        }))
                                         .child(ui::section_heading("最新の返答", theme))
                                         .child(
                                             div()
@@ -1436,10 +1469,11 @@ mod tests {
     }
 
     #[test]
-    fn fanout_routes_providers_and_places_and_keeps_successes() {
+    fn remote_fanout_records_launch_computer_and_route_and_keeps_successes() {
         let folder = tempfile::tempdir().unwrap();
         let local = fake("claude");
         let remote = fake("opencode");
+        let route = hisyocode_core::links::Route::direct("http://100.64.0.1:17475".into());
         let targets = [
             multimodel::parse_targets("claude:opus", "claude", &Location::Native, None),
             multimodel::parse_targets("codex", "claude", &Location::Native, Some("missing")),
@@ -1459,7 +1493,7 @@ mod tests {
             account: None,
             account_source: None,
             local: local.clone(),
-            remotes: BTreeMap::from([("lab".into(), remote.clone())]),
+            remotes: BTreeMap::from([("lab".into(), (remote.clone(), "Lab".into(), route.clone()))]),
         });
         assert_eq!(group.entries.len(), 3);
         let local_thread = ThreadId(local_thread_id(group.entries[0].key.as_ref().unwrap()).to_owned());
@@ -1468,6 +1502,17 @@ mod tests {
         let (_, thread) = remote_key(group.entries[2].key.as_ref().unwrap()).unwrap();
         let remote_thread = ThreadId(thread.into());
         assert!(group.entries[2].error.is_none());
+        assert_eq!(group.entries[2].launch_computer.as_deref(), Some("Lab"));
+        assert_eq!(group.entries[2].launch_route.as_ref(), Some(&route));
+
+        let key = group.entries[2].key.as_ref().unwrap();
+        let path = folder.path().join("fanout.json");
+        let mut store = FanoutStore::default();
+        store.insert(group.clone());
+        store.save_atomic(&path).unwrap();
+        let mut root = RootView::with_sessions(Vec::new());
+        root.fanout_ui.store = FanoutStore::load(&path).unwrap();
+        assert_eq!(root.remote_launch_route(key), Some(&route));
 
         for (client, thread, provider, model, mode) in [
             (local, local_thread, "claude", "opus", PermissionMode::Auto),

@@ -197,7 +197,7 @@ impl SidebarRequest {
 pub(super) struct RemoteRows {
     id: String,
     name: String,
-    connection: &'static str,
+    connection: String,
     connected: bool,
     live: Vec<ThreadInfo>,
     pending: Vec<(ThreadId, ApprovalRequest)>,
@@ -205,11 +205,11 @@ pub(super) struct RemoteRows {
 }
 
 impl RemoteRows {
-    fn capture(remote: &RemotePanel) -> Self {
+    fn capture(remote: &RemotePanel, lang: hisyocode_core::ui_prefs::UiLanguage) -> Self {
         Self {
             id: remote.remote.id.clone(),
             name: remote.remote.name.clone(),
-            connection: remote.connection_label(),
+            connection: remote.connection_summary(lang),
             connected: remote.connected(),
             live: remote.panel.threads.clone(),
             pending: remote.panel.pending.clone(),
@@ -830,7 +830,7 @@ impl RootView {
         let remotes = self
             .remotes
             .iter()
-            .map(RemoteRows::capture)
+            .map(|remote| RemoteRows::capture(remote, self.fill.prefs.language))
             .collect::<Vec<_>>();
         SidebarIndex::build(&request, &self.list.sessions, &remotes, self.sidebar.now_ms)
     }
@@ -853,7 +853,7 @@ impl RootView {
         let remotes = self
             .remotes
             .iter()
-            .map(RemoteRows::capture)
+            .map(|remote| RemoteRows::capture(remote, self.fill.prefs.language))
             .collect::<Vec<_>>();
         let now = self.sidebar.now_ms;
         self.sidebar_task = Some(cx.spawn(async move |root, cx| {

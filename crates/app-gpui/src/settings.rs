@@ -33,7 +33,7 @@ use crate::theme::{
 use crate::ui::{self, ButtonVariant, Icon};
 pub(crate) use crate::ui::toggle_switch;
 
-const DEFAULT_PORT: u16 = 17_475;
+pub(crate) const DEFAULT_PORT: u16 = 17_475;
 const LISTEN_WAIT: Duration = Duration::from_secs(5);
 const LISTEN_RETRY_DELAY: Duration = if cfg!(test) { Duration::ZERO } else { Duration::from_secs(5) };
 const STARTUP_ADDRESS_WAIT: Duration = Duration::from_secs(30);
@@ -146,6 +146,7 @@ pub struct Settings {
     jump_to: Option<&'static str>,
     pub(crate) menu: Option<String>,
     pub(crate) key_edit: Option<(String, String)>,
+    pub(crate) ssh_candidates: Option<crate::root::remote_routes_ui::SshCandidates>,
     pub lan: bool,
     pub lan_ips: Vec<String>,
     pub selected_lan: usize,
@@ -283,6 +284,7 @@ impl Settings {
             network_probe_after: None,
             resume_when_address_ready: false,
             link_url: None,
+            ssh_candidates: None,
             port: None,
             error: None,
             listen_error: None,
@@ -389,6 +391,17 @@ impl Settings {
         let code = codes.issue_share_ticket();
         let origin = self.share_origin().ok_or("接続先が見つかりません")?;
         self.link_url = Some(format!("{origin}/#link={code}"));
+        Ok(())
+    }
+
+    pub(crate) fn issue_ssh_link_url(&mut self) -> Result<(), String> {
+        let port = self.port.filter(|_| self.is_running())
+            .ok_or("接続サーバーを起動できませんでした")?;
+        let codes = self.server.as_ref().filter(|server| server.has_loopback)
+            .and_then(|server| server.share_codes.as_ref())
+            .ok_or("SSH 用の接続 URL を作れませんでした")?;
+        let code = codes.issue_share_ticket();
+        self.link_url = Some(format!("http://127.0.0.1:{port}/#link={code}"));
         Ok(())
     }
 
@@ -3157,6 +3170,25 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                         }))
                         .into_any_element(),
                 ];
+            actions.push(
+                ui::menu_row("remote.sshCandidates", None, ui_label(lang, "SSH 設定から候補を見る"), false, true, theme)
+                    .on_click(cx.listener(|root, _: &gpui::ClickEvent, _, cx| {
+                        root.settings.menu = None;
+                        root.discover_ssh_hosts(None, cx);
+                    }))
+                    .into_any_element(),
+            );
+            if settings.is_running() {
+                actions.push(
+                    ui::menu_row("remote.sshLink", None, ui_label(lang, "SSH 用の接続 URL を出す"), false, true, theme)
+                        .on_click(cx.listener(|root, _: &gpui::ClickEvent, _, cx| {
+                            root.settings.menu = None;
+                            root.settings.error = root.settings.issue_ssh_link_url().err();
+                            cx.notify();
+                        }))
+                        .into_any_element(),
+                );
+            }
             if settings.lan {
                 actions.push(
                     ui::menu_row(
@@ -3204,7 +3236,7 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                     .into_any_element(),
                 );
             }
-            div()
+            let controls = div()
                 .flex()
                 .min_w_0()
                 .items_center()
@@ -3227,7 +3259,10 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                     settings,
                     theme,
                     cx,
-                ))
+                ));
+            div().flex().flex_col().min_w_0()
+                .child(controls)
+                .children(root.render_ssh_candidates(None, cx))
                 .into_any_element()
         }
         "linked-pcs" => {
@@ -3239,14 +3274,15 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                 .child(section_label(label, theme))
                 .children(root.remotes.iter().map(|remote| {
                     let id = remote.remote.id.clone();
+                    let connection = remote.connection_summary(lang);
                     let state = match (&remote.app_version, remote.is_updating()) {
-                        (_, true) => format!("{} · 更新中", remote.connection_label()),
-                        (Some((version, _)), false) => format!("{} · {version}", remote.connection_label()),
-                        (None, false) => remote.connection_label().to_owned(),
+                        (_, true) => format!("{connection} · {}", ui_label(lang, "更新中")),
+                        (Some((version, _)), false) => format!("{connection} · {version}"),
+                        (None, false) => connection,
                     };
                     let update = remote.outdated() && !remote.is_updating();
                     let update_id = id.clone();
-                    setting_row(
+                    let heading = setting_row(
                         remote.remote.name.clone(),
                         &state,
                         div().flex().items_center().gap(SP_2)
@@ -3262,7 +3298,11 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                                     cx.notify();
                                 }))),
                         theme,
-                    )
+                    );
+                    div().flex().flex_col().min_w_0()
+                        .child(heading)
+                        .child(root.render_remote_route_settings(remote, cx))
+                        .children(root.render_ssh_candidates(Some(&remote.remote.id), cx))
                 }))
                 .children(data.links.iter().map(|link| {
                     let id = link.id.clone();
@@ -3673,7 +3713,7 @@ pub(crate) fn settings_menu(
     let open = settings.menu.as_deref() == Some(id.as_str());
     let selector = id.clone();
     let error_details = id == "settings-error-details";
-    let labelled = matches!(id.as_str(), "settings-peer-menu" | "mcp-app-menu");
+    let labelled = matches!(id.as_str(), "settings-peer-menu" | "mcp-app-menu") || id.starts_with("remote-route-add-");
     ui::button_shell(
         SharedString::from(id.clone()),
         if labelled { ButtonVariant::Secondary } else { ButtonVariant::Ghost },

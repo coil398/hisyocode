@@ -15,14 +15,14 @@ use hisyocode_core::agent::{
     StartParams, ThreadEvent, ThreadId, ThreadInfo, UsageState,
 };
 use hisyocode_core::event_replay::{EventReplay, ThreadMeta};
-use hisyocode_core::links::Remote;
+use hisyocode_core::links::{Remote, Route};
 use hisyocode_core::model_catalog::ModelCatalog;
 use hisyocode_core::project_git::{PatchRequest, Refresh, UntrackedPatch};
 use hisyocode_core::reconnect::Backoff;
 use hisyocode_core::session::Session;
 use hisyocode_core::terminal::ShellIo;
 use hisyocode_core::threads::ThreadKey;
-use hisyocode_core::ui_prefs::Marker;
+use hisyocode_core::ui_prefs::{Marker, UiLanguage};
 use hisyocode_core::usage_history::ThreadUsage;
 use hisyocode_core::transfer::{ApplyChangesReport, CreatedWorktree, WorkingTreeChanges, WorkingTreeSummary};
 use hisyocode_server::agent_rpc::{
@@ -88,6 +88,17 @@ fn origin_parts(origin: &str) -> Result<(&str, &str, &str, u16), String> {
     Ok((scheme, authority, host, port))
 }
 
+pub(super) fn route_origin(value: &str) -> Result<String, String> {
+    let origin = value.trim().trim_end_matches('/');
+    origin_parts(origin).ok().filter(|(_, _, _, port)| *port != 0)
+        .ok_or("接続先の URL を読み取れませんでした")?;
+    Ok(origin.into())
+}
+
+pub(super) fn link_port(origin: &str) -> Result<u16, String> {
+    Ok(origin_parts(origin)?.3)
+}
+
 fn connect_resolved(addrs: impl Iterator<Item = SocketAddr>) -> Result<TcpStream, String> {
     let mut last_error = None;
     for addr in addrs {
@@ -99,9 +110,12 @@ fn connect_resolved(addrs: impl Iterator<Item = SocketAddr>) -> Result<TcpStream
     Err(last_error.map_or_else(|| "接続先が見つかりません".into(), |error| error.to_string()))
 }
 
-fn connect(origin: &str, timeout: Duration) -> Result<(&str, Box<dyn ReadWrite>), String> {
+fn connect(origin: &str, timeout: Duration, pinned: Option<SocketAddr>) -> Result<(&str, Box<dyn ReadWrite>), String> {
     let (scheme, authority, host, port) = origin_parts(origin)?;
-    let stream = connect_resolved((host, port).to_socket_addrs().map_err(|e| e.to_string())?)?;
+    let stream = match pinned {
+        Some(addr) => connect_resolved(std::iter::once(addr))?,
+        None => connect_resolved((host, port).to_socket_addrs().map_err(|e| e.to_string())?)?,
+    };
     stream.set_read_timeout(Some(timeout)).map_err(|e| e.to_string())?;
     stream.set_write_timeout(Some(timeout)).map_err(|e| e.to_string())?;
     if scheme == "http" {
@@ -239,6 +253,165 @@ mod tests {
         AgentEvent, ApprovalKind, DeltaStream, RateLimitSnapshot, SessionStatus, TurnOutcome,
     };
     use hisyocode_core::session::{ReportedUsage, TokenUsage};
+
+    #[test]
+    fn remote_ssh_command_uses_alias_config_and_requires_forward_setup() {
+        let log = Path::new("ssh.log");
+        let command = ssh_command("lab", 31001, 17475, log).unwrap();
+        let args: Vec<_> = command.get_args().map(|arg| arg.to_str().unwrap()).collect();
+        assert!(!args.contains(&"-J"));
+        assert!(args.windows(2).any(|pair| pair == ["-o", "BatchMode=yes"]));
+        assert!(args.windows(2).any(|pair| pair == ["-o", "ExitOnForwardFailure=yes"]));
+        assert!(args.ends_with(&["-L", "127.0.0.1:31001:127.0.0.1:17475", "--", "lab"]));
+        assert!(ssh_command("-lab", 31001, 17475, log).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_ssh_waits_for_its_own_forward_and_rejects_an_exited_child() {
+        let unrelated = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = unrelated.local_addr().unwrap();
+        let logs = tempfile::tempdir().unwrap();
+        let log = logs.path().join("ssh.log");
+        let child = hisyocode_core::sys::cmd("sleep").arg("30").spawn().unwrap();
+        let tunnel = Arc::new(SshTunnel { child: Mutex::new(child), _logs: logs });
+        std::fs::write(&log, format!("debug1: Local forwarding listening on 127.0.0.1 port {}.\r\n", addr.port())).unwrap();
+        assert!(tunnel.wait_ready(&log, addr.port(), Duration::ZERO).is_err());
+        std::fs::OpenOptions::new().append(true).open(&log).unwrap()
+            .write_all(b"debug1: Entering interactive session.\r\n").unwrap();
+        assert!(tunnel.wait_ready(&log, addr.port(), IO_TIMEOUT).is_ok());
+        tunnel.close();
+        assert!(tunnel.wait_ready(&log, addr.port(), IO_TIMEOUT).is_err());
+
+        let mut agent = RemoteAgent::new(format!("http://{addr}"), "existing-token");
+        agent.tunnel = Some(tunnel);
+        assert!(agent.connect(IO_TIMEOUT).is_err());
+        unrelated.set_nonblocking(true).unwrap();
+        assert_eq!(unrelated.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_ssh_switch_and_disconnect_reap_the_old_tunnel_even_with_agent_clones() {
+        let ssh = Route::Ssh {
+            alias: "lab".into(), hostname: "lab".into(), proxy_jump: None, server_port: 17475,
+        };
+        let lan = Route::direct("http://127.0.0.1:17475".into());
+        let make_panel = || {
+            let mut panel = RemotePanel::new(Remote {
+                id: "lab".into(), name: "Lab".into(), origin: String::new(),
+                token: "token".into(), routes: vec![ssh.clone(), lan.clone()],
+            });
+            let child = hisyocode_core::sys::cmd("sleep").arg("30").spawn().unwrap();
+            let tunnel = Arc::new(SshTunnel { child: Mutex::new(child), _logs: tempfile::tempdir().unwrap() });
+            let mut agent = RemoteAgent::new("http://127.0.0.1:12345", "token");
+            agent.tunnel = Some(tunnel.clone());
+            panel.set_agent(agent);
+            panel.state = RemoteState::Connected;
+            (panel, tunnel)
+        };
+        let (mut panel, tunnel) = make_panel();
+        let pid = tunnel.check_alive().unwrap();
+        let agent = panel.agent();
+        panel.switch_route(lan.clone());
+        assert!(!panel.uses_route(&ssh));
+        assert!(!hisyocode_core::sys::pid_alive(pid));
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(tunnel.child.lock().unwrap().try_wait().unwrap().unwrap().signal(), Some(9));
+        assert!(agent.tunnel.is_some());
+
+        let (panel, tunnel) = make_panel();
+        let pid = tunnel.check_alive().unwrap();
+        drop(panel);
+        assert!(!hisyocode_core::sys::pid_alive(pid));
+        assert_eq!(tunnel.child.lock().unwrap().try_wait().unwrap().unwrap().signal(), Some(9));
+    }
+
+    #[test]
+    fn remote_alternate_route_does_not_send_bearer_to_a_different_pc() {
+        use hisyocode_server::link_identity::{Challenge, PATH};
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let route = Route::direct(format!("http://{}", listener.local_addr().unwrap()));
+        let other_home = tempfile::tempdir().unwrap();
+        hisyocode_core::links::issue_at(&other_home.path().join(".hisyocode/links.json"), "other link").unwrap();
+        let links = hisyocode_core::links::list_at_home(other_home.path()).unwrap();
+        let worker = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let mut head = String::new();
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                    if line == "\r\n" { break; }
+                    if let Some(value) = line.strip_prefix("Content-Length: ") {
+                        length = value.trim().parse().unwrap();
+                    }
+                    head.push_str(&line);
+                }
+                assert!(head.starts_with(&format!("POST {PATH} ")));
+                assert!(!head.to_ascii_lowercase().contains("authorization:"));
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                assert!(!body.windows("existing-token".len()).any(|part| part == b"existing-token"));
+                let challenge: Challenge = serde_json::from_slice(&body).unwrap();
+                assert!(challenge.prove(&links).is_none());
+                stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n").unwrap();
+            }
+        });
+        let remote = Remote {
+            id: "lab".into(), name: "Lab".into(), origin: String::new(),
+            token: "existing-token".into(), routes: vec![route.clone()],
+        };
+        assert!(RemoteAgent::verify_route(&route, &remote.token).is_err());
+        let mut panel = RemotePanel::new(remote);
+        let poll = panel.begin_poll(0, false).unwrap();
+        assert!(poll.fetch().snapshot.is_err());
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn remote_verified_route_sends_only_signed_requests_after_identity_check() {
+        use hisyocode_server::{http, link_identity::{Challenge, PATH}};
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let route = Route::direct(format!("http://{}", listener.local_addr().unwrap()));
+        let home = tempfile::tempdir().unwrap();
+        let (_, token) = hisyocode_core::links::issue_at(&home.path().join(".hisyocode/links.json"), "linked").unwrap();
+        let links = hisyocode_core::links::list_at_home(home.path()).unwrap();
+        let secret = token.clone();
+        let worker = std::thread::spawn(move || {
+            let accepted = || {
+                let (stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
+                stream
+            };
+            let mut identity = accepted();
+            let request = http::read_request(&mut identity).unwrap();
+            assert_eq!(request.path, PATH);
+            let challenge: Challenge = serde_json::from_slice(&request.body).unwrap();
+            let proof = serde_json::to_vec(&challenge.prove(&links).unwrap()).unwrap();
+            http::write_response(&mut identity, 200, "OK", "application/json", &proof).unwrap();
+            drop(identity);
+            for path in ["/rpc", "/project-terminal", "/dev-port"] {
+                let mut stream = accepted();
+                let request = http::read_request(&mut stream).unwrap();
+                assert_eq!(request.path, path);
+                assert!(request.header("authorization").unwrap().starts_with("LinkHmac "));
+                assert!(!request.raw.windows(secret.len()).any(|bytes| bytes == secret.as_bytes()));
+                http::write_response(&mut stream, 401, "Unauthorized", "application/json", b"{}").unwrap();
+            }
+        });
+        let agent = RemoteAgent::for_route(&route, &token, true).unwrap();
+        assert!(agent.host_and_locations().is_err());
+        let project = RemoteDirectory { cwd: home.path().into(), location: Location::Native };
+        assert!(agent.open_terminal(&project).is_err());
+        let browser = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let socket = TcpStream::connect(browser.local_addr().unwrap()).unwrap();
+        assert!(agent.forward_port(socket, &ThreadId("test".into()), 8333, &AtomicBool::new(false)).is_err());
+        worker.join().unwrap();
+    }
 
     #[test]
     fn connects_to_the_next_resolved_address_after_a_refusal() {
@@ -407,7 +580,7 @@ mod tests {
         use hisyocode_core::session::PermissionMode;
         use hisyocode_server::{backend::MemoryBackend, pairing::OsIssuer, ws::Server};
         use std::net::Ipv6Addr;
-        use std::process::{Child, Command, Stdio};
+        use std::process::{Child, Stdio};
         use std::time::SystemTime;
 
         // The fixture needs its own process and working directory for /proc attribution.
@@ -439,7 +612,7 @@ mod tests {
         let local = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let port = local.local_addr().unwrap().port();
         let project = tempfile::tempdir().unwrap();
-        let mut fixture = Fixture(Command::new(std::env::current_exe().unwrap())
+        let mut fixture = Fixture(hisyocode_core::sys::cmd(std::env::current_exe().unwrap())
             .args(["--exact", "remote::tests::remote_dev_port_skips_conflicting_client_listener", "--nocapture"])
             .env("HISYOCODE_TEST_DEV_PORT", port.to_string())
             .current_dir(project.path()).stdout(Stdio::piped()).spawn().unwrap());
@@ -462,9 +635,10 @@ mod tests {
         };
         let authority = server.local_addr().to_string();
         let socket = TcpStream::connect(server.local_addr()).unwrap();
-        assert!(port_tunnel::connect_client(socket, &authority, "invalid-token", &thread.0, port).is_err());
+        assert!(port_tunnel::connect_client(socket, &authority, "invalid-token", &thread.0, port, true).is_err());
+        let route = Route::direct(format!("http://{authority}"));
         let query = RemotePortQuery {
-            agent: RemoteAgent::new(format!("http://{authority}"), token),
+            agent: RemoteAgent::for_route(&route, &token, true).unwrap(),
             thread, forwards: Arc::default(),
         };
         let forwards = query.forwards.clone();
@@ -505,9 +679,8 @@ mod tests {
 
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let address = listener.local_addr().unwrap();
-        drop(listener);
         let remote = Remote { id: "pc".into(), name: "PC".into(),
-            origin: format!("http://{address}"), token: "test".into() };
+            origin: format!("http://{address}"), token: "test".into(), routes: Vec::new() };
         let make_info = |id: &str, pin, unread| {
             let mut info = window(id, 0, false, Vec::new()).0;
             let key = ThreadKey::of_agent(&info);
@@ -549,7 +722,14 @@ mod tests {
         cx.update(crate::ui_diagnostics::draw_for_bounds);
         let failed_poll = view.update(cx, |root, _| root.remotes[0].begin_poll(0, false).unwrap());
         let generation = failed_poll.generation;
+        // Keep the test's port reserved while forcing the first RPC to lose its connection.
+        let disconnect = std::thread::spawn(move || {
+            let (socket, _) = listener.accept().unwrap();
+            socket.shutdown(std::net::Shutdown::Both).unwrap();
+            listener
+        });
         let mut failed = failed_poll.fetch();
+        let listener = disconnect.join().unwrap();
         assert!(failed.snapshot.is_err());
         view.update(cx, |root, _| {
             let panel = &mut root.remotes[0];
@@ -563,7 +743,6 @@ mod tests {
             assert!(!root.thread_unread(&first));
             assert!(root.thread_unread(&second));
         });
-        let listener = TcpListener::bind(address).unwrap();
         let poll = view.update(cx, |root, _| root.remotes[0].begin_poll(1_000, false).unwrap());
         let expected = [
             ("agent.pinThread", json!({ "threadId": "a", "pin": { "action": "relative", "target": "codex/b", "after": false } }), json!({})),
@@ -626,6 +805,7 @@ mod tests {
         let mut root = crate::root::RootView::with_sessions(Vec::new());
         let mut panel = RemotePanel::new(Remote {
             id: "pc".into(), name: "PC".into(), origin: "http://127.0.0.1:0".into(), token: "test".into(),
+            routes: Vec::new(),
         });
         for (rank, id) in ["a", "b", "c", "d"].into_iter().enumerate() {
             let mut info = window(id, 0, false, Vec::new()).0;
@@ -675,6 +855,7 @@ mod tests {
             let mut root = crate::root::RootView::with_sessions(Vec::new());
             let mut panel = RemotePanel::new(Remote {
                 id: "pc".into(), name: "PC".into(), origin: "http://127.0.0.1:0".into(), token: "test".into(),
+                routes: Vec::new(),
             });
             panel.panel.threads.push(info((30, 1), false));
             root.remotes.push(panel);
@@ -725,6 +906,7 @@ mod tests {
             let mut root = crate::root::RootView::with_sessions(Vec::new());
             let mut panel = RemotePanel::new(Remote {
                 id: "pc".into(), name: "PC".into(), origin: "http://127.0.0.1:0".into(), token: "test".into(),
+                routes: Vec::new(),
             });
             panel.panel.threads.push(window(&id.0, 0, false, Vec::new()).0);
             root.remotes.push(panel);
@@ -767,6 +949,7 @@ mod tests {
             let mut root = crate::root::RootView::with_sessions(Vec::new());
             let mut panel = RemotePanel::new(Remote {
                 id: "pc".into(), name: "PC".into(), origin: "http://127.0.0.1:0".into(), token: "test".into(),
+                routes: Vec::new(),
             });
             let mut info = window("response", 0, false, Vec::new()).0;
             info.sidebar = Some(ThreadSidebarState::new(ThreadKey::of_agent(&info), &Default::default(), &Default::default(), None, 0));
@@ -792,6 +975,7 @@ mod tests {
         let mut panel = RemotePanel::new(Remote {
             id: "pc".into(), name: "PC".into(), origin: format!("http://{}", listener.local_addr().unwrap()),
             token: "test".into(),
+            routes: Vec::new(),
         });
         panel.queue_sidebar_change(ThreadId("a".into()), SidebarChange::Pin(ThreadPin::Unpin));
         panel.queue_sidebar_change(ThreadId("b".into()), SidebarChange::Pin(ThreadPin::Relative {
@@ -877,6 +1061,7 @@ mod tests {
             name: "PC".into(),
             origin: "http://localhost".into(),
             token: String::new(),
+            routes: Vec::new(),
         });
         let mut events = vec![(1, turn("turn"))];
         for index in 0..40 {
@@ -893,6 +1078,7 @@ mod tests {
         let history = panel.history_worker.lock().unwrap()
             .apply("pc", vec![window("remote-find", 0, false, events)]);
         assert!(panel.finish_poll(panel.generation, Ok(RemoteSnapshot {
+            agent: None,
             app_version: None,
             catalog: None, models: None, history, usage: None,
         }), 0, false));
@@ -927,6 +1113,7 @@ mod tests {
         root.fill.prefs.screen_reader_announce = true;
         root.remotes.push(RemotePanel::new(Remote {
             id: "pc".into(), name: "PC".into(), origin: "http://localhost".into(), token: String::new(),
+            routes: Vec::new(),
         }));
         let mut worker = RemoteHistoryWorker::default();
         let mut apply = |root: &mut crate::root::RootView, windows: Vec<(ThreadInfo, _)>| {
@@ -938,6 +1125,7 @@ mod tests {
             let notices = std::mem::take(&mut history.turn_notices);
             let panel = &mut root.remotes[0];
             assert!(panel.finish_poll(panel.generation, Ok(RemoteSnapshot {
+                agent: None,
                 app_version: None, catalog: None, models: None, history, usage: None,
             }), 0, false));
             root.sync_turn_announcements(notices);
@@ -984,6 +1172,7 @@ mod tests {
         root.fill.prefs.screen_reader_announce = true;
         root.remotes.push(RemotePanel::new(Remote {
             id: "pc".into(), name: "PC".into(), origin: "http://localhost".into(), token: String::new(),
+            routes: Vec::new(),
         }));
         root.sync_announce();
 
@@ -993,6 +1182,7 @@ mod tests {
         let mut worker = RemoteHistoryWorker::default();
         for (now, windows) in [vec![], vec![first_thread]].into_iter().enumerate() {
             let mut snapshot = RemoteSnapshot {
+                agent: None,
                 app_version: None, catalog: None, models: None, usage: None,
                 history: worker.apply("pc", windows),
             };
@@ -1101,6 +1291,7 @@ mod tests {
             name: "PC".into(),
             origin: "http://localhost".into(),
             token: String::new(),
+            routes: Vec::new(),
         };
         let mut panel = RemotePanel::new(remote.clone());
         let generation = panel.generation;
@@ -1122,6 +1313,7 @@ mod tests {
         assert!(panel.finish_poll(
             generation,
             Ok(RemoteSnapshot {
+                agent: None,
                 app_version: None,
                 catalog: None,
                 models: None,
@@ -1149,6 +1341,7 @@ mod tests {
             worker.apply("pc", vec![replacement])
         };
         let snapshot = RemoteSnapshot {
+            agent: None,
             app_version: None,
             catalog: None,
             models: None,
@@ -1173,6 +1366,7 @@ mod tests {
         assert!(!relinked.finish_poll(
             generation,
             Ok(RemoteSnapshot {
+                agent: None,
                 app_version: None,
                 catalog: None,
                 models: None,
@@ -1328,11 +1522,109 @@ mod tests {
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
+struct SshTunnel {
+    child: Mutex<std::process::Child>,
+    _logs: tempfile::TempDir,
+}
+
+impl Drop for SshTunnel {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+fn ssh_command(alias: &str, local_port: u16, server_port: u16, log: &Path) -> Result<std::process::Command, String> {
+    if !hisyocode_core::ssh_config::valid_alias(alias) || server_port == 0 {
+        return Err("SSH の接続先を確認できませんでした".into());
+    }
+    let mut command = hisyocode_core::sys::cmd("ssh");
+    command.env("SSH_ASKPASS_REQUIRE", "never");
+    command.arg("-E").arg(log);
+    command.args([
+        "-N", "-T", "-v", "-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes",
+        "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=5",
+        "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=2",
+        "-o", "ControlPath=none", "-o", "ForkAfterAuthentication=no",
+        "-o", "PermitLocalCommand=no",
+    ]);
+    command.args(["-L", &format!("127.0.0.1:{local_port}:127.0.0.1:{server_port}"), "--", alias]);
+    Ok(command)
+}
+
+const SSH_OPEN_ERROR: &str = "SSH トンネルを開けませんでした";
+
+impl SshTunnel {
+    fn close(&self) {
+        let mut child = self.child.lock().unwrap();
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    fn check_alive(&self) -> Result<u32, String> {
+        let mut child = self.child.lock().unwrap();
+        match child.try_wait() {
+            Ok(None) => Ok(child.id()),
+            Ok(Some(status)) => Err(format!("{SSH_OPEN_ERROR}: {status}")),
+            Err(error) => Err(format!("{SSH_OPEN_ERROR}: {error}")),
+        }
+    }
+
+    fn wait_ready(&self, log: &Path, port: u16, timeout: Duration) -> Result<(), String> {
+        let started = Instant::now();
+        let forward = format!("debug1: Local forwarding listening on 127.0.0.1 port {port}.");
+        loop {
+            self.check_alive()?;
+            // OpenSSH enters its client loop after local bind/listen succeeds
+            // with ExitOnForwardFailure. The -E log belongs to this SSH, not a jump.
+            let ready = std::fs::read(log).is_ok_and(|bytes| {
+                let log = String::from_utf8_lossy(&bytes);
+                let mut lines = log.lines();
+                lines.any(|line| line == forward)
+                    && lines.any(|line| line == "debug1: Entering interactive session.")
+            });
+            if ready {
+                return self.check_alive().map(|_| ());
+            }
+            if started.elapsed() >= timeout {
+                return Err(SSH_OPEN_ERROR.into());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn open(alias: &str, server_port: u16) -> Result<(String, Arc<Self>), String> {
+        use std::hash::{BuildHasher, RandomState};
+        use std::process::Stdio;
+        // SSH binds the candidate itself. Never open or probe a listener whose
+        // owner we have not verified through SSH's forwarding setup.
+        let port = 49152 + (RandomState::new().hash_one(()) % 16384) as u16;
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        let logs = tempfile::tempdir().map_err(|error| format!("{SSH_OPEN_ERROR}: {error}"))?;
+        let log = logs.path().join("ssh.log");
+        let mut command = ssh_command(alias, port, server_port, &log)?;
+        let child = command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+            .spawn().map_err(|error| format!("{SSH_OPEN_ERROR}: {error}"))?;
+        let tunnel = Self { child: Mutex::new(child), _logs: logs };
+        tunnel.wait_ready(&log, port, IO_TIMEOUT + IO_TIMEOUT)?;
+        Ok((format!("http://{addr}"), Arc::new(tunnel)))
+    }
+}
+
+#[derive(Clone)]
 pub struct RemoteAgent {
     origin: String,
     token: String,
+    tunnel: Option<Arc<SshTunnel>>,
+    pinned: Option<SocketAddr>,
+    route: Option<Route>,
 }
+
+impl PartialEq for RemoteAgent {
+    fn eq(&self, other: &Self) -> bool {
+        self.origin == other.origin && self.token == other.token
+    }
+}
+impl Eq for RemoteAgent {}
 
 #[derive(Debug)]
 pub(super) enum RemoteStartError {
@@ -1371,7 +1663,105 @@ impl RemoteAgent {
         Self {
             origin: origin.into(),
             token: token.into(),
+            tunnel: None,
+            pinned: None,
+            route: None,
         }
+    }
+
+    fn open_route(route: &Route) -> Result<Self, String> {
+        let (mut agent, effective) = match route {
+            Route::Url { origin, .. } => (Self::new(origin, ""), route.clone()),
+            Route::Ssh { alias, server_port, .. } => {
+                let effective = hisyocode_core::ssh_config::resolve(alias)
+                    .map_or_else(|| route.clone(), |host| Route::ssh(&host, *server_port));
+                let (origin, tunnel) = SshTunnel::open(alias, *server_port)?;
+                let mut agent = Self::new(origin, "");
+                agent.tunnel = Some(tunnel);
+                (agent, effective)
+            }
+        };
+        agent.route = Some(effective);
+        Ok(agent)
+    }
+
+    fn connect(&self, timeout: Duration) -> Result<(&str, Box<dyn ReadWrite>), String> {
+        if let Some(tunnel) = &self.tunnel {
+            tunnel.check_alive()?;
+        }
+        let connection = connect(&self.origin, timeout, self.pinned)?;
+        if let Some(tunnel) = &self.tunnel {
+            // A successful connect can race the child's exit and a reused port.
+            let _pid = tunnel.check_alive()?;
+            #[cfg(windows)]
+            if !hisyocode_core::sys::tcp_peer_owned_by(connection.1.tcp(), _pid).unwrap_or(false) {
+                return Err(SSH_OPEN_ERROR.into());
+            }
+        }
+        Ok(connection)
+    }
+
+    fn for_route(route: &Route, token: &str, verify: bool) -> Result<Self, String> {
+        let mut agent = Self::open_route(route)?;
+        if verify || agent.uses_signed_auth() {
+            agent.pinned = Some(agent.verify_identity(token)?);
+        }
+        agent.token = token.into();
+        Ok(agent)
+    }
+
+    fn uses_signed_auth(&self) -> bool {
+        self.pinned.is_some() || self.tunnel.is_some()
+            || matches!(self.route, Some(Route::Url { kind: hisyocode_core::links::UrlRouteKind::Relay, .. }))
+    }
+
+    pub(super) fn route(&self) -> Option<&Route> {
+        self.route.as_ref()
+    }
+
+    pub(super) fn verify_route(route: &Route, token: &str) -> Result<(), String> {
+        Self::open_route(route)?.verify_identity(token).map(|_| ())
+    }
+
+    pub(super) fn matches_route_identity(route: &Route, token: &str) -> Result<bool, String> {
+        let agent = Self::open_route(route)?;
+        agent.probe_identity(token).map(|addr| addr.is_some())
+    }
+
+    fn verify_identity(&self, token: &str) -> Result<SocketAddr, String> {
+        const MISMATCH: &str = "同じ PC への経路か確認できませんでした";
+        match self.probe_identity(token) {
+            Ok(Some(addr)) => Ok(addr),
+            Ok(None) | Err(_) => Err(MISMATCH.into()),
+        }
+    }
+
+    fn probe_identity(&self, token: &str) -> Result<Option<SocketAddr>, String> {
+        use hisyocode_server::link_identity::{Challenge, Proof, PATH};
+        let challenge = Challenge::new(token)?;
+        let body = serde_json::to_vec(&challenge).map_err(|error| error.to_string())?;
+        let (authority, mut stream) = self.connect(IO_TIMEOUT)?;
+        write!(stream, "POST {PATH} HTTP/1.1\r\nHost: {authority}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len())
+            .and_then(|_| stream.write_all(&body)).map_err(|error| error.to_string())?;
+        let value = match read_response(stream.as_mut(), Some(4096)) {
+            Ok(value) => value,
+            Err(HttpResponseError::Status(401 | 403 | 404)) => return Ok(None),
+            Err(error) => return Err(error.message("接続先と確認できませんでした")),
+        };
+        let Ok(proof) = serde_json::from_value::<Proof>(value) else {
+            return Ok(None);
+        };
+        if !challenge.verifies(token, &proof) {
+            return Ok(None);
+        }
+        stream.tcp().peer_addr().map(Some).map_err(|error| error.to_string())
+    }
+
+    pub(super) fn pair_route(route: &Route, code: &str, local_name: &str) -> Result<(String, String), String> {
+        let mut agent = Self::open_route(route)?;
+        agent.token = agent.pair_on_route(code, local_name)?;
+        let (name, _) = agent.host_and_locations()?;
+        Ok((name, agent.token))
     }
 
     pub(super) fn start_for_transfer(&self, provider: &ProviderId, params: StartParams) -> Result<ThreadId, RemoteStartError> {
@@ -1568,8 +1958,8 @@ impl RemoteAgent {
     }
 
     pub(super) fn open_terminal(&self, project: &RemoteDirectory) -> Result<(Box<dyn ShellIo + Send>, String), String> {
-        let (authority, stream) = connect(&self.origin, IO_TIMEOUT)?;
-        let (shell, title) = RemoteShell::connect(stream, authority, &self.token, project)?;
+        let (authority, stream) = self.connect(IO_TIMEOUT)?;
+        let (shell, title) = RemoteShell::connect(stream, authority, &self.token, project, self.uses_signed_auth())?;
         port_tunnel::prepare_tcp(shell.stream().tcp()).map_err(|error| error.to_string())?;
         Ok((Box::new(shell), title))
     }
@@ -1585,8 +1975,8 @@ impl RemoteAgent {
     }
 
     fn forward_port(&self, browser: TcpStream, thread: &ThreadId, port: u16, stop: &AtomicBool) -> Result<(), String> {
-        let (authority, stream) = connect(&self.origin, IO_TIMEOUT)?;
-        let socket = port_tunnel::connect_client(stream, authority, &self.token, &thread.0, port)?;
+        let (authority, stream) = self.connect(IO_TIMEOUT)?;
+        let socket = port_tunnel::connect_client(stream, authority, &self.token, &thread.0, port, self.uses_signed_auth())?;
         port_tunnel::prepare_tcp(socket.get_ref().tcp()).map_err(|error| error.to_string())?;
         port_tunnel::prepare_tcp(&browser).map_err(|error| error.to_string())?;
         port_tunnel::forward(socket, browser, || !stop.load(Ordering::Relaxed))
@@ -1626,8 +2016,14 @@ impl RemoteAgent {
     ) -> Result<T, RemoteStartError> {
         let body = serde_json::to_vec(&hisyocode_server::RpcRequest { id: "1".into(), method: method.into(), body: args })
             .map_err(|error| RemoteStartError::Rejected(error.to_string()))?;
-        let (authority, mut stream) = connect(&self.origin, timeout).map_err(connect_error)?;
-        write!(stream, "POST /rpc HTTP/1.1\r\nHost: {authority}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", self.token, body.len())
+        let authorization = if self.uses_signed_auth() {
+            hisyocode_server::link_identity::authorization(&self.token, "POST", "/rpc", &body)
+                .map_err(RemoteStartError::Rejected)?
+        } else {
+            format!("Bearer {}", self.token)
+        };
+        let (authority, mut stream) = self.connect(timeout).map_err(connect_error)?;
+        write!(stream, "POST /rpc HTTP/1.1\r\nHost: {authority}\r\nAuthorization: {authorization}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len())
             .and_then(|_| stream.write_all(&body)).map_err(|e| e.to_string())?;
         let payload = read_response(stream.as_mut(), response_limit).map_err(|error| {
             let rejected = matches!(error, HttpResponseError::Status(401 | 403));
@@ -1647,8 +2043,17 @@ impl RemoteAgent {
     pub(crate) fn mcp_call(id: &str, scope: hisyocode_server::mcp_auth::Scope, tool: &str, args: Value) -> Result<Value, String> {
         let remote = hisyocode_core::links::remotes()?.into_iter().find(|remote| remote.id == id)
             .ok_or("つないだ PC が見つかりません")?;
-        let agent = Self::new(remote.origin, remote.token);
-        agent.call_with_timeout("mcp.call", json!({"scope":scope,"tool":tool,"arguments":args}), Duration::from_secs(45))
+        // Choose a reachable route with a read-only probe before sending the tool call.
+        let mut error = String::new();
+        for route in remote.routes() {
+            match Self::for_route(&route, &remote.token, !remote.routes.is_empty()).and_then(|agent| {
+                agent.host_and_locations().map(|_| agent)
+            }) {
+                Ok(agent) => return agent.call_with_timeout("mcp.call", json!({"scope":scope,"tool":tool,"arguments":args}), Duration::from_secs(45)),
+                Err(reason) => error = reason,
+            }
+        }
+        Err(error)
     }
 
     /// つないだ PC の hisyocode のバージョンと、アプリ内で更新できるか。
@@ -1678,10 +2083,14 @@ impl RemoteAgent {
         Ok((host, locations))
     }
     pub fn pair(origin: &str, code: &str, name: &str) -> Result<String, String> {
+        Self::new(origin, "").pair_on_route(code, name)
+    }
+
+    fn pair_on_route(&self, code: &str, name: &str) -> Result<String, String> {
         if code.contains(['\r', '\n']) || name.contains(['\r', '\n']) {
             return Err("接続用の URL を確認".into());
         }
-        let (authority, mut stream) = connect(origin, IO_TIMEOUT)?;
+        let (authority, mut stream) = self.connect(IO_TIMEOUT)?;
         write!(stream, "GET /pair HTTP/1.1\r\nHost: {authority}\r\nX-Hisyocode-Pairing-Code: {code}\r\nX-Hisyocode-Token-Scope: link\r\nX-Hisyocode-Link-Name: {name}\r\nConnection: close\r\n\r\n").map_err(|e| e.to_string())?;
         let value = read_response(stream.as_mut(), None)
             .map_err(|error| error.message("リンクを発行できません（コードを確認）"))?;
@@ -1900,6 +2309,10 @@ pub(crate) fn sidebar_threads(threads: &[ThreadInfo]) -> impl Iterator<Item = &T
 
 pub(crate) struct RemotePanel {
     pub remote: Remote,
+    route: Route,
+    requested_route: Option<Route>,
+    route_failures: usize,
+    agent: RemoteAgent,
     pub panel: LivePanel,
     pub models: ModelCatalog,
     refresh_models: bool,
@@ -2204,9 +2617,12 @@ impl RemoteHistory {
 
 pub(crate) struct RemotePoll {
     agent: RemoteAgent,
+    route: Route,
     catalog: bool,
     version: bool,
     reconnect: bool,
+    verify: bool,
+    token: String,
     models: Option<(Option<u64>, bool)>,
     pub remote_id: String,
     pub generation: u64,
@@ -2215,6 +2631,7 @@ pub(crate) struct RemotePoll {
 }
 
 pub(crate) struct RemoteSnapshot {
+    agent: Option<RemoteAgent>,
     app_version: Option<(String, bool, Option<String>)>,
     catalog: Option<(Vec<ProviderInfo>, Vec<Location>)>,
     models: Option<Result<Option<ModelCatalog>, String>>,
@@ -2242,7 +2659,35 @@ impl RemoteAgent {
 }
 
 impl RemotePoll {
-    pub fn fetch(mut self) -> RemotePollResult {
+    pub fn fetch(self) -> RemotePollResult {
+        let remote_id = self.remote_id.clone();
+        let kind = self.route.kind_label();
+        let reconnect = self.reconnect;
+        let started = Instant::now();
+        let result = self.fetch_route();
+        if reconnect || result.snapshot.is_err() {
+            hisyocode_core::dlog::kv("remote.route", &[
+                ("pc", &remote_id), ("kind", kind),
+                ("result", if result.snapshot.is_ok() { "connected" } else { "failed" }),
+                ("ms", &started.elapsed().as_millis().to_string()),
+                ("error", result.snapshot.as_ref().err().map_or("", String::as_str)),
+            ]);
+        }
+        result
+    }
+
+    fn fetch_route(mut self) -> RemotePollResult {
+        if self.reconnect {
+            match RemoteAgent::for_route(&self.route, &self.token, self.verify) {
+                Ok(agent) => self.agent = agent,
+                Err(error) => return RemotePollResult {
+                    snapshot: Err(error),
+                    retry: self.sidebar_changes,
+                    rejection: None,
+                    saved_pin_changes: Vec::new(),
+                },
+            }
+        }
         // Stop at the first transport failure so subsequent edits retain their order.
         let mut changes = std::mem::take(&mut self.sidebar_changes).into_iter();
         let mut rejection = None;
@@ -2299,6 +2744,7 @@ impl RemotePoll {
         let usage = self.agent.usage().ok();
         let app_version = self.version.then(|| self.agent.app_version().ok()).flatten();
         Ok(RemoteSnapshot {
+            agent: self.reconnect.then_some(self.agent),
             app_version,
             catalog,
             models,
@@ -2316,13 +2762,26 @@ fn event_window(result: Option<AgentEventsResult>) -> Result<EventWindow, String
     }
 }
 
+impl Drop for RemotePanel {
+    fn drop(&mut self) {
+        if let Some(tunnel) = &self.agent.tunnel {
+            tunnel.close();
+        }
+    }
+}
+
 impl RemotePanel {
     pub fn new(remote: Remote) -> Self {
         static NEXT_GENERATION: AtomicU64 = AtomicU64::new(0);
-        let panel =
-            LivePanel::without_refresh(Box::new(RemoteAgent::new(&remote.origin, &remote.token)));
+        let route = remote.routes().remove(0);
+        let agent = Self::disconnected_agent(&route, &remote);
+        let panel = LivePanel::without_refresh(Box::new(agent.clone()));
         Self {
             remote,
+            route,
+            requested_route: None,
+            route_failures: 0,
+            agent,
             panel,
             models: ModelCatalog { refreshing: true, ..ModelCatalog::default() },
             refresh_models: false,
@@ -2363,7 +2822,84 @@ impl RemotePanel {
     }
 
     pub fn agent(&self) -> RemoteAgent {
-        RemoteAgent::new(&self.remote.origin, &self.remote.token)
+        self.agent.clone()
+    }
+
+    fn disconnected_agent(route: &Route, remote: &Remote) -> RemoteAgent {
+        let origin = match route {
+            Route::Url { origin, .. } if remote.routes.is_empty() => origin.as_str(),
+            _ => "",
+        };
+        let token = if remote.routes.is_empty() { remote.token.as_str() } else { "" };
+        RemoteAgent::new(origin, token)
+    }
+
+    pub(super) fn replace_routes(&mut self, remote: Remote) {
+        let routes = remote.routes();
+        let requires_verification = self.remote.routes.is_empty() && !remote.routes.is_empty();
+        self.remote = remote;
+        self.route_failures = 0;
+        let wanted = self.requested_route.as_ref().unwrap_or(&self.route);
+        if requires_verification {
+            let route = routes.iter().find(|route| *route == wanted).unwrap_or(&routes[0]).clone();
+            // Retire the legacy client now and discard any legacy connection returned by a running poll.
+            self.port_forwards = Arc::default();
+            self.requested_route = self.refreshing.then(|| route.clone());
+            self.try_route(route, Backoff::default(), 0);
+        } else if !routes.contains(wanted) {
+            self.switch_route(routes[0].clone());
+        }
+    }
+
+    pub(super) fn switch_route(&mut self, route: Route) {
+        self.route_failures = 0;
+        if self.refreshing {
+            self.requested_route = Some(route);
+        } else {
+            self.try_route(route, Backoff::default(), 0);
+        }
+    }
+
+    fn set_agent(&mut self, agent: RemoteAgent) {
+        self.panel.set_remote_client(Arc::new(agent.clone()));
+        self.agent = agent;
+    }
+
+    fn try_route(&mut self, route: Route, backoff: Backoff, next_try_ms: u64) {
+        if self.route != route || self.agent.tunnel.is_some() {
+            self.port_forwards = Arc::default();
+        }
+        if let Some(tunnel) = &self.agent.tunnel {
+            tunnel.close();
+        }
+        self.set_agent(Self::disconnected_agent(&route, &self.remote));
+        self.route = route;
+        self.state = RemoteState::Unreachable { backoff, next_try_ms };
+        self.sidebar_revision += 1;
+    }
+
+    pub(super) fn connected_route(&self) -> Option<&Route> {
+        self.connected().then(|| self.agent.route.as_ref().unwrap_or(&self.route))
+    }
+
+    pub(super) fn launch_route(&self) -> Option<&Route> {
+        self.connected_route().or_else(|| self.remote.routes.is_empty().then_some(&self.route))
+    }
+
+    pub(super) fn uses_route(&self, route: &Route) -> bool {
+        self.connected() && &self.route == route
+    }
+
+    pub(super) fn connection_summary(&self, lang: UiLanguage) -> String {
+        let status = hisyocode_core::i18n::ui_label(lang, self.connection_label());
+        match self.connected_route() {
+            Some(route) => format!("{status} · {}", route.display(lang)),
+            None => status.into(),
+        }
+    }
+
+    pub(super) fn destination_label(&self, location: &Location, lang: UiLanguage) -> String {
+        format!("{} · {}", self.location_label(location), self.connection_summary(lang))
     }
 
     pub(super) fn thread_source(&self, thread: &ThreadId) -> RemoteThread {
@@ -2574,9 +3110,12 @@ impl RemotePanel {
         self.sending_sidebar_changes.clone_from(&sidebar_changes);
         Some(RemotePoll {
             agent: self.agent(),
+            route: self.route.clone(),
             catalog,
             version,
             reconnect: !self.connected(),
+            verify: !self.remote.routes.is_empty(),
+            token: self.remote.token.clone(),
             models: (models_needed || refresh).then_some((
                 (!catalog && self.models.revision != 0).then_some(self.models.revision),
                 refresh,
@@ -2600,6 +3139,13 @@ impl RemotePanel {
         )).collect()
     }
 
+    fn route_after_failure(&mut self, routes: &[Route]) -> Route {
+        self.route_failures += 1;
+        let next = routes.iter().position(|route| *route == self.route)
+            .map_or(0, |index| (index + 1) % routes.len());
+        routes[next].clone()
+    }
+
     pub fn finish_poll(
         &mut self,
         generation: u64,
@@ -2620,12 +3166,21 @@ impl RemotePanel {
                     RemoteState::Connected => Backoff::default(),
                     RemoteState::Unreachable { backoff, .. } => backoff,
                 };
-                let next_try_ms = now + backoff.delay_ms(0);
-                backoff.fail();
-                self.state = RemoteState::Unreachable {
-                    backoff,
-                    next_try_ms,
+                let routes = self.remote.routes();
+                let next = self.route_after_failure(&routes);
+                let next_try_ms = if self.route_failures >= routes.len() {
+                    self.route_failures = 0;
+                    let next_try_ms = now + backoff.delay_ms(0);
+                    backoff.fail();
+                    next_try_ms
+                } else {
+                    now
                 };
+                if let Some(route) = self.requested_route.take() {
+                    self.try_route(route, Backoff::default(), 0);
+                } else {
+                    self.try_route(next, backoff, next_try_ms);
+                }
                 self.panel.last_error = Some(err);
                 self.models.refreshing = false;
                 for entry in &mut self.models.entries {
@@ -2635,6 +3190,10 @@ impl RemotePanel {
                 return true;
             }
         };
+        if let Some(agent) = snapshot.agent {
+            self.set_agent(agent);
+        }
+        self.route_failures = 0;
         self.state = RemoteState::Connected;
         self.saved_pin_changes.clear();
         self.has_history = true;
@@ -2674,6 +3233,9 @@ impl RemotePanel {
         self.panel.record_resolved_exit_plans(snapshot.history.resolved_exit_plans);
         self.panel.enable_notify(notify);
         self.panel.emit_notices(&format!("{}: ", self.remote.name));
+        if let Some(route) = self.requested_route.take() {
+            self.try_route(route, Backoff::default(), 0);
+        }
         true
     }
 }

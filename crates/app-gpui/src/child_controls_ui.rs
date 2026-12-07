@@ -103,7 +103,7 @@ struct Child<'a> {
     parent_thread: ThreadId,
     title: &'a str,
     provider: &'a str,
-    location_label: Option<&'a str>,
+    location_label: Option<std::borrow::Cow<'a, str>>,
     cross_pc: bool,
     status: RowStatus,
     live_status: Option<SessionStatus>,
@@ -340,7 +340,7 @@ impl RootView {
             target, session, parent_thread: link.parent_thread.clone(),
             title: session.map(|session| self.presented_title(session))
                 .or_else(|| info.and_then(|info| info.prompt_title.as_deref())).unwrap_or("子スレッド"),
-            provider: &link.provider.0, location_label: Some(&link.target_label), cross_pc: true,
+            provider: &link.provider.0, location_label: Some(link.launch_label(self.fill.prefs.language)), cross_pc: true,
             status, live_status, updated_at: session.and_then(|session| session.updated_at).unwrap_or(link.created_at),
             approvals,
         }
@@ -425,6 +425,10 @@ impl RootView {
                                 .then_some(request)
                         })
                         .collect();
+                    let location_label = match self.remote_launch_route(&key) {
+                        Some(route) => format!("{} · {}", remote.remote.name, route.display(self.fill.prefs.language)).into(),
+                        None => remote.remote.name.as_str().into(),
+                    };
                     Some(Child {
                         target: ChildTarget {
                             remote_id: Some(remote.remote.id.clone()),
@@ -437,7 +441,7 @@ impl RootView {
                             .or(info.prompt_title.as_deref())
                             .unwrap_or("子スレッド"),
                         provider: &info.provider.0,
-                        location_label: Some(&remote.remote.name),
+                        location_label: Some(location_label),
                         cross_pc: false,
                         status: remote.thread_status(&thread),
                         live_status: remote.connected().then_some(info.status),
@@ -1713,7 +1717,7 @@ impl RootView {
                         div()
                             .text_size(theme::TEXT_XS)
                             .text_color(rgb(theme.fg[1]))
-                            .child(child.location_label.map_or_else(|| provider_label(child.provider).to_owned(),
+                            .child(child.location_label.as_deref().map_or_else(|| provider_label(child.provider).to_owned(),
                                 |pc| format!("{pc} · {}", provider_label(child.provider)))),
                     )
                     .child(
@@ -2161,7 +2165,7 @@ mod tests {
         let child_link = RemoteDelegation {
             parent_key: parent, parent_remote: Some("peer".into()), parent_thread: ThreadId("parent".into()),
             child_key: ThreadKey(format!("codex/{}", thread.0)), child_remote: None, child_thread: thread.clone(),
-            target_label: "手元".into(), provider: ProviderId("codex".into()), model: None,
+            target_label: "手元".into(), launch_route: None, provider: ProviderId("codex".into()), model: None,
             cwd: home.path().to_path_buf(), branch: None, created_at: 0, delivered: true, work_split_attempt: None,
         };
         let grandchild_link = RemoteDelegation {
@@ -2177,7 +2181,7 @@ mod tests {
         let entity = cx.new(|_| {
             let mut root = RootView::with_sessions(vec![session("native-child", "子", TurnStatus::Completed)]);
             root.term_base = Some(home.path().to_path_buf());
-            root.set_remotes(vec![Remote { id: "peer".into(), name: "PC".into(), origin: "http://127.0.0.1".into(), token: "test".into() }]);
+            root.set_remotes(vec![Remote { id: "peer".into(), name: "PC".into(), origin: "http://127.0.0.1".into(), token: "test".into(), routes: Vec::new() }]);
             root.remote_selected = Some(("peer".into(), ThreadId("parent".into())));
             root.load_delegation_links(links, ids);
             root
@@ -2272,6 +2276,7 @@ mod tests {
         let (peer, ids, _) = fixture(FakeScript::new("remote-native"), &[None]);
         root.set_remotes(vec![hisyocode_core::links::Remote {
             id: "peer".into(), name: "Peer".into(), origin: "http://127.0.0.1:1".into(), token: "test".into(),
+            routes: Vec::new(),
         }]);
         root.remotes[0].state = crate::remote::RemoteState::Unreachable {
             backoff: hisyocode_core::reconnect::Backoff::default(), next_try_ms: 0,
@@ -2284,7 +2289,7 @@ mod tests {
         root.remote_delegations.push(RemoteDelegation {
             parent_key: key.clone(), parent_remote: None, parent_thread: ThreadId("parent".into()),
             child_key: root.remotes[0].key(&ids[0]), child_remote: Some("peer".into()), child_thread: ids[0].clone(),
-            target_label: "Peer".into(), provider: ProviderId("fake".into()), model: None, cwd: std::env::temp_dir(),
+            target_label: "Peer".into(), launch_route: None, provider: ProviderId("fake".into()), model: None, cwd: std::env::temp_dir(),
             branch: None, created_at: 0, delivered: true, work_split_attempt: None,
         });
 
@@ -2309,6 +2314,7 @@ mod tests {
         let (remote_fixture, remote_ids, _) = fixture(FakeScript::new("remote-native"), &[None, Some(0), None]);
         root.set_remotes(vec![hisyocode_core::links::Remote {
             id: "peer".into(), name: "Peer".into(), origin: "http://127.0.0.1:1".into(), token: "test".into(),
+            routes: Vec::new(),
         }]);
         root.remotes[0].state = crate::remote::RemoteState::Connected;
         root.remotes[0].panel.threads = remote_fixture.live.threads.clone();
@@ -2325,25 +2331,25 @@ mod tests {
             RemoteDelegation {
                 parent_key: parent.clone(), parent_remote: None, parent_thread: ids[0].clone(),
                 child_key: child.clone(), child_remote: Some("peer".into()), child_thread: remote_ids[0].clone(),
-                target_label: "Peer".into(), provider: ProviderId("fake".into()), model: None,
+                target_label: "Peer".into(), launch_route: None, provider: ProviderId("fake".into()), model: None,
                 cwd: std::env::temp_dir(), branch: None, created_at: 10, delivered: false, work_split_attempt: None,
             },
             RemoteDelegation {
                 parent_key: grandchild.clone(), parent_remote: Some("peer".into()), parent_thread: remote_ids[1].clone(),
                 child_key: old_local_child.clone(), child_remote: None, child_thread: ids[1].clone(),
-                target_label: "この PC".into(), provider: ProviderId("fake".into()), model: None,
+                target_label: "この PC".into(), launch_route: None, provider: ProviderId("fake".into()), model: None,
                 cwd: std::env::temp_dir(), branch: None, created_at: 11, delivered: false, work_split_attempt: None,
             },
             RemoteDelegation {
                 parent_key: old_local_child.clone(), parent_remote: None, parent_thread: ids[1].clone(),
                 child_key: local_grandchild.clone(), child_remote: Some("peer".into()), child_thread: remote_ids[2].clone(),
-                target_label: "Peer".into(), provider: ProviderId("fake".into()), model: None,
+                target_label: "Peer".into(), launch_route: None, provider: ProviderId("fake".into()), model: None,
                 cwd: std::env::temp_dir(), branch: None, created_at: 12, delivered: false, work_split_attempt: None,
             },
         ];
         let displayed = root.children();
         assert_eq!(displayed.len(), 4);
-        assert!(displayed.iter().any(|entry| entry.target.key == child && entry.location_label == Some("Peer")));
+        assert!(displayed.iter().any(|entry| entry.target.key == child && entry.location_label.as_deref() == Some("Peer")));
         assert_eq!(
             root.live_child_targets().into_iter().map(|target| target.key).collect::<BTreeSet<_>>(),
             BTreeSet::from([child, grandchild.clone(), local_child.clone(), local_grandchild.clone()]),
@@ -2692,6 +2698,7 @@ mod tests {
             name: "Peer".into(),
             origin,
             token: "test".into(),
+            routes: Vec::new(),
         }]);
         let mut listed = local.live.threads.clone();
         let status = listed
@@ -3211,7 +3218,7 @@ mod tests {
         let grandchild_link = RemoteDelegation {
             parent_key: ThreadKey(format!("codex/{}", ids[2].0)), parent_remote: None,
             parent_thread: ids[2].clone(), child_key: ThreadKey("codex/grandchild".into()),
-            child_remote: None, child_thread: ThreadId("grandchild".into()), target_label: "手元".into(),
+            child_remote: None, child_thread: ThreadId("grandchild".into()), target_label: "手元".into(), launch_route: None,
             provider: ProviderId("codex".into()), model: None, cwd: std::env::current_dir().unwrap(),
             branch: None, created_at: 0, delivered: false, work_split_attempt: None,
         };

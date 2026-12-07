@@ -761,7 +761,7 @@ impl RootView {
         let location = self.composer_location();
         self.composer_remote().map_or_else(
             || crate::live::location_label(&location),
-            |remote| remote.location_label(&location),
+            |remote| remote.destination_label(&location, self.fill.prefs.language),
         )
     }
 
@@ -2658,6 +2658,7 @@ impl RootView {
             let draft = self.composer.draft.clone();
             let attachments = self.composer.attachments.clone();
             let agent = remote.agent();
+            let launch_route = remote.launch_route().cloned();
             let remote_id = remote.remote.id.clone();
             self.queue_remote(move || {
                 let thread = agent.start(&provider, params.clone())?;
@@ -2668,6 +2669,7 @@ impl RootView {
                     root.fresh_starting = false;
                     let key = ThreadKey(format!("@{remote_id}:{}", thread.0));
                     let plan_result = if planning { root.inherit_fresh_plan_mode(&key) } else { Ok(()) };
+                    root.record_remote_launch_route(key.clone(), launch_route);
                     root.save_thread_permission(key.clone(), params.permission_mode);
                     if let Some(effort) = params.effort.as_ref() {
                         root.save_thread_model_effort(key.clone(), None, Some(effort.clone()));
@@ -4439,8 +4441,10 @@ mod tests {
             name: "PC".into(),
             origin,
             token: "test-token".into(),
+            routes: Vec::new(),
         });
         remote.state = crate::remote::RemoteState::Connected;
+        let launch_route = remote.connected_route().unwrap().clone();
         remote.panel = fake_live();
         root.remotes.push(remote);
         root.open_new_thread().unwrap();
@@ -4466,6 +4470,15 @@ mod tests {
             root.remote_selected,
             Some(("pc".into(), ThreadId("remote-id".into())))
         );
+        let key = ThreadKey("@pc:remote-id".into());
+        let next_route = hisyocode_core::links::Route::direct("http://100.64.0.5:17475".into());
+        root.remotes[0].switch_route(next_route.clone());
+        root.remotes[0].state = crate::remote::RemoteState::Connected;
+        assert_eq!(root.remotes[0].connected_route(), Some(&next_route));
+        assert_eq!(root.remote_launch_route(&key), Some(&launch_route));
+        let saved = serde_json::to_value(root.sidebar.store.threads.get(&key).unwrap()).unwrap();
+        let restored: hisyocode_core::threads::ThreadMeta = serde_json::from_value(saved).unwrap();
+        assert_eq!(restored.launch_route, Some(launch_route));
         assert!(!root.new_thread.open);
         assert!(root.composer.draft.is_empty());
     }
