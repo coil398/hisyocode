@@ -1659,3 +1659,29 @@ fn keep_awake_releases_its_process_group_on_drop() {
     // 回収済みなら、そのグループにもう誰もいない。
     assert_eq!(unsafe { libc::kill(-group, 0) }, -1);
 }
+
+/// Fill a buffer from the operating system's cryptographic random source.
+#[cfg(unix)]
+pub fn read_entropy(buf: &mut [u8]) -> std::io::Result<()> {
+    use std::io::Read;
+    std::fs::File::open("/dev/urandom")?.read_exact(buf)
+}
+
+#[cfg(windows)]
+pub fn read_entropy(buf: &mut [u8]) -> std::io::Result<()> {
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn SystemFunction036(random_buffer: *mut u8, random_buffer_length: u32) -> u8;
+    }
+    let len = u32::try_from(buf.len()).map_err(std::io::Error::other)?;
+    // SAFETY: the mutable buffer is valid for len bytes.
+    if unsafe { SystemFunction036(buf.as_mut_ptr(), len) } == 0 {
+        return Err(std::io::Error::other("OS entropy unavailable"));
+    }
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn read_entropy(_buf: &mut [u8]) -> std::io::Result<()> {
+    Err(std::io::Error::other("OS entropy unavailable"))
+}

@@ -306,6 +306,7 @@ pub fn commands() -> &'static [(&'static str, &'static str)] {
         ("detail.prevMessage", "前の発言へ"),
         ("detail.nextMessage", "次の発言へ"),
         ("thread.copyRef", "スレッド参照をコピー"),
+        ("thread.shareGuest", "ゲストリンクを共有"),
         ("thread.copyLink", "会話リンクをコピー"),
         ("link.open", "リンクを開く"),
         ("queue.hold", "キューを保留"),

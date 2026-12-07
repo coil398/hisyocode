@@ -104,6 +104,9 @@ impl RootView {
             if self.list.index_of(key).is_some() && !self.list.is_opened_external(key) {
                 menu.primary.push(("thread.switchProvider", "別の AI に替える"));
             }
+            if self.can_share_guest(key) {
+                menu.primary.push(("thread.shareGuest", "ゲストリンクを共有"));
+            }
             menu.primary.push(("thread.fork", "会話をフォーク"));
             menu.primary.push(("thread.forkWorktree", "新しい worktree でフォーク"));
             menu.primary.push(("thread.delegate", "子スレッドに任せる"));
@@ -331,6 +334,7 @@ impl RootView {
         }
         self.last_error = None;
         match command {
+            "thread.shareGuest" => return self.open_guest_share(key),
             "thread.retitle" => return self.request_thread_title(key),
             "thread.pin" => return self.sidebar.pin(&self.list.sessions, key),
             "thread.unpin" => return self.sidebar.unpin(&self.list.sessions, key),
@@ -1804,7 +1808,7 @@ mod tests {
         let choices = root.thread_menu_items(&target);
         assert_eq!(choices.primary.iter().map(|item| item.0).collect::<Vec<_>>(), [
             "thread.markUnread", "thread.mute", "thread.rename", "thread.retitle", "thread.addLabel", "thread.pin", "thread.archive",
-            "thread.settle", "thread.switchProvider", "thread.fork", "thread.forkWorktree", "thread.delegate", "thread.transfer", "thread.rollback", "thread.rollbackChoose", "thread.delete",
+            "thread.settle", "thread.switchProvider", "thread.shareGuest", "thread.fork", "thread.forkWorktree", "thread.delegate", "thread.transfer", "thread.rollback", "thread.rollbackChoose", "thread.delete",
         ]);
         root.run_thread_menu_action(&target, "thread.markUnread").unwrap();
         assert!(root.unread.thread(&target));

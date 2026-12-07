@@ -703,9 +703,9 @@ impl RootView {
         let can_steer = caps.is_some_and(|caps| caps.steer);
         let can_send_during_turn = caps.is_some_and(|caps| caps.mid_turn_prompt);
         if busy && !(can_steer || can_send_during_turn) {
-            self.queue
-                .enqueue(child.target.key.clone(), &text, self.sidebar.now_ms)?;
-            self.persist_queue();
+            let key = child.target.key.clone();
+            let now = self.sidebar.now_ms;
+            self.update_queue(move |queue| queue.enqueue(key, &text, now))?;
             self.close_child_followup();
             self.fill.note("実行中のためキューに入れました");
             return Ok(());
@@ -863,9 +863,7 @@ impl RootView {
         let child = children.iter().find(|child| &child.target.key == key)
             .ok_or("子スレッドが見つかりません")?;
         if child.live() {
-            self.queue.resume(key);
-            self.persist_queue();
-            return Ok(());
+            return self.resume_queue(key).map_err(str::to_owned);
         }
 
         let send = self.child_prompt_sender(child, false)?;
@@ -876,7 +874,7 @@ impl RootView {
             .or_else(|| remote.map(|panel| panel.key(&child.parent_thread)))
             .or_else(|| requested_from.clone()).unwrap_or_else(|| key.clone());
         let parts = LivePanel::prompt_parts(&item.text, &item.images);
-        self.queue.resume(key);
+        self.resume_queue(key)?;
         match ThreadJob::spawn("queue.resumeChild", move || {
             let _span = hisyocode_core::dlog::slow("queue.resumeChild");
             send(&parts).map(|()| super::QueueDelivery::Sent(None))
@@ -885,7 +883,6 @@ impl RootView {
                 self.child_controls.resumed_queue_sends.push(ChildQueueSend {
                     item, source, parent, requested_from, job,
                 });
-                self.persist_queue();
             }
             Err(error) => self.finish_child_queue_delivery(item, parent, requested_from, Err(error)),
         }

@@ -1,6 +1,6 @@
 //! スレッドのフォローアップ待ち行列。作業中に打たれた文を、送るまで保持する。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -67,6 +67,9 @@ pub struct QueueStore {
     pub threads: BTreeMap<ThreadKey, ThreadQueue>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub auto_resume: BTreeMap<ThreadKey, AutoResume>,
+    // Retain the receipt until the guest store has recorded the approval.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    guest_replies: BTreeSet<String>,
 }
 
 impl Default for QueueStore {
@@ -76,6 +79,7 @@ impl Default for QueueStore {
             next_id: 0,
             threads: BTreeMap::new(),
             auto_resume: BTreeMap::new(),
+            guest_replies: BTreeSet::new(),
         }
     }
 }
@@ -88,6 +92,24 @@ pub enum ThreadState {
 }
 
 impl QueueStore {
+    pub fn enqueue_guest_reply(
+        &mut self, reply_id: &str, thread: ThreadKey, text: &str, now: u64,
+    ) -> Result<(), &'static str> {
+        if !self.has_guest_reply(reply_id) {
+            self.enqueue(thread, text, now)?;
+            self.guest_replies.insert(reply_id.to_owned());
+        }
+        Ok(())
+    }
+
+    pub fn has_guest_reply(&self, reply_id: &str) -> bool {
+        self.guest_replies.contains(reply_id)
+    }
+
+    pub fn finish_guest_reply(&mut self, reply_id: &str) {
+        self.guest_replies.remove(reply_id);
+    }
+
     /// 空、空白のみ、長すぎ、50 件超過は拒否する。スラッシュで始まる文もそのまま置く。
     pub fn enqueue(&mut self, thread: ThreadKey, text: &str, now: u64) -> Result<QueueItem, &'static str> {
         self.enqueue_prompt(thread, text, Vec::new(), now)
@@ -257,6 +279,20 @@ impl QueueStore {
         queue.items.insert(0, item);
     }
 
+    pub fn finish_delivery(&mut self, item: QueueItem, sent: bool) {
+        let Some((key, index)) = self.locate(&item.id) else {
+            return;
+        };
+        let latest = &self.threads[&key].items[index];
+        if sent {
+            if latest.text == item.text && latest.images == item.images {
+                let _ = self.remove(&item.id);
+            }
+        } else {
+            self.requeue_front(latest.clone());
+        }
+    }
+
     pub fn on_user_send(&mut self, thread: &ThreadKey) {
         self.resume(thread);
     }
@@ -275,6 +311,27 @@ impl QueueStore {
         }
         store.threads.retain(|_, queue| keep(queue));
         Ok(store)
+    }
+
+    /// Apply a change to the latest on-disk queue while excluding other updates.
+    pub fn update<T>(
+        base: &Path,
+        apply: impl FnOnce(&mut Self) -> Result<T, &'static str>,
+    ) -> Result<(Self, T), &'static str> {
+        let dir = base.join(".hisyocode");
+        ensure_dir(&dir)?;
+        let lease = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join("queue.lease"))
+            .map_err(|_| IO)?;
+        lease.lock().map_err(|_| IO)?;
+        let mut queue = Self::load(base).map_err(|_| IO)?;
+        let result = apply(&mut queue)?;
+        queue.save(base)?;
+        Ok((queue, result))
     }
 
     pub fn save(&self, base: &Path) -> Result<(), &'static str> {
@@ -296,6 +353,7 @@ impl QueueStore {
             next_id: self.next_id,
             threads,
             auto_resume: self.auto_resume.clone(),
+            guest_replies: self.guest_replies.clone(),
         }
     }
 
@@ -440,6 +498,46 @@ mod tests {
 
     fn ids(store: &QueueStore, thread: &ThreadKey) -> Vec<String> {
         store.list(thread).into_iter().map(|item| item.id).collect()
+    }
+
+    #[test]
+    fn queue_updates_retain_rpc_item_and_deduplicate_guest_reply() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let key = ThreadKey("codex/thread".into());
+        let (in_update, entered) = std::sync::mpsc::channel();
+        let (release, finish) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let rpc_key = &key;
+            let rpc = scope.spawn(move || {
+                QueueStore::update(home, |queue| {
+                    queue.enqueue(rpc_key.clone(), "RPC item", 10)?;
+                    in_update.send(()).unwrap();
+                    finish.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+                    Ok(())
+                }).unwrap();
+            });
+            entered.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            let lease = fs::OpenOptions::new().read(true).write(true)
+                .open(home.join(".hisyocode/queue.lease")).unwrap();
+            assert!(matches!(lease.try_lock(), Err(fs::TryLockError::WouldBlock)));
+            let guest = scope.spawn(|| {
+                QueueStore::update(home, |queue| {
+                    queue.enqueue_guest_reply("reply", key.clone(), "Guest reply", 11)
+                }).unwrap().0
+            });
+            release.send(()).unwrap();
+            rpc.join().unwrap();
+            let queue = guest.join().unwrap();
+            let (retry, ()) = QueueStore::update(home, |queue| {
+                queue.enqueue_guest_reply("reply", key.clone(), "Guest reply", 12)
+            }).unwrap();
+            assert_eq!(retry, queue);
+            assert_eq!(QueueStore::load(home).unwrap(), queue);
+            let items = queue.list(&key);
+            assert_eq!(items.iter().map(|item| item.text.as_str()).collect::<Vec<_>>(), ["RPC item", "Guest reply"]);
+            assert_ne!(items[0].id, items[1].id);
+        });
     }
 
     #[test]
@@ -702,6 +800,64 @@ mod tests {
         store.requeue_front(again);
         assert_eq!(ids(&store, &thread), vec![first.id, second.id]);
         assert!(store.threads[&thread].held);
+    }
+
+    #[test]
+    fn finish_delivery_keeps_edits_saved_during_send() {
+        for sent in [true, false] {
+            for edit_text in [true, false] {
+                let home = Tmp::new();
+                let thread = key("codex/a");
+                let (_, in_flight) = QueueStore::update(home.path(), |queue| {
+                    queue.enqueue(thread.clone(), "original", 1)
+                }).unwrap();
+                let (edited, other) = QueueStore::update(home.path(), |queue| {
+                    if edit_text {
+                        queue.edit(&in_flight.id, "edited")?;
+                    } else {
+                        queue.edit_prompt(&in_flight.id, "original", vec![PathBuf::from("shot.png")])?;
+                    }
+                    let other = queue.enqueue(thread.clone(), "other", 2)?;
+                    queue.move_down(&in_flight.id)?;
+                    Ok(other)
+                }).unwrap();
+                let expected = edited.threads[&thread].items[1].clone();
+                QueueStore::update(home.path(), |queue| {
+                    queue.finish_delivery(in_flight, sent);
+                    Ok(())
+                }).unwrap();
+
+                let latest = QueueStore::load(home.path()).unwrap();
+                assert_eq!(latest.threads[&thread].held, !sent);
+                if sent {
+                    assert_eq!(latest.list(&thread), vec![other, expected]);
+                } else {
+                    assert_eq!(latest.list(&thread), vec![expected, other]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn finish_delivery_removes_sent_or_holds_failed_unedited_item() {
+        for sent in [true, false] {
+            let mut queue = QueueStore::default();
+            let thread = key("codex/a");
+            let item = queue.enqueue(thread.clone(), "original", 1).unwrap();
+            queue.send_now(&item.id).unwrap();
+            let in_flight = queue.next_to_send(&thread, ThreadState::Busy).unwrap();
+            let other = queue.enqueue(thread.clone(), "other", 2).unwrap();
+            queue.move_down(&item.id).unwrap();
+
+            queue.finish_delivery(in_flight, sent);
+
+            assert_eq!(queue.threads[&thread].held, !sent);
+            if sent {
+                assert_eq!(queue.list(&thread), vec![other]);
+            } else {
+                assert_eq!(queue.list(&thread), vec![item, other]);
+            }
+        }
     }
 
     #[test]

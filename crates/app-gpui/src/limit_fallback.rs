@@ -124,8 +124,9 @@ impl RootView {
             self.resume_owned_session(session)?;
         }
         let text = format!("上限に達したため{label}に切り替えました。続けてください。");
-        self.queue.enqueue(key.clone(), &text, self.sidebar.now_ms).map_err(str::to_owned)?;
-        self.persist_queue();
+        let key = key.clone();
+        let now = self.sidebar.now_ms;
+        self.update_queue(move |queue| queue.enqueue(key, &text, now))?;
         self.fill.note(format!("{label}に切り替えました"));
         Ok(())
     }

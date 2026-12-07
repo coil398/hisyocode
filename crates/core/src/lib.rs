@@ -16,6 +16,7 @@ pub mod dlog;
 pub mod deep_link;
 pub mod edit;
 pub mod events;
+pub mod guest_links;
 pub mod event_replay;
 pub mod tool_view;
 pub mod extra;

@@ -7,6 +7,7 @@ pub mod backend;
 pub mod e2e;
 pub mod events_rpc;
 pub mod handoff_rpc;
+mod guest_web;
 pub mod http;
 pub mod launch;
 pub mod mcp;

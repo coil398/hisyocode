@@ -211,15 +211,8 @@ fn with_store<B: Backend>(
     op: impl FnOnce(&mut QueueStore, u64) -> Result<Value, &'static str>,
 ) -> RpcResponse {
     let now = backend.now_ms();
-    let mut store = match backend.load_queue() {
-        Ok(store) => store,
-        Err(_) => return fail(id, "queue file"),
-    };
-    match op(&mut store, now) {
-        Ok(body) => match backend.save_queue(&store) {
-            Ok(()) => json_ok(id, body),
-            Err(_) => fail(id, "queue file"),
-        },
+    match backend.update_queue(|store| op(store, now)) {
+        Ok(body) => json_ok(id, body),
         Err(error) => fail(id, error),
     }
 }

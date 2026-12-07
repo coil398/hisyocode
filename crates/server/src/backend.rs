@@ -27,6 +27,10 @@ pub trait Backend: Send {
         None
     }
 
+    fn guest_session(&self, key: &hisyocode_core::threads::ThreadKey) -> Option<Session> {
+        self.sessions().into_iter().find(|session| &hisyocode_core::threads::ThreadKey::of(session) == key)
+    }
+
     fn phone_home(&self) -> Option<std::path::PathBuf> { None }
 
     fn phone_sessions(&self) -> Vec<Session> { self.sessions() }
@@ -39,8 +43,11 @@ pub trait Backend: Send {
         Ok(hisyocode_core::queue::QueueStore::default())
     }
 
-    fn save_queue(&mut self, _store: &hisyocode_core::queue::QueueStore) -> Result<(), &'static str> {
-        Ok(())
+    fn update_queue<T>(
+        &mut self,
+        apply: impl FnOnce(&mut hisyocode_core::queue::QueueStore) -> Result<T, &'static str>,
+    ) -> Result<T, &'static str> {
+        apply(&mut self.load_queue().map_err(|_| "queue file")?)
     }
 
     fn events_since(
@@ -135,6 +142,60 @@ mod core_backend_tests {
     use std::sync::Arc;
 
     #[test]
+    fn guest_thread_composes_internal_switch_anchor_once() {
+        use hisyocode_core::{
+            agent::{AgentEvent, ItemKind, ItemPhase, ThreadEvent, ThreadId},
+            event_replay::{self, ThreadMeta},
+            guest_links::{self, Lifetime},
+            provider_switch::{self, ProviderSwitchStore, SwitchChain, SwitchSegment},
+            threads::ThreadKey,
+        };
+        let _isolated = super::tests::IsolatedHome::new();
+        let home = hisyocode_core::sys::home_dir();
+        let anchor_id = "h-guest-switch-anchor";
+        let anchor = ThreadKey(format!("codex/{anchor_id}"));
+        let next = ThreadKey("claude/h-guest-switch-next".into());
+        for (provider, id, native_id, message) in [
+            ("codex", anchor_id, "native-guest-anchor", "Original message"),
+            ("claude", "h-guest-switch-next", "native-guest-next", "Continued message"),
+        ] {
+            event_replay::save_meta(&home, &ThreadMeta {
+                side_session: false, account_profile: None, thread_id: id.into(), agent: provider.into(),
+                cwd: None, location: None, title: None, native_session_id: Some(native_id.into()),
+                model: None, parent: None,
+            }).unwrap();
+            for (seq, event) in [
+                AgentEvent::Started { native_session_id: native_id.into(), model: "m".into() },
+                AgentEvent::TurnStarted { turn_id: "t".into() },
+                AgentEvent::Item {
+                    turn_id: "t".into(), item_id: "u".into(), phase: ItemPhase::Completed,
+                    kind: ItemKind::UserMessage, text: message.into(), exit_code: None, outcome: None,
+                },
+            ].into_iter().enumerate() {
+                event_replay::append(&home, &ThreadEvent {
+                    thread_id: ThreadId(id.into()), seq: seq as u64 + 1, at_ms: 100, event,
+                }).unwrap();
+            }
+        }
+        assert_eq!(event_replay::replay(&home, anchor_id).unwrap().id.0, "native-guest-anchor");
+        let mut switches = ProviderSwitchStore::default();
+        let segments = [(anchor.clone(), "codex"), (next, "claude")].into_iter()
+            .map(|(key, provider)| SwitchSegment {
+                key, provider: provider.into(), model: None, started_at: None,
+            }).collect();
+        switches.chains.insert(anchor.clone(), SwitchChain { anchor: anchor.clone(), pending: None, segments });
+        provider_switch::save(&home, &switches).unwrap();
+        let (link, _) = guest_links::issue(&home, &anchor.0, None, Lifetime::Hour, false, 100).unwrap();
+        let backend = CoreBackend::with_supervisor(hisyocode_core::agent::Supervisor::new(vec![]));
+
+        let view = crate::guest_web::thread(&backend, &link).unwrap().unwrap();
+        assert_eq!(view["turns"], serde_json::json!([
+            [{ "role": "user", "text": "Original message" }],
+            [{ "role": "user", "text": "Continued message" }],
+        ]));
+    }
+
+    #[test]
     fn core_backend_with_supervisor_lists_given_threads() {
         let supervisor = hisyocode_core::agent::Supervisor::new(vec![Arc::new(FakeAdapter::new(FakeScript::new("native")))]);
         let id = supervisor.start(&ProviderId("fake".into()), StartParams {
@@ -150,6 +211,22 @@ mod core_backend_tests {
 }
 
 impl Backend for CoreBackend {
+    fn guest_session(&self, key: &hisyocode_core::threads::ThreadKey) -> Option<Session> {
+        use hisyocode_core::{event_replay, scan, session, threads::ThreadKey};
+        let home = hisyocode_core::sys::home_dir();
+        let (_, id) = key.0.split_once('/')?;
+        if let Some(thread_id) = event_replay::thread_id_for(&home, id) {
+            if let Ok(mut history) = event_replay::replay_with_supervisor(&home, &thread_id, Some(&self.supervisor)) {
+                if ThreadKey::of(&history) == *key || ThreadKey::with_id(&history, &thread_id) == *key {
+                    history.id.0 = id.to_owned();
+                    return Some(history);
+                }
+            }
+        }
+        scan::detail(id).map(|agent| session::from_agent(&agent))
+            .filter(|history| ThreadKey::of(history) == *key)
+    }
+
     fn phone_home(&self) -> Option<std::path::PathBuf> { Some(hisyocode_core::sys::home_dir()) }
 
     fn phone_sidebar(&self) -> Option<crate::phone_sidebar::PhoneSidebar> {
@@ -231,8 +308,12 @@ impl Backend for CoreBackend {
         hisyocode_core::queue::QueueStore::load(&hisyocode_core::sys::home_dir())
     }
 
-    fn save_queue(&mut self, store: &hisyocode_core::queue::QueueStore) -> Result<(), &'static str> {
-        store.save(&hisyocode_core::sys::home_dir())
+    fn update_queue<T>(
+        &mut self,
+        apply: impl FnOnce(&mut hisyocode_core::queue::QueueStore) -> Result<T, &'static str>,
+    ) -> Result<T, &'static str> {
+        hisyocode_core::queue::QueueStore::update(&hisyocode_core::sys::home_dir(), apply)
+            .map(|(_, result)| result)
     }
 
     fn events_since(
@@ -259,6 +340,8 @@ impl Backend for CoreBackend {
 pub struct MemoryBackend {
     #[cfg(test)]
     pub(crate) phone_home: Option<std::path::PathBuf>,
+    #[cfg(test)]
+    pub(crate) thread_load_fails: bool,
     sessions: Vec<Session>,
     sends: Vec<SendReq>,
     decides: Vec<DecideReq>,
@@ -279,6 +362,8 @@ impl Default for MemoryBackend {
         Self {
             #[cfg(test)]
             phone_home: None,
+            #[cfg(test)]
+            thread_load_fails: false,
             sessions: Vec::new(),
             sends: Vec::new(),
             decides: Vec::new(),
@@ -368,6 +453,10 @@ impl Backend for MemoryBackend {
     }
 
     fn load_threads(&self) -> Result<MetaStore, &'static str> {
+        #[cfg(test)]
+        if self.thread_load_fails {
+            return Err("threads file");
+        }
         Ok(self.threads.clone())
     }
 
@@ -391,12 +480,17 @@ impl Backend for MemoryBackend {
         Ok(self.queue.clone())
     }
 
-    fn save_queue(&mut self, store: &hisyocode_core::queue::QueueStore) -> Result<(), &'static str> {
+    fn update_queue<T>(
+        &mut self,
+        apply: impl FnOnce(&mut hisyocode_core::queue::QueueStore) -> Result<T, &'static str>,
+    ) -> Result<T, &'static str> {
+        let mut queue = self.queue.clone();
+        let result = apply(&mut queue)?;
         if self.queue_save_fails {
             return Err("queue file");
         }
-        self.queue = store.clone();
-        Ok(())
+        self.queue = queue;
+        Ok(result)
     }
 
     fn events_since(

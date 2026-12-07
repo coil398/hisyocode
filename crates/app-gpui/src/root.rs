@@ -387,6 +387,8 @@ pub(crate) use link_menu::{DragLink, LinkItem};
 mod project_files;
 use project_files::ProjectFiles;
 
+#[path = "guest_ui.rs"]
+mod guest_ui;
 #[path = "thread_actions.rs"]
 mod thread_actions;
 
@@ -758,6 +760,7 @@ pub struct RootView {
     fresh_launches: BTreeMap<ThreadKey, FreshLaunch>,
     pub(crate) models: ModelCatalog,
     thread_actions_open: bool,
+    guest: guest_ui::GuestUi,
     thread_info_open: bool,
     thread_info_items_open: bool,
     thread_info_chip_open: bool,
@@ -1181,6 +1184,7 @@ impl RootView {
             fresh_launches: BTreeMap::new(),
             models: ModelCatalog::default(),
             thread_actions_open: false,
+            guest: guest_ui::GuestUi::default(),
             thread_info_open: false,
             thread_info_items_open: false,
             thread_info_chip_open: false,
@@ -1470,6 +1474,13 @@ impl RootView {
         }
         if self.schedule_ui.dialog.is_some() && self.pending_confirm.is_none() {
             if normalized == "escape" { self.close_schedule_dialog(); }
+            return Ok(());
+        }
+        if self.guest.dialog.is_some() {
+            if normalized == "escape" {
+                self.guest.dialog = None;
+                self.focus_composer();
+            }
             return Ok(());
         }
         if self.fanout_modal_open() {
@@ -2246,6 +2257,10 @@ impl RootView {
                     self.thread_info_open = true;
                 }
                 Ok(())
+            }
+            "thread.shareGuest" => {
+                let key = self.displayed_key().ok_or("未選択")?;
+                self.open_guest_share(&key)
             }
             "thread.copyRef" => self.copy_thread_ref(),
             "thread.copyLink" => {
@@ -4013,7 +4028,9 @@ impl RootView {
                     root.recent_sent_prompts.insert(key, AcceptedPrompt { text, at: Instant::now() });
                 }
                 Ok(false) => {
-                    let item = match root.queue.enqueue_prompt(key.clone(), &text, images, root.sidebar.now_ms) {
+                    let queue_key = key.clone();
+                    let now = root.sidebar.now_ms;
+                    let item = match root.update_queue(move |queue| queue.enqueue_prompt(queue_key, &text, images, now)) {
                         Ok(item) => item,
                         Err(error) => {
                             root.failed_send_drafts.insert(key, (draft, error.into()));
@@ -4022,7 +4039,6 @@ impl RootView {
                         }
                     };
                     if selected { root.queue_selected = Some(item.id.clone()); }
-                    root.persist_queue();
                 }
                 Err(error) => {
                     root.failed_send_drafts.insert(key, (draft, error.clone()));
@@ -4313,33 +4329,48 @@ impl RootView {
             return Ok(false);
         }
         let now = self.sidebar.now_ms;
-        let item = self
-            .queue
-            .enqueue_prompt(key, text, images, now)
-            .map_err(|err| err.to_string())?;
+        let text = text.to_owned();
+        let item = self.update_queue(move |queue| queue.enqueue_prompt(key, &text, images, now))?;
         self.composer.take_sent()?;
-        self.queue_selected = Some(item.id.clone());
-        self.persist_queue();
+        self.queue_selected = Some(item.id);
         Ok(true)
     }
 
-    fn persist_queue(&self) {
+    fn update_queue<T: Send + 'static>(
+        &mut self,
+        apply: impl FnOnce(&mut QueueStore) -> Result<T, &'static str> + Send + 'static,
+    ) -> Result<T, &'static str> {
         let _span = ui_diagnostics::span("queue.save");
-        if let Some(writer) = &self.state_writer {
-            writer.save_queue(&self.queue);
-        }
+        let Some(writer) = &self.state_writer else {
+            return apply(&mut self.queue);
+        };
+        let (queue, result) = writer.update_queue(apply).inspect_err(|error| {
+            hisyocode_core::dlog::err("queue.update", error);
+        })?;
+        self.queue = queue;
+        Ok(result)
     }
 
     pub(super) fn cancel_auto_resume(&mut self, key: &ThreadKey, completed_at_ms: u64) -> bool {
-        let Some(reservation) = self.queue.auto_resume.get_mut(key)
-            .filter(|reservation| reservation.completed_at_ms == completed_at_ms && !reservation.cancelled)
-        else { return false };
-        reservation.cancelled = true;
-        hisyocode_core::dlog::kv("queue.auto_resume", &[
-            ("thread", &key.0), ("completed_at_ms", &completed_at_ms.to_string()), ("result", "cancelled"),
-        ]);
-        self.persist_queue();
-        true
+        if !self.queue.auto_resume.get(key)
+            .is_some_and(|entry| entry.completed_at_ms == completed_at_ms && !entry.cancelled)
+        {
+            return false;
+        }
+        let queue_key = key.clone();
+        let cancelled = self.update_queue(move |queue| {
+            let Some(reservation) = queue.auto_resume.get_mut(&queue_key)
+                .filter(|reservation| reservation.completed_at_ms == completed_at_ms && !reservation.cancelled)
+            else { return Ok(false) };
+            reservation.cancelled = true;
+            Ok(true)
+        }).unwrap_or(false);
+        if cancelled {
+            hisyocode_core::dlog::kv("queue.auto_resume", &[
+                ("thread", &key.0), ("completed_at_ms", &completed_at_ms.to_string()), ("result", "cancelled"),
+            ]);
+        }
+        cancelled
     }
 
     fn queue_key(&self) -> Option<ThreadKey> {
@@ -4380,16 +4411,26 @@ impl RootView {
     fn queue_hold(&mut self, held: bool) -> Result<(), String> {
         let key = self.queue_key().ok_or_else(|| "未選択".to_string())?;
         self.queue_send_now_item.remove(&key);
-        if held {
-            self.queue.hold(&key);
-        } else {
-            self.queue.resume(&key);
-        }
-        self.persist_queue();
+        self.update_queue(move |queue| {
+            if held {
+                queue.hold(&key);
+            } else {
+                queue.resume(&key);
+            }
+            Ok(())
+        })?;
         if !held && !self.desktop_services {
             self.flush_queue();
         }
         Ok(())
+    }
+
+    fn resume_queue(&mut self, key: &ThreadKey) -> Result<(), &'static str> {
+        let key = key.clone();
+        self.update_queue(move |queue| {
+            queue.resume(&key);
+            Ok(())
+        })
     }
 
     fn queue_remove(&mut self) -> Result<(), String> {
@@ -4400,7 +4441,8 @@ impl RootView {
     }
 
     fn remove_queue_item(&mut self, id: &str) -> Result<(), String> {
-        let item = self.queue.remove(id).map_err(str::to_owned)?;
+        let queue_id = id.to_owned();
+        let item = self.update_queue(move |queue| queue.remove(&queue_id))?;
         if self.queue_send_now_item.get(&item.thread).is_some_and(|selected| selected == id) {
             self.queue_send_now_item.remove(&item.thread);
         }
@@ -4413,18 +4455,14 @@ impl RootView {
         if self.queue_selected.as_deref() == Some(id) {
             self.queue_selected = None;
         }
-        self.persist_queue();
         Ok(())
     }
 
     fn queue_move(&mut self, delta: i32) -> Result<(), String> {
         let id = self.selected_queue_id()?;
-        if delta < 0 {
-            self.queue.move_up(&id).map_err(|err| err.to_string())?;
-        } else {
-            self.queue.move_down(&id).map_err(|err| err.to_string())?;
-        }
-        self.persist_queue();
+        self.update_queue(move |queue| {
+            if delta < 0 { queue.move_up(&id) } else { queue.move_down(&id) }
+        })?;
         Ok(())
     }
 
@@ -4474,12 +4512,11 @@ impl RootView {
         }
         let id = edit.id.clone();
         let text = self.composer.prompt_text();
-        self.queue
-            .edit_prompt(&id, &text, self.composer.image_paths())
-            .map_err(|err| err.to_string())?;
+        let images = self.composer.image_paths();
+        let queue_id = id.clone();
+        self.update_queue(move |queue| queue.edit_prompt(&queue_id, &text, images))?;
         self.cancel_queue_edit();
         self.queue_selected = Some(id);
-        self.persist_queue();
         Ok(())
     }
 
@@ -4519,7 +4556,8 @@ impl RootView {
             }
         }
         let (id, key) = (selected.id.clone(), selected.thread.clone());
-        self.queue.send_now(&id).map_err(|err| err.to_string())?;
+        let queue_id = id.clone();
+        self.update_queue(move |queue| queue.send_now(&queue_id))?;
         self.queue_selected = Some(id.clone());
         let result = (|| {
             let (action, thread) = plan?;
@@ -4528,7 +4566,7 @@ impl RootView {
             }
             if self.desktop_services {
                 if action == QueueSendAction::Wait {
-                    self.queue.defer_send_now(&id);
+                    self.defer_queue_send(&id)?;
                 }
                 self.queue_send_now_item.insert(key.clone(), id.clone());
                 return self.try_start_queue_send(&key).map(|_| ());
@@ -4537,7 +4575,6 @@ impl RootView {
                 let item = self.queue_items().first().cloned().ok_or("キューに項目がありません")?;
                 let supervisor = self.live.supervisor_handle().ok_or("このスレッドはアプリから操作できません")?;
                 if queue_mid_turn_prompt(&supervisor, &thread) {
-                    let item = self.queue.remove(&id).map_err(str::to_owned)?;
                     return self.send_queued_prompt(item);
                 }
                 let delivered = force_queued_prompt(&supervisor, &thread, &item, action);
@@ -4557,23 +4594,30 @@ impl RootView {
                 return Ok(());
             }
             if action == QueueSendAction::Wait {
-                self.queue.defer_send_now(&id);
+                self.defer_queue_send(&id)?;
                 if self.queue_is_held() {
                     self.queue_send_now_item.insert(key.clone(), id.clone());
                 }
                 return Ok(());
             }
-            let item = self.queue.remove(&id).map_err(str::to_owned)?;
+            let item = self.queue_items().first().cloned().ok_or("キューに項目がありません")?;
             self.send_queued_prompt(item)
         })();
         if result.is_err() {
             if self.queue_send_now_item.get(&key) == Some(&id) {
                 self.queue_send_now_item.remove(&key);
             }
-            self.queue.defer_send_now(&id);
+            let _ = self.defer_queue_send(&id);
         }
-        self.persist_queue();
         result
+    }
+
+    fn defer_queue_send(&mut self, id: &str) -> Result<(), &'static str> {
+        let id = id.to_owned();
+        self.update_queue(move |queue| {
+            queue.defer_send_now(&id);
+            Ok(())
+        })
     }
 
     fn next_queued_prompt(&self, key: &ThreadKey, state: ThreadState) -> Option<hisyocode_core::queue::QueueItem> {
@@ -4602,7 +4646,6 @@ impl RootView {
         };
         let Some(item) = self.next_queued_prompt(&key, ThreadState::Idle) else { return };
         self.queue_send_now_item.remove(&key);
-        let Ok(item) = self.queue.remove(&item.id) else { return };
         if let Err(error) = self.send_queued_prompt(item) {
             self.thread_errors.insert(key, error);
         }
@@ -4611,10 +4654,8 @@ impl RootView {
     fn send_queued_prompt(&mut self, item: hisyocode_core::queue::QueueItem) -> Result<(), String> {
         let result = self.send_local_prompt(&item.text, &item.images, "queue_send", item.front, item.scheduled.as_ref());
         log_queue_send(&item, if result.is_ok() { "sent" } else { "failed" });
-        if result.is_err() {
-            self.queue.requeue_front(item);
-        }
-        self.persist_queue();
+        let sent = result.is_ok();
+        self.save_queue_delivery(item, sent);
         result
     }
 
@@ -4652,20 +4693,34 @@ impl RootView {
             Ok(delivery @ (QueueDelivery::Sent(_) | QueueDelivery::Steered)) => {
                 self.finish_provider_switch(&item.thread);
                 self.thread_errors.remove(&item.thread);
-                self.recent_sent_prompts.insert(item.thread, AcceptedPrompt { text: item.text, at: Instant::now() });
+                self.recent_sent_prompts.insert(item.thread.clone(), AcceptedPrompt { text: item.text.clone(), at: Instant::now() });
                 if let QueueDelivery::Sent(Some(error)) = delivery {
                     self.fill.note(error);
                 }
-                let _ = self.queue.remove(&item.id);
+                self.save_queue_delivery(item, true);
             }
-            Ok(QueueDelivery::Interrupted | QueueDelivery::Ready) => self.queue.defer_send_now(&item.id),
+            Ok(QueueDelivery::Interrupted | QueueDelivery::Ready) => {
+                let _ = self.defer_queue_send(&item.id);
+            }
             Err(error) => {
                 let key = error_key.unwrap_or_else(|| item.thread.clone());
-                self.queue.requeue_front(item);
+                self.save_queue_delivery(item, false);
                 let _ = self.thread_failed(Some(key), error);
             }
         }
-        self.persist_queue();
+    }
+
+    fn save_queue_delivery(&mut self, item: QueueItem, sent: bool) {
+        if let Some(writer) = &self.state_writer {
+            match writer.finish_queue_delivery(item.clone(), sent) {
+                Ok(queue) => {
+                    self.queue = queue;
+                    return;
+                }
+                Err(error) => hisyocode_core::dlog::err("queue.delivery.save", error),
+            }
+        }
+        self.queue.finish_delivery(item, sent);
     }
 
     fn cite_current(&mut self) -> Result<(), String> {
@@ -12079,7 +12134,7 @@ impl Render for RootView {
                 }
             }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if this.fanout_modal_open() {
+                if this.guest.dialog.is_some() || this.fanout_modal_open() {
                     let _ = this.handle_key(&keystroke_label(&event.keystroke));
                     cx.stop_propagation();
                     cx.notify();
@@ -12374,6 +12429,7 @@ impl Render for RootView {
                                                     .max_h(viewport_height * 0.18).overflow_y_scroll()
                                                     .child(crate::ui::animated_height("composer-queue-height", px(content_width),
                                                         self.render_queue(cx), crate::theme::MOTION_BASE))
+                                                    .child(self.render_guest_replies(theme, cx))
                                                     .child(self.render_context_chips(cx))
                                                     .child(self.render_fill_panel(cx))
                                                     .when(self.empty_composer(), |context| context.child(self.render_fresh_context(window, cx)))))
@@ -12461,6 +12517,7 @@ impl Render for RootView {
             .child(self.render_workspace_editor(window, cx))
             .child(self.render_sidebar_context(window, cx))
             .child(self.render_confirm(cx))
+            .children(self.render_guest_dialog(theme, cx))
             .child(self.render_fork_dialog(cx))
             .children(self.render_transfer_dialog(cx))
             .children(self.render_delegate_dialog(cx))
@@ -13192,7 +13249,7 @@ fn start_terminal_tick(window: &mut Window, monitor: std::sync::Arc<ui_diagnosti
                 }
                 root.drive_worktree_checks();
                 root.poll_state_save(cx);
-                if root.settings.poll_server() {
+                if root.poll_guest_replies(Instant::now()) | root.settings.poll_server() {
                     cx.notify();
                 }
                 if root.settings.poll_phone(Instant::now()) | root.unread.phone_changed() | root.apply_phone_sidebar_edits() {

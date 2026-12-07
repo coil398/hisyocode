@@ -730,6 +730,13 @@ impl Settings {
         Some(format!("http://{host}:{}", self.port?))
     }
 
+    pub(crate) fn guest_share_origin(&self) -> Option<String> {
+        if !self.lan {
+            return None;
+        }
+        self.share_origin()
+    }
+
     pub(crate) fn phone_url(&self) -> Option<String> {
         Some(self.phone_invite.as_ref()?.url(&self.share_origin()?))
     }

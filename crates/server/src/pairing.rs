@@ -235,30 +235,8 @@ fn random_token() -> String {
     out
 }
 
-#[cfg(unix)]
 pub(crate) fn read_entropy(buf: &mut [u8]) {
-    use std::io::Read;
-    let mut file = std::fs::File::open("/dev/urandom").unwrap_or_else(|_| panic!("entropy"));
-    file.read_exact(buf).unwrap_or_else(|_| panic!("entropy"));
-}
-
-#[cfg(windows)]
-pub(crate) fn read_entropy(buf: &mut [u8]) {
-    #[link(name = "advapi32")]
-    extern "system" {
-        fn SystemFunction036(random_buffer: *mut u8, random_buffer_length: u32) -> u8;
-    }
-    // SAFETY: `buf` is a valid mutable slice and its length fits in `u32` (callers pass 16 or 32 bytes).
-    let ok = unsafe { SystemFunction036(buf.as_mut_ptr(), buf.len() as u32) };
-    if ok == 0 {
-        panic!("entropy");
-    }
-}
-
-#[cfg(not(any(unix, windows)))]
-pub(crate) fn read_entropy(buf: &mut [u8]) {
-    let _ = buf;
-    panic!("entropy");
+    hisyocode_core::sys::read_entropy(buf).expect("entropy");
 }
 
 /// In-memory one-time pairing codes and the tickets they mint.

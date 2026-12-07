@@ -1,0 +1,30 @@
+html:has(.guest) {
+  overflow: auto;
+}
+body.guest {
+  position: static;
+  display: block;
+  height: auto;
+}
+.guest main {
+  max-width: var(--chat-w);
+  margin-inline: auto;
+  padding: var(--sp-5);
+}
+.guest .transcript {
+  display: grid;
+  padding: 0;
+  gap: var(--sp-3);
+  overflow: visible;
+}
+.guest .message {
+  overflow-wrap: anywhere;
+}
+.guest form:not([hidden]) {
+  display: grid;
+  gap: var(--sp-2);
+  margin-block-start: var(--sp-5);
+}
+.guest button {
+  justify-self: start;
+}

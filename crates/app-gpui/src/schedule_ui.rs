@@ -571,14 +571,7 @@ impl RootView {
             }
         };
         if let Some((record, key, prompt, options)) = result.queue.take() {
-            let mut queue = self.queue.clone();
-            let queued = queue
-                .enqueue_scheduled(key.clone(), &prompt, record.at_ms, options)
-                .map_err(str::to_owned)
-                .and_then(|_| self.save_scheduled_queue(&queue));
-            if queued.is_ok() {
-                self.queue = queue;
-            }
+            let queued = self.enqueue_scheduled_queue(key.clone(), prompt, record.at_ms, options);
             let outcome = if queued.is_ok() {
                 RunOutcome::Queued
             } else {

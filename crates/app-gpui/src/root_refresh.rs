@@ -1631,8 +1631,33 @@ impl RefreshState {
     }
 }
 
+#[derive(Default)]
+struct QueueWrites {
+    startup_holds: Vec<ThreadKey>,
+    deliveries: Vec<(QueueItem, bool)>,
+}
+
+impl QueueWrites {
+    fn update<T>(
+        &mut self, home: &Path, apply: impl FnOnce(&mut QueueStore) -> Result<T, &'static str>,
+    ) -> Result<(QueueStore, T), &'static str> {
+        let result = QueueStore::update(home, |queue| {
+            for key in &self.startup_holds {
+                queue.hold(key);
+            }
+            for (item, sent) in &self.deliveries {
+                queue.finish_delivery(item.clone(), *sent);
+            }
+            apply(queue)
+        })?;
+        self.startup_holds.clear();
+        self.deliveries.clear();
+        Ok(result)
+    }
+}
+
 enum StateSave {
-    Queue(QueueStore, Option<mpsc::Sender<Result<(), String>>>),
+    QueueUpdate(Box<dyn FnOnce(&Path, &mut QueueWrites) + Send>),
     Preferences {
         prefs: Box<hisyocode_core::ui_prefs::UiPrefs>,
         settings_revision: u64,
@@ -1662,10 +1687,33 @@ impl StateWriter {
         Some(ready)
     }
 
-    pub fn save_queue(&self, queue: &QueueStore) {
-        if let Some(sender) = self.sender.as_ref().filter(|_| self.queue_loaded) {
-            let _ = sender.send(StateSave::Queue(queue.clone(), None));
-        }
+    pub(super) fn update_queue<T: Send + 'static>(
+        &self,
+        apply: impl FnOnce(&mut QueueStore) -> Result<T, &'static str> + Send + 'static,
+    ) -> Result<(QueueStore, T), &'static str> {
+        let sender = self.sender.as_ref().filter(|_| self.queue_loaded).ok_or("キューを保存できません")?;
+        self.queue_write(sender, move |home, writes| writes.update(home, apply))
+    }
+
+    pub(super) fn finish_queue_delivery(&self, item: QueueItem, sent: bool) -> Result<QueueStore, &'static str> {
+        let sender = self.sender.as_ref().filter(|_| self.queue_loaded).ok_or("キューを保存できません")?;
+        self.queue_write(sender, move |home, writes| {
+            // Retain the delivery if saving fails so the next write still applies it.
+            writes.deliveries.push((item, sent));
+            writes.update(home, |_| Ok(())).map(|(queue, ())| queue)
+        })
+    }
+
+    fn queue_write<T: Send + 'static>(
+        &self,
+        sender: &mpsc::Sender<StateSave>,
+        operation: impl FnOnce(&Path, &mut QueueWrites) -> Result<T, &'static str> + Send + 'static,
+    ) -> Result<T, &'static str> {
+        let (saved, result) = mpsc::channel();
+        sender.send(StateSave::QueueUpdate(Box::new(move |home, writes| {
+            let _ = saved.send(operation(home, writes));
+        }))).map_err(|_| "キューを保存できません")?;
+        result.recv().map_err(|_| "キューを保存できません")?
     }
 }
 
@@ -1679,19 +1727,36 @@ impl Drop for StateWriter {
 }
 
 impl RootView {
-    pub(super) fn save_scheduled_queue(&self, queue: &QueueStore) -> Result<(), String> {
-        let Some(writer) = &self.state_writer else {
-            if !self.desktop_services {
-                return queue.save(&self.schedule_home()).map_err(|_| "キューを保存できません".to_string());
+    pub(super) fn enqueue_scheduled_queue(
+        &mut self,
+        key: ThreadKey,
+        prompt: String,
+        at_ms: u64,
+        options: hisyocode_core::queue::ScheduledPrompt,
+    ) -> Result<(), String> {
+        let map_err = |err: &'static str| {
+            if err == "queue file" {
+                "キューを保存できません".to_string()
+            } else {
+                err.to_string()
             }
-            return Err("キューを保存できません".into());
         };
-        let sender = writer.sender.as_ref().filter(|_| writer.queue_loaded)
-            .ok_or("キューを保存できません")?;
-        let (saved, result) = mpsc::channel();
-        sender.send(StateSave::Queue(queue.clone(), Some(saved)))
-            .map_err(|_| "キューを保存できません")?;
-        result.recv().ok().and_then(Result::ok).ok_or_else(|| "キューを保存できません".into())
+        if let Some(writer) = &self.state_writer {
+            let (queue, ()) = writer
+                .update_queue(move |queue| queue.enqueue_scheduled(key, &prompt, at_ms, options).map(|_| ()))
+                .map_err(map_err)?;
+            self.queue = queue;
+            return Ok(());
+        }
+        if !self.desktop_services {
+            let (queue, ()) = QueueStore::update(&self.schedule_home(), |queue| {
+                queue.enqueue_scheduled(key, &prompt, at_ms, options).map(|_| ())
+            })
+            .map_err(map_err)?;
+            self.queue = queue;
+            return Ok(());
+        }
+        Err("キューを保存できません".into())
     }
 
     #[cfg(test)]
@@ -1701,8 +1766,12 @@ impl RootView {
     }
 
     pub(super) fn start_loaded_state_writer(&mut self, home: PathBuf, queue: Result<QueueStore, &'static str>) {
+        let mut queue_writes = QueueWrites::default();
         let queue_loaded = match queue {
             Ok(mut queue) => {
+                queue_writes.startup_holds.extend(queue.threads.iter()
+                    .filter(|(_, thread)| !thread.held && !thread.items.is_empty())
+                    .map(|(key, _)| key.clone()));
                 queue.hold_all();
                 self.queue = queue;
                 true
@@ -1718,15 +1787,9 @@ impl RootView {
         let worker = std::thread::spawn(move || {
             while let Ok(save) = snapshots.recv() {
                 match save {
-                    StateSave::Queue(queue, saved) => {
-                        let _timer = hisyocode_core::dlog::slow("queue.write");
-                        let result = queue.save(&home).map_err(str::to_owned);
-                        if let Err(error) = &result {
-                            hisyocode_core::dlog::err("queue.save", error);
-                        }
-                        if let Some(saved) = saved {
-                            let _ = saved.send(result);
-                        }
+                    StateSave::QueueUpdate(apply) => {
+                        let _timer = hisyocode_core::dlog::slow("queue.update");
+                        apply(&home, &mut queue_writes);
                     }
                     StateSave::Preferences { prefs, saved, settings_revision } => {
                         let result = hisyocode_core::settings_catalog::update(|| {
@@ -2256,6 +2319,7 @@ impl RootView {
 
     fn update_auto_resumes(&mut self, now_ms: u64) -> bool {
         let mut changed = false;
+        let mut scheduled = Vec::new();
         for session in &self.list.sessions {
             let Some(completed_at_ms) = session_list::usage_limit_completed_at(session)
                 .filter(|&completed_at_ms| completed_at_ms >= self.started_at_ms)
@@ -2291,8 +2355,13 @@ impl RootView {
                 ("reset_at_ms", &reset_at_ms.to_string()),
                 ("estimated", if estimated { "true" } else { "false" }), ("result", "scheduled"),
             ]);
-            self.queue.auto_resume.insert(key, AutoResume { completed_at_ms, reset_at_ms, cancelled: false, estimated });
-            changed = true;
+            scheduled.push((key, AutoResume { completed_at_ms, reset_at_ms, cancelled: false, estimated }));
+        }
+        if !scheduled.is_empty() {
+            changed = self.update_queue(move |queue| {
+                queue.auto_resume.extend(scheduled);
+                Ok(())
+            }).is_ok();
         }
 
         let due: Vec<_> = self.queue.auto_resume.iter()
@@ -2301,47 +2370,47 @@ impl RootView {
             .collect();
         for (key, entry) in due {
             let session = self.list.index_of(&key).map(|index| &self.list.sessions[index]);
-            let result = if entry.cancelled {
-                "expired_cancelled"
+            let disposition = if entry.cancelled {
+                Some("expired_cancelled")
             } else if session.is_none() && self.desktop_services && self.refresh.revision == 0 {
                 continue;
             } else if session.and_then(session_list::usage_limit_completed_at) != Some(entry.completed_at_ms)
                 || threads::is_deleted(self.sidebar.store.threads.get(&key))
             {
-                "turn_changed"
+                Some("turn_changed")
             } else if self.thread_send_pending(&key) || self.recent_sent_prompts.contains_key(&key)
                 || self.local_thread_state(session).is_some_and(|(_, status)| queue_thread_busy(status))
             {
                 // 手動送信の結果が一覧のターンに反映されるまで待つ。
                 continue;
             } else {
-                let head = self.queue.threads.get(&key).and_then(|queue| queue.items.first());
-                let (id, result) = if let Some(head) = head {
-                    (head.id.clone(), "queued_prompt")
-                } else {
-                    match self.queue.enqueue(key.clone(), "続き", now_ms) {
-                        Ok(item) => (item.id, "queued_continue"),
-                        Err(error) => {
-                            hisyocode_core::dlog::kv("queue.auto_resume", &[
-                                ("thread", &key.0), ("result", "enqueue_failed"), ("reason", error),
-                            ]);
-                            continue;
-                        }
-                    }
-                };
-                self.queue.resume(&key);
-                self.auto_resume_queue_head.insert(key.clone(), id);
-                result
+                None
             };
+            let queue_key = key.clone();
+            let Ok((id, result)) = self.update_queue(move |queue| {
+                let (id, result) = if let Some(disposition) = disposition {
+                    (None, disposition)
+                } else {
+                    let head = queue.threads.get(&queue_key).and_then(|thread| thread.items.first());
+                    let (id, result) = if let Some(head) = head {
+                        (head.id.clone(), "queued_prompt")
+                    } else {
+                        (queue.enqueue(queue_key.clone(), "続き", now_ms)?.id, "queued_continue")
+                    };
+                    queue.resume(&queue_key);
+                    (Some(id), result)
+                };
+                queue.auto_resume.remove(&queue_key);
+                Ok((id, result))
+            }) else { continue };
+            if let Some(id) = id {
+                self.auto_resume_queue_head.insert(key.clone(), id);
+            }
             hisyocode_core::dlog::kv("queue.auto_resume", &[
                 ("thread", &key.0), ("completed_at_ms", &entry.completed_at_ms.to_string()), ("result", result),
             ]);
-            self.queue.auto_resume.remove(&key);
             self.auto_resume_finished.insert((key, entry.completed_at_ms));
             changed = true;
-        }
-        if changed {
-            self.persist_queue();
         }
         changed
     }

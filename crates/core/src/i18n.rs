@@ -475,6 +475,30 @@ pub fn ui_label(lang: UiLanguage, ja: &'static str) -> &'static str {
         "レビュー指摘に返信" => "Reply to review comment",
         "レビュー指摘を解決" => "Resolve review comment",
         "タイトルを生成し直す" => "Regenerate title",
+        "ゲストリンクを共有" => "Share guest link",
+        "この会話は共有できません" => "This conversation can’t be shared",
+        "この会話の返信を開いてください" => "Open the conversation for this reply",
+        "有効期限" => "Expires after",
+        "1 時間" => "1 hour",
+        "24 時間" => "24 hours",
+        "7 日間" => "7 days",
+        "閲覧のみ" => "View only",
+        "確認してから返信を受け取る" => "Review replies before sending",
+        "「スマホ・他の PC」で、ほかの端末からの接続を受け付けてください" =>
+            "Enable connections from other devices in Phone & other PCs",
+        "リンクを作成してコピー" => "Create and copy link",
+        "リンクをコピー" => "Copy link",
+        "同じネットワーク内で使えます" => "Available on the same network",
+        "発行したリンク" => "Guest links",
+        "無効" => "Revoked",
+        "期限切れ" => "Expired",
+        "返信を受け取る" => "Allow replies",
+        "返信を受け取らない" => "Disable replies",
+        "リンクを無効にする" => "Revoke link",
+        "ゲスト" => "Guest",
+        "ゲストからの返信" => "Guest reply",
+        "会話に送る" => "Send to conversation",
+        "却下" => "Reject",
         "タイトルを書き換える" => "Rename thread",
         "タイトルの指示文を編集" => "Edit title instructions",
         "既定ブランチを最新に保つ設定を切り替え" => {
@@ -1098,6 +1122,13 @@ pub fn format_error(lang: UiLanguage, message: &str) -> String {
         "選んだ IP が使えません" => "The selected IP address is unavailable",
         "接続設定を保存できません" => "Could not save the connection settings",
         "ペアリングファイルを作れません" => "Could not create the pairing file",
+        "ゲストリンクを保存または読み込みできませんでした" => "Couldn’t save or load guest links",
+        "ゲストリンクの鍵を作成できませんでした" => "Couldn’t generate the guest link key",
+        "このリンクは期限切れまたは無効です" => "This link has expired or is invalid",
+        "この返信はすでに確認されています" => "This reply has already been reviewed",
+        "キューは50件まで" => "The queue can hold up to 50 items",
+        "queue file" => "Could not save the queue",
+        "この返信はすでに送信キューに入りました" => "This reply is already queued",
         "ネットワークに接続できるアドレスが見つかりません" => "No network address is available",
         _ => summary,
     }};
@@ -1218,6 +1249,11 @@ mod tests {
                 "切り替え先に送信できませんでした\n外部ログ",
                 "Could not send to the new agent\n外部ログ",
             ),
+            ("キューは50件まで", "The queue can hold up to 50 items"),
+            ("queue file", "Could not save the queue"),
+            ("ゲストリンクを保存または読み込みできませんでした", "Couldn’t save or load guest links"),
+            ("ゲストリンクの鍵を作成できませんでした", "Couldn’t generate the guest link key"),
+            ("この返信はすでに送信キューに入りました", "This reply is already queued"),
             ("git: 失敗: remote stderr", "git: 失敗: remote stderr"),
             ("端末一覧を読めません", "Could not read the device list"),
             ("ポート 4321 は使用中です", "Port 4321 is already in use"),
@@ -1229,6 +1265,11 @@ mod tests {
             assert_eq!(format_error(Ja, ja), ja);
             assert_eq!(format_error(En, ja), en);
         }
+    }
+
+    #[test]
+    fn i18n_translates_guest_lan_note() {
+        assert_eq!(ui_label(En, "同じネットワーク内で使えます"), "Available on the same network");
     }
 
     #[test]

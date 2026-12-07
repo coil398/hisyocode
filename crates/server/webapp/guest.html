@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>共有された会話</title>
+  <link rel="stylesheet" href="/webapp/app.css">
+  <link rel="stylesheet" href="/guest/guest.css">
+  <script src="/guest/guest.js" defer></script>
+</head>
+<body class="guest">
+  <main>
+    <h1 id="title">共有された会話</h1>
+    <p id="connection" role="status">会話を読み込み中</p>
+    <div id="transcript" class="transcript"></div>
+    <section id="sent" hidden aria-labelledby="sent-title">
+      <h2 id="sent-title">自分の返信</h2>
+      <ul id="replies"></ul>
+    </section>
+    <form id="reply" hidden>
+      <label for="author">名前（任意）</label>
+      <input id="author" maxlength="80" autocomplete="off">
+      <label for="text">返信</label>
+      <textarea id="text" rows="4" maxlength="4000" required></textarea>
+      <button type="submit" class="primary">確認を依頼する</button>
+    </form>
+    <p id="feedback" role="status"></p>
+  </main>
+</body>
+</html>
