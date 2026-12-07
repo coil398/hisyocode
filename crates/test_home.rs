@@ -67,6 +67,7 @@ extern "C" fn init() {
     env::remove_var("CODEX_HOME");
     env::remove_var("OPENCODE_DB");
     env::set_var("HISYOCODE_RESIDENT_APPLY", "0");
+    env::set_var("HISYOCODE_NO_ANNOUNCE", "1");
 }
 
 fn root_path() -> &'static Path {

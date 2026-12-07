@@ -808,7 +808,7 @@ pub struct RootView {
     pub export_dest: Option<std::path::PathBuf>,
     pub last_export: Option<std::path::PathBuf>,
     pub(crate) last_thread_export: Option<std::path::PathBuf>,
-    desktop_services: bool,
+    pub(super) desktop_services: bool,
     /// 作ったばかりの起動中スレッド。一覧に載った時点で選んで、会話を詳細に出す。
     provisional_owned: BTreeMap<String, hisyocode_core::event_replay::ThreadMeta>,
     refresh: RefreshState,
@@ -1983,6 +1983,11 @@ impl RootView {
             }
             "notify.toggleApproval" => { self.fill.prefs.notify.approval = !self.fill.prefs.notify.approval; self.save_ui_preferences() }
             "notify.toggleQuestion" => { self.fill.prefs.notify.question = !self.fill.prefs.notify.question; self.save_ui_preferences() }
+            "notify.toggleScreenReader" => {
+                self.fill.prefs.screen_reader_announce ^= true;
+                self.fill.sync_screen_reader_setting();
+                self.save_ui_preferences()
+            }
             "notify.toggleFailed" => { self.fill.prefs.notify.failed = !self.fill.prefs.notify.failed; self.save_ui_preferences() }
             "notify.completed.otherThread" | "notify.completed.always" | "notify.completed.off" => {
                 self.fill.prefs.notify.completed = match command {
@@ -4735,10 +4740,49 @@ impl RootView {
         self.sync_thread_draft();
     }
 
-    fn selected_remote(&self) -> Option<(&RemotePanel, &ThreadId)> {
+    pub(super) fn selected_remote(&self) -> Option<(&RemotePanel, &ThreadId)> {
         let (remote_id, thread) = self.remote_selected.as_ref()?;
         let remote = self.remotes.iter().find(|remote| remote.remote.id == *remote_id)?;
         Some((remote, thread))
+    }
+
+    pub(super) fn displayed_turn(&self) -> Option<(&str, RowStatus)> {
+        if self.new_thread.open || self.displaying_web_plugin() {
+            return None;
+        }
+        if let Some(id) = self.hermes.selected.as_deref() {
+            return self.hermes.turn_status(id).map(|status| (self.hermes.title(id), status));
+        }
+        if let Some((remote, id)) = self.selected_remote() {
+            let title = remote.session(id).map(|session| self.presented_title(session))
+                .or_else(|| remote.panel.thread_info(&id.0).and_then(|info| info.prompt_title.as_deref()))
+                .unwrap_or(&id.0);
+            return Some((title, remote.thread_status(id)));
+        }
+        self.list.selected_session().map(|session| (self.presented_title(session), self.local_row_status(session)))
+    }
+
+    fn window_title_parts(&self) -> (Option<String>, Option<RowStatus>) {
+        let turn = self.displayed_turn();
+        let title = self.active_plugin_title()
+            .or_else(|| turn.map(|(title, _)| title))
+            .or_else(|| self.hermes.selected.as_deref().filter(|_| self.displaying_hermes()).map(|id| self.hermes.title(id)))
+            .map(str::to_owned);
+        (title, turn.map(|(_, status)| status))
+    }
+
+    fn set_window_title(&mut self, window: &mut Window, title: Option<&str>, status: Option<RowStatus>) {
+        let unread_count = self.cached_sidebar_layout().unread(&self.unread).total
+            + self.unread.hermes_total + self.unread.web_total;
+        let title = self.apply_unread_app_badge(window_title_with_status(title, status), unread_count);
+        if window.window_title() != title {
+            window.set_window_title(&title);
+        }
+    }
+
+    fn sync_window_title(&mut self, window: &mut Window) {
+        let (title, status) = self.window_title_parts();
+        self.set_window_title(window, title.as_deref(), status);
     }
 
     /// 入力欄の上に出すエラー。表示中のスレッドのものを先に、なければ全体のものを返す。
@@ -5142,13 +5186,14 @@ impl RootView {
                 let id = poll.remote_id.clone();
                 let generation = poll.generation;
                 cx.spawn(async move |this, cx| {
-                    let result = cx.background_executor().spawn(async move { poll.fetch() }).await;
+                    let mut result = cx.background_executor().spawn(async move { poll.fetch() }).await;
                     let now = cx.background_executor().now().duration_since(started).as_millis() as u64;
                     let _ = this.update(cx, |root, cx| {
                         let notify = root.refresh.frame.features.notify;
                         if let Some(panel) = root.remotes.iter_mut().find(|panel| panel.remote.id == id) {
                             let initial = !panel.has_history;
                             let activity = result.as_ref().map(|snapshot| panel.unread_activity(snapshot)).unwrap_or_default();
+                            let notices = result.as_mut().map(RemotePanel::take_turn_notices).unwrap_or_default();
                             let finished = panel.finish_poll(generation, result, now, notify);
                             let update_error = panel.update_error.take();
                             if update_error.is_some() {
@@ -5157,6 +5202,7 @@ impl RootView {
                             if finished {
                                 root.apply_resolved_exit_plans();
                                 root.observe_thread_activity(activity, initial, cx);
+                                root.sync_turn_announcements(notices);
                                 cx.notify();
                             }
                         }
@@ -8576,17 +8622,38 @@ impl RootView {
         self.sidebar_session(key).map_or(RowStatus::Completed, |session| self.local_row_status(session))
     }
 
+    pub(super) fn thread_anchor(&self, key: &ThreadKey) -> ThreadKey {
+        self.provider_switch.store.resolve_anchor(key)
+    }
+
+    pub(super) fn is_thread_anchor(&self, key: &ThreadKey) -> bool {
+        self.thread_anchor(key) == *key
+    }
+
+    pub(super) fn local_pending_ids(&self, session: &Session) -> BTreeSet<String> {
+        let id = self.active_switch_thread_id(session);
+        if let Some(thread) = self.live.thread_info(id) {
+            return self.live.pending.iter()
+                .filter(|(id, _)| *id == thread.thread_id && !thread.status.is_exited()
+                    && thread.pending_approvals_count > 0)
+                .map(|(_, request)| request.id.clone()).collect();
+        }
+        self.active_switch_session(session).pending_approvals.iter()
+            .map(|request| request.call_id.clone()).collect()
+    }
+
     pub(crate) fn local_row_status(&self, session: &Session) -> RowStatus {
         let active = self.active_switch_session(session);
         let stored = session_list::row_status(active);
         let id = self.active_switch_thread_id(session);
-        let Some(thread) = self.live.thread_info(id).filter(|thread| !thread.status.is_exited()) else {
-            if self.resources.stopped.contains_key(id) {
-                return RowStatus::Attention(session_list::AttentionReason::Stopped);
-            }
-            return stored;
+        use hisyocode_core::agent::SessionStatus;
+        let thread = match self.live.thread_info(id) {
+            Some(thread) if !thread.status.is_exited() => thread,
+            _ if self.resources.stopped.contains_key(id) =>
+                return RowStatus::Attention(session_list::AttentionReason::Stopped),
+            _ => return stored,
         };
-        if thread.status == hisyocode_core::agent::SessionStatus::Idle
+        if thread.status == SessionStatus::Idle
             && matches!(session_list::last_turn_status(active), TurnStatus::Failed(_))
         {
             stored
@@ -8595,7 +8662,7 @@ impl RootView {
         }
     }
 
-    fn presented_title<'a>(&'a self, session: &'a Session) -> &'a str {
+    pub(super) fn presented_title<'a>(&'a self, session: &'a Session) -> &'a str {
         let key = ThreadKey::of(session);
         let meta = self.sidebar.store.threads.get(&key);
         let named_summary = self.list.index_of(&key).and_then(|index| self.list.sessions.get(index))
@@ -11393,6 +11460,24 @@ pub fn window_title(session_title: Option<&str>) -> String {
     }
 }
 
+pub fn window_title_with_status(session_title: Option<&str>, status: Option<RowStatus>) -> String {
+    use session_list::AttentionReason;
+    let Some(title) = session_title.map(str::trim).filter(|title| !title.is_empty()) else {
+        return window_title(None);
+    };
+    let label = match status {
+        Some(RowStatus::Running) => "作業中",
+        Some(RowStatus::Completed) => "完了",
+        Some(RowStatus::Attention(AttentionReason::Pending { .. })) => "確認が必要",
+        Some(RowStatus::Attention(AttentionReason::Failure)) => "失敗",
+        Some(RowStatus::Attention(AttentionReason::UsageLimit)) => "利用上限",
+        Some(RowStatus::Attention(AttentionReason::Disconnected)) => "切断",
+        Some(RowStatus::Attention(AttentionReason::Stopped)) => "停止",
+        None => return window_title(Some(title)),
+    };
+    format!("{} — {label} · {title}", hisyocode_core::app_name())
+}
+
 pub fn usage_limited(session: &Session) -> bool {
     session.turns.iter().rev().any(|turn| {
         matches!(turn.status, TurnStatus::Failed(ErrorClass::UsageLimit))
@@ -11587,14 +11672,7 @@ impl Render for RootView {
         if hide_hover {
             self.resources.close_card();
         }
-        let session = self.selected_remote().and_then(|(remote, thread)| remote.session(thread))
-            .or_else(|| self.list.selected_session());
-        let pane_title = (if let Some(title) = self.active_plugin_title() {
-            Some(title)
-        } else if self.displaying_hermes() {
-            self.hermes.selected.as_deref().map(|id| self.hermes.title(id))
-        } else if self.new_thread.open { None } else { session.map(|session| self.presented_title(session)) })
-            .map(str::to_owned);
+        let (pane_title, pane_status) = self.window_title_parts();
         self.sync_unread_visibility(window);
         let theme = Theme::current();
         if self.focus != Focus::List {
@@ -11626,12 +11704,7 @@ impl Render for RootView {
         self.thread_info_card_wide = wide_info;
         self.refresh_usage_on_render(window.is_window_active(), cx);
         let sidebar_layout = self.cached_sidebar_layout();
-        let unread_count = sidebar_layout.unread(&self.unread).total
-            + self.unread.hermes_total + self.unread.web_total;
-        let title = self.apply_unread_app_badge(window_title(pane_title.as_deref()), unread_count);
-        if window.window_title() != title {
-            window.set_window_title(&title);
-        }
+        self.set_window_title(window, pane_title.as_deref(), pane_status);
         let views = self.window_regions.as_ref().unwrap().clone();
         let detail = (!self.settings.open && !self.usage_page.open && !self.new_thread.open && !file_open && !self.displaying_web_plugin())
             .then(|| views.transcript.clone());
@@ -12534,11 +12607,13 @@ fn open_window(cx: &mut App, startup: StartupData, monitor: Arc<ui_diagnostics::
                     let state = root.state_writer.take();
                     let sidebar = root.sidebar.take_writer();
                     let drafts = root.take_draft_flush();
+                    let mut speech = std::mem::take(&mut root.fill.screen_reader);
                     let saves = cx.background_executor().spawn(async move {
                         drop(drafts);
                         drop(state);
                         drop(sidebar);
                         hisyocode_core::dlog::flush();
+                        speech.stop();
                     });
                     async move {
                         webview.await;
@@ -12607,7 +12682,7 @@ fn start_refresh_tick(window: &mut Window, cx: &mut Context<RootView>) {
                 .timer(std::time::Duration::from_millis(REFRESH_TICK_MS))
                 .await;
             ticks = ticks.wrapping_add(1);
-            if this.update(cx, |root, cx| {
+            if this.update_in(cx, |root, window, cx| {
                 let _span = ui_diagnostics::span("refresh.tick");
                 if !root.desktop_services {
                     return;
@@ -12739,6 +12814,7 @@ fn start_refresh_tick(window: &mut Window, cx: &mut Context<RootView>) {
                 }
                 root.refresh_pr_watches(ticks, cx);
                 root.refresh_frame_periodically(active, cx);
+                root.sync_window_title(window);
             }).is_err() {
                 break;
             }
@@ -18906,6 +18982,170 @@ mod tests {
         assert_eq!(window_title(Some("README")), "hisyocode — README");
         assert_eq!(window_title(Some("  ")), "hisyocode");
         assert!(window_title(Some("x")).starts_with("hisyocode"));
+    }
+
+    #[test]
+    fn window_title_shows_turn_status() {
+        use session_list::AttentionReason::{Failure, Pending};
+        for (status, label) in [
+            (RowStatus::Running, "作業中"),
+            (RowStatus::Attention(Pending { approvals: 0, questions: 1 }), "確認が必要"),
+            (RowStatus::Completed, "完了"),
+            (RowStatus::Attention(Failure), "失敗"),
+        ] {
+            assert_eq!(window_title_with_status(Some(" README "), Some(status)),
+                format!("hisyocode — {label} · README"));
+        }
+        assert_eq!(window_title_with_status(None, Some(RowStatus::Running)), "hisyocode");
+        assert_eq!(window_title_with_status(Some("README"), None), window_title(Some("README")));
+    }
+
+    #[gpui::test]
+    fn window_title_updates_from_refresh_without_drawing(cx: &mut gpui::TestAppContext) {
+        let clock = cx.executor().clone();
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let mut root = RootView::with_sessions(vec![session("active", "作業", TurnStatus::Completed)]);
+            root.list.select(0);
+            root.sync_window_title(window);
+            start_refresh_tick(window, cx);
+            root
+        });
+        cx.deactivate_window();
+        assert_eq!(cx.window_title().as_deref(), Some("hisyocode — 完了 · 作業"));
+
+        view.update(cx, |root, _| {
+            root.desktop_services = true;
+            root.list.selected_session_mut().unwrap().turns[0].status = TurnStatus::Running;
+        });
+        clock.advance_clock(Duration::from_millis(REFRESH_TICK_MS));
+        cx.run_until_parked();
+        assert_eq!(cx.window_title().as_deref(), Some("hisyocode — 作業中 · 作業"));
+    }
+
+    #[test]
+    fn announce_local_outcomes_only_from_events_and_read_consecutive_turns() {
+        use hisyocode_core::announce::{TurnNotice, TurnNoticeKind::{Completed, Failed, Started}};
+        let notice = |kind, id: &str| TurnNotice::new(kind, Some(id.into()));
+        let mut root = RootView::with_sessions(vec![session("active", "作業", TurnStatus::Completed)]);
+        let key = ThreadKey::of(&root.list.sessions[0]);
+        root.fill.prefs.screen_reader_announce = true;
+        root.sync_announce();
+
+        root.list.sessions[0].turns[0].status = TurnStatus::Running;
+        root.sync_turn_announcements(vec![(key.clone(), (10, 1), notice(Started, "first"))]);
+        // The supervisor can become idle while the watcher's failure record is still in flight.
+        root.list.sessions[0].turns[0].status = TurnStatus::Completed;
+        root.sync_announce();
+        root.sync_turn_announcements(vec![(key.clone(), (20, 2), notice(Failed, "first"))]);
+        // A stale failed row can also remain visible when the next turn has succeeded.
+        root.list.sessions[0].turns[0].status = TurnStatus::Failed(ErrorClass::Unknown);
+        root.sync_announce();
+        root.list.sessions[0].turns[0].status = TurnStatus::Running;
+        root.sync_turn_announcements(vec![(key.clone(), (30, 3), notice(Started, "second"))]);
+        root.sync_turn_announcements(vec![
+            (key.clone(), (40, 4), notice(Completed, "second")),
+            (key.clone(), (41, 5), notice(Started, "third")),
+            (key, (45, 6), notice(Completed, "third")),
+        ]);
+        assert_eq!(root.fill.screen_reader.sent, [
+            "作業、作業を始めました", "作業、失敗しました",
+            "作業、作業を始めました", "作業、終わりました",
+            "作業、作業を始めました", "作業、終わりました",
+        ]);
+    }
+
+    #[test]
+    fn announce_turn_batches_keep_distinct_turns_and_fold_duplicate_failures() {
+        use hisyocode_core::agent::{AgentEvent, TurnOutcome};
+        use hisyocode_core::announce::TurnNotice;
+
+        let start = |id: &str| AgentEvent::TurnStarted { turn_id: id.into() };
+        let complete = |id: &str| AgentEvent::TurnCompleted {
+            turn_id: id.into(), outcome: TurnOutcome::Completed,
+        };
+        let fail = |id: &str| AgentEvent::TurnCompleted {
+            turn_id: id.into(), outcome: TurnOutcome::Failed { message: "test".into() },
+        };
+        let fatal = || AgentEvent::Error { message: "test".into(), fatal: true };
+        let started = "作業、作業を始めました";
+        let completed = "作業、終わりました";
+        let failed = "作業、失敗しました";
+
+        for (name, batches, expected) in [
+            ("queued start", vec![vec![fail("t1"), start("t2")]], vec![failed, started]),
+            ("queued turns", vec![vec![fail("t1"), start("t2"), complete("t2"), start("t3"), fail("t3")]],
+                vec![failed, started, completed, started, failed]),
+            ("Claude exit", vec![vec![fail("t1"), fatal()]], vec![failed]),
+            ("queued turn after Claude exit", vec![vec![fail("t1"), fatal(), start("t2"), fail("t2")]],
+                vec![failed, started, failed]),
+            ("Claude pre-start error", vec![vec![fatal(), start("t1"), fail("t1")]], vec![failed]),
+            ("Codex error", vec![vec![fatal(), fail("t1")]], vec![failed]),
+            ("duplicate completion", vec![vec![fail("t1"), start("t2"), fail("t2"), fail("t2")]],
+                vec![failed, started, failed]),
+            ("late terminal event", vec![vec![start("t1"), fatal()], vec![], vec![fail("t1")]],
+                vec![started, failed]),
+            ("fatal error in previous turn", vec![vec![start("t1"), fatal(), start("t2"), fail("t2")]],
+                vec![started, failed, started, failed]),
+        ] {
+            let mut root = RootView::with_sessions(vec![session("active", "作業", TurnStatus::Completed)]);
+            let key = ThreadKey::of(&root.list.sessions[0]);
+            root.fill.prefs.screen_reader_announce = true;
+            root.sync_announce();
+
+            let mut seq = 0;
+            for batch in batches {
+                root.sync_turn_announcements(batch.into_iter().map(|event| {
+                    seq += 1;
+                    (key.clone(), (seq, seq), TurnNotice::from_event(&event).unwrap())
+                }).collect());
+            }
+            assert_eq!(root.fill.screen_reader.sent, expected, "{name}");
+            assert_eq!(root.fill.screen_reader.replace_keys, vec![None; expected.len()], "{name}");
+        }
+    }
+
+    #[test]
+    fn announce_intentional_stop_does_not_report_failure() {
+        use hisyocode_core::agent::{AgentEvent, SessionStatus, ThreadInfo, TurnOutcome};
+        use hisyocode_core::announce::TurnNotice;
+        let mut root = RootView::with_sessions(vec![session("active", "作業", TurnStatus::Completed)]);
+        root.fill.prefs.screen_reader_announce = true;
+        root.live.threads.push(ThreadInfo {
+            thread_id: ThreadId("active".into()), parent: None, delegated: false,
+            provider: ProviderId("codex".into()), account_profile: None, native_session_id: None,
+            status: SessionStatus::Running, pending_approvals_count: 0,
+            started_at_ms: 1, location: Location::Native, supports_images: false,
+            prompt_title: None, available_commands: None,
+        });
+        root.sync_announce();
+
+        root.live.threads[0].status = SessionStatus::Exited { code: Some(143) };
+        assert_eq!(root.local_row_status(&root.list.sessions[0]), RowStatus::Completed);
+        root.resources.stopped.insert("active".into(), true);
+        assert_eq!(root.local_row_status(&root.list.sessions[0]),
+            RowStatus::Attention(session_list::AttentionReason::Stopped));
+        assert_eq!(TurnNotice::from_event(&AgentEvent::Exited { code: Some(143) }), None);
+        assert_eq!(TurnNotice::from_event(&AgentEvent::TurnCompleted {
+            turn_id: "turn".into(), outcome: TurnOutcome::Interrupted,
+        }), None);
+        root.sync_announce();
+        assert!(root.fill.screen_reader.sent.is_empty());
+    }
+
+    #[test]
+    fn announce_new_running_thread_and_apply_thread_mute() {
+        use hisyocode_core::announce::{TurnNotice, TurnNoticeKind};
+        let mut root = RootView::with_sessions(Vec::new());
+        root.fill.prefs.screen_reader_announce = true;
+        root.sync_announce();
+        let muted = session("muted", "ミュート", TurnStatus::Running);
+        let key = ThreadKey::of(&muted);
+        root.workspaces.muted_threads.insert(key.clone());
+        root.list.push(muted);
+        root.list.push(session("new", "新しい会話", TurnStatus::Running));
+        root.sync_announce();
+        root.sync_turn_announcements(vec![(key, (10, 1), TurnNotice::new(TurnNoticeKind::Completed, Some("turn".into())))]);
+        assert_eq!(root.fill.screen_reader.sent, ["新しい会話、作業を始めました"]);
     }
 
     #[test]

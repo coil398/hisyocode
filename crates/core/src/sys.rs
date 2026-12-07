@@ -115,6 +115,164 @@ pub fn cmd(prog: impl AsRef<OsStr>) -> Command {
     c
 }
 
+#[cfg(target_os = "macos")]
+pub fn announce_to_voiceover(text: &str) {
+    use objc2::{class, msg_send, rc::Retained, runtime::AnyObject, MainThreadMarker};
+    use objc2_foundation::NSString;
+
+    #[link(name = "AppKit", kind = "framework")]
+    extern "C" {
+        static NSAccessibilityAnnouncementKey: &'static NSString;
+        static NSAccessibilityPriorityKey: &'static NSString;
+        static NSAccessibilityAnnouncementRequestedNotification: &'static NSString;
+
+        fn NSAccessibilityPostNotificationWithUserInfo(
+            element: &AnyObject,
+            notification: &NSString,
+            user_info: &AnyObject,
+        );
+    }
+
+    let Some(_main) = MainThreadMarker::new() else { return };
+    let message = NSString::from_str(text);
+    // AppKit requires the main thread. The dictionary retains both values.
+    unsafe {
+        let app: Retained<AnyObject> = msg_send![class!(NSApplication), sharedApplication];
+        // NSAccessibilityPriorityMedium
+        let priority: Retained<AnyObject> = msg_send![class!(NSNumber), numberWithInteger: 50isize];
+        let message: &AnyObject = &message;
+        let values = [message as *const AnyObject, &*priority as *const AnyObject];
+        let keys = [
+            NSAccessibilityAnnouncementKey as *const NSString,
+            NSAccessibilityPriorityKey as *const NSString,
+        ];
+        let info: Retained<AnyObject> = msg_send![
+            class!(NSDictionary),
+            dictionaryWithObjects: values.as_ptr(),
+            forKeys: keys.as_ptr(),
+            count: keys.len()
+        ];
+        NSAccessibilityPostNotificationWithUserInfo(
+            &app, NSAccessibilityAnnouncementRequestedNotification, &info,
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) struct SpeechOutput(std::process::Child);
+
+#[cfg(target_os = "linux")]
+impl SpeechOutput {
+    pub(crate) fn start(text: &str) -> Result<Option<Self>, &'static str> {
+        match cmd("spd-say").args(["--wait", "--language", "ja", "--", text])
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
+        {
+            Ok(child) => Ok(Some(Self(child))),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(_) => Err("spawn_failed"),
+        }
+    }
+
+    pub(crate) fn finished(&mut self) -> Option<&'static str> {
+        match self.0.try_wait() {
+            Ok(Some(status)) => Some(if status.success() { "sent" } else { "failed" }),
+            Ok(None) => None,
+            Err(_) => Some("wait_failed"),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for SpeechOutput {
+    fn drop(&mut self) {
+        if !matches!(self.0.try_wait(), Ok(Some(_))) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+}
+
+#[cfg(windows)]
+pub(crate) use windows_speech::SpeechOutput;
+
+#[cfg(windows)]
+mod windows_speech {
+    use std::ffi::c_void;
+    use std::ptr::{null, null_mut};
+    use windows_sys::core::{GUID, HRESULT, IUnknown_Vtbl};
+    use windows_sys::Win32::Foundation::{S_FALSE, S_OK};
+    use windows_sys::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
+    };
+
+    const CLSID_SP_VOICE: GUID = GUID::from_u128(0x96749377_3391_11d2_9ee3_00c04f797396);
+    const IID_I_SP_VOICE: GUID = GUID::from_u128(0x6c44df74_72b9_4992_a1ec_ef996e0422d4);
+    const SPF_ASYNC: u32 = 1;
+    const SPF_PURGEBEFORESPEAK: u32 = 2;
+    const SPF_IS_NOT_XML: u32 = 16;
+
+    // ISpVoice's COM ABI (sapi.h). Unused slots preserve the inherited and
+    // intervening methods without exposing them to callers.
+    #[repr(C)]
+    struct VoiceVTable {
+        unknown: IUnknown_Vtbl,
+        notify_source: [unsafe extern "system" fn(); 7],
+        event_source: [unsafe extern "system" fn(); 3],
+        output_and_voice: [unsafe extern "system" fn(); 7],
+        speak: unsafe extern "system" fn(*mut c_void, *const u16, u32, *mut u32) -> HRESULT,
+        stream_and_settings: [unsafe extern "system" fn(); 11],
+        wait_until_done: unsafe extern "system" fn(*mut c_void, u32) -> HRESULT,
+    }
+
+    pub(crate) struct SpeechOutput(*mut c_void);
+
+    impl SpeechOutput {
+        pub(crate) fn start(text: &str) -> Result<Option<Self>, &'static str> {
+            // The worker owns the COM apartment and releases the voice on the same thread.
+            unsafe {
+                if CoInitializeEx(null(), COINIT_MULTITHREADED as u32) < 0 {
+                    return Err("com_init_failed");
+                }
+                let mut raw = null_mut();
+                if CoCreateInstance(&CLSID_SP_VOICE, null_mut(), CLSCTX_INPROC_SERVER, &IID_I_SP_VOICE, &mut raw) < 0 {
+                    CoUninitialize();
+                    return Err("voice_unavailable");
+                }
+                let voice = Self(raw);
+                let text: Vec<_> = text.encode_utf16().chain([0]).collect();
+                if (voice.vtable().speak)(raw, text.as_ptr(), SPF_ASYNC | SPF_IS_NOT_XML, null_mut()) < 0 {
+                    return Err("speak_failed");
+                }
+                Ok(Some(voice))
+            }
+        }
+
+        fn vtable(&self) -> &VoiceVTable {
+            // CoCreateInstance supplied the ISpVoice interface, whose first word is its vtable.
+            unsafe { &**self.0.cast::<*const VoiceVTable>() }
+        }
+
+        pub(crate) fn finished(&mut self) -> Option<&'static str> {
+            match unsafe { (self.vtable().wait_until_done)(self.0, 0) } {
+                S_OK => Some("sent"),
+                S_FALSE => None,
+                _ => Some("wait_failed"),
+            }
+        }
+    }
+
+    impl Drop for SpeechOutput {
+        fn drop(&mut self) {
+            unsafe {
+                let vtable = self.vtable();
+                (vtable.speak)(self.0, null(), SPF_ASYNC | SPF_PURGEBEFORESPEAK, null_mut());
+                (vtable.unknown.Release)(self.0);
+                CoUninitialize();
+            }
+        }
+    }
+}
+
 /// ユーザーホーム。環境変数があればそれを使う（テストの一時 HOME を含む）。
 /// 未設定なら dirs に倒す。Windows の `dirs` 6 は Known Folder だけを見ます。
 pub fn home_dir() -> std::path::PathBuf {

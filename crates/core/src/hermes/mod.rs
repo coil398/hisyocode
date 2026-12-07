@@ -186,7 +186,8 @@ pub enum Update<T = DetailDisplay> {
     Status(Status),
     Capabilities(Capabilities),
     Sessions(Vec<SessionRow>),
-    Activity { id: String, activity: crate::notify::Activity },
+    Activity { id: String, activity: crate::notify::Activity, request_id: Option<String> },
+    TurnStarted { id: String, at: u64, seq: u64 },
     Detail(Box<T>),
     Created { id: String, generation: u64 },
     Accepted { session: String, text: String },
@@ -850,11 +851,12 @@ impl<'a, T> Peer<'a, T> {
         Ok(())
     }
 
-    fn activity(&mut self, id: &str, kind: crate::notify::Kind) {
+    fn activity(&mut self, id: &str, kind: crate::notify::Kind, request_id: Option<String>) {
         self.activity_seq += 1;
         self.update(Update::Activity {
             id: id.to_owned(),
             activity: crate::notify::Activity { at: view::now_ms(), seq: self.activity_seq, kind },
+            request_id,
         });
     }
 
@@ -895,7 +897,14 @@ impl<'a, T> Peer<'a, T> {
                         _ => None,
                     };
                     if let Some(kind) = activity {
-                        self.activity(id, kind);
+                        let request_id = matches!(kind, Kind::Approval | Kind::Question)
+                            .then(|| view::Prompt::request_id(payload, None)).flatten();
+                        self.activity(id, kind, request_id);
+                    } else if kind == "message.start" {
+                        self.activity_seq += 1;
+                        self.update(Update::TurnStarted {
+                            id: id.to_owned(), at: view::now_ms(), seq: self.activity_seq,
+                        });
                     }
                     if let Some(row) = self.rows.get_mut(id) {
                         if row.event(kind, payload) {
@@ -914,6 +923,7 @@ impl<'a, T> Peer<'a, T> {
             }
             Frame::Request { id, method, params } => {
                 if let Some(detail) = &mut self.detail {
+                    let request_id = view::Prompt::request_id(&params, Some(&id));
                     if params["session_id"] == detail.id
                         && detail.add_request(id.clone(), &method, &params)
                     {
@@ -924,7 +934,7 @@ impl<'a, T> Peer<'a, T> {
                             crate::notify::Kind::Question
                         } else {
                             crate::notify::Kind::Approval
-                        });
+                        }, request_id);
                         return Ok(());
                     }
                 }

@@ -394,6 +394,8 @@ pub struct UiPrefs {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub notify_sound: String,
     #[serde(default)]
+    pub screen_reader_announce: bool,
+    #[serde(default)]
     pub cache_compact: CacheCompactPrefs,
     /// Claude の自動圧縮。オフなら hisyocode が起動する Claude にだけ止める設定を渡す。
     #[serde(default = "claude_auto_compact_by_default")]
@@ -463,6 +465,7 @@ impl Default for UiPrefs {
             keep_default_fresh: false,
             strip_ai_coauthors: false,
             notify_sound: String::new(),
+            screen_reader_announce: false,
             cache_compact: CacheCompactPrefs::default(),
             claude_auto_compact: claude_auto_compact_by_default(),
             composer_wysiwyg: composer_wysiwyg_by_default(),
@@ -719,6 +722,19 @@ mod tests {
         ));
         fs::create_dir_all(&path).unwrap();
         path
+    }
+
+    #[test]
+    fn screen_reader_announce_defaults_off_and_round_trips() {
+        let home = tmp();
+        let mut prefs: UiPrefs = serde_json::from_str("{}").unwrap();
+        assert!(!prefs.screen_reader_announce);
+        for enabled in [true, false] {
+            prefs.screen_reader_announce = enabled;
+            save(&home, &prefs).unwrap();
+            assert_eq!(load(&home).screen_reader_announce, enabled);
+        }
+        fs::remove_dir_all(home).unwrap();
     }
 
     #[test]

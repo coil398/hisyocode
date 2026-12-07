@@ -1172,8 +1172,11 @@ impl LivePanel {
         let pending = pending.filter(|_| !thread.status.is_exited() && thread.pending_approvals_count > 0);
         pending.unwrap_or(match thread.status {
             SessionStatus::Idle => RowStatus::Completed,
-            SessionStatus::Running => RowStatus::Running,
-            SessionStatus::WaitingApproval => RowStatus::Running,
+            SessionStatus::WaitingApproval if thread.pending_approvals_count > 0 =>
+                RowStatus::Attention(AttentionReason::Pending {
+                    approvals: thread.pending_approvals_count, questions: 0,
+                }),
+            SessionStatus::Running | SessionStatus::WaitingApproval => RowStatus::Running,
             SessionStatus::Exited { code: Some(code) } if code != 0 => RowStatus::Attention(AttentionReason::Failure),
             SessionStatus::Exited { .. } => RowStatus::Completed,
         })

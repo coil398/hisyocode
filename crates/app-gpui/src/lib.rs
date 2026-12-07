@@ -11,6 +11,7 @@ pub mod composer;
 #[cfg(any(windows, test))]
 mod windows_clipboard;
 pub mod fill;
+mod screen_reader;
 pub mod find;
 pub mod keys;
 pub mod live;

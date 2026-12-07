@@ -542,6 +542,90 @@ mod tests {
     }
 
     #[test]
+    fn announce_remote_turns_and_confirmation_ids_after_reconnect() {
+        use hisyocode_core::agent::TurnOutcome;
+        let mut root = crate::root::RootView::with_sessions(Vec::new());
+        root.fill.prefs.screen_reader_announce = true;
+        root.remotes.push(RemotePanel::new(Remote {
+            id: "pc".into(), name: "PC".into(), origin: "http://localhost".into(), token: String::new(),
+        }));
+        let mut worker = RemoteHistoryWorker::default();
+        let mut apply = |root: &mut crate::root::RootView, windows: Vec<(ThreadInfo, _)>| {
+            if root.remotes[0].has_history && !root.remotes[0].connected() {
+                let threads = windows.iter().map(|(info, _)| info.clone()).collect::<Vec<_>>();
+                assert!(worker.cursors(&threads, true).iter().all(|cursor| cursor.since_seq == 0));
+            }
+            let mut history = worker.apply("pc", windows);
+            let notices = std::mem::take(&mut history.turn_notices);
+            let panel = &mut root.remotes[0];
+            assert!(panel.finish_poll(panel.generation, Ok(RemoteSnapshot {
+                app_version: None, catalog: None, models: None, history, usage: None,
+            }), 0, false));
+            root.sync_turn_announcements(notices);
+        };
+        let status = |mut window: (ThreadInfo, Result<EventWindow, String>), status| {
+            window.0.status = status;
+            window.0.prompt_title = Some(window.0.thread_id.0.clone());
+            window
+        };
+        apply(&mut root, vec![
+            status(window("done", 0, false, vec![(1, turn("turn"))]), SessionStatus::Running),
+            status(window("failed", 0, false, vec![(1, turn("turn"))]), SessionStatus::Running),
+            status(window("same", 1, false, vec![(1, turn("turn")), (2, approval("a"))]), SessionStatus::WaitingApproval),
+            status(window("changed", 1, false, vec![(1, turn("turn")), (2, approval("a"))]), SessionStatus::WaitingApproval),
+        ]);
+        assert!(root.fill.screen_reader.sent.is_empty());
+
+        let panel = &mut root.remotes[0];
+        assert!(panel.finish_poll(panel.generation, Err("disconnected".into()), 1, false));
+        root.sync_announce();
+        assert!(root.fill.screen_reader.sent.is_empty());
+
+        let finish = |outcome| AgentEvent::TurnCompleted { turn_id: "turn".into(), outcome };
+        apply(&mut root, vec![
+            status(window("done", 0, false, vec![(1, turn("turn")), (2, finish(TurnOutcome::Completed))]), SessionStatus::Idle),
+            status(window("failed", 0, false, vec![(1, turn("turn")), (3, finish(TurnOutcome::Failed { message: "test".into() }))]), SessionStatus::Idle),
+            status(window("same", 1, false, vec![(1, turn("turn")), (2, approval("a"))]), SessionStatus::WaitingApproval),
+            status(window("changed", 1, false, vec![
+                (1, turn("turn")), (2, approval("a")),
+                (3, AgentEvent::ApprovalResolved { approval_id: "a".into(), decision: None }),
+                (4, approval("b")),
+            ]), SessionStatus::WaitingApproval),
+            status(window("new", 0, false, vec![(4, turn("turn"))]), SessionStatus::Running),
+        ]);
+        assert_eq!(root.fill.screen_reader.sent, [
+            "done、終わりました", "failed、失敗しました",
+            "changed、確認が必要です", "new、作業を始めました",
+        ]);
+    }
+
+    #[test]
+    fn announce_first_running_remote_thread_after_empty_listing() {
+        let mut root = crate::root::RootView::with_sessions(Vec::new());
+        root.fill.prefs.screen_reader_announce = true;
+        root.remotes.push(RemotePanel::new(Remote {
+            id: "pc".into(), name: "PC".into(), origin: "http://localhost".into(), token: String::new(),
+        }));
+        root.sync_announce();
+
+        let mut first_thread = window("first", 0, false, vec![(1, turn("t1"))]);
+        first_thread.0.status = SessionStatus::Running;
+        first_thread.0.prompt_title = Some("最初の会話".into());
+        let mut worker = RemoteHistoryWorker::default();
+        for (now, windows) in [vec![], vec![first_thread]].into_iter().enumerate() {
+            let mut snapshot = RemoteSnapshot {
+                app_version: None, catalog: None, models: None, usage: None,
+                history: worker.apply("pc", windows),
+            };
+            let notices = RemotePanel::take_turn_notices(&mut snapshot);
+            let panel = &mut root.remotes[0];
+            assert!(panel.finish_poll(panel.generation, Ok(snapshot), now as u64, false));
+            root.sync_turn_announcements(notices);
+        }
+        assert_eq!(root.fill.screen_reader.sent, ["最初の会話、作業を始めました"]);
+    }
+
+    #[test]
     fn history_diffs_keep_thread_and_approval_order_and_replace_truncated_windows() {
         let mut worker = RemoteHistoryWorker::default();
         let a = ThreadId("a".into());
@@ -1539,6 +1623,7 @@ struct RemoteThreadDisplay {
 }
 
 struct RemoteHistoryDiff {
+    turn_notices: Vec<crate::fill::TurnEvent>,
     threads: Vec<ThreadInfo>,
     changed: HashMap<ThreadId, RemoteThreadDisplay>,
     removed: Vec<ThreadId>,
@@ -1574,6 +1659,7 @@ impl RemoteHistoryWorker {
     ) -> RemoteHistoryDiff {
         let _span = hisyocode_core::dlog::slow("remote.history");
         let mut diff = RemoteHistoryDiff {
+            turn_notices: Vec::new(),
             threads: Vec::with_capacity(windows.len()),
             changed: HashMap::new(),
             removed: Vec::new(),
@@ -1588,6 +1674,7 @@ impl RemoteHistoryWorker {
                 Ok(window) => {
                     let rebuild = window.truncated || entry.as_ref().is_none_or(|entry| entry.rebuild);
                     let _replay_span = rebuild.then(|| hisyocode_core::dlog::slow("remote.history.replay"));
+                    let known = entry.is_some();
                     let previous_cursor = entry.as_ref().map_or(0, |entry| entry.cursor);
                     // A truncated window can contain the resolution without its approval request.
                     let mut previous_approvals = window.truncated.then(|| {
@@ -1605,6 +1692,15 @@ impl RemoteHistoryWorker {
                         let mut accepted_exit = false;
                         entry.append(&window.events, |event, accepted| {
                             // Initial and reconnect replays also include already handled resolutions.
+                            if self.initialized && known && event.seq > previous_cursor {
+                                if let Some(notice) = hisyocode_core::announce::TurnNotice::from_event(&event.event) {
+                                    diff.turn_notices.push((
+                                        ThreadKey(format!("@{remote_id}:{}", id.0)),
+                                        (event.at_ms, event.seq),
+                                        notice,
+                                    ));
+                                }
+                            }
                             if self.initialized && event.seq > previous_cursor {
                                 let accepted_before_truncation = previous_approvals.as_mut().is_some_and(|open| {
                                     crate::live::update_pending_approvals(open, &event.event)
@@ -1882,8 +1978,8 @@ impl RemotePanel {
             return history;
         };
         let live = self.panel.thread_status(info);
-        // 履歴だけにある利用上限・切断を残す。
-        if matches!(history, RowStatus::Attention(AttentionReason::UsageLimit | AttentionReason::Disconnected))
+        // ターンの失敗理由は、ライブ状態では汎用の失敗や Idle として届く。
+        if matches!(history, RowStatus::Attention(AttentionReason::Failure | AttentionReason::UsageLimit | AttentionReason::Disconnected))
             && matches!(live, RowStatus::Completed | RowStatus::Attention(AttentionReason::Failure))
         {
             history
@@ -1948,6 +2044,10 @@ impl RemotePanel {
             generation: self.generation,
             history_worker: self.history_worker.clone(),
         })
+    }
+
+    pub(super) fn take_turn_notices(snapshot: &mut RemoteSnapshot) -> Vec<crate::fill::TurnEvent> {
+        std::mem::take(&mut snapshot.history.turn_notices)
     }
 
     pub(super) fn unread_activity(&self, snapshot: &RemoteSnapshot) -> Vec<(ThreadKey, Option<hisyocode_core::notify::Activity>, String)> {

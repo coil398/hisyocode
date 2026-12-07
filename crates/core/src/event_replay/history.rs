@@ -113,13 +113,17 @@ impl History {
     /// Read complete JSONL records since the previous cursor. A writer can have
     /// written the JSON but not its terminating newline when the watcher fires.
     pub fn refresh(&mut self) -> Result<bool, String> {
-        self.refresh_log().map_err(|error| {
+        self.refresh_observing(|_| {})
+    }
+
+    pub fn refresh_observing(&mut self, observe: impl FnMut(&ThreadEvent)) -> Result<bool, String> {
+        self.refresh_log(observe).map_err(|error| {
             self.version = None;
             format!("{}: {error}", self.id)
         })
     }
 
-    fn refresh_log(&mut self) -> io::Result<bool> {
+    fn refresh_log(&mut self, mut observe: impl FnMut(&ThreadEvent)) -> io::Result<bool> {
         let _timer = crate::dlog::slow("events.tail");
         let path = log_path(&self.base, &self.id).map_err(io::Error::other)?;
         let mut file = File::open(path)?;
@@ -255,6 +259,9 @@ impl History {
         self.meta = meta;
         self.title_input.observe(&self.replay.session.turns);
         self.evict();
+        for (event, _) in &events {
+            observe(event);
+        }
         Ok(changed)
     }
 

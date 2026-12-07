@@ -1,16 +1,20 @@
 //! 箱で埋められる欠けのコマンドと状態。RootView の dispatch から呼ぶ。
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use hisyocode_core::agent::{ProviderId, RateLimitSnapshot};
 #[cfg(test)]
 use hisyocode_core::agent::UsageState;
+use hisyocode_core::announce::{TurnNotice, TurnNoticeKind};
 use hisyocode_core::session::{PlanStep, Session};
 use hisyocode_core::threads::ThreadKey;
 
 use crate::root::{Focus, RootView};
+use crate::session_list::{AttentionReason, RowStatus};
+use crate::screen_reader::ScreenReader;
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct FillState {
     pub announcement: Option<String>,
     pub clipboard: Option<String>,
@@ -24,9 +28,10 @@ pub struct FillState {
     pub sidebar: hisyocode_core::sidebar_layout::SidebarLayout,
     /// 詳細カードを作ったときのスレッド。選択が変わったら出さない。
     pub cards_for: Option<String>,
-    /// 最後に案内を出したときの選択と承認待ちの数。変わったときだけ案内する。
     pub announced_sel: Option<String>,
-    pub announced_pending: usize,
+    turn_announcements: BTreeMap<ThreadKey, TurnAnnouncement>,
+    turn_announcement_sources: BTreeSet<String>,
+    pub(super) screen_reader: ScreenReader,
 }
 
 impl Default for FillState {
@@ -44,7 +49,9 @@ impl Default for FillState {
             sidebar: hisyocode_core::sidebar_layout::SidebarLayout::default(),
             cards_for: None,
             announced_sel: None,
-            announced_pending: 0,
+            turn_announcements: BTreeMap::new(),
+            turn_announcement_sources: BTreeSet::new(),
+            screen_reader: ScreenReader::default(),
         }
     }
 }
@@ -77,37 +84,225 @@ fn query(root: &RootView) -> String {
     root.palette_query()
 }
 
-impl RootView {
-    /// 選択の変更・承認待ちの発生を案内にする。選択が変わった、または承認待ちが増えたときだけ。
-    pub fn sync_announce(&mut self) -> bool {
-        let (sel, title, status, pending) = match self.list.selected_session() {
-            Some(session) => (
-                Some(session.id.0.clone()),
-                session.title.clone().unwrap_or_else(|| session.id.0.clone()),
-                self.local_row_status(session),
-                session.pending_approvals.len(),
-            ),
-            None => (None, String::new(), crate::session_list::RowStatus::Completed, 0),
-        };
-        let mut changed = false;
-        if sel != self.fill.announced_sel {
-            self.fill.announced_sel = sel.clone();
-            self.fill.announced_pending = pending;
-            if sel.is_some() {
-                let mut text = hisyocode_core::announce::thread_selected(&title);
-                text.push_str("。");
-                text.push_str(&status.text());
-                self.fill.announce(text);
-                changed = true;
+pub(super) type TurnEvent = (ThreadKey, (u64, u64), TurnNotice);
+
+#[derive(Debug, Default)]
+struct TurnAnnouncement {
+    active: bool,
+    // A live snapshot can show Running before its start record reaches the UI.
+    awaiting_start: bool,
+    started_by_event: bool,
+    pending: BTreeSet<String>,
+    active_turn: Option<String>,
+    last_failed_turn: Option<String>,
+    previous_event: Option<TurnNoticeKind>,
+}
+
+impl TurnAnnouncement {
+    fn observe(
+        &mut self,
+        status: RowStatus,
+        pending: BTreeSet<String>,
+        events: Vec<(usize, TurnNotice)>,
+        initial: bool,
+        detect_start_from_status: bool,
+    ) -> Vec<(usize, TurnNotice)> {
+        use TurnNoticeKind::*;
+
+        let mut notices = Vec::new();
+        let mut terminal_event = false;
+        let mut saw_start = false;
+        let batch_has_fatal_error = events.iter().any(|(_, notice)| notice.kind == FatalError);
+        let mut events = events.into_iter();
+        while let Some((order, notice)) = events.next() {
+            let previous = self.previous_event.replace(notice.kind);
+            let turn_id = notice.turn_id.as_ref();
+            match notice.kind {
+                Started => {
+                    // Claude can emit a start and failed completion for a turn
+                    // that already reported a fatal error before starting.
+                    if batch_has_fatal_error
+                        && previous == Some(FatalError)
+                        && turn_id.is_some()
+                        && self.active_turn.is_none()
+                        && events.as_slice().iter().any(|(_, later)| {
+                            later.kind == Failed && later.turn_id.as_ref() == turn_id
+                        })
+                    {
+                        self.last_failed_turn = notice.turn_id;
+                        continue;
+                    }
+                    self.last_failed_turn = None;
+                    self.active_turn.clone_from(&notice.turn_id);
+                    saw_start = true;
+                    self.started_by_event = true;
+                    terminal_event = false;
+                    if std::mem::take(&mut self.awaiting_start) {
+                        continue;
+                    }
+                }
+                Completed | Failed => {
+                    if notice.kind == Failed && turn_id.is_some() && turn_id == self.last_failed_turn.as_ref() {
+                        continue;
+                    }
+                    let ends_active_turn = self.active_turn.is_none() || turn_id == self.active_turn.as_ref();
+                    if ends_active_turn {
+                        self.active_turn = None;
+                        self.awaiting_start = false;
+                        self.started_by_event = false;
+                        terminal_event = true;
+                    }
+                    if notice.kind == Failed {
+                        self.last_failed_turn.clone_from(&notice.turn_id);
+                        if ends_active_turn && previous == Some(FatalError) {
+                            continue;
+                        }
+                    }
+                }
+                FatalError => {
+                    if matches!(previous, Some(Failed | FatalError)) {
+                        self.previous_event = previous;
+                        continue;
+                    }
+                    self.awaiting_start = false;
+                    self.started_by_event = false;
+                    terminal_event = true;
+                }
+                NeedsInput => {}
             }
-        } else if pending > self.fill.announced_pending {
-            self.fill.announced_pending = pending;
-            self.fill.announce(status.text());
-            changed = true;
-        } else {
-            self.fill.announced_pending = pending;
+            notices.push((order, notice));
         }
-        changed
+        let active = matches!(status, RowStatus::Running | RowStatus::Attention(AttentionReason::Pending { .. }));
+        if detect_start_from_status && active && !self.active && !self.started_by_event && !terminal_event {
+            if !initial && status == RowStatus::Running {
+                notices.push((usize::MAX, TurnNotice::new(Started, None)));
+                self.awaiting_start = true;
+            }
+        } else if !active && self.active {
+            self.awaiting_start = false;
+            if !saw_start {
+                self.started_by_event = false;
+            }
+        }
+        if !initial && pending.difference(&self.pending).next().is_some() {
+            notices.push((usize::MAX, TurnNotice::new(NeedsInput, None)));
+        }
+        self.pending = pending;
+        self.active = active;
+        notices
+    }
+}
+
+impl FillState {
+    pub(super) fn reset_hermes_announcements(&mut self) {
+        self.turn_announcement_sources.remove("hermes");
+    }
+
+    pub(super) fn sync_screen_reader_setting(&mut self) {
+        if !self.prefs.screen_reader_announce {
+            self.turn_announcements.clear();
+            self.turn_announcement_sources.clear();
+            self.screen_reader.stop();
+        }
+    }
+}
+
+impl RootView {
+    pub fn sync_announce(&mut self) -> bool {
+        self.sync_turn_announcements(Vec::new())
+    }
+
+    pub(super) fn sync_turn_announcements(&mut self, mut events: Vec<TurnEvent>) -> bool {
+        let selected = self.displayed_key();
+        let selection = (self.fill.announced_sel.as_ref() != selected.as_ref().map(|key| &key.0))
+            .then(|| self.displayed_turn())
+            .flatten()
+            .map(|(title, status)| format!("{}。{}", hisyocode_core::announce::thread_selected(title), status.text()));
+        self.fill.announced_sel = selected.as_ref().map(|key| key.0.clone());
+        let mut selected_message = None;
+
+        if self.fill.prefs.screen_reader_announce {
+            let mut previous = std::mem::take(&mut self.fill.turn_announcements);
+            let mut sources = std::mem::take(&mut self.fill.turn_announcement_sources);
+            let mut current = BTreeMap::new();
+            let mut messages = Vec::new();
+            events.sort_by_key(|(_, marker, _)| *marker);
+            let mut by_thread = BTreeMap::<_, Vec<_>>::new();
+            for (order, (key, _, notice)) in events.into_iter().enumerate() {
+                let key = self.thread_anchor(&key);
+                by_thread.entry(key).or_default().push((order, notice));
+            }
+            let mut observe = |initial: bool, key: ThreadKey, status, pending, allow_status_start, title: &dyn Fn() -> String| {
+                let before = previous.remove(&key).filter(|_| !initial);
+                let detect_start_from_status = before.is_none() || allow_status_start;
+                let mut state = before.unwrap_or_default();
+                let events = if initial { Vec::new() } else { by_thread.remove(&key).unwrap_or_default() };
+                // Keep the source order of committed events across conversations.
+                let notices = state.observe(status, pending, events, initial, detect_start_from_status);
+                if !notices.is_empty() && !self.thread_muted(&key) {
+                    let title = title();
+                    for (order, notice) in notices {
+                        // Keep each turn transition in the speech queue.
+                        let replace_key = (notice.kind == TurnNoticeKind::NeedsInput).then(|| key.0.clone());
+                        let message = notice.message(&title);
+                        if selected.as_ref() == Some(&key) {
+                            selected_message = Some(message.clone());
+                        }
+                        messages.push((order, replace_key, message));
+                    }
+                }
+                current.insert(key, state);
+            };
+            if !self.initial_list_pending() {
+                let initial = sources.insert("local".into());
+                for session in &self.list.sessions {
+                    let key = ThreadKey::of(session);
+                    if !self.is_thread_anchor(&key) {
+                        continue;
+                    }
+                    let pending = self.local_pending_ids(session);
+                    observe(initial, key, self.local_row_status(session), pending, false, &|| self.presented_title(session).to_owned());
+                }
+            }
+            for remote in self.remotes.iter().filter(|remote| remote.connected()) {
+                let initial = sources.insert(format!("remote:{}", remote.remote.id));
+                for thread in &remote.panel.threads {
+                    let id = &thread.thread_id;
+                    let pending = remote.panel.pending.iter().filter(|(thread, _)| thread == id)
+                        .map(|(_, request)| request.id.clone()).collect();
+                    observe(initial, remote.key(id), remote.thread_status(id), pending, remote.session(id).is_none(), &|| {
+                        remote.session(id).map(crate::session_list::display_title)
+                            .or(thread.prompt_title.as_deref()).unwrap_or(&id.0).to_owned()
+                    });
+                }
+            }
+            if self.hermes.has_listing() {
+                let initial = sources.insert("hermes".into());
+                for (key, title, status) in self.hermes.turn_statuses() {
+                    observe(initial, key, status, BTreeSet::new(), true, &|| title.to_owned());
+                }
+            }
+            self.fill.turn_announcement_sources = sources;
+            for (key, state) in previous {
+                if let Some((peer, _)) = key.0.strip_prefix('@').and_then(|key| key.rsplit_once(':')) {
+                    if self.remotes.iter().any(|remote| remote.remote.id == peer && !remote.connected()) {
+                        current.insert(key, state);
+                    }
+                }
+            }
+            self.fill.turn_announcements = current;
+            messages.sort_by_key(|(order, _, _)| *order);
+            self.fill.screen_reader.send(self.desktop_services, messages.into_iter().map(|(_, key, message)| (key, message)).collect());
+        } else {
+            self.fill.turn_announcements.clear();
+        }
+
+        if let Some(text) = selection.or(selected_message) {
+            self.fill.announce(text);
+            true
+        } else {
+            false
+        }
     }
 
     pub fn dispatch_fill(&mut self, command: &str) -> Option<Result<(), String>> {
@@ -1038,6 +1233,73 @@ mod tests {
     use hisyocode_core::agent::RateWindow;
     use hisyocode_core::session::AgentKind;
     use hisyocode_core::threads::Placement;
+
+    #[test]
+    fn announce_only_when_new_confirmation_is_needed() {
+        use TurnNoticeKind::NeedsInput;
+
+        let mut state = TurnAnnouncement::default();
+        for (id, approvals, questions, expected) in [
+            ("approval-a", 1, 0, vec![NeedsInput]),
+            ("approval-a", 1, 0, vec![]),
+            ("approval-b", 1, 0, vec![NeedsInput]),
+            ("question", 0, 1, vec![NeedsInput]),
+            ("question", 0, 1, vec![]),
+        ] {
+            let waiting = RowStatus::pending(approvals, questions).unwrap();
+            let notices = state.observe(waiting, BTreeSet::from([id.to_owned()]), Vec::new(), false, false);
+            assert_eq!(notices.into_iter().map(|(_, notice)| notice.kind).collect::<Vec<_>>(), expected);
+        }
+    }
+
+    #[test]
+    fn repeated_turn_id_after_restart_announces_both_turns() {
+        use TurnNoticeKind::{Failed, Started};
+
+        let mut state = TurnAnnouncement::default();
+        let turn = || Some("turn-1".to_owned());
+        let observe = |state: &mut TurnAnnouncement, kinds: &[TurnNoticeKind]| {
+            state.observe(
+                RowStatus::Completed,
+                BTreeSet::new(),
+                kinds.iter().enumerate().map(|(i, kind)| (i, TurnNotice::new(*kind, turn()))).collect(),
+                false,
+                false,
+            )
+        };
+        let first = observe(&mut state, &[Started, Failed]);
+        let second = observe(&mut state, &[Started, Failed]);
+        assert_eq!(
+            first.into_iter().chain(second).map(|(_, notice)| notice.kind).collect::<Vec<_>>(),
+            [Started, Failed, Started, Failed]
+        );
+    }
+
+    #[test]
+    fn announce_prior_batch_fatal_error_does_not_suppress_new_turn() {
+        use TurnNoticeKind::{Failed, FatalError, Started};
+
+        let mut state = TurnAnnouncement::default();
+        let fatal = state.observe(
+            RowStatus::Completed,
+            BTreeSet::new(),
+            vec![(0, TurnNotice::new(FatalError, None))],
+            false,
+            false,
+        );
+        let next = state.observe(
+            RowStatus::Completed,
+            BTreeSet::new(),
+            vec![
+                (0, TurnNotice::new(Started, Some("turn-1".into()))),
+                (1, TurnNotice::new(Failed, Some("turn-1".into()))),
+            ],
+            false,
+            false,
+        );
+        assert_eq!(fatal.into_iter().map(|(_, notice)| notice.kind).collect::<Vec<_>>(), [FatalError]);
+        assert_eq!(next.into_iter().map(|(_, notice)| notice.kind).collect::<Vec<_>>(), [Started, Failed]);
+    }
 
     #[test]
     fn reset_commands_only_use_the_selected_provider() {

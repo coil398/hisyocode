@@ -213,19 +213,19 @@ impl Question {
 }
 
 impl Prompt {
+    pub(super) fn request_id(payload: &Value, wire_id: Option<&Value>) -> Option<String> {
+        string(&payload["prompt_id"])
+            .or_else(|| string(&payload["request_id"]))
+            .or_else(|| wire_id.map(|id| string(id).unwrap_or_else(|| id.to_string())))
+    }
+
     fn read(kind: &str, payload: &Value, wire_id: Option<Value>) -> Option<Self> {
         let clarify = match kind {
             "clarify" => true,
             "approval" => false,
             _ => return None,
         };
-        let id = string(&payload["prompt_id"])
-            .or_else(|| string(&payload["request_id"]))
-            .or_else(|| {
-                wire_id
-                    .as_ref()
-                    .map(|id| string(id).unwrap_or_else(|| id.to_string()))
-            })?;
+        let id = Self::request_id(payload, wire_id.as_ref())?;
         let mut questions = Vec::new();
         let title = if clarify {
             questions.extend(values(&payload["questions"]).filter_map(Question::read));

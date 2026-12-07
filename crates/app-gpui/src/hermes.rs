@@ -121,6 +121,8 @@ pub(crate) struct HermesPanel {
     pub(super) approval_answer_pending: bool,
     answers: Vec<String>,
     completed_pushed: BTreeSet<String>,
+    announced_requests: std::collections::HashMap<String, BTreeSet<String>>,
+    failed_turns: std::collections::HashMap<String, u64>,
 }
 
 struct HermesTranscript {
@@ -224,6 +226,34 @@ impl HermesPanel {
 
     pub(super) fn title(&self, id: &str) -> &str {
         self.row(id).map_or("Hermes", |row| row.title.as_str())
+    }
+
+    fn row_turn_status(&self, row: &SessionRow) -> crate::session_list::RowStatus {
+        use crate::session_list::{AttentionReason, RowStatus};
+        if self.failed_turns.contains_key(&row.id) {
+            RowStatus::Attention(AttentionReason::Failure)
+        } else if row.waiting {
+            RowStatus::Attention(AttentionReason::Pending { approvals: 1, questions: 0 })
+        } else if row.running {
+            RowStatus::Running
+        } else {
+            RowStatus::Completed
+        }
+    }
+
+    pub(super) fn turn_status(&self, id: &str) -> Option<crate::session_list::RowStatus> {
+        self.row(id).map(|row| self.row_turn_status(row)).or_else(|| {
+            let detail = self.detail.as_ref().filter(|detail| detail.session.id.0 == id)?;
+            Some(crate::session_list::row_status(&detail.session))
+        })
+    }
+
+    pub(crate) fn has_listing(&self) -> bool {
+        self.has_listing
+    }
+
+    pub(crate) fn turn_statuses(&self) -> impl Iterator<Item = (ThreadKey, &str, crate::session_list::RowStatus)> {
+        self.rows.iter().map(|row| (hermes_key(&row.id), row.title.as_str(), self.row_turn_status(row)))
     }
 
     pub(super) fn transcript(&self) -> Option<&Session> {
@@ -375,6 +405,7 @@ impl RootView {
 
     fn configure_hermes(&mut self, config: Config) {
         self.hermes.configure(config);
+        self.fill.reset_hermes_announcements();
         self.unread.set_hermes_keys(self.hermes.keys().collect());
         self.plugins.native_state.get_mut::<HermesSidebar>().expanded = false;
     }
@@ -516,16 +547,24 @@ impl RootView {
             .client
             .as_ref()
             .map_or_else(Vec::new, |client| client.updates().collect());
+        self.apply_hermes_updates(updates, cx);
+    }
+
+    fn apply_hermes_updates(&mut self, updates: Vec<Update<HermesTranscript>>, cx: &mut Context<Self>) {
+        use hisyocode_core::announce::{TurnNotice, TurnNoticeKind};
+
         if updates.is_empty() {
             return;
         }
         let mut refresh_metadata = false;
         let mut activity = Vec::new();
+        let mut turn_notices = Vec::new();
         let pushed_terminal: BTreeSet<String> = updates.iter().filter_map(|update| match update {
-            Update::Activity { id, activity } if terminal_activity(activity.kind) => Some(id.clone()),
+            Update::Activity { id, activity, .. } if terminal_activity(activity.kind) => Some(id.clone()),
             _ => None,
         }).collect();
         for update in updates {
+            let mut turn_changed = false;
             match update {
                 Update::Status(status) => {
                     if matches!(status, Status::Failed(_)) {
@@ -567,14 +606,48 @@ impl RootView {
                     // Gateway push events have richer completion and failure information.
                     self.observe_thread_activity(std::mem::take(&mut activity), false, cx);
                     self.observe_thread_activity(changes, !self.hermes.has_listing, cx);
+                    self.hermes.failed_turns.retain(|id, failed_at| rows.iter().any(|row| {
+                        row.id == *id && !(row.running && row.activity > *failed_at)
+                    }));
+                    self.hermes.announced_requests.retain(|id, _| rows.iter().any(|row| row.id == *id && row.running));
                     self.hermes.rows = rows;
+                    turn_changed = true;
                     self.hermes.has_listing = true;
                     self.hermes.unread_badges.set(None);
                     self.unread.set_hermes_keys(self.hermes.keys().collect());
                     refresh_metadata = true;
                 }
-                Update::Activity { id, activity: marker } => {
-                    if marker.kind == Kind::Completed { self.hermes.completed_pushed.insert(id.clone()); }
+                Update::TurnStarted { id, at, seq } => {
+                    turn_notices.push((hermes_key(&id), (at, seq), TurnNotice::new(TurnNoticeKind::Started, None)));
+                }
+                Update::Activity { id, activity: marker, request_id } => {
+                    let kind = match marker.kind {
+                        Kind::Completed => Some(TurnNoticeKind::Completed),
+                        Kind::Failed => Some(TurnNoticeKind::Failed),
+                        Kind::Approval | Kind::Question => request_id.map_or(true, |request| {
+                            self.hermes.announced_requests.entry(id.clone()).or_default().insert(request)
+                        }).then_some(TurnNoticeKind::NeedsInput),
+                        Kind::Other => None,
+                    };
+                    if terminal_activity(marker.kind) {
+                        self.hermes.announced_requests.remove(&id);
+                    }
+                    if let Some(kind) = kind {
+                        turn_notices.push((hermes_key(&id), marker.marker(), TurnNotice::new(kind, None)));
+                    }
+                    match marker.kind {
+                        Kind::Failed => {
+                            self.hermes.failed_turns.insert(id.clone(), marker.at);
+                            turn_changed = true;
+                        }
+                        Kind::Completed => {
+                            self.hermes.completed_pushed.insert(id.clone());
+                        }
+                        Kind::Other => {
+                            turn_changed = self.hermes.failed_turns.remove(&id).is_some();
+                        }
+                        _ => {}
+                    }
                     let title = self.hermes.row(&id).map_or_else(|| "Hermes".to_owned(), |row| row.title.clone());
                     activity.push((hermes_key(&id), Some(marker), title));
                 }
@@ -584,12 +657,12 @@ impl RootView {
                 }
                 Update::Accepted { session, text } => {
                     self.hermes.sending = false;
+                    self.hermes.failed_turns.remove(&session);
                     if self.hermes.selected.as_ref() == Some(&session)
                         && self.composer.prompt_text() == text
                     {
                         self.composer.set_draft("");
                         self.fill.announce(hisyocode_core::announce::sent());
-                        self.sync_announce();
                     }
                 }
                 Update::Error(reason) => {
@@ -600,8 +673,14 @@ impl RootView {
                     self.last_error = Some(reason);
                 }
             }
+            if turn_changed {
+                self.sync_turn_announcements(std::mem::take(&mut turn_notices));
+            }
         }
         self.observe_thread_activity(activity, false, cx);
+        if !turn_notices.is_empty() {
+            self.sync_turn_announcements(turn_notices);
+        }
         if refresh_metadata {
             self.hermes.apply_transcript_metadata();
         }
@@ -1892,6 +1971,74 @@ mod tests {
             activity,
             tool_activity: None,
         }
+    }
+
+    #[gpui::test]
+    fn announce_and_window_title_follow_hermes_turns(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::new();
+            root.hermes.rows = vec![hermes_row("hermes-test", "Hermes の作業", "desktop", 1)];
+            root.hermes.has_listing = true;
+            root.select_hermes("hermes-test".into(), Some(1)).unwrap();
+            root.fill.prefs.screen_reader_announce = true;
+            root.sync_announce();
+            root
+        });
+        use hisyocode_core::announce::{TurnNotice, TurnNoticeKind};
+        for (at, (running, waiting, notice, status)) in [
+            (true, false, None, "作業中"),
+            (true, true, Some(TurnNoticeKind::NeedsInput), "確認が必要"),
+            (false, false, Some(TurnNoticeKind::Completed), "完了"),
+            (true, false, None, "作業中"),
+            (false, false, Some(TurnNoticeKind::Failed), "失敗"),
+        ].into_iter().enumerate() {
+            view.update(cx, |root, _| {
+                root.hermes.rows[0].running = running;
+                root.hermes.rows[0].waiting = waiting;
+                if notice == Some(TurnNoticeKind::Failed) {
+                    root.hermes.failed_turns.insert("hermes-test".into(), 2);
+                }
+                assert!(root.sync_turn_announcements(notice.map(|notice| (
+                    hermes_key("hermes-test"), (at as u64, 0), TurnNotice::new(notice, None),
+                )).into_iter().collect()));
+                assert!(!root.sync_announce());
+            });
+            cx.update(|window, cx| window.draw(cx).clear());
+            assert_eq!(cx.window_title().unwrap(), format!("hisyocode — {status} · Hermes の作業"));
+        }
+        view.read_with(cx, |root, _| {
+            assert_eq!(root.fill.screen_reader.sent, [
+                "Hermes の作業、作業を始めました", "Hermes の作業、確認が必要です",
+                "Hermes の作業、終わりました", "Hermes の作業、作業を始めました", "Hermes の作業、失敗しました",
+            ]);
+        });
+    }
+
+    #[gpui::test]
+    fn announce_hermes_establishes_a_new_baseline_after_configure(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::new();
+            root.fill.prefs.screen_reader_announce = true;
+            root
+        });
+        view.update(cx, |root, cx| {
+            let running = |id| SessionRow {
+                running: true,
+                ..hermes_row(id, id, "desktop", 1)
+            };
+            root.apply_hermes_updates(vec![Update::Sessions(vec![])], cx);
+            root.apply_hermes_updates(vec![Update::Sessions(vec![running("first")])], cx);
+            assert_eq!(root.fill.screen_reader.sent, ["first、作業を始めました"]);
+            root.fill.screen_reader.sent.clear();
+
+            // Feed the listing through the same update handler without a gateway process.
+            root.configure_hermes(Config { enabled: false, ..root.hermes.config.clone() });
+            root.sync_announce();
+            root.apply_hermes_updates(vec![Update::Sessions(vec![running("existing")])], cx);
+            assert!(root.fill.screen_reader.sent.is_empty());
+            root.apply_hermes_updates(vec![Update::Sessions(vec![running("existing"), running("new")])], cx);
+            assert_eq!(root.fill.screen_reader.sent, ["new、作業を始めました"]);
+        });
     }
 
     #[test]

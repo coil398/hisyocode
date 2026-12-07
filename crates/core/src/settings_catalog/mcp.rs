@@ -156,6 +156,7 @@ fn scoped_ui_field(id: &str, prefs: &UiPrefs) -> Option<(&'static str, Value, Ve
             Some(("number", json!(prefs.cache_compact.min_tokens), Vec::new()))
         }
         _ => bool_fields!(
+            "notify.toggleScreenReader" => prefs.screen_reader_announce,
             "settings.toggleResources" => prefs.show_resources,
             "settings.toggleKeepAwake" => prefs.keep_awake,
             "settings.toggleKeepRunning" => prefs.keep_running,
@@ -180,6 +181,7 @@ pub fn sync_mcp_ui_prefs(target: &mut UiPrefs, saved: &UiPrefs) -> bool {
     target.code_font.clone_from(&saved.code_font);
     target.reduced_motion = saved.reduced_motion;
     target.notify_sound.clone_from(&saved.notify_sound);
+    target.screen_reader_announce = saved.screen_reader_announce;
     target.show_working = saved.show_working;
     target.show_resources = saved.show_resources;
     target.keep_awake = saved.keep_awake;
@@ -221,6 +223,7 @@ fn patch_ui(id: &str, value: Value, prefs: &mut UiPrefs) -> Result<(), String> {
         "body-font" => prefs.body_font = text()?,
         "code-font" => prefs.code_font = text()?,
         "notify-sound" => prefs.notify_sound = text()?,
+        "notify.toggleScreenReader" => prefs.screen_reader_announce = flag()?,
         "settings.toggleResources" => prefs.show_resources = flag()?,
         "settings.toggleKeepAwake" => prefs.keep_awake = flag()?,
         "settings.toggleKeepRunning" => prefs.keep_running = flag()?,
@@ -596,5 +599,30 @@ impl Snapshot<'_> {
             .into_iter()
             .find(|row| row.id == id)
             .ok_or_else(|| "保存後の設定が見つかりません".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ui_prefs_screen_reader_announce_is_writable_and_syncs_to_desktop() {
+        let home = tempfile::tempdir().unwrap();
+        let snapshot = Snapshot {
+            home: home.path(), project: None, providers: &[], models: &Default::default(),
+        };
+        let id = "notify.toggleScreenReader";
+        let field = snapshot.mcp_fields(Some(Page::General.id())).into_iter()
+            .find(|field| field.id == id).unwrap();
+        assert_eq!(field.value, json!(false));
+        assert_eq!(field.kind, "toggle");
+        let mut desktop = UiPrefs::default();
+        for enabled in [true, false] {
+            assert_eq!(snapshot.mcp_set(id, json!(enabled)).unwrap().value, json!(enabled));
+            let saved = ui_prefs::load(home.path());
+            assert!(sync_mcp_ui_prefs(&mut desktop, &saved));
+            assert_eq!(desktop.screen_reader_announce, enabled);
+        }
     }
 }

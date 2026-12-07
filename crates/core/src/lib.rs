@@ -107,6 +107,8 @@ pub mod screen_record;
 pub mod presets;
 pub mod file_seen;
 pub mod announce;
+#[cfg(any(target_os = "linux", windows))]
+pub mod screen_reader;
 pub mod review_guide;
 pub mod provider_install;
 pub mod provider_login;

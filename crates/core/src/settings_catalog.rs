@@ -103,6 +103,7 @@ impl Page {
                         Row("notify.toggleQuestion", "質問の通知", ""),
                         Row("notify.toggleFailed", "失敗の通知", ""),
                         Row("workspace.toggleGrouping", "サイドバーをワークスペースでまとめる", ""),
+                        Row("notify.toggleScreenReader", "作業の変化を読み上げる", "作業の開始・確認・完了・失敗を音声で知らせる"),
                     ],
                 ),
                 Group::Settings(

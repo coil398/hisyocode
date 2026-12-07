@@ -232,6 +232,7 @@ impl OwnedHistories {
 }
 
 struct OwnedEntry {
+    last_event: Option<(u64, u64)>,
     history: Option<History>,
     stamp: HistoryStamp,
     summary: Session,
@@ -295,11 +296,12 @@ impl HistoryStamp {
 impl OwnedWatcher {
     fn start(home: PathBuf, supervisor: Option<hisyocode_core::agent::Supervisor>) -> std::io::Result<Self> {
         let (finished, wake) = mpsc::sync_channel(1);
-        let latest = Arc::new(Mutex::new(None));
+        let latest = Arc::new(Mutex::new(None::<SessionList>));
         let published = latest.clone();
         let histories = Arc::new(Mutex::new(OwnedHistories::default()));
         let watched = histories.clone();
         let mut first = true;
+        let started_at = super::unread::now_ms();
         let watcher = hisyocode_core::watch::start_owned(home.clone(), move || {
             let started = std::time::Instant::now();
             let mut cache = watched.lock().unwrap();
@@ -307,14 +309,26 @@ impl OwnedWatcher {
             let previous = cache.entries.len();
             cache.entries.retain(|id, _| ids.binary_search(id).is_ok());
             let mut replayed = 0;
+            let mut notices = Vec::new();
             for id in ids {
                 let stamp = HistoryStamp::read(&home, &id, supervisor.as_ref());
                 let old = cache.entries.get_mut(&id);
                 if old.as_ref().is_some_and(|entry| entry.stamp == stamp) {
                     continue;
                 }
+                let previous = old.as_ref().and_then(|old| old.last_event);
+                let mut last_event = previous;
+                let mut thread_notices = Vec::new();
                 let mut entry = old.and_then(|old| old.history.take()).unwrap_or_else(|| History::new(&home, &id));
-                if let Err(error) = entry.refresh() {
+                if let Err(error) = entry.refresh_observing(|event| {
+                    let marker = (event.at_ms, event.seq);
+                    last_event = last_event.max(Some(marker));
+                    if !first && previous.map_or(event.at_ms >= started_at, |previous| marker > previous) {
+                        if let Some(notice) = hisyocode_core::announce::TurnNotice::from_event(&event.event) {
+                            thread_notices.push((marker, notice));
+                        }
+                    }
+                }) {
                     hisyocode_core::dlog::err("app.owned.read", &error);
                     if let Some(old) = cache.entries.get_mut(&id) {
                         old.history = Some(entry);
@@ -324,10 +338,13 @@ impl OwnedWatcher {
                 replayed += 1;
                 let summary = entry.summary(supervisor.as_ref());
                 let (mut summary, reconnectable) = session_list::finish_owned_thread(&home, &id, summary);
+                let key = ThreadKey::of(&summary);
+                notices.extend(thread_notices.into_iter().map(|(marker, notice)| (key.clone(), marker, notice)));
                 if summary.turns.len() > 1 {
                     summary.turns = summary.turns.pop().into_iter().collect();
                 }
                 cache.entries.insert(id, OwnedEntry {
+                    last_event,
                     activity: entry.activity(),
                     title_input: entry.title_input().clone(),
                     history: Some(entry),
@@ -365,7 +382,14 @@ impl OwnedWatcher {
                 ("replayed", &replayed.to_string()),
                 ("ms", &started.elapsed().as_millis().to_string()),
             ]);
-            let replaced = published.lock().unwrap().replace(list);
+            let replaced = {
+                let mut published = published.lock().unwrap();
+                if let Some(previous) = published.as_mut() {
+                    list.turn_notices = std::mem::take(&mut previous.turn_notices);
+                }
+                list.turn_notices.extend(notices);
+                published.replace(list)
+            };
             drop(replaced);
             !matches!(finished.try_send(()), Err(mpsc::TrySendError::Disconnected(_)))
         })?;
@@ -402,7 +426,7 @@ struct SharedSettings {
 }
 
 impl RootView {
-    pub(super) fn initial_list_pending(&self) -> bool {
+    pub(crate) fn initial_list_pending(&self) -> bool {
         self.refresh.revision == 0
             && (self.refresh.owned_watcher.is_some() || self.refresh.owned_start.is_some())
     }
@@ -453,6 +477,7 @@ impl RootView {
                     self.list = list;
                     self.refresh.revision += 1;
                     self.last_error = Some("一覧の変更を見張れません".into());
+                    self.sync_announce();
                     cx.notify();
                     return;
                 }
@@ -498,6 +523,8 @@ impl RootView {
         cx.background_executor().spawn(async move { drop(old); }).detach();
         let activity = std::mem::take(&mut self.list.unread_activity);
         self.observe_thread_activity(activity, first, cx);
+        let notices = std::mem::take(&mut self.list.turn_notices);
+        self.sync_turn_announcements(notices);
         self.reconcile_background_prompts();
         self.refresh_find();
         if first {
@@ -1260,6 +1287,7 @@ impl RootView {
                         shared_changed |= hisyocode_core::settings_catalog::sync_mcp_ui_prefs(
                             &mut root.fill.prefs, &shared.prefs,
                         );
+                        root.fill.sync_screen_reader_setting();
                         if old_detail != root.fill.prefs.transcript_detail {
                             root.reset_transcript_expansions();
                         }
@@ -3690,6 +3718,54 @@ mod owned_watch_tests {
         });
         drop(view);
         std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn announce_watcher_retains_turn_events_when_snapshots_are_coalesced() {
+        use hisyocode_core::agent::TurnOutcome;
+        use hisyocode_core::announce::{TurnNotice, TurnNoticeKind};
+        let home = tempfile::tempdir().unwrap();
+        let id = ThreadId("h-announcement".into());
+        let append = |seq, event| event_replay::append(home.path(), &ThreadEvent {
+            thread_id: id.clone(), seq, at_ms: seq, event,
+        }).unwrap();
+        let start = |turn_id: &str| AgentEvent::TurnStarted { turn_id: turn_id.into() };
+        let finish = |turn_id: &str, outcome| AgentEvent::TurnCompleted { turn_id: turn_id.into(), outcome };
+        append(1, start("first"));
+        let watcher = OwnedWatcher::start(home.path().to_owned(), None).unwrap();
+        assert!(watcher.results.recv_timeout(Duration::from_secs(5)).unwrap().turn_notices.is_empty());
+
+        let wait_until = |seq| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let finished = watcher.results.latest.lock().unwrap().as_ref()
+                    .is_some_and(|list| list.turn_notices.last().is_some_and(|(_, (_, last), _)| *last == seq));
+                if finished {
+                    return;
+                }
+                assert!(Instant::now() < deadline, "watcher did not publish event {seq}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        append(2, finish("first", TurnOutcome::Completed));
+        wait_until(2);
+        append(3, start("second"));
+        append(4, finish("second", TurnOutcome::Failed { message: "test".into() }));
+        wait_until(4);
+
+        let list = watcher.results.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(list.turn_notices.iter().map(|(_, _, notice)| notice.clone()).collect::<Vec<_>>(), [
+            TurnNotice::new(TurnNoticeKind::Completed, Some("first".into())),
+            TurnNotice::new(TurnNoticeKind::Started, Some("second".into())),
+            TurnNotice::new(TurnNoticeKind::Failed, Some("second".into())),
+        ]);
+        let mut root = RootView::with_sessions(list.sessions);
+        root.fill.prefs.screen_reader_announce = true;
+        root.sync_announce();
+        root.sync_turn_announcements(list.turn_notices);
+        assert!(root.fill.screen_reader.sent.iter().any(|message| message.contains("作業を始めました")));
+        assert!(root.fill.screen_reader.sent.iter().any(|message| message.contains("終わりました")));
+        assert!(root.fill.screen_reader.sent.iter().any(|message| message.contains("失敗しました")));
     }
 
     #[gpui::test]

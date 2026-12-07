@@ -304,6 +304,12 @@ impl RootView {
         self.unread.visible = None;
     }
 
+    pub(crate) fn thread_muted(&self, key: &ThreadKey) -> bool {
+        self.workspaces.muted_threads.contains(key)
+            || self.workspace_for_key(key).is_some_and(|workspace| self.workspaces.muted.contains(&workspace.id))
+            || self.group_muted(key)
+    }
+
     pub(super) fn observe_thread_activity(
         &mut self,
         changes: impl IntoIterator<Item = (ThreadKey, Option<Activity>, String)>,
@@ -317,7 +323,7 @@ impl RootView {
         };
         let mut notices = Vec::new();
         for (key, activity, title) in changes {
-            let anchor = self.provider_switch.store.resolve_anchor(&key);
+            let anchor = self.thread_anchor(&key);
             let title = if anchor != key {
                 self.sidebar_session(&anchor).map_or(title, |session| self.presented_title(session).to_owned())
             } else {
@@ -329,10 +335,7 @@ impl RootView {
             let is_new = !self.unread.threads.0.contains_key(&key);
             let kind = self.unread.observe(key.clone(), activity, initial, seen);
             if let Some(kind) = notification_kind(&self.fill.prefs.notify, activity, previous, self.unread.started_at, is_new, initial, seen, kind) {
-                let muted = self.workspaces.muted_threads.contains(&key)
-                    || self.workspace_for_key(&key).is_some_and(|workspace| self.workspaces.muted.contains(&workspace.id))
-                    || self.group_muted(&key);
-                if !muted {
+                if !self.thread_muted(&key) {
                     notices.push((kind, title, Visible::Thread(key)));
                 }
             }

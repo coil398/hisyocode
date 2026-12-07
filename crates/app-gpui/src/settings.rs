@@ -2483,6 +2483,7 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                 .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| { let _ = root.dispatch(command); cx.notify(); }))))
                 .into_any_element()
         }
+        "notify.toggleScreenReader" => toggle(cx, id, label, root.fill.prefs.screen_reader_announce, theme, id).into_any_element(),
         "notify.toggleApproval" => toggle(cx, id, label, root.fill.prefs.notify.approval, theme, id).into_any_element(),
         "notify.toggleQuestion" => toggle(cx, id, label, root.fill.prefs.notify.question, theme, id).into_any_element(),
         "notify.toggleFailed" => toggle(cx, id, label, root.fill.prefs.notify.failed, theme, id).into_any_element(),
@@ -4344,7 +4345,7 @@ mod tests {
         cx.simulate_resize(gpui::size(px(1100.), px(1200.)));
         cx.update(|window, cx| window.draw(cx).clear());
         for selector in ["notify.completed.otherThread", "notify.completed.always", "notify.completed.off",
-            "notify.toggleApproval", "notify.toggleQuestion", "notify.toggleFailed"] {
+            "notify.toggleApproval", "notify.toggleQuestion", "notify.toggleFailed", "notify.toggleScreenReader"] {
             assert!(cx.debug_bounds(selector).is_some(), "{selector}");
         }
         let target = cx.debug_bounds("notify.completed.always").unwrap().center();
@@ -4354,6 +4355,12 @@ mod tests {
         let target = cx.debug_bounds("notify.toggleQuestion").unwrap().center();
         cx.simulate_click(target, gpui::Modifiers::default());
         view.read_with(cx, |root, _| assert!(!root.fill.prefs.notify.question));
+        cx.update(|window, cx| window.draw(cx).clear());
+        let target = cx.debug_bounds("notify.toggleScreenReader").unwrap().center();
+        cx.simulate_click(target, gpui::Modifiers::default());
+        view.read_with(cx, |root, _| assert!(root.fill.prefs.screen_reader_announce));
+        cx.simulate_click(target, gpui::Modifiers::default());
+        view.read_with(cx, |root, _| assert!(!root.fill.prefs.screen_reader_announce));
     }
 
     #[gpui::test]
@@ -4889,6 +4896,7 @@ mod tests {
                     "notify.toggleQuestion",
                     "notify.toggleFailed",
                     "workspace.toggleGrouping",
+                    "notify.toggleScreenReader",
                     "default-permission",
                     "features.toggleAutoWorktree",
                     "features.toggleSendKey",
