@@ -7,6 +7,7 @@ mod mac_notify;
 
 mod codex_config_file;
 pub mod agent;
+pub mod app_control;
 pub mod automation;
 pub mod bridge;
 pub mod checkpoint;

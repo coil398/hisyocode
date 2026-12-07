@@ -1238,8 +1238,12 @@ impl RootView {
         true
     }
 
+    fn fullscreen_terminal_height(&self, window: &Window) -> gpui::Pixels {
+        (window.viewport_size().height - self.app_control_bar_height(window)).max(px(0.))
+    }
+
     pub(super) fn resize_project_terminal(&mut self, window: &Window, chat_width: f32) {
-        let fullscreen = self.fullscreen_terminal();
+        let fullscreen_height = self.fullscreen_terminal().then(|| self.fullscreen_terminal_height(window));
         let Ok(project) = self.terminal_tab_project() else {
             return;
         };
@@ -1251,11 +1255,9 @@ impl RootView {
             return;
         }
         let rem = window.rem_size();
-        let area_height = if fullscreen {
-            window.viewport_size().height
-        } else {
+        let area_height = fullscreen_height.unwrap_or_else(|| {
             px(panel.prefs.height.clamp(MIN_HEIGHT, max_height(window)) - RESIZE_HANDLE_HEIGHT)
-        } - CONTROL_H.to_pixels(rem);
+        }) - CONTROL_H.to_pixels(rem);
         let divider = px(1.);
         let ids = panel.visible_ids();
         let vertical = ids.len() == 2 && panel.split.as_ref().is_some_and(|split| split.vertical);
@@ -1359,7 +1361,7 @@ impl RootView {
         };
         let theme = Theme::current();
         let fullscreen = self.fullscreen_terminal();
-        let viewport_height = window.viewport_size().height;
+        let fullscreen_height = self.fullscreen_terminal_height(window);
         let widths = self.window_widths(window);
         let drawer_width = px(widths.available - widths.sidebar);
         let project = self.terminal_tab_project().expect("visible terminal");
@@ -1382,7 +1384,7 @@ impl RootView {
             .min_w_0()
             .w_full()
             .overflow_hidden()
-            .when(fullscreen, |body| body.flex_shrink_0().h(viewport_height).w(drawer_width))
+            .when(fullscreen, |body| body.flex_shrink_0().h(fullscreen_height).w(drawer_width))
             .when(!fullscreen, |body| body.h(drawer_height).w(drawer_width))
             .bg(rgb(theme.log))
             .when_some(drag_key.filter(|_| !fullscreen), |body, drag_key| body.child(
@@ -1543,7 +1545,7 @@ impl RootView {
                 .when(fullscreen, |mask| mask.flex_1().min_w_0())
                 .when(!fullscreen, |mask| mask.w(drawer_width))
                 .h(if fullscreen || closing { drawer_height } else { px(0.) })
-                .mt(if fullscreen { viewport_height - drawer_height } else { px(0.) })
+                .mt(if fullscreen { fullscreen_height - drawer_height } else { px(0.) })
                 .child(body)
                 .when(closing, |mask| mask.child(div().absolute().inset_0().occlude()))
                 .with_animation(("project-terminal-drawer", motion_revision),
@@ -1553,11 +1555,11 @@ impl RootView {
                     let height = if closing {
                         drawer_height * (1. - progress)
                     } else if fullscreen {
-                        drawer_height + (viewport_height - drawer_height) * progress
+                        drawer_height + (fullscreen_height - drawer_height) * progress
                     } else {
                         drawer_height * progress
                     };
-                    let offset = if fullscreen { viewport_height * (1. - progress) } else { px(0.) };
+                    let offset = if fullscreen { fullscreen_height * (1. - progress) } else { px(0.) };
                     body.mt(offset).h(height).opacity(if closing { 1. - progress } else { progress })
                 }).into_any_element()
         }
@@ -2786,6 +2788,25 @@ mod tests {
         assert_eq!((maximized.top(), maximized.bottom()), (px(0.), px(720.)));
         assert_eq!(maximized.left(), terminal.left());
         assert_eq!(maximized.right(), terminal.right());
+
+        let grid_height = view.read_with(cx, |root, _| root.visible_project_terminal().unwrap().1.size.unwrap().0.height);
+        let app_control_home = tempfile::tempdir().unwrap();
+        let (controller, target) = crate::root::app_control_ui::tests::app_control_fixture(app_control_home.path());
+        controller.allow(&target).unwrap();
+        view.update(cx, |root, cx| {
+            root.app_control.controller = Some(controller);
+            cx.notify();
+        });
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        let bar = cx.debug_bounds("app-control-bar").unwrap();
+        let maximized = cx.debug_bounds("project-terminal").unwrap();
+        assert!(bar.size.height > px(0.));
+        assert_eq!(maximized.top(), bar.bottom());
+        assert_eq!(maximized.bottom(), px(720.));
+        view.read_with(cx, |root, _| {
+            let height = root.visible_project_terminal().unwrap().1.size.unwrap().0.height;
+            assert_eq!(grid_height - height, bar.size.height);
+        });
 
         let home = tempfile::tempdir().unwrap();
         let project = cx.update(|window, cx| {

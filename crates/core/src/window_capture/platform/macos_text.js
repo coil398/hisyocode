@@ -9,6 +9,10 @@ function run(args) {
     while (pending.length && rows.length < 32 && visited++ < 400) {
         const [node, depth] = pending.pop();
         const role = node.role();
+        if (role === "AXSecureTextField" || (role === "AXTextField" && node.subrole() === "AXSecureTextField")) {
+            rows.push({text: "", protected: true});
+            continue;
+        }
         if (["AXTextField", "AXTextArea", "AXComboBox", "AXSecureTextField"].includes(role)) {
             continue;
         }

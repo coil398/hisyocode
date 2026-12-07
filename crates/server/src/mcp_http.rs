@@ -1204,6 +1204,90 @@ mod tests {
     }
 
     #[test]
+    fn app_control_tools_share_permissions_takeover_and_history_with_desktop() {
+        use hisyocode_core::app_control::{self, Action, Bounds, Driver, Observation, Target};
+
+        struct FakeDesktop(Vec<Target>);
+        impl Driver for FakeDesktop {
+            fn windows(&self, check: &dyn Fn() -> Result<(), &'static str>) -> Result<Vec<Target>, &'static str> {
+                check()?;
+                Ok(self.0.clone())
+            }
+
+            fn observe(&self, target: &Target, check: &dyn Fn() -> Result<(), &'static str>) -> Result<Observation, &'static str> {
+                check()?;
+                Ok(Observation { bounds: target.bounds, png: vec![137, 80, 78, 71], text: Some("Document".into()) })
+            }
+
+            fn act(&self, _: &Target, action: &Action, check: &dyn Fn() -> Result<(), &'static str>) -> Result<(), &'static str> {
+                check()?;
+                assert!(matches!(action, Action::Click { x: 42, y: 18, .. }));
+                Ok(())
+            }
+        }
+
+        let _home = crate::backend::IsolatedHome::new();
+        let home = hisyocode_core::sys::home_dir();
+        let target = |id, pid, app| Target::new(
+            serde_json::from_value(json!({"id":id,"pid":pid,"app":app,"title":"Document","front":true})).unwrap(),
+            app, Bounds { x: 23, y: 15, width: 80, height: 60 },
+        );
+        let editor = target(11, 9001, "Editor");
+        let control = app_control::register_driver(&home, FakeDesktop(vec![editor.clone(), target(12, 9002, "Browser")]));
+        let client = Client::start(Authorization::memory(), FakeScript::new("native"));
+        let read = client.auth.issue_bearer("reader", Scope::Read, client.now()).unwrap();
+        let full = client.auth.issue_bearer("owner", Scope::Full, client.now()).unwrap();
+        let call = |token: &str, tool: &str, args: Value| client.rpc(token, json!({
+            "jsonrpc":"2.0","id":31,"method":"tools/call",
+            "params":{"name":tool,"arguments":args},
+        })).ok(200).json()["result"].clone();
+        let inventory = |token| client.rpc(token, json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}))
+            .ok(200).json()["result"]["tools"].as_array().unwrap().iter()
+            .filter_map(|tool| tool["name"].as_str().filter(|name| name.starts_with("hisyocode_app_")).map(str::to_owned))
+            .collect::<Vec<_>>();
+        assert_eq!(inventory(&read), ["hisyocode_app_windows", "hisyocode_app_observe"]);
+        assert_eq!(inventory(&full).len(), 3);
+        let windows = || call(&read, "hisyocode_app_windows", json!({}));
+        let observe = |id, pid| call(&read, "hisyocode_app_observe", json!({"id":id,"pid":pid}));
+        let click = |token, id, pid| call(token, "hisyocode_app_act", json!({
+            "id":id,"pid":pid,"action":{"type":"click","button":"left","x":42,"y":18}
+        }));
+
+        assert_eq!(windows()["structuredContent"]["windows"], json!([]));
+        assert_eq!(click(&full, 11, 9001)["content"][0]["text"], app_control::DENIED);
+        control.allow(&editor).unwrap();
+        let listing = windows()["structuredContent"].clone();
+        assert_eq!(listing["apps"], json!([{"id":"editor","name":"Editor","allowed":true}]));
+        assert_eq!(listing["windows"].as_array().unwrap().len(), 1);
+        assert_eq!(listing["windows"][0]["window"]["pid"], 9001);
+        assert_eq!(listing["windows"][0]["bounds"]["width"], 80);
+        assert_eq!(observe(12, 9002)["content"][0]["text"], app_control::DENIED);
+        assert_eq!(click(&read, 11, 9001)["content"][0]["text"], "権限がありません");
+        let observed = observe(11, 9001);
+        assert_eq!(observed["structuredContent"]["text"], "Document");
+        assert_eq!(observed["content"][1], json!({"type":"image","mimeType":"image/png","data":"iVBORw=="}));
+        let clicked = click(&full, 11, 9001);
+        assert_eq!(clicked["isError"], false);
+        assert_eq!(clicked["structuredContent"]["operation"]["operation"], "クリック");
+        let history = control.history();
+        assert_eq!(history[0].operation, "クリック");
+        assert_eq!(history[1].operation, "画面の確認");
+        assert_eq!(history[2].error, Some(app_control::DENIED));
+        assert_eq!(clicked["structuredContent"]["operation"]["image"], json!(history[0].image));
+        let png = history[0].image.as_ref().unwrap();
+        assert!(png.exists());
+
+        control.set_paused(true).unwrap();
+        assert_eq!(click(&full, 11, 9001)["content"][0]["text"], app_control::PAUSED);
+        assert_eq!(windows()["content"][0]["text"], app_control::PAUSED);
+        assert_eq!(observe(11, 9001)["content"][0]["text"], app_control::PAUSED);
+        control.set_paused(false).unwrap();
+        assert_eq!(click(&full, 11, 9001)["isError"], false);
+        control.clear_history();
+        assert!(!png.exists());
+    }
+
+    #[test]
     fn settings_tools_inventory_validation_and_permissions() {
         let _home = crate::backend::IsolatedHome::new();
         let home = hisyocode_core::sys::home_dir();

@@ -2,7 +2,9 @@
 use std::io::{Read, Write};
 use std::path::Path;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+
+use crate::app_control::{self, Action, Bounds, Observation, Target};
 
 mod platform;
 
@@ -16,13 +18,102 @@ const MAX_PNG: u64 = 10 * 1024 * 1024;
 const MAX_PIXELS: u64 = 16_777_216;
 const MAX_TEXT: usize = 4_000;
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Window {
     id: u64,
     pid: u32,
     pub app: String,
     pub title: String,
     pub front: bool,
+}
+
+impl Window {
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+}
+
+pub(crate) type Check<'a> = &'a dyn Fn() -> Result<(), &'static str>;
+
+pub(crate) fn control_windows(check: Check<'_>) -> Result<Vec<Target>, &'static str> {
+    platform::control_windows(check)
+}
+
+pub(crate) fn control_target(id: u64, pid: u32, check: Check<'_>) -> Result<Target, &'static str> {
+    check()?;
+    let target = platform::control_target(
+        &Window {
+            id,
+            pid,
+            app: String::new(),
+            title: String::new(),
+            front: false,
+        },
+        check,
+    );
+    check()?;
+    target.ok_or(WINDOW_CHANGED)
+}
+
+pub(crate) fn control_act(
+    target: &Target,
+    action: &Action,
+    check: Check<'_>,
+) -> Result<(), &'static str> {
+    let current = verify_target(target, check)?;
+    control_text(&current, check)?;
+    platform::control_act(&current, action, check)
+}
+
+fn verify_target(target: &Target, check: Check<'_>) -> Result<Target, &'static str> {
+    check()?;
+    let current = platform::control_target(target.window(), check);
+    check()?;
+    let current = current.ok_or(WINDOW_CHANGED)?;
+    if current.app_id != target.app_id || current.protected() {
+        return Err(app_control::PROTECTED);
+    }
+    Ok(current)
+}
+
+pub(crate) fn control_observe(
+    target: &Target,
+    check: Check<'_>,
+) -> Result<Observation, &'static str> {
+    let current = verify_target(target, check)?;
+    let rows = control_text(&current, check)?;
+    let current = verify_target(target, check)?;
+    let scratch = capture_scratch()?;
+    let path = capture_path(&scratch)?;
+    platform::control_image(current.window(), &path, check)?;
+    let after = verify_target(target, check)?;
+    if current.bounds != after.bounds {
+        return Err(WINDOW_CHANGED);
+    }
+    let png = read_png(std::fs::File::open(path).map_err(|_| CAPTURE_FAILED)?)?;
+    let text = rows
+        .map(|rows| format_text(current.window(), &rows))
+        .filter(|text| !text.is_empty());
+    Ok(Observation {
+        bounds: current.bounds,
+        png,
+        text,
+    })
+}
+
+fn control_text(target: &Target, check: Check<'_>) -> Result<Option<Vec<TextRow>>, &'static str> {
+    let rows = platform::control_text(target.window(), check);
+    check()?;
+    if rows
+        .as_ref()
+        .is_some_and(|rows| rows.iter().any(|row| row.protected))
+    {
+        return Err(app_control::PROTECTED);
+    }
+    Ok(rows)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -157,6 +248,19 @@ fn capture_with(
 }
 
 fn capture_image(home: &Path, selected: &Window) -> Result<CapturedImage, &'static str> {
+    let scratch = capture_scratch()?;
+    let path = capture_path(&scratch)?;
+    platform::image(selected, &path)?;
+    let png = read_png(std::fs::File::open(path).map_err(|_| CAPTURE_FAILED)?)?;
+    let mut file = image_file(home)?;
+    file.write_all(&png).map_err(|_| SAVE_FAILED)?;
+    Ok(CapturedImage {
+        file,
+        bytes: png.len() as u64,
+    })
+}
+
+fn capture_scratch() -> Result<tempfile::TempDir, &'static str> {
     let mut scratch = tempfile::Builder::new();
     scratch.prefix("hisyocode-window-");
     #[cfg(unix)]
@@ -167,20 +271,17 @@ fn capture_image(home: &Path, selected: &Window) -> Result<CapturedImage, &'stat
     let scratch = scratch.tempdir().map_err(|_| SAVE_FAILED)?;
     #[cfg(windows)]
     crate::mcp_selection::restrict_windows_file(scratch.path()).map_err(|_| SAVE_FAILED)?;
+    Ok(scratch)
+}
+
+fn capture_path(scratch: &tempfile::TempDir) -> Result<std::path::PathBuf, &'static str> {
     let path = scratch.path().join("window.png");
     #[cfg(windows)]
     {
         std::fs::File::create(&path).map_err(|_| SAVE_FAILED)?;
         crate::mcp_selection::restrict_windows_file(&path).map_err(|_| SAVE_FAILED)?;
     }
-    platform::image(selected, &path)?;
-    let png = read_png(std::fs::File::open(path).map_err(|_| CAPTURE_FAILED)?)?;
-    let mut file = image_file(home)?;
-    file.write_all(&png).map_err(|_| SAVE_FAILED)?;
-    Ok(CapturedImage {
-        file,
-        bytes: png.len() as u64,
-    })
+    Ok(path)
 }
 
 fn image_file(home: &Path) -> Result<tempfile::NamedTempFile, &'static str> {
@@ -228,7 +329,7 @@ struct TextRow {
     protected: bool,
 }
 
-fn sensitive(text: &str) -> bool {
+pub(crate) fn sensitive(text: &str) -> bool {
     let lower = text.to_lowercase();
     [
         "password",
@@ -366,6 +467,58 @@ fn wait_for_output(
         let _ = child.kill();
         child.wait()?;
     }
+    result
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn control_command(
+    command: &mut std::process::Command,
+    check: Check<'_>,
+    error: &'static str,
+) -> Result<String, &'static str> {
+    use std::{
+        os::unix::process::CommandExt as _,
+        process::Stdio,
+        time::{Duration, Instant},
+    };
+    check()?;
+    let mut child = command
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| error)?;
+    let pipe = child.stdout.take().unwrap();
+    let reader = std::thread::spawn(move || {
+        let mut bytes = String::new();
+        const MAX_OUTPUT: u64 = 4 * 1024 * 1024;
+        pipe.take(MAX_OUTPUT + 1).read_to_string(&mut bytes)?;
+        if bytes.len() as u64 > MAX_OUTPUT {
+            return Err(std::io::Error::other(
+                "desktop command output exceeds its limit",
+            ));
+        }
+        Ok(bytes)
+    });
+    let end = Instant::now() + Duration::from_secs(8);
+    let result = loop {
+        if let Err(error) = check() {
+            break Err(error);
+        }
+        match child.try_wait() {
+            Ok(Some(status)) if !status.success() => break Err(error),
+            Ok(Some(_)) if reader.is_finished() => {
+                return reader.join().map_err(|_| error)?.map_err(|_| error);
+            }
+            Err(_) => break Err(error),
+            _ if Instant::now() >= end => break Err(error),
+            _ => std::thread::sleep(Duration::from_millis(5)),
+        }
+    };
+    // A script launcher can leave an interpreter running after its own exit.
+    unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
+    let _ = child.wait();
     result
 }
 

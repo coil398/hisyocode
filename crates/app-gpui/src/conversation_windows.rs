@@ -855,6 +855,7 @@ impl RootView {
         pane.supervisor = owner.conversation_supervisor();
         pane.queue_waiting = owner.conversation_queue_waiting(&key);
         self.fill.prefs = owner.fill.prefs.clone();
+        self.app_control.controller = owner.app_control.controller.clone();
         self.thread_errors = owner
             .thread_errors
             .get(&key)
@@ -1424,7 +1425,7 @@ impl RootView {
         let theme = Theme::current();
         if detached {
             self.palette.refresh_pane_commands(self.fill.prefs.language, |command| {
-                is_pane_command(command) || command == window_capture_ui::COMMAND
+                is_pane_command(command) || matches!(command, window_capture_ui::COMMAND | app_control_ui::TAKE)
             });
         }
         let focus = self.ensure_focus(cx);
@@ -1456,6 +1457,7 @@ impl RootView {
             .justify_end()
             .gap_1()
             .when(!self.composer_secret(), |bar| bar.child(self.window_capture_button(cx)))
+            .when(detached, |bar| bar.children(self.app_control_toggle(theme, cx)))
             .child(
                 crate::ui::compact_button(
                     "companion-interrupt",
@@ -1612,6 +1614,11 @@ impl RootView {
             }))
             .on_key_down(cx.listener(move |pane, event: &KeyDownEvent, window, cx| {
                 let stroke = keystroke_label(&event.keystroke);
+                if pane.take_app_control_key(&stroke) {
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
                 let printable = event
                     .keystroke
                     .key_char
@@ -2631,6 +2638,48 @@ mod tests {
                 assert!(pane.composer.draft.is_empty());
             });
         }
+    }
+
+    #[gpui::test]
+    fn detached_conversation_takes_over_app_control_from_shortcut_and_palette(
+        cx: &mut TestAppContext,
+    ) {
+        let home = tempfile::tempdir().unwrap();
+        let (controller, target) = app_control_ui::tests::app_control_fixture(home.path());
+        controller.allow(&target).unwrap();
+        let conversation = session("detached-takeover", "Detached", TurnStatus::Completed);
+        let key = ThreadKey::of(&conversation);
+        let owner = cx.new(|_| {
+            let mut root = RootView::with_sessions(vec![conversation]);
+            root.app_control.controller = Some(controller.clone());
+            root
+        });
+        owner.update(cx, |root, cx| {
+            root.open_conversation_window(key, cx).unwrap()
+        });
+        let window = cx.windows()[0];
+        let pane = window.downcast::<RootView>().unwrap().root(cx).unwrap();
+        let cx = VisualTestContext::from_window(window, cx).into_mut();
+        draw(cx);
+        cx.update(|window, cx| assert!(window.focused(cx).is_some()));
+
+        cx.simulate_keystrokes("ctrl-alt-shift-i");
+        assert!(controller.preferences().paused);
+
+        controller.set_paused(false).unwrap();
+        cx.simulate_keystrokes("ctrl-k");
+        draw(cx);
+        cx.simulate_input(app_control_ui::TAKE);
+        draw(cx);
+        pane.read_with(cx, |pane, _| {
+            assert_eq!(
+                pane.palette.selected_item().unwrap().id,
+                app_control_ui::TAKE
+            );
+        });
+        cx.simulate_keystrokes("enter");
+        assert!(controller.preferences().paused);
+        pane.read_with(cx, |pane, _| assert!(!pane.palette.open));
     }
 
     #[gpui::test]

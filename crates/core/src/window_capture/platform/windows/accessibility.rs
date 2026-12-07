@@ -141,7 +141,14 @@ pub(super) fn text(hwnd: HWND) -> Option<Vec<TextRow>> {
         let Some(role) = node.int(element.control_type) else {
             continue;
         };
-        if matches!(role, EDIT | COMBO_BOX) || node.int(element.is_password) != Some(0) {
+        let is_password = node.int(element.is_password);
+        if is_password == Some(1) && node.int(element.is_offscreen) == Some(0) {
+            rows.push(TextRow {
+                text: String::new(),
+                protected: true,
+            });
+        }
+        if matches!(role, EDIT | COMBO_BOX) || is_password != Some(0) {
             continue;
         }
         if matches!(role, BUTTON | HYPERLINK | TEXT) && node.int(element.is_offscreen) == Some(0) {

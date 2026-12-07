@@ -22,6 +22,8 @@ if len(windows) == 1:
         visited += 1
         state = node.getState()
         role = node.getRoleName()
+        if role == "password text" and state.contains(pyatspi.STATE_SHOWING):
+            rows.append({"text": "", "protected": True})
         if role in ("password text", "entry", "text") or state.contains(pyatspi.STATE_EDITABLE):
             continue
         if role in ("label", "static", "paragraph", "heading", "push button", "link"):

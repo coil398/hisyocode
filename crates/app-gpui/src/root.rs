@@ -46,6 +46,8 @@ use hisyocode_core::ui_prefs::{TextSize, TranscriptDetail};
 #[path = "pending_prompt.rs"]
 mod pending_prompt;
 pub(crate) use pending_prompt::PendingPrompt;
+#[path = "app_control_ui.rs"]
+pub(super) mod app_control_ui;
 #[path = "window_capture_ui.rs"]
 mod window_capture_ui;
 #[path = "thread_drafts.rs"]
@@ -890,6 +892,7 @@ pub struct RootView {
     annotation: Option<image_annotate::Annotation>,
     attachment_jobs: composer_controls::AttachmentJobs,
     window_picker: Option<window_capture_ui::WindowPicker>,
+    pub(super) app_control: app_control_ui::AppControlUi,
     pub last_action: Option<hisyocode_core::project_actions::ActionOutput>,
     pub running_actions: BTreeMap<(Option<std::path::PathBuf>, String), std::process::Child>,
     pub last_pr: Option<String>,
@@ -1362,6 +1365,7 @@ impl RootView {
             annotation: None,
             attachment_jobs: Default::default(),
             window_picker: None,
+            app_control: app_control_ui::AppControlUi::default(),
             last_action: None,
             running_actions: BTreeMap::new(),
             last_pr: None,
@@ -2639,6 +2643,7 @@ impl RootView {
             "thread.workSplit" => self.open_work_split(None),
             "composer.editFrom" => self.edit_from_here(),
             "composer.commitMessage" => self.commit_message_draft(),
+            app_control_ui::MANAGE | app_control_ui::TAKE | app_control_ui::RESUME => self.app_control_command(command),
             window_capture_ui::COMMAND => self.open_window_picker(),
             "approval.answer" => self.answer_user_input(),
             "diagnostics.export" => self.export_diagnostics(),
@@ -5042,7 +5047,7 @@ impl RootView {
             self.settings.focus_nav = self.settings.open;
             return self.dispatch_inner(&command);
         }
-        if matches!(command.as_str(), "settings.open" | "usage.open" | "terminal.fullscreen") {
+        if matches!(command.as_str(), "settings.open" | "usage.open" | "terminal.fullscreen" | app_control_ui::MANAGE | app_control_ui::TAKE | app_control_ui::RESUME) {
             return self.dispatch_inner(&command);
         }
         self.close_settings();
@@ -12488,6 +12493,7 @@ impl Render for RootView {
             return ui_diagnostics::TimedElement(self.render_companion(window, cx).into_element());
         }
         self.run_conversation_requests(window, cx);
+        self.refresh_app_control_ui(cx);
         let _span = ui_diagnostics::span("render.root");
         #[cfg(any(target_os = "macos", test))]
         crate::app_menu::apply_language(self.fill.prefs.language, cx);
@@ -12684,13 +12690,30 @@ impl Render for RootView {
                 }
             }))
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                let stroke = keystroke_label(&event.keystroke);
+                if this.take_app_control_key(&stroke) {
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                if this.app_control.open && !this.palette.open {
+                    match stroke.as_str() {
+                        "escape" => this.close_app_control(),
+                        _ if this.lookup_key(&stroke).as_deref() == Some("palette.open") => {
+                            this.last_error = this.dispatch_inner("palette.open").err();
+                        }
+                        _ => {}
+                    }
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
                 if this.transfer_dialog.is_some() || this.delegate_dialog.is_some() || this.terminal_history.is_some() { return; }
                 if (this.focus == Focus::List || event.keystroke.key == "tab")
                     && !std::mem::replace(&mut this.keyboard_navigation, true)
                 {
                     cx.notify();
                 }
-                let stroke = keystroke_label(&event.keystroke);
                 if this.provider_config.is_some() { return; }
                 if this.capture_conversation_shortcut(&stroke, window, cx) {
                     cx.stop_propagation();
@@ -12988,8 +13011,10 @@ impl Render for RootView {
         if self.fullscreen_terminal() {
             let body = body.child(views.sidebar.clone())
                 .child(self.render_project_terminal(window, cx))
-                .child(self.render_confirm(cx));
-            return ui_diagnostics::TimedElement(body.into_any_element());
+                .child(self.render_confirm(cx))
+                .children(self.render_app_control(theme, cx))
+                .when(self.app_control.open && self.palette.open, |body| body.child(self.render_palette_layer(window, cx)));
+            return ui_diagnostics::TimedElement(self.wrap_app_control(body.into_any_element(), theme, window, cx));
         }
         let body = body.when(self.settings.open, |view| view.child(crate::settings::element(self, widths.available, cx)))
             .when(!self.settings.open, |view| {
@@ -13169,7 +13194,7 @@ impl Render for RootView {
                 ))
             })
             .child(self.render_workspace_editor(window, cx))
-            .child(self.render_sidebar_context(window, cx))
+            .child(self.render_sidebar_context(cx))
             .child(self.render_confirm(cx))
             .children(self.render_guest_dialog(theme, cx))
             .child(self.render_fork_dialog(cx))
@@ -13183,6 +13208,7 @@ impl Render for RootView {
             .children(self.render_fanout_comparison(cx))
             .children(self.render_provider_switch_dialog(cx))
             .child(self.render_rollback_dialog(cx))
+            .children(self.render_app_control(theme, cx))
             .when(self.palette.open, |parent| {
                 self.palette.queue_send_action = Some(self.conversation_queue_action(cx));
                 parent.child(self.render_palette_layer(window, cx))
@@ -13193,7 +13219,7 @@ impl Render for RootView {
             .children(self.render_context_menu(cx))
             .children(self.render_image_lightbox(window, cx))
             .children(self.render_annotation(window, cx));
-        ui_diagnostics::TimedElement(body.into_any_element())
+        ui_diagnostics::TimedElement(self.wrap_app_control(body.into_any_element(), theme, window, cx))
     }
 }
 
@@ -13644,6 +13670,9 @@ fn open_window(cx: &mut App, startup: StartupData, monitor: Arc<ui_diagnostics::
                 root.start_hermes(startup.hermes, cx);
                 root.apply_plugins(&home, startup.plugins, startup.plugin_config);
                 cx.on_app_quit(|root, cx| {
+                    if let Some(controller) = root.app_control.controller.take() {
+                        controller.shutdown();
+                    }
                     let drafts = root.flush_conversation_drafts(cx);
                     root.settings.shutdown_serve();
                     let webview = root.plugins.webview.borrow_mut().shutdown(cx);
@@ -13686,6 +13715,7 @@ fn open_window(cx: &mut App, startup: StartupData, monitor: Arc<ui_diagnostics::
                 });
                 root.sidebar.start_background_saves();
                 root.start_desktop_services(startup.live, cx);
+                root.app_control.controller = Some(hisyocode_core::app_control::register_desktop(&home));
                 if let Some(supervisor) = root.live.supervisor_handle() {
                     root.settings.restore_connection(supervisor.handle());
                     root.start_resource_sampler(supervisor, cx);
@@ -13714,6 +13744,9 @@ fn observe_main_window_close(window: &mut Window, cx: &mut Context<RootView>) {
             root.flush_file_drafts();
             let hold = root.hold_for_work();
             if !hold {
+                if let Some(controller) = root.app_control.controller.take() {
+                    controller.shutdown();
+                }
                 root.sync_file_preview_image(false, window, cx);
             }
             hold
@@ -13743,6 +13776,7 @@ fn start_refresh_tick(window: &mut Window, cx: &mut Context<RootView>) {
                     return;
                 }
                 root.flush_file_drafts();
+                root.refresh_app_control_ui(cx);
                 root.refresh_resources(cx);
                 root.sync_keep_awake();
                 root.drive_ops(cx);

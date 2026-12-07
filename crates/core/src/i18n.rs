@@ -1292,6 +1292,50 @@ pub fn ui_label(lang: UiLanguage, ja: &'static str) -> &'static str {
         "キューに戻す" => "Use queue",
         "割り込み送信にする" => "Interrupt and send",
         "Claude の自動圧縮" => "Claude automatic compaction",
+        _ => app_control_label(ja),
+    }
+}
+
+fn app_control_label(ja: &str) -> &str {
+    match ja {
+        "アプリ操作" => "App control",
+        "アプリ操作を管理" => "Manage app control",
+        "操作を引き取る" => "Take over app control",
+        "AI 操作を再開" => "Resume AI app control",
+        "操作を引き取っています" => "You have control",
+        "AI 操作を中断しました" => "AI app control was interrupted",
+        "このアプリの操作は許可されていません" => "This app is not approved for AI control",
+        "このウィンドウは保護されています" => "This window is protected",
+        "操作の入力を確認してください" => "Check the action arguments",
+        "座標がウィンドウの外にあります" => "The coordinates are outside the window",
+        "この環境ではアプリを操作できません" => "App control is unavailable in this environment",
+        "デスクトップ版でアプリ操作を開いてください" => "Open App Control in the desktop app",
+        "アプリを操作できませんでした" => "Could not control the app",
+        "対象のウィンドウを手前に出してください" => "Bring the target window to the front",
+        "アプリ操作の設定を保存できませんでした" => "Could not save app control settings",
+        "操作画像を保存できませんでした" => "Could not save the app control screenshot",
+        "クリック" => "Click",
+        "右クリック" => "Right-click",
+        "ダブルクリック" => "Double-click",
+        "文字入力" => "Type text",
+        "キー送信" => "Send key",
+        "スクロール" => "Scroll",
+        "画面の確認" => "Observe window",
+        "AI がアプリを操作しています" => "AI is controlling an app",
+        "アプリ操作を許可しています" => "AI app control is allowed",
+        "アプリの操作許可" => "App permissions",
+        "操作を許可できるアプリはありません" => "No apps available to approve",
+        "許可を取り消す" => "Revoke permission",
+        "操作を許可" => "Allow control",
+        "操作履歴" => "Activity history",
+        "操作履歴を消す" => "Clear activity history",
+        "操作履歴はありません" => "No app activity yet",
+        "操作が完了しました" => "Action completed",
+        "画像を閉じる" => "Close screenshot",
+        "操作画像を見る" => "View screenshot",
+        "アプリ一覧を更新" => "Refresh app list",
+        "権限がありません" => "Permission denied",
+        "引数を確認" => "Check the arguments",
         _ => ja,
     }
 }
@@ -1598,7 +1642,7 @@ pub fn format_error(lang: UiLanguage, message: &str) -> String {
         "HTTP または HTTPS の URL を入力してください" => ui_label(lang, "HTTP または HTTPS の URL を入力してください"),
         "アプリ内でプレビューを開けませんでした" => ui_label(lang, "アプリ内でプレビューを開けませんでした"),
         "設定の「プロジェクト」でこのフォルダを許可して" => ui_label(lang, "設定の「プロジェクト」でこのフォルダを許可して"),
-        _ => summary,
+        _ => app_control_label(summary),
     }};
     if let Some(port) = summary.strip_prefix("ポート ").and_then(|s| s.strip_suffix(" は使用中です")) {
         return format!("{prefix}Port {port} is already in use{details}");

@@ -29,6 +29,8 @@ pub fn default_bindings() -> &'static [Binding] {
         Binding { keys: "cmd-k", command: "palette.open" },
         Binding { keys: "ctrl-alt-i", command: "composer.attachWindow" },
         Binding { keys: "cmd-alt-i", command: "composer.attachWindow" },
+        Binding { keys: "ctrl-alt-shift-i", command: "appControl.takeOver" },
+        Binding { keys: "cmd-alt-shift-i", command: "appControl.takeOver" },
         Binding { keys: "escape", command: "palette.close" },
         Binding { keys: "ctrl-enter", command: "composer.send" },
         Binding { keys: "cmd-enter", command: "composer.send" },

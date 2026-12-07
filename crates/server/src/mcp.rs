@@ -9,6 +9,7 @@ use hisyocode_core::{
         location::Location, AgentEvent, ApprovalDecision, ApprovalKind, ApprovalRequest,
         ProviderId, SessionStatus, StartParams, Supervisor, ThreadId, ThreadInfo, TurnOutcome,
     },
+    app_control::{self, Action},
     event_replay::{self, ThreadMeta},
     session::{PermissionMode, Session},
     threads::ThreadKey,
@@ -34,7 +35,7 @@ struct Tool {
     scope: Scope,
 }
 
-const TOOLS: [Tool; 13] = [
+const TOOLS: [Tool; 16] = [
     Tool {
         name: "workspace_list",
         description: "ワークスペースと実行場所を一覧する。",
@@ -100,13 +101,100 @@ const TOOLS: [Tool; 13] = [
         description: "プロバイダー、実行場所、モデル、思考量を確認する。",
         scope: Scope::Read,
     },
+    Tool {
+        name: "app_windows",
+        description: "List user-approved apps and their windows on this desktop, including ID, PID and bounds.",
+        scope: Scope::Read,
+    },
+    Tool {
+        name: "app_observe",
+        description: "Read a screenshot and available accessibility text from a user-approved window.",
+        scope: Scope::Read,
+    },
+    Tool {
+        name: "app_act",
+        description: "Click, type, send a key, or scroll in a user-approved foreground window. Coordinates are relative to the window bounds. Scale screenshot pixels to these bounds before using them.",
+        scope: Scope::Full,
+    },
 ];
+
+fn app_tool(name: &str) -> bool {
+    matches!(name, "app_windows" | "app_observe" | "app_act")
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AppWindow {
+    id: u64,
+    pid: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AppAct {
+    id: u64,
+    pid: u32,
+    action: Action,
+    #[serde(default = "observe_by_default")]
+    observe_after: bool,
+}
+
+fn observe_by_default() -> bool { true }
+
+fn call_app(
+    home: &Path, name: &str, args: Value, active: &dyn Fn() -> bool,
+) -> Result<(Value, Option<Vec<u8>>), String> {
+    let lang = hisyocode_core::ui_prefs::load(home).language;
+    let localized = |error| hisyocode_core::i18n::ui_label(lang, error).to_owned();
+    let control = app_control::desktop(home).ok_or_else(|| localized(app_control::NOT_READY))?;
+    if name == "app_windows" {
+        let (apps, windows) = control.windows(active).map_err(localized)?;
+        return Ok((json!({"apps":apps.into_iter().map(|(id, name)| json!({"id":id, "name":name, "allowed":true})).collect::<Vec<_>>(),
+            "windows":windows}), None));
+    }
+    let result = if name == "app_observe" {
+        let AppWindow { id, pid } = parse(args)?;
+        control.run(id, pid, None, false, active).map_err(localized)?
+    } else {
+        let AppAct { id, pid, action, observe_after } = parse(args)?;
+        control.run(id, pid, Some(&action), observe_after, active).map_err(localized)?
+    };
+    let mut value = json!({"operation":result.entry, "text":result.text, "bounds":result.bounds, "observation_error":result.entry.observation_error});
+    if result.png.is_some() {
+        value["screenshot_mime_type"] = json!("image/png");
+    }
+    Ok((value, result.png))
+}
 
 fn schema(name: &str) -> Value {
     let thread = json!({"type":"string", "description":"thread_list / thread_launch の thread_id"});
     let limit = json!({"type":"integer","minimum":1,"maximum":200});
     let from = json!({"type":"string","description":"送り主の名前。受け手に依頼の送り主として伝わる"});
     let (properties, required) = match name {
+        "app_observe" => (json!({
+            "id":{"type":"integer","minimum":1}, "pid":{"type":"integer","minimum":1}
+        }), &["id", "pid"][..]),
+        "app_act" => {
+            let coord = json!({"type":"integer","minimum":0});
+            let delta = json!({"type":"integer","minimum":-20,"maximum":20});
+            let variant = |kind, fields: Value, required: &[&str]| {
+                let mut properties = fields.as_object().cloned().unwrap();
+                properties.insert("type".into(), json!({"const":kind}));
+                let required = std::iter::once("type").chain(required.iter().copied()).collect::<Vec<_>>();
+                json!({"type":"object", "properties":properties, "required":required, "additionalProperties":false})
+            };
+            (json!({
+                "id":{"type":"integer","minimum":1}, "pid":{"type":"integer","minimum":1},
+                "observe_after":{"type":"boolean","default":true},
+                "action":{"type":"object","oneOf":[
+                    variant("click", json!({"x":coord,"y":coord,"button":{"enum":["left","right","double"]}}), &["x","y","button"]),
+                    variant("text", json!({"text":{"type":"string","minLength":1,"maxLength":4096,
+                        "description":"Up to 4096 UTF-8 bytes. Control characters are rejected."}}), &["text"]),
+                    variant("key", json!({"key":{"type":"string","description":"Enter, Tab, Escape, Backspace, Delete, Space, Left, Right, Up, Down, Home, End, PageUp, PageDown, or Ctrl + A, C, V, X, Z, Y, F, S. Cmd is also available on macOS."}}), &["key"]),
+                    variant("scroll", json!({"x":coord,"y":coord,"dx":delta,"dy":delta}), &["x","y","dx","dy"])
+                ]}
+            }), &["id", "pid", "action"][..])
+        }
         "thread_list" => (
             json!({
                 "workspace": {"type":"integer","minimum":1},
@@ -270,7 +358,7 @@ pub(crate) fn rpc(
         }),
         "ping" if !modern => json!({}),
         "tools/list" => {
-            json!({"tools":TOOLS.iter().filter(|tool| scope >= tool.scope).map(|tool| json!({
+            json!({"tools":TOOLS.iter().filter(|tool| scope >= tool.scope && (!app_tool(tool.name) || app_control::desktop(home).is_some())).map(|tool| json!({
             "name":format!("hisyocode_{}",tool.name), "description":tool.description, "inputSchema":schema(tool.name),
             "annotations":{"readOnlyHint":tool.scope == Scope::Read}
         })).collect::<Vec<_>>()})
@@ -284,7 +372,9 @@ pub(crate) fn rpc(
                 return Some((200, rpc_error(id, -32602, "Unknown tool")));
             };
             if modern && scope < tool.scope {
-                let mut error = rpc_error(id, -32000, "権限がありません");
+                let lang = hisyocode_core::ui_prefs::load(home).language;
+                let message = if app_tool(tool.name) { hisyocode_core::i18n::ui_label(lang, "権限がありません") } else { "権限がありません" };
+                let mut error = rpc_error(id, -32000, message);
                 error["error"]["data"] = json!({"requiredScope":tool.scope.as_str()});
                 return Some((403, error));
             }
@@ -293,10 +383,16 @@ pub(crate) fn rpc(
                 .cloned()
                 .unwrap_or_else(|| json!({}));
             let started = Instant::now();
+            let mut screenshot = None;
             let output = if scope < tool.scope || !active() {
                 Err("権限がありません".into())
             } else if !args.is_object() {
                 Err("引数を確認".into())
+            } else if app_tool(tool.name) {
+                call_app(home, tool.name, args, &active).map(|(value, png)| {
+                    screenshot = png;
+                    value
+                })
             } else if matches!(tool.name, "settings_list" | "settings_set") {
                 crate::mcp_settings::call(home, tool.name, scope, args, active, settings)
             } else if let Some(supervisor) = supervisor {
@@ -315,9 +411,22 @@ pub(crate) fn rpc(
             );
             match output {
                 Ok(value) => {
-                    json!({"content":[{"type":"text","text":value.to_string()}],"structuredContent":value,"isError":false})
+                    let mut content = vec![json!({"type":"text","text":value.to_string()})];
+                    if let Some(png) = screenshot {
+                        use base64::Engine as _;
+                        content.push(json!({"type":"image","mimeType":"image/png","data":base64::engine::general_purpose::STANDARD.encode(png)}));
+                    }
+                    json!({"content":content,"structuredContent":value,"isError":false})
                 }
-                Err(error) => json!({"content":[{"type":"text","text":error}],"isError":true}),
+                Err(error) => {
+                    let error = if app_tool(tool.name) {
+                        let lang = hisyocode_core::ui_prefs::load(home).language;
+                        hisyocode_core::i18n::format_error(lang, &error)
+                    } else {
+                        error
+                    };
+                    json!({"content":[{"type":"text","text":error}],"isError":true})
+                },
             }
         }
         _ => {

@@ -1829,6 +1829,14 @@ pub(crate) fn element(root: &mut RootView, viewport_width: f32, cx: &mut Context
                     })),
             );
         }
+        if root.app_control.controller.is_some() {
+            nav = nav.child(nav_item("settings-nav-app-control".into(), label(crate::root::app_control_ui::OPEN_LABEL), false, theme)
+                .debug_selector(|| "settings-nav-app-control".into())
+                .on_click(cx.listener(|root, _: &gpui::ClickEvent, _, cx| {
+                    root.last_error = root.app_control_command(crate::root::app_control_ui::MANAGE).err();
+                    cx.notify();
+                })));
+        }
     } else {
         let results: Vec<_> = matches(root).collect();
         nav = nav.children(results.into_iter().enumerate().map(|(index, (page, row))| {

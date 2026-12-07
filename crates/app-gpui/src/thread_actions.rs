@@ -6,7 +6,7 @@ use std::{cell::Cell, rc::Rc};
 
 use gpui::prelude::*;
 use gpui::{
-    AvailableSpace, Bounds, ClickEvent, Context, Pixels, Point, Window, canvas, div, point, px, rgb, size,
+    AvailableSpace, Bounds, ClickEvent, Context, Pixels, Point, canvas, div, point, px, rgb, size,
 };
 use hisyocode_core::agent::{Capabilities, ProviderId, StartParams, ThreadId};
 use hisyocode_core::agent::location::Location;
@@ -422,7 +422,7 @@ impl RootView {
         items
     }
 
-    pub(super) fn render_sidebar_context(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn render_sidebar_context(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::current();
         div().when_some(self.sidebar_context.as_ref(), |layer, (target, position)| {
             layer.absolute().inset_0()
@@ -436,18 +436,13 @@ impl RootView {
                         cx.notify();
                     })))
                 .child(match target {
-                    SidebarContext::Thread(key) => {
-                        let viewport = window.viewport_size();
-                        let items = self.sidebar_thread_menu_items(key);
-                        let groups = usize::from(!items.copy.is_empty()) + usize::from(!items.pr.is_empty())
-                            + usize::from(!items.other.is_empty());
-                        let height = crate::theme::CONTROL_H.to_pixels(window.rem_size()) * (items.primary.len() + groups) as f32 + crate::theme::SP_5;
-                        let left = position.x.min(viewport.width - MENU_WIDTH - px(4.)).max(px(4.));
-                        div().absolute()
-                            .left(left)
-                            .top(position.y.min(viewport.height - height).max(px(4.)))
-                            .child(self.thread_menu(key, items, theme, cx))
-                    }
+                    SidebarContext::Thread(key) => div().absolute().child(
+                        gpui::anchored().position(*position)
+                            .snap_to_window_with_margin(px(4.))
+                            .child(div().id("sidebar-thread-menu")
+                                .debug_selector(|| "sidebar-thread-menu".into())
+                                .child(self.thread_menu(key, self.sidebar_thread_menu_items(key), theme, cx))),
+                    ),
                     SidebarContext::Unread { keys, web, workspace, group } => div().absolute().child(
                         gpui::anchored().position(*position)
                             .snap_to_window_with_margin(crate::theme::SP_2)
