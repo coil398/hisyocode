@@ -369,6 +369,7 @@ pub(crate) enum InputField {
     HermesHost,
     HermesProfile,
     PluginSettingsUrl,
+    BundleSource,
     NativePlugin(&'static str, &'static str),
     CustomPluginName,
     CustomPluginUrl,
@@ -1828,6 +1829,7 @@ impl RootView {
             InputField::HermesHost => &self.hermes.host,
             InputField::HermesProfile => &self.hermes.profile,
             InputField::PluginSettingsUrl => self.plugins.editing_url_text(),
+            InputField::BundleSource => &self.settings.bundles.text,
             InputField::NativePlugin(id, key) => super::plugin_host::native_plugin(id)
                 .map_or("", |plugin| plugin.field_text(self, key)),
             InputField::CustomPluginName => &self.plugins.custom_name,
@@ -2200,6 +2202,7 @@ impl RootView {
                     plugin.set_field_text(self, key, text);
                 }
             }
+            InputField::BundleSource => self.settings.bundles.text = text,
             InputField::CustomPluginName => self.plugins.custom_name = text,
             InputField::CustomPluginUrl => self.plugins.custom_url = text,
             InputField::PluginPageUrl => self.plugins.page_url_draft = text,
@@ -2296,7 +2299,7 @@ impl RootView {
         input.plan_scroll.set_offset(Point::default());
     }
 
-    pub(super) fn focus_plugin_settings_input(&mut self, field: InputField, filter: Option<&str>) {
+    pub(crate) fn focus_plugin_settings_input(&mut self, field: InputField, filter: Option<&str>) {
         self.focus = Focus::Settings;
         self.settings.search_focused = false;
         self.settings.focused_filter = None;
@@ -2398,6 +2401,7 @@ impl RootView {
                 self.plugins.settings_editing = None;
             }
             InputField::PluginSettingsUrl
+            | InputField::BundleSource
             | InputField::NativePlugin(..)
             | InputField::CustomPluginName
             | InputField::CustomPluginUrl => self.focus_plugin_settings_input(field, filter),

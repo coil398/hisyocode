@@ -389,13 +389,24 @@ impl RootView {
             firings
         });
         let (stats, unmatched) = attribute_firings(rows, provider, firings);
+        let lang = self.fill.prefs.language;
         let mut body = panel_scroll("session-hooks").pt_2().gap_2();
+        let mut actions = div().flex().flex_wrap().gap_1().child(
+            ui::button_shell("hook-open-bundles", ui::ButtonVariant::Ghost, false, true, theme)
+                .child(hisyocode_core::i18n::ui_label(lang, "スキルとフックをまとめて入れる"))
+                .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
+                    root.activate_from_button(crate::bundle_settings::COMMAND, window, cx);
+                })),
+        );
         if self.provider_config_query().is_some() {
             if self.provider_config_hook_provider().is_some_and(|provider| provider != Provider::Antigravity) {
-                body = body.child(crate::root::command_button(cx, "hooks.edit", self.label("フックを編集"), theme));
+                actions = actions.child(crate::root::command_button(cx, "hooks.edit", self.label("フックを編集"), theme));
+                body = body.child(actions);
             } else {
-                body = body.child(super::panel_message(self.label("この AI のフックは画面から編集できません"), theme));
+                body = body.child(actions).child(super::panel_message(self.label("この AI のフックは画面から編集できません"), theme));
             }
+        } else {
+            body = body.child(actions);
         }
         if panel.error {
             body = body.child(super::panel_message("フックを読めません", theme));

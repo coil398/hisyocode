@@ -131,6 +131,7 @@ pub struct Settings {
     pub open: bool,
     pub(crate) data_generation: u64,
     pub(crate) mcp: crate::mcp_settings::McpSettings,
+    pub(crate) bundles: crate::bundle_settings::State,
     pub(crate) agent_mcp: crate::agent_mcp_settings::State,
     page: Page,
     pub(crate) return_focus: Focus,
@@ -253,6 +254,7 @@ impl Settings {
             data_generation: 0,
             mcp: crate::mcp_settings::McpSettings::new(),
             agent_mcp: Default::default(),
+            bundles: Default::default(),
             page: Page::General,
             return_focus: Focus::Composer,
             focus_nav: false,
@@ -1583,7 +1585,7 @@ impl Settings {
         }
     }
 
-    fn jump(&mut self, page: Page, id: &'static str) {
+    pub(crate) fn jump(&mut self, page: Page, id: &'static str) {
         self.select_page(page);
         if page == Page::Connection && connection_detail(id) {
             self.connection_details = true;
@@ -2268,6 +2270,7 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
     let Row(id, label, description) = Row(row.0, row.label(lang), row.description(lang));
     let row = Row(id, label, description);
     if id == "resources" { return root.resource_page(theme, cx).into_any_element(); }
+    if id == crate::bundle_settings::ROW { return crate::bundle_settings::element(root, theme, cx).into_any_element(); }
     if id == "agent-mcp" { return crate::agent_mcp_settings::element(root, theme, cx).into_any_element(); }
     if id == "mcp" { return crate::mcp_settings::element(root, theme, cx).into_any_element(); }
     if id == "plugins-visibility" { return root.render_plugins_visibility_settings(row, theme, cx); }
@@ -5119,7 +5122,7 @@ mod tests {
             (Page::Mcp, &["agent-mcp"]),
             (
                 Page::Plugins,
-                &["plugins-visibility", "plugins-position", "plugins-custom"],
+                &["plugins-visibility", "plugins-position", "plugins-custom", crate::bundle_settings::ROW],
             ),
             (Page::Connection, &[
                 "listen-scope", "connection-autostart", "connection-details", "server", "listen-address",

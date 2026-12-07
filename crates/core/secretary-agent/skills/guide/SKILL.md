@@ -5,7 +5,7 @@ description: hisyocode の操作と接続を案内する。
 
 [使い方](docs/usage.md) · `hisyocode help`
 
-- MCP 追加・ログインは「AI が使う MCP」。外部 MCP は「外部アプリ連携」（確認 `hisyocode_settings_list`、変更 `hisyocode_settings_set`）。
+- MCP 追加は「AI が使う MCP」、一括導入は「スキルとフックをまとめて入れる」。外部 MCP は「外部アプリ連携」（`hisyocode_settings_list`/`set`）。
 - 左の＋か引用で「新しいスレッド」。「端末の会話を探して続ける」で取込。
 - 右クリックで横並び・別窓。各窓で送信・承認。
 - サイドセッションは Ctrl+J（Mac: Cmd+J）。別AI相談・添付・最大化。

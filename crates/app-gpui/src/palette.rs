@@ -342,6 +342,7 @@ pub fn commands() -> &'static [(&'static str, &'static str)] {
         ("settings.colorTheme.antigravity", "カラーセット: Antigravity"),
         ("settings.colorTheme.grok", "カラーセット: Grok"),
         ("plugins.openSettings", "プラグイン設定"),
+        (crate::bundle_settings::COMMAND, "スキルとフックをまとめて入れる"),
         ("plugins.toggleVisible", "プラグインの表示を切り替え"),
         ("plugins.toggleCollapsed", "プラグインを折りたたむ・開く"),
         ("plugins.position.toggle", "プラグインの位置を上・下で切り替え"),

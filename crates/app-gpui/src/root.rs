@@ -1844,6 +1844,9 @@ impl RootView {
     }
 
     fn handle_settings_key(&mut self, key: &str) -> Result<(), String> {
+        if matches!(key, "up" | "down") && self.input_target() == Some(InputField::BundleSource) {
+            return Ok(());
+        }
         if let Some(result) = self.handle_plugin_settings_key(key) {
             return result;
         }
@@ -12436,6 +12439,7 @@ impl Render for RootView {
         self.drive_app_update(cx);
         self.drive_terminal_history(cx);
         crate::agent_mcp_settings::sync(self, cx);
+        crate::bundle_settings::sync(self, cx);
         if self.settings.open && matches!(self.settings.page(), crate::settings::Page::Sharing | crate::settings::Page::Connection) {
             crate::mcp_settings::check_tailnet(self, cx);
         }
@@ -12805,6 +12809,13 @@ impl Render for RootView {
                         }
                         cx.stop_propagation();
                         cx.notify();
+                        return;
+                    }
+                    if key == "enter" && this.input_target() == Some(InputField::BundleSource) {
+                        if !event.is_held {
+                            crate::bundle_settings::start_preview(this, cx);
+                        }
+                        cx.stop_propagation();
                         return;
                     }
                     if tool_focused && this.settings.scroll_key(&key) {

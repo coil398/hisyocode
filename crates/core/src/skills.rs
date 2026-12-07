@@ -697,7 +697,7 @@ fn parse_frontmatter(raw: &str) -> Front {
     }
 }
 
-fn set_frontmatter_enabled(raw: &str, enabled: bool) -> String {
+pub(crate) fn set_frontmatter_enabled(raw: &str, enabled: bool) -> String {
     let flag = if enabled { "true" } else { "false" };
     if raw.starts_with("---") {
         if let Some(end) = raw[3..].find("\n---") {
@@ -722,6 +722,28 @@ fn set_frontmatter_enabled(raw: &str, enabled: bool) -> String {
         }
     }
     format!("---\nenabled: {flag}\n---\n{raw}")
+}
+
+pub(crate) fn bundle_details(raw: &str) -> (String, bool) {
+    if let Some((opening, rest)) = raw.split_once('\n') {
+        if opening.trim_end() == "---" {
+            let mut offset = 0;
+            for line in rest.split_inclusive('\n') {
+                if line.trim_end() == "---" {
+                    let metadata = &rest[..offset];
+                    let hooks = yaml_rust2::YamlLoader::load_from_str(metadata)
+                        .is_ok_and(|docs| docs.iter().any(|doc| {
+                            doc.as_hash().is_some_and(|map| {
+                                map.contains_key(&yaml_rust2::Yaml::String("hooks".into()))
+                            })
+                        }));
+                    return (format!("---\n{metadata}---"), hooks);
+                }
+                offset += line.len();
+            }
+        }
+    }
+    (first_line(raw), false)
 }
 
 fn first_line(s: &str) -> String {

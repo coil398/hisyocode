@@ -792,6 +792,12 @@ impl RootView {
 
     pub(super) fn dispatch_plugin_command(&mut self, command: &str) -> Option<Result<(), String>> {
         match command {
+            crate::bundle_settings::COMMAND => {
+                self.open_settings();
+                self.settings.jump(Page::Plugins, crate::bundle_settings::ROW);
+                self.remember_settings_page();
+                Some(Ok(()))
+            }
             "plugins.openSettings" => {
                 self.open_settings();
                 self.settings.select_page(Page::Plugins);

@@ -217,6 +217,10 @@ impl Page {
                     "Web プラグイン",
                     &[Row("plugins-custom", "カスタム Web プラグイン", "")],
                 ),
+                Group::Settings(
+                    "スキルとフックをまとめて入れる",
+                    &[Row("ai-bundles", "スキルとフックをまとめて入れる", "")],
+                ),
             ],
             Self::Keys => &[Group::Settings(
                 "",

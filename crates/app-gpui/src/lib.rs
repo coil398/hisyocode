@@ -28,6 +28,7 @@ pub mod root;
 pub mod session_list;
 pub mod settings;
 mod agent_mcp_settings;
+mod bundle_settings;
 mod mcp_settings;
 pub mod sidebar;
 mod motion_preference;
