@@ -624,16 +624,7 @@ impl Reader {
                 }
                 layers.push((user, Scope::User));
                 if let Some(cwd) = cwd {
-                    let markers = user_config.project_root_markers.as_deref();
-                    let root = cwd
-                        .ancestors()
-                        .find(|path| match markers {
-                            Some(markers) => {
-                                markers.iter().any(|marker| path.join(marker).exists())
-                            }
-                            None => path.join(".git").exists(),
-                        })
-                        .unwrap_or(cwd);
+                    let root = codex_project_root(cwd, user_config.project_root_markers.as_deref());
                     let trusted = cwd.ancestors().find_map(|path| {
                         user_config.projects.iter().find_map(|(project, settings)| {
                             same_location_path(path, project)
@@ -724,7 +715,7 @@ impl Reader {
             }
             Provider::Cursor => {
                 for (path, scope) in std::iter::once((home.join(".cursor/hooks.json"), Scope::User))
-                    .chain(cwd.map(|path| (path.join(".cursor/hooks.json"), Scope::Project)))
+                    .chain(cwd.into_iter().flat_map(cursor_hook_folders).map(|path| (path.join(".cursor/hooks.json"), Scope::Project)))
                 {
                     collect(
                         &self.config(&path).hooks,
@@ -771,12 +762,12 @@ impl Reader {
                 } else if path.ends_with(".gemini/config/hooks.json")
                     || path.ends_with(".agents/hooks.json")
                 {
-                    serde_json::from_str(&content).ok().map(|hooks| Config {
+                    crate::hook_edit::parse_jsonc(&content).map(|hooks| Config {
                         hooks,
                         ..Config::default()
                     })
                 } else {
-                    serde_json::from_str(&content).ok()
+                    crate::hook_edit::parse_jsonc(&content)
                 };
                 parsed.unwrap_or_else(|| {
                     config_error(path, "parse", "invalid config");
@@ -851,6 +842,27 @@ pub(crate) fn wsl_link_target(path: &Path) -> Option<PathBuf> {
     }
 }
 
+pub(crate) fn project_hook_root(cwd: &Path) -> &Path {
+    codex_project_root(cwd, None)
+}
+
+fn codex_project_root<'a>(cwd: &'a Path, markers: Option<&[String]>) -> &'a Path {
+    cwd.ancestors().find(|path| match markers {
+        Some(markers) => markers.iter().any(|marker| path.join(marker).exists()),
+        None => path.join(".git").exists(),
+    }).unwrap_or(cwd)
+}
+
+pub(crate) fn codex_hook_root<'a>(cwd: &'a Path, user_hooks: &Path) -> &'a Path {
+    let config = Reader::default().config(&user_hooks.with_file_name("config.toml"));
+    codex_project_root(cwd, config.project_root_markers.as_deref())
+}
+
+pub(crate) fn cursor_hook_folders(cwd: &Path) -> impl Iterator<Item = &Path> {
+    let root = project_hook_root(cwd);
+    std::iter::once(root).chain((cwd != root && cwd.join(".cursor/hooks.json").exists()).then_some(cwd))
+}
+
 fn config_error(path: &Path, stage: &str, error: &str) {
     crate::dlog::kv(
         "session_hooks.config_error",
@@ -915,6 +927,17 @@ pub(crate) fn installation_path(user: &Path, path: &str) -> Option<PathBuf> {
     Path::new(path).is_absolute().then(|| PathBuf::from(path))
 }
 
+pub(crate) fn codex_command_key(handler: &Value, native_windows: bool) -> &'static str {
+    if native_windows {
+        for key in ["commandWindows", "command_windows"] {
+            if handler[key].is_string() {
+                return key;
+            }
+        }
+    }
+    "command"
+}
+
 fn collect(
     events: &Value,
     source: &Path,
@@ -936,11 +959,15 @@ fn collect(
             for handler in handlers {
                 let kind = handler["type"].as_str().unwrap_or("command");
                 let action = match kind {
-                    "command" => native_windows
-                        .then(|| handler["command_windows"].as_str())
-                        .flatten()
-                        .or_else(|| handler["command"].as_str())
-                        .map(|command| {
+                    "command" => {
+                        let key = if provider == Provider::Codex {
+                            codex_command_key(handler, native_windows)
+                        } else if native_windows && handler["command_windows"].is_string() {
+                            "command_windows"
+                        } else {
+                            "command"
+                        };
+                        handler[key].as_str().map(|command| {
                             std::iter::once(command)
                                 .chain(
                                     handler["args"]
@@ -951,7 +978,8 @@ fn collect(
                                 )
                                 .collect::<Vec<_>>()
                                 .join(" ")
-                        }),
+                        })
+                    }
                     "http" => handler["url"].as_str().map(str::to_owned),
                     "prompt" | "agent" => handler["prompt"].as_str().map(str::to_owned),
                     "mcp_tool" => handler["tool"].as_str().map(|tool| {

@@ -361,6 +361,8 @@ use terminal_worker::{Backend as TerminalBackend, Started as TerminalStarted, Wo
 mod right_panel;
 #[path = "automation_ui.rs"]
 mod automation_ui;
+#[path = "provider_config.rs"]
+mod provider_config;
 #[path = "schedule_ui.rs"]
 mod schedule_ui;
 #[path = "fanout_ui.rs"]
@@ -889,6 +891,8 @@ pub struct RootView {
     pub last_probes: Option<String>,
     pub last_schedule: Option<String>,
     schedule_ui: schedule_ui::ScheduleUi,
+    provider_config: Option<provider_config::Dialog>,
+    provider_config_generation: u64,
     automation_ui: automation_ui::AutomationUi,
     pub last_prune: Option<u32>,
     pub last_service: Option<hisyocode_core::resident::Status>,
@@ -1354,6 +1358,8 @@ impl RootView {
             last_probes: None,
             last_schedule: None,
             schedule_ui: schedule_ui::ScheduleUi::default(),
+            provider_config: None,
+            provider_config_generation: 0,
             automation_ui: automation_ui::AutomationUi::default(),
             last_prune: None,
             last_service: None,
@@ -2513,6 +2519,8 @@ impl RootView {
             "worktree.openInclude" => self.open_worktree_include(),
             "worktree.openSetupError" => self.open_last_worktree_setup_failure(),
             "schedule.open" => self.open_schedule_dialog(),
+            "instructions.edit" => self.open_provider_config(false),
+            "hooks.edit" => self.open_provider_config(true),
             "automation.open" => self.open_automation(),
             "schedule.add" => self.add_schedule(),
             "schedule.remove" => self.remove_schedule(),
@@ -12522,6 +12530,7 @@ impl Render for RootView {
                             && view == views.right_panel.entity_id()))
             });
         }
+        self.load_provider_config(cx);
         let body = div()
             .id("hisyocode-root")
             .track_focus(&focus)
@@ -12572,6 +12581,7 @@ impl Render for RootView {
                     cx.notify();
                 }
                 let stroke = keystroke_label(&event.keystroke);
+                if this.provider_config.is_some() { return; }
                 if this.capture_conversation_shortcut(&stroke, window, cx) {
                     cx.stop_propagation();
                     return;
@@ -12645,6 +12655,23 @@ impl Render for RootView {
                         cx.stop_propagation();
                     }
                     this.notify_text_input(input, cx);
+                    return;
+                }
+                if this.provider_config.is_some() {
+                    let stroke = keystroke_label(&event.keystroke);
+                    if (!event.is_held || matches!(stroke.as_str(), "tab" | "shift-tab"))
+                        && this.provider_config_navigation(&stroke, cx)
+                    {
+                        this.ensure_focus(cx).focus(window);
+                    } else if this.on_text_edit_key(&stroke, window, cx) {
+                        this.notify_text_input(input, cx);
+                    } else if input.is_some() && event.keystroke.key_char.as_deref()
+                        .is_some_and(|text| !text.chars().any(char::is_control))
+                    {
+                        return;
+                    }
+                    cx.stop_propagation();
+                    cx.notify();
                     return;
                 }
                 if this.automation_open() && this.pending_confirm.is_none() {
@@ -13028,6 +13055,7 @@ impl Render for RootView {
             .children(self.render_work_split_editor(cx))
             .children(self.render_fanout_dialog(cx))
             .children(self.render_schedule_dialog(cx))
+            .children(self.render_provider_config(cx))
             .children(self.render_automation(cx))
             .children(self.render_fanout_comparison(cx))
             .children(self.render_provider_switch_dialog(cx))

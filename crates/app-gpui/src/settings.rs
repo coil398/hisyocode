@@ -3630,6 +3630,9 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
             }));
             div().into_any_element()
         }
+        "provider-config" => commands(lang, cx, &[
+            ("instructions.edit", "指示ファイルを編集"), ("hooks.edit", "フックを編集"),
+        ], theme).into_any_element(),
         "automation" => commands(lang, cx, &[("automation.open", "自動化を管理")], theme).into_any_element(),
         "schedule" => commands(lang, cx, &[("schedule.open", "定期実行を管理")], theme).into_any_element(),
         "issues" => {
@@ -5101,7 +5104,7 @@ mod tests {
                     "compact-threshold",
                 ],
             ),
-            (Page::Project, &["project.identity", "project-providers", "project-default-permission", "repository", "diff-comments", "project-actions", "worktree-include", "running-servers", "schedule", "automation", "issues", "settings.resetProject"]),
+            (Page::Project, &["project.identity", "project-providers", "project-default-permission", "repository", "diff-comments", "project-actions", "worktree-include", "running-servers", "schedule", "automation", "provider-config", "issues", "settings.resetProject"]),
             (Page::Keys, &["keys.list", "keys.reset"]),
             (
                 Page::Providers,

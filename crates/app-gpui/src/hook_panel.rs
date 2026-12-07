@@ -390,6 +390,13 @@ impl RootView {
         });
         let (stats, unmatched) = attribute_firings(rows, provider, firings);
         let mut body = panel_scroll("session-hooks").pt_2().gap_2();
+        if self.provider_config_query().is_some() {
+            if self.provider_config_hook_provider().is_some_and(|provider| provider != Provider::Antigravity) {
+                body = body.child(crate::root::command_button(cx, "hooks.edit", self.label("フックを編集"), theme));
+            } else {
+                body = body.child(super::panel_message(self.label("この AI のフックは画面から編集できません"), theme));
+            }
+        }
         if panel.error {
             body = body.child(super::panel_message("フックを読めません", theme));
         }

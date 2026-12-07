@@ -459,6 +459,8 @@ pub fn commands() -> &'static [(&'static str, &'static str)] {
         ("worktree.openSetupError", "worktree 準備の失敗を開く"),
         ("schedule.open", "定期実行を管理"),
         ("automation.open", "自動化を管理"),
+        ("instructions.edit", "指示ファイルを編集"),
+        ("hooks.edit", "フックを編集"),
         ("schedule.add", "予定を足す"),
         ("schedule.remove", "予定を消す"),
         ("project.setName", "プロジェクト名を編集"),

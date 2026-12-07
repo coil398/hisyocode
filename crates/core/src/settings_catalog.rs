@@ -293,6 +293,7 @@ impl Page {
                     Row("running-servers", "起動中のサーバー", ""),
                     Row("schedule", "定期実行", ""),
                     Row("automation", "自動化", ""),
+                    Row("provider-config", "指示とフック", ""),
                     Row("issues", "Issue", ""),
                     Row("settings.resetProject", "このフォルダの上書き設定を戻す", ""),
                 ],

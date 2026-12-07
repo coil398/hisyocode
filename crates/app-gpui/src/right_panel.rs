@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use std::sync::{Arc, Weak};
 
@@ -591,6 +591,52 @@ impl RootView {
         self.remotes.iter().find(|remote| remote.owns(source)).map(|remote| remote.agent())
     }
 
+    pub(super) fn provider_config_query(&self) -> Option<session_prompts::Query> {
+        if self.displaying_hermes() || self.panel_remote_thread().is_some()
+            || self.composer_remote().is_some() || self.terminal_remote() || self.displaying_web_plugin()
+        {
+            return None;
+        }
+        if let Some(session) = self.panel_session() {
+            return Some(session_prompts::Query {
+                provider: session_prompts::Query::provider(&session.agent)?,
+                location: self.live.session_location(session),
+                cwd: session.cwd.clone(),
+                thread: session.id.0.clone(),
+                native_id: None,
+            });
+        }
+        let cwd = self.current_workspace().map(|workspace| workspace.folder.as_str())
+            .unwrap_or_else(|| self.new_thread.cwd.trim());
+        Some(session_prompts::Query {
+            provider: session_prompts::Provider::for_id(self.composer_provider()?.as_str())?,
+            location: self.composer_location(),
+            cwd: (!cwd.is_empty()).then(|| PathBuf::from(cwd)),
+            thread: String::new(),
+            native_id: None,
+        })
+    }
+
+    pub(super) fn provider_config_hook_provider(&self) -> Option<session_hooks::Provider> {
+        if let Some(session) = self.panel_session() {
+            session_hooks::Provider::for_agent(&session.agent)
+        } else {
+            session_hooks::Provider::for_id(self.composer_provider()?.as_str())
+        }
+    }
+
+    pub(super) fn provider_config_filesystems(&self) -> session_hooks::Filesystems {
+        self.right_panel.filesystems.clone()
+    }
+
+    pub(super) fn refresh_provider_config_panels(&mut self, cx: &mut Context<Self>) {
+        self.right_panel.prompts.checked_at = None;
+        self.right_panel.hooks.source = None;
+        self.sync_session_prompts(cx);
+        self.sync_session_hooks(cx);
+        self.notify_right_panel(cx);
+    }
+
     fn hook_source(&self) -> Option<PanelSource<HookSource>> {
         if self.panel_tab() != Some(PanelTab::Hooks) || self.displaying_hermes() {
             return None;
@@ -816,10 +862,13 @@ impl RootView {
     }
 
     fn render_prompts_tab(&self, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
-        let empty = || ui::empty_message(None, theme).into_any_element();
         let mut body = panel_scroll("session-prompts").gap(theme::SP_1);
+        let editable = self.provider_config_query().is_some();
+        if editable {
+            body = body.child(crate::root::command_button(cx, "instructions.edit", self.label("指示ファイルを編集"), theme));
+        }
         let Some(thread) = self.panel_key() else {
-            return empty();
+            return body.into_any_element();
         };
         let state = &self.right_panel.prompts;
         if state.error {
@@ -831,10 +880,13 @@ impl RootView {
             body = body.child(prompt_heading("prompt-instructions", "指示ファイル", theme));
             for file in data.instructions.iter() {
                 let key = (thread.clone(), format!("prompt-file:{}", file.source));
+                let condition = session_prompts::application(Path::new(&file.source), &file.text);
                 body = body.child(prompt_row(
                     key, file.source.clone(), std::iter::once((None, file.text.as_ref())),
                     "prompt-file", self, theme, cx,
-                ));
+                )).when(!matches!(&condition, session_prompts::Application::Always), |body| {
+                    body.child(super::provider_config::application_label(self, condition))
+                });
             }
         }
         let mut turns: BTreeMap<_, _> = data.turns.iter().map(|turn| {
@@ -859,11 +911,11 @@ impl RootView {
             }
         }
         if turns.is_empty() && data.instructions.is_empty() && !state.error {
-            return if self.prompt_source().is_some() && state.checked_at.is_none() {
-                ui::empty_message(Some("読み込み中".into()), theme).into_any_element()
-            } else {
-                ui::empty_message(None, theme).into_any_element()
-            };
+            if self.prompt_source().is_some() && state.checked_at.is_none() {
+                body = body.child(ui::empty_message(Some(self.label("読み込み中").into()), theme));
+            } else if !editable {
+                body = body.child(ui::empty_message(None, theme));
+            }
         }
         if !turns.is_empty() {
             body = body.child(prompt_heading("prompt-turns", "ターンごとの追加プロンプト", theme));

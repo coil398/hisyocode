@@ -160,7 +160,17 @@ impl Reader {
             .clone()
             .unwrap_or_else(|| Arc::new(self.instructions(query.provider, &paths)));
         let turns = recorded.turns.clone();
-        let context_breakdown = recorded.context.breakdown(&instructions);
+        let global_rules = source_path(&paths.config.join("rules"));
+        let startup = instructions.iter().filter(|file| {
+            let path = Path::new(&file.source);
+            let condition = if query.provider == Provider::Claude && path.starts_with(&global_rules) {
+                rule_application(&file.text, false, true)
+            } else {
+                application(path, &file.text)
+            };
+            !matches!(condition, Application::Paths(_))
+        });
+        let context_breakdown = recorded.context.breakdown(startup);
         crate::dlog::kv(
             "session_prompts.read",
             &[
@@ -216,6 +226,9 @@ impl Reader {
                     }
                 }
                 discovered.add(&paths.config.join("CLAUDE.md"), 0, None);
+                for path in rule_files(&paths.config, "md", usize::MAX) {
+                    discovered.add(&path, 0, None);
+                }
                 if let Some(cwd) = &paths.cwd {
                     let chain = directory_chain(cwd, true);
                     let boundary = (!discovered.external_imports_approved(&chain))
@@ -223,6 +236,9 @@ impl Reader {
                     for dir in chain {
                         for name in ["CLAUDE.md", ".claude/CLAUDE.md", "CLAUDE.local.md"] {
                             discovered.add(&dir.join(name), 0, boundary.as_deref());
+                        }
+                        for path in rule_files(&dir.join(".claude"), "md", usize::MAX) {
+                            discovered.add(&path, 0, boundary.as_deref());
                         }
                     }
                 }
@@ -465,6 +481,245 @@ impl SessionPaths {
             managed,
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Application {
+    Always,
+    Paths(Vec<String>),
+    Description(String),
+    Manual,
+    Unknown,
+}
+
+pub fn application(path: &Path, text: &str) -> Application {
+    let cursor = path.extension().is_some_and(|ext| ext == "mdc");
+    let claude = path.components().any(|part| part.as_os_str() == ".claude")
+        && path.components().any(|part| part.as_os_str() == "rules");
+    rule_application(text, cursor, claude)
+}
+
+fn rule_application(text: &str, cursor: bool, claude: bool) -> Application {
+    use yaml_rust2::{Yaml, YamlLoader};
+    if !cursor && !claude {
+        return Application::Always;
+    }
+    let mut lines = text.trim_start_matches('\u{feff}').lines();
+    let yaml = if lines.next().is_some_and(|line| line.trim_end() == "---") {
+        let mut body = String::new();
+        loop {
+            match lines.next() {
+                Some(line) if line.trim_end() == "---" => break,
+                Some(line) => {
+                    body.push_str(line);
+                    body.push('\n');
+                }
+                None => return Application::Unknown,
+            }
+        }
+        let parsed = YamlLoader::load_from_str(&body).or_else(|error| {
+            if !cursor {
+                return Err(error);
+            }
+            let mut quoted = String::new();
+            for line in body.lines() {
+                let key = line.trim_start();
+                if let Some(pattern) = key.strip_prefix("globs:").map(str::trim_start)
+                    .filter(|value| value.starts_with('*'))
+                {
+                    let end = pattern.match_indices('#')
+                        .find(|(i, _)| pattern[..*i].ends_with(char::is_whitespace))
+                        .map(|(i, _)| i)
+                        .unwrap_or(pattern.len());
+                    let (value, comment) = pattern.split_at(end);
+                    let indent = &line[..line.len() - key.len()];
+                    quoted.push_str(&format!("{indent}globs: '{}' {comment}", value.trim_end().replace('\'', "''")));
+                } else {
+                    quoted.push_str(line);
+                }
+                quoted.push('\n');
+            }
+            YamlLoader::load_from_str(&quoted)
+        });
+        match parsed {
+            Ok(mut docs) => docs.pop().unwrap_or(Yaml::Null),
+            Err(_) => return Application::Unknown,
+        }
+    } else {
+        Yaml::Null
+    };
+    if cursor && yaml["alwaysApply"].as_bool() == Some(true) {
+        return Application::Always;
+    }
+    let patterns = &yaml[if cursor { "globs" } else { "paths" }];
+    let paths = match patterns {
+        Yaml::String(pattern) if !pattern.trim().is_empty() => vec![pattern.clone()],
+        Yaml::Array(patterns) => patterns.iter().filter_map(Yaml::as_str)
+            .filter(|pattern| !pattern.trim().is_empty()).map(str::to_owned).collect(),
+        _ => Vec::new(),
+    };
+    if !paths.is_empty() {
+        Application::Paths(paths)
+    } else if !cursor {
+        Application::Always
+    } else if let Some(description) = yaml["description"].as_str().filter(|text| !text.trim().is_empty()) {
+        Application::Description(description.to_owned())
+    } else {
+        Application::Manual
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct InstructionFolder {
+    pub folder: PathBuf,
+    pub global: bool,
+    pub files: Vec<crate::config_edit::Target>,
+    pub create: Vec<InstructionKind>,
+    anchor: PathBuf,
+    provider: Provider,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum InstructionKind {
+    Agents,
+    Claude,
+    ClaudeRule,
+    CursorRule,
+}
+
+impl InstructionKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Agents => "AGENTS.md",
+            Self::Claude => "CLAUDE.md",
+            Self::ClaudeRule => ".claude/rules/*.md",
+            Self::CursorRule => ".cursor/rules/*.mdc",
+        }
+    }
+
+    pub fn rule(self) -> bool {
+        matches!(self, Self::ClaudeRule | Self::CursorRule)
+    }
+
+    pub fn template(self) -> &'static str {
+        match self {
+            Self::Agents | Self::Claude => "# Instructions\n\n",
+            Self::ClaudeRule => "---\npaths: []\n---\n\n",
+            Self::CursorRule => "---\ndescription: \"\"\nglobs: \"\"\nalwaysApply: false\n---\n\n",
+        }
+    }
+}
+
+impl InstructionFolder {
+    pub fn application(&self, path: &Path, text: &str) -> Application {
+        if self.provider == Provider::Claude && self.global && path.starts_with(self.folder.join("rules")) {
+            rule_application(text, false, true)
+        } else {
+            application(path, text)
+        }
+    }
+
+    pub fn target(&self, kind: InstructionKind, name: &str) -> Result<crate::config_edit::Target, crate::config_edit::Error> {
+        let path = match kind {
+            InstructionKind::Agents | InstructionKind::Claude => self.folder.join(kind.label()),
+            InstructionKind::ClaudeRule | InstructionKind::CursorRule => {
+                if name.is_empty() || !name.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '-')) {
+                    return Err(crate::config_edit::Error::Format);
+                }
+                let (directory, extension) = match (kind, self.global) {
+                    (InstructionKind::ClaudeRule, false) => (".claude/rules", "md"),
+                    (InstructionKind::CursorRule, false) => (".cursor/rules", "mdc"),
+                    (InstructionKind::ClaudeRule, true) => ("rules", "md"),
+                    _ => return Err(crate::config_edit::Error::Boundary),
+                };
+                self.folder.join(directory).join(format!("{name}.{extension}"))
+            }
+        };
+        Ok(if self.global {
+            crate::config_edit::Target::global(&self.anchor, path)
+        } else {
+            crate::config_edit::Target::new(&self.anchor, path)
+        })
+    }
+}
+
+pub fn instruction_folders(query: &Query, filesystem: &Filesystem) -> Vec<InstructionFolder> {
+    let paths = SessionPaths::new(query, filesystem);
+    let mut folders = Vec::new();
+    let discovered = if query.provider == Provider::Codex {
+        Reader::default().instructions(query.provider, &paths)
+    } else {
+        Vec::new()
+    };
+    let mut add = |folder: &Path, anchor: &Path, global: bool, allow_create: bool| {
+        use InstructionKind::*;
+        let mut create = match (query.provider, global) {
+            (Provider::Claude, _) => vec![Claude, ClaudeRule],
+            (Provider::Cursor, false) => vec![Agents, Claude, CursorRule],
+            (Provider::Codex | Provider::OpenCode | Provider::Grok, _) |
+            (Provider::Devin | Provider::Antigravity, false) => vec![Agents],
+            _ => Vec::new(),
+        };
+        let names: &[&str] = match query.provider {
+            Provider::Claude if global => &["CLAUDE.md"],
+            Provider::Claude => &["CLAUDE.md", ".claude/CLAUDE.md", "CLAUDE.local.md"],
+            Provider::Codex => &["AGENTS.md", "AGENTS.override.md"],
+            Provider::Cursor => &["AGENTS.md", "CLAUDE.md", ".cursorrules"],
+            Provider::Antigravity => &["AGENTS.md", "GEMINI.md"],
+            _ => &["AGENTS.md"],
+        };
+        let mut candidates = names.iter().map(|name| folder.join(name)).collect::<Vec<_>>();
+        match (query.provider, global) {
+            (Provider::Claude, true) => candidates.extend(rule_files(folder, "md", usize::MAX)),
+            (Provider::Claude, false) => candidates.extend(rule_files(&folder.join(".claude"), "md", usize::MAX)),
+            (Provider::Cursor, true) => candidates.extend(rule_files(folder, "mdc", usize::MAX)),
+            (Provider::Cursor, false) => candidates.extend(rule_files(&folder.join(".cursor"), "mdc", usize::MAX)),
+            (Provider::Grok, true) => candidates.extend(rule_files(folder, "md", 1)),
+            (Provider::Grok, false) => candidates.extend(rule_files(&folder.join(".grok"), "md", 1)),
+            _ => {}
+        }
+        // Include configured fallback filenames when the scanner selected them.
+        if query.provider == Provider::Codex {
+            candidates.extend(discovered.iter().map(|entry| PathBuf::from(&entry.source))
+                .filter(|path| path.is_absolute() && path.parent() == Some(folder)));
+        }
+        candidates.sort();
+        candidates.dedup();
+        create.retain(|kind| allow_create && (kind.rule() || !candidates.iter()
+            .any(|path| path == &folder.join(kind.label()) && fs::symlink_metadata(path).is_ok())));
+
+        let files = candidates.into_iter()
+            .filter(|path| fs::symlink_metadata(path).is_ok())
+            .map(|path| {
+                if global {
+                    crate::config_edit::Target::global(anchor, path)
+                } else {
+                    crate::config_edit::Target::new(anchor, path)
+                }
+            })
+            .collect();
+        folders.push(InstructionFolder { folder: folder.to_owned(), anchor: anchor.to_owned(), global, files, create, provider: query.provider });
+    };
+    let global_anchor = if paths.config.starts_with(&paths.home) {
+        paths.home.as_path()
+    } else {
+        paths.config.ancestors().skip(1).find(|dir| dir.is_dir()).unwrap_or(&paths.home)
+    };
+    add(&paths.config, global_anchor, true, true);
+    if let Some(cwd) = &paths.cwd {
+        let project = cwd.ancestors().find(|dir| dir.join(".git").exists()).unwrap_or(cwd);
+        let chain = if query.provider == Provider::OpenCode && cwd.starts_with(&paths.home) {
+            cwd.ancestors().take_while(|dir| *dir != paths.home).collect()
+        } else {
+            directory_chain(cwd, query.provider == Provider::Claude)
+        };
+        for folder in chain {
+            let inside_project = folder.starts_with(project);
+            let anchor = if inside_project { project } else { folder };
+            add(folder, anchor, false, inside_project);
+        }
+    }
+    folders
 }
 
 #[derive(Default, Deserialize)]
@@ -843,14 +1098,14 @@ impl ContextTally {
         self.tool_results = 0;
     }
 
-    fn breakdown(&self, instructions: &[Instruction]) -> Option<ContextBreakdown> {
+    fn breakdown<'a>(&self, instructions: impl IntoIterator<Item = &'a Instruction>) -> Option<ContextBreakdown> {
         if let Some(reported) = &self.reported {
             return Some(reported.clone());
         }
         if self.records == 0 {
             return None;
         }
-        let startup: u64 = instructions.iter().map(|file| estimate_tokens(&file.text)).sum();
+        let startup: u64 = instructions.into_iter().map(|file| estimate_tokens(&file.text)).sum();
         let categories: Vec<_> = [
             ("instructions", "指示", startup + self.instructions + self.base_instructions
                 + self.prompt_snapshot + self.turn_instructions),
@@ -1925,6 +2180,34 @@ mod tests {
     }
 
     #[test]
+    fn path_scoped_rules_stay_visible_without_counting_as_startup_tokens() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let project = home.join("repo");
+        let always = "Project instructions";
+        let scoped = "---\npaths: ['src/**']\n---\nCheck tests before editing.";
+        write(home, "repo/CLAUDE.md", always);
+        write(home, "repo/.claude/rules/project.md", scoped);
+        write(home, ".claude/rules/user.md", scoped);
+        let thread = uuid::Uuid::new_v4().to_string();
+        write(home, &format!(".claude/projects/repo/{thread}.jsonl"),
+            r#"{"type":"user","message":{"content":"Hello"}}"#);
+        let fs = crate::session_hooks::Filesystems::default()
+            .resolve(home.to_owned(), &Location::Native).unwrap();
+        let query = Query {
+            provider: Provider::Claude, location: Location::Native, cwd: Some(project),
+            thread, native_id: None,
+        };
+        let prompts = Reader::default().read(home, &query, &fs);
+        assert_eq!(prompts.instructions.iter().filter(|file| file.text.as_ref() == scoped).count(), 2);
+        let breakdown = prompts.context_breakdown.unwrap();
+        assert_eq!(
+            category_tokens(&breakdown),
+            [("instructions", estimate_tokens(always)), ("messages", estimate_tokens("Hello"))],
+        );
+    }
+
+    #[test]
     fn no_context_breakdown_without_a_readable_transcript() {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path();
@@ -2371,5 +2654,72 @@ mod tests {
             std::os::unix::fs::symlink(root.join("credentials/unmarked.md"), &link).unwrap();
             assert!(reader.file(&link).is_none());
         }
+    }
+}
+
+#[cfg(test)]
+mod instruction_editor_tests {
+    use super::*;
+
+    #[test]
+    fn instruction_conditions_follow_provider_frontmatter() {
+        let claude = Path::new("/repo/.claude/rules/sub/checks.md");
+        let cursor = Path::new("/repo/.cursor/rules/checks.mdc");
+        assert_eq!(application(claude, "---\r\npaths:\r\n  - \"src/**/*.rs\"\r\n  - tests/**\r\n---\r\n"), Application::Paths(vec!["src/**/*.rs".into(), "tests/**".into()]));
+        assert_eq!(application(cursor, "---\nglobs: '*.{rs,toml}' # comment\nalwaysApply: false\n---\n"), Application::Paths(vec!["*.{rs,toml}".into()]));
+        assert_eq!(application(cursor, "---\nglobs: '**/*'\nalwaysApply: true\n---"), Application::Always);
+        assert_eq!(application(cursor, "---\ndescription: >-\n  Review API\n  changes\n---"), Application::Description("Review API changes".into()));
+        assert_eq!(application(cursor, "---\ndescription: ''\nalwaysApply: false\n---"), Application::Manual);
+        assert_eq!(application(claude, "# Always"), Application::Always);
+        assert_eq!(application(cursor, "---\nglobs: [\n---"), Application::Unknown);
+    }
+
+    #[test]
+    fn cursor_accepts_unquoted_globs_that_look_like_yaml_aliases() {
+        let path = Path::new("/repo/.cursor/rules/checks.mdc");
+        for globs in ["**/*.ts", "*.ts,*.tsx"] {
+            let text = format!("---\nglobs: {globs} # file patterns\nalwaysApply: false\n---\n");
+            assert_eq!(application(path, &text), Application::Paths(vec![globs.into()]));
+        }
+        assert_eq!(
+            application(path, "---\nglobs: **/*.ts\nalwaysApply: true\n---\n"),
+            Application::Always,
+        );
+    }
+
+    #[test]
+    fn discovers_parent_global_and_new_instruction_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let repo = home.join("repo");
+        let cwd = repo.join("child");
+        fs::create_dir_all(&cwd).unwrap();
+        fs::create_dir(repo.join(".git")).unwrap();
+        fs::create_dir(home.join(".claude")).unwrap();
+        fs::write(home.join(".claude/CLAUDE.md"), "# Global").unwrap();
+        fs::write(repo.join("CLAUDE.md"), "# Project").unwrap();
+        let filesystem = crate::session_hooks::Filesystems::default().resolve(home.into(), &Location::Native).unwrap();
+        let mut query = Query { provider: Provider::Claude, location: Location::Native, cwd: Some(cwd.clone()), thread: String::new(), native_id: None };
+        let folders = instruction_folders(&query, &filesystem);
+        assert!(folders.iter().any(|folder| folder.global && folder.files[0].path().ends_with(".claude/CLAUDE.md")));
+        assert!(folders.iter().any(|folder| folder.folder == repo && folder.files[0].path().ends_with("CLAUDE.md")));
+        let folder = folders.iter().find(|folder| folder.folder == cwd).unwrap();
+        assert!(folder.target(InstructionKind::ClaudeRule, "../outside").is_err());
+        let rule = folder.target(InstructionKind::ClaudeRule, "checks").unwrap();
+        let snapshot = rule.open().unwrap();
+        assert!(snapshot.text().is_none());
+        snapshot.save(home, "---\npaths: ['src/**']\n---\nCheck tests.\n").unwrap();
+        let sources = Reader::default().read(home, &query, &filesystem);
+        assert!(sources.instructions.iter().any(|instruction| instruction.source.ends_with("checks.md")));
+        let folders = instruction_folders(&query, &filesystem);
+        let folder = folders.iter().find(|folder| folder.folder == cwd).unwrap();
+        assert_eq!(folder.files[0].path(), rule.path());
+        assert_eq!(folder.application(rule.path(), rule.open().unwrap().text().unwrap()), Application::Paths(vec!["src/**".into()]));
+        query.provider = Provider::Codex;
+        let folders = instruction_folders(&query, &filesystem);
+        let folder = folders.iter().find(|folder| folder.folder == repo).unwrap();
+        let agents = folder.target(InstructionKind::Agents, "").unwrap();
+        agents.open().unwrap().save(home, "# Instructions").unwrap();
+        assert_eq!(fs::read_to_string(repo.join("AGENTS.md")).unwrap(), "# Instructions");
     }
 }

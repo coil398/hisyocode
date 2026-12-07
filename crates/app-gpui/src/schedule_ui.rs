@@ -618,6 +618,7 @@ impl RootView {
         let ask = result.ask
             && self.pending_confirm.is_none()
             && !self.palette.open
+            && self.provider_config.is_none()
             && self.schedule_ui.dialog.is_none()
             && self.action_project().as_ref() == Ok(&project);
         if ask {
