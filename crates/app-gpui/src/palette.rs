@@ -225,6 +225,8 @@ pub fn commands() -> &'static [(&'static str, &'static str)] {
         ("composer.send", "送信"),
         ("thread.interrupt", "止める"),
         ("thread.stop", "セッションを終了"),
+        ("thread.stopChildren", "子スレッドをすべて止める"),
+        ("thread.toggleChildControls", "子スレッドの操作を開閉"),
         ("find.open", "スレッド内を検索"),
         ("side.toggle", "サイドセッション"),
         ("side.sendDraft", "サイドセッションで送る"),
@@ -577,7 +579,7 @@ fn command_icon(command: &str) -> Option<Icon> {
     let id = command.split(':').next().unwrap_or(command);
     Some(match id {
         "thread.new" | "repo.init" | "project.addRepo" | "action.add" | "composer.sendAndNew" => Icon::Plus,
-        "thread.interrupt" | "thread.stop" | "action.stop" => Icon::CircleStop,
+        "thread.interrupt" | "thread.stop" | "thread.stopChildren" | "action.stop" => Icon::CircleStop,
         "thread.pin" | "thread.unpin" => Icon::Star,
         "thread.archive" | "thread.unarchive" | "thread.export" => Icon::Download,
         "thread.rename" | "thread.retitle" | "titles.setInstructions" => Icon::Pencil,
@@ -632,6 +634,7 @@ fn collect(query: &str, sessions: &[Session], now_ms: u64, store: Option<&MetaSt
     collect_with(query, sessions, now_ms, store, |_| None)
 }
 
+#[cfg(test)]
 pub(crate) fn collect_with(
     query: &str, sessions: &[Session], now_ms: u64, store: Option<&MetaStore>,
     load: impl Fn(&Session) -> Option<Session>,

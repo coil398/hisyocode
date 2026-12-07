@@ -358,6 +358,8 @@ mod windows_ime {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum InputField {
     Composer,
+    ChildFollowUp,
+    ChildApprovalAnswer,
     Palette,
     SettingsSearch,
     SettingsFilter,
@@ -1156,11 +1158,16 @@ pub(crate) struct TextInput {
     caret_timer: Option<Task<()>>,
     /// 秘密の値を聞かれている間、送信欄を伏せ字で出す。描画のたびに root が決める。
     pub(super) composer_secret: std::cell::Cell<bool>,
+    child_answer_secret: std::cell::Cell<bool>,
 }
 
 impl TextInput {
     fn display<'a>(&self, field: InputField, text: &'a str) -> Cow<'a, str> {
-        field_display_text(field, text, field == InputField::Composer && self.composer_secret.get())
+        field_display_text(field, text, match field {
+            InputField::Composer => self.composer_secret.get(),
+            InputField::ChildApprovalAnswer => self.child_answer_secret.get(),
+            _ => false,
+        })
     }
 
     fn markdown_for(&self, text: &SharedString) -> Rc<composer_markdown::MarkdownHighlights> {
@@ -1199,6 +1206,13 @@ pub(crate) fn input_field(
     cx: &mut Context<RootView>,
 ) -> Stateful<Div> {
     input_field_with_id(input, field, None, None, committed, hint, false, false, cx)
+}
+
+pub(super) fn child_answer_field(
+    input: &TextInput, draft: &str, secret: bool, cx: &mut Context<RootView>,
+) -> Stateful<Div> {
+    input.child_answer_secret.set(secret);
+    input_field_with_id(input, InputField::ChildApprovalAnswer, None, None, draft, "回答", false, secret, cx)
 }
 
 pub(crate) fn composer_input_field(
@@ -1319,7 +1333,7 @@ fn input_field_with_id(
     let left_filter = filter.map(str::to_owned);
     let right_filter = left_filter.clone();
     let entity = cx.entity();
-    let single_line = !matches!(field, InputField::Composer | InputField::CommitMessage | InputField::PlanEditor | InputField::Side | InputField::GithubDraft("pr-body" | "review-body" | "review-line"));
+    let single_line = !matches!(field, InputField::Composer | InputField::ChildFollowUp | InputField::ChildApprovalAnswer | InputField::CommitMessage | InputField::PlanEditor | InputField::Side | InputField::GithubDraft("pr-body" | "review-body" | "review-line"));
     let input_scroll = input.single_scroll.clone();
     let elem_id: SharedString = match filter.or(id_tag) {
         Some(tag) => format!("text-input-{field:?}-{tag}").into(),
@@ -1463,6 +1477,10 @@ impl RootView {
             Some(InputField::Side)
         } else if self.find.open && self.focus == Focus::Find && !self.new_thread.open {
             Some(InputField::Find)
+        } else if self.focus == Focus::ChildFollowUp {
+            self.child_followup_open().then_some(InputField::ChildFollowUp)
+        } else if self.focus == Focus::ChildApprovalAnswer {
+            self.child_answer_open().then_some(InputField::ChildApprovalAnswer)
         } else if self.focus == Focus::SidebarFilter {
             Some(InputField::SidebarFilter)
         } else if self.focus == Focus::ThreadRename && self.thread_rename.is_some() {
@@ -1486,7 +1504,7 @@ impl RootView {
             self.commit_message_open().then_some(InputField::CommitMessage)
         } else if self.focus == Focus::FileFilter {
             Some(InputField::FileFilter)
-        } else if self.focus == Focus::Files {
+        } else if self.focus == Focus::Files || self.child_input_returned_to_list() {
             None
         } else if self.focus == Focus::HermesPanel && self.panel_tab() == Some(super::PanelTab::Hermes) {
             self.hermes.editing
@@ -1740,6 +1758,8 @@ impl RootView {
     fn committed_input(&self, field: InputField) -> &str {
         match field {
             InputField::Composer => &self.composer.draft,
+            InputField::ChildFollowUp => &self.child_controls.followup_draft,
+            InputField::ChildApprovalAnswer => &self.child_controls.answer_draft,
             InputField::Palette => &self.palette.query,
             InputField::SettingsSearch => &self.settings.query,
             InputField::SettingsFilter => self.settings.filter_text(),
@@ -1896,6 +1916,7 @@ impl RootView {
     fn record_text_history(&mut self, field: InputField, old_text: String, old_caret: usize, new_text: &str) {
         if field == InputField::Terminal || old_text == new_text
             || (field == InputField::Composer && self.composer_secret())
+            || (field == InputField::ChildApprovalAnswer && self.child_answer_secret())
         {
             return;
         }
@@ -1989,6 +2010,8 @@ impl RootView {
                 self.text_input.composer_ime.draft.clone_from(&self.composer.draft);
                 self.focus = Focus::Composer;
             }
+            InputField::ChildFollowUp => self.child_controls.followup_draft = text,
+            InputField::ChildApprovalAnswer => self.child_controls.answer_draft = text,
             InputField::Palette => {
                 self.palette.edit_query(text);
                 self.palette_scroll.scroll_to_item(0);
@@ -2052,6 +2075,23 @@ impl RootView {
         }
     }
 
+    pub(super) fn reset_child_text_input(&mut self, field: InputField) {
+        let input = &mut self.text_input;
+        if input.selection.as_ref().is_some_and(|state| state.field == field) {
+            input.selection = None;
+        }
+        if input.composition.as_ref().is_some_and(|state| state.field == field) {
+            input.composition = None;
+        }
+        if input.composition_ended.is_some_and(|state| state.field == field) {
+            input.composition_ended = None;
+        }
+        if input.drag.as_ref().is_some_and(|(drag, _)| *drag == field) {
+            input.drag = None;
+        }
+        input.history.remove(&(field, None));
+    }
+
     pub(super) fn reset_plan_input(&mut self) {
         let input = &mut self.text_input;
         if input.selection.as_ref().is_some_and(|state| state.field == InputField::PlanEditor) {
@@ -2092,7 +2132,15 @@ impl RootView {
         let same_field = self.input_target() == Some(field)
             && (filter.is_none() || current_filter == filter);
         match field {
-            InputField::Composer => self.focus_composer(),
+            InputField::Composer => {
+                self.clear_child_input_list_focus();
+                self.focus_composer();
+            }
+            InputField::ChildFollowUp => self.focus = Focus::ChildFollowUp,
+            InputField::ChildApprovalAnswer => {
+                self.sync_child_answer_target();
+                self.focus = Focus::ChildApprovalAnswer;
+            }
             InputField::Find => self.focus = Focus::Find,
             InputField::FileFilter => self.focus_file_filter(),
             InputField::DiffSearch => self.focus = Focus::DiffSearch,
@@ -2350,6 +2398,11 @@ impl RootView {
                 && (*field != InputField::Composer || self.focus == Focus::Composer
                     || matches!(stroke, "ctrl-v" | "cmd-v"))
         }) else { return false };
+        if let Some(result) = self.child_input_key(stroke) {
+            self.last_error = result.err();
+            cx.notify();
+            return true;
+        }
         if field == InputField::PlanEditor && matches!(stroke, "cmd-s" | "ctrl-s") {
             self.last_error = self.save_plan_draft().err();
             cx.notify();
@@ -2426,7 +2479,7 @@ impl RootView {
             "ctrl-left" | "ctrl-shift-left" | "ctrl-right" | "ctrl-shift-right" => (stroke.rsplit('-').next().unwrap(), true),
             #[cfg(target_os = "macos")]
             "alt-left" | "alt-shift-left" | "alt-right" | "alt-shift-right" => (stroke.rsplit('-').next().unwrap(), true),
-            "up" | "shift-up" | "down" | "shift-down" if matches!(field, InputField::Composer | InputField::CommitMessage | InputField::PlanEditor) => (stroke.rsplit('-').next().unwrap(), false),
+            "up" | "shift-up" | "down" | "shift-down" if matches!(field, InputField::Composer | InputField::CommitMessage | InputField::PlanEditor | InputField::ChildFollowUp | InputField::ChildApprovalAnswer) => (stroke.rsplit('-').next().unwrap(), false),
             #[cfg(target_os = "macos")]
             "cmd-left" | "cmd-shift-left" => ("home", false),
             #[cfg(target_os = "macos")]
@@ -2504,7 +2557,9 @@ impl RootView {
         match action {
             EditMenuAction::SelectAll => self.set_input_selection(field, Selection::all(self.committed_input(field)), None),
             EditMenuAction::Copy | EditMenuAction::Cut => {
-                if field == InputField::Composer && self.composer_secret() {
+                if (field == InputField::Composer && self.composer_secret())
+                    || (field == InputField::ChildApprovalAnswer && self.child_answer_secret())
+                {
                     return;
                 }
                 let (text, selection, _) = self.current_input(field);
@@ -2555,7 +2610,7 @@ impl RootView {
                             return;
                         }
                         self.insert_input(field, &text);
-                    } else if matches!(field, InputField::CommitMessage | InputField::PlanEditor) {
+                    } else if matches!(field, InputField::CommitMessage | InputField::PlanEditor | InputField::ChildFollowUp | InputField::ChildApprovalAnswer) {
                         self.insert_input(field, &text);
                     } else {
                         self.insert_input(field, &text.replace('\n', " "));

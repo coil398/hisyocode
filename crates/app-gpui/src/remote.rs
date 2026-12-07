@@ -414,6 +414,8 @@ mod tests {
     ) -> (ThreadInfo, Result<EventWindow, String>) {
         let thread_id = ThreadId(id.into());
         let info = ThreadInfo {
+            parent: None,
+            delegated: false,
             account_profile: None,
             thread_id: thread_id.clone(),
             provider: ProviderId("codex".into()),
@@ -1093,6 +1095,61 @@ impl RemoteAgent {
     }
 }
 
+impl RemoteAgent {
+    pub(super) fn steer_child(&self, id: &ThreadId, parts: &[PromptPart]) -> Result<(), String> {
+        self.send_remote_prompt(id, parts, &Default::default(), Some("steer"))
+    }
+
+    pub(super) fn resume_child_and_send(
+        &self, id: &ThreadId, parts: &[PromptPart], options: &hisyocode_core::agent::TurnOptions,
+    ) -> Result<(), String> {
+        self.send_remote_prompt(id, parts, options, Some("resumeChild"))
+    }
+
+    fn send_remote_prompt(
+        &self, id: &ThreadId, parts: &[PromptPart], options: &hisyocode_core::agent::TurnOptions,
+        mode: Option<&str>,
+    ) -> Result<(), String> {
+        let mut timeout = if mode == Some("resumeChild") { IMAGE_IO_TIMEOUT } else { IO_TIMEOUT };
+        let mut encoded = Vec::with_capacity(parts.len());
+        for part in parts {
+            match part {
+                PromptPart::Text(text) => encoded.push(json!({"type":"text","text":text})),
+                PromptPart::LocalImage { path } => {
+                    let name = path.file_name().ok_or("画像名を読めません")?;
+                    let mut data = Vec::new();
+                    std::fs::File::open(path)
+                        .and_then(|file| file.take(MAX_REMOTE_IMAGE + 1).read_to_end(&mut data))
+                        .map_err(|_| "画像を読めません")?;
+                    if data.len() as u64 > MAX_REMOTE_IMAGE {
+                        return Err("画像は 10MB まで".into());
+                    }
+                    timeout = IMAGE_IO_TIMEOUT;
+                    encoded.push(json!({
+                        "type": "image",
+                        "name": name.to_string_lossy(),
+                        "dataBase64": STANDARD.encode(data),
+                    }));
+                }
+            }
+        }
+        let mut body = json!({"threadId":id.0,"parts":encoded});
+        if let Some(mode) = mode {
+            body[mode] = json!(true);
+        }
+        if *options != hisyocode_core::agent::TurnOptions::default() {
+            timeout = IMAGE_IO_TIMEOUT;
+            body["options"] = json!(options);
+        }
+        self.call_with_timeout::<Value>(
+            "agent.sendPrompt",
+            body,
+            timeout,
+        )
+        .map(|_| ())
+    }
+}
+
 impl AgentClient for RemoteAgent {
     fn providers(&self) -> Result<Vec<ProviderInfo>, String> {
         self.call("agent.providers", json!({}))
@@ -1140,41 +1197,9 @@ impl AgentClient for RemoteAgent {
     fn send_prompt_with_options(
         &self, id: &ThreadId, parts: &[PromptPart], options: &hisyocode_core::agent::TurnOptions,
     ) -> Result<(), String> {
-        let mut timeout = IO_TIMEOUT;
-        let mut encoded = Vec::with_capacity(parts.len());
-        for part in parts {
-            match part {
-                PromptPart::Text(text) => encoded.push(json!({"type":"text","text":text})),
-                PromptPart::LocalImage { path } => {
-                    let name = path.file_name().ok_or("画像名を読めません")?;
-                    let mut data = Vec::new();
-                    std::fs::File::open(path)
-                        .and_then(|file| file.take(MAX_REMOTE_IMAGE + 1).read_to_end(&mut data))
-                        .map_err(|_| "画像を読めません")?;
-                    if data.len() as u64 > MAX_REMOTE_IMAGE {
-                        return Err("画像は 10MB まで".into());
-                    }
-                    timeout = IMAGE_IO_TIMEOUT;
-                    encoded.push(json!({
-                        "type": "image",
-                        "name": name.to_string_lossy(),
-                        "dataBase64": STANDARD.encode(data),
-                    }));
-                }
-            }
-        }
-        let mut body = json!({"threadId":id.0,"parts":encoded});
-        if *options != hisyocode_core::agent::TurnOptions::default() {
-            timeout = IMAGE_IO_TIMEOUT;
-            body["options"] = json!(options);
-        }
-        self.call_with_timeout::<Value>(
-            "agent.sendPrompt",
-            body,
-            timeout,
-        )
-        .map(|_| ())
+        self.send_remote_prompt(id, parts, options, None)
     }
+
     fn set_goal(&self, id: &ThreadId, objective: &str) -> Result<(), String> {
         self.call::<Value>("agent.setGoal", json!({"threadId":id.0,"objective":objective}))
             .map(|_| ())
@@ -1293,6 +1318,8 @@ pub(crate) struct RemotePanel {
     history_worker: Arc<Mutex<RemoteHistoryWorker>>,
     generation: u64,
     refreshing: bool,
+    poll_revision: u64,
+    child_queue_waiting: HashMap<ThreadId, u64>,
     port_forwards: Arc<Mutex<PortForwards>>,
     next_poll_ms: u64,
     pub(crate) app_version: Option<(String, bool)>,
@@ -1516,7 +1543,7 @@ impl RemoteHistory {
             title: info.prompt_title.clone(),
             native_session_id: None,
             model: None,
-            parent: None,
+            parent: info.parent.as_ref().map(|parent| parent.0.clone()),
         };
         Self {
             cursor: 0,
@@ -1549,6 +1576,7 @@ impl RemoteHistory {
         }
         session.id.0 = format!("@{remote_id}:{}", info.thread_id.0);
         session.location = Some(info.location.clone());
+        session.parent = info.parent.as_ref().map(|parent| hisyocode_core::session::SessionId(parent.0.clone()));
         self.title.clone_from(&session.title);
         let latest_turn_id = self.replay.latest_turn_id().map(str::to_owned);
         let progress = session.turns.last().filter(|turn| turn.status.is_active())
@@ -1646,6 +1674,8 @@ impl RemotePanel {
             history_worker: Arc::default(),
             generation: NEXT_GENERATION.fetch_add(1, Ordering::Relaxed),
             refreshing: false,
+            poll_revision: 0,
+            child_queue_waiting: HashMap::new(),
             port_forwards: Arc::default(),
             next_poll_ms: 0,
             app_version: None,
@@ -1768,6 +1798,16 @@ impl RemotePanel {
         self.next_poll_ms = 0;
     }
 
+    pub(super) fn wait_for_child_queue_poll(&mut self, thread: ThreadId) {
+        // A poll already in progress may have read the state before the send completed.
+        self.child_queue_waiting.insert(thread, self.poll_revision);
+        self.poll_soon();
+    }
+
+    pub(super) fn child_queue_waits_for_poll(&self, thread: &ThreadId) -> bool {
+        self.child_queue_waiting.contains_key(thread)
+    }
+
     pub fn begin_poll(&mut self, now: u64, models_needed: bool) -> Option<RemotePoll> {
         let next = match self.state {
             RemoteState::Connected => self.next_poll_ms,
@@ -1777,6 +1817,7 @@ impl RemotePanel {
             return None;
         }
         self.refreshing = true;
+        self.poll_revision += 1;
         self.next_poll_ms = now + 1_000;
         let catalog = self.panel.locations.is_empty() || !self.connected();
         let version = catalog || self.is_updating() || now >= self.next_version_ms;
@@ -1874,6 +1915,7 @@ impl RemotePanel {
         }
         self.displays.extend(snapshot.history.changed);
         self.panel.threads = snapshot.history.threads;
+        self.child_queue_waiting.retain(|_, revision| *revision >= self.poll_revision);
         self.panel.pending = snapshot.history.pending;
         self.panel.record_resolved_exit_plans(snapshot.history.resolved_exit_plans);
         self.panel.enable_notify(notify);

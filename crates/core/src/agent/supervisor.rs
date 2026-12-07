@@ -37,6 +37,10 @@ pub struct EventWindow {
 #[serde(rename_all = "camelCase")]
 pub struct ThreadInfo {
     pub thread_id: ThreadId,
+    #[serde(default)]
+    pub parent: Option<ThreadId>,
+    #[serde(default)]
+    pub delegated: bool,
     pub provider: ProviderId,
     #[serde(default)]
     pub account_profile: Option<String>,
@@ -116,6 +120,7 @@ struct SessionRec {
     thread_id: ThreadId,
     provider: ProviderId,
     parent: Option<ThreadId>,
+    delegated: bool,
     live: Arc<dyn Live>,
     params: StartParams,
     native_session_id: Option<String>,
@@ -135,6 +140,7 @@ struct SessionRec {
 
 struct Inner {
     closed: bool,
+    history_home: Option<std::path::PathBuf>,
     next_thread: u64,
     next_sub: u64,
     sessions: Vec<SessionRec>,
@@ -166,6 +172,7 @@ impl Supervisor {
             registered,
             inner: Arc::new(Mutex::new(Inner {
                 closed: false,
+                history_home: None,
                 next_thread: 0,
                 next_sub: 0,
                 sessions: Vec::new(),
@@ -208,11 +215,36 @@ impl Supervisor {
         permission: PermissionMode,
         options: &super::TurnOptions,
     ) -> Result<ThreadId, String> {
+        self.resume_saved_thread(base, thread, session, permission, options, None)
+    }
+
+    pub fn resume_saved_child(
+        &self,
+        base: &std::path::Path,
+        session: &crate::session::Session,
+        parent: ThreadId,
+        permission: PermissionMode,
+        options: &super::TurnOptions,
+    ) -> Result<ThreadId, String> {
+        let thread = ThreadId(session.id.0.clone());
+        self.resume_saved_thread(base, thread, session, permission, options, Some(parent))
+    }
+
+    fn resume_saved_thread(
+        &self,
+        base: &std::path::Path,
+        thread: ThreadId,
+        session: &crate::session::Session,
+        permission: PermissionMode,
+        options: &super::TurnOptions,
+        parent: Option<ThreadId>,
+    ) -> Result<ThreadId, String> {
         let (params, seq) = crate::event_replay::owned_start_params(
             base, &thread, session, permission, options, true,
         )?;
         let provider = ProviderId(session.agent.runtime_name().into());
-        self.resume_owned(&provider, params, thread, seq).map_err(|error| error.to_string())
+        self.start_inner(&provider, params, HostOs::current(), LaunchId::Restored(thread, seq), parent, None)
+            .map_err(|error| error.to_string())
     }
 
     pub fn resume_owned(
@@ -224,6 +256,26 @@ impl Supervisor {
     ) -> Result<ThreadId, AgentError> {
         params.initial_prompt = None;
         self.start_inner(provider, params, HostOs::current(), LaunchId::Restored(thread, seq), None, None)
+    }
+
+    pub fn resume_delegated(
+        &self, thread: &ThreadId, options: &super::TurnOptions,
+    ) -> Result<(), AgentError> {
+        let (provider, mut params, seq) = {
+            let guard = self.lock();
+            let session = find(&guard.sessions, thread).filter(|session| session.delegated)
+                .ok_or_else(|| AgentError::NotFound { what: thread.0.clone() })?;
+            let native = session.native_session_id.clone()
+                .ok_or_else(|| AgentError::Rejected { message: "会話 ID がありません".into() })?;
+            let mut params = session.params.clone();
+            params.resume_native_id = Some(native);
+            (session.provider.clone(), params, session.seq)
+        };
+        params.model = options.model.clone().or(params.model);
+        params.effort = options.effort.clone().or(params.effort);
+        params.service_tier = options.service_tier.or(params.service_tier);
+        params.permission_mode = options.permission_mode.clone().unwrap_or(params.permission_mode);
+        self.resume_owned(&provider, params, thread.clone(), seq).map(drop)
     }
 
     /// A restart opens a fresh provider conversation after stopping the previous one.
@@ -271,7 +323,7 @@ impl Supervisor {
         params: StartParams,
         host: HostOs,
         mut launch_id: LaunchId,
-        parent: Option<ThreadId>,
+        mut parent: Option<ThreadId>,
         fork: Option<(String, Vec<ThreadEvent>)>,
     ) -> Result<ThreadId, AgentError> {
         Self::check_permission_provider(provider, &params.permission_mode)?;
@@ -296,24 +348,38 @@ impl Supervisor {
         location::validate_location(&params.location, host).map_err(|err| AgentError::Rejected {
             message: err.to_string(),
         }.for_launch(provider, &params))?;
+        let home = self.lock().history_home.clone();
+        let mut delegated = parent.is_some() && fork.is_none();
         if let LaunchId::Restored(thread, seq) = &mut launch_id {
-            let retired = {
+            if let Some(home) = &home {
+                if crate::events::log_path(home, &thread.0)
+                    .is_ok_and(|path| path.with_extension("delegated").is_file())
+                {
+                    if let Some(saved_parent) = crate::event_replay::load_meta(home, &thread.0)
+                        .and_then(|meta| meta.parent)
+                    {
+                        parent = Some(ThreadId(saved_parent));
+                        delegated = true;
+                    }
+                }
+            }
+            // Keep the exited session available while the adapter starts.
+            let pump = {
                 let mut guard = self.lock();
-                if let Some(index) = guard.sessions.iter().position(|session| &session.thread_id == thread) {
-                    if !guard.sessions[index].status.is_exited() {
+                if let Some(retired) = guard.sessions.iter_mut().find(|session| &session.thread_id == thread) {
+                    if !retired.status.is_exited() {
                         return Err(AgentError::Rejected { message: "すでに起動しています".into() });
                     }
-                    Some(guard.sessions.remove(index))
+                    *seq = (*seq).max(retired.seq);
+                    parent = retired.parent.clone().or(parent);
+                    delegated |= retired.delegated;
+                    retired.pump.take()
                 } else {
                     None
                 }
             };
-            if let Some(retired) = retired {
-                *seq = (*seq).max(retired.seq);
-                drop(retired.live);
-                if let Some(pump) = retired.pump {
-                    let _ = pump.join();
-                }
+            if let Some(pump) = pump {
+                let _ = pump.join();
             }
         }
         let launch = crate::transfer::WorktreeLaunch::begin(&params);
@@ -330,7 +396,7 @@ impl Supervisor {
         };
         let live: Arc<dyn Live> = Arc::from(started.map_err(|error| error.for_launch(&reg.id, &stored))?);
         let native_session_id = stored.resume_native_id.clone();
-        let id = {
+        let (id, retired) = {
             let mut guard = self.lock();
             let (id, seq, resumed_after) = match launch_id {
                 LaunchId::New => (next_thread_id(&mut guard), 0, None),
@@ -339,7 +405,9 @@ impl Supervisor {
             };
             let rejection = if guard.closed {
                 Some("shutdown")
-            } else if find(&guard.sessions, &id).is_some() {
+            } else if find(&guard.sessions, &id)
+                .is_some_and(|session| resumed_after.is_none() || !session.status.is_exited())
+            {
                 Some("すでに起動しています")
             } else {
                 None
@@ -351,10 +419,13 @@ impl Supervisor {
                     message: message.into(),
                 });
             }
+            let retired = guard.sessions.iter().position(|session| session.thread_id == id)
+                .map(|index| guard.sessions.remove(index));
             guard.sessions.push(SessionRec {
                 thread_id: id.clone(),
                 provider: provider.clone(),
                 parent,
+                delegated,
                 live,
                 params: stored,
                 native_session_id,
@@ -371,9 +442,20 @@ impl Supervisor {
                 ring: std::collections::VecDeque::new(),
                 pump: None,
             });
-            id
+            (id, retired)
         };
+        drop(retired);
         launch.commit();
+        if let Some(home) = home.filter(|_| delegated) {
+            let saved = crate::events::log_path(&home, &id.0).and_then(|path| {
+                let dir = path.parent().ok_or("event directory missing")?;
+                crate::events::ensure_dir(dir)?;
+                crate::events::save_atomic(dir, &path.with_extension("delegated"), b"")
+            });
+            if let Err(error) = saved {
+                crate::dlog::err("events.delegated", &format!("thread={} {error}", id.0));
+            }
+        }
         let replayed = fork.is_some();
         if let Some((title, history)) = fork {
             for record in history {
@@ -449,6 +531,38 @@ impl Supervisor {
             }
         }
         Ok(())
+    }
+
+    pub fn send_prompt_resuming_delegated(
+        &self,
+        thread: &ThreadId,
+        parts: &[super::PromptPart],
+        options: &super::TurnOptions,
+    ) -> Result<(), AgentError> {
+        match self.send_prompt_with_options(thread, parts, options) {
+            Err(AgentError::NotRunning) => {}
+            result => return result,
+        }
+        if !find(&self.lock().sessions, thread).is_some_and(|session| session.delegated) {
+            return Err(AgentError::NotRunning);
+        }
+
+        // The adapter can stop accepting prompts before the pump applies Exited.
+        let (send, receive) = mpsc::channel();
+        let watched = thread.clone();
+        let subscription = self.subscribe(Arc::new(move |event| {
+            if event.thread_id == watched && matches!(event.event, AgentEvent::Exited { .. }) {
+                let _ = send.send(());
+            }
+        }));
+        let exited = self.status(thread).is_some_and(SessionStatus::is_exited)
+            || receive.recv_timeout(Duration::from_secs(5)).is_ok();
+        self.unsubscribe(subscription);
+        if !exited {
+            return Err(AgentError::NotRunning);
+        }
+        self.resume_delegated(thread, options)?;
+        self.send_prompt_with_options(thread, parts, options)
     }
 
     fn record_prompt_title(&self, thread_id: &ThreadId, text: &str) {
@@ -939,6 +1053,8 @@ impl Supervisor {
             .map(|session| ThreadInfo {
                 account_profile: session.params.account_profile.clone(),
                 thread_id: session.thread_id.clone(),
+                parent: session.parent.clone(),
+                delegated: session.delegated,
                 provider: session.provider.clone(),
                 native_session_id: session.native_session_id.clone(),
                 status: session.status,
@@ -974,6 +1090,7 @@ impl Supervisor {
     }
 
     pub(crate) fn subscribe_to_history(&self, base: std::path::PathBuf) {
+        self.lock().history_home = Some(base.clone());
         let inner = Arc::downgrade(&self.inner);
         self.subscribe(Arc::new(move |event| {
             let id = &event.thread_id;
@@ -2346,6 +2463,159 @@ mod tests {
         assert!(event_replay::replay(&home, &thread.0).unwrap().turns.is_empty());
         sup.shutdown();
         std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn thread_info_distinguishes_delegated_children_from_forks_and_legacy_rows() {
+        let (_, sup) = boot(FakeScript::new("native"));
+        let parent = sup.start(&provider(), params()).unwrap();
+        let child = sup.start_delegated(&provider(), params(), parent.clone()).unwrap();
+        let fork = sup.fork_owned(&provider(), params(), parent.clone(), "分岐".into(), Vec::new()).unwrap();
+        let threads = sup.list();
+        let child_info = threads.iter().find(|info| info.thread_id == child).unwrap();
+        assert!(child_info.delegated);
+        assert_eq!(child_info.parent.as_ref(), Some(&parent));
+        let fork_info = threads.iter().find(|info| info.thread_id == fork).unwrap();
+        assert!(!fork_info.delegated);
+        assert_eq!(fork_info.parent.as_ref(), Some(&parent));
+        let mut response = serde_json::to_value(child_info).unwrap();
+        assert_eq!(serde_json::from_value::<ThreadInfo>(response.clone()).unwrap(), *child_info);
+        response.as_object_mut().unwrap().remove("parent");
+        response.as_object_mut().unwrap().remove("delegated");
+        let legacy: ThreadInfo = serde_json::from_value(response).unwrap();
+        assert!(!legacy.delegated);
+        assert_eq!(legacy.parent, None);
+    }
+
+    #[test]
+    fn restored_threads_keep_delegation_across_supervisors() {
+        let home = tempfile::tempdir().unwrap();
+        let mut script = FakeScript::new("saved-native");
+        script.provider_id = Some("codex".into());
+        let fake = Arc::new(FakeAdapter::new(script));
+        let provider = fake.id();
+        let create_supervisor = || {
+            let sup = Supervisor::new(vec![fake.clone()]);
+            crate::event_replay::persist_supervised(home.path().to_owned(), &sup);
+            sup
+        };
+        let original = create_supervisor();
+        let parent = original.start(&provider, params()).unwrap();
+        let mut start = params();
+        start.initial_prompt = Some("follow up".into());
+        let child = original.start_delegated(&provider, start.clone(), parent.clone()).unwrap();
+        let fork = original.fork_owned(&provider, start, parent.clone(), "分岐".into(), Vec::new()).unwrap();
+        original.shutdown();
+        let fork_log = crate::events::log_path(home.path(), &fork.0).unwrap();
+        assert!(!fork_log.with_extension("delegated").exists());
+
+        for from_saved in [true, false] {
+            let resumed = create_supervisor();
+            assert!(resumed.list().is_empty());
+            for (thread, delegated) in [(child.clone(), true), (fork.clone(), false)] {
+                if from_saved {
+                    let session = crate::event_replay::replay(home.path(), &thread.0).unwrap();
+                    resumed.resume_saved(home.path(), thread.clone(), &session, PermissionMode::Supervised, &Default::default()).unwrap();
+                } else {
+                    let (params, seq) = crate::event_replay::owned_start_params(
+                        home.path(), &thread, &crate::event_replay::replay(home.path(), &thread.0).unwrap(),
+                        PermissionMode::Supervised, &Default::default(), true,
+                    ).unwrap();
+                    resumed.resume_owned(&provider, params, thread.clone(), seq).unwrap();
+                }
+                let info = resumed.list().into_iter().find(|info| info.thread_id == thread).unwrap();
+                assert_eq!(info.delegated, delegated);
+                if delegated {
+                    assert_eq!(info.parent.as_ref(), Some(&parent));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn failed_delegated_restart_keeps_exited_thread_available_for_retry() {
+        struct FailsOnce {
+            fake: FakeAdapter,
+            failed: std::sync::atomic::AtomicBool,
+        }
+        impl Adapter for FailsOnce {
+            fn id(&self) -> ProviderId { self.fake.id() }
+            fn capabilities(&self) -> Capabilities { self.fake.capabilities() }
+            fn probe(&self) -> Availability { self.fake.probe() }
+            fn start(&self, params: StartParams, events: mpsc::Sender<AgentEvent>) -> Result<Box<dyn Live>, AgentError> {
+                if params.resume_native_id.is_some()
+                    && !self.failed.swap(true, std::sync::atomic::Ordering::Relaxed)
+                {
+                    return Err(AgentError::Io { message: "start failed".into() });
+                }
+                self.fake.start(params, events)
+            }
+        }
+
+        let sup = Supervisor::new(vec![Arc::new(FailsOnce {
+            fake: FakeAdapter::new(FakeScript::new("retry-native")),
+            failed: false.into(),
+        })]);
+        let home = tempfile::tempdir().unwrap();
+        crate::event_replay::persist_supervised(home.path().into(), &sup);
+        let events = tap(&sup);
+        let parent = sup.start(&provider(), params()).unwrap();
+        let child = sup.start_delegated(&provider(), params(), parent.clone()).unwrap();
+        sup.stop(&child).unwrap();
+        wait_until(&events, |event| event.thread_id == child && matches!(event.event, AgentEvent::Exited { .. }));
+        let marker = crate::events::log_path(home.path(), &child.0).unwrap().with_extension("delegated");
+        std::fs::remove_file(&marker).unwrap();
+        assert!(sup.resume_delegated(&child, &Default::default()).is_err());
+        let exited = sup.list().into_iter().find(|info| info.thread_id == child).unwrap();
+        assert!(exited.status.is_exited());
+        assert!(exited.delegated);
+        assert_eq!(exited.parent.as_ref(), Some(&parent));
+        sup.resume_delegated(&child, &Default::default()).unwrap();
+        assert!(marker.is_file());
+        assert_eq!(sup.status(&child), Some(SessionStatus::Idle));
+    }
+
+    #[test]
+    fn delegated_prompt_waits_for_exit_from_the_event_pump() {
+        let (_, sup) = boot(FakeScript::new("delayed-exit-native"));
+        let events = tap(&sup);
+        let parent = sup.start(&provider(), params()).unwrap();
+        let child = sup.start_delegated(&provider(), params(), parent).unwrap();
+        wait_until(&events, |event| event.thread_id == child && matches!(event.event, AgentEvent::Started { .. }));
+
+        let watched = child.clone();
+        let (blocked, blocking) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        let released = Mutex::new(released);
+        let subscription = sup.subscribe(Arc::new(move |event| {
+            if event.thread_id == watched && matches!(&event.event, AgentEvent::Item { text, .. } if text == "hold pump") {
+                blocked.send(()).unwrap();
+                released.lock().unwrap().recv_timeout(WAIT).unwrap();
+            }
+        }));
+        sup.send(&child, "hold pump").unwrap();
+        blocking.recv_timeout(WAIT).unwrap();
+        sup.stop(&child).unwrap();
+        assert!(!sup.status(&child).unwrap().is_exited());
+
+        let subscriber_count = sup.lock().subscribers.len();
+        std::thread::scope(|scope| {
+            let send = scope.spawn(|| sup.send_prompt_resuming_delegated(
+                &child, &[super::super::PromptPart::Text("after stop".into())], &Default::default(),
+            ));
+            let deadline = Instant::now() + WAIT;
+            while sup.lock().subscribers.len() == subscriber_count && !send.is_finished() && Instant::now() < deadline {
+                std::thread::yield_now();
+            }
+            let waited_for_exit = sup.lock().subscribers.len() > subscriber_count;
+            release.send(()).unwrap();
+            assert!(waited_for_exit);
+            send.join().unwrap().unwrap();
+        });
+        sup.unsubscribe(subscription);
+        wait_until(&events, |event| {
+            event.thread_id == child && matches!(&event.event, AgentEvent::Item { text, .. } if text == "after stop")
+        });
     }
 
     #[test]

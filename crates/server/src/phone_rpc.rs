@@ -2826,6 +2826,8 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let mut backend = MemoryBackend::new();
         let live = ThreadInfo {
+            parent: None,
+            delegated: false,
             account_profile: None,
             thread_id: ThreadId("thread-1".into()),
             provider: hisyocode_core::agent::ProviderId("codex".into()),

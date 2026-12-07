@@ -229,6 +229,8 @@ mod tests {
             supports_images: false,
             prompt_title: None,
             available_commands: None,
+            parent: None,
+            delegated: false,
         }
     }
 

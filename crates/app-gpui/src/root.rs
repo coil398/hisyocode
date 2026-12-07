@@ -352,6 +352,8 @@ use terminal_worker::{Backend as TerminalBackend, Started as TerminalStarted, Wo
 mod right_panel;
 #[path = "fanout_ui.rs"]
 mod fanout_ui;
+#[path = "child_controls_ui.rs"]
+mod child_controls_ui;
 #[path = "transfer_ui.rs"]
 mod transfer_ui;
 #[path = "plan_panel.rs"]
@@ -430,6 +432,8 @@ pub enum Focus {
     SidebarFilter,
     ThreadRename,
     ForkBranch,
+    ChildFollowUp,
+    ChildApprovalAnswer,
 }
 
 impl Focus {
@@ -445,7 +449,7 @@ impl Focus {
             Self::Find => "find",
             Self::Side => "side",
             Self::SidebarFilter | Self::ThreadRename => "list",
-            Self::ForkBranch => "composer",
+            Self::ForkBranch | Self::ChildFollowUp | Self::ChildApprovalAnswer => "composer",
         }
     }
 }
@@ -785,6 +789,7 @@ pub struct RootView {
     ops: ops::Ops,
     pub fanout_models: String,
     fanout_ui: fanout_ui::FanoutUi,
+    child_controls: child_controls_ui::ChildControlsUi,
     pub export_dest: Option<std::path::PathBuf>,
     pub last_export: Option<std::path::PathBuf>,
     pub(crate) last_thread_export: Option<std::path::PathBuf>,
@@ -809,7 +814,7 @@ pub struct RootView {
     queue_send_now_item: BTreeMap<ThreadKey, String>,
     pub last_copied: Option<String>,
     state_writer: Option<refresh::StateWriter>,
-    thread_controls: BTreeMap<(String, bool), std::sync::mpsc::Receiver<Result<(), String>>>,
+    thread_controls: BTreeMap<(String, bool), (Option<ThreadKey>, std::sync::mpsc::Receiver<Result<(), String>>)>,
     pub providers: hisyocode_core::project_providers::ProjectProviders,
     providers_dir: Option<std::path::PathBuf>,
     pub git_status: Option<GitStatusView>,
@@ -1198,6 +1203,7 @@ impl RootView {
             ops: Default::default(),
             fanout_models: String::new(),
             fanout_ui: fanout_ui::FanoutUi::default(),
+            child_controls: child_controls_ui::ChildControlsUi::default(),
             export_dest: None,
             last_export: None,
             last_thread_export: None,
@@ -1623,6 +1629,10 @@ impl RootView {
             self.palette_scroll.scroll_to_item(self.palette.selected);
             return Ok(());
         }
+        if let Some(result) = self.child_input_key(&normalized) { return result; }
+        if self.child_input_returned_to_list() && matches!(normalized.as_str(), "enter" | "shift-enter" | "backspace") {
+            return Ok(());
+        }
         if normalized == "escape" && self.input_target() == Some(InputField::Composer) && self.queue_editing.is_some() {
             self.cancel_queue_edit();
             return Ok(());
@@ -1636,6 +1646,9 @@ impl RootView {
             return Ok(());
         }
         if let Some(command) = self.lookup_key(keystroke).filter(|command| !is_terminal_only(command)) {
+            if self.child_input_returned_to_list() && self.is_parent_composer_command(&command) {
+                return Ok(());
+            }
             return self.dispatch(&command);
         }
         if matches!(normalized.as_str(), "enter" | "shift-enter") && self.input_target() == Some(InputField::Composer) {
@@ -1737,6 +1750,9 @@ impl RootView {
                 | "terminal.focusNext" | "terminal.search" | "sidebar.toggle")
         {
             self.leave_fullscreen_terminal();
+        }
+        if self.block_parent_composer_command(command) {
+            return Ok(());
         }
         let editing_queue = self.queue_editing.is_some();
         let sends_prompt = matches!(command, "composer.send" | "composer.sendAndNew")
@@ -2401,6 +2417,8 @@ impl RootView {
             }
             "thread.interrupt" => self.control_thread(false),
             "thread.stop" => self.control_thread(true),
+            "thread.stopChildren" => self.stop_all_children(),
+            "thread.toggleChildControls" => self.toggle_child_controls(),
             "thread.restart" => self.restart_thread(),
             "thread.fanout" => self.fanout(),
             "thread.fanoutDialog" => { self.open_fanout_dialog(); Ok(()) }
@@ -2501,7 +2519,7 @@ impl RootView {
                     return self.cycle_allowed_permission();
                 }
                 self.focus = match self.focus {
-                    Focus::Composer | Focus::Terminal | Focus::TerminalSearch | Focus::LoginTerminal | Focus::Settings | Focus::Find | Focus::Side | Focus::SidebarFilter | Focus::ThreadRename | Focus::ForkBranch => Focus::List,
+                    Focus::Composer | Focus::Terminal | Focus::TerminalSearch | Focus::LoginTerminal | Focus::Settings | Focus::Find | Focus::Side | Focus::SidebarFilter | Focus::ThreadRename | Focus::ForkBranch | Focus::ChildFollowUp | Focus::ChildApprovalAnswer => Focus::List,
                     Focus::List | Focus::Palette | Focus::Files | Focus::FileFilter | Focus::DiffSearch | Focus::CommitMessage | Focus::PlanEditor | Focus::BrowserAddress | Focus::DeviceText | Focus::IssueSearch | Focus::GithubDraft | Focus::HermesPanel => Focus::Composer,
                 };
                 Ok(())
@@ -2677,7 +2695,7 @@ impl RootView {
             let thread = thread.clone();
             let key = remote.key(&thread);
             let end_plan = (accepted && hisyocode_core::plan_doc::is_exit_plan(approval)).then(|| key.clone());
-            return self.submit_approval(key, approval_id, None, end_plan, move |id| agent.approve(&thread, id, decision));
+            return self.submit_approval(key, approval_id, None, end_plan, None, move |id| agent.approve(&thread, id, decision));
         }
         if !self.desktop_services {
             self.live.refresh();
@@ -2694,7 +2712,7 @@ impl RootView {
             } else { None };
             if self.desktop_services {
                 let client = self.live.client();
-                return self.submit_approval(ThreadKey(thread_id.0.clone()), request.id, None, end_plan, move |id| {
+                return self.submit_approval(ThreadKey(thread_id.0.clone()), request.id, None, end_plan, None, move |id| {
                     client.approve(&thread_id, id, decision)
                 });
             }
@@ -2912,6 +2930,7 @@ impl RootView {
         self.claim_thread_draft();
         self.leave_fullscreen_terminal();
         if self.displayed_key().as_ref() != Some(key) {
+            self.reset_child_controls_input();
             self.close_diff_discard();
             self.selection_revision += 1;
             self.refresh.live_select = None;
@@ -3370,11 +3389,11 @@ impl RootView {
             self.clear_secret_input();
         }
         if let Some(agent) = remote {
-            return self.submit_approval(key, request.id, sent, None, move |id| agent.answer_input(&owner, id, &answers));
+            return self.submit_approval(key, request.id, sent, None, None, move |id| agent.answer_input(&owner, id, &answers));
         }
         if self.desktop_services {
             let client = self.live.client();
-            return self.submit_approval(key, request.id, sent, None, move |id| client.answer_input(&owner, id, &answers));
+            return self.submit_approval(key, request.id, sent, None, None, move |id| client.answer_input(&owner, id, &answers));
         }
         self.live.answer_input(&owner, &request.id, &answers)?;
         self.input_answers.remove(&target);
@@ -4206,17 +4225,25 @@ impl RootView {
 
     fn queue_remove(&mut self) -> Result<(), String> {
         let id = self.selected_queue_id()?;
-        let item = self.queue.remove(&id).map_err(str::to_owned)?;
-        if self.queue_send_now_item.get(&item.thread) == Some(&id) {
+        self.remove_queue_item(&id)?;
+        self.queue_selected = None;
+        Ok(())
+    }
+
+    fn remove_queue_item(&mut self, id: &str) -> Result<(), String> {
+        let item = self.queue.remove(id).map_err(str::to_owned)?;
+        if self.queue_send_now_item.get(&item.thread).is_some_and(|selected| selected == id) {
             self.queue_send_now_item.remove(&item.thread);
         }
-        if self.auto_resume_queue_head.get(&item.thread) == Some(&id) {
+        if self.auto_resume_queue_head.get(&item.thread).is_some_and(|head| head == id) {
             self.auto_resume_queue_head.remove(&item.thread);
         }
         if self.queue_editing.as_ref().is_some_and(|edit| edit.id == id) {
             self.cancel_queue_edit();
         }
-        self.queue_selected = None;
+        if self.queue_selected.as_deref() == Some(id) {
+            self.queue_selected = None;
+        }
         self.persist_queue();
         Ok(())
     }
@@ -4378,6 +4405,9 @@ impl RootView {
     }
 
     fn next_queued_prompt(&self, key: &ThreadKey, state: ThreadState) -> Option<hisyocode_core::queue::QueueItem> {
+        if self.child_queue_resume_pending(key) {
+            return None;
+        }
         if self.queue_editing.as_ref().is_some_and(|edit| &edit.key == key) {
             return None;
         }
@@ -4425,6 +4455,12 @@ impl RootView {
     fn finish_queue_delivery(
         &mut self, item: QueueItem, result: Result<QueueDelivery, String>,
     ) {
+        self.finish_queue_delivery_for(item, result, None);
+    }
+
+    fn finish_queue_delivery_for(
+        &mut self, item: QueueItem, result: Result<QueueDelivery, String>, error_key: Option<ThreadKey>,
+    ) {
         log_queue_send(&item, match &result {
             Ok(QueueDelivery::Sent(_)) => "sent",
             Ok(QueueDelivery::Steered) => "steered",
@@ -4452,7 +4488,7 @@ impl RootView {
             }
             Ok(QueueDelivery::Interrupted | QueueDelivery::Ready) => self.queue.defer_send_now(&item.id),
             Err(error) => {
-                let key = item.thread.clone();
+                let key = error_key.unwrap_or_else(|| item.thread.clone());
                 self.queue.requeue_front(item);
                 let _ = self.thread_failed(Some(key), error);
             }
@@ -4692,6 +4728,7 @@ impl RootView {
         self.claim_thread_draft();
         self.reopen_unread_item();
         if self.remote_selected.as_ref().is_none_or(|(id, selected)| *id != remote_id || *selected != thread) {
+            self.reset_child_controls_input();
             self.close_diff_discard();
             self.selection_revision += 1;
             self.refresh.live_select = None;
@@ -4860,6 +4897,10 @@ impl RootView {
     }
 
     fn control_thread(&mut self, stop: bool) -> Result<(), String> {
+        self.control_thread_with_children(stop)
+    }
+
+    fn control_thread_only(&mut self, stop: bool) -> Result<(), String> {
         let _span = ui_diagnostics::span("supervisor.control");
         if self.displaying_web_plugin() {
             return Err("この画面では停止できません".into());
@@ -4872,6 +4913,13 @@ impl RootView {
             let thread = self.live.selected_thread().ok_or("未選択")?.thread_id.clone();
             (thread.0.clone(), thread, self.live.client())
         };
+        self.start_thread_control(key, thread, client, stop, None)
+    }
+
+    fn start_thread_control(
+        &mut self, key: String, thread: ThreadId, client: std::sync::Arc<dyn AgentClient>,
+        stop: bool, notify_key: Option<ThreadKey>,
+    ) -> Result<(), String> {
         let key = (key, stop);
         if self.thread_controls.contains_key(&key) {
             return Ok(());
@@ -4888,30 +4936,36 @@ impl RootView {
             ]);
             let _ = done.send(outcome);
         }).map_err(|error| error.to_string())?;
-        self.thread_controls.insert(key, result);
+        self.thread_controls.insert(key, (notify_key, result));
         Ok(())
     }
 
     fn finish_thread_controls(&mut self) -> bool {
-        let mut error = None;
-        self.thread_controls.retain(|_, result| match result.try_recv() {
+        let mut failures = Vec::new();
+        self.thread_controls.retain(|_, (notify_key, result)| match result.try_recv() {
             Ok(Ok(())) => false,
             Ok(Err(message)) => {
-                error = Some(message);
+                failures.push((notify_key.clone(), message));
                 false
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => true,
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                error = Some("操作結果を受け取れません".into());
+                failures.push((notify_key.clone(), "操作結果を受け取れません".into()));
                 false
             }
         });
-        if let Some(error) = error {
-            self.fill.announce(hisyocode_core::announce::error(&error));
-            self.last_error = Some(error);
-            return true;
+        let changed = !failures.is_empty();
+        for (notify_key, message) in failures {
+            let message = match notify_key {
+                Some(_) => format!("子スレッドを停止できませんでした\n{message}"),
+                None => message,
+            };
+            if let Err(error) = self.thread_failed(notify_key, message) {
+                self.fill.announce(hisyocode_core::announce::error(&error));
+                self.last_error = Some(error);
+            }
         }
-        false
+        changed
     }
 
     fn approval_hidden(&self, key: &ThreadKey, id: &str) -> bool {
@@ -4920,7 +4974,7 @@ impl RootView {
 
     fn submit_approval(
         &mut self, key: ThreadKey, id: String, sent: Option<(String, bool)>,
-        end_plan: Option<ThreadKey>,
+        end_plan: Option<ThreadKey>, notify_key: Option<ThreadKey>,
         answer: impl FnOnce(&str) -> Result<(), String> + Send + 'static,
     ) -> Result<(), String> {
         let selected = self.displayed_key();
@@ -4931,7 +4985,7 @@ impl RootView {
             Ok(Box::new(move |root| {
                 if let Err(error) = result {
                     root.approval_answers.remove(&approval);
-                    return root.thread_failed(Some(approval.0), error);
+                    return root.thread_failed(notify_key.or(Some(approval.0)), error);
                 }
                 root.input_answers.remove(&approval);
                 root.input_choices.remove(&approval);
@@ -4943,7 +4997,7 @@ impl RootView {
                 }
                 if let Some(key) = end_plan {
                     if let Err(error) = root.set_thread_plan_mode(&key, false) {
-                        return root.thread_failed(Some(key), error);
+                        return root.thread_failed(notify_key.or(Some(key)), error);
                     }
                 }
                 Ok(())
@@ -11408,6 +11462,10 @@ impl Render for RootView {
             .map(str::to_owned);
         self.sync_unread_visibility(window);
         let theme = Theme::current();
+        if self.focus != Focus::List {
+            self.clear_child_input_list_focus();
+        }
+        self.sync_child_answer_target();
         let focus = self.ensure_focus(cx).tab_stop(self.settings.open);
         if let Some(annotation) = &self.annotation {
             annotation.focus(window);
@@ -11553,6 +11611,8 @@ impl Render for RootView {
                 let focus = this.focus;
                 this.reset_text_caret();
                 if this.ime_commit_key(&event.keystroke.key, cx)
+                    || (event.is_held && event.keystroke.key == "enter" && !event.keystroke.modifiers.shift
+                        && matches!(input, Some(InputField::ChildFollowUp | InputField::ChildApprovalAnswer)))
                     || (event.is_held && event.keystroke.key == "enter" && this.input_target() == Some(InputField::Composer)
                         && event.keystroke.modifiers.shift == this.fill.prefs.shift_enter_sends)
                 {
@@ -11719,6 +11779,7 @@ impl Render for RootView {
                         .when(!self.new_thread.open, |chat| chat
                         .child(self.render_thread_header(&sidebar_layout.statuses, px(content_width), &header_data, window, cx))
                         .children(self.render_fanout_bar(cx))
+                        .children(self.render_child_controls_bar((viewport_height * 0.35).min(px(330.)), cx))
                         .children(self.render_thread_goal(cx))
                         .when(!self.archived_worktree_in_panel(), |chat| chat.children(self.render_file_tabs(pane_title.as_deref(), cx)))
                         .child(
@@ -12446,6 +12507,9 @@ fn start_refresh_tick(window: &mut Window, cx: &mut Context<RootView>) {
                 let active = root.unread.focused;
                 root.refresh_limits(active, cx);
                 root.flush_queue_background(cx);
+                if root.poll_child_prompt_jobs() | root.flush_remote_child_queue() {
+                    cx.notify();
+                }
                 if ticks % 2 == 0 || root.live.threads.iter().any(|thread| !thread.status.is_exited()) {
                     root.refresh_live(cx);
                 }
@@ -12832,6 +12896,8 @@ mod tests {
         }]);
         let thread = ThreadId("remote-waiting".into());
         root.remotes[0].panel.threads.push(hisyocode_core::agent::ThreadInfo {
+            parent: None,
+            delegated: false,
             thread_id: thread.clone(), provider: hisyocode_core::agent::ProviderId("codex".into()),
             account_profile: None, native_session_id: None,
             status: hisyocode_core::agent::SessionStatus::WaitingApproval, pending_approvals_count: 1,
@@ -18816,6 +18882,8 @@ mod tests {
 
     fn completion_thread(id: &str, provider: &str, commands: Vec<SlashCommand>) -> ThreadInfo {
         ThreadInfo {
+            parent: None,
+            delegated: false,
             account_profile: None,
             thread_id: ThreadId(id.into()),
             provider: ProviderId(provider.into()),

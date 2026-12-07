@@ -755,16 +755,27 @@ fn decode_image(name: &str, data: &str) -> Result<(String, Vec<u8>), &'static st
 }
 
 fn send_prompt(supervisor: &Supervisor, id: String, body: serde_json::Value) -> RpcResponse {
+    let steer = body.get("steer").and_then(serde_json::Value::as_bool).unwrap_or(false);
+    let resume_child = body.get("resumeChild").and_then(serde_json::Value::as_bool).unwrap_or(false);
     let Ok(incoming) = serde_json::from_value::<AgentPromptBody>(body) else {
         return fail(id, "invalid request");
     };
-    match deliver_prompt(supervisor, incoming, false) {
+    match deliver_prompt_with_resume(supervisor, incoming, steer, resume_child) {
         Ok(()) => json_ok(id, serde_json::json!({ "ok": true })),
         Err(error) => fail(id, error),
     }
 }
 
 pub(crate) fn deliver_prompt(supervisor: &Supervisor, incoming: AgentPromptBody, steer: bool) -> Result<(), String> {
+    deliver_prompt_with_resume(supervisor, incoming, steer, false)
+}
+
+fn deliver_prompt_with_resume(
+    supervisor: &Supervisor,
+    incoming: AgentPromptBody,
+    steer: bool,
+    resume_child: bool,
+) -> Result<(), String> {
     let thread_id = ThreadId(incoming.thread_id);
     let dir = hisyocode_core::sys::home_dir()
         .join(".hisyocode")
@@ -806,6 +817,8 @@ pub(crate) fn deliver_prompt(supervisor: &Supervisor, incoming: AgentPromptBody,
     }
     let result = if steer {
         supervisor.steer_prompt(&thread_id, &parts)
+    } else if resume_child {
+        supervisor.send_prompt_resuming_delegated(&thread_id, &parts, &incoming.options)
     } else {
         supervisor.send_prompt_with_options(&thread_id, &parts, &incoming.options)
     };
@@ -1561,6 +1574,31 @@ mod tests {
             }),
         ));
         assert_eq!(response.error.as_deref(), Some("画像は 10MB まで"));
+    }
+
+    #[test]
+    fn send_prompt_resumes_the_same_delegated_thread() {
+        let mut rpc = loopback();
+        let parent = rpc.call(request("start", "agent.start", start_body()));
+        let parent = parent.body.unwrap()["threadId"].as_str().unwrap().to_owned();
+        let delegated = rpc.call(request("delegate", "agent.delegate", json!({
+            "parentThreadId": parent, "provider": "fake", "task": "確認",
+        })));
+        assert_eq!(delegated.error, None);
+        let child = delegated.body.unwrap()["threadId"].as_str().unwrap().to_owned();
+        let stopped = rpc.call(request("stop", "agent.stop", json!({ "threadId": child })));
+        assert_eq!(stopped.error, None);
+        let reply = rpc.call(request("followup", "agent.sendPrompt", json!({
+            "threadId": child, "resumeChild": true,
+            "parts": [{ "type": "text", "text": "追記" }],
+            "options": { "planMode": true },
+        })));
+        assert_eq!(reply.error, None);
+        let listed = rpc.call(request("list", "agent.list", json!({}))).body.unwrap();
+        let info = listed.as_array().unwrap().iter().find(|info| info["threadId"] == child).unwrap();
+        assert_eq!(info["parent"], parent);
+        assert_eq!(info["delegated"], true);
+        assert_ne!(info["status"]["type"], "exited");
     }
 
     #[test]
