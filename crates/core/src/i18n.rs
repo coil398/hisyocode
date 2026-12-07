@@ -37,6 +37,42 @@ pub fn ui_label(lang: UiLanguage, ja: &'static str) -> &'static str {
         return ja;
     }
     match ja {
+        "このサイトは AI に許可されていません" => "This site is not allowed for AI",
+        "許可していないサイトへの移動を止めました" => "Blocked navigation to a site without permission",
+        "利用者がブラウザを操作中です" => "You have browser control",
+        "AI がブラウザを操作中です" => "AI is using the browser",
+        "ブラウザを開けませんでした" => "Could not open the browser",
+        "プレビューを開いてください" => "Open a preview first",
+        "AI のブラウザ操作を止めました" => "Stopped AI browser control",
+        "ブラウザの応答がありません" => "The browser did not respond",
+        "ブラウザを操作できませんでした" => "Could not perform the browser action",
+        "指定した要素が見つかりません" => "Could not find the specified element",
+        "指定した欄に入力できませんでした" => "Could not fill the specified field",
+        "スクリーンショットを保存できませんでした" => "Could not save the screenshot",
+        "許可サイトを保存できませんでした" => "Could not save the allowed sites",
+        "ブラウザを操作する PC の MCP に接続してください" => "Connect to MCP on the computer running the browser",
+        "AI に許可したサイト" => "Sites allowed for AI",
+        "許可するサイトを追加" => "Add an allowed site",
+        "許可したサイトはありません" => "No allowed sites",
+        "AI に許可" => "Allow AI",
+        "このサイトで AI 操作が有効です" => "AI can use this site",
+        "AI 操作の許可がありません" => "AI does not have permission",
+        "AI の操作履歴" => "AI browser history",
+        "このサイトを AI に許可" => "Allow AI on this site",
+        "AI の操作履歴はありません" => "No AI browser history",
+        "成功" => "Succeeded",
+        "コンソールエラー" => "Console errors",
+        "スクリーンショットを開く" => "Open screenshot",
+        "スクリーンショットを開けませんでした" => "Could not open the screenshot",
+        "検証結果を下書きに追加しました" => "Added browser results to the draft",
+        "ブラウザ履歴を消す" => "Clear browser history",
+        "ページを開く" => "Open page",
+        "キー入力" => "Press key",
+        "ページを確認" => "Observe page",
+        "要素の状態を確認" => "Check element state",
+        "ブラウザ操作を引き取る" => "Take browser control",
+        "ブラウザの AI 操作を再開" => "Resume AI browser control",
+        "AI に許可するサイトの URL を入力" => "Enter a site URL to allow for AI",
         "プレビューを開く" => "Open preview",
         "プレビューを閉じる" => "Close preview",
         "プレビューに戻る" => "Back to preview",
@@ -1428,6 +1464,14 @@ pub fn format_error(lang: UiLanguage, message: &str) -> String {
     }
     let end = message.find(['\n', ':', '：']).unwrap_or(message.len());
     let (summary, details) = message.split_at(end);
+    for error in [
+        crate::browser_automation::SAVE_SITES_FAILED,
+        "スクリーンショットを開けませんでした",
+    ] {
+        if summary == error {
+            return format!("{prefix}{}{details}", ui_label(lang, error));
+        }
+    }
     let translated = if summary.starts_with("操作を許可できません") {
         "Action is not permitted"
     } else if summary.starts_with("応答が止まりました") {

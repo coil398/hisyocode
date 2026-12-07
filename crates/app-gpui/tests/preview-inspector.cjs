@@ -126,3 +126,137 @@ for (const [name, engine] of Object.entries({ chromium, webkit })) {
             headers: { "Content-Security-Policy": "style-src 'self'" },
         }));
 }
+
+const automation = fs.readFileSync(path.join(__dirname, "../src/preview_automation.js"), "utf8");
+
+for (const [engineName, engine] of Object.entries({ chromium, webkit })) {
+    test(`${engineName}: browser verification acts, reads, and reports bounded diagnostics`, async () => {
+        const browser = await engine.launch();
+        try {
+            const page = await browser.newPage();
+            await page.addInitScript(automation);
+            await page.route(pageUrl, route => route.fulfill({
+                contentType: "text/html",
+                body: `<!doctype html><title>Local preview</title>
+                    <style>body{height:3000px}</style>
+                    <input id="password" type="password" aria-label="Password">
+                    <button id="verify">Verify</button><p id="result"></p>
+                    <form id="search"><input id="query"><button>Search</button></form>
+                    <a id="outside" href="http://localhost:5174/">Outside</a>
+                    <a id="unsafe" href="javascript:console.error('must not run')">Unsafe</a>
+                    <script>
+                        console.warn("page warning");
+                        console.log("page loaded");
+                        document.getElementById("password").addEventListener("input", event =>
+                            console.error("value " + event.target.value));
+                        document.getElementById("verify").addEventListener("click", () => {
+                            document.getElementById("result").textContent = "Verified";
+                        });
+                        document.getElementById("search").addEventListener("submit", event => {
+                            event.preventDefault();
+                            document.getElementById("result").textContent = "Submitted";
+                        });
+                        fetch("/failed").catch(() => {});
+                        const xhr = new XMLHttpRequest();
+                        xhr.open("GET", "/missing");
+                        xhr.send();
+                        setTimeout(() => { throw new Error("uncaught test"); }, 0);
+                    </script>`,
+            }));
+            await page.route("http://localhost/failed", route => route.fulfill({ status: 503, body: "" }));
+            await page.route("http://localhost/missing", route => route.fulfill({ status: 404, body: "" }));
+            await page.goto(pageUrl);
+            const origin = new URL(pageUrl).origin;
+            const run = action => page.evaluate(({ origin, action }) =>
+                window.__hisyocodeBrowser(origin, action, [origin]), { origin, action });
+            await page.waitForFunction(origin => {
+                const page = window.__hisyocodeBrowser(origin, { action: "observe" }, [origin]);
+                return page.network.length === 2 && page.console.some(item => item.message.includes("uncaught test"));
+            }, origin);
+
+            assert.deepEqual(await run({ action: "click", selector: "#outside" }), { error: "blocked" });
+            assert.deepEqual(await run({ action: "click", selector: "#unsafe" }), { error: "blocked" });
+            assert.deepEqual(await page.evaluate(() =>
+                window.__hisyocodeBrowser("http://localhost:5174", { action: "observe" }, ["http://localhost:5174"])),
+                { error: "blocked" });
+            assert.equal((await run({ action: "evaluate", selector: ".absent", property: "count" })).value, 0);
+            assert.deepEqual(await run({ action: "click", selector: "#absent" }), { error: "missing" });
+            assert.deepEqual(await run({ action: "fill", selector: "#password", text: "test-P4ssword" }),
+                { ok: true, sensitive: true });
+            assert.deepEqual(await run({ action: "press", key: "Tab" }), { ok: true });
+            assert.equal(await page.evaluate(() => document.activeElement.id), "verify");
+            assert.deepEqual(await run({ action: "click", selector: "#verify" }), { ok: true });
+            assert.equal((await run({ action: "evaluate", selector: "#result", property: "text" })).value, "Verified");
+            await page.locator("#query").focus();
+            assert.deepEqual(await run({ action: "press", key: "Enter" }), { ok: true });
+            assert.equal((await run({ action: "evaluate", selector: "#result", property: "text" })).value, "Submitted");
+            assert.deepEqual(await run({ action: "scroll", x: 0, y: 500 }), { ok: true });
+            await page.waitForFunction(() => scrollY >= 500);
+
+            const observation = await run({ action: "observe" });
+            assert.equal(observation.title, "Local preview");
+            assert.equal(observation.url, pageUrl);
+            assert.ok(observation.dom.some(item => item.selector === "#password" && item.label === "Password"));
+            assert.ok(observation.console.some(item => item.level === "error" && item.message === "value [masked]"));
+            assert.ok(observation.console.some(item => item.level === "warn" && item.message === "page warning"));
+            assert.ok(observation.console.some(item => item.level === "log" && item.message === "page loaded"));
+            assert.ok(observation.network.some(item => item === "503 http://localhost/failed"));
+            assert.ok(observation.network.some(item => item === "404 http://localhost/missing"));
+            assert.ok(!JSON.stringify(observation).includes("test-P4ssword"));
+        } finally {
+            await browser.close();
+        }
+    });
+
+    test(`${engineName}: browser verification masks typed secrets and preserves selectors and ordinary text`, async () => {
+        const browser = await engine.launch();
+        try {
+            const page = await browser.newPage();
+            await page.addInitScript(automation);
+            await page.route(pageUrl, route => route.fulfill({
+                contentType: "text/html",
+                body: `<!doctype html><main id="form">
+                    <input id="password" type="password"><input id="code" autocomplete="one-time-code">
+                    <input id="quantity" type="number"><input id="item">
+                    <a href="#form">Back</a><p id="result" role="status"></p>
+                    <script>
+                        document.getElementById("item").addEventListener("input", event => {
+                            document.getElementById("result").textContent = event.target.value;
+                            console.log("item", event.target.value);
+                        });
+                        document.getElementById("code").addEventListener("input", event =>
+                            console.log("code", event.target.value));
+                    </script></main>`,
+            }));
+            await page.goto(pageUrl);
+            const origin = new URL(pageUrl).origin;
+            const run = action => page.evaluate(({ origin, action }) =>
+                window.__hisyocodeBrowser(origin, action, [origin]), { origin, action });
+            await page.locator("#password").pressSequentially("admin1");
+            await page.evaluate(() => console.log("login", document.getElementById("password").value));
+            const takenOver = await run({ action: "observe" });
+            assert.deepEqual(takenOver.console, [{ level: "log", message: "login [masked]" }]);
+            assert.ok(!JSON.stringify(takenOver.console).includes("dmin1"));
+            const link = takenOver.dom.find(item => item.tag === "a");
+            assert.equal(link.selector, "#form > a:nth-of-type(1)");
+            assert.equal((await run({ action: "evaluate", selector: link.selector, property: "count" })).value, 1);
+
+            assert.deepEqual(await run({ action: "fill", selector: "#quantity", text: "1" }),
+                { ok: true, sensitive: false });
+            assert.deepEqual(await run({ action: "fill", selector: "#item", text: "牛乳" }),
+                { ok: true, sensitive: false });
+            assert.equal((await run({ action: "evaluate", selector: "#result", property: "text" })).value, "牛乳");
+            assert.deepEqual(await run({ action: "fill", selector: "#code", text: "ad" }),
+                { ok: true, sensitive: true });
+            await page.evaluate(() => console.log("login", document.getElementById("password").value));
+            assert.deepEqual(await run({ action: "fill", selector: "#code", text: "masked" }),
+                { ok: true, sensitive: true });
+            const observed = await run({ action: "observe" });
+            assert.equal(observed.dom.find(item => item.tag === "a").selector, link.selector);
+            assert.deepEqual(observed.console.map(item => item.message),
+                ["login [masked]", "item 牛乳", "code [masked]", "login [masked]", "code [masked]"]);
+        } finally {
+            await browser.close();
+        }
+    });
+}

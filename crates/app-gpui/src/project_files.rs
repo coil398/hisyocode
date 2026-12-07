@@ -271,12 +271,16 @@ impl RootView {
         }
     }
 
-    pub(super) fn show_panel_tab(&mut self, tab: PanelTab) {
+    pub(super) fn show_panel_tab_without_focus(&mut self, tab: PanelTab) {
         if self.panel_tab() != Some(tab) {
             self.fill.prefs.right_panel.open = true;
             self.fill.prefs.right_panel.tab = tab;
             self.save_right_panel();
         }
+    }
+
+    pub(super) fn show_panel_tab(&mut self, tab: PanelTab) {
+        self.show_panel_tab_without_focus(tab);
         if self.focus == Focus::PlanEditor && tab != PanelTab::Plan {
             self.focus_composer();
         } else if tab == PanelTab::Files && self.file_project().is_some() {

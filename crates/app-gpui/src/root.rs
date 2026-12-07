@@ -2248,6 +2248,15 @@ impl RootView {
                 Ok(())
             }
             "plan.toggle" => self.toggle_plan_mode(),
+            "browser.takeover" | "browser.resume" => {
+                self.browser_session().set_takeover(command == "browser.takeover");
+                Ok(())
+            }
+            "browser.allowOrigin" => {
+                self.dispatch_inner("palette.open")?;
+                self.palette.argument = crate::palette::argument_prompt(command);
+                Ok(())
+            }
             "panel.plan" => { self.show_panel_tab(PanelTab::Plan); Ok(()) }
             "plan.start" => self.start_work_from_plan(),
             "composer.permissionPicker" => { self.toggle_composer_menu(ComposerMenu::Approval); Ok(()) },
@@ -5011,6 +5020,7 @@ impl RootView {
             let value = self.palette_query();
             match id {
                 "link.open" => self.open_deep_link(value.trim())?,
+                "browser.allowOrigin" => self.allow_browser_origin(&value)?,
                 "remote.link" => self.link_remote(&value)?,
                 "remote.routeValue" => self.submit_remote_route(&value)?,
                 "remote.unlink" => self.unlink_remote_named(&value)?,
@@ -13714,6 +13724,7 @@ fn open_window(cx: &mut App, startup: StartupData, monitor: Arc<ui_diagnostics::
                     value
                 });
                 root.sidebar.start_background_saves();
+                root.start_browser_automation(&home);
                 root.start_desktop_services(startup.live, cx);
                 root.app_control.controller = Some(hisyocode_core::app_control::register_desktop(&home));
                 if let Some(supervisor) = root.live.supervisor_handle() {
@@ -13849,6 +13860,10 @@ fn start_refresh_tick(window: &mut Window, cx: &mut Context<RootView>) {
                 if root.sync_webview_nav_updates() | root.sync_web_unread(cx) | root.sync_development_preview() {
                     cx.notify();
                 }
+                if root.sync_browser_automation() {
+                    cx.notify();
+                }
+                crate::webview::WebViewHost::schedule(&root.plugins.webview, cx.weak_entity(), window, cx);
                 if active && !root.settings.open && !root.usage_page.open && !root.new_thread.open && root.file_view().is_none()
                     && root.progress_turn().is_some()
                 {

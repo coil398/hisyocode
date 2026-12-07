@@ -880,7 +880,7 @@ mod tests {
         let response = client.rpc(&format!("{token}.anykey"), json!({
             "jsonrpc":"2.0", "id":1, "method":"tools/list"
         }));
-        assert_eq!(response.ok(200).json()["result"]["tools"].as_array().unwrap().len(), 11);
+        assert_eq!(response.ok(200).json()["result"]["tools"].as_array().unwrap().len(), 15);
     }
 
     #[test]
@@ -994,7 +994,7 @@ mod tests {
                 .as_array()
                 .unwrap()
                 .len(),
-            11
+            15
         );
         let wrong_resource = client.request(
             "POST",
@@ -1069,7 +1069,7 @@ mod tests {
             202
         );
         let listed = client.rpc(&token, list.clone()).ok(200).json();
-        assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 13);
+        assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 17);
         let authorization = format!("Bearer {token}");
         let mut headers = vec![
             ("Authorization", authorization.as_str()),
@@ -1121,7 +1121,7 @@ mod tests {
             .ok(200)
             .json();
         assert_eq!(tools["result"]["cacheScope"], "private");
-        assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 13);
+        assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 17);
         headers[1].1 = "1900-01-01";
         let denied = client
             .request(
@@ -1285,6 +1285,124 @@ mod tests {
         assert_eq!(click(&full, 11, 9001)["isError"], false);
         control.clear_history();
         assert!(!png.exists());
+    }
+
+    #[test]
+    fn browser_tools_enforce_permissions_and_return_preview_results() {
+        use hisyocode_core::browser_automation as browser;
+
+        const SITE: &str = "http://localhost:5173";
+        struct Preview {
+            browser: browser::Browser,
+            url: String,
+            input: String,
+            clicked: bool,
+            scrolls: Vec<(i32, i32)>,
+        }
+        impl browser::Driver for Preview {
+            fn execute(&mut self, request: browser::Request) {
+                request.authorize(&self.url).unwrap();
+                match &request.action {
+                    browser::Action::Navigate { url } => {
+                        assert_eq!(self.browser.allows_navigation(url, true), Some(true));
+                        self.url.clone_from(url);
+                    }
+                    browser::Action::Fill { selector, text } => {
+                        assert_eq!(selector, "#name");
+                        self.input.clone_from(text);
+                    }
+                    browser::Action::Click { selector } => {
+                        assert_eq!(selector, "button");
+                        self.clicked = true;
+                    }
+                    browser::Action::Scroll { x, y } => self.scrolls.push((*x, *y)),
+                    browser::Action::Observe => {
+                        assert!(self.clicked);
+                        assert_eq!(self.input, "tester");
+                    }
+                    _ => panic!("unexpected operation"),
+                }
+                request.finish(Ok((browser::Observation {
+                    url: self.url.clone(),
+                    title: "Local preview".into(),
+                    console: vec![browser::ConsoleEntry { level: "error".into(), message: "example error".into() }],
+                    ..browser::Observation::default()
+                }, None)));
+            }
+        }
+
+        let _home = crate::backend::IsolatedHome::new();
+        let home = hisyocode_core::sys::home_dir();
+        let client = Client::start(Authorization::persisted(&home), FakeScript::new("native"));
+        let read = client.auth.issue_bearer("reader", Scope::Read, client.now()).unwrap();
+        let write = client.auth.issue_bearer("operator", Scope::Supervised, client.now()).unwrap();
+        let browser = browser::Browser::default();
+        browser.connect(&home);
+        browser.set_sites(browser::Sites::from([(SITE.into(), true)]));
+
+        let state = client.call(&read, "browser_state", json!({}));
+        assert_eq!(state["structuredContent"]["sites"][SITE], true);
+        assert_eq!(state["structuredContent"]["takeover"], false);
+        let listing = client.rpc(&read, json!({"jsonrpc":"2.0","id":1,"method":"tools/list"})).json();
+        let tools = listing["result"]["tools"].as_array().unwrap();
+        assert!(tools.iter().any(|tool| tool["name"] == "hisyocode_browser_logs"));
+        assert!(!tools.iter().any(|tool| tool["name"] == "hisyocode_browser_act"));
+        for (tool, args) in [
+            ("browser_open", json!({"url":SITE})),
+            ("browser_act", json!({"action":"observe"})),
+        ] {
+            let denied = client.call(&read, tool, args);
+            assert_eq!(denied["isError"], true);
+            assert_eq!(denied["content"][0]["text"], "権限がありません");
+        }
+        let denied = client.call(&write, "browser_open", json!({"url":"http://localhost:5174"}));
+        assert_eq!(denied["content"][0]["text"], browser::NOT_ALLOWED);
+        let unsafe_url = client.call(&write, "browser_open", json!({"url":"file:///tmp/test"}));
+        assert_eq!(unsafe_url["content"][0]["text"], browser::BAD_URL);
+        let arbitrary_script = client.call(&write, "browser_act", json!({"action":"evaluate","script":"1+1"}));
+        assert_eq!(arbitrary_script["isError"], true);
+
+        let mut driver = Preview {
+            browser: browser.clone(),
+            url: SITE.into(),
+            input: String::new(),
+            clicked: false,
+            scrolls: Vec::new(),
+        };
+        for (tool, args, action) in [
+            ("browser_open", json!({"url":SITE}), "navigate"),
+            ("browser_act", json!({"action":"fill","selector":"#name","text":"tester"}), "fill"),
+            ("browser_act", json!({"action":"click","selector":"button"}), "click"),
+            ("browser_act", json!({"action":"scroll","y":600}), "scroll"),
+            ("browser_act", json!({"action":"scroll","x":120}), "scroll"),
+            ("browser_act", json!({"action":"observe"}), "observe"),
+        ] {
+            let response = std::thread::scope(|thread| {
+                let result = thread.spawn(|| client.call(&write, tool, args));
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+                while !browser.state().busy {
+                    assert!(std::time::Instant::now() < deadline, "MCP request was not queued");
+                    std::thread::yield_now();
+                }
+                browser.dispatch(&mut driver);
+                result.join().unwrap()
+            });
+            assert_eq!(response["isError"], false, "{response}");
+            let structured = &response["structuredContent"];
+            assert_eq!(structured["url"], format!("{SITE}/"));
+            assert_eq!(structured["title"], "Local preview");
+            assert_eq!(structured["operation"]["action"], action);
+            assert_eq!(structured["operation"]["console_errors"], 1);
+        }
+        assert_eq!(driver.scrolls, [(0, 600), (120, 0)]);
+        browser.set_takeover(true);
+        assert_eq!(client.call(&write, "browser_act", json!({"action":"observe"}))["content"][0]["text"], browser::TAKEN_OVER);
+        let history = client.call(&read, "browser_logs", json!({}));
+        let rows = history["structuredContent"]["operations"].as_array().unwrap();
+        assert_eq!(rows.len(), 7);
+        assert_eq!(rows[0]["action"], "observe");
+        assert_eq!(rows[0]["console"][0]["message"], "example error");
+        assert!(!history.to_string().contains("tester"));
     }
 
     #[test]

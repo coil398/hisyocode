@@ -6,7 +6,8 @@ use std::fmt::Write;
 use serde::Deserialize;
 
 pub(crate) const ID: &str = ":development-preview";
-pub(crate) const BAD_URL: &str = "HTTP または HTTPS の URL を入力してください";
+#[cfg(test)]
+use hisyocode_core::browser_automation::BAD_URL;
 pub(crate) const BAD_CSS: &str = "CSS を適用できませんでした";
 pub(crate) const PROPERTIES: &[&str] = &[
     "color",
@@ -56,19 +57,7 @@ pub(crate) const PROPERTIES: &[&str] = &[
 ];
 
 pub(crate) fn url(raw: &str) -> Result<String, &'static str> {
-    let raw = raw.trim();
-    let Some((scheme, authority)) = raw.split_once("://") else {
-        return Err(BAD_URL);
-    };
-    if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
-        || authority.starts_with('/')
-        || raw.len() > 8192
-        || raw.contains('\\')
-        || raw.chars().any(char::is_control)
-    {
-        return Err(BAD_URL);
-    }
-    hisyocode_core::sidebar_plugins::validate_web_url(raw).map_err(|_| BAD_URL)
+    hisyocode_core::browser_automation::web_url(raw).map(|_| raw.trim().to_owned())
 }
 
 pub(crate) type Declarations = BTreeMap<String, String>;

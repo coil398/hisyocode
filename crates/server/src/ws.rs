@@ -3789,7 +3789,7 @@ mod tests {
         let (status, listed) = http_mcp(port, &ticket, r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#);
         assert_eq!(status, 200);
         let tools = listed["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 7);
+        assert_eq!(tools.len(), 9);
         assert!(tools.iter().any(|tool| tool["name"] == "hisyocode_settings_list"));
         assert!(!tools.iter().any(|tool| tool["name"] == "hisyocode_settings_set"));
         let (status, denied) = http_mcp(port, &ticket,

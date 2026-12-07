@@ -244,6 +244,9 @@ pub fn commands() -> &'static [(&'static str, &'static str)] {
     &[
         ("thread.new", "新規スレッド"),
         ("thread.importTerminal", "端末の会話を探して続ける"),
+        ("browser.takeover", "ブラウザ操作を引き取る"),
+        ("browser.resume", "ブラウザの AI 操作を再開"),
+        ("browser.allowOrigin", "許可するサイトを追加"),
         ("settings.open", "設定"),
         ("language.set:ja", "表示言語を日本語にする"),
         ("language.set:en", "表示言語を英語にする"),
@@ -563,6 +566,7 @@ pub fn commands() -> &'static [(&'static str, &'static str)] {
 
 pub(crate) fn argument_prompt(id: &str) -> Option<(&'static str, &'static str)> {
     match id {
+        "browser.allowOrigin" => Some(("browser.allowOrigin", "AI に許可するサイトの URL を入力")),
         "thread.rename" => Some(("thread.rename", "新しいタイトルを入力")),
         "thread.addLabel" => Some(("thread.addLabel", "付けるラベルを入力")),
         "thread.removeLabel" => Some(("thread.removeLabel", "外すラベルを入力")),

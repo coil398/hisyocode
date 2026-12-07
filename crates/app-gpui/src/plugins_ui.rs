@@ -229,6 +229,7 @@ impl RootView {
         let updates = self.plugins.webview.borrow_mut().take_nav_updates();
         let mut changed = false;
         if let Some(url) = updates.get(crate::preview_protocol::ID) {
+            self.set_browser_page(url);
             if self.preview_visible() && self.focus != super::Focus::BrowserAddress && self.right_panel.address != *url {
                 self.right_panel.address.clone_from(url);
                 changed = true;
@@ -550,7 +551,7 @@ impl RootView {
         }
         .ok_or("URL がない")?;
         let title = &self.plugins.descriptor(id).ok_or("プラグインがない")?.name;
-        self.plugins.webview.borrow_mut().open_linux_window(id, title, url);
+        self.plugins.webview.borrow_mut().open_linux_window(id, title, url, true);
         Ok(())
     }
 

@@ -1349,6 +1349,7 @@ impl RootView {
                             })),
                     ),
             )
+            .when(in_app, |panel| panel.child(self.render_browser_controls(theme, cx)))
             .child(if self.preview_visible() { self.render_development_preview(theme, cx) }
                 else { rows.into_any_element() })
             .into_any_element()

@@ -1925,6 +1925,14 @@ pub(crate) fn element(root: &mut RootView, viewport_width: f32, cx: &mut Context
         }
     }
 
+    if page == Page::General {
+        content = content.child(
+            div().w(content_width).min_w_0().flex_shrink_0()
+                .child(section_label(label("ブラウザ"), theme))
+                .child(root.render_browser_settings(theme, cx)),
+        );
+    }
+
     let panel = div()
         .id("settings-panel")
         .debug_selector(|| "settings-panel".into())

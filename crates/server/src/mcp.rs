@@ -35,7 +35,27 @@ struct Tool {
     scope: Scope,
 }
 
-const TOOLS: [Tool; 16] = [
+const TOOLS: &[Tool] = &[
+    Tool {
+        name: "browser_state",
+        description: "この PC のブラウザの許可サイトと操作状況を読む。",
+        scope: Scope::Read,
+    },
+    Tool {
+        name: "browser_logs",
+        description: "この PC のブラウザで実行した AI 操作の履歴を読む。",
+        scope: Scope::Read,
+    },
+    Tool {
+        name: "browser_open",
+        description: "利用者が許可した HTTP(S) サイトを開発プレビューで開く。",
+        scope: Scope::Supervised,
+    },
+    Tool {
+        name: "browser_act",
+        description: "開発プレビューでクリック、入力、キー、スクロール、観察、要素の状態確認を行う。",
+        scope: Scope::Supervised,
+    },
     Tool {
         name: "workspace_list",
         description: "ワークスペースと実行場所を一覧する。",
@@ -195,6 +215,19 @@ fn schema(name: &str) -> Value {
                 ]}
             }), &["id", "pid", "action"][..])
         }
+        "browser_open" => (json!({"url":{"type":"string","format":"uri"}}), &["url"][..]),
+        "browser_act" => (
+            json!({
+                "action":{"type":"string","enum":["click","fill","type","press","scroll","observe","snapshot","evaluate"]},
+                "selector":{"type":"string","maxLength":1024,"description":"click、fill、evaluate で指定"},
+                "text":{"type":"string","maxLength":16384,"description":"fill で指定"},
+                "key":{"type":"string","enum":["Enter","Tab","Escape","Space","ArrowUp","ArrowDown"],"description":"press で指定"},
+                "x":{"type":"integer","description":"scroll の横方向の移動量（ピクセル）"},
+                "y":{"type":"integer","description":"scroll の縦方向の移動量（ピクセル）"},
+                "property":{"type":"string","enum":["text","visible","enabled","checked","count"],"description":"evaluate で指定"}
+            }),
+            &["action"][..],
+        ),
         "thread_list" => (
             json!({
                 "workspace": {"type":"integer","minimum":1},
@@ -276,6 +309,24 @@ fn schema(name: &str) -> Value {
         _ => (json!({}), &[][..]),
     };
     json!({"type":"object","properties":properties,"required":required})
+}
+
+#[cfg(test)]
+mod schema_tests {
+    use super::*;
+
+    #[test]
+    fn tool_schemas_are_flat_objects_at_the_top_level() {
+        for tool in TOOLS {
+            let input = schema(tool.name);
+            assert_eq!(input["type"], "object", "{}", tool.name);
+            assert!(input["properties"].is_object(), "{}", tool.name);
+            for keyword in ["oneOf", "anyOf", "allOf"] {
+                assert!(input.get(keyword).is_none(), "{} uses {keyword}", tool.name);
+            }
+        }
+        assert_eq!(schema("browser_act")["required"], json!(["action"]));
+    }
 }
 
 fn rpc_error(id: Value, code: i64, message: &str) -> Value {
@@ -395,6 +446,8 @@ pub(crate) fn rpc(
                 })
             } else if matches!(tool.name, "settings_list" | "settings_set") {
                 crate::mcp_settings::call(home, tool.name, scope, args, active, settings)
+            } else if tool.name.starts_with("browser_") {
+                browser_call(home, tool.name, args, &active)
             } else if let Some(supervisor) = supervisor {
                 call_external(supervisor, home, scope, tool.name, args, remotes, active, caller)
             } else {
@@ -445,6 +498,34 @@ pub(crate) fn rpc(
         result["_meta"] = json!({"io.modelcontextprotocol/serverInfo":server_info});
     }
     Some((200, json!({"jsonrpc":"2.0","id":id,"result":result})))
+}
+
+fn browser_call(
+    home: &Path, name: &str, args: Value, active: impl Fn() -> bool,
+) -> Result<Value, String> {
+    use hisyocode_core::browser_automation::{self as browser, Action};
+    let desktop = browser::Browser::desktop(home).ok_or(browser::UNAVAILABLE)?;
+    match name {
+        "browser_state" => return Ok(json!(desktop.state())),
+        "browser_logs" => return Ok(json!({"operations":desktop.history()})),
+        _ => {}
+    }
+    let action = if name == "browser_open" {
+        let url = args["url"].as_str().ok_or(browser::BAD_URL)?;
+        Action::Navigate { url: browser::web_url(url)?.into() }
+    } else {
+        let action: Action = serde_json::from_value(args).map_err(|_| browser::FAILED)?;
+        match &action {
+            Action::Navigate { .. } => return Err(browser::FAILED.into()),
+            Action::Click { selector } | Action::Evaluate { selector, .. }
+                if selector.len() > 1024 => return Err(browser::FAILED.into()),
+            Action::Fill { selector, text }
+                if selector.len() > 1024 || text.len() > 16384 => return Err(browser::FAILED.into()),
+            _ => {}
+        }
+        action
+    };
+    desktop.submit(action, active).map(|report| json!(report)).map_err(str::to_owned)
 }
 
 #[derive(Deserialize)]
@@ -577,6 +658,9 @@ pub(crate) fn call_linked(
         .ok_or("ツールが見つかりません")?;
     if request.scope < tool.scope || !active() {
         return Err("権限がありません".into());
+    }
+    if tool.name.starts_with("browser_") {
+        return Err("ブラウザを操作する PC の MCP に接続してください".into());
     }
     if matches!(tool.name, "settings_list" | "settings_set") {
         return Err("設定は対象 PC の MCP に直接接続して操作します".into());

@@ -139,6 +139,7 @@ pub mod plan_card;
 pub mod plan_doc;
 pub mod i18n;
 pub mod ui_prefs;
+pub mod browser_automation;
 pub mod sidebar_layout;
 pub mod sidebar_plugins;
 pub mod env_settings;

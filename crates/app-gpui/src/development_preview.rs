@@ -1,6 +1,6 @@
 use gpui::prelude::*;
 use gpui::{AnyElement, ClickEvent, Context, div};
-use hisyocode_core::{project_actions, threads::ThreadKey};
+use hisyocode_core::{browser_automation as browser, project_actions, threads::ThreadKey};
 
 use crate::preview_protocol::{self as protocol, Message, Observation, Script};
 use crate::ui::{self, ButtonVariant};
@@ -32,6 +32,8 @@ pub(in crate::root) struct DevelopmentPreview {
     pending_trial: Option<u64>,
     style_changes: protocol::StyleChanges,
     css_error: bool,
+    browser_revision: u64,
+    history_open: bool,
 }
 
 impl DevelopmentPreview {
@@ -174,6 +176,15 @@ impl RootView {
 
     pub(in crate::root) fn open_development_preview(&mut self, raw: &str) -> Result<(), String> {
         let url = protocol::url(raw)?;
+        self.browser_session().manual_navigation();
+        self.open_preview_surface(url, true)?;
+        if self.focus == super::Focus::BrowserAddress {
+            self.focus_composer();
+        }
+        Ok(())
+    }
+
+    fn open_preview_surface(&mut self, url: String, activate: bool) -> Result<(), String> {
         if self.displaying_web_plugin()
             || !(WebViewHost::supports_embedded() || cfg!(any(target_os = "linux", test)))
         {
@@ -182,18 +193,19 @@ impl RootView {
         self.plugins
             .webview
             .borrow_mut()
-            .open_preview(&url, self.label("開発プレビュー"));
+            .open_preview(&url, self.label("開発プレビュー"), activate);
         let owner = self.preview_conversation();
         self.right_panel.preview.clear_selection();
         self.right_panel.address.clone_from(&url);
+        self.browser_session().set_page(Some(&url));
         self.right_panel.preview.page = Some((owner, url));
-        if self.focus == super::Focus::BrowserAddress {
-            self.focus_composer();
-        }
         Ok(())
     }
 
     fn close_development_preview(&mut self) {
+        let browser = self.browser_session();
+        browser.manual_navigation();
+        browser.set_page(None);
         self.plugins.webview.borrow_mut().remove(protocol::ID);
         self.right_panel.preview.page = None;
         self.right_panel.preview.clear_selection();
@@ -224,6 +236,211 @@ impl RootView {
             .fold(inbox.page_changed, |changed, message| {
                 state.receive(message) | changed
             })
+    }
+
+    pub(in crate::root) fn browser_session(&self) -> browser::Browser {
+        self.plugins.webview.borrow().browser_session()
+    }
+
+    pub(in crate::root) fn start_browser_automation(&self, home: &std::path::Path) {
+        let browser = self.browser_session();
+        browser.set_sites(browser::load_sites(home));
+        browser.connect(home);
+    }
+
+    pub(in crate::root) fn sync_browser_automation(&mut self) -> bool {
+        let browser = self.browser_session();
+        browser.dispatch(self);
+        self.plugins.webview.borrow_mut().poll_browser_work();
+        let revision = browser.revision();
+        let previous = std::mem::replace(&mut self.right_panel.preview.browser_revision, revision);
+        previous != revision
+    }
+
+    pub(in crate::root) fn set_browser_page(&self, url: &str) {
+        self.browser_session().set_page(Some(url));
+    }
+
+    pub(in crate::root) fn allow_browser_origin(&self, raw: &str) -> Result<(), String> {
+        self.update_browser_origin(raw, Some(true))
+    }
+
+    fn update_browser_origin(&self, raw: &str, enabled: Option<bool>) -> Result<(), String> {
+        let origin = browser::origin(raw)?;
+        let browser = self.browser_session();
+        let mut sites = browser.state().sites;
+        match enabled {
+            Some(enabled) => { sites.insert(origin, enabled); }
+            None => { sites.remove(&origin); }
+        }
+        browser::save_sites(&self.worktree_home(), &sites)?;
+        browser.set_sites(sites);
+        Ok(())
+    }
+
+    pub(crate) fn render_browser_settings(
+        &self, theme: Theme, cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let state = self.browser_session().state();
+        let mut settings = div().flex().flex_col().gap(theme::SP_2)
+            .child(self.label("AI に許可したサイト"))
+            .child(
+                preview_button("browser-add-site", self.label("許可するサイトを追加"), true, theme)
+                    .debug_selector(|| "browser-add-site".into())
+                    .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
+                        root.last_error = root.dispatch("browser.allowOrigin").err();
+                        cx.notify();
+                    })),
+            );
+        if state.sites.is_empty() {
+            settings = settings.child(self.label("許可したサイトはありません"));
+        }
+        settings.children(state.sites.into_iter().enumerate().map(|(index, (origin, enabled))| {
+            let for_toggle = origin.clone();
+            div().flex().flex_wrap().items_center().gap(theme::SP_2)
+                .child(theme::single_line(origin.clone()).min_w_0().flex_1())
+                .child(
+                    preview_button(("browser-site-toggle", index), self.label(if enabled { "許可を取り消す" } else { "AI に許可" }), true, theme)
+                        .debug_selector(move || format!("browser-site-toggle-{index}"))
+                        .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                            root.last_error = root.update_browser_origin(&for_toggle, Some(!enabled)).err();
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    preview_button(("browser-site-delete", index), self.label("削除"), true, theme)
+                        .debug_selector(move || format!("browser-site-delete-{index}"))
+                        .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                            root.last_error = root.update_browser_origin(&origin, None).err();
+                            cx.notify();
+                        })),
+                )
+        }))
+    }
+
+    pub(super) fn render_browser_controls(&self, theme: Theme, cx: &mut Context<Self>) -> gpui::Div {
+        let browser = self.browser_session();
+        let state = browser.state();
+        let page_origin = self.preview_visible().then(|| {
+            self.plugins.webview.borrow().current_url(protocol::ID).and_then(|url| browser::origin(url).ok())
+        }).flatten();
+        let allowed = page_origin.as_ref().is_some_and(|origin| state.sites.get(origin) == Some(&true));
+        let status = if state.takeover {
+            browser::TAKEN_OVER
+        } else if state.busy {
+            browser::BUSY
+        } else if allowed {
+            "このサイトで AI 操作が有効です"
+        } else {
+            "AI 操作の許可がありません"
+        };
+        let mut toolbar = div().flex().flex_wrap().items_center().gap(theme::SP_1)
+            .child(self.label(status))
+            .child(
+                preview_button("browser-takeover", self.label(if state.takeover { "ブラウザの AI 操作を再開" } else { "ブラウザ操作を引き取る" }), true, theme)
+                    .debug_selector(|| "browser-takeover".into())
+                    .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
+                        let browser = root.browser_session();
+                        browser.set_takeover(!browser.state().takeover);
+                        cx.notify();
+                    })),
+            )
+            .child(
+                preview_button("browser-history", self.label("AI の操作履歴"), true, theme)
+                    .debug_selector(|| "browser-history".into())
+                    .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
+                        root.right_panel.preview.history_open ^= true;
+                        cx.notify();
+                    })),
+            );
+        if let Some(origin) = page_origin {
+            toolbar = toolbar.child(
+                preview_button("browser-allow-site", self.label(if allowed { "許可を取り消す" } else { "このサイトを AI に許可" }), true, theme)
+                    .debug_selector(|| "browser-allow-site".into())
+                    .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                        root.last_error = root.update_browser_origin(&origin, Some(!allowed)).err();
+                        cx.notify();
+                    })),
+            );
+        }
+        let mut block = div().flex().flex_col().gap(theme::SP_1).px(theme::SP_3).pb(theme::SP_2).flex_shrink_0().child(toolbar);
+        if self.right_panel.preview.history_open {
+            block = block.child(self.render_browser_history(theme, cx));
+        }
+        block
+    }
+
+    fn render_browser_history(&self, theme: Theme, cx: &mut Context<Self>) -> gpui::Div {
+        let history = self.browser_session().history();
+        let mut rows = div().id("browser-history-list").debug_selector(|| "browser-history-list".into())
+            .max_h(theme::CONTROL_H * 5.).overflow_y_scroll().flex().flex_col().gap(theme::SP_1);
+        if history.is_empty() {
+            rows = rows.child(self.label("AI の操作履歴はありません"));
+        }
+        for (index, item) in history.into_iter().enumerate() {
+            let text = self.browser_history_text(&item);
+            let mut row = div().debug_selector(|| format!("browser-history-row-{index}"))
+                .flex().flex_col()
+                .child(format!("{} · {} · {}", item.timestamp(), self.label(browser_operation(item.action)), self.label(item.error.unwrap_or("成功"))))
+                .children(item.url)
+                .when(item.console_errors > 0, |row| {
+                    row.child(format!("{} · {}", self.label("コンソールエラー"), item.console_errors))
+                })
+                .children(item.console.into_iter().map(|entry| format!("{} · {}", entry.level, entry.message)));
+            if let Some(path) = item.screenshot {
+                row = row.child(
+                    preview_button(("browser-screenshot", index), self.label("スクリーンショットを開く"), true, theme)
+                        .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                            root.last_error = hisyocode_core::sys::open_path(&path).err()
+                                .map(|_| "スクリーンショットを開けませんでした".into());
+                            cx.notify();
+                        })),
+                );
+            }
+            rows = rows.child(row.child(
+                preview_button(("browser-draft", index), self.label("下書きに追加"), true, theme)
+                    .debug_selector(move || format!("browser-draft-{index}"))
+                    .on_click(cx.listener(move |root, _: &ClickEvent, window, cx| {
+                        if root.preview_draft_unavailable() {
+                            root.last_error = Some("この会話の下書きに追加できませんでした".into());
+                        } else {
+                            root.insert_diff_prompt(text.clone(), root.label("検証結果を下書きに追加しました"));
+                            root.ensure_focus(cx).focus(window);
+                            root.focus_webview_parent(crate::webview::FocusReason::TextInput, window, cx);
+                        }
+                        cx.notify();
+                    })),
+            ));
+        }
+        div().flex().flex_col().gap(theme::SP_1)
+            .child(rows)
+            .child(
+                preview_button("browser-clear-history", self.label("ブラウザ履歴を消す"), true, theme)
+                    .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
+                        root.browser_session().clear_history();
+                        cx.notify();
+                    })),
+            )
+    }
+
+    fn browser_history_text(&self, item: &browser::Record) -> String {
+        let mut lines = vec![format!("{} · {} · {}", item.timestamp(), self.label(browser_operation(item.action)), self.label(item.error.unwrap_or("成功")))];
+        lines.extend(item.url.iter().cloned());
+        lines.extend(item.console.iter().map(|entry| format!("{} · {}", entry.level, entry.message)));
+        if let Some(path) = &item.screenshot {
+            lines.push(path.display().to_string());
+        }
+        lines.join("\n")
+    }
+
+    fn preview_draft_unavailable(&self) -> bool {
+        self.displaying_web_plugin()
+            || self.displaying_hermes()
+            || (!self.new_composer() && self.preview_conversation().key.is_none())
+            || (!self.new_thread.open
+                && (self.showing_external_thread() || self.composer_answers_question()))
+            || self.composer_secret()
+            || self.queue_editing.is_some()
     }
 
     fn pick_preview_target(&mut self, theme: Theme) {
@@ -280,13 +497,7 @@ impl RootView {
         // Drain navigation and selection updates before committing to the current draft.
         self.sync_development_preview();
         let state = &self.right_panel.preview;
-        if !self.preview_visible()
-            || (!self.new_composer() && self.preview_conversation().key.is_none())
-            || (!self.new_thread.open
-                && (self.showing_external_thread() || self.composer_answers_question()))
-            || self.composer_secret()
-            || self.queue_editing.is_some()
-        {
+        if !self.preview_visible() || self.preview_draft_unavailable() {
             return Err("この会話の下書きに追加できませんでした".into());
         }
         let (url, target) = state.target.as_ref().ok_or("選んだ場所がありません")?;
@@ -546,6 +757,39 @@ impl RootView {
             placeholder,
             cx,
         ))
+    }
+}
+
+impl browser::Driver for RootView {
+    fn execute(&mut self, request: browser::Request) {
+        if !request.current() {
+            return;
+        }
+        if matches!(request.action, browser::Action::Navigate { .. }) {
+            self.show_panel_tab_without_focus(PanelTab::Browser);
+            if !self.preview_owned_by_current_conversation()
+                && self.open_preview_surface("about:blank".into(), false).is_err()
+            {
+                request.finish(Err(browser::UNAVAILABLE));
+                return;
+            }
+        } else if !self.preview_visible() {
+            request.finish(Err(browser::NO_PAGE));
+            return;
+        }
+        self.plugins.webview.borrow_mut().browser_work(request);
+    }
+}
+
+fn browser_operation(action: &str) -> &'static str {
+    match action {
+        "navigate" => "ページを開く",
+        "click" => "クリック",
+        "fill" => "文字入力",
+        "press" => "キー入力",
+        "scroll" => "スクロール",
+        "observe" => "ページを確認",
+        _ => "要素の状態を確認",
     }
 }
 
@@ -992,6 +1236,122 @@ mod tests {
             );
             root.append_preview_annotation().unwrap();
             assert!(root.composer.draft.ends_with("ここを確認"));
+        });
+    }
+
+    #[gpui::test]
+    fn ai_browser_open_preserves_terminal_focus(cx: &mut gpui::TestAppContext) {
+        const SITE: &str = "http://localhost:8989";
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(vec![session("browser-ai", "Browser", TurnStatus::Completed)]);
+            root.list.select(0);
+            root.focus = Focus::Terminal;
+            root.browser_session().set_sites(browser::Sites::from([(SITE.into(), true)]));
+            root
+        });
+        let browser = view.read_with(cx, |root, _| root.browser_session());
+        std::thread::scope(|scope| {
+            let result = scope.spawn(|| browser.submit(browser::Action::Navigate { url: SITE.into() }, || true));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while !browser.state().busy {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::yield_now();
+            }
+            view.update(cx, |root, _| {
+                root.sync_browser_automation();
+                assert_eq!(root.panel_tab(), Some(PanelTab::Browser));
+                assert!(root.preview_owned_by_current_conversation());
+                assert_eq!(root.focus, Focus::Terminal);
+            });
+            browser.manual_navigation();
+            assert_eq!(result.join().unwrap().err(), Some(browser::INTERRUPTED));
+        });
+    }
+
+    #[gpui::test]
+    fn browser_toolbar_and_palette_share_takeover_permission_and_history(cx: &mut gpui::TestAppContext) {
+        const SITE: &str = "http://localhost:8989";
+        let home = tempfile::tempdir().unwrap();
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(vec![session("browser-ai", "Browser", TurnStatus::Completed)]);
+            root.list.select(0);
+            root.set_worktree_test_home(home.path());
+            open_preview(&mut root);
+            root
+        });
+        cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(900.)));
+        draw(cx);
+        let click = |cx: &mut gpui::VisualTestContext, selector| {
+            let center = cx.debug_bounds(selector).unwrap().center();
+            cx.simulate_click(center, gpui::Modifiers::default());
+            draw(cx);
+        };
+
+        click(cx, "browser-allow-site");
+        assert_eq!(browser::load_sites(home.path()).get(SITE), Some(&true));
+        click(cx, "browser-allow-site");
+        assert_eq!(browser::load_sites(home.path()).get(SITE), Some(&false));
+        click(cx, "browser-allow-site");
+
+        let browser = view.read_with(cx, |root, _| root.browser_session());
+        click(cx, "browser-takeover");
+        assert!(browser.state().takeover);
+        click(cx, "browser-takeover");
+        assert!(!browser.state().takeover);
+
+        view.update(cx, |root, cx| {
+            root.fill.prefs.language = hisyocode_core::ui_prefs::UiLanguage::En;
+            let labels = crate::palette::commands();
+            let english = |id| root.label(labels.iter().find(|(command, _)| *command == id).unwrap().1);
+            assert_eq!(english("browser.takeover"), "Take browser control");
+            assert_eq!(root.label("AI の操作履歴"), "AI browser history");
+            assert_eq!(root.label(browser::TAKEN_OVER), "You have browser control");
+            root.dispatch("palette.open").unwrap();
+            root.palette.edit_query("Take browser control".into());
+            root.palette.refresh_pane_commands(root.fill.prefs.language, |_| true);
+            root.submit_palette().unwrap();
+            assert!(browser.state().takeover);
+            root.dispatch("palette.open").unwrap();
+            root.palette.edit_query("Resume AI browser control".into());
+            root.palette.refresh_pane_commands(root.fill.prefs.language, |_| true);
+            root.submit_palette().unwrap();
+            assert!(!browser.state().takeover);
+            cx.notify();
+        });
+
+        struct Console;
+        impl browser::Driver for Console {
+            fn execute(&mut self, request: browser::Request) {
+                request.authorize(SITE).unwrap();
+                request.finish(Ok((browser::Observation {
+                    url: SITE.into(),
+                    console: vec![browser::ConsoleEntry { level: "error".into(), message: "preview error".into() }],
+                    ..browser::Observation::default()
+                }, None)));
+            }
+        }
+        std::thread::scope(|scope| {
+            let result = scope.spawn(|| browser.submit(browser::Action::Observe, || true));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while !browser.state().busy {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::yield_now();
+            }
+            browser.dispatch(&mut Console);
+            assert!(result.join().unwrap().is_ok());
+        });
+        draw(cx);
+        click(cx, "browser-history");
+        assert!(cx.debug_bounds("browser-history-row-0").is_some());
+        view.read_with(cx, |root, _| {
+            let rows = root.browser_session().history();
+            assert_eq!(rows[0].console_errors, 1);
+            assert!(root.browser_history_text(&rows[0]).contains("preview error"));
+            assert!(root.browser_history_text(&rows[0]).contains("Observe page"));
+        });
+        click(cx, "browser-draft-0");
+        view.read_with(cx, |root, _| {
+            assert!(root.composer.draft.contains("error · preview error"));
         });
     }
 
