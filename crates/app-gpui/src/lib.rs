@@ -36,5 +36,6 @@ pub mod custom_theme;
 pub mod theme;
 pub mod ui;
 mod webview;
+mod preview_protocol;
 mod usage_pricing;
 mod ui_diagnostics;

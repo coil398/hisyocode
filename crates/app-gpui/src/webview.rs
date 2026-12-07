@@ -15,6 +15,7 @@ use hisyocode_core::{dlog, sidebar_plugins};
 #[cfg(all(target_os = "linux", not(test)))]
 use wry::WebViewBuilderExtUnix;
 
+use crate::preview_protocol as preview;
 use crate::root::{unread::WebActivity, RootView};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -68,6 +69,7 @@ enum Command {
     Back,
     Forward,
     Remove,
+    PreviewScript { script: String, pick: bool },
 }
 
 struct InsertText {
@@ -185,10 +187,19 @@ struct WebViews {
     linux_views: BTreeMap<String, LinuxWebView>,
     #[cfg(all(any(target_os = "linux", target_os = "macos", target_os = "windows"), not(test)))]
     context: Option<wry::WebContext>,
+    #[cfg(all(any(target_os = "linux", target_os = "macos", target_os = "windows"), not(test)))]
+    preview_context: Option<wry::WebContext>,
     #[cfg(all(windows, not(test)))]
     clipped_hwnd: Option<isize>,
     #[cfg(test)]
     last_focus_reason: Option<FocusReason>,
+}
+
+#[derive(Default)]
+pub(crate) struct PreviewInbox {
+    pub(crate) page_changed: bool,
+    pub(crate) closed: bool,
+    pub(crate) messages: std::collections::VecDeque<preview::Message>,
 }
 
 #[derive(Default)]
@@ -199,6 +210,7 @@ pub(crate) struct WebViewHost {
     views: Option<WebViews>,
     urls: BTreeMap<String, String>,
     nav_updates: Arc<Mutex<BTreeMap<String, String>>>,
+    preview_inbox: Arc<Mutex<PreviewInbox>>,
     errors: BTreeMap<String, &'static str>,
     stopped: bool,
     #[cfg(all(target_os = "linux", not(test)))]
@@ -320,6 +332,23 @@ impl WebViewHost {
                 url,
             },
         );
+    }
+
+    pub(crate) fn open_preview(&mut self, url: &str, _title: &str) {
+        self.remove(preview::ID);
+        self.take_preview_inbox();
+        self.navigate(preview::ID, url);
+        #[cfg(all(target_os = "linux", not(test)))]
+        self.open_linux_window(preview::ID, _title, url.to_owned());
+    }
+
+    pub(crate) fn preview_script(&mut self, command: preview::Script<'_>) {
+        let pick = matches!(command, preview::Script::Pick { .. });
+        self.pending.command(preview::ID, Command::PreviewScript { script: preview::script(command), pick });
+    }
+
+    pub(crate) fn take_preview_inbox(&self) -> PreviewInbox {
+        std::mem::take(&mut *self.preview_inbox.lock().unwrap_or_else(|err| err.into_inner()))
     }
 
     pub(crate) fn reload(&mut self, id: &str) {
@@ -447,7 +476,7 @@ impl WebViewHost {
                     let parent = window
                         .update(&mut app, |_, window, cx| {
                             let root = root.upgrade()?;
-                            (!cx.has_active_drag() && root.read(cx).can_show_webview(&p.id))
+                            (!cx.has_active_drag() && root.read(cx).can_place_webview(&p.id, window))
                                 .then(|| native_parent(window))
                         })
                         .ok()
@@ -505,7 +534,7 @@ impl WebViewHost {
                     #[cfg(all(target_os = "linux", not(test)))]
                     Self::start_gtk_events(&host, cx);
                     let _ = root.update(cx, |root, cx| {
-                        let nav_changed = root.sync_webview_nav_updates() | root.sync_web_unread(cx);
+                        let nav_changed = root.sync_webview_nav_updates() | root.sync_web_unread(cx) | root.sync_development_preview();
                         if nav_changed || host.borrow().errors != errors {
                             cx.notify();
                         }
@@ -627,16 +656,22 @@ impl WebViews {
                     self.views.remove(&id);
                     #[cfg(all(target_os = "linux", not(test)))]
                     self.linux_views.remove(&id);
+                    if id == preview::ID {
+                        host.borrow().take_preview_inbox();
+                    }
                     host.borrow_mut().errors.remove(&id);
                     continue;
                 }
                 Command::Navigate(_) | Command::Reload => {
                     host.borrow_mut().errors.remove(&id);
                 }
-                Command::Back | Command::Forward => {}
+                Command::Back | Command::Forward | Command::PreviewScript { .. } => {}
             }
             #[cfg(all(target_os = "linux", not(test)))]
             if let Some(view) = self.linux_views.get(&id).filter(|view| !view.closed.get()) {
+                if matches!(command, Command::PreviewScript { pick: true, .. }) {
+                    view.window.present();
+                }
                 if let Err(error) = native_command(&view.native, command) {
                     host.borrow_mut().report_error(&id, "navigation", &error, "ページを開けません");
                 }
@@ -670,14 +705,15 @@ impl WebViews {
                 host.borrow_mut().hide_all();
                 return;
             }
-            let (url, nav_updates) = {
+            let (url, nav_updates, preview_inbox) = {
                 let host = host.borrow();
                 (
                     host.current_url(id).unwrap_or(&placement.url).to_owned(),
                     Arc::clone(&host.nav_updates),
+                    Arc::clone(&host.preview_inbox),
                 )
             };
-            match self.create(&parent, data_dir, placement, &url, nav_updates) {
+            match self.create(&parent, data_dir, placement, &url, nav_updates, preview_inbox) {
                 Ok(view) => {
                     self.views.insert(id.clone(), view);
                     host.borrow_mut().urls.entry(id.clone()).or_insert(url);
@@ -721,7 +757,8 @@ impl WebViews {
         }
         gtk::init().map_err(|error| error.to_string())?;
         let url = sidebar_plugins::validate_web_url(url)?;
-        let context = web_context(&mut self.context, data_dir)?;
+        let (context, directory) = self.profile(id, data_dir);
+        let context = web_context(context, &directory)?;
         let window = gtk::Window::builder()
             .title(title)
             .default_width(1000)
@@ -731,19 +768,29 @@ impl WebViews {
         let page_ready = Rc::clone(&ready);
         let closed = Rc::new(Cell::new(false));
         let window_closed = Rc::clone(&closed);
-        window.connect_destroy(move |_| window_closed.set(true));
+        let is_preview = id == preview::ID;
+        let closed_inbox = Arc::clone(&host.borrow().preview_inbox);
+        window.connect_destroy(move |_| {
+            window_closed.set(true);
+            if is_preview {
+                closed_inbox.lock().unwrap_or_else(|err| err.into_inner()).closed = true;
+            }
+        });
         let nav_updates = Arc::clone(&host.borrow().nav_updates);
         dlog::kv("webview.create", &[("plugin", id)]);
-        let native = wry::WebViewBuilder::new_with_web_context(context)
-            .with_url(&url)
-            .with_clipboard(true)
-            .with_on_page_load_handler(page_load_handler(id, nav_updates, move |event| {
-                // Wry emits Started at commit and queues scripts without callbacks before then.
-                if matches!(event, wry::PageLoadEvent::Started) {
-                    page_ready.set(true);
-                }
-            }))
-            .build_gtk(&window);
+        let builder = wry::WebViewBuilder::new_with_web_context(context).with_url(&url);
+        let builder = if is_preview {
+            preview_builder(builder, nav_updates, Arc::clone(&host.borrow().preview_inbox))
+        } else {
+            builder.with_clipboard(true)
+                .with_on_page_load_handler(page_load_handler(id, nav_updates, move |event| {
+                    // Wry queues scripts without callbacks until the first commit.
+                    if matches!(event, wry::PageLoadEvent::Started) {
+                        page_ready.set(true);
+                    }
+                }))
+        };
+        let native = builder.build_gtk(&window);
         let native = match native {
             Ok(native) => native,
             Err(error) => {
@@ -762,6 +809,15 @@ impl WebViews {
         Ok(())
     }
 
+    #[cfg(all(any(target_os = "linux", target_os = "macos", target_os = "windows"), not(test)))]
+    fn profile(&mut self, id: &str, data_dir: &Path) -> (&mut Option<wry::WebContext>, PathBuf) {
+        if id == preview::ID {
+            (&mut self.preview_context, data_dir.join("development-preview"))
+        } else {
+            (&mut self.context, data_dir.to_owned())
+        }
+    }
+
     fn create(
         &mut self,
         parent: &NativeParent,
@@ -769,6 +825,7 @@ impl WebViews {
         placement: &Placement,
         url: &str,
         nav_updates: Arc<Mutex<BTreeMap<String, String>>>,
+        preview_inbox: Arc<Mutex<PreviewInbox>>,
     ) -> Result<PluginWebView, (&'static str, String, &'static str)> {
         let url = sidebar_plugins::validate_web_url(url)
             .map_err(|message| ("url", message, "URL が正しくありません"))?;
@@ -782,9 +839,9 @@ impl WebViews {
             ensure_clip_children(handle, &mut self.clipped_hwnd)
                 .map_err(|error| ("parent.style", error, "ブラウザを表示できません"))?;
 
-            let context = web_context(&mut self.context, &data_dir)
+            let (context, directory) = self.profile(&placement.id, &data_dir);
+            let context = web_context(context, &directory)
                 .map_err(|error| ("profile", error, "ブラウザの保存先を開けません"))?;
-            let plugin_id = placement.id.clone();
             let reports = Arc::clone(&unread);
             let bg = (
                 ((placement.bg_color >> 16) & 0xff) as u8,
@@ -793,18 +850,22 @@ impl WebViews {
                 255,
             );
             dlog::kv("webview.create", &[("plugin", &placement.id)]);
-            let native = wry::WebViewBuilder::new_with_web_context(context)
+            let builder = wry::WebViewBuilder::new_with_web_context(context)
                 .with_url(&url)
                 .with_bounds(wry_rect(placement.bounds))
                 .with_visible(false)
                 .with_focused(false)
-                .with_clipboard(true)
-                .with_initialization_script_for_main_only(include_str!("web_unread.js"), true)
-                .with_ipc_handler(move |request| receive_unread(&reports, request.body()))
-                .with_background_color(bg)
-                .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Allow)
-                .with_on_page_load_handler(page_load_handler(&placement.id, nav_updates, |_| {}))
-                .build_as_child(handle)
+                .with_background_color(bg);
+            let builder = if placement.id == preview::ID {
+                preview_builder(builder, nav_updates, preview_inbox)
+            } else {
+                builder.with_clipboard(true)
+                    .with_initialization_script_for_main_only(include_str!("web_unread.js"), true)
+                    .with_ipc_handler(move |request| receive_unread(&reports, request.body()))
+                    .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Allow)
+                    .with_on_page_load_handler(page_load_handler(&placement.id, nav_updates, |_| {}))
+            };
+            let native = builder                .build_as_child(handle)
                 .map_err(|error| ("build", error.to_string(), "ブラウザを起動できません"))?;
             #[cfg(windows)]
             let container = {
@@ -828,7 +889,7 @@ impl WebViews {
         }
         #[cfg(not(all(any(target_os = "macos", target_os = "windows"), not(test))))]
         {
-            let _ = (parent, data_dir, nav_updates);
+            let _ = (parent, data_dir, nav_updates, preview_inbox);
             Ok(PluginWebView {
                 visible: false,
                 bounds: placement.bounds,
@@ -924,6 +985,10 @@ impl PluginWebView {
                 Command::Forward if self.history_index + 1 < self.history.len() => {
                     self.history_index += 1;
                 }
+                Command::PreviewScript { script, pick } => {
+                    let _ = (script, pick);
+                    return Ok(());
+                }
                 _ => return Ok(()),
             }
             if let Ok(mut guard) = nav_updates.lock() {
@@ -965,6 +1030,42 @@ fn page_load_handler(
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows", test))]
+fn preview_navigation_allowed(url: &str) -> bool {
+    matches!(url, "about:blank" | "about:srcdoc")
+        || url.split_once(':').is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("blob"))
+        || preview::url(url).is_ok()
+}
+
+#[cfg(all(any(target_os = "linux", target_os = "macos", target_os = "windows"), not(test)))]
+fn preview_builder<'a>(
+    builder: wry::WebViewBuilder<'a>,
+    nav_updates: Arc<Mutex<BTreeMap<String, String>>>,
+    inbox: Arc<Mutex<PreviewInbox>>,
+) -> wry::WebViewBuilder<'a> {
+    let navigation_inbox = Arc::clone(&inbox);
+    builder
+        .with_navigation_handler(|url| preview_navigation_allowed(&url))
+        .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
+        .with_download_started_handler(|_, _| false)
+        .with_on_page_load_handler(page_load_handler(preview::ID, nav_updates, move |event| {
+            if matches!(event, wry::PageLoadEvent::Started) {
+                let mut inbox = navigation_inbox.lock().unwrap_or_else(|err| err.into_inner());
+                inbox.page_changed = true;
+                inbox.messages.clear();
+            }
+        }))
+        .with_ipc_handler(move |request| {
+            if let Some(message) = preview::parse(request.body()) {
+                let mut inbox = inbox.lock().unwrap_or_else(|err| err.into_inner());
+                if inbox.messages.len() == 16 {
+                    inbox.messages.pop_front();
+                }
+                inbox.messages.push_back(message);
+            }
+        })
+}
+
 #[cfg(all(any(target_os = "linux", target_os = "macos", target_os = "windows"), not(test)))]
 fn native_command(native: &wry::WebView, command: Command) -> Result<(), String> {
     match command {
@@ -973,6 +1074,7 @@ fn native_command(native: &wry::WebView, command: Command) -> Result<(), String>
         Command::Back => native.evaluate_script("window.history.back()"),
         Command::Forward => native.evaluate_script("window.history.forward()"),
         Command::Remove => Ok(()),
+        Command::PreviewScript { script, .. } => native.evaluate_script(&script),
         #[cfg(target_os = "linux")]
         Command::OpenWindow { .. } => unreachable!("open commands are handled by the host"),
     }
@@ -1173,6 +1275,29 @@ const INSERT_SCRIPT: &str = include_str!("web_insert.js");
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_navigation_allows_embedded_document_urls() {
+        for url in [
+            "http://localhost:5173",
+            "https://example.com/",
+            "about:blank",
+            "about:srcdoc",
+            "blob:http://localhost:5173/preview",
+        ] {
+            assert!(preview_navigation_allowed(url), "{url}");
+        }
+        for url in [
+            "about:config",
+            "javascript:alert(1)",
+            "file:///tmp/index.html",
+            "data:text/html,preview",
+        ] {
+            assert!(!preview_navigation_allowed(url), "{url}");
+        }
+        assert!(preview::url("about:blank").is_err());
+        assert!(preview::url("blob:http://localhost:5173/preview").is_err());
+    }
 
     #[test]
     fn webview_placement_queues_focus_return_only_when_leaving_a_page() {

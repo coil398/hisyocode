@@ -228,6 +228,12 @@ impl RootView {
     pub(crate) fn sync_webview_nav_updates(&mut self) -> bool {
         let updates = self.plugins.webview.borrow_mut().take_nav_updates();
         let mut changed = false;
+        if let Some(url) = updates.get(crate::preview_protocol::ID) {
+            if self.preview_visible() && self.focus != super::Focus::BrowserAddress && self.right_panel.address != *url {
+                self.right_panel.address.clone_from(url);
+                changed = true;
+            }
+        }
         if let Some(selected) = self.plugins.selected.as_deref() {
             if self.plugins.page_editing != Some(InputField::PluginPageUrl) {
                 for (id, url) in updates {
@@ -242,14 +248,25 @@ impl RootView {
     }
 
     pub(crate) fn can_show_webview(&self, id: &str) -> bool {
+        if id == crate::preview_protocol::ID {
+            return self.can_show_development_preview();
+        }
         self.plugins.selected.as_deref() == Some(id)
             && self.displaying_web_plugin()
             && !self.web_plugin_obstructed()
     }
 
+    pub(crate) fn can_place_webview(&self, id: &str, window: &gpui::Window) -> bool {
+        self.can_show_webview(id)
+            && (id != crate::preview_protocol::ID || self.window_widths(window).panel > 0.)
+    }
+
     pub(crate) fn sync_webview_state(&mut self, window: &gpui::Window, cx: &Context<Self>) {
         self.sync_webview_nav_updates();
-        if !self.displaying_web_plugin() || self.web_plugin_obstructed() || cx.has_active_drag() {
+        self.sync_development_preview();
+        if !(self.can_show_development_preview()
+            || self.displaying_web_plugin() && !self.web_plugin_obstructed())
+            || cx.has_active_drag() {
             self.plugins.webview.borrow_mut().hide_all();
         }
         crate::webview::WebViewHost::schedule(&self.plugins.webview, cx.weak_entity(), window, cx);

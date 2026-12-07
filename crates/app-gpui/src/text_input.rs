@@ -387,6 +387,7 @@ pub(crate) enum InputField {
     FileEditor,
     FileRevision,
     BrowserAddress,
+    Preview(super::right_panel::PreviewField),
     DeviceText,
     IssueSearch,
     GithubDraft(&'static str),
@@ -1551,6 +1552,8 @@ impl RootView {
             Some(InputField::DeviceText)
         } else if self.focus == Focus::GithubDraft && self.github.editing.is_some() {
             self.github.editing.map(InputField::GithubDraft)
+        } else if let Focus::PreviewField(field) = self.focus {
+            (self.preview_visible() && self.right_panel.preview.has_field(field)).then_some(InputField::Preview(field))
         } else if self.focus == Focus::BrowserAddress {
             Some(InputField::BrowserAddress)
         } else if self.focus == Focus::DiffSearch {
@@ -1857,6 +1860,7 @@ impl RootView {
             InputField::TerminalSearch => self.project_terminals.search.as_ref().map_or("", |search| search.query.as_str()),
             InputField::Side => &self.side.draft,
             InputField::BrowserAddress => &self.right_panel.address,
+            InputField::Preview(field) => self.right_panel.preview.text(field),
             InputField::DeviceText => self.right_panel.device_text(),
             InputField::Folder | InputField::Model => &self.picker.query,
             InputField::WorkspaceName => self.workspace_editor.as_ref().map_or("", |editor| editor.draft.name.as_str()),
@@ -2215,6 +2219,7 @@ impl RootView {
             InputField::PlanEditor => self.plan.draft = text,
             InputField::FileEditor | InputField::FileRevision => self.set_file_document_text(field, text),
             InputField::BrowserAddress => self.right_panel.address = text,
+            InputField::Preview(field) => self.right_panel.preview.set_text(field, text),
             InputField::DeviceText => self.right_panel.set_device_text(text),
             InputField::IssueSearch => self.github.search = text,
             InputField::GithubDraft(key) => self.github.set_draft(key, text),
@@ -2364,6 +2369,7 @@ impl RootView {
             InputField::TerminalSearch => self.focus = Focus::TerminalSearch,
             InputField::Side => self.focus = Focus::Side,
             InputField::BrowserAddress => self.focus = Focus::BrowserAddress,
+            InputField::Preview(field) => self.focus = Focus::PreviewField(field),
             InputField::DeviceText => self.focus = Focus::DeviceText,
             InputField::Model => self.focus_model_search(),
             InputField::PluginPageUrl | InputField::PluginBookmarkTitle | InputField::PluginBookmarkUrl => {

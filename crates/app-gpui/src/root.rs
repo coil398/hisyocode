@@ -453,6 +453,7 @@ pub enum Focus {
     PlanEditor,
     FileDocument,
     BrowserAddress,
+    PreviewField(right_panel::PreviewField),
     DeviceText,
     IssueSearch,
     GithubDraft,
@@ -475,7 +476,7 @@ impl Focus {
             Self::Composer => "composer",
             Self::Palette => "palette",
             Self::Terminal | Self::TerminalSearch | Self::LoginTerminal => "terminal",
-            Self::Files | Self::FileFilter | Self::DiffSearch | Self::CommitMessage | Self::PlanEditor | Self::FileDocument | Self::BrowserAddress | Self::DeviceText | Self::IssueSearch | Self::GithubDraft => "files",
+            Self::Files | Self::FileFilter | Self::DiffSearch | Self::CommitMessage | Self::PlanEditor | Self::FileDocument | Self::BrowserAddress | Self::PreviewField(_) | Self::DeviceText | Self::IssueSearch | Self::GithubDraft => "files",
             Self::HermesPanel => "hermes",
             Self::Settings => "settings",
             Self::Find => "find",
@@ -1651,6 +1652,9 @@ impl RootView {
         if let Some(result) = self.browser_address_key(&normalized) {
             return result;
         }
+        if let Some(result) = self.preview_field_key(&normalized) {
+            return result;
+        }
         if let Some(result) = self.handle_web_plugin_page_key(&normalized) {
             return result;
         }
@@ -2726,7 +2730,7 @@ impl RootView {
                 }
                 self.focus = match self.focus {
                     Focus::Composer | Focus::Terminal | Focus::TerminalSearch | Focus::LoginTerminal | Focus::Settings | Focus::Find | Focus::Side | Focus::SidebarFilter | Focus::ThreadRename | Focus::ForkBranch | Focus::ChildFollowUp | Focus::ChildApprovalAnswer => Focus::List,
-                    Focus::List | Focus::Palette | Focus::Files | Focus::FileFilter | Focus::DiffSearch | Focus::CommitMessage | Focus::PlanEditor | Focus::FileDocument | Focus::BrowserAddress | Focus::DeviceText | Focus::IssueSearch | Focus::GithubDraft | Focus::HermesPanel => Focus::Composer,
+                    Focus::List | Focus::Palette | Focus::Files | Focus::FileFilter | Focus::DiffSearch | Focus::CommitMessage | Focus::PlanEditor | Focus::FileDocument | Focus::BrowserAddress | Focus::PreviewField(_) | Focus::DeviceText | Focus::IssueSearch | Focus::GithubDraft | Focus::HermesPanel => Focus::Composer,
                 };
                 Ok(())
             }
@@ -7400,13 +7404,37 @@ impl RootView {
     fn stop_project_action(&mut self) -> Result<(), String> {
         let id = self.palette_query();
         let key = (self.settings_project_path(), id.clone());
-        let mut child = self.running_actions.remove(&key)
-            .or_else(|| self.running_actions.remove(&(None, id))).ok_or("アクションがありません")?;
-        self.manual_command("project.action.stop", move || {
-            let _ = child.kill();
-            let _ = child.wait();
+        let key = if self.running_actions.contains_key(&key) { key } else { (None, id) };
+        self.stop_resident_action(key, project_actions::stop)
+    }
+
+    fn stop_resident_action(
+        &mut self,
+        key: (Option<std::path::PathBuf>, String),
+        stop: impl FnOnce(&mut std::process::Child) -> std::io::Result<()> + Send + 'static,
+    ) -> Result<(), String> {
+        let mut child = self.running_actions.remove(&key).ok_or("アクションがありません")?;
+        let owner = (self.selection_revision, self.displayed_key(), self.active_cwd());
+        let palette = (self.palette.open, self.palette.argument, self.palette.query.clone());
+        self.serial_command("project.action.stop", move || {
+            Ok(stop(&mut child).err().map(|error| (child, error)))
+        }, move |root, result| {
+            let current = owner == (root.selection_revision, root.displayed_key(), root.active_cwd())
+                && (!root.palette.open || (root.palette.open, root.palette.argument, &root.palette.query)
+                    == (palette.0, palette.1, &palette.2));
+            if let Some((child, error)) = result? {
+                root.running_actions.insert(key, child);
+                hisyocode_core::dlog::err("project.action.stop_failed", &error.to_string());
+                if current {
+                    return Err("起動コマンドを停止できませんでした".to_owned());
+                }
+                return Ok(());
+            }
+            if current {
+                root.palette.close();
+            }
             Ok(())
-        }, |root, ()| { root.palette.close(); Ok(()) })
+        })
     }
 
     fn remove_project_action(&mut self) -> Result<(), String> {
@@ -9131,8 +9159,11 @@ impl RootView {
 
     fn start_project_action(&mut self) -> Result<(), String> {
         let project = self.action_project()?;
+        self.request_resident_action(project, self.palette_query())
+    }
+
+    fn request_resident_action(&mut self, project: ProjectDirectory, id: String) -> Result<(), String> {
         let home = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
-        let id = self.palette_query();
         match project_actions::permission(&home, &project)? {
             Some(true) => self.launch_resident_action(&project, &id),
             None => { self.ask_action_permission(project, Some(ActionStart::Resident(id))); Ok(()) }
@@ -9150,7 +9181,8 @@ impl RootView {
                 return Err("すでに動いています".into());
             }
         }
-        let child = project_actions::spawn(project, action)?;
+        let home = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
+        let child = project_actions::spawn_permitted(&home, project, action)?;
         self.running_actions.insert(key, child);
         self.palette.close();
         Ok(())
@@ -12556,6 +12588,9 @@ impl Render for RootView {
         self.init_window_regions(cx);
         let viewport_height = window.viewport_size().height;
         let widths = self.window_widths(window);
+        if widths.panel == 0. && self.preview_visible() {
+            self.plugins.webview.borrow_mut().hide_all();
+        }
         let content_width = self.conversation_content_width(&widths);
         let composer_column = || div().flex().flex_col().w(px(content_width)).min_w_0().mx_auto();
         self.resize_project_terminal(window, widths.available - widths.sidebar);
@@ -13756,7 +13791,7 @@ fn start_refresh_tick(window: &mut Window, cx: &mut Context<RootView>) {
                 root.drop_closed_secret_input();
                 root.drive_hermes(cx);
                 root.resolve_pending_deep_link(cx);
-                if root.sync_webview_nav_updates() | root.sync_web_unread(cx) {
+                if root.sync_webview_nav_updates() | root.sync_web_unread(cx) | root.sync_development_preview() {
                     cx.notify();
                 }
                 if active && !root.settings.open && !root.usage_page.open && !root.new_thread.open && root.file_view().is_none()
@@ -13773,7 +13808,11 @@ fn start_refresh_tick(window: &mut Window, cx: &mut Context<RootView>) {
                 if root.settings.is_running() {
                     root.settings.mcp.pending = root.settings.mcp.auth.pending(std::time::SystemTime::now()).into_iter().next();
                 }
+                let actions = root.running_actions.len();
                 root.running_actions.retain(|_, child| !matches!(child.try_wait(), Ok(Some(_))));
+                if root.running_actions.len() != actions && root.panel_tab() == Some(PanelTab::Browser) {
+                    root.notify_right_panel(cx);
+                }
                 if active {
                     if ticks % 2 == 0 {
                         root.refresh_usage(cx);

@@ -13,7 +13,7 @@ use gpui::{
 };
 use hisyocode_core::{
     agent::location::Location,
-    file_view, project_files, project_ports,
+    file_view, project_actions, project_files, project_ports,
     session::{Session, Timestamp, Turn, TurnItem},
     session_hooks,
     session_prompts::{self, InjectedPrompt, Prompts},
@@ -45,6 +45,11 @@ mod device_panel;
 mod shell_subagents;
 use shell_subagents::ShellSubagents;
 
+#[path = "development_preview.rs"]
+mod development_preview;
+pub(super) use development_preview::PreviewField;
+use development_preview::{preview_button, DevelopmentPreview};
+
 pub(super) use hisyocode_core::ui_prefs::PanelTab;
 
 const TABS: [(PanelTab, &str); 15] = [
@@ -68,6 +73,8 @@ const TABS: [(PanelTab, &str); 15] = [
 #[derive(Default)]
 pub(super) struct RightPanel {
     pub(super) address: String,
+    pub(super) preview: DevelopmentPreview,
+    browser_actions: Vec<(PathBuf, project_actions::ProjectAction)>,
     pub(super) overflow_open: bool,
     visible_tab: Option<PanelTab>,
     reveal: f32,
@@ -1120,6 +1127,7 @@ impl RootView {
             self.right_panel.port_project = project.clone();
             self.right_panel.port_read_at = None;
             self.right_panel.ports = None;
+            self.right_panel.browser_actions.clear();
         }
         let Some(project) = project else { return };
         if self.right_panel.port_reading
@@ -1145,10 +1153,16 @@ impl RootView {
         };
         cx.spawn(async move |view, cx| {
             let queried = project.clone();
-            let ports = cx
+            let (ports, actions) = cx
                 .background_executor()
                 .spawn(async move {
-                    match queried {
+                    let actions = match &queried {
+                        PanelSource::Local(project) => project_actions::config_root(project).ok()
+                            .map(|cwd| project_actions::load(&cwd).actions.into_iter()
+                                .map(|action| (cwd.clone(), action)).collect()).unwrap_or_default(),
+                        PanelSource::Remote(_) => Vec::new(),
+                    };
+                    let ports = match queried {
                         PanelSource::Local(project) => project_ports::listening(&project, &pids).map(|ports| {
                             let name = project_ports::worktree_name(&project);
                             ports.into_iter().map(|port| {
@@ -1159,7 +1173,8 @@ impl RootView {
                         }),
                         PanelSource::Remote(_) => remote.ok_or_else(|| "接続先が見つかりません".to_owned())
                             .and_then(|query| query.read()),
-                    }
+                    };
+                    (ports, actions)
                 })
                 .await;
             let _ = view.update(cx, |root, cx| {
@@ -1173,6 +1188,7 @@ impl RootView {
                     }
                     state.port_read_at = Some(Instant::now());
                     state.ports = Some(ports);
+                    state.browser_actions = actions;
                 }
                 cx.notify();
             });
@@ -1195,7 +1211,11 @@ impl RootView {
             return None;
         }
         match stroke {
-            "enter" => Some(self.open_browser_address()),
+            "enter" => {
+                let url = self.right_panel.address.clone();
+                Some(if self.displaying_web_plugin() { self.open_browser_address() }
+                    else { self.open_development_preview(&url) })
+            }
             "backspace" => {
                 self.right_panel.address.pop();
                 Some(Ok(()))
@@ -1213,8 +1233,25 @@ impl RootView {
             .panel_session()
             .map(thread_details::thread_urls)
             .unwrap_or_default();
-        let mut rows = panel_scroll("browser-links")
-            .when(!urls.is_empty(), |rows| rows.child(panel_heading("会話のリンク", theme)))
+        let in_app = !self.displaying_web_plugin();
+        let mut rows = panel_scroll("browser-links");
+        if in_app && !self.right_panel.browser_actions.is_empty() {
+            rows = rows.child(panel_heading(self.label("起動コマンド"), theme));
+            for (index, (cwd, action)) in self.right_panel.browser_actions.iter().enumerate() {
+                let running = self.running_actions.contains_key(&(Some(cwd.clone()), action.id.clone()));
+                let id = action.id.clone();
+                rows = rows.child(div().flex().items_center().gap(theme::SP_1)
+                    .child(single_line(action.label.clone()).flex_1().min_w_0())
+                    .child(preview_button(("preview-action", index), self.label(if running { "停止" } else { "起動" }), true, theme)
+                        .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                            root.last_error = root.toggle_preview_action(id.clone()).err();
+                            root.sync_browser_ports(cx);
+                            cx.notify();
+                        }))));
+            }
+        }
+        let preview_label = in_app.then(|| self.label("プレビュー"));
+        rows = rows.when(!urls.is_empty(), |rows| rows.child(panel_heading("会話のリンク", theme)))
             .children(
                 urls.into_iter()
                     .enumerate()
@@ -1224,6 +1261,7 @@ impl RootView {
                             format!("browser-thread-url-{index}"),
                             url.clone(),
                             url,
+                            preview_label,
                             theme,
                             cx,
                         )
@@ -1252,6 +1290,7 @@ impl RootView {
                                     format!("browser-local-port-{port}"),
                                     label,
                                     url.clone(),
+                                    preview_label,
                                     theme,
                                     cx,
                                 )
@@ -1293,8 +1332,16 @@ impl RootView {
                                 cx.notify();
                             })),
                     )
+                    .when(in_app, |bar| bar.child(
+                        preview_button("browser-preview-address", self.label("プレビュー"), true, theme)
+                            .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
+                                let url = root.right_panel.address.clone();
+                                root.last_error = root.open_development_preview(&url).err();
+                                cx.notify();
+                            })),
+                    ))
                     .child(
-                        ui::compact_button("browser-open-address", "開く", ButtonVariant::Secondary, false, true, theme)
+                        ui::compact_button("browser-open-address", self.label("外部で開く"), ButtonVariant::Secondary, false, true, theme)
                             .tooltip(theme::tooltip("URL を開く"))
                             .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
                                 root.last_error = root.open_browser_address().err();
@@ -1302,7 +1349,8 @@ impl RootView {
                             })),
                     ),
             )
-            .child(rows)
+            .child(if self.preview_visible() { self.render_development_preview(theme, cx) }
+                else { rows.into_any_element() })
             .into_any_element()
     }
 
@@ -2205,11 +2253,13 @@ fn browser_link(
     selector: String,
     label: String,
     url: String,
+    preview_label: Option<&'static str>,
     theme: Theme,
     cx: &mut Context<RootView>,
 ) -> gpui::Stateful<gpui::Div> {
     let open = url.clone();
     let copy = url.clone();
+    let preview_url = url.clone();
     let item = LinkItem::web(url.clone(), url.clone());
     let row = div().id(id)
         .debug_selector(move || selector.clone())
@@ -2221,6 +2271,13 @@ fn browser_link(
                 .id("browser-link-url")
                 .tooltip(crate::theme::tooltip(url)),
         )
+        .when_some(preview_label, |row, label| row.child(
+            preview_button("browser-preview", label, true, theme)
+                .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                    root.last_error = root.open_development_preview(&preview_url).err();
+                    cx.notify();
+                })),
+        ))
         .child(
             ui::compact_button("browser-open", "開く", ButtonVariant::Secondary, false, true, theme)
                 .tooltip(theme::tooltip("システムブラウザで開く")).on_click(

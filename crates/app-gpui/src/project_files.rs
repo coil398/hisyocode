@@ -300,6 +300,7 @@ impl RootView {
                     | Focus::FileFilter
                     | Focus::PlanEditor
                     | Focus::BrowserAddress
+                    | Focus::PreviewField(_)
                     | Focus::DeviceText
                     | Focus::IssueSearch
                     | Focus::GithubDraft

@@ -255,16 +255,62 @@ pub fn open_terminal(
     crate::terminal::spawn_command(&launch_spec(project, action, HostOs::current())?)
 }
 
+pub fn spawn_permitted(
+    home: &Path, project: &ProjectDirectory, action: &ProjectAction,
+) -> Result<std::process::Child, String> {
+    if permission(home, project)? != Some(true) {
+        return Err("設定の「プロジェクト」でこのフォルダを許可して".into());
+    }
+    spawn(project, action)
+}
+
 /// 長時間走らせる用。呼び出し側が Child を保持して止める。
 pub fn spawn(project: &ProjectDirectory, action: &ProjectAction) -> Result<std::process::Child, String> {
-    let child = command(project, action)?
-        .stdout(Stdio::null())
+    let mut cmd = command(project, action)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let child = cmd.stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| format!("起動できません: {e}"))?;
     #[cfg(windows)]
     crate::project_ports::remember_action(&project.cwd, &child);
+    crate::dlog::kv("project.action.started", &[("id", &action.id), ("pid", &child.id().to_string())]);
     Ok(child)
+}
+
+pub fn stop(child: &mut std::process::Child) -> std::io::Result<()> {
+    if child.try_wait()?.is_some() {
+        return Ok(());
+    }
+    let pid = child.id();
+    #[cfg(unix)]
+    {
+        // Resident actions are launched in their own group, including package-manager children.
+        if unsafe { libc::kill(-(pid as i32), libc::SIGKILL) } != 0 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::ESRCH) {
+                return Err(error);
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        let status = crate::sys::cmd("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .output()?.status;
+        if !status.success() && child.try_wait()?.is_none() {
+            return Err(std::io::Error::other(format!("taskkill {status}")));
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    child.kill()?;
+    child.wait()?;
+    crate::dlog::kv("project.action.stopped", &[("pid", &pid.to_string())]);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -358,6 +404,31 @@ mod tests {
         assert!(child.stdout.is_none() && child.stderr.is_none());
         assert!(child.wait().unwrap().success());
         fs::remove_dir_all(project).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preview_command_checks_current_permission_for_the_exact_folder() {
+        let home = tempfile::tempdir().unwrap();
+        let cwd = home.path().join("project");
+        let other_cwd = home.path().join("other");
+        fs::create_dir_all(&cwd).unwrap();
+        fs::create_dir_all(&other_cwd).unwrap();
+        let project = ProjectDirectory::new(&cwd, Location::Native).unwrap();
+        let other = ProjectDirectory::new(&other_cwd, Location::Native).unwrap();
+        let action = add(&cwd, "start", "sleep", vec!["60".into()]).unwrap();
+        assert!(spawn_permitted(home.path(), &project, &action).is_err());
+        set_permission(home.path(), &other, true).unwrap();
+        assert!(spawn_permitted(home.path(), &project, &action).is_err());
+        set_permission(home.path(), &project, false).unwrap();
+        assert!(spawn_permitted(home.path(), &project, &action).is_err());
+        set_permission(home.path(), &project, true).unwrap();
+        let mut child = spawn_permitted(home.path(), &project, &action).unwrap();
+        assert!(child.try_wait().unwrap().is_none());
+        stop(&mut child).unwrap();
+        assert!(child.try_wait().unwrap().is_some());
+        set_permission(home.path(), &project, false).unwrap();
+        assert!(spawn_permitted(home.path(), &project, &action).is_err());
     }
 
     #[test]

@@ -721,6 +721,31 @@ pub fn ui_label(lang: UiLanguage, ja: &'static str) -> &'static str {
         "ブラウザで開く" => "Open in browser",
         "外部で開く" => "Open externally",
         "プレビュー" => "Preview",
+        "開発プレビュー" => "Development preview",
+        "起動コマンド" => "Launch commands",
+        "要素・範囲を選ぶ" => "Select an element or area",
+        "選択をやめる" => "Cancel selection",
+        "再読み込み" => "Reload",
+        "要素" => "Element",
+        "範囲" => "Area",
+        "抜粋" => "Excerpt",
+        "コメント" => "Comment",
+        "CSS を試す" => "Try CSS",
+        "CSS を戻す" => "Reset CSS",
+        "プレビューのコメントを下書きに追加しました" => "Added the preview comment to the draft",
+        "この会話の下書きに追加できませんでした" => "Could not add to this conversation’s draft",
+        "選んだ場所がありません" => "Select an element or area first",
+        "CSS を反映中です" => "Applying CSS",
+        "CSS を適用できませんでした" => "Could not apply CSS",
+        "起動コマンドを停止できませんでした" => "Could not stop the launch command",
+        "HTTP または HTTPS の URL を入力してください" => "Enter a URL starting with http:// or https://",
+        "アプリ内でプレビューを開けませんでした" => "Could not open the preview in the app",
+        "ブラウザを起動できません" => "Could not start the browser",
+        "ブラウザを表示できません" => "Could not display the browser",
+        "ブラウザの保存先を開けません" => "Could not open browser storage",
+        "ページを開けません" => "Could not open the page",
+        "URL が正しくありません" => "Invalid URL",
+        "設定の「プロジェクト」でこのフォルダを許可して" => "Allow this folder in Project settings",
         "ソース" => "Source",
         "前ページ" => "Previous page",
         "次ページ" => "Next page",
@@ -1528,6 +1553,14 @@ pub fn format_error(lang: UiLanguage, message: &str) -> String {
         "queue file" => "Could not save the queue",
         "この返信はすでに送信キューに入りました" => "This reply is already queued",
         "ネットワークに接続できるアドレスが見つかりません" => "No network address is available",
+        "この会話の下書きに追加できませんでした" => ui_label(lang, "この会話の下書きに追加できませんでした"),
+        "選んだ場所がありません" => ui_label(lang, "選んだ場所がありません"),
+        "CSS を反映中です" => ui_label(lang, "CSS を反映中です"),
+        "CSS を適用できませんでした" => ui_label(lang, "CSS を適用できませんでした"),
+        "起動コマンドを停止できませんでした" => ui_label(lang, "起動コマンドを停止できませんでした"),
+        "HTTP または HTTPS の URL を入力してください" => ui_label(lang, "HTTP または HTTPS の URL を入力してください"),
+        "アプリ内でプレビューを開けませんでした" => ui_label(lang, "アプリ内でプレビューを開けませんでした"),
+        "設定の「プロジェクト」でこのフォルダを許可して" => ui_label(lang, "設定の「プロジェクト」でこのフォルダを許可して"),
         _ => summary,
     }};
     if let Some(port) = summary.strip_prefix("ポート ").and_then(|s| s.strip_suffix(" は使用中です")) {
@@ -1571,6 +1604,31 @@ mod tests {
         ] {
             assert_eq!(ui_label(Ja, ja), ja);
             assert_eq!(ui_label(En, ja), en);
+        }
+    }
+
+    #[test]
+    fn development_preview_labels_and_errors_are_translated() {
+        for (ja, en) in [
+            ("開発プレビュー", "Development preview"),
+            ("起動コマンド", "Launch commands"),
+            ("要素・範囲を選ぶ", "Select an element or area"),
+            ("選択をやめる", "Cancel selection"),
+            ("コメント", "Comment"),
+            ("CSS を試す", "Try CSS"),
+            ("CSS を戻す", "Reset CSS"),
+            ("下書きに追加", "Add to draft"),
+        ] {
+            assert_eq!(ui_label(UiLanguage::Ja, ja), ja);
+            assert_eq!(ui_label(UiLanguage::En, ja), en);
+        }
+        for (ja, en) in [
+            ("CSS を適用できませんでした", "Could not apply CSS"),
+            ("起動コマンドを停止できませんでした", "Could not stop the launch command"),
+            ("アプリ内でプレビューを開けませんでした", "Could not open the preview in the app"),
+            ("HTTP または HTTPS の URL を入力してください", "Enter a URL starting with http:// or https://"),
+        ] {
+            assert_eq!(format_error(UiLanguage::En, ja), en);
         }
     }
 
