@@ -241,7 +241,7 @@ fn linux_start(stat: &str, boot: &str) -> Option<String> {
 }
 
 #[cfg(target_os = "linux")]
-fn native_start(pid: u32) -> io::Result<Option<String>> {
+pub(crate) fn native_start(pid: u32) -> io::Result<Option<String>> {
     let stat = match fs::read_to_string(format!("/proc/{pid}/stat")) {
         Ok(stat) => stat,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -252,7 +252,7 @@ fn native_start(pid: u32) -> io::Result<Option<String>> {
 }
 
 #[cfg(target_os = "macos")]
-pub(super) fn native_start(pid: u32) -> io::Result<Option<String>> {
+pub(crate) fn native_start(pid: u32) -> io::Result<Option<String>> {
     let size = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
     let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
     let read = unsafe {

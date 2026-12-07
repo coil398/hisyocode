@@ -549,8 +549,8 @@ fn schedule_issues_and_probe(cx: &mut TestAppContext) {
         model.dispatch("action.add").unwrap();
         model.palette.query = "tick 10".into();
         model.dispatch("schedule.add").unwrap();
-        let jobs = hisyocode_core::schedule::load(&folder);
-        hisyocode_core::schedule::set_next(&folder, &jobs.jobs[0].id, 0).unwrap();
+        let jobs = hisyocode_core::schedule::load(&home.dir, &folder);
+        hisyocode_core::schedule::set_next(&home.dir, &folder, &jobs.jobs[0].id, 0).unwrap();
         model.poll_schedule();
         assert!(model.last_action.is_none());
         model.handle_key("enter").unwrap();

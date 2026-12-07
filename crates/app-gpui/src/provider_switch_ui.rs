@@ -26,6 +26,7 @@ pub(super) fn send_provider_switch(
     let provider = ProviderId(pending.provider.clone());
     let prompt = provider_switch::wrap_handoff_prompt(handoff_prompt, text);
     let service_tier = params.service_tier;
+    let model = params.model.clone();
     let result = client.start(&provider, params).and_then(|thread| {
         let options = TurnOptions {
             send_id: options.send_id,
@@ -52,7 +53,7 @@ pub(super) fn send_provider_switch(
         let segment = SwitchSegment {
             key: ThreadKey(format!("{prefix}/{}", thread.0)),
             provider: pending.provider.clone(),
-            model: pending.model.clone(),
+            model,
             started_at: Some(crate::sidebar::now_ms()),
         };
         finished

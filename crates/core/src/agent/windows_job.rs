@@ -291,6 +291,21 @@ pub(super) fn start_time(handle: HANDLE) -> io::Result<String> {
     Ok(((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime)).to_string())
 }
 
+pub(crate) fn process_start(pid: u32) -> io::Result<Option<String>> {
+    let handle = match owned(unsafe {
+        OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, 0, pid)
+    }) {
+        Ok(handle) => handle,
+        Err(error) if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let handle = handle.as_raw_handle();
+    if unsafe { WaitForSingleObject(handle, 0) } == WAIT_OBJECT_0 {
+        return Ok(None);
+    }
+    start_time(handle).map(Some)
+}
+
 pub(super) fn reap(process: &ProcessIdentity) -> io::Result<bool> {
     // Recheck the recorded creation time through the same handle used for termination.
     let handle = match owned(unsafe {

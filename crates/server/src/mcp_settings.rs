@@ -106,7 +106,7 @@ fn enrich(
                         "codex":rows(Provider::Codex, inventory.codex)})
                 })
             }
-            "schedule" => project.map(|p| json!(hisyocode_core::schedule::load(p).jobs)),
+            "schedule" => project.map(|p| json!(hisyocode_core::schedule::load(home, p).jobs)),
             "repository" => project.map(|p| json!({
                 "configured":hisyocode_core::project_repos::load(p),
                 "detected":hisyocode_core::project_repos::list(p).into_iter()

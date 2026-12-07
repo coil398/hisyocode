@@ -312,13 +312,13 @@ impl RootView {
         let thread = self.local_approval_thread();
         let client = self.live.client();
         let target = if approval.as_ref().is_none_or(|(_, decision)| *decision == ApprovalDecision::Cancel) {
-            Some(self.local_send_target(&prompt)?)
+            Some(self.local_send_target(&prompt, false)?)
         } else { None };
         let run = move || {
             execute_plan(approval, |id, decision| {
                 client.approve(thread.as_ref().ok_or("承認先がありません")?, id, decision)
             }, || {
-                target.ok_or("送信先がありません")?.send(client.as_ref(), &prompt, &[], options, None, "plan_start").map(|_| ())
+                target.ok_or("送信先がありません")?.send(client.as_ref(), &prompt, &[], options, None, "plan_start", false).map(|_| ())
             })
         };
         if !self.desktop_services {

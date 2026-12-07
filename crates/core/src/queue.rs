@@ -25,6 +25,16 @@ pub struct QueueItem {
     pub images: Vec<PathBuf>,
     pub created_at: u64,
     pub front: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheduled: Option<ScheduledPrompt>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduledPrompt {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<crate::agent::ProviderId>,
+    pub model: Option<String>,
+    pub permission: crate::session::PermissionMode,
 }
 
 /// 一つのスレッドの待ち行列。`held` の間は送らない。
@@ -86,6 +96,19 @@ impl QueueStore {
     pub fn enqueue_prompt(
         &mut self, thread: ThreadKey, text: &str, images: Vec<PathBuf>, now: u64,
     ) -> Result<QueueItem, &'static str> {
+        self.enqueue_item(thread, text, images, now, None)
+    }
+
+    pub fn enqueue_scheduled(
+        &mut self, thread: ThreadKey, text: &str, now: u64, options: ScheduledPrompt,
+    ) -> Result<QueueItem, &'static str> {
+        self.enqueue_item(thread, text, Vec::new(), now, Some(options))
+    }
+
+    fn enqueue_item(
+        &mut self, thread: ThreadKey, text: &str, images: Vec<PathBuf>, now: u64,
+        scheduled: Option<ScheduledPrompt>,
+    ) -> Result<QueueItem, &'static str> {
         let text = normalize_text(text, !images.is_empty())?;
         if self.threads.get(&thread).is_some_and(|queue| queue.items.len() >= MAX_ITEMS) {
             return Err("キューは50件まで");
@@ -99,6 +122,7 @@ impl QueueStore {
             images,
             created_at: now,
             front: false,
+            scheduled,
         };
         self.threads.entry(thread).or_default().items.push(item.clone());
         Ok(item)

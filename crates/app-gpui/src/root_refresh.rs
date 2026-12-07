@@ -102,7 +102,8 @@ pub(super) struct RefreshState {
     branch_checked: BTreeSet<ThreadKey>,
     branch_renaming: bool,
     pub(super) live_select: Option<ThreadId>,
-    schedule_busy: bool,
+    schedule_loading: bool,
+    schedule_running: Vec<ScheduleJob>,
     git_busy: bool,
     pub(super) queue_sending: Option<PendingQueueSend>,
     queue_flush_skips: BTreeMap<ThreadKey, (String, &'static str)>,
@@ -120,6 +121,12 @@ impl WatchedPull {
         Self { generation, next_tick: 0, polling: false, watch: hisyocode_core::pr_watch::PrWatch::new(cwd, number) }
     }
 
+}
+
+struct ScheduleJob {
+    project: ProjectDirectory,
+    manual: bool,
+    job: ThreadJob<schedule_ui::ScheduleResult>,
 }
 
 pub(super) struct ThreadJob<T>(pub(super) mpsc::Receiver<Result<T, String>>);
@@ -1389,28 +1396,81 @@ impl RootView {
     }
 
     pub(super) fn refresh_schedule_background(&mut self, cx: &mut Context<Self>) {
-        if self.refresh.schedule_busy || self.pending_confirm.as_ref().is_some_and(|dialog| dialog.command == "action.trust") {
+        if self.refresh.schedule_loading || self.initial_list_pending() {
             return;
         }
-        let Ok(project) = self.action_project() else {
-            return;
-        };
-        self.refresh.schedule_busy = true;
-        let now = self.sidebar.now_ms;
-        let home = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
+        self.refresh.schedule_loading = true;
+        let selected = self.action_project().ok();
+        let home = self.schedule_home();
         cx.spawn(async move |this, cx| {
-            let (project, result) = cx.background_executor().spawn(async move {
-                let result = run_schedule(&home, &project, now);
-                (project, result)
+            let selected_project = selected.clone();
+            let loaded = cx.background_executor().spawn(async move {
+                let paths = hisyocode_core::schedule::registered_projects(&home);
+                let projects = paths.as_ref().into_iter().flatten()
+                    .filter_map(|entry| ProjectDirectory::new(&entry.cwd, entry.location.clone()).ok())
+                    .filter(|project| project_actions::config_root(project).is_ok_and(|path| path.is_dir()))
+                    .fold(selected_project.into_iter().collect::<Vec<_>>(), |mut projects, project| {
+                        if !projects.contains(&project) { projects.push(project); }
+                        projects
+                    });
+                (paths.err(), projects.into_iter().map(|project| {
+                    let result = schedule_ui::ScheduleProject::load_automatic(project.clone(), &home, crate::sidebar::now_ms());
+                    (project, result)
+                }).collect::<Vec<_>>())
             }).await;
             let _ = this.update(cx, |root, cx| {
-                root.refresh.schedule_busy = false;
-                if root.action_project().as_ref() == Ok(&project) && root.apply_schedule(project, result) {
+                root.refresh.schedule_loading = false;
+                if let Some(error) = loaded.0 {
+                    root.last_error = Some(error);
                     cx.notify();
                 }
+                for (project, result) in loaded.1 {
+                    let loaded = match result {
+                        Ok(loaded) => loaded,
+                        Err(error) => {
+                            if root.apply_schedule(project, Err(error)) { cx.notify(); }
+                            continue;
+                        }
+                    };
+                    let now = crate::sidebar::now_ms();
+                    root.observe_schedule(&loaded, now);
+                    if root.refresh.schedule_running.iter().any(|job| !job.manual && job.project == project) {
+                        continue;
+                    }
+                    let batch = root.schedule_attempt(
+                        loaded, now, selected.as_ref() == Some(&project), None,
+                    );
+                    if batch.has_work() {
+                        if let Err(error) = root.launch_schedule_job(project.clone(), batch, false) {
+                            if root.apply_schedule(project, Err(error)) { cx.notify(); }
+                        }
+                    }
+                }
             });
-        })
-        .detach();
+        }).detach();
+    }
+
+    pub(super) fn launch_schedule_job(
+        &mut self, project: ProjectDirectory, batch: schedule_ui::ScheduleAttempt, manual: bool,
+    ) -> Result<(), String> {
+        let job = ThreadJob::spawn("schedule.run", move || batch.run())?;
+        self.refresh.schedule_running.push(ScheduleJob { project, manual, job });
+        Ok(())
+    }
+
+    pub(super) fn poll_schedule_jobs(&mut self, cx: &mut Context<Self>) {
+        for active in std::mem::take(&mut self.refresh.schedule_running) {
+            if let Some(result) = active.job.poll() {
+                if active.manual {
+                    self.apply_manual_schedule(active.project, result);
+                    cx.notify();
+                } else if self.apply_schedule(active.project, result) {
+                    cx.notify();
+                }
+            } else {
+                self.refresh.schedule_running.push(active);
+            }
+        }
     }
 
     pub(super) fn refresh_pr_watches(&mut self, ticks: u64, cx: &mut Context<Self>) {
@@ -1547,39 +1607,6 @@ pub(super) fn git_status(cwd: &Path) -> GitStatusView {
     }
 }
 
-pub(super) enum SchedulePoll {
-    Idle,
-    Ask,
-    Ran(project_actions::ActionOutput, String),
-}
-
-pub(super) fn run_schedule(home: &Path, project: &ProjectDirectory, now: u64) -> Result<SchedulePoll, String> {
-    use hisyocode_core::schedule;
-    let root = project_actions::config_root(project)?;
-    let cwd = root.as_path();
-    match project_actions::permission(home, project)? {
-        Some(true) => {}
-        Some(false) => return Ok(SchedulePoll::Idle),
-        None => {
-            let configured = project_actions::path(cwd).is_file() || schedule::path(cwd).is_file();
-            return Ok(if configured { SchedulePoll::Ask } else { SchedulePoll::Idle });
-        }
-    }
-    let jobs = schedule::load(cwd);
-    let mut result = SchedulePoll::Idle;
-    for due in schedule::due(&jobs, now) {
-        let current = schedule::load(cwd);
-        let Some(job) = current.jobs.iter().find(|job| job.id == due.id) else {
-            continue;
-        };
-        if let Ok(out) = project_actions::run(project, &job.action_id) {
-            result = SchedulePoll::Ran(out, format!("実行 {}", job.id));
-        }
-        let _ = schedule::advance(cwd, &job.id, now);
-    }
-    Ok(result)
-}
-
 impl RefreshState {
     pub(super) fn update_project(&mut self, meta: project_meta::ProjectMeta) {
         let projects = &mut self.frame.projects.projects;
@@ -1605,7 +1632,7 @@ impl RefreshState {
 }
 
 enum StateSave {
-    Queue(QueueStore),
+    Queue(QueueStore, Option<mpsc::Sender<Result<(), String>>>),
     Preferences {
         prefs: Box<hisyocode_core::ui_prefs::UiPrefs>,
         settings_revision: u64,
@@ -1637,7 +1664,7 @@ impl StateWriter {
 
     pub fn save_queue(&self, queue: &QueueStore) {
         if let Some(sender) = self.sender.as_ref().filter(|_| self.queue_loaded) {
-            let _ = sender.send(StateSave::Queue(queue.clone()));
+            let _ = sender.send(StateSave::Queue(queue.clone(), None));
         }
     }
 }
@@ -1652,6 +1679,21 @@ impl Drop for StateWriter {
 }
 
 impl RootView {
+    pub(super) fn save_scheduled_queue(&self, queue: &QueueStore) -> Result<(), String> {
+        let Some(writer) = &self.state_writer else {
+            if !self.desktop_services {
+                return queue.save(&self.schedule_home()).map_err(|_| "キューを保存できません".to_string());
+            }
+            return Err("キューを保存できません".into());
+        };
+        let sender = writer.sender.as_ref().filter(|_| writer.queue_loaded)
+            .ok_or("キューを保存できません")?;
+        let (saved, result) = mpsc::channel();
+        sender.send(StateSave::Queue(queue.clone(), Some(saved)))
+            .map_err(|_| "キューを保存できません")?;
+        result.recv().ok().and_then(Result::ok).ok_or_else(|| "キューを保存できません".into())
+    }
+
     #[cfg(test)]
     pub(crate) fn start_state_writer(&mut self, home: PathBuf) {
         let queue = QueueStore::load(&home);
@@ -1676,10 +1718,14 @@ impl RootView {
         let worker = std::thread::spawn(move || {
             while let Ok(save) = snapshots.recv() {
                 match save {
-                    StateSave::Queue(queue) => {
+                    StateSave::Queue(queue, saved) => {
                         let _timer = hisyocode_core::dlog::slow("queue.write");
-                        if let Err(error) = queue.save(&home) {
+                        let result = queue.save(&home).map_err(str::to_owned);
+                        if let Err(error) = &result {
                             hisyocode_core::dlog::err("queue.save", error);
+                        }
+                        if let Some(saved) = saved {
+                            let _ = saved.send(result);
                         }
                     }
                     StateSave::Preferences { prefs, saved, settings_revision } => {
@@ -2324,6 +2370,11 @@ impl RootView {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn queue_skip_reason(&self, key: &ThreadKey) -> Option<&'static str> {
+        self.refresh.queue_flush_skips.get(key).map(|(_, reason)| *reason)
+    }
+
     fn queue_target(&self, item: &QueueItem) -> Result<(QueueTarget, Option<LocalSendTarget>), &'static str> {
         let key = &item.thread;
         if self.queue.auto_resume.get(key).is_some_and(|entry| self.sidebar.now_ms < entry.resume_at_ms())
@@ -2343,6 +2394,11 @@ impl RootView {
         if threads::is_deleted(self.sidebar.store.threads.get(key)) {
             return Err("deleted");
         }
+        if item.scheduled.is_some()
+            && (!self.local_thread_accepts_send(key) || !self.local_thread_accepts_send(self.active_switch_key(key)))
+        {
+            return Err("external");
+        }
         if self.thread_send_pending(key) {
             return Err("send_in_flight");
         }
@@ -2354,7 +2410,9 @@ impl RootView {
             return Err("thread_control");
         }
         let selected = self.queue_key().as_ref() == Some(key);
-        if let Some(pending) = self.pending_provider_switch_for(key).filter(|_| parse_slash(&item.text).is_none()) {
+        if let Some(pending) = self.pending_provider_switch_for(key)
+            .filter(|_| item.scheduled.is_some() || parse_slash(&item.text).is_none())
+        {
             let active = self.active_switch_session(session);
             let busy = live.as_ref().map_or_else(
                 || !active.pending_approvals.is_empty()
@@ -2368,10 +2426,19 @@ impl RootView {
             return Ok((QueueTarget::Idle(None), Some(target)));
         }
         let target = match live {
+            Some((_, status)) if queue_thread_busy(status) && item.scheduled.is_some() => return Err("scheduled_waiting_for_idle"),
             Some((id, status)) if queue_thread_busy(status) => QueueTarget::Running(id),
             Some((id, SessionStatus::Idle)) => QueueTarget::Idle(Some(id)),
             None if selected && self.is_selected_busy() => return Err("history_busy"),
-            None | Some((_, SessionStatus::Exited { .. })) if self.auto_resume_queue_head.get(key) == Some(&item.id) => {
+            None | Some((_, SessionStatus::Exited { .. })) if item.scheduled.is_some()
+                || self.auto_resume_queue_head.get(key) == Some(&item.id) => {
+                let active = self.active_switch_session(session);
+                if item.scheduled.is_some() && ThreadKey::of(active) != *self.active_switch_key(key) {
+                    return Err("session_missing");
+                }
+                if schedule_ui::schedule_session_busy(active) {
+                    return Err("history_busy");
+                }
                 QueueTarget::SavedAutoResume(index)
             }
             _ if !selected => return Err("disconnected_unselected"),
@@ -2408,7 +2475,7 @@ impl RootView {
         };
 
         let (job, pending) = match target {
-            QueueTarget::Running(thread) if !queue_mid_turn_prompt(&supervisor, &thread) => {
+            QueueTarget::Running(thread) if item.scheduled.is_none() && !queue_mid_turn_prompt(&supervisor, &thread) => {
                 let Some(item) = self.next_queued_prompt(key, ThreadState::Busy) else { return Ok(false) };
                 let action = QueueSendAction::for_busy(&supervisor, &thread)?;
                 let steer = action == QueueSendAction::Steer;
@@ -2423,17 +2490,51 @@ impl RootView {
                 } else {
                     item.clone()
                 };
+                let scheduled_send = item.scheduled.is_some();
                 let target = switch_target.map_or_else(|| match target {
                     QueueTarget::Running(thread) | QueueTarget::Idle(Some(thread)) => {
                         Ok(self.active_send_target(self.active_switch_key(key), thread))
                     }
-                    QueueTarget::Idle(None) => self.local_send_target(&item.text),
+                    QueueTarget::Idle(None) => self.local_send_target(&item.text, scheduled_send),
                     QueueTarget::SavedAutoResume(index) => Ok(self.saved_send_target(&self.list.sessions[index])),
                 }, Ok);
                 let pending = self.show_pending_prompt(key, &item.text, &item.images, item.front);
                 let job = target.and_then(|target| {
                     let client = self.live.client();
                     let mut options = self.thread_turn_options(&item.thread);
+                    let mut target = target;
+                    if let Some(scheduled) = &item.scheduled {
+                        options = TurnOptions::default();
+                        let scheduled_options = |provider| schedule_ui::schedule_options(
+                            scheduled.provider.as_ref(),
+                            provider,
+                            scheduled.model.clone(),
+                            scheduled.permission.clone(),
+                        );
+                        match &mut target {
+                            LocalSendTarget::Saved { session, permission, .. } => {
+                                let provider = ProviderId(session_list::runtime_name(&session.agent).to_owned());
+                                (options.model, *permission) = scheduled_options(&provider);
+                            }
+                            LocalSendTarget::Active { thread, .. } => {
+                                let (provider, params, _) = supervisor.start_meta(thread)
+                                    .ok_or("送り先の会話を開けませんでした")?;
+                                let (model, permission) = scheduled_options(&provider);
+                                options.model = model;
+                                if params.permission_mode != permission
+                                    || hisyocode_core::mode_filter::declared_for(provider.as_str()).is_some()
+                                {
+                                    options.permission_mode = Some(permission);
+                                }
+                            }
+                            LocalSendTarget::SwitchProvider { pending, params, .. } => {
+                                let provider = ProviderId(pending.provider.clone());
+                                let (model, permission) = scheduled_options(&provider);
+                                params.model = model.or_else(|| params.model.clone());
+                                params.permission_mode = permission;
+                            }
+                        }
+                    }
                     options.send_id = self.track_pending_send(key, pending);
                     let session = if self.selected_key().as_ref() == Some(key) {
                         self.list.selected_session()
@@ -2444,7 +2545,7 @@ impl RootView {
                     let cutoff = if running { None } else { self.cache_compact_cutoff(session, &item.text) };
                     let (text, images) = (item.text.clone(), item.images.clone());
                     ThreadJob::spawn("queue.send", move || {
-                        target.send(client.as_ref(), &text, &images, options, cutoff, "queue_send")
+                        target.send(client.as_ref(), &text, &images, options, cutoff, "queue_send", scheduled_send)
                             .map(|(_, compact_error)| QueueDelivery::Sent(compact_error))
                     })
                 });

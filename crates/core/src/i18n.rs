@@ -10,6 +10,21 @@ pub fn t(lang: UiLanguage, ja: &'static str, en: &'static str) -> &'static str {
     }
 }
 
+pub fn schedule_action_exit(lang: UiLanguage, code: i32) -> String {
+    match lang {
+        UiLanguage::Ja => format!("アクションを実行できませんでした（終了コード {code}）"),
+        UiLanguage::En => format!("Action failed (exit code {code})"),
+    }
+}
+
+pub fn schedule_weekday(lang: UiLanguage, day: crate::schedule::Weekday) -> &'static str {
+    let index = day as usize;
+    match lang {
+        UiLanguage::Ja => ["月", "火", "水", "木", "金", "土", "日"][index],
+        UiLanguage::En => ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"][index],
+    }
+}
+
 pub fn ui_label(lang: UiLanguage, ja: &'static str) -> &'static str {
     if lang == UiLanguage::Ja {
         return ja;
@@ -104,7 +119,10 @@ pub fn ui_label(lang: UiLanguage, ja: &'static str) -> &'static str {
         "アーカイブ時に worktree を保管して片づける" => "Keep and clean up worktrees when archiving",
         "保管中の worktree" => "Archived worktrees",
         "古い worktree を整理" => "Clean up old worktrees",
-        "このフォルダで実行を許可" => "Allow actions in this folder",
+        "このフォルダでアクションと AI の定期実行を許可しますか？" => "Allow actions and AI schedules in this folder?",
+        "動かさない" => "Don’t allow",
+        "許可する" => "Allow",
+        "このフォルダでアクションと AI の定期実行を許可" => "Allow actions and AI schedules in this folder",
         "実行タイミングを変更" => "Change when to run",
         "失敗" => "Failed",
         "未読のみ" => "Unread only",
@@ -282,7 +300,7 @@ pub fn ui_label(lang: UiLanguage, ja: &'static str) -> &'static str {
         "アクション" => "Actions",
         "worktree コピー対象" => "Files to copy to worktrees",
         "起動中のサーバー" => "Running servers",
-        "定期実行" => "Scheduled actions",
+        "定期実行" => "Schedules",
         "Issue" => "Issues",
         "このフォルダの上書き設定を戻す" => "Reset folder overrides",
         "新規スレッド" => "New thread",
@@ -515,6 +533,59 @@ pub fn ui_label(lang: UiLanguage, ja: &'static str) -> &'static str {
         "worktree コピー対象を削除" => "Remove worktree copy pattern",
         ".worktreeinclude を開く" => "Open .worktreeinclude",
         "worktree 準備の失敗を開く" => "Open worktree setup error",
+        "任意" => "Optional",
+        "有効" => "Enabled",
+        "一時停止" => "Pause",
+        "再開" => "Resume",
+        "モデル" => "Model",
+        "承認方法" => "Approval mode",
+        "保存" => "Save",
+        "一時停止中" => "Paused",
+        "定期実行を管理" => "Manage schedules",
+        "予定の名前" => "Schedule name",
+        "予定はありません" => "No schedules",
+        "実行履歴" => "Run history",
+        "実行履歴はありません" => "No run history",
+        "AI に頼む" => "Ask AI",
+        "分間隔" => "Minute interval",
+        "毎日" => "Daily",
+        "曜日指定" => "Selected weekdays",
+        "1 回限り" => "Once",
+        "実行日" => "Date",
+        "間隔（分）" => "Interval (minutes)",
+        "時刻（ローカル）" => "Local time",
+        "予定時刻を過ぎたとき" => "Missed schedules",
+        "埋め合わせ実行" => "Run once when available",
+        "スキップして記録" => "Skip and record",
+        "送り先の会話" => "Destination conversation",
+        "現在の会話" => "Current conversation",
+        "既存の会話を選ぶ" => "Choose an existing conversation",
+        "会話を検索" => "Search conversations",
+        "worktree を作る" => "Create a worktree",
+        "次回実行" => "Next run",
+        "分ごと" => "min interval",
+        "今すぐ実行" => "Run now",
+        "結果不明" => "Result unknown",
+        "キューに追加しました" => "Added to queue",
+        "スキップしました" => "Skipped",
+        "実行しました" => "Ran",
+        "実行できませんでした" => "Run failed",
+        "会話を開く" => "Open conversation",
+        "依頼文" => "Prompt",
+        "依頼文を入力してください" => "Enter a prompt",
+        "実行日時を確認してください" => "Check the scheduled date and time",
+        "プロバイダーを選んでください" => "Choose a provider",
+        "送り先の会話を選んでください" => "Choose a destination conversation",
+        "アクションを選んでください" => "Choose an action",
+        "アクションはありません" => "No actions",
+        "予定がありません" => "Schedule not found",
+        "予定が変更されました" => "The schedule changed",
+        "実行履歴が見つかりませんでした" => "Run history entry not found",
+        "予定時刻を過ぎたためスキップしました" => "Skipped because the scheduled time passed",
+        "フォルダの実行許可がありません" => "Actions are disabled for this folder",
+        "送り先の会話を開けませんでした" => "Could not open the destination conversation",
+        "送り先の会話とプロバイダーが一致しません" => "The destination conversation uses a different provider",
+        "会話を開けませんでした" => "Could not open the conversation",
         "予定を足す" => "Add scheduled action",
         "予定を消す" => "Remove scheduled action",
         "プロジェクト名を編集" => "Edit project name",
@@ -636,6 +707,7 @@ pub fn ui_label(lang: UiLanguage, ja: &'static str) -> &'static str {
             "Select a thread or folder to see project settings"
         }
         "設定を変更できません" => "Could not change the setting",
+        "キューを保存できません" => "Could not save the queue",
         "エラーの詳細" => "Error details",
         "エラーを閉じる" => "Dismiss error",
         "詳細" => "Details",
@@ -883,6 +955,12 @@ pub fn format_error(lang: UiLanguage, message: &str) -> String {
             .replace("時間", " hours").replace("分", " minutes").replace("秒", " seconds");
         return format!("{prefix}Usage limit reached. {rest}");
     }
+    if let Some(code) = message.strip_prefix("アクションを実行できませんでした (")
+        .and_then(|code| code.strip_suffix(')'))
+        .and_then(|code| code.parse().ok())
+    {
+        return format!("{prefix}{}", schedule_action_exit(lang, code));
+    }
     if message == "接続が切れました。接続先を確認してください" {
         return format!("{prefix}Connection lost. Check the connection.");
     }
@@ -923,6 +1001,19 @@ pub fn format_error(lang: UiLanguage, message: &str) -> String {
         "この PC のフォルダを選ぶ" => "Choose a folder on this PC",
         "この会話は引き継げませんでした" => "This conversation could not be transferred",
         "移動元の PC に接続できませんでした" => "Could not connect to the source PC",
+        "実行日時を確認してください" => ui_label(lang, "実行日時を確認してください"),
+        "依頼文を入力してください" => ui_label(lang, "依頼文を入力してください"),
+        "プロバイダーを選んでください" => ui_label(lang, "プロバイダーを選んでください"),
+        "送り先の会話を選んでください" => ui_label(lang, "送り先の会話を選んでください"),
+        "アクションを選んでください" => ui_label(lang, "アクションを選んでください"),
+        "予定がありません" => ui_label(lang, "予定がありません"),
+        "予定が変更されました" => ui_label(lang, "予定が変更されました"),
+        "実行履歴が見つかりませんでした" => ui_label(lang, "実行履歴が見つかりませんでした"),
+        "予定時刻を過ぎたためスキップしました" => ui_label(lang, "予定時刻を過ぎたためスキップしました"),
+        "フォルダの実行許可がありません" => ui_label(lang, "フォルダの実行許可がありません"),
+        "送り先の会話を開けませんでした" => ui_label(lang, "送り先の会話を開けませんでした"),
+        "送り先の会話とプロバイダーが一致しません" => ui_label(lang, "送り先の会話とプロバイダーが一致しません"),
+        "会話を開けませんでした" => ui_label(lang, "会話を開けませんでした"),
         "会話履歴を開けませんでした" => "Could not open the conversation history",
         "シェルを起動できませんでした。実行権限を確認してください" => "Could not start the shell. Check execute permissions",
         "シェルを起動できませんでした。もう一度試してください" => "Could not start the shell. Try again",
@@ -941,6 +1032,7 @@ pub fn format_error(lang: UiLanguage, message: &str) -> String {
         "確認するものがありません" => "Nothing to confirm",
         "項目がありません" => "Item not found",
         "キューに項目がありません" => "The queue is empty",
+        "キューを保存できません" => ui_label(lang, "キューを保存できません").into(),
         "退避した入力がありません" => "No stashed draft",
         "プロバイダーが分かりません" => "Unknown provider",
         "接続サーバーを起動できません" | "接続サーバーを起動できませんでした" => "Could not start the connection server",
@@ -1027,6 +1119,7 @@ mod tests {
         for sort in ThreadSort::ALL {
             assert!(ui_label(En, sort.label()).is_ascii(), "{}", sort.label());
         }
+        assert_eq!(format_error(En, "キューを保存できません"), "Could not save the queue");
         for (ja, en) in [
             ("設定…", "Settings…"),
             ("新規スレッド", "New thread"),
@@ -1058,7 +1151,10 @@ mod tests {
             ("外す", "Remove"),
             ("保管中の worktree", "Archived worktrees"),
             ("古い worktree を整理", "Clean up old worktrees"),
-            ("このフォルダで実行を許可", "Allow actions in this folder"),
+            ("このフォルダでアクションと AI の定期実行を許可しますか？", "Allow actions and AI schedules in this folder?"),
+            ("動かさない", "Don’t allow"),
+            ("許可する", "Allow"),
+            ("このフォルダでアクションと AI の定期実行を許可", "Allow actions and AI schedules in this folder"),
             ("実行タイミングを変更", "Change when to run"),
             ("無制限", "Unlimited"),
             ("インストール", "Install"),

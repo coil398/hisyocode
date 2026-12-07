@@ -9,6 +9,14 @@ pub mod delegate;
 pub mod location;
 pub mod proc;
 mod session_lease;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) use session_lease::native_start as process_start;
+#[cfg(windows)]
+pub(crate) use windows_job::process_start;
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+pub(crate) fn process_start(_: u32) -> std::io::Result<Option<String>> {
+    Ok(None)
+}
 #[cfg(windows)]
 pub(crate) mod windows_job;
 pub mod rpc;

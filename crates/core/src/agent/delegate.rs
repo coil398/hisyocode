@@ -220,7 +220,7 @@ pub fn prepare_worktree_with_setup_in(home: &Path, location: &Location, cwd: &Pa
         .map(|(tree, report)| (tree.worktree_root, tree.branch, tree.created, report))
 }
 
-pub(crate) fn prepare_transfer_worktree(
+pub fn prepare_transfer_worktree(
     home: &Path, project: &ProjectDirectory, title: &str, branch: Option<String>, base: Option<&str>,
 ) -> Result<crate::transfer::CreatedWorktree, String> {
     prepare_worktree_with_setup(home, &project.location, &project.cwd, title, branch, base, true)
@@ -442,7 +442,7 @@ fn remove_child_worktree_in(project: &ProjectDirectory, base: &Path) -> Result<(
 }
 
 /// Remove a linked worktree after a transfer failure, including files written by setup.
-pub(crate) fn cleanup_transfer_worktree(home: &Path, project: &ProjectDirectory, path: &Path, delete_branch: Option<&str>) -> Result<(), String> {
+pub fn cleanup_transfer_worktree(home: &Path, project: &ProjectDirectory, path: &Path, delete_branch: Option<&str>) -> Result<(), String> {
     let base = if matches!((HostOs::current(), &project.location), (HostOs::Windows, Location::Wsl { .. })) {
         worktree_base(&project.location)?
     } else {

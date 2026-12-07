@@ -1356,7 +1356,6 @@ pub(crate) struct PanelData {
     worktree_includes: Vec<String>,
     worktree_include_exists: bool,
     actions_allowed: bool,
-    schedule_lines: String,
     service: hisyocode_core::resident::Status,
     links: Vec<hisyocode_core::links::Link>,
 }
@@ -1375,7 +1374,6 @@ impl Default for PanelData {
             worktree_includes: Vec::new(),
             worktree_include_exists: false,
             actions_allowed: false,
-            schedule_lines: String::new(),
             service: hisyocode_core::resident::Status::unregistered(),
             links: Vec::new(),
         }
@@ -1387,7 +1385,7 @@ impl PanelData {
         home: &Path, request: PanelRequest, prefs: Arc<ModelPrefs>, usage_summary: String,
         prior_qr: Option<Arc<qr::Qr>>, history_files: Option<u32>,
     ) -> Self {
-        use hisyocode_core::{diff_comments, project_actions, schedule};
+        use hisyocode_core::{diff_comments, project_actions};
         let _span = hisyocode_core::dlog::slow("settings.page.load");
         let cwd = request.cwd.as_deref();
         let qr = prior_qr.or_else(|| request.share_url.as_deref().and_then(|url| {
@@ -1435,9 +1433,7 @@ impl PanelData {
             data.project_actions = project_actions::load(cwd).actions;
             data.worktree_includes = hisyocode_core::worktrees::load_worktree_include(cwd);
             data.worktree_include_exists = hisyocode_core::worktrees::worktree_include_path(cwd).exists();
-            data.schedule_lines = schedule::load(cwd).jobs.iter()
-                .map(|job| format!("{} {} {}分", job.id, job.action_id, job.every_mins))
-                .collect::<Vec<_>>().join(" / ");
+
         }
         data.request = Some(request);
         data
@@ -3494,11 +3490,11 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                 details =
                     details
                         .child(setting_row(
-                            ui_label(lang, "このフォルダで実行を許可"),
+                            ui_label(lang, "このフォルダでアクションと AI の定期実行を許可"),
                             "",
                             toggle_switch(
                                 "settings-action-permission",
-                                ui_label(lang, "このフォルダで実行を許可"),
+                                ui_label(lang, "このフォルダでアクションと AI の定期実行を許可"),
                                 data.actions_allowed,
                                 theme,
                             )
@@ -3575,18 +3571,7 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
             }));
             div().into_any_element()
         }
-        "schedule" => {
-            let current = root.settings_project_path() == data.project_cwd;
-            if current {
-                details = details.child(hint(data.schedule_lines.clone(), theme));
-            }
-            let scheduled = current && !data.schedule_lines.is_empty();
-            if scheduled {
-                commands(lang, cx, &[("schedule.add", "追加"), ("schedule.remove", "削除")], theme).into_any_element()
-            } else {
-                commands(lang, cx, &[("schedule.add", "追加")], theme).into_any_element()
-            }
-        }
+        "schedule" => commands(lang, cx, &[("schedule.open", "定期実行を管理")], theme).into_any_element(),
         "issues" => {
             if let Some(issues) = root.project_issues() {
                 details = details.child(hint(issues.to_owned(), theme));

@@ -124,10 +124,10 @@ pub fn for_when(list: &ActionList, when: &str) -> Vec<ProjectAction> {
         .collect()
 }
 
-pub fn remove(project: &Path, id: &str) -> Result<(), String> {
+pub fn remove(home: &Path, project: &Path, id: &str) -> Result<(), String> {
     let mut list = load(project);
     let action = find(&list, id).ok_or("アクションがありません")?;
-    crate::schedule::remove_for_action(project, &list, &action.id)?;
+    crate::schedule::remove_for_action(home, project, &list, &action.id)?;
     let id = action.id.clone();
     list.actions.retain(|item| item.id != id);
     save(project, &list)
@@ -276,7 +276,7 @@ mod tests {
         let out = run(&ProjectDirectory::new(&project, Location::Native).unwrap(), "hello").unwrap();
         assert_eq!(out.status, 0);
         assert!(out.stdout.contains("ok-action"), "{}", out.stdout);
-        remove(&project, "a1").unwrap();
+        remove(&project.join("test-home"), &project, "a1").unwrap();
         assert!(load(&project).actions.is_empty());
         let _ = fs::remove_dir_all(&project);
     }
@@ -313,11 +313,11 @@ mod tests {
     fn removing_an_action_drops_its_schedules_before_reusing_its_id() {
         let project = temp();
         let action = add(&project, "古い予定", "echo", vec![]).unwrap();
-        for name in [&action.id, &action.label] { crate::schedule::add(&project, name, 1, 0).unwrap(); }
-        crate::schedule::add(&project, "other", 1, 0).unwrap();
-        remove(&project, &action.label).unwrap();
+        for name in [&action.id, &action.label] { crate::schedule::add(&project.join("test-home"), &project, name, 1, 0).unwrap(); }
+        crate::schedule::add(&project.join("test-home"), &project, "other", 1, 0).unwrap();
+        remove(&project.join("test-home"), &project, &action.label).unwrap();
         assert_eq!(add(&project, "新しい予定", "echo", vec![]).unwrap().id, action.id);
-        let jobs = crate::schedule::load(&project).jobs;
+        let jobs = crate::schedule::load(&project.join("test-home"), &project).jobs;
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[0].action_id, "other");
         fs::remove_dir_all(project).unwrap();
@@ -328,9 +328,9 @@ mod tests {
         let project = temp();
         let first = add(&project, "確認", "echo", vec![]).unwrap();
         let second = add(&project, "確認", "echo", vec![]).unwrap();
-        crate::schedule::add(&project, &first.label, 1, 0).unwrap();
-        remove(&project, &second.id).unwrap();
-        assert_eq!(crate::schedule::load(&project).jobs[0].action_id, first.label);
+        crate::schedule::add(&project.join("test-home"), &project, &first.label, 1, 0).unwrap();
+        remove(&project.join("test-home"), &project, &second.id).unwrap();
+        assert_eq!(crate::schedule::load(&project.join("test-home"), &project).jobs[0].action_id, first.label);
         fs::remove_dir_all(project).unwrap();
     }
 

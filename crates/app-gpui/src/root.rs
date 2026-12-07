@@ -117,7 +117,7 @@ enum LocalSendTarget {
 impl LocalSendTarget {
     fn send(
         self, client: &dyn AgentClient, text: &str, images: &[std::path::PathBuf], options: TurnOptions,
-        idle_cutoff_ms: Option<u64>, reason: &str,
+        idle_cutoff_ms: Option<u64>, reason: &str, scheduled: bool,
     ) -> Result<(ThreadId, Option<String>), String> {
         let (thread, home, options, folders) = match self {
             Self::SwitchProvider { anchor, pending, handoff_prompt, params, finished } =>
@@ -132,6 +132,10 @@ impl LocalSendTarget {
                 (result?, home, TurnOptions { service_tier: options.service_tier, send_id: options.send_id, plan_mode: options.plan_mode, permission_mode: options.plan_mode.and(options.permission_mode), ..TurnOptions::default() }, folders)
             }
         };
+        if scheduled {
+            client.send_prompt_with_options(&thread, &LivePanel::prompt_parts(text, images), &options)?;
+            return Ok((thread, None));
+        }
         let compact_error = LivePanel::send_existing_input(client, &thread, text, images, &options, idle_cutoff_ms, Some((&home, &folders)))?;
         Ok((thread, compact_error))
     }
@@ -352,6 +356,8 @@ use terminal_worker::{Backend as TerminalBackend, Started as TerminalStarted, Wo
 
 #[path = "right_panel.rs"]
 mod right_panel;
+#[path = "schedule_ui.rs"]
+mod schedule_ui;
 #[path = "fanout_ui.rs"]
 mod fanout_ui;
 #[path = "child_controls_ui.rs"]
@@ -860,6 +866,7 @@ pub struct RootView {
     last_issues: Option<(std::path::PathBuf, String)>,
     pub last_probes: Option<String>,
     pub last_schedule: Option<String>,
+    schedule_ui: schedule_ui::ScheduleUi,
     pub last_prune: Option<u32>,
     pub last_service: Option<hisyocode_core::resident::Status>,
     pub suggestions: Vec<String>,
@@ -1315,6 +1322,7 @@ impl RootView {
             last_issues: None,
             last_probes: None,
             last_schedule: None,
+            schedule_ui: schedule_ui::ScheduleUi::default(),
             last_prune: None,
             last_service: None,
             suggestions: Vec::new(),
@@ -1458,6 +1466,10 @@ impl RootView {
         let normalized = keys::normalize(keystroke);
         if self.terminal_history.is_some() {
             self.terminal_history_key(&normalized);
+            return Ok(());
+        }
+        if self.schedule_ui.dialog.is_some() && self.pending_confirm.is_none() {
+            if normalized == "escape" { self.close_schedule_dialog(); }
             return Ok(());
         }
         if self.fanout_modal_open() {
@@ -2425,6 +2437,7 @@ impl RootView {
             "worktree.removeInclude" => self.remove_worktree_include(),
             "worktree.openInclude" => self.open_worktree_include(),
             "worktree.openSetupError" => self.open_last_worktree_setup_failure(),
+            "schedule.open" => self.open_schedule_dialog(),
             "schedule.add" => self.add_schedule(),
             "schedule.remove" => self.remove_schedule(),
             "project.setName" => self.set_project_name(),
@@ -2701,6 +2714,7 @@ impl RootView {
     }
 
     pub(crate) fn close_overlays(&mut self) {
+        self.close_schedule_dialog();
         self.workspace_editor = None;
         self.composer_menu = None;
         self.plugins.bookmarks_open = false;
@@ -3122,6 +3136,7 @@ impl RootView {
     }
 
     fn resolve_pending_deep_link(&mut self, cx: &mut Context<Self>) {
+        self.resolve_schedule_history_thread(cx);
         let Some((link, deadline)) = self.pending_deep_link.take() else { return };
         let error = match self.apply_deep_link(&link) {
             Ok(true) => None,
@@ -3967,7 +3982,7 @@ impl RootView {
         } else if self.desktop_services {
             return self.schedule_local_send(text, images, open_new, None);
         } else {
-            self.send_local_prompt(&text, &images, "composer_send", false)?;
+            self.send_local_prompt(&text, &images, "composer_send", false, None)?;
             self.composer.take_sent()?;
         }
         if open_new {
@@ -4029,7 +4044,7 @@ impl RootView {
             return Err("ブランチを切り替え中".into());
         }
         let key = self.selected_key().ok_or("未選択")?;
-        let target = self.local_send_target(&text)?;
+        let target = self.local_send_target(&text, false)?;
         let session = self.list.selected_session().map(|session| self.active_switch_session(session));
         let cutoff = self.cache_compact_cutoff(session, &text);
         if self.thread_send_pending(&key) {
@@ -4052,7 +4067,7 @@ impl RootView {
         let send_key = key.clone();
         let job = refresh::ThreadJob::spawn("supervisor.send", move || {
             let started = Instant::now();
-            let result = target.send(client.as_ref(), &text, &images, options, cutoff, "composer_send");
+            let result = target.send(client.as_ref(), &text, &images, options, cutoff, "composer_send", false);
             let accepted_at = Instant::now();
             hisyocode_core::dlog::kv("operation.done", &[
                 ("span", "supervisor.send"), ("ms", &(accepted_at - started).as_millis().to_string()),
@@ -4119,19 +4134,43 @@ impl RootView {
 
     fn send_local_prompt(
         &mut self, text: &str, images: &[std::path::PathBuf], reason: &str, reveal: bool,
+        scheduled: Option<&hisyocode_core::queue::ScheduledPrompt>,
     ) -> Result<(), String> {
         let _span = ui_diagnostics::span("supervisor.send");
         if self.project_git.switching {
             return Err("ブランチを切り替え中".into());
         }
         let mut options = self.composer_turn_options();
-        let target = self.local_send_target(text)?;
+        let mut target = self.local_send_target(text, scheduled.is_some())?;
+        if let Some(scheduled) = scheduled {
+            options = TurnOptions::default();
+            let provider = match &target {
+                LocalSendTarget::SwitchProvider { pending, .. } => ProviderId(pending.provider.clone()),
+                LocalSendTarget::Active { thread, .. } => self.live.supervisor_handle().ok_or("送り先の会話を開けませんでした")?
+                    .start_meta(thread).map(|(provider, _, _)| provider).ok_or("送り先の会話を開けませんでした")?,
+                LocalSendTarget::Saved { session, .. } => ProviderId(session_list::runtime_name(&session.agent).to_owned()),
+            };
+            let (model, permission) = schedule_ui::schedule_options(scheduled.provider.as_ref(), &provider, scheduled.model.clone(), scheduled.permission.clone());
+            options.model = model;
+            if let LocalSendTarget::SwitchProvider { params, .. } = &mut target {
+                params.model = options.model.clone().or_else(|| params.model.clone());
+                params.permission_mode = permission;
+            } else if let LocalSendTarget::Saved { permission: saved, .. } = &mut target {
+                *saved = permission;
+            } else if let LocalSendTarget::Active { thread, .. } = &target {
+                let (_, params, _) = self.live.supervisor_handle().ok_or("送り先の会話を開けませんでした")?
+                    .start_meta(thread).ok_or("送り先の会話を開けませんでした")?;
+                if params.permission_mode != permission || hisyocode_core::mode_filter::declared_for(provider.as_str()).is_some() {
+                    options.permission_mode = Some(permission);
+                }
+            }
+        }
         let session = self.list.selected_session().map(|session| self.active_switch_session(session));
         let cutoff = if self.is_selected_busy() { None } else { self.cache_compact_cutoff(session, text) };
         let key = self.selected_key();
         let pending = key.as_ref().and_then(|key| self.show_pending_prompt(key, text, images, reveal));
         options.send_id = key.as_ref().and_then(|key| self.track_pending_send(key, pending));
-        let (thread, compact_error) = target.send(self.live.client().as_ref(), text, images, options, cutoff, reason)
+        let (thread, compact_error) = target.send(self.live.client().as_ref(), text, images, options, cutoff, reason, scheduled.is_some())
             .inspect_err(|_| {
                 if let Some(key) = key.as_ref() {
                     self.remove_pending_prompt(key, pending);
@@ -4168,15 +4207,16 @@ impl RootView {
         )
     }
 
-    fn local_send_target(&self, text: &str) -> Result<LocalSendTarget, String> {
+    fn local_send_target(&self, text: &str, scheduled: bool) -> Result<LocalSendTarget, String> {
         let session = self.list.selected_session();
+        let slash_command = !scheduled && parse_slash(text).is_some();
         if let Some(session) = session {
             if threads::is_deleted(self.sidebar.store.threads.get(&ThreadKey::of(session))) {
                 return Err("このスレッドは削除されています".into());
             }
         }
         if let Some(session) = session {
-            if let Some(pending) = self.pending_provider_switch().filter(|_| parse_slash(text).is_none()) {
+            if let Some(pending) = self.pending_provider_switch().filter(|_| !slash_command) {
                 return self.provider_switch_target(session, pending);
             }
         }
@@ -4189,7 +4229,7 @@ impl RootView {
             }
         }
         let session = session.ok_or("未選択")?;
-        if parse_slash(text).is_some() {
+        if slash_command {
             return Err("この操作は起動中のプロバイダーにだけ送れます".into());
         }
         Ok(self.saved_send_target(session))
@@ -4453,6 +4493,9 @@ impl RootView {
         if !self.is_selected_busy() {
             return Ok((QueueSendAction::Send, None));
         }
+        if item.scheduled.is_some() {
+            return Ok((QueueSendAction::Wait, None));
+        }
         if self.pending_provider_switch_for(key).is_some() && parse_slash(&item.text).is_none() {
             return Ok((QueueSendAction::Wait, None));
         }
@@ -4566,7 +4609,7 @@ impl RootView {
     }
 
     fn send_queued_prompt(&mut self, item: hisyocode_core::queue::QueueItem) -> Result<(), String> {
-        let result = self.send_local_prompt(&item.text, &item.images, "queue_send", item.front);
+        let result = self.send_local_prompt(&item.text, &item.images, "queue_send", item.front, item.scheduled.as_ref());
         log_queue_send(&item, if result.is_ok() { "sent" } else { "failed" });
         if result.is_err() {
             self.queue.requeue_front(item);
@@ -6925,7 +6968,7 @@ impl RootView {
         if self.desktop_services {
             self.schedule_local_send(text, Vec::new(), false, Some(batch))
         } else {
-            self.send_local_prompt(&text, &[], "composer_send", false)
+            self.send_local_prompt(&text, &[], "composer_send", false, None)
                 .inspect_err(|_| batch.log_result("failed"))?;
             self.complete_diff_prompt_send(batch)
         }
@@ -6961,7 +7004,7 @@ impl RootView {
         self.palette.close();
         self.pending_confirm = Some(PendingConfirm {
             command: "action.trust".into(),
-            title: "このフォルダのアクションと予定を動かす？".into(),
+            title: i18n::ui_label(self.fill.prefs.language, "このフォルダでアクションと AI の定期実行を許可しますか？").into(),
             detail: project_actions::config_root(&project).unwrap_or_else(|_| project.cwd.clone()).display().to_string(),
             thread_keys: Vec::new(),
         });
@@ -7037,9 +7080,10 @@ impl RootView {
     }
 
     fn remove_project_action(&mut self) -> Result<(), String> {
+        let home = self.schedule_home();
         let cwd = project_actions::config_root(&self.action_project()?)?;
         let id = self.palette_query();
-        self.save_state_file("preferences.action.remove", move || hisyocode_core::project_actions::remove(&cwd, &id).map(|_| ()))?;
+        self.save_state_file("preferences.action.remove", move || hisyocode_core::project_actions::remove(&home, &cwd, &id).map(|_| ()))?;
         self.palette.close();
         Ok(())
     }
@@ -8638,6 +8682,7 @@ impl RootView {
     }
 
     fn add_schedule(&mut self) -> Result<(), String> {
+        let home = self.schedule_home();
         let cwd = project_actions::config_root(&self.action_project()?)?;
         let query = self.palette_query();
         let mut parts = query.split_whitespace();
@@ -8649,7 +8694,7 @@ impl RootView {
             .map_err(|_| "間隔を確認".to_string())?;
         let action_id = action_id.to_owned();
         let now = self.sidebar.now_ms;
-        self.manual_command("preferences.schedule.add", move || hisyocode_core::schedule::add(&cwd, &action_id, mins, now),
+        self.manual_command("preferences.schedule.add", move || hisyocode_core::schedule::add(&home, &cwd, &action_id, mins, now),
             |root, job| {
                 root.fill.note(format!("予定を足しました: {} を {} 分ごと", job.action_id, job.every_mins));
                 root.last_schedule = Some(format!("{} {} {}分後", job.id, job.action_id, job.every_mins));
@@ -8659,30 +8704,22 @@ impl RootView {
     }
 
     fn remove_schedule(&mut self) -> Result<(), String> {
+        let home = self.schedule_home();
         let cwd = project_actions::config_root(&self.action_project()?)?;
         let id = self.palette_query();
-        self.manual_command("preferences.schedule.remove", move || hisyocode_core::schedule::remove(&cwd, &id),
+        self.manual_command("preferences.schedule.remove", move || hisyocode_core::schedule::remove(&home, &cwd, &id),
             |root, _| { root.palette.close(); Ok(()) })
     }
 
     pub fn poll_schedule(&mut self) {
         let Ok(project) = self.action_project() else { return };
-        let home = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
-        let result = refresh::run_schedule(&home, &project, self.sidebar.now_ms);
+        let now = self.sidebar.now_ms;
+        let result = schedule_ui::ScheduleProject::load_automatic(project.clone(), &self.schedule_home(), now)
+            .and_then(|loaded| {
+                self.observe_schedule(&loaded, now);
+                self.schedule_attempt(loaded, now, true, None).run_with_clock(|| now)
+            });
         self.apply_schedule(project, result);
-    }
-
-    fn apply_schedule(&mut self, project: ProjectDirectory, result: Result<refresh::SchedulePoll, String>) -> bool {
-        match result {
-            Ok(refresh::SchedulePoll::Ask) if self.pending_confirm.is_none() && !self.palette.open => self.ask_action_permission(project, None),
-            Ok(refresh::SchedulePoll::Ran(out, label)) => {
-                self.last_action = Some(out);
-                self.last_schedule = Some(label);
-            }
-            Err(error) if self.last_error.as_ref() != Some(&error) => self.last_error = Some(error),
-            _ => return false,
-        }
-        true
     }
 
     pub(crate) fn set_project_default_permission(
@@ -8697,7 +8734,6 @@ impl RootView {
             Ok(())
         })
     }
-
     fn set_project_name(&mut self) -> Result<(), String> {
         let cwd = self.require_cwd()?;
         let name = self.palette_query();
@@ -12075,6 +12111,34 @@ impl Render for RootView {
                     this.notify_text_input(input, cx);
                     return;
                 }
+                if this.schedule_ui.dialog.is_some() && this.pending_confirm.is_none() {
+                    let stroke = keystroke_label(&event.keystroke);
+                    if stroke == "escape" {
+                        this.close_schedule_dialog();
+                    } else if stroke == "tab" || stroke == "shift-tab" {
+                        let backwards = stroke == "shift-tab";
+                        if this.step_schedule_field(backwards) {
+                            this.ensure_focus(cx).focus(window);
+                        } else if backwards {
+                            window.focus_prev();
+                        } else {
+                            window.focus_next();
+                        }
+                    } else if matches!(stroke.as_str(), "enter" | "space") && !event.is_held
+                        && this.activate_schedule_button()
+                    {
+                        this.ensure_focus(cx).focus(window);
+                    } else if stroke == "enter" && input == Some(InputField::Schedule(schedule_ui::ScheduleField::Prompt)) {
+                        this.insert_input(InputField::Schedule(schedule_ui::ScheduleField::Prompt), "\n");
+                    } else if !this.on_text_edit_key(&stroke, window, cx)
+                        && event.keystroke.key_char.as_deref().is_some_and(|text| !text.chars().any(char::is_control))
+                    {
+                        return;
+                    }
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
                 if this.terminal_history.is_some() {
                     let stroke = keystroke_label(&event.keystroke);
                     if matches!(stroke.as_str(), "escape" | "enter" | "up" | "down") {
@@ -12401,6 +12465,7 @@ impl Render for RootView {
             .children(self.render_transfer_dialog(cx))
             .children(self.render_delegate_dialog(cx))
             .children(self.render_fanout_dialog(cx))
+            .children(self.render_schedule_dialog(cx))
             .children(self.render_fanout_comparison(cx))
             .children(self.render_provider_switch_dialog(cx))
             .child(self.render_rollback_dialog(cx))
@@ -12684,11 +12749,11 @@ impl RootView {
                                         theme,
                                     )
                                     .debug_selector(|| "confirm-no".into())
-                                    .child(match pending.command.as_str() {
+                                    .child(i18n::ui_label(self.fill.prefs.language, match pending.command.as_str() {
                                         "action.trust" => "動かさない",
                                         "worktree.inspect" => "閉じる",
                                         _ => "キャンセル",
-                                    })
+                                    }))
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                         let _ = this.dispatch("palette.close");
                                         cx.notify();
@@ -12703,14 +12768,14 @@ impl RootView {
                                         theme,
                                     )
                                     .debug_selector(|| "confirm-yes".into())
-                                    .child(match pending.command.as_str() {
+                                    .child(i18n::ui_label(self.fill.prefs.language, match pending.command.as_str() {
                                         "action.trust" => "許可する",
                                         "thread.rollback" => "巻き戻す",
                                         project_git::DISCARD_CONFIRM => "破棄",
                                         "worktree.remove" => "削除",
                                         github_panel::AUTO_MERGE_CONFIRM => "設定",
                                         _ => "実行",
-                                    })
+                                    }))
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                         let _ = this.dispatch("confirm");
                                         cx.notify();
@@ -13024,6 +13089,7 @@ fn start_refresh_tick(window: &mut Window, cx: &mut Context<RootView>) {
                 }
                 let active = root.unread.focused;
                 root.refresh_limits(active, cx);
+                root.poll_schedule_jobs(cx);
                 root.flush_queue_background(cx);
                 if root.poll_child_prompt_jobs() | root.flush_remote_child_queue()
                     | root.drive_delegation_watches() | root.drive_pending_remote_stops()
@@ -18505,13 +18571,13 @@ mod tests {
     }
 
     #[test]
-    fn automatic_actions_wait_for_folder_permission_across_reopens() {
+    fn schedule_automatic_actions_respect_folder_permission_across_reopens() {
         let home = temp_home("folder-permission");
         let project = home.join("project");
         std::fs::create_dir_all(&project).unwrap();
         let action = project_actions::add(&project, "確認", "echo", vec!["ok".into()]).unwrap();
         project_actions::set_when(&project, &action.id, Some("settle")).unwrap();
-        let job = hisyocode_core::schedule::add(&project, &action.id, 1, 0).unwrap();
+        let job = hisyocode_core::schedule::add(&home, &project, &action.id, 1, 0).unwrap();
         let open = || {
             let mut row = session("folder-action", "確認", TurnStatus::Completed);
             row.cwd = Some(project.clone());
@@ -18533,7 +18599,8 @@ mod tests {
         root.palette.query = action.id.clone();
         assert!(root.start_project_action().is_err());
         assert!(root.running_actions.is_empty() && root.last_action.is_none());
-        assert_eq!(hisyocode_core::schedule::load(&project).jobs[0].next_ms, job.next_ms);
+        assert!(hisyocode_core::schedule::history(&home, &project).unwrap().runs.is_empty());
+        assert_eq!(hisyocode_core::schedule::load(&home, &project).jobs[0].next_ms, job.next_ms);
         root.allow_project_actions().unwrap();
         root.confirm_pending().unwrap();
         let mut root = open();

@@ -440,6 +440,7 @@ pub fn commands() -> &'static [(&'static str, &'static str)] {
         ("worktree.removeInclude", "worktree コピー対象を削除"),
         ("worktree.openInclude", ".worktreeinclude を開く"),
         ("worktree.openSetupError", "worktree 準備の失敗を開く"),
+        ("schedule.open", "定期実行を管理"),
         ("schedule.add", "予定を足す"),
         ("schedule.remove", "予定を消す"),
         ("project.setName", "プロジェクト名を編集"),
@@ -828,6 +829,8 @@ mod tests {
         for (_, label) in commands() {
             assert!(ui_label(UiLanguage::En, label).is_ascii(), "{label}");
         }
+        assert_eq!(ui_label(UiLanguage::En, "定期実行を管理"), "Manage schedules");
+        assert_eq!(hisyocode_core::i18n::schedule_weekday(UiLanguage::En, hisyocode_core::schedule::Weekday::Sun), "Sun");
         let sessions = [session("conversation", "設定", "message")];
         let items = collect_with_unread_state("設定", &sessions, 0, None, &BTreeSet::new(), UiLanguage::En, |_| None);
         assert!(items.iter().any(|item| item.id == "settings.open" && item.label == "Settings"));

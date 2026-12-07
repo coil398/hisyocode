@@ -389,6 +389,7 @@ pub(crate) enum InputField {
     SidebarFilter,
     ThreadRename,
     ForkBranch,
+    Schedule(super::schedule_ui::ScheduleField),
     Transfer(super::transfer_ui::TransferField),
     Delegate(super::delegate_ui::DelegateField),
     Side,
@@ -1335,7 +1336,7 @@ fn input_field_with_id(
     let left_filter = filter.map(str::to_owned);
     let right_filter = left_filter.clone();
     let entity = cx.entity();
-    let single_line = !matches!(field, InputField::Composer | InputField::ChildFollowUp | InputField::ChildApprovalAnswer | InputField::CommitMessage | InputField::PlanEditor | InputField::Side | InputField::Delegate(super::delegate_ui::DelegateField::Task) | InputField::GithubDraft("pr-body" | "review-body" | "review-line"));
+    let single_line = !matches!(field, InputField::Composer | InputField::ChildFollowUp | InputField::ChildApprovalAnswer | InputField::CommitMessage | InputField::PlanEditor | InputField::Side | InputField::Schedule(super::schedule_ui::ScheduleField::Prompt) | InputField::Delegate(super::delegate_ui::DelegateField::Task) | InputField::GithubDraft("pr-body" | "review-body" | "review-line"));
     let input_scroll = input.single_scroll.clone();
     let elem_id: SharedString = match filter.or(id_tag) {
         Some(tag) => format!("text-input-{field:?}-{tag}").into(),
@@ -1447,6 +1448,8 @@ impl RootView {
     pub(super) fn input_target(&self) -> Option<InputField> {
         if self.terminal_history.is_some() {
             Some(InputField::TerminalHistory)
+        } else if self.schedule_ui.dialog.is_some() {
+            self.schedule_ui.field.map(InputField::Schedule)
         } else if let Some(dialog) = &self.delegate_dialog {
             Some(InputField::Delegate(dialog.field))
         } else if let Some(dialog) = &self.transfer_dialog {
@@ -1790,6 +1793,7 @@ impl RootView {
             InputField::GithubDraft(key) => self.github.draft(key),
             InputField::SidebarFilter => &self.sidebar_filter.text,
             InputField::ThreadRename => self.thread_rename.as_ref().map_or("", |rename| rename.text.as_str()),
+            InputField::Schedule(field) => self.schedule_text(field),
             InputField::Delegate(field) => self.delegate_dialog.as_ref().map_or("", |dialog| dialog.text(field)),
             InputField::Transfer(field) => self.transfer_dialog.as_ref().map_or("", |dialog| dialog.text(field)),
             InputField::ForkBranch => self.fork_dialog.as_ref().map_or("", |dialog| dialog.branch.as_str()),
@@ -2060,6 +2064,7 @@ impl RootView {
                     rename.text = text;
                 }
             }
+            InputField::Schedule(field) => self.set_schedule_text(field, text),
             InputField::Delegate(field) => {
                 if let Some(dialog) = &mut self.delegate_dialog { dialog.set_text(field, text); }
             }
@@ -2162,6 +2167,7 @@ impl RootView {
             InputField::GithubDraft(key) => self.focus_github_draft(key),
             InputField::SidebarFilter => self.focus = Focus::SidebarFilter,
             InputField::ThreadRename => self.focus = Focus::ThreadRename,
+            InputField::Schedule(field) => self.focus_schedule_field(field),
             InputField::Delegate(field) => {
                 if let Some(dialog) = &mut self.delegate_dialog { dialog.field = field; }
             }
@@ -2494,7 +2500,7 @@ impl RootView {
             "ctrl-left" | "ctrl-shift-left" | "ctrl-right" | "ctrl-shift-right" => (stroke.rsplit('-').next().unwrap(), true),
             #[cfg(target_os = "macos")]
             "alt-left" | "alt-shift-left" | "alt-right" | "alt-shift-right" => (stroke.rsplit('-').next().unwrap(), true),
-            "up" | "shift-up" | "down" | "shift-down" if matches!(field, InputField::Composer | InputField::CommitMessage | InputField::PlanEditor | InputField::ChildFollowUp | InputField::ChildApprovalAnswer | InputField::Delegate(super::delegate_ui::DelegateField::Task)) => (stroke.rsplit('-').next().unwrap(), false),
+            "up" | "shift-up" | "down" | "shift-down" if matches!(field, InputField::Composer | InputField::CommitMessage | InputField::PlanEditor | InputField::ChildFollowUp | InputField::ChildApprovalAnswer | InputField::Schedule(super::schedule_ui::ScheduleField::Prompt) | InputField::Delegate(super::delegate_ui::DelegateField::Task)) => (stroke.rsplit('-').next().unwrap(), false),
             #[cfg(target_os = "macos")]
             "cmd-left" | "cmd-shift-left" => ("home", false),
             #[cfg(target_os = "macos")]
@@ -2625,7 +2631,7 @@ impl RootView {
                             return;
                         }
                         self.insert_input(field, &text);
-                    } else if matches!(field, InputField::CommitMessage | InputField::PlanEditor | InputField::ChildFollowUp | InputField::ChildApprovalAnswer | InputField::Delegate(super::delegate_ui::DelegateField::Task)) {
+                    } else if matches!(field, InputField::CommitMessage | InputField::PlanEditor | InputField::ChildFollowUp | InputField::ChildApprovalAnswer | InputField::Schedule(super::schedule_ui::ScheduleField::Prompt) | InputField::Delegate(super::delegate_ui::DelegateField::Task)) {
                         self.insert_input(field, &text);
                     } else {
                         self.insert_input(field, &text.replace('\n', " "));

@@ -76,6 +76,21 @@ fn date_from_seconds(seconds: i64) -> String {
     format!("{year:04}-{month:02}-{day:02}")
 }
 
+/// Parse a calendar date as days since 1970-01-01, without applying a time zone.
+pub(crate) fn civil_day(date: &str) -> Option<i64> {
+    let (year, rest) = date.split_at_checked(4)?;
+    let (month, day) = rest.strip_prefix('-')?.split_once('-')?;
+    let (year, month, day): (i64, i64, i64) = (year.parse().ok()?, month.parse().ok()?, day.parse().ok()?);
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) { return None; }
+    let year = year - i64::from(month <= 2);
+    let era = year.div_euclid(400);
+    let year_of_era = year.rem_euclid(400);
+    let march_month = if month > 2 { month - 3 } else { month + 9 };
+    let days = era * 146_097 + year_of_era * 365 + year_of_era / 4 - year_of_era / 100
+        + (153 * march_month + 2) / 5 + day - 1 - 719_468;
+    (date_from_seconds(days * 86_400) == date).then_some(days)
+}
+
 fn clock_from_seconds(seconds: i64) -> String {
     let time = seconds.rem_euclid(86_400);
     format!("{:02}:{:02}:{:02}", time / 3600, time / 60 % 60, time % 60)

@@ -27,7 +27,11 @@ impl RootView {
             && !self.displaying_hermes()
             && self
                 .selected_key()
-                .is_some_and(|key| self.list.is_opened_external(&key))
+                .is_some_and(|key| !self.local_thread_accepts_send(&key))
+    }
+
+    pub(in crate::root) fn local_thread_accepts_send(&self, key: &ThreadKey) -> bool {
+        !self.list.is_opened_external(key)
     }
 
     pub(in crate::root) fn sync_shell_subagents(&mut self, cx: &mut Context<Self>) {
