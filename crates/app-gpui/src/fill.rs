@@ -1157,16 +1157,12 @@ impl RootView {
     fn drop_pin(&mut self) -> Result<(), String> {
         let source = self.fill.pin_drag.clone().ok_or("ドラッグしていません")?;
         let target = self.selected_key().ok_or("未選択")?;
-        let sessions = self.list.sessions.clone();
-        self.sidebar.drop_keys(
-            &sessions,
-            &[ThreadKey(source)],
-            crate::sidebar::DropTarget::Index {
-                section: "pinned".into(),
-                index: 0,
-            },
-        )?;
-        let _ = target;
+        let source = ThreadKey(source);
+        if source.0.starts_with('@') {
+            self.reorder_threads(&source, &target, false)?;
+        } else {
+            self.sidebar.move_pin_relative(&source, &target, false);
+        }
         self.fill.pin_drag = None;
         self.fill.note("ピンをドロップしました");
         Ok(())

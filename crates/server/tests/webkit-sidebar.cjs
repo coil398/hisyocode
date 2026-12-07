@@ -5,6 +5,7 @@ const path = require("node:path");
 const { devices, webkit } = require("playwright");
 
 const [qr, desktopJson, ungroupedJson] = process.argv.slice(2);
+const pins = ["claude/h-pinned-first", "codex/h-pinned-second"];
 const desktop = JSON.parse(desktopJson);
 const ungrouped = JSON.parse(ungroupedJson);
 const screenshots = process.env.HISYOCODE_WEBKIT_SCREENSHOTS;
@@ -46,17 +47,153 @@ async function listTime(page) {
   });
 }
 
+async function archivePreview(page) {
+  await page.goto(qr);
+  await page.locator('[data-thread="claude/h-running"]').click();
+  await page.locator("#thread-menu").click();
+  await page.locator("#archive").click();
+  const confirm = page.locator("#archive-confirm[open]");
+  await confirm.waitFor();
+  assert.match(await confirm.locator("#archive-warnings").textContent(), /作業中/);
+  await confirm.getByRole("button", { name: "キャンセル" }).click();
+  await confirm.waitFor({ state: "detached" });
+  assert.equal(await page.locator("#thread-settings[open]").count(), 1);
+
+  const failCheck = route => route.request().postDataJSON()?.method === "phone.archiveStatus"
+    ? route.abort("timedout") : route.continue();
+  await page.route("**/phone", failCheck);
+  await page.locator("#archive").click();
+  await confirm.waitFor();
+  assert.match(await confirm.locator("#archive-warnings").textContent(), /状態を確認できませんでした/);
+  assert.equal(await confirm.getByRole("button", { name: "アーカイブする" }).isEnabled(), true);
+  await confirm.getByRole("button", { name: "キャンセル" }).click();
+  await confirm.waitFor({ state: "detached" });
+  await page.unroute("**/phone", failCheck);
+
+  const archiveReply = page.waitForResponse(response =>
+    response.request().postDataJSON()?.method === "phone.archive");
+  const visibilityDuringCheck = async route => {
+    const { method } = route.request().postDataJSON();
+    if (method === "phone.archiveStatus") {
+      await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+    }
+    await route.continue();
+  };
+  await page.route("**/phone", visibilityDuringCheck);
+  await page.locator("#archive").click();
+  await confirm.waitFor();
+  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  await confirm.getByRole("button", { name: "アーカイブする" }).click();
+  const archived = await archiveReply;
+  assert.equal(archived.request().postDataJSON().body.key, "claude/h-running");
+  assert.equal((await archived.json()).error, null);
+  await page.locator("#thread-settings[open]").waitFor({ state: "detached" });
+  await page.locator('[data-thread="codex/h-pinned-second"]').waitFor();
+  await page.unroute("**/phone", visibilityDuringCheck);
+}
+
+async function refreshMenuPins(page) {
+  await page.locator('[data-thread="codex/h-pinned-second"]').click();
+  const reorder = async route => {
+    if (route.request().postDataJSON()?.method !== "phone.list") return route.continue();
+    const response = await route.fetch();
+    const reply = await response.json();
+    const pinSection = reply.body.sections.find(section => section.id.endsWith("/pinned"));
+    const threads = pinSection.threads.filter(thread => pins.includes(thread.key));
+    assert.equal(threads.length, pins.length);
+    for (const thread of threads) thread.pin = 1 - thread.pin;
+    pinSection.threads.sort((a, b) => a.pin - b.pin);
+    reply.body.sections.push({ id: "closed", name: "返答あり", unreadCount: 2, threads: [] });
+    await route.fulfill({ response, json: reply });
+  };
+  await page.route("**/phone", reorder);
+  await page.locator("#thread-menu").click();
+  await page.locator("#thread-settings[open]").waitFor();
+  assert.equal(await page.locator("#thread-pin").textContent(), "ピン解除");
+  assert.equal(await page.locator("#thread-pin-up").isVisible(), false);
+  assert.equal(await page.locator("#thread-pin-down").isVisible(), true);
+  await page.locator("#thread-settings [data-close]").click();
+  await page.locator("#back").click();
+  const badge = page.locator('[data-section="closed"] .unread-count');
+  await badge.waitFor();
+  assert.equal(await badge.textContent(), "2");
+  await page.unroute("**/phone", reorder);
+}
+
+async function queueSidebarEdits(page) {
+  const done = [];
+  const blocked = [];
+  let disconnected = true;
+  await page.route("**/phone", async route => {
+    const { id, method, body } = route.request().postDataJSON();
+    if (method !== "phone.pinThread" && (method !== "phone.read" || typeof body.unread !== "boolean")) {
+      await route.continue();
+      return;
+    }
+    if (disconnected) {
+      blocked.push([method, body.pin?.action ?? body.unread]);
+      await route.fulfill({ status: 502, contentType: "text/html", body: "<h1>Bad Gateway</h1>" });
+      return;
+    }
+    done.push({ method, body });
+    if (done.length === 1) {
+      await route.fulfill({ json: { id, error: "corrupt threads file" } });
+    } else {
+      await route.continue();
+    }
+  });
+
+  await page.locator('[data-thread="codex/h-pinned-second"]').click();
+  await page.locator("#thread-menu").click();
+  await page.locator("#thread-pin-up").click();
+  await page.locator("#connection").waitFor();
+  await page.locator("#thread-menu").click();
+  assert.equal(await page.locator("#thread-pin-up").isVisible(), false);
+  await page.locator("#thread-read").click();
+  await page.locator("#thread-menu").click();
+  await page.locator("#thread-pin").click();
+  assert.deepEqual(done, []);
+  assert.ok(blocked.length > 0);
+  assert.ok(blocked.every(([method, action]) => method === "phone.pinThread" && action === "relative"));
+
+  const last = page.waitForResponse(response => {
+    const frame = response.request().postDataJSON();
+    return response.url() === origin + "/phone" && frame?.method === "phone.pinThread" && frame.body.pin.action === "unpin";
+  });
+  disconnected = false;
+  await page.evaluate(() => window.dispatchEvent(new Event("online")));
+  await page.waitForFunction(() => document.querySelector("#error").textContent.includes("corrupt threads file"));
+  assert.equal((await (await last).json()).error, null);
+  assert.deepEqual(done.map(({ method, body }) => [method, body.key, body.pin?.action ?? body.unread]), [
+    ["phone.pinThread", pins[1], "relative"],
+    ["phone.read", pins[1], true],
+    ["phone.pinThread", pins[1], "unpin"],
+  ]);
+  assert.equal(done[0].body.pin.target, pins[0]);
+}
+
 async function main() {
   const browser = await webkit.launch({ headless: true });
   try {
     const context = await browser.newContext({
       ...devices["iPhone 13"], viewport: { width: 390, height: 844 }, colorScheme: "dark",
+      ...(process.argv.includes("--archive-preview") && { serviceWorkers: "block" }),
     });
     const page = await context.newPage();
     await page.addInitScript(recordListPaint, chat);
     page.setDefaultTimeout(8000);
     const errors = [];
     page.on("pageerror", error => errors.push(error.message));
+
+    if (process.argv.includes("--archive-preview")) {
+      await page.routeWebSocket("**/phone", socket => socket.close());
+      await archivePreview(page);
+      await refreshMenuPins(page);
+      await queueSidebarEdits(page);
+      console.log("visibilitychange archive, mobile pin refresh, ordered retry after HTML 502: passed");
+      assert.deepEqual(errors, []);
+      return;
+    }
 
     for (const theme of ["dark", "light"]) {
       await page.emulateMedia({ colorScheme: theme });

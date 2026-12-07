@@ -545,10 +545,19 @@ impl RootView {
                 self.reconnect_acp(&key, "startup_interrupted_turn", cx);
             }
         }
+        self.recheck_closed_pr_actions();
         if first && self.term_base.is_some() {
             self.start_meta_hooks(cx);
         }
         cx.notify();
+    }
+
+    fn recheck_closed_pr_actions(&mut self) {
+        let deferred: Vec<_> = self.deferred_pr_actions.iter().cloned().collect();
+        self.apply_closed_pr_action();
+        if !deferred.is_empty() {
+            self.auto_settle_threads(Some(&deferred));
+        }
     }
 
     pub(super) fn can_reconnect_acp(&self, key: &ThreadKey) -> bool {
@@ -1290,6 +1299,7 @@ impl RootView {
                         let old_motion = root.fill.prefs.reduced_motion;
                         let old_language = root.fill.prefs.language;
                         let old_detail = root.fill.prefs.transcript_detail;
+                        let old_closed_pr = root.fill.prefs.closed_pr_action;
                         let fonts_changed = root.fill.prefs.body_font != shared.prefs.body_font
                             || root.fill.prefs.code_font != shared.prefs.code_font;
                         shared_changed |= hisyocode_core::settings_catalog::sync_mcp_ui_prefs(
@@ -1297,6 +1307,9 @@ impl RootView {
                         );
                         if old_language != root.fill.prefs.language {
                             root.refresh_language(cx);
+                        }
+                        if old_closed_pr != root.fill.prefs.closed_pr_action {
+                            root.apply_closed_pr_action();
                         }
                         root.fill.sync_screen_reader_setting();
                         if old_detail != root.fill.prefs.transcript_detail {
@@ -1387,7 +1400,11 @@ impl RootView {
                         .position(|thread| thread.thread_id.0 == session.id.0);
                 }
                 let provisional = root.refresh_provisional_owned();
-                if root.sync_announce() || root.live.pending != before || root.live.usage != usage || root.live.threads != threads || provisional {
+                let status_changed = root.live.pending != before || root.live.threads != threads;
+                if status_changed && !root.deferred_pr_actions.is_empty() {
+                    root.recheck_closed_pr_actions();
+                }
+                if root.sync_announce() || status_changed || root.live.usage != usage || provisional {
                     cx.notify();
                 }
             });
@@ -1491,8 +1508,16 @@ impl RootView {
                     let _span = hisyocode_core::dlog::slow("gh.pr.watch.poll");
                     let number = watch.number;
                     let status = hisyocode_core::pr_open::status(&watch.cwd, Some(number));
-                    let closed = status.as_ref().is_ok_and(|status| matches!(status.state.as_str(), "MERGED" | "CLOSED"));
-                    let notice = status.ok().filter(|_| !closed).and_then(|status| watch.step(&status)).map(|event| match event {
+                    let closed = status.as_ref().ok().and_then(|status| {
+                        use hisyocode_core::prlink::PrState;
+                        let state = match status.state.as_str() {
+                            "CLOSED" => PrState::Closed,
+                            "MERGED" => PrState::Merged,
+                            _ => return None,
+                        };
+                        Some((status.url.clone(), state))
+                    });
+                    let notice = status.ok().filter(|_| closed.is_none()).and_then(|status| watch.step(&status)).map(|event| match event {
                         WatchEvent::ChecksDone { passed, failed } if failed.is_empty() => (
                             Kind::Completed,
                             format!("PR #{number}: チェック完了（通過 {passed}）"),
@@ -1513,7 +1538,12 @@ impl RootView {
                     (watch, closed, notice, os_enabled)
                 }).await;
                 let notice = this.update(cx, |root, cx| {
-                    if !root.finish_pr_watch(&key, generation, watch, closed) || closed {
+                    let finished = closed.is_some();
+                    if !root.finish_pr_watch(&key, generation, watch, closed) {
+                        return None;
+                    }
+                    if finished {
+                        cx.notify();
                         return None;
                     }
                     let (kind, text) = notice?;
@@ -1534,12 +1564,31 @@ impl RootView {
         }
     }
 
-    fn finish_pr_watch(&mut self, key: &(PathBuf, u64), generation: u64, watch: hisyocode_core::pr_watch::PrWatch, closed: bool) -> bool {
+    fn finish_pr_watch(
+        &mut self,
+        key: &(PathBuf, u64),
+        generation: u64,
+        watch: hisyocode_core::pr_watch::PrWatch,
+        closed: Option<(String, hisyocode_core::prlink::PrState)>,
+    ) -> bool {
         let Some(current) = self.pr_watches.get_mut(key).filter(|current| current.generation == generation) else {
             return false;
         };
-        if closed {
+        if let Some((url, state)) = closed {
             self.pr_watches.remove(key);
+            use hisyocode_core::prlink::LinkKind;
+            let updates: Vec<_> = self.sidebar.store.threads.iter().filter_map(|(key, meta)| {
+                let mut link = meta.links.iter().find(|link| link.kind == LinkKind::Pr && link.url == url && link.state != state)?.clone();
+                link.state = state;
+                Some((key.clone(), link))
+            }).collect();
+            let affected: Vec<_> = updates.iter().map(|(key, _)| key.clone()).collect();
+            let edits = updates.into_iter().map(|(key, link)| {
+                self.sidebar.store.link(key, link, self.sidebar.now_ms)
+            }).collect();
+            self.sidebar.persist_undos(edits, Vec::new());
+            self.apply_closed_pr_action();
+            self.auto_settle_threads(Some(&affected));
         } else {
             current.polling = false;
             current.watch = watch;
@@ -2145,7 +2194,10 @@ impl RootView {
         };
         let before = self.sidebar.store.clone();
         let now = self.sidebar.now_ms;
-        let sessions = self.list.sessions.clone();
+        let sessions: Vec<_> = self.list.sessions.iter().filter_map(|session| {
+            let key = ThreadKey::of(session);
+            self.is_thread_anchor(&key).then(|| (key, self.active_switch_session(session).clone()))
+        }).collect();
         let cwd = self.active_cwd();
         cx.spawn(async move |this, cx| {
             let (before, after, features) = cx
@@ -2154,7 +2206,7 @@ impl RootView {
                     let features = settings_layers::resolve_in(&home, cwd.as_deref());
                     let mut after = before.clone();
                     hisyocode_core::prlink::refresh(
-                        &sessions,
+                        sessions.iter().map(|(key, session)| (key.clone(), session)),
                         &mut after,
                         features.auto_pr_link.value,
                         now,
@@ -2171,20 +2223,10 @@ impl RootView {
                 })
                 .await;
             let _ = this.update(cx, |root, cx| {
-                let mut changed = false;
-                for (key, meta) in after.threads {
-                    let old = before.threads.get(&key);
-                    if root.sidebar.store.threads.get(&key) != old || old == Some(&meta) {
-                        continue;
-                    }
-                    root.sidebar.store.threads.insert(key, meta);
-                    changed = true;
-                }
-                if changed {
-                    root.sidebar.persist_now();
-                }
+                root.apply_pr_link_refresh(&before, after);
                 root.sidebar.auto_settle_enabled = features.auto_settle;
-                root.sidebar.auto_settle(&root.list.sessions);
+                root.apply_closed_pr_action();
+                root.auto_settle_threads(None);
                 root.sidebar.auto_archive = hisyocode_core::threads::AutoArchivePolicy {
                     enabled: features.auto_archive,
                     idle_hours: features.auto_archive_hours,
@@ -2194,6 +2236,76 @@ impl RootView {
             });
         })
         .detach();
+    }
+
+    pub(super) fn schedule_switched_pr_refresh(&mut self, anchor: &ThreadKey, active: &ThreadKey) {
+        let Some(home) = self.term_base.clone() else { return };
+        let Some(session) = self.sidebar_session(active).cloned() else { return };
+        let anchor = anchor.clone();
+        let mut before = threads::MetaStore::default();
+        if let Some(meta) = self.sidebar.store.threads.get(&anchor) {
+            before.threads.insert(anchor.clone(), meta.clone());
+        }
+        let now = self.sidebar.now_ms;
+        self.local_jobs.push(("provider_switch.pr_link", Box::new(move || {
+            let features = settings_layers::resolve_in(&home, session.cwd.as_deref());
+            let mut after = before.clone();
+            hisyocode_core::prlink::refresh(
+                [(anchor.clone(), &session)], &mut after, features.auto_pr_link.value,
+                now, &hisyocode_core::prlink::SystemGh,
+            );
+            Ok(Box::new(move |root| {
+                root.apply_pr_link_refresh(&before, after);
+                root.apply_closed_pr_action();
+                root.auto_settle_threads(Some(&[anchor]));
+                Ok(())
+            }))
+        })));
+    }
+
+    pub(super) fn auto_settle_threads(&mut self, only: Option<&[ThreadKey]>) {
+        let due = self.sidebar.due_for_settle(&self.list.sessions, |session| {
+            let key = ThreadKey::of(session);
+            only.is_some_and(|keys| !keys.contains(&key))
+                || self.auto_placement_blocked(session)
+                || (self.fill.prefs.closed_pr_action == hisyocode_core::ui_prefs::ClosedPrAction::Archive
+                    && self.sidebar.store.threads.get(&key).is_some_and(|meta| threads::closed_pr_pending_after(meta, session.updated_at)))
+        });
+        self.apply_auto_placement(&due, false, false);
+    }
+
+    fn apply_pr_link_refresh(&mut self, before: &threads::MetaStore, after: threads::MetaStore) {
+        let default = threads::ThreadMeta::default();
+        let mut edits = Vec::new();
+        let keys = before.threads.keys().chain(after.threads.keys().filter(|key| !before.threads.contains_key(*key)));
+        for key in keys {
+            let original = before.threads.get(key).unwrap_or(&default);
+            let refreshed = after.threads.get(key).unwrap_or(&default);
+            if original.links == refreshed.links {
+                continue;
+            }
+            let current = self.sidebar.store.threads.get(key).cloned().unwrap_or_default();
+            for old_link in &original.links {
+                if refreshed.links.iter().any(|link| link.kind == old_link.kind && link.url == old_link.url) {
+                    continue;
+                }
+                if current.links.contains(old_link) {
+                    edits.push(self.sidebar.store.unlink(key.clone(), &old_link.url, self.sidebar.now_ms));
+                }
+            }
+            for new_link in &refreshed.links {
+                let old_link = original.links.iter().find(|link| link.kind == new_link.kind && link.url == new_link.url);
+                if old_link == Some(new_link) {
+                    continue;
+                }
+                let current_link = self.sidebar.store.threads.get(key)
+                    .and_then(|meta| meta.links.iter().find(|link| link.url == new_link.url));
+                if current_link == old_link && !current.unlinked.contains(&new_link.url) {
+                    edits.push(self.sidebar.store.link(key.clone(), new_link.clone(), self.sidebar.now_ms));
+                }
+            }
+        }
+        self.sidebar.persist_undos(edits, Vec::new());
     }
 
     pub(super) fn open_pending_folder(&mut self, cx: &mut Context<Self>) {
@@ -2679,12 +2791,40 @@ mod queue_tests {
         root.pr_watches.insert(key.clone(), old);
         let old = root.pr_watches.remove(&key).unwrap().watch;
         root.pr_watches.insert(key.clone(), WatchedPull::new(key.0.clone(), key.1, 2));
-        assert!(!root.finish_pr_watch(&key, 1, old, true));
+        assert!(!root.finish_pr_watch(&key, 1, old, Some(("u".into(), hisyocode_core::prlink::PrState::Closed))));
         assert!(root.pr_watches.contains_key(&key));
         let current = PrWatch::new(key.0.clone(), key.1);
-        assert!(root.finish_pr_watch(&key, 2, current, true));
+        assert!(root.finish_pr_watch(&key, 2, current, Some(("u".into(), hisyocode_core::prlink::PrState::Closed))));
         assert!(!root.pr_watches.contains_key(&key));
     }
+
+    #[test]
+    fn archive_pr_watch_persists_closed_and_merged_links_and_settles_the_conversation() {
+        use hisyocode_core::prlink::{LinkKind, PrLink, PrState};
+        use hisyocode_core::ui_prefs::ClosedPrAction;
+
+        for (state, action) in [(PrState::Closed, ClosedPrAction::Settle), (PrState::Merged, ClosedPrAction::Keep)] {
+            let home = tempfile::tempdir().unwrap();
+            let session = super::super::test_session("watched", "会話", TurnStatus::Completed);
+            let key = ThreadKey::of(&session);
+            let mut root = RootView::with_sessions(vec![session]);
+            root.sidebar = crate::sidebar::Sidebar::load_from(home.path().into());
+            root.fill.prefs.closed_pr_action = action;
+            let url = "https://example.org/project/pull/7";
+            root.sidebar.link_item(key.clone(), PrLink {
+                kind: LinkKind::Pr, number: 7, url: url.into(), title: None, state: PrState::Open,
+            });
+            let watch_key = (PathBuf::from("project"), 7);
+            let watch = WatchedPull::new(watch_key.0.clone(), watch_key.1, 1);
+            let poll = watch.watch.clone();
+            root.pr_watches.insert(watch_key.clone(), watch);
+            assert!(root.finish_pr_watch(&watch_key, 1, poll, Some((url.into(), state))));
+            let saved = threads::MetaStore::load(home.path()).unwrap();
+            assert_eq!(saved.threads[&key].links[0].state, state);
+            assert!(matches!(saved.threads[&key].placement, threads::Placement::Settled { .. }));
+        }
+    }
+
     use hisyocode_core::agent::{AgentEvent, FakeRule, FakeScript, ItemKind, StartParams, TurnOutcome, ThreadEvent};
     use hisyocode_core::event_replay::{self, MetaHint};
     use std::time::{Duration, Instant};
@@ -3670,10 +3810,252 @@ mod queue_tests {
 #[cfg(test)]
 mod owned_watch_tests {
     use super::*;
+    use super::super::tests::session;
     use hisyocode_core::agent::{AgentEvent, ItemKind, ItemPhase, ThreadEvent};
     use hisyocode_core::event_replay::{self, MetaHint};
+    use hisyocode_core::prlink::{LinkKind, PrLink, PrState};
     use std::io::Write;
     use std::time::Duration;
+
+    #[test]
+    fn apply_pr_link_refresh_adds_pr_without_existing_metadata() {
+        let mut root = RootView::with_sessions(vec![session("new-pr", "会話", TurnStatus::Completed)]);
+        let key = ThreadKey::of(&root.list.sessions[0]);
+        let before = threads::MetaStore::default();
+        let mut after = before.clone();
+        let link = PrLink {
+            kind: LinkKind::Pr, state: PrState::Open, number: 1,
+            url: "https://example.org/pull/1".into(), title: None,
+        };
+        after.link(key.clone(), link.clone(), root.sidebar.now_ms);
+
+        root.apply_pr_link_refresh(&before, after);
+        assert_eq!(root.sidebar.store.threads[&key].links, [link]);
+    }
+
+    #[test]
+    fn apply_pr_link_refresh_keeps_anchor_pinned_during_refresh() {
+        let mut root = RootView::with_sessions(vec![session("pinned-anchor", "会話", TurnStatus::Completed)]);
+        let key = ThreadKey::of(&root.list.sessions[0]);
+        let before = threads::MetaStore::default();
+        let mut after = before.clone();
+        let link = PrLink {
+            kind: LinkKind::Pr, state: PrState::Open, number: 1,
+            url: "https://example.org/pull/1".into(), title: None,
+        };
+        after.link(key.clone(), link.clone(), root.sidebar.now_ms);
+        root.sidebar.pin(&root.list.sessions, &key).unwrap();
+        let pin = root.sidebar.store.threads[&key].pin.unwrap();
+
+        root.apply_pr_link_refresh(&before, after);
+        let meta = &root.sidebar.store.threads[&key];
+        assert_eq!(meta.pin, Some(pin));
+        assert_eq!(meta.links, [link]);
+    }
+
+    #[test]
+    fn apply_pr_link_refresh_updates_issue_and_applies_unlink() {
+        let mut root = RootView::with_sessions(vec![session("linked-issue", "会話", TurnStatus::Completed)]);
+        let key = ThreadKey::of(&root.list.sessions[0]);
+        let issue = PrLink {
+            kind: LinkKind::Issue, state: PrState::Open, number: 1,
+            url: "https://example.org/issues/1".into(), title: Some("変更前".into()),
+        };
+        let pr = PrLink {
+            kind: LinkKind::Pr, state: PrState::Open, number: 2,
+            url: "https://example.org/pull/2".into(), title: None,
+        };
+        root.sidebar.store.link(key.clone(), issue.clone(), root.sidebar.now_ms);
+        root.sidebar.store.link(key.clone(), pr.clone(), root.sidebar.now_ms);
+        let before = root.sidebar.store.clone();
+        let mut after = before.clone();
+        let refreshed = PrLink { state: PrState::Closed, title: Some("変更後".into()), ..issue };
+        after.link(key.clone(), refreshed.clone(), root.sidebar.now_ms);
+        after.unlink(key.clone(), &pr.url, root.sidebar.now_ms);
+
+        root.apply_pr_link_refresh(&before, after);
+        let meta = &root.sidebar.store.threads[&key];
+        assert_eq!(meta.links, [refreshed]);
+        assert_eq!(meta.unlinked, [pr.url]);
+    }
+
+    fn auto_settle_live_thread(session: &Session, status: hisyocode_core::agent::SessionStatus) -> hisyocode_core::agent::ThreadInfo {
+        hisyocode_core::agent::ThreadInfo {
+            thread_id: ThreadId(session.id.0.clone()), parent: None,
+            delegated: false, account_profile: None, provider: ProviderId("codex".into()),
+            native_session_id: None, status, pending_approvals_count: 0, started_at_ms: 0,
+            location: Location::Native, supports_images: false, prompt_title: None,
+            available_commands: None, sidebar: None,
+        }
+    }
+
+    #[test]
+    fn auto_settle_waits_for_list_running_or_approval_with_stale_idle_live() {
+        use hisyocode_core::agent::SessionStatus;
+        for status in [TurnStatus::Running, TurnStatus::WaitingApproval] {
+            let parent = session("busy-parent", "親", status);
+            let key = ThreadKey::of(&parent);
+            let idle = auto_settle_live_thread(&parent, SessionStatus::Idle);
+            let mut root = RootView::with_sessions(vec![parent]);
+            root.live.threads.push(idle);
+            root.sidebar.store.link(key.clone(), PrLink {
+                kind: LinkKind::Pr, state: PrState::Merged, number: 1,
+                url: "https://example.org/pull/1".into(), title: None,
+            }, root.sidebar.now_ms);
+            assert_eq!(root.local_row_status(&root.list.sessions[0]), RowStatus::Completed);
+            root.apply_closed_pr_action();
+            root.auto_settle_threads(None);
+            assert!(root.deferred_pr_actions.contains(&key));
+            assert_eq!(root.sidebar.store.threads[&key].placement, threads::Placement::Active);
+        }
+    }
+
+    #[test]
+    fn auto_settle_and_archive_wait_for_a_listed_busy_child_with_idle_live() {
+        use hisyocode_core::agent::SessionStatus;
+        for status in [TurnStatus::Running, TurnStatus::WaitingApproval] {
+            let mut parent = session("parent", "親", TurnStatus::Completed);
+            parent.updated_at = Some(1);
+            let key = ThreadKey::of(&parent);
+            let mut child = session("busy-child", "子", status);
+            child.parent = Some(parent.id.clone());
+            let mut idle = auto_settle_live_thread(&child, SessionStatus::Idle);
+            idle.parent = Some(ThreadId(parent.id.0.clone()));
+            idle.delegated = true;
+            let mut root = RootView::with_sessions(vec![parent, child]);
+            root.live.threads.push(idle);
+            root.sidebar.now_ms = 7_200_000;
+            root.sidebar.auto_archive = threads::AutoArchivePolicy { enabled: true, idle_hours: 1 };
+            root.sidebar.store.link(key.clone(), PrLink {
+                kind: LinkKind::Pr, state: PrState::Merged, number: 1,
+                url: "https://example.org/pull/1".into(), title: None,
+            }, root.sidebar.now_ms);
+            assert_eq!(root.local_row_status(&root.list.sessions[1]), RowStatus::Completed);
+            assert!(root.has_working_children(&key));
+            root.auto_settle_threads(None);
+            root.auto_archive_threads();
+            assert_eq!(root.sidebar.store.threads[&key].placement, threads::Placement::Active);
+        }
+    }
+
+    #[gpui::test]
+    fn closed_pr_auto_settle_and_archive_recheck_when_live_finishes(cx: &mut gpui::TestAppContext) {
+        use hisyocode_core::{agent::{FakeScript, SessionStatus, StartParams}, session::PermissionMode, ui_prefs::ClosedPrAction};
+        let home = tempfile::tempdir().unwrap();
+        for action in [ClosedPrAction::Settle, ClosedPrAction::Archive] {
+            let live = LivePanel::fake(FakeScript::new("closed-parent"));
+            let id = live.supervisor_handle().unwrap().start(&ProviderId("fake".into()), StartParams {
+                cwd: home.path().to_owned(), location: Location::Native, additional_folders: Vec::new(),
+                model: None, initial_prompt: None, resume_native_id: None, fork_from_native_id: None,
+                permission_mode: PermissionMode::Supervised, side_session: false, effort: None,
+                account_profile: None, service_tier: None,
+            }).unwrap();
+            let parent = session(&id.0, "親", TurnStatus::Completed);
+            let key = ThreadKey::of(&parent);
+            let running = auto_settle_live_thread(&parent, SessionStatus::Running);
+            let view = cx.new(|cx| {
+                let mut root = RootView::with_sessions(vec![parent]);
+                root.live = live;
+                root.fill.prefs.closed_pr_action = action;
+                root.sidebar.store.link(key.clone(), PrLink {
+                    kind: LinkKind::Pr, state: PrState::Closed, number: 1,
+                    url: "https://example.org/pull/1".into(), title: None,
+                }, root.sidebar.now_ms);
+                root.live.threads.push(running);
+                root.apply_closed_pr_action();
+                assert!(root.deferred_pr_actions.contains(&key));
+                assert_eq!(root.sidebar.store.threads[&key].placement, threads::Placement::Active);
+                root.refresh_live(cx);
+                root
+            });
+            cx.run_until_parked();
+            view.read_with(cx, |root, _| {
+                assert!(!root.deferred_pr_actions.contains(&key));
+                assert!(!root.refresh.live_busy);
+                assert_eq!(root.live.thread_info(&id.0).unwrap().status, SessionStatus::Idle);
+                let placement = root.sidebar.store.threads[&key].placement;
+                assert!(match action {
+                    ClosedPrAction::Settle => matches!(placement, threads::Placement::Settled { .. }),
+                    ClosedPrAction::Archive => matches!(placement, threads::Placement::Archived { .. }),
+                    ClosedPrAction::Keep => unreachable!(),
+                });
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn merged_pr_auto_settle_waits_for_parent_after_child_finishes(cx: &mut gpui::TestAppContext) {
+        check_merged_pr_auto_settle(cx, false);
+    }
+
+    #[gpui::test]
+    fn merged_pr_auto_settle_rechecks_when_live_catches_up(cx: &mut gpui::TestAppContext) {
+        check_merged_pr_auto_settle(cx, true);
+    }
+
+    fn check_merged_pr_auto_settle(cx: &mut gpui::TestAppContext, live_lags: bool) {
+        use hisyocode_core::agent::SessionStatus;
+
+        let home = tempfile::tempdir().unwrap();
+        let mut parent = session("merged-parent", "親", TurnStatus::Completed);
+        let mut child = session("merged-child", "子", TurnStatus::Running);
+        child.parent = Some(parent.id.clone());
+        let parent_key = ThreadKey::of(&parent);
+        let latest = Arc::new(Mutex::new(None));
+        let (publish, wake) = mpsc::sync_channel(1);
+        let mut watcher = OwnedWatcher::start(home.path().to_owned(), None).unwrap();
+        watcher.results = OwnedResults { latest: latest.clone(), wake };
+        let view = cx.new(|_| {
+            let mut root = RootView::with_sessions(Vec::new());
+            root.refresh.owned_watcher = Some(watcher);
+            root.sidebar.store.link(parent_key.clone(), PrLink {
+                kind: LinkKind::Pr, state: PrState::Merged, number: 1,
+                url: "https://example.org/pull/1".into(), title: None,
+            }, root.sidebar.now_ms);
+            root
+        });
+
+        *latest.lock().unwrap() = Some(SessionList::new(vec![parent.clone(), child.clone()]));
+        publish.send(()).unwrap();
+        view.update(cx, |root, cx| {
+            root.poll_owned_list(cx);
+            assert_eq!(root.sidebar.store.threads[&parent_key].placement, threads::Placement::Active);
+            assert!(root.deferred_pr_actions.contains(&parent_key));
+        });
+
+        child.turns[0].status = TurnStatus::Completed;
+        parent.turns[0].status = TurnStatus::Running;
+        *latest.lock().unwrap() = Some(SessionList::new(vec![parent.clone(), child.clone()]));
+        publish.send(()).unwrap();
+        view.update(cx, |root, cx| {
+            root.poll_owned_list(cx);
+            assert_eq!(root.sidebar.store.threads[&parent_key].placement, threads::Placement::Active);
+            assert!(root.deferred_pr_actions.contains(&parent_key));
+        });
+
+        if live_lags {
+            view.update(cx, |root, _| {
+                root.live.threads.push(auto_settle_live_thread(&parent, SessionStatus::Running));
+            });
+        }
+        parent.turns[0].status = TurnStatus::Completed;
+        *latest.lock().unwrap() = Some(SessionList::new(vec![parent, child]));
+        publish.send(()).unwrap();
+        view.update(cx, |root, cx| {
+            root.poll_owned_list(cx);
+            if live_lags {
+                assert_eq!(root.sidebar.store.threads[&parent_key].placement, threads::Placement::Active);
+                assert!(root.deferred_pr_actions.contains(&parent_key));
+                root.refresh_live(cx);
+            }
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |root, _| {
+            assert!(matches!(root.sidebar.store.threads[&parent_key].placement, threads::Placement::Settled { .. }));
+            assert!(!root.deferred_pr_actions.contains(&parent_key));
+            assert!(root.remotes.is_empty());
+        });
+    }
 
     #[gpui::test]
     fn phone_settings_and_transcript_detail_refresh_the_open_desktop(cx: &mut gpui::TestAppContext) {

@@ -9,6 +9,7 @@ use hisyocode_core::session::{PermissionMode, Session, SessionId, TurnItem, Turn
 use hisyocode_core::terminal::ProjectDirectory;
 use hisyocode_core::tool_view;
 use hisyocode_core::threads::{MetaStore, Placement, ThreadKey};
+use hisyocode_core::provider_switch::{self, ProviderSwitchStore};
 use hisyocode_core::ui_prefs::{self, ThreadReads};
 use hisyocode_core::{
     account_profiles, checkpoint, mode_filter, project_files, project_git, project_meta,
@@ -39,6 +40,7 @@ pub(crate) const PHONE_WRITES: &[&str] = &[
     "phone.rename",
     "phone.archive",
     "phone.read",
+    "phone.pinThread",
     "phone.push",
     "phone.webPush",
     "phone.queueRemove",
@@ -118,6 +120,7 @@ struct Summary {
     status: &'static str,
     status_label: &'static str,
     unread: bool,
+    pin: Option<u32>,
     approval_count: usize,
     notice: Option<String>,
     updated_at: Option<u64>,
@@ -227,6 +230,27 @@ struct TurnDiffFile {
     added: Option<usize>,
     removed: Option<usize>,
     patch: Option<String>,
+}
+
+pub(crate) struct ArchiveInspection {
+    paths: std::collections::BTreeSet<PathBuf>,
+    warnings: Vec<String>,
+}
+
+impl ArchiveInspection {
+    pub(crate) fn inspect(mut self) -> Value {
+        let _span = hisyocode_core::dlog::slow("phone.archiveStatus");
+        if !self.paths.is_empty() {
+            use hisyocode_core::checkpoint::ArchiveGitStatus;
+            let warnings = ArchiveGitStatus::warnings(self.paths.iter().map(|path| ArchiveGitStatus::inspect(path)));
+            if warnings.is_empty() {
+                self.warnings.push("未コミットの変更と未プッシュのコミットはありません".into());
+            } else {
+                self.warnings.extend(warnings);
+            }
+        }
+        json!({ "warnings": self.warnings })
+    }
 }
 
 impl Phone {
@@ -411,6 +435,25 @@ impl Phone {
         workspace::SLOW_METHODS.contains(&method)
     }
 
+    pub(crate) fn prepare_archive<B: Backend>(
+        &mut self,
+        loopback: &mut Loopback<B>,
+        home: &Path,
+        body: Value,
+        kind: DeviceKind,
+    ) -> Result<ArchiveInspection, String> {
+        let backend = &mut loopback.backend;
+        let web = backend.phone_sidebar().filter(|_| kind == DeviceKind::Web);
+        let sidebar = web.as_ref().and_then(|source| source.snapshot());
+        if web.is_none() {
+            self.refresh(backend);
+        }
+        let mut inspection = None;
+        self.thread_call(backend, home, "phone.archiveStatus", body, sidebar.as_deref(),
+            kind == DeviceKind::Web, web.is_some(), &mut inspection)?;
+        inspection.ok_or_else(|| "会話の状態を確認できませんでした".into())
+    }
+
     pub(crate) fn locate_workspace<B: Backend>(
         &mut self,
         loopback: &mut Loopback<B>,
@@ -434,6 +477,12 @@ impl Phone {
         kind: DeviceKind,
     ) -> RpcResponse {
         let RpcRequest { id, method, body } = request;
+        if method == "phone.archiveStatus" {
+            return match self.prepare_archive(loopback, home, body, kind) {
+                Ok(inspection) => json_ok(id, inspection.inspect()),
+                Err(error) => fail(id, error),
+            };
+        }
         let backend = &mut loopback.backend;
         let desktop = backend.phone_sidebar();
         let web = desktop.as_ref().filter(|_| kind == DeviceKind::Web);
@@ -450,7 +499,7 @@ impl Phone {
                 backend.load_threads().map_err(str::to_owned).map(|meta| {
                     let live = backend.supervisor().map_or_else(Vec::new, Supervisor::list);
                     let reads = ThreadReads::load(home);
-                    json!(self.projects(&meta, &reads, &project_meta::load(home), &live))
+                    json!(self.projects(&meta, &reads, &project_meta::load(home), &live, &provider_switch::load(home), backend.now_ms()))
                 })
             }
             "phone.start" => self.start(backend, home, body, sidebar.as_deref(), kind == DeviceKind::Web),
@@ -464,14 +513,14 @@ impl Phone {
             }
             "phone.queueRemove" | "phone.queueNow" => self.edit_queue(backend, home, &method, &body),
             "phone.detail" | "phone.diff" | "phone.read" | "phone.send" | "phone.approve"
-            | "phone.interrupt" | "phone.rename" | "phone.archive" | "phone.turnDiff" | "phone.setPermission" => {
+            | "phone.interrupt" | "phone.rename" | "phone.archive" | "phone.turnDiff" | "phone.setPermission" | "phone.pinThread" => {
                 if method == "phone.approve" {
                     self.scanned = None;
                 }
                 if web.is_none() {
                     self.refresh(backend);
                 }
-                self.thread_call(backend, home, &method, body, sidebar.as_deref(), kind == DeviceKind::Web, web.is_some())
+                self.thread_call(backend, home, &method, body, sidebar.as_deref(), kind == DeviceKind::Web, web.is_some(), &mut None)
             }
             _ => Err("unknown method".into()),
         };
@@ -538,16 +587,28 @@ impl Phone {
         }))
     }
 
+    fn sidebar_sessions<'a>(&'a self, switches: &'a ProviderSwitchStore) -> impl Iterator<Item = (&'a Session, ThreadKey)> {
+        let keys: std::collections::BTreeSet<_> = self.sessions.iter().map(ThreadKey::of).collect();
+        self.sessions.iter().filter_map(move |session| {
+            let key = ThreadKey::of(session);
+            let anchor = switches.resolve_anchor(&key);
+            let shown = switches.active_segment(&anchor).filter(|segment| keys.contains(&segment.key))
+                .map_or(&anchor, |segment| &segment.key);
+            (&key == shown).then_some((session, anchor))
+        })
+    }
+
     fn projects(
         &self,
         meta: &MetaStore,
         reads: &ThreadReads,
         projects: &project_meta::Store,
         live: &[ThreadInfo],
+        switches: &ProviderSwitchStore,
+        now: u64,
     ) -> Vec<Project> {
         let mut groups = BTreeMap::new();
-        for session in &self.sessions {
-            let key = ThreadKey::of(session);
+        for (session, key) in self.sidebar_sessions(switches) {
             if hidden(meta, &key) {
                 continue;
             }
@@ -584,7 +645,7 @@ impl Phone {
                 unread_count: 0,
                 threads: Vec::new(),
             });
-            let row = summary(session, meta, reads, &self.titles, owned(session, live));
+            let row = summary(session, key, meta, reads, &self.titles, owned(session, live), now);
             group.unread_count += usize::from(row.unread);
             group.threads.push(row);
         }
@@ -615,7 +676,8 @@ impl Phone {
             .map(|mut project| {
                 project
                     .threads
-                    .sort_by_key(|thread| std::cmp::Reverse(thread.updated_at));
+                    .sort_by(|a, b| (a.pin.is_none(), a.pin, std::cmp::Reverse(a.updated_at), &a.key)
+                        .cmp(&(b.pin.is_none(), b.pin, std::cmp::Reverse(b.updated_at), &b.key)));
                 project
             })
             .collect()
@@ -758,9 +820,11 @@ impl Phone {
         sidebar: Option<&SidebarSnapshot>,
         web_device: bool,
         mirrored: bool,
+        inspection: &mut Option<ArchiveInspection>,
     ) -> Result<Value, String> {
         let target: Target = decode(body.clone())?;
         let meta = backend.load_threads().map_err(str::to_owned)?;
+        let switches = provider_switch::load(home);
         let live = backend.supervisor().map_or_else(Vec::new, Supervisor::list);
         if let Some(sidebar) = sidebar.filter(|_| !self.web_started.is_empty()) {
             for session in sidebar.sessions.iter() {
@@ -769,15 +833,22 @@ impl Phone {
         }
         let row = sidebar.filter(|_| mirrored).and_then(|sidebar| sidebar.thread(&target.key, target.thread_id.as_deref()));
         let starting = target.thread_id.as_ref().filter(|id| self.web_started.contains(*id));
-        if mirrored && row.is_none() && starting.is_none() {
-            return Err("スレッドが見つかりません".into());
-        }
         let mut session = if mirrored {
-            sidebar.and_then(|sidebar| sidebar.sessions.iter().find(|session| {
-                row.map_or_else(|| starting == Some(&session.id.0), |row| row.key == ThreadKey::of(session))
-            })).cloned()
+            sidebar.and_then(|sidebar| {
+                sidebar.sessions.iter().find(|session| {
+                    row.map_or_else(|| starting == Some(&session.id.0), |row| row.key == ThreadKey::of(session))
+                }).or_else(|| {
+                    if row.is_none() && matches!(method, "phone.detail" | "phone.read" | "phone.send") {
+                        sidebar.collapsed_session(&target.key, target.thread_id.as_deref())
+                    } else {
+                        None
+                    }
+                })
+            }).cloned()
         } else {
-            find(&self.sessions, &target, &live).cloned()
+            target.thread_id.is_none().then(|| switches.active_segment(&ThreadKey(target.key.clone())))
+                .flatten().and_then(|segment| self.sessions.iter().find(|session| ThreadKey::of(session) == segment.key))
+                .or_else(|| find(&self.sessions, &target, &live)).cloned()
         };
         let mut total_turns = None;
         if let Some(summary) = &session {
@@ -843,7 +914,8 @@ impl Phone {
             }
         }
         let session = session.ok_or("スレッドが見つかりません")?;
-        let key = ThreadKey::of(&session);
+        let session_key = ThreadKey::of(&session);
+        let key = switches.resolve_anchor(&session_key);
         if hidden(&meta, &key)
             && !(row.is_some() && !hisyocode_core::threads::is_deleted(meta.threads.get(&key))
                 && matches!(method, "phone.detail" | "phone.read" | "phone.diff" | "phone.turnDiff"))
@@ -874,10 +946,9 @@ impl Phone {
                     live.and_then(|row| backend.supervisor()?.provider_capabilities(&row.provider));
                 let provider_id = provider(&session);
                 let (permissions, permission_labels) = permission_options(&provider_id);
-                let mut thread = summary(&session, &meta, &reads, &self.titles, live);
+                let mut thread = summary(&session, key.clone(), &meta, &reads, &self.titles, live, backend.now_ms());
                 if let Some(row) = row {
                     thread.title.clone_from(&row.title);
-                    thread.unread = row.unread;
                 }
                 let detail = Detail {
                     thread,
@@ -888,7 +959,7 @@ impl Phone {
                     queue: self
                         .queue
                         .iter()
-                        .filter(|item| matches_target(item, &key.0, thread_id.as_ref()))
+                        .filter(|item| matches_target(item, &session_key.0, thread_id.as_ref()))
                         .map(queue_row)
                         .collect(),
                     supports_images: supports_images(backend, &session, live),
@@ -934,6 +1005,26 @@ impl Phone {
             }
             "phone.diff" => diff(&session, body.get("path").and_then(Value::as_str)),
             "phone.turnDiff" => turn_diff(&session, &body),
+            "phone.archiveStatus" => {
+                let status = row.map_or_else(|| current_status(&session, live), |row| row.status);
+                let mut warnings = Vec::new();
+                match status {
+                    "running" => warnings.push("作業中".into()),
+                    "waitingApproval" => warnings.push("確認を待っています".into()),
+                    _ => {}
+                }
+                let base = home.join(".hisyocode");
+                let start = thread_id.as_ref().and_then(|id| backend.supervisor()?.start_meta(id));
+                let location = start.as_ref().map(|(_, params, _)| &params.location)
+                    .or(session.location.as_ref()).cloned().unwrap_or_default();
+                let paths: std::collections::BTreeSet<_> = session.cwd.iter().map(PathBuf::as_path)
+                    .chain(session.git.iter().filter_map(|git| git.worktree.as_deref()))
+                    .chain(start.iter().flat_map(|(_, params, _)| params.additional_folders.iter().map(Path::new)))
+                    .filter_map(|path| hisyocode_core::worktrees::managed_worktree_root(&base, path, &location))
+                    .collect();
+                *inspection = Some(ArchiveInspection { paths, warnings });
+                Ok(Value::Null)
+            }
             "phone.rename" | "phone.archive" | "phone.setPermission" => {
                 let edit = match method {
                     "phone.rename" => {
@@ -964,26 +1055,26 @@ impl Phone {
                 if let Some(sidebar) = backend.phone_sidebar() {
                     sidebar.edit(key, edit)?;
                 } else {
-                    let mut meta = meta;
+                    let mut updated = meta.clone();
                     let now = backend.now_ms();
                     let remembered = match edit {
                         Edit::Rename(title) => {
-                            crate::apply(&mut meta, key, now, crate::MutationKind::Rename(title));
+                            crate::apply(&mut updated, key, now, crate::MutationKind::Rename(title));
                             None
                         }
                         Edit::Archive => {
-                            crate::apply(&mut meta, key, now, crate::MutationKind::Archive);
+                            crate::apply(&mut updated, key, now, crate::MutationKind::Archive);
                             None
                         }
                         Edit::Permission { provider, mode } => {
-                            let thread = meta.threads.entry(key).or_default();
+                            let thread = updated.threads.entry(key).or_default();
                             thread.permission_mode = Some(mode.clone());
                             thread.changed_at = now;
                             Some((provider, mode))
                         }
                         Edit::LastPermission { .. } => unreachable!(),
                     };
-                    backend.save_threads(&meta).map_err(str::to_owned)?;
+                    backend.save_thread_edits(&meta, &updated).map_err(str::to_owned)?;
                     if let Some((provider, mode)) = remembered {
                         if let Err(error) = remember_permission(home, &provider, mode) {
                             hisyocode_core::dlog::err("phone.setPermission.remember_permission", &error);
@@ -1000,7 +1091,22 @@ impl Phone {
             }
             "phone.read" => {
                 let observed = decode(body.get("observed").cloned().unwrap_or(Value::Null))?;
-                ThreadReads::mark_from_phone(home, key, observed)?;
+                let unread = decode(body.get("unread").cloned().unwrap_or(Value::Bool(false)))?;
+                let result = ThreadReads::mark_from_remote(home, key, observed, unread);
+                hisyocode_core::dlog::ok_err(method, &result);
+                result?;
+                Ok(ok())
+            }
+            "phone.pinThread" => {
+                let pin = match decode(body.get("pin").cloned().unwrap_or(Value::Null))? {
+                    hisyocode_core::threads::ThreadPin::Relative { target, after } => {
+                        hisyocode_core::threads::ThreadPin::Relative { target: switches.resolve_anchor(&target), after }
+                    }
+                    pin => pin,
+                };
+                let result = backend.update_thread_pin(key, pin).map_err(str::to_owned);
+                hisyocode_core::dlog::ok_err(method, &result);
+                result?;
                 Ok(ok())
             }
             "phone.send" => self.send(backend, home, &session, live, body),
@@ -1134,7 +1240,8 @@ impl Phone {
         let session = find(&self.sessions, &target, &live).ok_or("スレッドが見つかりません")?;
         let info = owned(session, &live);
         let meta = backend.load_threads().map_err(str::to_owned)?;
-        if hidden(&meta, &ThreadKey::of(session)) {
+        let key = provider_switch::load(home).resolve_anchor(&ThreadKey::of(session));
+        if hidden(&meta, &key) {
             return Err("スレッドが見つかりません".into());
         }
         let status = current_status(session, info);
@@ -1204,6 +1311,7 @@ impl Phone {
         let Ok(meta) = backend.load_threads() else {
             return Vec::new();
         };
+        let switches = provider_switch::load(&home);
         let mut visited = std::collections::HashSet::new();
         let next = self.queue.iter().position(|item| {
             let target = Target {
@@ -1213,7 +1321,7 @@ impl Phone {
             let Some(session) = find(&self.sessions, &target, &live) else {
                 return false;
             };
-            let key = ThreadKey::of(session);
+            let key = switches.resolve_anchor(&ThreadKey::of(session));
             visited.insert(key.clone())
                 && item.error.is_none()
                 && !hidden(&meta, &key)
@@ -1244,11 +1352,11 @@ impl Phone {
         let reads = ThreadReads::load(&home);
         let mut current = HashMap::new();
         let mut notices = Vec::new();
-        for session in &self.sessions {
-            let row = summary(session, &meta, &reads, &self.titles, owned(session, &live));
-            if hidden(&meta, &ThreadKey(row.key.clone())) {
+        for (session, key) in self.sidebar_sessions(&switches) {
+            if hidden(&meta, &key) {
                 continue;
             }
+            let row = summary(session, key, &meta, &reads, &self.titles, owned(session, &live), backend.now_ms());
             let state = NoticeState {
                 stamp: row.notice,
                 unread: row.unread,
@@ -1522,12 +1630,13 @@ fn current_status(session: &Session, live: Option<&ThreadInfo>) -> &'static str 
 
 fn summary(
     session: &Session,
+    key: ThreadKey,
     meta: &MetaStore,
     reads: &ThreadReads,
     titles: &GeneratedTitles,
     live: Option<&ThreadInfo>,
+    now: u64,
 ) -> Summary {
-    let key = ThreadKey::of(session);
     let status = current_status(session, live);
     let turn = session.turns.last();
     let notice = match status {
@@ -1561,6 +1670,7 @@ fn summary(
             .filter(|title| !title.trim().is_empty())
             .unwrap_or_else(|| "新しいスレッド".into()),
         unread: reads.0.get(&key).is_some_and(|read| read.unread()),
+        pin: hisyocode_core::threads::active_pin(Some(session), meta.threads.get(&key), now),
         key: key.0,
         provider: provider(session),
         cwd: session.cwd.clone(),
@@ -2197,6 +2307,54 @@ mod tests {
     }
 
     #[test]
+    fn phone_archive_status_reports_activity_and_git_inspection_before_archiving() {
+        let home = tempfile::tempdir().unwrap();
+        let repo = home.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        for args in [
+            &["init", "-b", "main"][..],
+            &["-c", "user.name=test", "-c", "user.email=test@example.org", "commit", "--allow-empty", "-m", "init"],
+            &["update-ref", "refs/remotes/origin/main", "HEAD"],
+        ] {
+            let output = hisyocode_core::sys::cmd("git").args(args).current_dir(&repo).output().unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        }
+        let worktree = hisyocode_core::worktrees::create_worktree(&repo, "archive", &home.path().join(".hisyocode")).unwrap();
+        let mut row = session();
+        row.cwd = Some(worktree.clone());
+        row.turns[0].status = TurnStatus::Running;
+        row.pending_approvals.clear();
+        let key = ThreadKey::of(&row);
+        let mut waiting = row.clone();
+        waiting.id.0 = "waiting".into();
+        waiting.turns[0].status = TurnStatus::WaitingApproval;
+        let waiting_key = ThreadKey::of(&waiting);
+        let mut backend = MemoryBackend::default();
+        backend.insert_session(row);
+        backend.insert_session(waiting);
+        let mut backend = Loopback::new(backend);
+        let mut phone = Phone::default();
+
+        let mut status = |key: &ThreadKey| {
+            let result = call(&mut phone, &mut backend, home.path(), "phone.archiveStatus", json!({ "key": key }));
+            assert_eq!(result.error, None);
+            result.body.unwrap()["warnings"].clone()
+        };
+        assert!(Phone::is_slow("phone.archiveStatus"));
+        assert_eq!(status(&key), json!(["作業中", "未コミットの変更と未プッシュのコミットはありません"]));
+        let commit = hisyocode_core::sys::cmd("git").args([
+            "-c", "user.name=test", "-c", "user.email=test@example.org", "commit", "--allow-empty", "-m", "local",
+        ]).current_dir(&worktree).output().unwrap();
+        assert!(commit.status.success(), "{}", String::from_utf8_lossy(&commit.stderr));
+        std::fs::write(worktree.join("unsaved.txt"), "changes").unwrap();
+        assert_eq!(status(&waiting_key), json!(["確認を待っています", "未コミットの変更 1 件", "未プッシュのコミット 1 件"]));
+        std::fs::remove_file(worktree.join(".git")).unwrap();
+        assert_eq!(status(&key), json!(["作業中", "変更の有無を確認できませんでした"]));
+        let archived = call(&mut phone, &mut backend, home.path(), "phone.archive", json!({ "key": key }));
+        assert_eq!(archived.error, None);
+    }
+
+    #[test]
     fn phone_set_permission_saves_only_modes_allowed_by_the_provider() {
         let home = tempfile::tempdir().unwrap();
         let mut backend = MemoryBackend::new();
@@ -2747,7 +2905,13 @@ mod tests {
             "../../../phone/HisyocodeKit/Tests/HisyocodeKitTests/Fixtures/contract.json"
         ))
         .unwrap();
+        for project in expected["list"]["body"].as_array_mut().unwrap() {
+            for thread in project["threads"].as_array_mut().unwrap() {
+                thread["pin"] = Value::Null;
+            }
+        }
         let detail = &mut expected["detail"]["body"];
+        detail["thread"]["pin"] = Value::Null;
         detail["permissions"] = json!(["Supervised", "AutoEdits", "AutoReview", "Auto", "FullAccess"]);
         detail["permissionLabels"] = json!({
             "Supervised": "毎回確認", "AutoEdits": "編集は自動", "AutoReview": "自動審査",
@@ -2771,12 +2935,12 @@ mod tests {
         let mut meta = MetaStore::default();
         let reads = ThreadReads::default();
         assert_eq!(
-            summary(&session, &meta, &reads, &titles, None).title,
+            summary(&session, ThreadKey::of(&session), &meta, &reads, &titles, None, 0).title,
             "自動タイトル"
         );
         meta.set_title(key, "手動タイトル", 1);
         assert_eq!(
-            summary(&session, &meta, &reads, &titles, None).title,
+            summary(&session, ThreadKey::of(&session), &meta, &reads, &titles, None, 0).title,
             "手動タイトル"
         );
     }
@@ -2843,7 +3007,7 @@ mod tests {
             location: Location::Native,
             supports_images: true,
             prompt_title: None,
-            available_commands: None,
+            available_commands: None, sidebar: None,
         };
         let mut phone = Phone::load(Some(home.path()));
         let parts = json!([

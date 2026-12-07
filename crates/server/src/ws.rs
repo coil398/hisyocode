@@ -768,7 +768,13 @@ fn phone_response<I, B: Backend + 'static>(
                 return match sidebar.snapshot() {
                     Some(snapshot) => {
                         let now = (shared.clock)().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default();
-                        crate::json_ok(request.id, snapshot.response(now.as_millis() as u64))
+                        match hisyocode_core::threads::MetaStore::load(home) {
+                            Ok(meta) => crate::json_ok(request.id, snapshot.response(now.as_millis() as u64, &meta)),
+                            Err(error) => {
+                                hisyocode_core::dlog::err("phone.list", error);
+                                crate::fail(request.id, error)
+                            }
+                        }
                     }
                     None => crate::fail(request.id, PHONE_LIST_LOADING),
                 };
@@ -805,6 +811,11 @@ fn phone_response<I, B: Backend + 'static>(
     }
 }
 
+enum SlowPhoneOperation {
+    Archive(crate::phone_rpc::ArchiveInspection),
+    Workspace(hisyocode_core::terminal::ProjectDirectory),
+}
+
 /// 場所の確認だけ作業スレッドで行い、gh・push・コミットは接続のスレッドで待つ。
 fn phone_slow<I, B: Backend + 'static>(
     shared: &Shared<I, B>, home: PathBuf, request: RpcRequest, kind: DeviceKind,
@@ -813,9 +824,15 @@ fn phone_slow<I, B: Backend + 'static>(
     let deadline = Instant::now() + PHONE_READ_WAIT;
     let (reply, result) = mpsc::channel();
     let job_body = body.clone();
+    let archive = method == "phone.archiveStatus";
     let job: Job<B> = Box::new(move |loopback, phone| {
         if Instant::now() < deadline {
-            let _ = reply.send(phone.locate_workspace(loopback, &home, &job_body, kind));
+            let operation = if archive {
+                phone.prepare_archive(loopback, &home, job_body, kind).map(SlowPhoneOperation::Archive)
+            } else {
+                phone.locate_workspace(loopback, &home, &job_body, kind).map(SlowPhoneOperation::Workspace)
+            };
+            let _ = reply.send(operation);
         }
     });
     match shared.rpc.try_send(job) {
@@ -828,7 +845,10 @@ fn phone_slow<I, B: Backend + 'static>(
         Err(mpsc::RecvTimeoutError::Timeout) => return crate::fail(id, "PC が応答しませんでした"),
         Err(mpsc::RecvTimeoutError::Disconnected) => return crate::fail(id, BACKEND_BUSY),
     };
-    match project.and_then(|project| crate::phone_rpc::run_slow(&project, &method, body)) {
+    match project.and_then(|operation| match operation {
+        SlowPhoneOperation::Archive(inspection) => Ok(inspection.inspect()),
+        SlowPhoneOperation::Workspace(project) => crate::phone_rpc::run_slow(&project, &method, body),
+    }) {
         Ok(value) => crate::json_ok(id, value),
         Err(error) => crate::fail(id, error),
     }
@@ -1250,6 +1270,8 @@ fn write_method(method: &str) -> bool {
             | "threads.delete"
             | "threads.autoSettle"
             | "threads.undo"
+            | "agent.pinThread"
+            | "agent.setThreadRead"
             | "agent.start"
             | "agent.startRemoteChild"
             | "agent.resumeThread"
@@ -3717,6 +3739,209 @@ mod tests {
         let delegated = read_response(&mut socket);
         assert_eq!(delegated.id, "delegate");
         assert!(delegated.error.is_none(), "{:?}", delegated.error);
+    }
+
+    #[test]
+    fn desktop_phone_list_reflects_saved_pin_edits_before_sidebar_republishes() {
+        use crate::{backend::{CoreBackend, IsolatedHome}, phone_sidebar::{
+            PhoneSidebar, SidebarGroup, SidebarSection, SidebarSnapshot, SidebarThread,
+        }};
+        use hisyocode_core::{agent::Supervisor, threads::{MetaStore, ThreadKey}};
+        use serde_json::{json, Value};
+
+        let _isolated = IsolatedHome::new();
+        let home = hisyocode_core::sys::home_dir();
+        let sessions: Vec<_> = ["a", "b", "c"].into_iter()
+            .map(|id| fixture_session(id, id, AgentKind::Codex)).collect();
+        let keys: Vec<_> = sessions.iter().map(ThreadKey::of).collect();
+        let [a, b, c] = keys.as_slice() else { unreachable!() };
+        let mut meta = MetaStore::default();
+        meta.set_pins(&keys, 1);
+        meta.save(&home).unwrap();
+        let sidebar = PhoneSidebar::default();
+        sidebar.publish(SidebarSnapshot {
+            host_pins: true,
+            collapsed_sections: Default::default(),
+            groups: vec![SidebarGroup { id: "folder:example".into(), name: "example".into(), open: true }],
+            sections: vec![SidebarSection {
+                id: "host/pinned".into(), name: "ピン留め".into(), group: None, unread_count: 0,
+                threads: sessions.iter().zip(&keys).map(|(session, key)| SidebarThread {
+                    key: key.clone(), thread_id: session.id.0.clone(), title: session.id.0.clone(),
+                    provider: "codex".into(), agent: "Codex".into(), subtitle: String::new(),
+                    status: "completed", status_label: "完了", status_hint: None,
+                    unread: false, unread_children: 0, pin: meta.threads[key].pin, active: true, depth: 0,
+                    origin_group: Some("folder:example".into()), origin_kind: "settled",
+                    started_at: None, elapsed: None, completed_at: None, completed_ago: None,
+                }).collect(),
+            }],
+            projects: Vec::new(),
+            sessions: Arc::new(sessions),
+            thread_keys: keys.iter().cloned().collect(),
+            history: None,
+        });
+        let backend = CoreBackend::with_supervisor(Supervisor::new(Vec::new())).with_phone_sidebar(sidebar.clone());
+        let (server, _) = started_with(backend);
+        let web = crate::phone_auth::issue(&home, "スマホ".into(), "PC".into(), DeviceKind::Web).unwrap();
+        let origin = format!("http://{}", server.local_addr());
+        let client = reqwest::blocking::Client::builder().timeout(IO_TIMEOUT).build().unwrap();
+        let rpc = |method, body| {
+            let response = client.post(format!("{origin}/phone")).header("origin", &origin)
+                .header("cookie", format!("hisyocode_web={}", web.token))
+                .body(frame("phone", method, body)).send().unwrap();
+            let reply: RpcResponse = serde_json::from_str(&response.text().unwrap()).unwrap();
+            assert!(reply.error.is_none(), "{:?}", reply.error);
+            reply.body.unwrap()
+        };
+        let pins = |list: &Value| -> Vec<(Value, Value)> {
+            list["sections"].as_array().unwrap().iter().flat_map(|section| section["threads"].as_array().unwrap())
+                .filter(|row| !row["pin"].is_null()).map(|row| (row["key"].clone(), row["pin"].clone())).collect()
+        };
+        assert_eq!(pins(&rpc("phone.list", json!({}))), vec![(json!(a), json!(0)), (json!(b), json!(1)), (json!(c), json!(2))]);
+
+        rpc("phone.pinThread", json!({ "key": c, "pin": { "action": "relative", "target": a, "after": false } }));
+        assert_eq!(pins(&rpc("phone.list", json!({}))), vec![(json!(c), json!(0)), (json!(a), json!(1)), (json!(b), json!(2))]);
+
+        rpc("phone.pinThread", json!({ "key": a, "pin": { "action": "unpin" } }));
+        let list = rpc("phone.list", json!({}));
+        assert_eq!(list["sections"][0]["id"], "host/pinned");
+        assert_eq!(pins(&list), vec![(json!(c), json!(0)), (json!(b), json!(2))]);
+        assert_eq!(list["sections"][1]["id"], "folder:example");
+        assert_eq!(list["sections"][2]["id"], "folder:example/settled");
+        assert_eq!(list["sections"][2]["threads"][0]["key"], json!(a));
+        assert_eq!(list["sections"][2]["threads"][0]["pin"], Value::Null);
+        assert_eq!(sidebar.snapshot().unwrap().sections[0].threads[0].pin, Some(0));
+    }
+
+    #[test]
+    fn pin_and_read_sync_across_two_pc_sockets_and_phone() {
+        use hisyocode_core::agent::{FakeAdapter, FakeScript, ProviderId, StartParams, Supervisor};
+        use hisyocode_core::session::{AgentKind, PermissionMode};
+        use hisyocode_core::provider_switch::{self, ProviderSwitchStore, SwitchChain, SwitchSegment};
+        use hisyocode_core::threads::ThreadKey;
+        use hisyocode_core::ui_prefs::ThreadReads;
+        use serde_json::{json, Value};
+
+        let home = tempfile::tempdir().unwrap();
+        let adapter = |provider: &str, native| {
+            let mut script = FakeScript::new(native);
+            script.provider_id = Some(provider.into());
+            Arc::new(FakeAdapter::new(script)) as Arc<dyn hisyocode_core::agent::Adapter>
+        };
+        let supervisor = Supervisor::new(vec![adapter("codex", "a"), adapter("claude", "b")]);
+        let start = |provider: &str| supervisor.start(&ProviderId(provider.into()), StartParams {
+            cwd: home.path().to_owned(), location: Default::default(), account_profile: None,
+            side_session: false, additional_folders: Vec::new(), initial_prompt: None, model: None,
+            permission_mode: PermissionMode::Supervised, resume_native_id: None, fork_from_native_id: None,
+            service_tier: None, effort: None,
+        }).unwrap();
+        let (a, b, switched) = (start("codex"), start("claude"), start("claude"));
+        let a_key = ThreadKey(format!("codex/{}", a.0));
+        let b_key = ThreadKey(format!("claude/{}", b.0));
+        let switched_key = ThreadKey(format!("claude/{}", switched.0));
+        let segment = |key: ThreadKey, provider: &str| SwitchSegment {
+            key, provider: provider.into(), model: None, started_at: None,
+        };
+        let mut switches = ProviderSwitchStore::default();
+        switches.chains.insert(a_key.clone(), SwitchChain {
+            anchor: a_key.clone(), pending: None,
+            segments: vec![segment(a_key.clone(), "codex"), segment(switched_key.clone(), "claude")],
+        });
+        provider_switch::save(home.path(), &switches).unwrap();
+        let mut backend = MemoryBackend::with_supervisor(supervisor.handle());
+        backend.phone_home = Some(home.path().into());
+        backend.insert_session(fixture_session(&a.0, "A", AgentKind::Codex));
+        backend.insert_session(fixture_session(&b.0, "B", AgentKind::Claude));
+        backend.insert_session(fixture_session(&switched.0, "Switched", AgentKind::Claude));
+        backend.set_now(500);
+        let mut meta = backend.load_threads().unwrap();
+        meta.set_pins(&[a_key.clone(), b_key.clone()], 20);
+        backend.save_threads(&meta).unwrap();
+        let mut reads = ThreadReads::default();
+        reads.0.entry(a_key.clone()).or_default().observed = Some((10, 2));
+        reads.save(home.path()).unwrap();
+
+        let (server, _) = started_with(backend);
+        let port = server.local_addr().port();
+        let mut first = dial(port, "/", Some(bearer_header(&ticket_for(&server)))).unwrap();
+        let mut second = dial(port, "/", Some(bearer_header(&ticket_for(&server)))).unwrap();
+        let mut read_only = dial(port, "/", Some(bearer_header(&read_ticket_for(&server)))).unwrap();
+        let call = |socket: &mut WebSocket<TcpStream>, method, body| {
+            socket.send(Message::text(frame("sidebar", method, body))).unwrap();
+            read_response(socket)
+        };
+        let ok = |socket: &mut WebSocket<TcpStream>, method, body| {
+            let reply = call(socket, method, body);
+            assert_eq!(reply.error, None);
+            reply.body.unwrap()
+        };
+        let state = |socket: &mut WebSocket<TcpStream>, thread: &hisyocode_core::agent::ThreadId| {
+            ok(socket, "agent.list", json!({})).as_array().unwrap().iter()
+                .find(|row| row["threadId"] == json!(thread)).unwrap()["sidebar"].clone()
+        };
+        assert_eq!(state(&mut first, &a)["pin"], 0);
+        assert_eq!(state(&mut second, &a)["unread"], true);
+        assert_eq!(state(&mut second, &switched)["key"], a_key.0);
+        assert_eq!(state(&mut second, &switched)["unread"], true);
+        let reorder = json!({ "threadId": switched, "pin": { "action": "relative", "target": b_key, "after": true } });
+        assert_eq!(call(&mut read_only, "agent.pinThread", reorder.clone()).error.as_deref(), Some("read only"));
+        ok(&mut first, "agent.pinThread", reorder);
+        assert_eq!(state(&mut second, &b)["pin"], 0);
+        assert_eq!(state(&mut second, &a)["pin"], 1);
+        assert_eq!(state(&mut second, &a)["updatedAt"], 500);
+        ok(&mut first, "agent.setThreadRead", json!({ "threadId": a, "observed": [9, 2], "unread": false }));
+        assert_eq!(state(&mut second, &a)["unread"], true);
+        ok(&mut first, "agent.setThreadRead", json!({ "threadId": switched, "observed": [10, 2], "unread": false }));
+        assert_eq!(state(&mut second, &a)["unread"], false);
+
+        let web = crate::phone_auth::issue(home.path(), "スマホ".into(), "PC".into(), DeviceKind::Web).unwrap();
+        let origin = format!("http://{}", server.local_addr());
+        let client = reqwest::blocking::Client::new();
+        let phone = |method, body| {
+            let response = client.post(format!("{origin}/phone")).header("origin", &origin)
+                .header("cookie", format!("hisyocode_web={}", web.token))
+                .body(frame("phone", method, body)).send().unwrap();
+            let reply: Value = serde_json::from_str(&response.text().unwrap()).unwrap();
+            assert!(reply["error"].is_null(), "{reply}");
+            reply["body"].clone()
+        };
+        let list = phone("phone.list", json!({}));
+        assert_eq!(list[0]["threads"][0]["key"], b_key.0);
+        assert_eq!(list[0]["threads"][1]["unread"], false);
+        assert_eq!(list[0]["threads"].as_array().unwrap().len(), 2);
+        let detail = phone("phone.detail", json!({ "key": switched_key, "threadId": switched }));
+        assert_eq!(detail["thread"]["key"], a_key.0);
+        assert_eq!(detail["thread"]["pin"], 1);
+        phone("phone.pinThread", json!({ "key": switched_key, "threadId": switched, "pin": { "action": "unpin" } }));
+        assert!(state(&mut second, &a)["pin"].is_null());
+        let pinned = ok(&mut first, "threads.pin", json!({ "key": switched_key }));
+        assert_eq!(pinned["undo"]["key"], a_key.0);
+        assert_eq!(state(&mut second, &a)["pin"], 1);
+        assert_eq!(state(&mut second, &switched)["pin"], 1);
+        ok(&mut first, "threads.unpin", json!({ "key": switched_key }));
+        assert!(state(&mut second, &a)["pin"].is_null());
+        phone("phone.pinThread", json!({ "key": switched_key, "threadId": switched, "pin": { "action": "pin" } }));
+        phone("phone.pinThread", json!({ "key": b_key, "pin": { "action": "unpin" } }));
+        phone("phone.read", json!({ "key": switched_key, "threadId": switched, "unread": true }));
+        assert!(state(&mut second, &b)["pin"].is_null());
+        assert_eq!(state(&mut first, &a)["unread"], true);
+        let host_key = a_key.clone();
+        server.with_backend(move |backend| assert_eq!(backend.threads().threads[&host_key].pin, Some(1)));
+        assert!(ThreadReads::load(home.path()).0[&a_key].unread());
+
+        for placement in [
+            hisyocode_core::threads::Placement::Snoozed { until: 600 },
+            hisyocode_core::threads::Placement::Archived { at: 500 },
+            hisyocode_core::threads::Placement::Settled { at: 500 },
+        ] {
+            let key = a_key.clone();
+            server.with_backend(move |backend| {
+                let mut meta = backend.load_threads().unwrap();
+                meta.threads.get_mut(&key).unwrap().placement = placement;
+                backend.save_threads(&meta).unwrap();
+            });
+            assert!(state(&mut second, &a)["pin"].is_null());
+            assert!(state(&mut second, &switched)["pin"].is_null());
+        }
     }
 
     #[test]

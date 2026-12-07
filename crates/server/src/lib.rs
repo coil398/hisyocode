@@ -31,15 +31,18 @@ pub mod terminal_tunnel;
 pub mod workspace_rpc;
 pub mod ws;
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
 
 use crate::backend::Backend;
 use crate::link::{LinkError, RelayLink};
+use hisyocode_core::agent::{SessionStatus, Supervisor};
 use hisyocode_core::permit::DecideReq;
+use hisyocode_core::provider_switch;
 use hisyocode_core::send::SendReq;
-use hisyocode_core::session::{Session, TurnStatus};
+use hisyocode_core::session::{Session, SessionId, TurnItem, TurnStatus};
 use hisyocode_core::threads::{
     self, AutoSettle, AutoSettlePolicy, MetaStore, Placement, ThreadKey, Undo,
 };
@@ -87,6 +90,8 @@ pub(crate) const RPC_METHODS: &[&str] = &[
     "agent.stop",
     "agent.interrupt",
     "agent.list",
+    "agent.pinThread",
+    "agent.setThreadRead",
     "agent.usage",
     "agent.eventsBatch",
     "agent.firstReply",
@@ -179,6 +184,15 @@ impl<B: Backend> Loopback<B> {
             | "threads.unarchive"
             | "threads.delete"
             | "threads.autoSettle" => self.threads_mutate(id, &method, body),
+            "agent.list" => self.agent_list(id),
+            "agent.pinThread" | "agent.setThreadRead" => {
+                let result = self.agent_sidebar_change(&method, body);
+                hisyocode_core::dlog::ok_err(&method, &result);
+                match result {
+                    Ok(()) => json_ok(id, serde_json::json!({ "ok": true })),
+                    Err(error) => fail(id, error),
+                }
+            }
             "agent.providers"
             | "agent.models"
             | "agent.locations"
@@ -206,7 +220,6 @@ impl<B: Backend> Loopback<B> {
             | "agent.approve"
             | "agent.stop"
             | "agent.interrupt"
-            | "agent.list"
             | "agent.usage"
             | "agent.eventsBatch"
             | "agent.firstReply" => {
@@ -257,6 +270,66 @@ impl<B: Backend> Loopback<B> {
         }
     }
 
+    fn agent_list(&self, id: String) -> RpcResponse {
+        let Some(supervisor) = self.backend.supervisor() else {
+            return crate::agent_rpc::dispatch(None, id, "agent.list", serde_json::Value::Null);
+        };
+        let mut listed = supervisor.list();
+        if let Some(home) = self.backend.phone_home() {
+            if let Ok(store) = self.backend.load_threads() {
+                let reads = hisyocode_core::ui_prefs::ThreadReads::load(&home);
+                let switches = hisyocode_core::provider_switch::load(&home);
+                let now = self.backend.now_ms();
+                let snapshot = self.backend.phone_sidebar().and_then(|sidebar| sidebar.snapshot());
+                for info in &mut listed {
+                    let key = switches.resolve_anchor(&ThreadKey::of_agent(info));
+                    let needs_session = store.threads.get(&key).is_some_and(|meta| {
+                        meta.pin.is_some() && matches!(threads::effective_placement(meta, now),
+                            Placement::Snoozed { .. } | Placement::Settled { .. })
+                    });
+                    let cached = needs_session.then(|| {
+                        snapshot.as_ref()?.sessions.iter().find(|session| ThreadKey::of(session) == key)
+                    }).flatten();
+                    let replayed = (needs_session && cached.is_none()).then(|| {
+                        hisyocode_core::event_replay::replay_with_supervisor(&home, &info.thread_id.0, Some(supervisor)).ok()
+                    }).flatten();
+                    info.sidebar = Some(threads::ThreadSidebarState::new(key, &store, &reads, cached.or(replayed.as_ref()), now));
+                }
+            }
+        }
+        json_ok(id, listed)
+    }
+
+    fn agent_sidebar_change(&mut self, method: &str, body: serde_json::Value) -> Result<(), String> {
+        use hisyocode_core::ui_prefs::{Marker, ThreadReads};
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Request {
+            thread_id: hisyocode_core::agent::ThreadId,
+            pin: Option<threads::ThreadPin>,
+            unread: Option<bool>,
+            observed: Option<Marker>,
+        }
+        let request: Request = serde_json::from_value(body).map_err(|_| "invalid request")?;
+        let home = self.backend.phone_home().ok_or("設定が見つかりません")?;
+        let info = self.backend.supervisor().and_then(|supervisor| {
+            supervisor.list().into_iter().find(|row| row.thread_id == request.thread_id)
+        }).ok_or("スレッドが見つかりません")?;
+        let switches = hisyocode_core::provider_switch::load(&home);
+        let key = switches.resolve_anchor(&ThreadKey::of_agent(&info));
+        if method == "agent.pinThread" {
+            let pin = match request.pin.ok_or("invalid request")? {
+                threads::ThreadPin::Relative { target, after } => {
+                    threads::ThreadPin::Relative { target: switches.resolve_anchor(&target), after }
+                }
+                pin => pin,
+            };
+            self.backend.update_thread_pin(key, pin).map_err(str::to_owned)
+        } else {
+            ThreadReads::mark_from_remote(&home, key, request.observed, request.unread.ok_or("invalid request")?)
+        }
+    }
+
     fn list(&self, id: String) -> RpcResponse {
         match serde_json::to_value(self.backend.sessions()) {
             Ok(body) => RpcResponse {
@@ -290,16 +363,104 @@ impl<B: Backend> Loopback<B> {
         answered(id, self.backend.decide(req))
     }
 
+    fn thread_sessions(&self) -> (Vec<Session>, HashMap<ThreadKey, ThreadKey>) {
+        use hisyocode_core::event_replay;
+
+        let mut sessions = self.backend.sessions();
+        let mut host_ids = HashMap::new();
+        if let Some(home) = self.backend.phone_home() {
+            for id in event_replay::list_thread_ids(&home) {
+                let Some(meta) = event_replay::load_meta(&home, &id) else { continue };
+                if let Some(native) = meta.native_session_id.or_else(|| event_replay::native_session_id(&home, &id)) {
+                    host_ids.insert(ThreadKey::for_runtime(&meta.agent, &native), id);
+                }
+            }
+        }
+        if let Some(supervisor) = self.backend.supervisor() {
+            for thread in supervisor.list() {
+                if let Some(native) = thread.native_session_id {
+                    host_ids.insert(ThreadKey::for_runtime(&thread.provider.0, &native), thread.thread_id.0);
+                }
+            }
+        }
+        let mut aliases = HashMap::new();
+        let mut parent_ids = HashMap::new();
+        for session in &mut sessions {
+            let native = ThreadKey::of(session);
+            if let Some(id) = host_ids.get(&native) {
+                parent_ids.insert(session.id.clone(), SessionId(id.clone()));
+                session.id.0.clone_from(id);
+                aliases.insert(native, ThreadKey::of(session));
+            }
+        }
+        if parent_ids.is_empty() {
+            return (sessions, aliases);
+        }
+        for session in &mut sessions {
+            if let Some(parent) = session.parent.as_mut() {
+                if let Some(id) = parent_ids.get(parent) {
+                    parent.clone_from(id);
+                }
+            }
+            for item in session.turns.iter_mut().flat_map(|turn| &mut turn.items) {
+                if let TurnItem::Subagent { child } = item {
+                    if let Some(id) = parent_ids.get(child) {
+                        child.clone_from(id);
+                    }
+                }
+            }
+        }
+        (sessions, aliases)
+    }
+
     fn threads_list(&mut self, id: String, body: serde_json::Value) -> RpcResponse {
         if !body.is_object() {
             return fail(id, "invalid request");
         }
-        let sessions = self.backend.sessions();
-        match self.with_store(|store, now| {
-            let dirty = settle_due(store, &sessions, now);
-            let value = list_value(now, &sessions, store)?;
-            Ok((value, dirty))
-        }) {
+        let (sessions, aliases) = self.thread_sessions();
+        let now = self.backend.now_ms();
+        let Ok(store) = self.backend.load_threads() else {
+            return fail(id, "threads file");
+        };
+        let home = self.backend.phone_home();
+        let policy = AutoSettlePolicy {
+            enabled: home.as_ref().is_none_or(|home| {
+                hisyocode_core::settings_layers::resolve_in(home, None).auto_settle.value
+            }),
+            ..AutoSettlePolicy::default()
+        };
+        let switches = home.as_ref().map(|home| provider_switch::load(home)).unwrap_or_default();
+        let live = self.backend.supervisor().map_or_else(Vec::new, Supervisor::list);
+        let candidates: Vec<_> = threads::due_for_settle(&sessions, &store, policy, now)
+            .into_iter().filter_map(|key| {
+                if switches.resolve_anchor(&key) != key {
+                    return None;
+                }
+                if let Some(segment) = switches.active_segment(&key).filter(|segment| segment.key != key) {
+                    let busy = live.iter().any(|info| ThreadKey::of_agent(info) == segment.key
+                        && matches!(info.status, SessionStatus::Running | SessionStatus::WaitingApproval))
+                        || sessions.iter().any(|session| ThreadKey::of(session) == segment.key
+                            && (!session.pending_approvals.is_empty()
+                                || session.turns.last().is_some_and(|turn| turn.status.is_active())));
+                    if busy {
+                        return None;
+                    }
+                }
+                let session = sessions.iter().find(|session| ThreadKey::of(session) == key)?;
+                Some(threads::AutoPlacementCandidate::for_settle(key, session, &store, policy, now))
+            }).collect();
+        let value = if candidates.is_empty() {
+            list_value(now, &sessions, &store, &aliases)
+        } else {
+            match self.backend.edit_threads(|latest| {
+                let applied = latest.apply_auto_placement(&candidates, false, false, now);
+                (list_value(now, &sessions, latest, &aliases), !applied.is_empty())
+            }) {
+                Ok(value) => value,
+                Err(_) => Err("threads file"),
+            }
+        };
+        match value {
             Ok(value) => RpcResponse {
                 id,
                 body: Some(value),
@@ -310,12 +471,28 @@ impl<B: Backend> Loopback<B> {
     }
 
     fn threads_mutate(&mut self, id: String, method: &str, body: serde_json::Value) -> RpcResponse {
-        let mutation = match parse_mutation(method, &body) {
+        let mut mutation = match parse_mutation(method, &body) {
             Ok(mutation) => mutation,
             Err(error) => return fail(id, error),
         };
-        if !known_thread(&self.backend.sessions(), &mutation.key) {
+        let (sessions, aliases) = self.thread_sessions();
+        if let Some(key) = aliases.get(&mutation.key) {
+            mutation.key.clone_from(key);
+        }
+        if !known_thread(&sessions, &mutation.key) {
             return fail(id, "unknown thread");
+        }
+        if matches!(mutation.kind, MutationKind::Pin | MutationKind::Unpin) {
+            if let Some(home) = self.backend.phone_home() {
+                mutation.key = provider_switch::load(&home).resolve_anchor(&mutation.key);
+            }
+            let now = self.backend.now_ms();
+            return match self.backend.edit_threads(|store| {
+                (apply(store, mutation.key, now, mutation.kind), true)
+            }) {
+                Ok(undo) => json_ok(id, UndoBody { undo }),
+                Err(_) => fail(id, "threads file"),
+            };
         }
         match self.with_store(|store, now| {
             if let MutationKind::Snooze(until) = &mutation.kind {
@@ -355,9 +532,10 @@ impl<B: Backend> Loopback<B> {
     ) -> Result<T, &'static str> {
         let now = self.backend.now_ms();
         let mut store = self.backend.load_threads().map_err(|_| "threads file")?;
+        let before = store.clone();
         let (out, dirty) = op(&mut store, now)?;
         if dirty {
-            self.backend.save_threads(&store).map_err(|_| "threads file")?;
+            self.backend.save_thread_edits(&before, &store).map_err(|_| "threads file")?;
         }
         Ok(out)
     }
@@ -372,59 +550,51 @@ impl<B: Backend> Loopback<B> {
 
     fn placement_is(&self, req: &SendReq, pred: impl Fn(Placement) -> bool) -> bool {
         let runtime = req.runtime.to_lowercase();
-        let sessions = self.backend.sessions();
-        let Some(session) = sessions.iter().find(|session| {
-            session.id.0 == req.session_id && agent_label(session) == runtime
-        }) else {
+        let (sessions, aliases) = self.thread_sessions();
+        let requested = ThreadKey(format!("{runtime}/{}", req.session_id));
+        let key = aliases.get(&requested).unwrap_or(&requested);
+        if !known_thread(&sessions, key) {
             return false;
-        };
+        }
         let Ok(store) = self.backend.load_threads() else {
             return false;
         };
         store
             .threads
-            .get(&ThreadKey::of(session))
+            .get(key)
             .is_some_and(|meta| pred(meta.placement))
     }
-}
-
-/// 仮。サーバーは threads.list のときに、期限が来たスレッドを settle する。
-fn settle_due(store: &mut MetaStore, sessions: &[Session], now: u64) -> bool {
-    let due = threads::due_for_settle(sessions, store, AutoSettlePolicy::default(), now);
-    let mut dirty = false;
-    for key in due {
-        let undo = store.settle(key, now);
-        if store.threads.get(&undo.key) != undo.previous.as_ref() {
-            dirty = true;
-        }
-    }
-    dirty
 }
 
 fn list_value(
     now: u64,
     sessions: &[Session],
     store: &MetaStore,
+    aliases: &HashMap<ThreadKey, ThreadKey>,
 ) -> Result<serde_json::Value, &'static str> {
     let grouped = threads::sections(sessions, store, now);
+    let native_ids: HashMap<_, _> = aliases.iter().filter_map(|(native, host)| {
+        native.0.split_once('/').map(|(_, id)| (host, id))
+    }).collect();
+    let rows = |keys: &[ThreadKey]| -> Vec<Row> {
+        keys.iter().filter_map(|key| {
+            row_for(key, sessions, store, now, native_ids.get(key).copied())
+        }).collect()
+    };
     let body = ListBody {
         now,
         sections: SectionRows {
-            pinned: rows(&grouped.pinned, sessions, store),
-            working: rows(&grouped.working, sessions, store),
-            active: rows(&grouped.active, sessions, store),
-            snoozed: rows(&grouped.snoozed, sessions, store),
-            settled: rows(&grouped.settled, sessions, store),
+            pinned: rows(&grouped.pinned),
+            working: rows(&grouped.working),
+            active: rows(&grouped.active),
+            snoozed: rows(&grouped.snoozed),
+            settled: rows(&grouped.settled),
         },
     };
     serde_json::to_value(body).map_err(|_| "invalid request")
 }
 
-fn rows(keys: &[ThreadKey], sessions: &[Session], store: &MetaStore) -> Vec<Row> {
-    keys.iter().filter_map(|key| row_for(key, sessions, store)).collect()
-}
-
-fn row_for(key: &ThreadKey, sessions: &[Session], store: &MetaStore) -> Option<Row> {
+fn row_for(key: &ThreadKey, sessions: &[Session], store: &MetaStore, now: u64, native_id: Option<&str>) -> Option<Row> {
     let session = sessions.iter().find(|session| ThreadKey::of(session) == *key)?;
     let meta = store.threads.get(key);
     let (snoozed_until, settled_at) = match meta.map(|item| item.placement) {
@@ -443,14 +613,14 @@ fn row_for(key: &ThreadKey, sessions: &[Session], store: &MetaStore) -> Option<R
     Some(Row {
         key: key.0.clone(),
         agent: agent_label(session),
-        id: session.id.0.clone(),
+        id: native_id.unwrap_or(&session.id.0).to_owned(),
         title,
         cwd: session.cwd.as_ref().map(|path| path.to_string_lossy().into_owned()),
         branch: session.git.as_ref().and_then(|git| git.branch.clone()),
         updated_at: session.updated_at,
         last_status: last_status(session).to_string(),
         pending_approvals: session.pending_approvals.len(),
-        pin: meta.and_then(|item| item.pin),
+        pin: threads::active_pin(Some(session), meta, now),
         snoozed_until,
         settled_at,
         auto_settle: auto_settle.to_string(),
@@ -1088,6 +1258,8 @@ mod tests {
                 "agent.stop",
                 "agent.interrupt",
                 "agent.list",
+                "agent.pinThread",
+                "agent.setThreadRead",
                 "agent.usage",
                 "agent.eventsBatch",
                 "agent.firstReply",
@@ -1130,6 +1302,98 @@ mod tests {
             let response = loopback.call(request("probe", method, serde_json::json!({})));
             assert_ne!(response.error.as_deref(), Some("unknown method"));
         }
+    }
+
+    #[test]
+    fn threads_list_keeps_parent_pinned_while_child_awaits_approval() {
+        for status_only in [true, false] {
+            let mut loopback = fresh();
+            let mut parent = fixture_session("parent", "Parent", AgentKind::Codex);
+            parent.updated_at = Some(1);
+            let mut child = running("child", "Child", AgentKind::Codex);
+            child.parent = Some(parent.id.clone());
+            child.turns[0].status = if status_only { TurnStatus::WaitingApproval } else { TurnStatus::Completed };
+            if !status_only {
+                child.pending_approvals.push(ApprovalRequest {
+                    kind: ApprovalKind::Command, detail: String::new(), requested_at: None, call_id: String::new(),
+                });
+            }
+            loopback.backend_mut().insert_session(parent);
+            loopback.backend_mut().insert_session(child);
+            assert_eq!(mutate(&mut loopback, "threads.pin", serde_json::json!({"key": "codex/parent"})).error, None);
+            loopback.backend_mut().set_now(7 * 86_400_000 + 1);
+
+            assert_eq!(keys_of(&listed(&mut loopback), "pinned"), ["codex/parent"]);
+            let meta = &loopback.backend().threads().threads[&ThreadKey("codex/parent".into())];
+            assert_eq!(meta.placement, Placement::Active);
+            assert_eq!(meta.pin, Some(0));
+        }
+    }
+
+    #[test]
+    fn threads_list_auto_settle_respects_host_setting_for_a_pinned_thread() {
+        use hisyocode_core::extra::{self, Features};
+
+        let home = tempfile::tempdir().unwrap();
+        let mut loopback = fresh();
+        loopback.backend_mut().phone_home = Some(home.path().to_owned());
+        let mut session = fixture_session("old", "Old", AgentKind::Codex);
+        session.updated_at = Some(1);
+        loopback.backend_mut().insert_session(session);
+        loopback.backend_mut().set_now(7 * 86_400_000 + 1);
+        assert_eq!(mutate(&mut loopback, "threads.pin", serde_json::json!({"key": "codex/old"})).error, None);
+
+        extra::save_in(home.path(), Features { auto_settle: false, ..Features::default() }).unwrap();
+        assert_eq!(keys_of(&listed(&mut loopback), "pinned"), ["codex/old"]);
+        extra::save_in(home.path(), Features { auto_settle: true, ..Features::default() }).unwrap();
+        assert_eq!(keys_of(&listed(&mut loopback), "settled"), ["codex/old"]);
+    }
+
+    #[test]
+    fn threads_list_auto_settle_keeps_switched_anchor_pinned_until_idle() {
+        use hisyocode_core::provider_switch::{ProviderSwitchStore, SwitchChain, SwitchSegment};
+
+        for status in [TurnStatus::Running, TurnStatus::WaitingApproval, TurnStatus::Completed] {
+            let home = tempfile::tempdir().unwrap();
+            let mut loopback = fresh();
+            loopback.backend_mut().phone_home = Some(home.path().to_owned());
+            let mut anchor = fixture_session("old", "Old", AgentKind::Codex);
+            anchor.updated_at = Some(1);
+            let mut switched = running("switched", "Switched", AgentKind::Claude);
+            let busy = status != TurnStatus::Completed;
+            switched.turns[0].status = status;
+            let key = ThreadKey::of(&anchor);
+            let mut switches = ProviderSwitchStore::default();
+            switches.chains.insert(key.clone(), SwitchChain {
+                anchor: key.clone(),
+                pending: None,
+                segments: [
+                    (key.clone(), "codex"),
+                    (ThreadKey::of(&switched), "claude"),
+                ].into_iter().map(|(key, provider)| SwitchSegment {
+                    key, provider: provider.into(), model: None, started_at: None,
+                }).collect(),
+            });
+            provider_switch::save(home.path(), &switches).unwrap();
+            loopback.backend_mut().insert_session(anchor);
+            loopback.backend_mut().insert_session(switched);
+            loopback.backend_mut().set_now(7 * 86_400_000 + 1);
+            assert_eq!(mutate(&mut loopback, "threads.pin", serde_json::json!({"key": key})).error, None);
+
+            let section = if busy { "pinned" } else { "settled" };
+            assert_eq!(keys_of(&listed(&mut loopback), section), [key.0]);
+        }
+    }
+
+    #[test]
+    fn threads_list_hides_a_snoozed_pin_until_it_wakes() {
+        let session = fixture_session("snoozed", "Snoozed", AgentKind::Codex);
+        let key = ThreadKey::of(&session);
+        let mut store = MetaStore::default();
+        store.pin(key.clone(), 1);
+        store.snooze(key, 10, 2);
+        assert!(list_value(3, std::slice::from_ref(&session), &store, &HashMap::new()).unwrap()["sections"]["snoozed"][0]["pin"].is_null());
+        assert_eq!(list_value(10, &[session], &store, &HashMap::new()).unwrap()["sections"]["pinned"][0]["pin"], 0);
     }
 
     #[test]

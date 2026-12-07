@@ -114,6 +114,13 @@ fn scoped_ui_field(id: &str, prefs: &UiPrefs) -> Option<(&'static str, Value, Ve
                 .map(|lang| Choice::new(lang.code(), lang.native_label()))
                 .collect(),
         )),
+        "closed-pr-action" => Some((
+            "select",
+            json!(prefs.closed_pr_action),
+            ui_prefs::ClosedPrAction::ALL.into_iter().map(|action| {
+                Choice::new(json!(action).as_str().unwrap(), action.label())
+            }).collect(),
+        )),
         "text-size" => Some((
             "select",
             json!(prefs.text_size),
@@ -182,6 +189,7 @@ fn scoped_ui_field(id: &str, prefs: &UiPrefs) -> Option<(&'static str, Value, Ve
 pub fn sync_mcp_ui_prefs(target: &mut UiPrefs, saved: &UiPrefs) -> bool {
     let previous = target.clone();
     target.language = saved.language;
+    target.closed_pr_action = saved.closed_pr_action;
     target.text_size = saved.text_size;
     target.chat_width = saved.chat_width;
     target.transcript_detail = saved.transcript_detail;
@@ -227,6 +235,7 @@ fn patch_ui(id: &str, value: Value, prefs: &mut UiPrefs) -> Result<(), String> {
                 .and_then(ui_prefs::UiLanguage::from_code)
                 .ok_or(invalid)?;
         }
+        "closed-pr-action" => prefs.closed_pr_action = serde_json::from_value(value).map_err(|_| invalid)?,
         "text-size" => prefs.text_size = serde_json::from_value(value).map_err(|_| invalid)?,
         "chat-width" => prefs.chat_width = serde_json::from_value(value).map_err(|_| invalid)?,
         "transcript-detail" => prefs.transcript_detail = serde_json::from_value(value).map_err(|_| invalid)?,
@@ -363,7 +372,7 @@ impl Snapshot<'_> {
                         rows.push(row_field(
                             page,
                             group,
-                            row,
+                            Row(row.0, row.1, row.2),
                             kind,
                             McpAccess::Writable,
                             value,
@@ -670,6 +679,25 @@ mod tests {
         assert_eq!(desktop.language, UiLanguage::En);
         assert_eq!(snapshot.mcp_set("language", json!("ja")).unwrap().value, json!("ja"));
         assert_eq!(ui_prefs::load(home.path()).language, UiLanguage::Ja);
+    }
+
+    #[test]
+    fn closed_pr_action_is_writable_and_persists() {
+        let home = tempfile::tempdir().unwrap();
+        let snapshot = Snapshot { home: home.path(), project: None, providers: &[], models: &Default::default() };
+        let id = "closed-pr-action";
+        let mut desktop: UiPrefs = serde_json::from_str("{}").unwrap();
+        assert_eq!(desktop.closed_pr_action, ui_prefs::ClosedPrAction::Keep);
+        let field = snapshot.mcp_fields(Some(Page::General.id())).into_iter().find(|field| field.id == id).unwrap();
+        assert_eq!(field.kind, "select");
+        assert_eq!(field.value, json!("keep"));
+        for value in ["settle", "archive", "keep"] {
+            assert_eq!(snapshot.mcp_set(id, json!(value)).unwrap().value, json!(value));
+            let saved = ui_prefs::load(home.path());
+            assert!(sync_mcp_ui_prefs(&mut desktop, &saved));
+            assert_eq!(json!(desktop.closed_pr_action), json!(value));
+        }
+        assert!(snapshot.mcp_set(id, json!("delete")).is_err());
     }
 
     #[test]

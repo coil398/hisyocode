@@ -346,6 +346,8 @@ pub struct UiPrefs {
     #[serde(default)]
     pub language: UiLanguage,
     #[serde(default)]
+    pub closed_pr_action: ClosedPrAction,
+    #[serde(default)]
     pub notify: NotifyPrefs,
     #[serde(default)]
     pub text_size: TextSize,
@@ -478,6 +480,7 @@ impl Default for UiPrefs {
             usage_tab: UsageTab::default(),
             storage_auto_cleanup: true,
             storage_cleanup_at: None,
+            closed_pr_action: ClosedPrAction::Keep,
             worktree_cleanup: WorktreeCleanupPrefs::default(),
             last_folder: None,
             new_thread: None,
@@ -588,6 +591,27 @@ pub fn load(home: &Path) -> UiPrefs {
     serde_json::from_str(&raw).unwrap_or_default()
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClosedPrAction {
+    #[default]
+    Keep,
+    Settle,
+    Archive,
+}
+
+impl ClosedPrAction {
+    pub const ALL: [Self; 3] = [Self::Keep, Self::Settle, Self::Archive];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Keep => "そのまま",
+            Self::Settle => "完了へ移す",
+            Self::Archive => "アーカイブ",
+        }
+    }
+}
+
 pub fn set_worktree_cleanup(home: &Path, value: WorktreeCleanupPrefs) -> Result<(), String> {
     let mut prefs = load(home);
     prefs.worktree_cleanup = value;
@@ -603,13 +627,13 @@ pub fn save(home: &Path, prefs: &UiPrefs) -> Result<(), String> {
     crate::events::save_atomic(dir, &dest, &bytes).map_err(|e| e.to_string())
 }
 
-type Marker = (u64, u64);
+pub type Marker = (u64, u64);
 static READS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static PHONE_READ_REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 type PhoneReadMarks = BTreeMap<PathBuf, BTreeMap<crate::threads::ThreadKey, u64>>;
 static PHONE_READ_MARKS: std::sync::Mutex<PhoneReadMarks> = std::sync::Mutex::new(BTreeMap::new());
 
-#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThreadRead {
     pub observed: Option<Marker>,
     seen: Option<Marker>,
@@ -619,6 +643,10 @@ pub struct ThreadRead {
 impl ThreadRead {
     pub fn unread(&self) -> bool {
         self.manual || self.observed > self.seen
+    }
+
+    pub fn seen_marker(&self) -> Option<Marker> {
+        self.seen
     }
 
     pub fn mark(&mut self, unread: bool) {
@@ -660,13 +688,17 @@ impl ThreadReads {
     }
 
     pub fn mark_from_phone(home: &Path, key: crate::threads::ThreadKey, observed: Option<Marker>) -> Result<(), String> {
+        Self::mark_from_remote(home, key, observed, false)
+    }
+
+    pub fn mark_from_remote(home: &Path, key: crate::threads::ThreadKey, observed: Option<Marker>, unread: bool) -> Result<(), String> {
         let _lock = READS_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         let mut reads = Self::load(home);
-        let Some(read) = reads.0.get_mut(&key) else { return Ok(()) };
-        if read.observed != observed || !read.unread() {
+        let read = reads.0.entry(key.clone()).or_default();
+        if (!unread && read.observed != observed) || read.unread() == unread {
             return Ok(());
         }
-        read.mark(false);
+        read.mark(unread);
         reads.save_locked(home)?;
         let mut marks = PHONE_READ_MARKS.lock().unwrap_or_else(|error| error.into_inner());
         let revision = PHONE_READ_REVISION.fetch_add(1, std::sync::atomic::Ordering::Release) + 1;

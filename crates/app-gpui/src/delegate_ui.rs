@@ -1995,7 +1995,7 @@ mod tests {
     fn refresh_peer(panel: &mut RemotePanel, now: u64) {
         let poll = panel.begin_poll(now, false).unwrap();
         let generation = poll.generation;
-        assert!(panel.finish_poll(generation, poll.fetch(), now, false));
+        assert!(panel.finish_poll(generation, poll.fetch().snapshot, now, false));
         assert!(panel.connected());
     }
 

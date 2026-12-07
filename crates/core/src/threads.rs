@@ -12,6 +12,7 @@ use crate::session::{AgentKind, Session, SessionId, Timestamp, TurnStatus};
 
 const CORRUPT: &str = "corrupt threads file";
 const IO: &str = "threads file";
+static META_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 const DAY_MS: u64 = 86_400_000;
 
 /// 安定キー `"<agent>/<session id>"`。
@@ -24,8 +25,17 @@ impl ThreadKey {
         Self::with_id(session, &session.id.0)
     }
 
+    pub fn of_agent(info: &crate::agent::ThreadInfo) -> Self {
+        Self::for_runtime(&info.provider.0, &info.thread_id.0)
+    }
+
     pub fn with_id(session: &Session, id: &str) -> Self {
-        Self(format!("{}/{}", agent_label(&session.agent), id))
+        Self(format!("{}/{id}", agent_label(&session.agent)))
+    }
+
+    pub fn for_runtime(runtime: &str, id: &str) -> Self {
+        let agent = crate::event_replay::agent_kind(runtime);
+        Self(format!("{}/{id}", agent_label(&agent)))
     }
 }
 
@@ -98,9 +108,15 @@ pub struct ThreadMeta {
     /// 手で外したつなぎの URL。自動のひも付けで戻さない。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unlinked: Vec<String>,
-    /// 手でアーカイブを解除した時刻。自動アーカイブはここから数え直す。
+    /// 手で完了やアーカイブを解除した時刻。放置時間はここから数え直す。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kept_at: Option<Timestamp>,
+    /// Whether the current PR closure has been handled or dismissed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed_pr_handled: Option<bool>,
+    /// Whether manual restore dismissed completion for the current merged PRs.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub merged_pr_handled: bool,
     /// 自由に付けたラベル。一覧の絞り込みと検索に使う。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub labels: Vec<String>,
@@ -125,6 +141,8 @@ impl Default for ThreadMeta {
             links: Vec::new(),
             unlinked: Vec::new(),
             kept_at: None,
+            closed_pr_handled: None,
+            merged_pr_handled: false,
             labels: Vec::new(),
         }
     }
@@ -144,12 +162,63 @@ pub struct MetaStore {
     pub threads: BTreeMap<ThreadKey, ThreadMeta>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadSidebarState {
+    pub key: ThreadKey,
+    pub pin: Option<u32>,
+    pub updated_at: Timestamp,
+    pub unread: bool,
+    pub read: crate::ui_prefs::ThreadRead,
+}
+
+impl ThreadSidebarState {
+    pub fn new(
+        key: ThreadKey, store: &MetaStore, reads: &crate::ui_prefs::ThreadReads,
+        session: Option<&Session>, now: Timestamp,
+    ) -> Self {
+        let meta = store.threads.get(&key);
+        let read = reads.0.get(&key).cloned().unwrap_or_default();
+        let pin = active_pin(session, meta, now);
+        Self { key, pin, updated_at: meta.map_or(0, |meta| meta.changed_at), unread: read.unread(), read }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "action")]
+pub enum ThreadPin {
+    Pin,
+    Unpin,
+    Relative { target: ThreadKey, after: bool },
+}
+
 impl Default for MetaStore {
     fn default() -> Self {
         Self {
             version: 1,
             threads: BTreeMap::new(),
         }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AutoPlacementCandidate {
+    pub key: ThreadKey,
+    updated_at: Option<Timestamp>,
+    kept_at: Option<Timestamp>,
+    wakes_early: bool,
+    requires_merged_pr: bool,
+}
+
+impl AutoPlacementCandidate {
+    pub fn new(key: ThreadKey, session: &Session, store: &MetaStore) -> Self {
+        let kept_at = store.threads.get(&key).and_then(|meta| meta.kept_at);
+        Self { key, updated_at: session.updated_at, kept_at, wakes_early: wakes_early(session), requires_merged_pr: false }
+    }
+
+    pub fn for_settle(key: ThreadKey, session: &Session, store: &MetaStore, policy: AutoSettlePolicy, now: Timestamp) -> Self {
+        let requires_merged_pr = !idle_done(session, store.threads.get(&key), policy, now);
+        Self { requires_merged_pr, ..Self::new(key, session, store) }
     }
 }
 
@@ -223,6 +292,15 @@ impl MetaStore {
             let forgot = meta.unlinked.len();
             meta.unlinked.retain(|url| *url != link.url);
             let forgot = meta.unlinked.len() != forgot;
+            use crate::prlink::{LinkKind, PrState};
+            if new_or_merged_pr(&meta.links, &link) {
+                meta.merged_pr_handled = false;
+            }
+            if link.kind == LinkKind::Pr && link.state == PrState::Closed
+                && !meta.links.iter().any(|item| item.url == link.url && item.state == PrState::Closed)
+            {
+                meta.closed_pr_handled = Some(false);
+            }
             match meta.links.iter_mut().find(|item| item.url == link.url) {
                 Some(item) if *item == link => return forgot,
                 Some(item) => *item = link,
@@ -266,6 +344,35 @@ impl MetaStore {
         })
     }
 
+    pub fn change_pin(&mut self, key: ThreadKey, change: ThreadPin, now: Timestamp) -> Vec<Undo> {
+        match change {
+            ThreadPin::Pin if self.threads.get(&key).is_none_or(|meta| meta.pin.is_none()) => {
+                vec![self.pin(key, now)]
+            }
+            ThreadPin::Pin => Vec::new(),
+            ThreadPin::Unpin => vec![self.unpin(key, now)],
+            ThreadPin::Relative { target, after } => {
+                let mut pins: Vec<_> = self.threads.iter().filter_map(|(key, meta)| Some((meta.pin?, key.clone()))).collect();
+                pins.sort_unstable();
+                let mut ordered: Vec<_> = pins.into_iter().map(|(_, key)| key).collect();
+                if crate::sidebar_layout::move_relative(&mut ordered, &key, &target, after) {
+                    ordered.into_iter().enumerate().filter_map(|(index, key)| {
+                        let pin = Some(u32::try_from(index).unwrap_or(u32::MAX));
+                        if self.threads[&key].pin == pin {
+                            return None;
+                        }
+                        Some(self.edit(key, now, |meta| {
+                            meta.pin = pin;
+                            true
+                        }))
+                    }).collect()
+                } else {
+                    Vec::new()
+                }
+            }
+        }
+    }
+
     /// Settled にし、pin を外す。
     pub fn settle(&mut self, key: ThreadKey, now: Timestamp) -> Undo {
         self.edit(key, now, |meta| {
@@ -285,6 +392,13 @@ impl MetaStore {
                 return false;
             }
             meta.placement = Placement::Active;
+            meta.kept_at = Some(now);
+            if pr_merged(meta) {
+                meta.merged_pr_handled = true;
+            }
+            if meta.closed_pr_handled.is_some() || pr_closed(meta) {
+                meta.closed_pr_handled = Some(true);
+            }
             true
         })
     }
@@ -333,6 +447,12 @@ impl MetaStore {
             }
             meta.placement = Placement::Active;
             meta.kept_at = Some(now);
+            if pr_merged(meta) {
+                meta.merged_pr_handled = true;
+            }
+            if meta.closed_pr_handled.is_some() || pr_closed(meta) {
+                meta.closed_pr_handled = Some(true);
+            }
             true
         })
     }
@@ -452,6 +572,11 @@ impl MetaStore {
     }
 
     pub fn save(&self, base: &Path) -> Result<(), &'static str> {
+        let _lease = write_lease(base)?;
+        self.save_locked(base)
+    }
+
+    fn save_locked(&self, base: &Path) -> Result<(), &'static str> {
         let path = threads_path(base);
         let Some(dir) = path.parent() else {
             return Err(IO);
@@ -479,9 +604,21 @@ impl MetaStore {
         changed
     }
 
+    pub fn absorb_disk(&mut self, disk: MetaStore) -> bool {
+        let mut changed = false;
+        for (key, meta) in &mut self.threads {
+            let pin = disk.threads.get(key).and_then(|saved| saved.pin);
+            changed |= meta.pin != pin;
+            meta.pin = pin;
+        }
+        self.threads.retain(|_, meta| !blank(meta));
+        self.absorb(disk, true) || changed
+    }
+
     /// Writes only these keys over what is on disk now, so edits by another
     /// running app to other threads survive.
     pub fn save_changes(base: &Path, changes: &[(ThreadKey, Option<ThreadMeta>)]) -> Result<(), &'static str> {
+        let _lease = write_lease(base)?;
         let mut disk = Self::load(base)?;
         for (key, meta) in changes {
             match meta {
@@ -489,14 +626,151 @@ impl MetaStore {
                 None => disk.threads.remove(key),
             };
         }
-        disk.save(base)
+        disk.save_locked(base)
+    }
+
+    /// Read, edit and save the current store while holding the same write lease.
+    pub fn edit_saved<T>(base: &Path, edit: impl FnOnce(&mut Self) -> (T, bool)) -> Result<T, &'static str> {
+        let _lease = write_lease(base)?;
+        let mut disk = Self::load(base)?;
+        let (result, changed) = edit(&mut disk);
+        if changed {
+            disk.save_locked(base)?;
+        }
+        Ok(result)
+    }
+
+    pub fn replay_pending(base: &Path, queue: &mut crate::pending::PendingQueue, now: Timestamp) -> Result<Self, &'static str> {
+        let _lease = write_lease(base)?;
+        let mut disk = Self::load(base)?;
+        if let Err(error) = queue.flush(&mut disk, now) {
+            crate::dlog::err("sidebar.pending.flush", &error);
+        }
+        disk.save_locked(base)?;
+        Ok(disk)
+    }
+
+    /// Apply changes to individual fields on the latest saved row.
+    pub fn save_edits(base: &Path, edits: &[(Undo, Option<ThreadMeta>)], undoing: bool) -> Result<(), &'static str> {
+        let _lease = write_lease(base)?;
+        let mut disk = Self::load(base)?;
+        for (undo, after) in edits {
+            disk.apply_edit(&undo.key, undo.previous.as_ref(), after.as_ref(), undoing);
+        }
+        disk.save_locked(base)
+    }
+
+    pub fn apply_edit(&mut self, key: &ThreadKey, before: Option<&ThreadMeta>, after: Option<&ThreadMeta>, undo: bool) -> Undo {
+        let default = ThreadMeta::default();
+        let before = before.unwrap_or(&default);
+        let after = after.unwrap_or(&default);
+        let previous = self.threads.get(key).cloned();
+        let mut meta = previous.clone().unwrap_or_default();
+        macro_rules! edit_fields {
+            ($($field:ident),+ $(,)?) => {
+                $(if before.$field != after.$field && (!undo || meta.$field == before.$field) {
+                    meta.$field.clone_from(&after.$field);
+                })+
+            };
+        }
+        // Undoing a pin addition removes the pin even when its saved rank
+        // differs from the optimistic rank assigned by the sidebar.
+        if before.pin != after.pin
+            && (!undo || meta.pin == before.pin || (after.pin.is_none() && meta.pin.is_some()))
+        {
+            meta.pin = after.pin;
+        }
+        // Preserve a restore on disk if another writer already saved the PR transition.
+        let pr_changed = !undo && after.links.iter().any(|link| new_or_merged_pr(&before.links, link));
+        if pr_changed {
+            if after.links.iter().any(|link| new_or_merged_pr(&before.links, link) && new_or_merged_pr(&meta.links, link)) {
+                meta.merged_pr_handled = false;
+            }
+        } else {
+            edit_fields!(merged_pr_handled);
+        }
+        edit_fields!(
+            permission_mode, model_override, effort, service_tier, ultracode,
+            title, generated_title, order, placement, auto_settle, parent,
+            links, unlinked, kept_at, closed_pr_handled, labels,
+        );
+        if !undo && before.placement != after.placement && matches!(after.placement, Placement::Settled { .. }) {
+            meta.pin = None;
+        }
+        if blank(&meta) {
+            self.threads.remove(key);
+        } else {
+            meta.changed_at = meta.changed_at.max(after.changed_at);
+            self.threads.insert(key.clone(), meta);
+        }
+        Undo { key: key.clone(), previous }
+    }
+
+    pub fn apply_auto_placement(&mut self, candidates: &[AutoPlacementCandidate], archive: bool, closed_pr: bool, now: Timestamp) -> Vec<ThreadKey> {
+        let mut applied = Vec::new();
+        for candidate in candidates {
+            let AutoPlacementCandidate { key, updated_at, kept_at, wakes_early, requires_merged_pr } = candidate;
+            let meta = self.threads.get(key);
+            if meta.is_some_and(|meta| {
+                (archive && meta.pin.is_some())
+                    || ((!archive || closed_pr) && meta.auto_settle == AutoSettle::Never)
+                    || (meta.kept_at.is_some() && meta.kept_at != *kept_at)
+                    || (!archive && matches!(meta.placement, Placement::Settled { at } if *updated_at <= Some(at)))
+                    || (!closed_pr && !wakes_early && matches!(effective_placement(meta, now), Placement::Snoozed { .. }))
+                    || matches!(meta.placement, Placement::Archived { .. } | Placement::Deleted { .. })
+            }) || (closed_pr && !meta.is_some_and(|meta| closed_pr_pending_after(meta, *updated_at)))
+                || (*requires_merged_pr && !meta.is_some_and(merged_pr_pending))
+            {
+                continue;
+            }
+            let now = now.max(meta.map_or(0, |meta| meta.changed_at)).max(updated_at.unwrap_or(0));
+            if archive {
+                self.archive(key.clone(), now);
+            } else {
+                self.settle(key.clone(), now);
+            }
+            if closed_pr {
+                self.threads.get_mut(key).unwrap().closed_pr_handled = Some(true);
+            }
+            applied.push(key.clone());
+        }
+        applied
+    }
+
+    pub fn save_auto_placement(base: &Path, candidates: &[AutoPlacementCandidate], archive: bool, closed_pr: bool, now: Timestamp)
+        -> Result<Vec<ThreadKey>, &'static str>
+    {
+        Self::edit_saved(base, |disk| {
+            let applied = disk.apply_auto_placement(candidates, archive, closed_pr, now);
+            let changed = !applied.is_empty();
+            (applied, changed)
+        })
+    }
+
+    pub fn update_pin(base: &Path, key: ThreadKey, change: ThreadPin, now: Timestamp) -> Result<(), &'static str> {
+        Self::edit_saved(base, |disk| {
+            disk.change_pin(key, change, now);
+            ((), true)
+        })
     }
 
     /// Like `save`, but keeps entries on disk that are newer than ours.
     pub fn save_merged(&self, base: &Path) -> Result<(), &'static str> {
+        let _lease = write_lease(base)?;
         let mut disk = Self::load(base)?;
         disk.absorb(self.clone(), true);
-        disk.save(base)
+        disk.save_locked(base)
+    }
+
+    pub fn save_merged_without_pins(&self, base: &Path) -> Result<(), &'static str> {
+        let _lease = write_lease(base)?;
+        let mut disk = Self::load(base)?;
+        let mut incoming = self.clone();
+        for (key, meta) in &mut incoming.threads {
+            meta.pin = disk.threads.get(key).and_then(|saved| saved.pin);
+        }
+        disk.absorb(incoming, true);
+        disk.save_locked(base)
     }
 
     fn persisted(&self) -> Self {
@@ -545,6 +819,8 @@ fn blank(meta: &ThreadMeta) -> bool {
         && meta.links.is_empty()
         && meta.unlinked.is_empty()
         && meta.kept_at.is_none()
+        && meta.closed_pr_handled.is_none()
+        && !meta.merged_pr_handled
         && meta.labels.is_empty()
 }
 
@@ -569,13 +845,14 @@ fn next_pin(threads: &BTreeMap<ThreadKey, ThreadMeta>, key: &ThreadKey) -> u32 {
 
 /// Seed the same per-thread choice that desktop, web and MCP read on resume.
 pub(crate) fn remember_auto_review(base: &Path, id: &crate::agent::ThreadId, now: Timestamp) -> Result<(), &'static str> {
+    let _lease = write_lease(base)?;
     let key = ThreadKey(format!("codex/{}", id.0));
     let mut store = MetaStore::load(base)?;
-    let mut meta = store.threads.remove(&key).unwrap_or_default();
+    let meta = store.threads.entry(key).or_default();
     if meta.permission_mode.is_none() {
         meta.permission_mode = Some(crate::session::PermissionMode::AutoReview);
         meta.changed_at = now;
-        MetaStore::save_changes(base, &[(key, Some(meta))])?;
+        store.save_locked(base)?;
     }
     Ok(())
 }
@@ -756,6 +1033,13 @@ pub fn resolved(session: &Session, meta: Option<&ThreadMeta>, now: Timestamp) ->
     }
 }
 
+pub fn active_pin(session: Option<&Session>, meta: Option<&ThreadMeta>, now: Timestamp) -> Option<u32> {
+    let meta = meta?;
+    let pin = meta.pin?;
+    let placement = session.map_or_else(|| effective_placement(meta, now), |session| resolved(session, Some(meta), now));
+    (placement == Placement::Active).then_some(pin)
+}
+
 fn wakes_early(session: &Session) -> bool {
     !session.pending_approvals.is_empty()
         || matches!(
@@ -781,7 +1065,8 @@ fn running_children(sessions: &[Session]) -> (HashSet<&SessionId>, HashSet<&Sess
 
 fn child_running(session: &Session, sessions: &[Session]) -> bool {
     crate::subagents::children(sessions, session).iter().any(|child| {
-        matches!(child.turns.last().map(|turn| &turn.status), Some(TurnStatus::Running))
+        !child.pending_approvals.is_empty()
+            || matches!(child.turns.last().map(|turn| &turn.status), Some(TurnStatus::Running | TurnStatus::WaitingApproval))
     })
 }
 
@@ -815,17 +1100,24 @@ pub fn due_for_settle(
     policy: AutoSettlePolicy,
     now: Timestamp,
 ) -> Vec<ThreadKey> {
+    due_for_settle_with(sessions, store, policy, now, |session| auto_move_blocked(session, sessions))
+}
+
+pub fn due_for_settle_with(
+    sessions: &[Session], store: &MetaStore, policy: AutoSettlePolicy, now: Timestamp,
+    blocked: impl Fn(&Session) -> bool,
+) -> Vec<ThreadKey> {
     if !policy.enabled {
         return Vec::new();
     }
     sessions
         .iter()
-        .filter(|session| due(session, sessions, store, policy, now))
+        .filter(|session| due(session, store, policy, now) && !blocked(session))
         .map(ThreadKey::of)
         .collect()
 }
 
-fn due(session: &Session, sessions: &[Session], store: &MetaStore, policy: AutoSettlePolicy, now: Timestamp) -> bool {
+fn due(session: &Session, store: &MetaStore, policy: AutoSettlePolicy, now: Timestamp) -> bool {
     let meta = store.threads.get(&ThreadKey::of(session));
     if !matches!(resolved(session, meta, now), Placement::Active) {
         return false;
@@ -833,33 +1125,94 @@ fn due(session: &Session, sessions: &[Session], store: &MetaStore, policy: AutoS
     if matches!(meta.map(|item| item.auto_settle), Some(AutoSettle::Never)) {
         return false;
     }
-    if !session.pending_approvals.is_empty() {
-        return false;
-    }
-    if matches!(
-        session.turns.last().map(|turn| &turn.status),
-        Some(TurnStatus::Running | TurnStatus::WaitingApproval)
-    ) {
-        return false;
-    }
-    if child_running(session, sessions) {
-        return false;
-    }
-    if pr_merged(meta) || idle_done(session, policy, now) {
-        return true;
-    }
-    false
+    meta.is_some_and(merged_pr_pending) || idle_done(session, meta, policy, now)
 }
 
-fn pr_merged(meta: Option<&ThreadMeta>) -> bool {
+fn auto_move_blocked(session: &Session, sessions: &[Session]) -> bool {
+    !session.pending_approvals.is_empty()
+        || matches!(
+            session.turns.last().map(|turn| &turn.status),
+            Some(TurnStatus::Running | TurnStatus::WaitingApproval)
+        )
+        || child_running(session, sessions)
+}
+
+fn new_or_merged_pr(saved: &[crate::prlink::PrLink], link: &crate::prlink::PrLink) -> bool {
     use crate::prlink::{LinkKind, PrState};
-    let Some(meta) = meta else { return false };
+    link.kind == LinkKind::Pr && match saved.iter().find(|old| old.kind == LinkKind::Pr && old.url == link.url) {
+        None => true,
+        Some(old) => link.state == PrState::Merged && matches!(old.state, PrState::Open | PrState::Closed),
+    }
+}
+
+fn merged_pr_pending(meta: &ThreadMeta) -> bool {
+    !meta.merged_pr_handled && pr_merged(meta)
+}
+
+fn pr_merged(meta: &ThreadMeta) -> bool {
+    use crate::prlink::{LinkKind, PrState};
     let mut prs = meta.links.iter().filter(|link| link.kind == LinkKind::Pr).peekable();
     prs.peek().is_some() && prs.all(|link| link.state == PrState::Merged)
 }
 
-fn idle_done(session: &Session, policy: AutoSettlePolicy, now: Timestamp) -> bool {
-    let Some(at) = session.updated_at.or(session.started_at) else {
+/// A closed PR takes precedence over idle completion when configured.
+pub fn due_for_closed_pr(
+    sessions: &[Session], store: &MetaStore, action: crate::ui_prefs::ClosedPrAction, now: Timestamp,
+) -> Vec<ThreadKey> {
+    due_for_closed_pr_with(sessions, store, action, now, |session| auto_move_blocked(session, sessions))
+}
+
+pub fn due_for_closed_pr_with(
+    sessions: &[Session], store: &MetaStore, action: crate::ui_prefs::ClosedPrAction, now: Timestamp,
+    blocked: impl Fn(&Session) -> bool,
+) -> Vec<ThreadKey> {
+    use crate::ui_prefs::ClosedPrAction;
+    if action == ClosedPrAction::Keep {
+        return Vec::new();
+    }
+    sessions.iter().filter_map(|session| {
+        let key = ThreadKey::of(session);
+        let meta = store.threads.get(&key)?;
+        match resolved(session, Some(meta), now) {
+            Placement::Archived { .. } | Placement::Deleted { .. } => return None,
+            Placement::Settled { .. } if action == ClosedPrAction::Settle => return None,
+            _ => {}
+        }
+        if !closed_pr_pending_after(meta, session.updated_at)
+            || (action == ClosedPrAction::Archive && meta.pin.is_some()) || blocked(session)
+        {
+            return None;
+        }
+        Some(key)
+    }).collect()
+}
+
+pub fn closed_pr_pending(meta: &ThreadMeta) -> bool {
+    closed_pr_pending_after(meta, None)
+}
+
+pub fn closed_pr_pending_after(meta: &ThreadMeta, updated_at: Option<Timestamp>) -> bool {
+    let reopened = matches!(meta.placement, Placement::Settled { at } if updated_at > Some(at));
+    meta.auto_settle != AutoSettle::Never && pr_closed(meta)
+        && (meta.closed_pr_handled == Some(false) || (meta.closed_pr_handled == Some(true) && reopened))
+        && !matches!(meta.placement, Placement::Archived { .. } | Placement::Deleted { .. })
+}
+
+pub fn pr_closed(meta: &ThreadMeta) -> bool {
+    use crate::prlink::{LinkKind, PrState};
+    let mut closed = false;
+    for pr in meta.links.iter().filter(|link| link.kind == LinkKind::Pr) {
+        match pr.state {
+            PrState::Closed => closed = true,
+            PrState::Merged => {}
+            _ => return false,
+        }
+    }
+    closed
+}
+
+fn idle_done(session: &Session, meta: Option<&ThreadMeta>, policy: AutoSettlePolicy, now: Timestamp) -> bool {
+    let Some(at) = session.updated_at.or(session.started_at).max(meta.and_then(|meta| meta.kept_at)) else {
         return false;
     };
     if now < at {
@@ -882,6 +1235,13 @@ pub fn due_for_archive(
     policy: AutoArchivePolicy,
     now: Timestamp,
 ) -> Vec<ThreadKey> {
+    due_for_archive_with(sessions, store, policy, now, |session| auto_move_blocked(session, sessions))
+}
+
+pub fn due_for_archive_with(
+    sessions: &[Session], store: &MetaStore, policy: AutoArchivePolicy, now: Timestamp,
+    blocked: impl Fn(&Session) -> bool,
+) -> Vec<ThreadKey> {
     if !policy.enabled || policy.idle_hours == 0 {
         return Vec::new();
     }
@@ -903,22 +1263,29 @@ pub fn due_for_archive(
             if !matches!(resolved(session, meta, now), Placement::Active | Placement::Settled { .. }) {
                 return false;
             }
-            if meta.is_some_and(|item| item.pin.is_some()) {
-                return false;
-            }
-            if !session.pending_approvals.is_empty()
-                || matches!(
-                    session.turns.last().map(|turn| &turn.status),
-                    Some(TurnStatus::Running | TurnStatus::WaitingApproval)
-                )
-                || child_running(session, sessions)
-            {
-                return false;
-            }
-            true
+            meta.is_none_or(|meta| meta.pin.is_none()) && !blocked(session)
         })
         .map(ThreadKey::of)
         .collect()
+}
+
+// The lease inode stays in place while threads.json is atomically replaced.
+fn write_lease(base: &Path) -> Result<(File, std::sync::MutexGuard<'static, ()>), &'static str> {
+    let guard = META_WRITE.lock().unwrap_or_else(|error| error.into_inner());
+    let dir = base.join(".hisyocode");
+    if !dir.is_dir() {
+        ensure_dir(&dir)?;
+    }
+    let path = threads_path(base).with_extension("lease");
+    let lease = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
+        .open(&path).and_then(|file| {
+            file.lock()?;
+            Ok(file)
+        }).map_err(|error| {
+            crate::dlog::kv("threads.lease", &[("path", &path.to_string_lossy()), ("error", &error.to_string())]);
+            IO
+        })?;
+    Ok((lease, guard))
 }
 
 fn ensure_dir(dir: &Path) -> Result<(), &'static str> {
@@ -1715,6 +2082,401 @@ mod tests {
     }
 
 
+    fn auto_candidate(key: &ThreadKey, updated_at: Option<Timestamp>) -> AutoPlacementCandidate {
+        AutoPlacementCandidate { key: key.clone(), updated_at, kept_at: None, wakes_early: false, requires_merged_pr: false }
+    }
+
+    #[test]
+    fn closed_pr_manual_restore_and_processed_state_survive_disk_until_next_close() {
+        use crate::prlink::{LinkKind, PrLink, PrState};
+        let home = tempfile::tempdir().unwrap();
+        let key = ThreadKey("codex/h-closed".into());
+        let mut store = MetaStore::default();
+        let mut link = PrLink {
+            kind: LinkKind::Pr, state: PrState::Closed, number: 1,
+            url: "https://example.org/pull/1".into(), title: None,
+        };
+        store.link(key.clone(), link.clone(), 1);
+        assert_eq!(store.apply_auto_placement(&[auto_candidate(&key, None)], false, true, 2), [key.clone()]);
+        assert!(!closed_pr_pending(&store.threads[&key]));
+        store.unsettle(key.clone(), 3);
+        store.save(home.path()).unwrap();
+        let mut store = MetaStore::load(home.path()).unwrap();
+        assert!(!closed_pr_pending(&store.threads[&key]));
+        assert!(store.apply_auto_placement(&[auto_candidate(&key, None)], true, true, 4).is_empty());
+
+        link.state = PrState::Open;
+        store.link(key.clone(), link.clone(), 5);
+        link.state = PrState::Closed;
+        store.link(key.clone(), link, 6);
+        let candidate = AutoPlacementCandidate::new(key.clone(), &bare(AgentKind::Codex, "h-closed"), &store);
+        assert_eq!(store.apply_auto_placement(&[candidate], true, true, 7), [key.clone()]);
+        store.unarchive(key.clone(), 8);
+        assert!(!closed_pr_pending(&store.threads[&key]));
+
+        let mut mixed = PrLink {
+            kind: LinkKind::Pr, state: PrState::Open, number: 2,
+            url: "https://example.org/pull/2".into(), title: None,
+        };
+        store.link(key.clone(), mixed.clone(), 9);
+        let mut fresh = mixed.clone();
+        fresh.number = 3;
+        fresh.url = "https://example.org/pull/3".into();
+        fresh.state = PrState::Closed;
+        store.link(key.clone(), fresh, 10);
+        store.archive(key.clone(), 11);
+        store.unarchive(key.clone(), 12);
+        mixed.state = PrState::Merged;
+        store.link(key.clone(), mixed, 13);
+        assert!(!closed_pr_pending(&store.threads[&key]));
+    }
+
+    #[test]
+    fn reopened_threads_can_settle_again_after_idle_merge_or_close() {
+        use crate::prlink::{LinkKind, PrLink, PrState};
+        use crate::ui_prefs::ClosedPrAction;
+
+        let policy = AutoSettlePolicy { enabled: true, idle_days: 7 };
+        for state in [None, Some(PrState::Merged), Some(PrState::Closed)] {
+            let home = tempfile::tempdir().unwrap();
+            let mut store = MetaStore::default();
+            let mut session = bare(AgentKind::Codex, "reopened");
+            let key = ThreadKey::of(&session);
+            let closed = state == Some(PrState::Closed);
+            let settled_at = 2 * DAY;
+            session.updated_at = Some(settled_at);
+            if let Some(state) = state {
+                store.link(key.clone(), PrLink {
+                    kind: LinkKind::Pr, state, number: 1,
+                    url: "https://example.org/pull/1".into(), title: None,
+                }, settled_at - 1);
+            }
+            assert_eq!(store.apply_auto_placement(&[auto_candidate(&key, None)], false, closed, settled_at), [key.clone()]);
+            store.save(home.path()).unwrap();
+            assert!(MetaStore::save_auto_placement(
+                home.path(), &[auto_candidate(&key, session.updated_at)], false, closed, settled_at + 1,
+            ).unwrap().is_empty());
+
+            session.updated_at = Some(settled_at + 1);
+            let now = if state.is_none() { settled_at + 7 * DAY + 1 } else { settled_at + 2 };
+            assert_eq!(resolved(&session, store.threads.get(&key), now), Placement::Active);
+            if state.is_none() {
+                assert!(due_for_settle(std::slice::from_ref(&session), &store, policy, now - 1).is_empty());
+            }
+            let due = if closed {
+                due_for_closed_pr(std::slice::from_ref(&session), &store, ClosedPrAction::Settle, now)
+            } else {
+                due_for_settle(std::slice::from_ref(&session), &store, policy, now)
+            };
+            assert_eq!(due, [key.clone()]);
+            assert_eq!(MetaStore::save_auto_placement(
+                home.path(), &[auto_candidate(&key, session.updated_at)], false, closed, now,
+            ).unwrap(), due);
+            let saved = MetaStore::load(home.path()).unwrap();
+            assert_eq!(resolved(&session, saved.threads.get(&key), now), Placement::Settled { at: now });
+        }
+    }
+
+    #[test]
+    fn threads_lease_worker() {
+        let Some(home) = std::env::var_os("HISYOCODE_TEST_THREADS_LEASE_HOME") else { return };
+        let worker = std::env::var("HISYOCODE_TEST_THREADS_LEASE_WORKER").unwrap();
+        let home = Path::new(&home);
+        let lease = File::options().read(true).write(true).open(threads_path(home).with_extension("lease")).unwrap();
+        assert!(matches!(lease.try_lock(), Err(std::fs::TryLockError::WouldBlock)));
+        println!("threads lease worker ready");
+        for index in 0..12 {
+            let key = ThreadKey(format!("codex/{worker}-{index}"));
+            MetaStore::update_pin(home, key, ThreadPin::Pin, index).unwrap();
+        }
+    }
+
+    #[test]
+    fn threads_lease_preserves_parallel_process_updates() {
+        use std::io::{BufRead, BufReader};
+        use std::process::{Command, Stdio};
+
+        let home = tempfile::tempdir().unwrap();
+        let lease = write_lease(home.path()).unwrap();
+        let executable = std::env::current_exe().unwrap();
+        let mut workers: Vec<_> = (0..2).map(|worker| {
+            Command::new(&executable)
+                .args(["--exact", "threads::tests::threads_lease_worker", "--nocapture"])
+                .env("HISYOCODE_TEST_THREADS_LEASE_HOME", home.path())
+                .env("HISYOCODE_TEST_THREADS_LEASE_WORKER", worker.to_string())
+                .stdout(Stdio::piped())
+                .spawn().unwrap()
+        }).collect();
+        for worker in &mut workers {
+            let ready = BufReader::new(worker.stdout.as_mut().unwrap()).lines()
+                .any(|line| line.unwrap() == "threads lease worker ready");
+            assert!(ready);
+        }
+        assert!(MetaStore::load(home.path()).unwrap().threads.is_empty());
+        drop(lease);
+        for worker in &mut workers {
+            assert!(worker.wait().unwrap().success());
+        }
+        let saved = MetaStore::load(home.path()).unwrap();
+        assert_eq!(saved.threads.len(), 24);
+        let mut pins: Vec<_> = saved.threads.values().map(|meta| meta.pin.unwrap()).collect();
+        pins.sort_unstable();
+        assert_eq!(pins, (0..24).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn pin_written_by_host_blocks_automatic_archive_in_disk_transaction() {
+        let home = tempfile::tempdir().unwrap();
+        let key = ThreadKey("codex/h-pinned".into());
+        let other = ThreadKey("codex/h-other".into());
+        MetaStore::update_pin(home.path(), key.clone(), ThreadPin::Pin, 10).unwrap();
+        let archived = MetaStore::save_auto_placement(home.path(), &[auto_candidate(&key, None), auto_candidate(&other, None)], true, false, 11).unwrap();
+        assert_eq!(archived, [other.clone()]);
+        let saved = MetaStore::load(home.path()).unwrap();
+        assert_eq!(saved.threads[&key].placement, Placement::Active);
+        assert_eq!(saved.threads[&key].pin, Some(0));
+        assert!(is_archived(saved.threads.get(&other)));
+    }
+
+    #[test]
+    fn auto_placement_rechecks_latest_exclusions_under_the_lease() {
+        let home = tempfile::tempdir().unwrap();
+        let session = bare(AgentKind::Codex, "new-exclusion");
+        let key = ThreadKey::of(&session);
+        let mut store = MetaStore::default();
+        let candidate = AutoPlacementCandidate::new(key.clone(), &session, &store);
+        store.set_auto_settle(key.clone(), AutoSettle::Never, 11);
+        store.save(home.path()).unwrap();
+        assert!(MetaStore::save_auto_placement(home.path(), std::slice::from_ref(&candidate), false, false, 10)
+            .unwrap().is_empty());
+        store.set_auto_settle(key.clone(), AutoSettle::Follow, 12);
+        store.snooze(key.clone(), 20, 12);
+        store.save(home.path()).unwrap();
+        assert!(MetaStore::save_auto_placement(home.path(), std::slice::from_ref(&candidate), false, false, 10)
+            .unwrap().is_empty());
+        store.wake(key.clone(), 13);
+        store.settle(key.clone(), 13);
+        store.unsettle(key.clone(), 14);
+        store.save(home.path()).unwrap();
+        assert!(MetaStore::save_auto_placement(home.path(), &[candidate], false, false, 10)
+            .unwrap().is_empty());
+        assert_eq!(MetaStore::load(home.path()).unwrap(), store);
+    }
+
+    fn placement_pr(number: u64, state: crate::prlink::PrState) -> crate::prlink::PrLink {
+        crate::prlink::PrLink {
+            kind: crate::prlink::LinkKind::Pr, state, number,
+            url: format!("https://example.org/pull/{number}"), title: None,
+        }
+    }
+
+    #[test]
+    fn linking_open_pr_does_not_restart_archive_after_manual_restore() {
+        let home = tempfile::tempdir().unwrap();
+        let mut session = bare(AgentKind::Codex, "archive-restore");
+        session.updated_at = Some(1);
+        let key = ThreadKey::of(&session);
+        let mut store = MetaStore::default();
+        let policy = AutoArchivePolicy { enabled: true, idle_hours: 24 };
+        let now = DAY + 1;
+        assert_eq!(due_for_archive(std::slice::from_ref(&session), &store, policy, now), [key.clone()]);
+        store.archive(key.clone(), now);
+        store.unarchive(key.clone(), now + 1);
+        store.save(home.path()).unwrap();
+
+        let undo = store.link(key.clone(), placement_pr(1, crate::prlink::PrState::Open), now + 2);
+        MetaStore::save_edits(home.path(), &[(undo, store.threads.get(&key).cloned())], false).unwrap();
+        let saved = MetaStore::load(home.path()).unwrap();
+        assert_eq!(saved.threads[&key].kept_at, Some(now + 1));
+        assert!(due_for_archive(std::slice::from_ref(&session), &saved, policy, now + 2).is_empty());
+        assert_eq!(due_for_archive(&[session], &saved, policy, now + DAY + 1), [key]);
+    }
+
+    #[test]
+    fn open_pr_can_auto_settle_on_merge_after_idle_settle_and_manual_restore() {
+        use crate::prlink::PrState;
+
+        let home = tempfile::tempdir().unwrap();
+        let mut session = bare(AgentKind::Codex, "idle-restore");
+        session.updated_at = Some(1);
+        let key = ThreadKey::of(&session);
+        let mut store = MetaStore::default();
+        let policy = AutoSettlePolicy::default();
+        let now = 7 * DAY + 1;
+        store.link(key.clone(), placement_pr(1, PrState::Open), 2);
+        assert_eq!(due_for_settle(std::slice::from_ref(&session), &store, policy, now), [key.clone()]);
+        let candidate = AutoPlacementCandidate::for_settle(key.clone(), &session, &store, policy, now);
+        assert_eq!(store.apply_auto_placement(&[candidate], false, false, now), [key.clone()]);
+        store.unsettle(key.clone(), now + 1);
+        assert!(!store.threads[&key].merged_pr_handled);
+        store.save(home.path()).unwrap();
+        assert!(due_for_settle(std::slice::from_ref(&session), &store, policy, now + 1).is_empty());
+
+        let undo = store.link(key.clone(), placement_pr(1, PrState::Merged), now + 2);
+        MetaStore::save_edits(home.path(), &[(undo, store.threads.get(&key).cloned())], false).unwrap();
+        let mut saved = MetaStore::load(home.path()).unwrap();
+        assert_eq!(saved.threads[&key].kept_at, Some(now + 1));
+        assert_eq!(due_for_settle(std::slice::from_ref(&session), &saved, policy, now + 2), [key.clone()]);
+        let candidate = AutoPlacementCandidate::for_settle(key.clone(), &session, &saved, policy, now + 2);
+        assert_eq!(saved.apply_auto_placement(&[candidate], false, false, now + 2), [key]);
+    }
+
+    #[test]
+    fn auto_settle_rechecks_merged_pr_on_disk_before_clearing_pin() {
+        use crate::prlink::PrState;
+
+        let home = tempfile::tempdir().unwrap();
+        let mut session = bare(AgentKind::Codex, "merge-race");
+        session.updated_at = Some(1);
+        let key = ThreadKey::of(&session);
+        let mut store = MetaStore::default();
+        let policy = AutoSettlePolicy::default();
+        store.pin(key.clone(), 1);
+        store.link(key.clone(), placement_pr(1, PrState::Merged), 2);
+        assert_eq!(due_for_settle(std::slice::from_ref(&session), &store, policy, 2), [key.clone()]);
+        let candidate = AutoPlacementCandidate::for_settle(key.clone(), &session, &store, policy, 2);
+
+        store.link(key.clone(), placement_pr(2, PrState::Open), 3);
+        store.save(home.path()).unwrap();
+        assert!(MetaStore::save_auto_placement(home.path(), &[candidate], false, false, 4).unwrap().is_empty());
+        let saved = MetaStore::load(home.path()).unwrap();
+        assert_eq!(saved.threads[&key].placement, Placement::Active);
+        assert_eq!(saved.threads[&key].pin, Some(0));
+    }
+
+    #[test]
+    fn a_new_pr_reenables_auto_settle_after_manual_restore() {
+        use crate::prlink::{LinkKind, PrLink, PrState};
+
+        let home = tempfile::tempdir().unwrap();
+        let mut session = bare(AgentKind::Codex, "next-pr");
+        session.updated_at = Some(1);
+        let key = ThreadKey::of(&session);
+        let mut store = MetaStore::default();
+        let mut previous = PrLink {
+            kind: LinkKind::Pr, state: PrState::Merged, number: 1,
+            url: "https://example.org/pull/1".into(), title: None,
+        };
+        let policy = AutoSettlePolicy { enabled: true, idle_days: 7 };
+        store.link(key.clone(), previous.clone(), 2);
+        store.settle(key.clone(), 3);
+        store.unsettle(key.clone(), 4);
+        previous.title = Some("タイトル更新".into());
+        store.link(key.clone(), previous, 5);
+        assert_eq!(store.threads[&key].kept_at, Some(4));
+        assert!(due_for_settle(std::slice::from_ref(&session), &store, policy, 5).is_empty());
+
+        store.save(home.path()).unwrap();
+        let mut next = PrLink {
+            kind: LinkKind::Pr, state: PrState::Open, number: 2,
+            url: "https://example.org/pull/2".into(), title: None,
+        };
+        let undo = store.link(key.clone(), next.clone(), 6);
+        assert_eq!(store.threads[&key].kept_at, Some(4));
+        assert!(!store.threads[&key].merged_pr_handled);
+        assert!(due_for_settle(std::slice::from_ref(&session), &store, policy, 6).is_empty());
+        MetaStore::save_edits(home.path(), &[(undo, store.threads.get(&key).cloned())], false).unwrap();
+        let mut saved = MetaStore::load(home.path()).unwrap();
+        next.state = PrState::Merged;
+        saved.link(key.clone(), next, 7);
+        assert_eq!(due_for_settle(&[session], &saved, policy, 7), [key]);
+    }
+
+    #[test]
+    fn sidebar_pin_uses_effective_placement() {
+        let mut session = bare(AgentKind::Codex, "pin-placement");
+        let key = ThreadKey::of(&session);
+        let mut store = MetaStore::default();
+        let reads = Default::default();
+        for (placement, expected) in [
+            (Placement::Active, Some(3)),
+            (Placement::Snoozed { until: 11 }, None),
+            (Placement::Snoozed { until: 10 }, Some(3)),
+            (Placement::Archived { at: 9 }, None),
+            (Placement::Settled { at: 9 }, None),
+        ] {
+            store.threads.insert(key.clone(), ThreadMeta { pin: Some(3), placement, ..Default::default() });
+            assert_eq!(ThreadSidebarState::new(key.clone(), &store, &reads, Some(&session), 10).pin, expected);
+        }
+        session.updated_at = Some(10);
+        assert_eq!(ThreadSidebarState::new(key, &store, &reads, Some(&session), 10).pin, Some(3));
+    }
+
+    #[test]
+    fn closed_pr_policy_respects_all_links_placement_and_opt_out() {
+        use crate::prlink::{LinkKind, PrLink, PrState};
+        use crate::ui_prefs::ClosedPrAction::{Archive, Keep, Settle};
+        let now = 30 * DAY;
+        let mut store = MetaStore::default();
+        let sessions: Vec<_> = ["closed", "mixed", "open", "merged", "never", "archived", "deleted", "done", "issue"]
+            .into_iter().map(|id| {
+                let mut session = bare(AgentKind::Codex, id);
+                session.updated_at = Some(now);
+                session
+            }).collect();
+        let keys: Vec<_> = sessions.iter().map(ThreadKey::of).collect();
+        let mut link = |index: usize, number: u64, kind, state| {
+            store.link(keys[index].clone(), PrLink { kind, number, url: format!("https://example.org/{number}"), title: None, state }, now);
+        };
+        for index in [0, 1, 2, 4, 5, 6, 7] {
+            link(index, 1, LinkKind::Pr, PrState::Closed);
+        }
+        link(1, 2, LinkKind::Pr, PrState::Merged);
+        link(2, 2, LinkKind::Pr, PrState::Open);
+        link(3, 1, LinkKind::Pr, PrState::Merged);
+        link(8, 1, LinkKind::Issue, PrState::Closed);
+        store.set_auto_settle(keys[4].clone(), AutoSettle::Never, now);
+        store.archive(keys[5].clone(), now);
+        store.delete(keys[6].clone(), now);
+        store.settle(keys[7].clone(), now);
+
+        assert!(due_for_closed_pr(&sessions, &store, Keep, now).is_empty());
+        assert_eq!(due_for_closed_pr(&sessions, &store, Settle, now), [keys[0].clone(), keys[1].clone()]);
+        assert_eq!(due_for_closed_pr(&sessions, &store, Archive, now), [keys[0].clone(), keys[1].clone(), keys[7].clone()]);
+        assert_eq!(due_for_settle(&sessions, &store, AutoSettlePolicy::default(), now), [keys[3].clone()]);
+    }
+
+    #[test]
+    fn relative_pin_move_uses_saved_pins_and_keeps_other_fields() {
+        let home = tempfile::tempdir().unwrap();
+        let a = ThreadKey("codex/a".into());
+        let b = ThreadKey("codex/b".into());
+        let mut disk = MetaStore::default();
+        disk.set_pins(&[a.clone(), b.clone()], 1);
+        disk.set_title(b.clone(), "更新されたタイトル", 2);
+        disk.snooze(b.clone(), 100, 2);
+        disk.save(home.path()).unwrap();
+        let before_a = ThreadPin::Relative { target: a.clone(), after: false };
+        MetaStore::update_pin(home.path(), b.clone(), before_a.clone(), 3).unwrap();
+        let saved = MetaStore::load(home.path()).unwrap();
+        assert_eq!(saved.threads[&b].pin, Some(0));
+        assert_eq!(saved.threads[&b].title, disk.threads[&b].title);
+        assert_eq!(saved.threads[&b].placement, disk.threads[&b].placement);
+        MetaStore::update_pin(home.path(), b.clone(), ThreadPin::Unpin, 4).unwrap();
+        let unpinned = MetaStore::load(home.path()).unwrap();
+        MetaStore::update_pin(home.path(), b, before_a, 5).unwrap();
+        assert_eq!(MetaStore::load(home.path()).unwrap().threads, unpinned.threads);
+    }
+
+    #[test]
+    fn pin_sync_preserves_other_edits_and_removes_unpinned_entries() {
+        let home = tempfile::tempdir().unwrap();
+        let key = ThreadKey("codex/thread".into());
+        let second = ThreadKey("codex/second".into());
+        let mut desktop = MetaStore::default();
+        let undo = desktop.set_title(key.clone(), "会話", 2);
+        MetaStore::update_pin(home.path(), key.clone(), ThreadPin::Pin, 1).unwrap();
+        MetaStore::update_pin(home.path(), second.clone(), ThreadPin::Pin, 2).unwrap();
+        MetaStore::save_edits(home.path(), &[(undo, desktop.threads.get(&key).cloned())], false).unwrap();
+        assert!(desktop.absorb_disk(MetaStore::load(home.path()).unwrap()));
+        assert_eq!(desktop.threads[&key].pin, Some(0));
+        assert_eq!(desktop.threads[&key].title.as_deref(), Some("会話"));
+        MetaStore::update_pin(home.path(), second.clone(), ThreadPin::Unpin, 3).unwrap();
+        desktop.save_merged_without_pins(home.path()).unwrap();
+        assert!(desktop.absorb_disk(MetaStore::load(home.path()).unwrap()));
+        assert!(!desktop.threads.contains_key(&second));
+    }
+
     #[test]
     fn merged_pr_is_due_even_if_still_fresh() {
         let now = 30 * DAY;
@@ -1770,11 +2532,12 @@ mod tests {
         assert_eq!(loaded.threads[&key].changed_at, 7);
         let raw = fs::read_to_string(threads_path(base)).unwrap();
         assert!(!raw.contains("gone"));
-        let names: Vec<_> = fs::read_dir(base.join(".hisyocode"))
+        let mut names: Vec<_> = fs::read_dir(base.join(".hisyocode"))
             .unwrap()
             .map(|entry| entry.unwrap().file_name())
             .collect();
-        assert_eq!(names, vec![std::ffi::OsString::from("threads.json")]);
+        names.sort_unstable();
+        assert_eq!(names, ["threads.json", "threads.lease"].map(std::ffi::OsString::from));
 
         #[cfg(unix)]
         {

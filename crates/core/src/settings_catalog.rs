@@ -128,6 +128,7 @@ impl Page {
                         Row("titles.setInstructions", "タイトルの付け方", ""),
                         Row("features.toggleWorking", "作業内容を一覧に出す", ""),
                         Row("features.toggleAutoPrLink", "PR を自動でひも付ける", ""),
+                        Row("closed-pr-action", "PR が閉じたとき", ""),
                         Row("features.toggleAutoSettle", "応答が終わったら「完了」へ移す", ""),
                     ],
                 ),

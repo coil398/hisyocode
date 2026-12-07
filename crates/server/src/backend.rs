@@ -18,6 +18,25 @@ pub trait Backend: Send {
         Ok(())
     }
 
+    fn save_thread_edits(&mut self, _before: &MetaStore, after: &MetaStore) -> Result<(), &'static str> {
+        self.save_threads(after)
+    }
+
+    fn edit_threads<T>(&mut self, edit: impl FnOnce(&mut MetaStore) -> (T, bool)) -> Result<T, &'static str> {
+        let mut store = self.load_threads()?;
+        let (result, changed) = edit(&mut store);
+        if changed {
+            self.save_threads(&store)?;
+        }
+        Ok(result)
+    }
+
+    fn update_thread_pin(&mut self, key: hisyocode_core::threads::ThreadKey, change: hisyocode_core::threads::ThreadPin) -> Result<(), &'static str> {
+        let mut store = self.load_threads()?;
+        store.change_pin(key, change, self.now_ms());
+        self.save_threads(&store)
+    }
+
     fn now_ms(&self) -> u64 {
         0
     }
@@ -291,6 +310,29 @@ impl Backend for CoreBackend {
 
     fn save_threads(&mut self, store: &MetaStore) -> Result<(), &'static str> {
         store.save(&hisyocode_core::sys::home_dir())
+    }
+
+    fn save_thread_edits(&mut self, before: &MetaStore, after: &MetaStore) -> Result<(), &'static str> {
+        let mut edits: Vec<_> = after.threads.iter().filter_map(|(key, next)| {
+            let previous = before.threads.get(key);
+            (previous != Some(next)).then(|| (
+                hisyocode_core::threads::Undo { key: key.clone(), previous: previous.cloned() },
+                Some(next.clone()),
+            ))
+        }).collect();
+        edits.extend(before.threads.iter().filter(|(key, _)| !after.threads.contains_key(key)).map(|(key, previous)| (
+            hisyocode_core::threads::Undo { key: key.clone(), previous: Some(previous.clone()) },
+            None,
+        )));
+        MetaStore::save_edits(&hisyocode_core::sys::home_dir(), &edits, false)
+    }
+
+    fn edit_threads<T>(&mut self, edit: impl FnOnce(&mut MetaStore) -> (T, bool)) -> Result<T, &'static str> {
+        MetaStore::edit_saved(&hisyocode_core::sys::home_dir(), edit)
+    }
+
+    fn update_thread_pin(&mut self, key: hisyocode_core::threads::ThreadKey, change: hisyocode_core::threads::ThreadPin) -> Result<(), &'static str> {
+        MetaStore::update_pin(&hisyocode_core::sys::home_dir(), key, change, self.now_ms())
     }
 
     fn now_ms(&self) -> u64 {

@@ -97,6 +97,7 @@ impl WebRead {
 pub(super) struct Unread {
     threads: ThreadReads,
     saved_threads: ThreadReads,
+    remote_activity: ThreadReads,
     phone_revision: u64,
     unread_threads: BTreeSet<ThreadKey>,
     web: BTreeMap<String, WebRead>,
@@ -129,6 +130,7 @@ impl Unread {
             .map(|(key, _)| key.clone()).collect();
         Self {
             saved_threads: threads.clone(),
+            remote_activity: ThreadReads::default(),
             phone_revision: ThreadReads::phone_revision(),
             threads,
             unread_threads,
@@ -158,6 +160,13 @@ impl Unread {
         &self.unread_threads
     }
 
+    pub(super) fn apply_synced_read(&mut self, key: ThreadKey, saved: hisyocode_core::ui_prefs::ThreadRead) {
+        let before = self.thread(&key);
+        self.update_index(&key, before, saved.unread());
+        self.saved_threads.0.insert(key.clone(), saved.clone());
+        self.threads.0.insert(key, saved);
+    }
+
     fn update_index(&mut self, key: &ThreadKey, before: bool, after: bool) {
         if before != after {
             if after {
@@ -174,22 +183,30 @@ impl Unread {
     fn observe(
         &mut self, key: ThreadKey, activity: Option<Activity>, initial: bool, visible: bool,
     ) -> Option<Kind> {
-        let marker = activity.map(Activity::marker);
         let is_new = !self.threads.0.contains_key(&key);
         let read = self.threads.0.entry(key.clone()).or_default();
-        if !is_new && marker <= read.observed {
-            return None;
-        }
-
         let before = read.unread();
-        read.observed = marker;
-        if visible || (is_new && (initial || marker.is_none_or(|(at, _)| at <= self.started_at))) {
-            read.mark(false);
-        }
+        let became_unread = observe_read(read, activity, is_new, initial, visible, self.started_at)?;
         let after = read.unread();
         self.dirty = true;
         self.update_index(&key, before, after);
-        activity.filter(|_| !before && after).map(|activity| activity.kind)
+        became_unread
+    }
+
+    fn observe_remote(
+        &mut self, key: ThreadKey, activity: Option<Activity>, host_read: Option<&hisyocode_core::ui_prefs::ThreadRead>,
+        initial: bool, visible: bool,
+    ) -> (bool, Option<hisyocode_core::ui_prefs::Marker>, Option<Kind>) {
+        let is_new = !self.remote_activity.0.contains_key(&key);
+        let read = self.remote_activity.0.entry(key).or_default();
+        if let Some(host) = host_read.filter(|host| !host.unread() || host.observed > read.observed) {
+            if host.seen_marker() >= read.observed {
+                read.mark(false);
+            }
+        }
+        let previous = read.observed;
+        let kind = observe_read(read, activity, is_new, initial, visible, self.started_at).flatten();
+        (is_new, previous, kind)
     }
 
     fn mark(&mut self, key: &ThreadKey, unread: bool) {
@@ -243,6 +260,27 @@ impl Unread {
     }
 }
 
+// Outer None means no new activity. The inner value marks an unread transition.
+fn observe_read(
+    read: &mut hisyocode_core::ui_prefs::ThreadRead,
+    activity: Option<Activity>,
+    is_new: bool,
+    initial: bool,
+    visible: bool,
+    started_at: u64,
+) -> Option<Option<Kind>> {
+    let marker = activity.map(Activity::marker);
+    if !is_new && marker <= read.observed {
+        return None;
+    }
+    let before = read.unread();
+    read.observed = marker;
+    if visible || (is_new && (initial || marker.is_none_or(|(at, _)| at <= started_at))) {
+        read.mark(false);
+    }
+    Some(activity.filter(|_| !before && read.unread()).map(|activity| activity.kind))
+}
+
 #[cfg(test)]
 fn post_notices(enabled: bool, sink: &mut dyn Sink, notices: impl IntoIterator<Item = (Kind, String)>) {
     for (kind, title) in notices {
@@ -274,12 +312,9 @@ impl RootView {
                     for key in marks {
                         let Some(saved) = reads.0.remove(&key) else { continue };
                         if self.unread.threads.0.get(&key) == self.unread.saved_threads.0.get(&key)
-                            && self.unread.threads.0.get(&key).is_some_and(|local| local.observed == saved.observed)
+                            && self.unread.threads.0.get(&key).is_none_or(|local| local.observed <= saved.observed)
                         {
-                            let before = self.unread.thread(&key);
-                            self.unread.update_index(&key, before, saved.unread());
-                            self.unread.saved_threads.0.insert(key.clone(), saved.clone());
-                            self.unread.threads.0.insert(key, saved);
+                            self.unread.apply_synced_read(key, saved);
                         }
                     }
                 }
@@ -291,7 +326,7 @@ impl RootView {
             return;
         }
         match &visible {
-            Some(Visible::Thread(key)) => self.unread.mark(key, false),
+            Some(Visible::Thread(key)) => self.set_thread_read_state(key, false),
             Some(Visible::Web(id)) => self.unread.clear_web(id),
             None => {}
         }
@@ -310,7 +345,7 @@ impl RootView {
             || self.group_muted(key)
     }
 
-    pub(super) fn observe_thread_activity(
+    pub(crate) fn observe_thread_activity(
         &mut self,
         changes: impl IntoIterator<Item = (ThreadKey, Option<Activity>, String)>,
         initial: bool,
@@ -331,9 +366,15 @@ impl RootView {
             };
             let key = anchor;
             let seen = visible.as_ref() == Some(&key);
-            let previous = self.unread.threads.0.get(&key).and_then(|read| read.observed);
-            let is_new = !self.unread.threads.0.contains_key(&key);
-            let kind = self.unread.observe(key.clone(), activity, initial, seen);
+            let local = self.unread.threads.0.get(&key);
+            let mut previous = local.and_then(|read| read.observed);
+            let mut is_new = local.is_none();
+            let mut kind = self.unread.observe(key.clone(), activity, initial, seen);
+            if key.0.starts_with('@') {
+                // Host sidebar snapshots can arrive before or after the client catches up to the events.
+                let host_read = self.remote_sidebar_state(&key).map(|state| state.read.clone());
+                (is_new, previous, kind) = self.unread.observe_remote(key.clone(), activity, host_read.as_ref(), initial, seen);
+            }
             if let Some(kind) = notification_kind(&self.fill.prefs.notify, activity, previous, self.unread.started_at, is_new, initial, seen, kind) {
                 if !self.thread_muted(&key) {
                     notices.push((kind, title, Visible::Thread(key)));
@@ -408,18 +449,75 @@ impl RootView {
         cx.notify();
     }
 
-    pub(super) fn mark_thread_unread(&mut self, key: &ThreadKey, unread: bool) {
+    pub(crate) fn thread_unread(&self, key: &ThreadKey) -> bool {
+        self.unread.thread(key)
+    }
+
+    pub(crate) fn sync_remote_sidebar_reads(&mut self, id: &str) {
+        let visible = self.visible_unread_item();
+        let Some(panel) = self.remotes.iter_mut().find(|panel| panel.remote.id == id) else { return };
+        let mut acknowledge = None;
+        for info in crate::remote::sidebar_threads(&panel.panel.threads) {
+            let Some(state) = &info.sidebar else { continue };
+            if panel.has_pending_sidebar_read(state) {
+                continue;
+            }
+            let key = panel.key(&info.thread_id);
+            let observed = state.read.observed;
+            if self.unread.threads.0.get(&key).is_some_and(|local| local.observed > observed) {
+                continue;
+            }
+            if let Some(read) = self.unread.remote_activity.0.get_mut(&key) {
+                if !state.unread && state.read.seen_marker() >= read.observed {
+                    read.mark(false);
+                }
+            }
+            if visible.as_ref() == Some(&Visible::Thread(key.clone()))
+                && state.unread && state.read.seen_marker() < observed
+            {
+                acknowledge = Some((info.thread_id.clone(), observed));
+                let mut read = state.read.clone();
+                read.mark(false);
+                self.unread.apply_synced_read(key, read);
+                continue;
+            }
+            self.unread.apply_synced_read(key, state.read.clone());
+        }
+        if let Some((thread, observed)) = acknowledge {
+            panel.queue_sidebar_change(thread, crate::remote::SidebarChange::Read { unread: false, observed });
+        }
+    }
+
+    pub(crate) fn mark_thread_unread(&mut self, key: &ThreadKey, unread: bool) {
         let anchor = self.provider_switch.store.resolve_anchor(key);
-        self.unread.mark(&anchor, unread);
+        self.set_thread_read_state(&anchor, unread);
         self.save_unread();
     }
 
     pub(super) fn mark_all_read(&mut self, keys: &[ThreadKey]) {
         for key in keys {
             let anchor = self.provider_switch.store.resolve_anchor(key);
-            self.unread.mark(&anchor, false);
+            self.set_thread_read_state(&anchor, false);
         }
         self.save_unread();
+    }
+
+    fn set_thread_read_state(&mut self, key: &ThreadKey, unread: bool) {
+        self.unread.mark(key, unread);
+        if let Some(read) = self.unread.remote_activity.0.get_mut(key) {
+            read.mark(unread);
+        }
+        let Some((peer, thread)) = key.0.strip_prefix('@').and_then(|key| key.rsplit_once(':')) else { return };
+        let thread = hisyocode_core::agent::ThreadId(thread.to_owned());
+        let Some(panel) = self.remotes.iter_mut().find(|panel| panel.remote.id == peer) else { return };
+        let Some(state) = panel.sidebar_state(&thread) else { return };
+        let observed = state.read.observed;
+        let reverses_last = panel.last_sidebar_read(&thread).is_some_and(|(value, previous)| {
+            previous == observed && value != unread
+        });
+        if state.unread != unread || reverses_last {
+            panel.queue_sidebar_change(thread, crate::remote::SidebarChange::Read { unread, observed });
+        }
     }
 
     fn save_unread(&mut self) {
@@ -523,6 +621,21 @@ fn set_dock_badge(count: u64) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn unread_remote_host_acknowledgement_rearms_notification_for_next_activity() {
+        let key = ThreadKey("@pc:thread".into());
+        let mut unread = Unread::new(ThreadReads::default(), 0);
+        let a = Activity { at: 10, seq: 1, kind: Kind::Completed };
+        let b = Activity { at: 11, seq: 2, kind: Kind::Approval };
+        assert_eq!(unread.observe_remote(key.clone(), Some(a), None, false, false).2, Some(Kind::Completed));
+        let mut host = hisyocode_core::ui_prefs::ThreadRead::default();
+        host.observed = Some(a.marker());
+        host.mark(false);
+        host.observed = Some(b.marker());
+        assert!(host.unread());
+        assert_eq!(unread.observe_remote(key, Some(b), Some(&host), false, false).2, Some(Kind::Approval));
+    }
+
     use super::*;
     use hisyocode_core::agent::{AgentEvent, ThreadEvent, ThreadId, TurnOutcome};
     use hisyocode_core::session::TurnStatus;

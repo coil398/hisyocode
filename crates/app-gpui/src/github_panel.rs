@@ -1411,17 +1411,18 @@ impl RootView {
     fn thread_links(&self) -> Vec<hisyocode_core::prlink::PrLink> {
         self.list
             .selected_session()
-            .and_then(|session| self.sidebar.store.threads.get(&hisyocode_core::threads::ThreadKey::of(session)))
+            .and_then(|session| self.sidebar.store.threads.get(&self.thread_anchor(&hisyocode_core::threads::ThreadKey::of(session))))
             .map(|meta| meta.links.clone())
             .unwrap_or_default()
     }
 
     fn toggle_thread_link(&mut self, link: hisyocode_core::prlink::PrLink, cx: &mut Context<Self>) {
-        let Some(key) = self.list.selected_session().map(hisyocode_core::threads::ThreadKey::of) else { return };
+        let Some(key) = self.list.selected_session().map(hisyocode_core::threads::ThreadKey::of).map(|key| self.thread_anchor(&key)) else { return };
         if self.thread_links().iter().any(|item| item.url == link.url) {
             self.sidebar.unlink_item(key, &link.url);
         } else {
             self.sidebar.link_item(key, link);
+            self.apply_closed_pr_action();
         }
         cx.notify();
     }

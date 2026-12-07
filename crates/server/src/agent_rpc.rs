@@ -1349,6 +1349,40 @@ mod tests {
     }
 
     #[test]
+    fn threads_pin_saves_managed_native_id_under_host_key() {
+        let _isolated = crate::backend::IsolatedHome::new();
+        let home = hisyocode_core::sys::home_dir();
+        let native = "managed-native";
+        let (mut rpc, thread) = remote_panel_thread("codex", &home, native);
+        rpc.backend_mut().phone_home = Some(home);
+        let session = crate::backend::fixture_session(native, "Managed", hisyocode_core::session::AgentKind::Codex);
+        rpc.backend_mut().insert_session(session);
+        let host_key = format!("codex/{thread}");
+
+        let sections = rpc.call(request("list", "threads.list", json!({}))).body.unwrap();
+        assert_eq!(sections["sections"]["active"][0]["key"], host_key);
+        assert_eq!(sections["sections"]["active"][0]["id"], native);
+        let pin = rpc.call(request("pin", "threads.pin", json!({"key": "codex/managed-native"})));
+        assert_eq!(pin.error, None);
+        assert_eq!(pin.body.unwrap()["undo"]["key"], host_key);
+        let stored = rpc.backend().threads();
+        assert_eq!(stored.threads.len(), 1);
+        assert_eq!(stored.threads[&hisyocode_core::threads::ThreadKey(host_key.clone())].pin, Some(0));
+
+        let sections = rpc.call(request("list", "threads.list", json!({}))).body.unwrap();
+        assert_eq!(sections["sections"]["pinned"][0]["key"], host_key);
+        assert_eq!(sections["sections"]["pinned"][0]["pin"], 0);
+        let agents = rpc.call(request("agents", "agent.list", json!({}))).body.unwrap();
+        assert_eq!(agents[0]["sidebar"]["key"], host_key);
+        assert_eq!(agents[0]["sidebar"]["pin"], 0);
+
+        let unpin = rpc.call(request("unpin", "threads.unpin", json!({"key": host_key})));
+        assert_eq!(unpin.error, None);
+        let sections = rpc.call(request("list", "threads.list", json!({}))).body.unwrap();
+        assert_eq!(sections["sections"]["pinned"], json!([]));
+    }
+
+    #[test]
     fn remote_folders_browse_the_host_tree() {
         let root = std::env::temp_dir().join(format!("hisyocode-folders-{}", uuid::Uuid::new_v4()));
         let project = root.join("project");

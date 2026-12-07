@@ -188,14 +188,24 @@ impl RootView {
         let Some(parent) = self.child_parent_key() else {
             return Vec::new();
         };
-        let mut children = self.same_pc_children(parent.clone(), self.selected_remote());
+        let mut children = self.children_of(parent, self.selected_remote());
+        children.sort_by_key(|child| (!child.needs_review(), !child.running(), Reverse(child.updated_at)));
+        children
+    }
+
+    fn children_of<'a>(
+        &'a self,
+        parent: ThreadKey,
+        remote: Option<(&'a crate::remote::RemotePanel, &ThreadId)>,
+    ) -> Vec<Child<'a>> {
+        let mut children = self.same_pc_children(parent.clone(), remote);
         if !self.remote_delegations.is_empty() {
             let mut seen = BTreeSet::from([parent.clone()]);
             children.retain(|child| seen.insert(child.target.key.clone()));
             let mut by_parent = BTreeMap::<_, Vec<_>>::new();
             for link in &self.remote_delegations {
                 let parent_key = if link.parent_remote.is_none() {
-                    self.local_delegation_key(&link.parent_key, &link.parent_thread)
+                    self.thread_anchor(&self.local_delegation_key(&link.parent_key, &link.parent_thread))
                 } else {
                     link.parent_key.clone()
                 };
@@ -203,7 +213,7 @@ impl RootView {
                     by_parent.entry(parent_key).or_default().push(link);
                 }
             }
-            let mut pending = VecDeque::from([parent]);
+            let mut pending = VecDeque::from([self.thread_anchor(&parent)]);
             pending.extend(children.iter().map(|child| child.target.key.clone()));
             while let Some(parent) = pending.pop_front() {
                 for link in by_parent.remove(&parent).into_iter().flatten() {
@@ -234,7 +244,6 @@ impl RootView {
                 }
             }
         }
-        children.sort_by_key(|child| (!child.needs_review(), !child.running(), Reverse(child.updated_at)));
         children
     }
 
@@ -328,6 +337,20 @@ impl RootView {
             status, live_status, updated_at: session.and_then(|session| session.updated_at).unwrap_or(link.created_at),
             approvals,
         }
+    }
+
+    pub(super) fn has_working_children(&self, parent: &ThreadKey) -> bool {
+        let busy = |status| matches!(status,
+            RowStatus::Running | RowStatus::Attention(super::session_list::AttentionReason::Pending { .. }));
+        let listed_busy = |session: &Session| busy(super::session_list::row_status(session));
+        self.children_of(parent.clone(), None).iter().any(|child| {
+            let listed = self.list.index_of(&child.target.key).and_then(|index| self.list.sessions.get(index));
+            child.target.remote_id.as_ref().is_some_and(|id| self.remotes.iter()
+                .find(|panel| &panel.remote.id == id).is_some_and(|panel| !panel.connected()))
+                || listed.is_some_and(listed_busy) || child.session.is_some_and(listed_busy)
+                || busy(child.status) || !child.approvals.is_empty()
+                || matches!(child.live_status, Some(SessionStatus::Running | SessionStatus::WaitingApproval))
+        })
     }
 
     fn same_pc_children<'a>(
@@ -2220,6 +2243,46 @@ mod tests {
     }
 
     #[test]
+    fn archive_closed_pr_waits_for_a_delegated_child_on_another_pc() {
+        use hisyocode_core::agent::{ProviderId, delegate::RemoteDelegation};
+        use hisyocode_core::prlink::{LinkKind, PrLink, PrState};
+        let row = session("parent", "親", TurnStatus::Completed);
+        let key = ThreadKey::of(&row);
+        let mut root = RootView::with_sessions(vec![row]);
+        let (peer, ids, _) = fixture(FakeScript::new("remote-native"), &[None]);
+        root.set_remotes(vec![hisyocode_core::links::Remote {
+            id: "peer".into(), name: "Peer".into(), origin: "http://127.0.0.1:1".into(), token: "test".into(),
+        }]);
+        root.remotes[0].state = crate::remote::RemoteState::Unreachable {
+            backoff: hisyocode_core::reconnect::Backoff::default(), next_try_ms: 0,
+        };
+        root.remotes[0].panel.threads = peer.live.threads.clone();
+        root.fill.prefs.closed_pr_action = hisyocode_core::ui_prefs::ClosedPrAction::Settle;
+        root.sidebar.store.link(key.clone(), PrLink {
+            kind: LinkKind::Pr, state: PrState::Closed, number: 1, url: "https://example.org/pull/1".into(), title: None,
+        }, root.sidebar.now_ms);
+        root.remote_delegations.push(RemoteDelegation {
+            parent_key: key.clone(), parent_remote: None, parent_thread: ThreadId("parent".into()),
+            child_key: root.remotes[0].key(&ids[0]), child_remote: Some("peer".into()), child_thread: ids[0].clone(),
+            target_label: "Peer".into(), provider: ProviderId("fake".into()), model: None, cwd: std::env::temp_dir(),
+            branch: None, created_at: 0, delivered: true,
+        });
+
+        root.remotes[0].panel.threads[0].status = SessionStatus::Running;
+        root.apply_closed_pr_action();
+        assert_eq!(root.sidebar.store.threads[&key].placement, hisyocode_core::threads::Placement::Active);
+        root.remotes[0].state = crate::remote::RemoteState::Connected;
+        root.remotes[0].panel.threads[0].status = SessionStatus::WaitingApproval;
+        root.remotes[0].panel.threads[0].pending_approvals_count = 1;
+        root.apply_closed_pr_action();
+        assert_eq!(root.sidebar.store.threads[&key].placement, hisyocode_core::threads::Placement::Active);
+        root.remotes[0].panel.threads[0].status = SessionStatus::Idle;
+        root.remotes[0].panel.threads[0].pending_approvals_count = 0;
+        root.apply_closed_pr_action();
+        assert!(matches!(root.sidebar.store.threads[&key].placement, hisyocode_core::threads::Placement::Settled { .. }));
+    }
+
+    #[test]
     fn child_controls_follow_cross_pc_links_and_remote_grandchildren() {
         use hisyocode_core::agent::{ProviderId, delegate::RemoteDelegation};
         let (mut root, ids, _) = fixture(FakeScript::new("local-native"), &[None, None]);
@@ -2732,7 +2795,7 @@ mod tests {
         let remote = &mut root.remotes[0];
         let poll = remote.begin_poll(0, false).unwrap();
         let generation = poll.generation;
-        let snapshot = poll.fetch();
+        let snapshot = poll.fetch().snapshot;
         assert!(snapshot.is_ok(), "{:?}", snapshot.err());
         assert!(remote.finish_poll(generation, snapshot, 0, false));
         assert_eq!(
@@ -2800,11 +2863,11 @@ mod tests {
             assert_eq!(root.queue.list(&child)[0].text, "失敗する追記");
             assert!(!root.flush_remote_child_queue());
             let generation = stale.generation;
-            assert!(root.remotes[0].finish_poll(generation, stale.fetch(), 1_000, false));
+            assert!(root.remotes[0].finish_poll(generation, stale.fetch().snapshot, 1_000, false));
             assert!(!root.flush_remote_child_queue());
             let fresh = root.remotes[0].begin_poll(2_000, false).unwrap();
             let generation = fresh.generation;
-            assert!(root.remotes[0].finish_poll(generation, fresh.fetch(), 2_000, false));
+            assert!(root.remotes[0].finish_poll(generation, fresh.fetch().snapshot, 2_000, false));
             set_status(root, SessionStatus::Running);
             assert!(!root.flush_remote_child_queue());
             set_status(root, SessionStatus::Idle);

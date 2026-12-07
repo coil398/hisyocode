@@ -35,6 +35,7 @@ pub enum PendingOp {
     Delete { key: ThreadKey },
     Rename { key: ThreadKey, title: String },
     SetPins { keys: Vec<ThreadKey> },
+    MovePin { key: ThreadKey, target: ThreadKey, after: bool },
     SetOrders { keys: Vec<ThreadKey> },
 }
 
@@ -141,6 +142,12 @@ fn apply(store: &mut MetaStore, op: &PendingOp, now: Timestamp) -> Result<Undo, 
             return Ok(undos.into_iter().next().unwrap_or(Undo {
                 key: keys.first().cloned().unwrap_or_else(|| ThreadKey(String::new())),
                 previous: None,
+            }));
+        }
+        PendingOp::MovePin { key, target, after } => {
+            let change = crate::threads::ThreadPin::Relative { target: target.clone(), after: *after };
+            return Ok(store.change_pin(key.clone(), change, now).into_iter().next().unwrap_or_else(|| Undo {
+                key: key.clone(), previous: store.threads.get(key).cloned(),
             }));
         }
         PendingOp::SetOrders { keys } => {

@@ -76,6 +76,14 @@ impl RootView {
             other: Vec::new(),
         };
         if key.0.starts_with('@') {
+            if let Some(state) = self.remote_sidebar_state(key) {
+                if state.pin.is_some() {
+                    menu.primary.push(("thread.unpin", "ピン解除"));
+                    menu.other.extend([("thread.pinUp", "ピンを上へ"), ("thread.pinDown", "ピンを下へ")]);
+                } else {
+                    menu.primary.push(("thread.pin", "ピン留め"));
+                }
+            }
             menu.primary.push(("thread.delegate", "子スレッドに任せる"));
             menu.primary.push(("thread.transfer", "作業場所を移す"));
         }
@@ -336,8 +344,10 @@ impl RootView {
         match command {
             "thread.shareGuest" => return self.open_guest_share(key),
             "thread.retitle" => return self.request_thread_title(key),
-            "thread.pin" => return self.sidebar.pin(&self.list.sessions, key),
-            "thread.unpin" => return self.sidebar.unpin(&self.list.sessions, key),
+            "thread.pin" => return self.set_thread_pin(key, true),
+            "thread.unpin" => return self.set_thread_pin(key, false),
+            "thread.pinUp" => return self.move_thread_pin(key, -1),
+            "thread.pinDown" => return self.move_thread_pin(key, 1),
             "thread.archive" => return self.archive_keys(&self.menu_keys(key)),
             "thread.unarchive" => return self.sidebar.unarchive(&self.list.sessions, key),
             "thread.delete" => return self.delete_keys(&self.menu_keys(key)),

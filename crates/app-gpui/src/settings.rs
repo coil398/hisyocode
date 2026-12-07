@@ -2485,6 +2485,18 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                     .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| root.set_conversation_font(code, &family, cx)))
             })).into_any_element()
         }
+        "closed-pr-action" => {
+            use hisyocode_core::ui_prefs::ClosedPrAction;
+            let choices = ui::segment_control("settings-closed-pr-action", theme);
+            choices.row(ClosedPrAction::ALL.map(|value| {
+                choices.item(("closed-pr-action", value as u32), localize(value.label()), root.fill.prefs.closed_pr_action == value, true)
+                    .debug_selector(move || format!("closed-pr-action-{value:?}"))
+                    .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
+                        root.last_error = root.set_closed_pr_action(value).err();
+                        cx.notify();
+                    }))
+            })).into_any_element()
+        }
         "reduced-motion" => {
             use hisyocode_core::ui_prefs::ReducedMotion;
             let choices = crate::ui::segment_control("settings-reduced-motion", theme);
@@ -4887,6 +4899,36 @@ mod tests {
     }
 
     #[gpui::test]
+    fn settings_closed_pr_action_switches_persists_and_applies(cx: &mut gpui::TestAppContext) {
+        use hisyocode_core::ui_prefs::ClosedPrAction;
+        let home = tempfile::tempdir().unwrap();
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::new();
+            root.set_worktree_test_home(home.path());
+            root.fill.prefs.closed_pr_action = ClosedPrAction::Keep;
+            root.settings.open = true;
+            root.settings.select_page(Page::General);
+            root
+        });
+        cx.simulate_resize(gpui::size(px(1280.), px(1800.)));
+        let click = |cx: &mut gpui::VisualTestContext, selector| {
+            cx.update(|window, cx| window.draw(cx).clear());
+            let target = cx.debug_bounds(selector).unwrap().center();
+            cx.simulate_click(target, gpui::Modifiers::default());
+        };
+        click(cx, "closed-pr-action-Settle");
+        view.update(cx, |root, _| {
+            assert_eq!(root.fill.prefs.closed_pr_action, ClosedPrAction::Settle);
+            assert_eq!(hisyocode_core::ui_prefs::load(home.path()).closed_pr_action, ClosedPrAction::Settle);
+        });
+        click(cx, "closed-pr-action-Archive");
+        view.update(cx, |root, _| {
+            assert_eq!(root.fill.prefs.closed_pr_action, ClosedPrAction::Archive);
+            assert_eq!(hisyocode_core::ui_prefs::load(home.path()).closed_pr_action, ClosedPrAction::Archive);
+        });
+    }
+
+    #[gpui::test]
     fn settings_worktree_cleanup_controls_cycle_and_save(cx: &mut gpui::TestAppContext) {
         let home = tempfile::tempdir().unwrap();
         let (view, cx) = cx.add_window_view(|_, _| {
@@ -4952,6 +4994,7 @@ mod tests {
                     "titles.setInstructions",
                     "features.toggleWorking",
                     "features.toggleAutoPrLink",
+                    "closed-pr-action",
                     "features.toggleAutoSettle",
                     "git.toggleKeepDefaultFresh",
                     "git.toggleStripAiCoauthor",

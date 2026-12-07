@@ -92,9 +92,9 @@ pub fn hide_if_no_prompt(base: &Path, thread_id: &str) -> bool {
     let Ok(mut store) = crate::threads::MetaStore::load(base) else { return false };
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_millis() as u64);
-    store.delete(key.clone(), now);
+    let undo = store.delete(key.clone(), now);
     let meta = store.threads.get(&key).cloned();
-    if crate::threads::MetaStore::save_changes(base, &[(key, meta)]).is_err() {
+    if crate::threads::MetaStore::save_edits(base, &[(undo, meta)], false).is_err() {
         return false;
     }
     crate::dlog::kv("events.hide_empty", &[("thread", thread_id)]);
@@ -1758,7 +1758,7 @@ fn approval_label(request: &crate::agent::ApprovalRequest) -> String {
         .unwrap_or_else(|| request.id.clone())
 }
 
-fn agent_kind(runtime: &str) -> AgentKind {
+pub(crate) fn agent_kind(runtime: &str) -> AgentKind {
     match runtime.to_ascii_lowercase().as_str() {
         "codex" => AgentKind::Codex,
         "claude" => AgentKind::Claude,

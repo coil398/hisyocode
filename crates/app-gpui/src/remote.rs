@@ -22,6 +22,7 @@ use hisyocode_core::reconnect::Backoff;
 use hisyocode_core::session::Session;
 use hisyocode_core::terminal::ShellIo;
 use hisyocode_core::threads::ThreadKey;
+use hisyocode_core::ui_prefs::Marker;
 use hisyocode_core::usage_history::ThreadUsage;
 use hisyocode_core::transfer::{ApplyChangesReport, CreatedWorktree, WorkingTreeChanges, WorkingTreeSummary};
 use hisyocode_server::agent_rpc::{
@@ -125,20 +126,49 @@ fn connect(origin: &str, timeout: Duration) -> Result<(&str, Box<dyn ReadWrite>)
     Ok((authority, Box::new(rustls::StreamOwned::new(connection, stream))))
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum HttpResponseError {
+    Status(u16),
+    Other(String),
+}
+
+impl From<String> for HttpResponseError {
+    fn from(message: String) -> Self {
+        Self::Other(message)
+    }
+}
+
+impl From<&str> for HttpResponseError {
+    fn from(message: &str) -> Self {
+        Self::Other(message.into())
+    }
+}
+
+impl HttpResponseError {
+    fn message(self, status_error: &str) -> String {
+        match self {
+            Self::Status(status) => format!("{status_error}（HTTP {status}）"),
+            Self::Other(message) => message,
+        }
+    }
+}
+
 fn read_response(
     stream: &mut (impl Read + Write + ?Sized),
-    status_error: &str,
     response_limit: Option<u64>,
-) -> Result<Value, String> {
+) -> Result<Value, HttpResponseError> {
     let read_limit = response_limit.map_or(u64::MAX, |limit| limit + 1);
     stream.flush().map_err(|e| e.to_string())?;
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     reader.by_ref().take(read_limit).read_line(&mut line).map_err(|e| e.to_string())?;
-    if line.split_ascii_whitespace().nth(1) != Some("200")
-        || (response_limit.is_some() && !line.ends_with("\r\n"))
-    {
-        return Err(status_error.into());
+    let mut words = line.split_ascii_whitespace();
+    let status: u16 = words.next().filter(|version| version.starts_with("HTTP/"))
+        .and_then(|_| words.next()?.parse().ok())
+        .filter(|_| line.ends_with("\r\n"))
+        .ok_or("応答を読めません")?;
+    if status != 200 {
+        return Err(HttpResponseError::Status(status));
     }
     let mut length = None;
     let mut chunked = false;
@@ -198,12 +228,13 @@ fn read_response(
             return Err(RPC_RESPONSE_TOO_LARGE.into());
         }
     }
-    serde_json::from_slice(&body).map_err(|e| e.to_string())
+    Ok(serde_json::from_slice(&body).map_err(|e| e.to_string())?)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::AppContext;
     use hisyocode_core::agent::{
         AgentEvent, ApprovalKind, DeltaStream, RateLimitSnapshot, SessionStatus, TurnOutcome,
     };
@@ -349,7 +380,7 @@ mod tests {
         ];
         for response in responses {
             let mut stream = std::io::Cursor::new(response);
-            assert_eq!(read_response(&mut stream, "HTTP error", Some(MAX_RPC_RESPONSE)).unwrap_err(), RPC_RESPONSE_TOO_LARGE);
+            assert_eq!(read_response(&mut stream, Some(MAX_RPC_RESPONSE)).unwrap_err(), HttpResponseError::Other(RPC_RESPONSE_TOO_LARGE.into()));
         }
     }
 
@@ -359,14 +390,14 @@ mod tests {
         let mut bytes = format!("HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n\r\n{{}}").into_bytes();
         bytes.resize(bytes.len() + length as usize - 2, b' ');
         let mut response = std::io::Cursor::new(bytes);
-        assert_eq!(read_response(&mut response, "HTTP error", None).unwrap(), json!({}));
+        assert_eq!(read_response(&mut response, None).unwrap(), json!({}));
     }
 
     #[test]
     fn reads_chunked_proxy_response() {
         let bytes = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\n{\"ok\r\n7\r\n\":true}\r\n0\r\n\r\n";
         let mut response = std::io::Cursor::new(bytes.to_vec());
-        assert_eq!(read_response(&mut response, "接続に失敗", None).unwrap(), json!({"ok":true}));
+        assert_eq!(read_response(&mut response, None).unwrap(), json!({"ok":true}));
     }
 
     #[cfg(target_os = "linux")]
@@ -452,6 +483,354 @@ mod tests {
         drop(forwards);
     }
 
+    #[test]
+    fn remote_sidebar_keeps_one_row_for_a_switched_pin() {
+        let mut old = window("old", 0, false, Vec::new()).0;
+        let mut current = window("current", 0, false, Vec::new()).0;
+        let anchor = ThreadKey::of_agent(&old);
+        let mut meta = hisyocode_core::threads::MetaStore::default();
+        meta.pin(anchor.clone(), 1);
+        old.sidebar = Some(ThreadSidebarState::new(anchor.clone(), &meta, &Default::default(), None, 0));
+        current.sidebar = Some(ThreadSidebarState::new(anchor, &meta, &Default::default(), None, 0));
+        let other = window("other", 0, false, Vec::new()).0;
+        let rows = [old, other, current];
+        assert_eq!(sidebar_threads(&rows).map(|info| info.thread_id.0.as_str()).collect::<Vec<_>>(), ["other", "current"]);
+    }
+
+    #[gpui::test]
+    fn remote_pin_and_read_state_drives_sidebar_and_retries_disconnected_edits(cx: &mut gpui::TestAppContext) {
+        use std::io::{BufRead, BufReader};
+        use hisyocode_core::threads::MetaStore;
+        use hisyocode_core::ui_prefs::ThreadReads;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let remote = Remote { id: "pc".into(), name: "PC".into(),
+            origin: format!("http://{address}"), token: "test".into() };
+        let make_info = |id: &str, pin, unread| {
+            let mut info = window(id, 0, false, Vec::new()).0;
+            let key = ThreadKey::of_agent(&info);
+            let mut store = MetaStore::default();
+            let mut reads = ThreadReads::default();
+            let read = reads.0.entry(key.clone()).or_default();
+            read.observed = Some((30, 2));
+            read.mark(unread);
+            if let Some(pin) = pin {
+                store.threads.entry(key.clone()).or_default().pin = Some(pin);
+            }
+            info.sidebar = Some(ThreadSidebarState::new(key, &store, &reads, None, 0));
+            info
+        };
+        let first = ThreadKey("@pc:a".into());
+        let second = ThreadKey("@pc:b".into());
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = crate::root::RootView::with_sessions(Vec::new());
+            let mut panel = RemotePanel::new(remote);
+            panel.panel.threads = vec![make_info("a", Some(1), true), make_info("b", Some(0), false)];
+            panel.panel.locations = vec![Location::Native];
+            panel.state = RemoteState::Connected;
+            panel.next_version_ms = 100;
+            root.remotes.push(panel);
+            root.sync_remote_sidebar_reads("pc");
+            root
+        });
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        assert!(cx.debug_bounds("thread-unread-@pc:a").is_some());
+        view.update(cx, |root, _| {
+            assert_eq!(root.visible_sidebar_keys(), [second.clone(), first.clone()]);
+            root.move_thread_pin(&first, -1).unwrap();
+            root.set_thread_pin(&second, false).unwrap();
+            root.mark_thread_unread(&second, true);
+            root.select_key(&first);
+        });
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        let failed_poll = view.update(cx, |root, _| root.remotes[0].begin_poll(0, false).unwrap());
+        let generation = failed_poll.generation;
+        let mut failed = failed_poll.fetch();
+        assert!(failed.snapshot.is_err());
+        view.update(cx, |root, _| {
+            let panel = &mut root.remotes[0];
+            assert_eq!(failed.retry.len(), 4);
+            panel.queue_sidebar_change(ThreadId("missing".into()), SidebarChange::Pin(ThreadPin::Pin));
+            assert!(panel.restore_sidebar_changes(&mut failed).is_none());
+            assert!(panel.finish_poll(generation, failed.snapshot, 0, false));
+            assert!(!panel.connected());
+            // A stale sidebar cannot overwrite local marks waiting for a retry.
+            root.sync_remote_sidebar_reads("pc");
+            assert!(!root.thread_unread(&first));
+            assert!(root.thread_unread(&second));
+        });
+        let listener = TcpListener::bind(address).unwrap();
+        let poll = view.update(cx, |root, _| root.remotes[0].begin_poll(1_000, false).unwrap());
+        let expected = [
+            ("agent.pinThread", json!({ "threadId": "a", "pin": { "action": "relative", "target": "codex/b", "after": false } }), json!({})),
+            ("agent.pinThread", json!({ "threadId": "b", "pin": { "action": "unpin" } }), json!({})),
+            ("agent.setThreadRead", json!({ "threadId": "b", "observed": [30, 2], "unread": true }), json!({})),
+            ("agent.setThreadRead", json!({ "threadId": "a", "observed": [30, 2], "unread": false }), json!({})),
+            ("agent.pinThread", json!({ "threadId": "missing", "pin": { "action": "pin" } }), json!({"error": "corrupt threads file"})),
+            ("agent.list", json!({}), json!([make_info("a", Some(0), false), make_info("b", None, true)])),
+            ("agent.providers", json!({}), json!([])),
+            ("agent.locations", json!({}), json!({ "locations": [Location::Native] })),
+            ("agent.eventsBatch", json!(null), json!({})),
+            ("agent.usage", json!({}), json!([])),
+            ("app.version", json!({}), json!({ "version": "0.9.119", "updatable": false })),
+        ];
+        let listener_thread = std::thread::spawn(move || {
+            for (method, body, result) in expected {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                let mut reader = BufReader::new(&mut socket);
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    assert!(reader.read_line(&mut line).unwrap() > 0);
+                    if let Some(value) = line.strip_prefix("Content-Length: ") {
+                        length = value.trim().parse().unwrap();
+                    }
+                    if line == "\r\n" { break; }
+                }
+                let mut payload = vec![0; length];
+                reader.read_exact(&mut payload).unwrap();
+                let request: hisyocode_server::RpcRequest = serde_json::from_slice(&payload).unwrap();
+                assert_eq!(request.method, method);
+                if !body.is_null() { assert_eq!(request.body, body); }
+                let reply = if let Some(error) = result.get("error") {
+                    json!({ "id": request.id, "error": error })
+                } else {
+                    json!({ "id": request.id, "body": result })
+                }.to_string();
+                write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{reply}", reply.len()).unwrap();
+            }
+        });
+        let generation = poll.generation;
+        let mut result = poll.fetch();
+        listener_thread.join().unwrap();
+        view.update(cx, |root, cx| {
+            assert_eq!(root.remotes[0].restore_sidebar_changes(&mut result).as_deref(), Some("corrupt threads file"));
+            assert!(root.remotes[0].sidebar_changes.is_empty());
+            assert!(root.remotes[0].finish_poll(generation, result.snapshot, 1_000, false));
+            root.sync_remote_sidebar_reads("pc");
+            assert_eq!(root.remote_sidebar_state(&first).unwrap().pin, Some(0));
+            assert_eq!(root.remote_sidebar_state(&second).unwrap().pin, None);
+            assert!(!root.thread_unread(&first));
+            assert!(root.thread_unread(&second));
+            cx.notify();
+        });
+    }
+
+    #[test]
+    fn remote_pin_moves_replay_in_flight_and_queued_edits() {
+        let mut root = crate::root::RootView::with_sessions(Vec::new());
+        let mut panel = RemotePanel::new(Remote {
+            id: "pc".into(), name: "PC".into(), origin: "http://127.0.0.1:0".into(), token: "test".into(),
+        });
+        for (rank, id) in ["a", "b", "c", "d"].into_iter().enumerate() {
+            let mut info = window(id, 0, false, Vec::new()).0;
+            let key = ThreadKey::of_agent(&info);
+            let mut store = hisyocode_core::threads::MetaStore::default();
+            store.pin(key.clone(), rank as u64);
+            store.threads.get_mut(&key).unwrap().pin = Some(rank as u32);
+            info.sidebar = Some(ThreadSidebarState::new(key, &store, &Default::default(), None, 0));
+            panel.panel.threads.push(info);
+        }
+        let keys = panel.effective_pins();
+        root.remotes.push(panel);
+        root.move_thread_pin(&keys[3], -1).unwrap();
+        let mut poll = root.remotes[0].begin_poll(0, false).unwrap();
+        root.move_thread_pin(&keys[3], -1).unwrap();
+        // The host saved the first move, then the list request failed.
+        let panel = &mut root.remotes[0];
+        let mut failed = RemotePollResult {
+            snapshot: Err("list failed".into()), retry: Vec::new(), rejection: None,
+            saved_pin_changes: std::mem::take(&mut poll.sidebar_changes),
+        };
+        panel.restore_sidebar_changes(&mut failed);
+        panel.finish_poll(poll.generation, failed.snapshot, 0, false);
+        root.move_thread_pin(&keys[3], -1).unwrap();
+        assert_eq!(root.remotes[0].effective_pins(), [keys[3].clone(), keys[0].clone(), keys[1].clone(), keys[2].clone()]);
+        assert!(matches!(&root.remotes[0].sidebar_changes[..],
+            [(_, SidebarChange::Pin(ThreadPin::Relative { target: b, after: false })),
+             (_, SidebarChange::Pin(ThreadPin::Relative { target: a, after: false }))]
+             if b.0 == "codex/b" && a.0 == "codex/a"));
+    }
+
+    #[gpui::test]
+    fn remote_visible_already_read_marker_does_not_clear_manual_unread(cx: &mut gpui::TestAppContext) {
+        let id = ThreadId("seen".into());
+        let key = ThreadKey("@pc:seen".into());
+        let info = |marker, unread| {
+            let mut info = window("seen", 0, false, Vec::new()).0;
+            let host_key = ThreadKey::of_agent(&info);
+            let mut reads = hisyocode_core::ui_prefs::ThreadReads::default();
+            let read = reads.0.entry(host_key.clone()).or_default();
+            read.observed = Some(marker);
+            read.mark(unread);
+            info.sidebar = Some(ThreadSidebarState::new(host_key, &Default::default(), &reads, None, 0));
+            info
+        };
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = crate::root::RootView::with_sessions(Vec::new());
+            let mut panel = RemotePanel::new(Remote {
+                id: "pc".into(), name: "PC".into(), origin: "http://127.0.0.1:0".into(), token: "test".into(),
+            });
+            panel.panel.threads.push(info((30, 1), false));
+            root.remotes.push(panel);
+            root.select_key(&key);
+            root
+        });
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        view.update(cx, |root, cx| {
+            root.sync_remote_sidebar_reads("pc");
+            assert!(root.remotes[0].last_sidebar_read(&id).is_none());
+            root.remotes[0].panel.threads[0] = info((30, 1), true);
+            root.sync_remote_sidebar_reads("pc");
+            assert!(root.thread_unread(&key));
+            assert!(root.remotes[0].sidebar_changes.is_empty());
+            use hisyocode_core::notify::{Activity, Kind};
+            let activity = Activity { at: 31, seq: 1, kind: Kind::Completed };
+            root.observe_thread_activity([(key.clone(), Some(activity), "会話".into())], false, cx);
+            root.sync_remote_sidebar_reads("pc");
+            assert!(!root.thread_unread(&key));
+            root.remotes[0].panel.threads[0] = info((31, 1), true);
+            root.sync_remote_sidebar_reads("pc");
+            assert!(root.thread_unread(&key));
+            assert!(root.remotes[0].sidebar_changes.is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn remote_visible_unread_acknowledges_new_poll_and_reconnect_but_keeps_manual_unread(cx: &mut gpui::TestAppContext) {
+        use hisyocode_core::threads::MetaStore;
+        use hisyocode_core::ui_prefs::ThreadReads;
+
+        let id = ThreadId("opened".into());
+        let key = ThreadKey("@pc:opened".into());
+        let make_info = |seen, observed, manual| {
+            let mut info = window(&id.0, 0, false, Vec::new()).0;
+            let key = ThreadKey::of_agent(&info);
+            let mut reads = ThreadReads::default();
+            let read = reads.0.entry(key.clone()).or_default();
+            read.observed = seen;
+            read.mark(manual);
+            read.observed = observed;
+            info.sidebar = Some(ThreadSidebarState::new(key, &MetaStore::default(), &reads, None, 0));
+            info
+        };
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = crate::root::RootView::with_sessions(Vec::new());
+            let mut panel = RemotePanel::new(Remote {
+                id: "pc".into(), name: "PC".into(), origin: "http://127.0.0.1:0".into(), token: "test".into(),
+            });
+            panel.panel.threads.push(window(&id.0, 0, false, Vec::new()).0);
+            root.remotes.push(panel);
+            root.select_key(&key);
+            root
+        });
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        view.update(cx, |root, cx| {
+            use hisyocode_core::notify::{Activity, Kind};
+            root.sync_remote_sidebar_reads("pc");
+            assert!(root.remotes[0].sidebar_changes.is_empty());
+            let first = Activity { at: 30, seq: 2, kind: Kind::Completed };
+            let first_marker = Some(first.marker());
+            root.remotes[0].panel.threads[0] = make_info(None, first_marker, false);
+            root.observe_thread_activity([(key.clone(), Some(first), "会話".into())], false, cx);
+            root.sync_remote_sidebar_reads("pc");
+            root.sync_remote_sidebar_reads("pc");
+            assert!(!root.thread_unread(&key));
+            assert_eq!(root.remotes[0].sidebar_changes.len(), 1);
+            assert_eq!(root.remotes[0].last_sidebar_read(&id), Some((false, first_marker)));
+
+            root.remotes[0].sidebar_changes.clear();
+            let second = Activity { at: 31, seq: 1, kind: Kind::Completed };
+            let second_marker = Some(second.marker());
+            root.remotes[0].panel.threads[0] = make_info(second_marker, second_marker, true);
+            root.observe_thread_activity([(key.clone(), Some(second), "会話".into())], false, cx);
+            root.sync_remote_sidebar_reads("pc");
+            assert!(root.thread_unread(&key));
+            assert!(root.remotes[0].sidebar_changes.is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn remote_unread_keeps_client_activity_when_host_marker_is_older(cx: &mut gpui::TestAppContext) {
+        use hisyocode_core::notify::{Activity, Kind};
+        let key = ThreadKey("@pc:response".into());
+        let view = cx.new(|_| {
+            let mut root = crate::root::RootView::with_sessions(Vec::new());
+            let mut panel = RemotePanel::new(Remote {
+                id: "pc".into(), name: "PC".into(), origin: "http://127.0.0.1:0".into(), token: "test".into(),
+            });
+            let mut info = window("response", 0, false, Vec::new()).0;
+            info.sidebar = Some(ThreadSidebarState::new(ThreadKey::of_agent(&info), &Default::default(), &Default::default(), None, 0));
+            panel.panel.threads.push(info);
+            root.remotes.push(panel);
+            root
+        });
+        view.update(cx, |root, cx| {
+            root.observe_thread_activity([(key.clone(), None, "会話".into())], true, cx);
+            let activity = Activity { at: u64::MAX, seq: 1, kind: Kind::Completed };
+            root.observe_thread_activity([(key.clone(), Some(activity), "会話".into())], false, cx);
+            root.sync_remote_sidebar_reads("pc");
+            assert!(root.thread_unread(&key));
+            assert!(!root.remote_sidebar_state(&key).unwrap().unread);
+            assert!(root.remotes[0].sidebar_changes.is_empty());
+        });
+    }
+
+    #[test]
+    fn remote_sidebar_drops_auth_rejections_and_keeps_saved_moves_when_list_fails() {
+        use std::io::BufRead;
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mut panel = RemotePanel::new(Remote {
+            id: "pc".into(), name: "PC".into(), origin: format!("http://{}", listener.local_addr().unwrap()),
+            token: "test".into(),
+        });
+        panel.queue_sidebar_change(ThreadId("a".into()), SidebarChange::Pin(ThreadPin::Unpin));
+        panel.queue_sidebar_change(ThreadId("b".into()), SidebarChange::Pin(ThreadPin::Relative {
+            target: ThreadKey("codex/a".into()), after: false,
+        }));
+        let poll = panel.begin_poll(0, false).unwrap();
+        let server = std::thread::spawn(move || {
+            for (method, status, response) in [
+                ("agent.pinThread", 401, r#"{"error":"unauthorized"}"#),
+                ("agent.pinThread", 200, r#"{"id":"1","body":{}}"#),
+                ("agent.list", 502, "<h1>Bad Gateway</h1>"),
+            ] {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                let mut reader = BufReader::new(&mut socket);
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    assert!(reader.read_line(&mut line).unwrap() > 0);
+                    if let Some(value) = line.strip_prefix("Content-Length: ") {
+                        length = value.trim().parse().unwrap();
+                    }
+                    if line == "\r\n" { break; }
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                assert_eq!(serde_json::from_slice::<Value>(&body).unwrap()["method"], method);
+                write!(socket, "HTTP/1.1 {status} Reply\r\nContent-Length: {}\r\n\r\n{response}", response.len()).unwrap();
+            }
+        });
+        let mut result = poll.fetch();
+        assert!(result.snapshot.is_err());
+        let rejection = panel.restore_sidebar_changes(&mut result).unwrap();
+        assert!(rejection.contains("HTTP 401"));
+        assert!(panel.sidebar_changes.is_empty());
+        assert_eq!(panel.saved_pin_changes.len(), 1);
+        server.join().unwrap();
+    }
+
     fn window(
         id: &str,
         pending: usize,
@@ -472,7 +851,7 @@ mod tests {
             location: Location::Native,
             supports_images: false,
             prompt_title: None,
-            available_commands: None,
+            available_commands: None, sidebar: None,
         };
         let events = events
             .into_iter()
@@ -1250,7 +1629,11 @@ impl RemoteAgent {
         let (authority, mut stream) = connect(&self.origin, timeout).map_err(connect_error)?;
         write!(stream, "POST /rpc HTTP/1.1\r\nHost: {authority}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", self.token, body.len())
             .and_then(|_| stream.write_all(&body)).map_err(|e| e.to_string())?;
-        let payload = read_response(stream.as_mut(), "接続先が要求を受け付けません", response_limit)?;
+        let payload = read_response(stream.as_mut(), response_limit).map_err(|error| {
+            let rejected = matches!(error, HttpResponseError::Status(401 | 403));
+            let message = error.message("接続先が要求を受け付けません");
+            if rejected { RemoteStartError::Rejected(message) } else { RemoteStartError::Uncertain(message) }
+        })?;
         let response: hisyocode_server::RpcResponse = serde_json::from_value(payload).map_err(|e| e.to_string())?;
         if response.id != "1" {
             return Err(RemoteStartError::Uncertain("応答を要求と照合できませんでした".into()));
@@ -1300,11 +1683,8 @@ impl RemoteAgent {
         }
         let (authority, mut stream) = connect(origin, IO_TIMEOUT)?;
         write!(stream, "GET /pair HTTP/1.1\r\nHost: {authority}\r\nX-Hisyocode-Pairing-Code: {code}\r\nX-Hisyocode-Token-Scope: link\r\nX-Hisyocode-Link-Name: {name}\r\nConnection: close\r\n\r\n").map_err(|e| e.to_string())?;
-        let value = read_response(
-            stream.as_mut(),
-            "リンクを発行できません（コードを確認）",
-            None,
-        )?;
+        let value = read_response(stream.as_mut(), None)
+            .map_err(|error| error.message("リンクを発行できません（コードを確認）"))?;
         value
             .get("ticket")
             .and_then(Value::as_str)
@@ -1499,18 +1879,41 @@ pub(crate) enum RemoteState {
     Unreachable { backoff: Backoff, next_try_ms: u64 },
 }
 
+use hisyocode_core::threads::{ThreadPin, ThreadSidebarState};
+
+#[derive(Debug, Clone)]
+pub(super) enum SidebarChange {
+    Pin(ThreadPin),
+    Read { unread: bool, observed: Option<Marker> },
+}
+
+pub(crate) fn sidebar_threads(threads: &[ThreadInfo]) -> impl Iterator<Item = &ThreadInfo> {
+    // The supervisor lists segments in creation order. Only the newest segment
+    // represents the conversation in the sidebar, while RPCs still address each ID.
+    let latest: HashMap<_, _> = threads.iter().filter_map(|info| {
+        Some((&info.sidebar.as_ref()?.key, &info.thread_id))
+    }).collect();
+    threads.iter().filter(move |info| {
+        info.sidebar.as_ref().is_none_or(|state| latest[&state.key] == &info.thread_id)
+    })
+}
+
 pub(crate) struct RemotePanel {
     pub remote: Remote,
     pub panel: LivePanel,
     pub models: ModelCatalog,
     refresh_models: bool,
+    sidebar_changes: Vec<(ThreadId, SidebarChange)>,
+    last_sidebar_reads: HashMap<ThreadKey, (bool, Option<Marker>)>,
+    sending_sidebar_changes: Vec<(ThreadId, SidebarChange)>,
+    saved_pin_changes: Vec<(ThreadId, SidebarChange)>,
     pub state: RemoteState,
     pub(super) sidebar_revision: u64,
     pub(super) has_history: bool,
     displays: HashMap<ThreadId, RemoteThreadDisplay>,
     // 履歴を読むのはバックグラウンドの RemotePoll だけ。
     history_worker: Arc<Mutex<RemoteHistoryWorker>>,
-    generation: u64,
+    pub(super) generation: u64,
     refreshing: bool,
     poll_revision: u64,
     child_queue_waiting: HashMap<ThreadId, u64>,
@@ -1808,6 +2211,7 @@ pub(crate) struct RemotePoll {
     pub remote_id: String,
     pub generation: u64,
     history_worker: Arc<Mutex<RemoteHistoryWorker>>,
+    sidebar_changes: Vec<(ThreadId, SidebarChange)>,
 }
 
 pub(crate) struct RemoteSnapshot {
@@ -1818,8 +2222,57 @@ pub(crate) struct RemoteSnapshot {
     usage: Option<Vec<(ProviderId, Option<String>, UsageState)>>,
 }
 
+pub(crate) struct RemotePollResult {
+    pub snapshot: Result<RemoteSnapshot, String>,
+    retry: Vec<(ThreadId, SidebarChange)>,
+    saved_pin_changes: Vec<(ThreadId, SidebarChange)>,
+    rejection: Option<String>,
+}
+
+impl RemoteAgent {
+    fn change_sidebar(&self, thread: &ThreadId, change: SidebarChange) -> Result<(), RemoteStartError> {
+        let (method, body) = match change {
+            SidebarChange::Pin(pin) => ("agent.pinThread", json!({ "threadId": thread, "pin": pin })),
+            SidebarChange::Read { unread, observed } => (
+                "agent.setThreadRead", json!({ "threadId": thread, "unread": unread, "observed": observed }),
+            ),
+        };
+        self.rpc::<Value>(method, body, IO_TIMEOUT, None, RemoteStartError::Uncertain).map(|_| ())
+    }
+}
+
 impl RemotePoll {
-    pub fn fetch(self) -> Result<RemoteSnapshot, String> {
+    pub fn fetch(mut self) -> RemotePollResult {
+        // Stop at the first transport failure so subsequent edits retain their order.
+        let mut changes = std::mem::take(&mut self.sidebar_changes).into_iter();
+        let mut rejection = None;
+        let mut saved_pin_changes = Vec::new();
+        while let Some((thread, change)) = changes.next() {
+            match self.agent.change_sidebar(&thread, change.clone()) {
+                Ok(()) => {
+                    if matches!(change, SidebarChange::Pin(_)) {
+                        saved_pin_changes.push((thread, change));
+                    }
+                }
+                Err(RemoteStartError::Rejected(error)) => {
+                    hisyocode_core::dlog::err("remote.thread.sidebar", &error);
+                    rejection = Some(error);
+                }
+                Err(RemoteStartError::Uncertain(error)) => {
+                    hisyocode_core::dlog::err("remote.thread.sidebar", &error);
+                    return RemotePollResult {
+                        snapshot: Err(error),
+                        retry: std::iter::once((thread, change)).chain(changes).collect(),
+                        rejection,
+                        saved_pin_changes,
+                    };
+                }
+            }
+        }
+        RemotePollResult { snapshot: self.fetch_snapshot(), retry: Vec::new(), rejection, saved_pin_changes }
+    }
+
+    fn fetch_snapshot(self) -> Result<RemoteSnapshot, String> {
         let mut history = self.history_worker.lock().unwrap();
         let threads = self.agent.list()?;
         let catalog = if self.catalog {
@@ -1873,6 +2326,10 @@ impl RemotePanel {
             panel,
             models: ModelCatalog { refreshing: true, ..ModelCatalog::default() },
             refresh_models: false,
+            sidebar_changes: Vec::new(),
+            last_sidebar_reads: HashMap::new(),
+            sending_sidebar_changes: Vec::new(),
+            saved_pin_changes: Vec::new(),
             state: RemoteState::Unreachable { backoff: Backoff::default(), next_try_ms: 0 },
             sidebar_revision: 0,
             has_history: false,
@@ -2000,6 +2457,74 @@ impl RemotePanel {
         self.refresh_models = true;
     }
 
+    pub(super) fn effective_pins(&self) -> Vec<ThreadKey> {
+        let mut pins: Vec<_> = sidebar_threads(&self.panel.threads).filter_map(|info| {
+            let state = info.sidebar.as_ref()?;
+            Some((state.pin?, state.key.clone()))
+        }).collect();
+        pins.sort_unstable();
+        let mut ordered: Vec<_> = pins.into_iter().map(|(_, key)| key).collect();
+        for (id, change) in self.saved_pin_changes.iter().chain(&self.sending_sidebar_changes).chain(&self.sidebar_changes) {
+            let (Some(state), SidebarChange::Pin(pin)) = (self.sidebar_state(id), change) else { continue };
+            match pin {
+                ThreadPin::Pin if !ordered.contains(&state.key) => ordered.push(state.key.clone()),
+                ThreadPin::Pin => {}
+                ThreadPin::Unpin => ordered.retain(|key| key != &state.key),
+                ThreadPin::Relative { target, after } => {
+                    hisyocode_core::sidebar_layout::move_relative(&mut ordered, &state.key, target, *after);
+                }
+            }
+        }
+        let rows: HashMap<_, _> = sidebar_threads(&self.panel.threads).filter_map(|info| {
+            Some((&info.sidebar.as_ref()?.key, &info.thread_id))
+        }).collect();
+        ordered.iter().filter_map(|key| rows.get(key).map(|id| self.key(id))).collect()
+    }
+
+    pub(super) fn sidebar_state(&self, thread: &ThreadId) -> Option<&ThreadSidebarState> {
+        self.panel.threads.iter().find(|info| &info.thread_id == thread)?.sidebar.as_ref()
+    }
+
+    pub(super) fn has_pending_sidebar_read(&self, state: &ThreadSidebarState) -> bool {
+        self.sidebar_changes.iter().any(|(id, change)| {
+            matches!(change, SidebarChange::Read { .. })
+                && self.sidebar_state(id).is_some_and(|queued| queued.key == state.key)
+        })
+    }
+
+    pub(super) fn last_sidebar_read(&self, thread: &ThreadId) -> Option<(bool, Option<Marker>)> {
+        self.last_sidebar_reads.get(&self.sidebar_state(thread)?.key).copied()
+    }
+
+    pub(super) fn queue_sidebar_change(&mut self, thread: ThreadId, change: SidebarChange) {
+        if let SidebarChange::Read { unread, observed } = &change {
+            let request = (*unread, *observed);
+            let sending = self.sending_sidebar_changes.iter().chain(&self.sidebar_changes).rev().find_map(|(id, queued)| match queued {
+                SidebarChange::Read { unread, observed } if id == &thread => Some((*unread, *observed)),
+                _ => None,
+            });
+            if sending == Some(request) {
+                return;
+            }
+            if let Some(key) = self.sidebar_state(&thread).map(|state| state.key.clone()) {
+                self.last_sidebar_reads.insert(key, request);
+            }
+        }
+        self.sidebar_changes.push((thread, change));
+        self.poll_soon();
+    }
+
+    pub(super) fn restore_sidebar_changes(&mut self, result: &mut RemotePollResult) -> Option<String> {
+        if !result.retry.is_empty() {
+            result.retry.append(&mut self.sidebar_changes);
+            self.sidebar_changes = std::mem::take(&mut result.retry);
+        }
+        if result.snapshot.is_err() {
+            self.saved_pin_changes.append(&mut result.saved_pin_changes);
+        }
+        result.rejection.take()
+    }
+
     pub(super) fn poll_soon(&mut self) {
         self.next_poll_ms = 0;
     }
@@ -2031,6 +2556,8 @@ impl RemotePanel {
             self.next_version_ms = now + 120_000;
         }
         let refresh = std::mem::take(&mut self.refresh_models);
+        let sidebar_changes = std::mem::take(&mut self.sidebar_changes);
+        self.sending_sidebar_changes.clone_from(&sidebar_changes);
         Some(RemotePoll {
             agent: self.agent(),
             catalog,
@@ -2043,6 +2570,7 @@ impl RemotePanel {
             remote_id: self.remote.id.clone(),
             generation: self.generation,
             history_worker: self.history_worker.clone(),
+            sidebar_changes,
         })
     }
 
@@ -2070,6 +2598,7 @@ impl RemotePanel {
         }
         self.sidebar_revision += 1;
         self.refreshing = false;
+        self.sending_sidebar_changes.clear();
         let snapshot = match snapshot {
             Ok(snapshot) => snapshot,
             Err(err) => {
@@ -2093,6 +2622,7 @@ impl RemotePanel {
             }
         };
         self.state = RemoteState::Connected;
+        self.saved_pin_changes.clear();
         self.has_history = true;
         self.panel.last_error = None;
         match snapshot.models {

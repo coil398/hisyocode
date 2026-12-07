@@ -730,6 +730,7 @@ pub struct RootView {
     archived_worktree_previews: BTreeMap<ThreadKey, std::path::PathBuf>,
     worktree_checks: (mpsc::Sender<WorktreeCheck>, mpsc::Receiver<WorktreeCheck>),
     deferred_worktree_archives: BTreeSet<ThreadKey>,
+    pending_archive_checks: VecDeque<(Vec<ThreadKey>, BTreeMap<ThreadKey, String>)>,
     local_jobs: Vec<(&'static str, RemoteJob)>,
     manual_jobs: VecDeque<(&'static str, RemoteJob)>,
     manual_job_busy: bool,
@@ -865,6 +866,7 @@ pub struct RootView {
     pub running_actions: BTreeMap<(Option<std::path::PathBuf>, String), std::process::Child>,
     pub last_pr: Option<String>,
     pr_watches: BTreeMap<(std::path::PathBuf, u64), refresh::WatchedPull>,
+    deferred_pr_actions: BTreeSet<ThreadKey>,
     pr_watch_generation: u64,
     last_review_threads: Vec<hisyocode_core::pr_open::ReviewThread>,
     last_review_threads_cwd: Option<std::path::PathBuf>,
@@ -1158,6 +1160,7 @@ impl RootView {
             archived_worktree_previews: BTreeMap::new(),
             worktree_checks: mpsc::channel(),
             deferred_worktree_archives: BTreeSet::new(),
+            pending_archive_checks: VecDeque::new(),
             local_jobs: Vec::new(),
             manual_jobs: VecDeque::new(),
             manual_job_busy: false,
@@ -1324,6 +1327,7 @@ impl RootView {
             running_actions: BTreeMap::new(),
             last_pr: None,
             pr_watches: BTreeMap::new(),
+            deferred_pr_actions: BTreeSet::new(),
             pr_watch_generation: 0,
             last_review_threads: Vec::new(),
             last_review_threads_cwd: None,
@@ -1932,6 +1936,9 @@ impl RootView {
         if !command.starts_with("palette.") && result.is_ok() {
             self.sync_announce();
         }
+        if let Err(error) = self.show_next_archive_check() {
+            self.last_error = Some(error);
+        }
         result
     }
 
@@ -2493,8 +2500,8 @@ impl RootView {
             "service.install" => self.install_service(),
             "service.remove" => self.remove_service(),
             "service.status" => self.refresh_service(),
-            "thread.pin" => self.with_selected_key(|root, key| root.sidebar.pin(&root.list.sessions, &key)),
-            "thread.unpin" => self.with_selected_key(|root, key| root.sidebar.unpin(&root.list.sessions, &key)),
+            "thread.pin" => self.with_selected_key(|root, key| root.set_thread_pin(&key, true)),
+            "thread.unpin" => self.with_selected_key(|root, key| root.set_thread_pin(&key, false)),
             "thread.settle" => self.settle_selected(),
             "thread.unsettle" => self.with_selected_key(|root, key| root.sidebar.unsettle(&root.list.sessions, &key)),
             "thread.snooze" => self.snooze_keys(&self.action_keys()),
@@ -5451,18 +5458,28 @@ impl RootView {
                     let now = cx.background_executor().now().duration_since(started).as_millis() as u64;
                     let _ = this.update(cx, |root, cx| {
                         let notify = root.refresh.frame.features.notify;
-                        if let Some(panel) = root.remotes.iter_mut().find(|panel| panel.remote.id == id) {
+                        if let Some(panel) = root.remotes.iter_mut().find(|panel| panel.remote.id == id && panel.generation == generation) {
+                            let sidebar_error = panel.restore_sidebar_changes(&mut result);
+                            let mut snapshot = result.snapshot;
+                            let sidebar_fetched = snapshot.is_ok();
                             let initial = !panel.has_history;
-                            let activity = result.as_ref().map(|snapshot| panel.unread_activity(snapshot)).unwrap_or_default();
-                            let notices = result.as_mut().map(RemotePanel::take_turn_notices).unwrap_or_default();
-                            let finished = panel.finish_poll(generation, result, now, notify);
-                            let update_error = panel.update_error.take();
+                            let activity = snapshot.as_ref().map(|snapshot| panel.unread_activity(snapshot)).unwrap_or_default();
+                            let notices = snapshot.as_mut().map(RemotePanel::take_turn_notices).unwrap_or_default();
+                            let finished = panel.finish_poll(generation, snapshot, now, notify);
+                            let update_error = sidebar_error.or_else(|| panel.update_error.take());
                             if update_error.is_some() {
                                 root.last_error = update_error;
                             }
                             if finished {
                                 root.apply_resolved_exit_plans();
                                 root.observe_thread_activity(activity, initial, cx);
+                                if sidebar_fetched {
+                                    root.sync_remote_sidebar_reads(&id);
+                                }
+                                if sidebar_fetched || !root.deferred_pr_actions.is_empty() {
+                                    root.apply_closed_pr_action();
+                                    root.auto_settle_threads(None);
+                                }
                                 root.sync_turn_announcements(notices);
                                 root.resolve_pending_deep_link(cx);
                                 cx.notify();
@@ -5482,7 +5499,7 @@ impl RootView {
         op(self, key)
     }
 
-    fn visible_sidebar_keys(&self) -> Vec<ThreadKey> {
+    pub(super) fn visible_sidebar_keys(&self) -> Vec<ThreadKey> {
         let snapshot;
         let index = if let Some(index) = self.sidebar_layout_cache.as_deref().filter(|index| {
             index.owned_revision == (self.refresh.revision, self.list.sidebar_revision)
@@ -6263,8 +6280,10 @@ impl RootView {
         let (selected, archived, status) = (*selected, *archived, self.sidebar_filter.switch_status(key).unwrap_or(*status));
         let session = self.sidebar_session(key);
         let active = session.map(|session| self.active_switch_session(session));
-        let unread = self.unread.thread(key);
-        let pinned = self.sidebar.store.threads.get(key).is_some_and(|meta| meta.pin.is_some());
+        let unread = self.thread_unread(key);
+        let pinned = self.remote_sidebar_state(key).map_or_else(
+            || self.sidebar.store.threads.get(key).is_some_and(|meta| meta.pin.is_some()), |state| state.pin.is_some(),
+        );
         let title = session.map(|session| self.presented_title(session)).unwrap_or_else(|| {
             key.0.rsplit(':').next().unwrap_or(&key.0)
         }).to_owned();
@@ -6418,7 +6437,7 @@ impl RootView {
                     })),
             );
         }
-        if *depth == 0 && !archived && !key.0.starts_with('@') {
+        if *depth == 0 && !archived && (!key.0.starts_with('@') || pinned) {
             let item = sidebar_reorder::SidebarItem::Thread(key.clone());
             row = sidebar_reorder::reorder_target(
                 sidebar_reorder::drag_handle(row, item.clone(), drag_label, theme).cursor_pointer(),
@@ -7423,6 +7442,9 @@ impl RootView {
             return Err("確認するものがありません".into());
         };
         let worktree = self.pending_child_worktree.take();
+        if pending.command == "thread.archive" {
+            return self.archive_keys_now(&pending.thread_keys);
+        }
         if pending.command == project_git::DISCARD_CONFIRM { return self.confirm_diff_discard(); }
         if pending.command == "worktree.inspect" {
             return Ok(());
@@ -8114,6 +8136,77 @@ impl RootView {
     }
 
     pub(super) fn archive_keys(&mut self, keys: &[ThreadKey]) -> Result<(), String> {
+        let base = self.worktree_home().join(".hisyocode");
+        let paths: Vec<_> = keys.iter().filter_map(|key| {
+            let session = self.sidebar_session(key)?;
+            let paths = session.cwd.iter().chain(session.git.iter().filter_map(|git| git.worktree.as_ref()))
+                .cloned().map(|path| (path, self.live.session_location(session)))
+                .chain(self.saved_worktree_folders(session, key))
+                .filter_map(|(path, location)| worktrees::managed_worktree_root(&base, &path, &location))
+                .collect::<BTreeSet<_>>();
+            (!paths.is_empty()).then(|| (key.clone(), paths))
+        }).collect();
+        if paths.is_empty() {
+            return self.confirm_archive_keys(keys, BTreeMap::new());
+        }
+        let keys = keys.to_vec();
+        let inspect = move || {
+            use hisyocode_core::checkpoint::ArchiveGitStatus;
+            let mut checked = BTreeMap::new();
+            paths.into_iter().filter_map(|(key, paths)| {
+                let warnings = ArchiveGitStatus::warnings(paths.into_iter().map(|path| {
+                    *checked.entry(path.clone()).or_insert_with(|| ArchiveGitStatus::inspect(&path))
+                }));
+                (!warnings.is_empty()).then(|| (key, warnings.join("、")))
+            }).collect()
+        };
+        self.local_jobs.push(("thread.archive.inspect", Box::new(move || {
+            let changes = inspect();
+            Ok(Box::new(move |root| root.confirm_archive_keys(&keys, changes)))
+        })));
+        Ok(())
+    }
+
+    fn show_next_archive_check(&mut self) -> Result<(), String> {
+        while self.pending_confirm.is_none() {
+            let Some((keys, changes)) = self.pending_archive_checks.pop_front() else { break };
+            self.confirm_archive_keys(&keys, changes)?;
+        }
+        Ok(())
+    }
+
+    fn confirm_archive_keys(&mut self, keys: &[ThreadKey], mut changes: BTreeMap<ThreadKey, String>) -> Result<(), String> {
+        if self.pending_confirm.is_some() {
+            self.pending_archive_checks.push_back((keys.to_vec(), changes));
+            return Ok(());
+        }
+        let warnings: Vec<_> = keys.iter().filter_map(|key| {
+            let session = self.sidebar_session(key)?;
+            let mut states = Vec::new();
+            match self.sidebar_row_status(key) {
+                RowStatus::Running => states.push("作業中".into()),
+                RowStatus::Attention(session_list::AttentionReason::Pending { approvals, questions }) => {
+                    if approvals > 0 { states.push("承認を待っています".into()); }
+                    if questions > 0 { states.push("回答を待っています".into()); }
+                }
+                _ => {}
+            }
+            states.extend(changes.remove(key));
+            (!states.is_empty()).then(|| format!("{}（{}）", self.presented_title(session), states.join("、")))
+        }).collect();
+        if warnings.is_empty() {
+            return self.archive_keys_now(keys);
+        }
+        self.pending_confirm = Some(PendingConfirm {
+            command: "thread.archive".into(),
+            title: "会話をアーカイブしますか？".into(),
+            detail: warnings.join("\n"),
+            thread_keys: keys.to_vec(),
+        });
+        Ok(())
+    }
+
+    fn archive_keys_now(&mut self, keys: &[ThreadKey]) -> Result<(), String> {
         let result = if keys.len() == 1 {
             self.sidebar.archive(&self.list.sessions, &keys[0])
         } else {
@@ -8124,9 +8217,91 @@ impl RootView {
         self.archive_thread_worktrees(keys)
     }
 
+    pub(super) fn set_closed_pr_action(&mut self, action: hisyocode_core::ui_prefs::ClosedPrAction) -> Result<(), String> {
+        let home = self.worktree_home();
+        self.save_state_file("preferences.closed_pr_action", move || {
+            hisyocode_core::settings_catalog::update(|| {
+                let mut prefs = hisyocode_core::ui_prefs::load(&home);
+                prefs.closed_pr_action = action;
+                hisyocode_core::ui_prefs::save(&home, &prefs)
+            })
+        })?;
+        self.fill.prefs.closed_pr_action = action;
+        self.apply_closed_pr_action();
+        Ok(())
+    }
+
+    fn apply_closed_pr_action(&mut self) {
+        use hisyocode_core::ui_prefs::ClosedPrAction;
+        let action = self.fill.prefs.closed_pr_action;
+        use hisyocode_core::prlink::{LinkKind, PrState};
+        let keys = threads::due_for_closed_pr_with(
+            &self.list.sessions, &self.sidebar.store, action, self.sidebar.now_ms, |_| false,
+        );
+        let mut deferred = BTreeSet::new();
+        let ready: Vec<_> = keys.into_iter().filter(|key| {
+            let blocked = self.sidebar_session(key).is_some_and(|session| self.auto_placement_blocked(session));
+            if blocked {
+                deferred.insert(key.clone());
+            }
+            !blocked
+        }).collect();
+        deferred.extend(self.list.sessions.iter().filter_map(|session| {
+            let key = ThreadKey::of(session);
+            let meta = self.sidebar.store.threads.get(&key)?;
+            (threads::resolved(session, Some(meta), self.sidebar.now_ms) == threads::Placement::Active
+                && meta.links.iter().any(|link| link.kind == LinkKind::Pr && link.state == PrState::Merged)
+                && self.auto_placement_blocked(session)).then_some(key)
+        }));
+        self.deferred_pr_actions = deferred;
+        if ready.is_empty() {
+            return;
+        }
+        let archive = action == ClosedPrAction::Archive;
+        let applied = self.apply_auto_placement(&ready, archive, true);
+        if !applied.is_empty() {
+            hisyocode_core::dlog::kv("thread.closed_pr", &[("action", action.label()), ("count", &applied.len().to_string())]);
+        }
+        if archive {
+            self.finish_auto_archive(&applied);
+        }
+    }
+
+    fn auto_placement_blocked(&self, session: &Session) -> bool {
+        let key = ThreadKey::of(session);
+        let busy = |status| matches!(status,
+            RowStatus::Running | RowStatus::Attention(session_list::AttentionReason::Pending { .. }));
+        !self.is_thread_anchor(&key)
+            || busy(session_list::row_status(session))
+            || busy(session_list::row_status(self.active_switch_session(session)))
+            || busy(self.local_row_status(session))
+            || self.has_working_children(&key)
+    }
+
+    fn apply_auto_placement(&mut self, keys: &[ThreadKey], archive: bool, closed_pr: bool) -> Vec<ThreadKey> {
+        let candidates: Vec<_> = keys.iter().filter_map(|key| {
+            self.sidebar_session(key).map(|session| {
+                if archive || closed_pr {
+                    threads::AutoPlacementCandidate::new(key.clone(), session, &self.sidebar.store)
+                } else {
+                    threads::AutoPlacementCandidate::for_settle(
+                        key.clone(), session, &self.sidebar.store, threads::AutoSettlePolicy::default(), self.sidebar.now_ms,
+                    )
+                }
+            })
+        }).collect();
+        self.sidebar.apply_auto_placement(&candidates, archive, closed_pr)
+    }
+
     fn auto_archive_threads(&mut self) {
-        let keys = self.sidebar.auto_archive(&self.list.sessions);
-        if let Err(error) = self.archive_thread_worktrees(&keys) {
+        let keys = threads::due_for_archive_with(&self.list.sessions, &self.sidebar.store, self.sidebar.auto_archive,
+            self.sidebar.now_ms, |session| self.auto_placement_blocked(session));
+        let applied = self.apply_auto_placement(&keys, true, false);
+        self.finish_auto_archive(&applied);
+    }
+
+    fn finish_auto_archive(&mut self, keys: &[ThreadKey]) {
+        if let Err(error) = self.archive_thread_worktrees(keys) {
             self.last_error = Some(error);
         }
     }
@@ -8537,9 +8712,44 @@ impl RootView {
         Ok(())
     }
 
+    pub(super) fn remote_sidebar_state(&self, key: &ThreadKey) -> Option<&threads::ThreadSidebarState> {
+        let (peer, thread) = key.0.strip_prefix('@')?.rsplit_once(':')?;
+        self.remotes.iter().find(|panel| panel.remote.id == peer)?.sidebar_state(&ThreadId(thread.to_owned()))
+    }
+
+    pub(super) fn send_sidebar_change(&mut self, key: &ThreadKey, change: crate::remote::SidebarChange) -> bool {
+        let Some((peer, thread)) = key.0.strip_prefix('@').and_then(|key| key.rsplit_once(':')) else { return false };
+        let thread = ThreadId(thread.to_owned());
+        let Some(panel) = self.remotes.iter_mut().find(|panel| panel.remote.id == peer && panel.sidebar_state(&thread).is_some()) else { return false };
+        panel.queue_sidebar_change(thread, change);
+        true
+    }
+
+    pub(super) fn set_thread_pin(&mut self, key: &ThreadKey, pinned: bool) -> Result<(), String> {
+        let change = if pinned { threads::ThreadPin::Pin } else { threads::ThreadPin::Unpin };
+        if self.send_sidebar_change(key, crate::remote::SidebarChange::Pin(change)) {
+            return Ok(());
+        }
+        if pinned { self.sidebar.pin(&self.list.sessions, key) }
+        else { self.sidebar.unpin(&self.list.sessions, key) }
+    }
+
     fn move_selected_pin(&mut self, delta: i32) -> Result<(), String> {
         let key = self.selected_key().ok_or_else(|| "未選択".to_string())?;
-        self.sidebar.move_pin(&self.list.sessions, &key, delta)
+        self.move_thread_pin(&key, delta)
+    }
+
+    pub(super) fn move_thread_pin(&mut self, key: &ThreadKey, delta: i32) -> Result<(), String> {
+        if let Some((peer, _)) = key.0.strip_prefix('@').and_then(|key| key.rsplit_once(':')) {
+            let panel = self.remotes.iter().find(|panel| panel.remote.id == peer).ok_or("他の PC が見つかりません")?;
+            let pins = panel.effective_pins();
+            let index = pins.iter().position(|row| row == key).ok_or("ピン留めされていません")?;
+            if let Some(target) = index.checked_add_signed(delta as isize).and_then(|next| pins.get(next)) {
+                self.reorder_threads(key, target, delta > 0)?;
+            }
+            return Ok(());
+        }
+        self.sidebar.move_pin(&self.list.sessions, key, delta)
     }
 
     fn set_selected_never_settle(&mut self, never: bool) -> Result<(), String> {
@@ -8938,7 +9148,6 @@ impl RootView {
         session_list::rollup_status(key, children, &|key| self.sidebar_row_status(key))
     }
 
-    #[cfg(test)]
     fn sidebar_row_status(&self, key: &ThreadKey) -> RowStatus {
         if let Some((remote_id, thread_id)) = key.0.strip_prefix('@').and_then(|key| key.rsplit_once(':')) {
             if let Some(remote) = self.remotes.iter().find(|remote| remote.remote.id == remote_id) {
@@ -12773,7 +12982,7 @@ impl RootView {
                 .items_center()
                 .justify_center()
                 .child(crate::ui::scrim("confirm-scrim-motion", theme).absolute().inset_0()
-                    .when(matches!(pending.command.as_str(), project_git::DISCARD_CONFIRM | github_panel::AUTO_MERGE_CONFIRM
+                    .when(matches!(pending.command.as_str(), project_git::DISCARD_CONFIRM | "thread.archive" | github_panel::AUTO_MERGE_CONFIRM
                         | github_panel::STACK_REBASE_CONFIRM | github_panel::STACK_MERGE_CONFIRM), |scrim| scrim.occlude()))
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                     let _ = this.dispatch("palette.close");
@@ -12794,7 +13003,7 @@ impl RootView {
                         )
                         .child(div().id(if pending.command == "storage.cleanup" { "storage-cleanup-detail" } else { "confirm-detail" })
                             .text_color(rgb(theme.fg[1]))
-                            .when(matches!(pending.command.as_str(), "storage.cleanup" | github_panel::STACK_REBASE_CONFIRM | github_panel::STACK_MERGE_CONFIRM), |detail|
+                            .when(matches!(pending.command.as_str(), "storage.cleanup" | "thread.archive" | github_panel::STACK_REBASE_CONFIRM | github_panel::STACK_MERGE_CONFIRM), |detail|
                                 detail.max_h(px(280.)).overflow_y_scroll())
                             .child(SharedString::from(pending.detail.clone())))
                         .child({
@@ -12840,6 +13049,7 @@ impl RootView {
                                     .child(i18n::ui_label(self.fill.prefs.language, match pending.command.as_str() {
                                         "action.trust" => "許可する",
                                         "thread.rollback" => "巻き戻す",
+                                        "thread.archive" => "アーカイブ",
                                         project_git::DISCARD_CONFIRM => "破棄",
                                         "worktree.remove" => "削除",
                                         github_panel::AUTO_MERGE_CONFIRM => "設定",
@@ -13268,6 +13478,16 @@ fn start_terminal_tick(window: &mut Window, monitor: std::sync::Arc<ui_diagnosti
                 root.drive_manual_jobs(cx);
                 root.sync_phone_settings(cx);
                 root.drive_local_jobs(cx);
+                if root.pending_confirm.is_none() && !root.pending_archive_checks.is_empty() {
+                    if let Err(error) = root.show_next_archive_check() {
+                        root.last_error = Some(error);
+                    }
+                    cx.notify();
+                }
+                if let Some(archived) = root.sidebar.poll_auto_placement() {
+                    root.finish_auto_archive(&archived);
+                    cx.notify();
+                }
                 if root.poll_agent_jobs() {
                     root.refresh_live(cx);
                     cx.notify();
@@ -13395,7 +13615,7 @@ mod tests {
                 provider: ProviderId("codex".into()), account_profile: None, native_session_id: None,
                 status: hisyocode_core::agent::SessionStatus::Running, pending_approvals_count: 0,
                 started_at_ms: 1, location: Location::Native, supports_images: false,
-                prompt_title: None, available_commands: None,
+                prompt_title: None, available_commands: None, sidebar: None,
             });
             remote.has_history = true;
             let remote_key = remote.key(&ThreadId("h-1".into()));
@@ -13771,7 +13991,7 @@ mod tests {
             account_profile: None, native_session_id: None,
             status: hisyocode_core::agent::SessionStatus::WaitingApproval, pending_approvals_count: 1,
             started_at_ms: 1, location: Location::Native, supports_images: false,
-            prompt_title: None, available_commands: None,
+            prompt_title: None, available_commands: None, sidebar: None,
         });
 
         root.next_attention();
@@ -19448,6 +19668,7 @@ mod tests {
         for args in [
             &["init", "-b", "main"][..],
             &["-c", "user.name=test", "-c", "user.email=test@example.org", "commit", "--allow-empty", "-m", "init"],
+            &["update-ref", "refs/remotes/origin/main", "HEAD"],
         ] {
             let result = hisyocode_core::sys::cmd("git").args(args).current_dir(&repo).output().unwrap();
             assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
@@ -19456,10 +19677,220 @@ mod tests {
     }
 
     #[gpui::test]
+    fn archive_running_or_waiting_confirms_and_normal_thread_archives_immediately(cx: &mut gpui::TestAppContext) {
+        let running = session("archive-running", "処理中の会話", TurnStatus::Running);
+        let waiting = session("archive-waiting", "確認中の会話", TurnStatus::WaitingApproval);
+        let mut question = session("archive-question", "質問のある会話", TurnStatus::WaitingApproval);
+        question.pending_approvals.push(hisyocode_core::session::ApprovalRequest {
+            kind: hisyocode_core::session::ApprovalKind::UserInput, detail: "どちらにしますか？".into(),
+            requested_at: None, call_id: "question".into(),
+        });
+        let done = session("archive-normal", "別の会話", TurnStatus::Completed);
+        let keys: Vec<_> = [&running, &waiting, &question, &done].into_iter().map(ThreadKey::of).collect();
+        let (view, cx) = cx.add_window_view(|_, _| RootView::with_sessions(vec![running, waiting, question, done]));
+        view.update(cx, |root, _| root.archive_keys(&keys[..3]).unwrap());
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        let confirm = cx.debug_bounds("confirm-yes").unwrap().center();
+        view.update(cx, |root, _| {
+            let detail = &root.pending_confirm.as_ref().unwrap().detail;
+            assert!(detail.contains("処理中の会話（作業中）"), "{detail}");
+            assert!(detail.contains("確認中の会話（承認を待っています）"), "{detail}");
+            assert!(detail.contains("質問のある会話（回答を待っています）"), "{detail}");
+        });
+        cx.simulate_keystrokes("escape");
+        view.update(cx, |root, _| {
+            assert!(root.pending_confirm.is_none());
+            assert!(keys.iter().all(|key| !root.is_archived_thread(key)));
+            root.archive_keys(&keys[..3]).unwrap();
+        });
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        cx.simulate_click(confirm, gpui::Modifiers::default());
+        view.update(cx, |root, _| {
+            assert!(keys[..3].iter().all(|key| root.is_archived_thread(key)));
+            root.archive_keys(&keys[3..]).unwrap();
+            assert!(root.pending_confirm.is_none());
+            assert!(root.is_archived_thread(&keys[3]));
+        });
+    }
+
+    #[test]
+    fn archive_and_pin_actions_preserve_host_pin_changes_on_palette_drop() {
+        let home = tempfile::tempdir().unwrap();
+        let rows: Vec<_> = ["p1", "p2", "p3"].into_iter().map(|id| session(id, id, TurnStatus::Completed)).collect();
+        let keys: Vec<_> = rows.iter().map(ThreadKey::of).collect();
+        let mut root = RootView::with_sessions(rows);
+        root.sidebar = Sidebar::load_from(home.path().to_owned());
+        for key in &keys {
+            root.sidebar.pin(&root.list.sessions, key).unwrap();
+        }
+        root.select_key(&keys[2]);
+        root.dispatch("thread.pinDrag").unwrap();
+        root.select_key(&keys[0]);
+        threads::MetaStore::update_pin(home.path(), keys[0].clone(), threads::ThreadPin::Unpin, root.sidebar.now_ms).unwrap();
+        root.dispatch("thread.pinDrop").unwrap();
+        let saved = threads::MetaStore::load(home.path()).unwrap();
+        assert!(saved.threads.get(&keys[0]).is_none_or(|meta| meta.pin.is_none()));
+        assert_eq!(saved.threads[&keys[1]].pin, Some(1));
+        assert_eq!(saved.threads[&keys[2]].pin, Some(2));
+    }
+
+    #[test]
+    fn archive_closed_pr_keeps_processed_conversation_when_setting_changes() {
+        use hisyocode_core::prlink::{LinkKind, PrLink, PrState};
+        use hisyocode_core::ui_prefs::ClosedPrAction;
+        let home = tempfile::tempdir().unwrap();
+        let row = session("closed-pr", "会話", TurnStatus::Completed);
+        let key = ThreadKey::of(&row);
+        let mut root = RootView::with_sessions(vec![row]);
+        root.set_worktree_test_home(home.path());
+        root.sidebar.store.link(key.clone(), PrLink {
+            kind: LinkKind::Pr, state: PrState::Closed, number: 1, url: "https://example.org/pull/1".into(), title: None,
+        }, root.sidebar.now_ms);
+        root.set_closed_pr_action(ClosedPrAction::Keep).unwrap();
+        assert_eq!(root.sidebar.store.threads[&key].placement, threads::Placement::Active);
+        root.set_closed_pr_action(ClosedPrAction::Settle).unwrap();
+        assert!(matches!(root.sidebar.store.threads[&key].placement, threads::Placement::Settled { .. }));
+        root.set_closed_pr_action(ClosedPrAction::Archive).unwrap();
+        assert!(!root.is_archived_thread(&key));
+    }
+
+    #[test]
+    fn archive_closed_pr_waits_for_running_approval_and_child_and_preserves_undo() {
+        use hisyocode_core::prlink::{LinkKind, PrLink, PrState};
+        use hisyocode_core::ui_prefs::ClosedPrAction;
+
+        let running = session("pr-running", "作業中", TurnStatus::Running);
+        let waiting = session("pr-waiting", "確認待ち", TurnStatus::WaitingApproval);
+        let mut pending = session("pr-pending", "承認要求あり", TurnStatus::Completed);
+        pending.pending_approvals.push(hisyocode_core::session::ApprovalRequest {
+            kind: hisyocode_core::session::ApprovalKind::UserInput, detail: "確認".into(),
+            requested_at: None, call_id: "approval".into(),
+        });
+        let pinned = session("pr-pinned", "ピン", TurnStatus::Completed);
+        let parent = session("pr-parent", "親", TurnStatus::Completed);
+        let mut child = session("pr-child", "子", TurnStatus::Running);
+        child.parent = Some(parent.id.clone());
+        let other = session("pr-other", "ユーザー操作", TurnStatus::Completed);
+        let keys: Vec<_> = [&running, &waiting, &pending, &pinned, &parent].into_iter().map(ThreadKey::of).collect();
+        let other_key = ThreadKey::of(&other);
+        let mut root = RootView::with_sessions(vec![running, waiting, pending, pinned, parent, child, other]);
+        root.fill.prefs.closed_pr_action = ClosedPrAction::Archive;
+        for key in &keys {
+            root.sidebar.store.link(key.clone(), PrLink {
+                kind: LinkKind::Pr, state: PrState::Closed, number: 1,
+                url: "https://example.org/pull/1".into(), title: None,
+            }, root.sidebar.now_ms);
+        }
+        root.sidebar.store.pin(keys[3].clone(), root.sidebar.now_ms);
+        root.sidebar.pin(&root.list.sessions, &other_key).unwrap();
+        root.apply_closed_pr_action();
+        assert!(keys.iter().all(|key| !root.is_archived_thread(key)));
+
+        for row in &mut root.list.sessions {
+            row.turns.last_mut().unwrap().status = TurnStatus::Completed;
+            row.pending_approvals.clear();
+        }
+        root.apply_closed_pr_action();
+        assert!(keys.iter().enumerate().all(|(index, key)| root.is_archived_thread(key) == (index != 3)));
+        root.sidebar.undo().unwrap();
+        assert!(root.sidebar.store.threads.get(&other_key).is_none_or(|meta| meta.pin.is_none()));
+        assert!(root.is_archived_thread(&keys[0]));
+        root.sidebar.store.unpin(keys[3].clone(), root.sidebar.now_ms);
+        root.apply_closed_pr_action();
+        assert!(root.is_archived_thread(&keys[3]));
+    }
+
+    #[test]
+    fn archive_closed_pr_checks_active_provider_and_children_but_updates_the_anchor() {
+        use hisyocode_core::prlink::{LinkKind, PrLink, PrState};
+        use hisyocode_core::provider_switch::{SwitchChain, SwitchSegment};
+        let anchor = session("pr-anchor", "元の会話", TurnStatus::Completed);
+        let mut active = session("pr-active", "切り替え先", TurnStatus::Running);
+        active.agent = AgentKind::Codex;
+        let mut child = session("pr-active-child", "子の会話", TurnStatus::Running);
+        child.parent = Some(active.id.clone());
+        let key = ThreadKey::of(&anchor);
+        let active_key = ThreadKey::of(&active);
+        let child_key = ThreadKey::of(&child);
+        let segments = [&anchor, &active].into_iter().map(|row| SwitchSegment {
+            key: ThreadKey::of(row), provider: row.agent.runtime_name().into(), model: None, started_at: None,
+        }).collect();
+        let mut root = RootView::with_sessions(vec![anchor, active, child]);
+        root.provider_switch.store.chains.insert(key.clone(), SwitchChain { anchor: key.clone(), segments, pending: None });
+        root.fill.prefs.closed_pr_action = hisyocode_core::ui_prefs::ClosedPrAction::Archive;
+        root.sidebar.store.link(key.clone(), PrLink {
+            kind: LinkKind::Pr, state: PrState::Closed, number: 1,
+            url: "https://example.org/pull/1".into(), title: None,
+        }, root.sidebar.now_ms);
+        root.apply_closed_pr_action();
+        assert!(!root.is_archived_thread(&key));
+
+        let active_index = root.list.index_of(&active_key).unwrap();
+        root.list.sessions[active_index].turns[0].status = TurnStatus::WaitingApproval;
+        root.apply_closed_pr_action();
+        assert!(!root.is_archived_thread(&key));
+
+        root.list.sessions[active_index].turns[0].status = TurnStatus::Completed;
+        root.apply_closed_pr_action();
+        assert!(!root.is_archived_thread(&key));
+        let child_index = root.list.index_of(&child_key).unwrap();
+        root.list.sessions[child_index].turns[0].status = TurnStatus::Completed;
+        root.apply_closed_pr_action();
+        assert!(root.is_archived_thread(&key));
+        assert!(!root.is_archived_thread(&active_key));
+        root.sidebar.unarchive(&root.list.sessions, &key).unwrap();
+        // Re-evaluating persisted metadata also leaves the restored conversation active.
+        root.apply_closed_pr_action();
+        assert!(!root.is_archived_thread(&key));
+    }
+
+    #[gpui::test]
+    fn archive_failed_git_check_confirms_after_background_job(cx: &mut gpui::TestAppContext) {
+        let home = tempfile::tempdir().unwrap();
+        let repo = worktree_archive_repo(home.path());
+        let path = worktrees::create_worktree(&repo, "broken", &home.path().join(".hisyocode")).unwrap();
+        std::fs::remove_file(path.join(".git")).unwrap();
+        let mut row = session("archive-broken", "変更", TurnStatus::Completed);
+        row.cwd = Some(path);
+        let key = ThreadKey::of(&row);
+        let other = session("archive-other", "別の会話", TurnStatus::Running);
+        let other_key = ThreadKey::of(&other);
+        let view = cx.new(|_| {
+            let mut root = RootView::with_sessions(vec![row, other]);
+            root.term_base = Some(home.path().into());
+            root.desktop_services = true;
+            root
+        });
+        view.update(cx, |root, cx| {
+            root.archive_keys(std::slice::from_ref(&key)).unwrap();
+            assert!(root.pending_confirm.is_none());
+            assert!(!root.is_archived_thread(&key));
+            root.select_key(&other_key);
+            root.archive_keys(std::slice::from_ref(&other_key)).unwrap();
+            root.drive_local_jobs(cx);
+        });
+        cx.run_until_parked();
+        view.update(cx, |root, _| {
+            assert_eq!(root.pending_confirm.as_ref().unwrap().thread_keys, [other_key.clone()]);
+            root.dispatch("palette.close").unwrap();
+            let pending = root.pending_confirm.as_ref().unwrap();
+            assert_eq!(pending.thread_keys, [key.clone()]);
+            assert!(pending.detail.contains("変更の有無を確認できませんでした"));
+            assert!(!root.is_archived_thread(&key));
+            root.dispatch("palette.close").unwrap();
+            assert!(!root.is_archived_thread(&key));
+        });
+    }
+
+    #[gpui::test]
     fn thread_actions_archive_shared_worktree_is_visible_only_to_recorded_threads(cx: &mut gpui::TestAppContext) {
         let home = tempfile::tempdir().unwrap();
         let repo = worktree_archive_repo(home.path());
         let path = worktrees::create_worktree(&repo, "topic", &home.path().join(".hisyocode")).unwrap();
+        let commit = hisyocode_core::sys::cmd("git")
+            .args(["-c", "user.name=test", "-c", "user.email=test@example.org", "commit", "--allow-empty", "-m", "local"])
+            .current_dir(&path).output().unwrap();
+        assert!(commit.status.success(), "{}", String::from_utf8_lossy(&commit.stderr));
         std::fs::write(path.join("work.txt"), "unfinished change\n").unwrap();
         let mut archived = session("archive-worktree", "作業", TurnStatus::Completed);
         archived.cwd = Some(path.clone());
@@ -19480,6 +19911,17 @@ mod tests {
             root.sidebar.store.archive(shared_key.clone(), 0);
             root.select_key(&key);
             root.archive_keys(std::slice::from_ref(&key)).unwrap();
+            let (_, inspect) = root.local_jobs.pop().unwrap();
+            inspect().unwrap()(root).unwrap();
+            let warning = &root.pending_confirm.as_ref().unwrap().detail;
+            assert!(warning.contains("未コミットの変更 1 件"));
+            assert!(warning.contains("未プッシュのコミット 1 件"));
+            root.dispatch("palette.close").unwrap();
+            assert!(!root.is_archived_thread(&key));
+            root.archive_keys(std::slice::from_ref(&key)).unwrap();
+            let (_, inspect) = root.local_jobs.pop().unwrap();
+            inspect().unwrap()(root).unwrap();
+            root.confirm_pending().unwrap();
             assert!(path.exists());
             root.select_key(&other_key);
             root.drive_worktree_checks();
@@ -20056,7 +20498,7 @@ mod tests {
             provider: ProviderId("codex".into()), account_profile: None, native_session_id: None,
             status: SessionStatus::Running, pending_approvals_count: 0,
             started_at_ms: 1, location: Location::Native, supports_images: false,
-            prompt_title: None, available_commands: None,
+            prompt_title: None, available_commands: None, sidebar: None,
         });
         root.sync_announce();
 
@@ -20525,7 +20967,7 @@ mod tests {
             location: Location::Native,
             supports_images: false,
             prompt_title: None,
-            available_commands: Some(commands),
+            available_commands: Some(commands), sidebar: None,
         }
     }
 

@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use hisyocode_core::agent::ThreadInfo;
 use hisyocode_core::{project_meta, workspaces::Workspaces};
-use hisyocode_server::phone_sidebar::{LaunchProject, SidebarSection, SidebarSnapshot, SidebarThread};
+use hisyocode_server::phone_sidebar::{LaunchProject, SidebarGroup, SidebarSection, SidebarSnapshot, SidebarThread};
 
 use super::*;
 use crate::session_list::AttentionReason;
@@ -14,6 +14,9 @@ pub(super) struct SidebarIndex {
     filtered: Option<SidebarLayout>,
     pub statuses: SidebarStatuses,
     pub project_pins: BTreeSet<String>,
+    membership: BTreeMap<ThreadKey, (String, String)>,
+    groups: Vec<(String, String)>,
+    host_pins: bool,
     pub owned_revision: (u64, u64),
     unread: std::cell::RefCell<Option<(u64, SidebarUnread)>>,
     phone_view: std::cell::RefCell<Option<PhoneView>>,
@@ -26,6 +29,8 @@ struct PhoneView {
     rail: bool,
     show_working: bool,
     open_children: BTreeMap<ThreadKey, bool>,
+    collapsed_sections: BTreeSet<String>,
+    archive_expanded: bool,
 }
 
 #[derive(Default)]
@@ -250,13 +255,22 @@ impl SidebarIndex {
     ) -> Self {
         let _span = hisyocode_core::dlog::slow("sidebar.classify");
         let local = threads::sections_sorted(sessions, &request.meta, now, request.sort);
+        let local_pins = local.pinned;
         let settled = local.settled;
         let settled_keys: BTreeSet<_> = settled.iter().cloned().collect();
+        let pinned: BTreeSet<_> = local_pins.iter().cloned().collect();
         let mut sections = if request.mode == ListMode::Project {
-            project_sections(sessions, &request.meta, &request.projects, request.sort)
+            let mut projects = project_sections(sessions, &request.meta, &request.projects, request.sort);
+            let visible: BTreeSet<_> = projects.iter().flat_map(|(_, _, keys)| keys.iter().cloned()).collect();
+            let pins = local_pins.iter().filter(|key| visible.contains(*key)).cloned().collect();
+            for (_, _, keys) in &mut projects {
+                keys.retain(|key| !pinned.contains(key));
+            }
+            projects.insert(0, ("pinned".into(), Sidebar::section_label("pinned").into(), pins));
+            projects
         } else {
             [
-                ("pinned", local.pinned),
+                ("pinned", local_pins.clone()),
                 ("active", local.active),
                 ("working", local.working),
                 ("snoozed", local.snoozed),
@@ -319,6 +333,7 @@ impl SidebarIndex {
             let status = request.filter.switch_status(&key).unwrap_or(status);
             own.insert(key, status);
         }
+        let mut remote_pins = Vec::new();
         let insert_at = sections
             .iter()
             .position(|(name, _, _)| name == "snoozed")
@@ -329,7 +344,8 @@ impl SidebarIndex {
                 let pending = pending_counts(&remote.pending);
                 let section = format!("@{}", remote.id);
                 let mut keys = Vec::new();
-                for info in &remote.live {
+                let mut pins = Vec::new();
+                for info in crate::remote::sidebar_threads(&remote.live) {
                     let key = ThreadKey(format!("{section}:{}", info.thread_id.0));
                     if threads::is_deleted(request.meta.threads.get(&key)) {
                         continue;
@@ -366,7 +382,16 @@ impl SidebarIndex {
                         request.group(&key, session, &location, Some(remote)),
                     );
                     own.insert(key.clone(), status);
-                    keys.push(key);
+                    if let Some(pin) = info.sidebar.as_ref().and_then(|state| state.pin) {
+                        pins.push((pin, key));
+                    } else {
+                        keys.push(key);
+                    }
+                }
+                if !pins.is_empty() {
+                    pins.sort_unstable();
+                    remote_pins.push((format!("{section}/pinned"), format!("ピン留め · {}", remote.name),
+                        pins.into_iter().map(|(_, key)| key).collect()));
                 }
                 keys.sort_by_key(|key| own[key].priority());
                 (
@@ -408,6 +433,42 @@ impl SidebarIndex {
             |group| (!project_pins.contains(group), request.project_order.iter()
                 .position(|id| id == group).unwrap_or(usize::MAX)),
         );
+        parents.retain(|key, _| !pinned.contains(key));
+        children.retain(|_, keys| {
+            keys.retain(|key| !pinned.contains(key));
+            !keys.is_empty()
+        });
+        let groups = sections.iter().filter(|(id, _, _)| workspaces::sidebar_group(id) == Some(id.as_str()))
+            .map(|(id, label, _)| (id.clone(), label.clone())).collect();
+        let host_pins = request.mode == ListMode::Status && !request.workspaces.grouped();
+        if host_pins && !local_pins.is_empty() {
+            let mut emptied = BTreeSet::new();
+            sections.retain_mut(|(name, _, keys)| {
+                let was_empty = keys.is_empty();
+                keys.retain(|key| !pinned.contains(key));
+                if !was_empty && keys.is_empty() {
+                    if let Some(group) = workspaces::sidebar_group(name) {
+                        emptied.insert(group.to_owned());
+                    }
+                    return false;
+                }
+                true
+            });
+            for (name, _, keys) in &sections {
+                if !keys.is_empty() {
+                    if let Some(group) = workspaces::sidebar_group(name) {
+                        emptied.remove(group);
+                    }
+                }
+            }
+            sections.retain(|(name, _, _)| !emptied.contains(name));
+            let pins = local_pins.into_iter().filter(|key| visible.contains(key)).collect::<Vec<_>>();
+            if !pins.is_empty() {
+                sections.insert(0, ("host/pinned".into(), "ピン留め".into(), pins));
+            }
+        }
+        let pins_start = usize::from(sections.first().is_some_and(|(id, _, _)| id == "host/pinned"));
+        sections.splice(pins_start..pins_start, remote_pins);
         for keys in children.values_mut() {
             keys.sort_by_key(|key| statuses.get(key).priority());
         }
@@ -431,7 +492,7 @@ impl SidebarIndex {
             layout: (sections, parents, children),
             filtered,
             statuses,
-            project_pins,
+            project_pins, membership, groups, host_pins,
             owned_revision: request.owned_revision,
             unread: Default::default(),
             phone_view: Default::default(),
@@ -603,7 +664,7 @@ impl RootView {
                     self.sidebar.persist_title_change(undo);
                     Ok(())
                 }
-                Edit::Archive => self.archive_keys(&[key]),
+                Edit::Archive => self.archive_keys_now(&[key]),
                 Edit::Permission { provider, mode } => {
                     self.remember_permission(Some(ProviderId(provider)), &mode);
                     self.save_thread_permission(key, mode);
@@ -668,6 +729,17 @@ impl RootView {
                         },
                         status_label: status.label(), status_hint: status.reason(),
                         unread: self.unread.thread(&key),
+                        unread_children: unread.children.get(&key).copied().unwrap_or(0),
+                        pin: (depth == 0 && (name == "pinned" || name.ends_with("/pinned")))
+                            .then(|| self.sidebar.store.threads.get(&key)?.pin).flatten(),
+                        active: threads::resolved(session, self.sidebar.store.threads.get(&key), self.sidebar.now_ms)
+                            == threads::Placement::Active,
+                        origin_group: index.membership.get(&key).map(|(group, _)| group.clone()),
+                        origin_kind: match status {
+                            RowStatus::Running => "working",
+                            RowStatus::Completed => "settled",
+                            RowStatus::Attention(_) => "active",
+                        },
                         started_at: (status == RowStatus::Running).then(|| session_list::active_turn_start(session)).flatten(),
                         completed_at: (status == RowStatus::Completed).then(|| session_list::sidebar_completed_at(session)).flatten(),
                         elapsed: None,
@@ -712,7 +784,19 @@ impl RootView {
                     location: directory.location,
                 })
             }).collect();
-        SidebarSnapshot { sections: mirror, projects: launch, sessions: Arc::new(sessions), history: self.phone_history() }
+        let mut collapsed_sections = self.workspaces.collapsed_sections.clone();
+        if !self.section_open(ARCHIVE_SECTION) {
+            collapsed_sections.insert(ARCHIVE_SECTION.into());
+        }
+        let thread_keys = sections.iter().filter(|(name, _, _)| !name.starts_with('@'))
+            .flat_map(|(_, _, keys)| keys.iter().filter(|key| local(key)).cloned()).collect();
+        SidebarSnapshot {
+            sections: mirror, host_pins: index.host_pins, collapsed_sections,
+            groups: index.groups.iter().map(|(id, name)| SidebarGroup {
+                id: id.clone(), name: name.clone(), open: self.sidebar_group_open(id),
+            }).collect(),
+            projects: launch, sessions: Arc::new(sessions), thread_keys, history: self.phone_history(),
+        }
     }
 
     fn publish_phone_sidebar(&self, index: &SidebarIndex) {
@@ -723,6 +807,8 @@ impl RootView {
                 && view.defaults == self.frame_data().defaults
                 && view.rail == self.sidebar.collapsed && view.show_working == self.fill.prefs.show_working
                 && view.open_children == self.open_children
+                && view.collapsed_sections == self.workspaces.collapsed_sections
+                && view.archive_expanded == self.workspaces.archive_expanded
         }) {
             return;
         }
@@ -735,6 +821,7 @@ impl RootView {
             unread: self.unread.revision, models: self.models.revision,
             defaults: self.frame_data().defaults.clone(), rail: self.sidebar.collapsed,
             show_working: self.fill.prefs.show_working, open_children: self.open_children.clone(),
+            collapsed_sections: self.workspaces.collapsed_sections.clone(), archive_expanded: self.workspaces.archive_expanded,
         });
     }
 
@@ -945,6 +1032,10 @@ mod phone_tests {
 
         fn load_threads(&self) -> Result<threads::MetaStore, &'static str> {
             threads::MetaStore::load(&self.home)
+        }
+
+        fn update_thread_pin(&mut self, key: ThreadKey, change: threads::ThreadPin) -> Result<(), &'static str> {
+            threads::MetaStore::update_pin(&self.home, key, change, NOW)
         }
     }
 
@@ -1207,6 +1298,67 @@ mod phone_tests {
             .find(|section| section["id"].as_str().unwrap().ends_with("/pinned")).unwrap()["threads"].clone();
         assert_eq!(pinned[0]["key"], "claude/h-pinned-first");
         assert_eq!(pinned[1]["key"], "codex/h-pinned-second");
+
+        root.workspaces.grouped = Some(false);
+        let key = ThreadKey("claude/h-running".into());
+        root.mark_thread_unread(&key, true);
+        root.sidebar.store.pin(key.clone(), NOW);
+        root.sidebar.store.save(home.path()).unwrap();
+        let index = root.compute_sidebar_index();
+        let group = &index.membership[&key].0;
+        let working = format!("{group}/working");
+        root.publish_phone_sidebar(&index);
+        root.workspaces.collapsed_sections.insert(working.clone());
+        root.publish_phone_sidebar(&index);
+
+        let unpinned = rpc("phone.pinThread", json!({ "key": key, "pin": { "action": "unpin" } }));
+        assert_eq!(unpinned["error"], Value::Null, "{unpinned}");
+        let reply = rpc("phone.list", json!({}));
+        let sections = reply["body"]["sections"].as_array().unwrap();
+        let section = sections.iter().find(|section| section["id"] == working).unwrap();
+        assert_eq!(section["threads"], json!([]));
+        assert_eq!(section["unreadCount"], 1);
+        assert!(sections.iter().flat_map(|section| section["threads"].as_array().unwrap())
+            .all(|row| row["key"] != key.0));
+
+        root.sidebar.store = threads::MetaStore::load(home.path()).unwrap();
+        root.publish_phone_sidebar(&root.compute_sidebar_index());
+        let detail = rpc("phone.detail", json!({ "key": key, "threadId": "h-running" }));
+        assert_eq!(detail["error"], Value::Null, "{detail}");
+        assert_eq!(detail["body"]["thread"]["key"], key.0);
+        let read = rpc("phone.read", json!({ "key": key, "observed": detail["body"]["observed"] }));
+        assert_eq!(read["error"], Value::Null, "{read}");
+        let sent = rpc("phone.send", json!({
+            "key": key, "threadId": "h-running", "parts": [{ "type": "text", "text": "続けて" }]
+        }));
+        assert_eq!(sent["error"], Value::Null, "{sent}");
+        assert_eq!(sent["body"]["queued"], true);
+    }
+
+    #[test]
+    #[ignore = "requires Node.js and Playwright WebKit"]
+    fn phone_archive_preview_webkit() {
+        let home = tempfile::tempdir().unwrap();
+        let mut root = fixture(home.path());
+        let server = server(&root, home.path());
+        let origin = format!("http://{}", server.local_addr());
+        let rows = desktop_rows(&root).to_string();
+        let mut child = hisyocode_core::sys::cmd("node")
+            .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/../server/tests/webkit-sidebar.cjs"))
+            .arg(server.relay_claimer().issue_phone_invite().url(&origin))
+            .args([&rows, &rows, "--archive-preview"])
+            .spawn().unwrap();
+        let status = loop {
+            if root.apply_phone_sidebar_edits() {
+                root.publish_phone_sidebar(&root.compute_sidebar_index());
+            }
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            std::thread::park_timeout(Duration::from_millis(10));
+        };
+        assert!(status.success());
+        assert!(root.is_archived_thread(&ThreadKey("claude/h-running".into())));
     }
 
     #[test]

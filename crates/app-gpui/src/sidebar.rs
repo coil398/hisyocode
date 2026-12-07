@@ -7,7 +7,7 @@ use std::sync::{Arc, mpsc};
 use hisyocode_core::pending::{PendingOp, PendingQueue};
 use hisyocode_core::session::Session;
 use hisyocode_core::threads::{
-    self, AutoArchivePolicy, AutoSettle, AutoSettlePolicy, MetaStore, Sections, ThreadKey, ThreadMeta, Undo,
+    self, AutoArchivePolicy, AutoPlacementCandidate, AutoSettle, AutoSettlePolicy, MetaStore, Sections, ThreadKey, ThreadMeta, Undo,
 };
 
 const DAY_MS: u64 = 86_400_000;
@@ -48,8 +48,16 @@ impl DropTarget {
 
 #[derive(Debug)]
 enum MetadataUpdate {
-    Changes(Vec<(ThreadKey, Option<ThreadMeta>)>),
+    Changes { edits: Vec<(Undo, Option<ThreadMeta>)>, undo: bool },
     Snapshot(MetaStore),
+    AutoPlacement { candidates: Vec<AutoPlacementCandidate>, archive: bool, closed_pr: bool },
+    PinChange { key: ThreadKey, change: threads::ThreadPin },
+}
+
+#[derive(Debug)]
+struct AutoPlacementResult {
+    keys: Vec<ThreadKey>,
+    archived: Vec<ThreadKey>,
 }
 
 #[derive(Debug)]
@@ -57,6 +65,7 @@ pub(crate) struct SidebarWriter {
     sender: Option<mpsc::Sender<(MetadataUpdate, Vec<PendingOp>, u64)>>,
     /// Updates the worker has finished; compared with `Sidebar::sent`.
     done: Arc<AtomicU64>,
+    auto_results: std::sync::Mutex<mpsc::Receiver<AutoPlacementResult>>,
     worker: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -78,7 +87,8 @@ impl Drop for SidebarWriter {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Sidebar {
     pub store: MetaStore,
-    pub last_undos: Vec<Undo>,
+    pub last_undos: Vec<(Undo, Option<ThreadMeta>)>,
+    auto_pending: std::collections::BTreeSet<ThreadKey>,
     pub toast: Option<Toast>,
     toast_revision: u64,
     pub now_ms: u64,
@@ -104,6 +114,7 @@ impl Default for Sidebar {
         Self {
             store: MetaStore::default(),
             last_undos: Vec::new(),
+            auto_pending: Default::default(),
             toast: None,
             toast_revision: 0,
             now_ms: 0,
@@ -139,18 +150,21 @@ impl Sidebar {
         let mut pending = PendingQueue::load(&base).unwrap_or_default();
         if !store_unreadable && !pending.items.is_empty() {
             let snapshot = pending.clone();
-            if let Err(error) = pending.flush(&mut store, now_ms) {
-                hisyocode_core::dlog::err("sidebar.pending.flush", &error);
-            }
-            if store.save(&base).is_ok() {
-                let _ = pending.save(&base);
-            } else {
-                pending = snapshot;
+            match MetaStore::replay_pending(&base, &mut pending, now_ms) {
+                Ok(saved) => {
+                    store = saved;
+                    let _ = pending.save(&base);
+                }
+                Err(error) => {
+                    hisyocode_core::dlog::err("sidebar.pending.save", error);
+                    pending = snapshot;
+                }
             }
         }
         Self {
             store,
             last_undos: Vec::new(),
+            auto_pending: Default::default(),
             toast: store_unreadable.then(|| Toast {
                 message: "スレッド情報を読めません".into(),
                 expires_at: now_ms.saturating_add(TOAST_MS),
@@ -178,36 +192,42 @@ impl Sidebar {
         let (sender, snapshots) = mpsc::channel();
         let base = self.base();
         let mut pending = std::mem::take(&mut self.pending);
-        let mut store = self.store.clone();
         let writable = !self.store_unreadable;
         let done = Arc::new(AtomicU64::new(self.sent));
         let finished = done.clone();
+        let (auto_reply, auto_results) = mpsc::channel();
         let worker = std::thread::spawn(move || {
             while let Ok((update, ops, now)) = snapshots.recv() {
                 let _span = hisyocode_core::dlog::slow("sidebar.metadata.save");
-                let changes = match update {
-                    MetadataUpdate::Snapshot(snapshot) => {
-                        store = snapshot;
-                        None
-                    }
-                    MetadataUpdate::Changes(changes) => {
-                        for (key, meta) in &changes {
-                            if let Some(meta) = meta {
-                                store.threads.insert(key.clone(), meta.clone());
-                            } else {
-                                store.threads.remove(key);
+                let saved = match update {
+                    MetadataUpdate::AutoPlacement { candidates, archive, closed_pr } => {
+                        let result = MetaStore::save_auto_placement(&base, &candidates, archive, closed_pr, now);
+                        let archived = match result {
+                            Ok(applied) if archive => applied,
+                            Ok(_) => Vec::new(),
+                            Err(error) => {
+                                hisyocode_core::dlog::err("sidebar.auto_placement", error);
+                                Vec::new()
                             }
-                        }
-                        Some(changes)
+                        };
+                        let _ = auto_reply.send(AutoPlacementResult {
+                            keys: candidates.into_iter().map(|candidate| candidate.key).collect(), archived,
+                        });
+                        finished.fetch_add(1, Ordering::Release);
+                        continue;
                     }
+                    MetadataUpdate::Snapshot(snapshot) => writable && snapshot.save_merged_without_pins(&base).is_ok(),
+                    MetadataUpdate::Changes { edits, undo } => writable && MetaStore::save_edits(&base, &edits, undo).is_ok(),
+                    MetadataUpdate::PinChange { key, change } => writable && MetaStore::update_pin(&base, key, change, now).is_ok(),
                 };
-                Self::save_snapshot(&base, writable.then_some(&store), changes.as_deref(), &mut pending, ops, now);
+                Self::save_pending(&base, saved, &mut pending, ops, now);
                 finished.fetch_add(1, Ordering::Release);
             }
         });
         self.writer = Some(Arc::new(SidebarWriter {
             sender: Some(sender),
             done,
+            auto_results: auto_results.into(),
             worker: Some(worker),
         }));
     }
@@ -222,8 +242,8 @@ impl Sidebar {
         threads::sections_sorted(sessions, &self.store, self.now_ms, self.sort)
     }
 
-    pub fn auto_settle(&mut self, sessions: &[Session]) {
-        let due = threads::due_for_settle(
+    pub(super) fn due_for_settle(&self, sessions: &[Session], blocked: impl Fn(&Session) -> bool) -> Vec<ThreadKey> {
+        threads::due_for_settle_with(
             sessions,
             &self.store,
             AutoSettlePolicy {
@@ -231,32 +251,65 @@ impl Sidebar {
                 idle_days: 7,
             },
             self.now_ms,
-        );
-        let mut undos = Vec::new();
-        let mut ops = Vec::new();
-        for key in due {
-            ops.push(PendingOp::Settle { key: key.clone() });
-            undos.push(self.store.settle(key, self.now_ms));
-        }
-        self.persist_undos(undos, ops);
+            blocked,
+        )
     }
 
-    pub fn auto_archive(&mut self, sessions: &[Session]) -> Vec<ThreadKey> {
-        let due = threads::due_for_archive(sessions, &self.store, self.auto_archive, self.now_ms);
-        let mut undos = Vec::new();
-        let mut ops = Vec::new();
-        for key in &due {
-            ops.push(PendingOp::Archive { key: key.clone() });
-            undos.push(self.store.archive(key.clone(), self.now_ms));
+    pub(super) fn apply_auto_placement(&mut self, candidates: &[AutoPlacementCandidate], archive: bool, closed_pr: bool) -> Vec<ThreadKey> {
+        if candidates.is_empty() {
+            return Vec::new();
         }
-        self.persist_undos(undos, ops);
-        due
+        if !self.persist {
+            return self.store.apply_auto_placement(candidates, archive, closed_pr, self.now_ms);
+        }
+        if self.store_unreadable {
+            return Vec::new();
+        }
+        if let Some(sender) = self.writer.as_ref().and_then(|writer| writer.sender.as_ref()) {
+            let candidates: Vec<_> = candidates.iter()
+                .filter(|candidate| !self.auto_pending.contains(&candidate.key)).cloned().collect();
+            if !candidates.is_empty() {
+                let keys: Vec<_> = candidates.iter().map(|candidate| candidate.key.clone()).collect();
+                let update = MetadataUpdate::AutoPlacement { candidates, archive, closed_pr };
+                if sender.send((update, Vec::new(), self.now_ms)).is_ok() {
+                    self.auto_pending.extend(keys);
+                    self.sent += 1;
+                } else {
+                    hisyocode_core::dlog::err("sidebar.auto_placement", "writer disconnected");
+                }
+            }
+            return Vec::new();
+        }
+        match MetaStore::save_auto_placement(&self.base(), candidates, archive, closed_pr, self.now_ms) {
+            Ok(applied) => {
+                self.absorb_disk();
+                applied
+            }
+            Err(error) => {
+                hisyocode_core::dlog::err("sidebar.auto_placement", error);
+                Vec::new()
+            }
+        }
+    }
+
+    pub(super) fn poll_auto_placement(&mut self) -> Option<Vec<ThreadKey>> {
+        let writer = self.writer.as_ref().filter(|writer|
+            !self.auto_pending.is_empty() && writer.done.load(Ordering::Acquire) == self.sent
+        )?;
+        let mut archived = Vec::new();
+        for result in writer.auto_results.lock().unwrap().try_iter() {
+            for key in result.keys {
+                self.auto_pending.remove(&key);
+            }
+            archived.extend(result.archived);
+        }
+        self.absorb_disk();
+        Some(archived)
     }
 
     pub fn pin(&mut self, sessions: &[Session], key: &ThreadKey) -> Result<(), String> {
         self.require(sessions, key)?;
-        let undo = self.store.pin(key.clone(), self.now_ms);
-        self.commit(undo, PendingOp::Pin { key: key.clone() }, "ピン留め");
+        self.change_pin(key, threads::ThreadPin::Pin, PendingOp::Pin { key: key.clone() }, "ピン留め");
         Ok(())
     }
 
@@ -289,19 +342,58 @@ impl Sidebar {
 
     pub fn move_pin(&mut self, sessions: &[Session], key: &ThreadKey, delta: i32) -> Result<(), String> {
         self.require(sessions, key)?;
-        let mut list = self.sections(sessions).pinned;
+        let list = self.sections(sessions).pinned;
         let Some(index) = list.iter().position(|item| item == key) else {
             return Err("ピン留めされていません".into());
         };
-        let next = index as i32 + delta;
-        if next < 0 || (next as usize) >= list.len() {
-            return Ok(());
+        if let Some(target) = index.checked_add_signed(delta as isize).and_then(|next| list.get(next)) {
+            self.move_pin_relative(key, target, delta > 0);
         }
-        list.remove(index);
-        list.insert(next as usize, key.clone());
-        let undos = self.store.set_pins(&list, self.now_ms);
-        self.commit_all(undos, vec![PendingOp::SetPins { keys: list }], "並べ替え");
         Ok(())
+    }
+
+    pub(crate) fn move_pin_relative(&mut self, key: &ThreadKey, target: &ThreadKey, after: bool) {
+        let change = threads::ThreadPin::Relative { target: target.clone(), after };
+        let op = PendingOp::MovePin { key: key.clone(), target: target.clone(), after };
+        self.change_pin(key, change, op, "並べ替え");
+    }
+
+    fn change_pin(&mut self, key: &ThreadKey, change: threads::ThreadPin, op: PendingOp, message: &str) {
+        let undos = self.store.change_pin(key.clone(), change.clone(), self.now_ms);
+        if self.persist {
+            if matches!(&change, threads::ThreadPin::Relative { .. }) {
+                // Only the disk transaction knows which existing pins moved.
+                // Keep optimistic ranks from overriding newer non-pin metadata.
+                for undo in &undos {
+                    if let Some(previous) = &undo.previous {
+                        if let Some(meta) = self.store.threads.get_mut(&undo.key) {
+                            meta.changed_at = previous.changed_at;
+                        }
+                    }
+                }
+            }
+            let ops = vec![op];
+            if let Some(sender) = self.writer.as_ref().and_then(|writer| writer.sender.as_ref()) {
+                let update = MetadataUpdate::PinChange { key: key.clone(), change };
+                if sender.send((update, ops, self.now_ms)).is_ok() {
+                    self.sent += 1;
+                } else {
+                    hisyocode_core::dlog::err("sidebar.metadata.save", "writer disconnected");
+                }
+            } else {
+                let base = self.base();
+                let saved = !self.store_unreadable && MetaStore::update_pin(&base, key.clone(), change, self.now_ms).is_ok();
+                Self::save_pending(&base, saved, &mut self.pending, ops, self.now_ms);
+                self.absorb_disk();
+            }
+        }
+        if !undos.is_empty() {
+            self.last_undos = undos.into_iter().map(|undo| {
+            let after = self.store.threads.get(&undo.key).cloned();
+            (undo, after)
+        }).collect();
+            self.show_toast(message, true);
+        }
     }
 
     pub fn snooze_for(&mut self, sessions: &[Session], key: &ThreadKey, hours: u32) -> Result<(), String> {
@@ -579,9 +671,14 @@ impl Sidebar {
             return Err("取り消す操作がありません".into());
         }
         let undos = std::mem::take(&mut self.last_undos);
-        self.store.restore_all(&undos);
+        let edits = undos.into_iter().rev().map(|(undo, after)| {
+            self.store.apply_edit(&undo.key, after.as_ref(), undo.previous.as_ref(), true);
+            (Undo { key: undo.key, previous: after }, undo.previous)
+        }).collect();
         self.toast = None;
-        self.persist_or_enqueue(Some(&undos), Vec::new());
+        if self.persist {
+            self.save_metadata(Some((edits, true)), Vec::new());
+        }
         Ok(())
     }
 
@@ -618,11 +715,14 @@ impl Sidebar {
             return;
         }
         self.persist_or_enqueue(Some(&undos), ops);
-        self.last_undos = undos;
+        self.last_undos = undos.into_iter().map(|undo| {
+            let after = self.store.threads.get(&undo.key).cloned();
+            (undo, after)
+        }).collect();
         self.show_toast(message, true);
     }
 
-    fn persist_undos(&mut self, undos: Vec<Undo>, ops: Vec<PendingOp>) {
+    pub(super) fn persist_undos(&mut self, undos: Vec<Undo>, ops: Vec<PendingOp>) {
         let changed = undos.iter().any(|undo| {
             self.store.threads.get(&undo.key) != undo.previous.as_ref()
         });
@@ -648,23 +748,31 @@ impl Sidebar {
         if !self.persist {
             return;
         }
+        let changes = changed.map(|undos| {
+            let edits = undos.iter().map(|undo| (undo.clone(), self.store.threads.get(&undo.key).cloned())).collect();
+            (edits, false)
+        });
+        self.save_metadata(changes, ops);
+    }
+
+    fn save_metadata(&mut self, changes: Option<(Vec<(Undo, Option<ThreadMeta>)>, bool)>, ops: Vec<PendingOp>) {
         if let Some(sender) = self.writer.as_ref().and_then(|writer| writer.sender.as_ref()) {
-            let update = changed.map_or_else(
-                || MetadataUpdate::Snapshot(self.store.clone()),
-                |undos| MetadataUpdate::Changes(undos.iter().map(|undo| {
-                    (undo.key.clone(), self.store.threads.get(&undo.key).cloned())
-                }).collect()),
-            );
+            let update = match changes {
+                Some((edits, undo)) => MetadataUpdate::Changes { edits, undo },
+                None => MetadataUpdate::Snapshot(self.store.clone()),
+            };
             if sender.send((update, ops, self.now_ms)).is_err() {
                 hisyocode_core::dlog::err("sidebar.metadata.save", "writer disconnected");
             } else {
                 self.sent += 1;
             }
         } else {
-            let changes: Option<Vec<_>> = changed.map(|undos| undos.iter().map(|undo| {
-                (undo.key.clone(), self.store.threads.get(&undo.key).cloned())
-            }).collect());
-            Self::save_snapshot(&self.base(), (!self.store_unreadable).then_some(&self.store), changes.as_deref(), &mut self.pending, ops, self.now_ms);
+            let base = self.base();
+            let saved = !self.store_unreadable && match changes {
+                Some((edits, undo)) => MetaStore::save_edits(&base, &edits, undo).is_ok(),
+                None => self.store.save_merged_without_pins(&base).is_ok(),
+            };
+            Self::save_pending(&base, saved, &mut self.pending, ops, self.now_ms);
         }
     }
 
@@ -684,19 +792,12 @@ impl Sidebar {
         }
         self.disk_stamp = stamp;
         match MetaStore::load(&base) {
-            Ok(disk) => self.store.absorb(disk, false),
+            Ok(disk) => self.store.absorb_disk(disk),
             Err(_) => false,
         }
     }
 
-    fn save_snapshot(
-        base: &Path, store: Option<&MetaStore>, changes: Option<&[(ThreadKey, Option<ThreadMeta>)]>,
-        pending: &mut PendingQueue, ops: Vec<PendingOp>, now: u64,
-    ) {
-        let saved = store.is_some_and(|store| match changes {
-            Some(changes) => MetaStore::save_changes(base, changes).is_ok(),
-            None => store.save_merged(base).is_ok(),
-        });
+    fn save_pending(base: &Path, saved: bool, pending: &mut PendingQueue, ops: Vec<PendingOp>, now: u64) {
         if saved {
             if !pending.items.is_empty() {
                 pending.items.clear();
@@ -724,6 +825,78 @@ mod tests {
     use hisyocode_core::session::{
         AgentKind, ModelSelection, Session, SessionId, TokenUsage, Turn, TurnStatus,
     };
+
+    #[test]
+    fn archive_remains_after_undoing_a_title_edit() {
+        let home = tempfile::tempdir().unwrap();
+        let key = ThreadKey("codex/h-undo".into());
+        let mut sidebar = Sidebar::load_from(home.path().to_owned());
+        let before = sidebar.store.set_title(key.clone(), "元の名前", sidebar.now_ms);
+        sidebar.persist_undos(vec![before], Vec::new());
+        let rename = sidebar.store.set_title(key.clone(), "新しい名前", sidebar.now_ms);
+        sidebar.commit_all(vec![rename], Vec::new(), "名前を変更");
+        let candidate = AutoPlacementCandidate::new(key.clone(), &session("h-undo", "元の名前", TurnStatus::Completed), &sidebar.store);
+        assert_eq!(sidebar.apply_auto_placement(&[candidate], true, false), [key.clone()]);
+        sidebar.undo().unwrap();
+        let saved = MetaStore::load(home.path()).unwrap();
+        assert!(threads::is_archived(saved.threads.get(&key)));
+        assert_eq!(saved.threads[&key].title.as_deref(), Some("元の名前"));
+    }
+
+    #[test]
+    fn host_pin_uses_latest_saved_rank_and_can_be_undone() {
+        for background in [false, true] {
+            let home = tempfile::tempdir().unwrap();
+            let sessions = [
+                session("phone-pin", "phone", TurnStatus::Completed),
+                session("host-pin", "host", TurnStatus::Completed),
+            ];
+            let phone = ThreadKey::of(&sessions[0]);
+            let host = ThreadKey::of(&sessions[1]);
+            let mut sidebar = Sidebar::load_from(home.path().to_owned());
+            if background {
+                sidebar.start_background_saves();
+            }
+            MetaStore::update_pin(home.path(), phone.clone(), threads::ThreadPin::Pin, 1).unwrap();
+            assert!(sidebar.store.threads.is_empty());
+            sidebar.pin(&sessions, &host).unwrap();
+            drop(sidebar.take_writer());
+
+            let saved = MetaStore::load(home.path()).unwrap();
+            assert_eq!(saved.threads[&phone].pin, Some(0));
+            assert_eq!(saved.threads[&host].pin, Some(1));
+
+            sidebar.undo().unwrap();
+            let saved = MetaStore::load(home.path()).unwrap();
+            assert_eq!(saved.threads[&phone].pin, Some(0));
+            assert!(saved.threads.get(&host).is_none_or(|meta| meta.pin.is_none()));
+        }
+    }
+
+    #[test]
+    fn pin_move_from_stale_sidebar_keeps_phone_unpin_and_title() {
+        use threads::ThreadPin;
+
+        let home = tempfile::tempdir().unwrap();
+        let sessions = [session("a", "A", TurnStatus::Completed), session("b", "B", TurnStatus::Completed)];
+        let [a, b] = sessions.each_ref().map(ThreadKey::of);
+        let mut disk = MetaStore::default();
+        disk.set_pins(&[a, b.clone()], 1);
+        disk.set_title(b.clone(), "古いタイトル", 1);
+        disk.save(home.path()).unwrap();
+        let mut sidebar = Sidebar::load_from(home.path().to_owned());
+        sidebar.now_ms = 3;
+        let mut disk = MetaStore::load(home.path()).unwrap();
+        disk.set_title(b.clone(), "スマホで変更したタイトル", 2);
+        disk.save(home.path()).unwrap();
+        MetaStore::update_pin(home.path(), b.clone(), ThreadPin::Unpin, 2).unwrap();
+
+        sidebar.move_pin(&sessions, &b, -1).unwrap();
+        sidebar.persist_now();
+        let saved = MetaStore::load(home.path()).unwrap();
+        assert_eq!(saved.threads[&b].pin, None);
+        assert_eq!(saved.threads[&b].title.as_deref(), Some("スマホで変更したタイトル"));
+    }
 
     fn session(id: &str, title: &str, status: TurnStatus) -> Session {
         let mut session = Session {
@@ -882,6 +1055,33 @@ mod tests {
             .drop_keys(&sessions, &[key], DropTarget::Section("nope".into()))
             .unwrap_err();
         assert_eq!(err, "移動先が見つかりません");
+    }
+
+    #[test]
+    fn archive_pin_undo_preserves_an_unpin_saved_after_the_move() {
+        for background in [false, true] {
+            let home = tempfile::tempdir().unwrap();
+            let sessions = [
+                session("first", "first", TurnStatus::Completed),
+                session("second", "second", TurnStatus::Completed),
+            ];
+            let first = ThreadKey::of(&sessions[0]);
+            let second = ThreadKey::of(&sessions[1]);
+            let mut sidebar = Sidebar::load_from(home.path().to_owned());
+            sidebar.pin(&sessions, &first).unwrap();
+            sidebar.pin(&sessions, &second).unwrap();
+            sidebar.move_pin(&sessions, &second, -1).unwrap();
+            assert_eq!(sidebar.store.threads[&first].pin, Some(1));
+
+            MetaStore::update_pin(home.path(), first.clone(), threads::ThreadPin::Unpin, sidebar.now_ms + 1).unwrap();
+            if background {
+                sidebar.start_background_saves();
+            }
+            sidebar.undo().unwrap();
+            drop(sidebar.take_writer());
+            let saved = MetaStore::load(home.path()).unwrap();
+            assert!(saved.threads.get(&first).is_none_or(|meta| meta.pin.is_none()));
+        }
     }
 
     #[test]

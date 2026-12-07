@@ -55,6 +55,8 @@ pub struct ThreadInfo {
     pub prompt_title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub available_commands: Option<Vec<SlashCommand>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidebar: Option<crate::threads::ThreadSidebarState>,
 }
 
 /// `Supervisor` に登録したプロバイダの案内。
@@ -1093,6 +1095,7 @@ impl Supervisor {
                 supports_images: session.live.supports_images(),
                 prompt_title: session.prompt_title.clone(),
                 available_commands: session.available_commands.clone(),
+                sidebar: None,
             })
             .collect()
     }

@@ -77,16 +77,15 @@ pub fn parse_view(raw: &str, kind: LinkKind) -> Result<PrLink, String> {
 
 /// 現在のブランチの PR を足す。つないだ PR と Issue は状態だけ更新する。
 /// `auto_link` が false なら新規リンクはしない。
-pub fn refresh(
-    sessions: &[Session],
+pub fn refresh<'a>(
+    sessions: impl IntoIterator<Item = (ThreadKey, &'a Session)>,
     store: &mut MetaStore,
     auto_link: bool,
     now: u64,
     gh: &dyn Gh,
 ) -> usize {
     let mut updated = 0usize;
-    for session in sessions {
-        let key = ThreadKey::of(session);
+    for (key, session) in sessions {
         let linked = store.threads.get(&key).map(|meta| meta.links.clone()).unwrap_or_default();
         let unlinked = store.threads.get(&key).map(|meta| meta.unlinked.clone()).unwrap_or_default();
         if linked.is_empty() && !auto_link {
@@ -228,29 +227,50 @@ mod tests {
     }
 
     #[test]
+    fn closed_pr_refresh_uses_active_folder_and_saves_link_on_anchor() {
+        struct ActiveFolder;
+        impl Gh for ActiveFolder {
+            fn run(&self, cwd: &Path, _args: &[&str]) -> Result<String, String> {
+                assert_eq!(cwd, Path::new("/tmp/switch-target"));
+                Ok(r#"{"number":7,"url":"https://example.org/pull/7","state":"CLOSED"}"#.into())
+            }
+        }
+
+        let anchor = ThreadKey::of(&session());
+        let mut active = session();
+        active.id = SessionId("active".into());
+        active.cwd = Some(PathBuf::from("/tmp/switch-target"));
+        let mut store = MetaStore::default();
+        assert_eq!(refresh([(anchor.clone(), &active)], &mut store, true, 10, &ActiveFolder), 1);
+        assert!(crate::threads::closed_pr_pending(&store.threads[&anchor]));
+        assert!(!store.threads.contains_key(&ThreadKey::of(&active)));
+    }
+
+    #[test]
     fn refresh_links_only_when_enabled_and_keeps_every_linked_item_after_branch_switch() {
         let sessions = vec![session()];
+        let entries = || sessions.iter().map(|session| (ThreadKey::of(session), session));
         let mut store = MetaStore::default();
         let gh = FakeGh { branch_pr: 1 };
-        assert_eq!(refresh(&sessions, &mut store, false, 10, &gh), 0);
+        assert_eq!(refresh(entries(), &mut store, false, 10, &gh), 0);
         assert!(store.threads.is_empty());
-        assert_eq!(refresh(&sessions, &mut store, true, 11, &gh), 1);
+        assert_eq!(refresh(entries(), &mut store, true, 11, &gh), 1);
         let key = ThreadKey::of(&sessions[0]);
         assert_eq!(store.threads[&key].links.len(), 1);
         assert_eq!(store.threads[&key].links[0].state, PrState::Open);
         let gh = FakeGh { branch_pr: 2 };
-        assert_eq!(refresh(&sessions, &mut store, true, 12, &gh), 2);
+        assert_eq!(refresh(entries(), &mut store, true, 12, &gh), 2);
         let links = &store.threads[&key].links;
         assert_eq!(links.len(), 2);
         assert_eq!((links[0].number, links[0].state), (1, PrState::Merged));
         assert_eq!(links[1].number, 2);
         store.unlink(key.clone(), &links[0].url.clone(), 13);
         assert_eq!(store.threads[&key].links.len(), 1);
-        assert_eq!(refresh(&sessions, &mut store, true, 14, &FakeGh { branch_pr: 2 }), 0);
+        assert_eq!(refresh(entries(), &mut store, true, 14, &FakeGh { branch_pr: 2 }), 0);
         let removed = store.threads[&key].links[0].url.clone();
         store.unlink(key.clone(), &removed, 15);
         assert!(store.threads[&key].links.is_empty());
-        assert_eq!(refresh(&sessions, &mut store, true, 16, &FakeGh { branch_pr: 2 }), 0);
+        assert_eq!(refresh(entries(), &mut store, true, 16, &FakeGh { branch_pr: 2 }), 0);
         assert!(store.threads[&key].links.is_empty());
     }
 }

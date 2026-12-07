@@ -618,6 +618,9 @@ impl RootView {
             }
         }
         self.sync_provider_switch(None);
+        if self.desktop_services {
+            self.schedule_switched_pr_refresh(key, &new_key);
+        }
         true
     }
 

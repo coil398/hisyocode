@@ -1160,10 +1160,78 @@ pub struct WorkingChange {
 
 /// `git status --porcelain`。リポジトリを変更しない。失敗時は空。
 pub fn working_changes(cwd: &Path) -> Vec<WorkingChange> {
-    match git(cwd, &["status", "--porcelain", "-uall"]) {
-        Ok(text) => parse_porcelain(&text),
-        Err(_) => Vec::new(),
+    checked_working_changes(cwd).unwrap_or_default()
+}
+
+pub fn checked_working_changes(cwd: &Path) -> Result<Vec<WorkingChange>, String> {
+    git(cwd, &["status", "--porcelain", "-uall"]).map(|text| parse_porcelain(&text))
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct ArchiveGitStatus {
+    modified: usize,
+    unpushed: u64,
+    changes_unknown: bool,
+    commits_unknown: bool,
+}
+
+impl ArchiveGitStatus {
+    pub fn inspect(cwd: &Path) -> Self {
+        let mut status = Self::default();
+        match checked_working_changes(cwd) {
+            Ok(changes) => status.modified = changes.len(),
+            Err(error) => {
+                crate::dlog::err("thread.archive.git_status", &error);
+                status.changes_unknown = true;
+                return status;
+            }
+        }
+        match unpushed_commits(cwd) {
+            Ok(count) => status.unpushed = count,
+            Err(error) => {
+                crate::dlog::err("thread.archive.git_commits", &error);
+                status.commits_unknown = true;
+            }
+        }
+        status
     }
+
+    pub fn warnings(checks: impl IntoIterator<Item = Self>) -> Vec<String> {
+        let mut total = Self::default();
+        for check in checks {
+            total.modified += check.modified;
+            total.unpushed += check.unpushed;
+            total.changes_unknown |= check.changes_unknown;
+            total.commits_unknown |= check.commits_unknown;
+        }
+        let mut warnings = Vec::new();
+        if total.modified > 0 {
+            warnings.push(format!("未コミットの変更 {} 件", total.modified));
+        }
+        if total.unpushed > 0 {
+            warnings.push(format!("未プッシュのコミット {} 件", total.unpushed));
+        }
+        if total.changes_unknown {
+            warnings.push("変更の有無を確認できませんでした".into());
+        }
+        if total.commits_unknown {
+            warnings.push("未プッシュのコミットを確認できませんでした".into());
+        }
+        warnings
+    }
+}
+
+fn unpushed_commits(cwd: &Path) -> Result<u64, String> {
+    let count = match git(cwd, &["rev-list", "--count", "@{upstream}..HEAD"]) {
+        Ok(count) => count,
+        Err(_) => {
+            if git(cwd, &["for-each-ref", "--count=1", "refs/remotes/"])?.is_empty() {
+                return Err("比較するリモート追跡ブランチが見つかりません".into());
+            }
+            git(cwd, &["rev-list", "--count", "HEAD", "--not", "--remotes"])?
+        }
+    };
+    count.parse().map_err(|error: std::num::ParseIntError| error.to_string())
 }
 
 pub fn parse_porcelain(text: &str) -> Vec<WorkingChange> {
@@ -1481,6 +1549,33 @@ mod tests {
             fs::canonicalize(worktree).unwrap(),
             fs::canonicalize(root).unwrap()
         );
+    }
+
+    #[test]
+    fn checkpoint_archive_counts_commits_from_remote_refs_without_upstream() {
+        let repo = repo_on_main("archive-commits");
+        let home = tempfile::tempdir().unwrap();
+        sh(repo.path(), &["checkout", "-b", "alternate"]);
+        sh(repo.path(), &["commit", "--allow-empty", "-m", "alternate base"]);
+        let worktree = crate::worktrees::create_worktree(repo.path(), "topic", &home.path().join(".hisyocode")).unwrap();
+        assert!(ArchiveGitStatus::inspect(&worktree).commits_unknown);
+        let remote = home.path().join("remote.git");
+        sh(repo.path(), &["init", "--bare", remote.to_str().unwrap()]);
+        sh(repo.path(), &["remote", "add", "origin", remote.to_str().unwrap()]);
+        sh(repo.path(), &["push", "origin", "alternate:main"]);
+        assert!(ArchiveGitStatus::warnings([ArchiveGitStatus::inspect(&worktree)]).is_empty());
+        sh(&worktree, &["commit", "--allow-empty", "-m", "local one"]);
+        sh(&worktree, &["commit", "--allow-empty", "-m", "local two"]);
+        assert_eq!(ArchiveGitStatus::warnings([ArchiveGitStatus::inspect(&worktree)]), ["未プッシュのコミット 2 件"]);
+        sh(&worktree, &["push", "origin", "HEAD:topic"]);
+        assert!(ArchiveGitStatus::warnings([ArchiveGitStatus::inspect(&worktree)]).is_empty());
+        sh(&worktree, &["branch", "--set-upstream-to=origin/topic"]);
+        sh(&worktree, &["commit", "--allow-empty", "-m", "local three"]);
+        std::fs::write(worktree.join("dirty"), "working").unwrap();
+        assert_eq!(ArchiveGitStatus::warnings([ArchiveGitStatus::inspect(&worktree)]), ["未コミットの変更 1 件", "未プッシュのコミット 1 件"]);
+        sh(&worktree, &["push", "origin", "HEAD:main"]);
+        sh(&worktree, &["push", "origin", "--delete", "topic"]);
+        assert_eq!(ArchiveGitStatus::warnings([ArchiveGitStatus::inspect(&worktree)]), ["未コミットの変更 1 件"]);
     }
 
     #[test]

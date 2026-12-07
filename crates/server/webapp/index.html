@@ -182,8 +182,20 @@
     <form id="rename-form" class="dialog-body form">
       <label>スレッド名<input id="thread-name" required></label>
       <button type="submit" class="primary">名前を変更</button>
+      <button id="thread-read" type="button">既読にする</button>
+      <button id="thread-pin" type="button" hidden>ピン留め</button>
+      <button id="thread-pin-up" type="button" hidden>ピンを上へ</button>
+      <button id="thread-pin-down" type="button" hidden>ピンを下へ</button>
       <button id="archive" type="button">アーカイブ</button>
       <p id="thread-error" class="error" role="status" hidden></p>
+    </form>
+  </dialog>
+  <dialog id="archive-confirm" class="sheet" aria-labelledby="archive-confirm-title" aria-describedby="archive-warnings">
+    <div class="dialog-heading"><h2 id="archive-confirm-title">会話をアーカイブしますか？</h2></div>
+    <form method="dialog" class="dialog-body form">
+      <p id="archive-warnings" hidden></p>
+      <button value="cancel" autofocus>キャンセル</button>
+      <button value="archive">アーカイブする</button>
     </form>
   </dialog>
   <dialog id="settings" aria-labelledby="settings-title">

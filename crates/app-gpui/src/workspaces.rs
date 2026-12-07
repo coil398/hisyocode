@@ -253,7 +253,7 @@ impl RootView {
                     groups.len() - 1
                 });
                 let status = match (group.starts_with("workspace:"), section.as_str()) {
-                    (false, "pinned") => "pinned",
+                    (_, "pinned") => "pinned",
                     (false, "snoozed") => "snoozed",
                     _ => match statuses.get(&key) {
                         RowStatus::Attention(_) => "active",
@@ -269,13 +269,13 @@ impl RootView {
         for (group, label, mut buckets) in groups {
             result.push((group.clone(), label, Vec::new()));
             let order: &[&str] = if group.starts_with("workspace:") {
-                &["working", "active", "settled"]
+                &["pinned", "working", "active", "settled"]
             } else {
                 &["pinned", "active", "working", "settled", "snoozed"]
             };
             for &status in order {
                 let Some(mut keys) = buckets.remove(status) else { continue };
-                if matches!(status, "pinned" | "snoozed") {
+                if status == "snoozed" {
                     keys.sort_by_key(|key| statuses.get(key).priority());
                 }
                 let label = if status == "settled" { "返答あり" } else { crate::sidebar::Sidebar::section_label(status) };

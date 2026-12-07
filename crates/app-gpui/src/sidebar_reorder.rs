@@ -147,7 +147,7 @@ impl Order {
 
 impl RootView {
     /// ピン同士、またはピン以外の通常のスレッド同士で、ドロップ先の前後へ移す。
-    pub(super) fn reorder_threads(
+    pub(crate) fn reorder_threads(
         &mut self,
         source: &ThreadKey,
         target: &ThreadKey,
@@ -156,10 +156,20 @@ impl RootView {
         if source == target {
             return Ok(());
         }
+        if let Some((peer, _)) = source.0.strip_prefix('@').and_then(|key| key.rsplit_once(':')) {
+            if target.0.strip_prefix('@').and_then(|key| key.rsplit_once(':')).is_some_and(|(host, _)| host == peer) {
+                if let Some(target_state) = self.remote_sidebar_state(target) {
+                    let change = hisyocode_core::threads::ThreadPin::Relative { target: target_state.key.clone(), after };
+                    self.send_sidebar_change(source, crate::remote::SidebarChange::Pin(change));
+                }
+            }
+            return Ok(());
+        }
         let sessions = self.list.sessions.clone();
         let sections = self.sidebar.sections(&sessions);
         let (section, mut list) = if sections.pinned.contains(source) && sections.pinned.contains(target) {
-            ("pinned", sections.pinned)
+            self.sidebar.move_pin_relative(source, target, after);
+            return Ok(());
         } else if sections.active.contains(source) && sections.active.contains(target) {
             ("active", sections.active)
         } else {

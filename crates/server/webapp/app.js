@@ -146,7 +146,7 @@ function setOnline(online) {
     };
     updateConnectionLabel();
   }
-  for (const id of ["new-thread", "empty-new-thread", "thread-menu", "show-diff", "open-workspace"]) $(id).disabled = !online;
+  for (const id of ["new-thread", "empty-new-thread", "show-diff", "open-workspace"]) $(id).disabled = !online;
   $("compose").inert = !online;
   $("pending").inert = !online;
   for (const id of ["approvals", "queue"]) $(id).inert = !online;
@@ -225,39 +225,108 @@ function rpcFrame(method, body) {
   return { id: String(++nextId), method, body };
 }
 
-function readReply(frame, reply) {
+class RpcRejection extends Error {}
+
+function readReply(frame, reply, sidebarEdit = false) {
   if (reply.id !== frame.id) throw invalidReply;
-  if (reply.error === "unauthorized") throw revoked;
+  if (reply.error === "unauthorized") {
+    throw sidebarEdit ? new RpcRejection(revoked.message) : revoked;
+  }
   if (frame.method === "phone.list" && reply.error === listLoading.message) throw listLoading;
-  if (reply.error) throw new Error(reply.error);
+  if (typeof reply.error === "string" && reply.error) throw new RpcRejection(reply.error);
+  if (reply.error != null || !Object.hasOwn(reply, "body")) throw invalidReply;
   return reply.body;
 }
 
 const slowMethods = ["phone.commit", "phone.git", "phone.prs"];
 
+const sidebarEdits = [];
+const savedPinChanges = [];
+let sendingSidebarEdits = false;
+let sidebarRequest = 0;
+let appliedSidebarRequest = 0;
+
+async function fetchSidebar(read, isCurrent = () => true) {
+  const request = ++sidebarRequest;
+  const lastSavedPin = savedPinChanges.at(-1);
+  const sidebar = await read("phone.list", {});
+  if (request <= appliedSidebarRequest || !isCurrent()) return false;
+  appliedSidebarRequest = request;
+  const coveredPins = savedPinChanges.indexOf(lastSavedPin) + 1;
+  savedPinChanges.splice(0, coveredPins);
+  updateSidebar(sidebar);
+  return true;
+}
+
+async function flushSidebarEdits() {
+  if (sendingSidebarEdits || !state.online) return;
+  sendingSidebarEdits = true;
+  let changed = false;
+  try {
+    while (sidebarEdits.length) {
+      const edit = sidebarEdits[0];
+      const { method, body } = edit;
+      try {
+        await rpc(method, body, true);
+        if (sidebarEdits[0] !== edit) return;
+        changed = true;
+        if (method === "phone.pinThread") savedPinChanges.push(edit);
+      } catch (error) {
+        if (sidebarEdits[0] !== edit) return;
+        if (!(error instanceof RpcRejection)) {
+          setOnline(false);
+          break;
+        }
+        handleError(error);
+      }
+      sidebarEdits.shift();
+      if (!state.online || !state.connected) break;
+    }
+    if (changed && state.online) {
+      await fetchSidebar(liveRead, () => state.connected);
+    }
+  } catch (error) {
+    if (error === unreachable) setOnline(false);
+    else if (error !== listLoading) handleError(error);
+  } finally {
+    sendingSidebarEdits = false;
+  }
+}
+
 async function request(url, options, limit = 10000) {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), limit);
+  let reply;
+  let body;
   try {
-    const reply = await fetch(url, {
+    reply = await fetch(url, {
       ...options, method: "POST", cache: "no-store", redirect: "error", signal: controller.signal,
     });
-    return { status: reply.status, data: await reply.json() };
+    body = await reply.text();
   } catch {
     throw unreachable;
   } finally {
     clearTimeout(timeout);
   }
+  try {
+    return { status: reply.status, data: JSON.parse(body) };
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+    return { status: reply.status, data: null };
+  }
 }
 
-async function rpc(method, body = {}) {
+async function rpc(method, body = {}, sidebarEdit = false) {
   const frame = rpcFrame(method, body);
   const { status, data } = await request("/phone", {
     headers: { "Content-Type": "application/json" }, body: JSON.stringify(frame),
   }, slowMethods.includes(method) ? 120000 : 10000);
+  if (data === null) throw unreachable;
+  if (data?.id === frame.id && (status === 200 || typeof data.error === "string" && data.error)) {
+    return readReply(frame, data, sidebarEdit);
+  }
   if (status === 401) throw revoked;
-  if (status !== 200) throw invalidReply;
-  return readReply(frame, data);
+  throw invalidReply;
 }
 
 function socketRead(method, body) {
@@ -334,6 +403,9 @@ function showPair() {
   state.marked = null;
   state.drafts.clear();
   state.pendingSends.clear();
+  sidebarEdits.length = 0;
+  savedPinChanges.length = 0;
+  appliedSidebarRequest = sidebarRequest;
   state.collapsed.clear();
   turnOptions.clear();
   state.revision += 1;
@@ -375,7 +447,7 @@ async function pair(code) {
     },
   });
   if (status === 429) throw new Error("接続できませんでした。少し待ってから再試行してください");
-  if (status !== 200 || !data.deviceId) throw new Error("接続できませんでした。PC で新しい QR を出してください");
+  if (status !== 200 || !data?.deviceId) throw new Error("接続できませんでした。PC で新しい QR を出してください");
   $("pair-link").value = "";
   if (new URLSearchParams(location.hash.slice(1)).has("k")) history.replaceState(null, "", "/");
   await connect();
@@ -390,8 +462,7 @@ async function connect() {
   show("pair", false);
   for (;;) {
     try {
-      const sidebar = await rpc("phone.list");
-      updateSidebar(sidebar);
+      if (!await fetchSidebar(rpc)) return;
       state.connected = true;
       setOnline(true);
       routeToLocation();
@@ -424,6 +495,9 @@ function badge(count) {
   result?.catch(() => {});
 }
 
+const isPinSection = id => id === "host-pins" || id === "pinned" || id.endsWith("/pinned");
+const comparePins = (a, b) => a.pin - b.pin || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
+
 function updateSidebar(sidebar, persist = true) {
   // A standalone server returns its owned project list in the native phone format.
   if (Array.isArray(sidebar)) {
@@ -434,6 +508,23 @@ function updateSidebar(sidebar, persist = true) {
       })) })),
       projects: sidebar.filter(project => project.cwd).map(({ id, name, cwd, location }) => ({ id, name, cwd, location })),
     };
+    const pinned = sidebar.sections.flatMap(section => section.threads)
+      .filter(thread => thread.pin != null).sort(comparePins);
+    if (pinned.length && !sidebar.sections.some(section => section.id === "host-pins")) {
+      sidebar = {
+        ...sidebar,
+        sections: [{
+          id: "host-pins", name: "ピン留め", unreadCount: pinned.filter(thread => thread.unread).length,
+          threads: pinned.map(thread => ({ ...thread, depth: 0 })),
+        }, ...sidebar.sections.flatMap(section => {
+          const threads = section.threads.filter(thread => thread.pin == null);
+          if (!threads.length && section.id.endsWith("/pinned")) return [];
+          return threads.length === section.threads.length ? section : {
+            ...section, threads, unreadCount: threads.filter(thread => thread.unread).length,
+          };
+        })],
+      };
+    }
   }
   const previous = state.sidebar;
   state.sidebar = sidebar;
@@ -508,6 +599,10 @@ function drawSidebar(sections, query) {
     const expanded = Boolean(query) || !state.collapsed.has(section.id);
     const signature = JSON.stringify([section, hasChildren]);
     let node = old.get(section.id);
+    if (node?.dataset.content !== signature && isPinSection(section.id) &&
+        node && reorderPinnedRows(node, section)) {
+      node.dataset.content = signature;
+    }
     if (node?.dataset.content !== signature) {
       const previousRows = new Map(Array.from(node?.querySelectorAll(".thread") || [],
         item => [item.dataset.thread, item]));
@@ -526,7 +621,7 @@ function drawSidebar(sections, query) {
     const group = node.querySelector(".thread-group-shell");
     if (group) { group.hidden = !expanded; group.inert = !expanded; }
     const unread = node.querySelector(".unread-count");
-    if (unread) unread.hidden = expanded;
+    if (unread) unread.hidden = expanded && (hasChildren || section.threads.length > 0);
     if (node !== cursor) list.insertBefore(node, cursor);
     cursor = node.nextElementSibling;
     old.delete(section.id);
@@ -542,6 +637,29 @@ function drawSidebar(sections, query) {
       link.setAttribute("data-moved", "");
     }
   }
+}
+
+// Retain the existing links and focus when only the ranks change.
+const rowContent = ({ pin, ...thread }) => JSON.stringify(thread);
+
+function reorderPinnedRows(node, section) {
+  const list = node.querySelector(".thread-group");
+  if (!list || list.children.length !== section.threads.length) return false;
+  const rows = new Map(Array.from(list.children, item => [item.querySelector(".thread").dataset.thread, item]));
+  const ordered = section.threads.map(thread => {
+    const item = rows.get(thread.key);
+    return item?.dataset.content === rowContent(thread) ? item : null;
+  });
+  if (ordered.some(row => !row)) return false;
+  let cursor = list.firstElementChild;
+  for (const row of ordered) {
+    if (row !== cursor) {
+      if (typeof list.moveBefore === "function") list.moveBefore(row, cursor);
+      else list.insertBefore(row, cursor);
+    }
+    cursor = row.nextElementSibling;
+  }
+  return true;
 }
 
 function sidebarSection(section, hasChildren, previousRows) {
@@ -563,9 +681,12 @@ function sidebarSection(section, hasChildren, previousRows) {
       const chevron = icon("chevron-right");
       chevron.classList.add("chevron");
       toggle.append(chevron, element("span", section.name, "section-name"));
-      if (section.unreadCount) toggle.append(element("span", section.unreadCount, "unread-count"));
+      if (section.unreadCount > 0) toggle.append(element("span", section.unreadCount, "unread-count"));
       heading.append(toggle);
-    } else heading.textContent = section.name;
+    } else {
+      heading.textContent = section.name;
+      if (section.unreadCount > 0) header.append(element("span", section.unreadCount, "unread-count"));
+    }
     const total = section.threads.filter(thread => !thread.depth).length;
     if (!hasChildren && total) {
       const count = element("span", total, "project-count");
@@ -580,6 +701,7 @@ function sidebarSection(section, hasChildren, previousRows) {
       const previous = previousRows.get(thread.key);
       const item = element("li", null, "thread-entry");
       item.toggleAttribute("data-enter", !previous);
+      if (isPinSection(section.id)) item.dataset.content = rowContent(thread);
       const row = element("div", null, "thread-entry-content");
       const link = element("a", null, thread.unread ? "thread unread" : "thread");
       link.dataset.thread = thread.key;
@@ -706,16 +828,15 @@ async function refresh() {
       applyDetail(detail);
       if (isActive(detail.thread.status)) delay = 650;
       if (wide.matches) {
-        const sidebar = await liveRead("phone.list", {});
+        await fetchSidebar(liveRead, () => revision === state.revision);
         if (revision !== state.revision) return;
-        updateSidebar(sidebar);
       }
     } else {
-      const sidebar = await liveRead("phone.list", {});
+      await fetchSidebar(liveRead, () => revision === state.revision);
       if (revision !== state.revision) return;
       setOnline(true);
-      updateSidebar(sidebar);
     }
+    await flushSidebarEdits();
     if (!$("error").hidden && $("error").textContent === unreachable.message) errorMessage(null);
   } catch (error) {
     if (revision === state.revision) {
@@ -779,12 +900,10 @@ function applyDetail(detail, fresh = true) {
   followTranscript();
   if (!fresh) return;
   if (JSON.stringify(previous) !== JSON.stringify(detail)) cacheDetail(detail);
-  if (!detail.thread.unread) {
-    state.marked = null;
-  } else {
-    const observed = JSON.stringify(detail.observed);
-    if (state.marked !== observed) {
-      state.marked = observed;
+  const observed = JSON.stringify(detail.observed);
+  if (state.marked !== observed) {
+    state.marked = observed;
+    if (detail.thread.unread) {
       const route = state.route;
       rpc("phone.read", { ...state.target, observed: detail.observed }).catch(error => {
         if (state.route !== route) return;
@@ -1885,20 +2004,54 @@ if (navigator.standalone || matchMedia("(display-mode: standalone)").matches) {
   }, { passive: true });
 }
 
-$("thread-menu").addEventListener("click", () => {
+$("thread-menu").addEventListener("click", async () => {
   if (!state.detail) return;
-  $("thread-name").value = state.detail.thread.title;
-  $("archive").textContent = "アーカイブ";
+  const key = state.detail.thread.key;
+  const route = state.route;
+  const settings = $("thread-settings");
+  if (!wide.matches && state.online && state.connected) {
+    const menu = $("thread-menu");
+    menu.disabled = true;
+    try {
+      await fetchSidebar(liveRead, () => state.route === route && state.detail?.thread.key === key && state.connected);
+      if (state.route !== route || state.detail?.thread.key !== key || !state.connected) return;
+    } catch (error) {
+      if (state.route !== route || state.detail?.thread.key !== key) return;
+      if (error === revoked) {
+        handleError(error);
+        return;
+      }
+      if (error !== listLoading) handleError(error);
+    } finally {
+      menu.disabled = false;
+    }
+  }
+  const { thread } = state.detail;
+  $("thread-name").value = thread.title;
+  $("thread-read").textContent = effectiveUnread(state.detail) ? "既読にする" : "未読にする";
+  $("thread-pin").textContent = effectivePins().some(pin => pin.key === thread.key) ? "ピン解除" : "ピン留め";
+  show("thread-pin", Object.hasOwn(thread, "pin"));
+  show("thread-pin-up", Boolean(pinNeighbor(-1)));
+  show("thread-pin-down", Boolean(pinNeighbor(1)));
   errorMessage(null, "thread-error");
-  $("thread-settings").showModal();
+  settings.showModal();
 });
 
 async function editThread(method, fields) {
   const current = state.detail.thread;
   const route = state.route;
+  if (method === "phone.pinThread" || method === "phone.read") {
+    sidebarEdits.push({ method, body: { ...target(current), ...fields } });
+    $("thread-settings").close();
+    await flushSidebarEdits();
+    restartRefresh();
+    return;
+  }
   $("rename-form").inert = true;
+  let updated = false;
   try {
     await rpc(method, { ...target(current), ...fields });
+    updated = true;
     const archived = method === "phone.archive";
     if (archived) {
       cache.details = cache.details.filter(detail => detail.thread.key !== current.key);
@@ -1907,11 +2060,11 @@ async function editThread(method, fields) {
     if (state.route !== route) return;
     $("thread-settings").close();
     if (archived) backToList();
-    else restartRefresh();
   } catch (error) {
-    handleError(error, "thread-error");
+    if (state.route === route) handleError(error, updated ? "error" : "thread-error");
   } finally {
     $("rename-form").inert = false;
+    if (updated) restartRefresh();
   }
 }
 
@@ -1920,9 +2073,93 @@ $("rename-form").addEventListener("submit", event => {
   const title = $("thread-name").value.trim();
   if (title) editThread("phone.rename", { title });
 });
-$("archive").addEventListener("click", () => {
-  if ($("archive").textContent === "アーカイブ") $("archive").textContent = "アーカイブする";
-  else editThread("phone.archive", {});
+function effectivePins() {
+  const threads = state.sidebar.sections.flatMap(section => section.threads);
+  const pins = threads.filter(thread => thread.pin != null).sort(comparePins);
+  return applyPinChanges(pins, [...savedPinChanges, ...sidebarEdits.filter(edit => edit.method === "phone.pinThread")], threads);
+}
+
+function applyPinChanges(pins, changes, threads) {
+  const out = pins.slice();
+  for (const { body } of changes) {
+    const from = out.findIndex(thread => thread.key === body.key);
+    const { action, target, after } = body.pin;
+    if (action === "pin" && from < 0) {
+      const thread = threads.find(thread => thread.key === body.key);
+      if (thread) out.push(thread);
+    } else if (action === "unpin" && from >= 0) {
+      out.splice(from, 1);
+    } else if (action === "relative" && from >= 0) {
+      const destination = out.findIndex(thread => thread.key === target);
+      if (destination < 0 || destination === from) continue;
+      const [thread] = out.splice(from, 1);
+      out.splice(destination + Number(after) - Number(from < destination), 0, thread);
+    }
+  }
+  return out;
+}
+
+function pinNeighbor(delta) {
+  const pins = effectivePins();
+  const index = pins.findIndex(thread => thread.key === state.detail?.thread.key);
+  return index < 0 ? undefined : pins[index + delta];
+}
+
+function effectiveUnread({ thread, observed }) {
+  const marker = JSON.stringify(observed);
+  return sidebarEdits.reduce((unread, { method, body }) => {
+    if (method === "phone.read" && body.key === thread.key && JSON.stringify(body.observed) === marker) {
+      return body.unread;
+    }
+    return unread;
+  }, thread.unread);
+}
+
+$("thread-read").addEventListener("click", () => {
+  editThread("phone.read", { unread: !effectiveUnread(state.detail), observed: state.detail.observed });
+});
+$("thread-pin").addEventListener("click", () => {
+  const pinned = effectivePins().some(pin => pin.key === state.detail.thread.key);
+  editThread("phone.pinThread", { pin: { action: pinned ? "unpin" : "pin" } });
+});
+for (const [id, delta] of [["thread-pin-up", -1], ["thread-pin-down", 1]]) {
+  $(id).addEventListener("click", () => {
+    const thread = pinNeighbor(delta);
+    if (thread) editThread("phone.pinThread", { pin: { action: "relative", target: thread.key, after: delta > 0 } });
+  });
+}
+$("archive").addEventListener("click", async () => {
+  const settings = $("thread-settings");
+  const confirm = $("archive-confirm");
+  const archive = $("archive");
+  const current = state.detail?.thread;
+  if (!current) return;
+  archive.disabled = true;
+  errorMessage(null, "thread-error");
+  let warnings;
+  try {
+    ({ warnings } = await rpc("phone.archiveStatus", target(current)));
+  } catch (error) {
+    if (error === revoked) {
+      handleError(error);
+      return;
+    }
+    warnings = ["会話や Git の状態を確認できませんでした"];
+  } finally {
+    archive.disabled = false;
+  }
+  if (!settings.open || state.detail?.thread.key !== current.key) return;
+  $("archive-warnings").textContent = warnings.join("、");
+  show("archive-warnings", warnings.length > 0);
+  confirm.returnValue = "";
+  confirm.addEventListener("close", () => {
+    const action = confirm.returnValue;
+    confirm.returnValue = "";
+    if (action === "archive" && settings.open && state.detail?.thread.key === current.key) {
+      editThread("phone.archive", {});
+    }
+  }, { once: true });
+  confirm.showModal();
 });
 for (const close of document.querySelectorAll("[data-close]")) {
   close.addEventListener("click", () => close.closest("dialog").close());

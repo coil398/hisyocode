@@ -23,7 +23,7 @@ pub(super) const METHODS: &[&str] = &[
 ];
 
 /// gh・push・コミットなどネットワークや hook を待つ呼び出し。作業スレッドの外で動かす。
-pub(super) const SLOW_METHODS: &[&str] = &["phone.git", "phone.prs", "phone.commit"];
+pub(super) const SLOW_METHODS: &[&str] = &["phone.git", "phone.prs", "phone.commit", "phone.archiveStatus"];
 
 pub(super) fn run_slow(project: &ProjectDirectory, method: &str, body: Value) -> Result<Value, String> {
     match method {
