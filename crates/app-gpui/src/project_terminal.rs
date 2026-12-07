@@ -1126,7 +1126,7 @@ impl RootView {
                         if visible && !panel.open {
                             self.leave_fullscreen_terminal();
                         }
-                        self.fill.announce(hisyocode_core::announce::error(error.lines().next().unwrap_or(&error)));
+                        self.fill.announce_error(error.lines().next().unwrap_or(&error));
                         self.last_error = Some(error);
                     }
                     Event::Frame(frame) => {
@@ -1195,7 +1195,7 @@ impl RootView {
                         if self.focus == Focus::LoginTerminal {
                             self.focus = pending.previous_focus;
                         }
-                        self.fill.announce(hisyocode_core::announce::error(error.lines().next().unwrap_or(&error)));
+                        self.fill.announce_error(error.lines().next().unwrap_or(&error));
                         self.last_error = Some(error);
                     }
                     Event::Frame(frame) if visible => {
@@ -1291,7 +1291,7 @@ impl RootView {
         }
         let open = self.visible_project_terminal().is_some();
         crate::ui::command_icon_button(
-            "project-terminal-toggle", crate::ui::Icon::Terminal, "ターミナル", "terminal.toggle",
+            "project-terminal-toggle", crate::ui::Icon::Terminal, self.label("ターミナル"), "terminal.toggle",
             crate::ui::ButtonVariant::Ghost, open, true, theme,
         )
             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
@@ -1765,6 +1765,7 @@ impl RootView {
 
     /// 全画面では会話のエラー欄が出ないので、ターミナルの上に同じ形で出す。
     fn render_terminal_error(&self, error: String, theme: Theme, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let lang = self.fill.prefs.language;
         let (message, detail) = error.split_once('\n').unwrap_or((error.as_str(), error.as_str()));
         let has_detail = message != detail;
         let expanded = self.expanded_error.as_ref() == Some(&error);
@@ -1773,22 +1774,22 @@ impl RootView {
             .child(
                 crate::ui::error_banner_shell(theme)
                     .id("terminal-error")
-                    .child(div().flex_1().min_w_0().child(message.to_owned()))
+                    .child(div().flex_1().min_w_0().child(hisyocode_core::i18n::format_error(lang, message)))
                     .when(has_detail, |banner| banner.child(
-                        crate::ui::compact_button("terminal-error-details", "詳細", crate::ui::ButtonVariant::Ghost, expanded, true, theme)
+                        crate::ui::compact_button("terminal-error-details", hisyocode_core::i18n::ui_label(lang, "詳細"), crate::ui::ButtonVariant::Ghost, expanded, true, theme)
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 this.expanded_error = (!expanded).then(|| key.clone());
                                 cx.notify();
                             })),
                     ))
-                    .child(crate::ui::icon_close_button("terminal-error-close", "エラーを閉じる", theme)
+                    .child(crate::ui::icon_close_button("terminal-error-close", hisyocode_core::i18n::ui_label(lang, "エラーを閉じる"), theme)
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.last_error = None;
                             this.expanded_error = None;
                             cx.notify();
                         }))),
             )
-            .when(has_detail && expanded, |banner| banner.child(crate::ui::error_banner_details(detail.to_owned(), theme)))
+            .when(has_detail && expanded, |banner| banner.child(crate::ui::error_banner_details(hisyocode_core::i18n::format_error(lang, detail), theme)))
             .into_any_element()
     }
 

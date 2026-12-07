@@ -1,0 +1,1137 @@
+//! Translations for desktop UI labels and operation errors.
+
+use crate::ui_prefs::UiLanguage;
+use std::borrow::Cow;
+
+pub fn t(lang: UiLanguage, ja: &'static str, en: &'static str) -> &'static str {
+    match lang {
+        UiLanguage::Ja => ja,
+        UiLanguage::En => en,
+    }
+}
+
+pub fn ui_label(lang: UiLanguage, ja: &'static str) -> &'static str {
+    if lang == UiLanguage::Ja {
+        return ja;
+    }
+    match ja {
+        "リソース使用量" => "Resource usage",
+        "毎回確認" => "Ask every time",
+        "編集もコマンドも毎回確認" => "Confirm edits and commands every time",
+        "ファイルの編集は自動、コマンドは確認" => "Automatically allow file edits; confirm commands",
+        "承認が必要な操作は Codex が審査して許可または拒否" => "Codex reviews actions that require approval",
+        "危険な操作だけ確認" => "Confirm only risky actions",
+        "すべての操作を確認なしで実行" => "Run all actions without confirmation",
+        "承認が必要な操作を確認" => "Review actions that require approval",
+        "ファイル編集は自動で許可、ほかは都度確認" => "Allow file edits automatically; confirm other actions",
+        "操作を確認なしで実行" => "Run actions without confirmation",
+        "許可できる操作を自動で承認" => "Automatically approve allowed actions",
+        "読み取りは自動、編集と通信は確認" => "Allow reads automatically; confirm edits and network access",
+        "フォルダ内で編集・実行、範囲外の編集と通信は確認" => "Edit and run in the folder; confirm edits outside it and network access",
+        "フォルダ内で編集・実行、範囲外の編集と通信は制限" => "Edit and run in the folder; restrict edits outside it and network access",
+        "サンドボックスと承認確認なしで実行" => "Run without sandbox or approval prompts",
+        "日本語" => "Japanese",
+        "ログイン" => "Sign in",
+        "まとめて更新" => "Update all",
+        "確認中…" => "Checking…",
+        "再確認" => "Check again",
+        "名前を編集" => "Edit name",
+        "アイコンを編集" => "Edit icon",
+        "価格を編集" => "Edit prices",
+        "独自価格を削除" => "Remove custom price",
+        "一覧を取得" => "Fetch list",
+        "作成" => "Create",
+        "削除" => "Delete",
+        "消す" => "Remove",
+        "追加" => "Add",
+        "ファイルを開く" => "Open file",
+        "停止" => "Stop",
+        "全体設定に戻す" => "Reset to global settings",
+        "開いているフォルダだけに保存" => "Saved only to the open folder",
+        "インストール" => "Install",
+        "手動" => "Manual",
+        "最後の発言順" => "Last message",
+        "作成順" => "Created",
+        "ラベル" => "Label",
+        "ワークスペースを追加" => "Add workspace",
+        "ワークスペースを編集" => "Edit workspace",
+        "書き出す" => "Export",
+        "更新中…" => "Updating…",
+        "更新あり" => "Update available",
+        "整理" => "Clean up",
+        "発言だけ" => "Messages only",
+        "安定版" => "Stable",
+        "先行版" => "Beta",
+        "確認して入れる" => "Ask before installing",
+        "自動で入れる" => "Install automatically",
+        "除外" => "Exclude",
+        "リモートへ公開" => "Publish to remote",
+        "実行" => "Run",
+        "起動" => "Start",
+        "待ち受け中" => "Listening",
+        "停止中" => "Stopped",
+        "切り替え中" => "Switching",
+        "接続用 URL を出す" => "Show connection URL",
+        "接続サーバーを起動" => "Start connection server",
+        "ほかの端末からの接続を有効にして起動" => "Allow connections from other devices and start",
+        "URL を入力" => "Enter URL",
+        "つなぐ" => "Connect",
+        "取得中" => "Downloading",
+        "最小" => "Minimal",
+        "低" => "Low",
+        "中" => "Medium",
+        "高" => "High",
+        "最高" => "Highest",
+        "標準" => "Default",
+        "自動判定" => "Auto decision",
+        "推奨" => "Recommended",
+        "OAuth" => "OAuth",
+        "出力を見る" => "View output",
+        "APNs 設定を開く" => "Open APNs settings",
+        "解除" => "Disable",
+        "URL をコピー" => "Copy URL",
+        "更新" => "Update",
+        "外す" => "Remove",
+        "開く" => "Open",
+        "無制限" => "Unlimited",
+        "残す件数" => "Items to keep",
+        "残す日数" => "Days to keep",
+        "件" => "items",
+        "日" => "days",
+        "合計" => "Total",
+        "前回の整理で" => "Freed in the last cleanup:",
+        "この PC を自動で整理" => "Clean up this PC automatically",
+        "アーカイブ時に worktree を保管して片づける" => "Keep and clean up worktrees when archiving",
+        "保管中の worktree" => "Archived worktrees",
+        "古い worktree を整理" => "Clean up old worktrees",
+        "このフォルダで実行を許可" => "Allow actions in this folder",
+        "実行タイミングを変更" => "Change when to run",
+        "失敗" => "Failed",
+        "未読のみ" => "Unread only",
+        "状態" => "Status",
+        "原因を開く" => "Show cause",
+        "編集は自動" => "Auto edit",
+        "自動審査" => "Auto review",
+        "確認なし" => "No confirmation",
+        "青" => "Blue",
+        "紫" => "Purple",
+        "緑" => "Green",
+        "橙" => "Orange",
+        "赤" => "Red",
+        "黄" => "Yellow",
+        "桃" => "Pink",
+        "水色" => "Cyan",
+        "モデルを取得" => "Download model",
+        "自動" => "Automatic",
+        "語彙を編集" => "Edit vocabulary",
+        "語彙の編集" => "Edit vocabulary",
+        "分" => "minutes",
+        "時間" => "hours",
+        "短め" => "Short",
+        "長め" => "Long",
+        "トークン超" => "tokens or more",
+        "5 分" => "5 minutes",
+        "60 分" => "60 minutes",
+        "100k トークン超" => "Over 100k tokens",
+        "200k トークン超（推奨）" => "Over 200k tokens (recommended)",
+        "400k トークン超" => "Over 400k tokens",
+        "プロジェクトのみ" => "Project only",
+        "フォルダのみ" => "Folder only",
+        "この PC のフォルダを選んでください" => "Select a folder on this PC",
+        "この PC のフォルダを選ぶ" => "Choose a folder on this PC",
+        "フォルダを選ぶ" => "Choose a folder",
+        "この会話は引き継げませんでした" => "This conversation could not be transferred",
+        "移動元の PC に接続できませんでした" => "Could not connect to the source PC",
+        "会話履歴を開けませんでした" => "Could not open the conversation history",
+        "シェルを起動できませんでした。実行権限を確認してください" => "Could not start the shell. Check execute permissions",
+        "シェルを起動できませんでした。もう一度試してください" => "Could not start the shell. Try again",
+        "シェルが見つかりませんでした。別のシェルを選んでください" => "Shell not found. Choose another shell",
+        "コマンドが見つかりませんでした。設定の「プロジェクト」でコマンドを確認してください" => "Command not found. Check the command in Project settings",
+        "コマンドを起動できませんでした。もう一度試してください" => "Could not start the command. Try again",
+        "フォルダが見つかりません" => "Folder not found",
+        "ターミナルを開いてください" => "Open a terminal",
+        "スレッドを再開できません" => "Could not resume the thread",
+        "このスレッドは削除されています" => "This thread has been deleted",
+        "この会話では AI を替えられません" => "Cannot switch agents in this conversation",
+        "push できませんでした" => "Could not push",
+        "差分がありません" => "No diff",
+        "履歴を読めません" => "Could not read history",
+        "保存できません" => "Could not save",
+        "「ほかの端末からの接続を受け付ける」をオンにしてください" => "Enable “Allow connections from other devices”",
+        "画像が大きすぎます" => "The image is too large",
+        "画像を読み込めませんでした" => "Could not load the image",
+        "貼り付けが大きすぎます" => "The paste is too large",
+        "接続サーバーを起動できませんでした" => "Could not start the connection server",
+        "言語" => "Language",
+        "テーマ" => "Theme",
+        "カラーセット" => "Color palette",
+        "独自テーマ" => "Custom theme",
+        "文字の大きさ" => "Text size",
+        "会話の幅" => "Conversation width",
+        "会話の表示段階" => "Conversation detail",
+        "会話の本文の書体" => "Conversation body font",
+        "会話のコードの書体" => "Conversation code font",
+        "アニメーションを減らす" => "Reduce motion",
+        "エディタ" => "Editor",
+        "左下に CPU 使用量を表示" => "Show CPU usage in the sidebar",
+        "OS 通知" => "System notifications",
+        "通知音" => "Notification sound",
+        "完了の通知" => "Completion notifications",
+        "承認の通知" => "Approval notifications",
+        "質問の通知" => "Question notifications",
+        "失敗の通知" => "Failure notifications",
+        "サイドバーをワークスペースでまとめる" => {
+            "Group the sidebar by workspace"
+        }
+        "作業の変化を読み上げる" => "Announce work activity",
+        "既定の承認方法" => "Default approval mode",
+        "worktree を自動で作る" => "Create worktrees automatically",
+        "Shift+Enter で送信" => "Send with Shift+Enter",
+        "音声入力" => "Voice input",
+        "次に送る文を提案" => "Suggest the next message",
+        "タイトルを自動で付ける" => "Generate titles automatically",
+        "タイトルの付け方" => "Title instructions",
+        "作業内容を一覧に出す" => "Show activity in the thread list",
+        "PR を自動でひも付ける" => "Link pull requests automatically",
+        "応答が終わったら「完了」へ移す" => {
+            "Mark conversations complete after a reply"
+        }
+        "既定ブランチを最新に保つ" => "Keep the default branch up to date",
+        "マージで AI の共著者行を外す" => "Remove AI co-author lines when merging",
+        "ブランチ名の接頭辞" => "Branch name prefix",
+        "ブランチ名の付け方" => "Branch naming instructions",
+        "作業中は PC をスリープさせない" => "Keep the PC awake while working",
+        "作業中は閉じても続ける" => "Keep working when the window closes",
+        "再起動前の作業を自動で続ける" => "Resume work on startup",
+        "待機が続いた AI のプロセスを止める" => "Stop idle AI processes",
+        "待機の時間" => "Idle timeout",
+        "放置したスレッドを自動でアーカイブ" => {
+            "Archive inactive threads automatically"
+        }
+        "アーカイブするまでの時間" => "Time before archiving",
+        "Claude 本体の自動圧縮" => "Claude automatic compaction",
+        "時間が空いた長い会話を先に圧縮（Claude）" => {
+            "Compact long Claude conversations after inactivity"
+        }
+        "詳細設定（しきい値・ほかの AI）" => {
+            "Advanced settings (thresholds and other agents)"
+        }
+        "Claude のキャッシュ期限" => "Claude cache lifetime",
+        "Codex でも時間が空いたら先に圧縮" => {
+            "Compact Codex conversations after inactivity"
+        }
+        "Codex のキャッシュ期限" => "Codex cache lifetime",
+        "OpenCode でも時間が空いたら先に圧縮" => {
+            "Compact OpenCode conversations after inactivity"
+        }
+        "OpenCode のキャッシュ期限" => "OpenCode cache lifetime",
+        "先に圧縮する会話の長さ" => "Minimum conversation length for early compaction",
+        "コンテキスト使用率で自動圧縮" => "Compact conversations by context usage",
+        "圧縮を始める使用率" => "Compaction threshold",
+        "プロバイダーの状態・ログイン" => "Provider status and sign-in",
+        "取得したバージョン情報" => "Detected versions",
+        "既定のモデル・思考量" => "Default models and reasoning effort",
+        "一覧に出すモデル" => "Visible models",
+        "モデルの独自価格" => "Custom model prices",
+        "サイドバーに表示" => "Show in sidebar",
+        "サイドバーでの位置" => "Sidebar position",
+        "カスタム Web プラグイン" => "Custom web plugins",
+        "キー割り当て" => "Key bindings",
+        "すべて初期値に戻す" => "Reset all shortcuts",
+        "ほかの端末からの接続を受け付ける" => {
+            "Allow connections from other devices"
+        }
+        "アプリ起動時に自動で待ち受ける" => "Listen automatically on startup",
+        "詳細設定" => "Advanced settings",
+        "接続サーバー" => "Connection server",
+        "待ち受けるアドレス" => "Listen address",
+        "PC 起動時にバックグラウンド起動" => "Run in the background at login",
+        "プッシュ通知 (APNs)" => "Push notifications (APNs)",
+        "スマホをつなぐ" => "Pair a phone",
+        "つないだスマホ" => "Paired phones",
+        "他の PC をつなぐ" => "Connect another PC",
+        "つないだ PC" => "Connected PCs",
+        "AI が使う MCP" => "MCP for agents",
+        "外部アプリ連携 (MCP)" => "External app integrations (MCP)",
+        "会話の記録" => "Conversation records",
+        "選択中の会話を書き出す" => "Export selected conversation",
+        "トークン・費用の合計" => "Token and cost totals",
+        "ストレージ" => "Storage",
+        "worktree の整理" => "Worktree cleanup",
+        "バージョンと更新" => "Version and updates",
+        "更新の配信先" => "Update channel",
+        "更新の入れ方" => "Update method",
+        "ログの場所" => "Log location",
+        "診断ログを書き出す" => "Export diagnostic logs",
+        "名前と表示" => "Name and appearance",
+        "使うプロバイダー" => "Enabled providers",
+        "リポジトリ" => "Repositories",
+        "差分コメント" => "Diff comments",
+        "アクション" => "Actions",
+        "worktree コピー対象" => "Files to copy to worktrees",
+        "起動中のサーバー" => "Running servers",
+        "定期実行" => "Scheduled actions",
+        "Issue" => "Issues",
+        "このフォルダの上書き設定を戻す" => "Reset folder overrides",
+        "新規スレッド" => "New thread",
+        "設定" => "Settings",
+        "完全に終了" => "Quit application",
+        "使用量" => "Usage",
+        "外部アプリをつなぐ（MCP）" => "Connect external apps (MCP)",
+        "スレッドを検索・移動" => "Find or switch threads",
+        "送信" => "Send",
+        "止める" => "Interrupt",
+        "セッションを終了" => "End session",
+        "子スレッドをすべて止める" => "Stop all child threads",
+        "子スレッドの操作を開閉" => "Toggle child thread controls",
+        "スレッド内を検索" => "Find in thread",
+        "サイドセッション" => "Side session",
+        "サイドセッションで送る" => "Send in side session",
+        "サイドセッションの履歴を残さず閉じる" => {
+            "Close side session and discard history"
+        }
+        "スレッド情報" => "Thread info",
+        "他の PC を外す" => "Disconnect a PC",
+        "前のスレッド" => "Previous thread",
+        "次のスレッド" => "Next thread",
+        "次の要対応へ移る" => "Go to next thread needing attention",
+        "未読だけを表示" => "Show unread only",
+        "すべて既読にする" => "Mark all as read",
+        "直前に見たスレッドへ戻る" => "Go back to previous thread",
+        "見た順に進む" => "Go forward in thread history",
+        "一覧で名前を書き換える" => "Rename in sidebar",
+        "一覧を絞り込む" => "Filter sidebar",
+        "絞り込みを解除" => "Clear sidebar filters",
+        "並び順: 最後の発言順" => "Sort by latest message",
+        "並び順: 作成順" => "Sort by creation time",
+        "並び順: 手動" => "Sort manually",
+        "ラベルを付ける" => "Add label",
+        "ラベルを外す" => "Remove label",
+        "ピン留め" => "Pin",
+        "ピン解除" => "Unpin",
+        "完了にする" => "Mark complete",
+        "選択を完了にする" => "Mark selected threads complete",
+        "完了を戻す" => "Mark incomplete",
+        "スヌーズ" => "Snooze",
+        "スヌーズ解除" => "Unsnooze",
+        "アーカイブ" => "Archive",
+        "アーカイブを開く" => "Open archive",
+        "アーカイブ解除" => "Unarchive",
+        "一覧から削除" => "Remove from list",
+        "操作を取り消す" => "Undo action",
+        "新しい会話を始める" => "Start a new conversation",
+        "複数の AI にまとめて送る" => "Send to multiple agents",
+        "まとめた会話を見比べる" => "Compare grouped conversations",
+        "複数モデルへ送る" => "Send to multiple models",
+        "子スレッドに任せる" => "Delegate to a child thread",
+        "ここから編集" => "Edit from here",
+        "コミットメッセージ候補" => "Suggest a commit message",
+        "入力に答える" => "Answer prompt",
+        "接続サーバーを停止" => "Stop connection server",
+        "今回だけ許可" => "Allow once",
+        "このセッションで許可" => "Allow for this session",
+        "拒否" => "Deny",
+        "ターミナル" => "Terminal",
+        "ターミナルを全画面" => "Toggle fullscreen terminal",
+        "ターミナルを左右に分割" => "Split terminal horizontally",
+        "ターミナルを上下に分割" => "Split terminal vertically",
+        "ターミナルの分割を行き来" => "Focus next terminal split",
+        "ターミナルの出力を検索" => "Search terminal output",
+        "承認方法を切り替え" => "Switch approval mode",
+        "思考量を切り替え" => "Switch reasoning effort",
+        "次の一致" => "Next search result",
+        "前の一致" => "Previous search result",
+        "入力を退避" => "Stash draft",
+        "退避した入力を戻す" => "Restore stashed draft",
+        "退避した下書き一覧" => "List stashed drafts",
+        "選択中の発言を引用" => "Insert reference",
+        "送信方法を切り替え" => "Switch send mode",
+        "送って新規スレッド" => "Send and start a new thread",
+        "プロジェクトごとに並べる" => "Toggle project grouping",
+        "ワークスペースでまとめる" => "Group by workspace",
+        "フォルダを一覧から消す" => "Remove folder",
+        "会話の表示段階を切り替える" => "Switch conversation detail",
+        "会話を返答中心にする" => "Show replies",
+        "会話に思考も表示する" => "Show reasoning",
+        "会話にツール詳細も表示する" => "Show tool details",
+        "前の発言へ" => "Previous message",
+        "次の発言へ" => "Next message",
+        "スレッド参照をコピー" => "Copy thread reference",
+        "会話リンクをコピー" => "Copy thread link",
+        "リンクを開く" => "Open link",
+        "hisyocode:// のリンクを入力" => "Enter a hisyocode:// link",
+        "キューを保留" => "Pause queue",
+        "キューを再開" => "Resume queue",
+        "キューを今すぐ送る" => "Send queued message now",
+        "キューの項目を削除" => "Remove queue item",
+        "キューを上へ" => "Move queue item up",
+        "キューを下へ" => "Move queue item down",
+        "キューの項目を編集" => "Edit queue item",
+        "キューの編集を反映" => "Apply queue edit",
+        "テーマを切り替え" => "Switch theme",
+        "カラーセットを切り替え" => "Switch color palette",
+        "文字の大きさを切り替え" => "Switch text size",
+        "カラーセット: 標準" => "Color palette: Default",
+        "カラーセット: Claude" => "Color palette: Claude",
+        "カラーセット: Codex" => "Color palette: Codex",
+        "カラーセット: Antigravity" => "Color palette: Antigravity",
+        "カラーセット: Grok" => "Color palette: Grok",
+        "プラグイン設定" => "Plugin settings",
+        "プラグインの表示を切り替え" => "Toggle plugin visibility",
+        "プラグインを折りたたむ・開く" => "Expand or collapse plugins",
+        "プラグインの位置を上・下で切り替え" => "Switch plugin position",
+        "Hermes メニューを開く / 閉じる" => "Toggle Hermes menu",
+        "Hermes を再接続" => "Reconnect Hermes",
+        "フォルダを開く" => "Open folder",
+        "ファイル" => "Files",
+        "差分の中を検索" => "Search diff",
+        "次の差分検索結果" => "Next diff match",
+        "前の差分検索結果" => "Previous diff match",
+        "差分: AI レビューを開く" => "Diff: Open AI review",
+        "差分: AI レビューを実行" => "Diff: Run AI review",
+        "差分: 作業中" => "Diff: Working tree",
+        "差分: ステージ" => "Diff: Staged",
+        "差分: 未ステージ" => "Diff: Unstaged",
+        "差分: ターン" => "Diff: Turn",
+        "差分: ブランチ" => "Diff: Branch",
+        "差分: コミット" => "Diff: Commit",
+        "差分: コミット欄を開く" => "Diff: Open commit panel",
+        "差分: AI でコミット文案を作成" => "Diff: Generate commit message with AI",
+        "次の変更" => "Next change",
+        "前の変更" => "Previous change",
+        "差分の表示を一列・左右並べで切り替え" => {
+            "Toggle unified or side-by-side diff"
+        }
+        "差分の空白無視を切り替え" => "Toggle whitespace in diff",
+        "ファイルを閉じる" => "Close file",
+        "会話に戻る" => "Back to conversation",
+        "次のタブ" => "Next tab",
+        "前のタブ" => "Previous tab",
+        "モデル価格を設定" => "Set model prices",
+        "モデル価格を消す" => "Clear model prices",
+        "モデルを表示から外す" => "Hide model",
+        "モデルを再表示" => "Show model",
+        "リポジトリを複製" => "Clone repository",
+        "リポジトリを新規作成" => "Initialize repository",
+        "リモートに送る" => "Push to remote",
+        "プロジェクトにリポジトリを足す" => "Add repository to project",
+        "プロジェクトからリポジトリを外す" => "Remove repository from project",
+        "リポジトリ除外を足す" => "Exclude a repository",
+        "差分" => "Diff",
+        "リポジトリを切り替え" => "Switch repository",
+        "新しいブランチ" => "Create branch",
+        "worktree の起点を指定" => "Set worktree base",
+        "差分にコメント" => "Comment on diff",
+        "差分コメントを入力欄へまとめる" => "Insert diff comments into the composer",
+        "差分コメントを AI にまとめて送る" => "Send diff comments to AI",
+        "差分コメントをすべて消す" => "Clear all diff comments",
+        "差分コメントを消す" => "Delete diff comment",
+        "プロジェクトのアクションを足す" => "Add project action",
+        "プロジェクトのアクションを実行" => "Run project action",
+        "プロジェクトのアクションを止める" => "Stop project action",
+        "プロジェクトのアクションを消す" => "Remove project action",
+        "PR を作る" => "Create pull request",
+        "PR をレビュー" => "Review pull request",
+        "PR をマージ" => "Merge pull request",
+        "PR のスタックを見る" => "View pull request stack",
+        "PR の状態を見る" => "View pull request status",
+        "PR の失敗チェックを選ぶ" => "Choose a failed pull request check",
+        "失敗したチェックのログ" => "View failed check logs",
+        "失敗したチェックを再実行" => "Rerun failed checks",
+        "PR を見張る" => "Watch pull request",
+        "PR の見張りをやめる" => "Unwatch pull request",
+        "レビュー指摘を見る" => "View review comments",
+        "レビュー指摘に返信" => "Reply to review comment",
+        "レビュー指摘を解決" => "Resolve review comment",
+        "タイトルを生成し直す" => "Regenerate title",
+        "タイトルを書き換える" => "Rename thread",
+        "タイトルの指示文を編集" => "Edit title instructions",
+        "既定ブランチを最新に保つ設定を切り替え" => {
+            "Toggle keeping the default branch up to date"
+        }
+        "マージで AI の共著者行を外す設定を切り替え" => {
+            "Toggle removing AI co-author lines when merging"
+        }
+        "ブランチ名の接頭辞を編集" => "Edit branch name prefix",
+        "ブランチ名の付け方を編集" => "Edit branch naming instructions",
+        "Git ホストへログイン" => "Sign in to Git host",
+        "会話を書き出す" => "Export conversation",
+        "発言だけ書き出す" => "Export messages only",
+        "別の AI に替える" => "Switch agent",
+        "会話をフォーク" => "Fork conversation",
+        "新しい worktree でフォーク" => "Fork into a new worktree",
+        "作業場所を選んでフォーク" => "Choose a location and fork",
+        "作業場所を移す" => "Move working location",
+        "会話を巻き戻す" => "Roll back conversation",
+        "前の発言を選んで戻す" => "Select a message to roll back to",
+        "会話を圧縮する" => "Compact conversation",
+        "目標を一時停止" => "Pause goal",
+        "目標を再開" => "Resume goal",
+        "目標を解除" => "Clear goal",
+        "コンテキスト使用率で自動圧縮を切り替え" => {
+            "Toggle automatic compaction by context usage"
+        }
+        "圧縮を始める使用率を設定" => "Set compaction threshold",
+        "スレッドの参照を入力" => "Insert thread mention",
+        "端末で会話を続ける" => "Continue in terminal",
+        "入力欄に参照を追加" => "Add reference to composer",
+        "ピンを上へ" => "Move pin up",
+        "ピンを下へ" => "Move pin down",
+        "自動完了しない" => "Disable automatic completion",
+        "自動完了に戻す" => "Restore automatic completion",
+        "指定時間スヌーズ" => "Snooze for a duration",
+        "次の入力の提案を切り替え" => "Toggle next-message suggestions",
+        "自動完了を切り替え" => "Toggle automatic completion",
+        "自動アーカイブを切り替え" => "Toggle automatic archiving",
+        "自動アーカイブまでの時間を設定" => "Set time before auto-archiving",
+        "次の提案を使う" => "Use next suggestion",
+        "Issue 一覧" => "List issues",
+        "Issue を作る" => "Create issue",
+        "プロバイダーのバージョンを調べる" => "Check provider versions",
+        "プロジェクトのアクションを起動したままにする" => {
+            "Start persistent project action"
+        }
+        "アクションのタイミングを設定" => "Set action trigger",
+        "この会話の worktree を保管して片づける" => {
+            "Archive this conversation's worktree"
+        }
+        "保管した worktree の変更を見る" => "View archived worktree changes",
+        "保管した worktree を復元" => "Restore archived worktree",
+        "古い worktree を保管して整理" => "Clean up old worktrees",
+        "worktree コピー対象を追加" => "Add worktree copy pattern",
+        "worktree コピー対象を削除" => "Remove worktree copy pattern",
+        ".worktreeinclude を開く" => "Open .worktreeinclude",
+        "worktree 準備の失敗を開く" => "Open worktree setup error",
+        "予定を足す" => "Add scheduled action",
+        "予定を消す" => "Remove scheduled action",
+        "プロジェクト名を編集" => "Edit project name",
+        "プロジェクトのアイコンを編集" => "Edit project icon",
+        "プロジェクトをピン留め" => "Pin project",
+        "プロジェクトのピン解除" => "Unpin project",
+        "プロジェクトをアーカイブ" => "Archive project",
+        "プロジェクトのアーカイブ解除" => "Unarchive project",
+        "キーを割り当てる" => "Assign shortcut",
+        "キーの割り当てを外す" => "Remove shortcut",
+        "キー割り当てを戻す" => "Reset shortcuts",
+        "キー割り当ての一覧" => "List shortcuts",
+        "古い記録を消す" => "Delete old records",
+        "サイドバーを折りたたむ" => "Collapse sidebar",
+        "サーバーを常駐させる" => "Install background server",
+        "サーバーの常駐を解除" => "Remove background server",
+        "サーバーの常駐状態" => "Background server status",
+        "上限リセットまでスヌーズ" => "Snooze until rate limit resets",
+        "実行中の見出しを切り替え" => "Toggle active work headings",
+        "送信キーを切り替え（Enter / Shift+Enter）" => {
+            "Switch send key (Enter / Shift+Enter)"
+        }
+        "詳細カードを出す" => "Show detail card",
+        "プリセットを保存" => "Save preset",
+        "プリセットを適用" => "Apply preset",
+        "プリセット一覧" => "List presets",
+        "上限時の予備を設定" => "Set a rate-limit fallback",
+        "上限時の予備一覧" => "List rate-limit fallbacks",
+        "最近のフォルダ" => "Recent folders",
+        "フォルダを選んでください" => "Select a folder",
+        "送信先のモデルを選ぶ" => "Choose target models",
+        "既定を見る" => "View defaults",
+        "既定を設定" => "Set defaults",
+        "会話に貼る" => "Paste into conversation",
+        "プレビュー注釈を入れる" => "Insert preview annotation",
+        "割り込み送信を切り替え" => "Toggle interrupt and send",
+        "Claude の自動圧縮を切り替え" => "Toggle Claude automatic compaction",
+        "速度を切り替え" => "Switch speed",
+        "実行場所を選択" => "Choose execution location",
+        "承認方法を選択" => "Choose approval mode",
+        "計画モードを切り替え" => "Toggle plan mode",
+        "計画を開く" => "Open plan",
+        "確定した計画で作業を始める" => "Start work with the approved plan",
+        "ブランチを選択" => "Choose branch",
+        "入力欄の書式表示を切り替え" => "Toggle rich text input",
+        "リセット後に再開" => "Resume after rate limit resets",
+        "ターンの差分を見る" => "View changes from this turn",
+        "ブランチを比較" => "Compare with branch",
+        "ファイルを既読にする" => "Mark file as read",
+        "既読を外す" => "Mark file as unread",
+        "レビューを開く" => "Open review guide",
+        "プロバイダーへログイン" => "Sign in to provider",
+        "インスタンス一覧" => "List instances",
+        "ACP の AI を登録" => "Add ACP agent",
+        "ACP の AI の登録を外す" => "Remove ACP agent",
+        "ACP の AI 一覧" => "List ACP agents",
+        "インスタンスを保存" => "Save instance",
+        "インスタンスを消す" => "Remove instance",
+        "エディタで開く" => "Open in editor",
+        "ファイルマネージャで表示" => "Show in file manager",
+        "ジョブを作る" => "Create job",
+        "ジョブを割り当てる" => "Assign job",
+        "ジョブを完了にする" => "Complete job",
+        "ジョブ一覧" => "List jobs",
+        "モデル別の使用量" => "Usage by model",
+        "環境設定を見る" => "View environment settings",
+        "環境設定を変更" => "Change environment settings",
+        "サイドバーを広げる" => "Widen sidebar",
+        "サイドバーを狭める" => "Narrow sidebar",
+        "更新を調べる" => "Check for updates",
+        "更新を入れる" => "Install update",
+        "ピンのドラッグを開始" => "Start dragging pin",
+        "ピンをドロップ" => "Drop pin",
+        "音声入力の開始・停止" => "Start or stop voice input",
+        "音声入力のモデルを取得" => "Download voice model",
+        "音声入力の語彙を設定" => "Set voice vocabulary",
+        "次の操作欄に移動" => "Focus next control",
+        "一般" => "General",
+        "CPU・メモリ" => "CPU and memory",
+        "プロバイダー" => "Providers",
+        "プラグイン" => "Plugins",
+        "ショートカット" => "Shortcuts",
+        "スマホ・他の PC" => "Phones and other PCs",
+        "外部アプリ連携" => "External app integrations",
+        "データと容量" => "Data and storage",
+        "プロジェクト" => "Project",
+        "アプリ情報" => "About",
+        "基本" => "Basics",
+        "AI と拡張" => "AI and extensions",
+        "端末と外部連携" => "Devices and integrations",
+        "管理" => "Administration",
+        "表示" => "Appearance",
+        "画面の表示言語を切り替える" => "Change the display language",
+        "作業の開始・確認・完了・失敗を音声で知らせる" => {
+            "Announce when work starts, needs attention, finishes, or fails"
+        }
+        "新規スレッドと入力" => "New threads and input",
+        "スレッドの自動処理" => "Thread automation",
+        "作業の継続" => "Work continuity",
+        "自動アーカイブ" => "Automatic archiving",
+        "会話の圧縮" => "Conversation compaction",
+        "インストールとログイン" => "Installation and sign-in",
+        "モデルと価格" => "Models and pricing",
+        "サイドバー" => "Sidebar",
+        "組み込み" => "Built-in",
+        "Web プラグイン" => "Web plugins",
+        "この PC" => "This PC",
+        "ほかの端末" => "Other devices",
+        "会話履歴" => "Conversation history",
+        "保存領域" => "Storage",
+        "設定…" => "Settings…",
+        "サービス" => "Services",
+        "ほかを隠す" => "Hide Others",
+        "すべてを表示" => "Show All",
+        "閉じる · Esc" => "Close · Esc",
+        "設定を検索" => "Search settings",
+        "検索をクリア" => "Clear search",
+        "スレッドやフォルダを選ぶと、プロジェクトごとの設定が表示されます" => {
+            "Select a thread or folder to see project settings"
+        }
+        "設定を変更できません" => "Could not change the setting",
+        "エラーの詳細" => "Error details",
+        "エラーを閉じる" => "Dismiss error",
+        "詳細" => "Details",
+        "自動再開を止める" => "Stop auto-resume",
+        "閉じる" => "Close",
+        "ライト" => "Light",
+        "ダーク" => "Dark",
+        "OS に合わせる" => "Follow system",
+        "小さめ" => "Small",
+        "大きめ" => "Large",
+        "広め" => "Wide",
+        "全幅" => "Full width",
+        "返答中心" => "Replies",
+        "思考" => "Reasoning",
+        "ツール詳細" => "Tool details",
+        "別の会話のとき" => "When another conversation is open",
+        "いつも" => "Always",
+        "オン" => "On",
+        "オフ" => "Off",
+        "なし" => "None",
+        "既定" => "Default",
+        "編集" => "Edit",
+        "取り込む" => "Import",
+        "推奨値に戻す" => "Reset to recommended values",
+        "コマンド" => "Commands",
+        "接続" => "Connections",
+        "その他" => "More",
+        "会話" => "Conversation",
+        "スレッド" => "Threads",
+        "最近のスレッド" => "Recent threads",
+        "スレッドを検索" => "Search threads",
+        "コマンドやスレッドを検索" => "Search commands and threads",
+        "表示言語を日本語にする" => "Set display language to Japanese",
+        "表示言語を英語にする" => "Set display language to English",
+        "既読にする" => "Mark as read",
+        "未読にする" => "Mark as unread",
+        "通知を再開" => "Resume notifications",
+        "通知を止める" => "Mute notifications",
+        "タイトル" => "Title",
+        "会話リンク" => "Thread link",
+        "スレッド参照" => "Thread reference",
+        "セッション ID" => "Session ID",
+        "作業フォルダーのパス" => "Working folder path",
+        "CLI の再開コマンド" => "CLI resume command",
+        "最新のリンク" => "Latest link",
+        "会話中のリンクをすべて" => "All links in the conversation",
+        "コピー" => "Copy",
+        "サイドバーを開く" => "Expand sidebar",
+        "スレッドとコマンドを検索" => "Search threads and commands",
+        "検索" => "Search",
+        "検索…" => "Search…",
+        "未読" => "Unread",
+        "要対応" => "Needs attention",
+        "実行中" => "Running",
+        "完了" => "Completed",
+        "スヌーズ中" => "Snoozed",
+        "新しい会話" => "New conversation",
+        "アーカイブ済み" => "Archived",
+        "上限" => "Limit",
+        "利用枠が 80% 以上" => "80% or more of the usage limit used",
+        "中断" => "Interrupt",
+        "スレッドの操作" => "Thread actions",
+        "ファイル・フォルダを添付（画像は未対応）" => {
+            "Attach files or folders (images unavailable)"
+        }
+        "ファイル・フォルダを添付" => "Attach files or folders",
+        "ファイルやフォルダを添付" => "Attach files or folders",
+        "添付を外す" => "Remove attachment",
+        "画像として送信 · クリックで書き込み" => {
+            "Send as image · Click to annotate"
+        }
+        "送信中" => "Sending…",
+        "今すぐ送る" => "Send now",
+        "送信を予約" => "Queue message",
+        "作業中に送る" => "Send while working",
+        "中断して送る" => "Interrupt and send",
+        "フォルダなし" => "No folder",
+        "モデルを選ぶ" => "Choose a model",
+        "割り込み送信" => "Interrupt and send",
+        "Enter で送信、Shift+Enter で改行" => "Enter to send, Shift+Enter for a new line",
+        "Shift+Enter で送信、Enter で改行" => "Shift+Enter to send, Enter for a new line",
+        "ピン" => "Pinned",
+        "返答あり" => "Replied",
+        "ターミナル（全画面）" => "Fullscreen terminal",
+        "右パネルを開く" => "Open right panel",
+        "右パネルを閉じる" => "Close right panel",
+        "ほかの答えを入力" => "Enter another answer",
+        "指示を入力" => "Enter a prompt",
+        "スレッドを開いていません" => "No thread open",
+        "スレッドがありません" => "No threads",
+        "フォルダのパスを参照として送信" => "Send folder path as reference",
+        "ファイルのパスを参照として送信" => "Send file path as reference",
+        "新しいタイトルを入力" => "Enter a new title",
+        "付けるラベルを入力" => "Enter a label to add",
+        "外すラベルを入力" => "Enter a label to remove",
+        "PR のタイトルを入力" => "Enter a pull request title",
+        "ブランチ名を入力" => "Enter a branch name",
+        "リモートブランチかコミットを入力" => "Enter a remote branch or commit",
+        "ファイル:行（または開始-終了） コメントを入力" => {
+            "Enter file:line (or start-end) and a comment"
+        }
+        "差分コメントの ID を入力" => "Enter the diff comment ID",
+        "接続先の URL" => "Enter the connection URL",
+        "外す PC の名前を入力" => "Enter the name of the PC to disconnect",
+        "キーとコマンド ID を空白で区切って Enter" => {
+            "Enter a key and command ID separated by a space"
+        }
+        "外すキーを入力して Enter" => "Enter a key binding to remove",
+        "プロバイダー名を入力（WSL は wsl:名前 も可）" => {
+            "Enter a provider name (or wsl:name)"
+        }
+        "スヌーズする時間を入力（時間単位）" => {
+            "Enter the snooze duration in hours"
+        }
+        "スレッド ID を入力" => "Enter a thread ID",
+        "送り先を空白かカンマで区切って入力（例 claude:opus, codex）" => {
+            "Enter targets separated by spaces or commas (e.g. claude:opus, codex)"
+        }
+        "モデル ID、入力価格、出力価格を空白で区切って入力" => {
+            "Enter model ID, input price, and output price separated by spaces"
+        }
+        "モデル ID を入力" => "Enter a model ID",
+        "Git の URL と、必要なら複製先を入力" => {
+            "Enter a Git URL and, optionally, a clone destination"
+        }
+        "リポジトリのフォルダを入力" => "Enter the repository folder",
+        "リモートの URL を入力" => "Enter a remote URL",
+        "リポジトリのパスを入力" => "Enter a repository path",
+        "外すリポジトリのパスを入力" => "Enter the repository path to remove",
+        "除外するパスを入力" => "Enter the path to exclude",
+        "プロジェクト名を入力" => "Enter the project name",
+        "アイコンを入力" => "Enter an icon",
+        "名前、コマンド、引数を空白で区切って入力" => {
+            "Enter the name, command, and arguments separated by spaces"
+        }
+        "アクションの ID を入力" => "Enter an action ID",
+        "起動するアクションの ID を入力" => "Enter the action ID to start",
+        "止めるアクションの ID を入力" => "Enter the action ID to stop",
+        "削除するアクションの ID を入力" => "Enter the action ID to remove",
+        "アクションの ID とタイミング（settle / terminal / worktree）を入力" => {
+            "Enter an action ID and trigger (settle / terminal / worktree)"
+        }
+        "コピー対象のパターンを入力" => "Enter a copy pattern",
+        "消すパターンを入力" => "Enter the pattern to remove",
+        "アクションの ID と実行間隔（分）を入力" => {
+            "Enter the action ID and interval in minutes"
+        }
+        "消す予定の ID を入力" => "Enter the scheduled action ID",
+        "Issue のタイトルを入力" => "Enter an issue title",
+        "指摘番号と返信を入力" => "Enter a review comment number and reply",
+        "解決する指摘番号を入力" => "Enter the review comment number to resolve",
+        "既読にするファイルの相対パスを入力" => {
+            "Enter the relative path of the file to mark as read"
+        }
+        "既読を外すファイルの相対パスを入力" => {
+            "Enter the relative path of the file to mark as unread"
+        }
+        "開くファイルのパスを入力して Enter" => "Enter the path of the file to open",
+        "自動圧縮を始める使用率（%）を数字で入力して Enter" => {
+            "Enter the context usage percentage for automatic compaction"
+        }
+        "「3日」「12時間」のように入力して Enter（数字だけなら日）" => {
+            "Enter a duration such as 3日 or 12時間 (a number alone means days)"
+        }
+        "タイトル生成の指示文を入力" => "Enter title generation instructions",
+        "copilot / gemini / qwen / pi、または id=... command=... args=... の形で入力" => {
+            "Enter copilot / gemini / qwen / pi or id=... command=... args=..."
+        }
+        "語彙をカンマ区切りで入力" => "Enter vocabulary separated by commas",
+        "登録を外す名前を入力" => "Enter the agent name to remove",
+        "ブランチ名の接頭辞を入力（例 feat/）" => {
+            "Enter a branch name prefix (e.g. feat/)"
+        }
+        "ブランチ名の付け方を入力" => "Enter branch naming instructions",
+        "id=... provider=... bin=... の形で入力" => "Enter id=... provider=... bin=...",
+        "削除するインスタンス ID を入力" => "Enter the instance ID to remove",
+        "プリセット名、または 名前=追加の指示 を入力" => {
+            "Enter a preset name or name=additional instructions"
+        }
+        "プリセット名を入力" => "Enter the preset name",
+        "claude accounts=名前,既定 models=モデル,モデル の形で入力" => {
+            "Enter claude accounts=name,既定 models=model,model"
+        }
+        "model=... effort=... の形で入力" => "Enter model=... effort=...",
+        "タイトルと内容を入力" => "Enter a job title and description",
+        "ジョブ ID と担当を入力" => "Enter the job ID and assignee",
+        "完了にするジョブ ID を入力" => "Enter the job ID to complete",
+        "環境設定のキーと値を入力" => "Enter an environment setting key and value",
+        "ワークスペース" => "Workspaces",
+        "すべて開く" => "Expand all",
+        "すべて折りたたむ" => "Collapse all",
+        "サイドセッションをしまう" => "Close side session",
+        "サイドバーを閉じる" => "Collapse sidebar",
+        "絞り込み" => "Filter",
+        "並べ替え" => "Sort",
+        "下書きを退避" => "Stash draft",
+        "退避した下書きを戻す" => "Restore stashed draft",
+        "場所を選ぶ" => "Choose a location",
+        "新規スレッドの場所を選ぶ" => "Choose a location for the new thread",
+        "待機中" => "Idle",
+        "終了" => "Quit",
+        "送信方法" => "Send mode",
+        "すぐ送る" => "Send immediately",
+        "キュー" => "Queue",
+        "キューに戻す" => "Use queue",
+        "割り込み送信にする" => "Interrupt and send",
+        "Claude の自動圧縮" => "Claude automatic compaction",
+        _ => ja,
+    }
+}
+
+pub fn ui_label_str<'a>(lang: UiLanguage, ja: &'a str) -> Cow<'a, str> {
+    if let Some((provider, label)) = ja.split_once(" · ") {
+        let translated = match label {
+            "モデル" => "Model",
+            "思考量" => "Reasoning effort",
+            "アカウント" => "Account",
+            _ => return Cow::Borrowed(ja),
+        };
+        return if lang == UiLanguage::En {
+            Cow::Owned(format!("{provider} · {translated}"))
+        } else {
+            Cow::Borrowed(ja)
+        };
+    }
+    match (lang, ja) {
+        (UiLanguage::En, "既定") => Cow::Borrowed("Default"),
+        _ => Cow::Borrowed(ja),
+    }
+}
+
+/// Translate an application error summary and preserve its diagnostic details.
+pub fn format_error(lang: UiLanguage, message: &str) -> String {
+    if lang == UiLanguage::Ja {
+        return message.to_owned();
+    }
+    let (prefix, message) = message
+        .strip_prefix("エラー: ")
+        .map_or(("", message), |error| ("Error: ", error));
+    if let Some(rest) = message.strip_prefix("利用上限に達しました。") {
+        let rest = rest.replace("リセットされたら送り直してください", "resend after the limit resets")
+            .replace("再開を試します", "will try again")
+            .replace("リセットされます", "will reset")
+            .replace("自動で再開します", "will resume automatically")
+            .replace("時間", " hours").replace("分", " minutes").replace("秒", " seconds");
+        return format!("{prefix}Usage limit reached. {rest}");
+    }
+    if message == "接続が切れました。接続先を確認してください" {
+        return format!("{prefix}Connection lost. Check the connection.");
+    }
+    let end = message.find(['\n', ':', '：']).unwrap_or(message.len());
+    let (summary, details) = message.split_at(end);
+    let translated = if summary.starts_with("操作を許可できません") {
+        "Action is not permitted"
+    } else if summary.starts_with("応答が止まりました") {
+        "The response stopped"
+    } else { match summary {
+        "エラー" => "Error",
+        "空" => "The message is empty",
+        "送信できませんでした" | "送信できません" => "Could not send the message",
+        "このスレッドはアプリから操作できません" => {
+            "This thread cannot be controlled from the app"
+        }
+        "この会話には送信できません" => "Cannot send messages to this conversation",
+        "この会話にはまだ送信できません" => {
+            "This conversation is not ready to receive messages"
+        }
+        "プラグイン画面では送信できません" => {
+            "Cannot send messages from a plugin view"
+        }
+        "切り替え先に送信できませんでした" => "Could not send to the new agent",
+        "サイドセッションに送信できませんでした" => {
+            "Could not send to the side session"
+        }
+        "スレッドの開始中は送信できません" => {
+            "Wait for the thread to start before sending"
+        }
+        "送信先がありません" => "No message recipient",
+        "送信中" => "A message is being sent",
+        "会話を選んでください" | "未選択" => "Select a conversation",
+        "スレッドを選んでください" => "Select a thread",
+        "スレッドが見つかりません" => "Thread not found",
+        "会話を読み込んでいない" => "The conversation has not loaded",
+        "フォルダを選ぶ" => "Choose a folder",
+        "この PC のフォルダを選ぶ" => "Choose a folder on this PC",
+        "この会話は引き継げませんでした" => "This conversation could not be transferred",
+        "移動元の PC に接続できませんでした" => "Could not connect to the source PC",
+        "会話履歴を開けませんでした" => "Could not open the conversation history",
+        "シェルを起動できませんでした。実行権限を確認してください" => "Could not start the shell. Check execute permissions",
+        "シェルを起動できませんでした。もう一度試してください" => "Could not start the shell. Try again",
+        "シェルが見つかりませんでした。別のシェルを選んでください" => "Shell not found. Choose another shell",
+        "コマンドが見つかりませんでした。設定の「プロジェクト」でコマンドを確認してください" => "Command not found. Check the command in Project settings",
+        "フォルダを選んでください" => "Select a folder",
+        "この PC の作業フォルダを選んでください" => {
+            "Select a working folder on this PC"
+        }
+        "フォルダがありません" => "Folder not found",
+        "作業フォルダがありません" => "No working folder",
+        "ローカルの会話を選んでください" => "Select a local conversation",
+        "入力の要求がありません" => "No input requested",
+        "承認の要求がありません" => "No approval requested",
+        "質問がありません" => "No questions to answer",
+        "確認するものがありません" => "Nothing to confirm",
+        "項目がありません" => "Item not found",
+        "キューに項目がありません" => "The queue is empty",
+        "退避した入力がありません" => "No stashed draft",
+        "プロバイダーが分かりません" => "Unknown provider",
+        "接続サーバーを起動できません" | "接続サーバーを起動できませんでした" => "Could not start the connection server",
+        "Git リポジトリがありません" => "Git repository not found",
+        "保管した worktree はありません" => "No archived worktree",
+        "戻せる発言がありません" => "No messages available to roll back to",
+        "巻き戻すターンがありません" => "No turn to roll back",
+        "先にレビュー指摘を表示してください" => "Open the review comments first",
+        "その番号の指摘がありません" => "Review comment not found",
+        "つないだ PC が見つかりません" => "Connected PC not found",
+        "マージ対象がありません" => "Nothing to merge",
+        "アクションがありません" => "Action not found",
+        "ファイルがありません" => "File not found",
+        "key=value の形で入力してください" => "Enter a value in key=value format",
+        "作業フォルダが見つかりません" => "Working folder not found",
+        "選べるプロバイダーがありません" => "No providers are available",
+        "モデルを選んでください" => "Select a model",
+        "添付ファイルがありません" => "Attachment not found",
+        "ファイルまたはフォルダ以外は添付できません" => {
+            "Only files and folders can be attached"
+        }
+        "添付が大きすぎます" => "The attachment is too large",
+        "設定を保存できません" => "Could not save settings",
+        "設定を変更できません" => "Could not change the setting",
+        "設定値を確認" => "Check the setting value",
+        "表示言語を選んでください" => "Select a display language",
+        "保存先がありません" => "No save location",
+        "サイドバーを保存できません" => "Could not save the sidebar",
+        "スレッドを開始できません" => "Could not start the thread",
+        "作業場所を作れませんでした" => "Could not create the working directory",
+        "ブランチを切り替え中" => "Switching branches",
+        "起動中のスレッドで使えます" => "This action requires a running thread",
+        "この AI は CLI で再開できません" => "The CLI cannot resume this agent",
+        "このプロバイダーは割り込み送信に未対応" => {
+            "This provider does not support interrupting to send"
+        }
+        "つながりません" => "Could not connect",
+        "新規スレッドに下書きがあります" => "The new thread already has a draft",
+        "ラベルを入力してください" => "Enter a label",
+        "パスを入力してください" => "Enter a path",
+        "URLを入力してください" => "Enter a URL",
+        "複製先を入力してください" => "Enter a clone destination",
+        "本文を入力してください" => "Enter the message text",
+        "ファイルを入力してください" => "Enter a file",
+        "返信を入力してください" => "Enter a reply",
+        "タイトルを入力してください" => "Enter a title",
+        "テーマのファイルを開けませんでした" => "Could not open the theme file",
+        "「ほかの端末からの接続を受け付ける」をオンにしてください" => "Enable “Allow connections from other devices”",
+        "画像が大きすぎます" => "The image is too large",
+        "画像を読み込めませんでした" => "Could not load the image",
+        "貼り付けが大きすぎます" => "The paste is too large",
+        "この PC のフォルダを選んでください" => "Select a folder on this PC",
+        "フォルダが見つかりません" => "Folder not found",
+        "ターミナルを開いてください" => "Open a terminal",
+        "スレッドを再開できません" => "Could not resume the thread",
+        "このスレッドは削除されています" => "This thread has been deleted",
+        "この会話では AI を替えられません" => "Cannot switch agents in this conversation",
+        "push できませんでした" => "Could not push",
+        "差分がありません" => "No diff",
+        "履歴を読めません" => "Could not read history",
+        "保存できません" => "Could not save",
+        "端末一覧を読めません" => "Could not read the device list",
+        "選んだ IP が使えません" => "The selected IP address is unavailable",
+        "接続設定を保存できません" => "Could not save the connection settings",
+        "ペアリングファイルを作れません" => "Could not create the pairing file",
+        "ネットワークに接続できるアドレスが見つかりません" => "No network address is available",
+        _ => summary,
+    }};
+    if let Some(port) = summary.strip_prefix("ポート ").and_then(|s| s.strip_suffix(" は使用中です")) {
+        return format!("{prefix}Port {port} is already in use{details}");
+    }
+    format!("{prefix}{translated}{details}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings_catalog::{Group, Page};
+    use crate::sidebar_layout::ThreadSort;
+    use UiLanguage::{En, Ja};
+
+    #[test]
+    fn i18n_translates_major_menus_and_settings() {
+        for sort in ThreadSort::ALL {
+            assert!(ui_label(En, sort.label()).is_ascii(), "{}", sort.label());
+        }
+        for (ja, en) in [
+            ("設定…", "Settings…"),
+            ("新規スレッド", "New thread"),
+            ("タイトルを書き換える", "Rename thread"),
+            ("画面の表示言語を切り替える", "Change the display language"),
+            ("毎回確認", "Ask every time"),
+            ("編集は自動", "Auto edit"),
+            ("自動審査", "Auto review"),
+            ("確認なし", "No confirmation"),
+            ("短め", "Short"),
+            ("長め", "Long"),
+            ("取り込む", "Import"),
+            ("承認が必要な操作は Codex が審査して許可または拒否", "Codex reviews actions that require approval"),
+            ("5 分", "5 minutes"),
+            ("60 分", "60 minutes"),
+            ("開いているフォルダだけに保存", "Saved only to the open folder"),
+            ("手動", "Manual"),
+            ("最後の発言順", "Last message"),
+            ("作成順", "Created"),
+            ("ラベル", "Label"),
+            ("ワークスペースを追加", "Add workspace"),
+            ("ワークスペースを編集", "Edit workspace"),
+            ("安定版", "Stable"),
+            ("先行版", "Beta"),
+            ("整理", "Clean up"),
+            ("閉じる", "Close"),
+            ("コピー", "Copy"),
+            ("つないだスマホ", "Paired phones"),
+            ("外す", "Remove"),
+            ("保管中の worktree", "Archived worktrees"),
+            ("古い worktree を整理", "Clean up old worktrees"),
+            ("このフォルダで実行を許可", "Allow actions in this folder"),
+            ("実行タイミングを変更", "Change when to run"),
+            ("無制限", "Unlimited"),
+            ("インストール", "Install"),
+            ("待ち受け中", "Listening"),
+            ("更新あり", "Update available"),
+            ("接続用 URL を出す", "Show connection URL"),
+            ("発言だけ", "Messages only"),
+            ("書き出す", "Export"),
+            ("除外", "Exclude"),
+            ("リモートへ公開", "Publish to remote"),
+            ("実行", "Run"),
+            ("確認して入れる", "Ask before installing"),
+            ("自動で入れる", "Install automatically"),
+            ("自動再開を止める", "Stop auto-resume"),
+        ] {
+            assert_eq!(ui_label(Ja, ja), ja);
+            assert_eq!(ui_label(En, ja), en);
+        }
+        assert_eq!(Page::General.title_for(En), "General");
+        for page in Page::ALL {
+            for group in page.groups() {
+                assert!(group.title_for(En).is_ascii(), "{:?}", page);
+                if let Group::Settings(_, rows) = group {
+                    for row in *rows {
+                        assert!(row.label(En).is_ascii(), "{}", row.0);
+                        assert!(row.description(En).is_ascii(), "{}", row.0);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn i18n_translates_operation_errors_and_preserves_diagnostics() {
+        for (ja, en) in [
+            (
+                "送信できませんでした: provider stderr\n外部ログ",
+                "Could not send the message: provider stderr\n外部ログ",
+            ),
+            (
+                "エラー: 会話を選んでください",
+                "Error: Select a conversation",
+            ),
+            ("この PC の作業フォルダを選んでください", "Select a working folder on this PC"),
+            ("接続サーバーを起動できませんでした", "Could not start the connection server"),
+            ("画像が大きすぎます", "The image is too large"),
+            ("画像を読み込めませんでした", "Could not load the image"),
+            ("貼り付けが大きすぎます", "The paste is too large"),
+            ("スレッドを再開できません", "Could not resume the thread"),
+            ("接続が切れました。接続先を確認してください", "Connection lost. Check the connection."),
+            ("この会話は引き継げませんでした", "This conversation could not be transferred"),
+            ("移動元の PC に接続できませんでした", "Could not connect to the source PC"),
+            ("会話履歴を開けませんでした", "Could not open the conversation history"),
+            ("この PC のフォルダを選ぶ", "Choose a folder on this PC"),
+            ("フォルダを選ぶ", "Choose a folder"),
+            ("シェルを起動できませんでした。実行権限を確認してください", "Could not start the shell. Check execute permissions"),
+            ("シェルを起動できませんでした。もう一度試してください", "Could not start the shell. Try again"),
+            ("シェルが見つかりませんでした。別のシェルを選んでください", "Shell not found. Choose another shell"),
+            ("利用上限に達しました。リセットされたら送り直してください", "Usage limit reached. resend after the limit resets"),
+            (
+                "切り替え先に送信できませんでした\n外部ログ",
+                "Could not send to the new agent\n外部ログ",
+            ),
+            ("git: 失敗: remote stderr", "git: 失敗: remote stderr"),
+            ("端末一覧を読めません", "Could not read the device list"),
+            ("ポート 4321 は使用中です", "Port 4321 is already in use"),
+            ("選んだ IP が使えません", "The selected IP address is unavailable"),
+            ("接続設定を保存できません", "Could not save the connection settings"),
+            ("ペアリングファイルを作れません", "Could not create the pairing file"),
+            ("ネットワークに接続できるアドレスが見つかりません", "No network address is available"),
+        ] {
+            assert_eq!(format_error(Ja, ja), ja);
+            assert_eq!(format_error(En, ja), en);
+        }
+    }
+
+    #[test]
+    fn i18n_translates_provider_default_labels_and_headings() {
+        for (ja, en) in [
+            ("既定", "Default"),
+            ("Claude · モデル", "Claude · Model"),
+            ("Claude · 思考量", "Claude · Reasoning effort"),
+            ("Claude · アカウント", "Claude · Account"),
+        ] {
+            assert_eq!(ui_label_str(Ja, ja), ja);
+            assert_eq!(ui_label_str(En, ja), en);
+        }
+    }
+}

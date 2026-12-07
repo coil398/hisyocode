@@ -1830,7 +1830,7 @@ impl RootView {
         };
         self.github.stack_results.insert((key, request.stack.nodes[0].pr.number), (request.stack, result));
         if let Some(error) = error {
-            self.fill.announce(hisyocode_core::announce::error(&error));
+            self.fill.announce_error(&error);
             self.last_error = Some(error);
         }
     }

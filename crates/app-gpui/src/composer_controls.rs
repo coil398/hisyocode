@@ -2745,7 +2745,7 @@ impl RootView {
                 let launch = root.fresh_launches.get_mut(&key).unwrap();
                 if let Err((error, setup_failure)) = result {
                     hisyocode_core::dlog::err("agent.fresh.launch", &format!("thread={} {error}", id.0));
-                    root.fill.announce(hisyocode_core::announce::error(&error));
+                    root.fill.announce_error(&error);
                     if let Some(failure) = &setup_failure { root.last_worktree_setup_failure = Some(failure.clone()); }
                     launch.state = FreshLaunchState::Failed { error: error.clone(), setup_failure, draft, request: Box::new(request) };
                     root.remove_pending_prompt(&key, pending);
@@ -2846,10 +2846,10 @@ impl RootView {
                 let failure = std::sync::Arc::new(failure.clone());
                 Some(crate::ui::error_banner_shell(theme)
                     .id("fresh-start-error").debug_selector(|| "fresh-start-error".into())
-                    .text_color(rgb(theme.danger)).child(error.clone()).child(crate::ui::compact_button("fresh-start-open-error", "原因を開く", crate::ui::ButtonVariant::Ghost, false, true, theme).debug_selector(|| "fresh-start-open-error".into()).on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| { root.last_error = root.open_worktree_setup_failure(&failure).err(); cx.notify(); }))))
+                    .text_color(rgb(theme.danger)).child(hisyocode_core::i18n::format_error(self.fill.prefs.language, error)).child(crate::ui::compact_button("fresh-start-open-error", hisyocode_core::i18n::ui_label(self.fill.prefs.language, "原因を開く"), crate::ui::ButtonVariant::Ghost, false, true, theme).debug_selector(|| "fresh-start-open-error".into()).on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| { root.last_error = root.open_worktree_setup_failure(&failure).err(); cx.notify(); }))))
             },
             FreshLaunchState::Failed { error, setup_failure: None, .. } => Some(crate::ui::error_banner_shell(theme)
-                .id("fresh-start-error").debug_selector(|| "fresh-start-error".into()).text_color(rgb(theme.danger)).child(error.clone())),
+                .id("fresh-start-error").debug_selector(|| "fresh-start-error".into()).text_color(rgb(theme.danger)).child(hisyocode_core::i18n::format_error(self.fill.prefs.language, error))),
             FreshLaunchState::Sent => None,
         }
     }

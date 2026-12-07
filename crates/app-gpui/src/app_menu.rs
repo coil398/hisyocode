@@ -1,6 +1,8 @@
 //! macOS のメニューバーにアプリのメニューを置く。終了・隠す・設定をここから選べる。
 use gpui::{actions, App, KeyBinding, Menu, MenuItem, SystemMenuType};
 
+use hisyocode_core::{i18n::ui_label, ui_prefs::UiLanguage};
+
 use crate::root::RootView;
 
 actions!(hisyocode, [Quit, Hide, HideOthers, ShowAll, OpenSettings]);
@@ -17,7 +19,7 @@ pub fn install(cx: &mut App) {
         KeyBinding::new("cmd-h", Hide, None),
         KeyBinding::new("alt-cmd-h", HideOthers, None),
     ]);
-    cx.set_menus(menus());
+    apply_language(UiLanguage::Ja, cx);
     // 窓は 1 枚だけ。閉じたあとに見えないプロセスを残さない。
     cx.on_window_closed(|cx| {
         if cx.windows().is_empty() {
@@ -27,20 +29,46 @@ pub fn install(cx: &mut App) {
     .detach();
 }
 
+struct MenuLanguage(UiLanguage);
+
+impl gpui::Global for MenuLanguage {}
+
+pub fn apply_language(lang: UiLanguage, cx: &mut App) {
+    if cx.try_global::<MenuLanguage>().is_some_and(|current| current.0 == lang) {
+        return;
+    }
+    cx.set_menus(menus_for(lang));
+    cx.set_global(MenuLanguage(lang));
+}
+
+#[cfg(test)]
+pub(crate) fn applied_language(cx: &App) -> UiLanguage {
+    cx.global::<MenuLanguage>().0
+}
+
+#[cfg(test)]
 fn menus() -> Vec<Menu> {
+    menus_for(UiLanguage::Ja)
+}
+
+pub fn menus_for(lang: UiLanguage) -> Vec<Menu> {
     let name = hisyocode_core::app_name();
+    let (hide, quit) = match lang {
+        UiLanguage::Ja => (format!("{name} を隠す"), format!("{name} を終了")),
+        UiLanguage::En => (format!("Hide {name}"), format!("Quit {name}")),
+    };
     vec![Menu {
         name: name.into(),
         items: vec![
-            MenuItem::action("設定…", OpenSettings),
+            MenuItem::action(ui_label(lang, "設定…"), OpenSettings),
             MenuItem::separator(),
-            MenuItem::os_submenu("サービス", SystemMenuType::Services),
+            MenuItem::os_submenu(ui_label(lang, "サービス"), SystemMenuType::Services),
             MenuItem::separator(),
-            MenuItem::action(format!("{name} を隠す"), Hide),
-            MenuItem::action("ほかを隠す", HideOthers),
-            MenuItem::action("すべてを表示", ShowAll),
+            MenuItem::action(hide, Hide),
+            MenuItem::action(ui_label(lang, "ほかを隠す"), HideOthers),
+            MenuItem::action(ui_label(lang, "すべてを表示"), ShowAll),
             MenuItem::separator(),
-            MenuItem::action(format!("{name} を終了"), Quit),
+            MenuItem::action(quit, Quit),
         ],
     }]
 }
@@ -81,6 +109,19 @@ mod tests {
             assert_eq!(keys(&HideOthers), [gpui::Keystroke::parse("alt-cmd-h").unwrap()]);
             assert!(keys(&OpenSettings).is_empty());
         });
+    }
+
+    #[test]
+    fn app_menu_language_translates_actions_and_services() {
+        let menu = menus_for(UiLanguage::En).pop().unwrap();
+        let names: Vec<_> = menu.items.into_iter().filter_map(|item| match item {
+            MenuItem::Action { name, .. } => Some(name.to_string()),
+            MenuItem::SystemMenu(menu) => Some(menu.name.to_string()),
+            _ => None,
+        }).collect();
+        let app = hisyocode_core::app_name();
+        assert_eq!(names, ["Settings…".to_owned(), "Services".into(), format!("Hide {app}"),
+            "Hide Others".into(), "Show All".into(), format!("Quit {app}")]);
     }
 
     #[gpui::test]

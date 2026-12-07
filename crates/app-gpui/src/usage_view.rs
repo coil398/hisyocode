@@ -752,14 +752,14 @@ impl RootView {
                 root.activate_from_button(command, window, cx);
             }))
         };
-        let settings = navigation(cx, "settings.open", crate::ui::Icon::Settings, "設定", self.settings.open);
-        let usage = navigation(cx, "usage.open", crate::ui::Icon::Activity, "使用量", self.usage_page.open);
+        let settings = navigation(cx, "settings.open", crate::ui::Icon::Settings, self.label("設定"), self.settings.open);
+        let usage = navigation(cx, "usage.open", crate::ui::Icon::Activity, self.label("使用量"), self.usage_page.open);
         let update = self.sidebar_update(theme, cx).map(IntoElement::into_any_element);
         let inline_update = !collapsed && width >= f32::from(theme::SIDEBAR_FOOTER_INLINE_W);
         let terminal = crate::ui::command_icon_button(
             "sidebar-terminal",
             crate::ui::Icon::Terminal,
-            "ターミナル（全画面）",
+            self.label("ターミナル（全画面）"),
             "terminal.fullscreen",
             crate::ui::ButtonVariant::Ghost,
             self.fullscreen_terminal(),

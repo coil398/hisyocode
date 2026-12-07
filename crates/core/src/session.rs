@@ -41,6 +41,23 @@ pub fn remaining_time(until: Timestamp, now: Timestamp) -> String {
     format!("あと {}", duration_text(until.saturating_sub(now)))
 }
 
+/// English remaining time for UI messages.
+pub fn remaining_time_en(until: Timestamp, now: Timestamp) -> String {
+    let ms = until.saturating_sub(now);
+    if ms < 60_000 {
+        return "under 1m".into();
+    }
+    let minutes = ms.div_ceil(60_000);
+    let (days, hours, minutes) = (minutes / 1_440, minutes / 60 % 24, minutes % 60);
+    if days > 0 {
+        if hours > 0 { format!("{days}d {hours}h") } else { format!("{days}d") }
+    } else if hours > 0 {
+        if minutes > 0 { format!("{hours}h {minutes}m") } else { format!("{hours}h") }
+    } else {
+        format!("{minutes}m")
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct SessionId(pub String);

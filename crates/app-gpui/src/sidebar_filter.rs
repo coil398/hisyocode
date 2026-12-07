@@ -22,12 +22,13 @@ pub(crate) enum FilterStatus {
 impl FilterStatus {
     const ALL: [Self; 3] = [Self::Running, Self::Attention, Self::Idle];
 
-    fn label(self) -> &'static str {
-        match self {
+    fn label(self, lang: hisyocode_core::ui_prefs::UiLanguage) -> &'static str {
+        let ja = match self {
             Self::Running => RowStatus::Running.label(),
             Self::Attention => RowStatus::Attention(session_list::AttentionReason::Failure).label(),
             Self::Idle => RowStatus::Completed.label(),
-        }
+        };
+        hisyocode_core::i18n::ui_label(lang, ja)
     }
 
     fn matches(self, status: RowStatus) -> bool {
@@ -287,7 +288,7 @@ impl RootView {
             cx.notify();
         });
         let filter_button = ui::trigger_icon_button(
-            "sidebar-filter-menu", Icon::ListFilter, "絞り込み",
+            "sidebar-filter-menu", Icon::ListFilter, self.label("絞り込み"),
             menu == Some(SidebarMenu::Filter) || filter.project.is_some() || filter.agent.is_some()
                 || filter.host.is_some() || filter.status.is_some() || filter.label.is_some() || filter.unread_only,
             theme,
@@ -301,7 +302,7 @@ impl RootView {
                 None,
             )));
         let sort_button = ui::trigger_icon_button(
-            "sidebar-sort-menu", Icon::ArrowUpDown, self.fill.sidebar.sort.label(),
+            "sidebar-sort-menu", Icon::ArrowUpDown, hisyocode_core::i18n::ui_label(self.fill.prefs.language, self.fill.sidebar.sort.label()),
             menu == Some(SidebarMenu::Sort), theme,
         )
             .debug_selector(|| "sidebar-sort-menu".into())
@@ -313,7 +314,7 @@ impl RootView {
                     .w(theme::MENU_W_MIN).p(theme::SP_1).flex().flex_col()
                     .children(ThreadSort::ALL.into_iter().map(|sort| {
                         ui::menu_row(
-                            SharedString::from(format!("sidebar-sort-{sort:?}")), None, sort.label(),
+                            SharedString::from(format!("sidebar-sort-{sort:?}")), None, hisyocode_core::i18n::ui_label(self.fill.prefs.language, sort.label()),
                             self.fill.sidebar.sort == sort, true, theme,
                         )
                             .debug_selector(move || format!("sidebar-sort-{sort:?}"))
@@ -333,7 +334,7 @@ impl RootView {
                         .flex_1().min_w_0().h(theme::CONTROL_SM_H).flex().items_center()
                         .px(theme::SP_1_5).text_size(theme::TEXT_XS)
                         .debug_selector(|| "sidebar-filter-field".into())
-                        .child(input_field(&self.text_input, InputField::SidebarFilter, &filter.text, "絞り込み", cx))
+                        .child(input_field(&self.text_input, InputField::SidebarFilter, &filter.text, self.label("絞り込み"), cx))
                         .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
                             root.focus = Focus::SidebarFilter;
                             root.sidebar_menu = None;
@@ -342,7 +343,7 @@ impl RootView {
                         })),
                 )
                 .when(active, |row| row.child(
-                    ui::icon_close_button("sidebar-filter-clear", "絞り込みを解除", theme)
+                    ui::icon_close_button("sidebar-filter-clear", self.label("絞り込みを解除"), theme)
                         .debug_selector(|| "sidebar-filter-clear".into())
                         .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
                             root.clear_sidebar_filter();
@@ -384,7 +385,7 @@ impl RootView {
             chips.push((name, |filter| filter.host = None));
         }
         if let Some(status) = filter.status {
-            chips.push((status.label().to_owned(), |filter| filter.status = None));
+            chips.push((status.label(self.fill.prefs.language).to_owned(), |filter| filter.status = None));
         }
         if let Some(label) = &filter.label {
             chips.push((label.clone(), |filter| filter.label = None));
@@ -427,19 +428,19 @@ impl RootView {
             }));
         }
         if choices.hosts.len() > 1 {
-            surface = surface.child(group("PC")).children(choices.hosts.into_iter().map(|(id, name)| {
+            surface = surface.child(group(self.label("PC"))).children(choices.hosts.into_iter().map(|(id, name)| {
                 let selected = filter.host.as_deref() == Some(id.as_str());
                 let value = id.clone();
                 row(format!("filter-host-{id}"), name, selected,
                     Box::new(move |filter| filter.host = (filter.host.as_deref() != Some(value.as_str())).then(|| value.clone())))
             }));
         }
-        surface = surface.child(group("状態")).child(row("filter-unread".into(), "未読のみ".into(), filter.unread_only, Box::new(|filter| filter.unread_only = !filter.unread_only))).children(FilterStatus::ALL.into_iter().map(|status| {
-            row(format!("filter-status-{status:?}"), status.label().to_owned(), filter.status == Some(status),
+        surface = surface.child(group(self.label("状態"))).child(row("filter-unread".into(), self.label("未読のみ").to_owned(), filter.unread_only, Box::new(|filter| filter.unread_only = !filter.unread_only))).children(FilterStatus::ALL.into_iter().map(|status| {
+            row(format!("filter-status-{status:?}"), status.label(self.fill.prefs.language).to_owned(), filter.status == Some(status),
                 Box::new(move |filter| filter.status = (filter.status != Some(status)).then_some(status)))
         }));
         if !choices.labels.is_empty() {
-            surface = surface.child(group("ラベル")).children(choices.labels.into_iter().map(|name| {
+            surface = surface.child(group(self.label("ラベル"))).children(choices.labels.into_iter().map(|name| {
                 let selected = filter.label.as_deref() == Some(name.as_str());
                 let value = name.clone();
                 row(format!("filter-label-{name}"), name, selected,

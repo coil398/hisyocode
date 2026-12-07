@@ -34,6 +34,7 @@ use crate::find::FindBar;
 use crate::keys;
 use crate::live::{AgentClient, LivePanel};
 use crate::palette::Palette;
+use hisyocode_core::{i18n::{self, ui_label}, ui_prefs::UiLanguage};
 use crate::remote::{RemoteAgent, RemotePanel};
 use crate::session_list::{self, RowStatus, SessionList};
 use crate::settings::Settings;
@@ -1334,6 +1335,39 @@ impl RootView {
         Ok(())
     }
 
+    pub fn set_language(&mut self, lang: UiLanguage, cx: &mut Context<Self>) {
+        self.last_error = self.change_language(lang).err();
+        if let Some(error) = &self.last_error {
+            self.fill.announce_error(error);
+        }
+        crate::app_menu::apply_language(self.fill.prefs.language, cx);
+        cx.notify();
+    }
+
+    fn change_language(&mut self, lang: UiLanguage) -> Result<(), String> {
+        if lang == self.fill.prefs.language {
+            return Ok(());
+        }
+        self.fill.prefs.language = lang;
+        if self.palette.open && self.palette.argument.is_none() {
+            self.palette.invalidate_search();
+        }
+        self.save_ui_preferences()?;
+        self.fill.note(i18n::t(lang, "表示言語を日本語にしました", "Display language set to English."));
+        Ok(())
+    }
+
+    fn refresh_language(&mut self, cx: &mut Context<Self>) {
+        if self.palette.open && self.palette.argument.is_none() {
+            self.palette.invalidate_search();
+        }
+        crate::app_menu::apply_language(self.fill.prefs.language, cx);
+    }
+
+    pub(crate) fn label(&self, ja: &'static str) -> &'static str {
+        ui_label(self.fill.prefs.language, ja)
+    }
+
     pub(crate) fn set_text_size(&mut self, size: TextSize) -> Result<(), String> {
         if self.fill.prefs.text_size != size {
             self.fill.prefs.text_size = size;
@@ -1855,7 +1889,7 @@ impl RootView {
                     None => self.last_error = Some(error.clone()),
                 }
                 if !command.starts_with("palette.") {
-                    self.fill.announce(hisyocode_core::announce::error(error));
+                    self.fill.announce_error(error);
                 }
             }
         }
@@ -1866,6 +1900,9 @@ impl RootView {
     }
 
     fn dispatch_inner(&mut self, command: &str) -> Result<(), String> {
+        if let Some(code) = command.strip_prefix("language.set:") {
+            return self.change_language(UiLanguage::from_code(code).ok_or("表示言語を選んでください")?);
+        }
         match command {
             "palette.open" | "palette.searchThreads" => {
                 self.clear_diff_comment_target();
@@ -4058,7 +4095,7 @@ impl RootView {
         }
         if selected && send.open_new && !switched && self.composer.draft.is_empty() && self.composer.attachments.is_empty() {
             if let Err(error) = self.open_new_thread() {
-                self.fill.announce(hisyocode_core::announce::error(&error));
+                self.fill.announce_error(&error);
                 self.last_error = Some(error);
                 return;
             }
@@ -4733,6 +4770,11 @@ impl RootView {
         }
         let queue_send_action = self.palette.queue_send_action;
         self.palette.close();
+        if command.starts_with("language.set:") {
+            self.focus = if self.settings.open { Focus::Settings } else { Focus::Composer };
+            self.settings.focus_nav = self.settings.open;
+            return self.dispatch_inner(&command);
+        }
         if matches!(command.as_str(), "settings.open" | "usage.open" | "terminal.fullscreen") {
             return self.dispatch_inner(&command);
         }
@@ -4901,7 +4943,7 @@ impl RootView {
     pub(crate) fn thread_failed(&mut self, key: Option<ThreadKey>, error: String) -> Result<(), String> {
         let Some(key) = key else { return Err(error) };
         if self.displayed_key().as_ref() == Some(&key) {
-            self.fill.announce(hisyocode_core::announce::error(&error));
+            self.fill.announce_error(&error);
         }
         self.thread_errors.insert(key, error);
         Ok(())
@@ -5088,7 +5130,7 @@ impl RootView {
                 None => message,
             };
             if let Err(error) = self.thread_failed(notify_key, message) {
-                self.fill.announce(hisyocode_core::announce::error(&error));
+                self.fill.announce_error(&error);
                 self.last_error = Some(error);
             }
         }
@@ -5203,7 +5245,7 @@ impl RootView {
             let _ = this.update(cx, |root, cx| {
                 root.manual_job_busy = false;
                 if let Err(error) = result.and_then(|apply| apply(root)) {
-                    root.fill.announce(hisyocode_core::announce::error(&error));
+                    root.fill.announce_error(&error);
                     root.last_error = Some(error);
                 }
                 if matches!(name, "worktree.showArchivedDiff" | "worktree.restore") {
@@ -5232,7 +5274,7 @@ impl RootView {
                 let _ = this.update(cx, |root, cx| {
                     let _span = ui_diagnostics::span("operation.apply");
                     if let Err(error) = result.and_then(|finish| finish(root)) {
-                        root.fill.announce(hisyocode_core::announce::error(&error));
+                        root.fill.announce_error(&error);
                         root.last_error = Some(error);
                     }
                     root.refresh_live(cx);
@@ -5271,7 +5313,7 @@ impl RootView {
                     root.fresh_starting = false;
                     root.last_error = result.and_then(|finish| finish(root)).err();
                     if let Some(error) = root.last_error.as_ref() {
-                        root.fill.announce(hisyocode_core::announce::error(error));
+                        root.fill.announce_error(error);
                     }
                     cx.notify();
                 });
@@ -5733,7 +5775,7 @@ impl RootView {
                         .when(width >= 240., |logo| logo.child(div().text_size(crate::theme::TEXT_XS)
                             .font_weight(gpui::FontWeight::MEDIUM).child(hisyocode_core::app_name()))))
                     .child(
-                        dispatch_icon_button(cx, "new-thread", Icon::Plus, "新規スレッド", "thread.new", theme)
+                        dispatch_icon_button(cx, "new-thread", Icon::Plus, self.label("新規スレッド"), "thread.new", theme)
                             .size(crate::theme::CONTROL_H),
                     )
                     .child(
@@ -5743,12 +5785,12 @@ impl RootView {
                             .gap(crate::theme::SP_1)
                             .h(crate::theme::CONTROL_H)
                             .px(crate::theme::SP_2)
-                            .tooltip(crate::theme::tooltip("スレッドとコマンドを検索"))
+                            .tooltip(crate::theme::tooltip(self.label("スレッドとコマンドを検索")))
                             .min_w_0().overflow_hidden().whitespace_nowrap()
                             .child(div().flex().flex_1().items_center().gap_1().min_w_0().overflow_hidden()
                                 .child(crate::ui::icon(crate::ui::Icon::Search, px(13.), theme.fg[1]).flex_shrink_0())
                                 // 狭いときは文字を出さず、虫眼鏡だけにする（文字を縦に折り返さない）。
-                                .when(width >= 200., |label| label.child(crate::theme::single_line("検索").text_size(crate::theme::TEXT_XS)
+                                .when(width >= 200., |label| label.child(crate::theme::single_line(self.label("検索")).text_size(crate::theme::TEXT_XS)
                                     .debug_selector(|| "sidebar-search-label".into()))))
                             .when(width >= 240., |button| {
                                 button.child(crate::ui::kbd_badge(
@@ -5891,7 +5933,14 @@ impl RootView {
                             .text_color(rgb(theme.fg[1]))
                             .items_center()
                             .child(disclosure_icon(open_section, theme))
-                            .child(crate::theme::single_line(remote.map_or_else(|| label.clone(), |remote| remote.remote.name.clone())).flex_1())
+                            .child(crate::theme::single_line(remote.map_or_else(|| {
+                                let caption = Sidebar::section_label(name);
+                                if label != caption {
+                                    label.clone()
+                                } else {
+                                    self.label(caption).to_owned()
+                                }
+                            }, |remote| remote.remote.name.clone())).flex_1())
                             .when(std::mem::take(&mut list_loading), |header| {
                                 header.child(list_loading_indicator(theme))
                             })
@@ -6289,11 +6338,11 @@ impl RootView {
             .track_scroll(&self.sidebar_scroll)
             .py(crate::theme::SP_2)
             .child(div().flex().flex_col().items_center()
-                .child(dispatch_icon_button(cx, "sidebar.toggle", Icon::ChevronRight, "サイドバーを開く", "sidebar.toggle", theme))
+                .child(dispatch_icon_button(cx, "sidebar.toggle", Icon::ChevronRight, self.label("サイドバーを開く"), "sidebar.toggle", theme))
                 .children(crate::ui::unread_badge(index.unread(&self.unread).total
                     + self.unread.hermes_total + self.unread.web_total, theme)))
             .child(
-                dispatch_icon_button(cx, "new-thread", Icon::Plus, "新規スレッド", "thread.new", theme)
+                dispatch_icon_button(cx, "new-thread", Icon::Plus, self.label("新規スレッド"), "thread.new", theme)
                     .size(crate::theme::CONTROL_H)
                     .mb(crate::theme::SP_2),
             );
@@ -7737,7 +7786,7 @@ impl RootView {
             match result {
                 Ok(()) => complete(root),
                 Err(error) => {
-                    root.fill.announce(hisyocode_core::announce::error(&error));
+                    root.fill.announce_error(&error);
                     root.last_error = Some(error);
                     Ok(())
                 }
@@ -9063,7 +9112,7 @@ impl RootView {
             .flatten().map_or(&[][..], Vec::as_slice);
         let auto_resume = self.auto_resume_banner(&key, session).map(|entry| (entry, self.sidebar.now_ms));
         let content = session_list::render_rows(
-            session, rows, local, self.fill.prefs.transcript_detail, hit, query,
+            session, self.fill.prefs.language, rows, local, self.fill.prefs.transcript_detail, hit, query,
             &self.expanded_tools, &self.expanded_reasoning, &self.markdown_cache, pending, self.visible_live_durations(),
             self.transcript_plan(session), Some((&self.transcript_entrances, self.detail_list_key.is_some())), find_scroll, auto_resume, self.provider_switch_transcript().map(|(_, attributions)| attributions),
             self.message_jump.as_ref().filter(|jump| jump.thread == key).map(|jump| &jump.target),
@@ -9747,10 +9796,10 @@ impl RootView {
     }
 
     fn render_transcript_detail_button(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
-        crate::ui::compact_button("transcript-detail", self.fill.prefs.transcript_detail.label(),
+        crate::ui::compact_button("transcript-detail", self.label(self.fill.prefs.transcript_detail.label()),
             ButtonVariant::Secondary, false, true, theme)
             .flex_shrink_0()
-            .tooltip(crate::theme::tooltip("会話の表示段階を切り替える"))
+            .tooltip(crate::theme::tooltip(self.label("会話の表示段階を切り替える")))
             .debug_selector(|| "transcript-detail".into())
             .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
                 root.last_error = root.dispatch("detail.cycleTools").err();
@@ -9792,7 +9841,7 @@ impl RootView {
                 div().flex().items_center().gap_2().w(content_width).min_w_0().max_w_full()
                     .child(crate::theme::single_line(title.to_owned()).flex_1().min_w(crate::theme::SP_6)
                         .font_weight(gpui::FontWeight::MEDIUM))
-                    .child(session_list::status_badge(status, theme))
+                    .child(session_list::status_badge_label(status, self.label(status.label()), theme))
                     .when(content_width >= px(480.), |header| {
                         header.children(usage.as_ref().and_then(|usage| {
                             Self::render_context_usage_bar(usage.context?, theme).map(|bar| {
@@ -9820,8 +9869,8 @@ impl RootView {
                     .when(limits.as_ref().is_some_and(|limits| limits.snapshot.windows.iter().any(thread_rate_limit_warning)), |header| {
                         header.child(div().id("thread-rate-limit").debug_selector(|| "thread-rate-limit".into())
                             .flex_shrink_0().text_size(crate::theme::TEXT_MICRO).text_color(rgb(theme.warn))
-                            .tooltip(crate::theme::tooltip("利用枠が 80% 以上"))
-                            .child("上限"))
+                            .tooltip(crate::theme::tooltip(self.label("利用枠が 80% 以上")))
+                            .child(self.label("上限")))
                     })
                     .child(div().id("thread-header-controls").flex().items_center().gap_1().min_w_0()
                         .overflow_x_scroll()
@@ -9838,13 +9887,13 @@ impl RootView {
                         .when(can_interrupt || can_stop, |controls| controls.child(
                             div().w(px(1.)).h(px(16.)).flex_shrink_0().bg(rgb(theme.line))))
                         .when(can_interrupt, |controls| controls.child(
-                            dispatch_icon_button(cx, "thread-interrupt", Icon::Square, "中断", "thread.interrupt", theme)))
+                            dispatch_icon_button(cx, "thread-interrupt", Icon::Square, self.label("中断"), "thread.interrupt", theme)))
                         .when(can_stop, |controls| controls.child(
-                            dispatch_icon_button(cx, "thread-stop", Icon::CircleStop, "停止", "thread.stop", theme))))
+                            dispatch_icon_button(cx, "thread-stop", Icon::CircleStop, self.label("停止"), "thread.stop", theme))))
                     .when(session.is_some(), |header| header.child(self.render_transcript_detail_button(theme, cx)))
                     .child(div().w(px(1.)).h(px(16.)).flex_shrink_0().bg(rgb(theme.line)))
                     .child(div().relative().flex_shrink_0()
-                        .child(icon_button("thread-actions", Icon::Ellipsis, "スレッドの操作",
+                        .child(icon_button("thread-actions", Icon::Ellipsis, self.label("スレッドの操作"),
                             ButtonVariant::Ghost, self.thread_actions_open, true, theme)
                             .debug_selector(|| "thread-actions".into())
                             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
@@ -9858,7 +9907,7 @@ impl RootView {
                                 .with_priority(crate::theme::Z_FLOAT))
                         }))
                     .child(div().relative().flex_shrink_0()
-                        .child(crate::ui::trigger_icon_button("thread-info", Icon::Info, "スレッド情報",
+                        .child(crate::ui::trigger_icon_button("thread-info", Icon::Info, self.label("スレッド情報"),
                             self.thread_info_open, theme)
                             .debug_selector(|| "thread-info".into())
                             .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
@@ -10052,7 +10101,7 @@ impl RootView {
     ) -> impl IntoElement {
         let theme = Theme::current();
         let logo = data.agent.as_ref().and_then(|(id, _)| crate::ui::provider_logo(id, px(15.)));
-        let model = self.current_model_label().unwrap_or_else(|| "スレッド情報".into());
+        let model = self.current_model_label().unwrap_or_else(|| self.label("スレッド情報").into());
         let context = data.usage.as_ref().and_then(|usage| {
             let context = usage.context?;
             hisyocode_core::usage::used_percentage(context.used, context.max)
@@ -10447,7 +10496,7 @@ impl RootView {
     }
 
     fn render_find_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        crate::ui::command_icon_button("find.open", Icon::Search, "検索", "find.open", ButtonVariant::Ghost,
+        crate::ui::command_icon_button("find.open", Icon::Search, self.label("検索"), "find.open", ButtonVariant::Ghost,
             self.find.open, true, Theme::current())
             .debug_selector(|| "find.open".into())
             .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
@@ -10492,7 +10541,7 @@ impl RootView {
                             }))
                             .bg(rgb(theme.card))
                             .cursor_text()
-                            .child(input_field(&self.text_input, InputField::Find, &self.find.query, "検索…", cx))
+                            .child(input_field(&self.text_input, InputField::Find, &self.find.query, self.label("検索…"), cx))
                             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                 this.ensure_focus(cx).focus(window);
                                 this.focus = Focus::Find;
@@ -10649,9 +10698,9 @@ impl RootView {
         let (glyph, title, action) = if no_workspaces {
             (Icon::Folder, "ワークスペースがありません", "フォルダを追加")
         } else if !no_threads {
-            (Icon::MessageSquare, "スレッドを開いていません", "新規スレッド")
+            (Icon::MessageSquare, self.label("スレッドを開いていません"), self.label("新規スレッド"))
         } else {
-            (Icon::MessageSquare, "スレッドがありません", "新規スレッド")
+            (Icon::MessageSquare, self.label("スレッドがありません"), self.label("新規スレッド"))
         };
         crate::ui::empty_page(glyph, title, theme)
             .child(crate::ui::compact_button("empty-conversation-action", action, ButtonVariant::Primary,
@@ -10918,22 +10967,26 @@ impl RootView {
                             }))))
             }))
             .when_some(self.shown_error(), |parent, error| {
-                let (message, detail) = error.split_once('\n').unwrap_or((error, error));
+                let translated = i18n::format_error(self.fill.prefs.language, error);
+                let (message, detail) = translated.split_once('\n').unwrap_or((&translated, &translated));
                 let has_detail = message != detail;
                 let expanded = self.expanded_error.as_ref() == Some(error);
                 let error_key = error.clone();
+                let caption = div().flex_1().min_w_0().child(message.to_owned());
+                #[cfg(test)]
+                let caption = crate::theme::hover_test::measure_label(caption, message.to_owned().into());
                 let summary = crate::ui::error_banner_shell(theme)
                     .id("conversation-error")
-                    .child(div().id("conversation-error-text").flex_1().min_w_0().child(message.to_owned()))
+                    .child(caption.id("conversation-error-text"))
                     .when(has_detail, |banner| banner.child(
-                        crate::ui::compact_button("conversation-error-details", "詳細", crate::ui::ButtonVariant::Ghost, expanded, true, theme)
+                        crate::ui::compact_button("conversation-error-details", self.label("詳細"), crate::ui::ButtonVariant::Ghost, expanded, true, theme)
                             .debug_selector(|| "conversation-error-details".into())
                             .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
                                 root.expanded_error = (!expanded).then(|| error_key.clone());
                                 cx.notify();
                             })),
                     ))
-                    .child(crate::ui::icon_close_button("conversation-error-close", "エラーを閉じる", theme)
+                    .child(crate::ui::icon_close_button("conversation-error-close", self.label("エラーを閉じる"), theme)
                         .debug_selector(|| "conversation-error-close".into())
                         .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
                             root.dismiss_shown_error();
@@ -11685,6 +11738,8 @@ fn project_label_path(path: &str) -> String {
 impl Render for RootView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let _span = ui_diagnostics::span("render.root");
+        #[cfg(any(target_os = "macos", test))]
+        crate::app_menu::apply_language(self.fill.prefs.language, cx);
         self.sync_provider_switch(Some(cx));
         if self.rollback_dialog_thread.as_ref().is_some_and(|key| self.displayed_key().as_ref() != Some(key)) {
             self.close_rollback_dialog();
@@ -12274,7 +12329,7 @@ impl Render for RootView {
                         .child(crate::ui::surface_motion("palette-motion", div().id("palette-hit").occlude().max_w_full()
                             .child(self.palette.element(&self.text_input, &self.palette_scroll, &self.palette_shortcuts,
                                 (viewport_height - crate::theme::PALETTE_TOP - px(64.)).clamp(px(120.), px(680.)),
-                                window.rem_size(), self.last_error.as_deref(), cx)), crate::theme::MOTION_BASE, -crate::theme::MOTION_SHIFT)),
+                                window.rem_size(), self.last_error.as_deref(), self.fill.prefs.language, cx)), crate::theme::MOTION_BASE, -crate::theme::MOTION_SHIFT)),
                 )
             })
             .child(crate::mcp_settings::approval(self, theme, cx))
@@ -12662,6 +12717,8 @@ struct StartupData {
 
 fn open_window(cx: &mut App, startup: StartupData, monitor: Arc<ui_diagnostics::Monitor>, started: Instant, started_at_ms: u64, cwd: Option<String>) {
     let _span = ui_diagnostics::span("startup");
+    #[cfg(target_os = "macos")]
+    crate::app_menu::apply_language(startup.fill.prefs.language, cx);
     let bounds = Bounds::centered(None, size(px(960.0), px(720.0)), cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -18778,6 +18835,129 @@ mod tests {
         root.handle_key("escape").unwrap();
         assert!(!root.palette.open);
         assert!(root.palette.argument.is_none());
+    }
+
+    #[gpui::test]
+    fn language_switch_updates_visible_surfaces_and_survives_reopening(cx: &mut gpui::TestAppContext) {
+        use crate::theme::hover_test::Labels;
+        use hisyocode_core::ui_prefs;
+
+        let home = tempfile::tempdir().unwrap();
+        let clock = cx.executor();
+        cx.update(crate::app_menu::install);
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_startup(
+                vec![session("language", "会話タイトル", TurnStatus::Completed)],
+                crate::fill::FillState::load_from(home.path()),
+                Settings::new(),
+            );
+            root.settings.provider_status_loaded = true;
+            root.start_state_writer(home.path().to_owned());
+            root.list.select(0);
+            root.dispatch("settings.open").unwrap();
+            root
+        });
+        cx.simulate_resize(size(px(1200.), px(960.)));
+        let draw = |cx: &mut gpui::VisualTestContext| cx.update(crate::ui_diagnostics::draw_for_bounds);
+        let track = |cx: &mut gpui::VisualTestContext, labels: &[&'static str]| {
+            cx.update(|_, app| app.set_global(Labels(labels.iter()
+                .map(|label| (SharedString::from(*label), None)).collect())));
+        };
+        let painted = |cx: &mut gpui::VisualTestContext, label: &str| {
+            cx.update(|_, app| app.global::<Labels>().0.get(label).is_some_and(Option::is_some))
+        };
+
+        track(cx, &["一般", "言語"]);
+        draw(cx);
+        assert!(painted(cx, "一般"));
+        assert!(painted(cx, "言語"));
+        track(cx, &["General", "Language", "Text size"]);
+        let english = cx.debug_bounds("settings-language-en").unwrap().center();
+        cx.simulate_click(english, gpui::Modifiers::default());
+        draw(cx);
+        for label in ["General", "Language", "Text size"] {
+            assert!(painted(cx, label), "{label}");
+        }
+        cx.update(|_, app| assert_eq!(crate::app_menu::applied_language(app), UiLanguage::En));
+        view.read_with(cx, |root, _| {
+            assert_eq!(root.fill.prefs.language, UiLanguage::En);
+            assert_eq!(root.fill.status.as_deref(), Some("Display language set to English."));
+        });
+
+        let search = cx.debug_bounds("settings-search").unwrap().center();
+        cx.simulate_click(search, gpui::Modifiers::default());
+        cx.simulate_input("Conversation width");
+        draw(cx);
+        assert!(cx.debug_bounds("settings-result-chat-width").is_some());
+
+        let close = cx.debug_bounds("settings-close").unwrap().center();
+        cx.simulate_click(close, gpui::Modifiers::default());
+        draw(cx);
+        track(cx, &["Rename thread"]);
+        let menu = cx.debug_bounds("thread-actions").unwrap().center();
+        cx.simulate_click(menu, gpui::Modifiers::default());
+        draw(cx);
+        assert!(painted(cx, "Rename thread"));
+
+        track(cx, &["Rename thread"]);
+        cx.simulate_keystrokes("ctrl-k");
+        cx.simulate_input("Rename thread");
+        draw(cx);
+        cx.run_until_parked();
+        clock.advance_clock(std::time::Duration::from_millis(80));
+        cx.run_until_parked();
+        draw(cx);
+        assert!(painted(cx, "Rename thread"));
+        view.read_with(cx, |root, _| {
+            let item = root.palette.selected_item().unwrap();
+            assert_eq!(item.id, "thread.rename");
+            assert_eq!(item.label, "Rename thread");
+        });
+
+        track(cx, &["Select a conversation"]);
+        view.update(cx, |root, cx| {
+            root.palette.close();
+            root.list.selected = None;
+            assert_eq!(root.dispatch("thread.copyRef"), Err("未選択".into()));
+            assert_eq!(root.fill.announcement.as_deref(), Some("Error: Select a conversation"));
+            root.list.select(0);
+            drop(root.state_writer.take());
+            cx.notify();
+        });
+        draw(cx);
+        assert!(painted(cx, "Select a conversation"));
+
+        let fill = crate::fill::FillState::load_from(home.path());
+        assert_eq!(fill.prefs.language, UiLanguage::En);
+        track(cx, &["General", "Language"]);
+        cx.update(|_, app| crate::app_menu::apply_language(UiLanguage::Ja, app));
+        let (view, cx) = cx.cx.add_window_view(|_, _| {
+            let mut root = RootView::with_startup(Vec::new(), fill, Settings::new());
+            root.settings.provider_status_loaded = true;
+            root.start_state_writer(home.path().to_owned());
+            root.dispatch("settings.open").unwrap();
+            root
+        });
+        cx.simulate_resize(size(px(1200.), px(960.)));
+        draw(cx);
+        assert!(painted(cx, "General"));
+        assert!(painted(cx, "Language"));
+        cx.update(|_, app| assert_eq!(crate::app_menu::applied_language(app), UiLanguage::En));
+
+        cx.simulate_keystrokes("ctrl-k");
+        cx.simulate_input("Set display language to Japanese");
+        draw(cx);
+        cx.run_until_parked();
+        clock.advance_clock(std::time::Duration::from_millis(80));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        draw(cx);
+        view.update(cx, |root, _| {
+            assert_eq!(root.fill.prefs.language, UiLanguage::Ja);
+            assert_eq!(root.fill.status.as_deref(), Some("表示言語を日本語にしました"));
+            drop(root.state_writer.take());
+        });
+        assert_eq!(ui_prefs::load(home.path()).language, UiLanguage::Ja);
     }
 
     #[gpui::test]

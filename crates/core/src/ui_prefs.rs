@@ -344,6 +344,8 @@ impl Default for WorktreeCleanupPrefs {
 #[serde(default)]
 pub struct UiPrefs {
     #[serde(default)]
+    pub language: UiLanguage,
+    #[serde(default)]
     pub notify: NotifyPrefs,
     #[serde(default)]
     pub text_size: TextSize,
@@ -446,6 +448,7 @@ pub struct UiPrefs {
 impl Default for UiPrefs {
     fn default() -> Self {
         Self {
+            language: UiLanguage::default(),
             notify: NotifyPrefs::default(),
             text_size: TextSize::default(),
             chat_width: ChatWidth::default(),
@@ -487,6 +490,36 @@ impl Default for UiPrefs {
             diff_ignore_whitespace: false,
             thread_info: ThreadInfoCard::default(),
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiLanguage {
+    #[default]
+    Ja,
+    En,
+}
+
+impl UiLanguage {
+    pub const ALL: [Self; 2] = [Self::Ja, Self::En];
+
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::Ja => "ja",
+            Self::En => "en",
+        }
+    }
+
+    pub const fn native_label(self) -> &'static str {
+        match self {
+            Self::Ja => "日本語",
+            Self::En => "English",
+        }
+    }
+
+    pub fn from_code(code: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|lang| lang.code() == code)
     }
 }
 
@@ -675,6 +708,28 @@ impl ThreadReads {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn language_round_trips_and_defaults_for_existing_preferences() {
+        let home = tempfile::tempdir().unwrap();
+        assert_eq!(load(home.path()).language, UiLanguage::Ja);
+        for lang in UiLanguage::ALL {
+            let prefs = UiPrefs { language: lang, ..Default::default() };
+            assert_eq!(UiLanguage::from_code(lang.code()), Some(lang));
+            save(home.path(), &prefs).unwrap();
+            assert_eq!(load(home.path()), prefs);
+        }
+        assert_eq!(UiLanguage::from_code("fr"), None);
+
+        let mut old = serde_json::to_value(UiPrefs::default()).unwrap();
+        let object = old.as_object_mut().unwrap();
+        object.remove("language");
+        object.insert("keep_awake".into(), serde_json::json!(false));
+        std::fs::write(path(home.path()), old.to_string()).unwrap();
+        let prefs = load(home.path());
+        assert_eq!(prefs.language, UiLanguage::Ja);
+        assert!(!prefs.keep_awake);
+    }
+
     use super::*;
 
     #[test]

@@ -240,8 +240,9 @@ impl RootView {
                 self.focus == Focus::Composer
                     && window.is_window_active()
                     && self.composer_menu.is_none(),
-                if self.composer_answers_question() { "ほかの答えを入力" } else { "指示を入力" },
+                self.label(if self.composer_answers_question() { "ほかの答えを入力" } else { "指示を入力" }),
                 self.fill.prefs.composer_wysiwyg,
+                self.fill.prefs.language,
                 window,
                 cx,
             )

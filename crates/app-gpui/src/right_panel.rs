@@ -377,7 +377,7 @@ impl RootView {
         } else {
             "右パネルを開く"
         };
-        let toggle = icon_button("right-panel-toggle", Icon::PanelRight, label, ButtonVariant::Ghost, open, true, theme)
+        let toggle = icon_button("right-panel-toggle", Icon::PanelRight, self.label(label), ButtonVariant::Ghost, open, true, theme)
             .debug_selector(|| "right-panel-toggle".into())
             .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
                 root.toggle_right_panel();

@@ -348,16 +348,16 @@ impl RootView {
                 .debug_selector(|| "workspace-heading".into())
                 .flex().flex_1().items_center().gap_1()
                 .child(disclosure_icon(!self.workspaces.all_collapsed, theme))
-                .child(div().flex_1().child("ワークスペース"))
+                .child(div().flex_1().child(self.label("ワークスペース")))
                 .when(attention, |heading| heading.child(attention_dot("workspaces", theme)))
                 .when(count > 0, |heading| heading.child(sidebar_count(count, theme)))
         } else {
             div().id("workspace-heading")
                 .debug_selector(|| "workspace-heading".into())
-                .flex_1().child("ワークスペース")
+                .flex_1().child(self.label("ワークスペース"))
         };
         let item = SidebarItem::Block(SidebarBlock::Workspaces);
-        let heading = drag_handle(heading, item.clone(), "ワークスペース", theme);
+        let heading = drag_handle(heading, item.clone(), self.label("ワークスペース"), theme);
         let header = div().id("workspace-read-menu")
             .debug_selector(|| "workspace-read-menu".into())
             .flex()
@@ -382,7 +382,7 @@ impl RootView {
                 } else {
                     (Icon::ChevronDown, "すべて折りたたむ")
                 };
-                row.child(workspace_button("workspace-collapse-all", icon, label, theme)
+                row.child(workspace_button("workspace-collapse-all", icon, self.label(label), theme)
                     .debug_selector(|| "workspace-collapse-all".into())
                     .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
                         root.last_error = root.toggle_all_workspaces().err();
@@ -391,7 +391,7 @@ impl RootView {
                     })))
             })
             .child(
-                workspace_button("workspace-create", Icon::Plus, "ワークスペースを追加", theme)
+                workspace_button("workspace-create", Icon::Plus, self.label("ワークスペースを追加"), theme)
                     .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
                         root.edit_workspace(None);
                         root.ensure_focus(cx).focus(window);
@@ -474,7 +474,7 @@ impl RootView {
                         reveal_workspace_action(workspace_button(
                             SharedString::from(format!("workspace-edit-{id}")),
                             Icon::Ellipsis,
-                            "ワークスペースを編集",
+                            self.label("ワークスペースを編集"),
                             theme,
                         ), selected_workspace == Some(id), &hover_group, theme)
                         .debug_selector(move || format!("workspace-edit-{id}"))
@@ -714,7 +714,7 @@ impl RootView {
                 .when(browsing, |panel| panel.h(dialog_height).gap_1().py_2())
                 .on_click(|_, _, cx| cx.stop_propagation())
                 .child(div().flex_shrink_0().font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child(if id == 0 { "ワークスペースを追加" } else { "ワークスペースを編集" }))
+                    .child(self.label(if id == 0 { "ワークスペースを追加" } else { "ワークスペースを編集" })))
                 .child(
                     div()
                         .flex_shrink_0()

@@ -710,7 +710,7 @@ impl RootView {
         let theme = Theme::current();
         let open = self.side.open;
         icon_button("side-session-launcher", Icon::MessageCircle,
-            if open { "サイドセッションをしまう" } else { "サイドセッション" },
+            self.label(if open { "サイドセッションをしまう" } else { "サイドセッション" }),
             ButtonVariant::Ghost, open, true, theme)
             .debug_selector(|| "side-session-launcher".into())
             .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {

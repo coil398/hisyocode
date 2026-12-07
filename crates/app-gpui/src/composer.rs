@@ -567,10 +567,12 @@ impl Composer {
         focused: bool,
         placeholder: &str,
         wysiwyg: bool,
+        lang: hisyocode_core::ui_prefs::UiLanguage,
         window: &gpui::Window,
         cx: &mut gpui::Context<crate::root::RootView>,
     ) -> impl IntoElement {
         let theme = Theme::current();
+        let label = |ja| hisyocode_core::i18n::ui_label(lang, ja);
         let top = self.top.clone();
         let input_height = window.viewport_size().height * 0.4;
         div()
@@ -632,11 +634,11 @@ impl Composer {
                         let image = item.is_image();
                         let is_dir = item.is_dir;
                         let tooltip = if image {
-                            "画像として送信 · クリックで書き込み".to_string()
+                            label("画像として送信 · クリックで書き込み").to_owned()
                         } else if is_dir {
-                            format!("フォルダのパスを参照として送信 · {}", path.display())
+                            format!("{} · {}", label("フォルダのパスを参照として送信"), path.display())
                         } else {
-                            format!("ファイルのパスを参照として送信 · {}", path.display())
+                            format!("{} · {}", label("ファイルのパスを参照として送信"), path.display())
                         };
                         let open_path = path.clone();
                         div().when(image, |chip| chip.image_cache(crate::ui::file_image_cache(&path)))
@@ -648,7 +650,7 @@ impl Composer {
                             .when(image, |chip| chip.child(
                                 div().id(("composer-attachment-open", index)).flex_shrink_0().cursor_pointer()
                                     .debug_selector(|| "composer-attachment-open".into())
-                                    .tooltip(crate::theme::tooltip("画像として送信 · クリックで書き込み"))
+                                    .tooltip(crate::theme::tooltip(label("画像として送信 · クリックで書き込み")))
                                     .on_click(cx.listener(move |root, _: &gpui::ClickEvent, window, cx| {
                                         root.open_annotation(&open_path, window, cx);
                                     }))
@@ -659,7 +661,7 @@ impl Composer {
                             .child(crate::theme::single_line(name))
                             .when(!image, |chip| chip.child(div().text_size(crate::theme::TEXT_MICRO)
                                 .text_color(rgb(theme.fg[2])).child("参照")))
-                            .child(crate::ui::icon_close_button(("remove-attachment", index), "添付を外す", theme)
+                            .child(crate::ui::icon_close_button(("remove-attachment", index), label("添付を外す"), theme)
                                 .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
                                     root.composer.detach(&path);
                                     cx.notify();

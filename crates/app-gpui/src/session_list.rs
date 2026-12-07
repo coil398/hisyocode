@@ -477,6 +477,7 @@ pub(super) fn first_assistant_message(turn: &Turn, index: usize) -> bool {
 
 pub(crate) fn render_rows(
     session: &Session,
+    lang: hisyocode_core::ui_prefs::UiLanguage,
     rows: &[TranscriptRow],
     local: bool,
     mode: TranscriptDetail,
@@ -536,7 +537,7 @@ pub(crate) fn render_rows(
                 append_turn_item(row, turn.index, index, item, attachments.as_deref().unwrap_or_default(),
                     theme, find_hit == Some(key), find_query, expanded, interrupted_message_index(turn) == Some(index),
                     session, &markdown, document.as_deref(), false, turn.status.is_active(),
-                    auto_resume.filter(|_| *turn_index + 1 == session.turns.len()), cx)
+                    auto_resume.filter(|_| *turn_index + 1 == session.turns.len()), lang, cx)
             }
             TranscriptRow::Pending(id) => {
                 let prompt = pending.iter().find(|prompt| prompt.id == *id).expect("pending transcript row");
@@ -550,7 +551,7 @@ pub(crate) fn render_rows(
                     }).collect());
                 div().debug_selector(|| "pending-user-message".into()).child(append_turn_item(
                     div(), u32::MAX, *id, &prompt.item, &attachments, theme, false, None,
-                    expanded, false, session, &markdown, document.as_deref(), true, false, None, cx,
+                    expanded, false, session, &markdown, document.as_deref(), true, false, None, lang, cx,
                 ))
             }
             TranscriptRow::Attachments { turn, range } => {
@@ -707,6 +708,28 @@ fn usage_reset_time(reset_at_ms: u64, now_ms: u64) -> String {
     }
 }
 
+#[derive(Clone, Copy)]
+enum UsageLimitMessageKind { Retry, AutoResume, Cancelled }
+
+fn usage_limit_message(reset_at_ms: u64, now_ms: u64, lang: hisyocode_core::ui_prefs::UiLanguage,
+    kind: UsageLimitMessageKind) -> String {
+    let reset = usage_reset_time(reset_at_ms, now_ms);
+    if lang == hisyocode_core::ui_prefs::UiLanguage::En {
+        let until = hisyocode_core::session::remaining_time_en(reset_at_ms, now_ms);
+        return match kind {
+            UsageLimitMessageKind::Retry => format!("Usage limit reached. Will try again at {reset} ({until})"),
+            UsageLimitMessageKind::AutoResume => format!("Usage limit reached. Will resume automatically at {reset} ({until})"),
+            UsageLimitMessageKind::Cancelled => format!("Usage limit reached. Resets at {reset} ({until})"),
+        };
+    }
+    let until = hisyocode_core::session::remaining_time(reset_at_ms, now_ms);
+    match kind {
+        UsageLimitMessageKind::Retry => format!("利用上限に達しました。{reset}（{until}）に再開を試します"),
+        UsageLimitMessageKind::AutoResume => format!("利用上限に達しました。{reset}（{until}）に自動で再開します"),
+        UsageLimitMessageKind::Cancelled => format!("利用上限に達しました。{reset}（{until}）にリセットされます"),
+    }
+}
+
 fn append_turn_item<E: ParentElement>(
     body: E,
     turn: u32,
@@ -724,6 +747,7 @@ fn append_turn_item<E: ParentElement>(
     pending: bool,
     turn_active: bool,
     auto_resume: Option<(&AutoResume, u64)>,
+    lang: hisyocode_core::ui_prefs::UiLanguage,
     cx: &mut Context<crate::root::RootView>,
 ) -> E {
     match item {
@@ -799,21 +823,18 @@ fn append_turn_item<E: ParentElement>(
                     "利用上限に達しました。リセットされたら送り直してください".into(),
                 (ErrorClass::UsageLimit, Some((entry, now_ms))) if entry.estimated => {
                     let resume_at_ms = entry.resume_at_ms();
-                    let resume = usage_reset_time(resume_at_ms, now_ms);
-                    let until = hisyocode_core::session::remaining_time(resume_at_ms, now_ms);
-                    format!("利用上限に達しました。{resume}（{until}）に再開を試します").into()
+                    usage_limit_message(resume_at_ms, now_ms, lang, UsageLimitMessageKind::Retry).into()
                 }
                 (ErrorClass::UsageLimit, Some((entry, now_ms))) => {
-                    let reset = usage_reset_time(entry.reset_at_ms, now_ms);
-                    let until = hisyocode_core::session::remaining_time(entry.reset_at_ms, now_ms);
-                    let action = if entry.cancelled { "リセットされます" } else { "自動で再開します" };
-                    format!("利用上限に達しました。{reset}（{until}）に{action}").into()
+                    usage_limit_message(entry.reset_at_ms, now_ms, lang,
+                        if entry.cancelled { UsageLimitMessageKind::Cancelled } else { UsageLimitMessageKind::AutoResume }).into()
                 }
                 (ErrorClass::UsageLimit, None) => "利用上限に達しました。リセットされたら送り直してください".into(),
                 (ErrorClass::Transport, _) => "接続が切れました。接続先を確認してください".into(),
                 (ErrorClass::Permission, _) => "操作を許可できません。権限を確認してください".into(),
                 _ => "応答が止まりました。詳細を確認して再試行してください".into(),
             };
+            let title = hisyocode_core::i18n::format_error(lang, &title);
             let banner = crate::ui::error_banner_shell(theme)
                 .id(("transcript-error", item_index))
                 .debug_selector(|| "transcript-error".into())
@@ -821,7 +842,7 @@ fn append_turn_item<E: ParentElement>(
                 .when_some(auto_resume.filter(|(entry, _)| !entry.cancelled), |banner, (entry, _)| {
                     let thread = ThreadKey::of(session);
                     let completed_at_ms = entry.completed_at_ms;
-                    banner.child(crate::ui::compact_button(("cancel-auto-resume", item_index), "自動再開を止める",
+                    banner.child(crate::ui::compact_button(("cancel-auto-resume", item_index), hisyocode_core::i18n::ui_label(lang, "自動再開を止める"),
                         crate::ui::ButtonVariant::Ghost, false, true, theme)
                         .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
                             if root.cancel_auto_resume(&thread, completed_at_ms) {
@@ -830,7 +851,7 @@ fn append_turn_item<E: ParentElement>(
                         })))
                 })
                 .when(!message.is_empty(), |banner| banner.child(
-                    crate::ui::compact_button(("transcript-error-details", item_index), "詳細",
+                    crate::ui::compact_button(("transcript-error-details", item_index), hisyocode_core::i18n::ui_label(lang, "詳細"),
                         crate::ui::ButtonVariant::Ghost, open, true, theme)
                         .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
                             root.toggle_tool(turn, item_index);
@@ -2309,6 +2330,20 @@ impl Render for SessionList {
 
 #[cfg(test)]
 mod tool_filter_tests {
+    #[test]
+    fn usage_limit_messages_are_fully_english_for_all_timed_paths() {
+        use super::{usage_limit_message, UsageLimitMessageKind as Kind};
+        use hisyocode_core::ui_prefs::UiLanguage::En;
+        let now = 1_700_000_000_000;
+        let reset = now + 2 * 60 * 60 * 1000 + 13 * 60 * 1000;
+        for kind in [Kind::Retry, Kind::AutoResume, Kind::Cancelled] {
+            let message = usage_limit_message(reset, now, En, kind);
+            assert!(!message.chars().any(|c| ('\u{3040}'..='\u{30ff}').contains(&c) || ('\u{4e00}'..='\u{9fff}').contains(&c)), "{message}");
+            assert!(message.contains("Usage limit reached."), "{message}");
+            assert!(message.contains("2h 13m"), "{message}");
+        }
+    }
+
     #[test]
     fn transcript_detail_modes_cache_rows_and_respect_overrides_and_search() {
         use super::*;

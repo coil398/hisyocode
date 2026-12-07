@@ -774,7 +774,7 @@ impl RootView {
         self.palette.cancelled = Some(cancelled.clone());
         self.palette.job = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(std::time::Duration::from_millis(40)).await;
-            let Ok(Some((query, threads_only, sessions, now_ms, store, unread, home, shortcut_focus))) = this.update(cx, |root, _| {
+            let Ok(Some((query, threads_only, sessions, now_ms, store, unread, home, shortcut_focus, lang))) = this.update(cx, |root, _| {
                 if !root.palette.open || root.palette.generation != generation || root.refresh.revision != revision || root.unread.revision != unread_revision {
                     return None;
                 }
@@ -782,13 +782,13 @@ impl RootView {
                     root.palette.query.clone(), root.palette.threads_only, root.list.sessions.clone(),
                     root.sidebar.now_ms, root.sidebar.store.clone(), root.unread.threads().clone(),
                     root.owned_history_home().filter(|_| !root.palette.query.trim().is_empty()).map(Path::to_owned),
-                    root.palette.shortcut_focus,
+                    root.palette.shortcut_focus, root.fill.prefs.language,
                 ))
             }) else { return };
             let archived = home.is_some();
             let worker = cx.background_executor().clone();
             let (items, shortcuts, inputs) = worker.spawn(async move {
-                let mut items = crate::palette::collect_with_unread_state(&query, &sessions, now_ms, Some(&store), &unread, |_| None);
+                let mut items = crate::palette::collect_with_unread_state(&query, &sessions, now_ms, Some(&store), &unread, lang, |_| None);
                 if threads_only {
                     items.retain(|item| item.thread_key.is_some());
                 }
@@ -815,7 +815,7 @@ impl RootView {
             let items = worker.spawn(async move {
                 let _span = hisyocode_core::dlog::slow("palette.history");
                 let home = home.expect("archived palette search has a home");
-                let mut items = crate::palette::collect_with_unread_state(&query, &sessions, now_ms, Some(&store), &unread, |session| {
+                let mut items = crate::palette::collect_with_unread_state(&query, &sessions, now_ms, Some(&store), &unread, lang, |session| {
                     if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
                         return None;
                     }
@@ -1281,12 +1281,16 @@ impl RootView {
                         let old_awake = root.fill.prefs.keep_awake;
                         let old_sound = root.fill.prefs.notify_sound.clone();
                         let old_motion = root.fill.prefs.reduced_motion;
+                        let old_language = root.fill.prefs.language;
                         let old_detail = root.fill.prefs.transcript_detail;
                         let fonts_changed = root.fill.prefs.body_font != shared.prefs.body_font
                             || root.fill.prefs.code_font != shared.prefs.code_font;
                         shared_changed |= hisyocode_core::settings_catalog::sync_mcp_ui_prefs(
                             &mut root.fill.prefs, &shared.prefs,
                         );
+                        if old_language != root.fill.prefs.language {
+                            root.refresh_language(cx);
+                        }
                         root.fill.sync_screen_reader_setting();
                         if old_detail != root.fill.prefs.transcript_detail {
                             root.reset_transcript_expansions();

@@ -107,6 +107,13 @@ fn scoped_ui_field(id: &str, prefs: &UiPrefs) -> Option<(&'static str, Value, Ve
             .collect()
     };
     match id {
+        "language" => Some((
+            "select",
+            json!(prefs.language.code()),
+            ui_prefs::UiLanguage::ALL.into_iter()
+                .map(|lang| Choice::new(lang.code(), lang.native_label()))
+                .collect(),
+        )),
         "text-size" => Some((
             "select",
             json!(prefs.text_size),
@@ -174,6 +181,7 @@ fn scoped_ui_field(id: &str, prefs: &UiPrefs) -> Option<(&'static str, Value, Ve
 /// Apply only settings exposed for MCP editing, preserving run/session-local desktop preferences.
 pub fn sync_mcp_ui_prefs(target: &mut UiPrefs, saved: &UiPrefs) -> bool {
     let previous = target.clone();
+    target.language = saved.language;
     target.text_size = saved.text_size;
     target.chat_width = saved.chat_width;
     target.transcript_detail = saved.transcript_detail;
@@ -214,6 +222,11 @@ fn patch_ui(id: &str, value: Value, prefs: &mut UiPrefs) -> Result<(), String> {
             .ok_or(invalid)
     };
     match id {
+        "language" => {
+            prefs.language = value.as_str()
+                .and_then(ui_prefs::UiLanguage::from_code)
+                .ok_or(invalid)?;
+        }
         "text-size" => prefs.text_size = serde_json::from_value(value).map_err(|_| invalid)?,
         "chat-width" => prefs.chat_width = serde_json::from_value(value).map_err(|_| invalid)?,
         "transcript-detail" => prefs.transcript_detail = serde_json::from_value(value).map_err(|_| invalid)?,
@@ -605,6 +618,33 @@ impl Snapshot<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn language_is_writable_and_rejects_invalid_values() {
+        use ui_prefs::UiLanguage;
+        let home = tempfile::tempdir().unwrap();
+        let snapshot = Snapshot {
+            home: home.path(), project: None, providers: &[], models: &Default::default(),
+        };
+        let field = snapshot.mcp_fields(Some(Page::General.id())).into_iter()
+            .find(|field| field.id == "language").unwrap();
+        assert_eq!(field.access, McpAccess::Writable);
+        assert_eq!(field.value, json!("ja"));
+        let choices: Vec<_> = field.choices.iter()
+            .map(|choice| (choice.value.as_str(), choice.label.as_str())).collect();
+        assert_eq!(choices, [("ja", "日本語"), ("en", "English")]);
+        assert_eq!(snapshot.mcp_set("language", json!("en")).unwrap().value, json!("en"));
+        for invalid in [json!("fr"), json!("English"), json!(false), Value::Null] {
+            assert!(snapshot.mcp_set("language", invalid).is_err());
+        }
+        let saved = ui_prefs::load(home.path());
+        assert_eq!(saved.language, UiLanguage::En);
+        let mut desktop = UiPrefs::default();
+        assert!(sync_mcp_ui_prefs(&mut desktop, &saved));
+        assert_eq!(desktop.language, UiLanguage::En);
+        assert_eq!(snapshot.mcp_set("language", json!("ja")).unwrap().value, json!("ja"));
+        assert_eq!(ui_prefs::load(home.path()).language, UiLanguage::Ja);
+    }
 
     #[test]
     fn ui_prefs_screen_reader_announce_is_writable_and_syncs_to_desktop() {

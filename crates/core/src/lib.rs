@@ -125,6 +125,7 @@ pub mod conversation_image;
 pub mod mode_filter;
 pub mod plan_card;
 pub mod plan_doc;
+pub mod i18n;
 pub mod ui_prefs;
 pub mod sidebar_layout;
 pub mod sidebar_plugins;

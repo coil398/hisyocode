@@ -75,6 +75,10 @@ impl Page {
         }
     }
 
+    pub fn title_for(self, lang: ui_prefs::UiLanguage) -> &'static str {
+        crate::i18n::ui_label(lang, self.title())
+    }
+
     pub fn groups(self) -> &'static [Group] {
         match self {
             Self::Resources => &[Group::Settings(
@@ -85,6 +89,7 @@ impl Page {
                 Group::Settings(
                     "表示",
                     &[
+                        Row("language", "言語", ""),
                         Row("theme", "テーマ", ""),
                         Row("color-theme", "カラーセット", ""),
                         Row("custom-theme", "独自テーマ", ""),
@@ -299,6 +304,10 @@ pub enum Group {
 }
 
 impl Group {
+    pub fn title_for(&self, lang: ui_prefs::UiLanguage) -> &'static str {
+        crate::i18n::ui_label(lang, self.title())
+    }
+
     pub fn title(&self) -> &'static str {
         match self {
             Self::Settings(title, _) => title,
@@ -350,6 +359,14 @@ pub fn phone_revision() -> u64 {
 }
 
 impl Row {
+    pub fn label(self, lang: ui_prefs::UiLanguage) -> &'static str {
+        crate::i18n::ui_label(lang, self.1)
+    }
+
+    pub fn description(self, lang: ui_prefs::UiLanguage) -> &'static str {
+        crate::i18n::ui_label(lang, self.2)
+    }
+
     pub fn layered(self) -> Option<&'static str> {
         match self.0 {
             "features.toggleAutoWorktree" => Some("worktree"),

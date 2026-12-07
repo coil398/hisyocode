@@ -189,18 +189,18 @@ impl RootView {
                     && self.composer_provider().is_some()));
         let restore_stash = !has_prompt && self.composer.has_prompt_stash();
         let provider = self.composer_provider();
-        let attach_hint = if provider.is_some() && !self.composer_supports_images() {
+        let attach_hint = self.label(if provider.is_some() && !self.composer_supports_images() {
             "ファイル・フォルダを添付（画像は未対応）"
         } else {
             "ファイル・フォルダを添付"
-        };
+        });
         let provider_label = provider
             .as_ref()
             .map(|id| crate::live::provider_label(id.as_str()));
         let model_label = self.current_model_label()
-            .unwrap_or_else(|| "既定".into());
+            .unwrap_or_else(|| self.label("既定").into());
         let compact = width < 620.;
-        let model_trigger = if provider.is_some() { model_label.clone() } else { "モデルを選ぶ".into() };
+        let model_trigger = if provider.is_some() { model_label.clone() } else { self.label("モデルを選ぶ").into() };
         let permission = self.current_permission();
         let base_width = if self.composer_remote().is_none() {
             188.
@@ -240,7 +240,7 @@ impl RootView {
                             files: true,
                             directories: true,
                             multiple: true,
-                            prompt: Some("ファイルやフォルダを添付".into()),
+                            prompt: Some(this.label("ファイルやフォルダを添付").into()),
                         });
                         let target = this.attachment_target();
                         let id = this.attachment_jobs.begin(target);
@@ -298,7 +298,7 @@ impl RootView {
                             .overflow_y_scroll()
                             .children(actions.into_iter().filter(|(show, ..)| *show)
                                 .map(|(_, command, label, glyph, checked)| {
-                                    crate::ui::menu_row(command, Some(glyph), label, checked, true, theme)
+                                    crate::ui::menu_row(command, Some(glyph), self.label(label), checked, true, theme)
                                         .flex_shrink_0()
                                         .debug_selector(move || command.to_owned())
                                         .on_click(cx.listener(move |root, _: &ClickEvent, window, cx| {
@@ -392,13 +392,13 @@ impl RootView {
                     }),
             )
             .when(self.composer_remote().is_none(), |bar| {
-                let mode = self.composer.send_mode_label();
+                let mode = self.label(self.composer.send_mode_label());
                 let queue = self.composer.send_mode == "queue";
                 bar.child(
                     icon_button(
                         "send-mode",
                         if queue { Icon::ListOrdered } else { Icon::Send },
-                        format!("送信方法 · {mode}"),
+                        format!("{} · {mode}", self.label("送信方法")),
                         ButtonVariant::Ghost,
                         !queue,
                         true,
@@ -518,7 +518,7 @@ impl RootView {
             .size(CONTROL_SM_H + crate::theme::text_units(f32::from(crate::theme::SP_HALF)))
             .flex_shrink_0().px_0().rounded(R_FULL)
             .when(!enabled, |button| button.bg(rgb(theme.bg[2])).opacity(1.))
-            .tooltip(crate::theme::command_tooltip(tooltip.into(), command))
+            .tooltip(crate::theme::command_tooltip(self.label(tooltip).into(), command))
             .child(crate::ui::surface_motion(
                 (if pending { "sending" } else if interrupt { "stop" } else { "send" }, usize::from(ready)),
                 icon(glyph, SP_4, color), MOTION_FAST, px(0.),
@@ -739,7 +739,7 @@ impl RootView {
                                 .gap_1()
                                 .child({
                                     let label = self.composer_location_label();
-                                    let hint = if self.new_composer() { "場所を選ぶ" } else { "新規スレッドの場所を選ぶ" };
+                                    let hint = self.label(if self.new_composer() { "場所を選ぶ" } else { "新規スレッドの場所を選ぶ" });
                                     toolbar_button("model-picker-place", &label, hint, theme)
                                         .child(crate::ui::icon(Icon::ChevronDown, px(14.), theme.fg[1]))
                                         .debug_selector(|| "model-picker-place".into())
@@ -774,7 +774,7 @@ impl RootView {
                                             .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
                                                 if !fresh {
                                                     if let Err(error) = root.switch_thread_account(name.clone()) {
-                                                        root.fill.announce(hisyocode_core::announce::error(&error));
+                                                        root.fill.announce_error(&error);
                                                         root.last_error = Some(error);
                                                     }
                                                     cx.notify();
@@ -1499,10 +1499,11 @@ impl RootView {
         let terminal_open = self.project_terminal_open();
         let file_open = self.file_view().is_some();
         let workspace = self.current_workspace();
+        let title = self.label("新規スレッド");
         let heading = || div().id("fresh-heading").debug_selector(|| "fresh-heading".into())
             .font_weight(gpui::FontWeight::SEMIBOLD).mb_4()
             .text_size(TEXT_TITLE).child(workspace
-                .map_or_else(|| "新規スレッド".into(), |workspace| format!("新規スレッド · {}", workspace.name)));
+                .map_or_else(|| title.into(), |workspace| format!("{title} · {}", workspace.name)));
         div()
             .id("fresh-chat").debug_selector(|| "fresh-chat".into())
             .flex()

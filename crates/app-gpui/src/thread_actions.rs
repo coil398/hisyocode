@@ -438,7 +438,7 @@ impl RootView {
     pub(super) fn mark_all_read_row(
         &self, keys: Vec<ThreadKey>, web: Vec<String>, theme: Theme, cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        crate::ui::compact_button("sidebar-mark-all-read", "すべて既読にする",
+        crate::ui::compact_button("sidebar-mark-all-read", self.label("すべて既読にする"),
             crate::ui::ButtonVariant::Ghost, false, true, theme)
             .debug_selector(|| "sidebar-mark-all-read".into())
             .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
@@ -453,7 +453,7 @@ impl RootView {
 
     fn workspace_mute_row(&self, id: u64, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = self.workspaces.muted.contains(&id);
-        crate::ui::compact_button("workspace-mute", if muted { "通知を再開" } else { "通知を止める" },
+        crate::ui::compact_button("workspace-mute", self.label(if muted { "通知を再開" } else { "通知を止める" }),
             crate::ui::ButtonVariant::Ghost, false, true, theme)
             .debug_selector(|| "workspace-mute".into())
             .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
@@ -469,7 +469,7 @@ impl RootView {
 
     pub(super) fn group_mute_row(&self, group: String, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = self.workspaces.muted_groups.contains(&group);
-        crate::ui::compact_button("group-mute", if muted { "通知を再開" } else { "通知を止める" },
+        crate::ui::compact_button("group-mute", self.label(if muted { "通知を再開" } else { "通知を止める" }),
             crate::ui::ButtonVariant::Ghost, false, true, theme)
             .debug_selector(|| "group-mute".into())
             .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
@@ -489,7 +489,7 @@ impl RootView {
         let shortcuts = keys::shortcut_labels(self.focus.name());
         let mut action = |(command, label): MenuAction| {
             let key = key.clone();
-            thread_menu_row(command, label, theme)
+            thread_menu_row(command, self.label(label), theme)
                 .debug_selector(move || command.into())
                 .when_some(shortcuts.get(command), |row, shortcut| {
                     row.child(crate::ui::kbd_badge(shortcut.clone(), theme))
@@ -534,7 +534,7 @@ impl RootView {
             .when(group_count > 0, |menu| menu.child(div().mx_1().my_1().h(px(1.)).bg(rgb(theme.line))));
 
         for &(group, id, label) in &groups {
-            primary = primary.child(thread_menu_row(id, label, theme)
+            primary = primary.child(thread_menu_row(id, self.label(label), theme)
                 .debug_selector(move || id.into())
                 .child(crate::ui::icon(crate::ui::Icon::ChevronRight, crate::theme::SP_4, theme.fg[1])
                     .debug_selector(|| "thread-submenu-chevron".into()))

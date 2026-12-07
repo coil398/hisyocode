@@ -58,16 +58,26 @@ impl Default for FillState {
 
 impl FillState {
     pub fn load() -> Self {
-        let home = home();
+        Self::load_from(&home())
+    }
+
+    pub(crate) fn load_from(home: &Path) -> Self {
         let mut this = Self::default();
-        this.prefs = hisyocode_core::ui_prefs::load(&home);
-        this.sidebar = hisyocode_core::sidebar_layout::load(&home);
+        this.prefs = hisyocode_core::ui_prefs::load(home);
+        this.sidebar = hisyocode_core::sidebar_layout::load(home);
         this
     }
 
     /// 操作の結果を 1 行で出す。案内（状態変化の読み上げ文）とは別の欄。
     pub(crate) fn note(&mut self, text: impl Into<String>) {
         self.status = Some(text.into());
+    }
+
+    pub(crate) fn announce_error(&mut self, error: &str) {
+        self.announce(hisyocode_core::i18n::format_error(
+            self.prefs.language,
+            &hisyocode_core::announce::error(error),
+        ));
     }
 
     /// 状態が変わったときの案内。スクリーンリーダー向けの文を画面にも出す。

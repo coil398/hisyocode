@@ -924,8 +924,7 @@ impl RootView {
                                 root.load_transfer_preview(source, original, opened)?;
                             }
                         } else {
-                            root.fill
-                                .announce(hisyocode_core::announce::error(&message));
+                            root.fill.announce_error(&message);
                             root.last_error = Some(message);
                         }
                         return Ok(());
@@ -1002,6 +1001,7 @@ impl RootView {
 
     pub(super) fn render_transfer_dialog(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let dialog = self.transfer_dialog.as_ref()?;
+        let lang = self.fill.prefs.language;
         let theme = Theme::current();
         let button = |id: (&'static str, usize), label: SharedString, active, available| {
             ui::compact_button(
@@ -1310,7 +1310,7 @@ impl RootView {
             ));
         }
         if let Some(error) = &dialog.error {
-            surface = surface.child(ui::error_banner_shell(theme).child(error.clone()));
+            surface = surface.child(ui::error_banner_shell(theme).child(hisyocode_core::i18n::format_error(lang, error)));
         }
         surface = surface
             .child(field(

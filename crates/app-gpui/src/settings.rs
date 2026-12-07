@@ -11,8 +11,8 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use hisyocode_core::{
-    agent::Supervisor, model_prefs::ModelPrefs, session::PermissionMode,
-    usage_history::ModelSummary,
+    agent::Supervisor, i18n::{format_error, ui_label, ui_label_str}, model_prefs::ModelPrefs,
+    session::PermissionMode, ui_prefs::UiLanguage, usage_history::ModelSummary,
 };
 use hisyocode_core::sidebar_plugins::{PluginDescriptor, PluginKind};
 use hisyocode_server::backend::CoreBackend;
@@ -1482,9 +1482,9 @@ impl SettingsRow {
         }
     }
 
-    fn label(self) -> SharedString {
+    fn label(self, lang: UiLanguage) -> SharedString {
         match self {
-            Self::Setting(row) => row.1.into(),
+            Self::Setting(row) => row.label(lang).into(),
             Self::Plugin(desc) => hisyocode_core::settings_catalog::plugin_name(desc).into(),
         }
     }
@@ -1500,22 +1500,26 @@ impl SettingsRow {
 fn search_rows(query: &str) -> impl Iterator<Item = (Page, SettingsRow)> {
     let query = query.trim().to_lowercase();
     Page::ALL.into_iter().flat_map(|page| {
-        page.groups().iter().flat_map(move |group| group_rows(group).map(move |row| (page, group.title(), row)))
-    }).filter(move |(_, title, row)| {
-        title.to_lowercase().contains(&query) || row.label().to_lowercase().contains(&query)
-            || matches!(row, SettingsRow::Setting(Row(_, _, description)) if description.to_lowercase().contains(&query))
+        page.groups().iter().flat_map(move |group| group_rows(group).map(move |row| (page, group, row)))
+    }).filter(move |(page, group, row)| {
+        let fits = |text: &str| text.to_lowercase().contains(&query);
+        UiLanguage::ALL.into_iter().any(|lang| {
+            page.title_for(lang).to_lowercase() == query || fits(group.title_for(lang)) || fits(&row.label(lang))
+                || matches!(row, SettingsRow::Setting(row) if fits(row.description(lang)))
+        })
     }).map(|(page, _, row)| (page, row))
 }
 
 /// 検索結果の場所。ページ名と、あればグループ名。
-fn search_place(page: Page, row: SettingsRow) -> String {
+fn search_place(page: Page, row: SettingsRow, lang: UiLanguage) -> String {
+    let title = page.title_for(lang);
     let group = page.groups().iter()
         .find(|group| group_rows(group).any(|candidate| candidate.id() == row.id()))
-        .map_or("", Group::title);
+        .map_or("", |group| group.title_for(lang));
     if group.is_empty() {
-        page.title().to_owned()
+        title.to_owned()
     } else {
-        format!("{} · {group}", page.title())
+        format!("{title} · {group}")
     }
 }
 
@@ -1758,6 +1762,8 @@ pub(crate) fn element(root: &mut RootView, viewport_width: f32, cx: &mut Context
         });
     let settings = &root.settings;
     let page = settings.page;
+    let lang = root.fill.prefs.language;
+    let label = |ja| ui_label(lang, ja);
     let theme = Theme::current();
     let cwd = root.settings_cwd();
     let subtitle = cwd
@@ -1777,7 +1783,7 @@ pub(crate) fn element(root: &mut RootView, viewport_width: f32, cx: &mut Context
     if settings.query.trim().is_empty() {
         let mut previous_group = None;
         for entry in Page::ALL {
-            let group = entry.nav_group();
+            let group = label(entry.nav_group());
             if previous_group != Some(group) {
                 nav = nav.child(
                     div()
@@ -1792,7 +1798,7 @@ pub(crate) fn element(root: &mut RootView, viewport_width: f32, cx: &mut Context
                 previous_group = Some(group);
             }
             nav = nav.child(
-                nav_item(format!("settings-nav-{}", entry.id()), entry.title(), entry == page, theme)
+                nav_item(format!("settings-nav-{}", entry.id()), entry.title_for(lang), entry == page, theme)
                     .on_click(cx.listener(move |root, _: &gpui::ClickEvent, window, cx| {
                         root.hermes.editing = None;
                         root.plugins.settings_editing = None;
@@ -1807,8 +1813,8 @@ pub(crate) fn element(root: &mut RootView, viewport_width: f32, cx: &mut Context
     } else {
         let results: Vec<_> = matches(root).collect();
         nav = nav.children(results.into_iter().enumerate().map(|(index, (page, row))| {
-                let place = search_place(page, row);
-                nav_item(format!("settings-result-{}", row.search_id()), row.label(), index == settings.search_index, theme)
+                let place = search_place(page, row, lang);
+                nav_item(format!("settings-result-{}", row.search_id()), row.label(lang), index == settings.search_index, theme)
                     .child(hint(place, theme))
                     .on_click(cx.listener(move |root, _: &gpui::ClickEvent, window, cx| {
                         root.hermes.editing = None;
@@ -1842,7 +1848,7 @@ pub(crate) fn element(root: &mut RootView, viewport_width: f32, cx: &mut Context
                 .w(content_width)
                 .min_w_0()
                 .child(ui::empty_message(
-                    Some("スレッドやフォルダを選ぶと、プロジェクトごとの設定が表示されます".into()),
+                    Some(label("スレッドやフォルダを選ぶと、プロジェクトごとの設定が表示されます").into()),
                     theme,
                 ))
                 .debug_selector(|| "settings-project-empty".into()),
@@ -1850,7 +1856,7 @@ pub(crate) fn element(root: &mut RootView, viewport_width: f32, cx: &mut Context
     }
     let mut row_index = usize::from(project_empty);
     for group in page.groups() {
-        let title = group.title();
+        let title = group.title_for(lang);
         let mut rows = group_rows(group)
             .filter(|row| row_available(root, *row))
             .peekable();
@@ -1922,10 +1928,10 @@ pub(crate) fn element(root: &mut RootView, viewport_width: f32, cx: &mut Context
                             div()
                                 .text_size(crate::theme::TEXT_LG)
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .child("設定"),
+                                .child(label("設定")),
                         )
                         .child(
-                            crate::ui::icon_close_button("settings-close", "閉じる · Esc", theme)
+                            crate::ui::icon_close_button("settings-close", label("閉じる · Esc"), theme)
                                 .debug_selector(|| "settings-close".into())
                                 .on_click(cx.listener(|root, _: &gpui::ClickEvent, _, cx| {
                                     let _ = root.dispatch("settings.close");
@@ -1959,7 +1965,7 @@ pub(crate) fn element(root: &mut RootView, viewport_width: f32, cx: &mut Context
                             &root.text_input,
                             InputField::SettingsSearch,
                             &settings.query,
-                            "設定を検索",
+                            label("設定を検索"),
                             cx,
                         )))
                         .when(!settings.query.is_empty(), |search| {
@@ -1974,7 +1980,7 @@ pub(crate) fn element(root: &mut RootView, viewport_width: f32, cx: &mut Context
                                 .size(CONTROL_SM_H)
                                 .px(Pixels::ZERO)
                                 .child(ui::icon(Icon::X, SP_3 + SP_HALF, theme.fg[1]))
-                                .tooltip(theme::tooltip("検索をクリア"))
+                                .tooltip(theme::tooltip(label("検索をクリア")))
                                 .debug_selector(|| "settings-search-clear".into())
                                 .on_click(cx.listener(
                                     |root, _: &gpui::ClickEvent, window, cx| {
@@ -2018,7 +2024,7 @@ pub(crate) fn element(root: &mut RootView, viewport_width: f32, cx: &mut Context
                                         .min_w_0()
                                         .text_size(TEXT_XL)
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .child(page.title())
+                                        .child(page.title_for(lang))
                                         .debug_selector(|| "settings-page-title".into()),
                                 )
                                 .when_some(subtitle, |header, subtitle| {
@@ -2047,20 +2053,20 @@ pub(crate) fn element(root: &mut RootView, viewport_width: f32, cx: &mut Context
                                                     .min_w_0()
                                                     .whitespace_normal()
                                                     .debug_selector(|| "settings-error-text".into())
-                                                    .child("設定を変更できません"),
+                                                    .child(label("設定を変更できません")),
                                             )
                                             .child(settings_menu(
                                                 "settings-error-details",
-                                                "エラーの詳細",
-                                                div().child("詳細"),
-                                                vec![ui::error_banner_details(error.clone(), theme)
+                                                label("エラーの詳細"),
+                                                div().child(label("詳細")),
+                                                vec![ui::error_banner_details(format_error(lang, error), theme)
                                                     .into_any_element()],
                                                 settings,
                                                 theme,
                                                 cx,
                                             ))
                                             .child(
-                                                ui::icon_close_button("settings-error-close", "閉じる", theme)
+                                                ui::icon_close_button("settings-error-close", label("閉じる"), theme)
                                                     .debug_selector(|| "settings-error-close".into())
                                                     .on_click(cx.listener(|root, _: &gpui::ClickEvent, _, cx| {
                                                         root.last_error = None;
@@ -2149,6 +2155,7 @@ fn storage_size(bytes: u64) -> String {
 }
 
 fn storage_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView>) -> gpui::AnyElement {
+    let lang = root.fill.prefs.language;
     let data = root.frame_data();
     let storage = &data.settings.storage;
     let mut lines = div().flex().flex_col().gap_2().mt_2()
@@ -2159,7 +2166,7 @@ fn storage_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootVie
     for (index, (inventory, plan)) in storage.iter().enumerate() {
         let selector = if index == 0 { "storage-organize".into() } else { format!("storage-organize-{index}") };
         let button = crate::ui::compact_button(
-            SharedString::from(selector.clone()), "整理", crate::ui::ButtonVariant::Secondary,
+            SharedString::from(selector.clone()), ui_label(lang, "整理"), crate::ui::ButtonVariant::Secondary,
             false, !plan.items.is_empty(), theme,
         )
         .debug_selector(move || selector.clone())
@@ -2186,17 +2193,17 @@ fn storage_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootVie
         ] {
             let usage = inventory.categories.get(&category).cloned().unwrap_or_default();
             section = section.child(div().flex().justify_between().text_size(crate::theme::TEXT_SM)
-                .text_color(rgb(theme.fg[1])).child(category.label())
-                .child(format!("{} · {} 件", storage_size(usage.bytes), usage.files)));
+                .text_color(rgb(theme.fg[1])).child(ui_label(lang, category.label()))
+                .child(format!("{} · {} {}", storage_size(usage.bytes), usage.files, ui_label(lang, "件"))));
         }
         lines = lines.child(section.child(div().flex().justify_between().mt_1()
-            .font_weight(gpui::FontWeight::MEDIUM).child("合計").child(storage_size(inventory.total.bytes))));
+            .font_weight(gpui::FontWeight::MEDIUM).child(ui_label(lang, "合計")).child(storage_size(inventory.total.bytes))));
     }
     if let Some(bytes) = root.storage_freed {
-        lines = lines.child(div().text_color(rgb(theme.accent)).child(format!("前回の整理で {} を解放しました", storage_size(bytes))));
+        lines = lines.child(div().text_color(rgb(theme.accent)).child(format!("{} {}", ui_label(lang, "前回の整理で"), storage_size(bytes))));
     }
     let auto = root.fill.prefs.storage_auto_cleanup;
-    let auto_switch = crate::ui::toggle_switch("storage-auto-cleanup", "この PC を自動で整理", auto, theme)
+    let auto_switch = crate::ui::toggle_switch("storage-auto-cleanup", ui_label(lang, "この PC を自動で整理"), auto, theme)
         .on_click(cx.listener(|root, _: &gpui::ClickEvent, _, cx| {
             root.fill.prefs.storage_auto_cleanup = !root.fill.prefs.storage_auto_cleanup;
             root.last_error = root.save_ui_preferences().err();
@@ -2207,16 +2214,17 @@ fn storage_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootVie
         .child(div().flex().flex_col().child(row.1).child(hint(row.2, theme)))
         .child(lines)
         .child(div().flex().items_center().justify_between().gap_2()
-            .child("この PC を自動で整理")
+            .child(ui_label(lang, "この PC を自動で整理"))
             .child(auto_switch))
         .into_any_element()
 }
 
 fn worktree_cleanup_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView>) -> gpui::AnyElement {
+    let lang = root.fill.prefs.language;
     let prefs = root.fill.prefs.worktree_cleanup;
     let count = root.archived_worktrees.len();
-    let limit_label = |value, unit| if value == 0 { "無制限".to_owned() } else { format!("{value} {unit}") };
-    let toggle_label = "アーカイブ時に worktree を保管して片づける";
+    let limit_label = |value, unit| if value == 0 { ui_label(lang, "無制限").to_owned() } else { format!("{value} {}", ui_label(lang, unit)) };
+    let toggle_label = ui_label(lang, "アーカイブ時に worktree を保管して片づける");
     let toggle = ui::toggle_switch("worktree-cleanup-toggle", toggle_label, prefs.archive_on_thread_archive, theme)
         .on_click(cx.listener(|root, _: &gpui::ClickEvent, _, cx| {
             root.last_error = root.dispatch("worktree.cleanup.toggle").err();
@@ -2226,17 +2234,22 @@ fn worktree_cleanup_row(root: &RootView, row: Row, theme: Theme, cx: &mut Contex
         .flex().flex_col().py_2().gap_1()
         .child(row.1)
         .child(setting_row(toggle_label, "", toggle, theme))
-        .child(setting_row("残す件数", "", crate::root::command_button(cx, "worktree.cleanup.count", &limit_label(prefs.max_kept, "件"), theme), theme))
-        .child(setting_row("残す日数", "", crate::root::command_button(cx, "worktree.cleanup.age", &limit_label(prefs.max_age_days, "日"), theme), theme))
+        .child(setting_row(ui_label(lang, "残す件数"), "", crate::root::command_button(cx, "worktree.cleanup.count", &limit_label(prefs.max_kept, "件"), theme), theme))
+        .child(setting_row(ui_label(lang, "残す日数"), "", crate::root::command_button(cx, "worktree.cleanup.age", &limit_label(prefs.max_age_days, "日"), theme), theme))
         .child(div().flex().flex_wrap().items_center().justify_between().gap_2()
-            .when(count > 0, |row| row.child(hint(format!("保管中の worktree {count} 件"), theme)))
-            .child(crate::root::command_button(cx, "worktree.cleanup", "古い worktree を整理", theme)))
+            .when(count > 0, |row| row.child(hint(if lang == UiLanguage::En {
+                format!("{count} saved worktree{}", if count == 1 { "" } else { "s" })
+            } else { format!("保管中の worktree {count} 件") }, theme)))
+            .child(crate::root::command_button(cx, "worktree.cleanup", ui_label(lang, "古い worktree を整理"), theme)))
         .into_any_element()
 }
 
 fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView>) -> gpui::AnyElement {
     use hisyocode_core::settings_catalog;
-    let Row(id, label, description) = row;
+    let lang = root.fill.prefs.language;
+    let localize = |ja| ui_label(lang, ja);
+    let Row(id, label, description) = Row(row.0, row.label(lang), row.description(lang));
+    let row = Row(id, label, description);
     if id == "resources" { return root.resource_page(theme, cx).into_any_element(); }
     if id == "agent-mcp" { return crate::agent_mcp_settings::element(root, theme, cx).into_any_element(); }
     if id == "mcp" { return crate::mcp_settings::element(root, theme, cx).into_any_element(); }
@@ -2279,7 +2292,7 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                     cx.notify();
                 })))
             .when(customized, |row| row.child(
-                crate::ui::compact_button("settings-compaction-reset", "推奨値に戻す", crate::ui::ButtonVariant::Secondary, false, true, theme)
+                crate::ui::compact_button("settings-compaction-reset", localize("推奨値に戻す"), crate::ui::ButtonVariant::Secondary, false, true, theme)
                     .debug_selector(|| "settings-compaction-reset".into())
                     .tab_index(1)
                     .on_click(cx.listener(|root, _: &gpui::ClickEvent, _, cx| {
@@ -2298,11 +2311,21 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
     let control = match id {
         "os-notify" => {
             let value = if features.notify {
-                hisyocode_core::notify::os_problem().unwrap_or_else(|| "オン".into())
+                hisyocode_core::notify::os_problem().unwrap_or_else(|| localize("オン").into())
             } else {
-                "オフ".into()
+                localize("オフ").into()
             };
             setting_value(value, theme).into_any_element()
+        }
+        "language" => {
+            let choices = ui::segment_control("settings-language", theme);
+            choices.row(UiLanguage::ALL.map(|choice| {
+                choices.item(choice.code(), choice.native_label(), choice == lang, true)
+                    .debug_selector(move || format!("settings-language-{}", choice.code()))
+                    .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
+                        root.set_language(choice, cx);
+                    }))
+            })).into_any_element()
         }
         "theme" => {
             let choices = ui::segment_control("settings-theme", theme);
@@ -2315,7 +2338,7 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                     ]
                     .map(|(mode, label)| {
                         choices
-                            .item(mode.id(), label, settings.theme_mode == mode, true)
+                            .item(mode.id(), localize(label), settings.theme_mode == mode, true)
                             .on_click(cx.listener(move |root, _: &gpui::ClickEvent, window, cx| {
                                 root.settings.set_theme_mode(mode);
                                 root.settings.apply_system_theme(window, cx);
@@ -2339,7 +2362,7 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                     choices
                         .item(
                             preset.id(),
-                            preset.label(),
+                            ui_label(lang, preset.label()),
                             settings.theme_preset == preset,
                             true,
                         )
@@ -2362,7 +2385,7 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
             let swatches = crate::theme::ACCENTS.map(|(label, accent)| {
                 ui::compact_button(
                     SharedString::from(format!("settings-custom-theme-{label}")),
-                    label,
+                    ui_label(lang, label),
                     ButtonVariant::Secondary,
                     false,
                     true,
@@ -2377,7 +2400,7 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
             });
             div().flex().flex_wrap().items_center().justify_end().gap_1()
                 .children(swatches)
-                .child(control_button("settings-custom-theme-import", "取り込む", false, theme)
+                .child(control_button("settings-custom-theme-import", ui_label(lang, "取り込む"), false, theme)
                     .on_click(cx.listener(|_, _: &gpui::ClickEvent, _, cx| {
                         let paths = cx.prompt_for_paths(gpui::PathPromptOptions {
                             files: true, directories: false, multiple: false, prompt: Some("テーマ".into()),
@@ -2414,7 +2437,7 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                         ])
                         .map(|(size, id)| {
                             choices
-                                .item(id, size.label(), root.fill.prefs.text_size == size, true)
+                                .item(id, localize(size.label()), root.fill.prefs.text_size == size, true)
                                 .debug_selector(move || id.into())
                                 .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
                                     root.last_error = root.set_text_size(size).err();
@@ -2429,7 +2452,7 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
             let choices = ui::segment_control("settings-transcript-detail", theme);
             choices.row(TranscriptDetail::ALL.map(|mode| {
                 let id = ("settings-transcript-detail", mode as u32);
-                choices.item(id, mode.label(), root.fill.prefs.transcript_detail == mode, true)
+                choices.item(id, localize(mode.label()), root.fill.prefs.transcript_detail == mode, true)
                     .debug_selector(move || format!("settings-transcript-detail-{mode:?}"))
                     .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
                         root.last_error = root.set_transcript_detail(mode).err();
@@ -2441,7 +2464,7 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
             use hisyocode_core::ui_prefs::ChatWidth;
             let choices = ui::segment_control("settings-chat-width", theme);
             choices.row(ChatWidth::ALL.map(|width| {
-                choices.item(("chat-width", width as u32), width.label(), root.fill.prefs.chat_width == width, true)
+                choices.item(("chat-width", width as u32), localize(width.label()), root.fill.prefs.chat_width == width, true)
                     .debug_selector(move || format!("chat-width-{width:?}"))
                     .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| root.set_chat_width(width, cx)))
             })).into_any_element()
@@ -2453,7 +2476,7 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
             let mut items = vec![String::new()];
             items.extend(crate::theme::font_choices(cx, code).iter().cloned());
             choices.row(items.into_iter().enumerate().map(|(index, family)| {
-                let label = if family.is_empty() { "標準".to_owned() } else { family.clone() };
+                let label = if family.is_empty() { localize("標準").to_owned() } else { family.clone() };
                 choices.item((if code { "code-font" } else { "body-font" }, index), label, *current == family, true)
                     .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| root.set_conversation_font(code, &family, cx)))
             })).into_any_element()
@@ -2466,7 +2489,7 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                 (ReducedMotion::On, "オン"),
                 (ReducedMotion::Off, "オフ"),
             ].map(|(setting, label)| {
-                choices.item(("reduced-motion", setting as u32), label, root.fill.prefs.reduced_motion == setting, true)
+                choices.item(("reduced-motion", setting as u32), localize(label), root.fill.prefs.reduced_motion == setting, true)
                     .debug_selector(move || format!("reduced-motion-{setting:?}"))
                     .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| root.set_reduced_motion(setting, cx)))
             })).into_any_element()
@@ -2478,7 +2501,7 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                 (CompletedNotify::OtherThread, "別の会話のとき", "notify.completed.otherThread"),
                 (CompletedNotify::Always, "いつも", "notify.completed.always"),
                 (CompletedNotify::Off, "オフ", "notify.completed.off"),
-            ].map(|(value, label, command)| choices.item(command, label, root.fill.prefs.notify.completed == value, true)
+            ].map(|(value, label, command)| choices.item(command, localize(label), root.fill.prefs.notify.completed == value, true)
                 .debug_selector(move || command.into())
                 .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| { let _ = root.dispatch(command); cx.notify(); }))))
                 .into_any_element()
@@ -2490,7 +2513,7 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
         "notify-sound" => {
             let choices = crate::ui::segment_control("settings-notify-sound", theme);
             choices.row(hisyocode_core::notify::sound_choices().iter().map(|&(value, label)| {
-                choices.item(SharedString::from(format!("notify-sound-{value}")), label, root.fill.prefs.notify_sound == value, true)
+                choices.item(SharedString::from(format!("notify-sound-{value}")), localize(label), root.fill.prefs.notify_sound == value, true)
                     .debug_selector(move || format!("notify-sound-{value}"))
                     .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| root.set_notify_sound(value, cx)))
             })).into_any_element()
@@ -2501,7 +2524,7 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
             let installed = [("code", "VS Code"), ("cursor", "Cursor"), ("zed", "Zed")]
                 .into_iter().filter(|(bin, _)| *bin == current || editor_installed(bin));
             choices.row(std::iter::once(("", "既定")).chain(installed).map(|(bin, label)| {
-                choices.item(SharedString::from(format!("editor-{bin}")), label, current == bin, true)
+                choices.item(SharedString::from(format!("editor-{bin}")), localize(label), current == bin, true)
                     .debug_selector(move || format!("settings-editor-{bin}"))
                     .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
                         root.set_editor(bin);
@@ -2515,16 +2538,16 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
         "settings.toggleResumeWork" => toggle(cx, id, label, root.fill.prefs.resume_work, theme, id).into_any_element(),
         "settings.toggleHibernate" => toggle(cx, id, label, root.fill.prefs.hibernate, theme, id).into_any_element(),
         "hibernate-after" => div().id("settings-hibernate-after").flex().items_center().gap_2()
-            .child(chip(cx, "hibernate-decrease", "−", theme, "settings.decreaseHibernate"))
-            .child(div().min_w(px(72.)).text_center().child(hisyocode_core::ui_prefs::hibernate_label(root.fill.prefs.hibernate_minutes)))
-            .child(chip(cx, "hibernate-increase", "＋", theme, "settings.increaseHibernate"))
+            .child(chip(lang, cx, "hibernate-decrease", "−", theme, "settings.decreaseHibernate"))
+            .child(div().min_w(px(72.)).text_center().child(localize_duration(hisyocode_core::ui_prefs::hibernate_label(root.fill.prefs.hibernate_minutes), lang)))
+            .child(chip(lang, cx, "hibernate-increase", "＋", theme, "settings.increaseHibernate"))
             .into_any_element(),
         "workspace.toggleGrouping" => toggle(cx, id, label, root.workspace_grouped(), theme, id).into_any_element(),
-        "titles.setInstructions" => commands(cx, &[("titles.setInstructions", "編集")], theme).into_any_element(),
+        "titles.setInstructions" => commands(lang, cx, &[("titles.setInstructions", "編集")], theme).into_any_element(),
         "git.toggleKeepDefaultFresh" => toggle(cx, id, label, root.fill.prefs.keep_default_fresh, theme, id).into_any_element(),
         "git.toggleStripAiCoauthor" => toggle(cx, id, label, root.fill.prefs.strip_ai_coauthors, theme, id).into_any_element(),
-        "git.setBranchPrefix" => commands(cx, &[("git.setBranchPrefix", "編集")], theme).into_any_element(),
-        "git.setBranchInstructions" => commands(cx, &[("git.setBranchInstructions", "編集")], theme).into_any_element(),
+        "git.setBranchPrefix" => commands(lang, cx, &[("git.setBranchPrefix", "編集")], theme).into_any_element(),
+        "git.setBranchInstructions" => commands(lang, cx, &[("git.setBranchInstructions", "編集")], theme).into_any_element(),
         "features.toggleWorking" => toggle(cx, id, label, root.fill.prefs.show_working, theme, id).into_any_element(),
         "features.toggleSendKey" => toggle(cx, id, label, root.fill.prefs.shift_enter_sends, theme, id).into_any_element(),
         "composer.toggleAutoCompact" => toggle(cx, id, label, root.fill.prefs.claude_auto_compact, theme, id).into_any_element(),
@@ -2536,7 +2559,7 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
             let choices = ui::segment_control("settings-cache-compact-claude-ttl", theme);
             choices.row([(5, "5 分"), (60, "60 分")].map(|(minutes, label)| {
                 choices
-                    .item(SharedString::from(format!("cache-compact-claude-{minutes}")), label, selected == minutes, true)
+                    .item(SharedString::from(format!("cache-compact-claude-{minutes}")), localize(label), selected == minutes, true)
                     .debug_selector(move || format!("settings-cache-compact-claude-ttl-{minutes}"))
                     .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
                         root.fill.prefs.cache_compact.claude_minutes = minutes;
@@ -2560,9 +2583,9 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
             let choices = ui::segment_control("settings-cache-compact-tokens", theme);
             choices.row(PRESETS.map(|(tokens, label, tooltip)| {
                 choices
-                    .item(SharedString::from(format!("cache-compact-tokens-{tokens}")), label, selected == tokens, true)
+                    .item(SharedString::from(format!("cache-compact-tokens-{tokens}")), localize(label), selected == tokens, true)
                     .debug_selector(move || format!("settings-cache-compact-tokens-{tokens}"))
-                    .tooltip(theme::tooltip(tooltip))
+                    .tooltip(theme::tooltip(localize(tooltip)))
                     .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
                         root.fill.prefs.cache_compact.min_tokens = tokens;
                         if let Err(error) = root.save_ui_preferences() {
@@ -2573,16 +2596,16 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
             })).into_any_element()
         }
         "cache-compact-codex-ttl" | "cache-compact-opencode-ttl" =>
-            cache_compact_stepper(id, root.fill.prefs.cache_compact, theme, cx).into_any_element(),
+            cache_compact_stepper(id, root.fill.prefs.cache_compact, lang, theme, cx).into_any_element(),
         "compact-threshold" => div().id("settings-compact-threshold").flex().items_center().gap_2()
-            .child(chip(cx, "compact-decrease", "−", theme, "features.decreaseCompactThreshold"))
+            .child(chip(lang, cx, "compact-decrease", "−", theme, "features.decreaseCompactThreshold"))
             .child(div().min_w(px(36.)).text_center().child(format!("{}%", features.auto_compact_threshold)))
-            .child(chip(cx, "compact-increase", "＋", theme, "features.increaseCompactThreshold"))
+            .child(chip(lang, cx, "compact-increase", "＋", theme, "features.increaseCompactThreshold"))
             .into_any_element(),
         "auto-archive-after" => div().id("settings-auto-archive-after").flex().items_center().gap_2()
-            .child(chip(cx, "archive-after-decrease", "−", theme, "features.decreaseArchiveAfter"))
-            .child(div().min_w(px(72.)).text_center().child(hisyocode_core::extra::archive_after_label(features.auto_archive_hours)))
-            .child(chip(cx, "archive-after-increase", "＋", theme, "features.increaseArchiveAfter"))
+            .child(chip(lang, cx, "archive-after-decrease", "−", theme, "features.decreaseArchiveAfter"))
+            .child(div().min_w(px(72.)).text_center().child(localize_duration(hisyocode_core::extra::archive_after_label(features.auto_archive_hours), lang)))
+            .child(chip(lang, cx, "archive-after-increase", "＋", theme, "features.increaseArchiveAfter"))
             .into_any_element(),
         "provider-status" => {
             use crate::root::provider_updates::{terminal_key, UpdateProgress, UpdateRow};
@@ -2653,7 +2676,7 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                             ))
                             .when(not_installed && (can_install || !install_url.is_empty()), |row| row.child({
                                 let (location, provider) = (install_location, install_provider);
-                                ui::compact_button(SharedString::from(format!("provider-install-{key}")), "インストール",
+                                ui::compact_button(SharedString::from(format!("provider-install-{key}")), ui_label(lang, "インストール"),
                                     ButtonVariant::Secondary, false, true, theme)
                                     .when(!can_install, |button| button.tooltip(theme::tooltip("公式のインストール手順を開く")))
                                     .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
@@ -2667,23 +2690,23 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                             }))
                             .when_some(latest, |row, latest| row.child(
                                 div().id(SharedString::from(format!("provider-latest-{key}"))).text_color(rgb(theme.warn))
-                                    .tooltip(theme::tooltip(latest.to_owned())).child("更新あり"),
+                                    .tooltip(theme::tooltip(latest.to_owned())).child(ui_label(lang, "更新あり")),
                             ))
                             .when(latest.is_some() || update.is_some_and(UpdateRow::pending), |row| row.child(
-                                control_button(update_key.clone(), verb, false, theme)
+                                control_button(update_key.clone(), ui_label(lang, verb), false, theme)
                                     .when(!updating && !checking, |button| button.on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
                                         root.update_providers(Some(&update_key), cx);
                                     }))),
                             ))
                             .when(update.is_some_and(|row| row.has_terminal), |row| row.child(
-                                control_button(format!("{terminal_id}-output"), "出力を見る", false, theme)
+                                control_button(format!("{terminal_id}-output"), ui_label(lang, "出力を見る"), false, theme)
                                     .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
                                         root.show_update_terminal(&terminal_id);
                                         cx.notify();
                                     })),
                             ))
                             .when(show_login, |row| row.child(
-                                control_button(format!("provider-login-{provider}-{location_text}"), "ログイン", false, theme)
+                                control_button(format!("provider-login-{provider}-{location_text}"), ui_label(lang, "ログイン"), false, theme)
                                     .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
                                         root.last_error = root.login_provider_at(&provider, location.clone(), cx).err();
                                         cx.notify();
@@ -2703,7 +2726,7 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                     row.child(
                         control_button(
                             "provider-update-all",
-                            "まとめて更新",
+                            ui_label(lang, "まとめて更新"),
                             any_outdated && !updating && !checking,
                             theme,
                         )
@@ -2720,11 +2743,7 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                 .child(
                     control_button(
                         "provider-status-refresh",
-                        if checking {
-                            "確認中…"
-                        } else {
-                            "再確認"
-                        },
+                        ui_label(lang, if checking { "確認中…" } else { "再確認" }),
                         false,
                         theme,
                     )
@@ -2805,7 +2824,7 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                         let controls = div().flex().flex_wrap().justify_end().gap_1().children(field.choices.into_iter().map(|choice| {
                             let id = field.id.trim_start_matches("provider-defaults.").to_owned();
                             let selected = field.value.as_str() == Some(&choice.value);
-                            control_button(format!("{}-{}", field.id, choice.value), choice.label, selected, theme)
+                            control_button(format!("{}-{}", field.id, choice.value), ui_label_str(lang, &choice.label).into_owned(), selected, theme)
                                 .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
                                     let home = hisyocode_core::sys::home_dir();
                                     let models = root.models.clone();
@@ -2818,7 +2837,7 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                                     cx.notify();
                                 }))
                         }));
-                        setting_row(div().child(field.name), &field.description, controls, theme)
+                        setting_row(div().child(ui_label_str(lang, &field.name).into_owned()), &field.description, controls, theme)
                     }))
                 })
             }));
@@ -2833,9 +2852,9 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                 let id = id.clone();
                 let label = root.models.display_name_for_id(&id).to_owned();
                 let price = format!("入力 {} / 出力 {}", price.input, price.output);
-                setting_row(label, &price, value_button(cx, "models.clearPrice", "独自価格を削除", id, theme), theme)
+                setting_row(label, &price, value_button(lang, cx, "models.clearPrice", "独自価格を削除", id, theme), theme)
             }));
-            commands(cx, &[("models.setPrice", "価格を編集")], theme).into_any_element()
+            commands(lang, cx, &[("models.setPrice", "価格を編集")], theme).into_any_element()
         }
         "voice-input" => {
             let size = root.voice_size();
@@ -2844,8 +2863,9 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
             let languages = ui::segment_control("settings-voice-language", theme);
             let language = root.fill.prefs.voice.language.clone();
             let download_label = match root.voice_downloading() {
+                Some((_, percent)) if lang == UiLanguage::En => format!("Downloading {percent}%"),
                 Some((_, percent)) => format!("取得中 {percent}%"),
-                None => "モデルを取得".to_owned(),
+                None => ui_label(lang, "モデルを取得").to_owned(),
             };
             div().flex().flex_wrap().justify_end().items_center().gap_2()
                 .child(sizes.row(hisyocode_voice::Size::ALL.map(|option| {
@@ -2857,7 +2877,7 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                         }))
                 })))
                 .child(languages.row([("ja", "日本語"), ("en", "English"), ("", "自動")].map(|(code, label)| {
-                    languages.item(SharedString::from(format!("voice-language-{code}")), label, language == code, true)
+                    languages.item(SharedString::from(format!("voice-language-{code}")), if code.is_empty() { ui_label(lang, "自動") } else { label }, language == code, true)
                         .debug_selector(move || format!("settings-voice-language-{code}"))
                         .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
                             root.last_error = root.set_voice_language(code).err();
@@ -2865,7 +2885,7 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                         }))
                 })))
                 .when(!installed, |row| row.child(crate::root::command_button(cx, "voice.download", &download_label, theme)))
-                .child(crate::root::command_button(cx, "voice.vocabulary", "語彙を編集", theme))
+                .child(crate::root::command_button(cx, "voice.vocabulary", ui_label(lang, "語彙を編集"), theme))
                 .into_any_element()
         }
         "default-permission" => {
@@ -2875,11 +2895,9 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                 .row(hisyocode_core::mode_filter::ALL.into_iter().map(|mode| {
                     let label = crate::composer::permission_label(None, &mode);
                     choices
-                        .item(label, label, *selected == mode, true)
+                        .item(label, ui_label(lang, label), *selected == mode, true)
                         .debug_selector(move || format!("settings-permission-{label}"))
-                        .tooltip(theme::tooltip(crate::composer::permission_description(
-                            None, &mode,
-                        )))
+                        .tooltip(theme::tooltip(ui_label(lang, crate::composer::permission_description(None, &mode))))
                         .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
                             root.last_error = root.set_default_permission(mode.clone()).err();
                             cx.notify();
@@ -3009,6 +3027,7 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                 .flex()
                 .justify_end()
                 .child(chip(
+                    lang,
                     cx,
                     "settings-key-reset",
                     "すべて初期値に戻す",
@@ -3033,11 +3052,11 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
             .child(
                 setting_value(
                     if settings.server_transition.is_some() {
-                        "切り替え中"
+                        ui_label(lang, "切り替え中")
                     } else if settings.is_running() {
-                        "待ち受け中"
+                        ui_label(lang, "待ち受け中")
                     } else {
-                        "停止中"
+                        ui_label(lang, "停止中")
                     },
                     theme,
                 )
@@ -3068,7 +3087,7 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
         "phone-apns" => {
             let configured = hisyocode_server::phone_push::configured(&hisyocode_core::sys::home_dir());
             div().flex().gap_1()
-                .child(control_button("phone-apns-import", "APNs 設定を開く", false, theme)
+                .child(control_button("phone-apns-import", ui_label(lang, "APNs 設定を開く"), false, theme)
                     .on_click(cx.listener(|_, _: &gpui::ClickEvent, _, cx| {
                         let paths = cx.prompt_for_paths(gpui::PathPromptOptions {
                             files: true, directories: false, multiple: false, prompt: Some("APNs 設定".into()),
@@ -3085,7 +3104,7 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                             let _ = this.update(cx, |root, cx| { root.last_error = result; cx.notify(); });
                         }).detach();
                     })))
-                .when(configured, |row| row.child(control_button("phone-apns-disable", "解除", false, theme)
+                .when(configured, |row| row.child(control_button("phone-apns-disable", ui_label(lang, "解除"), false, theme)
                     .on_click(cx.listener(|root, _: &gpui::ClickEvent, _, cx| {
                         root.last_error = hisyocode_server::phone_push::disable(&hisyocode_core::sys::home_dir()).err();
                         cx.notify();
@@ -3097,7 +3116,7 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
             let url = settings.link_url.clone();
             let mut actions =
                 vec![
-                    ui::menu_row("remote.link", None, "URL を入力", false, true, theme)
+                    ui::menu_row("remote.link", None, ui_label(lang, "URL を入力"), false, true, theme)
                         .debug_selector(|| "remote.link".into())
                         .on_click(cx.listener(|root, _: &gpui::ClickEvent, window, cx| {
                             root.settings.menu = None;
@@ -3111,9 +3130,9 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                         "settings-link-url",
                         None,
                         if can_issue {
-                            "接続用 URL を出す"
+                            ui_label(lang, "接続用 URL を出す")
                         } else {
-                            "接続サーバーを起動"
+                            ui_label(lang, "接続サーバーを起動")
                         },
                         false,
                         true,
@@ -3136,7 +3155,7 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                     ui::menu_row(
                         "settings-lan-start",
                         None,
-                        "ほかの端末からの接続を有効にして起動",
+                        ui_label(lang, "ほかの端末からの接続を有効にして起動"),
                         false,
                         true,
                         theme,
@@ -3160,7 +3179,7 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                 .gap(SP_2)
                 .when_some(url, |row, url| {
                     row.child(
-                        control_button("settings-link-url-copy", "URL をコピー", false, theme)
+                        control_button("settings-link-url-copy", ui_label(lang, "URL をコピー"), false, theme)
                             .tooltip(theme::tooltip(url.clone()))
                             .on_click(move |_, _, cx| {
                                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(url.clone()));
@@ -3169,8 +3188,8 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                 })
                 .child(settings_menu(
                     "settings-peer-menu",
-                    "他の PC をつなぐ",
-                    div().child("つなぐ"),
+                    ui_label(lang, "他の PC をつなぐ"),
+                    div().child(ui_label(lang, "つなぐ")),
                     actions,
                     settings,
                     theme,
@@ -3199,12 +3218,12 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                         &state,
                         div().flex().items_center().gap(SP_2)
                             .when(update, |row| row.child(
-                                control_button(format!("remote-update-{update_id}"), "更新", false, theme)
+                                control_button(format!("remote-update-{update_id}"), ui_label(lang, "更新"), false, theme)
                                     .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
                                         root.update_remote(update_id.clone(), cx);
                                     })),
                             ))
-                            .child(control_button(format!("remote-unlink-{id}"), "外す", false, theme)
+                            .child(control_button(format!("remote-unlink-{id}"), ui_label(lang, "外す"), false, theme)
                                 .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
                                     root.last_error = root.unlink_remote(id.clone()).err();
                                     cx.notify();
@@ -3217,7 +3236,7 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                     setting_row(
                         link.name.clone(),
                         "この PC への接続",
-                        control_button(format!("linked-pc-revoke-{id}"), "外す", false, theme)
+                        control_button(format!("linked-pc-revoke-{id}"), ui_label(lang, "外す"), false, theme)
                             .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
                                 root.last_error = root.settings.revoke_link(&id).err();
                                 root.refresh_frame(cx);
@@ -3241,7 +3260,7 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
             }
             div().flex().items_center().gap_2()
                 .children(data.history_files.map(|count| setting_value(format!("{count} 件"), theme)))
-                .child(chip(cx, "storage-prune", "古い記録を消す", theme, "storage.prune"))
+                .child(chip(lang, cx, "storage-prune", "古い記録を消す", theme, "storage.prune"))
                 .into_any_element()
         }
         "thread.export" => {
@@ -3256,8 +3275,8 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
             }
             let enabled = root.can_export_thread();
             div().flex().gap(SP_2).children([
-                ("settings-export-thread", "書き出す", "thread.export"),
-                ("settings-export-messages", "発言だけ", "thread.exportMessages"),
+                ("settings-export-thread", ui_label(lang, "書き出す"), "thread.export"),
+                ("settings-export-messages", ui_label(lang, "発言だけ"), "thread.exportMessages"),
             ].map(|(id, label, command)| {
                 ui::compact_button(id, label, ButtonVariant::Secondary, false, enabled, theme)
                     .debug_selector(move || id.into())
@@ -3277,7 +3296,7 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                         .debug_selector(|| "settings-usage-summary".into()),
                 )
             })
-            .child(chip(cx, "usage.open", "開く", theme, "usage.open"))
+            .child(chip(lang, cx, "usage.open", "開く", theme, "usage.open"))
             .into_any_element(),
         "version" => div()
             .flex()
@@ -3293,7 +3312,7 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
             choices
                 .row([(Channel::Stable, "安定版"), (Channel::Beta, "先行版")].map(|(channel, label)| {
                     choices
-                        .item(label, label, current.channel == channel, true)
+                        .item(label, ui_label(lang, label), current.channel == channel, true)
                         .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
                             root.last_error = root.set_app_update_prefs(Prefs { channel, ..current }).err();
                             cx.notify();
@@ -3308,7 +3327,7 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
             choices
                 .row([(Apply::Notify, "確認して入れる"), (Apply::Auto, "自動で入れる")].map(|(apply, label)| {
                     choices
-                        .item(label, label, current.apply == apply, true)
+                        .item(label, ui_label(lang, label), current.apply == apply, true)
                         .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
                             root.last_error = root.set_app_update_prefs(Prefs { apply, ..current }).err();
                             cx.notify();
@@ -3333,7 +3352,7 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                         .tooltip(theme::tooltip(path.display().to_string())),
                 )
                 .child(
-                    control_button("settings-open-logs", "開く", false, theme).on_click(
+                    control_button("settings-open-logs", ui_label(lang, "開く"), false, theme).on_click(
                         cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
                             root.last_error = hisyocode_core::sys::open_path(&path).err();
                             cx.notify();
@@ -3352,13 +3371,13 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                     theme,
                 ));
             }
-            chip(cx, "settings-export", "書き出す", theme, "diagnostics.export").into_any_element()
+            chip(lang, cx, "settings-export", ui_label(lang, "書き出す"), theme, "diagnostics.export").into_any_element()
         }
         "project.identity" => {
             let meta = root.settings_cwd().and_then(|cwd| hisyocode_core::project_meta::get(&frame.projects, cwd));
             let pin = if meta.is_some_and(|meta| meta.pin) { ("project.unpin", settings_catalog::project_pin(true)) } else { ("project.pin", settings_catalog::project_pin(false)) };
             let archive = if meta.is_some_and(|meta| meta.archived) { ("project.unarchive", settings_catalog::project_archive(true)) } else { ("project.archive", settings_catalog::project_archive(false)) };
-            commands(cx, &[("project.setName", settings_catalog::PROJECT_NAME), ("project.setIcon", settings_catalog::PROJECT_ICON), pin, archive], theme).into_any_element()
+            commands(lang, cx, &[("project.setName", settings_catalog::PROJECT_NAME), ("project.setIcon", settings_catalog::PROJECT_ICON), pin, archive], theme).into_any_element()
         }
         "repository" => {
             if root.settings_project_path() == data.project_cwd {
@@ -3373,11 +3392,11 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                             .into_owned();
                         let actions = [
                             ("project.removeRepo", "外す"),
-                            ("project.addExclude", "除外"),
+                            ("project.addExclude", ui_label(lang, "除外")),
                         ]
                         .map(|(command, label)| {
                             let path = path.clone();
-                            ui::menu_row(command, None, label, false, true, theme)
+                            ui::menu_row(command, None, ui_label(lang, label), false, true, theme)
                                 .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
                                     root.settings.menu = None;
                                     root.last_error = root.command_with_value(command, &path).err();
@@ -3393,7 +3412,7 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                                 .id(SharedString::from(format!("repository-{index}")))
                                 .tooltip(theme::tooltip(path))
                                 .child(name),
-                            if repository.excluded { "除外" } else { "" },
+                            if repository.excluded { ui_label(lang, "除外") } else { "" },
                             settings_menu(
                                 &format!("repository-menu-{index}"),
                                 "リポジトリの操作",
@@ -3411,11 +3430,11 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
             let actions = [
                 ("repo.clone", "リポジトリを複製"),
                 ("repo.init", "リポジトリを新規作成"),
-                ("repo.publish", "リモートへ公開"),
+                ("repo.publish", ui_label(lang, "リモートへ公開")),
                 ("git.login", "Git ホストへログイン"),
             ]
             .map(|(command, label)| {
-                ui::menu_row(command, None, label, false, true, theme)
+                ui::menu_row(command, None, ui_label(lang, label), false, true, theme)
                     .on_click(cx.listener(move |root, _: &gpui::ClickEvent, window, cx| {
                         root.settings.menu = None;
                         root.activate_from_button(command, window, cx);
@@ -3431,7 +3450,7 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                 .child(crate::root::command_button(
                     cx,
                     "project.addRepo",
-                    "追加",
+                    ui_label(lang, "追加"),
                     theme,
                 ))
                 .child(settings_menu(
@@ -3448,7 +3467,7 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
         "diff-comments" => {
             details = details.children(frame.comments.iter().map(|comment| {
                 setting_row(format!("{}:{}", comment.file, comment.line), &comment.body,
-                    value_button(cx, "diff.deleteComment", "消す", comment.id.clone(), theme), theme)
+                    value_button(lang, cx, "diff.deleteComment", "消す", comment.id.clone(), theme), theme)
             }));
             div().into_any_element()
         }
@@ -3457,11 +3476,11 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                 details =
                     details
                         .child(setting_row(
-                            "このフォルダで実行を許可",
+                            ui_label(lang, "このフォルダで実行を許可"),
                             "",
                             toggle_switch(
                                 "settings-action-permission",
-                                "このフォルダで実行を許可",
+                                ui_label(lang, "このフォルダで実行を許可"),
                                 data.actions_allowed,
                                 theme,
                             )
@@ -3482,14 +3501,14 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                         .children(data.project_actions.iter().enumerate().map(
                             |(index, action)| {
                                 let actions = [
-                                    ("action.run", "実行"),
-                                    ("action.start", "起動"),
-                                    ("action.setWhen", "実行タイミングを変更"),
+                                    ("action.run", ui_label(lang, "実行")),
+                                    ("action.start", ui_label(lang, "起動")),
+                                    ("action.setWhen", ui_label(lang, "実行タイミングを変更")),
                                     ("action.remove", "削除"),
                                 ]
                                 .map(|(command, label)| {
                                     let id = action.id.clone();
-                                    ui::menu_row(command, None, label, false, true, theme)
+                                    ui::menu_row(command, None, ui_label(lang, label), false, true, theme)
                                         .on_click(cx.listener(
                                             move |root, _: &gpui::ClickEvent, window, cx| {
                                                 root.settings.menu = None;
@@ -3518,23 +3537,23 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                             },
                         ));
             }
-            commands(cx, &[("action.add", "追加")], theme).into_any_element()
+            commands(lang, cx, &[("action.add", "追加")], theme).into_any_element()
         }
         "worktree-include" => {
             if data.project_cwd.is_some() {
                 details = details.children(data.worktree_includes.iter().cloned().map(|pattern| {
-                    setting_row(pattern.clone(), "", value_button(cx, "worktree.removeInclude", "削除", pattern, theme), theme)
+                    setting_row(pattern.clone(), "", value_button(lang, cx, "worktree.removeInclude", "削除", pattern, theme), theme)
                 }));
                 if data.worktree_include_exists {
-                    commands(cx, &[("worktree.addInclude", "追加"), ("worktree.openInclude", "ファイルを開く")], theme).into_any_element()
+                    commands(lang, cx, &[("worktree.addInclude", "追加"), ("worktree.openInclude", "ファイルを開く")], theme).into_any_element()
                 } else {
-                    commands(cx, &[("worktree.addInclude", "追加")], theme).into_any_element()
+                    commands(lang, cx, &[("worktree.addInclude", "追加")], theme).into_any_element()
                 }
             } else { div().into_any_element() }
         }
         "running-servers" => {
             details = details.children(root.running_server_ids().into_iter().map(|id| {
-                setting_row(id.clone(), "", value_button(cx, "action.stop", "停止", id, theme), theme)
+                setting_row(id.clone(), "", value_button(lang, cx, "action.stop", "停止", id, theme), theme)
             }));
             div().into_any_element()
         }
@@ -3545,22 +3564,25 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
             }
             let scheduled = current && !data.schedule_lines.is_empty();
             if scheduled {
-                commands(cx, &[("schedule.add", "追加"), ("schedule.remove", "削除")], theme).into_any_element()
+                commands(lang, cx, &[("schedule.add", "追加"), ("schedule.remove", "削除")], theme).into_any_element()
             } else {
-                commands(cx, &[("schedule.add", "追加")], theme).into_any_element()
+                commands(lang, cx, &[("schedule.add", "追加")], theme).into_any_element()
             }
         }
         "issues" => {
             if let Some(issues) = root.project_issues() {
                 details = details.child(hint(issues.to_owned(), theme));
             }
-            commands(cx, &[("issue.list", "一覧を取得"), ("issue.create", "作成")], theme).into_any_element()
+            commands(lang, cx, &[("issue.list", "一覧を取得"), ("issue.create", "作成")], theme).into_any_element()
         }
-        "settings.resetProject" => commands(cx, &[("settings.resetProject", "全体設定に戻す")], theme).into_any_element(),
+        "settings.resetProject" => commands(lang, cx, &[("settings.resetProject", "全体設定に戻す")], theme).into_any_element(),
         command => {
             let key = row.layered().unwrap_or_else(|| unreachable!("unknown setting {command}"));
             let on = if let Some(flag) = frame.resolved.as_ref().and_then(|resolved| resolved.get(key)) {
                 subtitle = settings_catalog::layer_description(description, flag);
+                if lang == UiLanguage::En {
+                    subtitle = subtitle.replace(settings_catalog::PROJECT_ONLY, ui_label(lang, settings_catalog::PROJECT_ONLY));
+                }
                 flag.value
             } else {
                 hisyocode_core::settings_layers::LayerPatch::from(features).get(key).unwrap()
@@ -3568,14 +3590,17 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
             toggle(cx, command, label, on, theme, command).into_any_element()
         }
     };
-    let label = div().when(id != "provider-status", |title| title.child(label)).when_some(
+    let caption = div().when(id != "provider-status", |title| title.child(label));
+    #[cfg(test)]
+    let caption = crate::theme::hover_test::measure_label(caption, label.into());
+    let label = caption.when_some(
         (id == "listen-scope")
             .then(|| connection_error(settings, id))
             .flatten(),
         |label, error| {
             label.child(ui::surface_motion(
                 "connection-error",
-                hint(error, theme).text_color(rgb(theme.danger)),
+                hint(format_error(lang, &error), theme).text_color(rgb(theme.danger)),
                 theme::MOTION_FAST,
                 Pixels::ZERO,
             ))
@@ -3594,13 +3619,18 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
         .into_any_element()
 }
 
-fn commands(cx: &mut Context<RootView>, entries: &[(&'static str, &'static str)], theme: Theme) -> gpui::Div {
-    div().flex().flex_wrap().justify_end().gap_1()
-        .children(entries.iter().map(|&(id, label)| crate::root::command_button(cx, id, label, theme)))
+fn localize_duration(value: String, lang: UiLanguage) -> String {
+    if lang == UiLanguage::Ja { return value; }
+    value.replace(" 日", " days").replace(" 時間", " hours").replace(" 分", " minutes")
 }
 
-fn value_button(cx: &mut Context<RootView>, command: &'static str, label: &'static str, value: String, theme: Theme) -> impl IntoElement {
-    control_button(format!("{command}-{value}"), label, false, theme)
+fn commands(lang: UiLanguage, cx: &mut Context<RootView>, entries: &[(&'static str, &'static str)], theme: Theme) -> gpui::Div {
+    div().flex().flex_wrap().justify_end().gap_1()
+        .children(entries.iter().map(|&(id, label)| crate::root::command_button(cx, id, ui_label(lang, label), theme)))
+}
+
+fn value_button(lang: UiLanguage, cx: &mut Context<RootView>, command: &'static str, label: &'static str, value: String, theme: Theme) -> impl IntoElement {
+    control_button(format!("{command}-{value}"), ui_label(lang, label), false, theme)
         .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
             root.last_error = root.command_with_value(command, &value).err();
             root.refresh_frame(cx);
@@ -3620,6 +3650,7 @@ pub(crate) fn settings_menu(
     let id = id.to_owned();
     let open = settings.menu.as_deref() == Some(id.as_str());
     let selector = id.clone();
+    let error_details = id == "settings-error-details";
     let labelled = matches!(id.as_str(), "settings-peer-menu" | "mcp-app-menu");
     ui::button_shell(
         SharedString::from(id.clone()),
@@ -3628,7 +3659,7 @@ pub(crate) fn settings_menu(
         true,
         theme,
     )
-    .when(!labelled, |button| button.h(CONTROL_SM_H).px(if id == "settings-error-details" { SP_2 } else { SP_1 }))
+    .when(!labelled, |button| button.h(CONTROL_SM_H).px(if error_details { SP_2 } else { SP_1 }))
     .debug_selector(move || selector.clone())
     .relative()
     .child(label)
@@ -3646,7 +3677,7 @@ pub(crate) fn settings_menu(
             gpui::Corner::TopRight,
             ui::popover_surface(theme)
                 .id("settings-menu")
-                .w(if tooltip == "エラーの詳細" {
+                .w(if error_details {
                     theme::MENU_W_MAX
                 } else {
                     theme::MENU_W_MIN
@@ -3953,13 +3984,14 @@ pub(crate) fn toggle(
 }
 
 fn chip(
+    lang: UiLanguage,
     cx: &mut Context<crate::root::RootView>,
     id: &'static str,
     label: &'static str,
     theme: Theme,
     command: &'static str,
 ) -> impl IntoElement {
-    control_button(id, label, false, theme).on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
+    control_button(id, ui_label(lang, label), false, theme).on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
         let _ = this.dispatch(command);
         this.refresh_frame(cx);
         cx.notify();
@@ -3969,6 +4001,7 @@ fn chip(
 fn cache_compact_stepper(
     id: &'static str,
     prefs: hisyocode_core::ui_prefs::CacheCompactPrefs,
+    lang: UiLanguage,
     theme: Theme,
     cx: &mut Context<crate::root::RootView>,
 ) -> impl IntoElement {
@@ -3993,7 +4026,7 @@ fn cache_compact_stepper(
     };
     div().flex().items_center().gap_2()
         .child(step("−", -1))
-        .child(div().min_w(px(36.)).text_center().child(format!("{value} {unit}")))
+        .child(div().min_w(px(36.)).text_center().child(format!("{value} {}", if lang == UiLanguage::En { ui_label(lang, unit) } else { unit })))
         .child(step("＋", 1))
 }
 
@@ -4004,10 +4037,11 @@ fn phone_pairing_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<R
     let qr = data.request.as_ref().filter(|request| request.share_url == url).and(data.qr.as_deref());
     let ready = url.zip(qr);
     let can_pair = settings.lan;
+    let lang = root.fill.prefs.language;
     let label = if settings.phone_requested {
-        "閉じる"
+        ui_label(lang, "閉じる")
     } else {
-        "つなぐ"
+        ui_label(root.fill.prefs.language, "つなぐ")
     };
     div()
         .id("phone-pair")
@@ -4076,7 +4110,7 @@ fn phone_pairing_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<R
                                 .child(
                                     crate::ui::compact_button(
                                         "settings-share-copy",
-                                        "コピー",
+                                        ui_label(lang, "コピー"),
                                         crate::ui::ButtonVariant::Secondary,
                                         false,
                                         true,
@@ -4098,7 +4132,7 @@ fn phone_pairing_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<R
         })
         .when_some(connection_error(settings, "phone-pair"), |row, error| {
             row.child(
-                hint(error, theme)
+                hint(format_error(lang, &error), theme)
                     .id("settings-phone-error")
                     .debug_selector(|| "settings-phone-error".into()),
             )
@@ -4109,13 +4143,13 @@ fn phone_device_rows(root: &RootView, theme: Theme, cx: &mut Context<RootView>) 
     let devices = &root.frame_data().settings.phone_devices;
     div().id("phone-devices").debug_selector(|| "settings-row-phone-devices".into())
         .flex().flex_col().pb_2()
-        .child(section_label("つないだスマホ", theme))
-        .when_some(devices.as_ref().err(), |list, error| list.child(hint(error.clone(), theme)))
+        .child(section_label(ui_label(root.fill.prefs.language, "つないだスマホ"), theme))
+        .when_some(devices.as_ref().err(), |list, error| list.child(hint(format_error(root.fill.prefs.language, error), theme)))
         .children(devices.iter().flatten().map(|device| {
             let id = device.id.clone();
             let description = phone_device_description(&device.name, device.kind, device.last_seen);
             setting_row(device.name.clone(), &description,
-                crate::ui::compact_button(SharedString::from(format!("phone-revoke-{id}")), "外す",
+                crate::ui::compact_button(SharedString::from(format!("phone-revoke-{id}")), ui_label(root.fill.prefs.language, "外す"),
                     crate::ui::ButtonVariant::Secondary, false, true, theme)
                     .tab_index(1)
                     .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
@@ -4224,11 +4258,12 @@ mod tests {
             root.settings.select_page(Page::General);
             root
         });
-        cx.simulate_resize(gpui::size(px(980.), px(1000.)));
+        cx.simulate_resize(gpui::size(px(980.), px(1200.)));
         let id = "workspace.toggleGrouping";
         let knob = "workspace.toggleGrouping-knob";
         cx.update(|window, cx| window.draw(cx).clear());
         let track = cx.debug_bounds(id).unwrap();
+        assert!(cx.debug_bounds("settings-scroll").unwrap().contains(&track.center()));
         assert!(cx.debug_bounds(knob).unwrap().center().x < track.center().x);
         cx.simulate_click(track.center(), gpui::Modifiers::default());
         cx.update(|window, cx| window.draw(cx).clear());
@@ -4878,6 +4913,7 @@ mod tests {
             (
                 Page::General,
                 &[
+                    "language",
                     "theme",
                     "color-theme",
                     "custom-theme",
@@ -5005,7 +5041,7 @@ mod tests {
         for desc in plugin_host::builtins() {
             let (page, row) = search_rows(&desc.name).find(|(_, row)| row.id() == desc.id).unwrap();
             assert_eq!(page, Page::Plugins);
-            assert_eq!(row.label().as_ref(), desc.name);
+            assert_eq!(row.label(UiLanguage::Ja).as_ref(), desc.name);
         }
     }
 

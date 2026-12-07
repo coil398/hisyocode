@@ -428,7 +428,7 @@ impl RootView {
 
     fn report_fanout_notice(&mut self, notice: Option<String>) {
         if let Some(notice) = notice {
-            self.fill.announce(hisyocode_core::announce::error(&notice));
+            self.fill.announce_error(&notice);
             self.last_error = Some(notice);
         }
     }

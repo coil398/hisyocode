@@ -4,6 +4,7 @@ use std::{collections::BTreeSet, sync::{Arc, atomic::{AtomicBool, Ordering}}};
 
 use gpui::prelude::*;
 use gpui::{ClickEvent, Context, div, px, rgb};
+use hisyocode_core::{i18n::{format_error, ui_label}, ui_prefs::UiLanguage};
 use hisyocode_core::search::{self, Query, Recents};
 use hisyocode_core::session::Session;
 use hisyocode_core::threads::{MetaStore, ThreadKey};
@@ -127,6 +128,7 @@ impl Palette {
         max_height: gpui::Pixels,
         rem: gpui::Pixels,
         error: Option<&str>,
+        lang: UiLanguage,
         cx: &mut Context<RootView>,
     ) -> impl IntoElement {
         let theme = Theme::current();
@@ -156,13 +158,13 @@ impl Palette {
             let id = item.id.clone();
             let shortcut = item.command.as_deref().and_then(|id| shortcuts.get(id));
             let label = match (item.command.as_deref(), self.queue_send_action) {
-                (Some("queue.sendNow"), Some(action)) => action.label(),
+                (Some("queue.sendNow"), Some(action)) => ui_label(lang, action.label()),
                 _ => item.label.as_str(),
             };
             rows = rows.child(div().flex_shrink_0()
                 .when(starts_group, |section| section.child(
                     div().h(CONTROL_SM_H).px(SP_3).pt(SP_2)
-                        .text_size(TEXT_XS).text_color(rgb(theme.fg[1])).child(group)))
+                        .text_size(TEXT_XS).text_color(rgb(theme.fg[1])).child(ui_label(lang, group))))
                 .child(ui::menu_row_shell(("palette-option", index), true, theme)
                     .px(SP_3)
                     .when(selected, |row| row.bg(rgb(theme.bg[2])).text_color(rgb(theme.fg[0])))
@@ -173,7 +175,7 @@ impl Palette {
                         None => div().w(crate::theme::SP_4).flex_shrink_0().into_any_element(),
                     })
                     .child(crate::theme::single_line(label.to_owned()).min_w_0().flex_1())
-                    .when_some(item.status, |row, status| row.child(session_list::status_badge(status, theme)))
+                    .when_some(item.status, |row, status| row.child(session_list::status_badge_label(status, ui_label(lang, status.label()), theme)))
                     .when_some(shortcut, |row, shortcut| row.child(crate::ui::kbd_badge(shortcut.clone(), theme)))
                     .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
                         if root.palette.generation == generation && root.palette.open
@@ -194,11 +196,11 @@ impl Palette {
                 })
                 .child(input_field(input, InputField::Palette, &self.query,
                     self.argument_hint.as_deref().unwrap_or_else(|| self.argument.map_or(
-                        if self.threads_only { "スレッドを検索" } else { "コマンドやスレッドを検索" },
-                        |(_, hint)| hint,
+                        ui_label(lang, if self.threads_only { "スレッドを検索" } else { "コマンドやスレッドを検索" }),
+                        |(_, hint)| ui_label(lang, hint),
                     )), cx))
                 .when(!self.query.is_empty(), |query| query.child(
-                    crate::ui::icon_close_button("palette-query-clear", "検索をクリア", theme)
+                    crate::ui::icon_close_button("palette-query-clear", ui_label(lang, "検索をクリア"), theme)
                         .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
                             root.palette.edit_query(String::new());
                             root.ensure_focus(cx).focus(window);
@@ -206,7 +208,7 @@ impl Palette {
                         })),
                 )))
             .when_some(error.filter(|_| self.argument.is_some()), |panel, error| {
-                panel.child(div().px_3().py_1().text_color(rgb(theme.danger)).child(error.to_owned()))
+                panel.child(div().px_3().py_1().text_color(rgb(theme.danger)).child(format_error(lang, error)))
             })
             .when(self.argument.is_none(), |panel| panel.child(rows))
 
@@ -218,6 +220,8 @@ pub fn commands() -> &'static [(&'static str, &'static str)] {
     &[
         ("thread.new", "新規スレッド"),
         ("settings.open", "設定"),
+        ("language.set:ja", "表示言語を日本語にする"),
+        ("language.set:en", "表示言語を英語にする"),
         ("app.quit", "完全に終了"),
         ("usage.open", "使用量"),
         ("mcp.sharing", "外部アプリをつなぐ（MCP）"),
@@ -648,27 +652,28 @@ pub(crate) fn collect_with(
     query: &str, sessions: &[Session], now_ms: u64, store: Option<&MetaStore>,
     load: impl Fn(&Session) -> Option<Session>,
 ) -> Vec<PaletteItem> {
-    collect_with_unread(query, sessions, now_ms, store, BTreeSet::new(), load)
+    collect_with_unread(query, sessions, now_ms, store, BTreeSet::new(), UiLanguage::Ja, load)
 }
 
 pub(crate) fn collect_with_unread_state(query: &str, sessions: &[Session], now_ms: u64,
-    store: Option<&MetaStore>, unread: &BTreeSet<ThreadKey>, load: impl Fn(&Session) -> Option<Session>,
+    store: Option<&MetaStore>, unread: &BTreeSet<ThreadKey>, lang: UiLanguage, load: impl Fn(&Session) -> Option<Session>,
 ) -> Vec<PaletteItem> {
-    collect_with_unread(query, sessions, now_ms, store, unread.clone(), load)
+    collect_with_unread(query, sessions, now_ms, store, unread.clone(), lang, load)
 }
 
 fn collect_with_unread(
     query: &str, sessions: &[Session], now_ms: u64, store: Option<&MetaStore>,
     unread_keys: BTreeSet<ThreadKey>,
+    lang: UiLanguage,
     load: impl Fn(&Session) -> Option<Session>,
 ) -> Vec<PaletteItem> {
     let _span = hisyocode_core::dlog::slow("palette.search");
     let needle = query.trim().to_lowercase();
     for (command, label) in [("remote.link", "他の PC をつなぐ"), ("remote.unlink", "他の PC を外す")] {
-        for prefix in [command, label] {
+        for prefix in [command, label, ui_label(lang, label)] {
             if let Some((head, tail)) = query.trim().split_at_checked(prefix.len()) {
                 if head.eq_ignore_ascii_case(prefix) && tail.starts_with(char::is_whitespace) {
-                    return vec![command_item(command, label, "接続", format!("{command}:{}", tail.trim()))];
+                    return vec![command_item(command, ui_label(lang, label), "接続", format!("{command}:{}", tail.trim()))];
                 }
             }
         }
@@ -676,11 +681,13 @@ fn collect_with_unread(
     let mut items = Vec::new();
     if !needle.is_empty() {
         let mut matches: Vec<_> = commands().iter().filter_map(|&(id, label)| {
-            let rank = [match_rank(label, &needle), match_rank(id, &needle)].into_iter().flatten().min()?;
+            let translated = ui_label(lang, label);
+            let rank = [match_rank(label, &needle), match_rank(translated, &needle), match_rank(id, &needle)]
+                .into_iter().flatten().min()?;
             if id == "service.install" && hisyocode_core::resident::detect().is_none() {
                 return None;
             }
-            Some((rank, command_item(id, label, "コマンド", id.into())))
+            Some((rank, command_item(id, translated, "コマンド", id.into())))
         }).collect();
         matches.sort_by_key(|(rank, _)| *rank);
         items.extend(matches.into_iter().map(|(_, item)| item));
@@ -716,11 +723,21 @@ fn collect_with_unread(
         for &(group, ids) in DEFAULT_GROUPS {
             items.extend(ids.iter().filter_map(|id| {
                 let &(id, label) = commands().iter().find(|(command, _)| command == id)?;
-                Some(command_item(id, label, group, id.into()))
+                Some(command_item(id, ui_label(lang, label), group, id.into()))
             }));
         }
     } else {
-        let status_filter = matches!(needle.as_str(), "要対応" | "実行中" | "完了" | "未読").then_some(needle.as_str());
+        let status_filter = match (lang, needle.as_str()) {
+            (UiLanguage::Ja, "要対応") => Some("要対応"),
+            (UiLanguage::Ja, "実行中") => Some("実行中"),
+            (UiLanguage::Ja, "完了") => Some("完了"),
+            (UiLanguage::Ja, "未読") => Some("未読"),
+            (UiLanguage::En, "needs attention") => Some("要対応"),
+            (UiLanguage::En, "running") => Some("実行中"),
+            (UiLanguage::En, "completed") => Some("完了"),
+            (UiLanguage::En, "unread") => Some("未読"),
+            _ => None,
+        };
         let results = search::search_in_with(sessions, &Query::parse(query), &Recents::default(), now_ms, store, load);
         let by_id = sessions_by_key.iter().filter(|(key, session)| {
             match_rank(&key.0, &needle).is_some()
@@ -805,16 +822,51 @@ mod tests {
     }
 
     #[test]
+    fn language_translates_palette_commands_and_keeps_thread_titles() {
+        for (_, label) in commands() {
+            assert!(ui_label(UiLanguage::En, label).is_ascii(), "{label}");
+        }
+        let sessions = [session("conversation", "設定", "message")];
+        let items = collect_with_unread_state("設定", &sessions, 0, None, &BTreeSet::new(), UiLanguage::En, |_| None);
+        assert!(items.iter().any(|item| item.id == "settings.open" && item.label == "Settings"));
+        assert!(items.iter().any(|item| item.thread_key.is_some() && item.label == "設定"));
+    }
+
+    #[test]
     fn unread_search_offers_unread_sidebar_filter() {
         let row = session("unread", "未読の会話", "message");
         let other = session("read-other", "既読の会話", "message");
         let key = ThreadKey::of(&row);
         // This set is the in-memory state; no read-state file is written for the test.
         let unread = BTreeSet::from([key.clone()]);
-        let items = collect_with_unread_state("未読", &[row, other], 0, None, &unread, |_| None);
+        let items = collect_with_unread_state("未読", &[row, other], 0, None, &unread, UiLanguage::Ja, |_| None);
         assert!(items.iter().any(|item| item.command.as_deref() == Some("sidebar.unreadOnly")));
         assert!(items.iter().any(|item| item.thread_key.as_ref() == Some(&key)));
         assert!(!items.iter().any(|item| item.thread_key.as_ref().is_some_and(|thread| thread.0.contains("read-other"))));
+    }
+
+    #[test]
+    fn status_search_uses_only_the_current_language_and_keeps_title_matches() {
+        let failed_title = session("title-failed", "失敗した作業の記録", "body");
+        let failed_key = ThreadKey::of(&failed_title);
+        let ja = collect_with_unread_state("失敗", &[failed_title], 0, None, &BTreeSet::new(), UiLanguage::Ja, |_| None);
+        assert!(ja.iter().any(|item| item.thread_key.as_ref() == Some(&failed_key)));
+
+        let mut running = session("running", "alpha", "body");
+        running.turns[0].status = TurnStatus::Running;
+        let mut attention = session("attention", "bravo", "body");
+        attention.turns[0].status = TurnStatus::WaitingApproval;
+        let completed = session("completed", "charlie", "body");
+        let sessions = [running, attention, completed];
+        for (query, expected) in [("running", "running"), ("needs attention", "attention"), ("completed", "completed")] {
+            let items = collect_with_unread_state(query, &sessions, 0, None, &BTreeSet::new(), UiLanguage::En, |_| None);
+            let ids = items.iter().filter_map(|item| item.thread_key.as_ref()).map(|key| key.0.as_str()).collect::<Vec<_>>();
+            assert_eq!(ids.len(), 1);
+            assert!(ids[0].ends_with(expected), "{query}: {ids:?}");
+        }
+        let unread = ThreadKey::of(&sessions[2]);
+        let items = collect_with_unread_state("unread", &sessions, 0, None, &BTreeSet::from([unread.clone()]), UiLanguage::En, |_| None);
+        assert!(items.iter().any(|item| item.thread_key.as_ref() == Some(&unread)));
     }
 
     #[gpui::test]
