@@ -385,6 +385,14 @@ impl RootView {
             "thread.pinDrag" => self.start_pin_drag(),
             "thread.pinDrop" => self.drop_pin(),
             "voice.toggle" => self.toggle_voice(),
+            "voice.conversation" => {
+                self.toggle_voice_conversation();
+                Ok(())
+            }
+            "voice.conversationAutoSend" => {
+                self.fill.prefs.voice.conversation_auto_send = !self.fill.prefs.voice.conversation_auto_send;
+                self.save_ui_preferences()
+            }
             "voice.download" => self.download_voice_model(),
             "voice.vocabulary" => self.set_voice_vocabulary(),
             "focus.cycle" => self.cycle_focus(),

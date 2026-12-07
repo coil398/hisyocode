@@ -313,6 +313,7 @@ fn gateway_dialogue_handles_paging_prompt_events_and_approvals() {
         Action::Submit {
             session: "active".into(),
             text: "hello".into(),
+            voice: Some(42),
         },
         &mut selected,
     )
@@ -331,7 +332,9 @@ fn gateway_dialogue_handles_paging_prompt_events_and_approvals() {
             .iter()
             .any(|prompt| prompt.id == id)
         {
-            peer.receive(until).unwrap();
+            if let Some(reply) = peer.receive(until).unwrap() {
+                peer.frame(reply).unwrap();
+            }
         }
         peer.action(
             Action::Respond {
@@ -376,7 +379,10 @@ fn gateway_dialogue_handles_paging_prompt_events_and_approvals() {
     assert!(live.iter().any(|item| matches!(item, crate::session::TurnItem::Command { output:Some(output), .. } if output == "done")));
     assert!(live.iter().any(|item| matches!(item, crate::session::TurnItem::AssistantMessage { text } if text == "final")));
 
-    let request_kinds: Vec<_> = receiver.try_iter().filter_map(|update| match update {
+    let updates: Vec<_> = receiver.try_iter().collect();
+    assert!(updates.iter().any(|update| matches!(update,
+        Update::Accepted { session, text, voice: Some(42) } if session == "active" && text == "hello")));
+    let request_kinds: Vec<_> = updates.into_iter().filter_map(|update| match update {
         Update::Activity { activity, .. } => Some(activity.kind),
         _ => None,
     }).collect();

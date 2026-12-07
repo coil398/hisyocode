@@ -550,6 +550,7 @@ pub fn commands() -> &'static [(&'static str, &'static str)] {
         ("update.install", "更新を入れる"),
         ("thread.pinDrag", "ピンのドラッグを開始"),
         ("thread.pinDrop", "ピンをドロップ"),
+        ("voice.conversation", "音声会話"),
         ("voice.toggle", "音声入力の開始・停止"),
         ("voice.download", "音声入力のモデルを取得"),
         ("voice.vocabulary", "音声入力の語彙を設定"),

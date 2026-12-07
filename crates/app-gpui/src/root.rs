@@ -341,6 +341,8 @@ use side_session::SideSession;
 mod limit_fallback;
 #[path = "voice.rs"]
 mod voice;
+#[path = "voice_conversation_ui.rs"]
+mod voice_conversation_ui;
 #[path = "composer_controls.rs"]
 mod composer_controls;
 #[path = "composer_mention.rs"]
@@ -837,6 +839,7 @@ pub struct RootView {
     limit_fallback: BTreeMap<ThreadKey, limit_fallback::FallbackState>,
     limit_fallback_busy: bool,
     voice: voice::VoiceState,
+    voice_conversation: voice_conversation_ui::VoiceConversation,
     resources: resources_view::ResourcesView,
     ops: ops::Ops,
     pub fanout_models: String,
@@ -1273,6 +1276,7 @@ impl RootView {
             limit_fallback: BTreeMap::new(),
             limit_fallback_busy: false,
             voice: voice::VoiceState::default(),
+            voice_conversation: voice_conversation_ui::VoiceConversation::default(),
             usage_page: usage_view::UsagePage::with_tab(usage_tab),
             resources: Default::default(),
             ops: Default::default(),
@@ -2411,9 +2415,9 @@ impl RootView {
             "thread.switchProvider" => self.open_provider_switch_picker(),
             "thread.forkChoose" => self.open_fork_dialog(),
             "thread.compact" => self.compact_thread(),
-            "thread.goalPause" => self.change_thread_goal(GoalAction::Pause, None),
-            "thread.goalResume" => self.change_thread_goal(GoalAction::Resume, None),
-            "thread.goalClear" => self.change_thread_goal(GoalAction::Clear, None),
+            "thread.goalPause" => self.change_thread_goal(GoalAction::Pause, None, None),
+            "thread.goalResume" => self.change_thread_goal(GoalAction::Resume, None, None),
+            "thread.goalClear" => self.change_thread_goal(GoalAction::Clear, None, None),
             "pr.review" => self.review_pull_request(),
             "pr.merge" => self.request_merge_pull_request(),
             "pr.merge.confirm" => self.confirm_pending(),
@@ -4007,7 +4011,7 @@ impl RootView {
             if matches!(self.hermes.approval().map(|request| &request.kind), Some(ApprovalKind::UserInput { .. })) {
                 return self.answer_user_input();
             }
-            return self.send_hermes();
+            return self.send_hermes(None);
         }
         // 質問カードが出ている間は、入力欄の文をその質問の答えにする。
         if self.composer_answers_question() {
@@ -4017,7 +4021,7 @@ impl RootView {
             return result;
         }
         if self.remote_selected.is_some() {
-            return self.send_remote_prompt(false, independent);
+            return self.send_remote_prompt(false, independent, None);
         }
         self.send_composer_inner(false)
     }
@@ -4082,7 +4086,7 @@ impl RootView {
         let draft = self.composer.draft.clone();
         let switching = self.pending_provider_switch().is_some() && parse_slash(&draft).is_none();
         if let Some(action) = GoalAction::from_slash(&draft).filter(|_| self.goal_thread().is_some()) {
-            return self.send_goal_action(action, open_new);
+            return self.send_goal_action(action, open_new, None);
         }
         let text = if parse_slash(&draft).is_some() { draft } else { self.composer.prompt_text() };
         // 開始・再接続中に送った文はキューで預かる。
@@ -5331,12 +5335,12 @@ impl RootView {
     }
 
     fn send_remote(&mut self, open_new: bool) -> Result<(), String> {
-        self.send_remote_prompt(open_new, false)
+        self.send_remote_prompt(open_new, false, None)
     }
 
-    fn send_remote_prompt(&mut self, open_new: bool, independent: bool) -> Result<(), String> {
+    fn send_remote_prompt(&mut self, open_new: bool, independent: bool, voice: Option<u64>) -> Result<(), String> {
         if let Some(action) = GoalAction::from_slash(&self.composer.draft).filter(|_| self.goal_thread().is_some()) {
-            return self.send_goal_action(action, open_new);
+            return self.send_goal_action(action, open_new, voice);
         }
         let (remote, thread) = self.selected_remote().ok_or("未選択")?;
         let agent = remote.agent();
@@ -5353,7 +5357,7 @@ impl RootView {
         let selected = self.displayed_key();
         let cutoff = self.cache_compact_cutoff(remote.session(&thread), input);
 
-        self.queue_remote_composer(selected.clone(), independent, move || {
+        self.queue_remote_composer(selected.clone(), independent, voice, move || {
             let input = if slash.is_some() { &draft } else { &text };
             let compact_error = LivePanel::send_existing_input(&agent, &thread, input, &images, &options, cutoff, None)?;
             let finish: RemoteCompletion = Box::new(move |root| {
@@ -5381,7 +5385,7 @@ impl RootView {
     }
 
     fn queue_remote_composer(
-        &mut self, key: Option<ThreadKey>, independent: bool,
+        &mut self, key: Option<ThreadKey>, independent: bool, voice: Option<u64>,
         job: impl FnOnce() -> Result<RemoteCompletion, String> + Send + 'static,
     ) -> Result<(), String> {
         if !independent && self.remote_busy {
@@ -5393,16 +5397,29 @@ impl RootView {
         };
         let reply = self.composer.reply.clone();
         self.composer.take_sent()?;
-        self.reset_composer_input();
-        let send = move || Ok(match job() {
-            Ok(finish) => Box::new(move |root: &mut Self| finish(root).or_else(|error| root.thread_failed(key, error))) as RemoteCompletion,
-            Err(error) => Box::new(move |root: &mut Self| {
-                if let Some(key) = key.as_ref() {
-                    root.restore_remote_conversation_draft(key, consumed, reply);
+        if voice.is_none() {
+            self.reset_composer_input();
+        }
+        let send = move || {
+            let result = job();
+            let completion: RemoteCompletion = Box::new(move |root: &mut Self| {
+                if let Some(id) = voice {
+                    root.finish_voice_delivery(id, result.as_ref().map(|_| ()).map_err(Clone::clone));
                 }
-                root.thread_failed(key, error)
-            }),
-        });
+                match result {
+                    Ok(finish) => finish(root).or_else(|error| root.thread_failed(key, error)),
+                    Err(error) => {
+                        if voice.is_none() {
+                            if let Some(key) = key.as_ref() {
+                                root.restore_remote_conversation_draft(key, consumed, reply);
+                            }
+                        }
+                        root.thread_failed(key, error)
+                    }
+                }
+            });
+            Ok(completion)
+        };
         if independent {
             self.local_jobs.push(("conversation.remote.send", Box::new(send)));
         } else {
@@ -8221,7 +8238,7 @@ impl RootView {
             .then_some(thread)
     }
 
-    fn change_thread_goal(&mut self, action: GoalAction, composer: Option<(String, Vec<Attachment>, bool)>) -> Result<(), String> {
+    fn change_thread_goal(&mut self, action: GoalAction, composer: Option<(String, Vec<Attachment>, bool)>, voice: Option<u64>) -> Result<(), String> {
         let thread = self.goal_thread().ok_or_else(|| action.error("起動中の対応スレッドを選んでください"))?.thread_id.clone();
         let key = self.displayed_key();
         let remote = self.selected_remote().map(|(remote, _)| remote.agent());
@@ -8253,7 +8270,7 @@ impl RootView {
                 Ok(Box::new(complete) as RemoteCompletion)
             };
             return if remote_composer {
-                self.queue_remote_composer(target, false, job)
+                self.queue_remote_composer(target, false, voice, job)
             } else {
                 self.queue_remote(job)
             };
@@ -8271,11 +8288,11 @@ impl RootView {
         })
     }
 
-    fn send_goal_action(&mut self, action: GoalAction, open_new: bool) -> Result<(), String> {
+    fn send_goal_action(&mut self, action: GoalAction, open_new: bool, voice: Option<u64>) -> Result<(), String> {
         if !self.composer_images()?.is_empty() {
             return Err("スラッシュ操作に画像は付けられません".into());
         }
-        self.change_thread_goal(action, Some((self.composer.draft.clone(), self.composer.attachments.clone(), open_new)))
+        self.change_thread_goal(action, Some((self.composer.draft.clone(), self.composer.attachments.clone(), open_new)), voice)
     }
 
     fn compact_thread(&mut self) -> Result<(), String> {
@@ -10588,6 +10605,8 @@ impl RootView {
                             dispatch_icon_button(cx, "thread-interrupt", Icon::Square, self.label("中断"), "thread.interrupt", theme)))
                         .when(can_stop, |controls| controls.child(
                             dispatch_icon_button(cx, "thread-stop", Icon::CircleStop, self.label("停止"), "thread.stop", theme))))
+                    .child(dispatch_icon_button(cx, "thread-voice-conversation", Icon::MessageCircle,
+                        self.label("音声会話"), "voice.conversation", theme))
                     .when(session.is_some(), |header| header.child(self.render_transcript_detail_button(theme, cx)))
                     .children(self.conversation_buttons(self.displayed_key().as_ref(), self.conversation_split_shown(), theme, cx))
                     .child(div().w(px(1.)).h(px(16.)).flex_shrink_0().bg(rgb(theme.line)))
@@ -12994,13 +13013,15 @@ impl Render for RootView {
                         .min_w(px(0.))
                         .h_full()
                         .bg(rgb(theme.bg[1]))
+                        .when(!self.new_thread.open, |chat| chat
+                            .child(self.render_thread_header(&sidebar_layout.statuses, px(content_width), &header_data, window, cx)))
+                        .children(self.render_voice_conversation(cx))
                         .when(self.new_thread.open, |chat| chat
                             .children(self.render_file_tabs(pane_title.as_deref(), cx)).child(
                             self.render_fresh_chat(
                                 views.composer.clone(), composer_popups.take(), &readonly_focus, window, cx,
                             )))
                         .when(!self.new_thread.open, |chat| chat
-                        .child(self.render_thread_header(&sidebar_layout.statuses, px(content_width), &header_data, window, cx))
                         .children(self.render_fanout_bar(cx))
                         .children(self.render_work_splits((viewport_height * 0.3).min(px(270.)), cx))
                         .children(self.render_child_controls_bar((viewport_height * 0.35).min(px(330.)), cx))
@@ -13769,7 +13790,7 @@ fn start_refresh_tick(window: &mut Window, cx: &mut Context<RootView>) {
                     cx.notify();
                 }
                 root.drive_limit_fallback();
-                if root.poll_voice() {
+                if root.poll_voice() | root.poll_voice_conversation() {
                     cx.notify();
                 }
                 let active = root.unread.focused;
@@ -16907,8 +16928,8 @@ mod tests {
         cx.update(crate::ui_diagnostics::draw_for_bounds);
         assert!(cx.debug_bounds("work-log").is_some());
         assert!(cx.debug_bounds("tool-row").is_none());
-        // The composer attachment buttons are in the same tab order as the disclosures.
-        cx.simulate_keystrokes(&format!("{}enter", "tab ".repeat(27)));
+        // The composer attachment and voice buttons are in the same tab order as the disclosures.
+        cx.simulate_keystrokes(&format!("{}enter", "tab ".repeat(28)));
         cx.update(crate::ui_diagnostics::draw_for_bounds);
         assert_eq!(view.read_with(cx, |root, _| root.selected_work_logs().unwrap().choices.len()), 1);
         let row = cx.debug_bounds("tool-row").unwrap();

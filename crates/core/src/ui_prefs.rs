@@ -88,11 +88,12 @@ pub struct VoicePrefs {
     pub model: String,
     pub language: String,
     pub vocabulary: String,
+    pub conversation_auto_send: bool,
 }
 
 impl Default for VoicePrefs {
     fn default() -> Self {
-        Self { model: "base".into(), language: "ja".into(), vocabulary: String::new() }
+        Self { model: "base".into(), language: "ja".into(), vocabulary: String::new(), conversation_auto_send: false }
     }
 }
 

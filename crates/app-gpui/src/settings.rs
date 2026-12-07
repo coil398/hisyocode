@@ -2918,6 +2918,11 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                 })))
                 .when(!installed, |row| row.child(crate::root::command_button(cx, "voice.download", &download_label, theme)))
                 .child(crate::root::command_button(cx, "voice.vocabulary", ui_label(lang, "語彙を編集"), theme))
+                .child(div().flex().items_center().gap(SP_2)
+                    .child(div().id("voice-auto-send-label").child(ui_label(lang, "音声会話で自動送信"))
+                        .tooltip(crate::theme::tooltip(ui_label(lang, "一部の進捗確認だけを自動で送る"))))
+                    .child(toggle(cx, "voice-conversation-auto-send", ui_label(lang, "音声会話で自動送信"),
+                        root.fill.prefs.voice.conversation_auto_send, theme, "voice.conversationAutoSend")))
                 .into_any_element()
         }
         "project-default-permission" => {

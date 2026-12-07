@@ -291,6 +291,7 @@ impl RootView {
                         (!self.composer_secret() && !self.composer.prompt_stashes().is_empty(),
                             "composer.stashes", "退避した下書き", Icon::ArrowUp, false),
                         (true, "composer.toggleWysiwyg", "書式を表示", Icon::Eye, self.fill.prefs.composer_wysiwyg),
+                        (true, "voice.conversation", "音声会話", Icon::MessageCircle, self.voice_conversation.open),
                         (true, "voice.toggle", if self.voice.recording() { "音声入力を止める" } else { "音声入力を開始" }, Icon::MessageSquare, self.voice.recording()),
                     ];
                     trigger.child(self.composer_popover(

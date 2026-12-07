@@ -77,7 +77,7 @@ pub(super) struct RefreshState {
     pub(super) last_connection_selection: Option<ThreadKey>,
     home: Option<PathBuf>,
     pub(super) detail_busy: bool,
-    detail: Option<(ThreadKey, u64)>,
+    pub(super) detail: Option<(ThreadKey, u64)>,
     detail_has_rates: bool,
     history: Option<WindowedHistory>,
     window: Range<usize>,

@@ -117,6 +117,7 @@ pub(crate) struct HermesPanel {
     pub(super) panel_dismissed: bool,
     pub(super) panel_scroll: gpui::ScrollHandle,
     sending: bool,
+    voice_submission: Option<u64>,
     create_selection: Option<(Option<ThreadKey>, u64)>,
     pub(super) approval_answer_pending: bool,
     answers: Vec<String>,
@@ -264,8 +265,12 @@ impl HermesPanel {
         self.progress.as_ref()
     }
 
+    pub(super) fn connected(&self) -> bool {
+        matches!(self.status, Some(Status::Connected(_)))
+    }
+
     pub(super) fn can_interrupt(&self) -> bool {
-        self.caps.interrupt && matches!(self.status, Some(Status::Connected(_)))
+        self.caps.interrupt && self.connected()
     }
 
     fn next_generation(&mut self) -> u64 {
@@ -404,6 +409,9 @@ impl RootView {
     }
 
     fn configure_hermes(&mut self, config: Config) {
+        if let Some(id) = self.hermes.voice_submission.take() {
+            self.finish_voice_delivery(id, Err("Hermes との接続が切れました".into()));
+        }
         self.hermes.configure(config);
         self.fill.reset_hermes_announcements();
         self.unread.set_hermes_keys(self.hermes.keys().collect());
@@ -568,7 +576,10 @@ impl RootView {
             let mut turn_changed = false;
             match update {
                 Update::Status(status) => {
-                    if matches!(status, Status::Failed(_)) {
+                    if let Status::Failed(reason) = &status {
+                        if let Some(id) = self.hermes.voice_submission.take() {
+                            self.finish_voice_delivery(id, Err(reason.clone()));
+                        }
                         self.hermes.sending = false;
                         self.hermes.create_selection = None;
                         self.hermes.approval_answer_pending = false;
@@ -656,19 +667,34 @@ impl RootView {
                 Update::Created { id, generation } => {
                     self.finish_hermes_create(id, generation);
                 }
-                Update::Accepted { session, text } => {
-                    self.hermes.sending = false;
+                Update::Accepted { session, text, voice } => {
                     self.hermes.failed_turns.remove(&session);
-                    if self.hermes.selected.as_ref() == Some(&session)
-                        && self.composer.prompt_text() == text
-                    {
-                        self.composer.set_draft("");
-                        self.fill.announce(hisyocode_core::announce::sent());
+                    if voice == self.hermes.voice_submission {
+                        self.hermes.sending = false;
+                        self.hermes.voice_submission = None;
+                        if let Some(id) = voice {
+                            self.finish_voice_delivery(id, Ok(()));
+                            self.fill.announce(hisyocode_core::announce::sent());
+                        } else if self.hermes.selected.as_ref() == Some(&session)
+                            && self.composer.prompt_text() == text
+                        {
+                            self.composer.set_draft("");
+                            self.fill.announce(hisyocode_core::announce::sent());
+                        }
                     }
+                }
+                Update::SubmitFailed { voice, reason } => {
+                    if voice == self.hermes.voice_submission {
+                        self.hermes.sending = false;
+                        self.hermes.voice_submission = None;
+                        if let Some(id) = voice {
+                            self.finish_voice_delivery(id, Err(reason.clone()));
+                        }
+                    }
+                    self.last_error = Some(reason);
                 }
                 Update::Error(reason) => {
                     self.hermes.loading_transcript = false;
-                    self.hermes.sending = false;
                     self.hermes.create_selection = None;
                     self.hermes.approval_answer_pending = false;
                     self.last_error = Some(reason);
@@ -688,7 +714,7 @@ impl RootView {
         cx.notify();
     }
 
-    pub(super) fn send_hermes(&mut self) -> Result<(), String> {
+    pub(super) fn send_hermes(&mut self, voice: Option<u64>) -> Result<(), String> {
         let session = self
             .hermes
             .selected
@@ -704,7 +730,8 @@ impl RootView {
         if text.trim().is_empty() {
             return Err("空".into());
         }
-        self.hermes.action(Action::Submit { session, text })?;
+        self.hermes.action(Action::Submit { session, text, voice })?;
+        self.hermes.voice_submission = voice;
         self.hermes.sending = true;
         Ok(())
     }
@@ -1327,6 +1354,8 @@ impl RootView {
                 "hermes.refresh",
                 theme,
             ))
+            .child(dispatch_icon_button(cx, "hermes-voice-conversation", Icon::MessageCircle,
+                self.label("音声会話"), "voice.conversation", theme))
             .when(self.hermes.transcript().is_some(), |bar| {
                 bar.child(self.render_find_button(cx)).child(self.render_transcript_detail_button(theme, cx))
             })
@@ -1973,6 +2002,57 @@ mod tests {
             activity,
             tool_activity: None,
         }
+    }
+
+    #[gpui::test]
+    fn hermes_voice_submission_is_restored_on_rejection_or_disconnect(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| RootView::with_sessions(Vec::new()));
+        view.update(cx, |root, cx| {
+            let session = "hermes-test".to_owned();
+            let key = hermes_key(&session);
+            let text = "Continue testing";
+            root.hermes.rows = vec![hermes_row(&session, "Hermes", "desktop", 1)];
+            root.select_hermes(session.clone(), Some(1)).unwrap();
+            root.toggle_voice_conversation();
+            root.composer.set_draft(text);
+
+            let accepted = root.start_voice_delivery(root.voice_selection(), text.into());
+            root.hermes.voice_submission = Some(accepted);
+            root.hermes.sending = true;
+            root.apply_hermes_updates(vec![
+                Update::Error("An unrelated action failed".into()),
+                Update::SubmitFailed { voice: Some(accepted + 1), reason: "Another submission failed".into() },
+            ], cx);
+            assert_eq!(root.hermes.voice_submission, Some(accepted));
+            assert!(root.hermes.sending);
+
+            root.apply_hermes_updates(vec![
+                Update::Accepted { session: session.clone(), text: text.into(), voice: Some(accepted) },
+            ], cx);
+            assert!(!root.voice_delivery_exists(accepted));
+            assert!(!root.hermes.sending);
+            assert_eq!(root.composer.draft, text);
+
+            for disconnect in [false, true] {
+                let delivery = root.start_voice_delivery(root.voice_selection(), text.into());
+                root.hermes.voice_submission = Some(delivery);
+                root.hermes.sending = true;
+                let reason = if disconnect { "Hermes との接続が切れました" } else { "Hermes が操作を受け付けませんでした" };
+                let update = if disconnect {
+                    root.toggle_voice_conversation();
+                    Update::Status(Status::Failed(reason.into()))
+                } else {
+                    Update::SubmitFailed { voice: Some(delivery), reason: reason.into() }
+                };
+                root.apply_hermes_updates(vec![update], cx);
+                if disconnect {
+                    root.toggle_voice_conversation();
+                }
+                root.assert_voice_delivery_failed(delivery, &key, text, reason);
+                assert_eq!(root.composer.draft, text);
+                assert!(!root.hermes.sending);
+            }
+        });
     }
 
     #[gpui::test]

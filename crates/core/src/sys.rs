@@ -232,35 +232,65 @@ pub fn announce_to_voiceover(text: &str) {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) struct SpeechOutput(std::process::Child);
+#[path = "speech_dispatcher.rs"]
+mod speech_dispatcher;
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
+pub(crate) enum SpeechOutput {
+    Process(std::process::Child),
+    #[cfg(target_os = "linux")]
+    Dispatcher(speech_dispatcher::Playback),
+}
+
+#[cfg(unix)]
 impl SpeechOutput {
-    pub(crate) fn start(text: &str) -> Result<Option<Self>, &'static str> {
-        match cmd("spd-say").args(["--wait", "--language", "ja", "--", text])
-            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
+    pub(crate) fn start(text: &str, _language: &str, _cancellable: bool) -> Result<Option<Self>, &'static str> {
+        #[cfg(target_os = "linux")]
+        if _cancellable {
+            return speech_dispatcher::Playback::start(text, _language)
+                .map(|playback| Some(Self::Dispatcher(playback))).map_err(|_| "dispatcher_unavailable");
+        }
+        #[cfg(not(target_os = "macos"))]
+        let mut command = cmd("spd-say");
+        #[cfg(not(target_os = "macos"))]
+        command.args(["--wait", "--language", _language, "--", text]);
+        #[cfg(target_os = "macos")]
+        let mut command = cmd("/usr/bin/say");
+        #[cfg(target_os = "macos")]
+        command.args(["--", text]);
+        match command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
         {
-            Ok(child) => Ok(Some(Self(child))),
+            Ok(child) => Ok(Some(Self::Process(child))),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(_) => Err("spawn_failed"),
         }
     }
 
     pub(crate) fn finished(&mut self) -> Option<&'static str> {
-        match self.0.try_wait() {
-            Ok(Some(status)) => Some(if status.success() { "sent" } else { "failed" }),
-            Ok(None) => None,
-            Err(_) => Some("wait_failed"),
+        match self {
+            Self::Process(child) => match child.try_wait() {
+                Ok(Some(status)) => Some(if status.success() { "sent" } else { "failed" }),
+                Ok(None) => None,
+                Err(_) => Some("wait_failed"),
+            },
+            #[cfg(target_os = "linux")]
+            Self::Dispatcher(playback) => playback.finished(),
         }
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 impl Drop for SpeechOutput {
     fn drop(&mut self) {
-        if !matches!(self.0.try_wait(), Ok(Some(_))) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
+        match self {
+            Self::Process(child) => {
+                if !matches!(child.try_wait(), Ok(Some(_))) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+            #[cfg(target_os = "linux")]
+            Self::Dispatcher(_) => {}
         }
     }
 }
@@ -300,7 +330,7 @@ mod windows_speech {
     pub(crate) struct SpeechOutput(*mut c_void);
 
     impl SpeechOutput {
-        pub(crate) fn start(text: &str) -> Result<Option<Self>, &'static str> {
+        pub(crate) fn start(text: &str, _language: &str, _cancellable: bool) -> Result<Option<Self>, &'static str> {
             // The worker owns the COM apartment and releases the voice on the same thread.
             unsafe {
                 if CoInitializeEx(null(), COINIT_MULTITHREADED as u32) < 0 {

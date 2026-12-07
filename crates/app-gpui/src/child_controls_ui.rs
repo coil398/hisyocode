@@ -783,7 +783,7 @@ impl RootView {
         Ok(move |parts: &[PromptPart]| {
             if let Some(remote) = remote {
                 return if steer {
-                    remote.steer_child(&thread, parts)
+                    remote.steer_thread(&thread, parts)
                 } else if live && !cross_pc {
                     remote.send_prompt_with_options(&thread, parts, &options)
                 } else {

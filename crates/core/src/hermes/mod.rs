@@ -173,6 +173,7 @@ pub enum Action {
     Submit {
         session: String,
         text: String,
+        voice: Option<u64>,
     },
     Interrupt(String),
     Respond {
@@ -190,7 +191,8 @@ pub enum Update<T = DetailDisplay> {
     TurnStarted { id: String, at: u64, seq: u64 },
     Detail(Box<T>),
     Created { id: String, generation: u64 },
-    Accepted { session: String, text: String },
+    Accepted { session: String, text: String, voice: Option<u64> },
+    SubmitFailed { voice: Option<u64>, reason: String },
     Error(String),
 }
 
@@ -295,6 +297,9 @@ fn run<T>(
             ) {
                 Ok(Action::Open { id, generation }) => selected = Some((id, generation)),
                 Ok(Action::Close) => selected = None,
+                Ok(Action::Submit { voice, .. }) => {
+                    let _ = updates.send(Update::SubmitFailed { voice, reason: "Hermes に未接続".into() });
+                }
                 Ok(_) => {
                     let _ = updates.send(Update::Error("Hermes に未接続".into()));
                 }
@@ -368,7 +373,7 @@ struct Peer<'a, T> {
     prepare_detail: fn(DetailDisplay) -> T,
     caps: Capabilities,
     rows: HashMap<String, SessionRow>,
-    submissions: HashMap<u64, (String, String)>,
+    submissions: HashMap<u64, (String, String, Option<u64>)>,
     detail: Option<Detail>,
     selection_generation: u64,
     ready: bool,
@@ -692,12 +697,19 @@ impl<'a, T> Peer<'a, T> {
                 }
                 self.refresh_list = true;
             }
-            Action::Submit { session, text } if self.caps.submit && self.is_open(&session) => {
-                self.attach(&session)?;
-                let id = self.rpc.send("prompt.submit", json!({
-                    "session_id":session, "submission_id":uuid::Uuid::new_v4().to_string(), "text":text,
-                }))?;
-                self.submissions.insert(id, (session, text));
+            Action::Submit { session, text, voice } => {
+                let result = if self.caps.submit && self.is_open(&session) {
+                    self.attach(&session).and_then(|()| self.rpc.send("prompt.submit", json!({
+                        "session_id":session, "submission_id":uuid::Uuid::new_v4().to_string(), "text":text,
+                    })))
+                } else {
+                    Err(Error::Rpc(-32601))
+                };
+                match result {
+                    Ok(id) => { self.submissions.insert(id, (session, text, voice)); }
+                    Err(error @ Error::Rpc(_)) => self.update(Update::SubmitFailed { voice, reason: error.label().into() }),
+                    Err(error) => return Err(error),
+                }
             }
             Action::Interrupt(id) if self.caps.interrupt && self.is_open(&id) => {
                 self.attach(&id)?;
@@ -941,7 +953,7 @@ impl<'a, T> Peer<'a, T> {
                 self.rpc.response(&id, None)?;
             }
             Frame::Reply { id, result, message } => {
-                let Some((session, text)) = self.submissions.remove(&id) else { return Ok(()) };
+                let Some((session, text, voice)) = self.submissions.remove(&id) else { return Ok(()) };
                 match result {
                     Ok(receipt) => {
                         if let Some(detail) = self.detail.as_mut().filter(|detail| detail.id == session) {
@@ -949,7 +961,7 @@ impl<'a, T> Peer<'a, T> {
                             self.publish_detail();
                         }
                         self.refresh_list = true;
-                        self.update(Update::Accepted { session, text });
+                        self.update(Update::Accepted { session, text, voice });
                     }
                     Err(code) => {
                         if code == -32601 {
@@ -957,7 +969,10 @@ impl<'a, T> Peer<'a, T> {
                             self.update(Update::Capabilities(self.caps.clone()));
                         }
                         dlog::kv("hermes_rpc_refused", &[("method", "prompt.submit"), ("code", &code.to_string())]);
-                        self.update(Update::Error(message.unwrap_or_else(|| Error::Rpc(code).label().into())));
+                        self.update(Update::SubmitFailed {
+                            voice,
+                            reason: message.unwrap_or_else(|| Error::Rpc(code).label().into()),
+                        });
                     }
                 }
             }

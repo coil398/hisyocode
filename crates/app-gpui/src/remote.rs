@@ -2103,7 +2103,7 @@ impl RemoteAgent {
 }
 
 impl RemoteAgent {
-    pub(super) fn steer_child(&self, id: &ThreadId, parts: &[PromptPart]) -> Result<(), String> {
+    pub(super) fn steer_thread(&self, id: &ThreadId, parts: &[PromptPart]) -> Result<(), String> {
         self.send_remote_prompt(id, parts, &Default::default(), Some("steer"))
     }
 
