@@ -564,6 +564,34 @@ pub fn ui_label(lang: UiLanguage, ja: &'static str) -> &'static str {
         "モデル" => "Model",
         "承認方法" => "Approval mode",
         "保存" => "Save",
+        "保存しました" => "Saved",
+        "読み直す" => "Reload",
+        "ブラウザで開く" => "Open in browser",
+        "外部で開く" => "Open externally",
+        "プレビュー" => "Preview",
+        "ソース" => "Source",
+        "前ページ" => "Previous page",
+        "次ページ" => "Next page",
+        "戻る" => "Back",
+        "変更を破棄しますか？" => "Discard your changes?",
+        "編集に戻る" => "Keep editing",
+        "破棄する" => "Discard",
+        "AI に修正を頼む" => "Ask AI to revise",
+        "入力欄へ入れる" => "Add to composer",
+        "修正メモ" => "Revision note",
+        "ファイルを編集" => "Edit file",
+        "表を読み取れませんでした" => "Could not read the table",
+        "表は空です" => "The table is empty",
+        "表の一部を表示しています" => "Showing part of the table",
+        "ZIP は空です" => "The ZIP archive is empty",
+        "ZIP 内のファイルをプレビューできませんでした" => "Could not preview this ZIP entry",
+        "この PDF は外部ビューアで開けます" => "You can open this PDF in an external viewer",
+        "次の箇所を修正してください。" => "Please revise the following location.",
+        "プレビュー注釈" => "Preview note",
+        "ZIP を読み取れませんでした" => "Could not read the ZIP archive",
+        "ZIP 内のパスを安全に開けませんでした" => "Could not safely open a path in the ZIP archive",
+        "ZIP の表示上限を超えました" => "The ZIP archive exceeds the preview limit",
+        "ZIP の圧縮方式に対応していません" => "This ZIP compression method is unsupported",
         "一時停止中" => "Paused",
         "定期実行を管理" => "Manage schedules",
         "予定の名前" => "Schedule name",
@@ -995,6 +1023,15 @@ pub fn format_error(lang: UiLanguage, message: &str) -> String {
     } else if summary.starts_with("応答が止まりました") {
         "The response stopped"
     } else { match summary {
+        "ファイルが外部で変わったため保存できませんでした" => "Could not save because the file changed on disk",
+        "ファイルが大きすぎるため保存できませんでした" => "Could not save because the file is too large",
+        "ファイルを保存できませんでした" => "Could not save the file",
+        "ファイルを読み直せませんでした" => "Could not reload the file",
+        "ブラウザで開けませんでした" => "Could not open the file in a browser",
+        "ZIP を読み取れませんでした" => "Could not read the ZIP archive",
+        "ZIP 内のパスを安全に開けませんでした" => "Could not safely open a path in the ZIP archive",
+        "ZIP の表示上限を超えました" => "The ZIP archive exceeds the preview limit",
+        "外部ビューアがありません" => "No external viewer is available",
         "エラー" => "Error",
         "空" => "The message is empty",
         "送信できませんでした" | "送信できません" => "Could not send the message",
@@ -1144,6 +1181,22 @@ mod tests {
     use crate::settings_catalog::{Group, Page};
     use crate::sidebar_layout::ThreadSort;
     use UiLanguage::{En, Ja};
+
+    #[test]
+    fn language_translates_document_actions_and_save_conflicts() {
+        for (ja, en) in [
+            ("ソース", "Source"),
+            ("外部で開く", "Open externally"),
+            ("AI に修正を頼む", "Ask AI to revise"),
+            ("入力欄へ入れる", "Add to composer"),
+            ("保存しました", "Saved"),
+        ] {
+            assert_eq!(ui_label(Ja, ja), ja);
+            assert_eq!(ui_label(En, ja), en);
+        }
+        assert_eq!(format_error(En, crate::file_view::SaveError::Conflict.message()),
+            "Could not save because the file changed on disk");
+    }
 
     #[test]
     fn i18n_translates_major_menus_and_settings() {

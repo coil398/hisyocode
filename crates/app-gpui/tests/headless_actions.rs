@@ -333,8 +333,8 @@ fn opens_text_file_outside_folder(cx: &mut TestAppContext) {
     });
     settle(cx);
     view.read_with(cx, |model, _| {
-        assert_eq!(model.last_error.as_deref(), Some("外部ビューアがありません"));
-        assert!(model.file_view().is_none());
+        assert_eq!(model.last_error, None);
+        assert_eq!(model.file_view().unwrap().kind, hisyocode_core::file_view::Kind::Pdf);
     });
 }
 

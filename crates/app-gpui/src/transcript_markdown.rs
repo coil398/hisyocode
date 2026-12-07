@@ -13,7 +13,7 @@ pub(crate) struct Style {
     pub code: bool,
 }
 
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Line {
     pub text: String,
     pub styles: Vec<(Range<usize>, Style)>,

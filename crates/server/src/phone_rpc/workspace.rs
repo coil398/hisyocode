@@ -205,7 +205,7 @@ fn file(project: &ProjectDirectory, query: PathQuery) -> Result<Value, String> {
         return Ok(json!({ "name": name, "kind": "image", "mime": format!("image/{mime}"), "data": data }));
     }
     let loaded = file_view::load_limited(&path, TEXT_LIMIT)?;
-    if loaded.kind == file_view::Kind::Pdf {
+    if !loaded.kind.editable() {
         return Err("このファイルは開けません".into());
     }
     Ok(json!({ "name": name, "kind": "text", "text": loaded.text }))

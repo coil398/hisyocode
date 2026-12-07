@@ -382,6 +382,8 @@ pub(crate) enum InputField {
     DiffSearch,
     CommitMessage,
     PlanEditor,
+    FileEditor,
+    FileRevision,
     BrowserAddress,
     DeviceText,
     IssueSearch,
@@ -1154,6 +1156,7 @@ pub(crate) struct TextInput {
     composer_scroll: ScrollHandle,
     commit_scroll: ScrollHandle,
     plan_scroll: ScrollHandle,
+    file_scroll: ScrollHandle,
     reveal_caret: bool,
     target: Option<InputField>,
     filter: Option<String>,
@@ -1336,7 +1339,7 @@ fn input_field_with_id(
     let left_filter = filter.map(str::to_owned);
     let right_filter = left_filter.clone();
     let entity = cx.entity();
-    let single_line = !matches!(field, InputField::Composer | InputField::ChildFollowUp | InputField::ChildApprovalAnswer | InputField::CommitMessage | InputField::PlanEditor | InputField::Side | InputField::Schedule(super::schedule_ui::ScheduleField::Prompt) | InputField::Delegate(super::delegate_ui::DelegateField::Task) | InputField::GithubDraft("pr-body" | "review-body" | "review-line"));
+    let single_line = !matches!(field, InputField::Composer | InputField::ChildFollowUp | InputField::ChildApprovalAnswer | InputField::CommitMessage | InputField::PlanEditor | InputField::FileEditor | InputField::FileRevision | InputField::Side | InputField::Schedule(super::schedule_ui::ScheduleField::Prompt) | InputField::Delegate(super::delegate_ui::DelegateField::Task) | InputField::GithubDraft("pr-body" | "review-body" | "review-line"));
     let input_scroll = input.single_scroll.clone();
     let elem_id: SharedString = match filter.or(id_tag) {
         Some(tag) => format!("text-input-{field:?}-{tag}").into(),
@@ -1359,6 +1362,13 @@ fn input_field_with_id(
         })
         .when(field == InputField::PlanEditor, |element| {
             element.flex_1().min_h_0().overflow_y_scroll().track_scroll(&input.plan_scroll)
+        })
+        .when(field == InputField::FileEditor, |element| {
+            element.flex_1().min_h_0().overflow_y_scroll().track_scroll(&input.file_scroll)
+        })
+        .when(field == InputField::FileRevision, |element| {
+            element.min_h(crate::theme::CONTROL_H).max_h(crate::theme::CONTROL_H * 3.)
+                .overflow_y_scroll().track_scroll(&input.file_scroll)
         })
         .when(field == InputField::CommitMessage, |element| {
             element.min_h(crate::theme::CONTROL_H).max_h(crate::theme::CONTROL_H * 3.).overflow_y_scroll()
@@ -1409,7 +1419,11 @@ fn input_field_with_id(
                         if std::mem::take(&mut input.reveal_caret) {
                             let scroll = if single_line { &input.single_scroll } else if field == InputField::CommitMessage {
                                 &input.commit_scroll
-                            } else if field == InputField::PlanEditor { &input.plan_scroll } else { &input.composer_scroll };
+                            } else if field == InputField::PlanEditor {
+                                &input.plan_scroll
+                            } else if matches!(field, InputField::FileEditor | InputField::FileRevision) {
+                                &input.file_scroll
+                            } else { &input.composer_scroll };
                             let viewport = scroll.bounds();
                             let offset = scroll.offset();
                             let mut next = offset;
@@ -1419,7 +1433,7 @@ fn input_field_with_id(
                                 let content_w = layout.bounds().size.width + px(6.);
                                 let min_x = (viewport.size.width - content_w).min(px(0.));
                                 next.x = next.x.clamp(min_x, px(0.));
-                            } else if matches!(field, InputField::Composer | InputField::CommitMessage | InputField::PlanEditor) && viewport.size.height > px(0.) {
+                            } else if matches!(field, InputField::Composer | InputField::CommitMessage | InputField::PlanEditor | InputField::FileEditor | InputField::FileRevision) && viewport.size.height > px(0.) {
                                 next.y += (viewport.bottom() - caret_position.y - layout.line_height()).min(px(0.))
                                     + (viewport.top() - caret_position.y).max(px(0.));
                                 next.y = next.y.clamp(-scroll.max_offset().height, px(0.));
@@ -1506,6 +1520,8 @@ impl RootView {
             Some(InputField::BrowserAddress)
         } else if self.focus == Focus::DiffSearch {
             self.diff_search_open().then_some(InputField::DiffSearch)
+        } else if self.focus == Focus::FileDocument {
+            self.file_document_input()
         } else if self.focus == Focus::PlanEditor {
             (self.panel_tab() == Some(super::PanelTab::Plan) && !self.plan.preview && self.plan.key.is_some())
                 .then_some(InputField::PlanEditor)
@@ -1789,6 +1805,7 @@ impl RootView {
             InputField::DiffSearch => self.diff_search_query(),
             InputField::CommitMessage => self.commit_message(),
             InputField::PlanEditor => &self.plan.draft,
+            InputField::FileEditor | InputField::FileRevision => self.file_document_text(field),
             InputField::IssueSearch => &self.github.search,
             InputField::GithubDraft(key) => self.github.draft(key),
             InputField::SidebarFilter => &self.sidebar_filter.text,
@@ -1920,6 +1937,11 @@ impl RootView {
             InputField::PluginSettingsUrl => {
                 self.plugins.settings_url_filter().map(str::to_owned)
             }
+            InputField::FileEditor | InputField::FileRevision => {
+                let scope = serde_json::to_string(&self.file_tab_scope()).unwrap_or_default();
+                let path = self.file_view().map(|file| file.path.to_string_lossy().into_owned()).unwrap_or_default();
+                Some(format!("{scope}\0{path}"))
+            }
             _ => None,
         };
         (field, filter)
@@ -1986,6 +2008,12 @@ impl RootView {
     }
 
     pub(super) fn commit_input(&mut self, field: InputField, text: String, caret: usize) {
+        let (text, caret) = if field == InputField::FileEditor && text.contains("\r\n") {
+            let removed = text[..caret].matches("\r\n").count();
+            (text.replace("\r\n", "\n"), caret - removed)
+        } else {
+            (text, caret)
+        };
         let old_text = self.committed_input(field).to_owned();
         let old_caret = self
             .text_input
@@ -2054,6 +2082,7 @@ impl RootView {
             InputField::DiffSearch => self.set_diff_search_query(text),
             InputField::CommitMessage => self.set_commit_message(text),
             InputField::PlanEditor => self.plan.draft = text,
+            InputField::FileEditor | InputField::FileRevision => self.set_file_document_text(field, text),
             InputField::BrowserAddress => self.right_panel.address = text,
             InputField::DeviceText => self.right_panel.set_device_text(text),
             InputField::IssueSearch => self.github.search = text,
@@ -2107,6 +2136,19 @@ impl RootView {
             input.drag = None;
         }
         input.history.remove(&(field, None));
+    }
+
+    pub(super) fn reset_file_document_input(&mut self) {
+        let input = &mut self.text_input;
+        let file_field = |field| matches!(field, InputField::FileEditor | InputField::FileRevision);
+        if input.selection.as_ref().is_some_and(|state| file_field(state.field)) {
+            input.selection = None;
+        }
+        if input.composition.as_ref().is_some_and(|state| file_field(state.field)) {
+            input.end_composition(CompositionEndKind::Cancel, "file_draft_switched");
+        }
+        input.history.retain(|(field, _), _| !file_field(*field));
+        input.file_scroll.set_offset(Point::default());
     }
 
     pub(super) fn reset_plan_input(&mut self) {
@@ -2163,6 +2205,7 @@ impl RootView {
             InputField::DiffSearch => self.focus = Focus::DiffSearch,
             InputField::CommitMessage => self.focus = Focus::CommitMessage,
             InputField::PlanEditor => self.focus = Focus::PlanEditor,
+            InputField::FileEditor | InputField::FileRevision => self.focus = Focus::FileDocument,
             InputField::IssueSearch => self.focus = Focus::IssueSearch,
             InputField::GithubDraft(key) => self.focus_github_draft(key),
             InputField::SidebarFilter => self.focus = Focus::SidebarFilter,
@@ -2424,12 +2467,17 @@ impl RootView {
             cx.notify();
             return true;
         }
+        if field == InputField::FileEditor && matches!(stroke, "cmd-s" | "ctrl-s") {
+            self.last_error = self.save_file_edit().err();
+            cx.notify();
+            return true;
+        }
         if field == InputField::PlanEditor && matches!(stroke, "cmd-s" | "ctrl-s") {
             self.last_error = self.save_plan_draft().err();
             cx.notify();
             return true;
         }
-        if matches!(field, InputField::CommitMessage | InputField::PlanEditor) && matches!(stroke, "enter" | "shift-enter") {
+        if matches!(field, InputField::CommitMessage | InputField::PlanEditor | InputField::FileEditor | InputField::FileRevision) && matches!(stroke, "enter" | "shift-enter") {
             self.insert_input(field, "\n");
             return true;
         }
@@ -2500,7 +2548,7 @@ impl RootView {
             "ctrl-left" | "ctrl-shift-left" | "ctrl-right" | "ctrl-shift-right" => (stroke.rsplit('-').next().unwrap(), true),
             #[cfg(target_os = "macos")]
             "alt-left" | "alt-shift-left" | "alt-right" | "alt-shift-right" => (stroke.rsplit('-').next().unwrap(), true),
-            "up" | "shift-up" | "down" | "shift-down" if matches!(field, InputField::Composer | InputField::CommitMessage | InputField::PlanEditor | InputField::ChildFollowUp | InputField::ChildApprovalAnswer | InputField::Schedule(super::schedule_ui::ScheduleField::Prompt) | InputField::Delegate(super::delegate_ui::DelegateField::Task)) => (stroke.rsplit('-').next().unwrap(), false),
+            "up" | "shift-up" | "down" | "shift-down" if matches!(field, InputField::Composer | InputField::CommitMessage | InputField::PlanEditor | InputField::FileEditor | InputField::FileRevision | InputField::ChildFollowUp | InputField::ChildApprovalAnswer | InputField::Schedule(super::schedule_ui::ScheduleField::Prompt) | InputField::Delegate(super::delegate_ui::DelegateField::Task)) => (stroke.rsplit('-').next().unwrap(), false),
             #[cfg(target_os = "macos")]
             "cmd-left" | "cmd-shift-left" => ("home", false),
             #[cfg(target_os = "macos")]
@@ -2553,7 +2601,7 @@ impl RootView {
                     row.hit(row.origin.x + x, true)
                 } else {
                     let boundary = if up { 0 } else { text.len() };
-                    if !extend && range.is_empty() {
+                    if field == InputField::Composer && !extend && range.is_empty() {
                         let recalled = if up { self.composer.recall_previous() } else { self.composer.recall_next() };
                         if recalled {
                             let end = self.composer.draft.len();
@@ -2631,7 +2679,7 @@ impl RootView {
                             return;
                         }
                         self.insert_input(field, &text);
-                    } else if matches!(field, InputField::CommitMessage | InputField::PlanEditor | InputField::ChildFollowUp | InputField::ChildApprovalAnswer | InputField::Schedule(super::schedule_ui::ScheduleField::Prompt) | InputField::Delegate(super::delegate_ui::DelegateField::Task)) {
+                    } else if matches!(field, InputField::CommitMessage | InputField::PlanEditor | InputField::FileEditor | InputField::FileRevision | InputField::ChildFollowUp | InputField::ChildApprovalAnswer | InputField::Schedule(super::schedule_ui::ScheduleField::Prompt) | InputField::Delegate(super::delegate_ui::DelegateField::Task)) {
                         self.insert_input(field, &text);
                     } else {
                         self.insert_input(field, &text.replace('\n', " "));

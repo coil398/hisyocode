@@ -1,15 +1,27 @@
 //! 作業フォルダの内外を問わずファイルを開く。
-//! HTML はタグを除いたテキスト。画像はアプリで表示し、PDF は外部ビューアに渡す。
 
 use std::fs;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+
+#[path = "file_view/archive.rs"]
+mod archive;
+pub use archive::Archive;
+#[path = "file_view/html.rs"]
+mod html;
+pub use html::{HtmlBlock, HtmlBlockKind, HtmlCell, html_blocks};
+#[path = "file_view/pdf.rs"]
+mod pdf;
+pub use pdf::{PDF_PAGES, PdfPage, pdf_pages};
 
 pub const MAX_BYTES: u64 = 1_000_000;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Text,
     Html,
+    Table,
+    Archive,
     Image,
     Pdf,
 }
@@ -19,6 +31,22 @@ pub struct TextFile {
     pub path: PathBuf,
     pub text: String,
     pub kind: Kind,
+    pub raw_text: Option<String>,
+}
+
+impl TextFile {
+    pub fn from_source(path: PathBuf, kind: Kind, source: String) -> Self {
+        let (text, raw_text) = if kind == Kind::Html {
+            (sanitize_html(&source), Some(source))
+        } else {
+            (source, None)
+        };
+        Self { path, text, kind, raw_text }
+    }
+
+    pub fn source_text(&self) -> &str {
+        self.raw_text.as_deref().unwrap_or(&self.text)
+    }
 }
 
 pub fn is_image(path: &Path) -> bool {
@@ -31,13 +59,11 @@ fn is_image_extension(ext: &str) -> bool {
 }
 
 pub fn load(path: &Path) -> Result<TextFile, String> {
-    load_limited(path, MAX_BYTES)
+    let limit = if kind_for(path) == Kind::Pdf { u64::MAX } else { MAX_BYTES };
+    load_limited(path, limit)
 }
 
 pub fn load_limited(path: &Path, max_bytes: u64) -> Result<TextFile, String> {
-    if path.is_dir() {
-        return Err("ファイルではありません".into());
-    }
     let meta = fs::metadata(path).map_err(|_| "ファイルがありません".to_string())?;
     if !meta.is_file() {
         return Err("ファイルではありません".into());
@@ -45,38 +71,263 @@ pub fn load_limited(path: &Path, max_bytes: u64) -> Result<TextFile, String> {
     if meta.len() > max_bytes {
         return Err("ファイルが大きすぎます".into());
     }
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if ext == "pdf" {
-        return Ok(TextFile {
-            path: path.to_path_buf(),
-            text: format!("外部ビューアで開く: {}", path.display()),
-            kind: Kind::Pdf,
-        });
+    let kind = kind_for(path);
+    let text = if kind.editable() {
+        decode_text(read_limited(path, max_bytes)?)?
+    } else {
+        String::new()
+    };
+    Ok(TextFile::from_source(path.to_owned(), kind, text))
+}
+
+pub fn kind_for(path: &Path) -> Kind {
+    let ext = path.extension().and_then(|ext| ext.to_str()).unwrap_or("");
+    match ext.to_ascii_lowercase().as_str() {
+        "html" | "htm" => Kind::Html,
+        "csv" | "tsv" => Kind::Table,
+        "zip" => Kind::Archive,
+        "pdf" => Kind::Pdf,
+        ext if is_image_extension(ext) => Kind::Image,
+        _ => Kind::Text,
     }
-    if is_image_extension(&ext) {
-        return Ok(TextFile { path: path.to_path_buf(), text: String::new(), kind: Kind::Image });
+}
+
+impl Kind {
+    pub fn editable(self) -> bool {
+        matches!(self, Self::Text | Self::Table | Self::Html)
     }
-    let bytes = fs::read(path).map_err(|_| "ファイルが読めません".to_string())?;
-    if bytes.iter().take(8192).any(|&b| b == 0) {
+}
+
+fn read_limited(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    fs::File::open(path).and_then(|file| file.take(limit.saturating_add(1)).read_to_end(&mut bytes))
+        .map_err(|_| "ファイルが読めません".to_string())?;
+    if bytes.len() as u64 > limit {
+        return Err("ファイルが大きすぎます".into());
+    }
+    Ok(bytes)
+}
+
+pub fn decode_text(bytes: Vec<u8>) -> Result<String, String> {
+    if bytes.contains(&0) {
         return Err("テキストとして開けません".into());
     }
-    let raw = String::from_utf8(bytes).map_err(|_| "テキストとして開けません".to_string())?;
-    if matches!(ext.as_str(), "html" | "htm") {
-        return Ok(TextFile {
-            path: path.to_path_buf(),
-            text: sanitize_html(&raw),
-            kind: Kind::Html,
-        });
+    String::from_utf8(bytes).map_err(|_| "テキストとして開けません".to_string())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SaveError {
+    Conflict,
+    TooLarge,
+    Failed,
+}
+
+impl SaveError {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::Conflict => "ファイルが外部で変わったため保存できませんでした",
+            Self::TooLarge => "ファイルが大きすぎるため保存できませんでした",
+            Self::Failed => "ファイルを保存できませんでした",
+        }
     }
-    Ok(TextFile {
-        path: path.to_path_buf(),
-        text: raw,
-        kind: Kind::Text,
-    })
+}
+
+/// Replace the local file only while its bytes still match the opened version.
+pub fn save_text(path: &Path, baseline: &str, text: &str) -> Result<(), SaveError> {
+    save_text_before_rename(&crate::sys::home_dir(), path, baseline, text, || {})
+}
+
+fn path_key(path: &Path) -> String {
+    use sha2::{Digest, Sha256};
+
+    format!("{:x}", Sha256::digest(path.as_os_str().as_encoded_bytes()))
+}
+
+fn save_text_before_rename(
+    home: &Path,
+    path: &Path,
+    baseline: &str,
+    text: &str,
+    before_rename: impl FnOnce(),
+) -> Result<(), SaveError> {
+    if !kind_for(path).editable() || text.contains('\0') {
+        return Err(SaveError::Failed);
+    }
+    if text.len() as u64 > MAX_BYTES {
+        return Err(SaveError::TooLarge);
+    }
+    let identity = path.canonicalize().map_err(|_| SaveError::Conflict)?;
+    let lease_dir = home.join(".hisyocode/file-save-leases");
+    crate::events::ensure_dir(&lease_dir).map_err(|_| SaveError::Failed)?;
+    let lease = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
+        .open(lease_dir.join(format!("{}.lease", path_key(&identity))))
+        .map_err(|_| SaveError::Failed)?;
+    lease.lock().map_err(|_| SaveError::Failed)?;
+
+    let current = || -> Result<fs::Metadata, SaveError> {
+        let metadata = fs::symlink_metadata(path).map_err(|_| SaveError::Conflict)?;
+        if !metadata.is_file() || metadata.len() != baseline.len() as u64 {
+            return Err(SaveError::Conflict);
+        }
+        let bytes = read_limited(path, baseline.len() as u64).map_err(|_| SaveError::Conflict)?;
+        if bytes != baseline.as_bytes() {
+            return Err(SaveError::Conflict);
+        }
+        Ok(metadata)
+    };
+    let metadata = current()?;
+    if metadata.permissions().readonly() {
+        return Err(SaveError::Failed);
+    }
+    if text == baseline {
+        return Ok(());
+    }
+    let parent = path.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let mut pending = tempfile::NamedTempFile::new_in(parent).map_err(|_| SaveError::Failed)?;
+    (|| -> io::Result<()> {
+        pending.write_all(text.as_bytes())?;
+        pending.as_file().set_permissions(metadata.permissions())?;
+        pending.as_file().sync_all()
+    })().map_err(|_| SaveError::Failed)?;
+    before_rename();
+    current()?;
+    pending.persist(path).map_err(|_| SaveError::Failed)?;
+    Ok(())
+}
+
+/// A file draft retains the original bytes used for conflict detection.
+#[derive(Clone, serde::Deserialize, serde::Serialize)]
+pub struct FileDraft {
+    pub original: String,
+    pub text: String,
+}
+
+impl FileDraft {
+    fn path(home: &Path, scope: &str, file: &Path) -> PathBuf {
+        home.join(".hisyocode/file-drafts")
+            .join(path_key(Path::new(scope)))
+            .join(format!("{}.json", path_key(file)))
+    }
+
+    pub fn load(home: &Path, scope: &str, file: &Path) -> Result<Option<Self>, String> {
+        match fs::read(Self::path(home, scope, file)) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map(Some).map_err(|error| error.to_string()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
+    pub fn store(home: &Path, scope: &str, file: &Path, draft: Option<&Self>) -> Result<(), String> {
+        let dest = Self::path(home, scope, file);
+        if let Some(draft) = draft {
+            let dir = dest.parent().expect("file draft directory");
+            crate::events::ensure_dir(dir).map_err(str::to_owned)?;
+            let bytes = serde_json::to_vec(draft).map_err(|error| error.to_string())?;
+            crate::events::save_atomic(dir, &dest, &bytes).map_err(str::to_owned)
+        } else {
+            match fs::remove_file(dest) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(error.to_string()),
+            }
+        }
+    }
+}
+
+const TABLE_ROWS: usize = 500;
+const TABLE_COLUMNS: usize = 32;
+
+#[derive(Debug)]
+pub struct Table {
+    pub header: TableRow,
+    pub rows: Vec<TableRow>,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Default)]
+pub struct TableRow {
+    pub line: usize,
+    pub cells: Vec<String>,
+    pub source_range: std::ops::Range<usize>,
+}
+
+impl Table {
+    pub fn parse(path: &Path, source: &str) -> Result<Self, &'static str> {
+        let tab = path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("tsv"));
+        let delimiter = if tab { '\t' } else { ',' };
+        let invalid = "表を読み取れませんでした";
+        let mut table = Self { header: TableRow::default(), rows: Vec::new(), truncated: false };
+        let mut row = TableRow { line: 1, ..TableRow::default() };
+        let mut cell = String::new();
+        let mut line = 1;
+        let mut quoted = false;
+        let mut closed = false;
+        let mut chars = source.char_indices().peekable();
+        if source.starts_with('\u{feff}') {
+            chars.next();
+            row.source_range.start = '\u{feff}'.len_utf8();
+        }
+        while let Some((offset, ch)) = chars.next() {
+            if quoted {
+                match ch {
+                    '"' if chars.next_if(|(_, next)| *next == '"').is_some() => cell.push('"'),
+                    '"' => { quoted = false; closed = true; }
+                    '\n' => { cell.push(ch); line += 1; }
+                    _ => cell.push(ch),
+                }
+            } else if ch == delimiter || matches!(ch, '\r' | '\n') {
+                table.push_cell(&mut row, &mut cell);
+                closed = false;
+                if ch != delimiter {
+                    if ch == '\r' {
+                        chars.next_if(|(_, next)| *next == '\n');
+                    }
+                    row.source_range.end = offset;
+                    line += 1;
+                    let next = chars.peek().map_or(source.len(), |(offset, _)| *offset);
+                    if !table.push_row(std::mem::replace(&mut row, TableRow {
+                        line, source_range: next..next, cells: Vec::new(),
+                    })) {
+                        return Ok(table);
+                    }
+                }
+            } else if !closed && ch == '"' && cell.is_empty() {
+                quoted = true;
+            } else if closed || ch == '"' {
+                return Err(invalid);
+            } else {
+                cell.push(ch);
+            }
+        }
+        if quoted { return Err(invalid); }
+        if !cell.is_empty() || !row.cells.is_empty() || closed {
+            table.push_cell(&mut row, &mut cell);
+            row.source_range.end = source.len();
+            table.push_row(row);
+        }
+        Ok(table)
+    }
+
+    fn push_cell(&mut self, row: &mut TableRow, cell: &mut String) {
+        if row.cells.len() < TABLE_COLUMNS {
+            row.cells.push(std::mem::take(cell));
+        } else {
+            self.truncated = true;
+            cell.clear();
+        }
+    }
+
+    fn push_row(&mut self, row: TableRow) -> bool {
+        if self.header.line == 0 {
+            self.header = row;
+        } else if self.rows.len() < TABLE_ROWS {
+            self.rows.push(row);
+        } else {
+            self.truncated = true;
+            return false;
+        }
+        true
+    }
 }
 
 pub fn sanitize_html(raw: &str) -> String {
@@ -123,17 +374,15 @@ fn strip_blocks(raw: &str) -> String {
         if let Some((open_len, close)) = starts_block(rest) {
             if rest.as_bytes().get(open_len).map(|b| b.is_ascii_whitespace() || *b == b'>').unwrap_or(false)
             {
-                if let Some(rel) = find_close(rest, close) {
-                    i += rel;
-                    continue;
-                }
-            }
-        }
-        if rest.starts_with("<!--") {
-            if let Some(rel) = find_close(rest, "-->") {
+                let Some(rel) = find_close(rest, close) else { break };
                 i += rel;
                 continue;
             }
+        }
+        if rest.starts_with("<!--") {
+            let Some(rel) = find_close(rest, "-->") else { break };
+            i += rel;
+            continue;
         }
         let ch = raw[i..].chars().next().unwrap();
         out.push(ch);
@@ -166,31 +415,43 @@ fn decode_entities(raw: &str) -> String {
     while let Some(start) = rest.find('&') {
         out.push_str(&rest[..start]);
         rest = &rest[start..];
-        if let Some(end) = rest.find(';') {
-            let ent = &rest[..=end];
-            let decoded = match ent {
-                "&amp;" => "&",
-                "&lt;" => "<",
-                "&gt;" => ">",
-                "&quot;" => "\"",
-                "&apos;" | "&#39;" => "'",
-                "&nbsp;" => " ",
-                _ => "",
-            };
-            if decoded.is_empty() {
-                out.push('&');
-                rest = &rest[1..];
-            } else {
-                out.push_str(decoded);
-                rest = &rest[end + 1..];
-            }
+        let decoded = rest.as_bytes().iter().take(16).position(|&b| b == b';')
+            .and_then(|end| {
+                let ent = rest.get(1..end)?;
+                let ch = match ent {
+                    "amp" => '&',
+                    "lt" => '<',
+                    "gt" => '>',
+                    "quot" => '"',
+                    "apos" => '\'',
+                    "nbsp" => ' ',
+                    _ => {
+                        let number = ent.strip_prefix('#')?;
+                        let value = if let Some(hex) = number.strip_prefix(['x', 'X']) {
+                            u32::from_str_radix(hex, 16).ok()?
+                        } else {
+                            number.parse().ok()?
+                        };
+                        char::from_u32(value)?
+                    }
+                };
+                Some((ch, end))
+            });
+        if let Some((ch, end)) = decoded {
+            out.push(ch);
+            rest = &rest[end + 1..];
         } else {
-            out.push_str(rest);
-            return out;
+            out.push('&');
+            rest = &rest[1..];
         }
     }
     out.push_str(rest);
     out
+}
+
+pub fn open_html_in_browser(path: &Path) -> Result<(), String> {
+    let url = url::Url::from_file_path(path).map_err(|_| "ブラウザで開けませんでした".to_string())?;
+    crate::sys::open_url(url.as_str()).map_err(|error| format!("ブラウザで開けませんでした: {error}"))
 }
 
 /// PDF を OS のビューアで開く。認証ファイルは読まない。
@@ -316,11 +577,78 @@ mod tests {
         );
         let file = load(&path).unwrap();
         assert_eq!(file.kind, Kind::Html);
+        assert!(file.source_text().contains("<h1>Hello</h1>"));
         assert_eq!(file.text, "Hello\na & b");
-        assert!(!file.text.contains("alert"));
-        assert!(!file.text.contains("cookie"));
-        assert!(!file.text.contains("color:red"));
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn parses_csv_and_tsv_with_quoted_fields_and_tracks_source_lines() {
+        let csv = Table::parse(Path::new("report.CSV"), "\u{feff}Name,Value,Note\r\n\"a,b\",\"first\r\nsecond\",\"a\"\"b\"\r\nlast,,").unwrap();
+        assert_eq!(csv.header.cells, ["Name", "Value", "Note"]);
+        assert_eq!(csv.rows[0].cells, ["a,b", "first\r\nsecond", "a\"b"]);
+        assert_eq!(csv.rows[0].line, 2);
+        assert_eq!(csv.rows[1].line, 4);
+        assert_eq!(csv.rows[1].cells, ["last", "", ""]);
+        assert!(!csv.truncated);
+
+        let tsv = Table::parse(Path::new("report.tsv"), "kind\tvalue\nquote\t\"x\ty\"\n").unwrap();
+        assert_eq!(tsv.header.cells, ["kind", "value"]);
+        assert_eq!(tsv.rows[0].cells, ["quote", "x\ty"]);
+        assert!(Table::parse(Path::new("report.csv"), "a,b\n\"open").is_err());
+
+        let mut large = "field,".repeat(TABLE_COLUMNS + 1);
+        large.push_str(&"value\n".repeat(TABLE_ROWS + 2));
+        let table = Table::parse(Path::new("report.csv"), &large).unwrap();
+        assert_eq!(table.header.cells.len(), TABLE_COLUMNS);
+        assert_eq!(table.rows.len(), TABLE_ROWS);
+        assert!(table.truncated);
+    }
+
+    #[test]
+    fn extracts_html_document_structure() {
+        use HtmlBlockKind::*;
+        let html = r#"<head><title>Hidden</title></head><h2>Title</h2>
+            <p>Text &amp; <a title="1 > 0" href="/guide">guide</a>.</p>
+            <ul><li>Item &#x2605;</li></ul><table><tr><th>Year</th><td>2026</td></tr></table>
+            <script>ignored()</script><style>ignore</style><!-- hidden -->"#;
+        let blocks = html_blocks(html);
+        assert_eq!(blocks.iter().map(|block| block.kind).collect::<Vec<_>>(),
+            [Heading(2), Paragraph, Item, TableRow]);
+        assert_eq!(blocks[0].text, "Title");
+        assert_eq!(blocks[1].text, "Text & guide (/guide).");
+        assert_eq!(blocks[2].text, "Item ★");
+        assert_eq!(blocks[3].cells.iter().map(|cell| (cell.text.as_str(), cell.header)).collect::<Vec<_>>(),
+            [("Year", true), ("2026", false)]);
+        assert_eq!(html_blocks("<p>Shown</p><script>hidden").len(), 1);
+    }
+
+    #[test]
+    fn safely_saves_and_protects_same_length_external_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("report.html");
+        fs::write(&path, "<h1>A</h1>\r\n").unwrap();
+        let file = load(&path).unwrap();
+        save_text_before_rename(dir.path(), &path, file.source_text(), "<h1>B</h1>\r\n", || {}).unwrap();
+        assert_eq!(load(&path).unwrap().source_text(), "<h1>B</h1>\r\n");
+
+        fs::write(&path, "<h1>C</h1>\r\n").unwrap();
+        assert_eq!(save_text_before_rename(dir.path(), &path, "<h1>B</h1>\r\n", "draft", || {}), Err(SaveError::Conflict));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "<h1>C</h1>\r\n");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn save_rechecks_after_sync_and_discards_temporary_file_on_conflict() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("report.csv");
+        fs::write(&path, "old").unwrap();
+        let result = save_text_before_rename(dir.path(), &path, "old", "new", || {
+            fs::write(&path, "ext").unwrap();
+        });
+        assert_eq!(result, Err(SaveError::Conflict));
+        assert_eq!(fs::read(&path).unwrap(), b"ext");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 
     #[test]
@@ -328,7 +656,7 @@ mod tests {
         let path = temp_file("doc.pdf", b"%PDF-1.4\n\x00");
         let file = load(&path).unwrap();
         assert_eq!(file.kind, Kind::Pdf);
-        assert!(file.text.contains("外部ビューア"));
+        assert!(file.text.is_empty());
         let prev = std::env::var_os("HISYOCODE_OPEN");
         unsafe { std::env::set_var("HISYOCODE_OPEN", "/tmp/hisyocode-missing-open") };
         let err = open_external(&path).unwrap_err();

@@ -21,7 +21,12 @@ use crate::ui;
 
 use super::{RootView, SelectableText, TextRegion, Theme, toolbar_button};
 
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[path = "file_preview_document.rs"]
+mod document;
+use document::{Document, DocumentState};
+pub(super) use document::{FileDrafts, PreviewImage};
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
 pub(super) enum FileTabScope {
     Thread(ThreadKey),
     Draft { remote: Option<String>, distro: Option<String>, cwd: String },
@@ -29,9 +34,15 @@ pub(super) enum FileTabScope {
     Unselected,
 }
 
+impl FileTabScope {
+    fn draft_key(&self) -> String {
+        serde_json::to_string(self).expect("file tab scopes contain only strings")
+    }
+}
+
 #[derive(Default)]
 pub(super) struct FileTabs {
-    files: Vec<Rc<FilePreview>>,
+    files: Vec<FileTab>,
     active: Option<usize>,
     scroll: ScrollHandle,
 }
@@ -64,8 +75,21 @@ impl FileTabs {
     }
 }
 
+struct FileTab {
+    preview: Rc<FilePreview>,
+    state: DocumentState,
+}
+
+impl std::ops::Deref for FileTab {
+    type Target = FilePreview;
+
+    fn deref(&self) -> &Self::Target { &self.preview }
+}
+
 struct FilePreview {
     remote: bool,
+    editable: bool,
+    document: Document,
     snapshot_label: Option<&'static str>,
     file: file_view::TextFile,
     text: Arc<str>,
@@ -159,6 +183,8 @@ enum PreviewSource {
 }
 
 struct LoadedPreview {
+    editable: bool,
+    document: Document,
     file: file_view::TextFile,
     text: Arc<str>,
     index: LineIndex,
@@ -180,7 +206,12 @@ impl PreviewTarget {
         if path.is_dir() {
             return Ok(Self::Directory(path));
         }
-        file_view::load(&path).map(|file| Self::File(LoadedPreview::prepare(file)))
+        let file = file_view::load(&path)?;
+        let document = Document::load(&file)?;
+        let mut loaded = LoadedPreview::prepare(file);
+        loaded.editable = loaded.file.kind.editable();
+        loaded.document = document;
+        Ok(Self::File(loaded))
     }
 
     fn load_archive_diff(path: &Path) -> Result<Self, String> {
@@ -193,16 +224,25 @@ impl PreviewTarget {
         if truncated {
             text.push_str("\n\n差分が大きいため、先頭だけ表示しています。書き出したファイルに差分全体があります。\n");
         }
-        Ok(Self::File(LoadedPreview::prepare(file_view::TextFile { path: path.to_owned(), text, kind: Kind::Text })))
+        Ok(Self::File(LoadedPreview::prepare(file_view::TextFile::from_source(path.to_owned(), Kind::Text, text))))
     }
 }
 
 impl LoadedPreview {
     fn prepare(file: file_view::TextFile) -> Self {
-        let text = Arc::from(file.text.as_str());
+        let text = Arc::from(file.source_text());
         let index = LineIndex::new(&text, markdown_path(&file.path));
-        Self { file, text, index }
+        Self { file, text, index, editable: false, document: Document::Plain }
     }
+
+    fn editable(file: file_view::TextFile) -> Self {
+        let document = Document::parse(&file);
+        let mut loaded = Self::prepare(file);
+        loaded.editable = true;
+        loaded.document = document;
+        loaded
+    }
+
 }
 
 impl RootView {
@@ -235,7 +275,7 @@ impl RootView {
 
     fn active_file_preview(&self) -> Option<&Rc<FilePreview>> {
         let tabs = self.file_tabs.get(&self.file_tab_scope())?;
-        tabs.active.map(|index| &tabs.files[index])
+        tabs.active.map(|index| &tabs.files[index].preview)
     }
 
     /// 選択中のファイル。会話タブを表示している間は空。
@@ -420,7 +460,7 @@ impl RootView {
                     PreviewSource::Head(project, relative) => {
                         let text = hisyocode_core::project_git::head_file(&project, &relative)?;
                         let path = hisyocode_core::project_files::filesystem_root(&project)?.join(relative);
-                        Ok(PreviewTarget::File(LoadedPreview::prepare(file_view::TextFile { path, text, kind: Kind::Text })))
+                        Ok(PreviewTarget::File(LoadedPreview::prepare(file_view::TextFile::from_source(path, Kind::Text, text))))
                     }
                     PreviewSource::Review { project, scope, path, side, snapshot_label } => {
                         let absolute = hisyocode_core::project_files::filesystem_root(&project)?.join(&path);
@@ -428,7 +468,7 @@ impl RootView {
                             PreviewTarget::load(&absolute)
                         } else {
                             let text = hisyocode_core::project_git::review_snapshot(&project, &scope, &path, side)?;
-                            Ok(PreviewTarget::File(LoadedPreview::prepare(file_view::TextFile { path: absolute, text, kind: Kind::Text })))
+                            Ok(PreviewTarget::File(LoadedPreview::prepare(file_view::TextFile::from_source(absolute, Kind::Text, text))))
                         }
                     }
                     PreviewSource::Remote(source, path) => {
@@ -437,6 +477,7 @@ impl RootView {
                             path: file.path,
                             text: file.text,
                             kind: if file.html { Kind::Html } else { Kind::Text },
+                            raw_text: None,
                         })))
                     }
                 }
@@ -452,14 +493,6 @@ impl RootView {
                     hisyocode_core::sys::open_directory(&path).map(|()| None)
                 }).await,
                 Ok(PreviewTarget::Directory(_)) => Ok(None),
-                Ok(PreviewTarget::File(loaded)) if loaded.file.kind == Kind::Pdf && still_selected() => {
-                    let mut file = loaded.file;
-                    worker.spawn(async move {
-                        let _span = hisyocode_core::dlog::slow("file_preview.pdf");
-                        file.text = file_view::open_external(&file.path)?;
-                        Ok(Some(LoadedPreview::prepare(file)))
-                    }).await
-                }
                 Ok(PreviewTarget::File(loaded)) => Ok(Some(loaded)),
                 Err(error) => Err(error),
             };
@@ -471,17 +504,21 @@ impl RootView {
                     if root.preview_palette_current(palette)
                         && remote.as_ref().is_none_or(|source| root.panel_remote_thread().as_ref() == Some(source))
                     {
-                        root.last_error = result.map(|preview| {
-                            if let Some(preview) = preview {
-                                root.apply_file_preview(scope.clone(), preview, line, remote.is_some(), snapshot_label);
+                        root.last_error = match result {
+                            Ok(preview) => {
+                                if palette.is_some() {
+                                    root.palette.close();
+                                    root.clear_diff_comment_target();
+                                    root.focus = if root.settings.open { super::Focus::Settings } else { super::Focus::Composer };
+                                    root.settings.focus_nav = root.settings.open;
+                                }
+                                if let Some(preview) = preview {
+                                    root.apply_file_preview(scope.clone(), preview, line, remote.is_some(), snapshot_label);
+                                }
+                                None
                             }
-                        }).err();
-                        if palette.is_some() && root.last_error.is_none() {
-                            root.palette.close();
-                            root.clear_diff_comment_target();
-                            root.focus = if root.settings.open { super::Focus::Settings } else { super::Focus::Composer };
-                            root.settings.focus_nav = root.settings.open;
-                        }
+                            Err(error) => Some(error),
+                        };
                     }
                     root.sync_file_preview(cx);
                     if archive_preview { root.notify_right_panel(cx); }
@@ -492,7 +529,7 @@ impl RootView {
     }
 
     fn apply_file_preview(&mut self, scope: FileTabScope, loaded: LoadedPreview, line: Option<usize>, remote: bool, snapshot_label: Option<&'static str>) {
-        let LoadedPreview { file, text, index } = loaded;
+        let LoadedPreview { file, text, index, editable, document } = loaded;
         let target = line.map(|line| line.saturating_sub(1).min(index.ranges.len() - 1));
         let prose = is_prose(&file).then(|| ListState::new(index.ranges.len(), ListAlignment::Top, px(200.)));
         let lines = PreviewLines { index, prose, code_scroll: UniformListScrollHandle::default(), target };
@@ -503,16 +540,27 @@ impl RootView {
                 lines.code_scroll.scroll_to_item_strict(index, ScrollStrategy::Center);
             }
         }
-        let tabs = self.file_tabs.entry(scope).or_default();
+        let tabs = self.file_tabs.entry(scope.clone()).or_default();
         let existing = tabs.files.iter().position(|preview| preview.remote == remote && preview.snapshot_label == snapshot_label && preview.file.path == file.path);
-        let preview = Rc::new(FilePreview { remote, snapshot_label, text, file, lines });
-        let index = existing.unwrap_or(tabs.files.len());
-        if existing.is_some() {
-            tabs.files[index] = preview;
+        let draft = if editable && existing.is_none() {
+            self.file_drafts.load(&scope, &file.path)
         } else {
-            tabs.files.push(preview);
+            None
+        };
+        let source = target.is_some() && document.has_source();
+        let preview = Rc::new(FilePreview { remote, editable, document, snapshot_label, text, file, lines });
+        let tab = FileTab { preview, state: DocumentState::new(source, draft) };
+        let index = existing.unwrap_or(tabs.files.len());
+        if existing.is_none() {
+            tabs.files.push(tab);
+        } else if !tabs.files[index].state.editing() {
+            tabs.files[index] = tab;
         }
         tabs.select(Some(index));
+        if tabs.files[index].state.editing() {
+            self.focus = super::Focus::FileDocument;
+        }
+        self.reset_file_document_input();
         self.clear_readonly_selection();
         self.context_menu = None;
     }
@@ -538,10 +586,12 @@ impl RootView {
     }
 
     fn close_file_tab(&mut self, index: usize) {
+        if self.request_close_edited_file(index) { return; }
         if let Some(tabs) = self.file_tabs.get_mut(&self.file_tab_scope()) {
             let closing_active = tabs.active == Some(index);
             tabs.close(index);
             if closing_active {
+                self.reset_file_document_input();
                 self.clear_readonly_selection();
                 self.context_menu = None;
                 self.focus_composer();
@@ -556,6 +606,7 @@ impl RootView {
             let count = tabs.files.len() + 1;
             let next = (current + if backwards { count - 1 } else { 1 }) % count;
             tabs.select(next.checked_sub(1));
+            self.reset_file_document_input();
             self.clear_readonly_selection();
             self.context_menu = None;
             self.focus_composer();
@@ -597,6 +648,7 @@ impl RootView {
                         if let Some(tabs) = root.file_tabs.get_mut(&scope) {
                             tabs.select(Some(index));
                         }
+                        root.reset_file_document_input();
                         root.clear_readonly_selection();
                         root.context_menu = None;
                         root.focus_composer();
@@ -627,7 +679,7 @@ impl RootView {
     }
 
     fn preview_comment_path(&self, preview: &FilePreview) -> Option<(hisyocode_core::terminal::ProjectDirectory, PathBuf)> {
-        if preview.remote || preview.snapshot_label.is_some() || !matches!(preview.file.kind, Kind::Text | Kind::Html) {
+        if preview.remote || preview.snapshot_label.is_some() || !preview.file.kind.editable() {
             return None;
         }
         let project = self.terminal_project().ok()?;
@@ -683,7 +735,7 @@ impl RootView {
         let Some(preview) = self.active_file_preview() else {
             return div().into_any_element();
         };
-        let FilePreview { remote, snapshot_label, file, text, lines } = preview.as_ref();
+        let FilePreview { remote, snapshot_label, file, text, lines, .. } = preview.as_ref();
         let head = snapshot_label.is_some();
         let theme = Theme::current();
         let path = file.path.display().to_string();
@@ -698,7 +750,11 @@ impl RootView {
         let (blame, ai_marks) = if *remote || head { (None, None) } else { self.preview_git_marks(&file.path) };
         let view = cx.entity();
         let can_comment = self.preview_comment_path(preview).is_some();
-        let content = match file.kind {
+        let can_request = self.can_request_file_revision();
+        let lang = self.fill.prefs.language;
+        let override_body = self.render_document_override(preview, theme, cx);
+        let use_line_selection = override_body.is_none() && file.kind.editable();
+        let content = override_body.unwrap_or_else(|| match file.kind {
             Kind::Image => {
                 let area_id = ("file-preview-image-area", Rc::as_ptr(preview) as usize);
                 let preview = preview.clone();
@@ -746,7 +802,7 @@ impl RootView {
                     ).absolute().inset_0())
                     .into_any_element()
             }
-            Kind::Pdf => div().p_4().child(file.text.clone()).into_any_element(),
+            Kind::Pdf | Kind::Archive => div().into_any_element(),
             Kind::Html | Kind::Text if is_prose(file) => {
                 let digits = lines.index.ranges.len().to_string().len();
                 let preview = preview.clone();
@@ -761,6 +817,7 @@ impl RootView {
                     div().flex().items_start().w_full().min_w_0().gap_3().pr_3()
                         .when(lines.target == Some(index), |row| row
                             .debug_selector(|| "file-preview-target".into()).bg(rgb(theme.bg[2])))
+                        .children(can_request.then(|| Self::file_line_revision_button(index, &preview, &view, lang, theme)))
                         .child(Self::preview_line_number(index, digits, can_comment, &preview, &view, theme))
                         .child(if lines.index.fenced[index] {
                             div().id(("file-preview-code", index)).flex_1().min_w_0().overflow_x_scroll()
@@ -773,7 +830,7 @@ impl RootView {
                 })
                 .text_size(crate::theme::TEXT_XS).flex_1().w_full().min_h_0().into_any_element()
             }
-            Kind::Text | Kind::Html => {
+            Kind::Text | Kind::Html | Kind::Table => {
                 let digits = lines.index.ranges.len().to_string().len();
                 let syntax = if file.kind == Kind::Text {
                     Syntax::for_path(&file.path)
@@ -832,6 +889,7 @@ impl RootView {
                                                 .text_size(crate::theme::TEXT_MICRO).text_color(rgb(theme.accent))
                                                 .children(ai.then_some("AI"))
                                         }))
+                                        .children(can_request.then(|| Self::file_line_revision_button(index, &preview, &view, lang, theme)))
                                         .child(Self::preview_line_number(index, digits, can_comment, &preview, &view, theme))
                                         .child(selection.span(range).file_line(line, display, highlight)),
                                 )
@@ -849,8 +907,8 @@ impl RootView {
                 .min_h_0()
                 .into_any_element()
             }
-        };
-        let content = if matches!(file.kind, Kind::Text | Kind::Html) {
+        });
+        let content = if use_line_selection {
             let body = selection.wrap(div().debug_selector(|| "file-preview-text".into())
                 .flex().flex_1().w_full().min_h_0().child(content), cx);
             selection.with_context_menu(body, None).into_any_element()
@@ -873,13 +931,15 @@ impl RootView {
                     .flex()
                     .items_center()
                     .gap_2()
+                    .flex_wrap()
                     .px_3()
-                    .h(theme::TOPBAR_H)
+                    .min_h(theme::TOPBAR_H)
                     .flex_shrink_0()
                     .bg(rgb(theme.card))
                     .border_b_1()
                     .border_color(rgb(theme.line))
                     .child(preview_name)
+                    .child(self.render_document_toolbar(preview, theme, cx))
                     .when(!remote && !head && file.kind == Kind::Text, |header| header.child(
                         toolbar_button("file-blame", "作者", "行ごとの作者を表示", theme)
                             .when(self.project_git.flow.blame_on, |button| button.text_color(rgb(theme.accent)))
@@ -893,6 +953,7 @@ impl RootView {
                         .child(super::command_button(cx, "file.openEditor", "エディタで開く", theme))
                         .child(super::command_button(cx, "file.reveal", "場所を表示", theme)))
             )
+            .child(self.render_document_feedback(preview, theme, cx))
             .child(content)
             .into_any_element()
     }
@@ -1025,6 +1086,491 @@ impl Syntax {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn click_preview(cx: &mut gpui::VisualTestContext, selector: &'static str) {
+        let bounds = cx.debug_bounds(selector).unwrap_or_else(|| panic!("missing {selector}"));
+        cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+    }
+
+    fn open_document<'a>(
+        cx: &'a mut gpui::TestAppContext, dir: &Path, path: &Path,
+    ) -> (gpui::Entity<RootView>, &'a mut gpui::VisualTestContext) {
+        open_document_at(cx, dir, path, None, None)
+    }
+
+    fn open_document_at<'a>(
+        cx: &'a mut gpui::TestAppContext,
+        dir: &Path,
+        path: &Path,
+        line: Option<usize>,
+        draft_home: Option<&Path>,
+    ) -> (gpui::Entity<RootView>, &'a mut gpui::VisualTestContext) {
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let mut root = RootView::new();
+            if let Some(home) = draft_home {
+                root.start_file_draft_store(home, cx);
+                super::super::observe_main_window_close(window, cx);
+            }
+            root.open_folder_path(dir).unwrap();
+            root.load_file_view_at(path, line).unwrap();
+            root
+        });
+        cx.simulate_resize(gpui::size(px(1200.), px(800.)));
+        view.update(cx, |root, cx| root.sync_file_preview(cx));
+        cx.run_until_parked();
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        (view, cx)
+    }
+
+    #[gpui::test]
+    fn file_preview_formatted_documents_select_and_copy(cx: &mut gpui::TestAppContext) {
+        let folder = tempfile::tempdir().unwrap();
+        for (name, source, selector, expected) in [
+            ("report.csv", "Name,Value\nMay,123\n", "file-table-cell-2-2", "Name\tValue\nMay\t123\n"),
+            ("report.tsv", "Name\tValue\nMay\t123\n", "file-table-cell-2-2", "Name\tValue\nMay\t123\n"),
+            ("report.html", "<head><title>Hidden</title><h1>Report</h1><p>May 123</p>", "file-html", "Report\nMay 123\n"),
+        ] {
+            let path = folder.path().join(name);
+            std::fs::write(&path, source).unwrap();
+            let (_, visual) = open_document(cx, folder.path(), &path);
+            let bounds = visual.debug_bounds(selector).unwrap();
+            let point = bounds.center();
+            let open_menu = |visual: &mut gpui::VisualTestContext| {
+                let modifiers = gpui::Modifiers::default();
+                visual.simulate_mouse_move(point, None, modifiers);
+                visual.simulate_mouse_down(point, MouseButton::Right, modifiers);
+                visual.simulate_mouse_up(point, MouseButton::Right, modifiers);
+                visual.update(crate::ui_diagnostics::draw_for_bounds);
+            };
+            open_menu(visual);
+            click_preview(visual, "text-menu-select-all");
+            open_menu(visual);
+            click_preview(visual, "text-menu-copy");
+            visual.update(|_, cx| {
+                assert_eq!(cx.read_from_clipboard().and_then(|item| item.text()).as_deref(), Some(expected), "{name}");
+            });
+            if selector == "file-table-cell-2-2" {
+                let modifiers = gpui::Modifiers::default();
+                let start = gpui::point(bounds.left() + px(1.), point.y);
+                visual.simulate_mouse_move(start, None, modifiers);
+                visual.simulate_mouse_down(start, MouseButton::Left, modifiers);
+                visual.simulate_mouse_move(point, MouseButton::Left, modifiers);
+                visual.simulate_mouse_up(point, MouseButton::Left, modifiers);
+                visual.update(crate::ui_diagnostics::draw_for_bounds);
+                open_menu(visual);
+                click_preview(visual, "text-menu-copy");
+                visual.update(|_, cx| {
+                    assert_eq!(cx.read_from_clipboard().and_then(|item| item.text()).as_deref(), Some("123"), "{name}");
+                });
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn file_preview_csv_table_and_position_request(cx: &mut gpui::TestAppContext) {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("report.csv");
+        std::fs::write(&path, "Month,Revenue\nMay,123\nJune,456\n").unwrap();
+        let (view, cx) = open_document(cx, folder.path(), &path);
+        assert!(cx.debug_bounds("file-table").is_some());
+        assert!(cx.debug_bounds("file-table-cell-1-2").is_some());
+        click_preview(cx, "file-toggle-source");
+        assert!(cx.debug_bounds("file-preview-text").is_some());
+        click_preview(cx, "file-toggle-source");
+        view.update(cx, |root, _| {
+            root.composer.draft = "Existing draft".into();
+            root.fill.prefs.language = hisyocode_core::ui_prefs::UiLanguage::Ja;
+        });
+        click_preview(cx, "file-table-cell-3-2");
+        cx.simulate_input("Update the forecast");
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        click_preview(cx, "file-revision-insert");
+        view.update(cx, |root, _| {
+            assert!(root.file_view().is_none());
+            assert_eq!(root.focus, super::super::Focus::Composer);
+            let draft = &root.composer.draft;
+            assert!(draft.starts_with("Existing draft\n\n"));
+            assert!(draft.contains("report.csv 3行目・2列目 (Revenue)"), "{draft}");
+            assert!(draft.contains("> 456"));
+            assert!(draft.contains("Update the forecast"));
+        });
+    }
+
+    #[gpui::test]
+    fn file_preview_table_line_requests_the_whole_source_record(cx: &mut gpui::TestAppContext) {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("forecast.csv");
+        std::fs::write(&path, "Month,Revenue\r\nMay,\"first\r\nsecond\"\r\nJune,456\r\n").unwrap();
+        let (view, cx) = open_document(cx, folder.path(), &path);
+        click_preview(cx, "file-table-line-2");
+        cx.simulate_input("Review the row");
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        click_preview(cx, "file-revision-insert");
+        view.read_with(cx, |root, _| {
+            let draft = &root.composer.draft;
+            assert!(draft.contains("forecast.csv:2"), "{draft}");
+            assert!(draft.contains("> May,\"first\n> second\""), "{draft}");
+            assert!(!draft.contains("June"), "{draft}");
+            assert!(draft.contains("Review the row"));
+        });
+    }
+
+    #[gpui::test]
+    fn file_preview_arrow_keys_keep_composer_history_out_of_document_fields(cx: &mut gpui::TestAppContext) {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("note.txt");
+        std::fs::write(&path, "first\nlast").unwrap();
+        let (view, cx) = open_document(cx, folder.path(), &path);
+        let check_arrows = |cx: &mut gpui::VisualTestContext, field, text| {
+            view.update(cx, |root, _| {
+                root.composer.set_draft("a sent prompt longer than either document field");
+                root.composer.take_sent().unwrap();
+                root.composer.set_draft("unsent composer");
+            });
+            cx.simulate_keystrokes("ctrl-home up");
+            view.update(cx, |root, _| {
+                assert_eq!(root.composer.draft, "unsent composer");
+                assert_eq!(root.file_document_text(field), text);
+                assert!(root.composer.recall_previous());
+            });
+            cx.simulate_keystrokes("ctrl-end down");
+            view.read_with(cx, |root, _| {
+                assert_eq!(root.composer.draft, "a sent prompt longer than either document field");
+                assert_eq!(root.file_document_text(field), text);
+            });
+        };
+        click_preview(cx, "file-edit");
+        check_arrows(cx, super::super::InputField::FileEditor, "first\nlast");
+        click_preview(cx, "file-cancel-edit");
+        click_preview(cx, "file-revision-line-1");
+        cx.simulate_input("top");
+        cx.simulate_keystrokes("enter");
+        cx.simulate_input("bottom");
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        check_arrows(cx, super::super::InputField::FileRevision, "top\nbottom");
+    }
+
+    #[gpui::test]
+    fn file_preview_crlf_editor_saves_csv_without_splitting_rows(cx: &mut gpui::TestAppContext) {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("report.csv");
+        std::fs::write(&path, "Name,Notes\r\nMay,old\r\n").unwrap();
+        let (view, cx) = open_document(cx, folder.path(), &path);
+        click_preview(cx, "file-edit");
+        view.read_with(cx, |root, _| {
+            assert_eq!(root.file_document_text(super::super::InputField::FileEditor), "Name,Notes\nMay,old\n");
+        });
+        cx.simulate_keystrokes("ctrl-home down home ctrl-shift-end");
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string("May,\"first\"\r\nJune,last\r\n".into()));
+        cx.simulate_keystrokes("ctrl-v ctrl-home down end left enter");
+        cx.simulate_input("second!");
+        cx.simulate_keystrokes("backspace ctrl-s");
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(saved, "Name,Notes\r\nMay,\"first\r\nsecond\"\r\nJune,last\r\n");
+        let table = file_view::Table::parse(&path, &saved).unwrap();
+        assert_eq!(table.rows.len(), 2);
+        assert_eq!(table.rows[0].cells, ["May", "first\r\nsecond"]);
+        assert_eq!(table.rows[1].line, 4);
+        assert!(cx.debug_bounds("file-table-cell-4-2").is_some());
+    }
+
+    #[gpui::test]
+    fn file_preview_saves_mixed_line_endings(cx: &mut gpui::TestAppContext) {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("mixed.txt");
+        std::fs::write(&path, b"a\r\nb\n").unwrap();
+        let (_, cx) = open_document(cx, folder.path(), &path);
+        click_preview(cx, "file-edit");
+        cx.simulate_keystrokes("ctrl-home shift-end");
+        cx.simulate_input("A");
+        cx.simulate_keystrokes("ctrl-s");
+        assert_eq!(std::fs::read(&path).unwrap(), b"A\r\nb\n");
+
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        click_preview(cx, "file-edit");
+        cx.simulate_keystrokes("ctrl-home end delete ctrl-s");
+        assert_eq!(std::fs::read(&path).unwrap(), b"Ab\n");
+    }
+
+    #[gpui::test]
+    fn file_preview_restores_only_the_current_threads_draft_and_keeps_palette_focus(cx: &mut gpui::TestAppContext) {
+        use super::super::{tests::session, Focus, InputField};
+        use hisyocode_core::session::TurnStatus;
+
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("note.txt");
+        std::fs::write(&path, "base").unwrap();
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            let mut root = RootView::with_sessions(vec![
+                session("file-draft-a", "A", TurnStatus::Completed),
+                session("file-draft-b", "B", TurnStatus::Completed),
+            ]);
+            root.start_file_draft_store(folder.path(), cx);
+            root
+        });
+        cx.simulate_resize(gpui::size(px(1200.), px(800.)));
+        let open = |cx: &mut gpui::VisualTestContext, index| {
+            view.update(cx, |root, cx| {
+                root.select_key(&ThreadKey::of(&root.list.sessions[index]));
+                root.load_file_view(&path).unwrap();
+                root.sync_file_preview(cx);
+            });
+            cx.run_until_parked();
+            cx.update(crate::ui_diagnostics::draw_for_bounds);
+        };
+        for (index, draft) in [(0, "draft A"), (1, "draft B")] {
+            open(cx, index);
+            click_preview(cx, "file-edit");
+            cx.simulate_keystrokes("ctrl-a");
+            cx.simulate_input(draft);
+        }
+        open(cx, 0);
+        click_preview(cx, "file-cancel-edit");
+        click_preview(cx, "file-discard-edit");
+        view.update(cx, |root, cx| {
+            assert!(root.file_drafts.load(&root.file_tab_scope(), root.file_view().unwrap().path.as_path()).is_none());
+            let key = ThreadKey::of(&root.list.sessions[1]);
+            root.file_tabs.remove(&FileTabScope::Thread(key.clone()));
+            root.select_key(&key);
+            root.palette.begin(false);
+            root.palette.argument = Some(("file.open", "ファイルを開く"));
+            root.palette.edit_query(path.display().to_string());
+            root.focus = Focus::Palette;
+            root.open_file_from_palette().unwrap();
+            root.sync_file_preview(cx);
+        });
+        cx.run_until_parked();
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        view.read_with(cx, |root, _| {
+            assert!(!root.palette.open);
+            assert_eq!(root.focus, Focus::FileDocument);
+            assert_eq!(root.file_document_text(InputField::FileEditor), "draft B");
+        });
+        cx.simulate_input("!");
+        view.read_with(cx, |root, _| assert!(root.file_document_text(InputField::FileEditor).contains('!')));
+    }
+
+    #[gpui::test]
+    fn file_preview_restores_drafts_after_close_and_quit_and_clears_them(cx: &mut gpui::TestAppContext) {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("note.txt");
+        std::fs::write(&path, "base\r\n").unwrap();
+        let path = hisyocode_core::checkpoint::strip_verbatim(path.canonicalize().unwrap());
+        let home = folder.path();
+        {
+            let (view, visual) = open_document_at(cx, home, &path, None, Some(home));
+            click_preview(visual, "file-edit");
+            visual.simulate_keystrokes("ctrl-a");
+            visual.simulate_input("close draft");
+            let key = view.read_with(visual, |root, _| root.file_tab_scope().draft_key());
+            assert!(file_view::FileDraft::load(home, &key, &path).unwrap().is_none());
+            assert!(visual.simulate_close());
+            visual.update(|window, _| window.remove_window());
+        }
+        {
+            let (view, visual) = open_document_at(cx, home, &path, None, Some(home));
+            assert!(visual.debug_bounds("file-editor").is_some());
+            view.read_with(visual, |root, _| {
+                assert_eq!(root.file_document_text(super::super::InputField::FileEditor), "close draft");
+            });
+            click_preview(visual, "file-save");
+            assert_eq!(std::fs::read(&path).unwrap(), b"close draft");
+            let key = view.read_with(visual, |root, _| root.file_tab_scope().draft_key());
+            assert!(file_view::FileDraft::load(home, &key, &path).unwrap().is_none());
+            click_preview(visual, "file-edit");
+            visual.simulate_keystrokes("ctrl-a");
+            visual.simulate_input("quit draft");
+        }
+        cx.update(|app| app.shutdown());
+        // Restore against the original base even when the disk copy changed while closed.
+        std::fs::write(&path, "external").unwrap();
+        {
+            let (view, visual) = open_document_at(cx, home, &path, None, Some(home));
+            assert!(visual.debug_bounds("file-editor").is_some());
+            view.read_with(visual, |root, _| {
+                assert_eq!(root.file_document_text(super::super::InputField::FileEditor), "quit draft");
+            });
+            click_preview(visual, "file-save");
+            assert!(visual.debug_bounds("file-reload").is_some());
+            assert_eq!(std::fs::read(&path).unwrap(), b"external");
+            click_preview(visual, "file-cancel-edit");
+            click_preview(visual, "file-discard-edit");
+            let key = view.read_with(visual, |root, _| root.file_tab_scope().draft_key());
+            assert!(file_view::FileDraft::load(home, &key, &path).unwrap().is_none());
+        }
+        let (_, visual) = open_document_at(cx, home, &path, None, Some(home));
+        assert!(visual.debug_bounds("file-editor").is_none());
+        assert!(visual.debug_bounds("file-edit").is_some());
+    }
+
+    #[gpui::test]
+    fn file_preview_zip_list_entry_and_return(cx: &mut gpui::TestAppContext) {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("archive.zip");
+        // Deflated folder/data.csv with one header and one data row.
+        let zip = b"\
+            \x50\x4b\x03\x04\x14\x00\x00\x00\x08\x00\x00\x00\x21\x00\xe6\x69\
+            \x9e\x81\x18\x00\x00\x00\x16\x00\x00\x00\x0f\x00\x00\x00\x66\x6f\
+            \x6c\x64\x65\x72\x2f\x64\x61\x74\x61\x2e\x63\x73\x76\xf3\x4b\xcc\
+            \x4d\xd5\x09\x4b\xcc\x29\x4d\xe5\x8a\xca\x2c\x50\x28\xca\x2f\xd7\
+            \x31\x31\xe2\x02\x00\x50\x4b\x01\x02\x14\x03\x14\x00\x00\x00\x08\
+            \x00\x00\x00\x21\x00\xe6\x69\x9e\x81\x18\x00\x00\x00\x16\x00\x00\
+            \x00\x0f\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x80\x01\x00\
+            \x00\x00\x00\x66\x6f\x6c\x64\x65\x72\x2f\x64\x61\x74\x61\x2e\x63\
+            \x73\x76\x50\x4b\x05\x06\x00\x00\x00\x00\x01\x00\x01\x00\x3d\x00\
+            \x00\x00\x45\x00\x00\x00\x00\x00\
+        ";
+        std::fs::write(&path, zip).unwrap();
+        let (view, cx) = open_document_at(cx, folder.path(), &path, Some(4), None);
+        assert!(cx.debug_bounds("file-archive-list").is_some());
+        click_preview(cx, "file-archive-row-0");
+        assert!(cx.debug_bounds("file-archive-entry").is_some());
+        assert!(cx.debug_bounds("file-table-cell-2-2").is_some());
+        assert!(cx.debug_bounds("file-edit").is_none());
+        assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 1);
+        click_preview(cx, "file-archive-back");
+        assert!(cx.debug_bounds("file-archive-list").is_some());
+        click_preview(cx, "file-archive-row-0");
+        click_preview(cx, "file-archive-revision");
+        cx.simulate_input("Update the archive data");
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        click_preview(cx, "file-revision-insert");
+        view.update(cx, |root, _| {
+            assert!(root.composer.draft.contains("archive.zip / folder/data.csv"));
+            assert!(root.composer.draft.contains("> Zip row,42"));
+        });
+    }
+
+    #[gpui::test]
+    fn file_preview_edit_save_refresh_and_protect_external_changes(cx: &mut gpui::TestAppContext) {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("note.txt");
+        std::fs::write(&path, "first\nsecond").unwrap();
+        let (view, cx) = open_document(cx, folder.path(), &path);
+        std::fs::write(&path, "fresh\nsecond").unwrap();
+        click_preview(cx, "file-edit");
+        assert!(cx.debug_bounds("file-editor").is_some());
+        view.read_with(cx, |root, _| {
+            assert_eq!(root.file_document_text(super::super::InputField::FileEditor), "fresh\nsecond");
+            assert_eq!(root.file_view().unwrap().source_text(), "fresh\nsecond");
+        });
+        cx.simulate_keystrokes("ctrl-a");
+        cx.simulate_input("changed");
+        cx.simulate_keystrokes("enter");
+        cx.simulate_input("saved line");
+        cx.simulate_keystrokes("ctrl-s");
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "changed\nsaved line");
+        assert!(cx.debug_bounds("file-preview-text").is_some());
+        view.update(cx, |root, _| assert_eq!(root.file_view().unwrap().text, "changed\nsaved line"));
+
+        click_preview(cx, "file-edit");
+        cx.simulate_keystrokes("ctrl-a");
+        cx.simulate_input("unsaved draft");
+        std::fs::write(&path, "external write").unwrap();
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        click_preview(cx, "file-save");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "external write");
+        view.update(cx, |root, _| {
+            assert_eq!(root.file_document_text(super::super::InputField::FileEditor), "unsaved draft");
+            assert_eq!(root.file_view().unwrap().text, "changed\nsaved line");
+        });
+        click_preview(cx, "file-reload");
+        click_preview(cx, "file-keep-edit");
+        view.update(cx, |root, _| {
+            assert_eq!(root.file_document_text(super::super::InputField::FileEditor), "unsaved draft");
+        });
+        click_preview(cx, "file-reload");
+        click_preview(cx, "file-discard-edit");
+        view.update(cx, |root, _| assert_eq!(root.file_view().unwrap().text, "external write"));
+        click_preview(cx, "file-revision-line-1");
+        cx.simulate_input("Fix the first line");
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        click_preview(cx, "file-revision-insert");
+        view.update(cx, |root, _| {
+            assert!(root.composer.draft.contains("note.txt:1"));
+            assert!(root.composer.draft.contains("> external write"));
+        });
+    }
+
+    #[gpui::test]
+    fn file_preview_pdf_page_navigation_and_request(cx: &mut gpui::TestAppContext) {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("paper.pdf");
+        let apply = |root: &mut RootView, pages| {
+            let file = file_view::TextFile::from_source(path.clone(), Kind::Pdf, String::new());
+            let mut loaded = LoadedPreview::prepare(file);
+            loaded.document = Document::Pdf(pages);
+            root.apply_file_preview(root.file_tab_scope(), loaded, Some(4), false, None);
+        };
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::new();
+            root.open_folder_path(folder.path()).unwrap();
+            apply(&mut root, Vec::new());
+            root
+        });
+        cx.simulate_resize(gpui::size(px(1200.), px(800.)));
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        assert!(cx.debug_bounds("file-open-external").is_some());
+        assert!(cx.debug_bounds("file-pdf-next").is_none());
+        view.update(cx, |root, cx| {
+            apply(root, vec![document::Page::Text("Abstract".into()), document::Page::Text("Conclusion".into())]);
+            root.fill.prefs.language = hisyocode_core::ui_prefs::UiLanguage::En;
+            cx.notify();
+        });
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        click_preview(cx, "file-pdf-next");
+        click_preview(cx, "file-pdf-revision");
+        cx.simulate_input("Update the conclusion");
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        click_preview(cx, "file-revision-insert");
+        view.update(cx, |root, _| {
+            assert!(root.composer.draft.contains("paper.pdf (page 2)"));
+            assert!(root.composer.draft.contains("> Conclusion"));
+            assert!(root.composer.draft.contains("Update the conclusion"));
+        });
+    }
+
+    #[gpui::test]
+    fn file_preview_markdown_and_html_switch_to_source(cx: &mut gpui::TestAppContext) {
+        let folder = tempfile::tempdir().unwrap();
+        let markdown = folder.path().join("guide.md");
+        let html = folder.path().join("guide.html");
+        std::fs::write(&markdown, "# Heading\n\n- Item\n").unwrap();
+        std::fs::write(&html, "<h1>Heading</h1><ul><li>Item</li></ul>").unwrap();
+        let (view, cx) = open_document(cx, folder.path(), &markdown);
+        assert!(cx.debug_bounds("file-markdown").is_some());
+        click_preview(cx, "file-toggle-source");
+        assert!(cx.debug_bounds("file-preview-text").is_some());
+        view.update(cx, |root, cx| {
+            root.load_file_view(&html).unwrap();
+            root.sync_file_preview(cx);
+        });
+        cx.run_until_parked();
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        assert!(cx.debug_bounds("file-html").is_some());
+        assert!(cx.debug_bounds("file-open-external").is_some());
+        click_preview(cx, "file-toggle-source");
+        assert!(cx.debug_bounds("file-preview-text").is_some());
+        click_preview(cx, "file-edit");
+        view.update(cx, |root, _| {
+            assert_eq!(root.file_document_text(super::super::InputField::FileEditor),
+                "<h1>Heading</h1><ul><li>Item</li></ul>");
+        });
+        cx.simulate_keystrokes("ctrl-a");
+        cx.simulate_input("<h1>Updated</h1>");
+        cx.simulate_keystrokes("ctrl-s");
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        assert_eq!(std::fs::read_to_string(&html).unwrap(), "<h1>Updated</h1>");
+        view.update(cx, |root, _| {
+            let file = root.file_view().unwrap();
+            assert_eq!(file.text, "Updated");
+            assert_eq!(file.source_text(), "<h1>Updated</h1>");
+        });
+
+    }
 
     #[gpui::test]
     fn file_preview_diff_comment_click_and_shift_save(cx: &mut gpui::TestAppContext) {

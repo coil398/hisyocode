@@ -3055,6 +3055,12 @@ mod tests {
         assert_eq!(names, ["src", "notes.txt", "README.md"]);
         let file = rpc("phone.file", with(serde_json::json!({ "path": "src/main.rs" }))).body.unwrap();
         assert_eq!(file["text"], "fn main() {}\n");
+        let archive = project.join("archive.zip");
+        std::fs::write(&archive, b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0").unwrap();
+        let opened = rpc("phone.file", with(serde_json::json!({ "path": "archive.zip" })));
+        assert_eq!(opened.error.as_deref(), Some("このファイルは開けません"));
+        assert!(opened.body.is_none());
+        std::fs::remove_file(archive).unwrap();
         for path in ["../outside", "/etc/passwd", "src/../../x"] {
             assert!(rpc("phone.file", with(serde_json::json!({ "path": path }))).error.is_some(), "{path}");
         }

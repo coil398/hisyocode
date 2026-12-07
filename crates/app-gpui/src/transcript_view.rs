@@ -112,6 +112,29 @@ impl<'a> MarkdownView<'a> {
         }
     }
 
+    pub(crate) fn for_document(theme: Theme, cx: &Context<RootView>) -> Self {
+        Self {
+            theme,
+            find_query: None,
+            thread: hisyocode_core::threads::ThreadKey(String::new()),
+            entity: cx.entity().downgrade(),
+            open: Rc::new(|target, _, _| {
+                if let Target::Web(url) = target {
+                    let _ = hisyocode_core::sys::open_url(url);
+                }
+            }),
+            cwd: None,
+            location: Location::default(),
+            mono: theme::font_mono().into(),
+            image_context: Arc::new(hisyocode_core::conversation_image::ImageContext {
+                cwd: None,
+                location: Location::default(),
+            }),
+            local: false,
+            copied: None,
+        }
+    }
+
     pub(crate) fn selection(
         &self, key: (u32, usize), text: Arc<str>, markdown: Arc<str>, cx: &Context<RootView>,
     ) -> SelectableText {
@@ -212,6 +235,10 @@ impl<'a> MarkdownView<'a> {
 
     fn line(&self, line: &Arc<Line>, selection: &SelectableText, code: Option<Arc<str>>) -> Div {
         let theme = self.theme;
+        let mut line = line.clone();
+        if matches!(selection.region(), TextRegion::File(_)) && line.links.iter().any(|(_, link)| matches!(link, Target::File { .. })) {
+            Arc::make_mut(&mut line).links.retain(|(_, link)| matches!(link, Target::Web(_)));
+        }
         let span = selection.span(line.offset..line.offset + line.text.len());
         let links = line.links.iter().map(|(range, target)| {
             let authored = &line.text[range.clone()];

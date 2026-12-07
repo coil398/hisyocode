@@ -495,7 +495,7 @@ fn read_project_file(supervisor: &Supervisor, req: ProjectFileBody) -> Result<Pr
     let target = project_target(&root, &host)?;
     let file = file_view::load(&target)?;
     match file.kind {
-        file_view::Kind::Text | file_view::Kind::Html => Ok(ProjectFile {
+        kind if kind.editable() => Ok(ProjectFile {
             path: PathBuf::from(display_path(&project.cwd.join(target.strip_prefix(&root).expect("project target")))),
             text: file.text,
             html: file.kind == file_view::Kind::Html,
@@ -1415,6 +1415,14 @@ mod tests {
             let opened: ProjectFile = serde_json::from_value(response.body.unwrap()).unwrap();
             assert_eq!(opened.path.canonicalize().unwrap(), file.canonicalize().unwrap());
             assert_eq!(opened.text, contents);
+        }
+        for (name, contents) in [("report.csv", "Name,Count\r\nMay,42\r\n"), ("report.tsv", "Name\tCount\nMay\t42\n")] {
+            fs::write(project.join(name), contents).unwrap();
+            let response = read(Path::new(name));
+            assert_eq!(response.error, None);
+            let opened: ProjectFile = serde_json::from_value(response.body.unwrap()).unwrap();
+            assert_eq!(opened.text, contents);
+            assert!(!opened.html);
         }
         for path in [Path::new("../project-backup/other.rs"), &sibling.join("other.rs")] {
             assert_eq!(read(path).error.as_deref(), Some("作業フォルダの外は開けません"));

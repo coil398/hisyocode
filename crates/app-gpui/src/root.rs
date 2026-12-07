@@ -403,7 +403,7 @@ mod queue_view;
 
 #[path = "file_preview.rs"]
 mod file_preview;
-use file_preview::{FileTabScope, FileTabs};
+use file_preview::{FileDrafts, FileTabScope, FileTabs, PreviewImage};
 
 #[path = "text_input.rs"]
 mod text_input;
@@ -434,6 +434,7 @@ pub enum Focus {
     DiffSearch,
     CommitMessage,
     PlanEditor,
+    FileDocument,
     BrowserAddress,
     DeviceText,
     IssueSearch,
@@ -457,7 +458,7 @@ impl Focus {
             Self::Composer => "composer",
             Self::Palette => "palette",
             Self::Terminal | Self::TerminalSearch | Self::LoginTerminal => "terminal",
-            Self::Files | Self::FileFilter | Self::DiffSearch | Self::CommitMessage | Self::PlanEditor | Self::BrowserAddress | Self::DeviceText | Self::IssueSearch | Self::GithubDraft => "files",
+            Self::Files | Self::FileFilter | Self::DiffSearch | Self::CommitMessage | Self::PlanEditor | Self::FileDocument | Self::BrowserAddress | Self::DeviceText | Self::IssueSearch | Self::GithubDraft => "files",
             Self::HermesPanel => "hermes",
             Self::Settings => "settings",
             Self::Find => "find",
@@ -854,6 +855,8 @@ pub struct RootView {
     pending_open_frames: u8,
     pending_deep_link: Option<(DeepLink, Instant)>,
     file_tabs: BTreeMap<FileTabScope, FileTabs>,
+    file_drafts: FileDrafts,
+    file_preview_image: Option<PreviewImage>,
     preview_loading: file_preview::PreviewLoading,
     pub(crate) lightbox: Option<crate::transcript_image::Lightbox>,
     annotation: Option<image_annotate::Annotation>,
@@ -1311,6 +1314,8 @@ impl RootView {
             pending_open_frames: 0,
             pending_deep_link: None,
             file_tabs: BTreeMap::new(),
+            file_drafts: FileDrafts::default(),
+            file_preview_image: None,
             preview_loading: Default::default(),
             lightbox: None,
             annotation: None,
@@ -1987,6 +1992,8 @@ impl RootView {
                     return self.dispatch_inner("usage.close");
                 } else if self.focus == Focus::PlanEditor {
                     self.focus_composer();
+                } else if self.escape_file_document() {
+                    return Ok(());
                 } else if self.file_preview_visible() {
                     self.show_conversation();
                 } else if self.new_thread.open {
@@ -2632,7 +2639,7 @@ impl RootView {
                 }
                 self.focus = match self.focus {
                     Focus::Composer | Focus::Terminal | Focus::TerminalSearch | Focus::LoginTerminal | Focus::Settings | Focus::Find | Focus::Side | Focus::SidebarFilter | Focus::ThreadRename | Focus::ForkBranch | Focus::ChildFollowUp | Focus::ChildApprovalAnswer => Focus::List,
-                    Focus::List | Focus::Palette | Focus::Files | Focus::FileFilter | Focus::DiffSearch | Focus::CommitMessage | Focus::PlanEditor | Focus::BrowserAddress | Focus::DeviceText | Focus::IssueSearch | Focus::GithubDraft | Focus::HermesPanel => Focus::Composer,
+                    Focus::List | Focus::Palette | Focus::Files | Focus::FileFilter | Focus::DiffSearch | Focus::CommitMessage | Focus::PlanEditor | Focus::FileDocument | Focus::BrowserAddress | Focus::DeviceText | Focus::IssueSearch | Focus::GithubDraft | Focus::HermesPanel => Focus::Composer,
                 };
                 Ok(())
             }
@@ -12027,6 +12034,11 @@ impl Render for RootView {
         let composer_column = || div().flex().flex_col().w(px(content_width)).min_w_0().mx_auto();
         self.resize_project_terminal(window, widths.available - widths.sidebar);
         let file_open = self.file_preview_visible();
+        self.sync_file_preview_image(
+            file_open && !self.fullscreen_terminal() && !self.settings.open && !self.usage_page.open,
+            window,
+            cx,
+        );
         let terminal_visible = self.project_terminal_drawing(window, cx)
             && (!self.displaying_web_plugin() || file_open);
         let wide_info = (widths.conversation - widths.content) * 0.5
@@ -13031,6 +13043,7 @@ fn open_window(cx: &mut App, startup: StartupData, monitor: Arc<ui_diagnostics::
                 root.refresh.frame.features = startup.features;
                 root.start_loaded_state_writer(home.clone(), startup.queue);
                 root.start_draft_store(&home);
+                root.start_file_draft_store(&home, cx);
                 root.start_fanout_store(&home);
                 match startup.remote_delegations {
                     Ok((links, native_ids)) => root.load_delegation_links(links, native_ids),
@@ -13070,18 +13083,29 @@ fn open_window(cx: &mut App, startup: StartupData, monitor: Arc<ui_diagnostics::
     .unwrap();
 }
 
-/// バックグラウンドの更新結果を受け取る。
-fn start_refresh_tick(window: &mut Window, cx: &mut Context<RootView>) {
-    let started = cx.background_executor().now();
-    let handle = window.window_handle();
+fn observe_main_window_close(window: &mut Window, cx: &mut Context<RootView>) {
     let closing = cx.weak_entity();
     window.on_window_should_close(cx, move |window, cx| {
-        let hold = closing.update(cx, |root, _| root.hold_for_work()).unwrap_or(false);
+        let hold = closing.update(cx, |root, cx| {
+            root.flush_file_drafts();
+            let hold = root.hold_for_work();
+            if !hold {
+                root.sync_file_preview_image(false, window, cx);
+            }
+            hold
+        }).unwrap_or(false);
         if hold {
             window.minimize_window();
         }
         !hold
     });
+}
+
+/// バックグラウンドの更新結果を受け取る。
+fn start_refresh_tick(window: &mut Window, cx: &mut Context<RootView>) {
+    let started = cx.background_executor().now();
+    let handle = window.window_handle();
+    observe_main_window_close(window, cx);
     cx.spawn_in(window, async move |this, cx| {
         let mut ticks: u64 = 0;
         loop {
@@ -13094,6 +13118,7 @@ fn start_refresh_tick(window: &mut Window, cx: &mut Context<RootView>) {
                 if !root.desktop_services {
                     return;
                 }
+                root.flush_file_drafts();
                 root.refresh_resources(cx);
                 root.sync_keep_awake();
                 root.drive_ops(cx);
