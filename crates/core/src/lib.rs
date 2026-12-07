@@ -92,6 +92,7 @@ pub mod skills;
 pub mod bundles;
 pub mod subagents;
 pub mod sys;
+pub mod window_capture;
 pub mod ssh_config;
 pub mod terminal;
 pub mod update;

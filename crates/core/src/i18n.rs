@@ -1058,6 +1058,26 @@ pub fn ui_label(lang: UiLanguage, ja: &'static str) -> &'static str {
         }
         "ファイル・フォルダを添付" => "Attach files or folders",
         "ファイルやフォルダを添付" => "Attach files or folders",
+        "ウィンドウを添える" => "Attach a window",
+        "画像" => "Image",
+        "テキスト" => "Text",
+        "両方" => "Both",
+        "前面" => "Frontmost",
+        "タイトルなし" => "Untitled",
+        "ウィンドウ一覧を取得しています" => "Finding windows…",
+        "ウィンドウを取得しています" => "Capturing window…",
+        "選べるウィンドウはありません" => "No windows available",
+        "このプロバイダーにはテキストだけ添えられます" => "This provider only accepts text",
+        "この入力欄にはウィンドウを添えられません" => "Windows cannot be attached in this input",
+        "この環境ではウィンドウを添えられません" => "Window capture is unavailable in this environment",
+        "ウィンドウ一覧を取得できませんでした" => "Could not list windows",
+        "ウィンドウの画像を取得できませんでした" => "Could not capture the window image",
+        "ウィンドウのテキストを取得できませんでした" => "Could not capture the window text",
+        "選んだウィンドウが変わりました。選び直してください" => "The selected window changed. Select it again",
+        "ウィンドウの画像を保存できませんでした" => "Could not save the window image",
+        "ウィンドウを添えるには X11 と xprop が必要です" => "Attaching windows requires X11 and xprop",
+        "ウィンドウの画像を取得できませんでした。ImageMagick の import と画面へのアクセスを確認してください" => "Could not capture the window image. Check ImageMagick import and display access",
+        "ウィンドウの画像を取得できませんでした。画面収録の許可を確認してください" => "Could not capture the window image. Check Screen Recording permission",
         "添付を外す" => "Remove attachment",
         "画像として送信 · クリックで書き込み" => {
             "Send as image · Click to annotate"
@@ -1524,6 +1544,35 @@ pub fn format_error(lang: UiLanguage, message: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_capture_labels_and_errors_are_translated() {
+        for (ja, en) in [
+            ("ウィンドウを添える", "Attach a window"),
+            ("画像", "Image"),
+            ("テキスト", "Text"),
+            ("両方", "Both"),
+            ("前面", "Frontmost"),
+            ("タイトルなし", "Untitled"),
+            ("ウィンドウ一覧を取得しています", "Finding windows…"),
+            ("ウィンドウを取得しています", "Capturing window…"),
+            ("選べるウィンドウはありません", "No windows available"),
+            ("このプロバイダーにはテキストだけ添えられます", "This provider only accepts text"),
+            ("この入力欄にはウィンドウを添えられません", "Windows cannot be attached in this input"),
+            ("この環境ではウィンドウを添えられません", "Window capture is unavailable in this environment"),
+            ("ウィンドウ一覧を取得できませんでした", "Could not list windows"),
+            ("ウィンドウの画像を取得できませんでした", "Could not capture the window image"),
+            ("ウィンドウのテキストを取得できませんでした", "Could not capture the window text"),
+            ("選んだウィンドウが変わりました。選び直してください", "The selected window changed. Select it again"),
+            ("ウィンドウの画像を保存できませんでした", "Could not save the window image"),
+            ("ウィンドウを添えるには X11 と xprop が必要です", "Attaching windows requires X11 and xprop"),
+            ("ウィンドウの画像を取得できませんでした。ImageMagick の import と画面へのアクセスを確認してください", "Could not capture the window image. Check ImageMagick import and display access"),
+            ("ウィンドウの画像を取得できませんでした。画面収録の許可を確認してください", "Could not capture the window image. Check Screen Recording permission"),
+        ] {
+            assert_eq!(ui_label(Ja, ja), ja);
+            assert_eq!(ui_label(En, ja), en);
+        }
+    }
 
     #[test]
     fn model_selection_error_keeps_the_model_id_in_both_languages() {

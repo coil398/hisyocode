@@ -563,6 +563,7 @@ impl Composer {
         &self,
         input: &crate::root::TextInput,
         toolbar: impl IntoElement,
+        window_picker: Option<gpui::Stateful<gpui::Div>>,
         width: gpui::Pixels,
         focused: bool,
         placeholder: &str,
@@ -682,6 +683,7 @@ impl Composer {
                         .max_h(input_height)),
                 crate::theme::MOTION_FAST,
             ))
+            .children(window_picker)
             .child(toolbar)
     }
 }

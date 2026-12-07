@@ -424,7 +424,7 @@ fn adjacent_provider(
 }
 
 #[derive(PartialEq, Eq)]
-struct AttachmentTarget {
+pub(super) struct AttachmentTarget {
     scope: super::file_preview::FileTabScope,
     location: Location,
     remote: Option<String>,
@@ -458,6 +458,10 @@ impl AttachmentResult {
 }
 
 impl AttachmentJobs {
+    pub(super) fn has_deferred_send(&self) -> bool {
+        self.deferred_send.is_some()
+    }
+
     fn reset(&mut self) {
         self.target = None;
         self.pending.clear();
@@ -493,7 +497,7 @@ impl AttachmentJobs {
 }
 
 impl RootView {
-    fn attachment_target(&self) -> AttachmentTarget {
+    pub(super) fn attachment_target(&self) -> AttachmentTarget {
         AttachmentTarget {
             scope: self.file_tab_scope(),
             location: self.composer_location(),

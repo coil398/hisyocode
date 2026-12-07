@@ -1860,6 +1860,7 @@ impl RootView {
             .flex()
             .w_full()
             .justify_end()
+            .when(!self.composer_secret(), |bar| bar.child(self.window_capture_button(cx)))
             .when(
                 !answering && self.hermes.caps.submit && !self.hermes.sending,
                 |bar| {

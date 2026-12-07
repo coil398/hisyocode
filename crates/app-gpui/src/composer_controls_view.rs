@@ -217,8 +217,11 @@ impl RootView {
         let label_width = text_width(label, window) / control_scale + 38.;
         let show_plan = !self.displaying_hermes();
         let plan_width = if show_plan { text_width("計画", window) / control_scale + 38. } else { 0. };
+        let capture_width = if self.composer_secret() { 0. } else {
+            f32::from(CONTROL_SM_H.to_pixels(window.rem_size()) + SP_1) / control_scale
+        };
         let permission_display = footer_permission_display(
-            (width - model_width) / control_scale - base_width - plan_width,
+            (width - model_width) / control_scale - base_width - plan_width - capture_width,
             label_width,
             !self.can_change_permission(),
         );
@@ -262,6 +265,7 @@ impl RootView {
                     }),
                 ),
             )
+            .when(!self.composer_secret(), |bar| bar.child(self.window_capture_button(cx)))
             .child(div().relative().flex_shrink_0()
                 .child(icon_button("composer-actions", Icon::Ellipsis, "入力欄の操作",
                     ButtonVariant::Ghost, self.composer_menu == Some(ComposerMenu::Actions), true, theme)

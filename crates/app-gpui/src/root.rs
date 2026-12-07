@@ -46,6 +46,8 @@ use hisyocode_core::ui_prefs::{TextSize, TranscriptDetail};
 #[path = "pending_prompt.rs"]
 mod pending_prompt;
 pub(crate) use pending_prompt::PendingPrompt;
+#[path = "window_capture_ui.rs"]
+mod window_capture_ui;
 #[path = "thread_drafts.rs"]
 mod thread_drafts;
 #[path = "conversation_preview_view.rs"]
@@ -883,6 +885,7 @@ pub struct RootView {
     pub(crate) lightbox: Option<crate::transcript_image::Lightbox>,
     annotation: Option<image_annotate::Annotation>,
     attachment_jobs: composer_controls::AttachmentJobs,
+    window_picker: Option<window_capture_ui::WindowPicker>,
     pub last_action: Option<hisyocode_core::project_actions::ActionOutput>,
     pub running_actions: BTreeMap<(Option<std::path::PathBuf>, String), std::process::Child>,
     pub last_pr: Option<String>,
@@ -1353,6 +1356,7 @@ impl RootView {
             lightbox: None,
             annotation: None,
             attachment_jobs: Default::default(),
+            window_picker: None,
             last_action: None,
             running_actions: BTreeMap::new(),
             last_pr: None,
@@ -1914,6 +1918,9 @@ impl RootView {
             _ if sends_prompt => Some("composer.send"),
             _ => None,
         };
+        if attachment_send.is_some() {
+            self.window_picker = None;
+        }
         if !app_slash && attachment_send.is_some_and(|command| self.defer_send_for_attachments(command)) {
             return Ok(());
         }
@@ -2624,6 +2631,7 @@ impl RootView {
             "thread.workSplit" => self.open_work_split(None),
             "composer.editFrom" => self.edit_from_here(),
             "composer.commitMessage" => self.commit_message_draft(),
+            window_capture_ui::COMMAND => self.open_window_picker(),
             "approval.answer" => self.answer_user_input(),
             "diagnostics.export" => self.export_diagnostics(),
             "thread.undo" => self.sidebar.undo(),
@@ -4942,6 +4950,31 @@ impl RootView {
         if let Some(text) = self.fill.clipboard.clone() {
             cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
         }
+    }
+
+    fn render_palette_layer(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::current();
+        let height = (window.viewport_size().height - crate::theme::PALETTE_TOP - px(64.))
+            .clamp(px(120.), px(680.));
+        div()
+            .id("palette-layer")
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_start()
+            .justify_center()
+            .pt(crate::theme::PALETTE_TOP)
+            .when(self.diff_comment_target().is_none(), |layer| layer
+                .child(crate::ui::scrim("palette-backdrop-motion", theme).absolute().inset_0()
+                    .child(div().id("palette-backdrop").absolute().inset_0().occlude()
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            let _ = this.dispatch("palette.close");
+                            cx.notify();
+                        })))))
+            .child(crate::ui::surface_motion("palette-motion", div().id("palette-hit").occlude().max_w_full()
+                .child(self.palette.element(&self.text_input, &self.palette_scroll, &self.palette_shortcuts,
+                    height, window.rem_size(), self.last_error.as_deref(), self.fill.prefs.language, cx)),
+                crate::theme::MOTION_BASE, -crate::theme::MOTION_SHIFT))
     }
 
     fn submit_palette(&mut self) -> Result<(), String> {
@@ -12468,6 +12501,7 @@ impl Render for RootView {
         Theme::set_preset(self.settings.theme_preset);
         self.open_pending_folder(cx);
         self.sync_composer_attachments();
+        self.drive_window_picker(cx);
         self.sync_file_preview(cx);
         self.sync_image_lightbox(window, cx);
         self.sync_right_panel_reveal(window, cx);
@@ -12870,6 +12904,10 @@ impl Render for RootView {
                 let submit = event.keystroke.key == "enter" && this.palette.open;
                 let copy_thread = submit && this.palette.selected_item().is_some_and(|item| matches!(item.id.as_str(), "thread.copyRef" | "thread.copyLink"));
                 let stroke = keystroke_label(&event.keystroke);
+                if !this.is_composing() && this.window_picker_key(&stroke, cx) {
+                    cx.stop_propagation();
+                    return;
+                }
                 if !(stroke == "escape" && this.thread_info_open) && this.on_text_edit_key(&stroke, window, cx) {
                     cx.stop_propagation();
                     this.notify_text_input(input.filter(|_| this.focus == focus), cx);
@@ -13091,27 +13129,7 @@ impl Render for RootView {
             .child(self.render_rollback_dialog(cx))
             .when(self.palette.open, |parent| {
                 self.palette.queue_send_action = Some(self.conversation_queue_action(cx));
-                parent.child(
-                    div()
-                        .id("palette-layer")
-                        .absolute()
-                        .inset_0()
-                        .flex()
-                        .items_start()
-                        .justify_center()
-                        .pt(crate::theme::PALETTE_TOP)
-                        .when(self.diff_comment_target().is_none(), |layer| layer
-                            .child(crate::ui::scrim("palette-backdrop-motion", theme).absolute().inset_0()
-                                .child(div().id("palette-backdrop").absolute().inset_0().occlude()
-                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                        let _ = this.dispatch("palette.close");
-                                        cx.notify();
-                                    })))))
-                        .child(crate::ui::surface_motion("palette-motion", div().id("palette-hit").occlude().max_w_full()
-                            .child(self.palette.element(&self.text_input, &self.palette_scroll, &self.palette_shortcuts,
-                                (viewport_height - crate::theme::PALETTE_TOP - px(64.)).clamp(px(120.), px(680.)),
-                                window.rem_size(), self.last_error.as_deref(), self.fill.prefs.language, cx)), crate::theme::MOTION_BASE, -crate::theme::MOTION_SHIFT)),
-                )
+                parent.child(self.render_palette_layer(window, cx))
             })
             .children(self.render_terminal_history(cx))
             .child(crate::mcp_settings::approval(self, theme, cx))
@@ -16850,7 +16868,8 @@ mod tests {
         cx.update(crate::ui_diagnostics::draw_for_bounds);
         assert!(cx.debug_bounds("work-log").is_some());
         assert!(cx.debug_bounds("tool-row").is_none());
-        cx.simulate_keystrokes(&format!("{}enter", "tab ".repeat(26)));
+        // The composer attachment buttons are in the same tab order as the disclosures.
+        cx.simulate_keystrokes(&format!("{}enter", "tab ".repeat(27)));
         cx.update(crate::ui_diagnostics::draw_for_bounds);
         assert_eq!(view.read_with(cx, |root, _| root.selected_work_logs().unwrap().choices.len()), 1);
         let row = cx.debug_bounds("tool-row").unwrap();

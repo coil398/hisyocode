@@ -416,7 +416,7 @@ impl RootView {
                 .split
                 .clone()
                 .expect("split conversation");
-            if is_pane_command(command) {
+            if is_pane_command(command) || command == window_capture_ui::COMMAND {
                 pane.update(cx, |pane, cx| {
                     let _ = pane.dispatch_with_queue_action(command, shown);
                     cx.notify();
@@ -1325,6 +1325,7 @@ impl RootView {
     }
 
     fn send_companion_when_ready(&mut self, target: Option<ApprovalTarget>) {
+        self.window_picker = None;
         if !self.defer_send_for_attachments_to("composer.send", target.clone()) {
             self.queue_companion_send(target);
         }
@@ -1415,11 +1416,17 @@ impl RootView {
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         self.persist_companion_input(cx);
+        self.drive_window_picker(cx);
         let pane = self.companion.as_ref().unwrap();
         let detached = pane.detached;
         let owner = pane.owner.clone();
         let key = pane.key.clone();
         let theme = Theme::current();
+        if detached {
+            self.palette.refresh_pane_commands(self.fill.prefs.language, |command| {
+                is_pane_command(command) || command == window_capture_ui::COMMAND
+            });
+        }
         let focus = self.ensure_focus(cx);
         if detached && window.focused(cx).is_none() {
             focus.focus(window);
@@ -1448,6 +1455,7 @@ impl RootView {
             .items_center()
             .justify_end()
             .gap_1()
+            .when(!self.composer_secret(), |bar| bar.child(self.window_capture_button(cx)))
             .child(
                 crate::ui::compact_button(
                     "companion-interrupt",
@@ -1499,6 +1507,7 @@ impl RootView {
         let editor = self.composer.element(
             &self.text_input,
             controls.into_any_element(),
+            self.render_window_picker(cx),
             width,
             focus.is_focused(window) && window.is_window_active(),
             self.label(if self.composer_answers_question() {
@@ -1601,7 +1610,7 @@ impl RootView {
                     pane.ime_cancel_key_up();
                 }
             }))
-            .on_key_down(cx.listener(|pane, event: &KeyDownEvent, window, cx| {
+            .on_key_down(cx.listener(move |pane, event: &KeyDownEvent, window, cx| {
                 let stroke = keystroke_label(&event.keystroke);
                 let printable = event
                     .keystroke
@@ -1613,29 +1622,43 @@ impl RootView {
                     true
                 } else if pane.is_composing() {
                     !printable
-                } else if pane.on_text_edit_key(&stroke, window, cx) {
+                } else if pane.window_picker_key(&stroke, cx) || pane.on_text_edit_key(&stroke, window, cx) {
+                    true
+                } else if pane.palette.open
+                    && matches!(stroke.as_str(), "up" | "down" | "enter" | "escape" | "backspace")
+                {
+                    pane.handle_key(&stroke).is_ok()
+                } else if !pane.palette.open && pane.composer_menu_key(&stroke) {
                     true
                 } else {
                     match stroke.as_str() {
                         "enter" | "shift-enter"
-                            if (stroke == "shift-enter") == pane.fill.prefs.shift_enter_sends =>
+                            if !pane.palette.open
+                                && (stroke == "shift-enter") == pane.fill.prefs.shift_enter_sends =>
                         {
                             if !event.is_held {
                                 let _ = pane.dispatch("composer.send");
                             }
                             true
                         }
-                        "enter" | "shift-enter" => {
+                        "enter" | "shift-enter" if !pane.palette.open => {
                             pane.type_text("\n");
                             true
                         }
-                        "escape" if pane.queue_editing.is_some() => {
+                        "escape" if !pane.palette.open && pane.queue_editing.is_some() => {
                             pane.cancel_queue_edit();
                             true
                         }
                         _ => pane
                             .lookup_key(&stroke)
-                            .is_some_and(|command| pane.dispatch_companion(&command, None)),
+                            .is_some_and(|command| {
+                                if command == window_capture_ui::COMMAND || detached && command == "palette.open" {
+                                    let _ = pane.dispatch(&command);
+                                    true
+                                } else {
+                                    pane.dispatch_companion(&command, None)
+                                }
+                            }),
                     }
                 };
                 if handled || !printable {
@@ -1670,6 +1693,7 @@ impl RootView {
             })
             .child(self.text_mouse_capture(cx))
             .children(self.render_context_menu(cx))
+            .when(detached && self.palette.open, |pane| pane.child(self.render_palette_layer(window, cx)))
             .into_any_element()
     }
 }
@@ -2610,6 +2634,111 @@ mod tests {
     }
 
     #[gpui::test]
+    fn detached_palette_blocks_global_shortcuts_and_keeps_search_and_navigation(cx: &mut TestAppContext) {
+        let target = session("detached-palette", "Detached", TurnStatus::Completed);
+        let key = ThreadKey::of(&target);
+        let owner = cx.new(|_| RootView::with_sessions(vec![target]));
+        owner.update(cx, |root, cx| root.open_conversation_window(key, cx).unwrap());
+        let window = cx.windows()[0];
+        let pane = window.downcast::<RootView>().unwrap().root(cx).unwrap();
+        let cx = VisualTestContext::from_window(window, cx).into_mut();
+        draw(cx);
+        cx.simulate_input("keep this draft");
+        cx.simulate_keystrokes("ctrl-k");
+        draw(cx);
+        pane.read_with(cx, |pane, _| {
+            assert!(pane.palette.open);
+            assert_eq!(pane.composer.draft, "keep this draft");
+            assert!(pane.palette.items.len() > 1);
+        });
+
+        cx.simulate_keystrokes("ctrl-n ctrl-s ctrl-, down");
+        pane.read_with(cx, |pane, _| {
+            assert!(pane.palette.open);
+            assert_eq!(pane.palette.selected, 1);
+            assert_eq!(pane.composer.draft, "keep this draft");
+            assert!(!pane.new_thread.open && !pane.settings.open);
+            assert!(pane.companion.as_ref().unwrap().inputs.is_empty());
+        });
+        cx.simulate_keystrokes("up");
+        pane.read_with(cx, |pane, _| assert_eq!(pane.palette.selected, 0));
+        cx.simulate_input("composer.attachWindow");
+        draw(cx);
+        pane.read_with(cx, |pane, _| {
+            assert_eq!(pane.palette.query, "composer.attachWindow");
+            assert_eq!(pane.palette.selected_item().unwrap().id, window_capture_ui::COMMAND);
+        });
+        cx.simulate_keystrokes("escape");
+        pane.read_with(cx, |pane, _| {
+            assert!(pane.palette.open);
+            assert!(pane.palette.query.is_empty());
+        });
+        cx.simulate_keystrokes("escape");
+        pane.read_with(cx, |pane, _| assert!(!pane.palette.open));
+
+        cx.simulate_keystrokes("ctrl-k");
+        draw(cx);
+        cx.simulate_input("composer.attachWindow");
+        draw(cx);
+        cx.simulate_keystrokes("enter");
+        pane.read_with(cx, |pane, _| {
+            assert!(!pane.palette.open);
+            assert!(pane.window_picker.is_some());
+            assert_eq!(pane.composer.draft, "keep this draft");
+        });
+    }
+
+    #[gpui::test]
+    fn window_capture_palette_keeps_split_and_detached_drafts_in_their_own_conversations(cx: &mut TestAppContext) {
+        let main = session("main-capture", "Main", TurnStatus::Completed);
+        let target = session("window-capture", "Other", TurnStatus::Completed);
+        let key = ThreadKey::of(&target);
+        let owner = cx.new(|_| {
+            let mut root = RootView::with_sessions(vec![main, target]);
+            root.list.select(0);
+            root.composer.set_draft("main draft");
+            root
+        });
+        let split = owner.update(cx, |root, cx| {
+            root.change_conversation("conversation.split", Some(key.clone()), cx).unwrap();
+            root.dispatch_palette_conversation(Some(key.clone()), window_capture_ui::COMMAND, None, None).unwrap();
+            let action = root.conversations.palette_input.take().unwrap();
+            root.apply_palette_conversation(action, cx).unwrap();
+            assert!(root.window_picker.is_none());
+            root.conversations.split.clone().unwrap()
+        });
+        split.update(cx, |pane, cx| {
+            let finish = pane.hold_test_window_capture("split capture");
+            finish(pane);
+            assert_eq!(pane.composer.draft, "split capture");
+            assert!(pane.companion.as_ref().unwrap().inputs.is_empty());
+            pane.persist_companion_input(cx);
+        });
+        cx.run_until_parked();
+        let detached = owner.update(cx, |root, cx| {
+            assert_eq!(root.composer.draft, "main draft");
+            assert_eq!(root.conversation_draft(&key).draft, "split capture");
+            root.new_companion(key.clone(), true, cx)
+        });
+        detached.update(cx, |pane, cx| {
+            pane.dispatch("palette.open").unwrap();
+            pane.palette.edit_query("composer.attachWindow".into());
+            pane.palette.refresh_pane_commands(UiLanguage::En, |command| command == window_capture_ui::COMMAND);
+            pane.dispatch("confirm").unwrap();
+            let finish = pane.hold_test_window_capture("detached capture");
+            finish(pane);
+            assert_eq!(pane.composer.draft, "split capture\n\ndetached capture");
+            assert!(pane.companion.as_ref().unwrap().inputs.is_empty());
+            pane.persist_companion_input(cx);
+        });
+        cx.run_until_parked();
+        owner.read_with(cx, |root, _| {
+            assert_eq!(root.composer.draft, "main draft");
+            assert_eq!(root.conversation_draft(&key).draft, "split capture\n\ndetached capture");
+        });
+    }
+
+    #[gpui::test]
     fn companion_attachment_wait_keeps_the_original_question(cx: &mut TestAppContext) {
         let home = tempfile::tempdir().unwrap();
         let path = home.path().join("answer.txt");
@@ -2730,6 +2859,62 @@ mod tests {
             root.remote_job.take().unwrap()().unwrap()(root).unwrap();
             assert_eq!(root.conversation_draft(&key).draft, "new input");
         });
+    }
+
+    #[gpui::test]
+    fn split_and_detached_slash_commands_run_on_the_first_enter(cx: &mut TestAppContext) {
+        for (detached, command) in [
+            (false, "/new"),
+            (false, "/resume"),
+            (true, "/new"),
+            (true, "/resume"),
+        ] {
+            let target = session("right", "Right", TurnStatus::Completed);
+            let key = ThreadKey::of(&target);
+            let main = cx.add_window(|_, _| {
+                let mut root = RootView::with_sessions(vec![
+                    session("left", "Left", TurnStatus::Completed),
+                    target,
+                ]);
+                root.list.select(0);
+                root.request_conversation(
+                    if detached { "conversation.window" } else { "conversation.split" },
+                    Some(key.clone()),
+                )
+                .unwrap();
+                root
+            });
+            let owner = main.root(cx).unwrap();
+            let main_cx = VisualTestContext::from_window(*main, cx);
+            main_cx.simulate_resize(size(px(1280.), px(800.)));
+            draw(main_cx.into_mut());
+            let (pane, mut pane_cx) = if detached {
+                let handle = owner.read_with(cx, |root, _| root.conversations.detached[0].1);
+                (handle.root(cx).unwrap(), VisualTestContext::from_window(*handle, cx))
+            } else {
+                let pane = owner.read_with(cx, |root, _| root.conversations.split.clone().unwrap());
+                (pane, VisualTestContext::from_window(*main, cx))
+            };
+            let pane_cx = &mut pane_cx;
+            draw(pane_cx);
+            pane_cx.simulate_input(command);
+            pane.update(pane_cx, |pane, cx| {
+                assert_eq!(pane.composer.draft, command);
+                assert!(!pane.completion_items().is_empty(), "{command}");
+                pane.open_window_picker().unwrap();
+                assert!(pane.window_picker_key("escape", cx));
+            });
+            pane_cx.simulate_keystrokes("enter");
+            draw(pane_cx);
+            owner.read_with(pane_cx, |root, _| {
+                assert!(root.conversation_draft(&key).draft.is_empty(), "{command}");
+                if command == "/new" {
+                    assert!(root.new_thread.open);
+                } else {
+                    assert!(root.palette.open && root.palette.threads_only);
+                }
+            });
+        }
     }
 
     #[gpui::test]

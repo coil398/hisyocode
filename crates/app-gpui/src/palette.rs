@@ -54,6 +54,22 @@ impl Palette {
         self.threads_only = threads_only;
     }
 
+    pub(super) fn refresh_pane_commands(&mut self, lang: UiLanguage, allowed: impl Fn(&str) -> bool) {
+        if !self.open || self.search_complete {
+            return;
+        }
+        let query = self.query.trim().to_lowercase();
+        let mut items = commands().iter().filter(|(id, _)| allowed(id)).filter_map(|&(id, label)| {
+            let translated = ui_label(lang, label);
+            let rank = [match_rank(label, &query), match_rank(translated, &query), match_rank(id, &query)]
+                .into_iter().flatten().min()?;
+            Some((rank, command_item(id, translated, "コマンド", id.into())))
+        }).collect::<Vec<_>>();
+        items.sort_by_key(|(rank, _)| *rank);
+        self.apply(self.generation, items.into_iter().map(|(_, item)| item).collect());
+        self.search_complete = true;
+    }
+
     pub fn close(&mut self) {
         self.open = false;
         self.shortcut_focus = None;
@@ -283,6 +299,7 @@ pub fn commands() -> &'static [(&'static str, &'static str)] {
         ("thread.delegate", "子スレッドに任せる"),
         ("thread.workSplit", hisyocode_core::work_split::TITLE),
         ("composer.editFrom", "ここから編集"),
+        ("composer.attachWindow", "ウィンドウを添える"),
         ("composer.commitMessage", "コミットメッセージ候補"),
         ("approval.answer", "入力に答える"),
         ("diagnostics.export", "診断ログを書き出す"),
@@ -623,6 +640,7 @@ fn command_icon(command: &str) -> Option<Icon> {
         "thread.restart" | "hermes.reconnect" => Icon::RefreshCw,
         "palette.searchThreads" => Icon::Search,
         "detail.info" => Icon::Info,
+        "composer.attachWindow" => Icon::Image,
         "side.toggle" | "side.sendDraft" => Icon::PanelRight,
         "side.discard" => Icon::X,
         _ => match id.split(['.', ':']).next().unwrap_or(id) {
@@ -649,7 +667,7 @@ fn command_item(id: &str, label: &str, group: &'static str, command: String) -> 
 
 const DEFAULT_GROUPS: &[(&str, &[&str])] = &[
     ("スレッド", &["thread.new", "settings.open", "palette.searchThreads", "thread.pin"]),
-    ("会話", &["composer.send", "thread.interrupt", "find.open"]),
+    ("会話", &["composer.send", "thread.interrupt", "find.open", "composer.attachWindow"]),
     ("表示", &["list.toggleGroup", "workspace.toggleGrouping", "detail.cycleTools",
         "detail.modeReplies", "detail.modeThinking", "detail.modeTools", "detail.prevMessage", "detail.nextMessage"]),
     ("接続", &["mcp.add", "mcp.sharing", "remote.link", "remote.unlink", "remote.routes"]),

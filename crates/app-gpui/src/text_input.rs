@@ -2330,6 +2330,7 @@ impl RootView {
         match field {
             InputField::Composer => {
                 self.clear_child_input_list_focus();
+                self.yield_window_picker_keys();
                 self.focus_composer();
             }
             InputField::ChildFollowUp => self.focus = Focus::ChildFollowUp,
