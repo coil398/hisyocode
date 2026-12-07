@@ -276,6 +276,7 @@ pub enum TurnItem {
     UserMessage { text: String },
     AssistantMessage { text: String },
     Notice { text: String },
+    ApprovalReview(ApprovalReview),
     Reasoning { text: String },
     Command {
         command: String,
@@ -375,6 +376,144 @@ pub enum PlanStepStatus {
     Pending,
     InProgress,
     Completed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalReview {
+    pub id: String,
+    pub thread_id: String,
+    pub decision: ApprovalReviewDecision,
+    pub reason: Option<String>,
+    pub risk_level: Option<String>,
+    pub action: serde_json::Value,
+    /// Codex protocol payload for confirming this specific denial.
+    pub(crate) denied_event: Option<serde_json::Value>,
+}
+
+impl ApprovalReview {
+    pub fn can_retry(&self) -> bool {
+        self.decision == ApprovalReviewDecision::Denied && self.denied_event.is_some()
+    }
+
+    pub fn action_text(&self) -> String {
+        use serde_json::Value;
+        fn field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+            value.get(key).and_then(Value::as_str).filter(|s| !s.is_empty())
+        }
+        let action = &self.action;
+        let cwd = field(action, "cwd").map(|cwd| format!("\n作業フォルダ: {cwd}")).unwrap_or_default();
+        let text = match field(action, "type").unwrap_or("") {
+            "command" => format!("コマンド: {}{cwd}", field(action, "command").unwrap_or("(不明)")),
+            "execve" => {
+                let argv = action.get("argv").and_then(Value::as_array).map(|v| v.iter().filter_map(Value::as_str).collect::<Vec<_>>()).unwrap_or_default();
+                let program = field(action, "program").or_else(|| field(action, "executable"));
+                let (name, args) = match (program, argv.first().copied()) {
+                    (Some(program), _) => (program, if argv.is_empty() { &[][..] } else { &argv[1..] }),
+                    (None, Some(first)) => (first, &argv[1..]),
+                    (None, None) => ("(不明)", &[][..]),
+                };
+                format!("実行: {}{}{cwd}", name, if args.is_empty() { String::new() } else { format!(" {}", args.join(" ")) })
+            }
+            "writeStdin" | "write_stdin" => {
+                let input = field(action, "stdin").or_else(|| field(action, "input")).or_else(|| field(action, "chars")).unwrap_or("");
+                let summary = input.chars().take(120).collect::<String>();
+                let process = action.get("processId").or_else(|| action.get("process_id")).map(|v| format!("\nプロセス: {v}")).unwrap_or_default();
+                format!("端末への入力: {}{process}{cwd}", if input.chars().count() > 120 { format!("{summary}…") } else { summary })
+            }
+            "applyPatch" | "apply_patch" => {
+                let files = action.get("files").and_then(Value::as_array).map(|files| {
+                    files.iter().map(|file| file.as_str().or_else(|| field(file, "path")).unwrap_or("(不明)").to_owned()).collect::<Vec<_>>()
+                }).or_else(|| action.get("files").and_then(Value::as_object).map(|files| files.keys().cloned().collect()))
+                    .or_else(|| field(action, "patch").map(|patch| {
+                        patch.lines().filter_map(|line| {
+                            ["*** Update File: ", "*** Add File: ", "*** Delete File: ", "*** Move to ", "+++ b/"]
+                                .iter().find_map(|prefix| line.strip_prefix(prefix)).map(str::to_owned)
+                        }).collect::<Vec<_>>()
+                    }));
+                let names = files.map(|files| {
+                    let shown = files.iter().take(5).map(String::as_str).collect::<Vec<_>>();
+                    let rest = files.len().saturating_sub(shown.len());
+                    format!("{}{}", shown.join("、"), if rest > 0 { format!("、ほか {rest} 件") } else { String::new() })
+                }).filter(|names| !names.is_empty()).unwrap_or_else(|| "対象ファイル".to_owned());
+                format!("ファイル変更: {names}")
+            }
+            "networkAccess" | "network_access" => {
+                let target = field(action, "target").map(str::to_owned).unwrap_or_else(|| {
+                    let protocol = field(action, "protocol").unwrap_or("https");
+                    let host = field(action, "host").unwrap_or("(不明)");
+                    let port = action.get("port").map(|v| format!(":{v}")).unwrap_or_default();
+                    format!("{protocol}://{host}{port}")
+                });
+                format!("ネットワーク接続: {target}")
+            }
+            "mcpToolCall" | "mcp_tool_call" => format!("MCP: {} / {}", field(action, "server").unwrap_or("(不明)"),
+                field(action, "toolName").or_else(|| field(action, "tool_name")).or_else(|| field(action, "toolTitle")).or_else(|| field(action, "tool_title")).unwrap_or("(不明)")),
+            "requestPermissions" | "request_permissions" => {
+                let mut details = Vec::new();
+                if let Some(permissions) = action.get("permissions") {
+                    if let Some(fs) = permissions.get("fileSystem").or_else(|| permissions.get("file_system")).filter(|v| !v.is_null()) {
+                        if let Some(entries) = fs.get("entries").and_then(Value::as_array).filter(|v| !v.is_empty()) {
+                            let shown = entries.iter().take(5).map(|entry| {
+                                let access = field(entry, "access").unwrap_or("ファイル");
+                                let path_value = entry.get("path");
+                                let path = path_value.and_then(Value::as_object).map(|path| {
+                                    match path.get("type").and_then(Value::as_str).unwrap_or("") {
+                                        "path" => path.get("path").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or("(不明)").to_owned(),
+                                        "glob_pattern" => path.get("pattern").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or("(不明)").to_owned(),
+                                        "special" => path.get("value").and_then(Value::as_object).map(|value| {
+                                            ["kind", "subpath", "path"].iter().filter_map(|key| value.get(*key).and_then(Value::as_str).filter(|s| !s.is_empty()).map(|v| if *key == "kind" { v.to_owned() } else { format!("{key}: {v}") })).collect::<Vec<_>>().join(" / ")
+                                        }).filter(|v| !v.is_empty()).unwrap_or_else(|| "special".into()),
+                                        _ => "(不明)".into(),
+                                    }
+                                }).or_else(|| path_value.and_then(Value::as_str).map(str::to_owned))
+                                    .or_else(|| field(entry, "representation").map(str::to_owned)).unwrap_or_else(|| "(不明)".into());
+                                format!("{access}: {path}")
+                            }).collect::<Vec<_>>();
+                            details.extend(shown);
+                            if entries.len() > 5 { details.push(format!("ほか {} 件", entries.len() - 5)); }
+                        } else {
+                            for (key, label) in [("read", "読み取り"), ("write", "書き込み")] {
+                                if let Some(paths) = fs.get(key).and_then(Value::as_array).filter(|v| !v.is_empty()) {
+                                    details.push(format!("{label}: {}", paths.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("、")));
+                                }
+                            }
+                        }
+                    }
+                    if permissions.pointer("/network/enabled").and_then(Value::as_bool) == Some(true) { details.push("ネットワーク".into()); }
+                }
+                if let Some(reason) = field(action, "reason").or_else(|| self.reason.as_deref().filter(|s| !s.is_empty())) { details.push(format!("理由: {reason}")); }
+                format!("権限の要求: {}", if details.is_empty() { "詳細を確認してください".into() } else { details.join("・") })
+            }
+            _ => format!("{}: 操作の詳細を確認してください", field(action, "type").unwrap_or("不明な操作")),
+        };
+        const MAX_BYTES: usize = 1500;
+        if text.len() <= MAX_BYTES { return text; }
+        let mut end = MAX_BYTES - 3;
+        while !text.is_char_boundary(end) { end -= 1; }
+        format!("{}...", &text[..end])
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ApprovalReviewDecision {
+    InProgress,
+    Approved,
+    Denied,
+    TimedOut,
+    Aborted,
+}
+
+impl ApprovalReviewDecision {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::InProgress => "自動審査 · 審査中",
+            Self::Approved => "自動審査 · 許可",
+            Self::Denied => "自動審査 · 拒否",
+            Self::TimedOut => "自動審査 · 時間切れ",
+            Self::Aborted => "自動審査 · 中断",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1271,6 +1410,50 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     const T0: u64 = 1_700_000_000_000;
+
+    #[test]
+    fn auto_review_action_text_is_human_readable_and_bounded() {
+        let review = |action| ApprovalReview {
+            id: "r".into(), thread_id: "t".into(), decision: ApprovalReviewDecision::Denied,
+            reason: None, risk_level: None, action, denied_event: Some(serde_json::json!({"action":{"original":true}})),
+        };
+        let command = review(serde_json::json!({"type":"command","source":"unifiedExec","command":"cargo test","cwd":"/work"}));
+        assert_eq!(command.action_text(), "コマンド: cargo test\n作業フォルダ: /work");
+        let execve = review(serde_json::json!({"type":"execve","program":"/bin/rm","argv":["/bin/rm","-rf","/data"],"cwd":"/tmp"}));
+        let text = execve.action_text();
+        assert!(text.contains("/bin/rm") && text.contains("-rf") && text.contains("/data"));
+        let read_only = review(serde_json::json!({"type":"requestPermissions","permissions":{"fileSystem":{"read":["/etc/hosts"],"write":null,"entries":null}}}));
+        assert!(read_only.action_text().contains("/etc/hosts"));
+        assert!(!read_only.action_text().contains("書き込み"));
+        let entry = review(serde_json::json!({"type":"requestPermissions","permissions":{"fileSystem":{"entries":[{"path":"/tmp/a","access":"write"}]}}}));
+        assert!(entry.action_text().contains("write: /tmp/a"));
+        for (path, expected) in [
+            (serde_json::json!({"type":"path","path":"/tmp/a"}), "/tmp/a"),
+            (serde_json::json!({"type":"glob_pattern","pattern":"/tmp/**/*.rs"}), "/tmp/**/*.rs"),
+            (serde_json::json!({"type":"special","value":{"kind":"project_roots","subpath":"src"}}), "project_roots / subpath: src"),
+        ] {
+            let review = review(serde_json::json!({"type":"requestPermissions","permissions":{"fileSystem":{"entries":[{"path":path,"access":"write"}]}}}));
+            assert!(review.action_text().contains(expected), "{}", review.action_text());
+        }
+        let execve = review(serde_json::json!({"type":"execve","program":"/usr/bin/rm","argv":["rm","-rf","/data"]}));
+        assert!(execve.action_text().contains("/usr/bin/rm -rf /data"));
+        let network = review(serde_json::json!({"type":"requestPermissions","permissions":{"fileSystem":null,"network":{"enabled":true}}}));
+        assert!(network.action_text().contains("ネットワーク"));
+        let reason = ApprovalReview { reason: Some("必要な理由".into()), ..review(serde_json::json!({"type":"requestPermissions","permissions":{"network":{"enabled":true}}})) };
+        assert!(reason.action_text().contains("ネットワーク") && reason.action_text().contains("必要な理由"));
+        let patch = review(serde_json::json!({"type":"applyPatch","files":["a.rs","b.rs","c.rs","d.rs","e.rs","f.rs"]}));
+        assert!(patch.action_text().contains("ほか 1 件"));
+        let network = review(serde_json::json!({"type":"networkAccess","protocol":"https","host":"example.test","port":443}));
+        assert!(network.action_text().contains("https://example.test:443"));
+        let mcp = review(serde_json::json!({"type":"mcpToolCall","server":"docs","toolTitle":"Search"}));
+        assert!(mcp.action_text().contains("docs / Search"));
+        let stdin = review(serde_json::json!({"type":"writeStdin","stdin":"x".repeat(5000)}));
+        let text = stdin.action_text();
+        assert!(text.len() <= 1500);
+        assert!(text.contains('…'));
+        assert!(!text.contains("\"type\""));
+        assert_eq!(stdin.denied_event.as_ref().unwrap()["action"]["original"], true);
+    }
 
     struct Tmp(PathBuf);
 

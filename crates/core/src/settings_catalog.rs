@@ -284,6 +284,7 @@ impl Page {
                 &[
                     Row("project.identity", "名前と表示", ""),
                     Row("project-providers", "使うプロバイダー", ""),
+                    Row("project-default-permission", "既定の承認方法", ""),
                     Row("repository", "リポジトリ", ""),
                     Row("diff-comments", "差分コメント", ""),
                     Row("project-actions", "アクション", ""),
@@ -494,6 +495,15 @@ pub fn provider_permission_text(provider: Option<&str>, mode: &crate::session::P
         (Some("codex"), FullAccess) => (label, "サンドボックスと承認確認なしで実行"),
         _ => permission_text(mode),
     }
+}
+
+const INHERIT_PERMISSION: &str = "inherit";
+
+fn permission_choices(modes: impl IntoIterator<Item = crate::session::PermissionMode>) -> impl Iterator<Item = Choice> {
+    modes.into_iter().map(|mode| {
+        let (label, description) = permission_text(&mode);
+        Choice { value: json!(mode).as_str().unwrap().into(), label: label.into(), description }
+    })
 }
 
 pub fn permission_text(mode: &crate::session::PermissionMode) -> (&'static str, &'static str) {
@@ -791,17 +801,6 @@ impl Snapshot<'_> {
                                     .filter_map(|desc| self.plugin_field(desc, &plugin_config))
                                     .collect(),
                                 "default-permission" => {
-                                    let choices = crate::mode_filter::ALL
-                                        .iter()
-                                        .map(|mode| {
-                                            let (label, description) = permission_text(mode);
-                                            Choice {
-                                                value: json!(mode).as_str().unwrap().into(),
-                                                label: label.into(),
-                                                description,
-                                            }
-                                        })
-                                        .collect();
                                     vec![Field::new(
                                         row,
                                         "select",
@@ -809,8 +808,20 @@ impl Snapshot<'_> {
                                         json!(defaults::Defaults::default().permission_mode()),
                                         DEFAULTS,
                                     )
-                                    .select(choices)]
+                                    .select(permission_choices(crate::mode_filter::ALL).collect())]
                                 }
+                                "project-default-permission" => cwd.map_or_else(Vec::new, |cwd| {
+                                    let value = project_meta::get(&projects, cwd)
+                                        .and_then(|meta| meta.default_permission.as_ref())
+                                        .map_or_else(|| json!(INHERIT_PERMISSION), |mode| json!(mode));
+                                    let choices = std::iter::once(Choice {
+                                        value: INHERIT_PERMISSION.into(), label: "全体の既定".into(), description: "",
+                                    }).chain(permission_choices(crate::mode_filter::declared_for("codex").unwrap_or_default())).collect();
+                                    let mut field = Field::new(row, "select", value, INHERIT_PERMISSION, PROJECT_META)
+                                        .select(choices);
+                                    field.layer = Layer::Project.label();
+                                    vec![field]
+                                }),
                                 "project.identity" => cwd.map_or_else(Vec::new, |cwd| {
                                     let meta = project_meta::get(&projects, cwd);
                                     let name = cwd
@@ -986,6 +997,15 @@ impl Snapshot<'_> {
                     let mode = serde_json::from_value(value).map_err(|_| invalid)?;
                     set_permission(self.home, mode)
                 }
+                "project-default-permission" => {
+                    let project = cwd.ok_or("フォルダがありません")?;
+                    let mode = if value.as_str() == Some(INHERIT_PERMISSION) {
+                        None
+                    } else {
+                        Some(serde_json::from_value(value).map_err(|_| invalid)?)
+                    };
+                    project_meta::set_default_permission(self.home, project, mode).map(|_| ())
+                }
                 "project.identity.name" => {
                     project_meta::set_name(self.home, cwd.ok_or("フォルダがありません")?, text()?)
                         .map(|_| ())
@@ -1003,7 +1023,13 @@ impl Snapshot<'_> {
                         .map(|_| ())
                 }
                 "settings.resetProject" if value.is_null() => {
-                    settings_layers::reset_layer(self.home, cwd, Layer::Project)
+                    settings_layers::reset_layer(self.home, cwd, Layer::Project).and_then(|_| {
+                        if let Some(cwd) = cwd {
+                            project_meta::set_default_permission(self.home, cwd, None).map(|_| ())
+                        } else {
+                            Ok(())
+                        }
+                    })
                 }
                 "plugin.hermes" => {
                     let mut config = crate::hermes::Config::load(self.home);
@@ -1107,6 +1133,25 @@ pub fn set_plugin_enabled(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resetting_project_settings_clears_default_permission() {
+        use crate::session::PermissionMode;
+        let home = tempfile::tempdir().unwrap();
+        let project_path = home.path().join("project");
+        let providers: Vec<String> = Vec::new();
+        let models = model_catalog::ModelCatalog::default();
+        let snapshot = Snapshot {
+            home: home.path(),
+            project: Some(Project { path: &project_path, key: "project" }),
+            providers: &providers,
+            models: &models,
+        };
+        snapshot.set("project-default-permission", json!("AutoReview")).unwrap();
+        assert_eq!(project_meta::get(&project_meta::load(home.path()), &project_path).unwrap().default_permission, Some(PermissionMode::AutoReview));
+        snapshot.set("settings.resetProject", json!(null)).unwrap();
+        assert_eq!(project_meta::get(&project_meta::load(home.path()), &project_path).unwrap().default_permission, None);
+    }
 
     #[test]
     fn model_effort_and_account_use_the_desktop_catalog_and_store() {

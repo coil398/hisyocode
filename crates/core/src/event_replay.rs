@@ -694,7 +694,7 @@ impl ReplayState {
                 self.hook_target(turn_id, event),
             AgentEvent::AutoCompactionStarted { .. } | AgentEvent::CacheCompactionStarted => last(),
             AgentEvent::Item { turn_id, .. } | AgentEvent::Delta { turn_id, .. }
-            | AgentEvent::OutputImages { turn_id, .. } => {
+            | AgentEvent::ApprovalReview { turn_id, .. } | AgentEvent::OutputImages { turn_id, .. } => {
                 let id = output_turn_id(turn_id, self.native.as_deref(), self.last_started.as_deref());
                 self.turn_index.get(id).copied().or_else(|| {
                     unmapped_output_turn(&self.session.turns, self.hook_preamble.as_ref(), id,
@@ -708,7 +708,8 @@ impl ReplayState {
                 self.subagent_items.get(id).map(|&(pos, _)| pos).filter(|&pos| pos < self.session.turns.len())
                     .or_else(|| if *started { last() } else { None })
             }
-            AgentEvent::Approval { .. } | AgentEvent::Error { .. } | AgentEvent::Attachment { .. } => last(),
+            AgentEvent::Approval { .. } | AgentEvent::GuardianWarning { .. }
+            | AgentEvent::Error { .. } | AgentEvent::Attachment { .. } => last(),
             AgentEvent::ApprovalResolved { approval_id, decision } => {
                 let command = if matches!(decision, Some(ApprovalDecision::Decline)) {
                     self.approval_items.get(approval_id).and_then(|id| self.items.get(id)).map(|&(pos, _)| pos)
@@ -1103,6 +1104,27 @@ impl ReplayState {
                 record_work_item_id(turn, slot, ev.seq, 0);
                 record(pos, Change::Delta(slot));
             }
+            AgentEvent::ApprovalReview { turn_id, review } => {
+                let pos = ensure_output_turn(turns, turn_index, hook_preamble, turn_id, ev, is_claude);
+                let turn = &mut turns[pos];
+                let slot = item_slot(turn, items, &format!("approval-review/{}", review.id), pos);
+                if let Some(item) = turn.items.get(slot) {
+                    if matches!(item, TurnItem::ApprovalReview(previous)
+                        if previous.decision != crate::session::ApprovalReviewDecision::InProgress
+                            && review.decision == crate::session::ApprovalReviewDecision::InProgress)
+                    {
+                        return;
+                    }
+                }
+                apply_approval_review(turn, slot, review);
+                record(pos, Change::ApprovalReview(slot));
+            }
+            AgentEvent::GuardianWarning { .. } => {
+                if let Some(pos) = turns.len().checked_sub(1) {
+                    push_event_item(&mut turns[pos], ev, pushed_item(ev).unwrap());
+                    record(pos, Change::Push);
+                }
+            }
             AgentEvent::Approval { request } => {
                 pending.insert(request.id.clone(), map_approval(request, ev.at_ms));
                 if let Some(item_id) = request.item_id.as_ref().filter(|id| !id.is_empty()) {
@@ -1427,6 +1449,15 @@ fn push_event_item(turn: &mut Turn, event: &ThreadEvent, item: TurnItem) {
     record_work_item_id(turn, slot, event.seq, 0);
 }
 
+fn apply_approval_review(turn: &mut Turn, slot: usize, review: &crate::session::ApprovalReview) {
+    let item = TurnItem::ApprovalReview(review.clone());
+    if let Some(previous) = turn.items.get_mut(slot) {
+        *previous = item;
+    } else {
+        turn.items.push(item);
+    }
+}
+
 fn pushed_item(ev: &ThreadEvent) -> Option<TurnItem> {
     use crate::subagents::{Report, Status};
     Some(match &ev.event {
@@ -1444,6 +1475,7 @@ fn pushed_item(ev: &ThreadEvent) -> Option<TurnItem> {
         AgentEvent::AutoCompactionStarted { used_percent, threshold_percent } => TurnItem::Notice {
             text: format!("自動圧縮を開始（使用率 {used_percent:.1}%・設定 {threshold_percent}%）"),
         },
+        AgentEvent::GuardianWarning { message } => TurnItem::Notice { text: message.clone() },
         AgentEvent::CacheCompactionStarted => TurnItem::Notice { text: "送信前に圧縮".into() },
         AgentEvent::Subagent { id, title, status, summary, .. } => TurnItem::ProviderSubagent(Report {
             id: id.clone(), title: title.clone(), status: *status, summary: summary.clone(),

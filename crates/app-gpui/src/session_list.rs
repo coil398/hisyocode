@@ -495,6 +495,7 @@ pub(crate) fn render_rows(
     turn_attributions: Option<&[hisyocode_core::provider_switch::TurnAttribution]>,
     message_focus: Option<&TranscriptRow>,
     message_scroll: Option<gpui::ScrollHandle>,
+    approval_review_thread: Option<&str>,
     cx: &mut Context<crate::root::RootView>,
 ) -> gpui::Div {
     let theme = crate::theme::Theme::current();
@@ -537,7 +538,7 @@ pub(crate) fn render_rows(
                 append_turn_item(row, turn.index, index, item, attachments.as_deref().unwrap_or_default(),
                     theme, find_hit == Some(key), find_query, expanded, interrupted_message_index(turn) == Some(index),
                     session, &markdown, document.as_deref(), false, turn.status.is_active(),
-                    auto_resume.filter(|_| *turn_index + 1 == session.turns.len()), lang, cx)
+                    auto_resume.filter(|_| *turn_index + 1 == session.turns.len()), lang, approval_review_thread, cx)
             }
             TranscriptRow::Pending(id) => {
                 let prompt = pending.iter().find(|prompt| prompt.id == *id).expect("pending transcript row");
@@ -551,7 +552,7 @@ pub(crate) fn render_rows(
                     }).collect());
                 div().debug_selector(|| "pending-user-message".into()).child(append_turn_item(
                     div(), u32::MAX, *id, &prompt.item, &attachments, theme, false, None,
-                    expanded, false, session, &markdown, document.as_deref(), true, false, None, lang, cx,
+                    expanded, false, session, &markdown, document.as_deref(), true, false, None, lang, None, cx,
                 ))
             }
             TranscriptRow::Attachments { turn, range } => {
@@ -748,6 +749,7 @@ fn append_turn_item<E: ParentElement>(
     turn_active: bool,
     auto_resume: Option<(&AutoResume, u64)>,
     lang: hisyocode_core::ui_prefs::UiLanguage,
+    approval_review_thread: Option<&str>,
     cx: &mut Context<crate::root::RootView>,
 ) -> E {
     match item {
@@ -804,6 +806,49 @@ fn append_turn_item<E: ParentElement>(
                 pending,
             );
             body.child(selection.with_context_menu(bubble, None))
+        }
+        TurnItem::ApprovalReview(review) => {
+            use hisyocode_core::i18n::ui_label;
+            let heading = ui_label(lang, review.decision.label());
+            let open = expanded.contains(&(turn, item_index));
+            let button = |id, label, variant| crate::ui::compact_button(
+                SharedString::from(format!("{id}-{turn}-{item_index}")), ui_label(lang, label), variant, false, true, theme,
+            );
+            let toggle = move |root: &mut crate::root::RootView, _: &ClickEvent, _: &mut Window, cx: &mut Context<crate::root::RootView>| {
+                root.toggle_tool(turn, item_index);
+                cx.notify();
+            };
+            let eligible = review.can_retry() && approval_review_thread == Some(review.thread_id.as_str());
+            let detail = div().flex().flex_col().gap(crate::theme::SP_2)
+                .child(stacked_text(&review.action_text(), theme, find_query).debug_selector(|| "approval-review-action".into()))
+                .when_some(review.reason.as_deref(), |row, reason| row.child(
+                    stacked_text(reason, theme, find_query).debug_selector(|| "approval-review-reason".into())));
+            let content = if eligible && open {
+                let review = review.clone();
+                crate::ui::popover_surface(theme).flex().flex_col().gap(crate::theme::SP_2).p_3()
+                    .debug_selector(|| "approval-review-confirmation".into())
+                    .child(detail)
+                    .child(ui_label(lang, "この操作を確認したことを Codex に伝え、同じ会話で再試行を頼みます。"))
+                    .child(div().flex().gap(crate::theme::SP_2)
+                        .child(button("cancel-review", "キャンセル", crate::ui::ButtonVariant::Ghost).on_click(cx.listener(toggle)))
+                        .child(button("retry-review", "再審査を頼む", crate::ui::ButtonVariant::Primary)
+                            .debug_selector(|| "approval-review-retry".into())
+                            .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                                root.toggle_tool(turn, item_index);
+                                root.last_error = root.retry_approval_review(review.clone()).err();
+                                cx.notify();
+                            }))))
+            } else {
+                detail.when(eligible, |row| row.child(
+                    button("review-denial", "確認して再審査", crate::ui::ButtonVariant::Ghost)
+                        .debug_selector(|| "approval-review-open".into())
+                        .on_click(cx.listener(toggle))))
+            };
+            body.child(div().w_full().min_w_0().flex().flex_col().gap(crate::theme::SP_2)
+                .text_size(crate::theme::TEXT_XS).text_color(rgb(theme.fg[1]))
+                .debug_selector(|| "approval-review".into())
+                .child(div().debug_selector(|| "approval-review-result".into()).child(heading))
+                .child(content))
         }
         TurnItem::Notice { text } if text == "送信前に圧縮" => {
             if turn_active {
@@ -1808,6 +1853,7 @@ pub fn item_text(item: &TurnItem) -> Option<String> {
         } => Some(file_change_text(path, *additions, *deletions)),
         TurnItem::Plan { steps } => Some(plan_text(steps)),
         TurnItem::Error { class, message } => Some(error_text(class, message)),
+        TurnItem::ApprovalReview(review) => Some(format!("{}\n{}", review.action_text(), review.reason.as_deref().unwrap_or(""))),
         TurnItem::McpCall { server, tool } => Some(format!("{server} / {tool}")),
         TurnItem::OtherTool { name } => Some(name.clone()),
         TurnItem::Subagent { .. } | TurnItem::ProviderSubagent(_) | TurnItem::Attachment { .. }

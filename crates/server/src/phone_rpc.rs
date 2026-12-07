@@ -1616,6 +1616,11 @@ fn turn(
                 ("notice", label.into(), None)
             }
             TurnItem::Notice { text } => ("notice", text.clone(), None),
+            TurnItem::ApprovalReview(review) => (
+                "notice",
+                format!("{}\n{}", review.decision.label(), review.action_text()),
+                review.reason.clone(),
+            ),
             TurnItem::Error { message, .. } => ("error", message.clone(), None),
             TurnItem::Reasoning { text }
             | TurnItem::HookContext(hisyocode_core::session::HookContext {

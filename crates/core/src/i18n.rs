@@ -185,6 +185,18 @@ pub fn ui_label(lang: UiLanguage, ja: &'static str) -> &'static str {
         }
         "作業の変化を読み上げる" => "Announce work activity",
         "既定の承認方法" => "Default approval mode",
+        "全体の既定" => "Use global default",
+        "自動審査 · 審査中" => "Auto review · In progress",
+        "自動審査 · 許可" => "Auto review · Allowed",
+        "自動審査 · 拒否" => "Auto review · Denied",
+        "自動審査 · 時間切れ" => "Auto review · Timed out",
+        "自動審査 · 中断" => "Auto review · Aborted",
+        "確認して再審査" => "Review denied action",
+        "キャンセル" => "Cancel",
+        "再審査を頼む" => "Request another review",
+        "この操作を確認したことを Codex に伝え、同じ会話で再試行を頼みます。" =>
+            "Tell Codex you verified this action and ask it to retry in this conversation.",
+        "再審査を頼みました" => "Requested another review",
         "worktree を自動で作る" => "Create worktrees automatically",
         "Shift+Enter で送信" => "Send with Shift+Enter",
         "音声入力" => "Voice input",

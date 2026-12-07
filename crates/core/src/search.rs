@@ -640,6 +640,7 @@ fn searchable_text(item: &TurnItem) -> Option<String> {
         ),
         TurnItem::Error { message, .. } => Some(message.clone()),
         TurnItem::Notice { text } => Some(text.clone()),
+        TurnItem::ApprovalReview(review) => Some(format!("{}\n{}", review.action_text(), review.reason.as_deref().unwrap_or(""))),
         TurnItem::McpCall { server, tool } => Some(format!("{server} {tool}")),
         TurnItem::OtherTool { name } => Some(name.clone()),
         TurnItem::Subagent { child } => Some(child.0.clone()),

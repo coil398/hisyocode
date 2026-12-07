@@ -508,6 +508,13 @@ pub enum AgentEvent {
         stream: DeltaStream,
         text: String,
     },
+    ApprovalReview {
+        turn_id: String,
+        review: crate::session::ApprovalReview,
+    },
+    GuardianWarning {
+        message: String,
+    },
     Approval {
         request: ApprovalRequest,
     },
@@ -706,6 +713,9 @@ pub trait Live: Send + Sync {
             return Err(AgentError::Unsupported { op: "turn options".into() });
         }
         self.send_prompt(parts)
+    }
+    fn retry_approval_review(&self, _review: &crate::session::ApprovalReview) -> Result<(), AgentError> {
+        Err(AgentError::Unsupported { op: "retry approval review".into() })
     }
     fn set_goal(&self, _objective: &str) -> Result<(), AgentError> {
         Err(AgentError::Unsupported { op: "goal".into() })

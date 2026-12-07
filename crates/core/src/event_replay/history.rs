@@ -688,7 +688,7 @@ fn child_preview(turn: &Turn) -> Option<TurnItem> {
         !matches!(
             item,
             TurnItem::OutputImages { .. } | TurnItem::Attachment { .. } | TurnItem::ProviderSubagent(_) | TurnItem::Subagent { .. }
-                | TurnItem::Hook(_) | TurnItem::HookContext(_)
+                | TurnItem::Hook(_) | TurnItem::HookContext(_) | TurnItem::ApprovalReview(_)
         )
     })?;
     let text = match item {

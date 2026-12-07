@@ -62,6 +62,13 @@ pub trait AgentClient: Send + Sync {
     fn send_prompt_with_options(
         &self, thread_id: &ThreadId, parts: &[PromptPart], options: &hisyocode_core::agent::TurnOptions,
     ) -> Result<(), String>;
+    fn retry_approval_review(
+        &self, thread: &ThreadId, review: &hisyocode_core::session::ApprovalReview,
+    ) -> Result<(), String> {
+        self.supervisor_handle().ok_or("この PC の Codex スレッドを選んでください")?
+            .retry_approval_review(thread, review).map_err(|error| error.to_string())
+    }
+
     fn set_goal(&self, thread_id: &ThreadId, objective: &str) -> Result<(), String>;
     fn pause_goal(&self, thread_id: &ThreadId) -> Result<(), String>;
     fn resume_goal(&self, thread_id: &ThreadId) -> Result<(), String>;

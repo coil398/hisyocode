@@ -257,6 +257,25 @@ impl Live for CodexLive {
         self.start_turn_parts(parts, options)
     }
 
+    fn retry_approval_review(&self, review: &crate::session::ApprovalReview) -> Result<(), AgentError> {
+        let thread_id = self.thread_id()?;
+        let event = review.denied_event.as_ref().filter(|_| review.can_retry() && review.thread_id == thread_id)
+            .ok_or_else(|| AgentError::Rejected { message: "この操作の審査を頼めませんでした".into() })?;
+        let _scope = crate::dlog::slow("codex.guardian.retry");
+        self.rpc.request_until_closed("thread/approveGuardianDeniedAction",
+            json!({ "threadId": thread_id, "event": event })).map_err(map_rpc)?;
+
+        let request = format!(
+            "自動審査で拒否された次の一件を確認しました。この操作だけ再試行してください。対象や内容が変わる場合は実行前に確認してください。\n{}",
+            review.action_text(),
+        );
+        let active = lock(&self.state).current_turn.is_some();
+        let result = if active { self.steer(&request) } else { self.start_turn(&request) };
+        result.map_err(|error| AgentError::Rejected {
+            message: format!("操作の確認は伝えましたが、再試行を頼めませんでした（{error}）"),
+        })
+    }
+
     fn set_goal(&self, objective: &str) -> Result<(), AgentError> {
         let objective = objective.trim();
         if objective.is_empty() {
@@ -724,7 +743,7 @@ fn initialize_params() -> Value {
             "name": CLIENT_NAME,
             "version": env!("CARGO_PKG_VERSION"),
         },
-        "capabilities": {}
+        "capabilities": { "experimentalApi": true }
     })
 }
 
@@ -1084,6 +1103,10 @@ fn map_notification(method: &str, params: &Value) -> Mapped {
         }
         "turn/completed" => map_turn_completed(params),
         "hook/started" | "hook/completed" => map_hook(method, params),
+        "item/autoApprovalReview/started" | "item/autoApprovalReview/completed" => map_approval_review(params),
+        "guardianWarning" => params.get("message").and_then(Value::as_str).map_or(Mapped::Ignore, |message| {
+            Mapped::Event(AgentEvent::GuardianWarning { message: bound(message, ITEM_TEXT_MAX_BYTES) })
+        }),
         "item/started" => map_item(params, ItemPhase::Started),
         "item/completed" => map_item(params, ItemPhase::Completed),
         "item/agentMessage/delta" => map_delta(params, DeltaStream::Message),
@@ -1141,7 +1164,7 @@ fn map_notification(method: &str, params: &Value) -> Mapped {
                 fatal: !will_retry,
             })
         }
-        "warning" | "configWarning" | "deprecationNotice" | "guardianWarning" => {
+        "warning" | "configWarning" | "deprecationNotice" => {
             let message = params
                 .get("message")
                 .and_then(Value::as_str)
@@ -1162,6 +1185,112 @@ fn map_notification(method: &str, params: &Value) -> Mapped {
         }
         _ => Mapped::Ignore,
     }
+}
+
+fn map_approval_review(params: &Value) -> Mapped {
+    use crate::session::{ApprovalReview, ApprovalReviewDecision};
+
+    let parse = || {
+        let turn_id = params["turnId"].as_str()?.to_owned();
+        let thread_id = params["threadId"].as_str()?.to_owned();
+        let id = params["reviewId"].as_str()?.to_owned();
+        let action = params.get("action")?.as_object()?;
+        let action = Value::Object(action.clone());
+        let review = params.get("review")?;
+        let decision = serde_json::from_value(review["status"].clone()).ok()?;
+        let reason = review["rationale"].as_str().map(|reason| bound(reason, ITEM_TEXT_MAX_BYTES));
+        let risk_level = review["riskLevel"].as_str().map(str::to_owned);
+        let denied_event = (decision == ApprovalReviewDecision::Denied)
+            .then(|| {
+                Some(json!({
+                    "id": id, "turn_id": turn_id, "target_item_id": params["targetItemId"],
+                    "started_at_ms": params["startedAtMs"].as_i64()?,
+                    "completed_at_ms": params["completedAtMs"], "status": "denied",
+                    "rationale": reason, "risk_level": risk_level,
+                    "user_authorization": review["userAuthorization"], "decision_source": params["decisionSource"],
+                    "action": guardian_protocol_action(action.clone())?,
+                }))
+            })
+            .flatten();
+        Some(AgentEvent::ApprovalReview {
+            turn_id, review: ApprovalReview { id, thread_id, decision, reason, risk_level, action, denied_event },
+        })
+    };
+    parse().map_or(Mapped::Ignore, Mapped::Event)
+}
+
+// The approval RPC takes GuardianAssessmentEvent from codex-protocol, whose
+// discriminants and fields differ from the v2 notification.
+fn guardian_protocol_action(mut action: Value) -> Option<Value> {
+    let fields = action.as_object_mut()?;
+    let kind = match fields.get("type")?.as_str()? {
+        "command" => "command",
+        "execve" => "execve",
+        "writeStdin" => "write_stdin",
+        "applyPatch" => "apply_patch",
+        "networkAccess" => "network_access",
+        "mcpToolCall" => "mcp_tool_call",
+        "requestPermissions" => "request_permissions",
+        _ => return None,
+    };
+    fields.insert("type".into(), json!(kind));
+    for (wire, protocol) in [
+        ("approvalId", "approval_id"), ("processId", "process_id"),
+        ("toolName", "tool_name"), ("connectorId", "connector_id"),
+        ("connectorName", "connector_name"), ("toolTitle", "tool_title"),
+    ] {
+        if let Some(value) = fields.remove(wire) {
+            fields.insert(protocol.into(), value);
+        }
+    }
+    if fields.get("source").and_then(Value::as_str) == Some("unifiedExec") {
+        fields.insert("source".into(), json!("unified_exec"));
+    }
+    if let Some(protocol) = fields.get_mut("protocol") {
+        match protocol.as_str() {
+            Some("socks5Tcp") => *protocol = json!("socks5_tcp"),
+            Some("socks5Udp") => *protocol = json!("socks5_udp"),
+            _ => {}
+        }
+    }
+    if kind == "write_stdin" {
+        let cwd = fields.get_mut("cwd")?;
+        let path = cwd.as_str()?;
+        let uri = if path.starts_with("file:") {
+            url::Url::parse(path).ok()?
+        } else if path.starts_with('/') {
+            let mut uri = url::Url::parse("file:///").ok()?;
+            {
+                let mut segments = uri.path_segments_mut().ok()?;
+                segments.clear();
+                for segment in path.strip_prefix('/')?.split('/') {
+                    segments.push(segment);
+                }
+            }
+            uri
+        } else {
+            url::Url::from_file_path(path).ok()?
+        };
+        *cwd = json!(uri.as_str());
+    }
+    if kind == "request_permissions" {
+        let permissions = fields.get_mut("permissions")?.as_object_mut()?;
+        if let Some(mut filesystem) = permissions.remove("fileSystem") {
+            if let Some(fs) = filesystem.as_object_mut() {
+                if fs.get("entries").is_some_and(Value::is_array) {
+                    fs.remove("read");
+                    fs.remove("write");
+                } else {
+                    fs.remove("entries");
+                }
+                if let Some(depth) = fs.remove("globScanMaxDepth").filter(|depth| !depth.is_null()) {
+                    fs.insert("glob_scan_max_depth".into(), depth);
+                }
+            }
+            permissions.insert("file_system".into(), filesystem);
+        }
+    }
+    Some(action)
 }
 
 fn map_turn_completed(params: &Value) -> Mapped {
@@ -1923,6 +2052,18 @@ mod tests {
     }
 
     #[test]
+    fn auto_review_write_stdin_converts_posix_cwd_independent_of_host_os() {
+        for (path, expected) in [
+            ("/home/user/repo", "file:///home/user/repo"),
+            ("/home/user/my project", "file:///home/user/my%20project"),
+            ("/home/user/100% done/repo", "file:///home/user/100%25%20done/repo"),
+        ] {
+            let action = guardian_protocol_action(json!({"type":"writeStdin","cwd":path,"stdin":"x"})).unwrap();
+            assert_eq!(action["cwd"], expected);
+        }
+    }
+
+    #[test]
     fn notification_thread_filter_keeps_parent_and_unscoped_events() {
         assert!(should_process_notification(
             "turn/started",
@@ -2258,7 +2399,7 @@ with open(sys.argv[1], "w") as log:
         let params = initialize_params();
         assert_eq!(params["clientInfo"]["name"], "hisyocode");
         assert_eq!(params["clientInfo"]["version"], env!("CARGO_PKG_VERSION"));
-        assert_eq!(params["capabilities"], json!({}));
+        assert_eq!(params["capabilities"], json!({"experimentalApi": true}));
 
         let start = sample_start("/tmp/example");
         let (method, body) = thread_open_params(&start, "/tmp/example");
@@ -2718,6 +2859,111 @@ with open(sys.argv[1], "w") as log:
         assert_eq!(qs[0].id, "q1");
         assert_eq!(qs[0].question, "Ship the recap?");
         assert_eq!(qs[0].options[0].label, "yes");
+    }
+
+    fn auto_review_notification(review_id: &str, status: &str, action: Value) -> AgentEvent {
+        ev(if status == "inProgress" { "item/autoApprovalReview/started" }
+            else { "item/autoApprovalReview/completed" }, json!({
+            "threadId": "thread-1", "turnId": "turn-1", "reviewId": review_id,
+            "targetItemId": "item-1", "startedAtMs": 100, "completedAtMs": 200, "decisionSource": "agent",
+            "action": action,
+            "review": { "status": status, "riskLevel": "high", "rationale": "outside the workspace",
+                "userAuthorization": "low" },
+        }))
+    }
+
+    #[test]
+    fn auto_review_notifications_survive_full_and_windowed_replay() {
+        use crate::event_replay::{self, History, MetaHint};
+        use crate::session::{ApprovalReviewDecision, TurnItem};
+        use super::super::{ThreadEvent, ThreadId};
+
+        let home = tempfile::tempdir().unwrap();
+        let id = ThreadId("local-1".into());
+        let action = json!({"type":"command","source":"unifiedExec","command":"printf review","cwd":"/tmp"});
+        let network = json!({"type":"networkAccess","host":"example.test","target":"https://example.test",
+            "port":443,"protocol":"https"});
+        let events = [
+            AgentEvent::Started { native_session_id: "thread-1".into(), model: "gpt-test".into() },
+            AgentEvent::TurnStarted { turn_id: "turn-1".into() },
+            auto_review_notification("r1", "inProgress", action.clone()),
+            auto_review_notification("r2", "approved", network.clone()),
+            auto_review_notification("r1", "denied", action.clone()),
+            ev("guardianWarning", json!({"threadId": "thread-1", "message": "guardian warning"})),
+            AgentEvent::TurnCompleted { turn_id: "turn-1".into(), outcome: TurnOutcome::Completed },
+            AgentEvent::TurnStarted { turn_id: "turn-2".into() },
+            auto_review_notification("r1", "inProgress", action.clone()),
+        ];
+        for (index, event) in events.into_iter().enumerate() {
+            event_replay::persist(home.path(), &ThreadEvent {
+                thread_id: id.clone(), seq: index as u64 + 1, at_ms: index as u64, event,
+            }, Some(&MetaHint { agent: "codex".into(), ..Default::default() })).unwrap();
+        }
+        let full = event_replay::replay(home.path(), &id.0).unwrap();
+        let [TurnItem::ApprovalReview(denied), TurnItem::ApprovalReview(approved), TurnItem::Notice { text }] =
+            full.turns[0].items.as_slice() else { panic!("{:?}", full.turns[0].items) };
+        assert_eq!(denied.decision, ApprovalReviewDecision::Denied);
+        assert_eq!(denied.reason.as_deref(), Some("outside the workspace"));
+        assert_eq!(denied.risk_level.as_deref(), Some("high"));
+        assert_eq!(denied.action, action);
+        assert_eq!(denied.denied_event.as_ref().unwrap()["action"]["source"], "unified_exec");
+        assert_eq!(approved.decision, ApprovalReviewDecision::Approved);
+        assert_eq!(approved.reason.as_deref(), Some("outside the workspace"));
+        assert_eq!(approved.action, network);
+        assert!(!approved.can_retry());
+        assert_eq!(text, "guardian warning");
+        let mut history = History::new(home.path(), &id.0);
+        history.refresh().unwrap();
+        history.set_window(0..1).unwrap();
+        assert_eq!(history.snapshot(None).0.turns[0].items, full.turns[0].items);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn auto_review_retry_confirms_only_the_denied_action_then_starts_a_turn() {
+        use crate::session::ApprovalReviewDecision;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wire.jsonl");
+        let mut spec = launch_mock();
+        spec.env.push(("MOCK_LOG".into(), path.to_string_lossy().into()));
+        spec.env.push(("MOCK_REVIEW_ONLY".into(), "1".into()));
+        let rpc = Arc::new(RpcClient::spawn(&spec, WireStyle::Lite).unwrap());
+        handshake(&rpc).unwrap();
+        let (events, _rx) = mpsc::channel();
+        let live = CodexLive {
+            rpc,
+            state: Arc::new(Mutex::new(LiveState {
+                native_id: Some("thread-1".into()), current_turn: None, pending: HashMap::new(),
+                decisions: HashMap::new(), unknown: AtomicU64::new(0), stopped: false,
+                permission_mode: Some(PermissionMode::AutoReview), base_permission: PermissionMode::AutoReview,
+                plan_mode: false, file_changes: HashMap::new(),
+            })),
+            current_model: Mutex::new("gpt-test".into()), tier_catalog: TierCatalog::default(),
+            effort: None, location: Location::Native, events,
+        };
+        let AgentEvent::ApprovalReview { review, .. } = auto_review_notification("r1", "denied",
+            json!({"type":"command","source":"unifiedExec","command":"printf review","cwd":"/tmp"}))
+        else { panic!() };
+        let mut invalid = review.clone();
+        invalid.thread_id = "another-thread".into();
+        assert!(live.retry_approval_review(&invalid).is_err());
+        invalid.thread_id = review.thread_id.clone();
+        invalid.decision = ApprovalReviewDecision::Approved;
+        assert!(live.retry_approval_review(&invalid).is_err());
+        assert!(!path.exists());
+        live.retry_approval_review(&review).unwrap();
+        let raw = std::fs::read_to_string(path).unwrap();
+        let wire = raw.lines().map(|line| serde_json::from_str(line).unwrap()).collect::<Vec<Value>>();
+        assert_eq!(wire.len(), 2);
+        assert_eq!(wire[0]["method"], "thread/approveGuardianDeniedAction");
+        assert_eq!(wire[0]["params"]["threadId"], "thread-1");
+        assert_eq!(wire[0]["params"]["event"]["id"], "r1");
+        assert_eq!(wire[0]["params"]["event"]["action"],
+            json!({"type":"command","source":"unified_exec","command":"printf review","cwd":"/tmp"}));
+        assert_eq!(wire[1]["method"], "turn/start");
+        assert_eq!(wire[1]["params"]["approvalsReviewer"], "auto_review");
+        assert!(wire[1]["params"]["input"][0]["text"].as_str().unwrap().contains("printf review"));
+        live.stop().unwrap();
     }
 
     #[test]

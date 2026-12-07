@@ -19,6 +19,7 @@ pub(super) enum Change {
         prefix: Option<Box<[usize]>>,
     },
     Delta(usize),
+    ApprovalReview(usize),
     Push,
     PrependAttachment(usize),
     Subagent(usize),
@@ -144,6 +145,15 @@ fn apply_change(
                 (order, event.at_ms),
             );
             record_work_item_id(turn, *slot, event.seq, *part);
+        }
+        Change::ApprovalReview(slot) => {
+            let AgentEvent::ApprovalReview { review, .. } = &event.event else {
+                return Err(unexpected_record());
+            };
+            if *slot > turn.items.len() {
+                return Err(unexpected_record());
+            }
+            apply_approval_review(turn, *slot, review);
         }
         Change::Delta(slot) => {
             if *slot > turn.items.len() {

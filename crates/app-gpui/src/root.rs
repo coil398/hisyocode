@@ -4681,6 +4681,7 @@ impl RootView {
         self.composer.effort = effort.map(composer_controls::parse_reasoning_effort);
         self.composer.service_tier = speed;
         self.composer.permission = permission;
+        self.new_thread.permission_overridden = true;
         if let Some(workspace) = workspace.filter(|workspace| {
             workspace.location == location && workspace.remote == remote
         }) {
@@ -6524,7 +6525,7 @@ impl RootView {
         Self::local_settings_path(path, &self.composer_location())
     }
 
-    fn local_settings_path(path: &std::path::Path, location: &Location) -> Option<std::path::PathBuf> {
+    pub(super) fn local_settings_path(path: &std::path::Path, location: &Location) -> Option<std::path::PathBuf> {
         if cfg!(windows) {
             if let Location::Wsl { distro } = location {
                 let raw = path.to_string_lossy();
@@ -7761,6 +7762,47 @@ impl RootView {
         })
     }
 
+    fn approval_review_thread(&self) -> Option<&str> {
+        if self.remote_selected.is_some() || self.pending_provider_switch().is_some() {
+            return None;
+        }
+        let session = self.active_switch_session(self.list.selected_session()?);
+        (session.agent == hisyocode_core::session::AgentKind::Codex).then(|| {
+            self.live.thread_info(&session.id.0).and_then(|info| info.native_session_id.as_deref())
+                .unwrap_or(&session.id.0)
+        })
+    }
+
+    pub(super) fn retry_approval_review(
+        &mut self, review: hisyocode_core::session::ApprovalReview,
+    ) -> Result<(), String> {
+        if !review.can_retry() || self.approval_review_thread() != Some(review.thread_id.as_str()) {
+            return Err("この操作の再審査を頼めませんでした".into());
+        }
+        let session = self.list.selected_session().ok_or("スレッドを選んでください")?;
+        let running = self.local_thread_state(Some(session))
+            .filter(|(_, status)| !status.is_exited()).map(|(thread, _)| thread);
+        let session = self.active_switch_session(session);
+        let permission = self.session_permission(session);
+        let session = session_list::session_metadata(session);
+        let home = self.refresh_home();
+        let options = self.composer_turn_options();
+        let client = self.live.client();
+        self.serial_command("approval.retryReview", move || {
+            let thread = match running {
+                Some(thread) => thread,
+                None => LivePanel::resume_session_in(client.as_ref(), &home, &session, &options, permission)?,
+            };
+            client.retry_approval_review(&thread, &review)
+                .map_err(|error| format!("再審査を頼めませんでした（{error}）"))
+        }, |root, result| {
+            result?;
+            root.fill.note(hisyocode_core::i18n::ui_label(root.fill.prefs.language, "再審査を頼みました"));
+            if !root.desktop_services { root.live.refresh(); }
+            Ok(())
+        })
+    }
+
     fn goal_thread(&self) -> Option<&ThreadInfo> {
         self.displayed_key()?;
         let thread = self.composer_command_thread()?;
@@ -7948,10 +7990,14 @@ impl RootView {
 
     fn reset_project_settings(&mut self) -> Result<(), String> {
         let home = hisyocode_core::sys::home_dir();
-        let cwd = self.active_cwd();
+        let cwd = self.settings_project_path().or_else(|| self.active_cwd());
         self.save_state_file("preferences.project.reset", move || {
             hisyocode_core::settings_catalog::update(|| {
                 hisyocode_core::settings_layers::reset_layer(&home, cwd.as_deref(), hisyocode_core::settings_layers::Layer::Project)
+                    .and_then(|()| match cwd.as_deref() {
+                        Some(cwd) => hisyocode_core::project_meta::set_default_permission(&home, cwd, None).map(|_| ()),
+                        None => Ok(()),
+                    })
             })
         })
     }
@@ -8639,6 +8685,19 @@ impl RootView {
         true
     }
 
+    pub(crate) fn set_project_default_permission(
+        &mut self, mode: Option<hisyocode_core::session::PermissionMode>,
+    ) -> Result<(), String> {
+        let cwd = self.settings_project_path().ok_or("フォルダを選んでください")?;
+        let home = self.term_base.clone().unwrap_or_else(|| self.refresh_home());
+        self.serial_command("preferences.project.default_permission", move || {
+            hisyocode_core::settings_catalog::update(|| hisyocode_core::project_meta::set_default_permission(&home, &cwd, mode))
+        }, |root, result| {
+            root.refresh.update_project(result?);
+            Ok(())
+        })
+    }
+
     fn set_project_name(&mut self) -> Result<(), String> {
         let cwd = self.require_cwd()?;
         let name = self.palette_query();
@@ -9134,7 +9193,7 @@ impl RootView {
             &self.expanded_tools, &self.expanded_reasoning, &self.markdown_cache, pending, self.visible_live_durations(),
             self.transcript_plan(session), Some((&self.transcript_entrances, self.detail_list_key.is_some())), find_scroll, auto_resume, self.provider_switch_transcript().map(|(_, attributions)| attributions),
             self.message_jump.as_ref().filter(|jump| jump.thread == key).map(|jump| &jump.target),
-            message_scroll, cx,
+            message_scroll, self.approval_review_thread(), cx,
         );
         if self.detail_list_key.is_some() {
             return content.into_any_element();
@@ -9203,6 +9262,10 @@ impl RootView {
                                     cache.row_versions(&thread_key, key),
                                 )
                                     .hash(&mut hasher);
+                            }
+                            TurnItem::ApprovalReview(review) => {
+                                (review.id.as_str(), review.decision, review.reason.as_deref(), review.can_retry(),
+                                    self.approval_review_thread() == Some(review.thread_id.as_str())).hash(&mut hasher);
                             }
                             TurnItem::Error { class, message } => {
                                 (1u8, message.len()).hash(&mut hasher);
@@ -18033,6 +18096,160 @@ mod tests {
             let replies = collect_input_answer(&mut saved, &questions, vec![value.into()]).unwrap().unwrap();
             assert_eq!(replies, [("a".into(), vec!["one".into()]), ("b".into(), vec![value.into()])].into());
         }
+    }
+
+    struct ReviewAdapter(Arc<std::sync::Mutex<Vec<String>>>);
+    struct ReviewLive(Arc<std::sync::Mutex<Vec<String>>>, std::sync::mpsc::Sender<hisyocode_core::agent::AgentEvent>);
+
+    impl hisyocode_core::agent::Adapter for ReviewAdapter {
+        fn id(&self) -> ProviderId { ProviderId("codex".into()) }
+        fn capabilities(&self) -> hisyocode_core::agent::Capabilities { hisyocode_core::agent::Capabilities::all() }
+        fn probe(&self) -> hisyocode_core::agent::Availability {
+            hisyocode_core::agent::Availability::Ready { version: "test".into() }
+        }
+        fn start(
+            &self, params: StartParams, events: std::sync::mpsc::Sender<hisyocode_core::agent::AgentEvent>,
+        ) -> Result<Box<dyn hisyocode_core::agent::Live>, hisyocode_core::agent::AgentError> {
+            let _ = events.send(hisyocode_core::agent::AgentEvent::Started {
+                native_session_id: "native-review".into(), model: "test".into(),
+            });
+            self.0.lock().unwrap().push(format!("start:{:?}", params.permission_mode));
+            Ok(Box::new(ReviewLive(self.0.clone(), events)))
+        }
+    }
+
+    impl hisyocode_core::agent::Live for ReviewLive {
+        fn native_session_id(&self) -> Option<String> { Some("native-review".into()) }
+        fn send(&self, _: &str) -> Result<(), hisyocode_core::agent::AgentError> { Ok(()) }
+        fn steer(&self, _: &str) -> Result<(), hisyocode_core::agent::AgentError> { Ok(()) }
+        fn interrupt(&self) -> Result<(), hisyocode_core::agent::AgentError> { Ok(()) }
+        fn respond(&self, _: &str, _: ApprovalDecision) -> Result<(), hisyocode_core::agent::AgentError> { Ok(()) }
+        fn stop(&self) -> Result<(), hisyocode_core::agent::AgentError> {
+            let _ = self.1.send(hisyocode_core::agent::AgentEvent::Exited { code: Some(0) });
+            Ok(())
+        }
+        fn retry_approval_review(
+            &self, review: &hisyocode_core::session::ApprovalReview,
+        ) -> Result<(), hisyocode_core::agent::AgentError> {
+            self.0.lock().unwrap().push(review.id.clone());
+            Ok(())
+        }
+    }
+
+    #[gpui::test]
+    fn auto_review_transcript_requires_a_separate_confirmation_click(cx: &mut gpui::TestAppContext) {
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let agent = Box::new(crate::live::LocalAgent::new(vec![Arc::new(ReviewAdapter(calls.clone()))]));
+        let (view, cx) = cx.add_window_view(move |_, _| {
+            let mut live = LivePanel::new(agent);
+            live.cwd = "/tmp".into();
+            let id = live.start().unwrap();
+            let mut row = session(&id.0, "自動審査", TurnStatus::Completed);
+            let review = serde_json::from_value(serde_json::json!({
+                "id": "denial-only", "thread_id": "native-review", "decision": "denied",
+                "reason": "The operation wrote outside the workspace.", "risk_level": "high",
+                "action": {"type":"command","source":"shell","command":"printf test","cwd":"/tmp"},
+                "denied_event": {"id": "denial-only"},
+            })).unwrap();
+            row.turns[0].items.push(TurnItem::ApprovalReview(review));
+            let mut second_review = match row.turns[0].items.last().unwrap() {
+                TurnItem::ApprovalReview(review) => review.clone(),
+                _ => unreachable!(),
+            };
+            second_review.id = "denial-later-turn".into();
+            let mut later_turn = row.turns[0].clone();
+            later_turn.index = 1;
+            later_turn.items = vec![TurnItem::ApprovalReview(second_review)];
+            row.turns.push(later_turn);
+            let mut root = RootView::with_sessions(vec![row]);
+            root.live = live;
+            root.list.select(0);
+            root
+        });
+        let draw = |cx: &mut gpui::VisualTestContext| cx.update(crate::ui_diagnostics::draw_for_bounds);
+        let click = |cx: &mut gpui::VisualTestContext, selector: &'static str| {
+            let bounds = cx.debug_bounds(selector).unwrap_or_else(|| panic!("missing {selector}"));
+            cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+            draw(cx);
+        };
+        cx.simulate_resize(size(px(1250.), px(850.)));
+        draw(cx);
+        assert!(cx.debug_bounds("approval-review-result").is_some());
+        assert!(cx.debug_bounds("approval-review-action").is_some());
+        assert!(cx.debug_bounds("approval-review-reason").is_some());
+        assert!(cx.debug_bounds("approval-review-retry").is_none());
+        click(cx, "approval-review-open");
+        assert!(cx.debug_bounds("approval-review-confirmation").is_some());
+        assert_eq!(*calls.lock().unwrap(), ["start:Supervised"]);
+        click(cx, "approval-review-retry");
+        assert_eq!(*calls.lock().unwrap(), ["start:Supervised", "denial-later-turn"]);
+        view.read_with(cx, |root, _| assert!(root.expanded_tools.is_empty()));
+    }
+
+    #[gpui::test]
+    fn auto_review_project_setting_applies_to_a_new_thread(cx: &mut gpui::TestAppContext) {
+        use hisyocode_core::{project_meta, session::PermissionMode};
+        let home = tempfile::tempdir().unwrap();
+        let project = home.path().join("project");
+        let other = home.path().join("other");
+        std::fs::create_dir(&project).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        let test_home = home.path().to_owned();
+        let initial_project = project.clone();
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let agent = Box::new(crate::live::LocalAgent::new(vec![Arc::new(ReviewAdapter(calls.clone()))]));
+        let (view, cx) = cx.add_window_view(move |_, _| {
+            let mut root = RootView::with_sessions(Vec::new());
+            root.term_base = Some(test_home);
+            root.live = LivePanel::new(agent);
+            root.live.refresh();
+            root.open_new_thread().unwrap();
+            root.set_fresh_folder(initial_project.display().to_string());
+            root.dispatch("settings.open").unwrap();
+            root.settings.select_page(crate::settings::Page::Project);
+            root
+        });
+        cx.simulate_resize(size(px(1400.), px(1000.)));
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        let choice = cx.debug_bounds("settings-project-permission-自動審査").unwrap();
+        cx.simulate_click(choice.center(), gpui::Modifiers::default());
+        assert_eq!(project_meta::get(&project_meta::load(home.path()), &project)
+            .unwrap().default_permission, Some(PermissionMode::AutoReview));
+        view.update(cx, |root, _| {
+            root.close_settings();
+            root.set_fresh_folder(other.display().to_string());
+            assert_eq!(root.current_permission(), PermissionMode::Supervised);
+            root.set_fresh_folder(project.display().to_string());
+            assert_eq!(root.current_permission(), PermissionMode::AutoReview);
+            root.set_composer_permission(PermissionMode::AutoEdits);
+            assert_eq!(root.current_permission(), PermissionMode::AutoEdits);
+            root.close_new_thread();
+            root.open_new_thread().unwrap();
+            root.set_fresh_folder(project.display().to_string());
+            assert_eq!(root.current_permission(), PermissionMode::AutoReview);
+            root.composer.set_draft("確認");
+            root.dispatch("composer.send").unwrap();
+        });
+        assert_eq!(*calls.lock().unwrap(), ["start:AutoReview"]);
+    }
+
+    #[test]
+    fn quoted_thread_keeps_source_permission_over_project_default() {
+        use hisyocode_core::{project_meta, session::PermissionMode};
+        let home = tempfile::tempdir().unwrap();
+        let project = home.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        project_meta::set_default_permission(home.path(), &project, Some(PermissionMode::AutoReview)).unwrap();
+        let mut source = session("source", "元", TurnStatus::Completed);
+        source.cwd = Some(project.clone());
+        let key = ThreadKey::of(&source);
+        let mut root = RootView::with_sessions(vec![source]);
+        root.term_base = Some(home.path().to_owned());
+        root.turn_options.entry(key).or_default().permission_mode = Some(PermissionMode::AutoEdits);
+        root.list.select(0);
+        root.open_new_thread_from_message("引用").unwrap();
+        assert!(root.new_thread.permission_overridden);
+        assert_eq!(root.current_permission(), PermissionMode::AutoEdits);
     }
 
     type RecordedAnswers = Arc<std::sync::Mutex<Vec<(String, BTreeMap<String, Vec<String>>)>>>;

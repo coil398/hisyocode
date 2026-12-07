@@ -589,6 +589,12 @@ impl Supervisor {
         }
     }
 
+    pub fn retry_approval_review(
+        &self, thread_id: &ThreadId, review: &crate::session::ApprovalReview,
+    ) -> Result<(), AgentError> {
+        self.running(thread_id)?.retry_approval_review(review)
+    }
+
     pub fn set_goal(&self, thread_id: &ThreadId, objective: &str) -> Result<(), AgentError> {
         self.running(thread_id)?.set_goal(objective)
     }

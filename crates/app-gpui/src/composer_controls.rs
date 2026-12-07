@@ -55,6 +55,7 @@ pub(super) struct FreshThread {
     previous_composer: Option<Composer>,
     empty_initialized: bool,
     pub(super) waiting_default_permission: bool,
+    pub(super) permission_overridden: bool,
     pub(super) worktree: Option<bool>,
     pub(super) worktree_base: Option<String>,
     pub(super) worktree_branch: Option<String>,
@@ -1106,7 +1107,10 @@ impl RootView {
     }
 
     pub fn current_permission(&self) -> PermissionMode {
-        if self.new_composer() || self.displayed_key().is_none() {
+        if self.new_composer() {
+            return self.project_permission().unwrap_or_else(|| self.composer.permission.clone());
+        }
+        if self.displayed_key().is_none() {
             return self.composer.permission.clone();
         }
         if self.remote_selected.is_none() {
@@ -1138,6 +1142,7 @@ impl RootView {
         if self.new_composer() {
             self.remember_permission(self.fresh_permission_provider(), &mode);
             self.composer.permission = mode;
+            self.new_thread.permission_overridden = true;
             self.new_thread.waiting_default_permission = false;
             self.remember_fresh_choice();
             return;
@@ -1173,6 +1178,17 @@ impl RootView {
                 let _ = self.thread_failed(owner, error);
             }
         }
+    }
+
+    fn project_permission(&self) -> Option<PermissionMode> {
+        if self.new_thread.permission_overridden || self.new_thread.remote.is_some()
+            || self.new_thread.cwd.trim().is_empty()
+        {
+            return None;
+        }
+        let path = Self::local_settings_path(std::path::Path::new(&self.new_thread.cwd), &self.composer_location())?;
+        hisyocode_core::project_meta::get(&self.frame_data().projects, &path)?
+            .default_permission.clone().filter(|mode| self.composer_permissions().contains(mode))
     }
 
     fn fresh_permission_provider(&self) -> Option<ProviderId> {
@@ -1631,7 +1647,8 @@ impl RootView {
                 let model_id = row.model.id;
                 let recent = self.scoped_model(&row.provider, &model_id);
                 if self.new_composer() {
-                    if self.new_thread.provider.as_ref() != Some(&row.provider) {
+                    if self.composer_provider().as_ref() != Some(&row.provider) {
+                        self.new_thread.permission_overridden = false;
                         if let Some(provider) = self.new_thread.provider.as_ref() {
                             self.new_thread.provider_accounts.insert(
                                 provider.0.clone(),
@@ -2266,6 +2283,7 @@ impl RootView {
     pub(crate) fn set_fresh_folder(&mut self, folder: String) {
         let previous = self.composer_provider();
         if self.new_thread.cwd != folder {
+            self.new_thread.permission_overridden = false;
             self.new_thread.workspace = self.new_thread.workspace.filter(|&id| {
                 self.workspaces.get(id).is_some_and(|workspace| {
                     workspace.folders().any(|path| same_folder(path, &folder, &workspace.location))
@@ -2363,6 +2381,7 @@ impl RootView {
             let provider = ProviderId(preset.provider.clone());
             self.new_thread.account_profile = self.new_thread.provider_accounts.get(provider.as_str()).cloned().flatten();
             self.new_thread.provider = Some(provider);
+            self.new_thread.permission_overridden = false;
         }
         self.composer.set_model((!preset.model.is_empty()).then(|| preset.model.clone()));
         self.composer.effort = (!preset.effort.is_empty()).then(|| parse_reasoning_effort(preset.effort.clone()));
@@ -2381,6 +2400,7 @@ impl RootView {
             _ => None,
         };
         if let Some(mode) = permission.filter(|mode| self.composer_permissions().contains(mode)) {
+            self.new_thread.permission_overridden = true;
             self.composer.permission = mode;
         }
         if !preset.instructions.is_empty() {
@@ -2448,6 +2468,7 @@ impl RootView {
             } else {
                 model_catalog::request_refresh(false);
             }
+            self.new_thread.permission_overridden = false;
         }
     }
 
@@ -2488,10 +2509,11 @@ impl RootView {
         let provider = self
             .composer_provider()
             .ok_or("選べるプロバイダーがありません")?;
+        let selected_permission = self.current_permission();
         let permission = self
             .composer_permissions()
             .into_iter()
-            .find(|mode| *mode == self.composer.permission)
+            .find(|mode| *mode == selected_permission)
             .unwrap_or(PermissionMode::Supervised);
         let speed = self.fresh_speed();
         let mut model = self.composer.model.clone()

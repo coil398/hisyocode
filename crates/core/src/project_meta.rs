@@ -16,6 +16,8 @@ pub struct ProjectMeta {
     pub pin: bool,
     #[serde(default)]
     pub archived: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_permission: Option<crate::session::PermissionMode>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,6 +65,7 @@ fn upsert<'a>(store: &'a mut Store, project: &Path) -> &'a mut ProjectMeta {
         icon: None,
         pin: false,
         archived: false,
+        default_permission: None,
     });
     store.projects.last_mut().unwrap()
 }
@@ -110,6 +113,19 @@ pub fn set_archived(home: &Path, project: &Path, archived: bool) -> Result<Proje
     Ok(out)
 }
 
+pub fn set_default_permission(
+    home: &Path,
+    project: &Path,
+    mode: Option<crate::session::PermissionMode>,
+) -> Result<ProjectMeta, String> {
+    let mut store = load(home);
+    let meta = upsert(&mut store, project);
+    meta.default_permission = mode;
+    let result = meta.clone();
+    save(home, &store)?;
+    Ok(result)
+}
+
 pub fn label(meta: Option<&ProjectMeta>, fallback: &str) -> String {
     match meta {
         Some(item) => {
@@ -148,6 +164,23 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn project_meta_default_permission_round_trips_and_clears() {
+        use crate::session::PermissionMode;
+        let home = tempfile::tempdir().unwrap();
+        let project = home.path().join("proj");
+        set_name(home.path(), &project, "仕事").unwrap();
+        assert_eq!(get(&load(home.path()), &project).unwrap().default_permission, None);
+        set_default_permission(home.path(), &project, Some(PermissionMode::AutoReview)).unwrap();
+        let store = load(home.path());
+        let meta = get(&store, &project).unwrap();
+        assert_eq!(meta.default_permission, Some(PermissionMode::AutoReview));
+        assert_eq!(meta.name.as_deref(), Some("仕事"));
+        set_default_permission(home.path(), &project, None).unwrap();
+        assert_eq!(get(&load(home.path()), &project).unwrap().default_permission, None);
+        assert!(!fs::read_to_string(path(home.path())).unwrap().contains("defaultPermission"));
     }
 
     #[test]

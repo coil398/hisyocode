@@ -620,6 +620,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn project_meta_default_permission_is_scoped_and_writable() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("project");
+        let snapshot = Snapshot {
+            home: home.path(), project: Some(super::super::Project { path: &path, key: "project" }),
+            providers: &[], models: &Default::default(),
+        };
+        let id = "project-default-permission";
+        let field = snapshot.mcp_fields(Some(Page::Project.id())).into_iter()
+            .find(|field| field.id == id).unwrap();
+        assert_eq!(field.value, json!("inherit"));
+        assert_eq!(field.access, McpAccess::Writable);
+        assert_eq!(field.choices.iter().map(|choice| choice.value.as_str()).collect::<Vec<_>>(),
+            ["inherit", "Supervised", "AutoEdits", "AutoReview", "Auto", "FullAccess"]);
+        assert_eq!(snapshot.mcp_set(id, json!("AutoReview")).unwrap().value, json!("AutoReview"));
+        for invalid in [json!("auto_review"), json!("invalid"), json!(true), Value::Null] {
+            assert!(snapshot.mcp_set(id, invalid).is_err());
+        }
+        assert_eq!(crate::project_meta::get(&crate::project_meta::load(home.path()), &path)
+            .unwrap().default_permission, Some(crate::session::PermissionMode::AutoReview));
+        assert_eq!(snapshot.mcp_set(id, json!("inherit")).unwrap().value, json!("inherit"));
+        let unscoped = Snapshot { project: None, ..snapshot };
+        assert!(unscoped.mcp_set(id, json!("AutoReview")).is_err());
+    }
+
+    #[test]
     fn language_is_writable_and_rejects_invalid_values() {
         use ui_prefs::UiLanguage;
         let home = tempfile::tempdir().unwrap();

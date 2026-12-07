@@ -1742,6 +1742,7 @@ fn row_available(root: &RootView, row: SettingsRow) -> bool {
         "linked-pcs" => !root.remotes.is_empty() || !data.links.is_empty(),
         "provider-versions" => root.last_probes.as_deref().is_some_and(meaningfully_present),
         "project-providers" => root.settings_cwd().is_some(),
+        "project-default-permission" => root.settings_project_path().is_some(),
         "listen-address" => !settings.lan_ips.is_empty(),
         "phone-devices" => !data.phone_devices.as_ref().is_ok_and(Vec::is_empty),
         "login-startup" => data.service_supported,
@@ -2887,6 +2888,23 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                 .when(!installed, |row| row.child(crate::root::command_button(cx, "voice.download", &download_label, theme)))
                 .child(crate::root::command_button(cx, "voice.vocabulary", ui_label(lang, "語彙を編集"), theme))
                 .into_any_element()
+        }
+        "project-default-permission" => {
+            let selected = root.settings_project_path().as_deref()
+                .and_then(|cwd| hisyocode_core::project_meta::get(&frame.projects, cwd))
+                .and_then(|meta| meta.default_permission.as_ref());
+            let choices = ui::segment_control("settings-project-permission", theme);
+            choices.row(std::iter::once(None).chain(
+                hisyocode_core::mode_filter::declared_for("codex").unwrap_or_default().into_iter().map(Some),
+            ).map(|mode| {
+                let label = mode.as_ref().map_or("全体の既定", |mode| crate::composer::permission_label(None, mode));
+                choices.item(label, ui_label(lang, label), selected == mode.as_ref(), true)
+                    .debug_selector(move || format!("settings-project-permission-{label}"))
+                    .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
+                        root.last_error = root.set_project_default_permission(mode.clone()).err();
+                        cx.notify();
+                    }))
+            })).into_any_element()
         }
         "default-permission" => {
             let selected = frame.default_permission.as_ref().unwrap_or(&PermissionMode::Supervised);
@@ -4967,7 +4985,7 @@ mod tests {
                     "compact-threshold",
                 ],
             ),
-            (Page::Project, &["project.identity", "project-providers", "repository", "diff-comments", "project-actions", "worktree-include", "running-servers", "schedule", "issues", "settings.resetProject"]),
+            (Page::Project, &["project.identity", "project-providers", "project-default-permission", "repository", "diff-comments", "project-actions", "worktree-include", "running-servers", "schedule", "issues", "settings.resetProject"]),
             (Page::Keys, &["keys.list", "keys.reset"]),
             (
                 Page::Providers,

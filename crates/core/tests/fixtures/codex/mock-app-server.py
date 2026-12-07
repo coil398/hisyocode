@@ -39,6 +39,15 @@ msg = read()
 assert msg["method"] == "initialized"
 
 thread_id = "thread-1"
+if os.environ.get("MOCK_REVIEW_ONLY"):
+    for method in ("thread/approveGuardianDeniedAction", "turn/start"):
+        msg = read()
+        assert msg["method"] == method
+        record(msg)
+        send({"id": msg["id"], "result": {}})
+    sys.stdin.read()
+    sys.exit(0)
+
 if os.environ.get("MOCK_GOAL_ONLY"):
     expected = [
         ("thread/goal/set", {"objective": "ship the recap"}, "active"),
