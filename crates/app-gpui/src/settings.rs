@@ -732,7 +732,7 @@ impl Settings {
         devices_changed && visible
     }
 
-    fn share_origin(&self) -> Option<String> {
+    pub(crate) fn share_origin(&self) -> Option<String> {
         let server = self.server.as_ref()?;
         let host = self.share_host()?;
         if is_tailscale_ip(&host) {
@@ -1763,7 +1763,7 @@ fn row_available(root: &RootView, row: SettingsRow) -> bool {
         "phone-devices" => !data.phone_devices.as_ref().is_ok_and(Vec::is_empty),
         "login-startup" => data.service_supported,
         "update-channel" | "update-apply" => hisyocode_core::release_update::supported(),
-        "project.identity" | "repository" | "project-actions" | "worktree-include" | "schedule" | "issues" | "settings.resetProject" =>
+        "project.identity" | "repository" | "project-actions" | "worktree-include" | "schedule" | "automation" | "issues" | "settings.resetProject" =>
             root.settings_project_path().is_some(),
         "diff-comments" => project_loaded && !data.comment_lines.is_empty(),
         "running-servers" => !root.running_server_ids().is_empty(),
@@ -3549,11 +3549,11 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                 details =
                     details
                         .child(setting_row(
-                            ui_label(lang, "このフォルダでアクションと AI の定期実行を許可"),
+                            ui_label(lang, "このフォルダで定期実行とイベントからの自動実行を許可"),
                             "",
                             toggle_switch(
                                 "settings-action-permission",
-                                ui_label(lang, "このフォルダでアクションと AI の定期実行を許可"),
+                                ui_label(lang, "このフォルダで定期実行とイベントからの自動実行を許可"),
                                 data.actions_allowed,
                                 theme,
                             )
@@ -3630,6 +3630,7 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
             }));
             div().into_any_element()
         }
+        "automation" => commands(lang, cx, &[("automation.open", "自動化を管理")], theme).into_any_element(),
         "schedule" => commands(lang, cx, &[("schedule.open", "定期実行を管理")], theme).into_any_element(),
         "issues" => {
             if let Some(issues) = root.project_issues() {
@@ -5100,7 +5101,7 @@ mod tests {
                     "compact-threshold",
                 ],
             ),
-            (Page::Project, &["project.identity", "project-providers", "project-default-permission", "repository", "diff-comments", "project-actions", "worktree-include", "running-servers", "schedule", "issues", "settings.resetProject"]),
+            (Page::Project, &["project.identity", "project-providers", "project-default-permission", "repository", "diff-comments", "project-actions", "worktree-include", "running-servers", "schedule", "automation", "issues", "settings.resetProject"]),
             (Page::Keys, &["keys.list", "keys.reset"]),
             (
                 Page::Providers,

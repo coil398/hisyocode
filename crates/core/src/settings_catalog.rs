@@ -292,6 +292,7 @@ impl Page {
                     Row("worktree-include", "worktree コピー対象", ""),
                     Row("running-servers", "起動中のサーバー", ""),
                     Row("schedule", "定期実行", ""),
+                    Row("automation", "自動化", ""),
                     Row("issues", "Issue", ""),
                     Row("settings.resetProject", "このフォルダの上書き設定を戻す", ""),
                 ],

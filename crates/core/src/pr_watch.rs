@@ -1,16 +1,26 @@
-use crate::pr_open::{CheckState, PrStatus};
-use std::path::PathBuf;
+use crate::pr_open::{Check, CheckState, PrStatus};
+use std::{collections::BTreeSet, path::PathBuf};
+
+type FailedCheck = (String, Option<String>, Option<u64>);
+
+#[derive(Clone, Debug)]
+struct Observation {
+    pending: usize,
+    failed: BTreeSet<FailedCheck>,
+    head: String,
+    review: Option<String>,
+}
 
 #[derive(Clone, Debug)]
 pub struct PrWatch {
     pub cwd: PathBuf,
     pub number: u64,
-    last: Option<(usize, usize, Option<String>)>,
+    last: Option<Observation>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WatchEvent {
-    ChecksDone { passed: usize, failed: Vec<String> },
+    ChecksDone { passed: usize, failed: Vec<String>, new_failures: Vec<Check> },
     ReviewChanged(String),
 }
 
@@ -34,37 +44,37 @@ impl PrWatch {
             .iter()
             .filter(|c| c.state == CheckState::Passed)
             .count();
-        let failed: Vec<_> = status
-            .checks
-            .iter()
-            .filter(|c| c.state == CheckState::Failed)
-            .map(|c| c.name.clone())
-            .collect();
-        let failed_count = failed.len();
-        let prev = self.last.take();
-        let (event, next_review) = match prev {
-            None if pending == 0 => (
-                Some(WatchEvent::ChecksDone { passed, failed }),
-                status.review_decision.clone(),
-            ),
-            None => (None, status.review_decision.clone()),
-            Some((old_pending, _, old_review)) if pending == 0 && old_pending > 0 => (
-                Some(WatchEvent::ChecksDone { passed, failed }),
-                if old_review != status.review_decision {
-                    old_review
-                } else {
-                    status.review_decision.clone()
-                },
-            ),
-            Some((_, _, old_review)) if old_review != status.review_decision => (
-                Some(WatchEvent::ReviewChanged(
-                    status.review_decision.clone().unwrap_or_default(),
-                )),
-                status.review_decision.clone(),
-            ),
-            Some(_) => (None, status.review_decision.clone()),
+        let mut failures = BTreeSet::new();
+        let mut failed = Vec::new();
+        let mut new_failures = Vec::new();
+        for check in status.checks.iter().filter(|check| check.state == CheckState::Failed) {
+            let key = (check.name.clone(), check.url.clone(), check.run_id);
+            if self.last.as_ref().is_none_or(|old| {
+                old.head != status.head_sha || !old.failed.contains(&key)
+            }) {
+                new_failures.push(check.clone());
+            }
+            failures.insert(key);
+            failed.push(check.name.clone());
+        }
+        let mut review = status.review_decision.clone();
+        let completed = pending == 0 && self.last.as_ref().is_none_or(|old| old.pending > 0);
+        let event = if completed || !new_failures.is_empty() {
+            if let Some(old) = &self.last {
+                review = old.review.clone();
+            }
+            Some(WatchEvent::ChecksDone { passed, failed, new_failures })
+        } else if self.last.as_ref().is_some_and(|old| old.review != review) {
+            Some(WatchEvent::ReviewChanged(review.clone().unwrap_or_default()))
+        } else {
+            None
         };
-        self.last = Some((pending, failed_count, next_review));
+        self.last = Some(Observation {
+            pending,
+            failed: failures,
+            head: status.head_sha.clone(),
+            review,
+        });
         event
     }
 }
@@ -108,7 +118,8 @@ mod tests {
             watch.step(&status(0, None)),
             Some(WatchEvent::ChecksDone {
                 passed: 1,
-                failed: vec![]
+                failed: vec![],
+                new_failures: vec![],
             })
         );
         assert_eq!(
@@ -116,6 +127,42 @@ mod tests {
             Some(WatchEvent::ReviewChanged("APPROVED".into()))
         );
         assert_eq!(watch.step(&status(0, Some("APPROVED"))), None);
+    }
+
+    #[test]
+    fn failed_checks_between_polls_dispatch_only_the_new_failures() {
+        use crate::automation::{PrDelivery, Trigger, pr_events};
+
+        let mut watch = PrWatch::new(PathBuf::from("."), 1);
+        let mut polled = status(0, None);
+        let failure = |job| Check {
+            name: "build".into(),
+            state: CheckState::Failed,
+            url: Some(format!("https://github.com/owner/repo/actions/runs/15/job/{job}")),
+            run_id: Some(15),
+        };
+        watch.step(&polled).unwrap();
+        for job in [42, 43] {
+            polled.checks[0] = failure(job);
+            let changed = watch.step(&polled).expect("newly failed check");
+            let events = pr_events(&polled, &changed, 1);
+            assert_eq!(events.iter().map(|(event, _)| event.trigger).collect::<Vec<_>>(),
+                vec![Trigger::PrCheckFailed, Trigger::CiFailed]);
+            let PrDelivery::Checks(checks) = &events[1].1 else { panic!("expected CI checks") };
+            assert_eq!(checks[0].1["url"], failure(job).url.unwrap());
+            assert!(watch.step(&polled).is_none());
+        }
+
+        let pending = status(1, None).checks.pop().unwrap();
+        polled.checks.push(pending);
+        polled.checks.push(failure(44));
+        let changed = watch.step(&polled).unwrap();
+        let events = pr_events(&polled, &changed, 2);
+        let PrDelivery::Checks(checks) = &events[1].1 else { panic!("expected CI checks") };
+        assert_eq!(checks.len(), 1);
+        polled.checks.remove(1);
+        let completed = watch.step(&polled).unwrap();
+        assert!(pr_events(&polled, &completed, 3).is_empty());
     }
 
     #[test]

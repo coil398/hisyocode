@@ -392,6 +392,7 @@ pub(crate) enum InputField {
     ThreadRename,
     ForkBranch,
     Schedule(super::schedule_ui::ScheduleField),
+    Automation(super::automation_ui::Field),
     Transfer(super::transfer_ui::TransferField),
     Delegate(super::delegate_ui::DelegateField),
     WorkSplit(super::work_split_ui::Field),
@@ -1288,6 +1289,7 @@ fn field_display_text(field: InputField, text: &str, secret: bool) -> Cow<'_, st
         || match field {
             InputField::NativePlugin(id, key) => super::plugin_host::native_plugin(id).is_some_and(|plugin| plugin.secret_field(key)),
             InputField::GithubDraft(key) => key == "svc-secret",
+            InputField::Automation(super::automation_ui::Field::Secret) => true,
             _ => false,
         };
     if secret {
@@ -1340,7 +1342,7 @@ fn input_field_with_id(
     let left_filter = filter.map(str::to_owned);
     let right_filter = left_filter.clone();
     let entity = cx.entity();
-    let single_line = !matches!(field, InputField::WorkSplit(field) if field.multiline()) && !matches!(field, InputField::Composer | InputField::ChildFollowUp | InputField::ChildApprovalAnswer | InputField::CommitMessage | InputField::PlanEditor | InputField::FileEditor | InputField::FileRevision | InputField::Side | InputField::Schedule(super::schedule_ui::ScheduleField::Prompt) | InputField::Delegate(super::delegate_ui::DelegateField::Task) | InputField::GithubDraft("pr-body" | "review-body" | "review-line"));
+    let single_line = !matches!(field, InputField::WorkSplit(field) if field.multiline()) && !matches!(field, InputField::Composer | InputField::ChildFollowUp | InputField::ChildApprovalAnswer | InputField::CommitMessage | InputField::PlanEditor | InputField::FileEditor | InputField::FileRevision | InputField::Side | InputField::Schedule(super::schedule_ui::ScheduleField::Prompt) | InputField::Automation(super::automation_ui::Field::Prompt(_)) | InputField::Delegate(super::delegate_ui::DelegateField::Task) | InputField::GithubDraft("pr-body" | "review-body" | "review-line"));
     let input_scroll = input.single_scroll.clone();
     let elem_id: SharedString = match filter.or(id_tag) {
         Some(tag) => format!("text-input-{field:?}-{tag}").into(),
@@ -1463,6 +1465,8 @@ impl RootView {
     pub(super) fn input_target(&self) -> Option<InputField> {
         if self.terminal_history.is_some() {
             Some(InputField::TerminalHistory)
+        } else if self.automation_open() && self.pending_confirm.is_none() {
+            self.automation_ui.field.map(InputField::Automation)
         } else if self.schedule_ui.dialog.is_some() {
             self.schedule_ui.field.map(InputField::Schedule)
         } else if let Some(editor) = &self.work_splits.editor {
@@ -1814,6 +1818,7 @@ impl RootView {
             InputField::SidebarFilter => &self.sidebar_filter.text,
             InputField::ThreadRename => self.thread_rename.as_ref().map_or("", |rename| rename.text.as_str()),
             InputField::Schedule(field) => self.schedule_text(field),
+            InputField::Automation(field) => self.automation_text(field),
             InputField::WorkSplit(field) => self.work_splits.editor.as_ref().map_or("", |editor| editor.text(field)),
             InputField::Delegate(field) => self.delegate_dialog.as_ref().map_or("", |dialog| dialog.text(field)),
             InputField::Transfer(field) => self.transfer_dialog.as_ref().map_or("", |dialog| dialog.text(field)),
@@ -1960,8 +1965,27 @@ impl RootView {
         self.commit_input(field, value, start + text.len());
     }
 
+    pub(super) fn reset_automation_input(&mut self) {
+        let is_automation = |field| matches!(field, InputField::Automation(_));
+        let input = &mut self.text_input;
+        if input.selection.as_ref().is_some_and(|state| is_automation(state.field)) {
+            input.selection = None;
+        }
+        if input.composition.as_ref().is_some_and(|state| is_automation(state.field)) {
+            input.end_composition(CompositionEndKind::Cancel, "automation_editor_changed");
+        }
+        if input.composition_ended.is_some_and(|state| is_automation(state.field)) {
+            input.composition_ended = None;
+        }
+        if input.drag.as_ref().is_some_and(|(field, _)| is_automation(*field)) {
+            input.drag = None;
+        }
+    }
+
     pub(super) fn history_key(&self, field: InputField) -> (InputField, Option<String>) {
+        use super::automation_ui::Field as AutomationField;
         let filter = match field {
+            InputField::Automation(field) => self.automation_history_scope(field),
             InputField::WorkSplit(field) => self.work_splits.editor.as_ref().map(|editor| editor.history_scope(field)),
             InputField::SettingsFilter => self.settings.focused_filter.clone(),
             InputField::PluginSettingsUrl => {
@@ -1975,6 +1999,8 @@ impl RootView {
             _ => None,
         };
         let field = match field {
+            InputField::Automation(AutomationField::Model(_)) => InputField::Automation(AutomationField::Model(0)),
+            InputField::Automation(AutomationField::Prompt(_)) => InputField::Automation(AutomationField::Prompt(0)),
             InputField::WorkSplit(field) => InputField::WorkSplit(field.history_kind()),
             field => field,
         };
@@ -1985,6 +2011,7 @@ impl RootView {
         if field == InputField::Terminal || old_text == new_text
             || (field == InputField::Composer && self.composer_secret())
             || (field == InputField::ChildApprovalAnswer && self.child_answer_secret())
+            || field == InputField::Automation(super::automation_ui::Field::Secret)
         {
             return;
         }
@@ -2131,6 +2158,7 @@ impl RootView {
                 }
             }
             InputField::Schedule(field) => self.set_schedule_text(field, text),
+            InputField::Automation(field) => self.set_automation_text(field, text),
             InputField::Delegate(field) => {
                 if let Some(dialog) = &mut self.delegate_dialog { dialog.set_text(field, text); }
             }
@@ -2251,6 +2279,7 @@ impl RootView {
             InputField::SidebarFilter => self.focus = Focus::SidebarFilter,
             InputField::ThreadRename => self.focus = Focus::ThreadRename,
             InputField::Schedule(field) => self.focus_schedule_field(field),
+            InputField::Automation(field) => self.focus_automation_field(field),
             InputField::Delegate(field) => {
                 if let Some(dialog) = &mut self.delegate_dialog { dialog.field = field; }
             }
@@ -2521,7 +2550,7 @@ impl RootView {
             return true;
         }
         if (matches!(field, InputField::WorkSplit(field) if field.multiline())
-            || matches!(field, InputField::CommitMessage | InputField::PlanEditor | InputField::FileEditor | InputField::FileRevision))
+            || matches!(field, InputField::CommitMessage | InputField::PlanEditor | InputField::FileEditor | InputField::FileRevision | InputField::Automation(super::automation_ui::Field::Prompt(_))))
             && matches!(stroke, "enter" | "shift-enter")
         {
             self.insert_input(field, "\n");
@@ -2594,7 +2623,7 @@ impl RootView {
             "ctrl-left" | "ctrl-shift-left" | "ctrl-right" | "ctrl-shift-right" => (stroke.rsplit('-').next().unwrap(), true),
             #[cfg(target_os = "macos")]
             "alt-left" | "alt-shift-left" | "alt-right" | "alt-shift-right" => (stroke.rsplit('-').next().unwrap(), true),
-            "up" | "shift-up" | "down" | "shift-down" if matches!(field, InputField::WorkSplit(field) if field.multiline()) || matches!(field, InputField::Composer | InputField::CommitMessage | InputField::PlanEditor | InputField::FileEditor | InputField::FileRevision | InputField::ChildFollowUp | InputField::ChildApprovalAnswer | InputField::Schedule(super::schedule_ui::ScheduleField::Prompt) | InputField::Delegate(super::delegate_ui::DelegateField::Task)) => (stroke.rsplit('-').next().unwrap(), false),
+            "up" | "shift-up" | "down" | "shift-down" if matches!(field, InputField::WorkSplit(field) if field.multiline()) || matches!(field, InputField::Composer | InputField::CommitMessage | InputField::PlanEditor | InputField::FileEditor | InputField::FileRevision | InputField::ChildFollowUp | InputField::ChildApprovalAnswer | InputField::Schedule(super::schedule_ui::ScheduleField::Prompt) | InputField::Automation(super::automation_ui::Field::Prompt(_)) | InputField::Delegate(super::delegate_ui::DelegateField::Task)) => (stroke.rsplit('-').next().unwrap(), false),
             #[cfg(target_os = "macos")]
             "cmd-left" | "cmd-shift-left" => ("home", false),
             #[cfg(target_os = "macos")]
@@ -2677,6 +2706,7 @@ impl RootView {
             EditMenuAction::Copy | EditMenuAction::Cut => {
                 if (field == InputField::Composer && self.composer_secret())
                     || (field == InputField::ChildApprovalAnswer && self.child_answer_secret())
+                    || field == InputField::Automation(super::automation_ui::Field::Secret)
                 {
                     return;
                 }
@@ -2728,7 +2758,7 @@ impl RootView {
                             return;
                         }
                         self.insert_input(field, &text);
-                    } else if matches!(field, InputField::WorkSplit(field) if field.multiline()) || matches!(field, InputField::CommitMessage | InputField::PlanEditor | InputField::FileEditor | InputField::FileRevision | InputField::ChildFollowUp | InputField::ChildApprovalAnswer | InputField::Schedule(super::schedule_ui::ScheduleField::Prompt) | InputField::Delegate(super::delegate_ui::DelegateField::Task)) {
+                    } else if matches!(field, InputField::WorkSplit(field) if field.multiline()) || matches!(field, InputField::CommitMessage | InputField::PlanEditor | InputField::FileEditor | InputField::FileRevision | InputField::ChildFollowUp | InputField::ChildApprovalAnswer | InputField::Schedule(super::schedule_ui::ScheduleField::Prompt) | InputField::Automation(super::automation_ui::Field::Prompt(_)) | InputField::Delegate(super::delegate_ui::DelegateField::Task)) {
                         self.insert_input(field, &text);
                     } else {
                         self.insert_input(field, &text.replace('\n', " "));

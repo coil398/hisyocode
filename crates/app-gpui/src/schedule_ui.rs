@@ -397,7 +397,7 @@ pub(super) fn schedule_session_busy(session: &Session) -> bool {
         || matches!(session_list::last_turn_status(session), TurnStatus::Running | TurnStatus::WaitingApproval)
 }
 
-fn schedule_started_key(id: &ThreadId, provider: &ProviderId, params: &StartParams) -> ThreadKey {
+pub(super) fn schedule_started_key(id: &ThreadId, provider: &ProviderId, params: &StartParams) -> ThreadKey {
     let meta = RootView::fresh_thread_meta(id, provider, params);
     ThreadKey::of(&hisyocode_core::event_replay::session_from_events(
         &id.0,
@@ -1142,7 +1142,7 @@ impl RootView {
         }
     }
 
-    fn open_schedule_history_thread(
+    pub(super) fn open_schedule_history_thread(
         &mut self,
         id: &str,
         key: Option<&ThreadKey>,
@@ -2555,14 +2555,14 @@ mod tests {
     }
 
     #[test]
-    fn schedule_folder_permission_language_covers_ai_and_actions() {
+    fn folder_permission_language_covers_scheduled_and_event_triggered_execution() {
         use hisyocode_core::ui_prefs::UiLanguage;
         let mut root = RootView::new();
         let home = tempfile::tempdir().unwrap();
         let project = ProjectDirectory::new(home.path(), Location::Native).unwrap();
         for (language, title, allow, deny) in [
-            (UiLanguage::Ja, "このフォルダでアクションと AI の定期実行を許可しますか？", "許可する", "動かさない"),
-            (UiLanguage::En, "Allow actions and AI schedules in this folder?", "Allow", "Don’t allow"),
+            (UiLanguage::Ja, "このフォルダでアクションと AI の定期実行や、PR・Webhook・Slack などをきっかけにした自動実行を許可しますか？", "許可する", "動かさない"),
+            (UiLanguage::En, "Allow automatic execution in this folder, including scheduled actions and AI tasks and automations triggered by PRs, webhooks, or Slack?", "Allow", "Don’t allow"),
         ] {
             root.fill.prefs.language = language;
             root.ask_action_permission(project.clone(), None);

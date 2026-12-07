@@ -10,6 +10,13 @@ pub fn t(lang: UiLanguage, ja: &'static str, en: &'static str) -> &'static str {
     }
 }
 
+pub fn automation_concurrency(lang: UiLanguage, running: usize, limit: usize) -> String {
+    match lang {
+        UiLanguage::Ja => format!("実行中 {running} / 上限 {limit}"),
+        UiLanguage::En => format!("Running {running} / limit {limit}"),
+    }
+}
+
 pub fn schedule_action_exit(lang: UiLanguage, code: i32) -> String {
     match lang {
         UiLanguage::Ja => format!("アクションを実行できませんでした（終了コード {code}）"),
@@ -146,10 +153,10 @@ pub fn ui_label(lang: UiLanguage, ja: &'static str) -> &'static str {
         "アーカイブ時に worktree を保管して片づける" => "Keep and clean up worktrees when archiving",
         "保管中の worktree" => "Archived worktrees",
         "古い worktree を整理" => "Clean up old worktrees",
-        "このフォルダでアクションと AI の定期実行を許可しますか？" => "Allow actions and AI schedules in this folder?",
+        "このフォルダでアクションと AI の定期実行や、PR・Webhook・Slack などをきっかけにした自動実行を許可しますか？" => "Allow automatic execution in this folder, including scheduled actions and AI tasks and automations triggered by PRs, webhooks, or Slack?",
         "動かさない" => "Don’t allow",
         "許可する" => "Allow",
-        "このフォルダでアクションと AI の定期実行を許可" => "Allow actions and AI schedules in this folder",
+        "このフォルダで定期実行とイベントからの自動実行を許可" => "Allow scheduled and event-triggered execution in this folder",
         "実行タイミングを変更" => "Change when to run",
         "失敗" => "Failed",
         "未読のみ" => "Unread only",
@@ -650,6 +657,35 @@ pub fn ui_label(lang: UiLanguage, ja: &'static str) -> &'static str {
         "ZIP の表示上限を超えました" => "The ZIP archive exceeds the preview limit",
         "ZIP の圧縮方式に対応していません" => "This ZIP compression method is unsupported",
         "一時停止中" => "Paused",
+        "自動化" => "Automation",
+        "自動化を管理" => "Manage automations",
+        "名前" => "Name",
+        "PR チェック失敗" => "PR check failed",
+        "PR レビュー変更" => "PR review changed",
+        "CI 失敗" => "CI failed",
+        "Slack 受信" => "Slack event",
+        "Webhook 受信" => "Webhook",
+        "コマンドを実行" => "Run command",
+        "人手の承認を待つ" => "Wait for approval",
+        "フォルダの実行許可" => "Folder execution permission",
+        "全体の同時実行数" => "Global concurrency limit",
+        "テストイベントの文脈" => "Test event context",
+        "今すぐテスト実行" => "Run test now",
+        "受信 URL をコピー" => "Copy endpoint URL",
+        "シークレットをコピー" => "Copy secret",
+        "接続サーバーを起動してください" => "Start the connection server",
+        "ルールの同時実行数" => "Rule concurrency limit",
+        "きっかけ" => "Trigger",
+        "Slack の署名シークレット" => "Slack signing secret",
+        "シークレットを再発行" => "Rotate secret",
+        "工程" => "Steps",
+        "上へ" => "Move up",
+        "プロンプト" => "Prompt",
+        "工程を追加" => "Add step",
+        "テスト実行" => "Test run",
+        "続きから再開" => "Retry failed step",
+        "承認して続ける" => "Approve and continue",
+        "承認待ち" => "Waiting for approval",
         "定期実行を管理" => "Manage schedules",
         "予定の名前" => "Schedule name",
         "予定はありません" => "No schedules",
@@ -1035,7 +1071,6 @@ pub fn ui_label(lang: UiLanguage, ja: &'static str) -> &'static str {
         "キュー" => "Queue",
         "反映" => "Apply",
         "保留" => "Pause",
-        "上へ" => "Move up",
         "下へ" => "Move down",
         "スキップ" => "Skip",
         "質問" => "Question",
@@ -1110,6 +1145,11 @@ pub fn format_error(lang: UiLanguage, message: &str) -> String {
     if message == "指定された会話が見つかりませんでした" {
         return format!("{prefix}The requested conversation could not be found");
     }
+    if let Some(model) = message.strip_prefix("モデル「")
+        .and_then(|text| text.strip_suffix("」はこのセッションで選べません"))
+    {
+        return format!("{prefix}Model “{model}” cannot be selected in this session");
+    }
     if let Some(rest) = message.strip_prefix("利用上限に達しました。") {
         let rest = rest.replace("リセットされたら送り直してください", "resend after the limit resets")
             .replace("再開を試します", "will try again")
@@ -1141,6 +1181,23 @@ pub fn format_error(lang: UiLanguage, message: &str) -> String {
     } else if summary.starts_with("応答が止まりました") {
         "The response stopped"
     } else { match summary {
+        "名前を入力してください" => "Enter a name",
+        "フォルダの許可を読めません" => "Could not read the folder permission",
+        "起動できません" => "Could not start",
+        "自動化を読み込めませんでした" => "Could not load automations",
+        "自動化を保存できませんでした" => "Could not save automations",
+        "工程と同時実行数を確認してください" => "Check the steps and concurrency limit",
+        "自動化ルールが見つかりませんでした" => "Automation rule not found",
+        "自動化ルールはすでにあります" => "Automation rule already exists",
+        "モデル ID に制御文字は使えません" => "Model IDs cannot contain control characters",
+        "承認先の会話に接続できませんでした" => "Could not connect to the conversation for approval",
+        "承認を届けられませんでした" => "Could not deliver the approval",
+        "実行状況が変わりました" => "The run state changed",
+        "実行が中断されました" => "The run was interrupted",
+        "自動化の待機上限に達しました" => "The automation queue is full",
+        "AI の実行が失敗しました" => "The AI run failed",
+        "アクションを実行できませんでした" => "Could not run the action",
+        "会話を停止できませんでした" => "Could not stop the conversation",
         "ファイルが外部で変わったため保存できませんでした" => "Could not save because the file changed on disk",
         "ファイルが大きすぎるため保存できませんでした" => "Could not save because the file is too large",
         "ファイルを保存できませんでした" => "Could not save the file",
@@ -1330,12 +1387,26 @@ pub fn format_error(lang: UiLanguage, message: &str) -> String {
     if let Some(port) = summary.strip_prefix("ポート ").and_then(|s| s.strip_suffix(" は使用中です")) {
         return format!("{prefix}Port {port} is already in use{details}");
     }
+    if matches!(summary, "AI の実行が失敗しました" | "アクションを実行できませんでした" | "会話を停止できませんでした") {
+        if let Some(detail) = details.strip_prefix(": ") {
+            return format!("{prefix}{translated}: {}", format_error(lang, detail));
+        }
+    }
     format!("{prefix}{translated}{details}")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_selection_error_keeps_the_model_id_in_both_languages() {
+        let message = "モデル「provider:model-v2」はこのセッションで選べません";
+        assert_eq!(format_error(UiLanguage::Ja, message), message);
+        assert_eq!(format_error(UiLanguage::En, message), "Model “provider:model-v2” cannot be selected in this session");
+        assert_eq!(format_error(UiLanguage::En, "モデル ID に制御文字は使えません"), "Model IDs cannot contain control characters");
+    }
+
     use crate::settings_catalog::{Group, Page};
     use crate::sidebar_layout::ThreadSort;
     use UiLanguage::{En, Ja};
@@ -1357,6 +1428,28 @@ mod tests {
         }
         assert_eq!(format_error(En, "SSH トンネルを開けませんでした: exit status: 255"),
             "Could not open the SSH tunnel: exit status: 255");
+    }
+
+    #[test]
+    fn language_translates_automation_errors_and_wrapped_permissions() {
+        for (ja, en) in [
+            ("名前を入力してください", "Enter a name"),
+            ("自動化を読み込めませんでした: disk", "Could not load automations: disk"),
+            ("自動化を保存できませんでした: disk", "Could not save automations: disk"),
+            ("工程と同時実行数を確認してください", "Check the steps and concurrency limit"),
+            ("自動化ルールが見つかりませんでした", "Automation rule not found"),
+            ("実行状況が変わりました", "The run state changed"),
+            ("実行が中断されました", "The run was interrupted"),
+            ("自動化の待機上限に達しました", "The automation queue is full"),
+            ("AI の実行が失敗しました: フォルダの実行許可がありません",
+                "The AI run failed: Actions are disabled for this folder"),
+            ("アクションを実行できませんでした: 起動できません: detail",
+                "Could not run the action: Could not start: detail"),
+            ("会話を停止できませんでした: detail", "Could not stop the conversation: detail"),
+        ] {
+            assert_eq!(format_error(Ja, ja), ja);
+            assert_eq!(format_error(En, ja), en);
+        }
     }
 
     #[test]
@@ -1412,10 +1505,10 @@ mod tests {
             ("外す", "Remove"),
             ("保管中の worktree", "Archived worktrees"),
             ("古い worktree を整理", "Clean up old worktrees"),
-            ("このフォルダでアクションと AI の定期実行を許可しますか？", "Allow actions and AI schedules in this folder?"),
+            ("このフォルダでアクションと AI の定期実行や、PR・Webhook・Slack などをきっかけにした自動実行を許可しますか？", "Allow automatic execution in this folder, including scheduled actions and AI tasks and automations triggered by PRs, webhooks, or Slack?"),
             ("動かさない", "Don’t allow"),
             ("許可する", "Allow"),
-            ("このフォルダでアクションと AI の定期実行を許可", "Allow actions and AI schedules in this folder"),
+            ("このフォルダで定期実行とイベントからの自動実行を許可", "Allow scheduled and event-triggered execution in this folder"),
             ("実行タイミングを変更", "Change when to run"),
             ("無制限", "Unlimited"),
             ("インストール", "Install"),

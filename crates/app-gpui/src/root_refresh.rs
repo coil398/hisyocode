@@ -109,18 +109,51 @@ pub(super) struct RefreshState {
     queue_flush_skips: BTreeMap<ThreadKey, (String, &'static str)>,
 }
 
+type PrDelivery = (hisyocode_core::automation::Event, hisyocode_core::automation::PrDelivery);
+
 pub(super) struct WatchedPull {
     generation: u64,
     next_tick: u64,
     polling: bool,
     watch: hisyocode_core::pr_watch::PrWatch,
+    undelivered: Vec<PrDelivery>,
 }
 
 impl WatchedPull {
     pub(super) fn new(cwd: PathBuf, number: u64, generation: u64) -> Self {
-        Self { generation, next_tick: 0, polling: false, watch: hisyocode_core::pr_watch::PrWatch::new(cwd, number) }
+        Self {
+            generation,
+            next_tick: 0,
+            polling: false,
+            watch: hisyocode_core::pr_watch::PrWatch::new(cwd, number),
+            undelivered: Vec::new(),
+        }
     }
+}
 
+fn deliver_pr_events(
+    store: &hisyocode_core::automation::Store,
+    cwd: &Path,
+    mut pending: Vec<PrDelivery>,
+) -> Vec<PrDelivery> {
+    pending.retain(|(event, delivery)| {
+        let trigger = format!("{:?}", event.trigger);
+        match store.enqueue_project(cwd, event.clone(), delivery) {
+            Ok(count) => {
+                if count > 0 {
+                    hisyocode_core::dlog::kv("automation.pr_queued",
+                        &[("trigger", &trigger), ("count", &count.to_string())]);
+                }
+                false
+            }
+            Err(error) => {
+                hisyocode_core::dlog::kv("automation.pr_enqueue_failed",
+                    &[("trigger", &trigger), ("error", &error)]);
+                true
+            }
+        }
+    });
+    pending
 }
 
 struct ScheduleJob {
@@ -1494,6 +1527,7 @@ impl RootView {
     }
 
     pub(super) fn refresh_pr_watches(&mut self, ticks: u64, cx: &mut Context<Self>) {
+        let home = self.schedule_home();
         for (key, current) in &mut self.pr_watches {
             if ticks < current.next_tick || current.polling {
                 continue;
@@ -1502,10 +1536,12 @@ impl RootView {
             current.next_tick = ticks.wrapping_add(120);
             let generation = current.generation;
             let mut watch = current.watch.clone();
+            let mut pending = std::mem::take(&mut current.undelivered);
             let key = key.clone();
             let notify = self.refresh.frame.features.notify;
+            let home = home.clone();
             cx.spawn(async move |this, cx| {
-                let (watch, closed, notice, os_enabled) = cx.background_executor().spawn(async move {
+                let (watch, closed, notice, os_enabled, events) = cx.background_executor().spawn(async move {
                     use hisyocode_core::notify::Kind;
                     use hisyocode_core::pr_watch::WatchEvent;
                     let _span = hisyocode_core::dlog::slow("gh.pr.watch.poll");
@@ -1520,8 +1556,13 @@ impl RootView {
                         };
                         Some((status.url.clone(), state))
                     });
-                    let notice = status.ok().filter(|_| closed.is_none()).and_then(|status| watch.step(&status)).map(|event| match event {
-                        WatchEvent::ChecksDone { passed, failed } if failed.is_empty() => (
+                    let change = status.as_ref().ok().filter(|_| closed.is_none())
+                        .and_then(|status| watch.step(status));
+                    let events = change.as_ref().zip(status.as_ref().ok()).map_or_else(Vec::new, |(change, status)| {
+                        hisyocode_core::automation::pr_events(status, change, crate::sidebar::now_ms())
+                    });
+                    let notice = change.map(|event| match event {
+                        WatchEvent::ChecksDone { passed, failed, .. } if failed.is_empty() => (
                             Kind::Completed,
                             format!("PR #{number}: チェック完了（通過 {passed}）"),
                         ),
@@ -1538,13 +1579,29 @@ impl RootView {
                         ),
                     });
                     let os_enabled = notice.is_some() && notify && hisyocode_core::notify::os_enabled();
-                    (watch, closed, notice, os_enabled)
+                    (watch, closed, notice, os_enabled, events)
                 }).await;
+                let accepted = this.update(cx, |root, _| {
+                    root.pr_watches.get(&key).is_some_and(|current| current.generation == generation)
+                }).unwrap_or(false);
+                if !accepted {
+                    return;
+                }
+                pending.extend(events);
+                if !pending.is_empty() {
+                    let cwd = key.0.clone();
+                    pending = cx.background_executor().spawn(async move {
+                        let store = hisyocode_core::automation::Store::new(&home);
+                        deliver_pr_events(&store, &cwd, pending)
+                    }).await;
+                }
                 let notice = this.update(cx, |root, cx| {
+                    let Some(current) = root.pr_watches.get_mut(&key)
+                        .filter(|current| current.generation == generation) else { return None; };
+                    current.undelivered = pending;
+                    let closed = closed.filter(|_| current.undelivered.is_empty());
                     let finished = closed.is_some();
-                    if !root.finish_pr_watch(&key, generation, watch, closed) {
-                        return None;
-                    }
+                    root.finish_pr_watch(&key, generation, watch, closed);
                     if finished {
                         cx.notify();
                         return None;
@@ -2799,6 +2856,57 @@ mod queue_tests {
         let current = PrWatch::new(key.0.clone(), key.1);
         assert!(root.finish_pr_watch(&key, 2, current, Some(("u".into(), hisyocode_core::prlink::PrState::Closed))));
         assert!(!root.pr_watches.contains_key(&key));
+    }
+
+    #[test]
+    fn automation_pr_delivery_retries_when_queue_lease_or_write_fails() {
+        use hisyocode_core::automation::{Event, Rule, Store, Trigger};
+
+        let home = tempfile::tempdir().unwrap();
+        let store = Store::new(home.path());
+        let project = ProjectDirectory::new(home.path(), Location::Native).unwrap();
+        let mut rule = Rule::new(&project);
+        rule.name = "Review changes".into();
+        rule.trigger = Trigger::PrReviewChanged;
+        store.create_rule(rule).unwrap();
+        let state_dir = home.path().join(".hisyocode");
+        let lease = std::fs::OpenOptions::new().read(true).write(true)
+            .open(state_dir.join("automation.lease")).unwrap();
+        lease.try_lock().unwrap();
+        let event = Event {
+            trigger: Trigger::PrReviewChanged,
+            at_ms: 123,
+            context: serde_json::json!({"review":"APPROVED"}),
+            manual: false,
+        };
+        let pending = deliver_pr_events(&store, home.path(), vec![(event, hisyocode_core::automation::PrDelivery::Review("review".into()))]);
+        assert_eq!(pending.len(), 1);
+        assert!(store.snapshot().unwrap().runs.is_empty());
+        drop(lease);
+
+        #[cfg(unix)]
+        let pending = {
+            use std::os::unix::fs::PermissionsExt;
+            let original = state_dir.metadata().unwrap().permissions();
+            std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+            let writable = tempfile::NamedTempFile::new_in(&state_dir).is_ok();
+            let pending = if writable {
+                // Privileged test runners can write through directory permission bits.
+                pending
+            } else {
+                deliver_pr_events(&store, home.path(), pending)
+            };
+            std::fs::set_permissions(&state_dir, original).unwrap();
+            assert_eq!(pending.len(), 1);
+            assert!(store.snapshot().unwrap().runs.is_empty());
+            pending
+        };
+
+        assert!(deliver_pr_events(&store, home.path(), pending).is_empty());
+        let runs = store.snapshot().unwrap().runs;
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].event.at_ms, 123);
+        assert_eq!(runs[0].event.context["review"], "APPROVED");
     }
 
     #[test]

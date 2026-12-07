@@ -6,6 +6,7 @@ mod test_home;
 mod mac_notify;
 
 pub mod agent;
+pub mod automation;
 pub mod bridge;
 pub mod checkpoint;
 pub mod cli;

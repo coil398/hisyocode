@@ -209,8 +209,24 @@ pub fn run(project: &ProjectDirectory, id_or_label: &str) -> Result<ActionOutput
     run_action(project, action)
 }
 
-pub fn run_action(project: &ProjectDirectory, action: &ProjectAction) -> Result<ActionOutput, String> {
+pub(crate) fn run_with_input(
+    project: &ProjectDirectory,
+    action: &ProjectAction,
+    input: &[u8],
+) -> Result<ActionOutput, String> {
+    use std::io::{Seek, Write};
+    let mut file = tempfile::tempfile().map_err(|e| e.to_string())?;
+    file.write_all(input).and_then(|_| file.rewind()).map_err(|e| e.to_string())?;
     let mut cmd = command(project, action)?;
+    cmd.stdin(Stdio::from(file));
+    capture(cmd, action)
+}
+
+pub fn run_action(project: &ProjectDirectory, action: &ProjectAction) -> Result<ActionOutput, String> {
+    capture(command(project, action)?, action)
+}
+
+fn capture(mut cmd: std::process::Command, action: &ProjectAction) -> Result<ActionOutput, String> {
     let out = cmd.output().map_err(|e| format!("起動できません: {e}"))?;
     Ok(ActionOutput {
         id: action.id.clone(),

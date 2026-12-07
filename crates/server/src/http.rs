@@ -70,28 +70,32 @@ pub fn read_request(stream: &mut TcpStream) -> Result<HttpRequest, &'static str>
     let mut rest = raw[split + 4..].to_vec();
     let (method, path, query, headers) = parse_head(&head)?;
     let (length, chunked) = body_framing(&headers)?;
-    let max_body = if method == "POST" && matches!(path.as_str(), "/rpc" | "/phone") {
+    let automation = crate::automation_http::handles(&path);
+    let oversized = if automation { crate::automation_http::TOO_LARGE } else { "bad request" };
+    let max_body = if automation {
+        crate::automation_http::MAX_BODY
+    } else if method == "POST" && matches!(path.as_str(), "/rpc" | "/phone") {
         MAX_RPC_BODY
     } else {
         MAX_BODY
     };
     let (body, raw_rest) = if chunked {
-        let (decoded, consumed) = read_chunked_body(stream, &rest, max_body)?;
+        let (decoded, consumed) = read_chunked_body(stream, &rest, max_body).map_err(|error| {
+            if error == "body too large" { oversized } else { error }
+        })?;
         let raw_slice = &consumed[..];
         (decoded, raw_slice.to_vec())
     } else {
         if length > max_body {
-            return Err("bad request");
+            return Err(oversized);
         }
         while rest.len() < length {
-            let n = stream.read(&mut buf).map_err(|_| "bad request")?;
+            let needed = (length - rest.len()).min(buf.len());
+            let n = stream.read(&mut buf[..needed]).map_err(|_| "bad request")?;
             if n == 0 {
                 return Err("bad request");
             }
             rest.extend_from_slice(&buf[..n]);
-            if rest.len() > max_body {
-                return Err("bad request");
-            }
         }
         let body = rest[..length].to_vec();
         (body, rest)
@@ -211,23 +215,37 @@ fn read_chunked_body<R: Read>(
     initial: &[u8],
     max_body: usize,
 ) -> Result<(Vec<u8>, Vec<u8>), &'static str> {
+    let raw_limit = max_body + MAX_HEAD;
+    if initial.len() > raw_limit {
+        return Err("body too large");
+    }
     let mut raw = initial.to_vec();
     let mut cursor = 0usize;
     let mut out = Vec::new();
     let mut buf = [0u8; 512];
-    let ensure_line = |raw: &mut Vec<u8>, cursor: usize, stream: &mut R, buf: &mut [u8]| -> Result<usize, &'static str> {
+    let read_more = |raw: &mut Vec<u8>, stream: &mut R, buf: &mut [u8]| {
+        let remaining = raw_limit - raw.len();
+        if remaining == 0 {
+            return Err("body too large");
+        }
+        let count = buf.len().min(remaining);
+        let n = stream.read(&mut buf[..count]).map_err(|_| "bad request")?;
+        if n == 0 {
+            return Err("bad request");
+        }
+        raw.extend_from_slice(&buf[..n]);
+        Ok(())
+    };
+    let ensure_line = |raw: &mut Vec<u8>, cursor: usize, stream: &mut R, buf: &mut [u8]| {
         loop {
             if let Some(pos) = raw[cursor..].windows(2).position(|w| w == b"\r\n") {
-                return Ok(cursor + pos);
+                return if pos <= MAX_HEAD { Ok(cursor + pos) } else { Err("bad request") };
             }
-            if raw.len() - cursor > MAX_HEAD {
+            let unterminated = &raw[cursor..];
+            if unterminated.strip_suffix(b"\r").unwrap_or(unterminated).len() > MAX_HEAD {
                 return Err("bad request");
             }
-            let n = stream.read(buf).map_err(|_| "bad request")?;
-            if n == 0 {
-                return Err("bad request");
-            }
-            raw.extend_from_slice(&buf[..n]);
+            read_more(raw, stream, buf)?;
         }
     };
     loop {
@@ -255,18 +273,14 @@ fn read_chunked_body<R: Read>(
             return Ok((out, raw[cursor..].to_vec()));
         }
         if out.len().saturating_add(size) > max_body {
-            return Err("bad request");
+            return Err("body too large");
         }
         let need = cursor + size + 2;
+        if need > raw_limit {
+            return Err("body too large");
+        }
         while raw.len() < need {
-            let n = stream.read(&mut buf).map_err(|_| "bad request")?;
-            if n == 0 {
-                return Err("bad request");
-            }
-            raw.extend_from_slice(&buf[..n]);
-            if raw.len() > max_body + MAX_HEAD {
-                return Err("bad request");
-            }
+            read_more(&mut raw, stream, &mut buf)?;
         }
         if &raw[cursor + size..cursor + size + 2] != b"\r\n" {
             return Err("bad request");
@@ -286,13 +300,34 @@ mod tests {
         let fields = "X: abc\r\n".repeat(MAX_HEAD / 8 - 1);
         for (last, accepted) in [("X: a", true), ("X: ab", false)] {
             let input = format!("1\r\na\r\n0\r\n{fields}{last}\r\n\r\n");
-            let result = read_chunked_body(&mut input.as_bytes(), &[], 1);
+            let result = read_chunked_body(&mut input.as_bytes(), &[], 64);
             if accepted {
                 assert_eq!(result.unwrap(), (b"a".to_vec(), Vec::new()));
             } else {
                 assert_eq!(result.unwrap_err(), "bad request");
             }
         }
+    }
+
+    #[test]
+    fn chunked_framing_counts_toward_the_raw_budget_in_all_reads() {
+        let budget = MAX_HEAD + MAX_BODY;
+        let mut tiny_chunks = "1\r\nx\r\n".repeat(budget / 6 + 1);
+        tiny_chunks.push_str("0\r\n\r\n");
+        // Each line fits individually. The second extension crosses the raw cap.
+        let extension = "x".repeat(MAX_HEAD - 2);
+        let long_extensions = format!("1;{extension}\r\na\r\n1;{extension}\r\nb\r\n0\r\n\r\n");
+        let trailer_overflow = format!("{}0\r\nX: abc\r\n\r\n", "1\r\nx\r\n".repeat((budget - 8) / 6));
+        // Keep decoded bytes below the body cap, so framing is the reason for rejection.
+        for input in [&tiny_chunks, &trailer_overflow] {
+            let mut stream = input.as_bytes();
+            assert_eq!(read_chunked_body(&mut stream, &[], MAX_BODY).unwrap_err(), "body too large");
+            assert_eq!(stream.len(), input.len() - budget);
+        }
+        let mut stream = long_extensions.as_bytes();
+        assert_eq!(read_chunked_body(&mut stream, &[], MAX_HEAD).unwrap_err(), "body too large");
+        assert_eq!(stream.len(), long_extensions.len() - 2 * MAX_HEAD);
+        assert!(read_chunked_body(&mut &b""[..], tiny_chunks.as_bytes(), MAX_BODY).is_err());
     }
 
     #[test]

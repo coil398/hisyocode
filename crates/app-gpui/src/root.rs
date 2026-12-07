@@ -359,6 +359,8 @@ use terminal_worker::{Backend as TerminalBackend, Started as TerminalStarted, Wo
 
 #[path = "right_panel.rs"]
 mod right_panel;
+#[path = "automation_ui.rs"]
+mod automation_ui;
 #[path = "schedule_ui.rs"]
 mod schedule_ui;
 #[path = "fanout_ui.rs"]
@@ -887,6 +889,7 @@ pub struct RootView {
     pub last_probes: Option<String>,
     pub last_schedule: Option<String>,
     schedule_ui: schedule_ui::ScheduleUi,
+    automation_ui: automation_ui::AutomationUi,
     pub last_prune: Option<u32>,
     pub last_service: Option<hisyocode_core::resident::Status>,
     pub suggestions: Vec<String>,
@@ -1351,6 +1354,7 @@ impl RootView {
             last_probes: None,
             last_schedule: None,
             schedule_ui: schedule_ui::ScheduleUi::default(),
+            automation_ui: automation_ui::AutomationUi::default(),
             last_prune: None,
             last_service: None,
             suggestions: Vec::new(),
@@ -1494,6 +1498,14 @@ impl RootView {
         let normalized = keys::normalize(keystroke);
         if self.terminal_history.is_some() {
             self.terminal_history_key(&normalized);
+            return Ok(());
+        }
+        if self.automation_open() && self.pending_confirm.is_none() {
+            match normalized.as_str() {
+                "escape" => self.close_automation(),
+                "tab" | "shift-tab" => self.step_automation_focus(normalized == "shift-tab"),
+                _ => {}
+            }
             return Ok(());
         }
         if self.schedule_ui.dialog.is_some() && self.pending_confirm.is_none() {
@@ -2493,6 +2505,7 @@ impl RootView {
             "worktree.openInclude" => self.open_worktree_include(),
             "worktree.openSetupError" => self.open_last_worktree_setup_failure(),
             "schedule.open" => self.open_schedule_dialog(),
+            "automation.open" => self.open_automation(),
             "schedule.add" => self.add_schedule(),
             "schedule.remove" => self.remove_schedule(),
             "project.setName" => self.set_project_name(),
@@ -7259,7 +7272,7 @@ impl RootView {
         self.palette.close();
         self.pending_confirm = Some(PendingConfirm {
             command: "action.trust".into(),
-            title: i18n::ui_label(self.fill.prefs.language, "このフォルダでアクションと AI の定期実行を許可しますか？").into(),
+            title: i18n::ui_label(self.fill.prefs.language, "このフォルダでアクションと AI の定期実行や、PR・Webhook・Slack などをきっかけにした自動実行を許可しますか？").into(),
             detail: project_actions::config_root(&project).unwrap_or_else(|_| project.cwd.clone()).display().to_string(),
             thread_keys: Vec::new(),
         });
@@ -12626,6 +12639,28 @@ impl Render for RootView {
                     this.notify_text_input(input, cx);
                     return;
                 }
+                if this.automation_open() && this.pending_confirm.is_none() {
+                    let stroke = keystroke_label(&event.keystroke);
+                    if stroke == "escape" {
+                        this.close_automation();
+                    } else if matches!(stroke.as_str(), "tab" | "shift-tab") {
+                        this.step_automation_focus(stroke == "shift-tab");
+                        this.ensure_focus(cx).focus(window);
+                    } else if matches!(stroke.as_str(), "enter" | "space") && !event.is_held
+                        && this.activate_automation_button(cx)
+                    {
+                        this.ensure_focus(cx).focus(window);
+                    } else if stroke == "enter" && matches!(input, Some(InputField::Automation(automation_ui::Field::Prompt(_)))) {
+                        this.insert_input(input.unwrap(), "\n");
+                    } else if !this.on_text_edit_key(&stroke, window, cx)
+                        && event.keystroke.key_char.as_deref().is_some_and(|text| !text.chars().any(char::is_control))
+                    {
+                        return;
+                    }
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
                 if this.schedule_ui.dialog.is_some() && this.pending_confirm.is_none() {
                     let stroke = keystroke_label(&event.keystroke);
                     if stroke == "escape" {
@@ -12985,6 +13020,7 @@ impl Render for RootView {
             .children(self.render_work_split_editor(cx))
             .children(self.render_fanout_dialog(cx))
             .children(self.render_schedule_dialog(cx))
+            .children(self.render_automation(cx))
             .children(self.render_fanout_comparison(cx))
             .children(self.render_provider_switch_dialog(cx))
             .child(self.render_rollback_dialog(cx))
@@ -13621,6 +13657,7 @@ fn start_refresh_tick(window: &mut Window, cx: &mut Context<RootView>) {
                 let active = root.unread.focused;
                 root.refresh_limits(active, cx);
                 root.poll_schedule_jobs(cx);
+                root.poll_automation(cx);
                 root.flush_queue_background(cx);
                 if root.poll_child_prompt_jobs() | root.flush_remote_child_queue()
                     | root.drive_delegation_watches() | root.drive_pending_remote_stops() | root.drive_work_splits()

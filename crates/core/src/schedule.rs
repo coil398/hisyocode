@@ -15,15 +15,28 @@ const HISTORY_LIMIT: usize = 200;
 const LOCK_WAIT: Duration = Duration::from_millis(100);
 const FINISH_WAIT: Duration = Duration::from_secs(3);
 
-fn lock_store(lease_path: &Path, wait: Duration) -> Result<fs::File, String> {
+fn open_lease(lease_path: &Path) -> Result<fs::File, String> {
     fs::create_dir_all(lease_path.parent().unwrap()).map_err(|error| error.to_string())?;
-    let lease = fs::OpenOptions::new()
+    fs::OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
         .open(lease_path)
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| error.to_string())
+}
+
+pub(crate) fn try_store_lease(path: &Path) -> Result<Option<fs::File>, String> {
+    let file = open_lease(path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(fs::TryLockError::WouldBlock) => Ok(None),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+pub(crate) fn lock_store(lease_path: &Path, wait: Duration) -> Result<fs::File, String> {
+    let lease = open_lease(lease_path)?;
     let deadline = Instant::now() + wait;
     loop {
         match lease.try_lock() {
@@ -281,7 +294,7 @@ pub fn load_checked(home: &Path, project: &Path) -> Result<JobList, String> {
     read_json(&path(project))
 }
 
-fn read_json<T: serde::de::DeserializeOwned + Default>(path: &Path) -> Result<T, String> {
+pub(crate) fn read_json<T: serde::de::DeserializeOwned + Default>(path: &Path) -> Result<T, String> {
     match fs::read(path) {
         Ok(raw) => serde_json::from_slice(&raw).map_err(|error| error.to_string()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
@@ -298,7 +311,7 @@ fn save_locked(project: &Path, list: &JobList) -> Result<(), String> {
     write_json(&path(project), list)
 }
 
-fn write_json(dest: &Path, value: &impl Serialize) -> Result<(), String> {
+pub(crate) fn write_json(dest: &Path, value: &impl Serialize) -> Result<(), String> {
     let dir = dest.parent().unwrap();
     let write = || -> Result<(), Box<dyn std::error::Error>> {
         let mut file = tempfile::NamedTempFile::new_in(dir)?;

@@ -128,6 +128,7 @@ struct Shared<I, B> {
     pair: Mutex<PairState<I>>,
     guest_fails: Mutex<PairFails>,
     link_nonces: UsedNonces,
+    automation_rate: Mutex<crate::automation_http::IngressRate>,
     rpc: mpsc::SyncSender<Job<B>>,
     phone_list: Arc<(Mutex<PhoneList>, Condvar)>,
     phone_sidebar: Option<crate::phone_sidebar::PhoneSidebar>,
@@ -283,6 +284,7 @@ where
             }),
             guest_fails: Mutex::default(),
             link_nonces: UsedNonces::default(),
+            automation_rate: Mutex::default(),
             rpc,
             phone_list: Arc::default(),
             phone_sidebar: backend.phone_sidebar(),
@@ -488,8 +490,17 @@ where
     let mut stream = stream;
     let mut request = match http::read_request(&mut stream) {
         Ok(request) => request,
+        Err(crate::automation_http::TOO_LARGE) => {
+            let _ = http::write_response(&mut stream, 413, "Payload Too Large", "application/json", b"{}");
+            return;
+        }
         Err(_) => return,
     };
+    if crate::automation_http::handles(&request.path) {
+        crate::automation_http::serve(&mut stream, &request, shared.phone_home.as_deref(),
+            &shared.automation_rate, crate::guest_web::rate_limit_peer(peer, &request), (shared.clock)());
+        return;
+    }
     if crate::guest_web::handles(&request.path) {
         crate::guest_web::serve(&mut stream, &request, shared.phone_home.as_deref(),
             crate::guest_web::rate_limit_peer(peer, &request), &shared.guest_fails, || (shared.clock)(), |link| {
@@ -2615,6 +2626,35 @@ mod tests {
             None => panic!("mismatch"),
         };
         (status, buf[split + 4..].to_vec())
+    }
+
+    #[test]
+    fn automation_webhook_uses_the_server_http_listener() {
+        use hisyocode_core::{agent::location::Location, automation::{Rule, Store, Trigger},
+            terminal::ProjectDirectory};
+        let home = tempfile::tempdir().unwrap();
+        let mut backend = MemoryBackend::new();
+        backend.phone_home = Some(home.path().to_owned());
+        let store = Store::new(home.path());
+        let project = ProjectDirectory::new(home.path(), Location::Native).unwrap();
+        let mut rule = Rule::new(&project);
+        rule.name = "Webhook workflow".into();
+        rule.trigger = Trigger::Webhook;
+        store.create_rule(rule.clone()).unwrap();
+        let (server, _) = started_with(backend);
+        let port = server.local_addr().port();
+        let path = format!("/webhook/{}", rule.id);
+        let failed = format!("POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{{}}");
+        assert_eq!(http_exchange(port, &failed).0, 401);
+        let signed = format!("POST {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\nContent-Length: 2\r\n\r\n{{}}", rule.secret());
+        let (status, body) = http_exchange(port, &signed);
+        assert_eq!(status, 202);
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&body).unwrap()["queued"], true);
+        assert_eq!(http_exchange(port, &signed).0, 202);
+        assert_eq!(store.snapshot().unwrap().runs.len(), 1);
+        let oversized = format!("POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n",
+            crate::automation_http::MAX_BODY + 1);
+        assert_eq!(http_exchange(port, &oversized).0, 413);
     }
 
     fn http_pair(port: u16, code: &PairingCode, scope: &str) -> (u16, serde_json::Value) {

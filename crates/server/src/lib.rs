@@ -9,6 +9,7 @@ pub mod events_rpc;
 pub mod handoff_rpc;
 mod guest_web;
 pub mod http;
+mod automation_http;
 pub mod launch;
 pub mod mcp;
 mod mcp_settings;
