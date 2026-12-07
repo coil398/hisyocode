@@ -395,7 +395,7 @@ pub(crate) struct FrameData {
 
 #[derive(PartialEq)]
 struct SharedSettings {
-    show_working: bool,
+    prefs: hisyocode_core::ui_prefs::UiPrefs,
     plugins: hisyocode_core::sidebar_plugins::SidebarPluginsConfig,
     hermes: hisyocode_core::hermes::Config,
     providers: hisyocode_core::project_providers::ProjectProviders,
@@ -1149,7 +1149,7 @@ impl RootView {
                     let _span = hisyocode_core::dlog::slow("settings.refresh");
                     let phone_settings_revision = hisyocode_core::settings_catalog::phone_revision();
                     let shared_settings = desktop_services.then(|| SharedSettings {
-                        show_working: hisyocode_core::ui_prefs::load(&home).show_working,
+                        prefs: hisyocode_core::ui_prefs::load(&home),
                         plugins: hisyocode_core::sidebar_plugins::load_config(&home),
                         hermes: hisyocode_core::hermes::Config::load(&home),
                         providers: hisyocode_core::project_providers::ProjectProviders::load(&home),
@@ -1249,10 +1249,36 @@ impl RootView {
                 }
                 let mut shared_changed = false;
                 if let Some(shared) = frame.shared_settings.take() {
-                    shared_changed = root.fill.prefs.show_working != shared.show_working
-                        || root.plugins.config != shared.plugins
-                        || root.providers != shared.providers;
-                    root.fill.prefs.show_working = shared.show_working;
+                    shared_changed = root.plugins.config != shared.plugins || root.providers != shared.providers;
+                    if root.refresh.frame.phone_settings_revision != frame.phone_settings_revision {
+                        let old_awake = root.fill.prefs.keep_awake;
+                        let old_sound = root.fill.prefs.notify_sound.clone();
+                        let old_motion = root.fill.prefs.reduced_motion;
+                        let fonts_changed = root.fill.prefs.body_font != shared.prefs.body_font
+                            || root.fill.prefs.code_font != shared.prefs.code_font;
+                        shared_changed |= hisyocode_core::settings_catalog::sync_mcp_ui_prefs(
+                            &mut root.fill.prefs, &shared.prefs,
+                        );
+                        if old_sound != root.fill.prefs.notify_sound {
+                            hisyocode_core::notify::set_sound(&root.fill.prefs.notify_sound);
+                        }
+                        if old_awake != root.fill.prefs.keep_awake {
+                            root.sync_keep_awake();
+                        }
+                        if old_motion != root.fill.prefs.reduced_motion {
+                            let system = cx.try_global::<crate::theme::MotionPreference>()
+                                .is_some_and(|preference| preference.system);
+                            cx.set_global(crate::theme::MotionPreference {
+                                system, setting: root.fill.prefs.reduced_motion,
+                            });
+                        }
+                        if fonts_changed {
+                            crate::theme::remeasure_text_rows(&root.detail_list, 1.);
+                        }
+                    } else {
+                        shared_changed |= root.fill.prefs.show_working != shared.prefs.show_working;
+                        root.fill.prefs.show_working = shared.prefs.show_working;
+                    }
                     root.apply_shared_plugin_config(shared.plugins);
                     shared_changed |= root.reload_hermes(shared.hermes);
                     root.providers = shared.providers;
@@ -1546,6 +1572,7 @@ enum StateSave {
     Queue(QueueStore),
     Preferences {
         prefs: Box<hisyocode_core::ui_prefs::UiPrefs>,
+        settings_revision: u64,
         saved: Option<mpsc::Sender<Result<(), String>>>,
     },
     SidebarDimensions(u32, bool),
@@ -1619,10 +1646,15 @@ impl RootView {
                             hisyocode_core::dlog::err("queue.save", error);
                         }
                     }
-                    StateSave::Preferences { prefs, saved } => {
+                    StateSave::Preferences { prefs, saved, settings_revision } => {
                         let result = hisyocode_core::settings_catalog::update(|| {
                             let mut prefs = *prefs;
-                            prefs.show_working = hisyocode_core::ui_prefs::load(&home).show_working;
+                            let stored = hisyocode_core::ui_prefs::load(&home);
+                            if settings_revision != hisyocode_core::settings_catalog::phone_revision() {
+                                hisyocode_core::settings_catalog::sync_mcp_ui_prefs(&mut prefs, &stored);
+                            } else {
+                                prefs.show_working = stored.show_working;
+                            }
                             hisyocode_core::ui_prefs::save(&home, &prefs)
                         });
                         if let Some(saved) = saved {
@@ -1705,6 +1737,7 @@ impl RootView {
             sender.send(StateSave::Preferences {
                 prefs: Box::new(self.fill.prefs.clone()),
                 saved: wait.then_some(saved),
+                settings_revision: self.refresh.frame.phone_settings_revision,
             }).map_err(|_| "設定を保存できません".to_string())?;
             if wait {
                 return result.recv().map_err(|_| "設定を保存できません".to_string())?;

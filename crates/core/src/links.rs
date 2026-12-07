@@ -122,7 +122,10 @@ pub fn verify_at(path: &Path, token: &str) -> Result<Option<String>, String> {
         .map(|row| row.id))
 }
 pub fn list() -> Result<Vec<Link>, String> {
-    read_rows(&home_path("links.json"))
+    list_at_home(&crate::sys::home_dir())
+}
+pub fn list_at_home(home: &Path) -> Result<Vec<Link>, String> {
+    read_rows(&home.join(".hisyocode/links.json"))
 }
 pub fn revoke(id: &str) -> Result<(), String> {
     revoke_at(&home_path("links.json"), id)?;
@@ -135,7 +138,10 @@ pub fn revoke_at(path: &Path, id: &str) -> Result<(), String> {
     write_rows(path, &rows)
 }
 pub fn remotes() -> Result<Vec<Remote>, String> {
-    read_rows(&home_path("remotes.json"))
+    remotes_at_home(&crate::sys::home_dir())
+}
+pub fn remotes_at_home(home: &Path) -> Result<Vec<Remote>, String> {
+    read_rows(&home.join(".hisyocode/remotes.json"))
 }
 pub fn add_remote(remote: Remote) -> Result<(), String> {
     let path = home_path("remotes.json");

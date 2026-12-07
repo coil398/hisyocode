@@ -10,6 +10,7 @@ pub mod handoff_rpc;
 pub mod http;
 pub mod launch;
 pub mod mcp;
+mod mcp_settings;
 pub mod mcp_auth;
 mod mcp_http;
 pub mod queue_rpc;

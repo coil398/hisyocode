@@ -39,6 +39,7 @@ pub(crate) fn serve(
     auth: &Authorization,
     supervisor: Option<&Supervisor>,
     remotes: Option<&mcp::RemoteCall>,
+    sidebar: Option<&crate::phone_sidebar::PhoneSidebar>,
     clock: impl Fn() -> SystemTime,
     running: impl Fn() -> bool,
 ) {
@@ -48,7 +49,7 @@ pub(crate) fn serve(
         .ok()
         .and_then(|addr| origin(request, addr, peer, https.as_deref()))
     {
-        Some(origin) => route(request, &origin, auth, supervisor, remotes, clock, running),
+        Some(origin) => route(request, &origin, auth, supervisor, remotes, sidebar, clock, running),
         None if matches!(
             request.path.as_str(),
             "/oauth/authorize" | "/oauth/consent" | "/oauth/continue"
@@ -110,6 +111,7 @@ fn route(
     auth: &Authorization,
     supervisor: Option<&Supervisor>,
     remotes: Option<&mcp::RemoteCall>,
+    sidebar: Option<&crate::phone_sidebar::PhoneSidebar>,
     clock: impl Fn() -> SystemTime,
     running: impl Fn() -> bool,
 ) -> Reply {
@@ -161,6 +163,7 @@ fn route(
             scope,
             &req.body,
             remotes,
+            crate::mcp_settings::Context { auth, sidebar },
             Some((
                 req.header("mcp-protocol-version"),
                 req.header("mcp-method"),
@@ -629,6 +632,7 @@ mod tests {
                     &self.auth,
                     None,
                     None,
+                    None,
                     || self.now(),
                     || true,
                 );
@@ -974,7 +978,7 @@ mod tests {
                 .as_array()
                 .unwrap()
                 .len(),
-            8
+            9
         );
         let wrong_resource = client.request(
             "POST",
@@ -1049,7 +1053,7 @@ mod tests {
             202
         );
         let listed = client.rpc(&token, list.clone()).ok(200).json();
-        assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 9);
+        assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 11);
         let authorization = format!("Bearer {token}");
         let mut headers = vec![
             ("Authorization", authorization.as_str()),
@@ -1101,7 +1105,7 @@ mod tests {
             .ok(200)
             .json();
         assert_eq!(tools["result"]["cacheScope"], "private");
-        assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 9);
+        assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 11);
         headers[1].1 = "1900-01-01";
         let denied = client
             .request(
@@ -1181,6 +1185,74 @@ mod tests {
                 .json()["issuer"],
             "https://hisyocode.test.ts.net"
         );
+    }
+
+    #[test]
+    fn settings_tools_inventory_validation_and_permissions() {
+        let _home = crate::backend::IsolatedHome::new();
+        let home = hisyocode_core::sys::home_dir();
+        let client = Client::start(Authorization::persisted(&home), FakeScript::new("native"));
+        let read = client.auth.issue_bearer("reader", Scope::Read, client.now()).unwrap();
+        let supervised = client.auth.issue_bearer("operator", Scope::Supervised, client.now()).unwrap();
+        let full = client.auth.issue_bearer("owner", Scope::Full, client.now()).unwrap();
+        let rpc = |token: &str, tool: &str, args: Value| client.rpc(token, json!({
+            "jsonrpc":"2.0","id":31,"method":"tools/call",
+            "params":{"name":tool,"arguments":args},
+        })).ok(200).json()["result"].clone();
+        let list = rpc(&read, "hisyocode_settings_list", json!({}));
+        let values = &list["structuredContent"];
+        assert_eq!(values["categories"].as_array().unwrap().len(), 11);
+        let settings = values["settings"].as_array().unwrap();
+        for page in hisyocode_core::settings_catalog::Page::ALL {
+            for group in page.groups() {
+                if let hisyocode_core::settings_catalog::Group::Settings(_, entries) = group {
+                    for row in *entries {
+                        assert!(settings.iter().any(|setting| setting["id"] == row.0), "missing {}", row.0);
+                    }
+                }
+            }
+        }
+        assert!(settings.iter().all(|row| row["access"] != "writable"));
+        let full_inventory = rpc(&full, "hisyocode_settings_list", json!({}));
+        let values = &full_inventory["structuredContent"];
+        let full_settings = values["settings"].as_array().unwrap();
+        let writable = full_settings.iter().filter(|row| row["access"] == "writable").count();
+        eprintln!("settings: {} rows, {writable} writable; {}", full_settings.len(), values["coverage"]);
+        assert!(writable >= 30);
+        assert!(full_settings.iter().any(|row| row["id"] == "mcp" && row["value"]["running"] == true));
+        assert!(settings.iter().any(|row| row["id"] == "project.identity" && row["access"] == "requires_workspace"));
+        assert!(!list.to_string().contains(&full));
+        assert!(!list.to_string().contains(&read));
+        let patch = json!({"id":"text-size","value":"large"});
+        for token in [&read, &supervised] {
+            assert_eq!(rpc(token, "hisyocode_settings_set", patch.clone())["isError"], true);
+        }
+        assert_eq!(rpc(&full, "hisyocode_settings_set", json!({"id":"text-size","value":"other"}))["isError"], true);
+        let result = rpc(&full, "hisyocode_settings_set", patch);
+        assert_eq!(result["structuredContent"]["setting"]["value"], "large");
+        assert_eq!(hisyocode_core::ui_prefs::load(&home).text_size, hisyocode_core::ui_prefs::TextSize::Large);
+        let readback = rpc(&read, "hisyocode_settings_list", json!({"id":"text-size","category":"general"}));
+        assert_eq!(readback["structuredContent"]["settings"][0]["value"], "large");
+        for id in ["default-permission", "mcp", "listen-scope", "keys.reset", "settings.resetProject"] {
+            assert_eq!(rpc(&full, "hisyocode_settings_set", json!({"id":id,"value":true}))["isError"], true);
+        }
+        assert_eq!(rpc(&full, "hisyocode_settings_list", json!({"remote":"unrequested"}))["isError"], true);
+        assert_eq!(rpc(&full, "hisyocode_settings_list", json!({"workspace":9999}))["isError"], true);
+        let folder = home.join("project");
+        std::fs::create_dir(&folder).unwrap();
+        let mut workspaces = hisyocode_core::workspaces::Workspaces::default();
+        workspaces.put(hisyocode_core::workspaces::Workspace {
+            name: "Project".into(), folder: folder.to_string_lossy().into_owned(), ..Default::default()
+        });
+        workspaces.save(&home).unwrap();
+        let result = rpc(&full, "hisyocode_settings_set", json!({
+            "workspace":1,"id":"features.toggleAutoWorktree","value":true,
+        }));
+        assert_eq!(result["structuredContent"]["setting"]["value"], true);
+        let read_back = rpc(&read, "hisyocode_settings_list", json!({"id":"features.toggleAutoWorktree"}));
+        assert_eq!(read_back["structuredContent"]["settings"][0]["value"], false);
+        let invalid = rpc(&full, "hisyocode_settings_set", json!({"workspace":1,"id":"text-size","value":"small"}));
+        assert_eq!(invalid["isError"], true);
     }
 
     #[test]

@@ -212,6 +212,17 @@ fn sum<'a>(processes: impl Iterator<Item = &'a Process>) -> Usage {
 }
 
 impl RootView {
+    pub(super) fn mcp_resource_status(&self) -> Option<hisyocode_server::phone_sidebar::ResourceSettingStatus> {
+        let sample = self.resources.sample.as_ref()?;
+        let usage = self.resources.footer_usage();
+        Some(hisyocode_server::phone_sidebar::ResourceSettingStatus {
+            cpu_percent: usage.cpu,
+            memory_bytes: usage.memory,
+            total_host_memory_bytes: sample.host.total_memory,
+            sample_age_seconds: sample.host.at.elapsed().as_secs(),
+        })
+    }
+
     pub(super) fn start_resource_sampler(&mut self, supervisor: Supervisor, cx: &mut Context<Self>) {
         if Sampler::SUPPORTED {
             self.resources.sampler = Some((Sampler::default(), supervisor));

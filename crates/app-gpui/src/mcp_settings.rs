@@ -1,6 +1,6 @@
 //! 外部アプリ連携。接続手順とデスクトップでの OAuth 承認。
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::prelude::*;
 use gpui::{div, rgb, ClickEvent, ClipboardItem, Context, IntoElement, ParentElement, Styled};
@@ -20,7 +20,7 @@ pub(crate) struct McpSettings {
     pub pending: Option<PendingApproval>,
     pub issued: Option<String>,
     pub tailnet: Option<Tailnet>,
-    tailnet_check: Option<u64>,
+    tailnet_check: TailnetCheck,
     use_https: bool,
     use_bearer: bool,
     app: Client,
@@ -34,7 +34,7 @@ impl McpSettings {
             pending: None,
             issued: None,
             tailnet: None,
-            tailnet_check: None,
+            tailnet_check: TailnetCheck::default(),
             use_https: false,
             use_bearer: false,
             app: Client::Claude,
@@ -60,6 +60,7 @@ impl McpSettings {
     }
 }
 
+#[derive(PartialEq, Eq)]
 pub(crate) struct Tailnet {
     pub origin: String,
     pub https_enabled: bool,
@@ -75,26 +76,63 @@ pub(crate) fn detect_tailnet() -> Option<(std::path::PathBuf, Tailnet)> {
     Some((cli, parse_tailnet(&output.stdout)?))
 }
 
+#[derive(Default)]
+struct TailnetCheck {
+    checking: bool,
+    ui_generation: Option<u64>,
+    next_refresh: Option<Instant>,
+}
+
+impl TailnetCheck {
+    fn begin(&mut self, generation: Option<u64>, now: Instant) -> bool {
+        let opened_settings = generation.is_some() && self.ui_generation != generation;
+        if self.checking || (!opened_settings && self.next_refresh.is_some_and(|next| now < next)) {
+            return false;
+        }
+        self.checking = true;
+        if opened_settings {
+            self.ui_generation = generation;
+        }
+        true
+    }
+
+    fn finish(&mut self, found: bool, now: Instant) {
+        self.checking = false;
+        self.next_refresh = Some(now + if found { Duration::from_secs(30) } else { Duration::from_secs(5) });
+    }
+}
+
 pub(crate) fn check_tailnet(root: &mut RootView, cx: &mut Context<RootView>) {
     let generation = root.settings.data_generation;
-    if root.settings.mcp.tailnet_check == Some(generation) {
+    refresh_tailnet(root, Some(generation), cx);
+}
+
+pub(crate) fn poll_tailnet(root: &mut RootView, cx: &mut Context<RootView>) {
+    refresh_tailnet(root, None, cx);
+}
+
+fn refresh_tailnet(root: &mut RootView, generation: Option<u64>, cx: &mut Context<RootView>) {
+    if !root.settings.mcp.tailnet_check.begin(generation, Instant::now()) {
         return;
     }
-    root.settings.mcp.tailnet_check = Some(generation);
     cx.spawn(async move |this, cx| {
         let detected = cx.background_executor().spawn(async move {
             detect_tailnet().map(|(_, tailnet)| tailnet)
         }).await;
         let _ = this.update(cx, |root, cx| {
-            if root.settings.mcp.tailnet_check != Some(generation) {
-                return;
+            let allow_https = root.settings.supports_mcp_https();
+            let mcp = &mut root.settings.mcp;
+            mcp.tailnet_check.finish(detected.is_some(), Instant::now());
+            // 外部接続を受け付ける状態でローカルの Tailscale が確認できたときだけ許可する。
+            // 既存の Serve 設定や MCP の認証は変更しない。
+            mcp.auth.set_https_origin(detected.as_ref().filter(|_| allow_https).map(|tailnet| tailnet.origin.clone()));
+            if mcp.tailnet != detected {
+                mcp.tailnet = detected;
+                cx.notify();
             }
-            root.settings
-                .mcp
-                .auth
-                .set_https_origin(detected.as_ref().map(|tailnet| tailnet.origin.clone()));
-            root.settings.mcp.tailnet = detected;
-            cx.notify();
+            if !cfg!(test) {
+                root.settings.maybe_start_late_tailnet(cx);
+            }
         });
     })
     .detach();
@@ -270,11 +308,10 @@ fn token_row(grant: Grant, theme: Theme, cx: &mut Context<RootView>) -> gpui::Di
     )
 }
 
-fn url_for(settings: &Settings) -> (String, bool) {
-    let mcp = &settings.mcp;
-    if !settings.lan && mcp.use_https {
-        if let Some(tailnet) = &mcp.tailnet {
-            return (format!("{}/mcp", tailnet.origin), true);
+fn url_for(settings: &Settings, https_origin: Option<&str>) -> (String, bool) {
+    if settings.mcp.use_https {
+        if let Some(origin) = https_origin {
+            return (format!("{origin}/mcp"), true);
         }
     }
     let host = settings.share_host().unwrap_or_else(|| "127.0.0.1".into());
@@ -294,12 +331,17 @@ pub(crate) fn element(
 ) -> impl IntoElement {
     let settings = &root.settings;
     let mcp = &settings.mcp;
-    let (url, oauth_available) = url_for(settings);
+    let https_origin = mcp.tailnet.as_ref()
+        .filter(|tailnet| settings.supports_mcp_https() && tailnet.https_enabled)
+        .map(|tailnet| tailnet.origin.as_str());
+    let (url, oauth_available) = url_for(settings, https_origin);
     let oauth = oauth_available && !mcp.use_bearer;
-    let running = settings.is_running();
+    let server_on = settings.server_toggle_on();
+    let endpoint_visible = !settings.lan || settings.share_host().is_some()
+        || (mcp.use_https && https_origin.is_some());
     let grants = mcp.auth.grants(SystemTime::now());
     let serve_command = format!(
-        "tailscale serve --bg {}",
+        "tailscale serve --bg http://127.0.0.1:{}",
         settings.listen_port().unwrap_or(DEFAULT_MCP_PORT)
     );
     let network = ui::segment_control("mcp-network", theme);
@@ -338,18 +380,18 @@ pub(crate) fn element(
                 .items_center()
                 .gap(theme::SP_2)
                 .child(crate::settings::hint(
-                    if running { "待ち受け中" } else { "停止中" },
+                    if settings.is_running() { "待ち受け中".into() } else { settings.status.clone() },
                     theme,
                 ))
                 .child(
                     control_button(
                         "mcp-server",
-                        if running { "停止" } else { "起動" },
+                        if server_on { "停止" } else { "起動" },
                         false,
                         theme,
                     )
                     .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
-                        let _ = root.dispatch(if running {
+                        let _ = root.dispatch(if server_on {
                             "settings.stop"
                         } else {
                             "settings.start"
@@ -359,7 +401,7 @@ pub(crate) fn element(
                 ),
             theme,
         ))
-        .when(mcp.tailnet.is_some() && !settings.lan, |row| {
+        .when(https_origin.is_some(), |row| {
             row.child(setting_row(
                 "Tailscale HTTPS",
                 "",
@@ -385,6 +427,7 @@ pub(crate) fn element(
                 } else {
                     ip.clone()
                 };
+                let address = ip.clone();
                 control_button(
                     format!("mcp-ip-{index}"),
                     label,
@@ -393,7 +436,7 @@ pub(crate) fn element(
                 )
                 .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
                     if let Some(supervisor) = root.live.supervisor_handle() {
-                        root.settings.select_lan(index, supervisor);
+                        root.settings.select_lan_address(&address, supervisor);
                     }
                     cx.notify();
                 }))
@@ -401,8 +444,8 @@ pub(crate) fn element(
         ), theme));
     }
     reach = reach.when_some(settings.error.as_ref(), |parent, error| parent.child(line(error.clone(), theme)))
-        .when(!settings.lan || settings.share_host().is_some(), |parent| parent.child(copy_row("mcp-url".into(), "MCP URL", &url, url.clone(), theme, cx)))
-        .when(mcp.use_https && !settings.lan && mcp.tailnet.is_some(), |parent| parent
+        .when(endpoint_visible, |parent| parent.child(copy_row("mcp-url".into(), "MCP URL", &url, url.clone(), theme, cx)))
+        .when(mcp.use_https && https_origin.is_some() && settings.managed_https_origin().is_none(), |parent| parent
             .child(copy_row("mcp-serve".into(), "この PC のターミナルで実行", "", serve_command, theme, cx)));
 
     let app_choices = Client::ALL.into_iter().enumerate().map(|(index, app)| {
@@ -445,7 +488,7 @@ pub(crate) fn element(
                 theme,
             ))
         })
-        .when(!settings.lan || settings.share_host().is_some(), |parent| {
+        .when(endpoint_visible, |parent| {
             parent.children(mcp.app.steps(&url, oauth).into_iter().enumerate().map(
                 |(index, (label, value))| {
                     copy_row(format!("mcp-step-{index}"), label, "", value, theme, cx)
@@ -663,6 +706,39 @@ mod tests {
         );
         assert!(Client::Grok.steps(url, true)[0].1.contains("OAuth"));
         assert!(Client::Muse.steps(url, false)[0].1.contains("Bearer"));
+    }
+
+    #[test]
+    fn tailnet_probe_retries_offline_and_does_not_overlap() {
+        let now = Instant::now();
+        let mut check = TailnetCheck::default();
+        assert!(check.begin(None, now));
+        assert!(!check.begin(Some(1), now));
+        check.finish(false, now);
+        assert!(!check.begin(None, now + Duration::from_secs(4)));
+        assert!(check.begin(None, now + Duration::from_secs(5)));
+        check.finish(true, now + Duration::from_secs(5));
+        assert!(!check.begin(None, now + Duration::from_secs(34)));
+        assert!(check.begin(None, now + Duration::from_secs(35)));
+    }
+
+    #[test]
+    fn opening_settings_refreshes_tailnet_without_waiting_for_the_poll() {
+        let now = Instant::now();
+        let mut check = TailnetCheck::default();
+        assert!(check.begin(None, now));
+        check.finish(true, now);
+        assert!(check.begin(Some(1), now));
+        check.finish(true, now);
+        assert!(!check.begin(Some(1), now));
+        assert!(check.begin(Some(2), now));
+    }
+
+    #[test]
+    fn non_running_tailnet_does_not_supply_an_https_origin() {
+        assert!(parse_tailnet(
+            br#"{"BackendState":"Starting","Self":{"DNSName":"host.test.ts.net."}}"#
+        ).is_none());
     }
 
     #[test]

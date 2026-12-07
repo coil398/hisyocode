@@ -464,7 +464,7 @@ where
     };
     if crate::mcp_http::handles(&request.path) {
         crate::mcp_http::serve(&mut stream, &request, peer, &shared.mcp_auth,
-            shared.supervisor.as_ref(), shared.remotes.as_ref(), || (shared.clock)(), || !stop.load(Ordering::Relaxed));
+            shared.supervisor.as_ref(), shared.remotes.as_ref(), shared.phone_sidebar.as_ref(), || (shared.clock)(), || !stop.load(Ordering::Relaxed));
         return;
     }
     if !request.is_websocket_upgrade() {
@@ -3095,7 +3095,10 @@ mod tests {
         let ticket = shared.mcp_auth.issue_bearer("test", Scope::Read, (shared.clock)()).unwrap();
         let (status, listed) = http_mcp(port, &ticket, r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#);
         assert_eq!(status, 200);
-        assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 5);
+        let tools = listed["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 6);
+        assert!(tools.iter().any(|tool| tool["name"] == "hisyocode_settings_list"));
+        assert!(!tools.iter().any(|tool| tool["name"] == "hisyocode_settings_set"));
         let (status, denied) = http_mcp(port, &ticket,
             r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"hisyocode_thread_send","arguments":{}}}"#);
         assert_eq!(status, 200);

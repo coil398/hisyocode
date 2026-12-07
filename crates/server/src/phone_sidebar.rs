@@ -12,6 +12,7 @@ pub struct PhoneSidebar(Arc<State>);
 #[derive(Default)]
 struct State {
     snapshot: RwLock<Option<Arc<SidebarSnapshot>>>,
+    settings: RwLock<Option<Arc<DesktopSettings>>>,
     edits: Mutex<Vec<EditRequest>>,
 }
 
@@ -29,7 +30,49 @@ struct EditRequest {
     reply: mpsc::Sender<Result<(), String>>,
 }
 
+/// A bounded, display-only projection. No credentials, prompt text or command lines.
+#[derive(Default)]
+pub struct DesktopSettings {
+    pub providers: Vec<ProviderSettingStatus>,
+    pub resources: Option<ResourceSettingStatus>,
+    pub usage: Option<UsageSettingStatus>,
+    pub custom_themes: Vec<String>,
+    pub running_servers: std::collections::BTreeMap<PathBuf, usize>,
+}
+
+#[derive(Serialize)]
+pub struct ProviderSettingStatus {
+    pub provider: String,
+    pub location: Location,
+    pub installed: Option<bool>,
+    pub version: Option<String>,
+    pub auth: hisyocode_core::provider_status::AuthState,
+}
+
+#[derive(Serialize)]
+pub struct UsageSettingStatus {
+    pub tokens: u64,
+    pub cost_usd: Option<f64>,
+    pub estimated: bool,
+}
+
+#[derive(Serialize)]
+pub struct ResourceSettingStatus {
+    pub cpu_percent: Option<f64>,
+    pub memory_bytes: Option<u64>,
+    pub total_host_memory_bytes: Option<u64>,
+    pub sample_age_seconds: u64,
+}
+
 impl PhoneSidebar {
+    pub fn publish_settings(&self, settings: DesktopSettings) {
+        *self.0.settings.write().unwrap() = Some(Arc::new(settings));
+    }
+
+    pub(crate) fn settings(&self) -> Option<Arc<DesktopSettings>> {
+        self.0.settings.read().unwrap().clone()
+    }
+
     pub fn publish(&self, snapshot: SidebarSnapshot) {
         let previous = self.0.snapshot.write().unwrap().replace(Arc::new(snapshot));
         drop(previous);

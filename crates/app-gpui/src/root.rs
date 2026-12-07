@@ -12462,6 +12462,12 @@ fn start_refresh_tick(window: &mut Window, cx: &mut Context<RootView>) {
                 {
                     root.notify_composer(cx);
                 }
+                if !cfg!(test) && root.settings.lan {
+                    crate::settings::poll_listen_ips(root, cx);
+                    if root.settings.is_running() {
+                        crate::mcp_settings::poll_tailnet(root, cx);
+                    }
+                }
                 if root.settings.is_running() {
                     root.settings.mcp.pending = root.settings.mcp.auth.pending(std::time::SystemTime::now()).into_iter().next();
                 }
@@ -12481,6 +12487,28 @@ fn start_refresh_tick(window: &mut Window, cx: &mut Context<RootView>) {
                         root.sync_shell_subagents(cx);
                     }
                     root.sync_github(cx);
+                }
+                if ticks == 1 || ticks % 10 == 0 {
+                    use hisyocode_server::phone_sidebar::{DesktopSettings, ProviderSettingStatus, UsageSettingStatus};
+                    let providers = root.settings.provider_status.iter().filter_map(|(_, _, status)| status.as_ref()).map(|status| ProviderSettingStatus {
+                        provider: status.provider.clone(), location: status.location.clone(),
+                        installed: status.installed, version: status.version.clone(), auth: status.auth,
+                    }).collect();
+                    let mut running_servers = BTreeMap::new();
+                    for (project, _) in root.running_actions.keys() {
+                        if let Some(project) = project {
+                            *running_servers.entry(project.clone()).or_insert(0usize) += 1;
+                        }
+                    }
+                    let usage = root.saved_usage_summary().map(|summary| UsageSettingStatus {
+                        tokens: summary.total.token_count(), cost_usd: summary.total.cost,
+                        estimated: summary.total.estimated,
+                    });
+                    let custom_themes = crate::custom_theme::all().into_iter()
+                        .map(|preset| preset.label().to_owned()).collect();
+                    root.settings.phone_sidebar.publish_settings(DesktopSettings {
+                        providers, resources: root.mcp_resource_status(), usage, custom_themes, running_servers,
+                    });
                 }
                 if ticks % 10 == 0 {
                     root.refresh_schedule_background(cx);
