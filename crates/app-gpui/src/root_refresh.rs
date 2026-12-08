@@ -4619,6 +4619,119 @@ mod owned_watch_tests {
     }
 
     #[gpui::test]
+    fn periodic_refresh_keeps_scrolled_owned_history_rows_in_place(cx: &mut gpui::TestAppContext) {
+        use hisyocode_core::agent::TurnOutcome;
+        use session_list::TranscriptRow;
+
+        let clock = cx.executor();
+        let home = tempfile::tempdir().unwrap();
+        let id = ThreadId("h-stable-scroll".into());
+        let recent = 40 - event_replay::RECENT_TURNS;
+        let mut seq = 0;
+        for turn in 0..40 {
+            let turn_id = format!("turn-{turn}");
+            let mut append = |event| {
+                seq += 1;
+                event_replay::append(home.path(), &ThreadEvent {
+                    thread_id: id.clone(), seq, at_ms: seq, event,
+                }).unwrap();
+            };
+            let message = |item_id: &str, kind, text| AgentEvent::Item {
+                turn_id: turn_id.clone(), item_id: item_id.into(), phase: ItemPhase::Completed,
+                kind, text, exit_code: None, outcome: None,
+            };
+            append(AgentEvent::TurnStarted { turn_id: turn_id.clone() });
+            append(message("prompt", ItemKind::UserMessage, format!("Prompt {turn}")));
+            if turn >= recent {
+                append(message("reply", ItemKind::AgentMessage, format!("Reply {turn}\n\n").repeat(4)));
+            }
+            append(AgentEvent::TurnCompleted { turn_id, outcome: TurnOutcome::Completed });
+        }
+        let mut watcher = OwnedWatcher::start(home.path().to_owned(), None).unwrap();
+        let list = watcher.results.recv_timeout(Duration::from_secs(5)).unwrap();
+        let sessions = list.sessions.clone();
+        let latest = Arc::new(Mutex::new(None));
+        let (publish, wake) = mpsc::sync_channel(1);
+        watcher.results = OwnedResults { latest: latest.clone(), wake };
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(list.sessions);
+            root.list.select(0);
+            root.desktop_services = true;
+            root.refresh.revision = 1;
+            root.refresh.home = Some(home.path().to_owned());
+            root.refresh.owned_watcher = Some(watcher);
+            root.fill.prefs.transcript_detail = TranscriptDetail::Replies;
+            root
+        });
+        cx.simulate_resize(gpui::size(px(960.), px(1200.)));
+        let draw = |cx: &mut gpui::VisualTestContext| cx.update(crate::ui_diagnostics::draw_for_bounds);
+        for _ in 0..4 {
+            draw(cx);
+            cx.run_until_parked();
+        }
+        let position = cx.debug_bounds("detail").unwrap().center();
+        let wheel = |delta| gpui::ScrollWheelEvent {
+            position,
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(delta))),
+            ..Default::default()
+        };
+        // Browse older turns, then scroll back toward the recent turns still in memory.
+        for _ in 0..2 {
+            cx.simulate_event(wheel(550.));
+            for _ in 0..4 {
+                draw(cx);
+                cx.run_until_parked();
+            }
+        }
+        // Dispatch without draining the executor so each history completion can be observed.
+        cx.update(|window, cx| window.dispatch_scroll_wheel(wheel(-725.), cx));
+        let snapshot = |cx: &mut gpui::VisualTestContext| view.read_with(cx, |root, _| {
+            let list = &root.detail_list;
+            assert!(list.logical_scroll_top().item_ix < list.item_count());
+            let viewport = list.viewport_bounds();
+            let visible: Vec<_> = root.detail_rows.iter().enumerate().filter_map(|(ix, row)| {
+                let bounds = list.bounds_for_item(ix + 1)?;
+                (bounds.top() < viewport.bottom() && bounds.bottom() > viewport.top())
+                    .then(|| (row.clone(), bounds.top()))
+            }).collect();
+            (root.refresh.window.clone(), visible)
+        });
+        let mut frames = Vec::new();
+        for reload in 0..=4 {
+            if reload != 0 {
+                // Detail can reload even when the owned-list update leaves this log unchanged.
+                *latest.lock().unwrap() = Some(SessionList::new(sessions.clone()));
+                publish.try_send(()).unwrap();
+                view.update(cx, |root, cx| root.poll_owned_list(cx));
+                draw(cx);
+            }
+            loop {
+                let frame = snapshot(cx);
+                if frames.last() != Some(&frame) {
+                    frames.push(frame);
+                }
+                if !clock.tick() {
+                    break;
+                }
+            }
+            view.read_with(cx, |root, _| {
+                assert_eq!(root.refresh.detail.as_ref().map(|(_, revision)| *revision), Some(1 + reload));
+            });
+            frames.push(snapshot(cx));
+        }
+        let initial = &frames[0].1;
+        assert!(initial.iter().any(|(row, _)| matches!(row, TranscriptRow::History(_))));
+        assert!(initial.iter().any(|(row, _)| row.turn_pos() >= recent));
+        let loaded = frames.iter().position(|(_, rows)| {
+            !rows.iter().any(|(row, _)| matches!(row, TranscriptRow::History(_)))
+        }).expect("the visible history should load");
+        assert_eq!(frames[loaded].1.first(), initial.first(), "loading moved the reading position");
+        for (window, rows) in &frames[loaded + 1..] {
+            assert_eq!(rows, &frames[loaded].1, "rows moved after loading; history window {window:?}");
+        }
+    }
+
+    #[gpui::test]
     fn detail_message_jumps_cross_history_stubs_in_both_directions(cx: &mut gpui::TestAppContext) {
         use hisyocode_core::agent::TurnOutcome;
         use session_list::TranscriptRow;

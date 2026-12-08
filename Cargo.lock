@@ -3820,7 +3820,7 @@ dependencies = [
 
 [[package]]
 name = "hisyocode"
-version = "0.9.146"
+version = "0.9.147"
 dependencies = [
  "base64 0.22.1",
  "dirs 6.0.0",
@@ -3850,7 +3850,7 @@ dependencies = [
 
 [[package]]
 name = "hisyocode-core"
-version = "0.9.146"
+version = "0.9.147"
 dependencies = [
  "alacritty_terminal",
  "async-std",
@@ -3890,7 +3890,7 @@ dependencies = [
 
 [[package]]
 name = "hisyocode-relay"
-version = "0.9.146"
+version = "0.9.147"
 dependencies = [
  "sha2 0.10.9",
  "subtle",
@@ -3899,7 +3899,7 @@ dependencies = [
 
 [[package]]
 name = "hisyocode-server"
-version = "0.9.146"
+version = "0.9.147"
 dependencies = [
  "base64 0.22.1",
  "chacha20poly1305",
@@ -3924,7 +3924,7 @@ dependencies = [
 
 [[package]]
 name = "hisyocode-voice"
-version = "0.9.146"
+version = "0.9.147"
 dependencies = [
  "candle-core",
  "candle-nn",

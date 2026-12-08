@@ -10319,16 +10319,22 @@ impl RootView {
                     self.detail_list.scroll_to(gpui::ListOffset { item_ix: list_index, offset_in_item: px(0.) });
                 }
             }
-            if windowed {
+            let prefetch_after_layout = if windowed {
                 if let Some(session_list::TranscriptRow::History(turn)) = self.message_jump.as_ref().map(|jump| &jump.target) {
                     self.request_history_window(turn.saturating_sub(2)..turn.saturating_add(3), cx);
                     if !self.refresh.detail_busy {
                         self.message_jump = None;
                     }
-                } else {
+                    false
+                } else if self.detail_list.logical_scroll_top().item_ix >= self.detail_list.item_count() {
                     self.prefetch_detail_history(hit, drawn, cx);
+                    false
+                } else {
+                    true
                 }
-            }
+            } else {
+                false
+            };
             self.detail_follow.keep_offset.set(false);
             if reveal_sent {
                 self.detail_list.scroll_to(gpui::ListOffset { item_ix: self.detail_list.item_count(), offset_in_item: px(0.) });
@@ -10353,7 +10359,17 @@ impl RootView {
                             }
                         }
                     });
-                }, move |bounds, (), window, _| {
+                }, move |bounds, (), window, cx| {
+                    if prefetch_after_layout {
+                        // List prepaint has measured the rows replaced above. A gap in
+                        // the measurements would otherwise evict still-visible history.
+                        let _ = scroll_root.update(cx, |root, cx| {
+                            let list = &root.detail_list;
+                            if list.logical_scroll_top().item_ix < list.item_count() {
+                                root.prefetch_detail_history(hit, None, cx);
+                            }
+                        });
+                    }
                     window.on_mouse_event(move |event: &gpui::ScrollWheelEvent, phase, _, cx| {
                         let delta = event.delta.pixel_delta(px(20.)).y;
                         if phase != gpui::DispatchPhase::Capture
