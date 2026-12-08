@@ -1126,12 +1126,18 @@ impl Supervisor {
         let inner = Arc::downgrade(&self.inner);
         self.subscribe(Arc::new(move |event| {
             let id = &event.thread_id;
-            let (hint, hide_empty, auto_review) = inner.upgrade().and_then(|inner| {
+            let (hint, hide_empty, automatic_mode) = inner.upgrade().and_then(|inner| {
                 let guard = lock_of(&inner);
                 let session = find(&guard.sessions, id)?;
                 let hide_empty = session.params.resume_native_id.is_none()
                     && session.params.fork_from_native_id.is_none()
                     && session.resumed_after.is_none();
+                let automatic_mode = match (session.provider.as_str(), &session.params.permission_mode) {
+                    ("claude", mode @ PermissionMode::Auto) | ("codex", mode @ PermissionMode::AutoReview) => {
+                        Some((session.provider.clone(), mode.clone()))
+                    }
+                    _ => None,
+                };
                 Some((crate::event_replay::MetaHint {
                     side_session: session.params.side_session,
                     account_profile: session.params.account_profile.clone(),
@@ -1142,10 +1148,10 @@ impl Supervisor {
                     location: Some(session.params.location.clone()),
                     parent: session.parent.as_ref().map(|parent| parent.0.clone()),
                     title: session.prompt_title.clone(),
-                }, hide_empty, session.params.permission_mode == PermissionMode::AutoReview))
-            }).map(|(hint, hide_empty, auto_review)| (Some(hint), hide_empty, auto_review)).unwrap_or((None, false, false));
-            if auto_review && matches!(event.event, AgentEvent::Started { .. }) {
-                if let Err(error) = crate::threads::remember_auto_review(&base, id, event.at_ms) {
+                }, hide_empty, automatic_mode))
+            }).map(|(hint, hide_empty, mode)| (Some(hint), hide_empty, mode)).unwrap_or((None, false, None));
+            if let Some((provider, mode)) = automatic_mode.filter(|_| matches!(event.event, AgentEvent::Started { .. })) {
+                if let Err(error) = crate::threads::remember_automatic_mode(&base, id, provider.as_str(), mode, event.at_ms) {
                     crate::dlog::err("thread.permission", error);
                 }
             }

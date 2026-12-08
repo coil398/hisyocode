@@ -1441,6 +1441,8 @@ mod resume_permissions_tests {
         })).unwrap(), None).unwrap();
         let id = ThreadId(started["thread_id"].as_str().unwrap().to_owned());
         first.shutdown();
+        let store = hisyocode_core::threads::MetaStore::load(home.path()).unwrap();
+        assert_eq!(store.threads[&ThreadKey(format!("claude/{}", id.0))].permission_mode, Some(PermissionMode::Auto));
         let mut meta = event_replay::load_meta(home.path(), &id.0).unwrap();
         meta.native_session_id = Some("resume-fixture".into());
         event_replay::save_meta(home.path(), &meta).unwrap();
