@@ -692,6 +692,60 @@ pub(crate) struct TooltipBounds {
 pub(crate) struct TooltipRequest {
     id: TooltipId,
     tooltip: AnyTooltip,
+    owner_bounds: Option<Bounds<Pixels>>,
+}
+
+fn tooltip_bounds(
+    mouse_position: Point<Pixels>,
+    tooltip_size: Size<Pixels>,
+    owner_bounds: Option<Bounds<Pixels>>,
+    viewport_size: Size<Pixels>,
+) -> Bounds<Pixels> {
+    let window_bounds = Bounds {
+        origin: Point::default(),
+        size: viewport_size,
+    };
+    let mut tooltip_bounds = Bounds::new(mouse_position + point(px(1.), px(1.)), tooltip_size);
+
+    if tooltip_bounds.right() > window_bounds.right() {
+        let new_x = mouse_position.x - tooltip_bounds.size.width - px(1.);
+        if new_x >= Pixels::ZERO {
+            tooltip_bounds.origin.x = new_x;
+        } else {
+            tooltip_bounds.origin.x = cmp::max(
+                Pixels::ZERO,
+                tooltip_bounds.origin.x - tooltip_bounds.right() - window_bounds.right(),
+            );
+        }
+    }
+
+    if let Some(owner_bounds) = owner_bounds {
+        let below_y = owner_bounds.bottom() + px(4.);
+        if below_y + tooltip_bounds.size.height <= viewport_size.height {
+            tooltip_bounds.origin.y = below_y;
+            return tooltip_bounds;
+        }
+
+        let above_y = owner_bounds.top() - px(4.) - tooltip_bounds.size.height;
+        if above_y >= Pixels::ZERO {
+            tooltip_bounds.origin.y = above_y;
+            return tooltip_bounds;
+        }
+    }
+
+    if tooltip_bounds.bottom() > window_bounds.bottom() {
+        let new_y = mouse_position.y - tooltip_bounds.size.height - px(1.);
+        if new_y >= Pixels::ZERO {
+            tooltip_bounds.origin.y = new_y;
+        } else {
+            tooltip_bounds.origin.y = cmp::max(
+                Pixels::ZERO,
+                tooltip_bounds.origin.y - tooltip_bounds.bottom() - window_bounds.bottom(),
+            );
+        }
+    }
+
+    tooltip_bounds
 }
 
 pub(crate) struct DeferredDraw {
@@ -2263,36 +2317,12 @@ impl Window {
             let mouse_position = tooltip_request.tooltip.mouse_position;
             let tooltip_size = element.layout_as_root(AvailableSpace::min_size(), self, cx);
 
-            let mut tooltip_bounds =
-                Bounds::new(mouse_position + point(px(1.), px(1.)), tooltip_size);
-            let window_bounds = Bounds {
-                origin: Point::default(),
-                size: self.viewport_size(),
-            };
-
-            if tooltip_bounds.right() > window_bounds.right() {
-                let new_x = mouse_position.x - tooltip_bounds.size.width - px(1.);
-                if new_x >= Pixels::ZERO {
-                    tooltip_bounds.origin.x = new_x;
-                } else {
-                    tooltip_bounds.origin.x = cmp::max(
-                        Pixels::ZERO,
-                        tooltip_bounds.origin.x - tooltip_bounds.right() - window_bounds.right(),
-                    );
-                }
-            }
-
-            if tooltip_bounds.bottom() > window_bounds.bottom() {
-                let new_y = mouse_position.y - tooltip_bounds.size.height - px(1.);
-                if new_y >= Pixels::ZERO {
-                    tooltip_bounds.origin.y = new_y;
-                } else {
-                    tooltip_bounds.origin.y = cmp::max(
-                        Pixels::ZERO,
-                        tooltip_bounds.origin.y - tooltip_bounds.bottom() - window_bounds.bottom(),
-                    );
-                }
-            }
+            let tooltip_bounds = tooltip_bounds(
+                mouse_position,
+                tooltip_size,
+                tooltip_request.owner_bounds,
+                self.viewport_size(),
+            );
 
             // It's possible for an element to have an active tooltip while not being painted (e.g.
             // via the `visible_on_hover` method). Since mouse listeners are not active in this
@@ -2549,12 +2579,20 @@ impl Window {
 
     /// Sets a tooltip to be rendered for the upcoming frame. This method should only be called
     /// during the paint phase of element drawing.
-    pub fn set_tooltip(&mut self, tooltip: AnyTooltip) -> TooltipId {
+    pub fn set_tooltip(
+        &mut self,
+        tooltip: AnyTooltip,
+        owner_bounds: Option<Bounds<Pixels>>,
+    ) -> TooltipId {
         self.invalidator.debug_assert_prepaint();
         let id = TooltipId(post_inc(&mut self.next_tooltip_id.0));
         self.next_frame
             .tooltip_requests
-            .push(Some(TooltipRequest { id, tooltip }));
+            .push(Some(TooltipRequest {
+                id,
+                tooltip,
+                owner_bounds,
+            }));
         id
     }
 
@@ -5359,5 +5397,65 @@ mod retained_capacity_tests {
         live_frame.extend((0..100).map(|i| (i, i)));
         clear_hash_map_and_shrink_to(&mut stale_frame, live_frame.len());
         assert!(stale_frame.capacity() < capacity);
+    }
+}
+
+#[cfg(test)]
+mod tooltip_tests {
+    use super::*;
+
+    fn bounds(x: f32, y: f32, width: f32, height: f32) -> Bounds<Pixels> {
+        Bounds::new(point(px(x), px(y)), size(px(width), px(height)))
+    }
+
+    #[test]
+    fn places_tooltip_below_owner() {
+        let owner = bounds(100., 100., 80., 26.);
+        let result = tooltip_bounds(
+            point(px(120.), px(110.)),
+            size(px(200.), px(40.)),
+            Some(owner),
+            size(px(800.), px(600.)),
+        );
+
+        assert_eq!(result.top(), owner.bottom() + px(4.));
+    }
+
+    #[test]
+    fn places_tooltip_above_bottom_edge_owner() {
+        let owner = bounds(100., 570., 80., 26.);
+        let result = tooltip_bounds(
+            point(px(120.), px(580.)),
+            size(px(200.), px(40.)),
+            Some(owner),
+            size(px(800.), px(600.)),
+        );
+
+        assert_eq!(result.bottom(), owner.top() - px(4.));
+        assert!(result.bottom() <= owner.top());
+    }
+
+    #[test]
+    fn keeps_cursor_placement_without_owner_bounds() {
+        let result = tooltip_bounds(
+            point(px(120.), px(580.)),
+            size(px(200.), px(40.)),
+            None,
+            size(px(800.), px(600.)),
+        );
+
+        assert_eq!(result.top(), px(580.) - px(40.) - px(1.));
+    }
+
+    #[test]
+    fn flips_tooltip_left_at_right_edge() {
+        let result = tooltip_bounds(
+            point(px(790.), px(100.)),
+            size(px(200.), px(40.)),
+            None,
+            size(px(800.), px(600.)),
+        );
+
+        assert_eq!(result.left(), px(790.) - px(200.) - px(1.));
     }
 }

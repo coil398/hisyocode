@@ -21,3 +21,5 @@ Shaped and wrapped lines keep two decoration runs inline instead of thirty-two, 
 
 `Image::to_image_data` converts SVG raster output from premultiplied RGBA to
 straight-alpha BGRA before creating a render image.
+
+Tooltips for hovered `div` elements are placed 4px below the owner's bounds, or above them when they do not fit in the window. When neither placement fits, and for `InteractiveText`, tooltips use the cursor position.
