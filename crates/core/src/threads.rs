@@ -847,14 +847,20 @@ fn next_pin(threads: &BTreeMap<ThreadKey, ThreadMeta>, key: &ThreadKey) -> u32 {
     }
 }
 
-/// Seed the same per-thread choice that desktop, web and MCP read on resume.
-pub(crate) fn remember_auto_review(base: &Path, id: &crate::agent::ThreadId, now: Timestamp) -> Result<(), &'static str> {
+/// Seed the review mode selected at launch without replacing a saved desktop choice.
+pub(crate) fn remember_automatic_mode(
+    base: &Path,
+    id: &crate::agent::ThreadId,
+    provider: &str,
+    mode: crate::session::PermissionMode,
+    now: Timestamp,
+) -> Result<(), &'static str> {
     let _lease = write_lease(base)?;
-    let key = ThreadKey(format!("codex/{}", id.0));
+    let key = ThreadKey(format!("{provider}/{}", id.0));
     let mut store = MetaStore::load(base)?;
     let meta = store.threads.entry(key).or_default();
     if meta.permission_mode.is_none() {
-        meta.permission_mode = Some(crate::session::PermissionMode::AutoReview);
+        meta.permission_mode = Some(mode);
         meta.changed_at = now;
         store.save_locked(base)?;
     }

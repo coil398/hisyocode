@@ -830,6 +830,7 @@ fn call(
                     .or_else(|| meta.as_ref().map(|(provider, _, _)| provider.clone()))
                     .ok_or("プロバイダーが見つかりません")?;
                 let saved_mode = visible_thread_permission(home, &saved, Some(&thread_id))?;
+                check_send_permission(scope, saved_mode.as_ref(), caller_mode.as_ref())?;
                 let permission = resumed_permission(scope, saved_mode, caller_mode.as_ref());
                 if permission == PermissionMode::Supervised { require_approvals(supervisor, &provider)?; }
                 let (params, seq) = event_replay::owned_start_params(
@@ -846,11 +847,7 @@ fn call(
             } else if let Some((provider, params, _)) = meta {
                 let target_mode = current_permission(supervisor, home, &thread_id, info.as_ref())
                     .unwrap_or(params.permission_mode);
-                if scope == Scope::Supervised && target_mode != PermissionMode::Supervised
-                    && caller_mode.as_ref() != Some(&target_mode)
-                {
-                    return Err("「操作（承認は手動）」権限では承認ありのスレッドにしか送れません".into());
-                }
+                check_send_permission(scope, Some(&target_mode), caller_mode.as_ref())?;
                 if target_mode == PermissionMode::Supervised {
                     require_approvals(supervisor, &provider)?;
                 }
@@ -1214,7 +1211,6 @@ fn launch(
     if supervised {
         // 起動したばかりの会話は承認ありで始めているので、承認方法を送り直さず本文だけを渡す。
         // Claude は SessionStart フックが終わるまで制御要求に答えず、先に送ると待ち切れずに本文が届かない。
-        // 既存の会話への送信（thread_send）は、これまでどおり承認ありを強制する。
         if let Err(error) = supervisor.send(&id, &args.prompt).map_err(|error| error.to_string()) {
             if supervisor.stop(&id).is_err() {
                 hisyocode_core::dlog::kv("mcp.launch_cleanup", &[("status", "stop_failed")]);
@@ -1259,6 +1255,11 @@ fn send_prompt(
 ) -> Result<(), String> {
     let meta = supervisor.start_meta(thread);
     let target_mode = current_permission(supervisor, home, thread, live_thread(supervisor, thread).as_ref());
+    if let Some((_, params, _)) = &meta {
+        if let Some(mode) = restore_auto_on_send(scope, &params.permission_mode, target_mode.as_ref()) {
+            supervisor.set_permission_mode(thread, mode).map_err(|error| error.to_string())?;
+        }
+    }
     let explicit_mode = scope == Scope::Supervised
         && meta.as_ref().is_some_and(|(provider, _, _)| matches!(provider.as_str(), "claude" | "codex"))
         && target_mode != caller_mode.cloned();
@@ -1325,6 +1326,20 @@ fn resumed_permission(scope: Scope, saved: Option<PermissionMode>, caller: Optio
         (Scope::Full, Some(mode @ (PermissionMode::Auto | PermissionMode::AutoReview))) => mode,
         _ => PermissionMode::Supervised,
     }
+}
+
+fn check_send_permission(scope: Scope, saved: Option<&PermissionMode>, caller: Option<&PermissionMode>) -> Result<(), String> {
+    if scope == Scope::Supervised && saved.is_some_and(|mode| mode != &PermissionMode::Supervised && Some(mode) != caller) {
+        return Err("「操作（承認は手動）」権限では承認ありのスレッドにしか送れません".into());
+    }
+    Ok(())
+}
+
+fn restore_auto_on_send<'a>(scope: Scope, live: &PermissionMode, saved: Option<&'a PermissionMode>) -> Option<&'a PermissionMode> {
+    // A previous supervised resume may have left a live process in default mode.
+    // Only a fully authorized connector may restore the user's saved automatic review mode.
+    saved.filter(|mode| scope == Scope::Full && *mode != live
+        && matches!(mode, PermissionMode::Auto | PermissionMode::AutoReview))
 }
 
 #[cfg(test)]
@@ -1398,6 +1413,61 @@ mod sender_tests {
 #[cfg(test)]
 mod resume_permissions_tests {
     use super::*;
+
+    #[test]
+    fn cold_send_checks_saved_auto_before_starting_a_manual_process() {
+        let auto = Some(&PermissionMode::Auto);
+        assert!(check_send_permission(Scope::Supervised, auto, None).is_err());
+        assert!(check_send_permission(Scope::Supervised, auto, Some(&PermissionMode::AutoReview)).is_err());
+        assert!(check_send_permission(Scope::Supervised, auto, auto).is_ok());
+        assert!(check_send_permission(Scope::Supervised, Some(&PermissionMode::Supervised), None).is_ok());
+        assert!(check_send_permission(Scope::Full, auto, None).is_ok());
+    }
+
+    #[test]
+    fn cold_mcp_send_preserves_auto_after_a_manual_connector_attempt() {
+        use hisyocode_core::agent::{FakeAdapter, FakeScript};
+        let home = tempfile::tempdir().unwrap();
+        let make_supervisor = || {
+            let mut script = FakeScript::new("native");
+            script.provider_id = Some("claude".into());
+            let supervisor = Supervisor::new(vec![Arc::new(FakeAdapter::new(script))]);
+            event_replay::persist_supervised(home.path().to_owned(), &supervisor);
+            supervisor
+        };
+        let first = make_supervisor();
+        let started = launch(&first, home.path(), Scope::Full, parse(json!({
+            "folder":home.path(), "provider":"claude", "permission_mode":"auto", "prompt":"before"
+        })).unwrap(), None).unwrap();
+        let id = ThreadId(started["thread_id"].as_str().unwrap().to_owned());
+        first.shutdown();
+        let store = hisyocode_core::threads::MetaStore::load(home.path()).unwrap();
+        assert_eq!(store.threads[&ThreadKey(format!("claude/{}", id.0))].permission_mode, Some(PermissionMode::Auto));
+        let mut meta = event_replay::load_meta(home.path(), &id.0).unwrap();
+        meta.native_session_id = Some("resume-fixture".into());
+        event_replay::save_meta(home.path(), &meta).unwrap();
+
+        let after = make_supervisor();
+        let args = json!({"thread_id":id,"prompt":"after"});
+        let error = call(&after, home.path(), Scope::Supervised, "thread_send", args.clone(), || true, None).unwrap_err();
+        assert!(error.contains("承認は手動"), "{error}");
+        assert!(after.list().is_empty(), "the denied send must not start a manual process");
+        call(&after, home.path(), Scope::Full, "thread_send", args, || true, None).unwrap();
+        assert_eq!(after.start_meta(&id).unwrap().1.permission_mode, PermissionMode::Auto);
+    }
+
+    #[test]
+    fn full_send_repairs_a_live_runtime_that_lost_its_saved_auto_mode() {
+        let manual = &PermissionMode::Supervised;
+        for mode in [PermissionMode::Auto, PermissionMode::AutoReview] {
+            assert_eq!(restore_auto_on_send(Scope::Full, manual, Some(&mode)), Some(&mode));
+            assert_eq!(restore_auto_on_send(Scope::Full, &mode, Some(&mode)), None);
+            assert_eq!(restore_auto_on_send(Scope::Supervised, manual, Some(&mode)), None);
+            assert_eq!(restore_auto_on_send(Scope::Read, manual, Some(&mode)), None);
+        }
+        assert_eq!(restore_auto_on_send(Scope::Full, manual, Some(&PermissionMode::FullAccess)), None);
+        assert_eq!(restore_auto_on_send(Scope::Full, manual, None), None);
+    }
 
     #[test]
     fn auto_review_launch_requires_full_scope_and_persists_the_codex_selection() {
