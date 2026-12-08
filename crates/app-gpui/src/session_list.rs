@@ -1835,7 +1835,8 @@ pub fn shows_in_detail(item: &TurnItem) -> bool {
         TurnItem::Reasoning { text } => !text.trim().is_empty(),
         TurnItem::OutputImages { tool, .. } => !tool,
         TurnItem::Plan { .. } | TurnItem::Subagent { .. } | TurnItem::ProviderSubagent(_)
-        | TurnItem::Attachment { .. } | TurnItem::Hook(_) | TurnItem::HookContext(_) => false,
+        | TurnItem::Attachment { .. } | TurnItem::HookContext(_) => false,
+        TurnItem::Hook(run) => run.continuation().is_some(),
         _ => true,
     }
 }
@@ -1865,7 +1866,14 @@ pub fn item_text(item: &TurnItem) -> Option<String> {
         TurnItem::McpCall { server, tool } => Some(format!("{server} / {tool}")),
         TurnItem::OtherTool { name } => Some(name.clone()),
         TurnItem::Subagent { .. } | TurnItem::ProviderSubagent(_) | TurnItem::Attachment { .. }
-        | TurnItem::Hook(_) | TurnItem::HookContext(_) | TurnItem::OutputImages { .. } | TurnItem::OutputPreviews { .. } => None,
+        | TurnItem::HookContext(_) | TurnItem::OutputImages { .. } | TurnItem::OutputPreviews { .. } => None,
+        TurnItem::Hook(run) => run.continuation().map(|reason| {
+            if reason.is_empty() {
+                "Stop フックの指示で続けました".to_owned()
+            } else {
+                format!("Stop フックの指示で続けました\n{reason}")
+            }
+        }),
     }
 }
 
@@ -2608,6 +2616,36 @@ mod tool_filter_tests {
         assert_eq!(timeline_segments(&items).collect::<Vec<_>>(), expected);
         items[1] = reasoning();
         assert_eq!(timeline_segments(&items).collect::<Vec<_>>(), expected);
+    }
+
+    #[test]
+    fn blocked_stop_hook_is_visible_as_an_independent_timeline_item() {
+        use hisyocode_core::agent::HookStatus;
+        use hisyocode_core::session::HookRun;
+
+        let hook = |status| TurnItem::Hook(HookRun {
+            event: "Stop".into(), label: "Stop".into(), status, exit_code: Some(0),
+            output: r#"{"decision":"block","reason":"続けてください"}"#.into(),
+            at: None, source: None, duration_ms: None,
+        });
+        let blocked = hook(HookStatus::Blocked);
+        let succeeded = hook(HookStatus::Succeeded);
+        assert!(shows_in_detail(&blocked));
+        assert!(!shows_in_detail(&succeeded));
+        assert_eq!(
+            item_text(&blocked).as_deref(),
+            Some("Stop フックの指示で続けました\n続けてください"),
+        );
+
+        let items = [
+            TurnItem::OtherTool { name: "前のツール".into() },
+            blocked,
+            TurnItem::OtherTool { name: "次のツール".into() },
+        ];
+        assert_eq!(
+            timeline_segments(&items).collect::<Vec<_>>(),
+            vec![TimelineSegment::Work(0..1), TimelineSegment::Item(1), TimelineSegment::Work(2..3)],
+        );
     }
 
     #[test]

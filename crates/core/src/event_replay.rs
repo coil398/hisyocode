@@ -2660,6 +2660,115 @@ mod tests {
     }
 
     #[test]
+    fn blocked_stop_hook_stays_between_claude_answers_in_the_same_turn() {
+        let meta = ThreadMeta {
+            side_session: false,
+            account_profile: None,
+            thread_id: "h-1".into(), agent: "claude".into(), cwd: Some("/tmp/hs-stop-hook".into()),
+            location: Some(Location::Native), title: None, native_session_id: Some("s-1".into()),
+            model: None, parent: None,
+        };
+
+        for hook_turn_id in ["", "claude-1"] {
+            let item = |id: &str, kind: ItemKind, text: &str| AgentEvent::Item {
+                turn_id: "claude-1".into(), item_id: id.into(), phase: ItemPhase::Completed,
+                kind, text: text.into(), exit_code: None, outcome: None,
+            };
+            let hook = |turn_id: &str, phase, status, text: &str| AgentEvent::Item {
+                turn_id: turn_id.into(), item_id: "claude-hook-1".into(), phase,
+                kind: ItemKind::Hook {
+                    event: "Stop".into(), label: "Stop".into(), status,
+                    source: None, duration_ms: None,
+                },
+                text: text.into(), exit_code: Some(0), outcome: None,
+            };
+            let events = [
+                ev(1, AgentEvent::TurnStarted { turn_id: "claude-1".into() }),
+                ev(2, item("user-1", ItemKind::UserMessage, "依頼")),
+                ev(3, item("answer-1", ItemKind::AgentMessage, "最初の返答")),
+                ev(4, hook(hook_turn_id, ItemPhase::Started, crate::agent::HookStatus::Running, "")),
+                ev(5, hook(hook_turn_id, ItemPhase::Completed, crate::agent::HookStatus::Blocked,
+                    r#"{"decision":"block","reason":"続けてください"}"#)),
+                ev(6, item("answer-2", ItemKind::AgentMessage, "次の返答")),
+                ev(7, AgentEvent::TurnCompleted {
+                    turn_id: "claude-1".into(), outcome: crate::agent::TurnOutcome::Completed,
+                }),
+            ];
+
+            let session = session_from_events("h-1", Some(&meta), &events);
+            assert_eq!(session.turns.len(), 1, "hook turn id: {hook_turn_id:?}");
+            let turn = &session.turns[0];
+            assert_eq!(turn.items.len(), 4, "hook turn id: {hook_turn_id:?}: {:?}", turn.items);
+            assert!(matches!(&turn.items[1], TurnItem::AssistantMessage { text } if text == "最初の返答"));
+            assert!(matches!(&turn.items[2], TurnItem::Hook(run)
+                if run.status == crate::agent::HookStatus::Blocked
+                    && run.output == r#"{"decision":"block","reason":"続けてください"}"#));
+            assert!(matches!(&turn.items[3], TurnItem::AssistantMessage { text } if text == "次の返答"));
+        }
+    }
+
+    #[test]
+    fn blocked_stop_hook_stays_between_answers_in_a_claude_notification_turn() {
+        let meta = ThreadMeta {
+            side_session: false,
+            account_profile: None,
+            thread_id: "h-1".into(), agent: "claude".into(), cwd: Some("/tmp/hs-stop-hook".into()),
+            location: Some(Location::Native), title: None, native_session_id: Some("s-1".into()),
+            model: None, parent: None,
+        };
+        let item = |turn_id: &str, id: &str, phase, kind, text: &str| AgentEvent::Item {
+            turn_id: turn_id.into(), item_id: id.into(), phase, kind, text: text.into(),
+            exit_code: None, outcome: None,
+        };
+        let hook = |turn_id: &str, id: &str, event: &str, phase, status, text: &str| AgentEvent::Item {
+            turn_id: turn_id.into(), item_id: id.into(), phase,
+            kind: ItemKind::Hook {
+                event: event.into(), label: event.into(), status, source: None, duration_ms: None,
+            },
+            text: text.into(), exit_code: Some(0), outcome: None,
+        };
+        let events = [
+            ev(1, AgentEvent::TurnStarted { turn_id: "claude-prev".into() }),
+            ev(2, item("claude-prev", "user-prev", ItemPhase::Completed, ItemKind::UserMessage, "前の依頼")),
+            ev(3, item("claude-prev", "answer-prev", ItemPhase::Completed, ItemKind::AgentMessage, "前の返答")),
+            ev(4, AgentEvent::TurnCompleted {
+                turn_id: "claude-prev".into(), outcome: crate::agent::TurnOutcome::Completed,
+            }),
+            ev(5, AgentEvent::Subagent {
+                id: "child-1".into(), title: Some("作業".into()),
+                status: crate::subagents::Status::Completed, summary: "完了".into(), started: false,
+            }),
+            ev(6, hook("", "prompt-hook-1", "UserPromptSubmit", ItemPhase::Started,
+                crate::agent::HookStatus::Running, "")),
+            ev(7, hook("", "prompt-hook-1", "UserPromptSubmit", ItemPhase::Completed,
+                crate::agent::HookStatus::Succeeded, "")),
+            ev(8, item("s-1", "command-1", ItemPhase::Completed, ItemKind::Command, "cargo test")),
+            ev(9, item("s-1", "answer-a", ItemPhase::Completed, ItemKind::AgentMessage, "通知への返答 A")),
+            ev(10, hook("", "stop-hook-1", "Stop", ItemPhase::Started,
+                crate::agent::HookStatus::Running, "")),
+            ev(11, hook("", "stop-hook-1", "Stop", ItemPhase::Completed,
+                crate::agent::HookStatus::Blocked, r#"{"decision":"block","reason":"続けてください"}"#)),
+            ev(12, item("s-1", "answer-b", ItemPhase::Completed, ItemKind::AgentMessage, "通知への返答 B")),
+            ev(13, AgentEvent::TurnCompleted {
+                turn_id: "550e8400-e29b-41d4-a716-446655440000".into(),
+                outcome: crate::agent::TurnOutcome::Completed,
+            }),
+        ];
+
+        let session = session_from_events("h-1", Some(&meta), &events);
+        assert_eq!(session.turns.len(), 2, "{:?}", session.turns);
+        let items = &session.turns[1].items;
+        let answer_a = items.iter().position(|item| matches!(item,
+            TurnItem::AssistantMessage { text } if text == "通知への返答 A"));
+        let blocked_stop = items.iter().position(|item| matches!(item,
+            TurnItem::Hook(run) if run.event == "Stop" && run.status == crate::agent::HookStatus::Blocked));
+        let answer_b = items.iter().position(|item| matches!(item,
+            TurnItem::AssistantMessage { text } if text == "通知への返答 B"));
+        assert!(matches!((answer_a, blocked_stop, answer_b),
+            (Some(a), Some(hook), Some(b)) if a < hook && hook < b), "{:?}", items);
+    }
+
+    #[test]
     fn replays_attachment_and_each_changed_path_and_updates_the_same_subagent() {
         use crate::subagents::Status::{Completed, Running};
         use crate::thread_details::{artifacts, ArtifactSource};

@@ -336,6 +336,26 @@ pub struct HookContext {
 }
 
 impl HookRun {
+    /// Stop フックが止めずに続けさせたときにエージェントへ渡した指示。
+    pub fn continuation(&self) -> Option<String> {
+        if self.event != "Stop" || self.status != crate::agent::HookStatus::Blocked {
+            return None;
+        }
+
+        let output = self.output.trim();
+        if output.starts_with('{') {
+            return Some(
+                serde_json::from_str::<serde_json::Value>(output)
+                    .ok()
+                    .and_then(|value| value.get("reason").and_then(serde_json::Value::as_str).map(str::to_owned))
+                    .unwrap_or_default()
+                    .trim()
+                    .to_owned(),
+            );
+        }
+        Some(output.to_owned())
+    }
+
     pub fn heading(&self) -> String {
         if self.label.is_empty() || self.label == self.event {
             self.event.clone()
@@ -1411,6 +1431,28 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     const T0: u64 = 1_700_000_000_000;
+
+    fn hook_run(event: &str, status: crate::agent::HookStatus, output: &str) -> HookRun {
+        HookRun {
+            event: event.into(), label: event.into(), status, exit_code: None,
+            output: output.into(), at: None, source: None, duration_ms: None,
+        }
+    }
+
+    #[test]
+    fn stop_hook_continuation_extracts_only_a_blocked_stop_reason() {
+        use crate::agent::HookStatus::{Blocked, Failed, Succeeded};
+
+        assert_eq!(
+            hook_run("Stop", Blocked, r#"{"decision":"block","reason":"  指示文  "}"#).continuation().as_deref(),
+            Some("指示文"),
+        );
+        assert_eq!(hook_run("Stop", Blocked, "  stderr の指示  ").continuation().as_deref(), Some("stderr の指示"));
+        assert_eq!(hook_run("Stop", Blocked, r#"{"decision":"block","reason":"途中""#).continuation().as_deref(), Some(""));
+        assert_eq!(hook_run("UserPromptSubmit", Blocked, "指示").continuation(), None);
+        assert_eq!(hook_run("Stop", Succeeded, "指示").continuation(), None);
+        assert_eq!(hook_run("Stop", Failed, "指示").continuation(), None);
+    }
 
     #[test]
     fn auto_review_action_text_is_human_readable_and_bounded() {
