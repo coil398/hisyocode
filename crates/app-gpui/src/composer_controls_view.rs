@@ -478,6 +478,24 @@ impl RootView {
                         cx.notify();
                     })))
             })
+            .when(self.can_just_do(), |bar| bar.child(
+                crate::ui::command_icon_button(
+                    "composer-just-do",
+                    Icon::Send,
+                    self.label("確認なしで進めさせる"),
+                    "composer.justDo",
+                    ButtonVariant::Ghost,
+                    false,
+                    true,
+                    theme,
+                )
+                .debug_selector(|| "composer-just-do".into())
+                .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
+                    let _ = root.dispatch("composer.justDo");
+                    root.ensure_focus(cx).focus(window);
+                    cx.notify();
+                })),
+            ))
             .child(self.render_composer_send(ready, pending, theme, cx))
     }
 

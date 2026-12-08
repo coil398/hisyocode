@@ -102,6 +102,7 @@ struct AcceptedPrompt {
 }
 
 const DUPLICATE_QUEUE_WINDOW: Duration = Duration::from_secs(3);
+const JUST_DO_PROMPT: &str = "確認はいらない。止まったところからそのまま進めて";
 
 enum LocalSendTarget {
     SwitchProvider {
@@ -272,7 +273,7 @@ impl GoalAction {
 
 /// 表示中のスレッドへの操作。失敗はそのスレッドを開いている間だけ出す。
 fn thread_scoped_command(command: &str) -> bool {
-    matches!(command, "composer.send" | "composer.sendAndNew" | "composer.steer" | "composer.cyclePermission"
+    matches!(command, "composer.send" | "composer.justDo" | "composer.sendAndNew" | "composer.steer" | "composer.cyclePermission"
         | "composer.cycleEffort" | "events.rollback")
         || command.starts_with("queue.") || command.starts_with("approval.")
         || (command.starts_with("thread.")
@@ -2229,6 +2230,7 @@ impl RootView {
                 }
             }
             "composer.send" => self.send_composer(),
+            "composer.justDo" => self.send_just_do(),
             "composer.recallPrevious" => {
                 if !self.composer_secret() {
                     self.composer.recall_previous();
@@ -3993,6 +3995,66 @@ impl RootView {
         }
     }
 
+    pub(crate) fn can_just_do(&self) -> bool {
+        !self.new_thread.open
+            && self.displayed_key().is_some()
+            && !self.displaying_hermes()
+            && !self.displaying_web_plugin()
+            && !self.showing_external_thread()
+            && !self.composer_answers_question()
+            && !self.composer_secret()
+    }
+
+    fn send_just_do(&mut self) -> Result<(), String> {
+        if !self.can_just_do() {
+            return Err("この会話には送信できません".into());
+        }
+        if self.remote_selected.is_some() {
+            let (remote, thread) = self.selected_remote().ok_or("この会話には送信できません")?;
+            let agent = remote.agent();
+            let thread = thread.clone();
+            let text = JUST_DO_PROMPT.to_owned();
+            let options = self.composer_turn_options();
+            let selected = self.displayed_key();
+            let cutoff = self.cache_compact_cutoff(remote.session(&thread), &text);
+            return self.queue_thread_remote(selected.clone(), move || {
+                let compact_error = LivePanel::send_existing_input(&agent, &thread, &text, &[], &options, cutoff, None)?;
+                Ok(Box::new(move |root| {
+                    if let Some(key) = &selected {
+                        root.thread_errors.remove(key);
+                        root.recent_sent_prompts.insert(key.clone(), AcceptedPrompt { text, at: Instant::now() });
+                    }
+                    if let Some(error) = compact_error.filter(|_| root.displayed_key() == selected) {
+                        root.fill.note(error);
+                    }
+                    if root.displayed_key() == selected {
+                        root.fill.announce(hisyocode_core::announce::sent());
+                    }
+                    Ok(())
+                }))
+            });
+        }
+
+        let key = self.selected_key().ok_or("この会話には送信できません")?;
+        if self.refresh.reconnecting.contains_key(&key) || self.fresh_launch_waiting(&key) {
+            let now = self.sidebar.now_ms;
+            let item = self.update_queue(move |queue| queue.enqueue_prompt(key, JUST_DO_PROMPT, Vec::new(), now))?;
+            self.queue_selected = Some(item.id);
+            self.fill.announce(hisyocode_core::announce::sent());
+            return Ok(());
+        }
+        if self.is_selected_busy() {
+            return self.steer_composer(JUST_DO_PROMPT.into(), Vec::new(), false, true);
+        }
+        if self.desktop_services {
+            self.schedule_local_send(JUST_DO_PROMPT.into(), Vec::new(), false, None, true)
+        } else {
+            self.send_local_prompt(JUST_DO_PROMPT, &[], "composer_send", false, None)?;
+            self.fill.announce(hisyocode_core::announce::sent());
+            Ok(())
+        }
+    }
+
     fn send_composer(&mut self) -> Result<(), String> {
         self.send_composer_prompt(false)
     }
@@ -4113,11 +4175,11 @@ impl RootView {
                 return Ok(());
             }
         } else if switching {
-            return self.schedule_local_send(text, images, false, None);
+            return self.schedule_local_send(text, images, false, None, false);
         } else if self.composer.send_mode == "steer" && busy {
-            return self.steer_composer(text, images, open_new);
+            return self.steer_composer(text, images, open_new, false);
         } else if self.desktop_services {
-            return self.schedule_local_send(text, images, open_new, None);
+            return self.schedule_local_send(text, images, open_new, None, false);
         } else {
             self.send_local_prompt(&text, &images, "composer_send", false, None)?;
             self.composer.take_sent()?;
@@ -4128,13 +4190,15 @@ impl RootView {
         Ok(())
     }
 
-    fn steer_composer(&mut self, text: String, images: Vec<std::path::PathBuf>, open_new: bool) -> Result<(), String> {
+    fn steer_composer(&mut self, text: String, images: Vec<std::path::PathBuf>, open_new: bool, preserve_composer: bool) -> Result<(), String> {
         let key = self.queue_key().ok_or("未選択")?;
         let thread = self.selected_owned_thread().ok_or("このスレッドはアプリから操作できません")?;
         let supervisor = self.live.supervisor_handle().ok_or("このスレッドはアプリから操作できません")?;
         let parts = LivePanel::prompt_parts(&text, &images);
-        let draft = PromptStash { draft: self.composer.draft.clone(), attachments: self.composer.attachments.clone() };
-        self.composer.take_sent()?;
+        let draft = (!preserve_composer).then(|| PromptStash {
+            draft: self.composer.draft.clone(), attachments: self.composer.attachments.clone(),
+        });
+        if !preserve_composer { self.composer.take_sent()?; }
         self.serial_command("composer.steer", move || {
             match supervisor.steer_prompt(&thread, &parts) {
                 Ok(()) => Ok(true),
@@ -4155,26 +4219,36 @@ impl RootView {
                     let item = match root.update_queue(move |queue| queue.enqueue_prompt(queue_key, &text, images, now)) {
                         Ok(item) => item,
                         Err(error) => {
-                            root.recover_failed_send(key, draft, error.into());
+                            match draft {
+                                Some(draft) => root.recover_failed_send(key, draft, error.into()),
+                                None => { root.thread_failed(Some(key), error.into())?; }
+                            }
                             return Err(error.into());
                         }
                     };
                     if selected { root.queue_selected = Some(item.id.clone()); }
                 }
                 Err(error) => {
-                    root.recover_failed_send(key, draft, error.clone());
+                    match draft {
+                        Some(draft) => root.recover_failed_send(key, draft, error.clone()),
+                        None => { root.thread_failed(Some(key), error.clone())?; }
+                    }
                     return Err(error);
                 }
             }
             if selected && open_new && root.composer.draft.is_empty() && root.composer.attachments.is_empty() {
                 root.open_new_thread()?;
             }
+            if selected && preserve_composer {
+                root.fill.announce(hisyocode_core::announce::sent());
+            }
             Ok(())
         })
     }
 
     fn schedule_local_send(
-        &mut self, text: String, images: Vec<std::path::PathBuf>, open_new: bool, diff_prompt: Option<DiffPromptBatch>,
+        &mut self, text: String, images: Vec<std::path::PathBuf>, open_new: bool,
+        diff_prompt: Option<DiffPromptBatch>, preserve_composer: bool,
     ) -> Result<(), String> {
         if self.project_git.switching {
             return Err("ブランチを切り替え中".into());
@@ -4188,7 +4262,7 @@ impl RootView {
         }
         let client = self.live.client();
         let mut options = self.composer_turn_options();
-        let draft = if diff_prompt.is_none() {
+        let draft = if diff_prompt.is_none() && !preserve_composer {
             let draft = PromptStash {
                 draft: self.composer.draft.clone(),
                 attachments: self.composer.attachments.clone(),
@@ -4238,6 +4312,8 @@ impl RootView {
                     if let Err(error) = self.thread_failed(Some(key), error) {
                         self.last_error = Some(error);
                     }
+                } else if let Err(error) = self.thread_failed(Some(key), error) {
+                    self.last_error = Some(error);
                 }
                 return;
             }
@@ -7332,7 +7408,7 @@ impl RootView {
             return Err("この会話にはまだ送信できません".into());
         }
         if self.desktop_services {
-            self.schedule_local_send(text, Vec::new(), false, Some(batch))
+            self.schedule_local_send(text, Vec::new(), false, Some(batch), false)
         } else {
             self.send_local_prompt(&text, &[], "composer_send", false, None)
                 .inspect_err(|_| batch.log_result("failed"))?;
@@ -16978,7 +17054,7 @@ mod tests {
         assert!(cx.debug_bounds("work-log").is_some());
         assert!(cx.debug_bounds("tool-row").is_none());
         // The composer attachment and voice buttons are in the same tab order as the disclosures.
-        cx.simulate_keystrokes(&format!("{}enter", "tab ".repeat(28)));
+        cx.simulate_keystrokes(&format!("{}enter", "tab ".repeat(29)));
         cx.update(crate::ui_diagnostics::draw_for_bounds);
         assert_eq!(view.read_with(cx, |root, _| root.selected_work_logs().unwrap().choices.len()), 1);
         let row = cx.debug_bounds("tool-row").unwrap();

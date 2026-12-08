@@ -474,6 +474,7 @@ pub fn ui_label(lang: UiLanguage, ja: &'static str) -> &'static str {
         "止める" => "Interrupt",
         "セッションを終了" => "End session",
         "子スレッドをすべて止める" => "Stop all child threads",
+        "確認なしで進めさせる" => "Continue without asking",
         "子スレッドの操作を開閉" => "Toggle child thread controls",
         "スレッド内を検索" => "Find in thread",
         "サイドセッション" => "Side session",

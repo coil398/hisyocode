@@ -257,6 +257,7 @@ pub fn commands() -> &'static [(&'static str, &'static str)] {
         ("remote.routes", "接続経路を切り替える"),
         ("palette.searchThreads", "スレッドを検索・移動"),
         ("composer.send", "送信"),
+        ("composer.justDo", "確認なしで進めさせる"),
         ("thread.interrupt", "止める"),
         ("thread.stop", "セッションを終了"),
         ("thread.stopChildren", "子スレッドをすべて止める"),
@@ -675,7 +676,7 @@ fn command_item(id: &str, label: &str, group: &'static str, command: String) -> 
 
 const DEFAULT_GROUPS: &[(&str, &[&str])] = &[
     ("スレッド", &["thread.new", "settings.open", "palette.searchThreads", "thread.pin"]),
-    ("会話", &["composer.send", "thread.interrupt", "find.open", "composer.attachWindow"]),
+    ("会話", &["composer.send", "composer.justDo", "thread.interrupt", "find.open", "composer.attachWindow"]),
     ("表示", &["list.toggleGroup", "workspace.toggleGrouping", "detail.cycleTools",
         "detail.modeReplies", "detail.modeThinking", "detail.modeTools", "detail.prevMessage", "detail.nextMessage"]),
     ("接続", &["mcp.add", "mcp.sharing", "remote.link", "remote.unlink", "remote.routes"]),

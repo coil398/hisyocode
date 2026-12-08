@@ -3421,6 +3421,70 @@ mod queue_tests {
     }
 
     #[test]
+    fn just_do_sends_fixed_prompt_without_consuming_composer_draft() {
+        let mut row = super::super::test_session(THREAD, "just do", TurnStatus::Completed);
+        row.agent = AgentKind::Other("agy".into());
+        let mut script = FakeScript::new("just-do");
+        script.provider_id = Some("agy".into());
+        script.rules.push(FakeRule {
+            text: "確認はいらない。止まったところからそのまま進めて".into(),
+            events: vec![AgentEvent::TurnCompleted {
+                turn_id: "just-do".into(), outcome: TurnOutcome::Completed,
+            }],
+        });
+        let mut root = RootView::with_sessions(vec![row]);
+        root.live = LivePanel::fake(script);
+        root.list.select(0);
+        root.desktop_services = true;
+        let (tx, events) = mpsc::channel();
+        root.live.supervisor_handle().unwrap().subscribe(Arc::new(move |event| {
+            let _ = tx.send(event.event.clone());
+        }));
+        resume(&root);
+        root.composer.set_draft("途中の文");
+
+        root.dispatch("composer.justDo").unwrap();
+        wait_agent_jobs(&mut root);
+        expect_event(&events, |event| matches!(event,
+            AgentEvent::Item { kind: ItemKind::UserMessage, text, .. } if text == "確認はいらない。止まったところからそのまま進めて"));
+        assert_eq!(root.composer.draft, "途中の文");
+        assert_eq!(root.recent_sent_prompts[&root.selected_key().unwrap()].text, "確認はいらない。止まったところからそのまま進めて");
+    }
+
+    #[test]
+    fn just_do_steers_a_busy_thread_without_consuming_composer_draft() {
+        let mut row = super::super::test_session(THREAD, "just do", TurnStatus::Running);
+        row.agent = AgentKind::Other("agy".into());
+        let mut script = FakeScript::new("just-do-steer");
+        script.provider_id = Some("agy".into());
+        script.capabilities.steer = true;
+        script.rules.push(FakeRule {
+            text: "working".into(),
+            events: vec![AgentEvent::TurnStarted { turn_id: "working".into() }],
+        });
+        let mut root = RootView::with_sessions(vec![row]);
+        root.live = LivePanel::fake(script);
+        root.list.select(0);
+        let supervisor = root.live.supervisor_handle().unwrap();
+        let (tx, events) = mpsc::channel();
+        supervisor.subscribe(Arc::new(move |event| {
+            let _ = tx.send(event.event.clone());
+        }));
+        let thread = resume(&root);
+        supervisor.send(&thread, "working").unwrap();
+        expect_event(&events, |event| matches!(event, AgentEvent::TurnStarted { .. }));
+        root.live.refresh();
+        root.composer.set_draft("途中の文");
+
+        root.dispatch("composer.justDo").unwrap();
+        wait_agent_jobs(&mut root);
+        expect_event(&events, |event| matches!(event,
+            AgentEvent::Warning { message } if message == "確認はいらない。止まったところからそのまま進めて"));
+        assert_eq!(root.composer.draft, "途中の文");
+        assert_eq!(root.recent_sent_prompts[&root.selected_key().unwrap()].text, "確認はいらない。止まったところからそのまま進めて");
+    }
+
+    #[test]
     fn queue_send_now_interrupts_a_busy_provider_without_steer() {
         let (mut root, key, events) = queued_root(TurnStatus::Running);
         let thread = resume(&root);
@@ -3533,7 +3597,7 @@ mod queue_tests {
             location: Location::Native,
         }, thread.clone()).unwrap();
         root.composer.set_draft("ignore cancel");
-        root.schedule_local_send("ignore cancel".into(), Vec::new(), false, None).unwrap();
+        root.schedule_local_send("ignore cancel".into(), Vec::new(), false, None, false).unwrap();
         expect_event(&events, |event| matches!(event, AgentEvent::Delta { .. }));
         root.live.refresh();
         root.queue.enqueue(key.clone(), "finish immediately", 1).unwrap();
