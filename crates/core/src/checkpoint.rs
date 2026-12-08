@@ -1,9 +1,11 @@
 //! チェックポイントは hidden ref だけを書く。HEAD・ブランチ・index・worktree は動かさない。
 
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use crate::agent::location::Location;
 use crate::session::{CheckpointRef, GitContext, Session, SessionId};
@@ -109,11 +111,23 @@ pub fn save_for_turn_repos_in(
             return;
         }
     };
+    let results = std::thread::scope(|scope| {
+        let handles: Vec<_> = targets.iter().map(|(root, private)| {
+            scope.spawn(move || {
+                let git_ref = repo_ref_name(session, index, *private);
+                save_turn_ref_for_turn(root, git_ref, format!("hisyocode checkpoint {index}"))
+            })
+        }).collect();
+        handles.into_iter().map(|handle| handle.join().unwrap()).collect::<Vec<_>>()
+    });
     let mut saved = Vec::new();
-    for (root, private) in &targets {
-        let result = save_turn_ref(root, repo_ref_name(session, index, *private), format!("hisyocode checkpoint {index}"));
+    let mut reused = 0;
+    for ((root, _), result) in targets.iter().zip(results) {
         match result {
-            Ok(_) => saved.push(root.clone()),
+            Ok((_, was_reused)) => {
+                saved.push(root.clone());
+                reused += usize::from(was_reused);
+            }
             Err(error) => crate::dlog::err("checkpoint.turn.save",
                 &format!("thread={} turn={index} repo={} {error}", session.0, root.display())),
         }
@@ -122,6 +136,7 @@ pub fn save_for_turn_repos_in(
     crate::dlog::kv("checkpoint.turn.repos", &[
         ("thread", &session.0), ("turn", &index.to_string()), ("candidates", &repos.len().to_string()),
         ("targets", &targets.len().to_string()), ("saved", &saved.len().to_string()),
+        ("reused", &reused.to_string()),
         ("ms", &started.elapsed().as_millis().to_string()),
     ]);
 }
@@ -306,6 +321,32 @@ fn save_turn_ref(repo: &Path, git_ref: String, message: String) -> Result<Checkp
     save_at(repo, git_ref, message)
 }
 
+type TurnScan = (Instant, Option<String>, String);
+
+fn save_turn_ref_for_turn(repo: &Path, git_ref: String, message: String) -> Result<(CheckpointRef, bool), String> {
+    static SLOTS: std::sync::OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<Option<TurnScan>>>>>> = std::sync::OnceLock::new();
+    let arrived = Instant::now();
+    let slot = {
+        let mut slots = SLOTS.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap_or_else(|error| error.into_inner());
+        slots.entry(repo.to_path_buf()).or_default().clone()
+    };
+    let mut scan = slot.lock().unwrap_or_else(|error| error.into_inner());
+    git(repo, &["update-ref", "-d", &git_ref])?;
+    let head = head_commit(repo);
+    let (tree, reused) = match scan.as_ref() {
+        Some((started, cached_head, tree)) if *started >= arrived && *cached_head == head => (tree.clone(), true),
+        _ => {
+            let started = Instant::now();
+            let tree = worktree_tree(repo, head.as_deref(), false)?;
+            *scan = Some((started, head.clone(), tree.clone()));
+            (tree, false)
+        }
+    };
+    let commit = commit_tree(repo, &tree, head.as_deref(), &message)?;
+    git(repo, &["update-ref", &git_ref, &commit])?;
+    Ok((CheckpointRef { git_ref, commit }, reused))
+}
+
 fn checkpoint_repos_path(home: &Path, session: &SessionId) -> PathBuf {
     home.join(".hisyocode/checkpoint-repos").join(format!("{}.json", sanitize_segment(&session.0)))
 }
@@ -418,25 +459,39 @@ pub(crate) fn index_tree(repo: &Path) -> Result<String, String> {
 
 pub(crate) fn worktree_tree(repo: &Path, head: Option<&str>, archive: bool) -> Result<String, String> {
     let index = TempIndex::create(repo)?;
-    if let Some(head) = head {
-        git_index(repo, &index.path, &["read-tree", head])?;
-    }
-    {
-        // 強制追加された無視ファイルも、一時インデックスでは追跡対象にする。
-        let args = ["ls-files", "--stage", "--cached", "--ignored", "--exclude-standard", "-z"];
-        let entries = git_output(&args, git_command(repo, &args, None)?.output())?;
-        if !entries.is_empty() {
-            use std::io::Write;
-            use std::process::Stdio;
-
-            let args = ["update-index", "-z", "--index-info"];
-            let mut child = git_command(repo, &args, Some(&index.path))?
-                .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
-                .spawn().map_err(|err| err.to_string())?;
-            let written = child.stdin.take().unwrap().write_all(&entries);
-            git_output(&args, child.wait_with_output())?;
-            written.map_err(|err| err.to_string())?;
+    let real_index = git(repo, &["rev-parse", "--path-format=absolute", "--git-path", "index"])?;
+    let real_index = git_filesystem_path(repo, &real_index);
+    let copied_index = real_index.is_file();
+    if copied_index {
+        let modified = std::fs::metadata(&real_index).map_err(|error| error.to_string())?.modified().map_err(|error| error.to_string())?;
+        std::fs::copy(&real_index, &index.path).map_err(|error| error.to_string())?;
+        std::fs::File::options().write(true).open(&index.path).map_err(|error| error.to_string())?
+            .set_modified(modified).map_err(|error| error.to_string())?;
+        if let Some(head) = head {
+            let args = ["diff-index", "--cached", "--diff-filter=D", "--no-renames", "--name-only", "-z", head];
+            let deleted = git_output(&args, git_command(repo, &args, Some(&index.path))?.output())?;
+            if !deleted.is_empty() {
+                let paths = deleted.split(|byte| *byte == 0).filter(|path| !path.is_empty())
+                    .map(|path| String::from_utf8(path.to_vec()).map_err(|error| format!("Git パスを UTF-8 として読めません: {error}")))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let mut args = vec!["--literal-pathspecs", "ls-tree", "-z", head, "--"];
+                args.extend(paths.iter().map(String::as_str));
+                let entries = git_output(&args, git_command(repo, &args, None)?.output())?;
+                if !entries.is_empty() {
+                    use std::io::Write;
+                    use std::process::Stdio;
+                    let args = ["update-index", "-z", "--index-info"];
+                    let mut child = git_command(repo, &args, Some(&index.path))?
+                        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
+                        .spawn().map_err(|err| err.to_string())?;
+                    let written = child.stdin.take().unwrap().write_all(&entries);
+                    git_output(&args, child.wait_with_output())?;
+                    written.map_err(|err| err.to_string())?;
+                }
+            }
         }
+    } else if let Some(head) = head {
+        git_index(repo, &index.path, &["read-tree", head])?;
     }
     git_index(repo, &index.path, &["add", "-A"])?;
     if archive {
@@ -1431,6 +1486,7 @@ mod tests {
         let repo = tmp.path();
         sh(repo, &["init", "-b", "main"]);
         fs::write(repo.join("a.txt"), "base").unwrap();
+        fs::write(repo.join("deleted.txt"), "remove me").unwrap();
         fs::write(repo.join(".gitignore"), "ignored.txt\n").unwrap();
         sh(repo, &["add", "a.txt", ".gitignore"]);
         sh(
@@ -1449,6 +1505,7 @@ mod tests {
         sh(repo, &["add", "a.txt"]);
         fs::write(repo.join("a.txt"), "unstaged").unwrap();
         fs::write(repo.join("b.txt"), "fresh").unwrap();
+        fs::remove_file(repo.join("deleted.txt")).unwrap();
         fs::write(repo.join("ignored.txt"), "secret").unwrap();
 
         let index_path = repo.join(".git/index");
@@ -1476,6 +1533,7 @@ mod tests {
             sh(repo, &["show", &format!("{}:b.txt", ckpt.commit)]),
             "fresh"
         );
+        assert!(git(repo, &["cat-file", "-e", &format!("{}:deleted.txt", ckpt.commit)]).is_err());
         let names = sh(repo, &["ls-tree", "-r", "--name-only", &ckpt.commit]);
         assert!(names.lines().any(|line| line == "a.txt"));
         assert!(names.lines().any(|line| line == "b.txt"));
@@ -1490,6 +1548,46 @@ mod tests {
         assert!(!leftover);
     }
 
+    #[test]
+    fn checkpoint_snapshots_non_cone_sparse_checkout_and_keeps_skipped_paths() {
+        let repo = Tmp::new("sparse-checkout");
+        sh(repo.path(), &["init", "-b", "main"]);
+        fs::create_dir_all(repo.path().join("in")).unwrap();
+        fs::create_dir_all(repo.path().join("out")).unwrap();
+        fs::write(repo.path().join("in/a.txt"), "base\n").unwrap();
+        fs::write(repo.path().join("out/b.txt"), "outside\n").unwrap();
+        sh(repo.path(), &["add", "."]);
+        sh(repo.path(), &["-c", "user.name=hisyocode", "-c", "user.email=hisyocode@localhost", "commit", "-m", "init"]);
+        sh(repo.path(), &["config", "core.sparseCheckout", "true"]);
+        sh(repo.path(), &["config", "core.sparseCheckoutCone", "false"]);
+        fs::create_dir_all(repo.path().join(".git/info")).unwrap();
+        fs::write(repo.path().join(".git/info/sparse-checkout"), "/in/\n").unwrap();
+        sh(repo.path(), &["read-tree", "-mu", "HEAD"]);
+        assert!(!repo.path().join("out/b.txt").exists());
+        assert!(sh(repo.path(), &["ls-files", "-t", "out/b.txt"]).starts_with("S "));
+        fs::write(repo.path().join("in/a.txt"), "changed\n").unwrap();
+
+        let checkpoint = save(repo.path(), &SessionId("sparse".into()), 0).unwrap();
+
+        assert_eq!(sh(repo.path(), &["show", &format!("{}:in/a.txt", checkpoint.commit)]), "changed");
+        assert_eq!(sh(repo.path(), &["show", &format!("{}:out/b.txt", checkpoint.commit)]), "outside");
+    }
+
+    #[test]
+    fn checkpoint_keeps_cached_removed_ignored_file_from_head() {
+        let repo = repo_on_main("cached-removed-ignored");
+        fs::write(repo.path().join("ignored.txt"), "tracked\n").unwrap();
+        sh(repo.path(), &["add", "ignored.txt"]);
+        sh(repo.path(), &["-c", "user.name=hisyocode", "-c", "user.email=hisyocode@localhost", "commit", "-m", "add ignored file"]);
+        fs::write(repo.path().join(".gitignore"), "ignored.txt\n").unwrap();
+        sh(repo.path(), &["add", ".gitignore"]);
+        sh(repo.path(), &["-c", "user.name=hisyocode", "-c", "user.email=hisyocode@localhost", "commit", "-m", "ignore file"]);
+        sh(repo.path(), &["rm", "--cached", "ignored.txt"]);
+
+        let checkpoint = save(repo.path(), &SessionId("cached-removed".into()), 0).unwrap();
+
+        assert_eq!(sh(repo.path(), &["show", &format!("{}:ignored.txt", checkpoint.commit)]), "tracked");
+    }
 
     #[test]
     fn temp_index_path_has_no_verbatim_prefix() {
