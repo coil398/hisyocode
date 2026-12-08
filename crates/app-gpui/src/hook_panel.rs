@@ -5,7 +5,7 @@ use std::{
 };
 
 use gpui::{
-    div, prelude::*, px, rgb, AnyElement, ClickEvent, Context, Div, FontWeight, SharedString,
+    div, list, prelude::*, px, rgb, AnyElement, ClickEvent, Context, Div, FontWeight, SharedString,
     Stateful,
 };
 use hisyocode_core::{
@@ -18,7 +18,7 @@ use hisyocode_core::{
     sys::local_utc_offset,
 };
 
-use super::{expandable_panel_row, panel_row_text, panel_scroll, prompt_heading, RootView};
+use super::{expandable_panel_row, panel_row_text, prompt_heading, RootView};
 use crate::root::{SelectableText, TextRegion};
 use crate::{
     theme::{self, font_mono, single_line, tooltip, Theme, R_SM, TEXT_MICRO, TEXT_XS},
@@ -262,6 +262,14 @@ struct Firing<'a> {
     run: &'a HookRun,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum HookListItem {
+    Configured,
+    History,
+    Turn(u32),
+    Run { turn: u32, index: usize },
+}
+
 #[derive(Default)]
 struct HookStats<'a> {
     firings: Vec<Firing<'a>>,
@@ -367,7 +375,72 @@ fn matching_rows(rows: &[HookRow], provider: Option<Provider>, run: &HookRun) ->
 impl RootView {
     pub(super) fn render_hooks_tab(&self, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
         let panel = &self.right_panel.hooks;
-        let rows = &panel.rows;
+        let (_, unmatched) = self.hook_data();
+        let thread = self.displayed_key();
+        let mut items = vec![HookListItem::Configured];
+        if thread.is_some() && !unmatched.is_empty() {
+            items.push(HookListItem::History);
+            let mut previous_turn = None;
+            for firing in &unmatched {
+                if previous_turn != Some(firing.turn) {
+                    items.push(HookListItem::Turn(firing.turn));
+                    previous_turn = Some(firing.turn);
+                }
+                items.push(HookListItem::Run { turn: firing.turn, index: firing.index });
+            }
+        }
+        panel.sync_list(items, thread);
+        let items = list(panel.list.clone(), cx.processor(move |root, index, _, cx| {
+            let panel = &root.right_panel.hooks;
+            let Some(item) = panel.list_items.borrow().get(index).cloned() else {
+                return div().into_any_element();
+            };
+            let content = match item {
+                HookListItem::Configured => {
+                    let (stats, _) = root.hook_data();
+                    root.render_configured_hooks(&stats, theme, cx).into_any_element()
+                }
+                HookListItem::History => ui::section_heading("実行履歴", theme).into_any_element(),
+                HookListItem::Turn(turn) => prompt_heading(
+                    "hook-turn",
+                    format!("ターン {}", turn + 1),
+                    theme,
+                ).into_any_element(),
+                HookListItem::Run { turn, index } => {
+                    let firing = root.panel_turns().find_map(|(candidate, items)| {
+                        if candidate.index != turn {
+                            return None;
+                        }
+                        items.iter().filter_map(|item| match item {
+                            TurnItem::Hook(run) => Some(run),
+                            _ => None,
+                        }).nth(index).map(|run| Firing { turn, index, run })
+                    });
+                    firing.and_then(|firing| root.displayed_key().map(|thread| {
+                        run_row(firing, &thread, true, root, theme, cx).into_any_element()
+                    })).unwrap_or_else(|| div().into_any_element())
+                }
+            };
+            div()
+                .when(index > 0, |item| item.pt(theme::SP_2))
+                .child(content)
+                .into_any_element()
+        })).flex_1().min_h_0();
+        div()
+            .id("session-hooks")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .pt_2()
+            .px(theme::SP_3)
+            .pb(theme::SP_2)
+            .child(items)
+            .into_any_element()
+    }
+
+    fn hook_data(&self) -> (Vec<HookStats<'_>>, Vec<Firing<'_>>) {
         let provider = self
             .panel_session()
             .and_then(|session| Provider::for_agent(&session.agent));
@@ -388,9 +461,19 @@ impl RootView {
             firings.sort_by_key(|firing| Reverse((firing.run.at, firing.index)));
             firings
         });
-        let (stats, unmatched) = attribute_firings(rows, provider, firings);
+        attribute_firings(&self.right_panel.hooks.rows, provider, firings)
+    }
+
+    fn render_configured_hooks(
+        &self,
+        stats: &[HookStats<'_>],
+        theme: Theme,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let panel = &self.right_panel.hooks;
+        let rows = &panel.rows;
         let lang = self.fill.prefs.language;
-        let mut body = panel_scroll("session-hooks").pt_2().gap_2();
+        let mut configured = div().flex().flex_col().gap_2();
         let mut actions = div().flex().flex_wrap().gap_1().child(
             ui::button_shell("hook-open-bundles", ui::ButtonVariant::Ghost, false, true, theme)
                 .child(hisyocode_core::i18n::ui_label(lang, "スキルとフックをまとめて入れる"))
@@ -401,15 +484,15 @@ impl RootView {
         if self.provider_config_query().is_some() {
             if self.provider_config_hook_provider().is_some_and(|provider| provider != Provider::Antigravity) {
                 actions = actions.child(crate::root::command_button(cx, "hooks.edit", self.label("フックを編集"), theme));
-                body = body.child(actions);
+                configured = configured.child(actions);
             } else {
-                body = body.child(actions).child(super::panel_message(self.label("この AI のフックは画面から編集できません"), theme));
+                configured = configured.child(actions).child(super::panel_message(self.label("この AI のフックは画面から編集できません"), theme));
             }
         } else {
-            body = body.child(actions);
+            configured = configured.child(actions);
         }
         if panel.error {
-            body = body.child(super::panel_message("フックを読めません", theme));
+            configured = configured.child(super::panel_message("フックを読めません", theme));
         }
         let provider_groups = groups(rows);
         let multiple_providers = provider_groups.len() > 1;
@@ -480,26 +563,9 @@ impl RootView {
                     group = group.child(section);
                 }
             }
-            body = body.child(group);
+            configured = configured.child(group);
         }
-        if let Some(thread) = self.displayed_key() {
-            if !unmatched.is_empty() {
-                body = body.child(ui::section_heading("実行履歴", theme));
-            }
-            let mut previous_turn = None;
-            for firing in unmatched {
-                if previous_turn != Some(firing.turn) {
-                    body = body.child(prompt_heading(
-                        "hook-turn",
-                        format!("ターン {}", firing.turn + 1),
-                        theme,
-                    ));
-                    previous_turn = Some(firing.turn);
-                }
-                body = body.child(run_row(firing, &thread, true, self, theme, cx));
-            }
-        }
-        body.into_any_element()
+        configured
     }
 
     fn render_hook_row(
@@ -807,6 +873,8 @@ fn run_row(
     theme: Theme,
     cx: &mut Context<RootView>,
 ) -> Div {
+    #[cfg(test)]
+    RUN_ROW_COUNT.with(|count| count.set(count.get() + 1));
     let run = firing.run;
     let key = (
         thread.clone(),
@@ -891,9 +959,15 @@ fn run_row(
 }
 
 #[cfg(test)]
+thread_local! {
+    static RUN_ROW_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::root::{right_panel::PanelTab, tests::session};
+    use std::cell::Cell;
     use hisyocode_core::{
         session::{AgentKind, TurnStatus},
         session_hooks::Filesystems,
@@ -1257,5 +1331,53 @@ mod tests {
         cx.simulate_click(event, gpui::Modifiers::default());
         draw(cx);
         assert!(cx.debug_bounds("hook-provider-toggle").is_none());
+    }
+
+    #[gpui::test]
+    fn hook_history_2000_runs_is_virtualized(cx: &mut gpui::TestAppContext) {
+        let home = tempfile::tempdir().unwrap();
+        let config = home.path().join(".claude/settings.json");
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        std::fs::write(
+            &config,
+            serde_json::json!({"hooks":{"PreToolUse":[
+                {"matcher":"Bash", "hooks":[{"type":"command", "command":"echo bash"}]},
+                {"hooks":[{"type":"command", "command":"echo all"}]}
+            ]}})
+            .to_string(),
+        )
+        .unwrap();
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut thread = session("hook-history-2000", "履歴", TurnStatus::Completed);
+            thread.agent = AgentKind::Claude;
+            for index in 0..2000 {
+                let mut run = recorded_hook(
+                    "PreToolUse:Bash",
+                    HookStatus::Succeeded,
+                    Some(0),
+                    Some(index as u64),
+                    Some(1),
+                );
+                run.output = if index == 1999 { "newest output".into() } else { String::new() };
+                thread.turns[0].items.push(TurnItem::Hook(run));
+            }
+            let mut root = RootView::with_sessions(vec![thread]);
+            root.term_base = Some(home.path().into());
+            root.list.select(0);
+            root.show_panel_tab(PanelTab::Hooks);
+            root
+        });
+        let draw = |cx: &mut gpui::VisualTestContext| cx.update(crate::ui_diagnostics::draw_for_bounds);
+        cx.simulate_resize(gpui::size(px(1200.), px(720.)));
+        draw(cx);
+        cx.run_until_parked();
+        draw(cx);
+
+        RUN_ROW_COUNT.with(|count| count.set(0));
+        draw(cx);
+        let rows = RUN_ROW_COUNT.with(Cell::get);
+        assert!(cx.debug_bounds("hook-run-toggle").is_some(), "最新の実行行が描画されていません");
+        assert!(rows <= 30, "1フレームの run_row 描画数が多すぎます: {rows}");
+        view.read_with(cx, |root, _| assert_eq!(root.right_panel.hooks.rows.len(), 2));
     }
 }

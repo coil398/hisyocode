@@ -1,5 +1,6 @@
 //! One project panel for files, diffs and thread details.
 
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -33,7 +34,7 @@ use crate::{session_list, theme::{self, single_line}, ui::{self, icon_button, Bu
 
 #[path = "hook_panel.rs"]
 mod hooks;
-use hooks::{Disclosure, HookRow};
+use hooks::{Disclosure, HookListItem, HookRow};
 
 #[path = "mcp_panel.rs"]
 mod mcp;
@@ -178,7 +179,6 @@ struct HookSource {
     cwd: Option<PathBuf>,
 }
 
-#[derive(Default)]
 struct HookPanel {
     source: Option<PanelSource<HookSource>>,
     reader: Option<session_hooks::Reader>,
@@ -186,6 +186,51 @@ struct HookPanel {
     rows: Vec<HookRow>,
     toggled: BTreeSet<Disclosure>,
     error: bool,
+    list: gpui::ListState,
+    list_items: RefCell<Vec<HookListItem>>,
+    list_thread: RefCell<Option<ThreadKey>>,
+    reset_list: Cell<bool>,
+}
+
+impl Default for HookPanel {
+    fn default() -> Self {
+        Self {
+            source: None,
+            reader: None,
+            reading: false,
+            rows: Vec::new(),
+            toggled: BTreeSet::new(),
+            error: false,
+            list: gpui::ListState::new(0, gpui::ListAlignment::Top, px(160.)),
+            list_items: RefCell::new(Vec::new()),
+            list_thread: RefCell::new(None),
+            reset_list: Cell::new(false),
+        }
+    }
+}
+
+impl HookPanel {
+    fn sync_list(&self, items: Vec<HookListItem>, thread: Option<ThreadKey>) {
+        let mut previous = self.list_items.borrow_mut();
+        let mut previous_thread = self.list_thread.borrow_mut();
+        if self.reset_list.replace(false) || *previous_thread != thread {
+            self.list.reset(items.len());
+        } else if *previous != items {
+            let prefix = previous.iter().zip(&items).take_while(|(a, b)| a == b).count();
+            let suffix = previous[prefix..]
+                .iter()
+                .rev()
+                .zip(items[prefix..].iter().rev())
+                .take_while(|(a, b)| a == b)
+                .count();
+            self.list.splice(
+                prefix..previous.len() - suffix,
+                items.len() - prefix - suffix,
+            );
+        }
+        *previous = items;
+        *previous_thread = thread;
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -686,6 +731,7 @@ impl RootView {
         }
         state.rows.clear();
         state.toggled.clear();
+        state.reset_list.set(true);
         state.error = false;
         if state.reading {
             // Retry for the current selection once the cache returns.
