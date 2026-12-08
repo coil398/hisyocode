@@ -125,6 +125,7 @@ Claude の自動圧縮は、入力欄の「…」→「Claude の自動圧縮」
 
 アプリの接続サーバーが動いている間、端末や他の AI から会話を始めて結果を待てる。アプリ本体の `hisyocode` コマンドに `run`・`say`・`wait` がある。アプリは開かず、結果を表示して終わる。
 
+- `hisyocode help`（`--help`・`-h` でも可）: コマンドの一覧を表示して終了する。アプリや接続サーバーは起動しない。たとえば `hisyocode run --help` でそのコマンドのオプションを確認できる。
 - `hisyocode run --provider claude --folder DIR 依頼`: 会話を始め、ターンが終わるまで待って返答を表示する。`--model`、`--effort`、`--account`、`--timeout 秒`、`--json`、`--no-wait`（スレッド ID だけ表示）が使える。`--folder` を省くと今のフォルダー。
 - `hisyocode say スレッドID 依頼`: 会話へ送って返答を待つ。`--json`、`--no-wait`、`--timeout 秒` が使える。
 - `hisyocode wait スレッドID`: 実行中の会話の終わりを待つ。`--json`、`--timeout 秒` が使える。

@@ -10,13 +10,41 @@ use serde_json::{json, Value};
 const USAGE_RUN: &str = "使い方: hisyocode run --provider claude [--folder DIR] [--model M] [--effort E] [--account A] [--json] [--no-wait] [--timeout 秒] 依頼";
 const USAGE_SAY: &str = "使い方: hisyocode say [--json] [--no-wait] [--timeout 秒] スレッドID 依頼";
 const USAGE_WAIT: &str = "使い方: hisyocode wait [--json] [--timeout 秒] スレッドID";
+const USAGE_HELP: &str = "使い方:
+  hisyocode [フォルダー]          アプリを開く
+  hisyocode --open フォルダー     指定したフォルダーで開く
+  hisyocode run --provider claude 依頼
+                                 新しい会話を始めて返答を待つ
+  hisyocode say スレッドID 依頼    既存の会話に送って返答を待つ
+  hisyocode wait スレッドID        実行中の会話が終わるまで待つ
+  hisyocode help | --help | -h    このヘルプを表示する
 
-/// 引数の先頭が会話のコマンドなら、実行して終了コードを返す。そうでなければ `None`。
+run・say・wait は接続サーバーが起動しているときに使えます。
+各コマンドのオプションは、たとえば hisyocode run --help で確認できます。";
+
+fn help_text(args: &[String]) -> Option<&'static str> {
+    let usage = |command: &str| match command {
+        "run" => Some(USAGE_RUN),
+        "say" => Some(USAGE_SAY),
+        "wait" => Some(USAGE_WAIT),
+        _ => None,
+    };
+    match args {
+        [help, ..] if matches!(help.as_str(), "--help" | "-h") => Some(USAGE_HELP),
+        [help, rest @ ..] if help == "help" => Some(rest.first().and_then(|command| usage(command)).unwrap_or(USAGE_HELP)),
+        [command, help] if matches!(help.as_str(), "--help" | "-h") => usage(command),
+        _ => None,
+    }
+}
+
+/// 端末用の引数なら終了コードを返す。アプリを開くときは `None`。
 pub fn dispatch(args: &[String]) -> Option<i32> {
     if args.first().is_some_and(|arg| arg == "mcp-stdio") {
         return Some(crate::mcp_selection::managed::stdio(&args[1..]));
     }
-    if !matches!(args.first().map(String::as_str), Some("run" | "say" | "wait")) {
+    if !matches!(args.first().map(String::as_str), Some("run" | "say" | "wait"))
+        && help_text(args).is_none()
+    {
         return None;
     }
     attach_parent_console();
@@ -29,6 +57,9 @@ pub fn dispatch(args: &[String]) -> Option<i32> {
 
 /// `dir` の `mcp-endpoint.json` で接続先を決める。成功は 0、失敗・許可の要求・時間切れは 2 か 1。
 pub fn run(args: &[String], dir: &Path, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    if let Some(help) = help_text(args) {
+        return if writeln!(out, "{help}").is_ok() { 0 } else { 1 };
+    }
     match command(args, dir, out, err) {
         Ok(code) => code,
         Err(message) => {
@@ -387,6 +418,31 @@ mod tests {
         assert_eq!(dispatch(&strings(&["--open", "/tmp"])), None);
         assert_eq!(dispatch(&[]), None);
         assert_eq!(dispatch(&strings(&["/tmp/work"])), None);
+    }
+
+    #[test]
+    fn help_is_handled_by_cli_instead_of_opening_the_app() {
+        assert_eq!(dispatch(&strings(&["--help"])), Some(0));
+    }
+
+    #[test]
+    fn help_works_without_a_connection_server() {
+        let dir = tempfile::tempdir().unwrap();
+        for flag in ["help", "--help", "-h"] {
+            let (code, out, err) = execute(&[flag], dir.path());
+            assert_eq!((code, err.as_str()), (0, ""));
+            assert!(out.starts_with("使い方:\n"));
+            assert!(out.contains("hisyocode run"));
+            assert!(out.contains("hisyocode say"));
+            assert!(out.contains("hisyocode wait"));
+        }
+        for (command, usage) in [("run", USAGE_RUN), ("say", USAGE_SAY), ("wait", USAGE_WAIT)] {
+            for flag in ["--help", "-h"] {
+                assert_eq!(execute(&[command, flag], dir.path()), (0, format!("{usage}\n"), String::new()));
+            }
+            assert_eq!(execute(&["help", command], dir.path()), (0, format!("{usage}\n"), String::new()));
+        }
+        assert_eq!(help_text(&strings(&["say", "t-1", "--help"])), None);
     }
 
     #[test]
