@@ -216,7 +216,8 @@ impl RootView {
         let label = permission_label(provider.as_ref().map(ProviderId::as_str), &permission);
         let label_width = text_width(label, window) / control_scale + 38.;
         let show_plan = !self.displaying_hermes();
-        let plan_width = if show_plan { text_width("計画", window) / control_scale + 38. } else { 0. };
+        let plan_label = if self.plan_mode() { "計画中" } else { "計画" };
+        let plan_width = if show_plan { text_width(plan_label, window) / control_scale + 38. } else { 0. };
         let capture_width = if self.composer_secret() { 0. } else {
             f32::from(CONTROL_SM_H.to_pixels(window.rem_size()) + SP_1) / control_scale
         };
@@ -361,14 +362,31 @@ impl RootView {
                             },
                         )),
                     )
-                    .when(show_plan, |group| group.child(crate::ui::trigger_icon_button(
-                        "composer-plan-mode", Icon::ListOrdered, "計画モードを切り替え", self.plan_mode(), theme,
-                    ).w_auto().px(SP_2)
-                        .child(chip_label("計画"))
-                        .debug_selector(|| "composer-plan-mode".into())
-                        .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
-                            root.activate_from_button("plan.toggle", window, cx);
-                        }))))
+                    .when(show_plan, |group| {
+                        let on = self.plan_mode();
+                        let (tooltip, icon_color, text_color) = if on {
+                            ("計画モードを終了", theme.accent, theme.fg[0])
+                        } else {
+                            ("計画モードにする", theme.fg[1], theme.fg[1])
+                        };
+                        group.child(
+                            crate::ui::button_shell("composer-plan-mode", crate::ui::ButtonVariant::Ghost, on, true, theme)
+                                .h(crate::theme::CONTROL_SM_H)
+                                .w_auto()
+                                .px(SP_2)
+                                .flex_shrink_0()
+                                .gap_1()
+                                .text_size(crate::theme::TEXT_XS)
+                                .text_color(rgb(text_color))
+                                .tooltip(crate::theme::trigger_tooltip(tooltip, "composer-plan-mode", None))
+                                .child(crate::ui::icon(Icon::ListOrdered, px(16.), icon_color))
+                                .child(chip_label(plan_label))
+                                .debug_selector(|| "composer-plan-mode".into())
+                                .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
+                                    root.activate_from_button("plan.toggle", window, cx);
+                                })),
+                        )
+                    })
                     .when(
                         matches!(
                             permission_display,
