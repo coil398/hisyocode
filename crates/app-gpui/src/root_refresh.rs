@@ -2696,6 +2696,7 @@ impl RootView {
             self.refresh.queue_flush_skips.remove(key);
             return Ok(false);
         };
+        let force_interrupt = self.queue_interrupt_item.get(key) == Some(&item.id);
         let target = self.live.supervisor_handle().ok_or("supervisor_missing")
             .and_then(|supervisor| self.queue_target(&item).map(|target| (supervisor, target)));
         let (supervisor, (target, switch_target)) = match target {
@@ -2716,9 +2717,9 @@ impl RootView {
         };
 
         let (job, pending) = match target {
-            QueueTarget::Running(thread) if item.scheduled.is_none() && !queue_mid_turn_prompt(&supervisor, &thread) => {
+            QueueTarget::Running(thread) if force_interrupt || (item.scheduled.is_none() && !queue_mid_turn_prompt(&supervisor, &thread)) => {
                 let Some(item) = self.next_queued_prompt(key, ThreadState::Busy) else { return Ok(false) };
-                let action = QueueSendAction::for_busy(&supervisor, &thread)?;
+                let action = if force_interrupt { QueueSendAction::Interrupt } else { QueueSendAction::for_busy(&supervisor, &thread)? };
                 let steer = action == QueueSendAction::Steer;
                 let pending = steer.then(|| self.show_pending_prompt(key, &item.text, &item.images, item.front)).flatten();
                 (ThreadJob::spawn("queue.force", move || force_queued_prompt(&supervisor, &thread, &item, action)), pending)

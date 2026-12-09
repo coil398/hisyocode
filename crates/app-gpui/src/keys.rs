@@ -34,6 +34,7 @@ pub fn default_bindings() -> &'static [Binding] {
         Binding { keys: "escape", command: "palette.close" },
         Binding { keys: "ctrl-enter", command: "composer.send" },
         Binding { keys: "cmd-enter", command: "composer.send" },
+        Binding { keys: "alt-enter", command: "composer.interruptAndSend" },
         Binding { keys: "up", command: "cursor.up" },
         Binding { keys: "down", command: "cursor.down" },
         Binding { keys: "ctrl-p", command: "thread.pin" },

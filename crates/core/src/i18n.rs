@@ -583,6 +583,7 @@ pub fn ui_label(lang: UiLanguage, ja: &'static str) -> &'static str {
         "キューを保留" => "Pause queue",
         "キューを再開" => "Resume queue",
         "キューを今すぐ送る" => "Send queued message now",
+        "キューを中断して送る" => "Interrupt and send queued message",
         "キューの項目を削除" => "Remove queue item",
         "キューを上へ" => "Move queue item up",
         "キューを下へ" => "Move queue item down",

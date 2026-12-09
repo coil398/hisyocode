@@ -214,7 +214,9 @@ impl RootView {
                     .group_hover(row_group, |style| style.visible())
                     .child(copy)
                     .when(!sending, |actions| {
-                        actions.child(self.queue_send_button(item, theme, cx)).children(
+                        actions.child(self.queue_send_button(item, theme, cx))
+                            .when(self.queue_can_interrupt_send(item), |actions| actions.child(self.queue_interrupt_send_button(item, theme, cx)))
+                            .children(
                             [
                                 ("queue-edit", crate::ui::Icon::Pencil, self.label("編集"), "queue.edit", true),
                                 ("queue-up", crate::ui::Icon::ArrowUp, self.label("上へ"), "queue.moveUp", index > 0),
@@ -303,6 +305,21 @@ impl RootView {
                 cx.stop_propagation();
             }))
         })
+    }
+
+    fn queue_interrupt_send_button(&self, item: &QueueItem, theme: Theme, cx: &mut Context<Self>) -> Stateful<Div> {
+        let id: Arc<str> = item.id.as_str().into();
+        let key = item.thread.clone();
+        ui::compact_button(SharedString::from(format!("queue-interrupt-send-{id}")), "中断して送る",
+            ui::ButtonVariant::Ghost, false, true, theme)
+            .debug_selector({ let id = id.clone(); move || format!("queue.interruptAndSend-{id}") })
+            .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                if root.queue_key().as_ref() != Some(&key) || !root.queue_items().iter().any(|item| item.id == id.as_ref()) { return; }
+                root.queue_selected = Some(id.to_string());
+                let _ = root.dispatch("queue.interruptAndSend");
+                cx.notify();
+                cx.stop_propagation();
+            }))
     }
 }
 
@@ -454,5 +471,107 @@ mod tests {
             });
         }
         std::fs::remove_dir_all(home).unwrap();
+    }
+    #[gpui::test]
+    fn running_steerable_queue_row_exposes_both_send_actions(cx: &mut gpui::TestAppContext) {
+        use hisyocode_core::agent::{AgentEvent, FakeRule, FakeScript, StartParams};
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let mut script = FakeScript::new("native-queue-ui");
+        script.capabilities.steer = true;
+        script.rules.push(FakeRule {
+            text: "working".into(),
+            events: vec![AgentEvent::TurnStarted { turn_id: "original".into() }],
+        });
+        let mut live = crate::live::LivePanel::fake(script);
+        let supervisor = live.supervisor_handle().unwrap();
+        let (tx, rx) = mpsc::channel();
+        supervisor.subscribe(std::sync::Arc::new(move |event| { let _ = tx.send(event.event.clone()); }));
+        let thread = supervisor.start(&hisyocode_core::agent::ProviderId("fake".into()), StartParams {
+            side_session: false, account_profile: None,
+            cwd: std::env::temp_dir(), additional_folders: Vec::new(), model: None,
+            permission_mode: hisyocode_core::session::PermissionMode::Supervised,
+            initial_prompt: None, resume_native_id: None, fork_from_native_id: None,
+            service_tier: None, effort: None, location: hisyocode_core::agent::location::Location::Native,
+        }).unwrap();
+        supervisor.send(&thread, "working").unwrap();
+        while !matches!(rx.recv_timeout(Duration::from_secs(3)).unwrap(), AgentEvent::TurnStarted { .. }) {}
+        live.refresh();
+
+        let (view, cx) = cx.add_window_view(move |_, _| {
+            let mut root = RootView::with_sessions(vec![crate::root::test_session(&thread.0, "queue", TurnStatus::Running)]);
+            root.live = live;
+            root.list.select(0);
+            let key = root.selected_key().unwrap();
+            root.queue.enqueue(key.clone(), "queued while working", 1).unwrap();
+            root.queue.hold(&key);
+            root
+        });
+        cx.simulate_resize(gpui::size(px(960.), px(720.)));
+        cx.update(|window, app| window.draw(app).clear());
+        let id = view.read_with(cx, |root, _| root.queue_items()[0].id.clone());
+        let row_selector: &'static str = Box::leak(format!("queue-row-{id}").into_boxed_str());
+        let row = cx.debug_bounds(row_selector).unwrap().center();
+        cx.simulate_mouse_move(row, None, gpui::Modifiers::default());
+        cx.update(|window, app| window.draw(app).clear());
+        let send_selector: &'static str = Box::leak(format!("queue.sendNow-{id}").into_boxed_str());
+        let interrupt_selector: &'static str = Box::leak(format!("queue.interruptAndSend-{id}").into_boxed_str());
+        assert!(cx.debug_bounds(send_selector).is_some());
+        assert!(cx.debug_bounds(interrupt_selector).is_some());
+    }
+
+    #[gpui::test]
+    fn running_cursor_like_queue_row_exposes_only_interrupt_send(cx: &mut gpui::TestAppContext) {
+        use hisyocode_core::agent::{AgentEvent, FakeRule, FakeScript, StartParams};
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let mut script = FakeScript::new("native-cursor-queue-ui");
+        script.capabilities.steer = false;
+        script.capabilities.mid_turn_prompt = false;
+        script.capabilities.interrupt = true;
+        script.rules.push(FakeRule {
+            text: "working".into(),
+            events: vec![AgentEvent::TurnStarted { turn_id: "original".into() }],
+        });
+        let mut live = crate::live::LivePanel::fake(script);
+        let supervisor = live.supervisor_handle().unwrap();
+        let (tx, rx) = mpsc::channel();
+        supervisor.subscribe(std::sync::Arc::new(move |event| { let _ = tx.send(event.event.clone()); }));
+        let thread = supervisor.start(&hisyocode_core::agent::ProviderId("fake".into()), StartParams {
+            side_session: false, account_profile: None,
+            cwd: std::env::temp_dir(), additional_folders: Vec::new(), model: None,
+            permission_mode: hisyocode_core::session::PermissionMode::Supervised,
+            initial_prompt: None, resume_native_id: None, fork_from_native_id: None,
+            service_tier: None, effort: None, location: hisyocode_core::agent::location::Location::Native,
+        }).unwrap();
+        supervisor.send(&thread, "working").unwrap();
+        while !matches!(rx.recv_timeout(Duration::from_secs(3)).unwrap(), AgentEvent::TurnStarted { .. }) {}
+        live.refresh();
+
+        let (view, cx) = cx.add_window_view(move |_, _| {
+            let mut root = RootView::with_sessions(vec![crate::root::test_session(&thread.0, "queue", TurnStatus::Running)]);
+            root.live = live;
+            root.list.select(0);
+            let key = root.selected_key().unwrap();
+            root.queue.enqueue(key.clone(), "queued while working", 1).unwrap();
+            root.queue.hold(&key);
+            root
+        });
+        cx.simulate_resize(gpui::size(px(960.), px(720.)));
+        cx.update(|window, app| window.draw(app).clear());
+        let id = view.read_with(cx, |root, _| root.queue_items()[0].id.clone());
+        let row_selector: &'static str = Box::leak(format!("queue-row-{id}").into_boxed_str());
+        let row = cx.debug_bounds(row_selector).unwrap().center();
+        cx.simulate_mouse_move(row, None, gpui::Modifiers::default());
+        cx.update(|window, app| window.draw(app).clear());
+        assert_eq!(view.read_with(cx, |root, _| {
+            root.queue_send_plan(&root.queue_items()[0]).unwrap().0.label()
+        }), "中断して送る");
+        let send_selector: &'static str = Box::leak(format!("queue.sendNow-{id}").into_boxed_str());
+        let interrupt_selector: &'static str = Box::leak(format!("queue.interruptAndSend-{id}").into_boxed_str());
+        assert!(cx.debug_bounds(send_selector).is_some());
+        assert!(cx.debug_bounds(interrupt_selector).is_none());
     }
 }

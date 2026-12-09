@@ -1005,6 +1005,7 @@ impl RootView {
                 }) {
                     Ok(job) => {
                         self.queue_send_now_item.remove(&key);
+                        self.queue_interrupt_item.remove(&key);
                         self.child_controls.remote_queue_send = Some(ChildQueueSend {
                             item, source: Some(source), parent, requested_from: None, job,
                         });

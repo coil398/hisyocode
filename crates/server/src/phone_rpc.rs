@@ -206,6 +206,7 @@ struct Detail {
     supports_images: bool,
     can_steer: bool,
     can_send_now: bool,
+    can_send_during_turn: bool,
     can_interrupt: bool,
     can_send: bool,
     prefer_steer: bool,
@@ -1044,6 +1045,8 @@ impl Phone {
                         .as_ref()
                         .is_some_and(|caps| caps.steer || caps.mid_turn_prompt || caps.interrupt)
                         && live.is_some_and(|row| row.status == SessionStatus::Running),
+                    can_send_during_turn: caps.as_ref().is_some_and(|caps| caps.steer || caps.mid_turn_prompt)
+                        && live.is_some_and(|row| row.status == SessionStatus::Running),
                     can_interrupt: caps.as_ref().is_some_and(|caps| caps.interrupt)
                         && live.is_some_and(|row| busy(row.status)),
                     can_send: !archived && (live.is_some_and(|row| !row.status.is_exited())
@@ -1213,7 +1216,8 @@ impl Phone {
                 return Ok(reply.clone());
             }
         }
-        let steer = body.get("now").and_then(Value::as_bool).unwrap_or(false);
+        let force_interrupt = body.get("interrupt").and_then(Value::as_bool).unwrap_or(false);
+        let now_requested = body.get("now").and_then(Value::as_bool).unwrap_or(false);
         let thread_id = live
             .filter(|row| !row.status.is_exited())
             .map(|row| row.thread_id.0.clone());
@@ -1246,7 +1250,8 @@ impl Phone {
             error: None,
         };
         let running = current_status(session, live);
-        if steer && running != "running" {
+        let steer = now_requested || (force_interrupt && matches!(running, "running" | "waitingApproval"));
+        if steer && running != "running" && !(force_interrupt && running == "waitingApproval") {
             return Err("実行中のターンがありません".into());
         }
         let waiting = matches!(running, "running" | "waitingApproval");
@@ -1254,7 +1259,7 @@ impl Phone {
             .queue
             .iter()
             .any(|queued| matches_target(queued, &item.key, live.map(|row| &row.thread_id)));
-        let now = if steer { Some(prepare_send_now(backend, live)?) } else { None };
+        let now = if steer { Some(prepare_send_now(backend, live, force_interrupt)?) } else { None };
         let reply = if now == Some(SendNow::Interrupted) || (!steer && (waiting || earlier)) {
             let id = item.id.clone();
             let pos = if steer { 0 } else { self.queue.len() };
@@ -1320,10 +1325,11 @@ impl Phone {
             return Err("スレッドが見つかりません".into());
         }
         let status = current_status(session, info);
-        if status == "waitingApproval" {
+        let force_interrupt = body.get("interrupt").and_then(Value::as_bool).unwrap_or(false);
+        if status == "waitingApproval" && !force_interrupt {
             return Err("承認に答えるまで送信できません".into());
         }
-        let now = if status == "running" { Some(prepare_send_now(backend, info)?) } else { None };
+        let now = if status == "running" || (status == "waitingApproval" && force_interrupt) { Some(prepare_send_now(backend, info, force_interrupt)?) } else { None };
         if now == Some(SendNow::Interrupted) {
             let mut item = self.queue.remove(pos).expect("queue position");
             let old_error = item.error.take();
@@ -2311,16 +2317,16 @@ enum SendNow {
 }
 
 // Providers without steer or mid-turn prompts can interrupt before draining the front of the queue.
-fn prepare_send_now(backend: &impl Backend, info: Option<&ThreadInfo>) -> Result<SendNow, String> {
+fn prepare_send_now(backend: &impl Backend, info: Option<&ThreadInfo>, force_interrupt: bool) -> Result<SendNow, String> {
     let info = info.ok_or("今すぐ送れません")?;
     let supervisor = backend.supervisor().ok_or("今すぐ送れません")?;
     let caps = supervisor
         .provider_capabilities(&info.provider)
         .ok_or("今すぐ送れません")?;
-    if caps.steer {
+    if !force_interrupt && caps.steer {
         return Ok(SendNow::Steer);
     }
-    if caps.mid_turn_prompt {
+    if !force_interrupt && caps.mid_turn_prompt {
         return Ok(SendNow::Plain);
     }
     if !caps.interrupt {
@@ -2434,6 +2440,72 @@ mod tests {
             },
         )
     }
+
+    fn live_fake(
+        capabilities: hisyocode_core::agent::Capabilities,
+    ) -> (Supervisor, ThreadId) {
+        live_fake_with_events(
+            capabilities,
+            vec![hisyocode_core::agent::AgentEvent::TurnStarted {
+                turn_id: "original".into(),
+            }],
+        )
+    }
+
+    fn live_fake_with_events(
+        capabilities: hisyocode_core::agent::Capabilities,
+        events: Vec<hisyocode_core::agent::AgentEvent>,
+    ) -> (Supervisor, ThreadId) {
+        use hisyocode_core::agent::{FakeAdapter, FakeRule, FakeScript, StartParams};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        let mut script = FakeScript::new("phone-interrupt-test");
+        script.capabilities = capabilities;
+        script.rules.push(FakeRule {
+            text: "working".into(),
+            events,
+        });
+        let adapter = Arc::new(FakeAdapter::new(script));
+        let supervisor = Supervisor::new(vec![adapter.clone()]);
+        let thread = supervisor
+            .handle()
+            .start(
+                &hisyocode_core::agent::ProviderId("fake".into()),
+                StartParams {
+                    service_tier: None,
+                    side_session: false,
+                    account_profile: None,
+                    cwd: std::env::temp_dir(),
+                    additional_folders: Vec::new(),
+                    model: None,
+                    permission_mode: PermissionMode::Supervised,
+                    initial_prompt: None,
+                    resume_native_id: None,
+                    fork_from_native_id: None,
+                    effort: None,
+                    location: Location::Native,
+                },
+            )
+            .unwrap();
+        supervisor.handle().send(&thread, "working").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !matches!(supervisor.handle().status(&thread),
+            Some(SessionStatus::Running | SessionStatus::WaitingApproval)) {
+            assert!(Instant::now() < deadline, "fake thread did not start");
+            std::thread::yield_now();
+        }
+        (supervisor, thread)
+    }
+
+    fn live_session(thread: &ThreadId) -> Session {
+        let mut row = session();
+        row.id = SessionId(thread.0.clone());
+        row.pending_approvals.clear();
+        row.turns[0].status = TurnStatus::Running;
+        row
+    }
+
 
     #[test]
     fn phone_archive_status_reports_activity_and_git_inspection_before_archiving() {
@@ -2887,6 +2959,184 @@ mod tests {
     }
 
     #[test]
+    fn phone_detail_and_queue_now_offer_both_actions_for_steer_and_mid_turn_providers() {
+        use hisyocode_core::agent::{AgentEvent, Capabilities, TurnOutcome};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        for capabilities in [
+            Capabilities { steer: true, ..Capabilities::all() },
+            Capabilities { steer: false, mid_turn_prompt: true, ..Capabilities::all() },
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            let (supervisor, thread) = live_fake(capabilities);
+            let (tx, events) = std::sync::mpsc::channel();
+            supervisor.handle().subscribe(Arc::new(move |record| {
+                let _ = tx.send(record.event.clone());
+            }));
+            let row = live_session(&thread);
+            let key = ThreadKey::of(&row).0;
+            let mut backend = MemoryBackend::with_supervisor(supervisor.handle());
+            backend.phone_home = Some(home.path().to_path_buf());
+            backend.insert_session(row);
+            let mut backend = Loopback::new(backend);
+            let mut phone = Phone::default();
+
+            let detail = call(&mut phone, &mut backend, home.path(), "phone.detail", json!({ "key": key }))
+                .body.unwrap();
+            assert_eq!(detail["canSendDuringTurn"], true);
+            assert_eq!(detail["canInterrupt"], true);
+
+            let first = call(&mut phone, &mut backend, home.path(), "phone.send", json!({
+                "key": key, "parts": [{ "type": "text", "text": "先の項目" }]
+            })).body.unwrap();
+            let urgent = call(&mut phone, &mut backend, home.path(), "phone.send", json!({
+                "key": key, "parts": [{ "type": "text", "text": "中断後の項目" }]
+            })).body.unwrap();
+            let moved = call(&mut phone, &mut backend, home.path(), "phone.queueNow", json!({
+                "id": urgent["id"], "interrupt": true
+            }));
+            assert!(moved.error.is_none(), "{:?}", moved.error);
+            assert_eq!(phone.queue.front().unwrap().id, urgent["id"]);
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while supervisor.handle().status(&thread) != Some(SessionStatus::Idle) {
+                assert!(Instant::now() < deadline, "fake thread did not return to idle");
+                std::thread::yield_now();
+            }
+            assert!(events.try_iter().any(|event| matches!(event,
+                AgentEvent::TurnCompleted { outcome: TurnOutcome::Interrupted, .. })));
+            phone.tick(&mut backend.backend);
+            assert!(events.try_iter().any(|event| matches!(event,
+                AgentEvent::Item { text, .. } if text == "中断後の項目")));
+            assert_eq!(phone.queue.front().unwrap().id, first["id"]);
+        }
+    }
+
+    #[test]
+    fn phone_send_interrupt_queues_first_and_interrupt_on_idle_sends_directly() {
+        use hisyocode_core::agent::{AgentEvent, Capabilities, TurnOutcome};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        let home = tempfile::tempdir().unwrap();
+        let (supervisor, thread) = live_fake(Capabilities::all());
+        let (tx, events) = std::sync::mpsc::channel();
+        supervisor.handle().subscribe(Arc::new(move |record| {
+            let _ = tx.send(record.event.clone());
+        }));
+        let row = live_session(&thread);
+        let key = ThreadKey::of(&row).0;
+        let mut backend = MemoryBackend::with_supervisor(supervisor.handle());
+        backend.phone_home = Some(home.path().to_path_buf());
+        backend.insert_session(row);
+        let mut backend = Loopback::new(backend);
+        let mut phone = Phone::default();
+        let first = call(&mut phone, &mut backend, home.path(), "phone.send", json!({
+            "key": key, "parts": [{ "type": "text", "text": "先の項目" }]
+        })).body.unwrap();
+        let urgent = call(&mut phone, &mut backend, home.path(), "phone.send", json!({
+            "key": key, "interrupt": true, "parts": [{ "type": "text", "text": "中断して送信" }]
+        }));
+        assert!(urgent.error.is_none(), "{:?}", urgent.error);
+        let urgent = urgent.body.unwrap();
+        assert_eq!(urgent["queued"], true);
+        assert_eq!(phone.queue.front().unwrap().id, urgent["id"]);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while supervisor.handle().status(&thread) != Some(SessionStatus::Idle) {
+            assert!(Instant::now() < deadline, "fake thread did not return to idle");
+            std::thread::yield_now();
+        }
+        assert!(events.try_iter().any(|event| matches!(event,
+            AgentEvent::TurnCompleted { outcome: TurnOutcome::Interrupted, .. })));
+        phone.tick(&mut backend.backend);
+        assert!(events.try_iter().any(|event| matches!(event,
+            AgentEvent::Item { text, .. } if text == "中断して送信")));
+        assert_eq!(phone.queue.front().unwrap().id, first["id"]);
+
+        let mut idle = session();
+        idle.pending_approvals.clear();
+        idle.turns[0].status = TurnStatus::Completed;
+        let mut idle_backend = MemoryBackend::new();
+        idle_backend.insert_session(idle.clone());
+        let result = Phone::default().send(&mut idle_backend, home.path(), &idle, None, json!({
+            "interrupt": true, "parts": [{ "type": "text", "text": "待機中の送信" }]
+        })).unwrap();
+        assert_eq!(result["queued"], false);
+    }
+
+    #[test]
+    fn phone_queue_now_can_interrupt_a_waiting_approval_but_default_still_rejects() {
+        use hisyocode_core::agent::{AgentEvent, ApprovalKind, Capabilities, RunStatus, TurnOutcome};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        let home = tempfile::tempdir().unwrap();
+        let request = hisyocode_core::agent::ApprovalRequest {
+            id: "approval-live".into(),
+            turn_id: "original".into(),
+            item_id: None,
+            kind: ApprovalKind::Command { command: "cargo test".into(), cwd: std::env::temp_dir().display().to_string() },
+            detail: Some("cargo test".into()),
+            reason: None,
+            diff: None,
+        };
+        let (supervisor, thread) = live_fake_with_events(
+            Capabilities::all(),
+            vec![
+                AgentEvent::TurnStarted { turn_id: "original".into() },
+                AgentEvent::Status { status: RunStatus::WaitingApproval },
+                AgentEvent::Approval { request: request.clone() },
+            ],
+        );
+        let (tx, events) = std::sync::mpsc::channel();
+        supervisor.handle().subscribe(Arc::new(move |record| {
+            let _ = tx.send(record.event.clone());
+        }));
+        let approval_deadline = Instant::now() + Duration::from_secs(3);
+        while supervisor.handle().status(&thread) != Some(SessionStatus::WaitingApproval) {
+            assert!(Instant::now() < approval_deadline, "fake thread did not wait for approval");
+            std::thread::yield_now();
+        }
+        let mut row = live_session(&thread);
+        row.pending_approvals.push(ApprovalRequest {
+            kind: hisyocode_core::session::ApprovalKind::Command,
+            detail: "cargo test".into(),
+            requested_at: Some(704),
+            call_id: "approval-live".into(),
+        });
+        let key = ThreadKey::of(&row).0;
+        let mut backend = MemoryBackend::with_supervisor(supervisor.handle());
+        backend.phone_home = Some(home.path().to_path_buf());
+        backend.insert_session(row);
+        let mut backend = Loopback::new(backend);
+        let mut phone = Phone::default();
+        let queued = call(&mut phone, &mut backend, home.path(), "phone.send", json!({
+            "key": key, "parts": [{ "type": "text", "text": "承認後の項目" }]
+        })).body.unwrap();
+
+        let rejected = call(&mut phone, &mut backend, home.path(), "phone.queueNow", json!({
+            "id": queued["id"]
+        }));
+        assert_eq!(rejected.error.as_deref(), Some("承認に答えるまで送信できません"));
+        let moved = call(&mut phone, &mut backend, home.path(), "phone.queueNow", json!({
+            "id": queued["id"], "interrupt": true
+        }));
+        assert!(moved.error.is_none(), "{:?}", moved.error);
+        assert_eq!(phone.queue.front().unwrap().id, queued["id"]);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while supervisor.handle().status(&thread) != Some(SessionStatus::Idle) {
+            assert!(Instant::now() < deadline, "fake thread did not return to idle");
+            std::thread::yield_now();
+        }
+        assert!(events.try_iter().any(|event| matches!(event,
+            AgentEvent::TurnCompleted { outcome: TurnOutcome::Interrupted, .. })));
+        phone.tick(&mut backend.backend);
+        assert!(phone.queue.is_empty());
+    }
+
+
+    #[test]
     fn phone_send_now_sends_mid_turn_without_interrupting_when_the_provider_takes_prompts() {
         use hisyocode_core::agent::{
             AgentEvent, Capabilities, FakeAdapter, FakeRule, FakeScript, SessionStatus, StartParams,
@@ -3171,6 +3421,7 @@ mod tests {
             "Auto": "自動判定", "FullAccess": "確認なし",
         });
         detail["preferSteer"] = json!(false);
+        detail["canSendDuringTurn"] = json!(false);
         assert_eq!(actual, expected);
     }
 

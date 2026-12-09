@@ -278,6 +278,7 @@ impl RootView {
                     })))
                 .when(self.composer_menu == Some(ComposerMenu::Actions), |trigger| {
                     let actions = [
+                        (ready && self.can_interrupt_and_send_composer(), "composer.interruptAndSend", "中断して送る", Icon::Square, false),
                         (ready, "composer.sendAndNew", "送って新規スレッド", Icon::Send, false),
                         (ready || self.list.selected_session().is_some(),
                             "composer.commitMessage", "コミットメッセージ候補", Icon::GitBranch, false),

@@ -331,6 +331,8 @@ pub fn commands() -> &'static [(&'static str, &'static str)] {
         ("composer.cite", "選択中の発言を引用"),
         ("composer.cycleSendMode", "送信方法を切り替え"),
         ("composer.sendAndNew", "送って新規スレッド"),
+        ("composer.interruptAndSend", "中断して送る"),
+        ("queue.interruptAndSend", "キューを中断して送る"),
         ("list.toggleGroup", "プロジェクトごとに並べる"),
         ("workspace.toggleGrouping", "ワークスペースでまとめる"),
         ("folder.remove", "フォルダを一覧から消す"),
@@ -640,6 +642,7 @@ fn command_icon(command: &str) -> Option<Icon> {
     let id = command.split(':').next().unwrap_or(command);
     Some(match id {
         "thread.new" | "repo.init" | "project.addRepo" | "action.add" | "composer.sendAndNew" => Icon::Plus,
+        "composer.interruptAndSend" | "queue.interruptAndSend" => Icon::Square,
         "thread.importTerminal" => Icon::Terminal,
         "thread.interrupt" | "thread.stop" | "thread.stopChildren" | "action.stop" => Icon::CircleStop,
         "thread.pin" | "thread.unpin" => Icon::Star,

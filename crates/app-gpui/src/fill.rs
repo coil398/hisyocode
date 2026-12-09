@@ -737,7 +737,7 @@ impl RootView {
             .providers
             .iter()
             .find(|info| info.id == provider)
-            .is_some_and(|info| info.capabilities.steer)
+            .is_some_and(|info| info.capabilities.steer || info.capabilities.mid_turn_prompt)
     }
 
     fn resume_at_reset(&mut self) -> Result<(), String> {

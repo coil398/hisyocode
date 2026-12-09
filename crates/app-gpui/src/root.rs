@@ -873,6 +873,7 @@ pub struct RootView {
     queue_editing: Option<QueueEdit>,
     queue_collapsed: BTreeSet<ThreadKey>,
     queue_send_now_item: BTreeMap<ThreadKey, String>,
+    queue_interrupt_item: BTreeMap<ThreadKey, String>,
     pub last_copied: Option<String>,
     state_writer: Option<refresh::StateWriter>,
     thread_controls: BTreeMap<(String, bool), (Option<ThreadKey>, std::sync::mpsc::Receiver<Result<(), String>>)>,
@@ -1346,6 +1347,7 @@ impl RootView {
             queue_editing: None,
             queue_collapsed: BTreeSet::new(),
             queue_send_now_item: BTreeMap::new(),
+            queue_interrupt_item: BTreeMap::new(),
             last_copied: None,
             state_writer: None,
             thread_controls: BTreeMap::new(),
@@ -1922,11 +1924,12 @@ impl RootView {
             return Ok(());
         }
         let editing_queue = self.queue_editing.is_some();
-        let sends_prompt = matches!(command, "composer.send" | "composer.sendAndNew")
+        let sends_prompt = matches!(command, "composer.send" | "composer.sendAndNew" | "composer.interruptAndSend")
             || (command == "confirm" && self.pending_confirm.is_none() && !self.palette.open);
         let app_slash = sends_prompt && self.app_slash_route().is_some();
         let attachment_send = match command {
             "composer.sendAndNew" => Some("composer.sendAndNew"),
+            "composer.interruptAndSend" => Some("composer.interruptAndSend"),
             "queue.applyEdit" => Some("queue.applyEdit"),
             _ if sends_prompt => Some("composer.send"),
             _ => None,
@@ -1978,13 +1981,14 @@ impl RootView {
         let error_owner = (sends_prompt || thread_scoped_command(command)).then(|| self.displayed_key()).flatten();
         let result = match command {
             "queue.sendNow" => self.queue_send_now(shown),
+            "queue.interruptAndSend" => self.queue_interrupt_and_send(),
             _ => self.dispatch_inner(command),
         };
         match &result {
             Ok(()) => {
                 self.last_error = None;
                 if !app_slash && !editing_queue && self.remote_selected.is_none() && !self.displaying_hermes() && !self.displaying_web_plugin()
-                    && matches!(command, "composer.send" | "composer.sendAndNew")
+                    && matches!(command, "composer.send" | "composer.sendAndNew" | "composer.interruptAndSend")
                     && self.composer.draft.is_empty() && self.composer.attachments.is_empty()
                     && !self.selected_key().is_some_and(|key| self.thread_send_pending(&key) || self.fresh_launch_waiting(&key))
                     && !self.fresh_starting
@@ -2230,6 +2234,7 @@ impl RootView {
                 }
             }
             "composer.send" => self.send_composer(),
+            "composer.interruptAndSend" => self.composer_interrupt_and_send(),
             "composer.justDo" => self.send_just_do(),
             "composer.recallPrevious" => {
                 if !self.composer_secret() {
@@ -4059,6 +4064,38 @@ impl RootView {
         self.send_composer_prompt(false)
     }
 
+    fn composer_interrupt_and_send(&mut self) -> Result<(), String> {
+        if self.composer_secret() && self.composer_has_prompt() { return self.answer_user_input(); }
+        if self.queue_editing.is_some() { return self.queue_apply_edit(); }
+        if let Some(result) = self.try_app_slash() { return result; }
+        if !self.composer_has_prompt() { return Ok(()); }
+        if self.empty_composer() || self.new_thread.open || self.composer_answers_question() {
+            return self.send_composer();
+        }
+        if self.displaying_web_plugin() || self.displaying_hermes() || self.remote_selected.is_some() {
+            return Err("このスレッドでは中断して送れません".into());
+        }
+        if !self.is_selected_busy() { return self.send_composer_inner(false); }
+        let draft = self.composer.draft.clone();
+        if let Some(action) = GoalAction::from_slash(&draft).filter(|_| self.goal_thread().is_some()) {
+            return self.send_goal_action(action, false, None);
+        }
+        let images = self.composer_images()?;
+        let is_slash = parse_slash(&draft).is_some();
+        let text = if is_slash { draft } else { self.composer.prompt_text() };
+        if is_slash { self.enqueue_draft(&text, images)?; return Ok(()); }
+        let thread = self.selected_owned_thread().ok_or("このスレッドはアプリから操作できません")?;
+        let supervisor = self.live.supervisor_handle().ok_or("このスレッドはアプリから操作できません")?;
+        if !supervisor.thread_capabilities(&thread).is_some_and(|caps| caps.interrupt) {
+            return Err("このスレッドは中断できません".into());
+        }
+        let key = self.queue_key().ok_or("未選択")?;
+        let item = self.queue.enqueue_prompt(key, &text, images, self.sidebar.now_ms).map_err(str::to_owned)?;
+        self.composer.take_sent()?;
+        self.queue_selected = Some(item.id);
+        self.queue_interrupt_and_send()
+    }
+
     fn send_composer_prompt(&mut self, independent: bool) -> Result<(), String> {
         if self.composer_secret() && self.composer_has_prompt() {
             return self.answer_user_input();
@@ -4164,7 +4201,8 @@ impl RootView {
         if let Some(action) = GoalAction::from_slash(&draft).filter(|_| self.goal_thread().is_some()) {
             return self.send_goal_action(action, open_new, None);
         }
-        let text = if parse_slash(&draft).is_some() { draft } else { self.composer.prompt_text() };
+        let is_slash = parse_slash(&draft).is_some();
+        let text = if is_slash { draft } else { self.composer.prompt_text() };
         // 開始・再接続中に送った文はキューで預かる。
         let waiting = self.selected_key().is_some_and(|key| {
             self.refresh.reconnecting.contains_key(&key) || self.fresh_launch_waiting(&key)
@@ -4176,8 +4214,20 @@ impl RootView {
             }
         } else if switching {
             return self.schedule_local_send(text, images, false, None, false);
-        } else if self.composer.send_mode == "steer" && busy {
-            return self.steer_composer(text, images, open_new, false);
+        } else if busy && self.composer.send_mode != "queue" {
+            if is_slash { self.enqueue_draft(&text, images)?; }
+            else if let (Some(thread), Some(supervisor)) = (self.selected_owned_thread(), self.live.supervisor_handle()) {
+                let Some(caps) = supervisor.thread_capabilities(&thread) else { self.enqueue_draft(&text, images)?; return Ok(()); };
+                if caps.steer { return self.steer_composer(text, images, open_new, false); }
+                if caps.mid_turn_prompt {
+                    if self.desktop_services { return self.schedule_local_send(text, images, open_new, None, false); }
+                    self.send_local_prompt(&text, &images, "composer_send", false, None)?;
+                    self.composer.take_sent()?;
+                } else if caps.interrupt && self.composer.send_mode == "now" {
+                    if !self.enqueue_draft(&text, images)? { return Ok(()); }
+                    self.queue_interrupt_and_send()?;
+                } else { self.enqueue_draft(&text, images)?; }
+            } else { self.enqueue_draft(&text, images)?; }
         } else if self.desktop_services {
             return self.schedule_local_send(text, images, open_new, None, false);
         } else {
@@ -4606,6 +4656,7 @@ impl RootView {
     fn queue_hold(&mut self, held: bool) -> Result<(), String> {
         let key = self.queue_key().ok_or_else(|| "未選択".to_string())?;
         self.queue_send_now_item.remove(&key);
+        self.queue_interrupt_item.remove(&key);
         self.update_queue(move |queue| {
             if held {
                 queue.hold(&key);
@@ -4640,6 +4691,9 @@ impl RootView {
         let item = self.update_queue(move |queue| queue.remove(&queue_id))?;
         if self.queue_send_now_item.get(&item.thread).is_some_and(|selected| selected == id) {
             self.queue_send_now_item.remove(&item.thread);
+        }
+        if self.queue_interrupt_item.get(&item.thread).is_some_and(|selected| selected == id) {
+            self.queue_interrupt_item.remove(&item.thread);
         }
         if self.auto_resume_queue_head.get(&item.thread).is_some_and(|head| head == id) {
             self.auto_resume_queue_head.remove(&item.thread);
@@ -4824,6 +4878,53 @@ impl RootView {
         result
     }
 
+    fn queue_can_interrupt_send(&self, item: &QueueItem) -> bool {
+        matches!(self.queue_send_plan(item), Ok((QueueSendAction::Steer, Some(ref thread)))
+            if self.live.supervisor_handle().and_then(|supervisor| supervisor.thread_capabilities(thread))
+                .is_some_and(|caps| caps.interrupt))
+    }
+
+    fn queue_interrupt_and_send(&mut self) -> Result<(), String> {
+        let selected = self.selected_queue_item()?;
+        let (id, key) = (selected.id.clone(), selected.thread.clone());
+        let plan = self.queue_send_plan(selected)?;
+        if matches!(plan.0, QueueSendAction::Send | QueueSendAction::Wait) { return self.queue_send_now(None); }
+        let thread = plan.1.ok_or("このスレッドはアプリから操作できません")?;
+        let supervisor = self.live.supervisor_handle().ok_or("このスレッドはアプリから操作できません")?;
+        if !supervisor.thread_capabilities(&thread).is_some_and(|caps| caps.interrupt) {
+            return Err("このスレッドは中断できません".into());
+        }
+        let queue_id = id.clone();
+        self.update_queue(move |queue| queue.send_now(&queue_id))?;
+        self.queue_selected = Some(id.clone());
+        if self.queue_editing.as_ref().is_some_and(|edit| edit.key == key) { self.cancel_queue_edit(); }
+        if self.desktop_services {
+            self.queue_send_now_item.insert(key.clone(), id.clone());
+            self.queue_interrupt_item.insert(key.clone(), id.clone());
+            if let Err(error) = self.try_start_queue_send(&key) {
+                self.queue_send_now_item.remove(&key);
+                self.queue_interrupt_item.remove(&key);
+                self.defer_queue_send(&id)?;
+                return Err(error);
+            }
+        } else {
+            let item = self.queue_items().first().cloned().ok_or("キューに項目がありません")?;
+            let delivered = force_queued_prompt(&supervisor, &thread, &item, QueueSendAction::Interrupt);
+            let error = delivered.as_ref().err().cloned();
+            self.finish_queue_delivery(item, delivered);
+            if let Some(error) = error { return Err(error); }
+        }
+        Ok(())
+    }
+
+    pub(super) fn can_interrupt_and_send_composer(&self) -> bool {
+        self.is_selected_busy() && !self.new_thread.open && self.remote_selected.is_none()
+            && !self.displaying_hermes() && !self.displaying_web_plugin()
+            && self.selected_owned_thread().and_then(|thread| self.live.supervisor_handle()
+                .and_then(|supervisor| supervisor.thread_capabilities(&thread)))
+                .is_some_and(|caps| caps.interrupt)
+    }
+
     fn defer_queue_send(&mut self, id: &str) -> Result<(), &'static str> {
         let id = id.to_owned();
         self.update_queue(move |queue| {
@@ -4858,6 +4959,7 @@ impl RootView {
         };
         let Some(item) = self.next_queued_prompt(&key, ThreadState::Idle) else { return };
         self.queue_send_now_item.remove(&key);
+        self.queue_interrupt_item.remove(&key);
         if let Err(error) = self.send_queued_prompt(item) {
             self.thread_errors.insert(key, error);
         }
@@ -4886,6 +4988,9 @@ impl RootView {
     fn finish_queue_delivery_for(
         &mut self, item: QueueItem, result: Result<QueueDelivery, String>, error_key: Option<ThreadKey>,
     ) {
+        if self.queue_interrupt_item.get(&item.thread) == Some(&item.id) {
+            self.queue_interrupt_item.remove(&item.thread);
+        }
         log_queue_send(&item, match &result {
             Ok(QueueDelivery::Sent(_)) => "sent",
             Ok(QueueDelivery::Steered) => "steered",
@@ -22213,4 +22318,203 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
+    #[test]
+    fn queue_interrupt_and_send_overrides_steer_and_mid_turn_actions() {
+        use hisyocode_core::agent::{AgentEvent, FakeRule, FakeScript, SessionStatus, StartParams, TurnOutcome};
+        use std::sync::{mpsc, Arc};
+        use std::time::Duration;
+
+        for (steer, mid_turn_prompt) in [(true, false), (false, true)] {
+            let mut script = FakeScript::new("native-queue-interrupt");
+            script.capabilities = Capabilities { steer, mid_turn_prompt, interrupt: true, ..Capabilities::all() };
+            script.rules.push(FakeRule {
+                text: "working".into(),
+                events: vec![AgentEvent::TurnStarted { turn_id: "original".into() }],
+            });
+            script.rules.push(FakeRule {
+                text: "after interrupt".into(),
+                events: vec![AgentEvent::TurnStarted { turn_id: "after-interrupt".into() }],
+            });
+            let mut root = RootView::new();
+            root.live = LivePanel::fake(script);
+            root.desktop_services = true;
+            let supervisor = root.live.supervisor_handle().unwrap();
+            let (tx, rx) = mpsc::channel();
+            supervisor.subscribe(Arc::new(move |event| { let _ = tx.send(event.event.clone()); }));
+            let thread = supervisor.start(&ProviderId("fake".into()), StartParams {
+                side_session: false, account_profile: None,
+                cwd: std::env::temp_dir(), additional_folders: Vec::new(), model: None,
+                permission_mode: hisyocode_core::session::PermissionMode::Supervised,
+                initial_prompt: None, resume_native_id: None, fork_from_native_id: None,
+                service_tier: None, effort: None, location: Location::Native,
+            }).unwrap();
+            supervisor.send(&thread, "working").unwrap();
+            while !matches!(rx.recv_timeout(Duration::from_secs(3)).unwrap(), AgentEvent::TurnStarted { .. }) {}
+            root.live.refresh();
+            root.list = SessionList::new(vec![session(&thread.0, "queue", TurnStatus::Running)]);
+            root.list.select(0);
+            let key = root.selected_key().unwrap();
+            let item = root.queue.enqueue(key.clone(), "after interrupt", 1).unwrap();
+            root.queue_selected = Some(item.id.clone());
+            assert!(root.queue_can_interrupt_send(root.selected_queue_item().unwrap()));
+            root.dispatch("queue.interruptAndSend").unwrap();
+            refresh::wait_agent_jobs(&mut root);
+            assert!(matches!(rx.recv_timeout(Duration::from_secs(3)).unwrap(), AgentEvent::TurnCompleted {
+                outcome: TurnOutcome::Interrupted, ..
+            }));
+            assert_eq!(root.queue.list(&key)[0].text, "after interrupt");
+            root.live.refresh();
+            root.flush_queue();
+            assert!(matches!(rx.recv_timeout(Duration::from_secs(3)).unwrap(), AgentEvent::Item { text, .. }
+                if text == "after interrupt"));
+            while !matches!(rx.recv_timeout(Duration::from_secs(3)).unwrap(), AgentEvent::TurnStarted { .. }) {}
+            assert_eq!(supervisor.status(&thread), Some(SessionStatus::Running));
+            assert!(root.queue.list(&key).is_empty());
+        }
+    }
+
+    #[test]
+    fn composer_now_steers_when_supported_and_interrupts_cursor_like_threads() {
+        use hisyocode_core::agent::{AgentEvent, FakeRule, FakeScript, SessionStatus, StartParams, TurnOutcome};
+        use std::sync::{mpsc, Arc};
+        use std::time::Duration;
+
+        for (steer, mid_turn_prompt, mode) in [
+            (true, false, "now"),
+            (false, false, "now"),
+            (true, false, "interrupt"),
+            (false, true, "interrupt"),
+        ] {
+            let mut script = FakeScript::new("native-composer-send");
+            script.capabilities = Capabilities { steer, mid_turn_prompt, interrupt: true, ..Capabilities::all() };
+            script.rules.push(FakeRule {
+                text: "working".into(),
+                events: vec![AgentEvent::TurnStarted { turn_id: "original".into() }],
+            });
+            let mut root = RootView::new();
+            root.live = LivePanel::fake(script);
+            let supervisor = root.live.supervisor_handle().unwrap();
+            let (tx, rx) = mpsc::channel();
+            supervisor.subscribe(Arc::new(move |event| { let _ = tx.send(event.event.clone()); }));
+            let thread = supervisor.start(&ProviderId("fake".into()), StartParams {
+                side_session: false, account_profile: None,
+                cwd: std::env::temp_dir(), additional_folders: Vec::new(), model: None,
+                permission_mode: hisyocode_core::session::PermissionMode::Supervised,
+                initial_prompt: None, resume_native_id: None, fork_from_native_id: None,
+                service_tier: None, effort: None, location: Location::Native,
+            }).unwrap();
+            supervisor.send(&thread, "working").unwrap();
+            while !matches!(rx.recv_timeout(Duration::from_secs(3)).unwrap(), AgentEvent::TurnStarted { .. }) {}
+            root.live.refresh();
+            root.list = SessionList::new(vec![session(&thread.0, "composer", TurnStatus::Running)]);
+            root.list.select(0);
+            root.composer.send_mode = mode.into();
+            root.composer.set_draft("new direction");
+            root.dispatch(if mode == "interrupt" { "composer.interruptAndSend" } else { "composer.send" }).unwrap();
+            if steer && mode == "now" {
+                assert_eq!(rx.recv_timeout(Duration::from_secs(3)).unwrap(), AgentEvent::Warning {
+                    message: "new direction".into(),
+                });
+                assert_eq!(supervisor.status(&thread), Some(SessionStatus::Running));
+            } else {
+                assert!(matches!(rx.recv_timeout(Duration::from_secs(3)).unwrap(), AgentEvent::TurnCompleted {
+                    outcome: TurnOutcome::Interrupted, ..
+                }));
+                assert_eq!(root.composer.draft, "");
+                root.live.refresh();
+                root.flush_queue();
+                assert!(matches!(rx.recv_timeout(Duration::from_secs(3)).unwrap(), AgentEvent::Item { text, .. }
+                    if text == "new direction"));
+            }
+        }
+
+        for (steer, mid_turn_prompt, send_mode) in [(false, false, "steer"), (false, true, "now")] {
+            let mut script = FakeScript::new("native-composer-capability-send");
+            script.capabilities = Capabilities { steer, mid_turn_prompt, interrupt: true, ..Capabilities::all() };
+            script.rules.push(FakeRule {
+                text: "working".into(),
+                events: vec![AgentEvent::TurnStarted { turn_id: "original".into() }],
+            });
+            let mut root = RootView::new();
+            root.live = LivePanel::fake(script);
+            let supervisor = root.live.supervisor_handle().unwrap();
+            let (tx, rx) = mpsc::channel();
+            supervisor.subscribe(Arc::new(move |event| { let _ = tx.send(event.event.clone()); }));
+            let thread = supervisor.start(&ProviderId("fake".into()), StartParams {
+                side_session: false, account_profile: None,
+                cwd: std::env::temp_dir(), additional_folders: Vec::new(), model: None,
+                permission_mode: hisyocode_core::session::PermissionMode::Supervised,
+                initial_prompt: None, resume_native_id: None, fork_from_native_id: None,
+                service_tier: None, effort: None, location: Location::Native,
+            }).unwrap();
+            supervisor.send(&thread, "working").unwrap();
+            while !matches!(rx.recv_timeout(Duration::from_secs(3)).unwrap(), AgentEvent::TurnStarted { .. }) {}
+            root.live.refresh();
+            root.list = SessionList::new(vec![session(&thread.0, "composer", TurnStatus::Running)]);
+            root.list.select(0);
+            root.composer.send_mode = send_mode.into();
+            root.composer.set_draft("new direction");
+            root.dispatch("composer.send").unwrap();
+            if send_mode == "steer" {
+                let key = root.selected_key().unwrap();
+                assert_eq!(root.queue.list(&key).len(), 1);
+                assert_eq!(root.queue.list(&key)[0].text, "new direction");
+                assert_eq!(supervisor.status(&thread), Some(SessionStatus::Running));
+                assert!(rx.try_recv().is_err());
+            } else {
+                assert!(matches!(rx.recv_timeout(Duration::from_secs(3)).unwrap(), AgentEvent::Item { text, .. }
+                    if text == "new direction"));
+            }
+        }
+
+        let mut root = RootView::new();
+        root.live = LivePanel::fake(FakeScript::new("native-composer-idle"));
+        let supervisor = root.live.supervisor_handle().unwrap();
+        let thread = supervisor.start(&ProviderId("fake".into()), StartParams {
+            side_session: false, account_profile: None,
+            cwd: std::env::temp_dir(), additional_folders: Vec::new(), model: None,
+            permission_mode: hisyocode_core::session::PermissionMode::Supervised,
+            initial_prompt: None, resume_native_id: None, fork_from_native_id: None,
+            service_tier: None, effort: None, location: Location::Native,
+        }).unwrap();
+        let (tx, rx) = mpsc::channel();
+        supervisor.subscribe(Arc::new(move |event| { let _ = tx.send(event.event.clone()); }));
+        root.live.refresh();
+        root.list = SessionList::new(vec![session(&thread.0, "composer", TurnStatus::Completed)]);
+        root.list.select(0);
+        root.composer.set_draft("send while idle");
+        root.dispatch("composer.interruptAndSend").unwrap();
+        assert!(matches!(rx.recv_timeout(Duration::from_secs(3)).unwrap(), AgentEvent::Item { text, .. }
+            if text == "send while idle"));
+    }
+
+    #[test]
+    fn composer_interrupt_and_send_respects_edit_new_thread_and_app_slash_routes() {
+        let mut root = RootView::with_sessions(vec![session("queue-edit", "queue", TurnStatus::Completed)]);
+        root.list.select(0);
+        let key = root.selected_key().unwrap();
+        let item = root.queue.enqueue(key, "before edit", 1).unwrap();
+        root.queue_selected = Some(item.id.clone());
+        root.queue_edit().unwrap();
+        root.composer.set_draft("edited once");
+        root.dispatch("composer.interruptAndSend").unwrap();
+        assert_eq!(root.queue.list(&item.thread).len(), 1);
+        assert_eq!(root.queue.list(&item.thread)[0].text, "edited once");
+        assert!(root.queue_editing.is_none());
+
+        root.composer.set_draft("/mcp");
+        root.dispatch("composer.interruptAndSend").unwrap();
+        assert_eq!(root.composer.draft, "");
+        assert_eq!(root.queue.list(&item.thread).len(), 1);
+
+        root.new_thread.open = true;
+        root.fresh_starting = true;
+        root.composer.set_draft("new thread prompt");
+        root.dispatch("composer.interruptAndSend").unwrap();
+        assert!(root.new_thread.open);
+        assert_eq!(root.queue.list(&item.thread).len(), 1);
+        assert_eq!(root.composer.draft, "new thread prompt");
+    }
+
+
 }
