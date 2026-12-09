@@ -1003,7 +1003,9 @@ mod tests {
                 let mut body = vec![0; length];
                 reader.read_exact(&mut body).unwrap();
                 assert_eq!(serde_json::from_slice::<Value>(&body).unwrap()["method"], method);
-                write!(socket, "HTTP/1.1 {status} Reply\r\nContent-Length: {}\r\n\r\n{response}", response.len()).unwrap();
+                if let Err(error) = write!(socket, "HTTP/1.1 {status} Reply\r\nContent-Length: {}\r\n\r\n{response}", response.len()) {
+                    assert!(matches!(error.kind(), std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset), "unexpected socket write error: {error}");
+                }
             }
         });
         let mut result = poll.fetch();

@@ -2053,7 +2053,10 @@ mod tests {
             let mut methods = Vec::new();
             while matches!(stopped.try_recv(), Err(mpsc::TryRecvError::Empty)) {
                 let mut stream = match listener.accept() {
-                    Ok((stream, _)) => stream,
+                    Ok((stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
+                        stream
+                    }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(Duration::from_millis(5));
                         continue;

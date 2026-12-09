@@ -14634,6 +14634,7 @@ mod tests {
         assert_eq!(root.composer_menu, Some(ComposerMenu::Approval));
         let directory = tempfile::tempdir().unwrap();
         assert!(std::process::Command::new("git").args(["init", "-q"]).current_dir(directory.path()).status().unwrap().success());
+        assert!(std::process::Command::new("git").args(["config", "core.autocrlf", "false"]).current_dir(directory.path()).status().unwrap().success());
         root.project_git.project = Some(project_terminal::ProjectTarget::Local(
             hisyocode_core::terminal::ProjectDirectory::new(directory.path(), Location::Native).unwrap(),
         ));
@@ -20403,6 +20404,7 @@ mod tests {
         std::fs::create_dir(&repo).unwrap();
         for args in [
             &["init", "-b", "main"][..],
+            &["config", "core.autocrlf", "false"][..],
             &["-c", "user.name=test", "-c", "user.email=test@example.org", "commit", "--allow-empty", "-m", "init"],
             &["update-ref", "refs/remotes/origin/main", "HEAD"],
         ] {

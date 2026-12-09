@@ -2297,7 +2297,7 @@ with open(sys.argv[1], "w") as log:
         print(json.dumps({"id": request["id"], "result": {}}), flush=True)
 "#;
         let spec = super::super::location::LaunchSpec {
-            program: "python3".into(),
+            program: if cfg!(windows) { "python" } else { "python3" }.into(),
             args: vec!["-u".into(), "-c".into(), script.into(), log.to_string_lossy().into_owned()],
             cwd: None, env: Vec::new(),
         };
@@ -3053,7 +3053,7 @@ with open(sys.argv[1], "w") as log:
             "/tests/fixtures/codex/mock-app-server.py"
         );
         super::super::location::LaunchSpec {
-            program: "python3".into(),
+            program: if cfg!(windows) { "python" } else { "python3" }.into(),
             args: vec!["-u".into(), script.to_string()],
             cwd: None,
             env: Vec::new(),

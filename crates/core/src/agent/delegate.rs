@@ -1101,12 +1101,21 @@ mod tests {
     fn setup_from_monorepo_subfolder_uses_its_action_and_permission_and_target() {
         let tmp = tempfile::tempdir().unwrap();
         let (_, sub) = monorepo(tmp.path());
-        let action = crate::project_actions::add(&sub, "sub-action", "sh", vec!["-c".into(), "pwd > action-cwd".into()]).unwrap();
+        let (program, args) = if cfg!(windows) {
+            ("cmd", vec!["/C".into(), "cd > action-cwd".into()])
+        } else {
+            ("sh", vec!["-c".into(), "pwd > action-cwd".into()])
+        };
+        let action = crate::project_actions::add(&sub, "sub-action", program, args).unwrap();
         crate::project_actions::set_when(&sub, &action.id, Some("worktree")).unwrap();
         let source = ProjectDirectory::new(&sub, Location::Native).unwrap(); crate::project_actions::set_permission(tmp.path(), &source, true).unwrap();
         let (new, _, _, _) = prepare_worktree_with_setup_in(tmp.path(), &Location::Native, &sub, "task", Some("from-subfolder".into()), None).unwrap();
         let target = new.join("packages/app");
-        assert_eq!(std::fs::read_to_string(target.join("action-cwd")).unwrap().trim(), target.to_string_lossy());
+        let actual = std::fs::read_to_string(target.join("action-cwd")).unwrap();
+        let actual = actual.trim();
+        let actual = std::fs::canonicalize(actual).unwrap_or_else(|_| actual.into());
+        let expected = std::fs::canonicalize(&target).unwrap_or(target);
+        assert_eq!(actual, expected);
     }
 
     #[cfg(unix)]

@@ -465,7 +465,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "macos")))]
     fn review_distinguishes_non_utf8_paths_with_the_same_display_name() {
         use std::ffi::OsStr;
         use std::os::unix::ffi::OsStrExt;

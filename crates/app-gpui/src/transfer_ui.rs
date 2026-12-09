@@ -1643,7 +1643,10 @@ mod tests {
                     let mut requests = Vec::new();
                     while !done.load(Ordering::Acquire) {
                         let mut stream = match listener.accept() {
-                            Ok((stream, _)) => stream,
+                            Ok((stream, _)) => {
+                                stream.set_nonblocking(false).unwrap();
+                                stream
+                            }
                             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                                 thread::sleep(Duration::from_millis(1));
                                 continue;
@@ -1727,6 +1730,7 @@ mod tests {
             );
         };
         git(&["init", "-b", "main"]);
+        git(&["config", "core.autocrlf", "false"]);
         git(&["config", "core.hooksPath", ".git/hooks"]);
         git(&["config", "commit.gpgsign", "false"]);
         std::fs::write(source.join("tracked"), "base\n").unwrap();

@@ -429,7 +429,9 @@ mod tests {
                 json!({"type":"assistant","sessionId":"claude-id","timestamp":"2025-01-01T10:00:01Z","message":{"role":"assistant","model":"claude-sonnet","content":[{"type":"text","text":"Found a rounding issue."}]}}),
             ],
         );
-        fs::File::open(claude)
+        fs::OpenOptions::new()
+            .write(true)
+            .open(claude)
             .unwrap()
             .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_740_000_000))
             .unwrap();
@@ -646,12 +648,14 @@ mod tests {
     fn discovers_previews_and_reimports_claude_when_later_entrypoint_is_sdk_cli() {
         let home = tempfile::tempdir().unwrap();
         let home = home.path();
+        let start = home.join("work/start");
+        let sub = home.join("work/sub");
         write_history(
             home,
             ".claude/projects/project/claude-sdk-mix.jsonl",
             &[
-                json!({"type":"user","sessionId":"claude-sdk-mix","entrypoint":"cli","cwd":"/work/start","timestamp":"2025-01-01T10:00:00Z","message":{"role":"user","content":"Start here"}}),
-                json!({"type":"assistant","sessionId":"claude-sdk-mix","entrypoint":"sdk-cli","cwd":"/work/sub","timestamp":"2025-01-01T10:00:01Z","message":{"role":"assistant","content":[{"type":"text","text":"Continue here"}]}}),
+                json!({"type":"user","sessionId":"claude-sdk-mix","entrypoint":"cli","cwd":start,"timestamp":"2025-01-01T10:00:00Z","message":{"role":"user","content":"Start here"}}),
+                json!({"type":"assistant","sessionId":"claude-sdk-mix","entrypoint":"sdk-cli","cwd":sub,"timestamp":"2025-01-01T10:00:01Z","message":{"role":"assistant","content":[{"type":"text","text":"Continue here"}]}}),
             ],
         );
 
@@ -659,7 +663,7 @@ mod tests {
         let [item] = items.as_slice() else {
             panic!("expected exactly one Claude conversation")
         };
-        assert_eq!(item.cwd, Path::new("/work/start"));
+        assert_eq!(item.cwd, start);
         assert!(load_preview(item)
             .unwrap()
             .iter()
@@ -677,7 +681,7 @@ mod tests {
         let [item] = items.as_slice() else {
             panic!("expected deleted Claude conversation to remain discoverable")
         };
-        assert_eq!(item.cwd, Path::new("/work/start"));
+        assert_eq!(item.cwd, start);
         assert_eq!(item.imported_thread_id, None);
         let replacement = import_conversation(home, item).unwrap();
         assert_ne!(replacement, deleted);

@@ -2857,6 +2857,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cwd = checkpoint::strip_verbatim(dir.path().canonicalize().unwrap());
         fixture_git(&cwd, &["init", "-qb", "main"]);
+        fixture_git(&cwd, &["config", "core.autocrlf", "false"]);
         fixture_git(&cwd, &["config", "user.name", "Test"]);
         fixture_git(&cwd, &["config", "user.email", "test@example.invalid"]);
         (dir, cwd)
@@ -3284,6 +3285,16 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "after\n");
         click_diff(cx, "diff-file-破棄");
         click_diff(cx, "confirm-yes");
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            cx.update(crate::ui_diagnostics::draw_for_bounds);
+            cx.run_until_parked();
+            if !view.read_with(cx, |root, _| root.project_git.commit.running || root.project_git.commit.queued.is_some()) {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "discard action did not finish");
+            std::thread::sleep(Duration::from_millis(5));
+        }
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "before\n");
     }
 

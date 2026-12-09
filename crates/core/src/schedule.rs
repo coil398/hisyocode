@@ -12,7 +12,7 @@ use crate::{agent::ProviderId, session::PermissionMode, threads::ThreadKey};
 const MINUTE_MS: u64 = 60_000;
 pub const GRACE_MS: u64 = 5 * MINUTE_MS;
 const HISTORY_LIMIT: usize = 200;
-const LOCK_WAIT: Duration = Duration::from_millis(100);
+const LOCK_WAIT: Duration = Duration::from_secs(2);
 const FINISH_WAIT: Duration = Duration::from_secs(3);
 
 fn open_lease(lease_path: &Path) -> Result<fs::File, String> {

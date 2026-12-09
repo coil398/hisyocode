@@ -2077,7 +2077,10 @@ mod tests {
             for error in errors {
                 let mut stream = loop {
                     match listener.accept() {
-                        Ok((stream, _)) => break stream,
+                        Ok((stream, _)) => {
+                            stream.set_nonblocking(false).unwrap();
+                            break stream;
+                        }
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                             assert!(Instant::now() < deadline, "remote RPC did not arrive");
                             std::thread::yield_now();
@@ -3436,6 +3439,20 @@ mod tests {
                 pane.submit_companion_input(ConversationInput::Send(None), cx);
             });
             cx.run_until_parked();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                let found = root.read_with(cx, |root, _| {
+                    let side = root.side.thread.as_ref().expect("side thread");
+                    root.live.events_since(side, 0).unwrap().events.iter().any(|event| {
+                        format!("{event:?}").contains("companion question")
+                    })
+                });
+                if found {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "companion event was not recorded");
+                std::thread::sleep(Duration::from_millis(5));
+            }
             root.read_with(cx, |root, _| {
                 assert!(root.side.open);
                 let side = root.side.thread.as_ref().expect("side thread");

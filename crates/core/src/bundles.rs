@@ -186,7 +186,12 @@ fn parse(fallback: String, files: source::Files, manifest: Option<PathBuf>) -> R
         .map(PathBuf::from)
         .find(|path| files.contains_key(path))
     });
-    let provider = match manifest.as_deref().and_then(Path::to_str) {
+    let provider = match manifest
+        .as_deref()
+        .and_then(Path::to_str)
+        .map(|path| path.replace('\\', "/"))
+        .as_deref()
+    {
         Some(".claude-plugin/plugin.json") => Some(Ai::Claude),
         Some(".cursor-plugin/plugin.json") => Some(Ai::Cursor),
         Some(".codex-plugin/plugin.json") => Some(Ai::Codex),

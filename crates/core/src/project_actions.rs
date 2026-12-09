@@ -357,11 +357,17 @@ mod tests {
     fn run_action_uses_target_worktree_cwd_with_source_action() {
         let source = temp();
         let target = temp();
+        #[cfg(windows)]
+        add(&source, "cwd", "cmd", vec!["/C".into(), "cd".into()]).unwrap();
+        #[cfg(not(windows))]
         add(&source, "cwd", "pwd", vec![]).unwrap();
         let action = load(&source).actions.remove(0);
         let output = run_action(&ProjectDirectory::new(&target, Location::Native).unwrap(), &action).unwrap();
         assert_eq!(output.status, 0);
-        assert_eq!(output.stdout.trim(), target.to_string_lossy());
+        let actual = output.stdout.trim();
+        let actual = std::fs::canonicalize(actual).unwrap_or_else(|_| actual.into());
+        let expected = std::fs::canonicalize(&target).unwrap_or_else(|_| target.clone());
+        assert_eq!(actual, expected);
         fs::remove_dir_all(source).unwrap();
         fs::remove_dir_all(target).unwrap();
     }

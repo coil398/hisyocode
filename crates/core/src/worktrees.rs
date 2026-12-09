@@ -387,6 +387,7 @@ fn git(cwd: &Path, args: &[&str]) -> Result<String, WorkspaceError> {
 
 fn git_output(cwd: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
     let output = crate::sys::cmd("git")
+        .args(["-c", "core.longpaths=true"])
         .args(args)
         .current_dir(cwd)
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -826,21 +827,13 @@ pub fn restore_archived_worktree(home: &Path, thread_id: &str) -> Result<Restore
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     struct Tmp(PathBuf);
     impl Tmp {
-        fn new(name: &str) -> Self {
+        fn new(_name: &str) -> Self {
             static NEXT: AtomicU64 = AtomicU64::new(0);
             let n = NEXT.fetch_add(1, Ordering::Relaxed);
-            let nanos = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
-            let path = std::env::temp_dir().join(format!(
-                "hisyocode-wt-{name}-{n}-{nanos}-{}",
-                std::process::id()
-            ));
+            let path = std::env::temp_dir().join(format!("hwt-{n}-{}", std::process::id()));
             fs::create_dir_all(&path).unwrap();
             Self(path)
         }
@@ -853,6 +846,7 @@ mod tests {
 
     fn init_repo(path: &Path) {
         git(path, &["init", "-b", "main"]).unwrap();
+        git(path, &["config", "core.autocrlf", "false"]).unwrap();
         fs::write(path.join("a.txt"), "one").unwrap();
         git(path, &["add", "a.txt"]).unwrap();
         git(

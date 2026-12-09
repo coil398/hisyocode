@@ -2740,7 +2740,10 @@ mod tests {
                 let deadline = std::time::Instant::now() + Duration::from_secs(10);
                 let mut stream = loop {
                     match listener.accept() {
-                        Ok((stream, _)) => break stream,
+                        Ok((stream, _)) => {
+                            stream.set_nonblocking(false).unwrap();
+                            break stream;
+                        }
                         Err(error)
                             if error.kind() == std::io::ErrorKind::WouldBlock
                                 && std::time::Instant::now() < deadline =>

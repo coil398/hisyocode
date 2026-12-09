@@ -4727,14 +4727,20 @@ mod tests {
             root.settings.open = true;
             root.settings.select_page(Page::Connection);
             root.settings.start_on("127.0.0.1:0", Supervisor::new(vec![])).unwrap();
+            root.settings.lan = true;
+            root.settings.lan_ips = vec!["100.64.0.1".into()];
+            root.settings.selected_lan = 0;
             root.settings.phone_requested = true;
             root.settings.poll_phone(Instant::now());
             root
         });
         let new = view.update(cx, |root, cx| {
             root.refresh_frame(cx);
+            let old = root.settings.phone_url().unwrap();
             root.settings.server.as_mut().unwrap().https_origin = Some("https://new.example.ts.net".into());
-            root.settings.phone_url().unwrap()
+            let new = root.settings.phone_url().unwrap();
+            assert_ne!(old, new);
+            new
         });
         cx.run_until_parked();
         view.update(cx, |root, cx| {

@@ -989,6 +989,7 @@ mod tests {
             assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
         };
         git(&["init", "-q"]);
+        git(&["config", "core.autocrlf", "false"]);
         git(&["config", "user.email", "test@example.com"]);
         git(&["config", "user.name", "Test"]);
         std::fs::write(repo.path().join("README"), "test").unwrap();

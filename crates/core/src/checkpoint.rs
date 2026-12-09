@@ -1174,7 +1174,14 @@ fn git_command(repo: &Path, args: &[&str], index: Option<&Path>) -> Result<std::
         ("GIT_TERMINAL_PROMPT".into(), "0".into()),
         ("LC_ALL".into(), "C".into()),
     ];
-    let args = ["-c", "user.name=hisyocode", "-c", "user.email=hisyocode@localhost"]
+    let args = [
+        "-c",
+        "core.longpaths=true",
+        "-c",
+        "user.name=hisyocode",
+        "-c",
+        "user.email=hisyocode@localhost",
+    ]
         .into_iter().chain(args.iter().copied());
     if let Some((distro, cwd)) = (cfg!(windows)).then(|| location::unc_linux(&repo.to_string_lossy())).flatten() {
         let target = Location::Wsl { distro };
@@ -1381,6 +1388,7 @@ mod tests {
         let tmp = Tmp::new("turns");
         let repo = tmp.path();
         sh(repo, &["init", "-b", "main"]);
+        sh(repo, &["config", "core.autocrlf", "false"]);
         fs::write(repo.join("a.txt"), "one").unwrap();
         sh(repo, &["add", "a.txt"]);
         sh(
@@ -1485,6 +1493,7 @@ mod tests {
         let tmp = Tmp::new("index");
         let repo = tmp.path();
         sh(repo, &["init", "-b", "main"]);
+        sh(repo, &["config", "core.autocrlf", "false"]);
         fs::write(repo.join("a.txt"), "base").unwrap();
         fs::write(repo.join("deleted.txt"), "remove me").unwrap();
         fs::write(repo.join(".gitignore"), "ignored.txt\n").unwrap();
@@ -1552,6 +1561,7 @@ mod tests {
     fn checkpoint_snapshots_non_cone_sparse_checkout_and_keeps_skipped_paths() {
         let repo = Tmp::new("sparse-checkout");
         sh(repo.path(), &["init", "-b", "main"]);
+        sh(repo.path(), &["config", "core.autocrlf", "false"]);
         fs::create_dir_all(repo.path().join("in")).unwrap();
         fs::create_dir_all(repo.path().join("out")).unwrap();
         fs::write(repo.path().join("in/a.txt"), "base\n").unwrap();
@@ -1594,6 +1604,7 @@ mod tests {
         let tmp = Tmp::new("verbatim");
         let repo = tmp.path();
         sh(repo, &["init", "-b", "main"]);
+        sh(repo, &["config", "core.autocrlf", "false"]);
         let index = TempIndex::create(repo).unwrap();
         let displayed = index.path.to_string_lossy();
         assert!(
@@ -1624,6 +1635,7 @@ mod tests {
         let tmp = Tmp::new(name);
         let repo = tmp.path();
         sh(repo, &["init", "-b", "main"]);
+        sh(repo, &["config", "core.autocrlf", "false"]);
         fs::write(repo.join("a.txt"), "one").unwrap();
         sh(repo, &["add", "a.txt"]);
         sh(
@@ -1659,6 +1671,7 @@ mod tests {
         assert!(ArchiveGitStatus::inspect(&worktree).commits_unknown);
         let remote = home.path().join("remote.git");
         sh(repo.path(), &["init", "--bare", remote.to_str().unwrap()]);
+        sh(&remote, &["config", "core.autocrlf", "false"]);
         sh(repo.path(), &["remote", "add", "origin", remote.to_str().unwrap()]);
         sh(repo.path(), &["push", "origin", "alternate:main"]);
         assert!(ArchiveGitStatus::warnings([ArchiveGitStatus::inspect(&worktree)]).is_empty());
@@ -1996,6 +2009,7 @@ mod tests {
         let main = repo_on_main("restore-unborn-main");
         let extra = Tmp::new("restore-unborn-extra");
         sh(extra.path(), &["init", "-b", "main"]);
+        sh(extra.path(), &["config", "core.autocrlf", "false"]);
         let paths = [main.path().to_owned(), extra.path().to_owned()];
         let targets = [RepoTarget { repo: paths[0].clone(), label: "main".into() },
             RepoTarget { repo: paths[1].clone(), label: "extra".into() }];
@@ -2106,6 +2120,7 @@ mod tests {
         assert!(git(&worktree, &["rev-parse", "--verify", &old]).is_ok());
         let broken = worktree.join("nested");
         sh(&worktree, &["init", broken.to_str().unwrap()]);
+        sh(&broken, &["config", "core.autocrlf", "false"]);
         // A nested repository without a checked-out commit makes git add -A fail.
         assert!(save_turn_ref(&worktree, old.clone(), "new turn".into()).is_err());
         fs::remove_dir_all(broken).unwrap();
