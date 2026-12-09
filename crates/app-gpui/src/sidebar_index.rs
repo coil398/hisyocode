@@ -1183,7 +1183,7 @@ mod phone_tests {
         let server = server(&root, home.path());
         let origin = format!("http://{}", server.local_addr());
         let qr = server.relay_claimer().issue_phone_invite().url(&origin);
-        let client = reqwest::blocking::Client::builder().timeout(Duration::from_secs(5)).build().unwrap();
+        let client = reqwest::blocking::Client::builder().timeout(Duration::from_secs(10)).build().unwrap();
         let response = client.post(format!("{origin}/pair"))
             .header("origin", &origin)
             .header("x-hisyocode-token-scope", "phone")

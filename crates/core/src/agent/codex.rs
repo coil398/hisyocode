@@ -2288,18 +2288,35 @@ mod tests {
     fn codex_plan_turns_are_read_only_until_explicitly_disabled() {
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("plan-wire.jsonl");
-        let script = r#"
-import json, sys
-with open(sys.argv[1], "w") as log:
+        let script_path = dir.path().join("mock-plan-server.py");
+        let script = r#"import json, sys
+sys.stdin.reconfigure(encoding="utf-8")
+sys.stdout.reconfigure(encoding="utf-8")
+with open(sys.argv[1], "w", encoding="utf-8") as log:
     for line in sys.stdin:
         request = json.loads(line)
         log.write(line); log.flush()
         print(json.dumps({"id": request["id"], "result": {}}), flush=True)
 "#;
+        fs::write(&script_path, script).unwrap();
+        let program = if cfg!(windows) {
+            std::env::var_os("PATH")
+                .into_iter()
+                .flat_map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
+                .find(|dir| {
+                    !dir.to_string_lossy().to_lowercase().contains("windowsapps")
+                        && dir.join("python.exe").is_file()
+                        && std::fs::metadata(dir.join("python.exe")).ok().is_some_and(|m| m.len() > 0)
+                })
+                .map(|dir| dir.join("python.exe").to_string_lossy().into_owned())
+                .unwrap_or_else(|| "python".into())
+        } else {
+            "python3".into()
+        };
         let spec = super::super::location::LaunchSpec {
-            program: if cfg!(windows) { "python" } else { "python3" }.into(),
-            args: vec!["-u".into(), "-c".into(), script.into(), log.to_string_lossy().into_owned()],
-            cwd: None, env: Vec::new(),
+            program,
+            args: vec!["-u".into(), script_path.to_string_lossy().into_owned(), log.to_string_lossy().into_owned()],
+            cwd: None, env: vec![("PYTHONUTF8".into(), "1".into()), ("PYTHONIOENCODING".into(), "utf-8".into())],
         };
         let (events, _rx) = mpsc::channel();
         let live = CodexLive {
@@ -3053,7 +3070,7 @@ with open(sys.argv[1], "w") as log:
             "/tests/fixtures/codex/mock-app-server.py"
         );
         super::super::location::LaunchSpec {
-            program: if cfg!(windows) { "python" } else { "python3" }.into(),
+            program: "python3".into(),
             args: vec!["-u".into(), script.to_string()],
             cwd: None,
             env: Vec::new(),

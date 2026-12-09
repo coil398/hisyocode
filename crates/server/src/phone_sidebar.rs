@@ -85,7 +85,11 @@ impl PhoneSidebar {
 
     pub(crate) fn edit(&self, key: ThreadKey, edit: Edit) -> Result<(), String> {
         let (reply, result) = mpsc::channel();
-        let timeout = Duration::from_secs(2);
+        let timeout = if matches!(edit, Edit::Archive) {
+            Duration::from_secs(7)
+        } else {
+            Duration::from_secs(2)
+        };
         self.0.edits.lock().unwrap().push(EditRequest {
             key,
             edit,
