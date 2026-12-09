@@ -14,7 +14,7 @@
 //! 公式 ACP v1 スキーマに `session/fork` は無い。OpenCode のドキュメントは
 //! `session/fork` に触れるが、リクエスト形が公式スキーマに無いので fork は未実装。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -375,6 +375,8 @@ struct PendingApproval {
     options: Vec<Value>,
     session_id: String,
     kind: String,
+    is_mcp_tool: bool,
+    session_key: Option<String>,
 }
 
 struct PromptTurn {
@@ -397,6 +399,9 @@ enum ConnectionStatus {
 struct LiveState {
     native_id: Option<String>,
     pending: HashMap<String, PendingApproval>,
+    /// 「このセッションで許可」を選んだ操作の `(session_id, key)`。ACP サーバーが allow_always を持たない場合だけ記録し、同一セッション中は再確認しない。
+    session_allowed: HashSet<(String, String)>,
+    is_agy: bool,
     permission_mode: PermissionMode,
     base_permission: PermissionMode,
     plan_mode: bool,
@@ -526,7 +531,32 @@ impl Live for AcpLive {
         })?;
         let result = permission_result(&pending.options, decision)?;
         connection.rpc.respond(&pending.id, result).map_err(map_rpc)?;
-        state.pending.remove(approval_id);
+        let resolved = state.pending.remove(approval_id);
+        let mut auto_resolved = Vec::new();
+        if let Some(resolved) = resolved {
+            // allow_always を返すサーバーは許可範囲を自分で管理するため、こちらでは記憶しない。
+            if decision == ApprovalDecision::AcceptForSession && !has_allow_always(&resolved.options) {
+                if let Some(key) = resolved.session_key.clone() {
+                    state.session_allowed.insert((resolved.session_id.clone(), key));
+                    let st = &mut *state;
+                    let mode = &st.permission_mode;
+                    let allowed = &st.session_allowed;
+                    let native_id = st.native_id.as_deref();
+                    let (is_agy, plan_mode) = (st.is_agy, st.plan_mode);
+                    st.pending.retain(|id, other| {
+                        if other.session_id != resolved.session_id { return true; }
+                        let is_primary_session = native_id == Some(other.session_id.as_str());
+                        let Some(auto) = auto_approve(
+                            &connection.rpc, other, mode, allowed, is_agy, plan_mode, is_primary_session,
+                        ) else {
+                            return true;
+                        };
+                        auto_resolved.push((id.clone(), auto));
+                        false
+                    });
+                }
+            }
+        }
         if state.stopped || state.status == ConnectionStatus::Closed {
             return Err(AgentError::NotRunning);
         }
@@ -534,6 +564,11 @@ impl Live for AcpLive {
             approval_id: approval_id.to_string(),
             decision: Some(decision),
         });
+        for (approval_id, auto) in auto_resolved {
+            let _ = self.events.send(AgentEvent::ApprovalResolved {
+                approval_id, decision: Some(auto),
+            });
+        }
         if state.turn.is_some() && state.pending.is_empty() {
             let _ = self.events.send(AgentEvent::Status {
                 status: RunStatus::Running,
@@ -622,6 +657,8 @@ impl AcpConnection {
         let state = Arc::new(Mutex::new(LiveState {
             native_id: None,
             pending: HashMap::new(),
+            session_allowed: HashSet::new(),
+            is_agy: profile.id == "agy",
             permission_mode: params.permission_mode.clone(),
             base_permission: params.permission_mode.clone(),
             plan_mode: false,
@@ -867,6 +904,9 @@ impl AcpLive {
         params.permission_mode = state.permission_mode.clone();
         params.model = state.config.current_model().map(str::to_owned);
         params.effort = state.config.current_effort().map(str::to_owned);
+        // 同じ native session の再開なので、記憶済みの許可と計画モードの状態を新しい接続へ引き継ぐ。
+        let session_allowed = std::mem::take(&mut state.session_allowed);
+        let (plan_mode, base_permission) = (state.plan_mode, state.base_permission.clone());
         drop(state);
         dlog::kv("agent.cancel.forced", &[
             ("thread", thread_id), ("elapsed_ms", &started.elapsed().as_millis().to_string()),
@@ -879,6 +919,12 @@ impl AcpLive {
         });
         match restored {
             Ok(connection) => {
+                {
+                    let mut state = lock(&connection.state);
+                    state.session_allowed = session_allowed;
+                    state.plan_mode = plan_mode;
+                    state.base_permission = base_permission;
+                }
                 *self.connection.lock().unwrap_or_else(|error| error.into_inner()) = Arc::new(connection);
                 Ok(())
             }
@@ -1661,14 +1707,18 @@ fn handle_permission(
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
+    let is_mcp_tool = is_mcp_tool_request(&tool);
     let pending = PendingApproval {
         id, options, session_id: session_id.clone(),
         kind: tool["kind"].as_str().unwrap_or("").to_owned(),
+        is_mcp_tool,
+        session_key: session_allow_key(&tool, is_mcp_tool),
     };
     let mut st = lock(state);
-    if st.native_id.as_deref() == Some(&session_id)
-        && auto_approve(rpc, &pending, &st.permission_mode).is_some()
-    {
+    let is_primary_session = st.native_id.as_deref() == Some(&session_id);
+    if auto_approve(
+        rpc, &pending, &st.permission_mode, &st.session_allowed, st.is_agy, st.plan_mode, is_primary_session,
+    ).is_some() {
         return;
     }
     st.pending.insert(approval_id.clone(), pending);
@@ -1699,9 +1749,15 @@ fn apply_permission_mode(
         if st.stopped { return Err(AgentError::NotRunning); }
         st.permission_mode = mode.clone();
         let had_pending = !st.pending.is_empty();
+        let session_allowed = st.session_allowed.clone();
+        let native_id = st.native_id.clone();
+        let (is_agy, plan_mode) = (st.is_agy, st.plan_mode);
         st.pending.retain(|id, pending| {
             if pending.session_id != session_id { return true; }
-            let Some(decision) = auto_approve(rpc, pending, mode) else { return true; };
+            let is_primary_session = native_id.as_deref() == Some(pending.session_id.as_str());
+            let Some(decision) = auto_approve(
+                rpc, pending, mode, &session_allowed, is_agy, plan_mode, is_primary_session,
+            ) else { return true; };
             let _ = events.send(AgentEvent::ApprovalResolved {
                 approval_id: id.clone(), decision: Some(decision),
             });
@@ -1719,17 +1775,82 @@ fn apply_permission_mode(
     Ok(())
 }
 
-fn auto_approve(rpc: &RpcClient, pending: &PendingApproval, mode: &PermissionMode) -> Option<ApprovalDecision> {
-    let decision = match mode {
-        // An allow-once reply leaves the next request subject to the thread's current mode.
-        PermissionMode::FullAccess => ApprovalDecision::Accept,
-        PermissionMode::Auto | PermissionMode::AutoEdits
-            if matches!(pending.kind.as_str(), "read" | "edit" | "search") =>
-        {
-            ApprovalDecision::Accept
-        }
-        _ => return None,
+/// 実行系ツールのコマンド文字列。`rawInput` の `command`（標準）か `CommandLine`（`agy acp`）の最初の非空文字列。
+fn tool_command_text(tool: &Value) -> Option<&str> {
+    ["/rawInput/command", "/rawInput/CommandLine"].iter()
+        .find_map(|path| tool.pointer(path).and_then(Value::as_str).filter(|text| !text.is_empty()))
+}
+
+fn tool_command_cwd(tool: &Value) -> &str {
+    ["/rawInput/cwd", "/rawInput/Cwd", "/rawInput/workdir"].iter()
+        .find_map(|path| tool.pointer(path).and_then(Value::as_str))
+        .unwrap_or("")
+}
+
+/// コマンド入力のキーがあれば（値が文字列でなくても）シェル実行とみなす。
+fn has_command_input(tool: &Value) -> bool {
+    tool.pointer("/rawInput/command").is_some() || tool.pointer("/rawInput/CommandLine").is_some()
+}
+
+/// `agy acp` の MCP ツール確認は title が `MCP Tool <名前>` になる。
+/// `run_command` やコマンド入力を持つ本物のシェル実行は MCP とみなさない。
+fn is_mcp_tool_request(tool: &Value) -> bool {
+    if tool.get("name").and_then(Value::as_str) == Some("run_command") || has_command_input(tool) {
+        return false;
+    }
+    let title = tool.get("title").and_then(Value::as_str).unwrap_or("").trim();
+    title.strip_prefix("MCP Tool ").map(str::trim).is_some_and(|name| !name.is_empty())
+}
+
+fn has_allow_always(options: &[Value]) -> bool {
+    options.iter().any(|option| option.get("kind").and_then(Value::as_str) == Some("allow_always"))
+}
+
+/// 「このセッションで許可」を記憶する操作のキー。操作対象を特定できない要求は記憶しない。
+fn session_allow_key(tool: &Value, is_mcp_tool: bool) -> Option<String> {
+    let title = tool.get("title").and_then(Value::as_str).unwrap_or("").trim();
+    let kind = tool.get("kind").and_then(Value::as_str).unwrap_or("");
+    if is_mcp_tool {
+        return title.strip_prefix("MCP Tool ").map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(|name| format!("mcp:{name}"));
+    }
+    if kind == "execute" {
+        let command = tool_command_text(tool)?;
+        return Some(format!("exec:{}\0{command}", tool_command_cwd(tool)));
+    }
+    if matches!(kind, "edit" | "delete" | "move") {
+        let mut paths = location_paths(tool.get("locations")).unwrap_or_default();
+        if paths.is_empty() { return None; }
+        paths.sort();
+        return Some(format!("{kind}:{}", paths.join("\0")));
+    }
+    None
+}
+
+fn auto_approve(
+    rpc: &RpcClient, pending: &PendingApproval, mode: &PermissionMode,
+    session_allowed: &HashSet<(String, String)>, is_agy: bool, plan_mode: bool, is_primary_session: bool,
+) -> Option<ApprovalDecision> {
+    // An allow-once reply leaves the next request subject to the thread's current mode.
+    let remembered = !plan_mode && pending.session_key.as_ref()
+        .is_some_and(|key| session_allowed.contains(&(pending.session_id.clone(), key.clone())));
+    let log_mode = if !is_primary_session {
+        if remembered { "session" } else { return None }
+    } else if *mode == PermissionMode::FullAccess {
+        "bypass"
+    } else if remembered {
+        "session"
+    } else if *mode == PermissionMode::Auto && is_agy && pending.is_mcp_tool {
+        "auto"
+    } else if matches!(mode, PermissionMode::Auto | PermissionMode::AutoEdits)
+        && matches!(pending.kind.as_str(), "read" | "edit" | "search")
+    {
+        "auto"
+    } else {
+        return None;
     };
+    let decision = ApprovalDecision::Accept;
     let result = permission_result(&pending.options, decision).ok()?;
     let option_id = result["outcome"]["optionId"].as_str()?.to_owned();
     if let Err(error) = rpc.respond(&pending.id, result) {
@@ -1740,7 +1861,7 @@ fn auto_approve(rpc: &RpcClient, pending: &PendingApproval, mode: &PermissionMod
         ("session", &pending.session_id),
         ("request", &render_id(&pending.id)),
         ("tool_kind", &pending.kind),
-        ("mode", if *mode == PermissionMode::FullAccess { "bypass" } else { "auto" }),
+        ("mode", log_mode),
         ("option", &option_id),
     ]);
     Some(decision)
@@ -1753,24 +1874,17 @@ fn approval_from_tool(id: String, turn_id: String, tool: &Value) -> ApprovalRequ
         .map(str::to_string);
     let title = tool.get("title").and_then(Value::as_str).unwrap_or("");
     let kind_name = tool.get("kind").and_then(Value::as_str).unwrap_or("");
-    let command = tool
-        .pointer("/rawInput/command")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
+    let command = tool_command_text(tool).unwrap_or("").to_string();
     let paths = location_paths(tool.get("locations")).unwrap_or_default();
     let kind = match kind_name {
+        "execute" if is_mcp_tool_request(tool) => ApprovalKind::Other { summary: title.to_string() },
         "execute" => ApprovalKind::Command {
             command: if command.is_empty() {
                 title.to_string()
             } else {
                 command.clone()
             },
-            cwd: tool
-                .pointer("/rawInput/cwd")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string(),
+            cwd: tool_command_cwd(tool).to_string(),
         },
         "edit" | "delete" | "move" => ApprovalKind::FileChange {
             summary: if title.is_empty() {
@@ -1941,6 +2055,8 @@ fn map_session_update_for_test(params: &Value) -> Vec<AgentEvent> {
     let state = Arc::new(Mutex::new(LiveState {
         native_id: Some("sess-1".into()),
         pending: HashMap::new(),
+        session_allowed: HashSet::new(),
+        is_agy: false,
         permission_mode: PermissionMode::Supervised,
         base_permission: PermissionMode::Supervised,
         plan_mode: false,
@@ -2529,6 +2645,284 @@ while True:
         }
     }
 
+    #[test]
+    fn mcp_tool_requests_and_session_keys_follow_the_tool_shape() {
+        let mcp = json!({"kind": "execute", "title": "MCP Tool notion-search"});
+        assert!(is_mcp_tool_request(&mcp));
+        assert!(is_mcp_tool_request(&json!({"title": " MCP Tool notion-search "})));
+        assert!(!is_mcp_tool_request(&json!({"title": "MCP Toolbox"})));
+        assert!(!is_mcp_tool_request(&json!({
+            "kind": "execute", "title": "MCP Tool fake", "rawInput": {"command": "echo hi"}
+        })));
+        // The measured `agy acp` shell shape is never an MCP tool.
+        assert!(!is_mcp_tool_request(&json!({
+            "name": "run_command", "kind": "execute", "title": "MCP Tool x",
+            "rawInput": {"CommandLine": "rm -rf /tmp/x", "Cwd": "/tmp"}
+        })));
+        assert!(!is_mcp_tool_request(&json!({"name": "run_command", "title": "MCP Tool x"})));
+        assert!(!is_mcp_tool_request(&json!({
+            "kind": "execute", "title": "MCP Tool x", "rawInput": {"CommandLine": 123}
+        })));
+        // A bare "MCP Tool" names no tool, so it is neither MCP nor remembered.
+        for title in ["MCP Tool", " MCP Tool "] {
+            let bare = json!({"kind": "execute", "title": title});
+            assert!(!is_mcp_tool_request(&bare));
+            assert_eq!(session_allow_key(&bare, is_mcp_tool_request(&bare)), None);
+        }
+        assert_eq!(session_allow_key(&mcp, true).as_deref(), Some("mcp:notion-search"));
+    }
+
+    #[test]
+    fn session_allow_keys_identify_the_target_of_the_operation() {
+        let shell = json!({"kind": "execute", "title": "list", "rawInput": {"command": "ls", "cwd": "/a"}});
+        assert_eq!(session_allow_key(&shell, false).as_deref(), Some("exec:/a\0ls"));
+        let elsewhere = json!({"kind": "execute", "title": "list", "rawInput": {"command": "ls", "cwd": "/b"}});
+        assert_ne!(session_allow_key(&shell, false), session_allow_key(&elsewhere, false));
+        let agy = json!({"name": "run_command", "kind": "execute", "rawInput": {"CommandLine": "ls", "Cwd": "/a"}});
+        assert_eq!(session_allow_key(&agy, false).as_deref(), Some("exec:/a\0ls"));
+        assert_eq!(session_allow_key(&json!({"kind": "execute", "title": "list"}), false), None);
+        assert_eq!(session_allow_key(&json!({"kind": "execute", "title": "  "}), false), None);
+
+        let edit = json!({"kind": "edit", "title": "Edit", "locations": [{"path": "/b.rs"}, {"path": "/a.rs"}]});
+        assert_eq!(session_allow_key(&edit, false).as_deref(), Some("edit:/a.rs\0/b.rs"));
+        let other_file = json!({"kind": "edit", "title": "Edit", "locations": [{"path": "/c.rs"}]});
+        assert_ne!(session_allow_key(&edit, false), session_allow_key(&other_file, false));
+        assert_eq!(session_allow_key(&json!({"kind": "delete", "title": "Delete"}), false), None);
+        assert_eq!(session_allow_key(&json!({"kind": "move", "locations": []}), false), None);
+
+        // Requests without an identifiable target are not remembered.
+        assert_eq!(session_allow_key(&json!({"kind": "read", "title": "a.txt"}), false), None);
+        assert_eq!(session_allow_key(&json!({"kind": "other", "title": "thing"}), false), None);
+        assert_eq!(session_allow_key(&json!({"title": "thing"}), false), None);
+    }
+
+    #[test]
+    fn mcp_tool_approval_is_not_shown_as_a_command() {
+        let request = approval_from_tool("1".into(), "s".into(), &json!({
+            "kind": "execute", "title": "MCP Tool notion-search"
+        }));
+        assert!(matches!(request.kind, ApprovalKind::Other { ref summary } if summary == "MCP Tool notion-search"));
+        let shell = approval_from_tool("1".into(), "s".into(), &json!({
+            "kind": "execute", "title": "MCP Tool fake", "rawInput": {"command": "echo hi"}
+        }));
+        assert!(matches!(shell.kind, ApprovalKind::Command { ref command, .. } if command == "echo hi"));
+        let agy = approval_from_tool("1".into(), "s".into(), &json!({
+            "name": "run_command", "kind": "execute", "title": "MCP Tool x",
+            "rawInput": {"CommandLine": "rm -rf /tmp/x", "Cwd": "/tmp"}
+        }));
+        assert!(matches!(&agy.kind, ApprovalKind::Command { command, cwd }
+            if command == "rm -rf /tmp/x" && cwd == "/tmp"));
+        assert_eq!(agy.detail.as_deref(), Some("rm -rf /tmp/x"));
+    }
+
+    #[cfg(unix)]
+    fn start_permission_mock_as(
+        profile: AcpProfile, mode: PermissionMode, prompt: &str, log: &Path,
+    ) -> (Box<AcpLive>, Receiver<AgentEvent>) {
+        let cwd = log.parent().unwrap().to_str().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let mut params = sample_start(cwd);
+        params.permission_mode = mode;
+        params.initial_prompt = Some(prompt.into());
+        let live = start_live_for_test(launch_mock(false, Some(log)), params, cwd.into(), profile, tx).unwrap();
+        (live, rx)
+    }
+
+    #[cfg(unix)]
+    fn start_permission_mock(
+        mode: PermissionMode, prompt: &str, log: &Path,
+    ) -> (Box<AcpLive>, Receiver<AgentEvent>) {
+        start_permission_mock_as(test_profile(false), mode, prompt, log)
+    }
+
+    #[cfg(unix)]
+    fn agy_profile() -> AcpProfile {
+        AcpProfile { id: "agy", ..test_profile(false) }
+    }
+
+    #[cfg(unix)]
+    fn expect_turn_without_card(rx: &Receiver<AgentEvent>) {
+        recv_until(rx, Duration::from_secs(5), |event| {
+            assert!(!matches!(event, AgentEvent::Approval { .. }
+                | AgentEvent::Status { status: RunStatus::WaitingApproval }));
+            matches!(event, AgentEvent::TurnCompleted { outcome: TurnOutcome::Completed, .. })
+        });
+    }
+
+    #[cfg(unix)]
+    fn expect_card(rx: &Receiver<AgentEvent>) -> ApprovalRequest {
+        let event = recv_until(rx, Duration::from_secs(5), |event| matches!(event, AgentEvent::Approval { .. }));
+        let AgentEvent::Approval { request } = event else { unreachable!() };
+        request
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn auto_mode_approves_mcp_tool_requests_of_agy_but_not_real_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("wire.jsonl");
+        let (live, rx) = start_permission_mock_as(agy_profile(), PermissionMode::Auto, "request mcp permission", &log);
+        expect_turn_without_card(&rx);
+        live.send("request mcp command permission").unwrap();
+        let request = expect_card(&rx);
+        assert!(matches!(request.kind, ApprovalKind::Command { ref command, .. } if command == "echo hi"));
+        live.respond(&request.id, ApprovalDecision::Accept).unwrap();
+        recv_until(&rx, Duration::from_secs(5), |event| matches!(event, AgentEvent::TurnCompleted { .. }));
+        live.stop().unwrap();
+        let replies: Vec<String> = fs::read_to_string(log).unwrap().lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|row| row["id"] == "perm-1")
+            .map(|row| row["result"]["outcome"]["optionId"].as_str().unwrap().to_owned()).collect();
+        assert_eq!(replies, ["once", "once"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn auto_mode_does_not_approve_mcp_tool_requests_of_other_providers() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("wire.jsonl");
+        let (live, rx) = start_permission_mock(PermissionMode::Auto, "request mcp permission", &log);
+        let request = expect_card(&rx);
+        assert!(matches!(request.kind, ApprovalKind::Other { ref summary } if summary == "MCP Tool notion-search"));
+        live.respond(&request.id, ApprovalDecision::Accept).unwrap();
+        recv_until(&rx, Duration::from_secs(5), |event| matches!(event, AgentEvent::TurnCompleted { .. }));
+        live.stop().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agy_run_command_is_a_command_card_even_with_an_mcp_looking_title() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("wire.jsonl");
+        let (live, rx) = start_permission_mock_as(
+            agy_profile(), PermissionMode::Auto, "request agy command permission", &log,
+        );
+        let request = expect_card(&rx);
+        assert!(matches!(&request.kind, ApprovalKind::Command { command, cwd }
+            if command == "rm -rf /tmp/x" && cwd == "/tmp"));
+        live.respond(&request.id, ApprovalDecision::Accept).unwrap();
+        recv_until(&rx, Duration::from_secs(5), |event| matches!(event, AgentEvent::TurnCompleted { .. }));
+        // A non-string CommandLine still marks a shell request, never an MCP tool.
+        live.send("request agy non-string command permission").unwrap();
+        let request = expect_card(&rx);
+        assert!(matches!(request.kind, ApprovalKind::Command { .. }));
+        live.respond(&request.id, ApprovalDecision::Accept).unwrap();
+        recv_until(&rx, Duration::from_secs(5), |event| matches!(event, AgentEvent::TurnCompleted { .. }));
+        live.stop().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn supervised_mode_shows_mcp_tool_requests_as_other_cards() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("wire.jsonl");
+        let (live, rx) = start_permission_mock(PermissionMode::Supervised, "request mcp permission", &log);
+        let request = expect_card(&rx);
+        match request.kind {
+            ApprovalKind::Other { summary } => assert_eq!(summary, "MCP Tool notion-search"),
+            other => panic!("{other:?}"),
+        }
+        live.respond(&request.id, ApprovalDecision::Accept).unwrap();
+        recv_until(&rx, Duration::from_secs(5), |event| matches!(event, AgentEvent::TurnCompleted { .. }));
+        live.stop().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn accept_for_session_leaves_allow_always_servers_to_manage_their_own_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("wire.jsonl");
+        let (live, rx) = start_permission_mock(PermissionMode::Supervised, "request command permission", &log);
+        let request = expect_card(&rx);
+        live.respond(&request.id, ApprovalDecision::AcceptForSession).unwrap();
+        recv_until(&rx, Duration::from_secs(5), |event| matches!(event, AgentEvent::TurnCompleted { .. }));
+        assert!(lock(&live.connection().state).session_allowed.is_empty());
+        live.send("request command permission").unwrap();
+        let again = expect_card(&rx);
+        live.respond(&again.id, ApprovalDecision::Accept).unwrap();
+        recv_until(&rx, Duration::from_secs(5), |event| matches!(event, AgentEvent::TurnCompleted { .. }));
+        live.stop().unwrap();
+        let replies: Vec<String> = fs::read_to_string(log).unwrap().lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|row| row["id"] == "perm-1")
+            .map(|row| row["result"]["outcome"]["optionId"].as_str().unwrap().to_owned()).collect();
+        assert_eq!(replies, ["always", "once"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn accept_for_session_resolves_identical_pending_requests_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("wire.jsonl");
+        let (live, rx) = start_permission_mock(PermissionMode::Supervised, "request batch permission", &log);
+        let ids: Vec<String> = (0..3).map(|_| expect_card(&rx).id).collect();
+        assert_eq!(ids, ["perm-a1", "perm-a2", "perm-b"]);
+        live.respond("perm-a1", ApprovalDecision::AcceptForSession).unwrap();
+        recv_until(&rx, Duration::from_secs(5), |event| matches!(event, AgentEvent::ApprovalResolved {
+            approval_id, decision: Some(ApprovalDecision::Accept),
+        } if approval_id == "perm-a2"));
+        let remaining: Vec<String> = lock(&live.connection().state).pending.keys().cloned().collect();
+        assert_eq!(remaining, ["perm-b"]);
+        live.respond("perm-b", ApprovalDecision::Accept).unwrap();
+        recv_until(&rx, Duration::from_secs(5), |event| matches!(event, AgentEvent::Status { status: RunStatus::Running }));
+        recv_until(&rx, Duration::from_secs(5), |event| matches!(event, AgentEvent::TurnCompleted { .. }));
+        live.stop().unwrap();
+        let replies: Vec<(String, String)> = fs::read_to_string(log).unwrap().lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|row| row["result"]["outcome"]["optionId"].is_string())
+            .map(|row| (row["id"].as_str().unwrap().to_owned(), row["result"]["outcome"]["optionId"].as_str().unwrap().to_owned()))
+            .collect();
+        assert_eq!(replies, [
+            ("perm-a1".to_owned(), "once".to_owned()),
+            ("perm-a2".to_owned(), "once".to_owned()),
+            ("perm-b".to_owned(), "once".to_owned()),
+        ]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remembered_session_permissions_are_not_applied_while_planning() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("wire.jsonl");
+        let (live, rx) = start_permission_mock(PermissionMode::Supervised, "request once-only permission a", &log);
+        let request = expect_card(&rx);
+        live.respond(&request.id, ApprovalDecision::AcceptForSession).unwrap();
+        recv_until(&rx, Duration::from_secs(5), |event| matches!(event, AgentEvent::TurnCompleted { .. }));
+        live.send("request once-only permission a").unwrap();
+        expect_turn_without_card(&rx);
+        live.send_prompt_with_options(
+            &[PromptPart::Text("request once-only permission a".into())],
+            &super::super::TurnOptions { plan_mode: Some(true), ..Default::default() },
+        ).unwrap();
+        let planning = expect_card(&rx);
+        live.respond(&planning.id, ApprovalDecision::Accept).unwrap();
+        recv_until(&rx, Duration::from_secs(5), |event| matches!(event, AgentEvent::TurnCompleted { .. }));
+        live.stop().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn accept_for_session_is_remembered_when_the_server_only_offers_allow_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("wire.jsonl");
+        let (live, rx) = start_permission_mock(PermissionMode::Supervised, "request once-only permission a", &log);
+        let request = expect_card(&rx);
+        live.respond(&request.id, ApprovalDecision::AcceptForSession).unwrap();
+        recv_until(&rx, Duration::from_secs(5), |event| matches!(event, AgentEvent::TurnCompleted { .. }));
+        live.send("request once-only permission a").unwrap();
+        expect_turn_without_card(&rx);
+        live.send("request once-only permission b").unwrap();
+        let other = expect_card(&rx);
+        live.respond(&other.id, ApprovalDecision::Decline).unwrap();
+        recv_until(&rx, Duration::from_secs(5), |event| matches!(event, AgentEvent::TurnCompleted { .. }));
+        live.stop().unwrap();
+        let replies: Vec<String> = fs::read_to_string(log).unwrap().lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|row| row["id"] == "perm-1")
+            .map(|row| row["result"]["outcome"]["optionId"].as_str().unwrap().to_owned()).collect();
+        assert_eq!(replies, ["once", "once", "reject"]);
+    }
+
     #[cfg(unix)]
     #[test]
     fn acp_plan_prompts_apply_native_or_supervised_mode_and_restore_work() {
@@ -2937,6 +3331,116 @@ while True:
         recv_until(&rx, Duration::from_secs(5), |event| matches!(event, AgentEvent::TurnCompleted {
             outcome: TurnOutcome::Completed, ..
         }));
+    }
+
+    #[cfg(unix)]
+    fn interrupt_ignored_cancel(live: &AcpLive, rx: &Receiver<AgentEvent>, prompt: &str) {
+        live.send(prompt).unwrap();
+        recv_until(rx, Duration::from_secs(5), |event| matches!(event, AgentEvent::Delta { .. }));
+        live.interrupt().unwrap();
+        recv_until(rx, Duration::from_secs(6), |event| matches!(event, AgentEvent::TurnCompleted {
+            outcome: TurnOutcome::Interrupted, ..
+        }));
+        recv_until(rx, Duration::from_secs(5), |event| matches!(event, AgentEvent::Status { status: RunStatus::Idle }));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn forced_reconnect_keeps_remembered_session_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("wire.jsonl");
+        let (live, rx) = start_permission_mock(PermissionMode::Supervised, "request once-only permission a", &log);
+        let request = expect_card(&rx);
+        live.respond(&request.id, ApprovalDecision::AcceptForSession).unwrap();
+        recv_until(&rx, Duration::from_secs(5), |event| matches!(event, AgentEvent::TurnCompleted { .. }));
+        recv_until(&rx, Duration::from_secs(5), |event| matches!(event, AgentEvent::Status { status: RunStatus::Idle }));
+        let before = live.connection();
+        interrupt_ignored_cancel(&live, &rx, "ignore cancel");
+        assert!(!Arc::ptr_eq(&before, &live.connection()));
+        live.send("request once-only permission a").unwrap();
+        expect_turn_without_card(&rx);
+        live.stop().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn forced_reconnect_keeps_plan_mode_and_base_permission() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("wire.jsonl");
+        let (live, rx) = start_permission_mock(PermissionMode::Supervised, "request once-only permission a", &log);
+        let request = expect_card(&rx);
+        live.respond(&request.id, ApprovalDecision::AcceptForSession).unwrap();
+        recv_until(&rx, Duration::from_secs(5), |event| matches!(event, AgentEvent::TurnCompleted { .. }));
+        live.send_prompt_with_options(
+            &[PromptPart::Text("request once-only permission b".into())],
+            &super::super::TurnOptions { plan_mode: Some(true), ..Default::default() },
+        ).unwrap();
+        let planning = expect_card(&rx);
+        live.respond(&planning.id, ApprovalDecision::Accept).unwrap();
+        recv_until(&rx, Duration::from_secs(5), |event| matches!(event, AgentEvent::TurnCompleted { .. }));
+        recv_until(&rx, Duration::from_secs(5), |event| matches!(event, AgentEvent::Status { status: RunStatus::Idle }));
+        live.set_permission_mode(&PermissionMode::FullAccess).unwrap();
+        interrupt_ignored_cancel(&live, &rx, "ignore cancel");
+        {
+            let connection = live.connection();
+            let state = lock(&connection.state);
+            assert!(state.plan_mode);
+            assert_eq!(state.base_permission, PermissionMode::FullAccess);
+        }
+        // 引き継いだ計画モードでは、記憶済みの許可があっても承認カードが出る。
+        live.send("request once-only permission a").unwrap();
+        let planning = expect_card(&rx);
+        live.respond(&planning.id, ApprovalDecision::Accept).unwrap();
+        recv_until(&rx, Duration::from_secs(5), |event| matches!(event, AgentEvent::TurnCompleted { .. }));
+        live.stop().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn session_permissions_are_kept_per_session_and_never_bypassed_for_other_sessions() {
+        // 主セッションで記憶した許可は、別セッションの同じ操作には使わない。
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("wire.jsonl");
+        let (live, rx) = start_permission_mock(PermissionMode::Supervised, "request once-only permission a", &log);
+        let request = expect_card(&rx);
+        live.respond(&request.id, ApprovalDecision::AcceptForSession).unwrap();
+        recv_until(&rx, Duration::from_secs(5), |event| matches!(event, AgentEvent::TurnCompleted { .. }));
+        live.send("request child permission a").unwrap();
+        let child = expect_card(&rx);
+        live.respond(&child.id, ApprovalDecision::Accept).unwrap();
+        recv_until(&rx, Duration::from_secs(5), |event| matches!(event, AgentEvent::TurnCompleted { .. }));
+        live.stop().unwrap();
+
+        // 別セッションで記憶した許可は、そのセッションだけで使い、主セッションには影響しない。
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("wire.jsonl");
+        let (live, rx) = start_permission_mock(PermissionMode::Supervised, "request child permission a", &log);
+        let child = expect_card(&rx);
+        live.respond(&child.id, ApprovalDecision::AcceptForSession).unwrap();
+        recv_until(&rx, Duration::from_secs(5), |event| matches!(event, AgentEvent::TurnCompleted { .. }));
+        live.send("request child permission a").unwrap();
+        expect_turn_without_card(&rx);
+        live.send("request once-only permission a").unwrap();
+        let primary = expect_card(&rx);
+        live.respond(&primary.id, ApprovalDecision::Accept).unwrap();
+        recv_until(&rx, Duration::from_secs(5), |event| matches!(event, AgentEvent::TurnCompleted { .. }));
+        live.stop().unwrap();
+
+        // すべて許可でも、別セッションの未記憶の操作は確認する。
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("wire.jsonl");
+        let (live, rx) = start_permission_mock(PermissionMode::Supervised, "request once-only permission a", &log);
+        let primary = expect_card(&rx);
+        live.respond(&primary.id, ApprovalDecision::Accept).unwrap();
+        recv_until(&rx, Duration::from_secs(5), |event| matches!(event, AgentEvent::TurnCompleted { .. }));
+        live.set_permission_mode(&PermissionMode::FullAccess).unwrap();
+        live.send("request once-only permission a").unwrap();
+        expect_turn_without_card(&rx);
+        live.send("request child permission a").unwrap();
+        let child = expect_card(&rx);
+        live.respond(&child.id, ApprovalDecision::Accept).unwrap();
+        recv_until(&rx, Duration::from_secs(5), |event| matches!(event, AgentEvent::TurnCompleted { .. }));
+        live.stop().unwrap();
     }
 
     #[cfg(unix)]

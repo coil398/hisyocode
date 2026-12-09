@@ -86,6 +86,41 @@ def config_options(model, effort=None):
     return options
 
 
+ALL_OPTIONS = [
+    {"optionId": "once", "kind": "allow_once", "name": "Allow once"},
+    {"optionId": "always", "kind": "allow_always", "name": "Always allow"},
+    {"optionId": "reject", "kind": "reject_once", "name": "Reject"},
+]
+ONCE_ONLY_OPTIONS = [ALL_OPTIONS[0], ALL_OPTIONS[2]]
+# Prompt text -> permission request shape. Prompts not listed keep the default `ls` request.
+PERMISSION_VARIANTS = {
+    "request mcp permission": {
+        "title": "MCP Tool notion-search", "raw_input": None, "options": ALL_OPTIONS,
+    },
+    "request mcp command permission": {
+        "title": "MCP Tool fake", "raw_input": {"command": "echo hi"}, "options": ALL_OPTIONS,
+    },
+    # `agy acp` sends shell execution as name=run_command with rawInput.CommandLine/Cwd.
+    "request agy command permission": {
+        "title": "MCP Tool x", "name": "run_command",
+        "raw_input": {"CommandLine": "rm -rf /tmp/x", "Cwd": "/tmp"}, "options": ALL_OPTIONS,
+    },
+    "request agy non-string command permission": {
+        "title": "MCP Tool x", "raw_input": {"CommandLine": 123}, "options": ALL_OPTIONS,
+    },
+    "request once-only permission a": {
+        "title": "run alpha", "raw_input": {"command": "alpha"}, "options": ONCE_ONLY_OPTIONS,
+    },
+    "request once-only permission b": {
+        "title": "run beta", "raw_input": {"command": "beta"}, "options": ONCE_ONLY_OPTIONS,
+    },
+    # Same operation as `a`, asked by another session (a sub-agent) of the same connection.
+    "request child permission a": {
+        "title": "run alpha", "raw_input": {"command": "alpha"}, "options": ONCE_ONLY_OPTIONS,
+        "session_id": "sess-child",
+    },
+}
+
 model = "default-model"
 effort = None
 prompt_active = None
@@ -183,7 +218,7 @@ while True:
             err(msg, -32603, "Upstream request failed", {"message": "429 rate limit; upstream timeout"})
             prompt_active = None
             continue
-        if text == "ignore cancel":
+        if (text or "").endswith("ignore cancel"):
             notify_update(sid, {
                 "sessionUpdate": "agent_message_chunk",
                 "content": {"type": "text", "text": "stuck"},
@@ -215,31 +250,73 @@ while True:
             os.close(1)
             sys.stdin.read()
             break
-        notify_update(sid, {
+        if (text or "").endswith("request batch permission"):
+            # Three requests at once: two identical operations (alpha) and one other (beta).
+            batch = [("perm-a1", "alpha"), ("perm-a2", "alpha"), ("perm-b", "beta")]
+            for perm_id, command in batch:
+                send({
+                    "jsonrpc": "2.0",
+                    "id": perm_id,
+                    "method": "session/request_permission",
+                    "params": {
+                        "sessionId": sid,
+                        "toolCall": {
+                            "toolCallId": "call-" + perm_id,
+                            "title": "run " + command,
+                            "kind": "execute",
+                            "rawInput": {"command": command},
+                        },
+                        "options": ONCE_ONLY_OPTIONS,
+                    },
+                })
+            waiting = len(batch)
+            cancelled = False
+            while waiting:
+                reply = read()
+                if reply is None:
+                    raise SystemExit(0)
+                record(reply)
+                if reply.get("method") == "session/cancel":
+                    cancelled = True
+                    break
+                if reply.get("method"):
+                    continue
+                waiting -= 1
+            ok({"id": prompt_active}, {"stopReason": "cancelled" if cancelled else "end_turn"})
+            prompt_active = None
+            continue
+        # Planning wraps the prompt, so match variants by suffix too.
+        variant = PERMISSION_VARIANTS.get(text) or next(
+            (value for key, value in PERMISSION_VARIANTS.items() if (text or "").endswith(key)), None,
+        )
+        title = variant["title"] if variant else "list files"
+        raw_input = variant["raw_input"] if variant else {"command": "ls"}
+        request_sid = variant.get("session_id", sid) if variant else sid
+        tool_call = {
+            "toolCallId": "call-1",
+            "title": title,
+            "kind": "read" if text == "request read permission" else "execute",
+        }
+        if variant and "name" in variant:
+            tool_call["name"] = variant["name"]
+        if raw_input is not None:
+            tool_call["rawInput"] = raw_input
+        notify_update(request_sid, {
             "sessionUpdate": "tool_call",
             "toolCallId": "call-1",
-            "title": "list files",
+            "title": title,
             "kind": "execute",
             "status": "pending",
-            "rawInput": {"command": "ls"},
+            **({"rawInput": raw_input} if raw_input is not None else {}),
         })
         send({
             "jsonrpc": "2.0",
             "id": "perm-1",
             "method": "session/request_permission",
             "params": {
-                "sessionId": sid,
-                "toolCall": {
-                    "toolCallId": "call-1",
-                    "title": "list files",
-                    "kind": "read" if text == "request read permission" else "execute",
-                    "rawInput": {"command": "ls"},
-                },
-                "options": [
-                    {"optionId": "once", "kind": "allow_once", "name": "Allow once"},
-                    {"optionId": "always", "kind": "allow_always", "name": "Always allow"},
-                    {"optionId": "reject", "kind": "reject_once", "name": "Reject"},
-                ],
+                "sessionId": request_sid,
+                "toolCall": tool_call,
+                "options": variant["options"] if variant else ALL_OPTIONS,
             },
         })
         # wait for permission response or cancel
