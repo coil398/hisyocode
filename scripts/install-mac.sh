@@ -57,6 +57,8 @@ if [[ "$installed_req" != "$new_req" ]]; then
     echo "入れ替えたあとの署名が想定と違います: $installed_req" >&2
     exit 1
 fi
+# 配布用の複製が Spotlight などから起動しないよう、登録を外す。
+/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -u "$source" >/dev/null 2>&1 || true
 # 端末の hisyocode run / say / wait 用に、PATH にある ~/.local/bin から本体へつなぐ。別のファイルがあれば触らない。
 bin_dir=${HISYOCODE_BIN_DIR:-$HOME/.local/bin}
 link="$bin_dir/hisyocode"

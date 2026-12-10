@@ -92,6 +92,8 @@ EOF
 scripts/sign-mac.sh "$stage/hisyocode.app"
 rm -rf "$out"
 mv "$stage/hisyocode.app" "$out"
+# Spotlight などから開いたときに /Applications の版ではなくこの複製が起動しないよう、登録を外す。
+/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -u "$out" >/dev/null 2>&1 || true
 # アプリ内更新が落とす配布物。.app ごと固め、実行権限と属性を保つ。
 zip="$dist/hisyocode-macos-$(uname -m).zip"
 rm -f "$zip"

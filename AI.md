@@ -149,5 +149,6 @@ macOS のアクセシビリティなどの許可は、許可したときの署�
 リリースは `scripts/release-upload.sh <tag> <file>...` で配布物を足す。CI はタグの push で Linux・Windows 版を足し、mac 版は手元で `scripts/dist-mac.sh` のあと同じスクリプトで足す。
 
 - `/Applications` へは `scripts/install-mac.sh`（既定は `target/dist/hisyocode.app`）で入れる。今入っている版の要件を満たさない .app（仮署名・別の鍵）は入れない。rename で入れ替え、起動中の古い版は `/Applications/.hisyocode-old` に残し、使われなくなったら次の入れ替えで消す。`ditto` や `cp` で直接上書きしない
+- `dist-mac.sh` と `install-mac.sh` は `target/dist` の .app の LaunchServices 登録を外す。`open` で直接開くと再び登録される
 - アプリ内の更新も、ダウンロードした .app が今の .app の要件を満たさなければ入れ替えない（`release_update::same_signer`）
 - 入れ替えても、起動中のプロセスは古い版のまま。新しい版になるのは再起動したとき
