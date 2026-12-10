@@ -574,7 +574,10 @@ fn turn_worktree_tree(repo: &Path, head: Option<&str>) -> Result<String, String>
     let mut carry = CarryIndex::create(&q)?;
     if q.exists() {
         // CarryIndex starts at a unique temporary path. Copy the persistent index only when it exists.
+        let modified = std::fs::metadata(&q).map_err(|error| error.to_string())?.modified().map_err(|error| error.to_string())?;
         std::fs::copy(&q, &carry.path).map_err(|error| error.to_string())?;
+        std::fs::File::options().write(true).open(&carry.path).map_err(|error| error.to_string())?
+            .set_modified(modified).map_err(|error| error.to_string())?;
     }
     let listed = if carry.path.exists() {
         git_index_bytes(repo, &carry.path, &["ls-files", "-z"])?
@@ -1838,6 +1841,26 @@ mod tests {
         assert_eq!(sh(repo.path(), &["show", &format!("{tree}:changing.txt")]), "second content");
         assert_eq!(sh(repo.path(), &["show", &format!("{tree}:added.txt")]), "new");
         assert!(git(repo.path(), &["cat-file", "-e", &format!("{tree}:removed.txt")]).is_err());
+    }
+
+    #[test]
+    fn turn_checkpoint_rechecks_untracked_file_rewritten_with_same_size_and_mtime() {
+        let repo = repo_on_main("turn-untracked-racy");
+        let head = head_commit(repo.path());
+        fs::write(repo.path().join("f.txt"), "aaaa\n").unwrap();
+        turn_worktree_tree(repo.path(), head.as_deref()).unwrap();
+
+        let qraw = sh(repo.path(), &["rev-parse", "--path-format=absolute", "--git-path", "hisyocode-untracked-index"]);
+        let q = git_filesystem_path(repo.path(), &qraw);
+        let q_modified = fs::metadata(&q).unwrap().modified().unwrap();
+        fs::write(repo.path().join("f.txt"), "bbbb\n").unwrap();
+        fs::File::options().write(true).open(repo.path().join("f.txt")).unwrap()
+            .set_modified(q_modified).unwrap();
+
+        let tree = turn_worktree_tree(repo.path(), head.as_deref()).unwrap();
+        let baseline = worktree_tree(repo.path(), head.as_deref(), false).unwrap();
+        assert_eq!(tree, baseline);
+        assert_eq!(sh(repo.path(), &["show", &format!("{tree}:f.txt")]), "bbbb");
     }
 
     #[test]
