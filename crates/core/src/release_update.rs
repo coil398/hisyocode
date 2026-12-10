@@ -24,7 +24,7 @@ const SUMS: [&str; 2] = ["SHA256SUMS", "SHA256SUMS.txt"];
 pub fn supported() -> bool {
     Platform::current().is_some_and(|platform| {
         !platform.is_macos()
-            || std::env::current_exe().ok().and_then(|exe| mac_bundle(&exe)).is_some()
+            || running_exe().and_then(|exe| mac_bundle(&exe)).is_some()
     }) && managed().is_none()
 }
 
@@ -94,6 +94,16 @@ pub fn save_prefs(home: &Path, prefs: Prefs) -> Result<(), String> {
     crate::events::ensure_dir(&dir).map_err(|error| error.to_string())?;
     let bytes = serde_json::to_vec_pretty(&prefs).map_err(|error| error.to_string())?;
     crate::events::save_atomic(&dir, &prefs_path(home), &bytes).map_err(|error| error.to_string())
+}
+
+/// 実行中の本体のパス。`~/.local/bin` のリンクから起動しても、リンク先の本体を返す。
+fn running_exe() -> Option<PathBuf> {
+    std::env::current_exe().ok().map(resolve)
+}
+
+/// unix ではリンクを解決する。Windows は `\\?\` 付きになるので解決しない。
+fn resolve(exe: PathBuf) -> PathBuf {
+    if cfg!(unix) { fs::canonicalize(&exe).unwrap_or(exe) } else { exe }
 }
 
 /// `…/hisyocode.app/Contents/MacOS/hisyocode` からバンドルの場所を返す。
@@ -314,7 +324,7 @@ pub enum Progress {
 
 pub fn install(release: &Release, mut progress: impl FnMut(Progress)) -> Result<(), String> {
     let platform = Platform::current().ok_or(UNSUPPORTED)?;
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let exe = running_exe().ok_or(UNSUPPORTED)?;
     let client = client()?;
     let started = Instant::now();
     progress(Progress::Downloading);
@@ -801,6 +811,23 @@ mod tests {
             Some(PathBuf::from("/Applications/hisyocode.app"))
         );
         assert_eq!(mac_bundle(Path::new("/repo/target/release/hisyocode")), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolves_a_symlinked_executable_to_its_app_bundle() {
+        let dir = std::env::temp_dir().join(format!("hisyocode-resolve-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let macos = dir.join("x.app/Contents/MacOS");
+        fs::create_dir_all(&macos).unwrap();
+        fs::write(macos.join("hisyocode"), "").unwrap();
+        fs::create_dir_all(dir.join("bin")).unwrap();
+        let link = dir.join("bin/hisyocode");
+        std::os::unix::fs::symlink(macos.join("hisyocode"), &link).unwrap();
+        assert_eq!(mac_bundle(&link), None);
+        let bundle = mac_bundle(&resolve(link)).unwrap();
+        assert_eq!(bundle, fs::canonicalize(dir.join("x.app")).unwrap());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// テスト用の署名要件。鍵がなくても仮署名に要件を明示して付けられる。
