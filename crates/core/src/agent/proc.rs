@@ -424,7 +424,7 @@ fn managed_command(spec: &LaunchSpec, remove: &[&str]) -> Command {
     let (platform, watch_parent) = if cfg!(target_os = "linux") { ("linux", 0) } else { ("macos", owner) };
     let mut command = crate::sys::cmd("/bin/bash");
     // Privileged mode skips BASH_ENV for the monitor without changing the agent's environment.
-    command.args(["-p", "-c", WATCH_AGENT, "hisyocode-agent", &watch_parent.to_string(), platform, &spec.program]);
+    command.args(["-p", "-c", &location::bash_script(WATCH_AGENT), "hisyocode-agent", &watch_parent.to_string(), platform, &spec.program]);
     for key in remove { command.env_remove(key); }
     command.args(&spec.args).envs(spec.env.iter().cloned());
     if let Some(cwd) = &spec.cwd {

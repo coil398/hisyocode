@@ -584,6 +584,11 @@ pub fn build_launch(location: &Location, spec: &CommandSpec, host: HostOs) -> Re
     }
 }
 
+/// bash へ渡すスクリプトから CR を除く。CRLF でチェックアウトされた埋め込み元でも `shift\r` のような壊れ方をしない。
+pub(super) fn bash_script(text: &str) -> String {
+    text.replace('\r', "")
+}
+
 /// Add the lifetime monitor after the login shell has resolved PATH and before the agent.
 #[cfg(any(windows, test))]
 pub(super) fn wsl_agent_launch(spec: &LaunchSpec, watcher: &str) -> Result<LaunchSpec, LocationError> {
@@ -593,7 +598,7 @@ pub(super) fn wsl_agent_launch(spec: &LaunchSpec, watcher: &str) -> Result<Launc
         return Err(LocationError::InvalidProgram);
     };
     launch.args.splice(index + 1..index + 1, [
-        "bash".into(), "-c".into(), ISOLATE.into(), "hisyocode-agent".into(), watcher.into(),
+        "bash".into(), "-c".into(), ISOLATE.into(), "hisyocode-agent".into(), bash_script(watcher),
     ]);
     Ok(launch)
 }
@@ -618,6 +623,24 @@ fn wsl_agent_monitor_preserves_login_cwd_env_and_argv() {
     assert_eq!(&launch.args[13..], &spec.args[8..]);
     assert_eq!(launch.cwd, spec.cwd);
     assert_eq!(launch.env, spec.env);
+}
+
+#[cfg(test)]
+#[test]
+fn wsl_agent_launch_strips_cr_from_watcher() {
+    let location = Location::Wsl { distro: "Ubuntu".into() };
+    let spec = build_launch(&location, &CommandSpec {
+        program: "/home/user/agent".into(),
+        args: Vec::new(),
+        cwd: None,
+        env: Vec::new(),
+    }, HostOs::Windows).unwrap();
+    let crlf = include_str!("watch_agent.bash").replace('\n', "\r\n");
+    for watcher in ["shift\r\nf() {\r\n:\r\n}\r\n", crlf.as_str()] {
+        let launch = wsl_agent_launch(&spec, watcher).unwrap();
+        assert!(launch.args.iter().all(|arg| !arg.contains('\r')));
+    }
+    assert!(!include_str!("watch_agent.bash").contains('\r'));
 }
 
 /// `wsl.exe -l -q`。標準出力は UTF-16LE のことがある。

@@ -178,20 +178,23 @@ fn log(event: &str, id: &str, location: &str, pid: Option<u32>, result: &str) {
     );
 }
 
-fn reap_wsl(
+fn reap_wsl_args(distro: &str, process: Option<&ProcessIdentity>, legacy: Option<&str>) -> Vec<String> {
+    reap_wsl_args_with(include_str!("reap_agent.bash"), distro, process, legacy)
+}
+
+fn reap_wsl_args_with(
+    script: &str,
     distro: &str,
     process: Option<&ProcessIdentity>,
     legacy: Option<&str>,
-) -> Result<(bool, Option<u32>), AgentError> {
-    use super::location::{capture_wsl, decode_wsl_text, validate_distro};
-    validate_distro(distro).map_err(io_error)?;
-    let output = capture_wsl(&[
+) -> Vec<String> {
+    vec![
         "-d".into(),
         distro.into(),
         "--exec".into(),
         "bash".into(),
         "-c".into(),
-        include_str!("reap_agent.bash").into(),
+        super::location::bash_script(script),
         "hisyocode-reap-agent".into(),
         process
             .map(|process| process.pid.to_string())
@@ -200,7 +203,35 @@ fn reap_wsl(
             .map(|process| process.started.clone())
             .unwrap_or_default(),
         legacy.unwrap_or_default().into(),
-    ])
+    ]
+}
+
+#[cfg(test)]
+mod reap_args_tests {
+    use super::*;
+
+    #[test]
+    fn reap_wsl_args_have_no_cr() {
+        let process = ProcessIdentity { pid: 7, started: "1:2".into() };
+        let crlf = include_str!("reap_agent.bash").replace('\n', "\r\n");
+        let args = reap_wsl_args_with(&crlf, "Ubuntu", Some(&process), Some("legacy"));
+        assert!(args.iter().all(|arg| !arg.contains('\r')));
+        assert_eq!(args[5], include_str!("reap_agent.bash"));
+        assert_eq!(&args[6..], ["hisyocode-reap-agent", "7", "1:2", "legacy"]);
+        let args = reap_wsl_args("Ubuntu", None, None);
+        assert!(args.iter().all(|arg| !arg.contains('\r')));
+        assert!(!include_str!("reap_agent.bash").contains('\r'));
+    }
+}
+
+fn reap_wsl(
+    distro: &str,
+    process: Option<&ProcessIdentity>,
+    legacy: Option<&str>,
+) -> Result<(bool, Option<u32>), AgentError> {
+    use super::location::{capture_wsl, decode_wsl_text, validate_distro};
+    validate_distro(distro).map_err(io_error)?;
+    let output = capture_wsl(&reap_wsl_args(distro, process, legacy))
     .map_err(io_error)?;
     let output = decode_wsl_text(&output);
     let mut lines = output.lines();

@@ -1,0 +1,4 @@
+*.bash text eol=lf
+*.sh text eol=lf
+*.py text eol=lf
+crates/core/secretary-agent/hisyocode text eol=lf
