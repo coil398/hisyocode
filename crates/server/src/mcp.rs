@@ -102,6 +102,16 @@ const TOOLS: &[Tool] = &[
         scope: Scope::Supervised,
     },
     Tool {
+        name: "thread_archive",
+        description: "所有スレッドをアーカイブする。",
+        scope: Scope::Supervised,
+    },
+    Tool {
+        name: "thread_unarchive",
+        description: "アーカイブしたスレッドを一覧に戻す。アーカイブしていないスレッドではエラーになる。",
+        scope: Scope::Supervised,
+    },
+    Tool {
         name: "approval_respond",
         description: "承認リクエストへの判断、または質問への回答を送る。「すべて許可」権限が必要。",
         scope: Scope::Full,
@@ -282,7 +292,7 @@ fn schema(name: &str) -> Value {
             &["thread_id", "request", "steps"][..],
         ),
         "work_split_list" => (json!({"thread_id":thread}), &["thread_id"][..]),
-        "thread_stop" => (json!({"thread_id":thread}), &["thread_id"][..]),
+        "thread_stop" | "thread_archive" | "thread_unarchive" => (json!({"thread_id":thread}), &["thread_id"][..]),
         "approval_respond" => (
             json!({
                 "thread_id":thread, "approval_id":{"type":"string"},
@@ -867,6 +877,20 @@ fn call(
             supervisor
                 .stop(&ThreadId(thread_id))
                 .map_err(|e| e.to_string())?;
+            Ok(json!({"ok":true}))
+        }
+        "thread_archive" | "thread_unarchive" => {
+            let Thread { thread_id } = parse(args)?;
+            let key = work_split_parent(supervisor, home, thread_id)?;
+            let now = hisyocode_core::storage::now_ms();
+            hisyocode_core::threads::MetaStore::edit_saved(home, |store| {
+                if name == "thread_unarchive" && !hisyocode_core::threads::is_archived(store.threads.get(&key)) {
+                    return (Err("アーカイブされていません".to_owned()), false);
+                }
+                let undo = if name == "thread_archive" { store.archive(key.clone(), now) } else { store.unarchive(key.clone(), now) };
+                let changed = store.threads.get(&key) != undo.previous.as_ref();
+                (Ok(()), changed)
+            }).map_err(str::to_owned)??;
             Ok(json!({"ok":true}))
         }
         "approval_respond" => {
@@ -1602,6 +1626,48 @@ mod resume_permissions_tests {
         for saved in [None, Some(PermissionMode::Supervised), Some(PermissionMode::FullAccess)] {
             assert_eq!(resumed_permission(Scope::Full, saved, None), PermissionMode::Supervised);
         }
+    }
+}
+
+#[cfg(test)]
+mod archive_tests {
+    use super::*;
+
+    #[test]
+    fn archive_tools_are_registered_as_supervised() {
+        for name in ["thread_archive", "thread_unarchive"] {
+            assert_eq!(TOOLS.iter().find(|tool| tool.name == name).unwrap().scope, Scope::Supervised);
+            assert_eq!(schema(name)["required"], json!(["thread_id"]));
+        }
+    }
+
+    #[test]
+    fn archive_and_unarchive_round_trip() {
+        use hisyocode_core::{agent::{FakeAdapter, FakeScript}, threads::Placement};
+        let home = tempfile::tempdir().unwrap();
+        let mut script = FakeScript::new("native");
+        script.provider_id = Some("codex".into());
+        let supervisor = Supervisor::new(vec![Arc::new(FakeAdapter::new(script))]);
+        event_replay::persist_supervised(home.path().to_owned(), &supervisor);
+        let started = launch(&supervisor, home.path(), Scope::Full, parse(json!({
+            "folder":home.path(), "provider":"codex", "permission_mode":"supervised", "prompt":"hello"
+        })).unwrap(), None).unwrap();
+        let id = started["thread_id"].as_str().unwrap().to_owned();
+        let key = ThreadKey(format!("codex/{id}"));
+
+        call(&supervisor, home.path(), Scope::Supervised, "thread_archive", json!({"thread_id":id}), || true, None).unwrap();
+        let store = hisyocode_core::threads::MetaStore::load(home.path()).unwrap();
+        assert!(matches!(store.threads[&key].placement, Placement::Archived { .. }));
+        call(&supervisor, home.path(), Scope::Supervised, "thread_unarchive", json!({"thread_id":id}), || true, None).unwrap();
+        let store = hisyocode_core::threads::MetaStore::load(home.path()).unwrap();
+        assert_eq!(store.threads[&key].placement, Placement::Active);
+        assert!(call(&supervisor, home.path(), Scope::Supervised, "thread_unarchive", json!({"thread_id":id}), || true, None).is_err());
+
+        let before = store.threads.len();
+        assert!(call(&supervisor, home.path(), Scope::Supervised, "thread_archive", json!({"thread_id":"h-missing"}), || true, None).is_err());
+        let after = hisyocode_core::threads::MetaStore::load(home.path()).unwrap();
+        assert_eq!(after.threads.len(), before);
+        supervisor.shutdown();
     }
 }
 

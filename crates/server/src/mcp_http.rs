@@ -880,7 +880,7 @@ mod tests {
         let response = client.rpc(&format!("{token}.anykey"), json!({
             "jsonrpc":"2.0", "id":1, "method":"tools/list"
         }));
-        assert_eq!(response.ok(200).json()["result"]["tools"].as_array().unwrap().len(), 15);
+        assert_eq!(response.ok(200).json()["result"]["tools"].as_array().unwrap().len(), 17);
     }
 
     #[test]
@@ -994,7 +994,7 @@ mod tests {
                 .as_array()
                 .unwrap()
                 .len(),
-            15
+            17
         );
         let wrong_resource = client.request(
             "POST",
@@ -1069,7 +1069,7 @@ mod tests {
             202
         );
         let listed = client.rpc(&token, list.clone()).ok(200).json();
-        assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 17);
+        assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 19);
         let authorization = format!("Bearer {token}");
         let mut headers = vec![
             ("Authorization", authorization.as_str()),
@@ -1121,7 +1121,7 @@ mod tests {
             .ok(200)
             .json();
         assert_eq!(tools["result"]["cacheScope"], "private");
-        assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 17);
+        assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 19);
         headers[1].1 = "1900-01-01";
         let denied = client
             .request(
