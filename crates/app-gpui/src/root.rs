@@ -12880,7 +12880,7 @@ impl Render for RootView {
                 }
             }))
             .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, window, cx| {
-                if this.drag_conversation_divider(event) || this.drag_sidebar(event) || this.drag_terminal(event, window) || this.drag_project_files(event, window) {
+                if this.drag_conversation_divider(event) || this.drag_sidebar(event) || this.drag_terminal(event, window) || this.drag_project_files(event, window) || this.drag_side_session(event, window) {
                     cx.notify();
                 }
             }))
@@ -12889,6 +12889,7 @@ impl Render for RootView {
                 this.finish_sidebar_drag();
                 this.finish_terminal_drag();
                 this.finish_project_files_drag();
+                this.finish_side_session_drag();
                 cx.notify();
             }))
             .on_mouse_up_out(gpui::MouseButton::Left, cx.listener(|this, _, _, _| this.finish_conversation_drag()))

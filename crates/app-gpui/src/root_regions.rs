@@ -136,12 +136,13 @@ impl RootView {
         let available = f32::from(window.viewport_size().width.max(crate::theme::WIDE_W));
         let sidebar = self.sidebar_width(available);
         let chat = available - sidebar;
-        let side_min = side_session::SIDE_W * 0.8;
+        let side_min = side_session::SIDE_MIN_W;
+        let preferred_side = self.fill.prefs.side.width.map_or(side_session::SIDE_W, |width| width as f32);
         let split = self.conversation_split_shown();
         let side = if self.side_session_shown()
             && (!split || chat - side_min >= f32::from(crate::theme::SIDE_FLOW_MIN_W))
         {
-            side_session::SIDE_W.min((chat - f32::from(crate::theme::SIDE_FLOW_MIN_W)).max(side_min)).min(chat * 0.9)
+            preferred_side.min((chat - f32::from(crate::theme::SIDE_FLOW_MIN_W)).max(side_min)).min(chat * 0.9)
         } else {
             0.
         };

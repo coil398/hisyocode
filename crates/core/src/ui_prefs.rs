@@ -29,6 +29,9 @@ pub struct NewThreadChoice {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SideChoice {
+    /// サイドセッション列の幅。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<crate::agent::ProviderId>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -989,6 +992,7 @@ mod tests {
     fn side_choice_is_saved_and_loaded() {
         let home = tmp();
         let mut prefs = UiPrefs::default();
+        prefs.side.width = Some(440);
         prefs.side.provider = Some(crate::agent::ProviderId("claude".into()));
         prefs.side.providers.insert("claude".into(), SideProviderChoice {
             model: Some("opus".into()),

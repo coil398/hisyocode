@@ -12,6 +12,8 @@ use super::*;
 
 /// 会話の右に並べる列の幅。
 pub(super) const SIDE_W: f32 = 360.;
+/// サイドセッション列の最小幅。
+pub(super) const SIDE_MIN_W: f32 = SIDE_W * 0.8;
 /// 一度に添える会話の上限。新しい発言から数える。
 const WATCH_BUDGET: usize = 24 * 1024;
 const CONTEXT_OPEN: &str = "<hisyocode-session-context";
@@ -60,6 +62,7 @@ pub(crate) struct SideSession {
     shared_diff: Option<(Option<ThreadKey>, u64)>,
     pending_diff: Option<(String, String)>,
     discarded: Arc<AtomicBool>,
+    drag: Option<(gpui::Pixels, f32)>,
 }
 
 impl SideSession {
@@ -469,6 +472,35 @@ impl RootView {
         }
     }
 
+    pub(super) fn begin_side_session_drag(&mut self, position: gpui::Pixels, width: f32) {
+        self.side.drag = Some((position, width));
+    }
+
+    pub(super) fn drag_side_session(&mut self, event: &gpui::MouseMoveEvent, window: &gpui::Window) -> bool {
+        let Some((start, width)) = self.side.drag else {
+            return false;
+        };
+        if !event.dragging() {
+            self.finish_side_session_drag();
+            return false;
+        }
+        let viewport = f32::from(window.viewport_size().width.max(crate::theme::WIDE_W));
+        let chat = viewport - self.sidebar_width(viewport);
+        let max_width = (chat - f32::from(crate::theme::SIDE_FLOW_MIN_W)).max(SIDE_MIN_W);
+        let next = width + f32::from(start - event.position.x);
+        self.fill.prefs.side.width = Some(next.clamp(SIDE_MIN_W, max_width).round() as u32);
+        true
+    }
+
+    pub(super) fn finish_side_session_drag(&mut self) {
+        let Some((_, start_width)) = self.side.drag.take() else {
+            return;
+        };
+        if self.fill.prefs.side.width != Some(start_width.round() as u32) {
+            self.save_side_prefs();
+        }
+    }
+
     fn update_side_choice(&mut self, update: impl FnOnce(&mut hisyocode_core::ui_prefs::SideProviderChoice)) {
         let Some(provider) = self.side.provider.as_ref() else { return; };
         update(self.fill.prefs.side.providers.entry(provider.as_str().to_owned()).or_default());
@@ -857,10 +889,28 @@ impl RootView {
             .relative().w(px(width)).h_full().min_h_0().flex_shrink_0().flex().flex_col()
             .bg(rgb(theme.bg[0])).text_color(rgb(theme.fg[0])).occlude()
             .child(div().absolute().left_0().top_0().bottom_0().w(px(1.)).bg(rgb(theme.line)))
+            .child(
+                div()
+                    .id("side-session-resize")
+                    .debug_selector(|| "side-session-resize".into())
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left_0()
+                    .w(crate::theme::SP_1)
+                    .cursor(gpui::CursorStyle::ResizeLeftRight)
+                    .hover(|edge| edge.bg(rgb(theme.line_strong)))
+                    .on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(move |root, event: &gpui::MouseDownEvent, _, _| {
+                            root.begin_side_session_drag(event.position.x, width)
+                        }),
+                    ),
+            )
             .child(header)
             .child(div().id("side-session-body").flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.side.scroll)
                 .px(crate::theme::SP_3).py(crate::theme::SP_2)
-                .child(self.render_side_transcript(theme, cx)))
+                .child(self.render_side_transcript(width, theme, cx)))
             .child(input)
     }
 
@@ -1030,7 +1080,7 @@ impl RootView {
         )
     }
 
-    fn render_side_transcript(&self, theme: Theme, cx: &mut Context<Self>) -> gpui::Div {
+    fn render_side_transcript(&self, width: f32, theme: Theme, cx: &mut Context<Self>) -> gpui::Div {
         let column = div().flex().flex_col().gap(crate::theme::SP_2).text_size(crate::theme::TEXT_SM);
         let note = |text: String| div().text_size(crate::theme::TEXT_XS).text_color(rgb(theme.fg[1])).child(text);
         let Some(session) = &self.side.session else {
@@ -1052,7 +1102,7 @@ impl RootView {
                             column = column.child(div().flex().justify_end().child(note(label.into())));
                         }
                         column = column.child(div().flex().justify_end().child(
-                            div().max_w(px(SIDE_W * 0.8)).px(crate::theme::SP_2_5).py(crate::theme::SP_1_5)
+                            div().max_w(px(width * 0.8)).px(crate::theme::SP_2_5).py(crate::theme::SP_1_5)
                                 .rounded(crate::theme::R_MD).bg(rgb(theme.bg[2])).child(text.to_owned())));
                     }
                     TurnItem::AssistantMessage { text } => {
@@ -1573,5 +1623,27 @@ mod tests {
         assert!(widths.conversation >= 300., "{}", widths.conversation);
         let panel = cx.debug_bounds("side-session-panel").expect("panel drawn");
         assert!(panel.right() <= px(900.), "{panel:?}");
+    }
+
+    #[gpui::test]
+    fn side_session_column_resizes_and_saves_its_width(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| fake_root());
+        cx.simulate_resize(gpui::size(px(1600.), px(900.)));
+        view.update(cx, |root, cx| {
+            root.toggle_side_session();
+            cx.notify();
+        });
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        let start = cx.debug_bounds("side-session-resize").expect("resize handle drawn").center();
+        let end = gpui::point(start.x - px(80.), start.y);
+        cx.simulate_event(gpui::MouseDownEvent { position: start, click_count: 1, ..Default::default() });
+        cx.simulate_event(gpui::MouseMoveEvent {
+            position: end, pressed_button: Some(gpui::MouseButton::Left), ..Default::default()
+        });
+        cx.simulate_event(gpui::MouseUpEvent { position: end, click_count: 1, ..Default::default() });
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        let widths = cx.update(|window, cx| view.read(cx).window_widths(window));
+        assert_eq!(widths.side, 440.);
+        view.read_with(cx, |root, _| assert_eq!(root.fill.prefs.side.width, Some(440)));
     }
 }
