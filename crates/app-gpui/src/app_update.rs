@@ -231,8 +231,9 @@ impl RootView {
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement> {
         self.app_update.available.as_ref()?;
+        let label = self.label("アップデート");
         Some(crate::ui::compact_button(
-            "sidebar-update", "更新がある", crate::ui::ButtonVariant::Ghost,
+            "sidebar-update", label, crate::ui::ButtonVariant::Ghost,
             false, true, theme,
         )
             .rounded(crate::theme::R_FULL)

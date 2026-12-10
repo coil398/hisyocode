@@ -181,6 +181,15 @@ impl QueueSendAction {
         }
     }
 
+    pub(crate) fn description(self) -> &'static str {
+        match self {
+            Self::Send => "この文をすぐ送ります",
+            Self::Wait => "送れるようになったら、ほかのキューより先にこの文を送ります",
+            Self::Steer => "作業を止めずに、進行中のターンへこの文を足します",
+            Self::Interrupt => "進行中の作業を止めてから、この文を送ります",
+        }
+    }
+
     fn acts_on_running_turn(self) -> bool {
         matches!(self, Self::Steer | Self::Interrupt)
     }

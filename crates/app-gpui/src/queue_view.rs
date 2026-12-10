@@ -292,7 +292,7 @@ impl RootView {
         })
         .when_some(action.err(), |button, error| button.tooltip(theme::tooltip(hisyocode_core::i18n::format_error(self.fill.prefs.language, error))))
         .when_some(action.ok(), |button, action| {
-            button.on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+            button.tooltip(theme::tooltip(self.label(action.description()))).on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
                 if root.queue_key().as_ref() != Some(&key)
                     || !root.queue_items().iter().any(|item| item.id == id.as_ref())
                 {
@@ -309,9 +309,10 @@ impl RootView {
     fn queue_interrupt_send_button(&self, item: &QueueItem, theme: Theme, cx: &mut Context<Self>) -> Stateful<Div> {
         let id: Arc<str> = item.id.as_str().into();
         let key = item.thread.clone();
-        ui::compact_button(SharedString::from(format!("queue-interrupt-send-{id}")), "中断して送る",
+        ui::compact_button(SharedString::from(format!("queue-interrupt-send-{id}")), self.label(QueueSendAction::Interrupt.label()),
             ui::ButtonVariant::Ghost, false, true, theme)
             .debug_selector({ let id = id.clone(); move || format!("queue.interruptAndSend-{id}") })
+            .tooltip(theme::tooltip(self.label(QueueSendAction::Interrupt.description())))
             .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
                 if root.queue_key().as_ref() != Some(&key) || !root.queue_items().iter().any(|item| item.id == id.as_ref()) { return; }
                 root.queue_selected = Some(id.to_string());
