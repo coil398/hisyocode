@@ -21,8 +21,7 @@ impl RootView {
             return div().into_any_element();
         };
         let items = self.queue_items();
-        let sending = self.refresh.queue_sending_id();
-        if sending.is_none_or(|sending| !items.iter().any(|item| item.id == sending)) {
+        if !items.iter().any(|item| self.refresh.queue_item_sending(&item.id)) {
             self.clear_shimmer_label("queue-send");
         }
         let held = self.queue_is_held();
@@ -126,7 +125,7 @@ impl RootView {
     ) -> Stateful<Div> {
         let id = Arc::<str>::from(item.id.as_str());
         let row_key = key.clone();
-        let sending = self.refresh.queue_sending_id() == Some(id.as_ref());
+        let sending = self.refresh.queue_item_sending(&id);
         let editing = editing == Some(&id);
         let preview: Arc<str> = RootView::one_line(&item.text, 160).into();
         let region = TextRegion::Queue(key.clone(), id.clone());

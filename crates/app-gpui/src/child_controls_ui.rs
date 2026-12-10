@@ -924,7 +924,7 @@ impl RootView {
     }
 
     fn child_queue_sending(&self, item: &super::QueueItem) -> bool {
-        self.refresh.queue_sending_id() == Some(item.id.as_str())
+        self.refresh.queue_item_sending(&item.id)
             || self.child_controls.remote_queue_send.as_ref().is_some_and(|send| send.item.id == item.id)
             || self.child_queue_resume_pending(&item.thread)
     }

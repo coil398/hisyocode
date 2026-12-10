@@ -4643,7 +4643,7 @@ impl RootView {
         let items = self.queue_items();
         let item = self.queue_selected.as_ref().and_then(|id| items.iter().find(|item| &item.id == id))
             .or_else(|| items.first()).ok_or("キューに項目がありません")?;
-        if self.refresh.queue_sending_id() == Some(item.id.as_str()) {
+        if self.refresh.queue_item_sending(&item.id) {
             return Err("送信中");
         }
         Ok(item)
@@ -4951,7 +4951,10 @@ impl RootView {
     }
 
     fn flush_queue(&mut self) {
-        if self.remote_selected.is_some() || self.refresh.queue_sending.is_some() || self.is_selected_busy() {
+        if self.remote_selected.is_some()
+            || self.queue_key().is_some_and(|key| self.refresh.queue_sending.contains_key(&key))
+            || self.is_selected_busy()
+        {
             return;
         }
         let Some(key) = self.queue_key() else {

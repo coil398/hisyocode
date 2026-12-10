@@ -114,15 +114,19 @@ pub fn save_for_turn_repos_in(
     let results = std::thread::scope(|scope| {
         let handles: Vec<_> = targets.iter().map(|(root, private)| {
             scope.spawn(move || {
+                let started = Instant::now();
                 let git_ref = repo_ref_name(session, index, *private);
-                save_turn_ref_for_turn(root, git_ref, format!("hisyocode checkpoint {index}"))
+                let result = save_turn_ref_for_turn(root, git_ref, format!("hisyocode checkpoint {index}"));
+                (result, started.elapsed().as_millis())
             })
         }).collect();
         handles.into_iter().map(|handle| handle.join().unwrap()).collect::<Vec<_>>()
     });
     let mut saved = Vec::new();
     let mut reused = 0;
-    for ((root, _), result) in targets.iter().zip(results) {
+    let slowest = targets.iter().zip(&results).max_by_key(|(_, (_, ms))| *ms)
+        .map(|((root, _), (_, ms))| (root.display().to_string(), *ms));
+    for ((root, _), (result, _)) in targets.iter().zip(results) {
         match result {
             Ok((_, was_reused)) => {
                 saved.push(root.clone());
@@ -137,6 +141,8 @@ pub fn save_for_turn_repos_in(
         ("thread", &session.0), ("turn", &index.to_string()), ("candidates", &repos.len().to_string()),
         ("targets", &targets.len().to_string()), ("saved", &saved.len().to_string()),
         ("reused", &reused.to_string()),
+        ("slowest", &slowest.as_ref().map_or(String::new(), |(root, _)| root.clone())),
+        ("slowest_ms", &slowest.as_ref().map_or(0, |(_, ms)| *ms).to_string()),
         ("ms", &started.elapsed().as_millis().to_string()),
     ]);
 }
@@ -337,7 +343,7 @@ fn save_turn_ref_for_turn(repo: &Path, git_ref: String, message: String) -> Resu
         Some((started, cached_head, tree)) if *started >= arrived && *cached_head == head => (tree.clone(), true),
         _ => {
             let started = Instant::now();
-            let tree = worktree_tree(repo, head.as_deref(), false)?;
+            let tree = turn_worktree_tree(repo, head.as_deref())?;
             *scan = Some((started, head.clone(), tree.clone()));
             (tree, false)
         }
@@ -459,17 +465,29 @@ pub(crate) fn index_tree(repo: &Path) -> Result<String, String> {
 
 pub(crate) fn worktree_tree(repo: &Path, head: Option<&str>, archive: bool) -> Result<String, String> {
     let index = TempIndex::create(repo)?;
+    prepare_worktree_index(repo, head, &index.path)?;
+    git_index(repo, &index.path, &["add", "-A"])?;
+    if archive {
+        let entries = git_index(repo, &index.path, &["ls-files", "--stage"])?;
+        if entries.lines().any(|entry| entry.starts_with("160000 ")) {
+            return Err("サブモジュールや入れ子の Git リポジトリを含む worktree は保管できません".into());
+        }
+    }
+    git_index(repo, &index.path, &["write-tree"])
+}
+
+fn prepare_worktree_index(repo: &Path, head: Option<&str>, index: &Path) -> Result<(), String> {
     let real_index = git(repo, &["rev-parse", "--path-format=absolute", "--git-path", "index"])?;
     let real_index = git_filesystem_path(repo, &real_index);
     let copied_index = real_index.is_file();
     if copied_index {
         let modified = std::fs::metadata(&real_index).map_err(|error| error.to_string())?.modified().map_err(|error| error.to_string())?;
-        std::fs::copy(&real_index, &index.path).map_err(|error| error.to_string())?;
-        std::fs::File::options().write(true).open(&index.path).map_err(|error| error.to_string())?
+        std::fs::copy(&real_index, index).map_err(|error| error.to_string())?;
+        std::fs::File::options().write(true).open(index).map_err(|error| error.to_string())?
             .set_modified(modified).map_err(|error| error.to_string())?;
         if let Some(head) = head {
             let args = ["diff-index", "--cached", "--diff-filter=D", "--no-renames", "--name-only", "-z", head];
-            let deleted = git_output(&args, git_command(repo, &args, Some(&index.path))?.output())?;
+            let deleted = git_output(&args, git_command(repo, &args, Some(index))?.output())?;
             if !deleted.is_empty() {
                 let paths = deleted.split(|byte| *byte == 0).filter(|path| !path.is_empty())
                     .map(|path| String::from_utf8(path.to_vec()).map_err(|error| format!("Git パスを UTF-8 として読めません: {error}")))
@@ -481,7 +499,7 @@ pub(crate) fn worktree_tree(repo: &Path, head: Option<&str>, archive: bool) -> R
                     use std::io::Write;
                     use std::process::Stdio;
                     let args = ["update-index", "-z", "--index-info"];
-                    let mut child = git_command(repo, &args, Some(&index.path))?
+                    let mut child = git_command(repo, &args, Some(index))?
                         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
                         .spawn().map_err(|err| err.to_string())?;
                     let written = child.stdin.take().unwrap().write_all(&entries);
@@ -491,16 +509,160 @@ pub(crate) fn worktree_tree(repo: &Path, head: Option<&str>, archive: bool) -> R
             }
         }
     } else if let Some(head) = head {
-        git_index(repo, &index.path, &["read-tree", head])?;
+        git_index(repo, index, &["read-tree", head])?;
     }
-    git_index(repo, &index.path, &["add", "-A"])?;
-    if archive {
-        let entries = git_index(repo, &index.path, &["ls-files", "--stage"])?;
-        if entries.lines().any(|entry| entry.starts_with("160000 ")) {
-            return Err("サブモジュールや入れ子の Git リポジトリを含む worktree は保管できません".into());
+    Ok(())
+}
+
+fn turn_worktree_tree(repo: &Path, head: Option<&str>) -> Result<String, String> {
+    let index = TempIndex::create(repo)?;
+    prepare_worktree_index(repo, head, &index.path)?;
+
+    let staged = git_index_bytes(repo, &index.path, &["ls-files", "-s", "-z"])?;
+    let gitlinks: Vec<Vec<u8>> = staged.split(|byte| *byte == 0).filter_map(|entry| {
+        entry.strip_prefix(b"160000 ").and_then(|rest| {
+            let tab = rest.iter().position(|byte| *byte == b'\t')?;
+            Some(rest[tab + 1..].to_vec())
+        })
+    }).collect();
+    let mut add_args = vec!["add".to_string(), "-u".to_string(), "--".to_string()];
+    for path in &gitlinks {
+        let path = String::from_utf8(path.clone()).map_err(|error| format!("Git パスを UTF-8 として読めません: {error}"))?;
+        add_args.push(format!(":(exclude,literal){path}"));
+    }
+    let add_args: Vec<_> = add_args.iter().map(String::as_str).collect();
+    git_index(repo, &index.path, &add_args)?;
+
+    let mut gitlink_updates = Vec::new();
+    let mut missing_gitlinks = Vec::new();
+    for path in &gitlinks {
+        let relative = PathBuf::from(String::from_utf8(path.clone()).map_err(|error| format!("Git パスを UTF-8 として読めません: {error}"))?);
+        let full = repo.join(&relative);
+        if !full.exists() {
+            missing_gitlinks.extend_from_slice(path);
+            missing_gitlinks.push(0);
+            continue;
+        }
+        if let Some(sha) = nested_repository_head(&full) {
+            gitlink_updates.extend_from_slice(b"160000 ");
+            gitlink_updates.extend_from_slice(sha.as_bytes());
+            gitlink_updates.push(b'\t');
+            gitlink_updates.extend_from_slice(path);
+            gitlink_updates.push(0);
         }
     }
+    if !missing_gitlinks.is_empty() {
+        git_index_input(repo, &index.path, &["update-index", "-z", "--force-remove", "--stdin"], &missing_gitlinks)?;
+    }
+    if !gitlink_updates.is_empty() {
+        git_index_input(repo, &index.path, &["update-index", "-z", "--index-info"], &gitlink_updates)?;
+    }
+
+    let others = git_index_bytes(repo, &index.path, &["ls-files", "-z", "--others", "--exclude-standard"])?;
+    let mut untracked = Vec::new();
+    let mut nested_dirs = Vec::new();
+    for path in others.split(|byte| *byte == 0).filter(|path| !path.is_empty()) {
+        if let Some(dir) = path.strip_suffix(b"/") {
+            nested_dirs.push(dir.to_vec());
+        } else {
+            untracked.push(path.to_vec());
+        }
+    }
+
+    let qraw = git(repo, &["rev-parse", "--path-format=absolute", "--git-path", "hisyocode-untracked-index"])?;
+    let q = git_filesystem_path(repo, &qraw);
+    let mut carry = CarryIndex::create(&q)?;
+    if q.exists() {
+        // CarryIndex starts at a unique temporary path. Copy the persistent index only when it exists.
+        std::fs::copy(&q, &carry.path).map_err(|error| error.to_string())?;
+    }
+    let listed = if carry.path.exists() {
+        git_index_bytes(repo, &carry.path, &["ls-files", "-z"])?
+    } else {
+        Vec::new()
+    };
+    let live: HashSet<&[u8]> = untracked.iter().map(Vec::as_slice).collect();
+    let stale: Vec<_> = listed.split(|byte| *byte == 0).filter(|path| !path.is_empty() && !live.contains(path)).collect();
+    if !stale.is_empty() {
+        let mut input = Vec::new();
+        for path in stale { input.extend_from_slice(path); input.push(0); }
+        git_index_input(repo, &carry.path, &["update-index", "-z", "--force-remove", "--stdin"], &input)?;
+    }
+    if !untracked.is_empty() {
+        let mut input = Vec::new();
+        for path in &untracked { input.extend_from_slice(path); input.push(0); }
+        git_index_input(repo, &carry.path, &["update-index", "--add", "-z", "--stdin"], &input)?;
+    }
+    let carried = if carry.path.exists() { git_index_bytes(repo, &carry.path, &["ls-files", "-s", "-z"])? } else { Vec::new() };
+    if !carried.is_empty() {
+        git_index_input(repo, &index.path, &["update-index", "-z", "--index-info"], &carried)?;
+    }
+    for path in nested_dirs {
+        let relative = PathBuf::from(String::from_utf8(path.clone()).map_err(|error| format!("Git パスを UTF-8 として読めません: {error}"))?);
+        if let Some(sha) = nested_repository_head(&repo.join(relative)) {
+            gitlink_updates.extend_from_slice(b"160000 ");
+            gitlink_updates.extend_from_slice(sha.as_bytes());
+            gitlink_updates.push(b'\t');
+            gitlink_updates.extend_from_slice(&path);
+            gitlink_updates.push(0);
+        }
+    }
+    if !gitlink_updates.is_empty() {
+        git_index_input(repo, &index.path, &["update-index", "-z", "--index-info"], &gitlink_updates)?;
+    }
     git_index(repo, &index.path, &["write-tree"])
+        .and_then(|tree| { carry.commit()?; Ok(tree) })
+}
+
+fn nested_repository_head(path: &Path) -> Option<String> {
+    let sha = git(path, &["rev-parse", "--verify", "--quiet", "HEAD"]).ok()?;
+    let top = git(path, &["rev-parse", "--show-toplevel"]).ok()?;
+    let top = std::fs::canonicalize(git_filesystem_path(path, &top)).ok()?;
+    let path = std::fs::canonicalize(path).ok()?;
+    (top == path).then_some(sha)
+}
+
+struct CarryIndex { path: PathBuf, destination: PathBuf }
+
+impl CarryIndex {
+    fn create(destination: &Path) -> Result<Self, String> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let mut name = destination.as_os_str().to_owned();
+        name.push(format!(".tmp-{}-{n}", std::process::id()));
+        Ok(Self { path: strip_verbatim(PathBuf::from(name)), destination: destination.to_path_buf() })
+    }
+
+    fn commit(&mut self) -> Result<(), String> {
+        if self.path.exists() {
+            std::fs::rename(&self.path, &self.destination).map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for CarryIndex {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+        let mut lock = self.path.clone().into_os_string();
+        lock.push(".lock");
+        let _ = std::fs::remove_file(lock);
+    }
+}
+
+fn git_index_bytes(repo: &Path, index: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+    git_output(args, git_command(repo, args, Some(index))?.output())
+}
+
+fn git_index_input(repo: &Path, index: &Path, args: &[&str], input: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut child = git_command(repo, args, Some(index))?
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
+        .spawn().map_err(|error| error.to_string())?;
+    let written = child.stdin.take().unwrap().write_all(input);
+    git_output(args, child.wait_with_output())?;
+    written.map_err(|error| error.to_string())
 }
 
 const WORKTREE_ARCHIVE_PREFIX: &str = "refs/hisyocode/worktree-archive/";
@@ -1651,6 +1813,92 @@ mod tests {
             ],
         );
         tmp
+    }
+
+    fn assert_turn_tree_matches_worktree(repo: &Path) -> String {
+        let head = head_commit(repo);
+        let turn = turn_worktree_tree(repo, head.as_deref()).unwrap();
+        let baseline = worktree_tree(repo, head.as_deref(), false).unwrap();
+        assert_eq!(turn, baseline);
+        turn
+    }
+
+    #[test]
+    fn turn_checkpoint_refreshes_and_removes_carried_untracked_files() {
+        let repo = repo_on_main("turn-untracked-refresh");
+        fs::write(repo.path().join("changing.txt"), "first\n").unwrap();
+        fs::write(repo.path().join("removed.txt"), "remove\n").unwrap();
+        assert_turn_tree_matches_worktree(repo.path());
+
+        fs::write(repo.path().join("changing.txt"), "second content\n").unwrap();
+        fs::remove_file(repo.path().join("removed.txt")).unwrap();
+        fs::write(repo.path().join("added.txt"), "new\n").unwrap();
+        let tree = assert_turn_tree_matches_worktree(repo.path());
+
+        assert_eq!(sh(repo.path(), &["show", &format!("{tree}:changing.txt")]), "second content");
+        assert_eq!(sh(repo.path(), &["show", &format!("{tree}:added.txt")]), "new");
+        assert!(git(repo.path(), &["cat-file", "-e", &format!("{tree}:removed.txt")]).is_err());
+    }
+
+    #[test]
+    fn turn_checkpoint_drops_carried_file_after_it_becomes_ignored() {
+        let repo = repo_on_main("turn-untracked-becomes-ignored");
+        fs::write(repo.path().join("later-ignored.txt"), "private\n").unwrap();
+        assert_turn_tree_matches_worktree(repo.path());
+
+        fs::write(repo.path().join(".gitignore"), "later-ignored.txt\n").unwrap();
+        let tree = assert_turn_tree_matches_worktree(repo.path());
+
+        assert!(git(repo.path(), &["cat-file", "-e", &format!("{tree}:later-ignored.txt")]).is_err());
+        assert_eq!(sh(repo.path(), &["show", &format!("{tree}:.gitignore")]), "later-ignored.txt");
+    }
+
+    #[test]
+    fn turn_checkpoint_keeps_force_added_ignored_file() {
+        let repo = repo_on_main("turn-force-added-ignored");
+        fs::write(repo.path().join(".gitignore"), "secret.txt\n").unwrap();
+        fs::write(repo.path().join("secret.txt"), "tracked despite ignore\n").unwrap();
+        sh(repo.path(), &["add", ".gitignore"]);
+        sh(repo.path(), &["add", "-f", "secret.txt"]);
+
+        let tree = assert_turn_tree_matches_worktree(repo.path());
+
+        assert_eq!(sh(repo.path(), &["show", &format!("{tree}:secret.txt")]), "tracked despite ignore");
+    }
+
+    #[test]
+    fn turn_checkpoint_updates_submodule_gitlink_to_head_ignoring_dirty_child() {
+        let parent = repo_on_main("turn-submodule-parent");
+        let child = repo_on_main("turn-submodule-child");
+        sh(parent.path(), &["-c", "protocol.file.allow=always", "submodule", "add", &child.path().to_string_lossy(), "child"]);
+        sh(parent.path(), &["-c", "user.name=hisyocode", "-c", "user.email=hisyocode@localhost", "commit", "-m", "add submodule"]);
+        let submodule = parent.path().join("child");
+        fs::write(submodule.join("a.txt"), "advanced\n").unwrap();
+        sh(&submodule, &["add", "a.txt"]);
+        sh(&submodule, &["-c", "user.name=hisyocode", "-c", "user.email=hisyocode@localhost", "commit", "-m", "advance child"]);
+        let new_head = sh(&submodule, &["rev-parse", "HEAD"]);
+        fs::write(submodule.join("a.txt"), "dirty after commit\n").unwrap();
+
+        let tree = assert_turn_tree_matches_worktree(parent.path());
+
+        assert_eq!(sh(parent.path(), &["ls-tree", &tree, "child"]), format!("160000 commit {new_head}\tchild"));
+    }
+
+    #[test]
+    fn turn_checkpoint_records_untracked_nested_repository_as_gitlink() {
+        let repo = repo_on_main("turn-nested-repo-parent");
+        let nested = repo.path().join("nested");
+        fs::create_dir_all(&nested).unwrap();
+        sh(&nested, &["init", "-b", "main"]);
+        sh(&nested, &["config", "core.autocrlf", "false"]);
+        fs::write(nested.join("file.txt"), "nested\n").unwrap();
+        sh(&nested, &["add", "file.txt"]);
+        sh(&nested, &["-c", "user.name=hisyocode", "-c", "user.email=hisyocode@localhost", "commit", "-m", "nested"]);
+        let nested_head = sh(&nested, &["rev-parse", "HEAD"]);
+
+        let tree = assert_turn_tree_matches_worktree(repo.path());
+
+        assert_eq!(sh(repo.path(), &["ls-tree", &tree, "nested"]), format!("160000 commit {nested_head}\tnested"));
     }
 
     fn assert_same_worktree(ctx: &GitContext, root: &Path) {

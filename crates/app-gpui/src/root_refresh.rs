@@ -105,7 +105,7 @@ pub(super) struct RefreshState {
     schedule_loading: bool,
     schedule_running: Vec<ScheduleJob>,
     git_busy: bool,
-    pub(super) queue_sending: Option<PendingQueueSend>,
+    pub(super) queue_sending: BTreeMap<ThreadKey, PendingQueueSend>,
     queue_flush_skips: BTreeMap<ThreadKey, (String, &'static str)>,
 }
 
@@ -197,8 +197,8 @@ enum QueueTarget {
 }
 
 impl RefreshState {
-    pub(super) fn queue_sending_id(&self) -> Option<&str> {
-        self.queue_sending.as_ref().map(|send| send.item.id.as_str())
+    pub(super) fn queue_item_sending(&self, id: &str) -> bool {
+        self.queue_sending.values().any(|send| send.item.id == id)
     }
 }
 
@@ -2442,7 +2442,7 @@ impl RootView {
 
     pub(super) fn thread_send_pending(&self, key: &ThreadKey) -> bool {
         self.sending_threads.contains_key(key)
-            || self.refresh.queue_sending.as_ref().is_some_and(|send| &send.item.thread == key)
+            || self.refresh.queue_sending.contains_key(key)
     }
 
     pub(super) fn poll_thread_send(&mut self, key: &ThreadKey) -> Option<bool> {
@@ -2453,10 +2453,9 @@ impl RootView {
             self.finish_composer_send(key.clone(), send, result);
             return Some(accepted);
         }
-        let send = self.refresh.queue_sending.as_ref().filter(|send| &send.item.thread == key)?;
-        let result = send.job.poll()?;
+        let result = self.refresh.queue_sending.get(key)?.job.poll()?;
         let succeeded = result.is_ok();
-        let send = self.refresh.queue_sending.take().unwrap();
+        let send = self.refresh.queue_sending.remove(key).unwrap();
         if !matches!(result, Ok(QueueDelivery::Sent(_) | QueueDelivery::Steered)) {
             self.remove_pending_prompt(key, send.pending);
         }
@@ -2468,7 +2467,7 @@ impl RootView {
     pub(super) fn poll_agent_jobs(&mut self) -> bool {
         self.recent_sent_prompts.retain(|_, sent| sent.at.elapsed() < super::DUPLICATE_QUEUE_WINDOW);
         let mut keys = self.sending_threads.keys().cloned().collect::<Vec<_>>();
-        keys.extend(self.refresh.queue_sending.iter().map(|send| send.item.thread.clone()));
+        keys.extend(self.refresh.queue_sending.keys().cloned());
         let mut changed = false;
         for key in keys {
             changed |= self.poll_thread_send(&key).is_some();
@@ -2597,17 +2596,20 @@ impl RootView {
             self.queue.threads.get(key).and_then(|queue| queue.items.first())
                 .is_some_and(|item| &item.id == id)
         });
-        if self.refresh.queue_sending.is_some() || self.queue.threads.is_empty() {
+        if self.queue.threads.is_empty() {
             return;
         }
         let selected = self.queue_key();
         let mut keys = selected.iter().cloned().collect::<Vec<_>>();
         keys.extend(self.queue.threads.keys().filter(|key| Some(*key) != selected.as_ref()).cloned());
+        let mut notify = false;
         for key in keys {
             if !matches!(self.try_start_queue_send(&key), Ok(false)) {
-                cx.notify();
-                return;
+                notify = true;
             }
+        }
+        if notify {
+            cx.notify();
         }
     }
 
@@ -2689,7 +2691,7 @@ impl RootView {
     }
 
     pub(super) fn try_start_queue_send(&mut self, key: &ThreadKey) -> Result<bool, String> {
-        if self.refresh.queue_sending.is_some() {
+        if self.refresh.queue_sending.contains_key(key) {
             return Ok(false);
         }
         let Some(item) = self.next_queued_prompt(key, ThreadState::Idle) else {
@@ -2796,7 +2798,7 @@ impl RootView {
         };
         match job {
             Ok(job) => {
-                self.refresh.queue_sending = Some(PendingQueueSend { item, job, pending });
+                self.refresh.queue_sending.insert(key.clone(), PendingQueueSend { item, job, pending });
                 Ok(true)
             }
             Err(error) => {
@@ -2815,7 +2817,7 @@ pub(super) fn wait_agent_jobs(root: &mut RootView) {
 
     let deadline = Instant::now() + Duration::from_secs(3);
     while !root.sending_threads.is_empty() || !root.refresh.reconnecting.is_empty()
-        || root.refresh.queue_sending.is_some()
+        || !root.refresh.queue_sending.is_empty()
     {
         root.poll_agent_jobs();
         assert!(Instant::now() < deadline, "agent job did not finish");
@@ -3066,14 +3068,14 @@ mod queue_tests {
         view.update(cx, |root, cx| {
             root.flush_queue_background(cx);
             assert_eq!(root.refresh.queue_flush_skips.get(&key), Some(&(item.id.clone(), "usage_limit")));
-            assert!(root.refresh.queue_sending.is_none());
+            assert!(root.refresh.queue_sending.is_empty());
 
             assert!(root.cancel_auto_resume(&key, 200));
             root.flush_queue_background(cx);
-            assert!(root.refresh.queue_sending.is_none());
+            assert!(root.refresh.queue_sending.is_empty());
 
             root.dispatch("queue.sendNow").unwrap();
-            assert_eq!(root.refresh.queue_sending_id(), Some(item.id.as_str()));
+            assert!(root.refresh.queue_item_sending(&item.id));
             wait_agent_jobs(root);
             assert!(root.queue.list(&key).is_empty());
         });
@@ -3082,6 +3084,59 @@ mod queue_tests {
 
     fn queued_root(status: TurnStatus) -> (RootView, ThreadKey, mpsc::Receiver<AgentEvent>) {
         queued_root_with(status, false)
+    }
+
+    #[gpui::test]
+    fn background_queue_sends_start_for_multiple_threads(cx: &mut gpui::TestAppContext) {
+        let mut first = super::super::test_session("h-queue-first", "first", TurnStatus::Completed);
+        first.agent = AgentKind::Other("agy".into());
+        let mut second = super::super::test_session(THREAD, "second", TurnStatus::Completed);
+        second.agent = AgentKind::Other("agy".into());
+        let first_key = ThreadKey::of(&first);
+        let second_key = ThreadKey::of(&second);
+
+        let mut script = FakeScript::new("native-agy");
+        script.provider_id = Some("agy".into());
+        script.rules.push(FakeRule {
+            text: MESSAGE.into(),
+            events: vec![AgentEvent::TurnCompleted {
+                turn_id: "queued-second".into(),
+                outcome: TurnOutcome::Completed,
+            }],
+        });
+        let mut root = RootView::with_sessions(vec![first, second]);
+        root.live = LivePanel::fake(script);
+        root.list.select(1);
+        root.desktop_services = true;
+        resume(&root);
+
+        let first_item = root.queue.enqueue(first_key.clone(), "first queued", 1).unwrap();
+        root.queue.enqueue(second_key.clone(), MESSAGE, 1).unwrap();
+        let (release, blocked) = mpsc::channel();
+        root.refresh.queue_sending.insert(first_key.clone(), PendingQueueSend {
+            item: first_item,
+            job: ThreadJob::spawn("queue.first.blocked", move || {
+                blocked.recv().unwrap();
+                Ok(QueueDelivery::Sent(None))
+            }).unwrap(),
+            pending: None,
+        });
+
+        let view = cx.new(|_| root);
+        view.update(cx, |root, cx| {
+            root.flush_queue_background(cx);
+            assert!(root.refresh.queue_sending.contains_key(&first_key));
+            assert!(root.refresh.queue_sending.contains_key(&second_key));
+            assert!(root.thread_send_pending(&first_key));
+            assert!(root.thread_send_pending(&second_key));
+        });
+
+        release.send(()).unwrap();
+        view.update(cx, |root, _| {
+            wait_agent_jobs(root);
+            assert!(root.queue.list(&first_key).is_empty());
+            assert!(root.queue.list(&second_key).is_empty());
+        });
     }
 
     fn queued_root_with(status: TurnStatus, mid_turn_prompt: bool) -> (RootView, ThreadKey, mpsc::Receiver<AgentEvent>) {
@@ -3200,7 +3255,7 @@ mod queue_tests {
             root.flush_queue_background(cx);
             assert!(root.selected_key().is_none());
             assert!(root.queue.auto_resume.is_empty());
-            assert!(root.refresh.queue_sending.is_some());
+            assert!(root.refresh.queue_sending.contains_key(&key));
             wait_agent_jobs(root);
             assert!(root.queue.list(&key).is_empty());
             root.state_writer.take();
@@ -3319,7 +3374,7 @@ mod queue_tests {
         assert!(cx.debug_bounds("transcript-latest").is_some());
         view.update(cx, |root, cx| {
             root.dispatch("queue.sendNow").unwrap();
-            assert_eq!(root.refresh.queue_sending_id(), Some(item.id.as_str()));
+            assert!(root.refresh.queue_item_sending(&item.id));
             cx.notify();
         });
         draw(cx);
@@ -3403,7 +3458,7 @@ mod queue_tests {
         view.update(cx, |root, cx| {
             root.flush_queue_background(cx);
             assert_eq!(root.queue.list(&key).len(), 1);
-            assert!(root.refresh.queue_sending.is_none());
+            assert!(root.refresh.queue_sending.is_empty());
         });
         supervisor.approve(&thread, "finish", ApprovalDecision::Accept).unwrap();
         expect_event(&events, |event| matches!(event,
@@ -3522,7 +3577,7 @@ mod queue_tests {
         let item = root.queue.enqueue(key.clone(), MESSAGE, 1).unwrap();
         root.queue_selected = Some(item.id);
         root.dispatch("queue.sendNow").unwrap();
-        assert!(root.refresh.queue_sending.is_some());
+        assert!(root.refresh.queue_sending.contains_key(&key));
         expect_event(&events, |event| {
             assert!(!matches!(event, AgentEvent::TurnCompleted { outcome: TurnOutcome::Interrupted, .. }));
             matches!(event, AgentEvent::Item { kind: ItemKind::UserMessage, item_id, text, .. }
@@ -3629,7 +3684,7 @@ mod queue_tests {
         let view = cx.new(|_| root);
         view.update(cx, |root, cx| {
             root.flush_queue_background(cx);
-            assert!(root.refresh.queue_sending.is_some());
+            assert!(root.refresh.queue_sending.contains_key(&key));
             wait_agent_jobs(root);
             assert!(root.queue.list(&key).is_empty());
             assert!(!root.thread_send_pending(&key));
@@ -3679,7 +3734,7 @@ mod queue_tests {
             root.composer.set_draft(MESSAGE);
             root.dispatch("composer.send").unwrap();
             root.flush_queue_background(cx);
-            assert!(root.refresh.queue_sending.is_none());
+            assert!(root.refresh.queue_sending.is_empty());
             assert_eq!(root.queue.list(&key)[0].text, MESSAGE);
             assert_eq!(root.refresh.queue_flush_skips[&key].1, "reconnecting");
 
@@ -3827,7 +3882,7 @@ mod queue_tests {
         let (mut root, key, events) = queued_root(TurnStatus::Completed);
         resume(&root);
         let item = root.queue.enqueue(key.clone(), MESSAGE, 1).unwrap();
-        root.refresh.queue_sending = Some(PendingQueueSend {
+        root.refresh.queue_sending.insert(key.clone(), PendingQueueSend {
             item: item.clone(),
             job: ThreadJob::spawn("test-queue", || panic!("queue worker panicked")).unwrap(),
             pending: None,

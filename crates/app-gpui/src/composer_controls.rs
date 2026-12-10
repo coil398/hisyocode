@@ -4809,7 +4809,7 @@ mod tests {
             assert_eq!(root.queue.list(&key)[0].text, "続きの質問です");
             assert!(root.composer.draft.is_empty());
             root.flush_queue_background(cx);
-            assert!(root.refresh.queue_sending.is_none());
+            assert!(root.refresh.queue_sending.is_empty());
             root.local_jobs.pop().unwrap().1
         });
         let finish = start().unwrap();
@@ -4826,7 +4826,7 @@ mod tests {
             assert!(root.fresh_launches[&key].sent());
             root.live.refresh();
             root.flush_queue_background(cx);
-            assert!(root.refresh.queue_sending.is_some(), "{info:?}");
+            assert!(root.refresh.queue_sending.contains_key(&key), "{info:?}");
             cx.notify();
         });
         cx.run_until_parked();

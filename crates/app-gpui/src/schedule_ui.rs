@@ -2223,7 +2223,7 @@ mod tests {
         assert_eq!(disk.threads[&key].items[0], *queued);
         assert_ne!(root.queue_key().as_ref(), Some(&key));
         assert!(!root.try_start_queue_send(&key).unwrap());
-        assert_eq!(root.refresh.queue_sending_id(), None);
+        assert!(root.refresh.queue_sending.is_empty());
         assert_eq!(root.queue_skip_reason(&key), Some("history_busy"));
 
         let late = job.next_ms + schedule::GRACE_MS + 1;
