@@ -847,8 +847,8 @@ fn next_pin(threads: &BTreeMap<ThreadKey, ThreadMeta>, key: &ThreadKey) -> u32 {
     }
 }
 
-/// Seed the review mode selected at launch without replacing a saved desktop choice.
-pub(crate) fn remember_automatic_mode(
+/// Seed the permission selected at launch without replacing a saved desktop choice.
+pub(crate) fn remember_launch_permission(
     base: &Path,
     id: &crate::agent::ThreadId,
     provider: &str,

@@ -3713,6 +3713,63 @@ mod queue_tests {
     }
 
     #[gpui::test]
+    fn selecting_a_stopped_codex_thread_reconnects_with_its_saved_permission(cx: &mut gpui::TestAppContext) {
+        use hisyocode_core::session::PermissionMode;
+
+        let home = tempfile::tempdir().unwrap();
+        let mut script = FakeScript::new("native-codex");
+        script.provider_id = Some("codex".into());
+        let live = LivePanel::fake(script);
+        let supervisor = live.supervisor_handle().unwrap();
+        event_replay::persist_supervised(home.path().to_owned(), &supervisor);
+        let thread = supervisor.start(&ProviderId("codex".into()), StartParams {
+            cwd: home.path().to_owned(), location: Location::Native, additional_folders: Vec::new(),
+            model: None, initial_prompt: Some("start".into()), resume_native_id: None,
+            fork_from_native_id: None, permission_mode: PermissionMode::FullAccess,
+            side_session: false, effort: None, account_profile: None, service_tier: None,
+        }).unwrap();
+        supervisor.forget(&thread).unwrap();
+
+        // An external connector can reopen the thread in manual mode.
+        let saved = event_replay::replay(home.path(), &thread.0).unwrap();
+        let (params, seq) = event_replay::owned_start_params(
+            home.path(), &thread, &saved, PermissionMode::Supervised, &Default::default(), true,
+        ).unwrap();
+        supervisor.resume_owned(&ProviderId("codex".into()), params, thread.clone(), seq).unwrap();
+        let (events, stopped) = mpsc::channel();
+        let target = thread.clone();
+        let subscription = supervisor.subscribe(Arc::new(move |event| {
+            if event.thread_id == target {
+                let _ = events.send(event.event.clone());
+            }
+        }));
+        let hibernated = supervisor.hibernate_idle(u64::MAX, 1, &[]);
+        assert_eq!(hibernated, [thread.clone()]);
+        expect_event(&stopped, |event| matches!(event, AgentEvent::Exited { .. }));
+        supervisor.unsubscribe(subscription);
+
+        let mut root = RootView::new();
+        root.live = live;
+        root.refresh.home = Some(home.path().to_owned());
+        root.sidebar.store = threads::MetaStore::load(home.path()).unwrap();
+        root.list = session_list::load_owned(home.path(), None);
+        root.list.select(0);
+        let key = ThreadKey::for_runtime("codex", &thread.0);
+        root.ops.hibernated.extend(hibernated.iter().map(|id| ThreadKey::for_runtime("codex", &id.0)));
+
+        let view = cx.new(|_| root);
+        view.update(cx, |root, cx| {
+            root.reconnect_selected_acp(cx);
+            assert!(root.refresh.reconnecting.contains_key(&key));
+            wait_agent_jobs(root);
+            let supervisor = root.live.supervisor_handle().unwrap();
+            let (_, params, _) = supervisor.start_meta(&thread).unwrap();
+            assert_eq!(params.resume_native_id.as_deref(), Some("native-codex"));
+            assert_eq!(params.permission_mode, PermissionMode::FullAccess);
+        });
+    }
+
+    #[gpui::test]
     fn queue_flush_sends_a_composer_draft_queued_during_reconnect(cx: &mut gpui::TestAppContext) {
         let (mut root, key, events) = queued_root(TurnStatus::Completed);
         let home = super::super::tests::temp_home("queue-reconnect");
