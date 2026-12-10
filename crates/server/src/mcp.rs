@@ -1290,8 +1290,14 @@ fn require_approvals(supervisor: &Supervisor, provider: &ProviderId) -> Result<(
 }
 
 fn caller_permission(supervisor: &Supervisor, home: &Path, key: &str) -> Option<PermissionMode> {
-    let id = supervisor.thread_for_mcp_caller(key)?;
-    current_permission(supervisor, home, &id, live_thread(supervisor, &id).as_ref())
+    let (id, running_mode) = supervisor.thread_for_mcp_caller(key)?;
+    let mode = current_permission(supervisor, home, &id, live_thread(supervisor, &id).as_ref());
+    // A connector can resume a FullAccess thread in Supervised mode. Its saved
+    // preference cannot grant the resumed process FullAccess on other threads.
+    if mode == Some(PermissionMode::FullAccess) && running_mode != PermissionMode::FullAccess {
+        return None;
+    }
+    mode
 }
 
 fn current_permission(supervisor: &Supervisor, home: &Path, id: &ThreadId, info: Option<&ThreadInfo>) -> Option<PermissionMode> {
@@ -1483,6 +1489,75 @@ mod resume_permissions_tests {
         let id = started["thread_id"].as_str().unwrap();
         let store = hisyocode_core::threads::MetaStore::load(home.path()).unwrap();
         assert_eq!(store.threads[&ThreadKey(format!("codex/{id}"))].permission_mode, Some(PermissionMode::AutoReview));
+    }
+
+    #[test]
+    fn fresh_codex_full_access_is_saved_for_an_authorized_resume() {
+        use hisyocode_core::agent::{FakeAdapter, FakeScript};
+        let home = tempfile::tempdir().unwrap();
+        let make_supervisor = |native_id| {
+            let mut script = FakeScript::new(native_id);
+            script.provider_id = Some("codex".into());
+            let supervisor = Supervisor::new(vec![Arc::new(FakeAdapter::new(script))]);
+            event_replay::persist_supervised(home.path().to_owned(), &supervisor);
+            supervisor
+        };
+        let launch_full = |supervisor: &Supervisor| {
+            let args = json!({
+                "folder": home.path(), "provider": "codex",
+                "permission_mode": "full_access", "prompt": "hello"
+            });
+            let started = call(supervisor, home.path(), Scope::Full, "thread_launch", args, || true, None).unwrap();
+            ThreadId(started["thread_id"].as_str().unwrap().into())
+        };
+        let stop = |supervisor: &Supervisor, id: &ThreadId| {
+            let (exited, wait_for_exit) = mpsc::channel();
+            let target = id.clone();
+            let subscription = supervisor.subscribe(Arc::new(move |event| {
+                if event.thread_id == target && matches!(event.event, AgentEvent::Exited { .. }) {
+                    let _ = exited.send(());
+                }
+            }));
+            call(supervisor, home.path(), Scope::Supervised, "thread_stop", json!({"thread_id": id}), || true, None).unwrap();
+            wait_for_exit.recv_timeout(Duration::from_secs(3)).unwrap();
+            supervisor.unsubscribe(subscription);
+        };
+
+        let first = make_supervisor("target-native");
+        let target = launch_full(&first);
+        stop(&first, &target);
+        first.shutdown();
+
+        let supervisor = make_supervisor("caller-native");
+        let saved_mode = || {
+            let saved = thread_session(&supervisor, home.path(), &target, None).unwrap();
+            visible_thread_permission(home.path(), &saved, Some(&target)).unwrap()
+        };
+        assert_eq!(saved_mode(), Some(PermissionMode::FullAccess));
+        let sender = launch_full(&supervisor);
+        let caller = supervisor.mcp_caller(&sender).unwrap();
+        let send = |scope, caller| {
+            // The message label is independent of the caller key.
+            let args = json!({"thread_id": target, "prompt": "resume", "from": "PM"});
+            call(&supervisor, home.path(), scope, "thread_send", args, || true, caller)
+        };
+
+        let error = send(Scope::Supervised, None).unwrap_err();
+        assert!(error.contains("承認は手動"), "{error}");
+        assert!(supervisor.start_meta(&target).is_none());
+        send(Scope::Supervised, Some(&caller)).unwrap();
+        let (_, params, _) = supervisor.start_meta(&target).unwrap();
+        assert_eq!(params.resume_native_id.as_deref(), Some("target-native"));
+        assert_eq!(params.permission_mode, PermissionMode::FullAccess);
+
+        stop(&supervisor, &target);
+        send(Scope::Full, None).unwrap();
+        assert_eq!(supervisor.start_meta(&target).unwrap().1.permission_mode, PermissionMode::Supervised);
+        assert_eq!(saved_mode(), Some(PermissionMode::FullAccess));
+        let restricted_caller = supervisor.mcp_caller(&target).unwrap();
+        let args = json!({"thread_id": sender, "prompt": "send from the resumed thread"});
+        let error = call(&supervisor, home.path(), Scope::Supervised, "thread_send", args, || true, Some(&restricted_caller)).unwrap_err();
+        assert!(error.contains("承認は手動"), "{error}");
     }
 
     #[test]

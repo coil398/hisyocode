@@ -817,9 +817,9 @@ impl Supervisor {
         Ok(())
     }
 
-    pub fn thread_for_mcp_caller(&self, key: &str) -> Option<ThreadId> {
+    pub fn thread_for_mcp_caller(&self, key: &str) -> Option<(ThreadId, PermissionMode)> {
         self.lock().sessions.iter().find(|session| session.mcp_caller == key)
-            .map(|session| session.thread_id.clone())
+            .map(|session| (session.thread_id.clone(), session.params.permission_mode.clone()))
     }
 
     pub fn mcp_caller(&self, thread: &ThreadId) -> Option<String> {
@@ -1126,15 +1126,18 @@ impl Supervisor {
         let inner = Arc::downgrade(&self.inner);
         self.subscribe(Arc::new(move |event| {
             let id = &event.thread_id;
-            let (hint, hide_empty, automatic_mode) = inner.upgrade().and_then(|inner| {
+            let (hint, hide_empty, launch_permission) = inner.upgrade().and_then(|inner| {
                 let guard = lock_of(&inner);
                 let session = find(&guard.sessions, id)?;
                 let hide_empty = session.params.resume_native_id.is_none()
                     && session.params.fork_from_native_id.is_none()
                     && session.resumed_after.is_none();
-                let automatic_mode = match (session.provider.as_str(), &session.params.permission_mode) {
+                let launch_permission = match (session.provider.as_str(), &session.params.permission_mode) {
                     ("claude", mode @ PermissionMode::Auto) | ("codex", mode @ PermissionMode::AutoReview) => {
                         Some((session.provider.clone(), mode.clone()))
+                    }
+                    ("codex", PermissionMode::FullAccess) if hide_empty => {
+                        Some((session.provider.clone(), PermissionMode::FullAccess))
                     }
                     _ => None,
                 };
@@ -1148,11 +1151,11 @@ impl Supervisor {
                     location: Some(session.params.location.clone()),
                     parent: session.parent.as_ref().map(|parent| parent.0.clone()),
                     title: session.prompt_title.clone(),
-                }, hide_empty, automatic_mode))
+                }, hide_empty, launch_permission))
             }).map(|(hint, hide_empty, mode)| (Some(hint), hide_empty, mode)).unwrap_or((None, false, None));
-            if let Some((provider, mode)) = automatic_mode.filter(|_| matches!(event.event, AgentEvent::Started { .. })) {
-                if let Err(error) = crate::threads::remember_automatic_mode(&base, id, provider.as_str(), mode, event.at_ms) {
-                    crate::dlog::err("thread.permission", error);
+            if let Some((provider, mode)) = launch_permission.filter(|_| matches!(event.event, AgentEvent::Started { .. })) {
+                if let Err(error) = crate::threads::remember_launch_permission(&base, id, provider.as_str(), mode, event.at_ms) {
+                    crate::dlog::err("thread.permission", &format!("thread={} {error}", id.0));
                 }
             }
             if let Err(error) = crate::event_replay::persist(&base, event, hint.as_ref()) {
