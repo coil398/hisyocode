@@ -6,7 +6,7 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Child, Command, Output};
 
 const SAME: &str = r#"identifier "com.hisyocode.app""#;
 const OTHER: &str =
@@ -64,6 +64,15 @@ fn install(source: &Path, dest: &Path) -> Output {
         .unwrap()
 }
 
+struct KillOnDrop(Child);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 fn stderr(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
 }
@@ -115,6 +124,7 @@ fn install_script_replaces_only_with_the_same_signer_at_the_same_path() {
     assert!(stderr(&output).contains(&format!("dest={}", dest.display())));
     // 隣に置いた作業フォルダーも古い版も残さない。
     assert!(!root.path().join("Applications/hisyocode.app.old").exists());
+    assert!(!root.path().join("Applications/.hisyocode-old").exists());
     let leftovers: Vec<_> = fs::read_dir(dest.parent().unwrap())
         .unwrap()
         .filter_map(Result::ok)
@@ -122,6 +132,47 @@ fn install_script_replaces_only_with_the_same_signer_at_the_same_path() {
         .filter(|name| name.starts_with(".hisyocode-install-"))
         .collect();
     assert!(leftovers.is_empty(), "{leftovers:?}");
+}
+
+#[test]
+fn install_script_keeps_running_old_app_until_a_later_install() {
+    let root = tempfile::tempdir().unwrap();
+    let dest = root.path().join("Applications/hisyocode.app");
+    bundle(&dest, "old");
+    fs::copy("/bin/sleep", dest.join("Contents/MacOS/hisyocode")).unwrap();
+    sign(&dest, Some(SAME));
+
+    let mut running = KillOnDrop(
+        Command::new(dest.join("Contents/MacOS/hisyocode"))
+            .arg("30")
+            .spawn()
+            .unwrap(),
+    );
+
+    let source = root.path().join("dist/hisyocode.app");
+    bundle(&source, "new");
+    sign(&source, Some(SAME));
+    let output = install(&source, &dest);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(body(&dest).contains("new"));
+    let parked = root.path().join("Applications/.hisyocode-old");
+    let parked_apps: Vec<_> = fs::read_dir(&parked)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path().join("hisyocode.app"))
+        .filter(|path| path.is_dir())
+        .collect();
+    assert_eq!(parked_apps.len(), 1, "{parked_apps:?}");
+
+    running.0.kill().unwrap();
+    running.0.wait().unwrap();
+    let next = root.path().join("dist-next/hisyocode.app");
+    bundle(&next, "newer");
+    sign(&next, Some(SAME));
+    let output = install(&next, &dest);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(body(&dest).contains("newer"));
+    assert!(!parked.exists());
 }
 
 #[test]

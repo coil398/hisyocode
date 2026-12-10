@@ -27,22 +27,31 @@ if [[ -d "$dest" ]]; then
     [[ -n "$old_req" ]] || echo "今の版は仮署名です。入れ替えたあと、macOS の許可を一度だけ付け直してください" >&2
 fi
 
-# 実行中の版はファイルを開いたままなので、上書きせず隣に置いてから rename で入れ替える。
+# 起動中の .app を消すと OS の画面が開かなくなるため、隠しフォルダに残し、使われなくなったら次の入れ替えで消す。
 parent=$(dirname "$dest")
 stage=$(mktemp -d "$parent/.hisyocode-install-XXXXXX")
 trap 'rm -rf "$stage"' EXIT
 /usr/bin/ditto "$source" "$stage/hisyocode.app"
 /usr/bin/codesign --verify --deep --strict "$stage/hisyocode.app"
-backup="$dest.old"
-rm -rf "$backup"
-if [[ -d "$dest" ]]; then mv "$dest" "$backup"; fi
+parked="$parent/.hisyocode-old"
+backup_dir=
+if [[ -d "$dest" ]]; then
+    mkdir -p "$parked"
+    backup_dir=$(mktemp -d "$parked/XXXXXX")
+    mv "$dest" "$backup_dir/hisyocode.app"
+fi
 if ! mv "$stage/hisyocode.app" "$dest"; then
-    if [[ -d "$backup" ]]; then mv "$backup" "$dest"; fi
+    if [[ -n "$backup_dir" && -d "$backup_dir/hisyocode.app" ]]; then mv "$backup_dir/hisyocode.app" "$dest"; fi
     echo "入れ替えに失敗しました。元の版に戻しました" >&2
     exit 1
 fi
-# 起動中の版は消したファイルも開いたまま動き続ける。古い .app は残さない。
-rm -rf "$backup"
+shopt -s nullglob
+for parked_app in "$parked"/*/hisyocode.app; do
+    if [[ -z $(/usr/sbin/lsof -t +D "$parked_app" 2>/dev/null || true) ]]; then
+        rm -rf "${parked_app%/hisyocode.app}"
+    fi
+done
+rmdir "$parked" 2>/dev/null || true
 installed_req=$(designated "$dest")
 if [[ "$installed_req" != "$new_req" ]]; then
     echo "入れ替えたあとの署名が想定と違います: $installed_req" >&2
