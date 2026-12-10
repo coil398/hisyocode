@@ -182,7 +182,7 @@ impl RootView {
         let has_prompt = self.composer_has_prompt();
         let app_slash = self.app_slash_route().is_some();
         let pending = !app_slash && self.queue_key().is_some_and(|key| self.thread_send_pending(&key));
-        let ready = app_slash || has_prompt && !pending
+        let ready = app_slash || has_prompt
             && (!self.new_composer()
                 || (!self.fresh_starting
                     && (!self.new_thread.cwd.trim().is_empty() || self.can_start_scratch_thread())
@@ -497,7 +497,7 @@ impl RootView {
                     cx.notify();
                 })),
             ))
-            .child(self.render_composer_send(ready, pending, theme, cx))
+            .child(self.render_composer_send(ready, pending && !has_prompt, theme, cx))
     }
 
     fn render_stash_popover(&self, has_prompt: bool, theme: Theme, cx: &mut Context<RootView>) -> gpui::Stateful<gpui::Div> {

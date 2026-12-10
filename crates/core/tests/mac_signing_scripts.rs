@@ -59,6 +59,7 @@ fn install(source: &Path, dest: &Path) -> Output {
         .arg(script("install-mac.sh"))
         .arg(source)
         .env("HISYOCODE_INSTALL_DEST", dest)
+        .env("HISYOCODE_BIN_DIR", dest.parent().unwrap().parent().unwrap().join("bin"))
         .env_remove("HISYOCODE_ALLOW_ADHOC")
         .output()
         .unwrap()

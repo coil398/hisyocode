@@ -1952,7 +1952,7 @@ impl RootView {
         if sends_prompt && !editing_queue && !app_slash {
             if let Some(key) = self.queue_key().filter(|key| self.thread_send_pending(key)) {
                 // A new input event can arrive before the next UI tick consumes the result.
-                if self.poll_thread_send(&key) != Some(true) || self.queue_key().as_ref() != Some(&key) {
+                if self.poll_thread_send(&key) == Some(false) || self.queue_key().as_ref() != Some(&key) {
                     return Ok(());
                 }
             }
@@ -4212,9 +4212,11 @@ impl RootView {
         }
         let is_slash = parse_slash(&draft).is_some();
         let text = if is_slash { draft } else { self.composer.prompt_text() };
-        // 開始・再接続中に送った文はキューで預かる。
+        // 開始・再接続中・送信中に送った文はキューで預かる。
         let waiting = self.selected_key().is_some_and(|key| {
-            self.refresh.reconnecting.contains_key(&key) || self.fresh_launch_waiting(&key)
+            self.refresh.reconnecting.contains_key(&key)
+                || self.fresh_launch_waiting(&key)
+                || self.thread_send_pending(&key)
         });
         let busy = self.is_selected_busy();
         if waiting || ((switching || self.composer.send_mode == "queue") && busy) {

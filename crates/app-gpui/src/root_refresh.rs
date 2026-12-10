@@ -200,6 +200,10 @@ impl RefreshState {
     pub(super) fn queue_item_sending(&self, id: &str) -> bool {
         self.queue_sending.values().any(|send| send.item.id == id)
     }
+
+    pub(super) fn queue_item_shown_in_transcript(&self, id: &str) -> bool {
+        self.queue_sending.values().any(|send| send.item.id == id && send.pending.is_some())
+    }
 }
 
 type Thresholds = BTreeMap<(Option<PathBuf>, String), Option<u64>>;
@@ -3862,7 +3866,7 @@ mod queue_tests {
     }
 
     #[gpui::test]
-    fn composer_blocks_click_and_enter_while_waiting_for_acceptance(cx: &mut gpui::TestAppContext) {
+    fn composer_queues_click_and_enter_while_waiting_for_acceptance(cx: &mut gpui::TestAppContext) {
         let (mut root, key, _) = queued_root(TurnStatus::Running);
         let (send_done, send_result) = mpsc::channel();
         root.sending_threads.insert(key.clone(), ComposerSend {
@@ -3877,13 +3881,13 @@ mod queue_tests {
             root
         });
         cx.update(|window, cx| window.draw(cx).clear());
-        let button = cx.debug_bounds("composer-send-pending").unwrap();
+        let button = cx.debug_bounds("composer-send").unwrap();
         cx.simulate_click(button.center(), gpui::Modifiers::default());
         cx.simulate_keystrokes("enter ctrl-enter ctrl-shift-enter");
         view.update(cx, |root, cx| {
             assert!(root.thread_send_pending(&key));
-            assert_eq!(root.composer.draft, "次の依頼");
-            assert!(root.queue.list(&key).is_empty());
+            assert!(root.composer.draft.is_empty());
+            assert_eq!(root.queue.list(&key).iter().map(|item| item.text.as_str()).collect::<Vec<_>>(), ["次の依頼"]);
             assert!(!root.new_thread.open);
             assert!(root.last_error.is_none());
             send_done.send(Ok((super::super::AcceptedPrompt { text: MESSAGE.into(), at: Instant::now() }, None))).unwrap();
@@ -3891,12 +3895,59 @@ mod queue_tests {
             assert!(!root.thread_send_pending(&key));
             cx.notify();
         });
-        cx.update(|window, cx| window.draw(cx).clear());
-        let button = cx.debug_bounds("composer-send").unwrap();
-        cx.simulate_click(button.center(), gpui::Modifiers::default());
         view.read_with(cx, |root, _| {
-            assert_eq!(root.queue.list(&key)[0].text, "次の依頼");
+            assert_eq!(root.queue.list(&key).iter().map(|item| item.text.as_str()).collect::<Vec<_>>(), ["次の依頼"]);
         });
+    }
+
+    #[gpui::test]
+    fn composer_send_queues_while_an_existing_send_is_pending(cx: &mut gpui::TestAppContext) {
+        let (mut root, key, _) = queued_root(TurnStatus::Running);
+        let (release, blocked) = mpsc::channel();
+        root.sending_threads.insert(key.clone(), ComposerSend {
+            job: ThreadJob::spawn("composer.send.blocked", move || {
+                blocked.recv().unwrap();
+                Ok((super::super::AcceptedPrompt { text: MESSAGE.into(), at: Instant::now() }, None))
+            }).unwrap(),
+            draft: None,
+            pending: None,
+            open_new: false,
+            diff_prompt: None,
+        });
+
+        let view = cx.new(|_| root);
+        view.update(cx, |root, cx| {
+            root.composer.set_draft("次の依頼");
+            root.dispatch("composer.send").unwrap();
+            assert!(root.composer.draft.is_empty());
+            assert_eq!(root.queue.list(&key).iter().map(|item| item.text.as_str()).collect::<Vec<_>>(), ["次の依頼"]);
+            root.flush_queue_background(cx);
+            assert_eq!(root.refresh.queue_flush_skips.get(&key).map(|(_, reason)| *reason), Some("send_in_flight"));
+
+            release.send(()).unwrap();
+            wait_agent_jobs(root);
+            root.flush_queue_background(cx);
+            assert_ne!(root.refresh.queue_flush_skips.get(&key).map(|(_, reason)| *reason), Some("send_in_flight"));
+        });
+    }
+
+    #[test]
+    fn queue_items_with_transcript_bubbles_are_marked_for_hiding() {
+        let (mut root, key, _) = queued_root(TurnStatus::Completed);
+        let item = root.queue.enqueue(key.clone(), MESSAGE, 1).unwrap();
+        let (release, blocked) = mpsc::channel();
+        root.refresh.queue_sending.insert(key.clone(), PendingQueueSend {
+            item: item.clone(),
+            job: ThreadJob::spawn("queue.transcript.blocked", move || {
+                blocked.recv().unwrap();
+                Ok(QueueDelivery::Sent(None))
+            }).unwrap(),
+            pending: Some(123),
+        });
+        assert!(root.refresh.queue_item_sending(&item.id));
+        assert!(root.refresh.queue_item_shown_in_transcript(&item.id));
+        assert!(!root.refresh.queue_item_shown_in_transcript("another-item"));
+        release.send(()).unwrap();
     }
 
     #[test]

@@ -20,7 +20,9 @@ impl RootView {
         let Some(key) = self.queue_key() else {
             return div().into_any_element();
         };
-        let items = self.queue_items();
+        let items: Vec<_> = self.queue_items().into_iter()
+            .filter(|item| !self.refresh.queue_item_shown_in_transcript(&item.id))
+            .collect();
         if !items.iter().any(|item| self.refresh.queue_item_sending(&item.id)) {
             self.clear_shimmer_label("queue-send");
         }
