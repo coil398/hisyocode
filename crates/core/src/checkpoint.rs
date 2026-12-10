@@ -915,7 +915,7 @@ fn ensure_no_git_operation(root: &Path) -> Result<(), String> {
 }
 
 pub(crate) fn worktree_git_operation(path: &Path) -> Result<bool, String> {
-    for name in ["MERGE_HEAD", "REBASE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG", "rebase-merge", "rebase-apply", "sequencer"] {
+    for name in ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG", "rebase-merge", "rebase-apply", "sequencer"] {
         let git_path = git(path, &["rev-parse", "--path-format=absolute", "--git-path", name])?;
         if git_filesystem_path(path, &git_path).try_exists().map_err(|error| error.to_string())? {
             return Ok(true);
@@ -2330,6 +2330,25 @@ mod tests {
         assert_eq!(fs::read(extra.path().join("a.txt")).unwrap(), worktree);
         assert_eq!(sh(extra.path(), &["ls-files", "--stage"]), staged);
         assert_eq!(sh(extra.path(), &["for-each-ref", "refs/hisyocode"]), refs);
+    }
+
+    #[test]
+    fn checkpoint_restore_ignores_a_leftover_rebase_head() {
+        let main = repo_on_main("restore-rebase-head-main");
+        let extra = repo_on_main("restore-rebase-head-extra");
+        let paths = [main.path().to_owned(), extra.path().to_owned()];
+        let targets = [RepoTarget { repo: paths[0].clone(), label: "main".into() },
+            RepoTarget { repo: paths[1].clone(), label: "extra".into() }];
+        let session = test_session(Some(paths[0].clone()), vec![completed(0)]);
+        save_for_turn_repos(&paths, &Location::Native, &session.id, || Ok(0));
+        let head = sh(extra.path(), &["rev-parse", "HEAD"]);
+        fs::write(extra.path().join(".git").join("REBASE_HEAD"), format!("{head}\n")).unwrap();
+        fs::write(extra.path().join("a.txt"), "changed\n").unwrap();
+        let preview = preview_restore_repos(&session, &targets, 0);
+        assert!(matches!(preview[1].status, RepoRestoreStatus::Ready { .. }));
+        let outcomes = restore_previewed_repos(&session, &preview, false);
+        assert!(outcomes.iter().all(|outcome| outcome.result.is_ok()));
+        assert_eq!(fs::read_to_string(extra.path().join("a.txt")).unwrap(), "one");
     }
 
     #[cfg(unix)]
