@@ -4504,7 +4504,7 @@ mod owned_watch_tests {
             assert_eq!(messages.count(), 1);
         });
         drop(view);
-        std::fs::remove_dir_all(home).unwrap();
+        let _ = std::fs::remove_dir_all(home);
     }
 
     #[test]

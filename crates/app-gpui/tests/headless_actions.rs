@@ -1421,16 +1421,19 @@ fn stub_tool(dir: &std::path::Path, name: &str, body: &str) -> PathBuf {
 }
 
 #[cfg(unix)]
-fn wait_for_file(path: &std::path::Path) -> String {
-    for _ in 0..200 {
+fn wait_for_calls(path: &std::path::Path, expected: &[&str]) -> String {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut calls = String::new();
+    while std::time::Instant::now() < deadline {
         if let Ok(text) = std::fs::read_to_string(path) {
-            if !text.is_empty() {
-                return text;
+            calls = text;
+            if expected.iter().all(|expected| calls.contains(expected)) {
+                break;
             }
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
-    String::new()
+    calls
 }
 
 #[cfg(unix)]
@@ -1539,17 +1542,16 @@ esac"#,
             let _ = child.wait();
         }
     });
-    let calls = wait_for_file(&log);
-    std::thread::sleep(std::time::Duration::from_millis(200));
-    let calls = std::fs::read_to_string(&log).unwrap_or(calls);
-    for expected in [
+    let expected_calls = [
         "gh pr create --title 誤字を直す --body 説明",
         "gh pr review --approve --body lgtm",
         "gh pr merge --squash",
         "gh issue create --title 表示が崩れる --body 再現手順",
         "editor ",
         "gh auth login",
-    ] {
+    ];
+    let calls = wait_for_calls(&log, &expected_calls);
+    for expected in expected_calls {
         assert!(calls.contains(expected), "{expected} が呼ばれていません:\n{calls}");
     }
     // トークンや認証ファイルの引数は渡さない。

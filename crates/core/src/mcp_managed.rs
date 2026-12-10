@@ -1147,7 +1147,17 @@ mod tests {
         let check = fs::OpenOptions::new().read(true).write(true).open(lock_path).unwrap();
         assert!(matches!(check.try_lock(), Err(fs::TryLockError::WouldBlock)));
         drop(guard);
-        check.try_lock().unwrap();
+        // ほかのテストが子プロセスを起動する瞬間に lease の fd が引き継がれ、少しのあいだロックが残ることがある。
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match check.try_lock() {
+                Ok(()) => break,
+                Err(fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(error) => panic!("lease lock was not released: {error}"),
+            }
+        }
         drop(check);
         let env = launch_env(home, &Location::Native, home, Provider::Codex);
         assert_eq!(env.len(), 1);
