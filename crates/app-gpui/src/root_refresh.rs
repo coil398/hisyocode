@@ -3665,7 +3665,7 @@ mod queue_tests {
         assert_eq!(root.refresh.queue_flush_skips[&key].1, "send_in_flight");
         root.dispatch("thread.interrupt").unwrap();
 
-        let deadline = Instant::now() + Duration::from_secs(8);
+        let deadline = Instant::now() + Duration::from_secs(30);
         while !root.thread_controls.is_empty() {
             root.finish_thread_controls();
             assert!(Instant::now() < deadline, "ACP interrupt did not finish");

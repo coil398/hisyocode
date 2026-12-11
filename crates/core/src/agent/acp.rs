@@ -3642,6 +3642,7 @@ while True:
                 seen.push(event);
                 if completed { break; }
             }
+            seen.extend(rx.try_iter());
             assert!(seen.iter().any(|event| matches!(event,
                 AgentEvent::Item { kind: ItemKind::UserMessage, text, .. } if text == "continue with this"
             )) == (mode == "injected"));
